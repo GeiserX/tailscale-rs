@@ -1237,7 +1237,10 @@ mod tests {
         assert!(decoded.iter().all(|&byte| byte == b'a'));
 
         // A raw-literals block eight times the block limit (16 sequences, 1,048,640 bytes).
-        assert_eq!(decompress(&one_block_frame(16, true)).map(|d| d.len()), None);
+        assert_eq!(
+            decompress(&one_block_frame(16, true)).map(|d| d.len()),
+            None
+        );
 
         let bomb = one_block_frame(1100, true);
         assert!(bomb.len() < 4096, "a tiny frame on the wire");
