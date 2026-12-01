@@ -386,11 +386,11 @@ version = "0.5.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.clap]]
-version = "4.6.9"
+version = "4.6.10"
 criteria = "safe-to-deploy"
 
 [[exemptions.clap_builder]]
-version = "4.6.7"
+version = "4.6.10"
 criteria = "safe-to-deploy"
 
 [[exemptions.clap_derive]]
@@ -853,6 +853,10 @@ criteria = "safe-to-deploy"
 version = "0.15.5"
 criteria = "safe-to-deploy"
 
+[[exemptions.hashbrown]]
+version = "0.17.2"
+criteria = "safe-to-deploy"
+
 [[exemptions.hdrhistogram]]
 version = "7.5.4"
 criteria = "safe-to-run"
@@ -910,7 +914,7 @@ version = "0.4.14"
 criteria = "safe-to-deploy"
 
 [[exemptions.hyper]]
-version = "1.12.0"
+version = "1.13.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.hyper-rustls]]
@@ -1646,7 +1650,7 @@ version = "0.2.11"
 criteria = "safe-to-deploy"
 
 [[exemptions.russh]]
-version = "0.65.2"
+version = "0.65.4"
 criteria = "safe-to-deploy"
 
 [[exemptions.russh-cryptovec]]
@@ -2474,11 +2478,11 @@ version = "0.8.4"
 criteria = "safe-to-deploy"
 
 [[exemptions.zerocopy]]
-version = "0.8.63"
+version = "0.8.66"
 criteria = "safe-to-deploy"
 
 [[exemptions.zerocopy-derive]]
-version = "0.8.63"
+version = "0.8.66"
 criteria = "safe-to-deploy"
 
 [[exemptions.zerofrom]]
@@ -2514,17 +2518,17 @@ version = "0.6.7"
 criteria = "safe-to-deploy"
 
 [[exemptions.zrip]]
-version = "0.8.24"
+version = "0.8.31"
 criteria = "safe-to-deploy"
 
 [[exemptions.zrip-core]]
-version = "0.14.0"
+version = "0.14.5"
 criteria = "safe-to-deploy"
 
 [[exemptions.zrip-decode]]
-version = "0.8.18"
+version = "0.8.23"
 criteria = "safe-to-deploy"
 
 [[exemptions.zrip-encode]]
-version = "0.10.1"
+version = "0.10.8"
 criteria = "safe-to-deploy"

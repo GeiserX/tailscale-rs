@@ -151,7 +151,7 @@ zeroize = { version = "1.8", default-features = false, features = ["derive"] }
 # one-shot decoder takes windows above 128 MiB, which Go's 512 MiB window limit needs. 0.8.17 moved
 # one-shot block size checks to C zstd 1.5.7's rules, which the map_stream zip-bomb tests pin, and
 # 0.8.24 decodes frames with Huffman weights past 12, which C zstd accepts and 0.8.23 refused.
-zrip = { version = "0.8.24", default-features = false, features = ["std", "simd"] }
+zrip = { version = "0.8.31", default-features = false, features = ["std", "simd"] }
 
 # local workspace deps
 tailscale = { path = ".", package = "geiserx_tailscale", version = "0.58.10" } # x-release-please-version

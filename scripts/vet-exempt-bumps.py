@@ -39,7 +39,10 @@ for f in failures:
     )
     found = block.findall(text)
     new = f'[[exemptions.{name}]]\nversion = "{version}"\n{criteria_line(criteria)}\n'
-    still_locked = any((name, re.search(r'version = "([^"]+)"', b)[1]) in locked for b in found)
+    # Keep the exemption while any other version of the crate is locked: it may be that version,
+    # or the root of an imported audit chain that vets it (hashbrown 0.15.5 vets 0.16.1 through
+    # Mozilla's 0.15.5 -> 0.16.0 -> 0.16.1 deltas).
+    still_locked = any(n == name and v != version for n, v in locked)
     if len(found) == 1 and not still_locked:
         text = block.sub(lambda _m: new, text, count=1)
         print(f"moved   {name} exemption to {version}")
@@ -53,8 +56,8 @@ for f in failures:
             text = text.replace(anchor, new + "\n" + anchor, 1)
         print(f"added   {name} {version} exemption")
     else:
-        # Several versions of one crate are exempted, or the exempted one is still locked; add this
-        # one rather than guess which to move.
+        # Several versions of one crate are exempted, or another version of it is still locked; add
+        # this one rather than guess which to move.
         text = text.replace(found[-1], found[-1] + "\n" + new, 1)
         print(f"added   {name} {version} beside its {len(found)} other exemptions")
 
