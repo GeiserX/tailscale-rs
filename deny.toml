@@ -15,6 +15,11 @@ ignore = [
     # `cargo deny --all-features check advisories`, which fails without it. Drop it only once
     # `paste` is gone from the tun transport's dependency tree.
     { id = "RUSTSEC-2024-0436", reason = "paste is archived/unmaintained; transitive via netlink-packet-core -> tun-rs under the tun transport. Not yet fixed upstream" },
+    # curve25519-dalek's AVX-512 backend computes wrong scalar multiplications. 5.1.0 fixes it and
+    # x25519-dalek's copy is on 5.1.0. crypto_box 0.9.1 still needs 4.x, which has no fix, but 4.x
+    # selects that backend only when built with a nightly compiler, and every build here uses the
+    # pinned stable toolchain in rust-toolchain.toml. Drop this once crypto_box moves off 4.x.
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 (via crypto_box 0.9.1) has no patched 4.x; its AVX-512 backend needs a nightly build, and we build on pinned stable" },
     { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile is unmaintained (functionality folded into rustls-pki-types >=1.9); transitive via the TLS stack, no published vulnerability. Pre-existing advisory, unrelated to the supply-chain ban below." },
     # `chrono` is unmaintained: every version is flagged and no release fixes it. It is a direct
     # dependency of ts_control, ts_control_serde and ts_runtime, and ts_runtime exposes

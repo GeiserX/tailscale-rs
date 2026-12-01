@@ -1145,8 +1145,8 @@ mod tests {
     /// from two bytes of bitstream per sequence.
     ///
     /// The literals are RLE (one `a` byte for all of them), or raw (`sequences` bytes of `a` in the
-    /// block) when `raw_literals` is set. The two differ in where the decoder keeps them, and that
-    /// decides whether zstd's 128 KiB block limit applies to the block's output (see
+    /// block) when `raw_literals` is set. Decoders have differed on whether zstd's 128 KiB block
+    /// limit applies to a raw-literals block's output (see
     /// `zstd_block_cannot_expand_past_the_decoded_bound`).
     fn one_block_frame(sequences: u16, raw_literals: bool) -> Vec<u8> {
         // The two-byte forms of the literals header and the sequence count top out here.
@@ -1222,18 +1222,25 @@ mod tests {
     }
 
     /// The decoded-size bound holds inside a single compressed block. C zstd's one-shot decoder
-    /// leaves raw literals in the block when at least 32 bytes follow them, and then lets the
-    /// block's sequences fill the whole output buffer, past the 128 KiB block limit; zrip does the
-    /// same since 0.8.17. For such a block the block limit refuses nothing and `MAX_DECODED_NETMAP`
-    /// is the only bound. A frame of about 3 KB here asks one block for about 72 MB, and must be
-    /// refused before it is written.
+    /// before 1.6.0 left raw literals in the block when at least 32 bytes followed them, and then
+    /// let the block's sequences fill the whole output buffer, past the 128 KiB block limit; zrip
+    /// did the same from 0.8.17 to 0.8.26. Since 0.8.27 zrip bounds every block's output, as C
+    /// zstd 1.6.0 does, so the block limit refuses such a block too. A frame of about 3 KB here
+    /// asks one block for about 72 MB, and must be refused before it is written, whichever limit
+    /// does it.
     #[test]
     fn zstd_block_cannot_expand_past_the_decoded_bound() {
-        // The premise: with raw literals, a block eight times the block limit (16 sequences,
-        // 1,048,640 bytes) decodes, so the refusal below is the decoded-size bound's doing.
-        let decoded = decompress(&one_block_frame(16, true)).expect("a raw-literals block");
-        assert_eq!(decoded.len(), 1_048_640);
+        // One sequence stays inside the block limit and decodes, so the frames built here are
+        // well-formed and the refusals below are the limits' doing.
+        let decoded = decompress(&one_block_frame(1, true)).expect("a raw-literals block");
+        assert_eq!(decoded.len(), 65_540);
         assert!(decoded.iter().all(|&byte| byte == b'a'));
+
+        // A raw-literals block eight times the block limit (16 sequences, 1,048,640 bytes).
+        assert_eq!(
+            decompress(&one_block_frame(16, true)).map(|d| d.len()),
+            None
+        );
 
         let bomb = one_block_frame(1100, true);
         assert!(bomb.len() < 4096, "a tiny frame on the wire");
