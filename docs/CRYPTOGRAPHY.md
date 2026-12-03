@@ -59,6 +59,7 @@ hand-rolled surface even though it is not drawn red.
 | Surface | Crate | Protocol / construction | Primitive library | Hand-rolled? |
 |---|---|---|---|---|
 | WireGuard data plane | `ts_tunnel` | `Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s` | `chacha20poly1305`, `x25519-dalek`, `blake2`, `hkdf` | **YES** — full Noise state machine, key schedule, mac1/mac2, transport nonce |
+| WireGuard hybrid PQ handshake (per peer, off by default) | `ts_tunnel` | `Noise_IKhfs+psk2_25519+MLKEM768_ChaChaPoly_BLAKE2s` (Tailscale v1.106) | the above + `ml-kem` 0.3.4 (ML-KEM-768, FIPS 203) | **YES** — message layout and key schedule; the KEM itself is `ml-kem` |
 | Control plane (TS2021) | `ts_control_noise` | `Noise_IK_25519_ChaChaPoly_BLAKE2s` over HTTP Upgrade | `noise-protocol` + `noise-rust-crypto`; **forked** `ChaCha20Poly1305BigEndian` | State machine = library; **transport cipher = 4-char fork (`to_be_bytes`)** |
 | Tailnet Lock | `ts_tka` | Ed25519 AUM sig-chain, CTAP2-canonical CBOR | `ed25519-dalek` (standard) + `ed25519-zebra` (ZIP-215); `blake2` | **YES** — CBOR encode/decode + dual-verifier dispatch |
 | ACME (cert issuance) | `ts_control/acme.rs` | RFC 8555 DNS-01, ES256 JWS, RFC 7638 thumbprint | `ring` (P-256, SHA-256), `rcgen` | JWS framing hand-rolled; primitives = `ring` |
@@ -134,6 +135,40 @@ the implementation's burden, *not* covered by any protocol proof; see §4):
 > that is exactly the KCI / forward-secrecy key-recovery hole (§3.1, §5.1). The fork's `ts_tunnel`
 > (and, by the same logic, `ts_control_noise`) state machine must preserve this — see tsr-19k for the
 > conformance test.
+
+#### 2.1.1 Hybrid post-quantum handshake (`Noise_IKhfs+psk2`)
+
+Tailscale v1.106 (capability version 152, wireguard-go `9d89615` and `370747c`) adds an ephemeral
+ML-KEM-768 exchange to the handshake, in the token order of the Noise HFS extension:
+`-> e, es, e1, s, ss` and `<- e, ee, ekem1, se, psk`. `ts_tunnel` implements it per peer
+(`PeerConfig::hybrid`), byte-compatible with wireguard-go `a8c4fbf`.
+
+- **Protocol name** `Noise_IKhfs+psk2_25519+MLKEM768_ChaChaPoly_BLAKE2s` gives the initial chaining
+  key and hash, so the two kinds' transcripts are domain-separated. The WireGuard identifier,
+  labels, MACs, cookies, `Split()` and the transport are unchanged.
+- **Initiation, 1348 bytes** (classic 148): the initiator's ML-KEM encapsulation key is sealed under
+  the `es` key at nonce 0 and inserted after the ephemeral key; the static key is then sealed under
+  the same key at **nonce 1**. The responder drops a key that fails the FIPS 203 modulus check.
+- **Response, 1196 bytes** (classic 92): after `ee` the responder encapsulates to that key, seals the
+  ciphertext under the `ee` key at nonce 0, and mixes the KEM secret into the **chaining key**
+  (MixKey) before `se`. Decapsulation uses implicit rejection, so a forged ciphertext yields an
+  unrelated secret and the response's tag fails.
+- **Kinds are told apart by exact length** (`type`, `len` ∈ {148, 1348} or {92, 1196}). Both peers
+  must be configured alike; a handshake of the other kind is **dropped silently** in either role,
+  and there is no fallback. A mode change applies from the next handshake.
+- **Retry bit** (bit 31 of the little-endian type word): set on retried hybrid initiations and
+  echoed on the hybrid response, so that a retry can take a more reliable path. It is outside the
+  transcript and unauthenticated; classic messages never carry it.
+
+**Who uses it.** Go tailscaled enables it for a peer whose `Cap >= 152` that lacks the
+`disable-hybrid-handshakes` node capability. This fork advertises capability version 125, so every
+Go peer configures it classic, and `ts_runtime` keeps every peer classic too. Turning it on toward Go
+peers needs the capability-version catch-up to 152 and a port of that predicate that also checks
+our own advertised version and reads an absent `Cap` as 0; until then it is reachable only with
+`PeerConfig::hybrid` set explicitly (Rust to Rust, or a raw wireguard-go device with UAPI
+`hybrid=true`). **Downgrade:** an on-path attacker can only drop packets, since the kind is
+configured per peer and both roles reject the other kind; control can downgrade by under-reporting
+`Cap` or setting the node capability.
 
 ### 2.2 Control plane (TS2021, `Noise_IK`)
 
@@ -423,7 +458,15 @@ requires replicating it.) Separately, NIST finalized **ML-KEM (FIPS 203), ML-DSA
 **Recommendation for this fork** (a tsnet substitute carrying short-lived sessions): (1) ship
 classical X25519 to match Tailscale; (2) expose the WireGuard PSK as a documented, pluggable config
 seam; (3) architect PSK provisioning to accept a future Rosenpass-style daemon **without** a protocol
-change; (4) defer hybrid-Noise and ML-DSA-TKA — track, don't build. Pragmatic, not over-engineered.
+change; (4) defer ML-DSA-TKA — track, don't build. Pragmatic, not over-engineered.
+
+**Hybrid Noise is implemented** (§2.1.1): Tailscale now ships its X25519 + ML-KEM-768 handshake by
+default, so matching Tailscale argues for it. `ts_tunnel` speaks it per peer, off by default. It is
+gated on capability version 152, which this fork does not yet declare, so the shipped node stays
+classic. The KEM is RustCrypto `ml-kem` (pure Rust, `no_std`, **not independently audited**; 0.3.3
+removed secret-dependent CBD lookups and 0.3.4 hardened reduction and zeroization), kept behind a
+small module (`ts_tunnel/src/kem.rs`) so that a verified backend such as `libcrux-ml-kem` can be
+swapped in.
 
 ---
 
@@ -462,6 +505,14 @@ flowchart LR
   agrees on those keys byte-for-byte; two implementations of the same KDF/DH/AEAD schedule converging
   is the cross-impl proof. Fixing the ephemerals makes the otherwise-randomized handshake
   reproducible so the derived keys are a stable golden.
+- **WireGuard hybrid handshake (`Noise_IKhfs+psk2`).** `wireguard_hybrid_handshake.json` is
+  generated by wireguard-go `a8c4fbf` itself: the generator (`tests/vectors/gen/wg_hybrid`) runs
+  inside a scratch copy of its `device` package, with `cryptotest.SetGlobalRandom` and a `synctest`
+  clock making every input deterministic. The Rust KATs (`ts_tunnel/src/handshake_hybrid_kat.rs`)
+  drive the production initiator and responder with the recorded ephemerals and must reproduce
+  Go's 1348-byte initiation and 1196-byte response byte for byte, MACs and retry bit included;
+  consume Go's messages to the same split keys; and open Go's transport frames. Cases: hybrid with
+  a zero and a non-zero PSK, a hybrid retry pair, and classic from real wireguard-go.
 - **TKA CTAP2-CBOR + SigHash + dual Ed25519 verifier split.** Three checks against `ts_tka`
   (§2.5, §5): the CTAP2-canonical CBOR encoding of each `NodeKeySignature` kind (Direct / Credential
   / Rotation-nesting-Direct) must byte-match Go's `fxamacker/cbor` CTAP2 output; `BLAKE2s-256` over

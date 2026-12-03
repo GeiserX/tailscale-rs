@@ -3754,6 +3754,7 @@ mod tests {
                     key,
                     psk: [0u8; 32].into(),
                     persistent_keepalive_interval: None,
+                    hybrid: false,
                 },
             );
             dp.ur_out.table.insert(peer, underlay);
@@ -3853,6 +3854,7 @@ mod tests {
                     key,
                     psk: [0u8; 32].into(),
                     persistent_keepalive_interval: None,
+                    hybrid: false,
                 },
             );
             dp.ur_out.table.insert(peer, underlay);
@@ -4136,6 +4138,7 @@ mod tests {
                     key,
                     psk: [0u8; 32].into(),
                     persistent_keepalive_interval: None,
+                    hybrid: false,
                 },
             );
             dp.ur_out.table.insert(peer, underlay);
@@ -4284,6 +4287,7 @@ mod tests {
                 key: NodeKeyPair::new().public,
                 psk: [0u8; 32].into(),
                 persistent_keepalive_interval: None,
+                hybrid: false,
             },
         );
         dp.ur_out.table.insert(peer, 0.into());
@@ -5508,6 +5512,7 @@ mod tests {
                     key,
                     psk: [0u8; 32].into(),
                     persistent_keepalive_interval: None,
+                    hybrid: false,
                 },
             );
             dp.ur_out.table.insert(peer, underlay);

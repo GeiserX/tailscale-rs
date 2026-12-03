@@ -25,6 +25,9 @@ blake2.workspace = true
 chacha20poly1305.workspace = true
 hkdf.workspace = true
 itertools.workspace = true
+# ML-KEM-768 for the hybrid post-quantum handshake (`PeerConfig::hybrid`). `alloc` keeps the large
+# keys boxed; `zeroize` wipes the decapsulation key on drop.
+ml-kem = { workspace = true, features = ["alloc", "zeroize"] }
 rand.workspace = true
 # Already used by the workspace TLS stack. Accelerates transport AEAD with ring's
 # existing assembly backends; no additional crypto provider or production version.
@@ -54,6 +57,8 @@ hex = "0.4"
 tokio = { workspace = true, features = ["full", "macros"] }
 ts_cli_util.workspace = true
 proptest.workspace = true
+# Parses the Go-generated hybrid handshake vectors (tests/vectors/wireguard_hybrid_handshake.json).
+serde_json.workspace = true
 # Project Wycheproof ChaCha20Poly1305 adversarial vectors (dev-only KAT). See VENDOR.md.
 wycheproof.workspace = true
 

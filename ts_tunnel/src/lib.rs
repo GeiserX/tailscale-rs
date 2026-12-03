@@ -3,6 +3,7 @@
 mod config;
 mod endpoint;
 mod handshake;
+mod kem;
 mod macs;
 mod messages;
 mod replay;
