@@ -3365,12 +3365,18 @@ mod netmap_cache_cold_start_tests {
     //! The cold start from the netmap cache, against a real bus and peer tracker, and the home
     //! region held while control is unreachable.
 
+    #[cfg(unix)]
     use std::sync::{Arc, Mutex};
 
+    #[cfg(unix)]
     use kameo::{actor::Spawn as _, message::Context, prelude::Message};
+    #[cfg(unix)]
     use tokio::sync::watch;
 
-    use super::{relay_home, replay_netmap_cache};
+    use super::relay_home;
+    #[cfg(unix)]
+    use super::replay_netmap_cache;
+    #[cfg(unix)]
     use crate::peer_tracker::{
         PeerState, PeerTracker,
         tka_tests::{await_peer_count, test_env},
@@ -3378,7 +3384,9 @@ mod netmap_cache_cold_start_tests {
 
     /// A netmap subscriber that records the `silent_disco` knob of every peer snapshot the tracker
     /// publishes: the knob the direct manager reads, set from the self node's `silent-disco`.
+    #[cfg(unix)]
     struct KnobTap(Arc<Mutex<Vec<bool>>>);
+    #[cfg(unix)]
     impl kameo::Actor for KnobTap {
         type Args = Arc<Mutex<Vec<bool>>>;
         type Error = crate::Error;
@@ -3389,6 +3397,7 @@ mod netmap_cache_cold_start_tests {
             Ok(Self(seen))
         }
     }
+    #[cfg(unix)]
     impl Message<Arc<PeerState>> for KnobTap {
         type Reply = ();
         async fn handle(&mut self, m: Arc<PeerState>, _: &mut Context<Self, Self::Reply>) {
