@@ -113,7 +113,10 @@ pub struct HostInfo<'a> {
     ///
     /// Go sets it only when the pref is on *and* the proxy's handler is registered
     /// (`applyPrefsToHostinfoLocked`, `ipn/ipnlocal/local.go`); `ts_control` sets it from
-    /// `Config::remote_config` and an installed LocalAPI. Omitted when `false`.
+    /// `Config::remote_config` and a LocalAPI that declares remote-management support. Omitted
+    /// when `false`; a `null` decodes as `false`, as Go's `encoding/json` leaves a bool unchanged
+    /// on `null`, rather than failing the enclosing map response.
+    #[serde(deserialize_with = "crate::util::null_to_default")]
     pub remote_config: bool,
     /// Indicates this Tailscale node would like to be wired up server-side (DNS, etc) to be
     /// able to use Tailscale Funnel, even if it's not currently enabled.
@@ -406,11 +409,18 @@ mod tests {
     }
 
     /// Go `tailcfg/tailcfg_test.go:TestHostinfoEqual` pins `tailcfg.Hostinfo`'s field list, in
-    /// order, so that `Hostinfo.Equal` cannot fall out of step with it. The counterpart here is the
-    /// wire: a Hostinfo with every field set decodes and encodes with exactly Go v1.106.0's fields,
-    /// in Go's order (`encoding/json` writes struct order). Go's list is copied from that test;
-    /// `SSH_HostKeys` is the one field with an explicit JSON name, `sshHostKeys`. Capability
-    /// version 142 added `RemoteConfig` between `NoLogsNoSupport` and `WireIngress`.
+    /// order, so that `Hostinfo.Equal` cannot fall out of step with it. Rust has no `Hostinfo`
+    /// equality, so the counterpart here checks the field inventory and its order on the wire,
+    /// against Go v1.106.0's list (copied from that test; `SSH_HostKeys` is the one field with an
+    /// explicit JSON name, `sshHostKeys`). Capability version 142 added `RemoteConfig` between
+    /// `NoLogsNoSupport` and `WireIngress`.
+    ///
+    /// Both directions:
+    /// - **Rust to Go**: a `HostInfo` literal that names every Rust field (no `..` update, so a
+    ///   new field does not compile until it is added here) with a value Go would not omit encodes
+    ///   to exactly Go's keys, in Go's order. A Rust field Go lacks is an extra key.
+    /// - **Go to Rust**: a Hostinfo with every Go field set decodes and re-encodes to the same keys,
+    ///   so no Go field is dropped.
     #[test]
     fn field_list_matches_go_hostinfo() {
         const GO_HOSTINFO_FIELDS: [&str; 43] = [
@@ -466,7 +476,73 @@ mod tests {
             })
             .collect();
 
-        // Every field set to a value Go would not omit.
+        // Rust to Go: every Rust field, named, with a value that is not omitted.
+        let services = [crate::service::Service {
+            proto: crate::service::ServiceProto::Tcp,
+            port: 22,
+            description: Cow::Borrowed("sshd"),
+        }];
+        let every_field = HostInfo {
+            ipn_version: "1.106.0",
+            frontend_log_id: "f",
+            backend_log_id: "b",
+            os: "linux",
+            os_version: "6.8.0",
+            container: Some(true),
+            env: EnvType::KNative,
+            distro: "debian",
+            distro_version: "13",
+            distro_code_name: "trixie",
+            app: "tsnet",
+            desktop: Some(true),
+            package: "tsnet",
+            device_model: "m",
+            push_device_token: "t",
+            hostname: Some(Cow::Borrowed("h")),
+            shields_up: true,
+            sharee_node: true,
+            no_logs_no_support: true,
+            remote_config: true,
+            wire_ingress: true,
+            ingress_enabled: true,
+            allows_update: true,
+            machine: "arm64",
+            go_arch: "arm64",
+            go_arch_var: "v8",
+            go_version: "go1.27",
+            routable_ips: Some(alloc::vec!["192.0.2.0/24".parse().unwrap()]),
+            request_tags: Some(alloc::vec!["tag:a"]),
+            wol_macs: Some(alloc::vec!["00:00:5e:00:53:01"]),
+            services: Some(services.to_vec()),
+            net_info: Some(NetInfo::default()),
+            ssh_host_keys: Some(alloc::vec!["ssh-ed25519 AAAA"]),
+            cloud: "c",
+            userspace: Some(true),
+            userspace_router: Some(true),
+            app_connector: Some(true),
+            services_hash: "s",
+            peer_relay: true,
+            exit_node_id: "n",
+            location: Some(Location {
+                country: "Country",
+                country_code: "CC",
+                city: "City",
+                city_code: "CTY",
+                latitude: Some(1.0),
+                longitude: Some(2.0),
+                priority: 1,
+            }),
+            tpm: Some(TpmInfo::default()),
+            state_encrypted: Some(true),
+        };
+        let encoded = serde_json::to_string(&every_field).unwrap();
+        assert_eq!(
+            keys_in_order(&encoded),
+            wire_keys,
+            "every Rust field encodes to Go's field, in Go's order: {encoded}"
+        );
+
+        // Go to Rust: every Go field set to a value Go would not omit.
         let full = r#"{
             "IPNVersion": "1.106.0", "FrontendLogID": "f", "BackendLogID": "b", "OS": "linux",
             "OSVersion": "6.8.0", "Container": true, "Env": "kn", "Distro": "debian",
@@ -476,8 +552,8 @@ mod tests {
             "WireIngress": true, "IngressEnabled": true, "AllowsUpdate": true, "Machine": "arm64",
             "GoArch": "arm64", "GoArchVar": "v8", "GoVersion": "go1.27",
             "RoutableIPs": ["192.0.2.0/24"], "RequestTags": ["tag:a"],
-            "WoLMACs": ["00:00:5e:00:53:01"], "Services": [], "NetInfo": {},
-            "sshHostKeys": ["ssh-ed25519 AAAA"], "Cloud": "c", "Userspace": true,
+            "WoLMACs": ["00:00:5e:00:53:01"], "Services": [{"Proto": "tcp", "Port": 22}],
+            "NetInfo": {}, "sshHostKeys": ["ssh-ed25519 AAAA"], "Cloud": "c", "Userspace": true,
             "UserspaceRouter": true, "AppConnector": true, "ServicesHash": "s", "PeerRelay": true,
             "ExitNodeID": "n", "Location": {"City": "c"}, "TPM": {}, "StateEncrypted": true
         }"#;
@@ -486,7 +562,6 @@ mod tests {
             wire_keys,
             "the input names Go's fields"
         );
-
         let hi: HostInfo = serde_json::from_str(full).unwrap();
         let encoded = serde_json::to_string(&hi).unwrap();
         assert_eq!(
@@ -515,6 +590,10 @@ mod tests {
         let back: HostInfo = serde_json::from_str(r#"{"RemoteConfig":false}"#).unwrap();
         assert!(!back.remote_config);
         let back: HostInfo = serde_json::from_str("{}").unwrap();
+        assert!(!back.remote_config);
+        // Go's `encoding/json` leaves a bool unchanged on `null`; a `null` must not fail the
+        // Hostinfo, and with it the map response that carries it.
+        let back: HostInfo = serde_json::from_str(r#"{"RemoteConfig":null}"#).unwrap();
         assert!(!back.remote_config);
     }
 }

@@ -497,7 +497,10 @@ pub async fn handle_ping(
 
         let c2n_response = build_c2n_response(&c2n_request, config).await;
 
-        let ping_response_url = control_url.join(ping_request.url.path())?;
+        // Go posts to `PingRequest.URL` as sent (`feature/c2n/c2n.go`), query included. This posts
+        // over the Noise connection to control, so only the path and query are taken from it.
+        let mut ping_response_url = control_url.join(ping_request.url.path())?;
+        ping_response_url.set_query(ping_request.url.query());
         tracing::trace!(%ping_response_url, ?c2n_response, "posting c2n response");
         let response = http2_client
             .post(&ping_response_url, None, c2n_response.into())
@@ -1155,5 +1158,45 @@ mod tests {
         let services = json["VIPServices"].as_array().unwrap();
         assert_eq!(services.len(), 1);
         assert_eq!(services[0]["Name"].as_str().unwrap(), "svc:good");
+    }
+
+    /// The map poll answers a c2n ping while its post-connect update may still be in flight, and
+    /// does not poll the update's future while it answers. The c2n answer's `POST` must not wait
+    /// for that request: with the HTTP/2 client's lock held until a response was read, a ping in
+    /// the poll's first frame stalled the poll until the read watchdog restarted it.
+    #[tokio::test(start_paused = true)]
+    async fn a_c2n_answer_does_not_wait_for_an_unpolled_request() {
+        let (h2_client, mut received) = crate::tokio::fake_control::connect().await;
+        let control_url: Url = "http://control.example/".parse().unwrap();
+
+        // The update: polled once, so it is sent and is waiting for its response.
+        let update_url = control_url.join("machine/map").unwrap();
+        let update = h2_client.post(&update_url, None, bytes::Bytes::from_static(b"{}").into());
+        let mut update = core::pin::pin!(update);
+        assert!(
+            tokio::time::timeout(core::time::Duration::ZERO, &mut update)
+                .await
+                .is_err(),
+            "the update is waiting for its response"
+        );
+
+        // The c2n answer, with the update still unpolled.
+        let answer_url = control_url.join("c2n/s1/n/abc").unwrap();
+        let answer = h2_client.post(
+            &answer_url,
+            None,
+            String::from("HTTP/1.1 200 OK\r\n\r\n").into(),
+        );
+        let response = tokio::time::timeout(core::time::Duration::from_secs(10), answer)
+            .await
+            .expect("the answer is not held up by the unpolled update")
+            .expect("control accepts the answer");
+        assert!(response.status().is_success());
+        let paths: Vec<String> = core::iter::from_fn(|| received.try_recv().ok())
+            .map(|(path, _, _)| path)
+            .collect();
+        assert_eq!(paths, ["/machine/map", "/c2n/s1/n/abc"]);
+
+        update.await.expect("the update completes once polled");
     }
 }

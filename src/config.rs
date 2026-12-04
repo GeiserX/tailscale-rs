@@ -436,9 +436,11 @@ pub struct Config {
     /// route does not exist for it and the path takes the responder's `unknown c2n path` `400`
     /// regardless of this pref (matching an upstream build with the `remoteconfig` feature omitted).
     ///
-    /// The node advertises `Hostinfo.RemoteConfig` to control (capability version 142) under the
-    /// same rule as Go: only while this pref is on **and** a LocalAPI is installed, so a bare
-    /// `Device` with the pref set does not claim it.
+    /// The node advertises `Hostinfo.RemoteConfig` to control (capability version 142) only while
+    /// this pref is on **and** the installed LocalAPI declares
+    /// [`supports_remote_config`](ts_control::LocalApi::supports_remote_config). Neither a bare
+    /// `Device` nor the `tsnet` facade (whose LocalAPI serves only `/localapi/v0/status`) claims
+    /// it, as Go's `tsnet` does not.
     pub remote_config: bool,
 
     /// This node's LocalAPI, for control's c2n `/remoteapi/localapi/*` proxy to dispatch into

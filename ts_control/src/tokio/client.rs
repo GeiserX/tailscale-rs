@@ -2244,6 +2244,10 @@ mod tests {
         ) -> core::pin::Pin<Box<dyn core::future::Future<Output = String> + Send + 'a>> {
             unreachable!("only the Hostinfo is built")
         }
+
+        fn supports_remote_config(&self) -> bool {
+            true
+        }
     }
 
     fn region(n: u32) -> ts_derp::RegionId {
@@ -3459,10 +3463,11 @@ mod nodeattr_inert_tests {
     }
 
     impl Poll {
-        /// The `Hostinfo` of every request, with its path.
+        /// The `Hostinfo` of every register and map request, with its path.
         fn host_infos(&self) -> Vec<(String, serde_json::Value)> {
             self.requests
                 .iter()
+                .filter(|(path, _)| path.starts_with("/machine/"))
                 .map(|(path, json)| (path.clone(), json["Hostinfo"].clone()))
                 .collect()
         }
@@ -3491,6 +3496,18 @@ mod nodeattr_inert_tests {
             node_keys: &ts_keys::NodeState,
             body: &str,
         ) -> Poll {
+            self.poll_with_commands(config, node_keys, body, Vec::new())
+                .await
+        }
+
+        /// [`poll`](Self::poll), with `commands` queued for the poll as the runtime sends them.
+        async fn poll_with_commands(
+            &mut self,
+            config: &crate::Config,
+            node_keys: &ts_keys::NodeState,
+            body: &str,
+            commands: Vec<Command>,
+        ) -> Poll {
             let control = FakeControl {
                 stream_prefix: frames(&[body]),
                 stream_ends_after: Some(core::time::Duration::from_secs(1)),
@@ -3500,7 +3517,10 @@ mod nodeattr_inert_tests {
             let control_url: Url = "http://control.example/".parse().unwrap();
             let (state_tx, mut state_rx) = broadcast::channel(16);
             let (auth_url_tx, _auth_url_rx) = watch::channel(None);
-            let (_command_tx, mut command_rx) = mpsc::channel(4);
+            let (command_tx, mut command_rx) = mpsc::channel(4);
+            for command in commands {
+                command_tx.try_send(command).expect("room for the command");
+            }
             let watchdog = MapPollWatchdog::new(watch::channel(false).0);
             let (mut received_frame, mut reauth_requested, mut register_succeeded) =
                 (false, false, false);
@@ -3531,9 +3551,17 @@ mod nodeattr_inert_tests {
             while let Ok((path, json, _)) = received.try_recv() {
                 requests.push((path, json));
             }
+            // A register, the streaming map request and at least one non-streaming update (the
+            // post-connect Hostinfo update), so a test reading every request covers all three.
+            let map = |streaming: bool| {
+                requests.iter().any(|(path, json)| {
+                    path == "/machine/map" && (json["Stream"] == true) == streaming
+                })
+            };
             assert!(
                 requests.iter().any(|(path, _)| path == "/machine/register")
-                    && requests.iter().any(|(path, _)| path == "/machine/map"),
+                    && map(true)
+                    && map(false),
                 "{requests:?}"
             );
             let mut updates = Vec::new();
@@ -3756,82 +3784,139 @@ mod nodeattr_inert_tests {
         }
     }
 
-    /// A LocalAPI that answers every request with `200`.
-    struct OkLocalApi;
+    /// The `200` answer [`TestLocalApi`] gives every request.
+    const LOCAL_API_ANSWER: &str =
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"RemoteConfig\":true}";
 
-    impl crate::LocalApi for OkLocalApi {
+    /// A LocalAPI that answers every request with [`LOCAL_API_ANSWER`], records the targets it
+    /// served, and declares remote-management support when `manages` is set.
+    #[derive(Default)]
+    struct TestLocalApi {
+        manages: bool,
+        served: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl crate::LocalApi for TestLocalApi {
         fn serve<'a>(
             &'a self,
-            _method: &'a str,
-            _target: &'a str,
+            method: &'a str,
+            target: &'a str,
             _body: &'a str,
         ) -> core::pin::Pin<Box<dyn core::future::Future<Output = String> + Send + 'a>> {
-            Box::pin(async { "HTTP/1.1 200 OK\r\n\r\n{}".to_owned() })
+            self.served
+                .lock()
+                .unwrap()
+                .push(format!("{method} {target}"));
+            Box::pin(async { LOCAL_API_ANSWER.to_owned() })
+        }
+
+        fn supports_remote_config(&self) -> bool {
+            self.manages
         }
     }
 
     /// Capability version 142: the node advertises `Hostinfo.RemoteConfig` only when the pref is
-    /// on **and** the `/remoteapi/localapi/*` handler is registered, as Go's
-    /// `applyPrefsToHostinfoLocked` sets `hi.RemoteConfig = HasRemoteConfig && prefs.RemoteConfig()
-    /// && feature.IsRegistered("remoteconfig")` (`ipn/ipnlocal/local.go`). Here the handler is
-    /// registered when a LocalAPI is installed on the config.
+    /// on **and** the LocalAPI behind the `/remoteapi/localapi/*` proxy declares remote-management
+    /// support, as Go's `applyPrefsToHostinfoLocked` sets `hi.RemoteConfig = HasRemoteConfig &&
+    /// prefs.RemoteConfig() && feature.IsRegistered("remoteconfig")` (`ipn/ipnlocal/local.go`).
+    /// A LocalAPI that does not declare it (the `tsnet` facade's) is still the proxy's target, but
+    /// is not advertised, as Go's `tsnet` never advertises.
     ///
-    /// For each of the four combinations, through the client's own register and map poll against
-    /// the fake control server, and across a reconnect: every request carries
-    /// `"RemoteConfig":true` exactly when both hold, and no key otherwise (Go `omitzero`). The
-    /// advertisement agrees with the handler: control's `GET /remoteapi/localapi/v0/prefs` (Go
-    /// `TestRemoteConfigIntegration`'s request) reaches the LocalAPI (`200`) exactly when the node
-    /// advertises it; otherwise it is the `403` of case 1 (pref off) or the `400 unknown c2n path`
-    /// of a build without the handler.
+    /// For the pref and no LocalAPI, a LocalAPI without the declaration, and one with it, through
+    /// the client's own register and map poll against the fake control server, and across a
+    /// reconnect:
+    ///
+    /// - the register, the streaming map request, the post-connect update and the update a
+    ///   `SetHostname` side command sends all carry `"RemoteConfig":true` exactly when advertised,
+    ///   and no key otherwise (Go `omitzero`);
+    /// - control's c2n `GET /remoteapi/localapi/v0/prefs` (Go `TestRemoteConfigIntegration`'s
+    ///   request), arriving as a Go-shaped `PingRequest` in the poll's first frame, is answered by a
+    ///   `POST` to the ping's URL, query included: `200` with the LocalAPI's body when the pref is
+    ///   on and a LocalAPI is installed, the `403` of case 1 with the pref off, and the
+    ///   `400 unknown c2n path` of a build without the handler.
     #[tokio::test(start_paused = true)]
-    async fn remote_config_is_advertised_with_the_pref_and_a_local_api() {
-        let body = r#"{"Node": {"ID": 1, "StableID": "self-1"}}"#;
+    async fn remote_config_is_advertised_with_the_pref_and_a_managing_local_api() {
+        let body = r#"{"Node": {"ID": 1, "StableID": "self-1"}, "PingRequest": {
+            "URL": "https://unused/c2n/s1/nNodeKey/abc123?ttl=60", "URLIsNoise": true,
+            "Types": "c2n", "IP": "",
+            "Payload": "R0VUIC9yZW1vdGVhcGkvbG9jYWxhcGkvdjAvcHJlZnMgSFRUUC8xLjENCkhvc3Q6IA0KVXNlci1BZ2VudDogR28taHR0cC1jbGllbnQvMS4xDQoNCg=="
+        }}"#;
         for remote_config in [false, true] {
-            for local_api in [false, true] {
+            for local_api in [None, Some(false), Some(true)] {
+                let api = local_api.map(|manages| {
+                    Arc::new(TestLocalApi {
+                        manages,
+                        ..Default::default()
+                    })
+                });
                 let config = crate::Config {
                     remote_config,
-                    local_api: local_api.then(|| Arc::new(OkLocalApi) as Arc<dyn crate::LocalApi>),
+                    local_api: api.clone().map(|api| api as Arc<dyn crate::LocalApi>),
                     ..Default::default()
                 };
-                let advertised = remote_config && local_api;
-                assert_eq!(config.advertises_remote_config(), advertised);
+                let case = format!("pref {remote_config}, LocalAPI {local_api:?}");
+                let advertised = remote_config && local_api == Some(true);
+                assert_eq!(config.advertises_remote_config(), advertised, "{case}");
 
                 let node_keys = ts_keys::NodeState::generate();
                 let mut client = Client::default();
                 for _reconnect in 0..2 {
-                    let poll = client.poll(&config, &node_keys, body).await;
-                    for (path, host_info) in poll.host_infos() {
-                        assert!(host_info.is_object(), "{path} carries a Hostinfo");
+                    let hostname = Command::SetHostname {
+                        hostname: "renamed".to_owned(),
+                    };
+                    let poll = client
+                        .poll_with_commands(&config, &node_keys, body, alloc::vec![hostname])
+                        .await;
+                    let host_infos = poll.host_infos();
+                    assert!(
+                        host_infos
+                            .iter()
+                            .any(|(path, host_info)| path == "/machine/map"
+                                && host_info["Hostname"] == "renamed"),
+                        "{case}: the side command's update was sent: {host_infos:?}"
+                    );
+                    for (path, host_info) in host_infos {
+                        assert!(host_info.is_object(), "{case}: {path} carries a Hostinfo");
                         if advertised {
-                            assert_eq!(
-                                host_info["RemoteConfig"], true,
-                                "{path}: pref {remote_config}, LocalAPI {local_api}"
-                            );
+                            assert_eq!(host_info["RemoteConfig"], true, "{case}: {path}");
                         } else {
                             assert!(
                                 host_info.get("RemoteConfig").is_none(),
-                                "{path}: pref {remote_config}, LocalAPI {local_api}: {host_info}"
+                                "{case}: {path}: {host_info}"
                             );
                         }
                     }
-                }
 
-                let answer = crate::tokio::ping::answer_c2n_request(
-                    "GET /remoteapi/localapi/v0/prefs HTTP/1.1\r\nHost: c2n\r\n\r\n",
-                    &config,
-                )
-                .await
-                .expect("the request parses");
-                let status = answer.lines().next().unwrap_or_default();
-                let want = match (remote_config, local_api) {
-                    (_, false) => "HTTP/1.1 400 Bad Request",
-                    (false, true) => "HTTP/1.1 403 Forbidden",
-                    (true, true) => "HTTP/1.1 200 OK",
-                };
-                assert_eq!(
-                    status, want,
-                    "pref {remote_config}, LocalAPI {local_api}: {answer}"
-                );
+                    let answers: Vec<&str> = poll
+                        .requests
+                        .iter()
+                        .filter(|(path, _)| path == "/c2n/s1/nNodeKey/abc123?ttl=60")
+                        .map(|(_, answer)| answer.as_str().expect("an HTTP answer"))
+                        .collect();
+                    let [answer] = answers[..] else {
+                        panic!("{case}: one c2n answer: {:?}", poll.requests);
+                    };
+                    let (head, answer_body) = answer.split_once("\r\n\r\n").expect("a full answer");
+                    let status = head.lines().next().unwrap_or_default();
+                    let (want_status, want_body) = match (remote_config, local_api) {
+                        (_, None) => ("HTTP/1.1 400 Bad Request", "unknown c2n path\n"),
+                        (false, Some(_)) => (
+                            "HTTP/1.1 403 Forbidden",
+                            "remote config not enabled by local machine",
+                        ),
+                        (true, Some(_)) => ("HTTP/1.1 200 OK", r#"{"RemoteConfig":true}"#),
+                    };
+                    assert_eq!((status, answer_body), (want_status, want_body), "{case}");
+                }
+                if let Some(api) = api {
+                    let served = api.served.lock().unwrap().clone();
+                    let want: Vec<String> = if remote_config {
+                        alloc::vec!["GET /localapi/v0/prefs".to_owned(); 2]
+                    } else {
+                        Vec::new()
+                    };
+                    assert_eq!(served, want, "{case}");
+                }
             }
         }
     }

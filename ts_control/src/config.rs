@@ -651,8 +651,9 @@ pub struct Config {
     /// appropriate on a personal or BYOD device. Defaults to `false` (fail-closed): the c2n
     /// proxy answers `403 remote config not enabled by local machine` until it is set.
     ///
-    /// With a [`local_api`](Config::local_api) installed, `true` is also advertised to control as
-    /// `Hostinfo.RemoteConfig` (capability version 142); see
+    /// With a [`local_api`](Config::local_api) installed that declares
+    /// [`supports_remote_config`](LocalApi::supports_remote_config), `true` is also advertised to
+    /// control as `Hostinfo.RemoteConfig` (capability version 142); see
     /// [`advertises_remote_config`](Config::advertises_remote_config).
     #[serde(default)]
     pub remote_config: bool,
@@ -714,6 +715,29 @@ pub trait LocalApi: Send + Sync {
         target: &'a str,
         body: &'a str,
     ) -> core::pin::Pin<alloc::boxed::Box<dyn core::future::Future<Output = String> + Send + 'a>>;
+
+    /// Whether this LocalAPI can carry control's remote management, so that the node may advertise
+    /// `Hostinfo.RemoteConfig` (capability version 142) while the
+    /// [`remote_config`](Config::remote_config) pref is on. Defaults to `false`.
+    ///
+    /// Go documents `Hostinfo.RemoteConfig` as handing control the management of the node's prefs
+    /// and LocalAPI (`tailcfg.go:951`, `ipn/prefs.go:303`), and control acts on it through the
+    /// proxy. Return `true` only from a LocalAPI that does all of this:
+    ///
+    /// - serves Go's prefs routes, `GET` and `PATCH /localapi/v0/prefs`, including a hostname change
+    ///   and turning `RemoteConfig` itself off (Go
+    ///   `feature/remoteconfig/integration_test.go:TestRemoteConfigIntegration` cases 2-4);
+    /// - makes that opt-out take effect at once, in the proxy's gate and in the advertisement;
+    /// - answers without waiting on the map poll: the c2n request is answered on the poll's reader,
+    ///   so a handler that waits for the self node (which the poll publishes only after the answer)
+    ///   stalls the poll.
+    ///
+    /// No LocalAPI in this tree does. The `tsnet` facade's one-route LocalAPI keeps the default, as
+    /// Go's `tsnet` does not link `feature/remoteconfig` (`tsnet/tsnet_test.go:TestDeps`) and so
+    /// never advertises the field.
+    fn supports_remote_config(&self) -> bool {
+        false
+    }
 }
 
 /// The Tailnet Lock log the c2n `/debug/tka/log` handler serves (capability version 138).
@@ -755,18 +779,22 @@ pub enum TailnetLockLogError {
 
 impl Config {
     /// Whether this node advertises `Hostinfo.RemoteConfig` (capability version 142): the
-    /// [`remote_config`](Config::remote_config) pref is on **and** a [`LocalApi`] is installed on
-    /// [`local_api`](Config::local_api).
+    /// [`remote_config`](Config::remote_config) pref is on **and** the [`LocalApi`] installed on
+    /// [`local_api`](Config::local_api) declares
+    /// [`supports_remote_config`](LocalApi::supports_remote_config).
     ///
     /// Go sets `hi.RemoteConfig = buildfeatures.HasRemoteConfig && prefs.RemoteConfig() &&
     /// feature.IsRegistered("remoteconfig")` (`applyPrefsToHostinfoLocked`,
-    /// `ipn/ipnlocal/local.go`): the pref alone is not enough, the `/remoteapi/localapi/*` handler
-    /// must be registered too, so a `tsnet` build with the pref set reports `false`. Here the
-    /// handler is registered exactly when a LocalAPI is installed, so this is true exactly when the
-    /// c2n proxy serves control's requests rather than refusing (`403`) or not knowing the path
-    /// (`400`).
+    /// `ipn/ipnlocal/local.go:7055-7062`): the pref alone is not enough, the feature that serves
+    /// control's management must be linked too, so a `tsnet` build with the pref set reports
+    /// `false`. Installing a LocalAPI registers the c2n proxy route here, but that alone does not
+    /// make control's management work, so the LocalAPI has to declare it.
     pub fn advertises_remote_config(&self) -> bool {
-        self.remote_config && self.local_api.is_some()
+        self.remote_config
+            && self
+                .local_api
+                .as_ref()
+                .is_some_and(|local_api| local_api.supports_remote_config())
     }
 
     /// Get the full client name as a string.
