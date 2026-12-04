@@ -1382,6 +1382,13 @@ fn status_json(s: &Status) -> Vec<u8> {
         "peers": s.peers.iter().map(status_node_json).collect::<Vec<_>>(),
         "active_exit_node": s.active_exit_node.as_ref().map(|id| id.0.clone()),
         "magic_dns_suffix": s.magic_dns_suffix,
+        // Go `ipnstate.Status.CurrentTailnet`: `null` for a snapshot without a self node;
+        // `stable_id` is `null` when control sent no `StableTailnetID` (Go's empty string). The
+        // live `/status` never returns the first case: `Runtime::status` waits for the first self
+        // node.
+        "current_tailnet": s.current_tailnet.as_ref().map(|t| serde_json::json!({
+            "stable_id": t.stable_id.as_ref().map(|id| id.0.clone()),
+        })),
         // Go `ipnstate.Status.Health`: empty means no known problem.
         "health": s.health,
     });
@@ -2751,6 +2758,7 @@ mod tests {
             peers: vec![],
             active_exit_node: None,
             magic_dns_suffix: Some("tail0.ts.net".to_string()),
+            current_tailnet: None,
             health: vec!["warning text".to_string()],
         };
         let bytes = status_json(&status);
@@ -2764,6 +2772,70 @@ mod tests {
         assert!(v["peers"].as_array().unwrap().is_empty());
         assert!(v["active_exit_node"].is_null());
         assert_eq!(v["health"], serde_json::json!(["warning text"]));
+        assert!(v["current_tailnet"].is_null());
+    }
+
+    /// LocalAPI `/status` carries Go's `CurrentTailnet.StableID` (capability version 148) as
+    /// `current_tailnet.stable_id`: the id when control sent one, `null` when it sent none, and
+    /// `current_tailnet` itself `null` for a snapshot without a self node.
+    #[test]
+    fn status_json_carries_the_current_tailnet_stable_id() {
+        use crate::{StableTailnetId, TailnetStatus};
+        let status = |current_tailnet| Status {
+            self_node: None,
+            peers: vec![],
+            active_exit_node: None,
+            magic_dns_suffix: None,
+            current_tailnet,
+            health: vec![],
+        };
+        let json = |s: &Status| -> serde_json::Value {
+            serde_json::from_slice(&status_json(s)).expect("valid JSON")
+        };
+
+        let populated = json(&status(Some(TailnetStatus {
+            stable_id: Some(StableTailnetId("tailnet-abcd".to_string())),
+        })));
+        assert_eq!(
+            populated["current_tailnet"],
+            serde_json::json!({"stable_id": "tailnet-abcd"})
+        );
+
+        let missing = json(&status(Some(TailnetStatus { stable_id: None })));
+        assert_eq!(
+            missing["current_tailnet"],
+            serde_json::json!({"stable_id": null})
+        );
+
+        assert!(json(&status(None))["current_tailnet"].is_null());
+    }
+
+    /// Go `TestLogUploadAuthNotPublished`'s status-JSON check, for the LocalAPI `/status` body: a
+    /// self node decoded by the live map poll's frame decoder from a node carrying the log-upload
+    /// token (capability version 151) does not put the token in the JSON.
+    #[test]
+    fn status_json_omits_the_log_upload_token() {
+        const TOK: &str = "super-secret-log-token";
+        let frame = format!(
+            r#"{{"Node": {{"ID": 7, "StableID": "nself", "Name": "self.example.com.",
+                "Addresses": ["192.0.2.7/32"], "Capabilities": ["log-upload-auth"],
+                "CapMap": {{"log-upload-auth": ["{TOK}"]}}}}}}"#
+        );
+        let update = ts_control::NetmapFrameDecoder::default()
+            .state_update(frame.as_bytes())
+            .expect("a decodable frame");
+        let self_node = update.node.expect("self node");
+        let status = Status {
+            self_node: Some(StatusNode::from_node(&self_node)),
+            peers: vec![],
+            active_exit_node: None,
+            magic_dns_suffix: None,
+            current_tailnet: None,
+            health: vec![],
+        };
+        let json = String::from_utf8(status_json(&status)).expect("UTF-8 JSON");
+        assert!(json.contains("nself"), "the self node is in the body");
+        assert!(!json.contains(TOK));
     }
 
     #[tokio::test]

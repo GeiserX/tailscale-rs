@@ -56,6 +56,26 @@ pub struct Status {
     pub peers: Vec<StatusNode>,
     /// The tailnet's MagicDNS suffix (e.g. `"tail0123.ts.net"`), or `None` before the first netmap.
     pub magic_dns_suffix: Option<String>,
+    /// The tailnet this node is in (mirrors `tailscale::TailnetStatus`), or `None` before the
+    /// first netmap.
+    pub current_tailnet: Option<TailnetStatus>,
+}
+
+/// The tailnet this node is in (mirrors `tailscale::TailnetStatus`, Go `ipnstate.TailnetStatus`).
+///
+/// Turned into a `dict` on the Python side via `IntoPyObject`.
+#[derive(Debug, PartialEq, Eq, IntoPyObject)]
+pub struct TailnetStatus {
+    /// The tailnet's stable id (Go `TailnetStatus.StableID`), or `None` when control sent none.
+    pub stable_id: Option<String>,
+}
+
+impl From<&tailscale::TailnetStatus> for TailnetStatus {
+    fn from(value: &tailscale::TailnetStatus) -> Self {
+        Self {
+            stable_id: value.stable_id.as_ref().map(|id| id.0.clone()),
+        }
+    }
 }
 
 impl From<&tailscale::Status> for Status {
@@ -64,6 +84,7 @@ impl From<&tailscale::Status> for Status {
             self_node: value.self_node.as_ref().map(StatusNode::from),
             peers: value.peers.iter().map(StatusNode::from).collect(),
             magic_dns_suffix: value.magic_dns_suffix.clone(),
+            current_tailnet: value.current_tailnet.as_ref().map(TailnetStatus::from),
         }
     }
 }
@@ -93,5 +114,45 @@ impl From<&tailscale::WhoIs> for WhoIs {
             groups: value.user_groups().to_vec(),
             capabilities: value.capabilities.clone(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status(current_tailnet: Option<tailscale::TailnetStatus>) -> tailscale::Status {
+        tailscale::Status {
+            self_node: None,
+            peers: vec![],
+            active_exit_node: None,
+            magic_dns_suffix: None,
+            current_tailnet,
+            health: vec![],
+        }
+    }
+
+    /// `status()["current_tailnet"]["stable_id"]` mirrors `tailscale::Status::current_tailnet`
+    /// (Go `CurrentTailnet.StableID`): the id, `None` when control sent none, and no
+    /// `current_tailnet` before the first netmap.
+    #[test]
+    fn status_mirrors_the_current_tailnet_stable_id() {
+        let populated = Status::from(&status(Some(tailscale::TailnetStatus {
+            stable_id: Some(tailscale::StableTailnetId("tailnet-abcd".to_string())),
+        })));
+        assert_eq!(
+            populated.current_tailnet,
+            Some(TailnetStatus {
+                stable_id: Some("tailnet-abcd".to_string())
+            })
+        );
+
+        let missing = Status::from(&status(Some(tailscale::TailnetStatus { stable_id: None })));
+        assert_eq!(
+            missing.current_tailnet,
+            Some(TailnetStatus { stable_id: None })
+        );
+
+        assert_eq!(Status::from(&status(None)).current_tailnet, None);
     }
 }

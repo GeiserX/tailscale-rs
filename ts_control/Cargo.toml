@@ -53,7 +53,7 @@ ipnet = { workspace = true, features = ["serde"] }
 lazy_static.workspace = true
 pin-project-lite.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 thiserror.workspace = true
 tokio-util = { workspace = true, features = ["time"] }
 tracing.workspace = true
@@ -101,6 +101,9 @@ http-body-util.workspace = true
 # `zrip::compress` from the normal dependency above (fixed level 1, so the input bytes stay the same
 # across decoder changes).
 divan.workspace = true
+# Captures the map-poll wire trace so a test can assert what it does not log (a peer's
+# `StableTailnetID`). Already in the workspace graph (`ts_dataplane`'s tests use it).
+tracing-test.workspace = true
 
 [[bench]]
 name = "netmap_decode"

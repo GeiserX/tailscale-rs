@@ -149,7 +149,20 @@ pub struct Node<'a> {
     pub host_info: HostInfo<'a>,
     /// The date/time this Tailscale node was created (added to the Tailnet for the first time).
     pub created: DateTime<Utc>,
-    /// The node's [`CapabilityVersion`]; old servers may not send this value across the wire.
+    /// The node's [`CapabilityVersion`] (Go `tailcfg.Node.Cap`, `json:",omitzero"`).
+    ///
+    /// Absent, `0` or `null` on the wire all read as [`CapabilityVersion::ZERO`], as in Go: control
+    /// omits it for WireGuard-only peers (e.g. Mullvad exit nodes) and old control servers never
+    /// send it. It must **not** fall back to this node's own [`CapabilityVersion::CURRENT`]: every
+    /// peer-capability gate (`capVerIsRelayCapable`, `peerCanProxyDNS`, the hybrid-handshake
+    /// predicate) would then say yes for a peer that reported nothing. [`CapabilityVersion`]'s
+    /// `Default` is `ZERO`, so the shared default helpers give Go's rules. Serialized only when
+    /// non-zero, like Go's `omitzero`.
+    #[serde(
+        default,
+        deserialize_with = "crate::util::null_to_default",
+        skip_serializing_if = "crate::util::is_default"
+    )]
     pub cap: CapabilityVersion,
 
     /// The list of ACL tags applied to this node. Tags take the form of `tag:<value>` where
@@ -270,6 +283,23 @@ pub struct Node<'a> {
     /// as an exit node.
     #[serde(rename = "ExitNodeDNSResolvers", borrow)]
     pub exit_node_dns_resolvers: Vec<DnsResolver<'a>>,
+
+    /// The stable, opaque identifier of the tailnet this node is a member of, as the Tailscale API
+    /// names it (Go `tailcfg.Node.StableTailnetID`, capability version 148).
+    ///
+    /// Control only populates it on the self node (`MapResponse.Node`); it is empty for peers.
+    /// Absent, `""` and `null` all read as empty, as Go's `string` field does, and the empty value
+    /// is not serialized (Go `omitzero`). Like every field of this struct, it is decoded strictly:
+    /// two inputs Go's `encoding/json` tolerates fail the whole node here, an unpaired UTF-16
+    /// surrogate escape (Go substitutes U+FFFD) and a duplicated key (Go keeps the first value when
+    /// the repeat is `null`). No Go encoder produces either.
+    #[serde(
+        rename = "StableTailnetID",
+        default,
+        deserialize_with = "crate::util::null_to_default",
+        skip_serializing_if = "str::is_empty"
+    )]
+    pub stable_tailnet_id: Cow<'a, str>,
 }
 
 pub mod legacy_derp_string {
@@ -317,5 +347,114 @@ pub mod legacy_derp_string {
             }
             None => "".serialize(s),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ts_capabilityversion::CapabilityVersion;
+
+    use super::Node;
+
+    fn decode(json: &str) -> Node<'_> {
+        serde_json::from_str::<Node>(json).expect("node decodes")
+    }
+
+    /// A node control sends without `Cap` (a WireGuard-only peer such as a Mullvad exit node, or any
+    /// node from an old control server) reads as Go's zero value, not as this node's own
+    /// `CapabilityVersion::CURRENT`. Go `tailcfg.Node.Cap` is `omitzero`, so absent and `0` are the
+    /// same thing on the wire, and `null` leaves a Go integer at zero.
+    #[test]
+    fn absent_zero_or_null_cap_reads_as_zero() {
+        let wireguard_only = decode(r#"{"ID": 7, "IsWireGuardOnly": true}"#);
+        assert_eq!(wireguard_only.cap, CapabilityVersion::ZERO);
+        assert_ne!(wireguard_only.cap, CapabilityVersion::CURRENT);
+
+        assert_eq!(decode(r#"{"ID": 7}"#).cap, CapabilityVersion::ZERO);
+        assert_eq!(
+            decode(r#"{"ID": 7, "Cap": 0}"#).cap,
+            CapabilityVersion::ZERO
+        );
+        assert_eq!(
+            decode(r#"{"ID": 7, "Cap": null}"#).cap,
+            CapabilityVersion::ZERO
+        );
+    }
+
+    /// A reported `Cap` is carried verbatim, including versions above this node's own declaration.
+    #[test]
+    fn reported_cap_is_carried_verbatim() {
+        assert_eq!(
+            decode(r#"{"ID": 7, "Cap": 120}"#).cap,
+            CapabilityVersion::V120
+        );
+        assert_eq!(
+            decode(r#"{"ID": 7, "Cap": 121}"#).cap,
+            CapabilityVersion::V121
+        );
+        assert_eq!(
+            decode(r#"{"ID": 7, "Cap": 152}"#).cap,
+            CapabilityVersion::V152
+        );
+    }
+
+    /// The derived `Default` (used by fixtures and by the container-level `#[serde(default)]`)
+    /// agrees with the wire: a node built without a `Cap` has none.
+    #[test]
+    fn default_node_has_no_cap() {
+        assert_eq!(Node::default().cap, CapabilityVersion::ZERO);
+    }
+
+    /// Serialization follows Go's `omitzero`: no `Cap` key for the zero value, the number
+    /// otherwise.
+    #[test]
+    fn cap_serializes_like_go_omitzero() {
+        let absent = serde_json::to_value(Node::default()).unwrap();
+        assert!(absent.get("Cap").is_none(), "zero Cap must be omitted");
+
+        let node = Node {
+            cap: CapabilityVersion::V152,
+            ..Default::default()
+        };
+        let present = serde_json::to_value(&node).unwrap();
+        assert_eq!(present["Cap"], 152);
+    }
+
+    /// `StableTailnetID` (capability version 148) is a Go `string` with `omitzero`: absent, `""` and
+    /// `null` are the empty value, a value (JSON escapes included) is decoded, and only a
+    /// non-empty one is serialized.
+    #[test]
+    fn stable_tailnet_id_decodes_and_serializes_like_go() {
+        for json in [
+            r#"{"ID": 7}"#,
+            r#"{"ID": 7, "StableTailnetID": ""}"#,
+            r#"{"ID": 7, "StableTailnetID": null}"#,
+        ] {
+            assert_eq!(decode(json).stable_tailnet_id, "", "{json}");
+        }
+        assert_eq!(
+            decode(r#"{"ID": 7, "StableTailnetID": "tailnet-abcd"}"#).stable_tailnet_id,
+            "tailnet-abcd"
+        );
+        // A JSON escape (here `\u0061`, "a") must not fail the whole node: serde can only borrow
+        // an unescaped string, so a `&str` field would reject this valid spelling of the same id.
+        assert_eq!(
+            decode(r#"{"ID": 7, "StableTailnetID": "tailnet-\u0061bcd"}"#).stable_tailnet_id,
+            "tailnet-abcd"
+        );
+
+        let absent = serde_json::to_value(Node::default()).unwrap();
+        assert!(
+            absent.get("StableTailnetID").is_none(),
+            "empty StableTailnetID must be omitted"
+        );
+        let node = Node {
+            stable_tailnet_id: "tailnet-abcd".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&node).unwrap()["StableTailnetID"],
+            "tailnet-abcd"
+        );
     }
 }

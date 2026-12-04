@@ -230,7 +230,9 @@ mod tests {
         // `AuthRejected` catch-all (which would wrongly stop the runtime). This pins the explicit
         // arm: if a refactor drops it and lets `RateLimited` fall into `other => AuthRejected`, this
         // assertion fails.
-        let rl = RegistrationError::from(&ts_control::Error::RateLimited(Duration::from_secs(30)));
+        let rl = RegistrationError::from(&ts_control::Error::RateLimited(
+            ts_control::RateLimitError::new(Duration::from_secs(30), "slow down"),
+        ));
         assert_eq!(rl, RegistrationError::NetworkUnreachable);
         assert!(
             !rl.is_permanent(),

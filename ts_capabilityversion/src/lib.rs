@@ -12,8 +12,9 @@ use core::fmt;
 /// peers, or an official frontend (such as LocalAPI in the Golang codebase), bump this number and
 /// document what's changed.
 ///
-/// The capability versions 0, 1, 2, and 35 are undefined; you cannot create a
-/// [`CapabilityVersion`] with these values.
+/// The capability versions 0, 1, 2, and 35 are undefined; [`CapabilityVersion::new`] rejects them.
+/// The one exception is [`CapabilityVersion::ZERO`], the "not reported" reading of a peer's
+/// `Node.Cap`, which Go represents as the zero value.
 ///
 /// Note: Prior to 2022-03-06, this value was known as the "`MapRequest` version", `mapVer`, or "map
 /// cap"; you'll still see that name used in comments throughout the Golang codebase.
@@ -21,10 +22,21 @@ use core::fmt;
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CapabilityVersion(u16);
 
+/// [`CapabilityVersion::ZERO`], Go's zero value, **not** [`CapabilityVersion::CURRENT`].
+///
+/// The default is what a struct that derives `Default` gets for a capability-version field it was
+/// not told about. For a *peer's* `Node.Cap` that must be "not reported", as in Go: defaulting to
+/// this node's own declaration would make a peer that reported nothing look relay-capable,
+/// DNS-proxy-capable and (once 152 is declared) hybrid-handshake capable.
+///
+/// It is kept, rather than removed, so the request structs that derive `Default` keep doing so.
+/// Their raw defaults therefore carry version 0: every sender in this tree sets
+/// [`CapabilityVersion::CURRENT`] when it builds a request, or stamps it before serializing one,
+/// and a new sender must do the same.
 impl Default for CapabilityVersion {
     #[inline]
     fn default() -> Self {
-        Self::CURRENT
+        Self::ZERO
     }
 }
 
@@ -305,6 +317,60 @@ impl CapabilityVersion {
     /// 2026-02-17: client understands NodeAttrForceRegisterMagicDNSIPv4Only; MagicDNS IPv6
     /// registered w/ OS by default
     pub const V133: Self = Self(133);
+    /// 2026-03-09: Client understands NodeAttrDisableAndroidBindToActiveNetwork
+    pub const V134: Self = Self(134);
+    /// 2026-03-30: Client understands NodeAttrCacheNetworkMaps
+    pub const V135: Self = Self(135);
+    /// 2026-04-09: Client understands NodeAttrDisableLinuxCGNATDropRule
+    pub const V136: Self = Self(136);
+    /// 2026-04-15: Client handles 429 responses to /machine/register.
+    pub const V137: Self = Self(137);
+    /// 2026-03-31: can handle C2N /debug/tka.
+    pub const V138: Self = Self(138);
+    /// 2026-05-22: Client understands NodeAttrEmitRuntimeMetrics
+    pub const V139: Self = Self(139);
+    /// 2026-05-27: Client understands NodeAttrDisableUDPGRO, NodeAttrDisableUDPGSO,
+    /// NodeAttrDisableTUNUDPGRO, NodeAttrDisableTUNTCPGRO
+    pub const V140: Self = Self(140);
+    /// 2026-05-28: Client understands NodeAttrNeverGSOEqualTail
+    pub const V141: Self = Self(141);
+    /// 2026-07-06: Client understands c2n /remoteapi/localapi/* proxy
+    pub const V142: Self = Self(142);
+    /// 2026-07-22: Client correctly ignores conn25 node attributes when not enabled by environment
+    /// variable
+    pub const V143: Self = Self(143);
+    /// 2026-07-31: Client sends packet.TSMPDiscoKeyAdvertisement around WireGuard handshakes
+    pub const V144: Self = Self(144);
+    /// 2026-08-04: Client understands NodeAttrScopeQuad100OnMacOS
+    pub const V145: Self = Self(145);
+    /// 2026-09-02: Client understands NodeAttrConnReject; can handle C2N /debug/rejects.
+    pub const V146: Self = Self(146);
+    /// 2026-09-09: Client handles 429/503 responses with retry-after headers to /machine/ endpoints
+    pub const V147: Self = Self(147);
+    /// 2026-09-15: Client understands Node.StableTailnetID
+    pub const V148: Self = Self(148);
+    /// 2026-10-07: Sentinel version to request the server send back NodeAttrCacheNetworkMaps set to
+    /// enabled
+    pub const V149: Self = Self(149);
+    /// 2026-10-13: Client handles app connectors with "mode": "magicip" as conn25.
+    pub const V150: Self = Self(150);
+    /// 2026-11-13: Client understands nodecap.LogUploadAuth for authenticated log uploads
+    pub const V151: Self = Self(151);
+    /// 2026-11-17: Client supports hybrid post-quantum handshakes
+    pub const V152: Self = Self(152);
+
+    /// Go's zero value: **no capability version reported**.
+    ///
+    /// A peer's `tailcfg.Node.Cap` is `omitzero` on the wire, so a node control sends without a
+    /// `Cap` — a WireGuard-only peer (e.g. a Mullvad exit node), or any node from an old control
+    /// server — reads as `0` in Go, and every capability gate (`capVerIsRelayCapable`,
+    /// `peerCanProxyDNS`, the hybrid-handshake predicate) is false for it. This is that value, so a
+    /// decoded peer gets exactly Go's answer from those gates.
+    ///
+    /// It is **not** a version a node can declare, which is why [`Self::new`] still rejects `0`:
+    /// it is only ever the "absent" reading of a peer's field. It sorts below every defined
+    /// version.
+    pub const ZERO: Self = Self(0);
 
     /// The capability version this node declares to control.
     ///
@@ -472,6 +538,56 @@ mod tests {
              leave this tree's ported peer-relay client half unreachable in production",
             CapabilityVersion::V121,
         );
+    }
+
+    /// A peer that reported no `Cap` reads as Go's zero value, and the default is that value, not
+    /// this node's own declaration. Go evaluates `capVerIsRelayCapable(0)` and
+    /// `peerCanProxyDNS` (`Cap >= 26`) as false for such a peer; with the default at `CURRENT`
+    /// (125) both said yes, and from 152 the hybrid predicate would have too.
+    #[test]
+    fn default_is_go_zero_value_not_current() {
+        assert_eq!(CapabilityVersion::default(), CapabilityVersion::ZERO);
+        assert_ne!(CapabilityVersion::default(), CapabilityVersion::CURRENT);
+        assert_eq!(u16::from(CapabilityVersion::ZERO), 0);
+        assert!(!CapabilityVersion::ZERO.is_relay_capable());
+        assert!(CapabilityVersion::ZERO < CapabilityVersion::V3);
+        assert!(CapabilityVersion::ZERO < CapabilityVersion::V26);
+        assert!(CapabilityVersion::ZERO < CapabilityVersion::V152);
+        // Still not a version a node can construct or declare.
+        assert_eq!(CapabilityVersion::new(0), None);
+    }
+
+    /// The 134-152 constants are a transcription of upstream's `tailcfg.go` list at v1.106.0
+    /// (where `CurrentCapabilityVersion = 152`). Each constant must carry its own number. Declaring
+    /// any of them is a separate decision, guarded by
+    /// `current_is_not_declared_above_what_is_implemented`.
+    #[test]
+    fn transcribed_constants_carry_their_numbers() {
+        let transcribed = [
+            (CapabilityVersion::V134, 134u16),
+            (CapabilityVersion::V135, 135),
+            (CapabilityVersion::V136, 136),
+            (CapabilityVersion::V137, 137),
+            (CapabilityVersion::V138, 138),
+            (CapabilityVersion::V139, 139),
+            (CapabilityVersion::V140, 140),
+            (CapabilityVersion::V141, 141),
+            (CapabilityVersion::V142, 142),
+            (CapabilityVersion::V143, 143),
+            (CapabilityVersion::V144, 144),
+            (CapabilityVersion::V145, 145),
+            (CapabilityVersion::V146, 146),
+            (CapabilityVersion::V147, 147),
+            (CapabilityVersion::V148, 148),
+            (CapabilityVersion::V149, 149),
+            (CapabilityVersion::V150, 150),
+            (CapabilityVersion::V151, 151),
+            (CapabilityVersion::V152, 152),
+        ];
+        for (constant, number) in transcribed {
+            assert_eq!(u16::from(constant), number);
+            assert_eq!(CapabilityVersion::new(number), Some(constant));
+        }
     }
 
     /// The floor itself is upstream's, not a local guess: Go `capVerIsRelayCapable` is

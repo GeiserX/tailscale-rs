@@ -185,6 +185,37 @@ pub enum ControlRunnerError {
 
     #[error(transparent)]
     Crate(#[from] crate::Error),
+
+    /// The runtime shut down while the control session was starting.
+    #[error("runtime shut down while starting the control session")]
+    Shutdown,
+}
+
+/// Wait out a rate limit while the control session starts, capped at five minutes
+/// ([`ts_control::wait_retry_after`], Go `waitRetryAfter`), or until the runtime shuts down.
+///
+/// The start-up runs inside the actor's `on_start`, which stopping the actor does not cancel, so
+/// the wait has to watch the shutdown cell itself (Go passes `authRoutine`'s context). A shutdown,
+/// or a dropped shutdown sender, returns [`ControlRunnerError::Shutdown`] so start-up stops instead
+/// of registering again.
+async fn wait_out_startup_rate_limit(
+    routine: &str,
+    rle: &ts_control::RateLimitError,
+    shutdown: &watch::Receiver<bool>,
+) -> Result<(), ControlRunnerError> {
+    let mut shutdown = shutdown.clone();
+    let stopping = async move {
+        drop(shutdown.wait_for(|stopping| *stopping).await);
+    };
+    if ts_control::wait_retry_after(stopping, routine, rle).await {
+        Ok(())
+    } else {
+        tracing::info!(
+            routine,
+            "runtime shut down during a control rate-limit wait"
+        );
+        Err(ControlRunnerError::Shutdown)
+    }
 }
 
 impl kameo::Actor for ControlRunner {
@@ -261,15 +292,12 @@ impl kameo::Actor for ControlRunner {
                         .send_replace(crate::DeviceState::NeedsMachineAuth);
                     tokio::time::sleep(Duration::from_secs(5)).await;
                 }
-                Err(ControlError::RateLimited(retry_after)) => {
-                    // Control asked us to slow down (HTTP 429). Wait exactly the server-requested
-                    // cooldown and retry — this is transient, NOT a terminal `Failed`, so we must
-                    // not stop the runner (mirrors Go's `authRoutine` sleeping `rle.retryAfter`).
-                    tracing::warn!(
-                        ?retry_after,
-                        "control rate-limited registration; waiting before retry"
-                    );
-                    tokio::time::sleep(retry_after).await;
+                Err(ControlError::RateLimited(rle)) => {
+                    // Control asked us to slow down (429, or 503 with a `Retry-After`). Wait the
+                    // delay it asked for, capped at five minutes, and retry: this is transient, NOT
+                    // a terminal `Failed`, so the runner must not stop (Go's `authRoutine` calls
+                    // `waitRetryAfter` instead of its backoff).
+                    wait_out_startup_rate_limit("authRoutine", &rle, &params.env.shutdown).await?;
                 }
                 Err(e) => {
                     // Followup auth path gone: while long-polling a STABLE AuthURL, control returns
@@ -350,12 +378,9 @@ impl kameo::Actor for ControlRunner {
 
             match bring_up.await {
                 Ok(client) => break client,
-                Err(ControlRunnerError::Control(ControlError::RateLimited(retry_after))) => {
-                    tracing::warn!(
-                        ?retry_after,
-                        "control rate-limited the session bring-up; waiting before retry"
-                    );
-                    tokio::time::sleep(retry_after).await;
+                Err(ControlRunnerError::Control(ControlError::RateLimited(rle))) => {
+                    wait_out_startup_rate_limit("session bring-up", &rle, &params.env.shutdown)
+                        .await?;
                 }
                 Err(ControlRunnerError::Control(ControlError::NeedsMachineAuth)) => {
                     // `connect` issues its OWN `machine/register` POST (a second one after
@@ -704,6 +729,22 @@ fn retain_dns_config(
     if let Some(cfg) = incoming {
         cert_domains.send_replace(cfg.cert_domains.clone());
         dns_config.send_replace(Some(cfg.clone()));
+    }
+}
+
+/// Keep the self node across map responses that do not carry one.
+///
+/// Control sends `MapResponse.Node` only when the self node changed; absent means "no change". Go's
+/// map session keeps the last one (`ms.lastNode`, replaced only when `resp.Node != nil`), so the
+/// netmap, and every projection of it such as `Status.CurrentTailnet.StableID`, keeps the self
+/// node's fields. A present node replaces the previous one whole: a field it lacks, such as
+/// `StableTailnetID`, is cleared, not kept from the previous node.
+///
+/// Factored out of the netmap-update handler so it is unit-testable against a plain `watch`
+/// channel (mirrors [`retain_dns_config`]).
+fn retain_self_node(self_node: &watch::Sender<Option<Node>>, incoming: Option<&Node>) {
+    if let Some(node) = incoming {
+        self_node.send_replace(Some(node.clone()));
     }
 }
 
@@ -1896,9 +1937,8 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
                         );
                         self.client.reauth().await;
                     }
-
-                    self.self_node.send_replace(Some(node.clone()));
                 }
+                retain_self_node(&self.self_node, msg.node.as_ref());
 
                 if let Some(policy) = msg.ssh_policy.as_ref() {
                     self.ssh_policy.send_replace(Some(policy.clone()));
@@ -2214,6 +2254,68 @@ impl Message<SetHostname> for ControlRunner {
 }
 
 #[cfg(test)]
+mod startup_rate_limit_tests {
+    use core::time::Duration;
+
+    use tokio::{sync::watch, time::Instant};
+
+    use super::{ControlRunnerError, wait_out_startup_rate_limit};
+
+    fn rate_limit(secs: u64) -> ts_control::RateLimitError {
+        ts_control::RateLimitError::new(Duration::from_secs(secs), "slow down")
+    }
+
+    /// Both start-up register loops wait out a rate limit with `wait_out_startup_rate_limit`. A
+    /// runtime shutdown during the wait ends it at once with `Shutdown`, which the loops return
+    /// with `?`, so no further registration is sent (Go's `authRoutine` waits on its context).
+    /// That holds when the shutdown was already set, and when the shutdown sender is gone.
+    /// Without a shutdown the wait is the delay control asked for, capped at five minutes.
+    #[tokio::test(start_paused = true)]
+    async fn startup_rate_limit_wait_ends_on_shutdown() {
+        let (shutdown_tx, shutdown) = watch::channel(false);
+        let start = Instant::now();
+        let five_minutes = rate_limit(300);
+        let flip = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            shutdown_tx.send_replace(true);
+            core::future::pending::<()>().await;
+        };
+        let outcome = tokio::select! {
+            outcome = wait_out_startup_rate_limit("authRoutine", &five_minutes, &shutdown) => outcome,
+            () = flip => unreachable!(),
+        };
+        assert!(matches!(outcome, Err(ControlRunnerError::Shutdown)));
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
+
+        let start = Instant::now();
+        let outcome = wait_out_startup_rate_limit("authRoutine", &rate_limit(300), &shutdown).await;
+        assert!(
+            matches!(outcome, Err(ControlRunnerError::Shutdown)),
+            "already shut down"
+        );
+        assert_eq!(start.elapsed(), Duration::ZERO);
+
+        let (shutdown_tx, shutdown) = watch::channel(false);
+        drop(shutdown_tx);
+        let outcome = wait_out_startup_rate_limit("authRoutine", &rate_limit(300), &shutdown).await;
+        assert!(
+            matches!(outcome, Err(ControlRunnerError::Shutdown)),
+            "sender dropped"
+        );
+        assert_eq!(start.elapsed(), Duration::ZERO);
+
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+        for (secs, want) in [(30, 30), (600, 300)] {
+            let start = Instant::now();
+            let outcome =
+                wait_out_startup_rate_limit("session bring-up", &rate_limit(secs), &shutdown).await;
+            assert!(outcome.is_ok());
+            assert_eq!(start.elapsed(), Duration::from_secs(want));
+        }
+    }
+}
+
+#[cfg(test)]
 mod reauth_bridge_tests {
     use tokio::sync::watch;
 
@@ -2366,6 +2468,61 @@ mod retain_dns_config_tests {
         retain_dns_config(&dns_tx, &cert_tx, Some(&emptied));
         assert_eq!(*dns_rx.borrow(), Some(emptied));
         assert!(cert_rx.borrow().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod retain_self_node_tests {
+    use tokio::sync::watch;
+    use ts_control::Node;
+
+    use super::retain_self_node;
+
+    /// A self node named `foo` (Go's `someNode`), decoded from the wire like a map response's.
+    fn self_node(stable_tailnet_id: Option<&str>) -> Node {
+        let id = stable_tailnet_id.map_or(String::new(), |id| {
+            format!(r#", "StableTailnetID": "{id}""#)
+        });
+        let json = format!(r#"{{"ID": 1, "StableID": "nself", "Name": "foo."{id}}}"#);
+        let wire: ts_control_serde::Node = serde_json::from_str(&json).unwrap();
+        Node::from(&wire)
+    }
+
+    /// Go `control/controlclient/map_test.go:TestNetmapForResponse/implicit_node`: a response
+    /// without `Node` keeps the self node of the last response that carried one, here with its
+    /// `StableTailnetID` (capability version 148). A later node replaces it whole, so one without
+    /// the id clears it.
+    #[test]
+    fn response_without_node_keeps_the_last_self_node() {
+        let (tx, rx) = watch::channel(None);
+
+        let first = self_node(Some("tailnet-abcd"));
+        retain_self_node(&tx, Some(&first));
+        assert_eq!(*rx.borrow(), Some(first.clone()), "1st netmap");
+
+        retain_self_node(&tx, None);
+        assert_eq!(
+            *rx.borrow(),
+            Some(first),
+            "2nd netmap, no Node in the response"
+        );
+        assert_eq!(
+            rx.borrow()
+                .as_ref()
+                .and_then(|n| n.stable_tailnet_id.as_ref())
+                .map(|id| id.0.as_str()),
+            Some("tailnet-abcd")
+        );
+
+        let replaced = self_node(None);
+        retain_self_node(&tx, Some(&replaced));
+        assert_eq!(*rx.borrow(), Some(replaced));
+        assert_eq!(
+            rx.borrow()
+                .as_ref()
+                .and_then(|n| n.stable_tailnet_id.clone()),
+            None
+        );
     }
 }
 

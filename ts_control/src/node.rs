@@ -26,6 +26,18 @@ use crate::dns::Resolver;
 /// [`Node::check_funnel_port`]); the values are retained for capabilities that carry argument data.
 pub type NodeCapMap = BTreeMap<String, Vec<String>>;
 
+/// The node attribute by which control hands this node the bearer token for authenticated log
+/// uploads (Go `nodecap.LogUploadAuth`, capability version 151). The self node's `CapMap` value is
+/// a JSON string holding the token, and control pushes a refreshed one before it expires.
+///
+/// **The value is a secret.** Go caches it for its log uploader and then removes the attribute from
+/// the netmap before anything else sees it (`stripLogUploadAuth`, `ipn/ipnlocal/logauth.go`), so
+/// the token never reaches status, WhoIs, netmap notifications, the netmap disk cache or debug
+/// dumps. This port has no log uploader, so it only strips: [`Node::from_self`] drops the attribute
+/// from the self node, and the map poll removes it from the self node's `CapMap` and `Capabilities`
+/// in the frame it traces and caches.
+pub const NODE_ATTR_LOG_UPLOAD_AUTH: &str = "log-upload-auth";
+
 /// Whether `addr` falls in a range Tailscale assigns to nodes: the CGNAT range for IPv4
 /// (`100.64.0.0/10`, excluding the ChromeOS VM carve-out `100.115.92.0/23`) and the Tailscale
 /// ULA for IPv6 (`fd7a:115c:a1e0::/48`).
@@ -55,6 +67,14 @@ pub type Id = i64;
     Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
 pub struct StableId(pub String);
+
+/// The stable, opaque identifier of a tailnet, as the Tailscale API names it (Go
+/// `tailcfg.StableTailnetID`). Unique across the tailnets of one control server, not necessarily
+/// across servers.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+pub struct StableTailnetId(pub String);
 
 /// How this node selects which peer to use as its exit node (`--exit-node` in the Go client).
 ///
@@ -270,9 +290,12 @@ pub struct Node {
     /// The DERP region for this node, if known.
     pub derp_region: Option<ts_derp::RegionId>,
 
-    /// This node's advertised capability version (`Node.Cap` in Go). Old control servers may not
-    /// send it, in which case it defaults to [`CapabilityVersion::default`]. Used to gate features
-    /// that require a minimum peer capability, e.g. exit-node DNS proxying (`peerCanProxyDNS`).
+    /// This node's advertised capability version (`Node.Cap` in Go). Control omits it for
+    /// WireGuard-only peers and old control servers never send it; it is then
+    /// [`CapabilityVersion::ZERO`], as in Go, so every minimum-capability gate is false for the
+    /// node. Used to gate features that require a minimum peer capability, e.g. exit-node DNS
+    /// proxying (`peerCanProxyDNS`) and the peer-relay `CallMeMaybeVia` check
+    /// (`capVerIsRelayCapable`).
     pub cap: CapabilityVersion,
 
     /// This node's capability map (`Node.CapMap` in Go). Keys are capability names/URLs; values are
@@ -318,6 +341,14 @@ pub struct Node {
     /// order otherwise preserved. Use [`Node::service_addresses`] for the flattened set (netstack
     /// accept list) and [`Node::service_addresses_for`] for a specific service's VIPs.
     pub service_vips: alloc::collections::BTreeMap<String, Vec<IpAddr>>,
+
+    /// The tailnet this node is a member of (Go `tailcfg.Node.StableTailnetID`, capability version
+    /// 148). `None` when control sent none (Go's empty string).
+    ///
+    /// Control only sends it on the self node (`MapResponse.Node`; Go `tailcfg.go`: "it is empty
+    /// for peers"), and the tailnet is read from there (`Status::current_tailnet`). A peer node
+    /// keeps whatever control sent, as Go stores peers as received.
+    pub stable_tailnet_id: Option<StableTailnetId>,
 }
 
 impl Node {
@@ -1067,7 +1098,26 @@ impl TailnetAddress {
     }
 }
 
+impl Node {
+    /// Build the **self** [`Node`] from its wire form (`MapResponse.Node`): as [`From`], but without
+    /// [`NODE_ATTR_LOG_UPLOAD_AUTH`], whose value is a bearer token for log uploads.
+    ///
+    /// Go removes the attribute from the self node before installing a netmap
+    /// (`stripLogUploadAuth`, called first thing in `LocalBackend.setNetMapLocked`, both in
+    /// `ipn/ipnlocal`), and does so whether or not it has a log uploader to hand the token to. This
+    /// port has none, so the token is dropped here, and every consumer of the self node (status,
+    /// WhoIs, the netmap watch, node-attribute gates) sees a node without it. Every other
+    /// capability is kept. The wire node is borrowed, not changed.
+    pub fn from_self(value: &ts_control_serde::Node<'_>) -> Self {
+        let mut node = Self::from(value);
+        node.cap_map.remove(NODE_ATTR_LOG_UPLOAD_AUTH);
+        node
+    }
+}
+
 impl From<&ts_control_serde::Node<'_>> for Node {
+    /// Converts a wire node with every capability it carries. The map-poll decode uses it for
+    /// peers, and [`Node::from_self`] for the self node.
     fn from(value: &ts_control_serde::Node) -> Self {
         let fqdn_without_trailing_dot = value.name.strip_suffix('.').unwrap_or(&value.name);
 
@@ -1185,6 +1235,8 @@ impl From<&ts_control_serde::Node<'_>> for Node {
                 .map(|keys| keys.iter().map(|k| k.to_string()).collect())
                 .unwrap_or_default(),
             service_vips,
+            stable_tailnet_id: (!value.stable_tailnet_id.is_empty())
+                .then(|| StableTailnetId(value.stable_tailnet_id.to_string())),
         }
     }
 }
@@ -1230,6 +1282,59 @@ pub struct PeerChange {
     pub online: Option<bool>,
     /// If `Some`, the peer's new last-seen time (`PeerChange.LastSeen`). Maps to [`Node::last_seen`].
     pub last_seen: Option<DateTime<Utc>>,
+}
+
+impl PeerChange {
+    /// Apply this patch to `node`: every field the patch carries replaces the node's, and every
+    /// field it does not carry is left alone (Go `updatePeersStateFromResponse`,
+    /// `control/controlclient/map.go:620-668`).
+    ///
+    /// Which wire values count as "carried" is decided once, when the patch is decoded
+    /// (`From<&ts_control_serde::PeerChange>`): a zero `DERPRegion` or `Cap` and a `null` field are
+    /// not, while an empty `Endpoints` list or `CapMap` is, and replaces the node's. This is the one
+    /// place the field rules live: the runtime's peer tracker applies it to the peers it holds, and
+    /// `NetmapAggregate`'s wire-level patch is tested against it field by field.
+    ///
+    /// [`Node::service_vips`] is read from the cap map, so a patch that replaces the cap map
+    /// replaces it too.
+    ///
+    /// It does not touch anything this node derives for itself (the expiry flag, a disco key
+    /// learned over TSMP); those are the caller's.
+    pub fn apply_to(&self, node: &mut Node) {
+        if let Some(endpoints) = &self.underlay_addresses {
+            node.underlay_addresses = endpoints.clone();
+        }
+        if let Some(derp) = self.derp_region {
+            node.derp_region = Some(derp);
+        }
+        if let Some(cap) = self.cap {
+            node.cap = cap;
+        }
+        if let Some(cap_map) = &self.cap_map {
+            node.cap_map = cap_map.clone();
+            // Derived from the cap map, so it follows it, as decoding the patched node whole would.
+            node.service_vips = service_vips_from_cap_map(&node.cap_map);
+        }
+        if let Some(disco_key) = self.disco_key {
+            node.disco_key = Some(disco_key);
+        }
+        if let Some(expiry) = self.node_key_expiry {
+            node.node_key_expiry = Some(expiry);
+        }
+        // A patch only ever *sets* liveness (never back to unknown).
+        if let Some(online) = self.online {
+            node.online = Some(online);
+        }
+        if let Some(last_seen) = self.last_seen {
+            node.last_seen = Some(last_seen);
+        }
+        if let Some(node_key) = self.node_key {
+            node.node_key = node_key;
+        }
+        if let Some(sig) = &self.key_signature {
+            node.key_signature = sig.clone();
+        }
+    }
 }
 
 impl From<&ts_control_serde::PeerChange<'_>> for PeerChange {
@@ -1305,6 +1410,116 @@ impl UserProfile {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// Decode a wire peer the way the map poll does (JSON → `ts_control_serde::Node` → domain
+    /// `Node`) with a peerAPI on 100.64.0.5:8080, plus `extra` JSON fields.
+    fn peer_from_wire(extra: &str) -> Node {
+        let json = format!(
+            r#"{{"ID": 9, "Name": "exit.tail.ts.net.", "Addresses": ["100.64.0.5/32"],
+                "Hostinfo": {{"Services": [{{"Proto": "peerapi4", "Port": 8080}}]}}{extra}}}"#
+        );
+        let wire: ts_control_serde::Node = serde_json::from_str(&json).expect("wire node decodes");
+        Node::from(&wire)
+    }
+
+    /// A patch that replaces the cap map also replaces the service VIPs read from it, so the
+    /// patched node equals the node decoded whole with the new cap map. An empty cap map clears
+    /// them, and a patch without one leaves both alone.
+    #[test]
+    fn a_cap_map_patch_refreshes_the_service_vips() {
+        let host =
+            |ip: &str| format!(r#""CapMap": {{"service-host": [{{"svc:samba": ["{ip}"]}}]}}"#);
+        let patch = |json: &str| {
+            let wire: ts_control_serde::PeerChange = serde_json::from_str(json).unwrap();
+            PeerChange::from(&wire)
+        };
+        let mut node = peer_from_wire(&format!(", {}", host("100.65.32.1")));
+        assert_eq!(
+            node.service_addresses_for("svc:samba"),
+            ["100.65.32.1".parse::<IpAddr>().unwrap()]
+        );
+
+        patch(&format!(r#"{{"NodeID": 9, {}}}"#, host("100.65.32.2"))).apply_to(&mut node);
+        assert_eq!(
+            node.service_addresses_for("svc:samba"),
+            ["100.65.32.2".parse::<IpAddr>().unwrap()]
+        );
+        assert_eq!(node, peer_from_wire(&format!(", {}", host("100.65.32.2"))));
+
+        patch(r#"{"NodeID": 9}"#).apply_to(&mut node);
+        assert_eq!(node.service_addresses_for("svc:samba").len(), 1);
+
+        patch(r#"{"NodeID": 9, "CapMap": {}}"#).apply_to(&mut node);
+        assert!(node.service_vips.is_empty());
+    }
+
+    /// Go `peerCanProxyDNS` (`ipn/ipnlocal/local.go`): `Cap >= 26`, else the `peerapi-dns-proxy`
+    /// Hostinfo service; Go's own fixtures mark a DoH-capable exit node with `Cap: 26`
+    /// (`dnsconfig_test.go` "extension-split-dns-with-exit-node",
+    /// `TestDNSConfigForNetmapForExitNodeConfigs`). A peer whose `Cap` control did not send reads
+    /// as 0 in Go and is not DNS-proxy capable from its version; it used to read as this node's own
+    /// `CURRENT` (125) here, which made it one.
+    #[test]
+    fn wire_peer_without_cap_cannot_proxy_dns_by_version() {
+        let no_cap = peer_from_wire("");
+        assert_eq!(no_cap.cap, CapabilityVersion::ZERO);
+        assert_eq!(no_cap.peerapi_port, Some(8080));
+        assert_eq!(no_cap.peerapi_doh_addr(), None);
+
+        let zero = peer_from_wire(r#", "Cap": 0"#);
+        assert_eq!(zero.peerapi_doh_addr(), None);
+
+        let cap_26 = peer_from_wire(r#", "Cap": 26"#);
+        assert_eq!(
+            cap_26.peerapi_doh_addr(),
+            Some("100.64.0.5:8080".parse().unwrap())
+        );
+
+        // Go's fallback when `Cap` is not populated: the explicit `peerapi-dns-proxy` service.
+        let json = r#"{"ID": 9, "Addresses": ["100.64.0.5/32"], "Hostinfo": {"Services": [
+            {"Proto": "peerapi4", "Port": 8080}, {"Proto": "peerapi-dns-proxy", "Port": 1}]}}"#;
+        let wire: ts_control_serde::Node = serde_json::from_str(json).unwrap();
+        let by_service = Node::from(&wire);
+        assert_eq!(by_service.cap, CapabilityVersion::ZERO);
+        assert_eq!(
+            by_service.peerapi_doh_addr(),
+            Some("100.64.0.5:8080".parse().unwrap())
+        );
+    }
+
+    /// Go `capVerIsRelayCapable(n.Cap())`: a peer with no `Cap` is not relay capable, `Cap: 120`
+    /// is not (Go `TestConn_SetNetworkMap_updateRelayServersSet`, "intentionally lower to fail
+    /// capVer check"), and `Cap: 121` is (Go `Test_endpoint_updateFromNodeAfterDiscoKeyChange`).
+    #[test]
+    fn wire_peer_relay_capability_follows_its_own_cap() {
+        assert!(!peer_from_wire("").cap.is_relay_capable());
+        assert!(!peer_from_wire(r#", "Cap": 0"#).cap.is_relay_capable());
+        assert!(!peer_from_wire(r#", "Cap": 120"#).cap.is_relay_capable());
+        assert!(peer_from_wire(r#", "Cap": 121"#).cap.is_relay_capable());
+        assert_eq!(
+            peer_from_wire(r#", "Cap": 152"#).cap,
+            CapabilityVersion::V152
+        );
+    }
+
+    /// A `PeersChangedPatch` entry keeps Go's `if pc.Cap != 0` rule (`control/controlclient/
+    /// map.go`): absent, zero or null is "no change", and any nonzero value (the undefined 1, 2
+    /// and 35 included) is the new version.
+    #[test]
+    fn wire_patch_cap_absent_or_zero_is_no_change() {
+        let patch = |json: &str| {
+            let wire: ts_control_serde::PeerChange = serde_json::from_str(json).unwrap();
+            PeerChange::from(&wire).cap
+        };
+        assert_eq!(patch(r#"{"NodeID": 9}"#), None);
+        assert_eq!(patch(r#"{"NodeID": 9, "Cap": 0}"#), None);
+        assert_eq!(patch(r#"{"NodeID": 9, "Cap": null}"#), None);
+        assert_eq!(
+            patch(r#"{"NodeID": 9, "Cap": 152}"#),
+            Some(CapabilityVersion::V152)
+        );
+        assert_eq!(patch(r#"{"NodeID": 9, "Cap": 1}"#).map(u16::from), Some(1));
+    }
 
     /// The wire `Node.User` id must be carried onto the domain `Node.user_id` by the `From` impl
     /// (the field the runtime joins against the netmap `UserProfiles` table for `WhoIs.user`).
@@ -1751,17 +1966,87 @@ pub(crate) mod tests {
             accepted_routes: vec![],
             underlay_addresses: vec![],
             derp_region: None,
-            cap: CapabilityVersion::default(),
+            cap: CapabilityVersion::ZERO,
             cap_map: NodeCapMap::new(),
             peerapi_port: None,
             peerapi_dns_proxy: false,
             is_wireguard_only: false,
             exit_node_dns_resolvers: vec![],
+            stable_tailnet_id: None,
             peer_relay: false,
             ssh_host_keys: vec![],
             service_vips: Default::default(),
             unsigned_peer_api_only: false,
         }
+    }
+
+    /// `StableTailnetID` (capability version 148) on a wire node reaches the domain node.
+    #[test]
+    fn from_wire_node_carries_stable_tailnet_id() {
+        let wire: ts_control_serde::Node =
+            serde_json::from_str(r#"{"ID": 1, "StableTailnetID": "tailnet-abcd"}"#).unwrap();
+        assert_eq!(
+            Node::from(&wire).stable_tailnet_id,
+            Some(StableTailnetId("tailnet-abcd".to_string()))
+        );
+
+        let without: ts_control_serde::Node = serde_json::from_str(r#"{"ID": 1}"#).unwrap();
+        assert_eq!(Node::from(&without).stable_tailnet_id, None);
+    }
+
+    /// Go `ipn/ipnlocal/logauth_test.go:TestLogUploadAuthNotPublished`'s installed-node checks,
+    /// against [`Node::from_self`] (Go `stripLogUploadAuth`): the self node loses
+    /// [`NODE_ATTR_LOG_UPLOAD_AUTH`] and keeps `debug` with its value, and the wire node it was built
+    /// from still carries both (Go: "the control-client node and cap set must be left intact").
+    /// [`From`] keeps every capability; only the self-node conversion strips.
+    #[test]
+    fn from_self_drops_log_upload_auth_and_keeps_other_caps() {
+        const TOK: &str = "super-secret-log-token";
+        let json = format!(
+            r#"{{"ID": 7, "User": 1, "Addresses": ["192.0.2.7/32"],
+                "Capabilities": ["log-upload-auth", "debug"],
+                "CapMap": {{"log-upload-auth": ["{TOK}"], "debug": ["keep-me"]}}}}"#
+        );
+        let wire: ts_control_serde::Node = serde_json::from_str(&json).unwrap();
+
+        let node = Node::from_self(&wire);
+        assert!(!node.cap_map.contains_key(NODE_ATTR_LOG_UPLOAD_AUTH));
+        assert!(!node.has_node_attr(NODE_ATTR_LOG_UPLOAD_AUTH));
+        assert_eq!(
+            node.cap_map.get("debug"),
+            Some(&vec![r#""keep-me""#.to_string()])
+        );
+        assert!(!format!("{node:?}").contains(TOK));
+
+        // The source is not mutated.
+        assert!(wire.cap_map.contains_key(NODE_ATTR_LOG_UPLOAD_AUTH));
+        #[allow(deprecated)]
+        let caps = &wire.capabilities;
+        assert_eq!(caps, &vec![NODE_ATTR_LOG_UPLOAD_AUTH, "debug"]);
+
+        // Nothing else differs from the plain conversion, which keeps the attribute.
+        let mut plain = Node::from(&wire);
+        assert!(plain.cap_map.contains_key(NODE_ATTR_LOG_UPLOAD_AUTH));
+        plain.cap_map.remove(NODE_ATTR_LOG_UPLOAD_AUTH);
+        assert_eq!(plain, node);
+
+        // A self node without the attribute converts exactly as before.
+        let without: ts_control_serde::Node =
+            serde_json::from_str(r#"{"ID": 7, "CapMap": {"debug": ["keep-me"]}}"#).unwrap();
+        assert_eq!(Node::from_self(&without), Node::from(&without));
+    }
+
+    /// Go `tailcfg_test.go:TestNodeEqual`'s three `StableTailnetID` cases, against the domain
+    /// node's equality: set vs empty and two different ids are unequal, the same id is equal.
+    #[test]
+    fn node_equal_compares_stable_tailnet_id() {
+        let with = |id: Option<&str>| Node {
+            stable_tailnet_id: id.map(|id| StableTailnetId(id.to_string())),
+            ..node("host", None)
+        };
+        assert_ne!(with(Some("tailnet-abcd")), with(None));
+        assert_ne!(with(Some("tailnet-abcd")), with(Some("tailnet-efgh")));
+        assert_eq!(with(Some("tailnet-abcd")), with(Some("tailnet-abcd")));
     }
 
     #[test]

@@ -20,6 +20,7 @@ pub(super) enum PollPhase {
     SetEndpoints,
     SetRoutableIps,
     SetHostname,
+    RetryMapUpdate,
     ProcessingResponse,
 }
 
@@ -36,6 +37,7 @@ impl PollPhase {
             Self::SetEndpoints => "side_map_request_set_endpoints",
             Self::SetRoutableIps => "side_map_request_set_routable_ips",
             Self::SetHostname => "side_map_request_set_hostname",
+            Self::RetryMapUpdate => "side_map_request_retry_after_rate_limit",
             Self::ProcessingResponse => "processing_response",
         }
     }

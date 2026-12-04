@@ -366,8 +366,9 @@ pub struct MapResponse<'a> {
     /// - "foo@gmail.com" (for siloed users on shared email providers)
     ///
     /// Do not depend on the exact format of this field; more forms will be added in the future. If
-    /// empty, the value is unchanged.
-    #[serde(borrow)]
+    /// empty, the value is unchanged. A `null` reads as empty, as Go's `encoding/json` leaves a
+    /// string at its zero value for `null`.
+    #[serde(borrow, deserialize_with = "crate::util::null_to_default")]
     pub domain: Cow<'a, str>,
 
     /// Indicates whether this node's tailnet has requested that info about services be included in
@@ -550,7 +551,8 @@ pub struct PeerChange<'a> {
     #[serde(rename = "NodeID")]
     pub node_id: NodeId,
 
-    /// If present, the node's home derp region is updated to the new value.
+    /// If present, the node's home derp region is updated to the new value. A wire `0` or `null`
+    /// is `None` ("no change"), as Go applies `pc.DERPRegion` only `if pc.DERPRegion != 0`.
     #[serde(
         rename = "DERPRegion",
         deserialize_with = "crate::util::derp_region_id"
@@ -558,9 +560,10 @@ pub struct PeerChange<'a> {
     pub derp_region: Option<DerpRegionId>,
 
     /// If present (non-zero), the node's capability version is the new value. A wire `Cap` of `0`
-    /// deserializes to `None` ("no change") via `cap_version`, matching Go's `if pc.Cap != 0` guard
-    /// (`control/controlclient/map.go`); without it a `0` would clobber the peer's real capability
-    /// version. Mirrors the `DERPRegion` zero-is-absent treatment above.
+    /// (or `null`) deserializes to `None` ("no change") via `cap_version`, matching Go's
+    /// `if pc.Cap != 0` guard (`control/controlclient/map.go`); without it a `0` would clobber the
+    /// peer's real capability version. Every nonzero value is applied verbatim, as in Go. Mirrors
+    /// the `DERPRegion` zero-is-absent treatment above.
     #[serde(deserialize_with = "crate::util::cap_version")]
     pub cap: Option<CapabilityVersion>,
 
@@ -964,5 +967,57 @@ mod test {
         let absent = serde_json::from_str::<PeerChange>(r#"{ "NodeID": 1 }"#)
             .expect("PeerChange without Cap must decode");
         assert_eq!(absent.cap, None);
+
+        // A null Cap is Go's zero value, so it is also no change, and it must not fail the
+        // decode of the whole patch.
+        let null = serde_json::from_str::<PeerChange>(r#"{ "NodeID": 1, "Cap": null }"#)
+            .expect("PeerChange with Cap:null must decode");
+        assert_eq!(null.cap, None);
+    }
+
+    /// `PeerChange.DERPRegion` follows the same zero rule as `Cap` (Go `if pc.DERPRegion != 0`,
+    /// `control/controlclient/map.go`): `0`, `null` and an absent value are "no change", and a
+    /// `null` must not fail the decode of the whole patch.
+    #[test]
+    fn peer_change_derp_region_zero_or_null_is_no_change() {
+        for json in [
+            r#"{ "NodeID": 1, "DERPRegion": 0 }"#,
+            r#"{ "NodeID": 1, "DERPRegion": null }"#,
+            r#"{ "NodeID": 1 }"#,
+        ] {
+            let change = serde_json::from_str::<PeerChange>(json).expect("PeerChange must decode");
+            assert_eq!(change.derp_region, None, "{json}");
+        }
+        let set = serde_json::from_str::<PeerChange>(r#"{ "NodeID": 1, "DERPRegion": 7 }"#)
+            .expect("PeerChange must decode");
+        assert_eq!(set.derp_region.map(u32::from), Some(7));
+    }
+
+    /// Go applies every nonzero `PeerChange.Cap` (`if pc.Cap != 0`), including the versions
+    /// `CapabilityVersion::new` rejects as undefined (1, 2, 35). A patch lowering a peer to one of
+    /// them must lower it, not read as "no change" and leave the old (possibly higher) version.
+    #[test]
+    fn peer_change_cap_applies_every_nonzero_value() {
+        for v in [1u16, 2, 35, 121, 152, u16::MAX] {
+            let json = alloc::format!(r#"{{ "NodeID": 1, "Cap": {v} }}"#);
+            let change = serde_json::from_str::<PeerChange>(&json).expect("PeerChange must decode");
+            assert_eq!(
+                change.cap.map(u16::from),
+                Some(v),
+                "Cap {v} must be applied"
+            );
+        }
+    }
+
+    /// Go's `encoding/json` leaves a string at its zero value for `null`, and an empty `Domain`
+    /// means "unchanged"; a `null` must not fail the whole response.
+    #[test]
+    fn null_domain_reads_as_empty_like_go() {
+        let resp: MapResponse = serde_json::from_str(r#"{"Domain": null, "PeersRemoved": [2]}"#)
+            .expect("a null Domain must not fail the response");
+        assert_eq!(resp.domain, "");
+        assert_eq!(resp.peers_removed, Some(alloc::vec![2]));
+        let set: MapResponse = serde_json::from_str(r#"{"Domain": "example.com"}"#).unwrap();
+        assert_eq!(set.domain, "example.com");
     }
 }

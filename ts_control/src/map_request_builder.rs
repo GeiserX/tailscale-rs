@@ -309,6 +309,22 @@ mod tests {
         );
     }
 
+    /// The builder must declare [`CapabilityVersion::CURRENT`]. `MapRequest::default()` now
+    /// carries version 0 (Go's zero value), so a builder that stopped setting it would silently
+    /// declare no capability version on every map poll.
+    #[test]
+    fn new_declares_current_capability_version() {
+        let node_state = ts_keys::NodeState::generate();
+        let req = MapRequestBuilder::new(&node_state).build();
+        assert_eq!(req.version, CapabilityVersion::CURRENT);
+
+        let value = serde_json::to_value(&req).unwrap();
+        assert_eq!(
+            value.get("Version").and_then(serde_json::Value::as_u64),
+            Some(u64::from(u16::from(CapabilityVersion::CURRENT))),
+        );
+    }
+
     #[test]
     fn endpoints_setter_populates_request() {
         let node_state = ts_keys::NodeState::generate();

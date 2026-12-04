@@ -1884,53 +1884,25 @@ impl PeerTracker {
             };
 
             let mut node = existing.clone();
-            if let Some(endpoints) = &patch.underlay_addresses {
-                node.underlay_addresses = endpoints.clone();
-            }
-            if let Some(derp) = patch.derp_region {
-                node.derp_region = Some(derp);
-            }
-            if let Some(cap) = patch.cap {
-                node.cap = cap;
-            }
-            if let Some(cap_map) = &patch.cap_map {
-                node.cap_map = cap_map.clone();
-            }
             // The db entry carries the EFFECTIVE disco key, which may have been learned over TSMP,
             // so restate what CONTROL last said before folding the patch in. Otherwise a patch that
             // says nothing about the disco key would hand a TSMP-learned key back as if control had
             // sent it, and `upsert_from_control` would write it into control's slot — losing the key
             // control actually gave us, on a patch that never mentioned the disco key at all.
             node.disco_key = self.control_disco_key(&node.node_key);
-            if let Some(disco_key) = patch.disco_key {
-                node.disco_key = Some(disco_key);
-            }
-            if let Some(expiry) = patch.node_key_expiry {
-                node.node_key_expiry = Some(expiry);
-            }
-            // Online/last-seen liveness deltas (`PeerChange.Online`/`LastSeen`) — the dominant
-            // channel by which peer online transitions arrive mid-session. A patch only ever *sets*
-            // a value (never patches back to unknown), so apply when present.
-            if let Some(online) = patch.online {
-                node.online = Some(online);
-            }
-            if let Some(last_seen) = patch.last_seen {
-                node.last_seen = Some(last_seen);
-            }
-            // Key rotation: a patch may swap the node key (and its TKA signature). Apply both
-            // together so the trust gate below verifies the new signature against the new key, never
-            // a mismatched pair.
-            if let Some(node_key) = patch.node_key {
-                node.node_key = node_key;
+            // The field rules themselves (which patch fields are carried, and that each replaces
+            // the node's) live in `ts_control::PeerChange::apply_to`, which the netmap aggregate is
+            // tested against too. Key rotation swaps the node key and its TKA signature together, so
+            // the trust gate below verifies the new signature against the new key, never a
+            // mismatched pair.
+            patch.apply_to(&mut node);
+            if patch.node_key.is_some() {
                 // Control restated the key, so this node's own break of it (if the peer had
                 // expired) no longer applies: clear the client-set flag and let the expiry pass in
                 // `upsert_from_control` decide again against the (possibly also patched) expiry.
                 // Go gets this for free — it patches a pristine node and re-runs `flagExpiredPeers`
                 // over the result.
                 node.expired = false;
-            }
-            if let Some(sig) = &patch.key_signature {
-                node.key_signature = sig.clone();
             }
 
             // Re-run the tailnet-lock gate on the patched node: a patch that rotates the key must
@@ -2175,6 +2147,7 @@ pub(crate) mod tka_tests {
             peerapi_dns_proxy: false,
             is_wireguard_only: false,
             exit_node_dns_resolvers: Vec::new(),
+            stable_tailnet_id: None,
             peer_relay: false,
             ssh_host_keys: Vec::new(),
             service_vips: Default::default(),
@@ -3557,6 +3530,83 @@ pub(crate) mod tka_tests {
 
         let (_pid, after) = tracker.peer_db.get(&(1 as ts_control::NodeId)).unwrap();
         assert_eq!(after.node_key_expiry, Some(expiry));
+    }
+
+    /// `PeersChangedPatch` Cap semantics end to end (Go `control/controlclient/map.go`,
+    /// `if pc.Cap != 0 { mut.Cap = pc.Cap }`; Go has no dedicated test). Wire patches go through
+    /// the same decode path as the map poll: an absent, zero or null `Cap` leaves the peer's
+    /// version alone, and any non-zero one (the undefined 1 included) replaces it. A whole node without `Cap` is a different thing: it
+    /// replaces the peer, so its version becomes zero, whether it arrives in a full peer list or
+    /// as a `PeersChanged` delta upsert.
+    #[tokio::test]
+    async fn patch_cap_absent_or_zero_keeps_version_and_nonzero_replaces_it() {
+        use ts_capabilityversion::CapabilityVersion;
+
+        let (mut tracker, _tka_tx) = PeerTracker::for_test(test_env(), None);
+        let mut peer = peer_node("versioned", [1u8; 32], vec![]); // id == 1
+        peer.cap = CapabilityVersion::V130;
+        tracker.apply_peer_update(
+            &ts_control::PeerUpdate::Full(vec![peer.clone()]),
+            local_now(),
+        );
+
+        let cap_of = |tracker: &PeerTracker| {
+            tracker
+                .peer_db
+                .get(&(1 as ts_control::NodeId))
+                .unwrap()
+                .1
+                .cap
+        };
+        let wire_patch = |json: &str| {
+            let wire: ts_control_serde::PeerChange = serde_json::from_str(json).unwrap();
+            ts_control::PeerChange::from(&wire)
+        };
+
+        for no_change in [
+            r#"{"NodeID": 1}"#,
+            r#"{"NodeID": 1, "Cap": 0}"#,
+            r#"{"NodeID": 1, "Cap": null}"#,
+        ] {
+            let patch = wire_patch(no_change);
+            tracker.apply_peer_patches(std::slice::from_ref(&patch), local_now());
+            assert_eq!(cap_of(&tracker), CapabilityVersion::V130, "{no_change}");
+        }
+
+        let cap_152 = wire_patch(r#"{"NodeID": 1, "Cap": 152}"#);
+        tracker.apply_peer_patches(std::slice::from_ref(&cap_152), local_now());
+        assert_eq!(cap_of(&tracker), CapabilityVersion::V152);
+
+        // Go applies any nonzero patch, so lowering to an undefined version (here 1) lowers it.
+        let cap_1 = wire_patch(r#"{"NodeID": 1, "Cap": 1}"#);
+        tracker.apply_peer_patches(std::slice::from_ref(&cap_1), local_now());
+        assert_eq!(u16::from(cap_of(&tracker)), 1, "patch to 1");
+        tracker.apply_peer_patches(std::slice::from_ref(&cap_152), local_now());
+        assert_eq!(cap_of(&tracker), CapabilityVersion::V152);
+
+        // The same peer re-sent whole, decoded from wire JSON that carries no `Cap`.
+        let wire: ts_control_serde::Node = serde_json::from_str(
+            r#"{"ID": 1, "StableID": "versioned", "Name": "versioned.ts.net.",
+                "Addresses": ["100.64.0.1/32"]}"#,
+        )
+        .unwrap();
+        let mut no_cap = ts_control::Node::from(&wire);
+        no_cap.node_key = peer.node_key;
+        assert_eq!(no_cap.cap, CapabilityVersion::ZERO);
+
+        tracker.apply_peer_update(
+            &ts_control::PeerUpdate::Delta {
+                upsert: vec![no_cap.clone()],
+                remove: vec![],
+            },
+            local_now(),
+        );
+        assert_eq!(cap_of(&tracker), CapabilityVersion::ZERO, "delta upsert");
+
+        tracker.apply_peer_patches(std::slice::from_ref(&cap_152), local_now());
+        assert_eq!(cap_of(&tracker), CapabilityVersion::V152);
+        tracker.apply_peer_update(&ts_control::PeerUpdate::Full(vec![no_cap]), local_now());
+        assert_eq!(cap_of(&tracker), CapabilityVersion::ZERO, "full peer list");
     }
 
     /// Channel B: a `PeerChange.online` patch flips a peer's online state without a full node.

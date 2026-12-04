@@ -175,7 +175,7 @@ pub use ts_control::{
 pub use ts_control::{
     IdTokenError, LogoutError, ServiceError, ServiceMode, SetDnsError, SetDnsInternalErrorKind,
     SshAccept, SshAction, SshConnIdentity, SshDecision, SshDenyReason, SshPolicy, SshPrincipal,
-    SshRule, StableNodeId,
+    SshRule, StableNodeId, StableTailnetId,
 };
 // Re-exported so the application data-path transport can be selected through the `tailscale`
 // facade alone: `Config::transport_mode` is `TransportMode` (default `Netstack`; `Tun(TunConfig {
@@ -196,7 +196,7 @@ pub use ts_runtime::taildrop::WaitingFile;
 pub use ts_runtime::{
     DeviceState, DnsQueryResult, ExitNodeSuggestion, FileTarget, IpnBusWatcher, NetcheckReport,
     Notify, NotifyWatchOpt, PortMapFacets, PortMapStatus, RegionLatency, RegistrationError, Status,
-    StatusNode, TkaLogEntry, WhoIs,
+    StatusNode, TailnetStatus, TkaLogEntry, WhoIs,
 };
 /// The interactive-login URL type returned by [`Device::pop_browser_url`].
 #[doc(inline)]
@@ -1295,6 +1295,7 @@ impl Device {
     /// stable id, display name, tailnet IPs, advertised routes, and exit-node flag. (Per-peer
     /// `online`/user/capabilities are honestly `None`/empty in this fork — the domain node model
     /// does not yet carry the wire-level liveness/login fields; see `ts_runtime::status` docs.)
+    /// [`Status::current_tailnet`] carries the tailnet's stable id once control sends it.
     pub async fn status(&self) -> Result<Status, Error> {
         self.runtime.status().await.map_err(Into::into)
     }
@@ -2219,6 +2220,7 @@ mod tests {
             peerapi_dns_proxy: false,
             is_wireguard_only: false,
             exit_node_dns_resolvers: Vec::new(),
+            stable_tailnet_id: None,
             peer_relay: false,
             service_vips: Default::default(),
         }

@@ -105,22 +105,34 @@ macro_rules! mk_option_deserializer {
 
 crate::mk_option_deserializer!(
     /// Deserialize a derp region id into an optional
-    /// [`DerpRegionId`][crate::DerpRegionId]. Zero values are treated as `None`.
-    pub derp_region_id, u32, crate::DerpRegionId, |id| {
-    core::num::NonZeroU32::new(id).map(crate::DerpRegionId::from)
+    /// [`DerpRegionId`][crate::DerpRegionId]. Zero and `null` are treated as `None`: Go's
+    /// `encoding/json` leaves an integer at zero for `null`, and zero means no region.
+    pub derp_region_id, Option<u32>, crate::DerpRegionId, |id: Option<u32>| {
+    id.and_then(core::num::NonZeroU32::new).map(crate::DerpRegionId::from)
 });
 
-crate::mk_option_deserializer!(
-    /// Deserialize a `PeerChange.Cap` capability version into an optional
-    /// [`CapabilityVersion`][ts_capabilityversion::CapabilityVersion]. A zero value is treated as
-    /// `None` ("no change"), mirroring Go's `if pc.Cap != 0` guard in
-    /// `control/controlclient/map.go` — without this, a wire `"Cap":0` would deserialize to
-    /// `Some(CapabilityVersion(0))` and clobber the peer's real capability version. Reusing
-    /// [`CapabilityVersion::new`][ts_capabilityversion::CapabilityVersion::new] also folds the other
-    /// undefined versions (1, 2, 35) to `None`, which `new` already rejects.
-    pub cap_version, u16, ts_capabilityversion::CapabilityVersion, |v| {
-    ts_capabilityversion::CapabilityVersion::new(v)
-});
+/// Deserialize a `PeerChange.Cap` capability version into an optional
+/// [`CapabilityVersion`][ts_capabilityversion::CapabilityVersion], with Go's patch semantics: Go
+/// applies `pc.Cap` only `if pc.Cap != 0` (`control/controlclient/map.go`), so a wire `0` (or
+/// `null`, which Go's `encoding/json` leaves at zero) is `None` ("no change"), and every nonzero
+/// integer is the new version, verbatim. Without the zero rule a wire `"Cap":0` would clobber the
+/// peer's real capability version.
+///
+/// This deliberately does not go through
+/// [`CapabilityVersion::new`][ts_capabilityversion::CapabilityVersion::new], which rejects the
+/// undefined versions 1, 2 and 35: Go applies those, and a full node's `Cap` already carries them
+/// verbatim.
+pub fn cap_version<'de, D>(
+    d: D,
+) -> Result<Option<ts_capabilityversion::CapabilityVersion>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(
+        Option::<ts_capabilityversion::CapabilityVersion>::deserialize(d)?
+            .filter(|cap| *cap != ts_capabilityversion::CapabilityVersion::ZERO),
+    )
+}
 
 /// Report whether the value is the default for its type.
 ///
@@ -131,6 +143,29 @@ where
     T: Default + PartialEq,
 {
     t == &T::default()
+}
+
+/// Deserialize a map whose values may be `null`, dropping those entries; a `null` or absent map is
+/// empty.
+///
+/// Go's `controlclient` guards against a control server sending a `nil` value in a map of pointers
+/// and deletes such entries before using the map (`DERPMap.Regions`, which at least Headscale was
+/// observed to send, `control/controlclient/map.go:389-399`). Decoding the value type directly
+/// would instead fail the whole `MapResponse`.
+pub fn null_values_dropped<'de, D, K, V>(
+    deserializer: D,
+) -> Result<alloc::collections::BTreeMap<K, V>, D::Error>
+where
+    D: Deserializer<'de>,
+    K: Deserialize<'de> + Ord,
+    V: Deserialize<'de>,
+{
+    let map = Option::<alloc::collections::BTreeMap<K, Option<V>>>::deserialize(deserializer)?;
+    Ok(map
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, v)| v.map(|v| (k, v)))
+        .collect())
 }
 
 /// Deserialize a field as `T`, treating a wire `null` as `T::default()`.

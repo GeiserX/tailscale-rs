@@ -38,6 +38,7 @@ mod hostinfo;
 mod map_request_builder;
 mod net_facets;
 mod node;
+mod rate_limit;
 #[cfg(feature = "async_tokio")]
 mod serve;
 mod service;
@@ -74,9 +75,11 @@ pub use expiry::{
 };
 pub use net_facets::{PortMapFacets, StunFacts};
 pub use node::{
-    ExitNodeSelector, Id as NodeId, Node, NodeCapMap, PeerChange, StableId as StableNodeId,
-    TailnetAddress, UserProfile, is_tailscale_ip, validate_service_name,
+    ExitNodeSelector, Id as NodeId, NODE_ATTR_LOG_UPLOAD_AUTH, Node, NodeCapMap, PeerChange,
+    StableId as StableNodeId, StableTailnetId, TailnetAddress, UserProfile, is_tailscale_ip,
+    validate_service_name,
 };
+pub use rate_limit::{MAX_RETRY_WINDOW, RateLimitError};
 #[cfg(feature = "async_tokio")]
 pub use serve::{
     FunnelError, FunnelOptions, HostPort, HttpHandler, MISSING_FUNNEL_RELAY, PlannedPort,
@@ -119,7 +122,7 @@ pub use crate::tokio::{
     NetmapCache, PeerUpdate, SetDnsError, SetDnsInternalErrorKind, StateUpdate,
     TKA_CHAIN_CACHE_FILE, TkaSyncError, TkaSyncInternalErrorKind, fetch_id_token, logout,
     netmap_caching_enabled, set_dns, tka_bootstrap, tka_disable, tka_init_begin, tka_init_finish,
-    tka_submit_signature, tka_sync_offer, tka_sync_send,
+    tka_submit_signature, tka_sync_offer, tka_sync_send, wait_retry_after,
 };
 
 /// An error which occurred while connecting to the control server or control plane.
@@ -148,11 +151,12 @@ pub enum Error {
     #[error("control rejected registration: {0}")]
     Registration(String),
 
-    /// Control rate-limited us (HTTP 429). The [`Duration`](core::time::Duration) is the
-    /// server-requested cooldown (from `Retry-After`); the retry loop waits exactly this before the
-    /// next attempt rather than its own backoff, so we never re-hit control inside the cooldown.
-    #[error("control rate limited the request; retry after {0:?}")]
-    RateLimited(core::time::Duration),
+    /// Control rate-limited a register or map request: HTTP 429, or 503 with a `Retry-After`
+    /// (Go `rateLimitError`, capability versions 137 and 147). The retry loops wait
+    /// [`RateLimitError::wait`] before the next attempt instead of their own backoff, so the client
+    /// does not ask again inside the delay control asked for.
+    #[error(transparent)]
+    RateLimited(#[from] RateLimitError),
 
     /// Some kind of networking error.
     ///

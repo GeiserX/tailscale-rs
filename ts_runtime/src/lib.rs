@@ -80,7 +80,9 @@ pub(crate) use env::Env;
 pub use error::{Error, ErrorKind};
 pub use exit_node_suggest::{ExitNodeSuggestion, SuggestExitNodeError};
 pub use ipn_bus::{IpnBusWatcher, Notify, NotifyWatchOpt};
-pub use status::{FileTarget, NetcheckReport, RegionLatency, Status, StatusNode, WhoIs};
+pub use status::{
+    FileTarget, NetcheckReport, RegionLatency, Status, StatusNode, TailnetStatus, WhoIs,
+};
 pub use tka_sync::TkaLogEntry;
 pub use ts_control::{PortMapFacets, StunFacts};
 pub use ts_dataplane::{CaptureHook, CapturePath};
@@ -736,11 +738,6 @@ impl Runtime {
     /// entries carry no online/user/capability data (see the [`status`] module docs for that gap).
     pub async fn status(&self) -> Result<Status, Error> {
         let self_node_domain = self.control.ask(control_runner::SelfNode).await?;
-        // The MagicDNS suffix is the self node's FQDN minus its host label — already split into
-        // `Node.tailnet` at decode time (Go derives it the same way in `NetworkMap.MagicDNSSuffix`).
-        // Capture it before the domain `Node` is mapped away into a `StatusNode`.
-        let magic_dns_suffix = self_node_domain.as_ref().and_then(|n| n.tailnet.clone());
-        let self_node = self_node_domain.as_ref().map(StatusNode::from_node);
 
         let peers_with_ids = self
             .peer_tracker
@@ -797,13 +794,12 @@ impl Runtime {
             .collect();
 
         let control_connected = self.control.ask(control_runner::ControlConnected).await?;
-        Ok(Status {
-            self_node,
+        Ok(Status::from_parts(
+            self_node_domain.as_ref(),
             peers,
-            active_exit_node: self.active_exit_node(),
-            magic_dns_suffix,
-            health: status::health_warnings(*self.invalid_filter_rx.borrow(), control_connected),
-        })
+            self.active_exit_node(),
+            status::health_warnings(*self.invalid_filter_rx.borrow(), control_connected),
+        ))
     }
 
     /// Suggest a reasonably good exit node to use, from the current netmap + recent DERP latency

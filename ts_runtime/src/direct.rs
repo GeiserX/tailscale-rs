@@ -1921,6 +1921,7 @@ mod tests {
             peerapi_dns_proxy: false,
             is_wireguard_only: false,
             exit_node_dns_resolvers: vec![],
+            stable_tailnet_id: None,
             peer_relay: false,
             ssh_host_keys: vec![],
             service_vips: Default::default(),
@@ -1961,6 +1962,41 @@ mod tests {
             None,
             "with no netmap loaded the lookup fails closed"
         );
+    }
+
+    /// The lookup reports what the **wire** said, decoded the way the map poll decodes it. A peer
+    /// control sent without `Cap` (a WireGuard-only peer such as a Mullvad exit node, or a node
+    /// from an old control server) is `0` in Go and fails `capVerIsRelayCapable`; it used to read
+    /// as this node's own declaration (125) here and pass. `Cap: 120` fails (Go
+    /// `TestConn_SetNetworkMap_updateRelayServersSet`) and `Cap: 121` passes (Go
+    /// `Test_endpoint_updateFromNodeAfterDiscoKeyChange`).
+    #[test]
+    fn peer_cap_version_of_a_wire_peer_without_cap_is_not_relay_capable() {
+        let cases: [(&str, CapabilityVersion, bool); 4] = [
+            ("", CapabilityVersion::ZERO, false),
+            (r#", "Cap": 0"#, CapabilityVersion::ZERO, false),
+            (r#", "Cap": 120"#, CapabilityVersion::V120, false),
+            (r#", "Cap": 121"#, CapabilityVersion::V121, true),
+        ];
+        for (extra, want_cap, want_relay) in cases {
+            let json = format!(
+                r#"{{"ID": 1, "Name": "peer.ts.net.", "Addresses": ["100.64.0.9/32"]{extra}}}"#
+            );
+            let wire: ts_control_serde::Node = serde_json::from_str(&json).unwrap();
+            let mut node = Node::from(&wire);
+            let node_key = NodePrivateKey::random().public_key();
+            node.node_key = node_key;
+            node.disco_key = Some(DiscoPrivateKey::random().public_key());
+            let db = db_with(node);
+
+            let got = peer_cap_version_of(&db, &node_key);
+            assert_eq!(got, Some(want_cap), "wire {extra:?}");
+            assert_eq!(
+                got.is_some_and(CapabilityVersion::is_relay_capable),
+                want_relay,
+                "wire {extra:?}"
+            );
+        }
     }
 
     fn db_with(node: Node) -> Arc<RwLock<Option<Arc<PeerDb>>>> {
