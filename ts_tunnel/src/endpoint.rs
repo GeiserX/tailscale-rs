@@ -15,7 +15,9 @@ use crate::{
     config::{PeerConfig, PeerId},
     handshake::{Handshake, ReceivedHandshake, SessionPair, initiate_handshake},
     macs::{CookieGenerator, MACReceiver, MACSender},
-    messages::{CookieReply, Initiation, Message, Response, SessionId, set_retry},
+    messages::{
+        CookieReply, Initiation, MIN_MESSAGE_SIZE, Message, Response, SessionId, set_retry,
+    },
     session::{ReceiveSession, TransmitSession},
     time::{TAI64N, TAI64NClock},
 };
@@ -1192,14 +1194,25 @@ impl Endpoint {
     ) -> RecvResult {
         let mut ret = RecvResult::default();
 
-        let mut packets = packets.into_iter().into_group_map_by(|packet| {
-            u32::from(
-                Message::try_from(packet.as_ref())
-                    .ok()
-                    .and_then(|message| message.receiver_id())
-                    .unwrap_or_default(),
-            )
-        });
+        // Anything shorter than a keepalive cannot be a WireGuard message. wireguard-go skips it
+        // silently, before it looks at the type field (`device/receive.go`: `if meta.Size <
+        // MinMessageSize { continue }`); so must we. Otherwise it reaches the handshake bucket
+        // below (its receiver id reads as 0) or, from 16 bytes up, the session lookup, and logs
+        // an error either way. Go peers send such datagrams on purpose: under
+        // `NodeAttrNeverGSOEqualTail` (capability version 141) a Linux sender ends a GSO batch
+        // whose segments are all the same length with a 1-byte `0x07` (`net/batching`,
+        // `neverGSOEqualTailSentinelPayload`).
+        let mut packets = packets
+            .into_iter()
+            .filter(|packet| packet.len() >= MIN_MESSAGE_SIZE)
+            .into_group_map_by(|packet| {
+                u32::from(
+                    Message::try_from(packet.as_ref())
+                        .ok()
+                        .and_then(|message| message.receiver_id())
+                        .unwrap_or_default(),
+                )
+            });
 
         let handshakes = packets.remove(&0).unwrap_or_default();
         if !handshakes.is_empty() {
@@ -4170,5 +4183,251 @@ mod tests {
                 assert_eq!(to(&mut b_ep.recv(data).to_local, b_peer), [pad16(b"new")]);
             }
         }
+    }
+
+    /// Every span and event `tracing` emits on this thread while it is installed, as
+    /// `"<level> <name or message> <field=value>..."` lines.
+    #[derive(Clone, Default)]
+    struct CaptureTrace(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl CaptureTrace {
+        fn take(&self) -> Vec<String> {
+            core::mem::take(&mut *self.0.lock().unwrap())
+        }
+    }
+
+    /// Renders an event's or span's fields, with the `message` field (if any) first.
+    #[derive(Default)]
+    struct RenderFields {
+        message: String,
+        fields: Vec<String>,
+    }
+
+    impl tracing::field::Visit for RenderFields {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn core::fmt::Debug) {
+            if field.name() == "message" {
+                self.message = format!("{value:?}");
+            } else {
+                self.fields.push(format!("{}={value:?}", field.name()));
+            }
+        }
+    }
+
+    impl tracing::Subscriber for CaptureTrace {
+        fn register_callsite(
+            &self,
+            _: &'static tracing::Metadata<'static>,
+        ) -> tracing::subscriber::Interest {
+            tracing::subscriber::Interest::always()
+        }
+
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+            Some(tracing::level_filters::LevelFilter::TRACE)
+        }
+
+        fn new_span(&self, span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            let mut fields = RenderFields::default();
+            span.record(&mut fields);
+            let mut lines = self.0.lock().unwrap();
+            lines.push(format!(
+                "{} span {} {}",
+                span.metadata().level(),
+                span.metadata().name(),
+                fields.fields.join(" ")
+            ));
+            tracing::span::Id::from_u64(lines.len() as u64)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut fields = RenderFields::default();
+            event.record(&mut fields);
+            self.0.lock().unwrap().push(format!(
+                "{} {} {}",
+                event.metadata().level(),
+                fields.message,
+                fields.fields.join(" ")
+            ));
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// wireguard-go skips a received datagram shorter than `MinMessageSize` (32 bytes, a keepalive)
+    /// before it reads the type field, without a log line, and goes on with the rest of the batch
+    /// (`device/receive.go`). Go peers send one on purpose: under `NodeAttrNeverGSOEqualTail`
+    /// (capability version 141) Linux ends an equal-length GSO batch with the 1-byte `0x07` of
+    /// `net/batching`'s `neverGSOEqualTailSentinelPayload` (shape: `conn_linux_test.go`,
+    /// `Test_linuxBatchingConn_coalesceMessages`, `wantLens` `{3, 3, 1}`).
+    ///
+    /// Before this was ported, such a datagram read as receiver id 0, went to the handshake bucket
+    /// and logged `error!("message parsing failed")`; a 16-31 byte prefix of a real transport
+    /// packet went on to the session lookup and logged `error!("decryption failed")`. Now every
+    /// datagram shorter than 32 bytes, empty included, is dropped with no handshake work, no
+    /// session lookup and no log line: where trace is compiled in, the only thing the tunnel emits
+    /// is its "processing packets" trace with nothing to process. A valid datagram
+    /// in the same batch is still delivered, and a 32-byte keepalive is still received.
+    #[test]
+    fn sub_min_message_size_datagrams_are_dropped_silently() {
+        // wireguard-go's `MinMessageSize`, written out so that the test does not follow the
+        // constant under test.
+        const GO_MIN_MESSAGE_SIZE: usize = 32;
+        // A release-style build with `tracing/release_max_level_*` compiles trace out; the log
+        // assertions then expect nothing at all.
+        let trace_compiled =
+            tracing::level_filters::STATIC_MAX_LEVEL == tracing::level_filters::LevelFilter::TRACE;
+
+        let (mut a, mut b, a_peer, b_peer) = establish_session(None, b"prime");
+        // A real transport packet A sends, whose header carries B's live receiver id and a fresh
+        // counter: its 16-31 byte prefixes are what reach B's session lookup without the drop.
+        let real = send_test_data(&mut a, a_peer, b"0123456789abcdef");
+        assert_eq!(real.len(), 1);
+        let real = real[0].as_ref().to_vec();
+        assert!(real.len() >= GO_MIN_MESSAGE_SIZE + 16);
+        let live_id: [u8; 4] = real[4..8].try_into().unwrap();
+
+        let mut runts: Vec<(String, Vec<u8>)> = vec![
+            ("GSO sentinel [0x07]".into(), vec![0x07]),
+            ("empty datagram".into(), vec![]),
+        ];
+        for len in 1..GO_MIN_MESSAGE_SIZE {
+            runts.push((format!("{len}-byte transport prefix"), real[..len].to_vec()));
+            // Type-byte fixtures, otherwise zero. Where it fits, B's live id sits in the field the
+            // full message would read as its receiver id (bytes 4-8 of a cookie reply, 8-12 of a
+            // handshake response); an initiation's bytes 4-8 are a sender id, and 0 and 7 are no
+            // WireGuard type at all.
+            for (msg_type, id_at) in [(0u8, 4), (1, 4), (2, 8), (3, 4), (7, 4)] {
+                let mut runt = vec![0u8; len];
+                runt[0] = msg_type;
+                if len >= id_at + 4 {
+                    runt[id_at..id_at + 4].copy_from_slice(&live_id);
+                }
+                runts.push((format!("{len}-byte type {msg_type}"), runt));
+            }
+        }
+        assert_eq!(runts.len(), 2 + 31 * 6);
+
+        // Checks what the tunnel logged for input that must be dropped silently.
+        let assert_silent = |lines: Vec<String>, what: &str| {
+            assert!(
+                !lines
+                    .iter()
+                    .any(|l| l.starts_with("WARN") || l.starts_with("ERROR")),
+                "{what} was not dropped silently: {lines:?}"
+            );
+            let expected: &[&str] = if trace_compiled {
+                &["TRACE processing packets n=0"]
+            } else {
+                &[]
+            };
+            assert_eq!(
+                lines, expected,
+                "{what} was not dropped before the handshake bucket and the session lookup"
+            );
+        };
+
+        // The handshake that set up the session counted once toward the load signal.
+        let load_before = b.state.load.window;
+        let trace = CaptureTrace::default();
+        // A second, inert dispatcher stays registered for the whole capture. With more than one
+        // live dispatcher, tracing computes a callsite's interest from all of them, so a test on
+        // another thread that registers one of the tunnel's callsites first (with no subscriber)
+        // cannot cache `Interest::never` for it while this capture runs. The rebuild covers any
+        // callsite cached before the capture was installed.
+        let _inert = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        tracing::subscriber::with_default(trace.clone(), || {
+            tracing::callsite::rebuild_interest_cache();
+            for (what, runt) in &runts {
+                for from in [Some(b_peer), None] {
+                    let out = b.recv_from(from, [PacketMut::from(runt.as_slice())]);
+                    assert!(
+                        out.to_local.is_empty()
+                            && out.to_peers.is_empty()
+                            && out.sessions_established.is_empty(),
+                        "{what} (from {from:?}) produced output"
+                    );
+                    assert_silent(trace.take(), &format!("{what} (from {from:?})"));
+                }
+            }
+            // The whole set in one batch, as a GSO-coalesced read delivers it.
+            let out = b.recv_from(
+                Some(b_peer),
+                runts
+                    .iter()
+                    .map(|(_, runt)| PacketMut::from(runt.as_slice())),
+            );
+            assert!(
+                out.to_local.is_empty()
+                    && out.to_peers.is_empty()
+                    && out.sessions_established.is_empty()
+            );
+            assert_silent(trace.take(), "the whole set in one batch");
+
+            // A sentinel and other runts interleaved with valid packets in one batch: the drop
+            // skips the short ones and keeps going, as Go's `continue` does.
+            let first = send_test_data(&mut a, a_peer, b"first");
+            let second = send_test_data(&mut a, a_peer, b"second");
+            let mixed = [
+                vec![PacketMut::from(&[0x07u8][..])],
+                first,
+                vec![PacketMut::from(&[][..]), PacketMut::from(&real[..31])],
+                second,
+                vec![PacketMut::from(&[0x07u8][..])],
+            ]
+            .concat();
+            let mut out = b.recv_from(Some(b_peer), mixed);
+            assert_eq!(
+                out.to_local.remove(&b_peer),
+                Some(vec![pad16(b"first"), pad16(b"second")]),
+                "a valid datagram in the same batch as a sentinel must still be delivered"
+            );
+            let lines = trace.take();
+            assert!(
+                !lines
+                    .iter()
+                    .any(|l| l.starts_with("WARN") || l.starts_with("ERROR")),
+                "{lines:?}"
+            );
+
+            // The boundary: a 32-byte datagram is a WireGuard message. A real keepalive (an empty
+            // payload: header plus tag) is received and delivered as an empty packet.
+            let keepalive = send_test_data(&mut a, a_peer, b"");
+            assert_eq!(keepalive.len(), 1);
+            assert_eq!(keepalive[0].len(), GO_MIN_MESSAGE_SIZE);
+            assert_eq!(
+                b.recv_from(Some(b_peer), keepalive)
+                    .to_local
+                    .remove(&b_peer),
+                Some(vec![PacketMut::from(&[][..])]),
+                "a 32-byte keepalive must be received"
+            );
+            trace.take();
+        });
+        assert_eq!(
+            b.state.load.window, load_before,
+            "no datagram may count toward the handshake load signal"
+        );
+
+        // The session is untouched: the real packet, and later traffic, still arrive.
+        assert_eq!(
+            b.recv([PacketMut::from(real.as_slice())])
+                .to_local
+                .remove(&b_peer),
+            Some(vec![pad16(b"0123456789abcdef")])
+        );
+        let more = send_test_data(&mut a, a_peer, b"after");
+        assert_eq!(
+            b.recv(more).to_local.remove(&b_peer),
+            Some(vec![pad16(b"after")])
+        );
     }
 }
