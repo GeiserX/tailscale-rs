@@ -88,6 +88,19 @@ fn go_http_error(status: &str, message: &str) -> String {
 /// Go `url.QueryUnescape`: `%XX` is a byte, `+` is a space, and a `%` not followed by two hex
 /// digits makes the whole component invalid (`None`).
 fn go_query_unescape(component: &str) -> Option<alloc::vec::Vec<u8>> {
+    go_unescape(component, true)
+}
+
+/// Go `url.PathUnescape`, which `http.ReadRequest` applies to the request target to give
+/// `r.URL.Path`, the path `handleC2N` dispatches on: `%XX` is a byte and `+` stays a `+`. A `%`
+/// not followed by two hex digits is `None`; Go's `ReadRequest` then fails and the request is not
+/// answered at all.
+fn go_path_unescape(path: &str) -> Option<alloc::vec::Vec<u8>> {
+    go_unescape(path, false)
+}
+
+/// Go `net/url`'s `unescape` for query components (`plus_is_space`) and paths.
+fn go_unescape(component: &str, plus_is_space: bool) -> Option<alloc::vec::Vec<u8>> {
     fn hex(digit: u8) -> Option<u8> {
         (digit as char).to_digit(16).map(|value| value as u8)
     }
@@ -102,7 +115,7 @@ fn go_query_unescape(component: &str) -> Option<alloc::vec::Vec<u8>> {
                 out.push(high << 4 | low);
                 i += 3;
             }
-            b'+' => {
+            b'+' if plus_is_space => {
                 out.push(b' ');
                 i += 1;
             }
@@ -260,8 +273,12 @@ async fn build_c2n_response(request: &Request<String>, config: &crate::Config) -
     // Exact-path handlers first, each matching on the method its upstream registration names.
     // `/debug/tka/log` is registered with no method, so it serves every method, and only when a
     // log is installed (Go registers it only in a build with the `tailnetlock` feature).
-    if c2n_request_path == C2N_PATH_DEBUG_TKA_LOG
-        && let Some(log) = &config.tailnet_lock_log
+    //
+    // Go matches on `r.URL.Path`, which is percent-decoded, so `/debug/tka/%6cog` and
+    // `/debug%2Ftka/log` reach the handler too. This route matches on the decoded path; the older
+    // routes below still match the target as sent.
+    if let Some(log) = &config.tailnet_lock_log
+        && go_path_unescape(c2n_request_path).as_deref() == Some(C2N_PATH_DEBUG_TKA_LOG.as_bytes())
     {
         tracing::trace!(c2n_request_path, "handling c2n tailnet lock log");
         return handle_c2n_debug_tka_log(request, log.as_ref());
@@ -605,6 +622,32 @@ mod tests {
             );
         }
         assert_eq!(*log.limits.lock().unwrap(), [7, 7, 7, 7]);
+
+        // Go dispatches on the percent-decoded `r.URL.Path`, so escaped spellings of the path
+        // reach the handler too (Go 1.27's `http.ReadRequest` gives `/debug/tka/log` for both).
+        // A `+` is not decoded in a path, and an escape of the query separator is part of the path.
+        for raw in [
+            "GET /debug/tka/%6cog HTTP/1.1\r\nHost: c2n\r\n\r\n",
+            "GET /debug%2Ftka/log?limit=7 HTTP/1.1\r\nHost: c2n\r\n\r\n",
+        ] {
+            assert_eq!(
+                build_c2n_response(&c2n_request(raw), &config).await,
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n\
+                 {\"SchemaVersion\":\"1\",\"Messages\":[]}\n",
+                "{raw}"
+            );
+        }
+        for raw in [
+            "GET /debug/tka/lo+g HTTP/1.1\r\nHost: c2n\r\n\r\n",
+            "GET /debug/tka/log%3Flimit=7 HTTP/1.1\r\nHost: c2n\r\n\r\n",
+            "GET /debug/tka/lo%6 HTTP/1.1\r\nHost: c2n\r\n\r\n",
+        ] {
+            assert_eq!(
+                build_c2n_response(&c2n_request(raw), &config).await,
+                GO_UNKNOWN_C2N_PATH,
+                "{raw}"
+            );
+        }
 
         let not_active = crate::Config {
             tailnet_lock_log: Some(alloc::sync::Arc::new(FakeTailnetLockLog {

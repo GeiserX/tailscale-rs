@@ -461,8 +461,9 @@ mod tests {
     }
 
     /// Go `TestHandleC2NDebugTKA`'s `makeTKA(length)`: a genesis checkpoint trusting the signer
-    /// (2 votes), then `length - 1` signed `AddKey` AUMs, each adding a new 2-vote key. Verified
-    /// into an authority, as a sync hands it to the control runner.
+    /// (2 votes), then `length - 1` signed `AddKey` AUMs, each adding a new 2-vote key. Verified,
+    /// signatures included, into an authority by the path a sync takes
+    /// (`VerifiedAumChain::verify`, then `Authority::from_verified_chain`).
     fn make_tka(length: u8) -> SyncedTka {
         let signer = SigningKey::from_bytes(&[1; 32]);
         let mut genesis =
@@ -475,7 +476,9 @@ mod tests {
             add.sign(&signer);
             chain.push(add);
         }
-        let authority = ts_tka::Authority::from_chain(&chain).expect("the chain verifies");
+        let authority = ts_tka::Authority::from_verified_chain(
+            ts_tka::VerifiedAumChain::verify(&chain).expect("the signed chain verifies"),
+        );
         SyncedTka {
             authority: Arc::new(authority),
             oldest: chain[0].hash(),
