@@ -185,6 +185,37 @@ pub enum ControlRunnerError {
 
     #[error(transparent)]
     Crate(#[from] crate::Error),
+
+    /// The runtime shut down while the control session was starting.
+    #[error("runtime shut down while starting the control session")]
+    Shutdown,
+}
+
+/// Wait out a rate limit while the control session starts, capped at five minutes
+/// ([`ts_control::wait_retry_after`], Go `waitRetryAfter`), or until the runtime shuts down.
+///
+/// The start-up runs inside the actor's `on_start`, which stopping the actor does not cancel, so
+/// the wait has to watch the shutdown cell itself (Go passes `authRoutine`'s context). A shutdown,
+/// or a dropped shutdown sender, returns [`ControlRunnerError::Shutdown`] so start-up stops instead
+/// of registering again.
+async fn wait_out_startup_rate_limit(
+    routine: &str,
+    rle: &ts_control::RateLimitError,
+    shutdown: &watch::Receiver<bool>,
+) -> Result<(), ControlRunnerError> {
+    let mut shutdown = shutdown.clone();
+    let stopping = async move {
+        drop(shutdown.wait_for(|stopping| *stopping).await);
+    };
+    if ts_control::wait_retry_after(stopping, routine, rle).await {
+        Ok(())
+    } else {
+        tracing::info!(
+            routine,
+            "runtime shut down during a control rate-limit wait"
+        );
+        Err(ControlRunnerError::Shutdown)
+    }
 }
 
 impl kameo::Actor for ControlRunner {
@@ -266,7 +297,7 @@ impl kameo::Actor for ControlRunner {
                     // delay it asked for, capped at five minutes, and retry: this is transient, NOT
                     // a terminal `Failed`, so the runner must not stop (Go's `authRoutine` calls
                     // `waitRetryAfter` instead of its backoff).
-                    ts_control::wait_retry_after("authRoutine", &rle).await;
+                    wait_out_startup_rate_limit("authRoutine", &rle, &params.env.shutdown).await?;
                 }
                 Err(e) => {
                     // Followup auth path gone: while long-polling a STABLE AuthURL, control returns
@@ -348,7 +379,8 @@ impl kameo::Actor for ControlRunner {
             match bring_up.await {
                 Ok(client) => break client,
                 Err(ControlRunnerError::Control(ControlError::RateLimited(rle))) => {
-                    ts_control::wait_retry_after("session bring-up", &rle).await;
+                    wait_out_startup_rate_limit("session bring-up", &rle, &params.env.shutdown)
+                        .await?;
                 }
                 Err(ControlRunnerError::Control(ControlError::NeedsMachineAuth)) => {
                     // `connect` issues its OWN `machine/register` POST (a second one after
@@ -2203,6 +2235,68 @@ impl Message<SetHostname> for ControlRunner {
     async fn handle(&mut self, msg: SetHostname, _ctx: &mut Context<Self, Self::Reply>) {
         tracing::debug!("updating hostname at control");
         self.client.set_hostname(msg.hostname).await;
+    }
+}
+
+#[cfg(test)]
+mod startup_rate_limit_tests {
+    use core::time::Duration;
+
+    use tokio::{sync::watch, time::Instant};
+
+    use super::{ControlRunnerError, wait_out_startup_rate_limit};
+
+    fn rate_limit(secs: u64) -> ts_control::RateLimitError {
+        ts_control::RateLimitError::new(Duration::from_secs(secs), "slow down")
+    }
+
+    /// Both start-up register loops wait out a rate limit with `wait_out_startup_rate_limit`. A
+    /// runtime shutdown during the wait ends it at once with `Shutdown`, which the loops return
+    /// with `?`, so no further registration is sent (Go's `authRoutine` waits on its context).
+    /// That holds when the shutdown was already set, and when the shutdown sender is gone.
+    /// Without a shutdown the wait is the delay control asked for, capped at five minutes.
+    #[tokio::test(start_paused = true)]
+    async fn startup_rate_limit_wait_ends_on_shutdown() {
+        let (shutdown_tx, shutdown) = watch::channel(false);
+        let start = Instant::now();
+        let five_minutes = rate_limit(300);
+        let flip = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            shutdown_tx.send_replace(true);
+            core::future::pending::<()>().await;
+        };
+        let outcome = tokio::select! {
+            outcome = wait_out_startup_rate_limit("authRoutine", &five_minutes, &shutdown) => outcome,
+            () = flip => unreachable!(),
+        };
+        assert!(matches!(outcome, Err(ControlRunnerError::Shutdown)));
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
+
+        let start = Instant::now();
+        let outcome = wait_out_startup_rate_limit("authRoutine", &rate_limit(300), &shutdown).await;
+        assert!(
+            matches!(outcome, Err(ControlRunnerError::Shutdown)),
+            "already shut down"
+        );
+        assert_eq!(start.elapsed(), Duration::ZERO);
+
+        let (shutdown_tx, shutdown) = watch::channel(false);
+        drop(shutdown_tx);
+        let outcome = wait_out_startup_rate_limit("authRoutine", &rate_limit(300), &shutdown).await;
+        assert!(
+            matches!(outcome, Err(ControlRunnerError::Shutdown)),
+            "sender dropped"
+        );
+        assert_eq!(start.elapsed(), Duration::ZERO);
+
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+        for (secs, want) in [(30, 30), (600, 300)] {
+            let start = Instant::now();
+            let outcome =
+                wait_out_startup_rate_limit("session bring-up", &rate_limit(secs), &shutdown).await;
+            assert!(outcome.is_ok());
+            assert_eq!(start.elapsed(), Duration::from_secs(want));
+        }
     }
 }
 

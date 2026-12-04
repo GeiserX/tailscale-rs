@@ -59,14 +59,15 @@ fn rate_limit_error(body: &[u8], retry_after: Option<&str>, now: SystemTime) -> 
 
 /// A `Retry-After` value as a delay: whole seconds, or an HTTP-date (the three forms Go
 /// `http.ParseTime` takes), measured from `now`. A missing or unparseable value, or a delay that is
-/// not positive or is longer than an hour, becomes a random 5 to 10 s, as in Go.
+/// not positive or is longer than an hour, becomes a random 5 to 10 s, as in Go. The value is not
+/// trimmed, as Go's `strconv.Atoi` does not trim it.
 fn parse_retry_after(value: Option<&str>, now: SystemTime) -> Duration {
     let parsed = value.and_then(|value| {
-        let value = value.trim();
         if let Ok(secs) = value.parse::<i64>() {
             return u64::try_from(secs).ok().map(Duration::from_secs);
         }
-        let when = UNIX_EPOCH + Duration::from_secs(u64::try_from(parse_http_date(value)?).ok()?);
+        let (secs, nanos) = parse_http_date(value)?;
+        let when = UNIX_EPOCH + Duration::new(u64::try_from(secs).ok()?, nanos);
         when.duration_since(now).ok()
     });
     match parsed {
@@ -81,53 +82,256 @@ fn fallback_retry_after() -> Duration {
     Duration::from_secs(5) + Duration::from_nanos(rand::rng().random_range(0..5_000_000_000))
 }
 
-/// An HTTP-date in any of the three forms Go `http.ParseTime` accepts, as Unix seconds:
-/// IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`), RFC 850 (`Sunday, 06-Nov-94 08:49:37 GMT`) and
-/// asctime (`Sun Nov  6 08:49:37 1994`). Like Go's `time.Parse`, the weekday is checked for
-/// syntax only and not against the date.
-fn parse_http_date(value: &str) -> Option<i64> {
-    const SHORT_DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+/// An HTTP-date as Unix seconds and nanoseconds, read as Go `http.ParseTime` reads it: the first
+/// of `http.TimeFormat` (`Mon, 02 Jan 2006 15:04:05 GMT`), `time.RFC850`
+/// (`Monday, 02-Jan-06 15:04:05 MST`) and `time.ANSIC` (`Mon Jan _2 15:04:05 2006`) that
+/// `time.Parse` accepts.
+///
+/// This follows `time.Parse`: day and month names match in any case, and the weekday is not
+/// checked against the date; a space in the layout matches one or more spaces; `02`, `04` and `05`
+/// need two digits while `15` and `_2` take one or two; a fraction may follow the seconds; a
+/// two-digit year is 1969-2068; the date must exist; nothing may follow. The RFC 850 zone is any
+/// name Go's `parseTimeZone` accepts, and, as in Go, it does not move the time: Go treats an
+/// unknown zone as offset 0, `GMT+3` included. The one difference is that Go applies the offset of
+/// its machine's own local zone when the name matches it; here every name reads as offset 0.
+fn parse_http_date(value: &str) -> Option<(i64, u32)> {
+    use Item::*;
+    const IMF_FIXDATE: &[Item] = &[
+        ShortDay,
+        Lit(","),
+        Space,
+        Day2,
+        Space,
+        Month,
+        Space,
+        Year4,
+        Space,
+        Hour,
+        Lit(":"),
+        Min,
+        Lit(":"),
+        Sec,
+        Space,
+        Lit("GMT"),
+    ];
+    const RFC_850: &[Item] = &[
+        LongDay,
+        Lit(","),
+        Space,
+        Day2,
+        Lit("-"),
+        Month,
+        Lit("-"),
+        Year2,
+        Space,
+        Hour,
+        Lit(":"),
+        Min,
+        Lit(":"),
+        Sec,
+        Space,
+        Zone,
+    ];
+    const ANSIC: &[Item] = &[
+        ShortDay,
+        Space,
+        Month,
+        Space,
+        DayUnder,
+        Space,
+        Hour,
+        Lit(":"),
+        Min,
+        Lit(":"),
+        Sec,
+        Space,
+        Year4,
+    ];
+    [IMF_FIXDATE, RFC_850, ANSIC]
+        .into_iter()
+        .find_map(|layout| parse_layout(value, layout))
+}
+
+/// One element of a Go time layout, as far as [`parse_http_date`]'s three layouts need.
+#[derive(Clone, Copy)]
+enum Item {
+    Lit(&'static str),
+    Space,
+    ShortDay,
+    LongDay,
+    Month,
+    Day2,
+    DayUnder,
+    Year4,
+    Year2,
+    Hour,
+    Min,
+    Sec,
+    Zone,
+}
+
+fn parse_layout(mut value: &str, layout: &[Item]) -> Option<(i64, u32)> {
+    use Item::*;
+    const SHORT_DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     const LONG_DAYS: [&str; 7] = [
+        "Sunday",
         "Monday",
         "Tuesday",
         "Wednesday",
         "Thursday",
         "Friday",
         "Saturday",
-        "Sunday",
     ];
-    let (format, rest) = if let Some((day, rest)) = value.split_once(", ") {
-        if SHORT_DAYS.contains(&day) {
-            ("%d %b %Y %H:%M:%S GMT", rest)
-        } else if LONG_DAYS.contains(&day) {
-            ("%d-%b-%y %H:%M:%S GMT", rest)
-        } else {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    // Go `lookup`: the first name that is a case-insensitive prefix of the value.
+    fn name(value: &mut &str, names: &[&str]) -> Option<usize> {
+        let index = names.iter().position(|name| {
+            value
+                .get(..name.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(name))
+        })?;
+        *value = &value[names[index].len()..];
+        Some(index)
+    }
+    // Go `getnum`: one or two digits, exactly two when `fixed`.
+    fn num(value: &mut &str, fixed: bool) -> Option<u32> {
+        let digits = value.bytes().take(2).take_while(u8::is_ascii_digit).count();
+        if digits == 0 || (fixed && digits < 2) {
             return None;
         }
-    } else {
-        let (day, rest) = value.split_once(' ')?;
-        if !SHORT_DAYS.contains(&day) {
+        let n = value[..digits].parse().ok()?;
+        *value = &value[digits..];
+        Some(n)
+    }
+    fn digits(value: &mut &str, len: usize) -> Option<i32> {
+        let head = value.get(..len)?;
+        if !head.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
-        ("%b %e %H:%M:%S %Y", rest)
+        *value = &value[len..];
+        head.parse().ok()
+    }
+
+    let (mut year, mut month, mut day) = (0, 0, 0);
+    let (mut hour, mut min, mut sec, mut nanos) = (0, 0, 0, 0);
+    for item in layout {
+        match *item {
+            Lit(lit) => value = value.strip_prefix(lit)?,
+            // Go `skip`: a layout space needs at least one space and takes them all.
+            Space => {
+                if !value.starts_with(' ') {
+                    return None;
+                }
+                value = value.trim_start_matches(' ');
+            }
+            ShortDay => drop(name(&mut value, &SHORT_DAYS)?),
+            LongDay => drop(name(&mut value, &LONG_DAYS)?),
+            Month => month = name(&mut value, &MONTHS)? as u32 + 1,
+            Day2 => day = num(&mut value, true)?,
+            DayUnder => {
+                value = value.strip_prefix(' ').unwrap_or(value);
+                day = num(&mut value, false)?;
+            }
+            Year4 => year = digits(&mut value, 4)?,
+            Year2 => {
+                let yy = digits(&mut value, 2)?;
+                year = if yy >= 69 { 1900 + yy } else { 2000 + yy };
+            }
+            Hour => hour = num(&mut value, false)?,
+            Min => min = num(&mut value, true)?,
+            Sec => {
+                sec = num(&mut value, true)?;
+                // A fraction the layout does not name is still read (Go `stdSecond`).
+                let bytes = value.as_bytes();
+                if bytes.len() >= 2 && matches!(bytes[0], b'.' | b',') && bytes[1].is_ascii_digit()
+                {
+                    let n = 1 + bytes[1..].iter().take_while(|b| b.is_ascii_digit()).count();
+                    let mut fraction = value[1..n].to_owned();
+                    fraction.truncate(9);
+                    while fraction.len() < 9 {
+                        fraction.push('0');
+                    }
+                    nanos = fraction.parse().ok()?;
+                    value = &value[n..];
+                }
+            }
+            Zone => value = &value[go_time_zone_len(value)?..],
+        }
+    }
+    if !value.is_empty() || hour >= 24 || min >= 60 || sec >= 60 {
+        return None;
+    }
+    let date = chrono::NaiveDate::from_ymd_opt(year, month, day)?;
+    let when = date.and_hms_opt(hour, min, sec)?.and_utc();
+    Some((when.timestamp(), nanos))
+}
+
+/// The length of the zone name at the start of `value`, if Go `time.parseTimeZone` (or the `UTC`
+/// case before it in `time.Parse`) accepts one there.
+fn go_time_zone_len(value: &str) -> Option<usize> {
+    let bytes = value.as_bytes();
+    // `+hh` / `-hh` with an hour of at most 23 (Go `parseSignedOffset`).
+    let signed_offset = |rest: &[u8]| -> Option<usize> {
+        let (&sign, rest) = rest.split_first()?;
+        if sign != b'+' && sign != b'-' {
+            return None;
+        }
+        let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+        let hours: u64 = core::str::from_utf8(&rest[..digits]).ok()?.parse().ok()?;
+        (hours <= 23).then_some(1 + digits)
     };
-    let when = chrono::NaiveDateTime::parse_from_str(rest, format).ok()?;
-    Some(when.and_utc().timestamp())
+    if value.starts_with("UTC") {
+        return Some(3);
+    }
+    if bytes.len() < 3 {
+        return None;
+    }
+    if value.starts_with("ChST") || value.starts_with("MeST") {
+        return Some(4);
+    }
+    if value.starts_with("GMT") {
+        return Some(3 + signed_offset(&bytes[3..]).unwrap_or(0));
+    }
+    if bytes[0] == b'+' || bytes[0] == b'-' {
+        return signed_offset(bytes);
+    }
+    match bytes
+        .iter()
+        .take(6)
+        .take_while(|b| b.is_ascii_uppercase())
+        .count()
+    {
+        3 => Some(3),
+        4 if bytes[3] == b'T' || value.starts_with("WITA") => Some(4),
+        5 if bytes[4] == b'T' => Some(5),
+        _ => None,
+    }
 }
 
 /// Wait out a rate limit before the next attempt: [`RateLimitError::wait`], which caps the delay
-/// at [`MAX_RETRY_WINDOW`](crate::MAX_RETRY_WINDOW). Go `waitRetryAfter`.
+/// at [`MAX_RETRY_WINDOW`](crate::MAX_RETRY_WINDOW), or until `cancelled` completes, whichever
+/// comes first. Go `waitRetryAfter`, with `cancelled` in the place of its context.
 ///
-/// Go also returns early when its context is cancelled. Here the caller cancels by dropping the
-/// future, which ends the wait at once: dropping the [`AsyncControlClient`](super::AsyncControlClient)
-/// aborts its poll loop, and stopping the runtime drops its start-up.
-///
-/// Returns the delay it waited.
-pub async fn wait_retry_after(routine: &str, rle: &RateLimitError) -> Duration {
+/// Returns `true` if the whole delay passed and `false` if the wait was cancelled, so a caller can
+/// stop rather than try again.
+pub async fn wait_retry_after(
+    cancelled: impl Future<Output = ()>,
+    routine: &str,
+    rle: &RateLimitError,
+) -> bool {
     let wait = rle.wait();
-    tracing::warn!(routine, error = %rle, ?wait, "control rate-limited the request; waiting before the next attempt");
-    tokio::time::sleep(wait).await;
-    wait
+    tracing::warn!(
+        routine,
+        error = %rle,
+        ?wait,
+        "control rate-limited the request; waiting before the next attempt"
+    );
+    tokio::select! {
+        () = cancelled => false,
+        () = tokio::time::sleep(wait) => true,
+    }
 }
 
 #[cfg(test)]
@@ -235,44 +439,95 @@ mod tests {
 
     /// Go `parseRateLimitError` takes an HTTP-date as the time until it, and replaces a delay that
     /// is not positive or is over an hour with the 5 to 10 s fallback. Go's test has no case for
-    /// these, so they are extra here: an hour is kept and a second more is not, and each of the
-    /// three `http.ParseTime` forms is read.
+    /// these, so they are extra here: an hour is kept and a second more is not.
     #[test]
-    fn retry_after_bounds_and_http_dates() {
+    fn retry_after_bounds() {
         // 1994-11-06T08:49:37Z, the date in RFC 9110's examples.
         let date = UNIX_EPOCH + Duration::from_secs(784_111_777);
         let now = date - Duration::from_secs(90);
-        for value in [
-            "Sun, 06 Nov 1994 08:49:37 GMT",
-            "Sunday, 06-Nov-94 08:49:37 GMT",
-            "Sun Nov  6 08:49:37 1994",
-            // The weekday is not checked against the date, as in Go's `time.Parse`.
-            "Mon, 06 Nov 1994 08:49:37 GMT",
-        ] {
-            assert_eq!(
-                parse_retry_after(Some(value), now),
-                Duration::from_secs(90),
-                "{value}"
-            );
-        }
-        let at = |secs| parse_retry_after(Some(secs), now);
+        let at = |value| parse_retry_after(Some(value), now);
+        assert_eq!(at("Sun, 06 Nov 1994 08:49:37 GMT"), Duration::from_secs(90));
+        assert_eq!(
+            at("Sun, 06 Nov 1994 08:49:37.25 GMT"),
+            Duration::from_millis(90_250)
+        );
         assert_eq!(at("3600"), Duration::from_secs(3600));
+        assert_eq!(at("+30"), Duration::from_secs(30));
         assert_eq!(at("1"), Duration::from_secs(1));
         for value in [
             "0",
             "-5",
             "3601",
             "",
+            // `strconv.Atoi` does not trim.
+            " 30",
             // In the past.
             "Sun, 06 Nov 1994 08:47:00 GMT",
             // More than an hour ahead.
             "Sun, 06 Nov 1994 10:49:37 GMT",
-            // Not GMT.
-            "Sun, 06 Nov 1994 08:49:37 +0000",
-            "Funday, 06-Nov-94 08:49:37 GMT",
         ] {
             let delay = at(value);
             assert!(is_fallback(delay), "{value:?}: {delay:?}");
+        }
+    }
+
+    /// `parse_http_date` against Go 1.27's `http.ParseTime` on the same inputs (run with
+    /// `TZ=UTC`, so no zone name is the local one). `None` is Go's error.
+    #[test]
+    fn http_dates_parse_as_go_parses_them() {
+        const RFC_9110_EXAMPLE: Option<(i64, u32)> = Some((784_111_777, 0));
+        for (value, want) in [
+            ("Sun, 06 Nov 1994 08:49:37 GMT", RFC_9110_EXAMPLE),
+            ("Sunday, 06-Nov-94 08:49:37 GMT", RFC_9110_EXAMPLE),
+            ("Sun Nov  6 08:49:37 1994", RFC_9110_EXAMPLE),
+            // Weekday syntax only, names in any case, runs of spaces, a one-digit hour.
+            ("Mon, 06 Nov 1994 08:49:37 GMT", RFC_9110_EXAMPLE),
+            ("sun, 06 nov 1994 08:49:37 GMT", RFC_9110_EXAMPLE),
+            ("SUN, 06 NOV 1994 08:49:37 GMT", RFC_9110_EXAMPLE),
+            ("Sun,   06 Nov 1994 8:49:37 GMT", RFC_9110_EXAMPLE),
+            (
+                "Sun, 06 Nov 1994 08:49:37.5 GMT",
+                Some((784_111_777, 500_000_000)),
+            ),
+            ("Sun, 06 Nov 1994 08:49:37 gmt", None),
+            ("Sun, 6 Nov 1994 08:49:37 GMT", None),
+            ("Sun, 06 Nov 1994 08:49:37 +0000", None),
+            ("Sun, 06 Nov 1994 08:49:37 UTC", None),
+            ("Sun, 31 Nov 1994 08:49:37 GMT", None),
+            ("Sun, 06 Nov 1994 24:49:37 GMT", None),
+            ("Sun, 06 Nov 1994 08:60:37 GMT", None),
+            ("Sun, 06 Nov 1994 08:49:37 GMT ", None),
+            ("Sun, 06 Nov 94 08:49:37 GMT", None),
+            // RFC 850: any zone name Go accepts, and it does not move the time.
+            ("Sunday, 06-Nov-94 08:49:37 UTC", RFC_9110_EXAMPLE),
+            ("sunday, 06-nov-94 08:49:37 PST", RFC_9110_EXAMPLE),
+            ("Sunday, 06-Nov-94 08:49:37 GMT+3", RFC_9110_EXAMPLE),
+            ("Sunday, 06-Nov-94 08:49:37 GMT-11", RFC_9110_EXAMPLE),
+            ("Sunday, 06-Nov-94 08:49:37 GMT+24", None),
+            ("Sunday, 06-Nov-94 08:49:37 CEST", RFC_9110_EXAMPLE),
+            ("Sunday, 06-Nov-94 08:49:37 ABCDE", None),
+            ("Sunday, 06-Nov-94 08:49:37 ABCDT", RFC_9110_EXAMPLE),
+            ("Sunday, 06-Nov-94 08:49:37 WITA", RFC_9110_EXAMPLE),
+            ("Sunday, 06-Nov-94 08:49:37 ChST", RFC_9110_EXAMPLE),
+            ("Sunday, 06-Nov-94 08:49:37 +03", RFC_9110_EXAMPLE),
+            ("Sunday, 06-Nov-94 08:49:37 Pst", None),
+            ("Sunday, 06-Nov-94 08:49:37 XY", None),
+            ("Funday, 06-Nov-94 08:49:37 GMT", None),
+            // Two-digit years are 1969-2068, and the date must exist.
+            ("Wednesday, 01-Jan-69 00:00:00 GMT", Some((-31_536_000, 0))),
+            (
+                "Wednesday, 01-Jan-68 00:00:00 GMT",
+                Some((3_092_601_600, 0)),
+            ),
+            ("Wednesday, 29-Feb-00 00:00:00 GMT", Some((951_782_400, 0))),
+            ("Wednesday, 29-Feb-01 00:00:00 GMT", None),
+            // asctime.
+            ("Sun Nov 6 08:49:37 1994", RFC_9110_EXAMPLE),
+            ("Sun Nov 06 08:49:37 1994", RFC_9110_EXAMPLE),
+            ("sun nov  6 08:49:37 1994", RFC_9110_EXAMPLE),
+            ("Sun Nov  6 08:49:37 1994 GMT", None),
+        ] {
+            assert_eq!(parse_http_date(value), want, "{value:?}");
         }
     }
 
@@ -295,43 +550,43 @@ mod tests {
     }
 
     /// Go `TestWaitRetryAfter`, case for case, on the paused clock as Go's runs in `synctest`.
-    /// Go cancels the wait through its context; here the caller drops the wait, so the
-    /// cancellation case aborts the task that waits, after which nothing runs.
+    /// The cancellation future stands in for Go's context.
     #[tokio::test(start_paused = true)]
     async fn wait_retry_after_matches_go() {
         let minute = Duration::from_secs(60);
-
-        // returns_on_context_cancellation
-        let start = Instant::now();
-        let retried = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let task = tokio::spawn({
-            let retried = retried.clone();
-            async move {
-                wait_retry_after("test", &RateLimitError::new(minute, "")).await;
-                retried.store(true, std::sync::atomic::Ordering::SeqCst);
-            }
-        });
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        task.abort();
-        assert!(task.await.unwrap_err().is_cancelled());
-        assert_eq!(start.elapsed(), Duration::from_secs(1));
-        assert!(!retried.load(std::sync::atomic::Ordering::SeqCst));
-
-        // returns_on_specified_retry_time
-        let start = Instant::now();
-        let waited = wait_retry_after("test", &RateLimitError::new(minute, "")).await;
-        assert_eq!((start.elapsed(), waited), (minute, minute));
-
-        // does_not_exceed_max_wait_time
-        let start = Instant::now();
-        let waited = wait_retry_after(
-            "test",
-            &RateLimitError::new(crate::MAX_RETRY_WINDOW + Duration::from_nanos(1), ""),
-        )
-        .await;
-        assert_eq!(
-            (start.elapsed(), waited),
-            (crate::MAX_RETRY_WINDOW, crate::MAX_RETRY_WINDOW)
-        );
+        for (name, retry_after, cancel_after, want, want_full) in [
+            (
+                "returns_on_context_cancellation",
+                minute,
+                Some(Duration::from_secs(1)),
+                Duration::from_secs(1),
+                false,
+            ),
+            (
+                "returns_on_specified_retry_time",
+                minute,
+                None,
+                minute,
+                true,
+            ),
+            (
+                "does_not_exceed_max_wait_time",
+                crate::MAX_RETRY_WINDOW + Duration::from_nanos(1),
+                None,
+                crate::MAX_RETRY_WINDOW,
+                true,
+            ),
+        ] {
+            let cancelled = async move {
+                match cancel_after {
+                    Some(after) => tokio::time::sleep(after).await,
+                    None => core::future::pending().await,
+                }
+            };
+            let start = Instant::now();
+            let full =
+                wait_retry_after(cancelled, "test", &RateLimitError::new(retry_after, "")).await;
+            assert_eq!((start.elapsed(), full), (want, want_full), "{name}");
+        }
     }
 }

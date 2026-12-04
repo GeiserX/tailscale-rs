@@ -2473,7 +2473,8 @@ mod tests {
     /// Go `updateRoutine` waits with `waitRetryAfter` and then sends the latest state.
     ///
     /// Run for the post-connect Hostinfo update (`429`, `Retry-After: 30`) and for a side update
-    /// (`503`, `Retry-After: 600`, which waits the five-minute cap).
+    /// (`503`, `Retry-After: 600`, which waits the five-minute cap), under the production watchdog:
+    /// control's keep-alives keep the poll connected through a wait longer than its 120 s deadline.
     #[tokio::test(start_paused = true)]
     async fn rate_limited_update_waits_then_sends_the_latest_state() {
         use core::sync::atomic::{AtomicUsize, Ordering};
@@ -2502,8 +2503,14 @@ mod tests {
                             })
                     }
                 })),
+                // A keep-alive at once and then every minute, as control sends them.
+                stream_prefix: {
+                    let keep_alive = br#"{"KeepAlive":true}"#;
+                    let mut frame = (keep_alive.len() as u32).to_le_bytes().to_vec();
+                    frame.extend_from_slice(keep_alive);
+                    frame.into()
+                },
                 keep_alive: Some(core::time::Duration::from_secs(60)),
-                ..Default::default()
             };
             let (h2_client, mut received) = crate::tokio::fake_control::connect_with(control).await;
             let (command_tx, mut command_rx) = mpsc::channel(4);
@@ -2511,7 +2518,8 @@ mod tests {
                 command_tx.send(hostname("one")).await.unwrap();
             }
             let (state_tx, _state_rx) = broadcast::channel(4);
-            let watchdog = MapPollWatchdog::new(watch::channel(false).0);
+            let (connected_tx, connected) = watch::channel(false);
+            let watchdog = MapPollWatchdog::new(connected_tx);
             let (auth_url_tx, _auth_url_rx) = watch::channel(None);
             let node_keys = ts_keys::NodeState::generate();
             let config = crate::Config::default();
@@ -2558,6 +2566,10 @@ mod tests {
                     "{name}: the retry waits out the rate limit, and the command does not jump it"
                 );
                 assert_eq!(retry["Hostinfo"]["Hostname"], "two", "{name}: {retry}");
+                assert!(
+                    *connected.borrow(),
+                    "{name}: still connected after the wait"
+                );
 
                 command_tx.send(hostname("three")).await.unwrap();
                 let (update, sent_at) = next_update().await;
@@ -2568,11 +2580,132 @@ mod tests {
                 assert_eq!(update["Hostinfo"]["Hostname"], "three", "{name}: {update}");
             };
             tokio::select! {
-                outcome = poll => panic!("{name}: the poll ended: {outcome:?}"),
+                outcome = watchdog.run(poll) => panic!("{name}: the poll ended: {outcome:?}"),
                 () = script => {}
             }
             assert_eq!(updates.load(Ordering::SeqCst), rejected + 3, "{name}");
         }
+    }
+
+    /// A rate-limit wait does not hold a silent poll open: with no keep-alives, the watchdog still
+    /// ends the poll at its 120 s deadline, before the 300 s retry. The state of a command that
+    /// arrived during the wait is not lost: the next poll's post-connect update carries it.
+    #[tokio::test(start_paused = true)]
+    async fn rate_limited_update_state_survives_a_watchdog_restart() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::tokio::fake_control::{FakeControl, Rejection};
+
+        let hostname = |name: &str| Command::SetHostname {
+            hostname: name.to_owned(),
+        };
+        let node_keys = ts_keys::NodeState::generate();
+        let config = crate::Config::default();
+        let control_url: Url = "http://control.example/".parse().unwrap();
+        let (state_tx, _state_rx) = broadcast::channel(4);
+        let (auth_url_tx, _auth_url_rx) = watch::channel(None);
+        let (command_tx, mut command_rx) = mpsc::channel(4);
+        let (mut dialer, mut session, mut carried) = Default::default();
+
+        // First poll: control rejects the post-connect update for 600 s and then goes silent.
+        let updates = Arc::new(AtomicUsize::new(0));
+        let control = FakeControl {
+            reject: Some(Arc::new({
+                let updates = updates.clone();
+                move |path: &str, json: &serde_json::Value| {
+                    (path == "/machine/map"
+                        && json["Stream"] != true
+                        && updates.fetch_add(1, Ordering::SeqCst) == 0)
+                        .then_some(Rejection {
+                            status: 503,
+                            retry_after: Some("600"),
+                            body: "slow down",
+                        })
+                }
+            })),
+            ..Default::default()
+        };
+        let (h2_client, mut received) = crate::tokio::fake_control::connect_with(control).await;
+        let watchdog = MapPollWatchdog::new(watch::channel(false).0);
+        let start = tokio::time::Instant::now();
+        let (mut received_frame, mut reauth_requested, mut register_succeeded) =
+            (false, false, false);
+        let poll = watchdog.run(poll_connection(
+            &h2_client,
+            &state_tx,
+            &mut command_rx,
+            &control_url,
+            &node_keys,
+            None,
+            &config,
+            &mut dialer,
+            &mut session,
+            &mut carried,
+            &mut received_frame,
+            &mut reauth_requested,
+            &mut register_succeeded,
+            &auth_url_tx,
+            &watchdog,
+        ));
+        let command = async {
+            tokio::time::sleep(core::time::Duration::from_secs(10)).await;
+            command_tx.send(hostname("two")).await.unwrap();
+            core::future::pending::<()>().await;
+        };
+        let outcome = tokio::select! {
+            outcome = poll => outcome,
+            () = command => unreachable!(),
+        };
+        // The stream's body-read watchdog (the stream ends) and the poll watchdog (a network
+        // error) share the 120 s deadline, so either may end the poll.
+        assert!(
+            matches!(
+                outcome,
+                Ok(()) | Err(Error::NetworkError(crate::Operation::MapRequest))
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(start.elapsed(), core::time::Duration::from_secs(120));
+        assert_eq!(
+            updates.load(Ordering::SeqCst),
+            1,
+            "no update after the rejected one"
+        );
+        drop(received.try_recv());
+
+        // Next poll: its post-connect update carries the command's state.
+        let (h2_client, mut received) = crate::tokio::fake_control::connect().await;
+        let watchdog = MapPollWatchdog::new(watch::channel(false).0);
+        let poll = poll_connection(
+            &h2_client,
+            &state_tx,
+            &mut command_rx,
+            &control_url,
+            &node_keys,
+            None,
+            &config,
+            &mut dialer,
+            &mut session,
+            &mut carried,
+            &mut received_frame,
+            &mut reauth_requested,
+            &mut register_succeeded,
+            &auth_url_tx,
+            &watchdog,
+        );
+        let post_connect = async {
+            loop {
+                let (path, json, _) = received.recv().await.expect("the poll is running");
+                if path == "/machine/map" && json["Stream"] != true {
+                    return json;
+                }
+            }
+        };
+        let update = tokio::select! {
+            outcome = poll => panic!("the poll ended: {outcome:?}"),
+            update = post_connect => update,
+        };
+        assert_eq!(update["Hostinfo"]["Hostname"], "two", "{update}");
     }
 
     /// The register request `register()` sends carries the carried runtime routes and hostname in
