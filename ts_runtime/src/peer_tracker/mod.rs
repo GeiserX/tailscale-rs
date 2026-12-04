@@ -2811,19 +2811,61 @@ pub(crate) mod tka_tests {
         };
         assert_eq!(cached_peers().await, ["good"]);
 
-        let mut later = netmap_with_peers(Vec::new());
-        later.peer_update = None;
-        later.netmap_cache = writer.fold(
-            br#"{"DNSConfig": {"Domains": ["example.ts.net"]}}"#,
-            chrono::DateTime::UNIX_EPOCH,
-        );
-        env.publish(Arc::new(later)).await.expect("publish update");
-        await_peer_count(&tracker, 1).await;
+        // Every later update form reaches the disk once installed: one with no peer change, a
+        // peer patch, and a self-only withdrawal, which removes the netmap and the chain beside it.
+        let install = async |frame: &[u8]| {
+            let mut update = ts_control::NetmapFrameDecoder::default()
+                .state_update(frame)
+                .expect("an update");
+            update.netmap_cache = writer.fold(frame, chrono::DateTime::UNIX_EPOCH);
+            env.publish(Arc::new(update)).await.expect("publish update");
+        };
+        // The bus delivers to the tracker on its own schedule, so wait for the disk to change.
+        let eventually =
+            async |what: &str, check: &dyn Fn(Option<ts_control::StateUpdate>) -> bool| {
+                for _ in 0..2000 {
+                    let cached = ts_control::NetmapCache::new(&dir)
+                        .load_state_update_vouched(|_, peers| peers)
+                        .await;
+                    if check(cached) {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                panic!("the cache never showed {what}");
+            };
+
+        install(br#"{"DNSConfig": {"Domains": ["example.ts.net"]}}"#).await;
+        eventually("the DNS-only update", &|c| {
+            c.is_some_and(|c| c.dns_config.is_some())
+        })
+        .await;
         assert_eq!(
             cached_peers().await,
             ["good"],
             "the rejected peer stays out"
         );
+
+        install(br#"{"PeersChangedPatch": [{"NodeID": 1, "Endpoints": ["192.0.2.9:41641"]}]}"#)
+            .await;
+        let patched: std::net::SocketAddr = "192.0.2.9:41641".parse().unwrap();
+        eventually("the patch-only update", &|c| {
+            matches!(
+                c.and_then(|c| c.peer_update),
+                Some(ts_control::PeerUpdate::Full(peers))
+                    if peers.len() == 1 && peers[0].underlay_addresses == [patched]
+            )
+        })
+        .await;
+
+        cache.store_tka_chain(b"chain").await;
+        install(br#"{"Node": {"ID": 9, "StableID": "self", "CapMap": {}}}"#).await;
+        eventually("the withdrawal", &|c| c.is_none()).await;
+        assert!(
+            !cache.path().exists(),
+            "a self-only withdrawal discards the netmap"
+        );
+        assert!(cache.load_tka_chain().await.is_none(), "and the chain");
         std::fs::remove_dir_all(&dir).ok();
     }
 

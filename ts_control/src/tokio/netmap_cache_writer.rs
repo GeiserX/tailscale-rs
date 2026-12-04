@@ -483,7 +483,9 @@ mod tests {
             .expect("the stored netmap loads");
 
         let node = loaded.node.as_ref().expect("self node");
+        assert_eq!(node.id, 1);
         assert_eq!(node.stable_id.0, "self-1");
+        assert_eq!(node.hostname, "example");
         assert_eq!(node.user_id, 1);
         assert_eq!(node.addresses, ["100.64.2.4/32".parse().unwrap()]);
         assert!(
@@ -500,6 +502,7 @@ mod tests {
                 (
                     p.id,
                     p.stable_id.0.as_str(),
+                    p.hostname.as_str(),
                     p.user_id,
                     p.tags.clone(),
                     p.node_key.to_bytes(),
@@ -513,6 +516,7 @@ mod tests {
                 (
                     601,
                     "n601FAKE",
+                    "some-peer",
                     1,
                     Vec::<String>::new(),
                     [1u8; 32],
@@ -521,6 +525,7 @@ mod tests {
                 (
                     602,
                     "n602FAKE",
+                    "some-tagged-peer",
                     1,
                     vec!["tag:server".to_string(), "tag:test".to_string()],
                     [2u8; 32],

@@ -3336,23 +3336,46 @@ mod netmap_cache_cold_start_tests {
     //! The cold start from the netmap cache, against a real bus and peer tracker, and the home
     //! region held while control is unreachable.
 
-    use kameo::actor::Spawn as _;
+    use std::sync::{Arc, Mutex};
+
+    use kameo::{actor::Spawn as _, message::Context, prelude::Message};
     use tokio::sync::watch;
 
     use super::{relay_home, replay_netmap_cache};
     use crate::peer_tracker::{
-        PeerTracker,
+        PeerState, PeerTracker,
         tka_tests::{await_peer_count, test_env},
     };
+
+    /// A netmap subscriber that records the `silent_disco` knob of every peer snapshot the tracker
+    /// publishes: the knob the direct manager reads, set from the self node's `silent-disco`.
+    struct KnobTap(Arc<Mutex<Vec<bool>>>);
+    impl kameo::Actor for KnobTap {
+        type Args = Arc<Mutex<Vec<bool>>>;
+        type Error = crate::Error;
+        async fn on_start(
+            seen: Self::Args,
+            _: kameo::actor::ActorRef<Self>,
+        ) -> Result<Self, Self::Error> {
+            Ok(Self(seen))
+        }
+    }
+    impl Message<Arc<PeerState>> for KnobTap {
+        type Reply = ();
+        async fn handle(&mut self, m: Arc<PeerState>, _: &mut Context<Self, Self::Reply>) {
+            self.0.lock().unwrap().push(m.silent_disco);
+        }
+    }
 
     fn region(id: u32) -> ts_derp::RegionId {
         ts_derp::RegionId(core::num::NonZeroU32::new(id).unwrap())
     }
 
-    /// Go `TestLoadCachedNetMap` starts the backend and checks the netmap it ends up with; here a
-    /// cold start replays the cache onto a real bus, the peer tracker installs the cached peer,
-    /// and the relay's home region is the one the cached self node records (Go
-    /// `ForceSetNearestDERP(cachedHome)`). The cache is written by the cache writer, as a live
+    /// Go `TestLoadCachedNetMap` starts the backend and checks the netmap it ends up with, and that
+    /// the knobs were set from the cached self node; here a cold start replays the cache onto a real
+    /// bus, the peer tracker installs the cached peer and publishes the self node's `silent-disco`
+    /// knob to its subscribers, and the relay's home region is the one the cached self node records
+    /// (Go `ForceSetNearestDERP(cachedHome)`). The cache is written by the cache writer, as a live
     /// node writes it.
     #[cfg(unix)]
     #[tokio::test]
@@ -3367,7 +3390,7 @@ mod netmap_cache_cold_start_tests {
         writer.restore_home_derp(3);
         let frame = br#"{
             "Node": {"ID": 1, "StableID": "self-1", "Addresses": ["100.64.0.1/32"],
-                     "CapMap": {"cache-network-maps": null}},
+                     "CapMap": {"cache-network-maps": null, "silent-disco": null}},
             "Peers": [{"ID": 2, "StableID": "peer-2", "Addresses": ["100.64.0.2/32"],
                        "Key": "nodekey:0202020202020202020202020202020202020202020202020202020202020202"}],
             "DERPMap": {"Regions": {"3": {"RegionID": 3, "RegionCode": "tst", "RegionName": "Test",
@@ -3389,6 +3412,11 @@ mod netmap_cache_cold_start_tests {
                 .expect("peer tracker started")
                 .is_empty()
         );
+        let seen: Arc<Mutex<Vec<bool>>> = Arc::default();
+        let tap = KnobTap::spawn(seen.clone());
+        env.subscribe::<Arc<PeerState>>(&tap)
+            .await
+            .expect("subscribe the tap");
         let (home_tx, home_rx) = watch::channel(None);
 
         let restored =
@@ -3403,6 +3431,20 @@ mod netmap_cache_cold_start_tests {
         assert_eq!(
             peers[0].stable_id.0, "peer-2",
             "the cached peer is installed"
+        );
+        let knob = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(knob) = seen.lock().unwrap().last().copied() {
+                    return knob;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("a peer snapshot");
+        assert!(
+            knob,
+            "the cached self node's silent-disco reaches the subscribers"
         );
         std::fs::remove_dir_all(&dir).ok();
     }
