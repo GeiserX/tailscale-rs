@@ -727,7 +727,15 @@ pub trait LocalApi: Send + Sync {
     /// - serves Go's prefs routes, `GET` and `PATCH /localapi/v0/prefs`, including a hostname change
     ///   and turning `RemoteConfig` itself off (Go
     ///   `feature/remoteconfig/integration_test.go:TestRemoteConfigIntegration` cases 2-4);
-    /// - makes that opt-out take effect at once, in the proxy's gate and in the advertisement;
+    /// - makes that opt-out take effect at once *itself*. `ts_control` has no live opt-out path: the
+    ///   proxy gates on the [`remote_config`](Config::remote_config) value copied into the client at
+    ///   startup, not on this hook, so after a disable `PATCH` the LocalAPI must refuse every later
+    ///   proxied call on its own (Go answers `403 remote config not enabled by local machine`). The
+    ///   client samples this hook only when it builds a register, map or logout request, so on an
+    ///   idle poll control keeps the old advertisement until an existing trigger (a Hostinfo
+    ///   change, a reconnect) sends a fresh one. Before returning `true`, add a trigger that
+    ///   refreshes Hostinfo after a live pref edit, and test the disable `PATCH`, the `403` that
+    ///   follows and the updated advertisement together;
     /// - answers without waiting on the map poll: the c2n request is answered on the poll's reader,
     ///   so a handler that waits for the self node (which the poll publishes only after the answer)
     ///   stalls the poll.

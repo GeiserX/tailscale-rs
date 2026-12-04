@@ -3827,11 +3827,13 @@ mod nodeattr_inert_tests {
     /// reconnect:
     ///
     /// - the register, the streaming map request, the post-connect update and the update a
-    ///   `SetHostname` side command sends all carry `"RemoteConfig":true` exactly when advertised,
+    ///   `SetHostname` side command sends (each poll renames the node anew, and both updates are
+    ///   required) all carry `"RemoteConfig":true` exactly when advertised,
     ///   and no key otherwise (Go `omitzero`);
     /// - control's c2n `GET /remoteapi/localapi/v0/prefs` (Go `TestRemoteConfigIntegration`'s
     ///   request), arriving as a Go-shaped `PingRequest` in the poll's first frame, is answered by a
-    ///   `POST` to the ping's URL, query included: `200` with the LocalAPI's body when the pref is
+    ///   `POST` to the ping's URL, query included (the fake server, as Go testcontrol, takes no
+    ///   other method): `200` with the LocalAPI's body when the pref is
     ///   on and a LocalAPI is installed, the `403` of case 1 with the pref off, and the
     ///   `400 unknown c2n path` of a build without the handler.
     #[tokio::test(start_paused = true)]
@@ -3860,21 +3862,30 @@ mod nodeattr_inert_tests {
 
                 let node_keys = ts_keys::NodeState::generate();
                 let mut client = Client::default();
-                for _reconnect in 0..2 {
+                for reconnect in 0..2 {
+                    // A new name on each poll, so the reconnect's requests, which carry the
+                    // previous poll's name, cannot stand in for this poll's side update.
+                    let renamed = format!("renamed-{reconnect}");
                     let hostname = Command::SetHostname {
-                        hostname: "renamed".to_owned(),
+                        hostname: renamed.clone(),
                     };
                     let poll = client
                         .poll_with_commands(&config, &node_keys, body, alloc::vec![hostname])
                         .await;
-                    let host_infos = poll.host_infos();
+                    // Both non-streaming updates were sent: the post-connect one, still under the
+                    // poll's starting name, and the side command's, under the new one.
+                    let updates: Vec<&serde_json::Value> = poll
+                        .requests
+                        .iter()
+                        .filter(|(path, json)| path == "/machine/map" && json["Stream"] != true)
+                        .map(|(_, json)| &json["Hostinfo"]["Hostname"])
+                        .collect();
                     assert!(
-                        host_infos
-                            .iter()
-                            .any(|(path, host_info)| path == "/machine/map"
-                                && host_info["Hostname"] == "renamed"),
-                        "{case}: the side command's update was sent: {host_infos:?}"
+                        updates.iter().any(|name| **name != *renamed.as_str())
+                            && updates.iter().any(|name| **name == *renamed.as_str()),
+                        "{case}: the post-connect and side-command updates: {updates:?}"
                     );
+                    let host_infos = poll.host_infos();
                     for (path, host_info) in host_infos {
                         assert!(host_info.is_object(), "{case}: {path} carries a Hostinfo");
                         if advertised {

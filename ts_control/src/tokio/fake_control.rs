@@ -117,7 +117,17 @@ fn serve(
                 .uri()
                 .path_and_query()
                 .map_or_else(|| req.uri().path().to_owned(), |pq| pq.as_str().to_owned());
+            let method = req.method().clone();
             let body = req.into_body().collect().await?.to_bytes();
+            // Go testcontrol's `serveC2N` takes a c2n answer only by `POST` and answers anything
+            // else with a 500, never handing the answer on; do the same, so a test reading the
+            // answers cannot be satisfied by one sent with another method.
+            if path.starts_with("/c2n/") && method != hyper::Method::POST {
+                return Ok(Response::builder()
+                    .status(hyper::StatusCode::INTERNAL_SERVER_ERROR)
+                    .body(full("POST required\n"))
+                    .unwrap());
+            }
             let json: serde_json::Value = serde_json::from_slice(&body).unwrap_or_else(|_| {
                 serde_json::Value::String(String::from_utf8_lossy(&body).into_owned())
             });
