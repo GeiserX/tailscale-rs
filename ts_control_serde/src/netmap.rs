@@ -68,8 +68,13 @@ pub struct MapRequest<'a> {
     #[serde(with = "crate::hwattest::go_bytes")]
     pub hardware_attestation_key_signature: Vec<u8>,
     /// When [`MapRequest::hardware_attestation_key_signature`] was made, if it was. RFC 3339 on
-    /// the wire, as Go's `time.Time`, and omitted when `None` (Go `omitzero`).
-    #[serde(with = "crate::hwattest::go_time")]
+    /// the wire, as Go's `time.Time`, and omitted when `None` or Go's zero time (Go `omitzero`).
+    #[serde_with(skip_apply)]
+    #[serde(
+        default,
+        with = "crate::hwattest::go_time",
+        skip_serializing_if = "crate::hwattest::go_time::is_unset"
+    )]
     pub hardware_attestation_key_signature_timestamp: Option<DateTime<Utc>>,
 
     /// Whether or not this Tailscale node wants to receive multiple [`MapResponse`]s over the same

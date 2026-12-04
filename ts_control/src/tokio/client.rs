@@ -3637,7 +3637,9 @@ mod nodeattr_inert_tests {
     ///   else changed;
     /// - every register and map request has the `Hostinfo` it has without the attributes, and
     ///   `Hostinfo.AppConnector` follows the node's own setting only (Go's
-    ///   `TestReconfigureAppConnector` checks the same of `b.hostinfo.AppConnector`).
+    ///   `TestReconfigureAppConnector` checks the same of `b.hostinfo.AppConnector`);
+    /// - all of this on a reconnect that sends them again, and on one after control stops sending
+    ///   them, so nothing learned from them is kept.
     #[tokio::test(start_paused = true)]
     async fn app_connector_attributes_change_nothing() {
         #[derive(serde::Deserialize)]
@@ -3677,47 +3679,59 @@ mod nodeattr_inert_tests {
             let node_keys = ts_keys::NodeState::generate();
             for case in &cases {
                 let tags = case.tags.clone().unwrap_or_default();
-                let without = Client::default()
-                    .poll(&config, &node_keys, &frame(&tags, None))
-                    .await;
-                let with = Client::default()
-                    .poll(&config, &node_keys, &frame(&tags, Some(&case.cap_map)))
-                    .await;
-                let name = format!("{} (advertise {advertise})", case.name);
+                let (plain, attributed) = (frame(&tags, None), frame(&tags, Some(&case.cap_map)));
+                // One client always without the attributes, and one that gets them on two polls
+                // (a reconnect) and then loses them: a client that learned anything from them
+                // would show it in a later poll's requests.
+                let (mut without_client, mut with_client) = (Client::default(), Client::default());
+                for (poll, attributes) in [(1, true), (2, true), (3, false)] {
+                    let without = without_client.poll(&config, &node_keys, &plain).await;
+                    let with = with_client
+                        .poll(
+                            &config,
+                            &node_keys,
+                            if attributes { &attributed } else { &plain },
+                        )
+                        .await;
+                    let name = format!("{} (advertise {advertise}, poll {poll})", case.name);
 
-                let dns = |poll: &Poll| {
-                    let mut configs = poll.updates.iter().filter_map(|u| u.dns_config.clone());
-                    configs.next().expect("a DNS configuration")
-                };
-                assert_eq!(dns(&with), dns(&without), "{name}");
-                assert_eq!(dns(&with).routes.len(), 1, "{name}: only control's route");
+                    let dns = |poll: &Poll| {
+                        let mut configs = poll.updates.iter().filter_map(|u| u.dns_config.clone());
+                        configs.next().expect("a DNS configuration")
+                    };
+                    assert_eq!(dns(&with), dns(&without), "{name}");
+                    assert_eq!(dns(&with).routes.len(), 1, "{name}: only control's route");
 
-                let mut node = with.self_node().clone();
-                let carried = core::mem::take(&mut node.cap_map);
-                assert_eq!(&node, without.self_node(), "{name}");
-                let sent: BTreeMap<String, serde_json::Value> = case
-                    .cap_map
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect();
-                let carried: BTreeMap<String, serde_json::Value> = carried
-                    .into_iter()
-                    .map(|(k, values)| {
-                        let values: Vec<serde_json::Value> = values
+                    let mut node = with.self_node().clone();
+                    let carried = core::mem::take(&mut node.cap_map);
+                    assert_eq!(&node, without.self_node(), "{name}");
+                    let sent: BTreeMap<String, serde_json::Value> = if attributes {
+                        case.cap_map
                             .iter()
-                            .map(|v| serde_json::from_str(v).unwrap())
-                            .collect();
-                        (k, values.into())
-                    })
-                    .collect();
-                assert_eq!(carried, sent, "{name}");
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect()
+                    } else {
+                        BTreeMap::new()
+                    };
+                    let carried: BTreeMap<String, serde_json::Value> = carried
+                        .into_iter()
+                        .map(|(k, values)| {
+                            let values: Vec<serde_json::Value> = values
+                                .iter()
+                                .map(|v| serde_json::from_str(v).unwrap())
+                                .collect();
+                            (k, values.into())
+                        })
+                        .collect();
+                    assert_eq!(carried, sent, "{name}");
 
-                assert_eq!(with.host_infos(), without.host_infos(), "{name}");
-                for (path, host_info) in with.host_infos() {
-                    assert_eq!(
-                        host_info["AppConnector"], advertise,
-                        "{name}: {path} {host_info}"
-                    );
+                    assert_eq!(with.host_infos(), without.host_infos(), "{name}");
+                    for (path, host_info) in with.host_infos() {
+                        assert_eq!(
+                            host_info["AppConnector"], advertise,
+                            "{name}: {path} {host_info}"
+                        );
+                    }
                 }
             }
         }

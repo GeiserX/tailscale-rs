@@ -15,9 +15,9 @@ use serde::{Deserialize, Deserializer, Serializer, de::Error as _, ser::Error as
 /// On the wire it is the text `hwattestpub:` followed by the point's 65 bytes in hex. The zero
 /// value means "no key", and a [`MapRequest`](crate::MapRequest) omits it (Go `omitzero`).
 ///
-/// Decoding takes what Go's `UnmarshalText` takes: the empty string is the zero value; otherwise
-/// the prefix (case-sensitive), exactly 130 hex digits of either case, and the uncompressed-point
-/// tag `0x04`. Go also checks that the point lies on P-256 (`ecdsa.ParseUncompressedPublicKey`);
+/// Decoding takes what Go's `encoding/json` and `UnmarshalText` take: `null` and the empty string
+/// are the zero value; otherwise the prefix (case-sensitive), exactly 130 hex digits of either case,
+/// and the uncompressed-point tag `0x04`. Go also checks that the point lies on P-256 (`ecdsa.ParseUncompressedPublicKey`);
 /// this decoder does not, because this client never receives the field (it is a request field,
 /// which control decodes and verifies).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -77,7 +77,10 @@ impl serde::Serialize for HardwareAttestationPublic {
 
 impl<'de> Deserialize<'de> for HardwareAttestationPublic {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let text = <alloc::borrow::Cow<'de, str>>::deserialize(deserializer)?;
+        // `null` leaves Go's field at its zero value without calling `UnmarshalText`.
+        let Some(text) = Option::<alloc::borrow::Cow<'de, str>>::deserialize(deserializer)? else {
+            return Ok(Self::default());
+        };
         if text.is_empty() {
             return Ok(Self::default());
         }
@@ -108,10 +111,23 @@ impl<'de> Deserialize<'de> for HardwareAttestationPublic {
     }
 }
 
-/// Serde for a Go `[]byte` with `omitempty`: standard base64 with padding. An absent or `null`
-/// value decodes to the empty `Vec`.
+/// Serde for a Go `[]byte` with `omitempty`.
+///
+/// Encoding is standard base64 with padding. Decoding is Go's `encoding/json` into a `[]byte`:
+/// `null` (or an absent field) is empty; a string is `base64.StdEncoding` (padding required,
+/// `\r` and `\n` ignored, nonzero trailing bits accepted); an array is one number from 0 to 255 per
+/// byte.
 pub(crate) mod go_bytes {
+    use base64::engine::{GeneralPurpose, GeneralPurposeConfig};
+
     use super::*;
+
+    /// Go's `base64.StdEncoding` for decoding: it does not require the unused bits of the last
+    /// character to be zero.
+    const GO_STD_DECODING: GeneralPurpose = GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
+    );
 
     pub(crate) fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&STANDARD.encode(bytes))
@@ -120,46 +136,158 @@ pub(crate) mod go_bytes {
     pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Vec<u8>, D::Error> {
-        match Option::<alloc::borrow::Cow<'de, str>>::deserialize(deserializer)? {
-            None => Ok(Vec::new()),
-            Some(text) => STANDARD.decode(text.as_bytes()).map_err(D::Error::custom),
+        deserializer.deserialize_any(GoBytes)
+    }
+
+    struct GoBytes;
+
+    impl<'de> serde::de::Visitor<'de> for GoBytes {
+        type Value = Vec<u8>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a base64 string, an array of bytes or null")
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Vec<u8>, E> {
+            Ok(Vec::new())
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> Result<Vec<u8>, E> {
+            Ok(Vec::new())
+        }
+
+        fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<Vec<u8>, E> {
+            let text: String = text.chars().filter(|c| !matches!(c, '\r' | '\n')).collect();
+            GO_STD_DECODING.decode(text).map_err(E::custom)
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<u8>, A::Error> {
+            let mut bytes = Vec::new();
+            while let Some(byte) = seq.next_element::<u8>()? {
+                bytes.push(byte);
+            }
+            Ok(bytes)
         }
     }
 }
 
-/// Serde for a Go `time.Time` with `omitzero`, held as `Option<DateTime<Utc>>` (`None` is Go's zero
-/// time).
+/// Serde for a Go `time.Time` with `omitzero`, held as `Option<DateTime<Utc>>` (`None` and Go's
+/// zero time `0001-01-01T00:00:00Z` are both "unset").
 ///
 /// Encoding is Go's `Time.MarshalJSON` for a UTC time: RFC 3339 with `Z` and the nanoseconds with
-/// trailing zeros removed (`time.RFC3339Nano`), and an error outside years 0 to 9999. Decoding takes
-/// any RFC 3339 offset, and reads Go's zero time `0001-01-01T00:00:00Z` as `None`.
+/// trailing zeros removed (`time.RFC3339Nano`). Like Go, it fails outside years 0 to 9999, and on a
+/// leap second, which a Go time cannot hold.
+///
+/// Decoding is Go's RFC 3339 parser (`time.parseRFC3339`, which `Time.UnmarshalJSON` tries first):
+/// `YYYY-MM-DDTHH:MM:SS`, an optional `.` and digits (beyond nine, truncated), then `Z` or
+/// `±HH:MM` with the hour below 24, all upper case and at fixed positions. Go's zero time decodes
+/// to `None`. Inputs only Go's fallback parser (`time.Parse(time.RFC3339, …)`) takes are refused:
+/// a `,` before the fraction, and an offset hour of 24 or more.
 pub(crate) mod go_time {
+    use chrono::{NaiveDate, TimeDelta};
+
     use super::*;
 
     pub(crate) fn serialize<S: Serializer>(
         time: &Option<DateTime<Utc>>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        let Some(time) = time else {
-            return serializer.serialize_none();
-        };
-        serializer.serialize_str(&rfc3339_nano(time).map_err(S::Error::custom)?)
+        match time {
+            Some(time) => serializer.serialize_str(&rfc3339_nano(time).map_err(S::Error::custom)?),
+            None => serializer.serialize_none(),
+        }
     }
 
     pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Option<DateTime<Utc>>, D::Error> {
-        let time = Option::<DateTime<Utc>>::deserialize(deserializer)?;
-        Ok(time.filter(|t| t.timestamp() != GO_ZERO_TIME_UNIX || t.timestamp_subsec_nanos() != 0))
+        let Some(text) = Option::<alloc::borrow::Cow<'de, str>>::deserialize(deserializer)? else {
+            return Ok(None);
+        };
+        let time = parse_rfc3339(&text).ok_or_else(|| {
+            D::Error::custom(format_args!("parsing time {text:?} as RFC 3339 failed"))
+        })?;
+        Ok(Some(time).filter(|t| !is_go_zero(t)))
+    }
+
+    /// Whether the field is omitted: `None`, or Go's zero time (Go `omitzero`).
+    pub(crate) fn is_unset(time: &Option<DateTime<Utc>>) -> bool {
+        time.as_ref().is_none_or(is_go_zero)
     }
 
     /// Go's zero `time.Time` (`0001-01-01T00:00:00Z`) as Unix seconds.
     const GO_ZERO_TIME_UNIX: i64 = -62_135_596_800;
 
+    fn is_go_zero(time: &DateTime<Utc>) -> bool {
+        time.timestamp() == GO_ZERO_TIME_UNIX && time.timestamp_subsec_nanos() == 0
+    }
+
+    /// `text` read as Go's `time.parseRFC3339` reads it.
+    fn parse_rfc3339(text: &str) -> Option<DateTime<Utc>> {
+        let b = text.as_bytes();
+        if b.len() < 19
+            || [(4, b'-'), (7, b'-'), (10, b'T'), (13, b':'), (16, b':')]
+                .iter()
+                .any(|&(i, c)| b[i] != c)
+        {
+            return None;
+        }
+        let date = NaiveDate::from_ymd_opt(
+            i32::try_from(decimal(&b[0..4], 9999)?).ok()?,
+            decimal(&b[5..7], 12)?,
+            decimal(&b[8..10], 31)?,
+        )?;
+        let (hour, minute, second) = (
+            decimal(&b[11..13], 23)?,
+            decimal(&b[14..16], 59)?,
+            decimal(&b[17..19], 59)?,
+        );
+
+        let mut rest = &b[19..];
+        let mut nanos = 0u32;
+        if rest.len() >= 2 && rest[0] == b'.' && rest[1].is_ascii_digit() {
+            let digits = rest[1..].iter().take_while(|d| d.is_ascii_digit()).count();
+            for i in 0..9 {
+                let digit = if i < digits { rest[1 + i] - b'0' } else { 0 };
+                nanos = nanos * 10 + u32::from(digit);
+            }
+            rest = &rest[1 + digits..];
+        }
+
+        let offset_seconds = match rest {
+            b"Z" => 0,
+            [sign @ (b'+' | b'-'), h1, h2, b':', m1, m2] => {
+                let hours = i64::from(decimal(&[*h1, *h2], 23)?);
+                let minutes = i64::from(decimal(&[*m1, *m2], 59)?);
+                let seconds = (hours * 60 + minutes) * 60;
+                if *sign == b'-' { -seconds } else { seconds }
+            }
+            _ => return None,
+        };
+        let local = date.and_hms_nano_opt(hour, minute, second, nanos)?;
+        Some(local.and_utc() - TimeDelta::seconds(offset_seconds))
+    }
+
+    /// `digits` as a decimal number, if they are all ASCII digits and the number is at most `max`.
+    fn decimal(digits: &[u8], max: u32) -> Option<u32> {
+        let mut value = 0u32;
+        for &d in digits {
+            if !d.is_ascii_digit() {
+                return None;
+            }
+            value = value * 10 + u32::from(d - b'0');
+        }
+        (value <= max).then_some(value)
+    }
+
     /// `time` as Go's `time.RFC3339Nano` writes a UTC time.
     pub(crate) fn rfc3339_nano(time: &DateTime<Utc>) -> Result<String, &'static str> {
         if !(0..=9999).contains(&time.year()) {
             return Err("Time.MarshalJSON: year outside of range [0,9999]");
+        }
+        // chrono holds a leap second as a nanosecond count past one second; Go has none.
+        if time.nanosecond() >= 1_000_000_000 {
+            return Err("Time.MarshalJSON: a leap second cannot be written");
         }
         let mut out = String::new();
         let _ = write!(
@@ -172,8 +300,7 @@ pub(crate) mod go_time {
             time.minute(),
             time.second()
         );
-        // A leap second is held as nanoseconds past 1e9; Go has no leap seconds.
-        let nanos = time.nanosecond() % 1_000_000_000;
+        let nanos = time.nanosecond();
         if nanos != 0 {
             let mut fraction = String::new();
             let _ = write!(fraction, "{nanos:09}");
@@ -201,6 +328,21 @@ mod tests {
             *byte = u8::from_str_radix(core::str::from_utf8(pair).unwrap(), 16).unwrap();
         }
         HardwareAttestationPublic::from_uncompressed(point)
+    }
+
+    /// A `MapRequest`'s three hardware-attestation fields.
+    type Fields = (HardwareAttestationPublic, Vec<u8>, Option<DateTime<Utc>>);
+
+    /// The three fields of a `MapRequest` decoded from `json` plus the `Endpoints` this decoder
+    /// requires (Go's does not).
+    fn decode(json: &str) -> Result<Fields, serde_json::Error> {
+        let json = format!(r#"{{"Endpoints":[],"EndpointTypes":[],{}"#, &json[1..]);
+        let request: MapRequest = serde_json::from_str(&json)?;
+        Ok((
+            request.hardware_attestation_key,
+            request.hardware_attestation_key_signature,
+            request.hardware_attestation_key_signature_timestamp,
+        ))
     }
 
     const FIELDS: [&str; 3] = [
@@ -293,20 +435,6 @@ mod tests {
     /// timestamp; another offset is the same instant; bad base64 fails.
     #[test]
     fn hardware_attestation_fields_decode_as_go_does() {
-        /// A `MapRequest`'s three hardware-attestation fields.
-        type Fields = (HardwareAttestationPublic, Vec<u8>, Option<DateTime<Utc>>);
-
-        /// The three fields of a `MapRequest` decoded from `json` plus the `Endpoints` this decoder
-        /// requires (Go's does not).
-        fn decode(json: &str) -> Result<Fields, serde_json::Error> {
-            let json = format!(r#"{{"Endpoints":[],"EndpointTypes":[],{}"#, &json[1..]);
-            let request: MapRequest = serde_json::from_str(&json)?;
-            Ok((
-                request.hardware_attestation_key,
-                request.hardware_attestation_key_signature,
-                request.hardware_attestation_key_signature_timestamp,
-            ))
-        }
         let key = |json: &str| decode(json).map(|r| r.0);
 
         assert_eq!(
@@ -369,6 +497,101 @@ mod tests {
             DateTime::from_timestamp(1_796_401_821, 500_000_000)
         );
         assert!(decode(r#"{"HardwareAttestationKeySignature":"!!"}"#).is_err());
+    }
+
+    /// The decoding edges of the three fields, each against Go v1.106.0's `json.Unmarshal` of the
+    /// same input (`go-hwattest-vector.txt`): a `null` key, the forms Go's `[]byte` decoding
+    /// takes (a number array, `\r\n` inside base64, nonzero trailing bits) and refuses, and Go's
+    /// RFC 3339 parser (leap seconds, case, separators, years, days, digits, offsets).
+    #[test]
+    fn hardware_attestation_edges_decode_as_go_does() {
+        assert_eq!(
+            decode(r#"{"HardwareAttestationKey":null}"#).unwrap().0,
+            HardwareAttestationPublic::default()
+        );
+
+        let signature = |json: &str| decode(json).map(|f| f.1);
+        for (json, want) in [
+            (
+                r#"{"HardwareAttestationKeySignature":[48,69,255]}"#,
+                Some(vec![0x30, 0x45, 0xff]),
+            ),
+            (r#"{"HardwareAttestationKeySignature":[256]}"#, None),
+            (
+                r#"{"HardwareAttestationKeySignature":"AQ==\r\n"}"#,
+                Some(vec![1]),
+            ),
+            (
+                r#"{"HardwareAttestationKeySignature":"Af=="}"#,
+                Some(vec![1]),
+            ),
+            (r#"{"HardwareAttestationKeySignature":"AQ"}"#, None),
+            (r#"{"HardwareAttestationKeySignature":"A Q=="}"#, None),
+        ] {
+            assert_eq!(signature(json).ok(), want, "{json}");
+        }
+
+        let timestamp = |text: &str| {
+            decode(&format!(
+                r#"{{"HardwareAttestationKeySignatureTimestamp":{text}}}"#
+            ))
+            .map(|f| f.2)
+        };
+        let at = |secs: i64, nanos: u32| Some(DateTime::from_timestamp(secs, nanos).unwrap());
+        assert_eq!(timestamp("null").unwrap(), None);
+        for (text, want) in [
+            (r#""2016-12-31T23:59:60Z""#, None),
+            (r#""2026-12-04t16:30:21z""#, None),
+            (r#""2026-12-04 16:30:21Z""#, None),
+            (r#""+10000-01-01T00:00:00Z""#, None),
+            (r#""2026-02-29T00:00:00Z""#, None),
+            (r#""2024-02-29T00:00:00Z""#, Some(at(1_709_164_800, 0))),
+            (
+                r#""2026-12-04T16:30:21.1234567891Z""#,
+                Some(at(1_796_401_821, 123_456_789)),
+            ),
+            (r#""2026-12-04T16:30:21.Z""#, None),
+            (
+                r#""2026-12-04T16:30:21-23:59""#,
+                Some(at(1_796_401_821 + 86_340, 0)),
+            ),
+            (r#""2026-12-04T16:30:21+0100""#, None),
+            (r#""0000-01-01T00:00:00Z""#, Some(at(-62_167_219_200, 0))),
+        ] {
+            assert_eq!(timestamp(text).ok(), want, "{text}");
+        }
+        // Go takes these through its fallback parser (`time.Parse`), as 16:30:21.5 and as a
+        // day earlier; this decoder, which implements Go's RFC 3339 fast path only, refuses them.
+        for go_fallback_only in [
+            r#""2026-12-04T16:30:21,5Z""#,
+            r#""2026-12-04T16:30:21+24:00""#,
+        ] {
+            assert!(timestamp(go_fallback_only).is_err(), "{go_fallback_only}");
+        }
+    }
+
+    /// Go omits a zero `time.Time` however it got there (`omitzero`), and cannot hold a leap
+    /// second, so writing one is an error rather than the second before it.
+    #[test]
+    fn an_explicit_go_zero_time_is_omitted_and_a_leap_second_refused() {
+        let zero = MapRequest {
+            hardware_attestation_key_signature_timestamp: DateTime::from_timestamp(
+                -62_135_596_800, // 0001-01-01T00:00:00Z
+                0,
+            ),
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&zero).unwrap();
+        assert!(json.get(FIELDS[2]).is_none(), "{json}");
+
+        let leap = MapRequest {
+            hardware_attestation_key_signature_timestamp: DateTime::from_timestamp(
+                1_483_228_799, // 2016-12-31T23:59:59Z, plus a leap second below
+                1_000_000_000,
+            ),
+            ..Default::default()
+        };
+        assert!(serde_json::to_string(&leap).is_err());
     }
 
     /// Go's `Time.MarshalJSON` refuses a year outside 0 to 9999 rather than writing it.
