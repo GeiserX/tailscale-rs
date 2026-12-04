@@ -1320,6 +1320,32 @@ mod tests {
         assert!(!logs_contain(refreshed));
     }
 
+    /// Go `TestLogUploadAuthNotPublished`'s `Capabilities` check, on the wire node the trace
+    /// prints: the traced self node's deprecated `Capabilities` list is exactly `["debug"]` and its
+    /// `CapMap` keeps `debug` only, while the decoded original and a peer's own entry are untouched.
+    #[test]
+    #[allow(deprecated)] // the deprecated `Capabilities` list is what this checks.
+    fn traced_self_node_drops_log_upload_auth_from_both_cap_lists() {
+        let body = log_upload_auth_frame(LOG_UPLOAD_TOKEN, true);
+        let map_response: MapResponse = serde_json::from_str(&body).expect("decodes");
+
+        let traced = for_trace(&map_response);
+        let node = traced.node.as_ref().expect("self node");
+        assert_eq!(node.capabilities, ["debug"]);
+        assert_eq!(node.cap_map.keys().copied().collect::<Vec<_>>(), ["debug"]);
+
+        let peer = &traced.peers.as_ref().expect("peers")[0];
+        assert!(peer.cap_map.contains_key(crate::NODE_ATTR_LOG_UPLOAD_AUTH));
+
+        let original = map_response.node.as_ref().expect("self node");
+        assert_eq!(original.capabilities, ["log-upload-auth", "debug"]);
+        assert!(
+            original
+                .cap_map
+                .contains_key(crate::NODE_ATTR_LOG_UPLOAD_AUTH)
+        );
+    }
+
     /// A frame that fails to decode is logged without the value the decoder rejected. A
     /// `serde_json` error message quotes it, and here it is the log-upload token, sent as a bare
     /// string instead of the array `CapMap` values are. The error is still logged.

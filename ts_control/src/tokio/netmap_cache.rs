@@ -1187,10 +1187,12 @@ mod tests {
     const CAPS_WITH_LOG_UPLOAD_TOKEN: &str = r#"{"cache-network-maps": null,
         "log-upload-auth": ["super-secret-log-token"], "debug": ["keep-me"]}"#;
 
-    /// Go `TestLogUploadAuthNotPublished`'s disk-cache case (Go strips the token before the netmap
-    /// reaches `netmapcache`): through the live map poll, neither a full netmap nor a peerless one
-    /// leaves the token in `netmap.json`, while the rest of the self cap map is kept and a cold
-    /// start replays it. A frame without the token is still cached byte for byte.
+    /// A Rust-only disk-cache regression test: Go has no test of `netmapcache` for this attribute
+    /// (its `setNetMapLocked` strips the token before the netmap is installed, so the cache never
+    /// sees it), while this cache stores the raw frame. Through the live map poll, neither a full
+    /// netmap nor a peerless one leaves the token in `netmap.json`, while the rest of the self cap
+    /// map is kept and a cold start replays it. A frame without the token is still cached byte for
+    /// byte.
     #[tokio::test]
     async fn the_cached_netmap_never_holds_the_log_upload_token() {
         for (label, body) in [
