@@ -3830,16 +3830,40 @@ mod tests {
     /// time the advertisement exists, so `process_inbound` has to splice it in front; appending it
     /// would put it behind up to `MAX_QUEUED_PER_PEER` packets of queued traffic.
     ///
-    /// The order is read off B's *decrypted* stream — its capture tee, which sees every inbound
-    /// packet before any filtering — so what is pinned is the order the peer actually observes,
-    /// not the order of a local vector.
+    /// This is wireguard-go `TestPriorityMessageOnEstablishment`'s `handshake-resp-trigger` case:
+    /// the handshake initiator advertises, and the responder sees the advertisement first and the
+    /// initiator's staged packet second. `the_responder_advertises_once_the_first_packet_confirms_its_session`
+    /// is the other case.
     #[test]
     fn the_advertisement_leads_the_traffic_released_by_the_same_establishment() {
+        priority_message_on_establishment(true);
+    }
+
+    /// wireguard-go `TestPriorityMessageOnEstablishment`'s `received-with-keypair-trigger` case:
+    /// the handshake RESPONDER advertises. Its keypair becomes current when the initiator's first
+    /// transport packet authenticates on it (Go calls `SendPriorityMessage` inside
+    /// `ReceivedWithKeypair`), not when it answers the initiation, and the advertisement is the
+    /// first packet the initiator decrypts from it.
+    #[test]
+    fn the_responder_advertises_once_the_first_packet_confirms_its_session() {
+        priority_message_on_establishment(false);
+    }
+
+    /// Both cases of wireguard-go `TestPriorityMessageOnEstablishment`. A is always the handshake
+    /// initiator and stages one packet for B, as Go's `pair[1]` does; `sender_is_initiator` picks
+    /// which side holds advertisement state (Go's `prioritySender`). The order is read off the
+    /// receiver's *decrypted* stream — its capture tee, which sees every inbound packet before any
+    /// filtering — so what is pinned is the order the peer actually observes, not the order of a
+    /// local vector. Go's callback-key check maps onto the receiver attributing the learned key to
+    /// the sender's WireGuard peer.
+    fn priority_message_on_establishment(sender_is_initiator: bool) {
         let underlay: UnderlayTransportId = 0.into();
         let wg_peer = ts_tunnel::PeerId(1);
         let peer = PeerId(1);
-        let a_addr = std::net::IpAddr::from([100, 64, 0, 1]);
-        let b_addr = std::net::IpAddr::from([100, 64, 0, 2]);
+        // `advertisement_state` sources the advertisement from 100.64.0.1, so that is the sender's
+        // tailnet address whichever side it is.
+        let sender_addr = std::net::IpAddr::from([100, 64, 0, 1]);
+        let receiver_addr = std::net::IpAddr::from([100, 64, 0, 2]);
 
         let (a_static, b_static) = (NodeKeyPair::new(), NodeKeyPair::new());
         let (mut a, mut b) = (
@@ -3860,22 +3884,27 @@ mod tests {
             dp.ur_out.table.insert(peer, underlay);
         }
 
-        a.disco_advertisement = Some(Arc::new(advertisement_state(
+        let (sender, receiver) = if sender_is_initiator {
+            (&mut a, &mut b)
+        } else {
+            (&mut b, &mut a)
+        };
+        sender.disco_advertisement = Some(Arc::new(advertisement_state(
             peer,
             AdvertisementTarget {
-                node_addr: b_addr,
+                node_addr: receiver_addr,
                 wireguard_only: false,
             },
         )));
 
         let mut src_filter = ts_bart::Table::default();
-        src_filter.insert(ipnet::IpNet::from(a_addr), peer);
-        b.src_filter_in = Arc::new(src_filter);
+        src_filter.insert(ipnet::IpNet::from(sender_addr), peer);
+        receiver.src_filter_in = Arc::new(src_filter);
 
-        // Everything B decrypts, in arrival order, before any filtering runs.
+        // Everything the receiver decrypts, in arrival order, before any filtering runs.
         let recorded: CaptureLog = Arc::new(Mutex::new(Vec::new()));
         let sink = recorded.clone();
-        b.capture = Some(Arc::new(move |path: CapturePath, bytes: &[u8]| {
+        receiver.capture = Some(Arc::new(move |path: CapturePath, bytes: &[u8]| {
             sink.lock().unwrap().push((path, bytes.to_vec()));
         }));
 
@@ -3883,7 +3912,7 @@ mod tests {
             out.into_values().flatten().collect::<Vec<_>>()
         };
 
-        // Traffic for a peer with no session yet: it stages, and a handshake starts.
+        // Traffic for a peer with no session yet: it stages on A, and a handshake starts.
         const QUEUED: &[u8] = b"staged while the session was still coming up";
         let init = a
             .wireguard
@@ -3891,31 +3920,50 @@ mod tests {
             .to_peers
             .remove(&wg_peer)
             .expect("handshake initiation");
-        let resp = take(b.process_inbound(init).to_peers);
 
-        // A's keypair becomes current here, which both flushes the staged packet and produces the
-        // advertisement — the batch whose order is under test.
-        let from_a = take(a.process_inbound(resp).to_peers);
+        // B answers. Its keypair is only tentative, so it advertises nothing yet in either case.
+        let resp = take(b.process_inbound(init).to_peers);
         assert_eq!(
-            from_a.len(),
-            2,
-            "A must emit the queued data AND its disco-key advertisement"
+            resp.len(),
+            1,
+            "B answers the initiation with the handshake response alone"
         );
 
-        // Hand them to B in exactly the order A produced them.
-        let learned = b.process_inbound(from_a).learned_disco_keys;
+        // A's keypair becomes current here, which flushes the staged packet and, when A is the
+        // sender, produces the advertisement — the batch whose order is under test.
+        let from_a = take(a.process_inbound(resp).to_peers);
+        let advertised = if sender_is_initiator {
+            assert_eq!(
+                from_a.len(),
+                2,
+                "A must emit the queued data AND its disco-key advertisement"
+            );
+            // Hand them to B in exactly the order A produced them.
+            b.process_inbound(from_a).learned_disco_keys
+        } else {
+            assert_eq!(from_a.len(), 1, "A has nothing to advertise: data only");
+            // B's tentative keypair becomes current when A's packet authenticates on it, and B
+            // advertises then.
+            let from_b = take(b.process_inbound(from_a).to_peers);
+            assert_eq!(
+                from_b.len(),
+                1,
+                "B emits its advertisement once A's packet confirms the session"
+            );
+            a.process_inbound(from_b).learned_disco_keys
+        };
         assert_eq!(
-            learned
+            advertised
                 .iter()
                 .map(|(peer, advert)| (*peer, advert.key))
                 .collect::<Vec<_>>(),
             vec![(peer, SELF_DISCO_KEY)],
-            "B must still learn A's disco key"
+            "the receiver must learn the sender's disco key, attributed to the sender's peer"
         );
 
         let advertisement = ts_packet::tsmp::DiscoKeyAdvertisement {
-            src: a_addr,
-            dst: b_addr,
+            src: sender_addr,
+            dst: receiver_addr,
             key: SELF_DISCO_KEY,
         }
         .marshal()
@@ -3927,19 +3975,29 @@ mod tests {
             .filter(|(path, _)| *path == CapturePath::FromPeer)
             .map(|(_, bytes)| bytes.as_slice())
             .collect::<Vec<_>>();
-        assert_eq!(from_peer.len(), 2, "B must decrypt both of A's packets");
         // The send path zero-pads each payload up to a 16-byte boundary and the receiver delivers
         // it with that padding intact (see `session::PADDING_MULTIPLE`), so compare on the leading
         // bytes rather than for equality.
         assert!(
-            from_peer[0].starts_with(&advertisement),
-            "the advertisement must reach the peer FIRST, ahead of the traffic the same \
-             establishment released"
+            from_peer
+                .first()
+                .is_some_and(|first| first.starts_with(&advertisement)),
+            "the advertisement must be the first thing the receiver decrypts from the sender"
         );
-        assert!(
-            from_peer[1].starts_with(QUEUED),
-            "the queued traffic follows the advertisement"
-        );
+        if sender_is_initiator {
+            // Go: the responder's second message is the initiator's staged packet.
+            assert_eq!(from_peer.len(), 2, "B must decrypt both of A's packets");
+            assert!(
+                from_peer[1].starts_with(QUEUED),
+                "the queued traffic follows the advertisement"
+            );
+        } else {
+            assert_eq!(
+                from_peer.len(),
+                1,
+                "B had nothing staged, so A decrypts the advertisement alone"
+            );
+        }
     }
 
     /// Behavioral guard: an installed capture hook MUST be invoked with `CapturePath::FromLocal`

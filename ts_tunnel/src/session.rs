@@ -52,7 +52,7 @@ pub(crate) const REKEY_AFTER_TIME_RECEIVING: Duration = Duration::from_secs(165)
 pub(crate) const REJECT_AFTER_TIME_RECV: Duration = REJECT_AFTER_TIME;
 
 /// Hard message-count ceiling for a keypair: no transport message may be sent with a nonce at or
-/// beyond this. Matches wireguard-go `device/constants.go` `RejectAfterMessages = (1 << 64) - (1 << 13) - 1`.
+/// beyond this, and none is accepted with one (wireguard-go `ValidateCounter`'s limit). Matches wireguard-go `device/constants.go` `RejectAfterMessages = (1 << 64) - (1 << 13) - 1`.
 /// Since `u64::MAX == (1 << 64) - 1`, that equals `u64::MAX - (1 << 13)` — NOT `u64::MAX - (1 << 13) - 1`,
 /// which is one short (a prior off-by-one this corrects). Time-based rekey/expiry (120s/180s) makes
 /// this physically unreachable on any real link, but enforcing it removes the only `panic!` on the
@@ -351,8 +351,11 @@ impl ReceiveSession {
         }
 
         let counter = header.nonce.into();
-        if !self.window.check(counter) {
-            tracing::trace!("reject old/replayed packet");
+        // wireguard-go `receive.go` validates with `ValidateCounter(counter, RejectAfterMessages)`:
+        // no keypair may carry a counter at or past the send ceiling, so such a frame is dropped
+        // even if it authenticates.
+        if !self.window.check_below(counter, REJECT_AFTER_MESSAGES) {
+            tracing::trace!("reject old/replayed/over-limit packet");
             return false;
         }
 
@@ -754,6 +757,48 @@ mod tests {
             send.expired(now),
             "at REJECT_AFTER_MESSAGES: must stop sending"
         );
+    }
+
+    /// Receive side of the message ceiling: wireguard-go `TestReplay` linear cases 25..=34, run on
+    /// real sealed frames through [`ReceiveSession::decrypt_one`] rather than on the bare window.
+    /// Go's `receive.go` calls `ValidateCounter(counter, RejectAfterMessages)`, so a frame whose
+    /// counter is at or past the ceiling is dropped even though it authenticates; below the
+    /// ceiling the window decides as usual.
+    #[test]
+    fn receive_rejects_counters_at_the_message_ceiling() {
+        let key = [0x42u8; 32];
+        let id = SessionId::from(17);
+        let now = Instant::now();
+        let send = TransmitSession::new(key.into(), id, now);
+        let mut recv = ReceiveSession::new(key.into(), id, now);
+        let mut t = |counter: u64, expected: bool| {
+            send.nonce.set_count(counter);
+            let mut frames = [PacketMut::from(&b"authenticated"[..])];
+            send.encrypt(&mut frames);
+            let [mut frame] = frames;
+            let header = TransportDataHeader::try_ref_from_prefix(frame.as_ref())
+                .unwrap()
+                .0;
+            assert_eq!(u64::from(header.nonce), counter, "sealed at {counter}");
+            assert_eq!(
+                recv.decrypt_one(&mut frame),
+                expected,
+                "frame at counter {counter} should be accepted: {expected}"
+            );
+        };
+
+        const L: u64 = REJECT_AFTER_MESSAGES;
+        t(0, true);
+        t(L, false); // 25
+        t(L - 1, true); // 26
+        t(L, false); // 27
+        t(L - 1, false); // 28
+        t(L - 2, true); // 29
+        t(L + 1, false); // 30
+        t(L + 2, false); // 31
+        t(L - 2, false); // 32
+        t(L - 3, true); // 33
+        t(0, false); // 34
     }
 
     /// The Go-parity ordering invariant: rekey volume is below reject volume, so a session rotates
