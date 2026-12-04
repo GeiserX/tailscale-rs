@@ -732,6 +732,22 @@ fn retain_dns_config(
     }
 }
 
+/// Keep the self node across map responses that do not carry one.
+///
+/// Control sends `MapResponse.Node` only when the self node changed; absent means "no change". Go's
+/// map session keeps the last one (`ms.lastNode`, replaced only when `resp.Node != nil`), so the
+/// netmap, and every projection of it such as `Status.CurrentTailnet.StableID`, keeps the self
+/// node's fields. A present node replaces the previous one whole: a field it lacks, such as
+/// `StableTailnetID`, is cleared, not kept from the previous node.
+///
+/// Factored out of the netmap-update handler so it is unit-testable against a plain `watch`
+/// channel (mirrors [`retain_dns_config`]).
+fn retain_self_node(self_node: &watch::Sender<Option<Node>>, incoming: Option<&Node>) {
+    if let Some(node) = incoming {
+        self_node.send_replace(Some(node.clone()));
+    }
+}
+
 /// Map a mid-session re-auth URL surfaced by the control client onto the device-state cell.
 ///
 /// The control client's live map-poll loop publishes an `Option<url::Url>` into a `watch` cell when
@@ -1921,9 +1937,8 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
                         );
                         self.client.reauth().await;
                     }
-
-                    self.self_node.send_replace(Some(node.clone()));
                 }
+                retain_self_node(&self.self_node, msg.node.as_ref());
 
                 if let Some(policy) = msg.ssh_policy.as_ref() {
                     self.ssh_policy.send_replace(Some(policy.clone()));
@@ -2453,6 +2468,61 @@ mod retain_dns_config_tests {
         retain_dns_config(&dns_tx, &cert_tx, Some(&emptied));
         assert_eq!(*dns_rx.borrow(), Some(emptied));
         assert!(cert_rx.borrow().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod retain_self_node_tests {
+    use tokio::sync::watch;
+    use ts_control::Node;
+
+    use super::retain_self_node;
+
+    /// A self node named `foo` (Go's `someNode`), decoded from the wire like a map response's.
+    fn self_node(stable_tailnet_id: Option<&str>) -> Node {
+        let id = stable_tailnet_id.map_or(String::new(), |id| {
+            format!(r#", "StableTailnetID": "{id}""#)
+        });
+        let json = format!(r#"{{"ID": 1, "StableID": "nself", "Name": "foo."{id}}}"#);
+        let wire: ts_control_serde::Node = serde_json::from_str(&json).unwrap();
+        Node::from(&wire)
+    }
+
+    /// Go `control/controlclient/map_test.go:TestNetmapForResponse/implicit_node`: a response
+    /// without `Node` keeps the self node of the last response that carried one, here with its
+    /// `StableTailnetID` (capability version 148). A later node replaces it whole, so one without
+    /// the id clears it.
+    #[test]
+    fn response_without_node_keeps_the_last_self_node() {
+        let (tx, rx) = watch::channel(None);
+
+        let first = self_node(Some("tailnet-abcd"));
+        retain_self_node(&tx, Some(&first));
+        assert_eq!(*rx.borrow(), Some(first.clone()), "1st netmap");
+
+        retain_self_node(&tx, None);
+        assert_eq!(
+            *rx.borrow(),
+            Some(first),
+            "2nd netmap, no Node in the response"
+        );
+        assert_eq!(
+            rx.borrow()
+                .as_ref()
+                .and_then(|n| n.stable_tailnet_id.as_ref())
+                .map(|id| id.0.as_str()),
+            Some("tailnet-abcd")
+        );
+
+        let replaced = self_node(None);
+        retain_self_node(&tx, Some(&replaced));
+        assert_eq!(*rx.borrow(), Some(replaced));
+        assert_eq!(
+            rx.borrow()
+                .as_ref()
+                .and_then(|n| n.stable_tailnet_id.clone()),
+            None
+        );
     }
 }
 

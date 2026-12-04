@@ -478,6 +478,21 @@ fn map_stream_inner(
     )
 }
 
+/// `map_response` with the `StableTailnetID` of every `Peers`/`PeersChanged` node cleared, for the
+/// wire trace (the self node's is kept).
+fn without_peer_tailnet_ids<'a>(map_response: &MapResponse<'a>) -> MapResponse<'a> {
+    let mut sanitized = map_response.clone();
+    for peer in sanitized
+        .peers
+        .iter_mut()
+        .chain(sanitized.peers_changed.iter_mut())
+        .flatten()
+    {
+        peer.stable_tailnet_id = Default::default();
+    }
+    sanitized
+}
+
 /// Decode one decompressed map-poll frame (the raw `MapResponse` JSON) into a [`StateUpdate`].
 ///
 /// The single netmap decode in the crate: the live map poll ([`map_stream_with_watchdog`]) feeds it every frame
@@ -492,7 +507,12 @@ pub(crate) fn state_update_from_frame(decoded: &[u8]) -> Option<StateUpdate> {
         })
         .ok()?;
 
-    tracing::trace!(?map_response);
+    // The wire trace is taken before `Node::from_peer` drops a peer's `StableTailnetID` below, so
+    // trace a copy that drops it too: control sends that id on the self node only, and a peer that
+    // carries one must not get it into the logs either.
+    if tracing::enabled!(tracing::Level::TRACE) {
+        tracing::trace!(map_response = ?without_peer_tailnet_ids(&map_response));
+    }
 
     let packetfilter = packet_filter(&map_response);
     let cap_grants = cap_grants(&map_response);
@@ -1175,6 +1195,30 @@ mod tests {
             }
             other => panic!("expected a delta, got {other:?}"),
         }
+    }
+
+    /// The wire trace of a frame does not contain a peer's `StableTailnetID`, from `Peers` or
+    /// `PeersChanged`, while it still shows the self node's (so the trace did fire).
+    #[test]
+    #[tracing_test::traced_test]
+    fn wire_trace_omits_peer_stable_tailnet_ids() {
+        for body in [
+            r#"{
+                "Node": {"ID": 1, "StableID": "nself", "StableTailnetID": "tailnet-self-sentinel"},
+                "Peers": [{"ID": 2, "StableID": "npeer", "StableTailnetID": "tailnet-peer-sentinel"}]
+            }"#,
+            r#"{
+                "Node": {"ID": 1, "StableID": "nself", "StableTailnetID": "tailnet-self-sentinel"},
+                "PeersChanged": [{"ID": 2, "StableID": "npeer", "StableTailnetID": "tailnet-peer-sentinel"}]
+            }"#,
+        ] {
+            state_update_from_frame(body.as_bytes()).expect("a decodable frame");
+        }
+        assert!(
+            logs_contain("tailnet-self-sentinel"),
+            "the wire trace fired"
+        );
+        assert!(!logs_contain("tailnet-peer-sentinel"));
     }
 
     /// The subtle fallthrough edge: an empty `"Peers": []` co-present with a delta must produce a

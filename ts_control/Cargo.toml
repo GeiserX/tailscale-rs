@@ -101,6 +101,9 @@ http-body-util.workspace = true
 # `zrip::compress` from the normal dependency above (fixed level 1, so the input bytes stay the same
 # across decoder changes).
 divan.workspace = true
+# Captures the map-poll wire trace so a test can assert what it does not log (a peer's
+# `StableTailnetID`). Already in the workspace graph (`ts_dataplane`'s tests use it).
+tracing-test.workspace = true
 
 [[bench]]
 name = "netmap_decode"

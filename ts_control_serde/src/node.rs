@@ -289,7 +289,10 @@ pub struct Node<'a> {
     ///
     /// Control only populates it on the self node (`MapResponse.Node`); it is empty for peers.
     /// Absent, `""` and `null` all read as empty, as Go's `string` field does, and the empty value
-    /// is not serialized (Go `omitzero`).
+    /// is not serialized (Go `omitzero`). Like every field of this struct, it is decoded strictly:
+    /// two inputs Go's `encoding/json` tolerates fail the whole node here, an unpaired UTF-16
+    /// surrogate escape (Go substitutes U+FFFD) and a duplicated key (Go keeps the first value when
+    /// the repeat is `null`). No Go encoder produces either.
     #[serde(
         rename = "StableTailnetID",
         default,
@@ -418,7 +421,7 @@ mod tests {
     }
 
     /// `StableTailnetID` (capability version 148) is a Go `string` with `omitzero`: absent, `""` and
-    /// `null` are the empty value, a value (escapes included) is carried verbatim, and only a
+    /// `null` are the empty value, a value (JSON escapes included) is decoded, and only a
     /// non-empty one is serialized.
     #[test]
     fn stable_tailnet_id_decodes_and_serializes_like_go() {
@@ -433,9 +436,10 @@ mod tests {
             decode(r#"{"ID": 7, "StableTailnetID": "tailnet-abcd"}"#).stable_tailnet_id,
             "tailnet-abcd"
         );
-        // An escaped string must not fail the whole node (a borrowed `&str` would).
+        // A JSON escape (here `\u0061`, "a") must not fail the whole node: serde can only borrow
+        // an unescaped string, so a `&str` field would reject this valid spelling of the same id.
         assert_eq!(
-            decode(r#"{"ID": 7, "StableTailnetID": "tailnet-abcd"}"#).stable_tailnet_id,
+            decode(r#"{"ID": 7, "StableTailnetID": "tailnet-\u0061bcd"}"#).stable_tailnet_id,
             "tailnet-abcd"
         );
 

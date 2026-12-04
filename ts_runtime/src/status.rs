@@ -498,7 +498,7 @@ mod tests {
     fn self_node_with(stable_tailnet_id: Option<&str>) -> Node {
         Node {
             stable_tailnet_id: stable_tailnet_id.map(|id| StableTailnetId(id.to_string())),
-            ..node("nself", "self", Some("example.com"), "100.101.101.101")
+            ..node("nself", "self", Some("example.com"), "192.0.2.1")
         }
     }
 
@@ -523,11 +523,14 @@ mod tests {
         );
     }
 
-    /// Go `ipn/ipnlocal/local_test.go:TestStatusStableTailnetID`: {populated, missing} ×
-    /// {with peers, without peers}, through [`Status::from_parts`], which `Runtime::status`
-    /// returns. `current_tailnet` is present in every case once there is a self node (Go: non-nil
-    /// `CurrentTailnet`), and carries the self node's id or none. The peers are decoded from
-    /// wire nodes that each carry a *different* `StableTailnetID`, which must not show up.
+    /// Go `ipn/ipnlocal/local_test.go:TestStatusStableTailnetID`, the `populated` and `missing`
+    /// cases, through [`Status::from_parts`], which `Runtime::status` returns. `current_tailnet` is
+    /// present once there is a self node (Go: non-nil `CurrentTailnet`), and carries the self
+    /// node's id or none. Go's `without_peers` subtests call `StatusWithoutPeers`
+    /// (`StatusBuilder.WantPeers = false`), which has no Rust counterpart, so that call path is
+    /// not ported; this test instead checks the builder both with peers and with an empty peer
+    /// set. The peers are decoded from wire nodes that each carry a *different* `StableTailnetID`,
+    /// which must not show up.
     #[test]
     fn status_stable_tailnet_id_matches_go() {
         let peers: Vec<StatusNode> = ["tailnet-peer-1", "tailnet-peer-2"]
@@ -536,7 +539,7 @@ mod tests {
             .map(|(i, id)| {
                 let json = format!(
                     r#"{{"ID": {}, "StableID": "npeer{i}", "Name": "peer{i}.example.com.",
-                        "Addresses": ["100.64.0.{}/32"], "StableTailnetID": "{id}"}}"#,
+                        "Addresses": ["192.0.2.{}/32"], "StableTailnetID": "{id}"}}"#,
                     i + 2,
                     i + 2,
                 );
@@ -547,7 +550,7 @@ mod tests {
 
         for (name, stable_id) in [("populated", Some("tailnet-abcd")), ("missing", None)] {
             let self_node = self_node_with(stable_id);
-            for (with, peers) in [("with_peers", peers.clone()), ("without_peers", vec![])] {
+            for (with, peers) in [("with_peers", peers.clone()), ("no_peers", vec![])] {
                 let status = Status::from_parts(Some(&self_node), peers, None, vec![]);
                 let current = status
                     .current_tailnet

@@ -179,13 +179,27 @@ pub unsafe extern "C" fn ts_current_tailnet_stable_id(
     dev: &device,
     out: *mut *mut c_char,
 ) -> ffi::c_int {
-    ffi_guard(move || match TOKIO_RUNTIME.block_on(dev.0.status()) {
+    // SAFETY: `out` is a valid writable pointer by precondition.
+    unsafe { current_tailnet_stable_id_with(out, || TOKIO_RUNTIME.block_on(dev.0.status())) }
+}
+
+/// [`ts_current_tailnet_stable_id`] around a source of the status. `*out` is `NULL` before the
+/// panic guard is entered, so every failure, a caught panic included, leaves it `NULL`.
+///
+/// # Safety
+///
+/// `out` must be a valid, writable pointer to a `char *`.
+unsafe fn current_tailnet_stable_id_with<E: core::fmt::Display>(
+    out: *mut *mut c_char,
+    status: impl FnOnce() -> Result<tailscale::Status, E>,
+) -> ffi::c_int {
+    // SAFETY: `out` is a valid writable pointer by precondition.
+    unsafe { *out = std::ptr::null_mut() };
+    ffi_guard(move || match status() {
         // SAFETY: `out` is a valid writable pointer by precondition.
         Ok(status) => unsafe { write_current_tailnet_stable_id(&status, out) },
         Err(e) => {
             tracing::error!(err = %e, "current_tailnet_stable_id");
-            // SAFETY: `out` is a valid writable pointer by precondition.
-            unsafe { *out = std::ptr::null_mut() };
             -1
         }
     })
@@ -315,5 +329,43 @@ mod tests {
         assert_eq!(stable_id(&missing), (1, None));
 
         assert_eq!(stable_id(&status(None)), (1, None));
+    }
+
+    /// Every failure of `ts_current_tailnet_stable_id` leaves `*out` `NULL`, as documented, even
+    /// when the slot held a pointer before the call: a status error, and a panic caught at the C
+    /// boundary (e.g. a nested `block_on` from a caller inside a Tokio runtime). The success path
+    /// goes through the same wrapper.
+    #[test]
+    fn current_tailnet_stable_id_writes_null_on_error_and_panic() {
+        let call = |source: Box<dyn FnOnce() -> Result<tailscale::Status, String>>| {
+            let stale: *mut c_char = std::ptr::dangling_mut();
+            let mut out = stale;
+            // SAFETY: `out` is a valid writable `char *` slot.
+            let rc = unsafe { current_tailnet_stable_id_with(&mut out, source) };
+            if out == stale {
+                return (rc, Some("<stale pointer left in *out>".to_string()));
+            }
+            let id = (!out.is_null()).then(|| {
+                // SAFETY: a non-null result came from `into_c_string` and is freed once here.
+                unsafe { CString::from_raw(out) }
+                    .into_string()
+                    .expect("UTF-8 id")
+            });
+            (rc, id)
+        };
+
+        assert_eq!(call(Box::new(|| Err("no status".to_string()))), (-1, None));
+        assert_eq!(
+            call(Box::new(|| panic!("nested block_on"))),
+            (-1, None),
+            "a caught panic"
+        );
+        let populated = status(Some(tailscale::TailnetStatus {
+            stable_id: Some(tailscale::StableTailnetId("tailnet-abcd".to_string())),
+        }));
+        assert_eq!(
+            call(Box::new(move || Ok(populated))),
+            (0, Some("tailnet-abcd".to_string()))
+        );
     }
 }
