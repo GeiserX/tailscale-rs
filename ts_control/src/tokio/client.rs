@@ -814,7 +814,43 @@ pub async fn run(
                 );
             }
         }
-        tokio::time::sleep(delay).await;
+        if wait_before_reconnect(delay, &mut command_rx, &mut carried).await {
+            // A reauth ends the wait, as Go's `Login` cancels the `mapCtx` that `mapRoutine`'s
+            // `waitRetryAfter` and backoff wait on. Rotate now; the next poll re-registers at once.
+            tracing::info!("reauth requested while waiting to reconnect; rotating node key");
+            carried.update_retry = None;
+            node_keys.rotate_node_key();
+        }
+    }
+}
+
+/// Wait `delay` before the next map-poll reconnect, reading commands meanwhile. Returns `true`
+/// when a [`Command::Reauth`] ends the wait early. Any other command is recorded into `carried`,
+/// so the next poll's post-connect update sends it, and the wait goes on.
+///
+/// Go waits on `mapCtx` here (`mapRoutine`'s `waitRetryAfter` or `bo.BackOff`, in
+/// `control/controlclient/auto.go`), and `Login` cancels it. Without this, a reauth sent during a
+/// rate-limit wait of up to five minutes waited it out, and the command channel filled up behind it.
+async fn wait_before_reconnect(
+    delay: core::time::Duration,
+    command_rx: &mut mpsc::Receiver<Command>,
+    carried: &mut CarriedNodeState,
+) -> bool {
+    let sleep = tokio::time::sleep(delay);
+    tokio::pin!(sleep);
+    loop {
+        tokio::select! {
+            () = &mut sleep => return false,
+            command = command_rx.recv() => match command {
+                Some(Command::Reauth) => return true,
+                Some(command) => record_command(&command, carried),
+                // Every sender is gone, so nothing can end the wait early.
+                None => {
+                    sleep.await;
+                    return false;
+                }
+            },
+        }
     }
 }
 
@@ -1137,6 +1173,20 @@ async fn begin_side_command(
     startup: core::pin::Pin<&mut impl core::future::Future<Output = Option<RateLimitError>>>,
     startup_sent: &mut bool,
 ) -> Option<RateLimitError> {
+    if matches!(command, Command::Reauth) {
+        return None;
+    }
+    record_command(command, carried);
+    if *startup_sent {
+        return None;
+    }
+    let rate_limited = startup.await;
+    *startup_sent = true;
+    rate_limited
+}
+
+/// Record the state a side command carries into `carried`. A [`Command::Reauth`] carries none.
+fn record_command(command: &Command, carried: &mut CarriedNodeState) {
     match command {
         Command::SetDerpHomeRegion { id, latencies } => {
             carried.preferred_derp = Some(*id);
@@ -1153,14 +1203,8 @@ async fn begin_side_command(
         } => carried.set_endpoints(endpoints.clone(), *stun, *port_map),
         Command::SetRoutableIPs { routes } => carried.routes = Some(routes.clone()),
         Command::SetHostname { hostname } => carried.hostname = Some(hostname.clone()),
-        Command::Reauth => return None,
+        Command::Reauth => {}
     }
-    if *startup_sent {
-        return None;
-    }
-    let rate_limited = startup.await;
-    *startup_sent = true;
-    rate_limited
 }
 
 fn netmap_stream(
@@ -3022,6 +3066,51 @@ mod tests {
             update = next_update(&mut received) => update.1,
         };
         assert_eq!(sent_at - start, core::time::Duration::from_secs(10));
+    }
+
+    /// A reauth ends the wait before a map-poll reconnect (up to five minutes after a rate limit),
+    /// as Go's `Login` cancels the `mapCtx` that `mapRoutine` waits on (`auto.go`). Another command
+    /// sent during the wait is recorded for the next poll, and the wait goes on.
+    #[tokio::test(start_paused = true)]
+    async fn reauth_ends_the_reconnect_wait() {
+        use core::time::Duration;
+
+        let (command_tx, mut command_rx) = mpsc::channel(4);
+        let mut carried = CarriedNodeState::default();
+        let start = tokio::time::Instant::now();
+        let commands = async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            command_tx
+                .send(Command::SetHostname {
+                    hostname: "renamed".to_owned(),
+                })
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            command_tx.send(Command::Reauth).await.unwrap();
+            core::future::pending::<()>().await;
+        };
+        let reauth = tokio::select! {
+            reauth = wait_before_reconnect(crate::MAX_RETRY_WINDOW, &mut command_rx, &mut carried) =>
+                reauth,
+            () = commands => unreachable!(),
+        };
+        assert!(reauth, "the reauth ended the wait");
+        assert_eq!(start.elapsed(), Duration::from_secs(10));
+        assert_eq!(carried.hostname.as_deref(), Some("renamed"));
+
+        // Without a command the wait lasts its delay, and so it does once every sender is gone.
+        let start = tokio::time::Instant::now();
+        assert!(
+            !wait_before_reconnect(Duration::from_secs(30), &mut command_rx, &mut carried).await
+        );
+        assert_eq!(start.elapsed(), Duration::from_secs(30));
+        drop(command_tx);
+        let start = tokio::time::Instant::now();
+        assert!(
+            !wait_before_reconnect(Duration::from_secs(30), &mut command_rx, &mut carried).await
+        );
+        assert_eq!(start.elapsed(), Duration::from_secs(30));
     }
 
     /// The register request `register()` sends carries the carried runtime routes and hostname in
