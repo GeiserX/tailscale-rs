@@ -31,6 +31,9 @@ impl HardwareAttestationPublic {
     pub const PREFIX: &'static str = "hwattestpub:";
 
     /// A key from the 65 bytes of an uncompressed P-256 point (`0x04 || X || Y`).
+    ///
+    /// This checks nothing: not the `0x04` tag, and not that the point lies on P-256. It is not
+    /// validation, so code that verifies attestations must not rely on it.
     pub const fn from_uncompressed(point: [u8; Self::LEN]) -> Self {
         Self(point)
     }
