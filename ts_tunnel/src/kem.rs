@@ -68,12 +68,42 @@ fn wiped_secret(ss: &mut [u8]) -> Zeroizing<[u8; 32]> {
     let mut out = Zeroizing::new([0; 32]);
     out.copy_from_slice(ss);
     ss.zeroize();
+    #[cfg(test)]
+    tests::WIPES.with(|n| n.set(n.get() + 1));
     out
 }
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
+
+    thread_local! {
+        /// How many shared secrets this thread has passed through [`wiped_secret`].
+        pub(super) static WIPES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Run `f` and return how many secrets it wiped on this thread.
+    fn wipes_during<T>(f: impl FnOnce() -> T) -> (T, usize) {
+        let before = WIPES.with(Cell::get);
+        let out = f();
+        (out, WIPES.with(Cell::get) - before)
+    }
+
+    /// Both production paths hand their raw shared secret to [`wiped_secret`], exactly once each.
+    /// Converting the `SharedKey` directly would skip the wipe and still agree on the secret, so
+    /// [`encapsulated_secret_decapsulates_to_the_same_value`] alone cannot catch that.
+    #[test]
+    fn encapsulate_and_decapsulate_each_wipe_their_raw_secret() {
+        let dk = DecapKey::generate();
+        let ek = EncapKey::new(&dk.ek_bytes()).expect("a generated key is valid");
+        let ((ct, ss), wiped) = wipes_during(|| ek.encapsulate());
+        assert_eq!(wiped, 1, "encapsulate must wipe its raw secret");
+        let (dss, wiped) = wipes_during(|| dk.decapsulate(&ct));
+        assert_eq!(wiped, 1, "decapsulate must wipe its raw secret");
+        assert_eq!(*dss, *ss);
+    }
 
     /// Both sides of the exchange end up with the same, non-zero secret: the copy into the
     /// `Zeroizing` buffer happens before the source is wiped.
