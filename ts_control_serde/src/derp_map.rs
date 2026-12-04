@@ -339,7 +339,12 @@ pub struct DerpMap<'a> {
     /// The set of geographic regions running DERP node(s), keyed by [`RegionId`]. Note that the
     /// keys may not be contiguous; do not attempt to iterate over this field's keys using integer
     /// ranges.
-    #[serde(borrow)]
+    ///
+    /// A region whose value is `null` is dropped, as Go does (`control/controlclient/map.go:392-399`:
+    /// "Guard against the control server accidentally sending a nil region definition, which at
+    /// least Headscale was observed to send").
+    #[serde_with(skip_apply)]
+    #[serde(default, borrow, deserialize_with = "crate::util::null_values_dropped")]
     pub regions: BTreeMap<RegionId, Region<'a>>,
     /// If `true`, indicates this Tailscale node should not use Tailscale's DERP servers, and only
     /// use those specified in [`DerpMap::regions`].
@@ -396,5 +401,26 @@ mod test {
         )
         .expect("Region with null Nodes must decode");
         assert!(region.nodes.is_empty());
+    }
+
+    /// Go drops a `nil` region definition before using the DERP map (`map.go:392-399`), so a
+    /// `null` region is dropped here rather than failing the map, and a `null` or absent
+    /// `Regions` is empty.
+    #[test]
+    fn null_regions_are_dropped_like_go() {
+        let map: DerpMap = serde_json::from_str(
+            r#"{"Regions": {"1": null, "2": {"RegionID": 2, "RegionCode": "two",
+                "RegionName": "Two", "Nodes": []}}}"#,
+        )
+        .expect("a null region must not fail the map");
+        assert_eq!(map.regions.len(), 1);
+        assert!(map.regions.values().all(|r| r.code == "two"));
+
+        let all_null: DerpMap = serde_json::from_str(r#"{"Regions": {"1": null}}"#).unwrap();
+        assert!(all_null.regions.is_empty());
+        let null: DerpMap = serde_json::from_str(r#"{"Regions": null}"#).unwrap();
+        assert!(null.regions.is_empty());
+        let absent: DerpMap = serde_json::from_str("{}").unwrap();
+        assert!(absent.regions.is_empty());
     }
 }

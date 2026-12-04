@@ -366,8 +366,9 @@ pub struct MapResponse<'a> {
     /// - "foo@gmail.com" (for siloed users on shared email providers)
     ///
     /// Do not depend on the exact format of this field; more forms will be added in the future. If
-    /// empty, the value is unchanged.
-    #[serde(borrow)]
+    /// empty, the value is unchanged. A `null` reads as empty, as Go's `encoding/json` leaves a
+    /// string at its zero value for `null`.
+    #[serde(borrow, deserialize_with = "crate::util::null_to_default")]
     pub domain: Cow<'a, str>,
 
     /// Indicates whether this node's tailnet has requested that info about services be included in
@@ -987,5 +988,17 @@ mod test {
                 "Cap {v} must be applied"
             );
         }
+    }
+
+    /// Go's `encoding/json` leaves a string at its zero value for `null`, and an empty `Domain`
+    /// means "unchanged"; a `null` must not fail the whole response.
+    #[test]
+    fn null_domain_reads_as_empty_like_go() {
+        let resp: MapResponse = serde_json::from_str(r#"{"Domain": null, "PeersRemoved": [2]}"#)
+            .expect("a null Domain must not fail the response");
+        assert_eq!(resp.domain, "");
+        assert_eq!(resp.peers_removed, Some(alloc::vec![2]));
+        let set: MapResponse = serde_json::from_str(r#"{"Domain": "example.com"}"#).unwrap();
+        assert_eq!(set.domain, "example.com");
     }
 }

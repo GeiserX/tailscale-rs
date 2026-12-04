@@ -103,7 +103,7 @@ struct SelfNode {
 /// | `PeerSeenChange`, `OnlineChange` | no change | no change | sets `LastSeen` (now, or none) / `Online` on known peers |
 /// | `PeersChangedPatch` | no change | no change | patches known peers ([`PeerChange::apply_to`](crate::PeerChange::apply_to)'s rules) |
 /// | `UserProfiles` | no change | no change | upserts by id; only the profiles of the netmap's users are emitted |
-/// | `DERPMap` | no change | — | replaces it, except that a `null` `Regions` keeps the old regions and `OmitDefaultRegions`, and a `null` `HomeParams` (or its `RegionScore`) keeps the old one |
+/// | `DERPMap` | no change | — | replaces it, except that a `null` `Regions` keeps the old regions and `omitDefaultRegions`, and a `null` `HomeParams` (or its `RegionScore`) keeps the old one; a `null` region is dropped |
 /// | `PacketFilter` | no change | `base` = no rules | `base` = these rules |
 /// | `PacketFilters` | no change | no change | `"*": null` clears; `name: null` removes; `name: rules` sets |
 /// | `DNSConfig`, `SSHPolicy`, `TKAInfo` | no change | replaces | replaces |
@@ -123,8 +123,10 @@ struct SelfNode {
 /// this one does not send is gone. In particular a session whose opening netmap has **no peers**
 /// leaves the netmap with no peers, which a frame alone cannot say (`Peers: []` is not a full set).
 /// The caller marks each new poll with [`begin_stream`](Self::begin_stream), and the first frame of the
-/// poll starts the aggregate afresh unless it resumes the session the aggregate already holds (it
-/// carries the same `MapSessionHandle` this client asked to resume).
+/// poll starts the aggregate afresh unless control resumed the session the aggregate holds: the
+/// frame carries the `MapSessionHandle` the poll asked to resume, and that is the aggregate's
+/// session. A fresh session without a handle leaves the aggregate holding no session, so a later
+/// poll cannot resume an older one onto it.
 ///
 /// # The self node
 ///
@@ -137,10 +139,12 @@ struct SelfNode {
 /// before it is folded in, so no aggregate, and no frame made from one, holds it.
 #[derive(Debug, Clone)]
 pub struct NetmapAggregate {
-    /// The map session the aggregate holds, when control named one.
+    /// The map session the aggregate holds, when control named one with a handle this client
+    /// would offer back.
     session: Option<String>,
-    /// The next frame is the first of a poll ([`begin_stream`](Self::begin_stream)).
-    stream_start: bool,
+    /// The next frame is the first of a poll ([`begin_stream`](Self::begin_stream)): `Some` with
+    /// the handle the poll asked to resume (empty for none).
+    stream_start: Option<String>,
     /// The next non-keep-alive frame starts a new session.
     reset_pending: bool,
 
@@ -225,7 +229,7 @@ impl NetmapAggregate {
     pub fn new() -> Self {
         Self {
             session: None,
-            stream_start: true,
+            stream_start: Some(String::new()),
             reset_pending: true,
             node: None,
             peers: BTreeMap::new(),
@@ -257,10 +261,12 @@ impl NetmapAggregate {
         Ok(aggregate)
     }
 
-    /// Mark the start of a new map poll. Its first frame starts the aggregate afresh, unless it
-    /// carries the `MapSessionHandle` of the session the aggregate holds (control resumed it).
-    pub fn begin_stream(&mut self) {
-        self.stream_start = true;
+    /// Mark the start of a new map poll that asked to resume the session `requested` (the
+    /// `MapRequest.MapSessionHandle` it sent; empty for none). The poll's first frame starts the
+    /// aggregate afresh unless control resumed: the frame carries `requested`, and `requested` is
+    /// the session the aggregate holds.
+    pub fn begin_stream(&mut self, requested: &str) {
+        self.stream_start = Some(requested.to_string());
     }
 
     /// Forget everything (Go `Cache.Clear`).
@@ -298,18 +304,24 @@ impl NetmapAggregate {
         // not, since that is the one control puts the session handle on.
         let mut session = self.session.clone();
         let mut reset = self.reset_pending;
-        if self.stream_start {
+        if let Some(requested) = &self.stream_start {
             let handle = typed.map_session_handle;
-            let resumed = !handle.is_empty() && session.as_deref() == Some(handle);
-            reset = !resumed;
-            if !handle.is_empty() {
-                session = Some(handle.to_string());
+            let resumed =
+                !handle.is_empty() && handle == requested && session.as_deref() == Some(handle);
+            // A reset still pending from an earlier poll that saw only keep-alives stays pending:
+            // the aggregate never received that session's netmap, so it has nothing to resume.
+            reset = self.reset_pending || !resumed;
+            if !resumed {
+                // A fresh session: it is named by its own handle, or by none. A handle this client
+                // would not offer back can never be resumed, so it is not kept either.
+                session =
+                    super::client::is_valid_session_handle(handle).then(|| handle.to_string());
             }
         }
 
         if typed.keep_alive.unwrap_or(false) {
             self.session = session;
-            self.stream_start = false;
+            self.stream_start = None;
             self.reset_pending = reset;
             return Ok(FoldOutcome::KeepAlive);
         }
@@ -322,7 +334,7 @@ impl NetmapAggregate {
         let mut next = if reset { Self::new() } else { self.clone() };
         next.fold(&typed, &raw, now)?;
         next.session = session;
-        next.stream_start = false;
+        next.stream_start = None;
         next.reset_pending = false;
         *self = next;
 
@@ -676,7 +688,7 @@ fn set_members(
 }
 
 /// Go's DERP-map fold (`map.go:389-445`): drop `null` regions; a `null` `Regions` keeps the old
-/// regions and `OmitDefaultRegions`; a `null` `HomeParams` keeps the old one, and a `null`
+/// regions and `omitDefaultRegions`; a `null` `HomeParams` keeps the old one, and a `null`
 /// `RegionScore` inside a new one keeps the old score.
 fn merge_derp_map(
     old: Option<&RawValue>,
@@ -703,8 +715,8 @@ fn merge_derp_map(
                 present(&old_members, "Regions").map(ToOwned::to_owned),
             ));
             updates.push((
-                "OmitDefaultRegions",
-                member(&old_members, "OmitDefaultRegions").map(ToOwned::to_owned),
+                "omitDefaultRegions",
+                member(&old_members, "omitDefaultRegions").map(ToOwned::to_owned),
             ));
         }
         match present(&new_members, "HomeParams") {
@@ -759,14 +771,16 @@ pub(super) mod tests {
 
     /// Go's `testNode1`, owned by user 12345 so the netmap carries that profile.
     const TEST_NODE_1: &str = r#"{"ID": 99001, "StableID": "n99001FAKE", "Name": "test1.example.com.",
-        "User": 12345, "Addresses": ["100.64.0.11/32"]}"#;
+        "User": 12345, "Addresses": ["192.0.2.11/32"]}"#;
     /// Go's `testNode2`, owned by user 67890.
     const TEST_NODE_2: &str = r#"{"ID": 99002, "StableID": "n99002FAKE", "Name": "test2.example.com.",
-        "User": 67890, "Addresses": ["100.64.0.12/32"]}"#;
+        "User": 67890, "Addresses": ["192.0.2.12/32"]}"#;
 
-    /// The top-level members a full aggregate emits: Go's `checkFieldCoverage` list. The fixture
-    /// must make every one of them non-empty, so a member added to the aggregate without a test
-    /// value fails [`round_trip_matches_go`].
+    /// The top-level members a full aggregate emits, in order. Go's `checkFieldCoverage` walks
+    /// `NetworkMap` by reflection; this is a hand-kept list instead: [`round_trip_matches_go`]
+    /// requires the fixture to make every one of them non-empty and the emitted frame to carry
+    /// exactly these, so a new member that `to_frame` emits fails until the fixture covers it. (A
+    /// field added to the aggregate but never emitted is not caught.)
     const CACHED_MEMBERS: &[&str] = &[
         "Node",
         "DERPMap",
@@ -793,7 +807,7 @@ pub(super) mod tests {
                 "PingRequest": {{"URL": "https://control.example/ping/abc", "URLIsNoise": false, "Types": "disco"}},
                 "Node": {{
                     "ID": 12345, "StableID": "n12345FAKE", "User": 30337, "Name": "test.example.com.",
-                    "Key": "{NODE_KEY}", "Addresses": ["100.64.0.1/32"],
+                    "Key": "{NODE_KEY}", "Addresses": ["192.0.2.1/32"],
                     "Capabilities": ["cap1"], "CapMap": {{"cap2": null}}
                 }},
                 "Peers": [{TEST_NODE_1}, {TEST_NODE_2}],
@@ -803,14 +817,20 @@ pub(super) mod tests {
                 ],
                 "DERPMap": {{
                     "HomeParams": {{"RegionScore": {{"10": 0.31, "20": 0.141, "30": 0.592}}}},
-                    "OmitDefaultRegions": true,
+                    "omitDefaultRegions": true,
                     "Regions": {{"10": {{"RegionID": 10, "RegionCode": "tst", "RegionName": "Test", "Nodes": []}}}}
                 }},
                 "DNSConfig": {{"Domains": ["example1.com", "example2.ac.uk"]}},
                 "PacketFilter": [{{
-                    "SrcIPs": ["192.168.0.0/16"],
+                    "SrcIPs": ["198.51.100.0/24"],
                     "DstPorts": [{{"IP": "*", "Ports": {{"First": 2000, "Last": 9999}}}}],
                     "IPProto": [1, 6, 17]
+                }}, {{
+                    "SrcIPs": ["198.51.100.0/24"],
+                    "CapGrant": [{{
+                        "Dsts": ["203.0.113.0/24"],
+                        "CapMap": {{"tailscale.com/testcap": ["apple", "pear"]}}
+                    }}]
                 }}],
                 "SSHPolicy": {{"rules": [{{
                     "principals": [{{"any": true}}],
@@ -939,6 +959,10 @@ pub(super) mod tests {
         ] {
             assert_eq!(got, want, "{what} differs after the round trip");
         }
+        assert!(
+            want.cap_grants.as_ref().is_some_and(|g| !g.is_empty()),
+            "the fixture carries a cap grant, as Go's does"
+        );
         let (want_base, want_named) = want.packetfilter.unwrap();
         let (got_base, got_named) = got.packetfilter.unwrap();
         assert!(want_named.is_empty() && got_base.is_none());
@@ -1002,7 +1026,7 @@ pub(super) mod tests {
 
         let new_self = format!(
             r#"{{"ID": 23456, "StableID": "n23456FAKE", "User": 8675309, "Name": "alt.example.com.",
-                "Key": "{NODE_KEY}", "HomeDERP": 6174, "Addresses": ["100.64.0.1/32"],
+                "Key": "{NODE_KEY}", "HomeDERP": 6174, "Addresses": ["192.0.2.1/32"],
                 "Capabilities": ["cap1", "cap3"]}}"#
         );
         let update = format!(
@@ -1043,9 +1067,9 @@ pub(super) mod tests {
     #[test]
     fn update_peers_matches_go() {
         let mod_node_1 = r#"{"ID": 99001, "StableID": "n99001FAKE", "Name": "test1altered.example.com.",
-            "User": 12345, "Addresses": ["100.64.0.11/32"]}"#;
+            "User": 12345, "Addresses": ["192.0.2.11/32"]}"#;
         let new_node_3 = r#"{"ID": 99003, "StableID": "n99003FAKE", "Name": "test3.example.com.",
-            "Addresses": ["100.64.0.13/32"]}"#;
+            "Addresses": ["192.0.2.13/32"]}"#;
         let delta =
             format!(r#"{{"PeersChanged": [{mod_node_1}, {new_node_3}], "PeersRemoved": [99002]}}"#);
 
@@ -1084,7 +1108,7 @@ pub(super) mod tests {
     fn partial_self_only_matches_go() {
         let self_only = format!(
             r#"{{"Node": {{"ID": 24680, "StableID": "u24680FAKE", "User": 6174,
-                "Name": "test.example.com.", "Key": "{NODE_KEY}", "Addresses": ["100.64.0.1/32"]}}}}"#
+                "Name": "test.example.com.", "Key": "{NODE_KEY}", "Addresses": ["192.0.2.1/32"]}}}}"#
         );
         let loaded = NetmapAggregate::from_frame(self_only.as_bytes(), t0()).expect("loads");
         let frame = frame_of(&loaded);
@@ -1106,7 +1130,7 @@ pub(super) mod tests {
         // Nothing of the old netmap survives into the next one.
         aggregate
             .apply(
-                br#"{"Node": {"ID": 1, "Addresses": ["100.64.0.1/32"]}}"#,
+                br#"{"Node": {"ID": 1, "Addresses": ["192.0.2.1/32"]}}"#,
                 t0(),
             )
             .unwrap();
@@ -1152,7 +1176,7 @@ pub(super) mod tests {
 
     /// A base peer carrying every field a patch can change.
     const PATCH_BASE: &str = r#"{"ID": 7, "StableID": "n7", "Name": "seven.example.com.",
-        "Addresses": ["100.64.0.7/32"],
+        "Addresses": ["192.0.2.7/32"],
         "Key": "nodekey:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         "KeySignature": "AQID",
         "DiscoKey": "discokey:2222222222222222222222222222222222222222222222222222222222222222",
@@ -1199,7 +1223,7 @@ pub(super) mod tests {
             ),
         ];
         let start = format!(
-            r#"{{"Node": {{"ID": 1, "Addresses": ["100.64.0.1/32"]}}, "Peers": [{PATCH_BASE}]}}"#
+            r#"{{"Node": {{"ID": 1, "Addresses": ["192.0.2.1/32"]}}, "Peers": [{PATCH_BASE}]}}"#
         );
         let base = nodes(&[PATCH_BASE]).remove(0);
         for (fields, changes) in cases {
@@ -1244,7 +1268,7 @@ pub(super) mod tests {
             r#"{"Peers": [], "PeersChanged": [], "PeersRemoved": [], "PeersChangedPatch": [],
                 "UserProfiles": [], "DisplayMessages": {}, "PacketFilters": {}}"#,
             // A keep-alive changes nothing, whatever else it carries.
-            r#"{"KeepAlive": true, "Peers": [{"ID": 3, "Addresses": ["100.64.0.3/32"]}], "DNSConfig": {}}"#,
+            r#"{"KeepAlive": true, "Peers": [{"ID": 3, "Addresses": ["192.0.2.3/32"]}], "DNSConfig": {}}"#,
         ] {
             let after = frame_of(&aggregate(&[&test_map(), frame]));
             assert_eq!(
@@ -1318,7 +1342,7 @@ pub(super) mod tests {
         assert_eq!(filters(&[&both]), ["*"]);
 
         // A netmap that never stated a filter emits none.
-        let no_filter = r#"{"Node": {"ID": 1, "Addresses": ["100.64.0.1/32"]}}"#;
+        let no_filter = r#"{"Node": {"ID": 1, "Addresses": ["192.0.2.1/32"]}}"#;
         let frame = frame_of(&aggregate(&[no_filter]));
         assert_eq!(value(&frame, "PacketFilters"), serde_json::Value::Null);
     }
@@ -1344,7 +1368,7 @@ pub(super) mod tests {
         assert!(ids(r#"{"DisplayMessages": {"*": null}}"#).is_empty());
     }
 
-    /// Go's DERP-map fold: a `null` `Regions` keeps the old regions and `OmitDefaultRegions`, a
+    /// Go's DERP-map fold: a `null` `Regions` keeps the old regions and `omitDefaultRegions`, a
     /// `null` `HomeParams` keeps the old one and a `null` `RegionScore` keeps the old score, while
     /// an empty `Regions` replaces them.
     #[test]
@@ -1355,7 +1379,7 @@ pub(super) mod tests {
 
         let kept = derp(r#"{"DERPMap": {"HomeParams": {"RegionScore": {"10": 1.5}}}}"#);
         assert_eq!(kept["Regions"], old_regions);
-        assert_eq!(kept["OmitDefaultRegions"], serde_json::json!(true));
+        assert_eq!(kept["omitDefaultRegions"], serde_json::json!(true));
         assert_eq!(
             kept["HomeParams"]["RegionScore"],
             serde_json::json!({"10": 1.5})
@@ -1374,9 +1398,9 @@ pub(super) mod tests {
         assert_eq!(replaced["Regions"].as_object().unwrap().len(), 1);
         assert_eq!(replaced["Regions"]["20"]["RegionCode"], "two");
         assert_eq!(
-            replaced["OmitDefaultRegions"],
+            replaced["omitDefaultRegions"],
             serde_json::Value::Null,
-            "new regions bring their own OmitDefaultRegions"
+            "new regions bring their own omitDefaultRegions"
         );
         assert_eq!(replaced["HomeParams"]["RegionScore"], old_score);
 
@@ -1389,10 +1413,10 @@ pub(super) mod tests {
     /// resumed session continues it.
     #[test]
     fn a_new_session_replaces_the_netmap_even_without_peers() {
-        let opening = r#"{"MapSessionHandle": "sess-2", "Node": {"ID": 12345, "Addresses": ["100.64.0.1/32"]},
+        let opening = r#"{"MapSessionHandle": "sess-2", "Node": {"ID": 12345, "Addresses": ["192.0.2.1/32"]},
             "DERPMap": {"Regions": {}}}"#;
         let mut aggregate = aggregate(&[&test_map()]);
-        aggregate.begin_stream();
+        aggregate.begin_stream("sess-1");
         assert_eq!(
             aggregate.apply(opening.as_bytes(), t0()),
             Ok(FoldOutcome::NewSession)
@@ -1406,8 +1430,8 @@ pub(super) mod tests {
 
         // A control plane without session handles (Headscale): every poll is a new session.
         let mut aggregate = self::aggregate(&[&test_map()]);
-        aggregate.begin_stream();
-        let no_handle = r#"{"Node": {"ID": 12345, "Addresses": ["100.64.0.1/32"]}}"#;
+        aggregate.begin_stream("");
+        let no_handle = r#"{"Node": {"ID": 12345, "Addresses": ["192.0.2.1/32"]}}"#;
         assert_eq!(
             aggregate.apply(no_handle.as_bytes(), t0()),
             Ok(FoldOutcome::NewSession)
@@ -1436,7 +1460,7 @@ pub(super) mod tests {
             ][..],
         ] {
             let mut aggregate = aggregate(&[&test_map()]);
-            aggregate.begin_stream();
+            aggregate.begin_stream("sess-1");
             for frame in frames {
                 aggregate.apply(frame.as_bytes(), t0()).unwrap();
             }
@@ -1447,10 +1471,84 @@ pub(super) mod tests {
         // A first frame without the self node that is not a resumption is refused, and the old
         // netmap stays.
         let mut aggregate = aggregate(&[&test_map()]);
-        aggregate.begin_stream();
+        aggregate.begin_stream("sess-1");
         assert_eq!(
             aggregate.apply(
                 br#"{"MapSessionHandle": "sess-9", "PeersRemoved": [99002]}"#,
+                t0()
+            ),
+            Err(NetmapAggregateError::NoSelfNode)
+        );
+        assert_eq!(aggregate.peer_ids().count(), 2);
+
+        // A frame carrying the held session's handle is not a resumption unless the poll asked
+        // for it.
+        let mut aggregate = self::aggregate(&[&test_map()]);
+        aggregate.begin_stream("");
+        let same_handle_with_node = r#"{"MapSessionHandle": "sess-1", "Node": {"ID": 12345, "Addresses": ["192.0.2.1/32"]}}"#;
+        assert_eq!(
+            aggregate.apply(same_handle_with_node.as_bytes(), t0()),
+            Ok(FoldOutcome::NewSession)
+        );
+        assert_eq!(aggregate.peer_ids().count(), 0);
+    }
+
+    /// A fresh session without a handle retires the held one, so a later poll that offers the old
+    /// handle cannot fold that session's deltas onto the new netmap; and a handle this client
+    /// would never offer back (over 256 bytes, or not `ascii_graphic`) is never resumed.
+    #[test]
+    fn a_retired_or_invalid_session_is_never_resumed() {
+        let mut aggregate = aggregate(&[&test_map()]);
+        aggregate.begin_stream("sess-1");
+        aggregate
+            .apply(
+                format!(r#"{{"Node": {{"ID": 12345, "Addresses": ["192.0.2.1/32"]}}, "Peers": [{TEST_NODE_2}]}}"#)
+                    .as_bytes(),
+                t0(),
+            )
+            .unwrap();
+        assert_eq!(
+            aggregate.session, None,
+            "the handleless session retires sess-1"
+        );
+        aggregate.begin_stream("sess-1");
+        assert_eq!(
+            aggregate.apply(
+                br#"{"MapSessionHandle": "sess-1", "PeersRemoved": [99002]}"#,
+                t0()
+            ),
+            Err(NetmapAggregateError::NoSelfNode),
+            "a delta of the retired session must not land on the new netmap"
+        );
+        assert_eq!(aggregate.peer_ids().collect::<Vec<_>>(), [99002]);
+
+        for bad in [
+            "x".repeat(257),
+            "sess 1".to_string(),
+            "sess\u{7f}".to_string(),
+        ] {
+            let mut aggregate = NetmapAggregate::new();
+            let opening = format!(
+                r#"{{"MapSessionHandle": "{bad}", "Node": {{"ID": 1, "Addresses": ["192.0.2.1/32"]}}}}"#
+            );
+            aggregate.apply(opening.as_bytes(), t0()).unwrap();
+            assert_eq!(aggregate.session, None, "{bad:?} is not kept");
+        }
+
+        // A poll that saw only a keep-alive of a new session leaves its reset pending, so resuming
+        // that session later still starts afresh.
+        let mut aggregate = self::aggregate(&[&test_map()]);
+        aggregate.begin_stream("sess-1");
+        aggregate
+            .apply(
+                br#"{"MapSessionHandle": "sess-2", "KeepAlive": true}"#,
+                t0(),
+            )
+            .unwrap();
+        aggregate.begin_stream("sess-2");
+        assert_eq!(
+            aggregate.apply(
+                br#"{"MapSessionHandle": "sess-2", "PeersRemoved": [99002]}"#,
                 t0()
             ),
             Err(NetmapAggregateError::NoSelfNode)
@@ -1484,7 +1582,7 @@ pub(super) mod tests {
 
         aggregate
             .apply(
-                br#"{"PeersChanged": [{"ID": 99004, "Sharer": 555, "Addresses": ["100.64.0.14/32"]}],
+                br#"{"PeersChanged": [{"ID": 99004, "Sharer": 555, "Addresses": ["192.0.2.14/32"]}],
                     "PeersRemoved": [99002]}"#,
                 t0(),
             )
@@ -1498,7 +1596,7 @@ pub(super) mod tests {
     fn the_aggregate_never_holds_the_log_upload_token() {
         let node = |token: &str| {
             format!(
-                r#"{{"ID": 1, "Addresses": ["100.64.0.1/32"], "Capabilities": ["log-upload-auth"],
+                r#"{{"ID": 1, "Addresses": ["192.0.2.1/32"], "Capabilities": ["log-upload-auth"],
                     "CapMap": {{"log-upload-auth": ["\"{token}\""], "cap2": null}}}}"#
             )
         };
@@ -1533,5 +1631,632 @@ pub(super) mod tests {
             assert!(!err.to_string().contains("secret-value"));
             assert_eq!(frame_of(&aggregate), before);
         }
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Go `control/controlclient/map_test.go` (v1.106.0), case for case where it tests a fold rule.
+    // Go's map session needs no self node; every port here starts from `SELF` because the aggregate
+    // does.
+
+    /// A minimal self node, for the `map_test.go` ports.
+    const SELF: &str = r#"{"Node": {"ID": 1, "Addresses": ["192.0.2.1/32"]}}"#;
+
+    /// Go's `n(id, name, mods...)`: a peer with `extra` JSON members.
+    fn n(id: i64, name: &str, extra: &str) -> String {
+        format!(r#"{{"ID": {id}, "Name": "{name}"{extra}}}"#)
+    }
+
+    /// `nodekey:`/`discokey:` of 31 zero bytes and `'A'` (Go `append(make([]byte, 31), 'A')`).
+    fn key_a(prefix: &str) -> String {
+        format!("{prefix}:{}41", "00".repeat(31))
+    }
+
+    /// Go `TestUpdatePeersStateFromResponse`, every case; the resulting peers are compared as the
+    /// runtime decodes them. Go's `updateStats` counters have no counterpart here. Go's `1.2.3.4`
+    /// endpoints are `192.0.2.4` here.
+    #[test]
+    fn update_peers_state_from_response_matches_go() {
+        let at = |secs: i64| DateTime::from_timestamp(secs, 0).unwrap();
+        let derp = |r: u16| format!(r#", "HomeDERP": {r}"#);
+        let ep = |e: &str| format!(r#", "Endpoints": ["{e}"]"#);
+        /// Name, the peers before, the response, the clock (`None`: [`t0`]), the peers after.
+        type Case<'a> = (
+            &'a str,
+            Vec<String>,
+            String,
+            Option<DateTime<Utc>>,
+            Vec<String>,
+        );
+        let cases: Vec<Case<'_>> = vec![
+            (
+                "full_peers",
+                vec![],
+                format!(r#"{{"Peers": [{}, {}]}}"#, n(1, "foo", ""), n(2, "bar", "")),
+                None,
+                vec![n(1, "foo", ""), n(2, "bar", "")],
+            ),
+            (
+                "full_peers_ignores_deltas",
+                vec![],
+                format!(
+                    r#"{{"Peers": [{}, {}], "PeersRemoved": [2]}}"#,
+                    n(1, "foo", ""),
+                    n(2, "bar", "")
+                ),
+                None,
+                vec![n(1, "foo", ""), n(2, "bar", "")],
+            ),
+            (
+                "add_and_update",
+                vec![n(1, "foo", ""), n(2, "bar", "")],
+                format!(
+                    r#"{{"PeersChanged": [{}, {}, {}]}}"#,
+                    n(0, "zero", ""),
+                    n(2, "bar2", ""),
+                    n(3, "three", "")
+                ),
+                None,
+                vec![
+                    n(0, "zero", ""),
+                    n(1, "foo", ""),
+                    n(2, "bar2", ""),
+                    n(3, "three", ""),
+                ],
+            ),
+            (
+                "remove",
+                vec![n(1, "foo", ""), n(2, "bar", "")],
+                r#"{"PeersRemoved": [1, 3, 4]}"#.to_string(),
+                None,
+                vec![n(2, "bar", "")],
+            ),
+            (
+                "add_and_remove",
+                vec![n(1, "foo", ""), n(2, "bar", "")],
+                format!(r#"{{"PeersChanged": [{}], "PeersRemoved": [2]}}"#, n(1, "foo2", "")),
+                None,
+                vec![n(1, "foo2", "")],
+            ),
+            (
+                "unchanged",
+                vec![n(1, "foo", ""), n(2, "bar", "")],
+                "{}".to_string(),
+                None,
+                vec![n(1, "foo", ""), n(2, "bar", "")],
+            ),
+            (
+                "online_change",
+                vec![n(1, "foo", ""), n(2, "bar", "")],
+                r#"{"OnlineChange": {"1": true, "404": true}}"#.to_string(),
+                None,
+                vec![n(1, "foo", r#", "Online": true"#), n(2, "bar", "")],
+            ),
+            (
+                "online_change_offline",
+                vec![n(1, "foo", ""), n(2, "bar", "")],
+                r#"{"OnlineChange": {"1": false, "2": true}}"#.to_string(),
+                None,
+                vec![
+                    n(1, "foo", r#", "Online": false"#),
+                    n(2, "bar", r#", "Online": true"#),
+                ],
+            ),
+            (
+                "peer_seen_at",
+                vec![
+                    n(1, "foo", r#", "LastSeen": "1970-01-01T00:01:51Z""#),
+                    n(2, "bar", ""),
+                ],
+                r#"{"PeerSeenChange": {"1": false, "2": true}}"#.to_string(),
+                Some(at(123)),
+                vec![
+                    n(1, "foo", ""),
+                    n(2, "bar", r#", "LastSeen": "1970-01-01T00:02:03Z""#),
+                ],
+            ),
+            (
+                "ep_change_derp",
+                vec![n(1, "foo", &derp(3))],
+                r#"{"PeersChangedPatch": [{"NodeID": 1, "DERPRegion": 4}]}"#.to_string(),
+                None,
+                vec![n(1, "foo", &derp(4))],
+            ),
+            (
+                "ep_change_udp",
+                vec![n(1, "foo", &ep("192.0.2.4:111"))],
+                r#"{"PeersChangedPatch": [{"NodeID": 1, "Endpoints": ["192.0.2.4:56"]}]}"#
+                    .to_string(),
+                None,
+                vec![n(1, "foo", &ep("192.0.2.4:56"))],
+            ),
+            (
+                "ep_change_udp_2",
+                vec![n(1, "foo", &(derp(3) + &ep("192.0.2.4:111")))],
+                r#"{"PeersChangedPatch": [{"NodeID": 1, "Endpoints": ["192.0.2.4:56"]}]}"#
+                    .to_string(),
+                None,
+                vec![n(1, "foo", &(derp(3) + &ep("192.0.2.4:56")))],
+            ),
+            (
+                "ep_change_both",
+                vec![n(1, "foo", &(derp(3) + &ep("192.0.2.4:111")))],
+                r#"{"PeersChangedPatch": [{"NodeID": 1, "DERPRegion": 2, "Endpoints": ["192.0.2.4:56"]}]}"#
+                    .to_string(),
+                None,
+                vec![n(1, "foo", &(derp(2) + &ep("192.0.2.4:56")))],
+            ),
+            (
+                "change_key",
+                vec![n(1, "foo", "")],
+                format!(
+                    r#"{{"PeersChangedPatch": [{{"NodeID": 1, "Key": "{}"}}]}}"#,
+                    key_a("nodekey")
+                ),
+                None,
+                vec![n(1, "foo", &format!(r#", "Key": "{}""#, key_a("nodekey")))],
+            ),
+            (
+                "change_key_signature",
+                vec![n(1, "foo", "")],
+                r#"{"PeersChangedPatch": [{"NodeID": 1, "KeySignature": "AwQ="}]}"#.to_string(),
+                None,
+                vec![n(1, "foo", r#", "KeySignature": "AwQ=""#)],
+            ),
+            (
+                "change_disco_key",
+                vec![n(1, "foo", "")],
+                format!(
+                    r#"{{"PeersChangedPatch": [{{"NodeID": 1, "DiscoKey": "{}"}}]}}"#,
+                    key_a("discokey")
+                ),
+                None,
+                vec![n(1, "foo", &format!(r#", "DiscoKey": "{}""#, key_a("discokey")))],
+            ),
+            (
+                "change_online",
+                vec![n(1, "foo", "")],
+                r#"{"PeersChangedPatch": [{"NodeID": 1, "Online": true}]}"#.to_string(),
+                None,
+                vec![n(1, "foo", r#", "Online": true"#)],
+            ),
+            (
+                "change_last_seen",
+                vec![n(1, "foo", "")],
+                r#"{"PeersChangedPatch": [{"NodeID": 1, "LastSeen": "1970-01-01T00:02:03Z"}]}"#
+                    .to_string(),
+                None,
+                vec![n(1, "foo", r#", "LastSeen": "1970-01-01T00:02:03Z""#)],
+            ),
+            (
+                "change_key_expiry",
+                vec![n(1, "foo", "")],
+                r#"{"PeersChangedPatch": [{"NodeID": 1, "KeyExpiry": "1970-01-01T00:02:03Z"}]}"#
+                    .to_string(),
+                None,
+                vec![n(1, "foo", r#", "KeyExpiry": "1970-01-01T00:02:03Z""#)],
+            ),
+        ];
+        for (name, prev, response, now, want) in cases {
+            let mut aggregate = NetmapAggregate::new();
+            let opening = format!(
+                r#"{{"Node": {{"ID": 1000, "Addresses": ["192.0.2.1/32"]}}, "Peers": [{}]}}"#,
+                prev.join(", ")
+            );
+            aggregate.apply(opening.as_bytes(), t0()).unwrap();
+            aggregate
+                .apply(response.as_bytes(), now.unwrap_or_else(t0))
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let want: Vec<&str> = want.iter().map(String::as_str).collect();
+            assert_eq!(peers(&aggregate), nodes(&want), "{name}");
+        }
+    }
+
+    /// Go `TestNetmapForResponse`, every subtest: an omitted filter, DNS config, domain and self node
+    /// keep the last ones; `CollectServices` is false until set and kept when unset; and the
+    /// named-filter sequence, compared by content and in Go's sorted-by-name order.
+    #[test]
+    fn netmap_for_response_matches_go() {
+        // implicit_packetfilter (Go's `10.2.3.4` is `192.0.2.4` here)
+        let rule = r#"[{"SrcIPs": ["*"], "DstPorts": [{"IP": "192.0.2.4", "Ports": {"First": 22, "Last": 22}}]}]"#;
+        let nm1 = frame_of(&aggregate(&[&format!(
+            r#"{{"Node": {{"ID": 1}}, "PacketFilter": {rule}}}"#
+        )]));
+        let nm2 = frame_of(&aggregate(&[
+            &format!(r#"{{"Node": {{"ID": 1}}, "PacketFilter": {rule}}}"#),
+            r#"{"Node": {"ID": 1}, "PacketFilter": null}"#,
+        ]));
+        let base = |frame: &[u8]| value(frame, "PacketFilters")["base"].clone();
+        assert_eq!(
+            base(&nm1),
+            serde_json::from_str::<serde_json::Value>(rule).unwrap()
+        );
+        assert_eq!(base(&nm2), base(&nm1), "implicit_packetfilter");
+
+        // implicit_dnsconfig
+        let nm2 = frame_of(&aggregate(&[
+            r#"{"Node": {"ID": 1}, "DNSConfig": {"Domains": ["foo", "bar"]}}"#,
+            r#"{"Node": {"ID": 1}, "DNSConfig": null}"#,
+        ]));
+        assert_eq!(
+            value(&nm2, "DNSConfig"),
+            serde_json::json!({"Domains": ["foo", "bar"]}),
+            "implicit_dnsconfig"
+        );
+
+        // collect_services: unset is false, then false, true, and unset keeps true.
+        let mut aggregate = NetmapAggregate::new();
+        let mut collect = |frame: &str| {
+            aggregate.apply(frame.as_bytes(), t0()).unwrap();
+            value(&frame_of(&aggregate), "CollectServices")
+                .as_bool()
+                .unwrap_or(false)
+        };
+        assert!(!collect(r#"{"Node": {"ID": 1}}"#));
+        assert!(!collect(r#"{"Node": {"ID": 1}, "CollectServices": false}"#));
+        assert!(collect(r#"{"Node": {"ID": 1}, "CollectServices": true}"#));
+        assert!(collect(r#"{"Node": {"ID": 1}}"#), "collect_services");
+
+        // implicit_domain, and a `null` Domain (Go's zero string) alongside a real change.
+        let mut aggregate = self::aggregate(&[
+            &format!(
+                r#"{{"Node": {{"ID": 1}}, "Domain": "foo.com", "Peers": [{TEST_NODE_1}, {TEST_NODE_2}]}}"#
+            ),
+            r#"{"Node": {"ID": 1}}"#,
+        ]);
+        assert_eq!(
+            value(&frame_of(&aggregate), "Domain"),
+            "foo.com",
+            "implicit_domain"
+        );
+        aggregate
+            .apply(br#"{"Domain": null, "PeersRemoved": [99002]}"#, t0())
+            .expect("a null Domain is Go's empty string, not an error");
+        assert_eq!(value(&frame_of(&aggregate), "Domain"), "foo.com");
+        assert_eq!(aggregate.peer_ids().collect::<Vec<_>>(), [99001]);
+
+        // implicit_node
+        let nm1 = frame_of(&self::aggregate(&[r#"{"Node": {"Name": "foo"}}"#]));
+        let nm2 = frame_of(&self::aggregate(&[r#"{"Node": {"Name": "foo"}}"#, "{}"]));
+        assert_eq!(value(&nm1, "Node"), serde_json::json!({"Name": "foo"}));
+        assert_eq!(value(&nm2, "Node"), value(&nm1, "Node"), "implicit_node");
+
+        // named_packetfilter (Go's `10.0.0.1`/`10.0.0.2` are `192.0.2.1`/`192.0.2.2` here)
+        let pf = |src: &str| {
+            format!(
+                r#"[{{"SrcIPs": ["{src}"], "DstPorts": [{{"IP": "192.0.2.4", "Ports": {{"First": 22, "Last": 22}}}}]}}]"#
+            )
+        };
+        let (pf_a, pf_b) = (pf("192.0.2.1"), pf("192.0.2.2"));
+        let rules = |j: &str| serde_json::from_str::<serde_json::Value>(j).unwrap();
+        let mut aggregate = NetmapAggregate::new();
+        let mut step = |frame: String| {
+            aggregate.apply(frame.as_bytes(), t0()).unwrap();
+            named_filters(&frame_of(&aggregate))
+        };
+        assert_eq!(
+            step(format!(
+                r#"{{"Node": {{"ID": 1}}, "PacketFilter": {pf_a}, "PacketFilters": {{"pf-b": {pf_b}}}}}"#
+            )),
+            [
+                ("*".to_string(), serde_json::Value::Null),
+                ("base".to_string(), rules(&pf_a)),
+                ("pf-b".to_string(), rules(&pf_b)),
+            ],
+            "mix of old and new style: A then B"
+        );
+        let nm2 =
+            step(r#"{"Node": {"ID": 1}, "PacketFilter": null, "PacketFilters": null}"#.into());
+        assert_eq!(
+            nm2,
+            [
+                ("*".to_string(), serde_json::Value::Null),
+                ("base".to_string(), rules(&pf_a)),
+                ("pf-b".to_string(), rules(&pf_b)),
+            ],
+            "no-op change keeps both, rules included"
+        );
+        assert_eq!(
+            step(format!(
+                r#"{{"Node": {{"ID": 1}}, "PacketFilters": {{"*": null, "pf-b": {pf_b}}}}}"#
+            )),
+            [
+                ("*".to_string(), serde_json::Value::Null),
+                ("pf-b".to_string(), rules(&pf_b)),
+            ],
+            "new style with clear: B alone"
+        );
+        assert_eq!(
+            step(format!(
+                r#"{{"Node": {{"ID": 1}}, "PacketFilters": {{"pf-a": {pf_a}}}}}"#
+            )),
+            [
+                ("*".to_string(), serde_json::Value::Null),
+                ("pf-a".to_string(), rules(&pf_a)),
+                ("pf-b".to_string(), rules(&pf_b)),
+            ],
+            "A added back by name, not as base: A then B"
+        );
+        // Same-name replacement replaces the rules; a non-null "*" is ignored.
+        assert_eq!(
+            step(format!(
+                r#"{{"PacketFilters": {{"*": {pf_a}, "pf-a": {pf_b}}}}}"#
+            )),
+            [
+                ("*".to_string(), serde_json::Value::Null),
+                ("pf-a".to_string(), rules(&pf_b)),
+                ("pf-b".to_string(), rules(&pf_b)),
+            ],
+        );
+    }
+
+    /// The emitted named filters, in emitted order, with their rules.
+    fn named_filters(frame: &[u8]) -> Vec<(String, serde_json::Value)> {
+        let object: RawObject = serde_json::from_slice(frame).unwrap();
+        let raw = member(&object, "PacketFilters").expect("filters emitted");
+        let named = raw_object(raw).unwrap().unwrap();
+        named
+            .0
+            .iter()
+            .map(|(name, rules)| (name.clone(), serde_json::from_str(rules.get()).unwrap()))
+            .collect()
+    }
+
+    /// Go `TestDeltaDERPMap`, every case and step (Go's `169.254.169.254` is `192.0.2.10` here),
+    /// plus the two rules it has no case for: `omitDefaultRegions` is inherited with the regions,
+    /// and a `null` region is dropped.
+    #[test]
+    fn delta_derp_map_matches_go() {
+        let region = |ipv4: &str| {
+            serde_json::json!({"1": {"RegionID": 1, "RegionCode": "", "RegionName": "", "Nodes": [{
+                "Name": "derp1a", "RegionID": 1, "HostName": "derp1a.invalid",
+                "IPv4": ipv4, "IPv6": "none"}]}})
+        };
+        let (regions1, regions2) = (region("192.0.2.10"), region("127.0.0.1"));
+        let score = |s: serde_json::Value| serde_json::json!({"RegionScore": s});
+        let cases: Vec<(&str, Vec<(serde_json::Value, serde_json::Value)>)> = vec![
+            (
+                "nothing-to-nothing",
+                vec![
+                    (serde_json::Value::Null, serde_json::Value::Null),
+                    (serde_json::Value::Null, serde_json::Value::Null),
+                ],
+            ),
+            (
+                "regions-sticky",
+                vec![
+                    (
+                        serde_json::json!({"Regions": regions1}),
+                        serde_json::json!({"Regions": regions1}),
+                    ),
+                    (
+                        serde_json::json!({}),
+                        serde_json::json!({"Regions": regions1}),
+                    ),
+                ],
+            ),
+            (
+                "regions-change",
+                vec![
+                    (
+                        serde_json::json!({"Regions": regions1}),
+                        serde_json::json!({"Regions": regions1}),
+                    ),
+                    (
+                        serde_json::json!({"Regions": regions2}),
+                        serde_json::json!({"Regions": regions2}),
+                    ),
+                ],
+            ),
+            (
+                "home-params",
+                vec![
+                    (
+                        serde_json::json!({"Regions": regions1}),
+                        serde_json::json!({"Regions": regions1}),
+                    ),
+                    (
+                        serde_json::json!({"HomeParams": score(serde_json::json!({"1": 0.5}))}),
+                        serde_json::json!({"Regions": regions1, "HomeParams": score(serde_json::json!({"1": 0.5}))}),
+                    ),
+                ],
+            ),
+            (
+                "home-params-sub-fields",
+                vec![
+                    (
+                        serde_json::json!({"Regions": regions1, "HomeParams": score(serde_json::json!({"1": 0.5}))}),
+                        serde_json::json!({"Regions": regions1, "HomeParams": score(serde_json::json!({"1": 0.5}))}),
+                    ),
+                    (
+                        serde_json::json!({"HomeParams": {"RegionScore": null}}),
+                        serde_json::json!({"Regions": regions1, "HomeParams": score(serde_json::json!({"1": 0.5}))}),
+                    ),
+                    (
+                        serde_json::json!({"HomeParams": score(serde_json::json!({}))}),
+                        serde_json::json!({"Regions": regions1, "HomeParams": score(serde_json::json!({}))}),
+                    ),
+                ],
+            ),
+            (
+                "omit-default-regions-inherited",
+                vec![
+                    (
+                        serde_json::json!({"Regions": {}, "omitDefaultRegions": true}),
+                        serde_json::json!({"Regions": {}, "omitDefaultRegions": true}),
+                    ),
+                    (
+                        serde_json::json!({"HomeParams": score(serde_json::json!({"1": 0.5}))}),
+                        serde_json::json!({"Regions": {}, "omitDefaultRegions": true, "HomeParams": score(serde_json::json!({"1": 0.5}))}),
+                    ),
+                    (
+                        serde_json::json!({"Regions": null, "omitDefaultRegions": false}),
+                        serde_json::json!({"Regions": {}, "omitDefaultRegions": true, "HomeParams": score(serde_json::json!({"1": 0.5}))}),
+                    ),
+                    (
+                        serde_json::json!({"Regions": regions1}),
+                        serde_json::json!({"Regions": regions1, "HomeParams": score(serde_json::json!({"1": 0.5}))}),
+                    ),
+                ],
+            ),
+            (
+                "null-region-dropped",
+                vec![
+                    (
+                        serde_json::json!({"Regions": {"2": null, "1": regions1["1"]}}),
+                        serde_json::json!({"Regions": regions1}),
+                    ),
+                    (
+                        serde_json::json!({"Regions": {"1": null}}),
+                        serde_json::json!({"Regions": {}}),
+                    ),
+                ],
+            ),
+        ];
+        for (name, steps) in cases {
+            let mut aggregate = NetmapAggregate::new();
+            for (i, (got, want)) in steps.into_iter().enumerate() {
+                let frame = serde_json::json!({"Node": {"ID": 1}, "DERPMap": got});
+                aggregate
+                    .apply(&serde_json::to_vec(&frame).unwrap(), t0())
+                    .unwrap_or_else(|e| panic!("{name} step {i}: {e}"));
+                let emitted = frame_of(&aggregate);
+                assert_eq!(value(&emitted, "DERPMap"), want, "{name} step {i}");
+                // The emitted map is what a replay installs.
+                let replayed = NetmapAggregate::from_frame(&emitted, t0()).unwrap();
+                assert_eq!(
+                    value(&frame_of(&replayed), "DERPMap"),
+                    want,
+                    "{name} step {i} replay"
+                );
+            }
+        }
+    }
+
+    /// Go `TestNetmapDisplayMessage`, every case, comparing whole messages.
+    #[test]
+    fn netmap_display_message_matches_go() {
+        let title = |t: &str| serde_json::json!({"Title": t});
+        let ab = r#"{"DisplayMessages": {"message-a": {"Title": "Message A"}, "message-b": {"Title": "Message B"}}}"#;
+        let full = serde_json::json!({
+            "Title": "Testing", "Text": "This is a test message", "Severity": "high",
+            "ImpactsConnectivity": true,
+            "PrimaryAction": {"URL": "https://www.example.com", "Label": "Learn more"}
+        });
+        let cases: Vec<(&str, Option<&str>, String, serde_json::Value)> = vec![
+            (
+                "basic-set",
+                None,
+                serde_json::json!({"DisplayMessages": {"test-message": full}}).to_string(),
+                serde_json::json!({"test-message": full}),
+            ),
+            (
+                "delete-one",
+                Some(ab),
+                r#"{"DisplayMessages": {"message-a": null}}"#.into(),
+                serde_json::json!({"message-b": title("Message B")}),
+            ),
+            (
+                "update-one",
+                Some(ab),
+                r#"{"DisplayMessages": {"message-a": {"Title": "Message A updated"}}}"#.into(),
+                serde_json::json!({"message-a": title("Message A updated"), "message-b": title("Message B")}),
+            ),
+            (
+                "add-one",
+                Some(r#"{"DisplayMessages": {"message-a": {"Title": "Message A"}}}"#),
+                r#"{"DisplayMessages": {"message-b": {"Title": "Message B"}}}"#.into(),
+                serde_json::json!({"message-a": title("Message A"), "message-b": title("Message B")}),
+            ),
+            (
+                "delete-all",
+                Some(ab),
+                r#"{"DisplayMessages": {"*": null}}"#.into(),
+                serde_json::Value::Null,
+            ),
+            (
+                "delete-all-and-add",
+                Some(ab),
+                r#"{"DisplayMessages": {"*": null, "message-c": {"Title": "Message C"}}}"#.into(),
+                serde_json::json!({"message-c": title("Message C")}),
+            ),
+        ];
+        for (name, initial, response, want) in cases {
+            let mut frames = vec![SELF];
+            frames.extend(initial);
+            frames.push(&response);
+            let emitted = frame_of(&aggregate(&frames));
+            assert_eq!(value(&emitted, "DisplayMessages"), want, "{name}");
+        }
+    }
+
+    /// Go `TestUpsertReplaysUserProfiles`, adapted: the netmap's profiles are its users' (never id
+    /// 0), they survive an upsert and a patch that carry no profiles, and a resent profile
+    /// replaces the old one. Go's delivery counts and order are the runtime's, not the fold's.
+    #[test]
+    fn upsert_replays_user_profiles_matches_go() {
+        let peer = r#"{"ID": 1, "StableID": "peer", "Name": "peer.example.ts.net.", "User": 100,
+            "Sharer": 200, "Addresses": ["192.0.2.1/32"]}"#;
+        let profiles = |aggregate: &NetmapAggregate| {
+            value(&frame_of(aggregate), "UserProfiles")
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|p| {
+                    (
+                        p["ID"].as_i64().unwrap(),
+                        p["LoginName"].as_str().unwrap().to_string(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut aggregate = aggregate(&[&format!(
+            r#"{{"Node": {{"Name": "self.example.ts.net."}}, "Peers": [{peer}], "UserProfiles": [
+                {{"ID": 0, "LoginName": "invalid@example.com"}},
+                {{"ID": 100, "LoginName": "user@example.com"}},
+                {{"ID": 200, "LoginName": "sharer@example.com"}}]}}"#
+        )]);
+        let want = vec![
+            (100, "user@example.com".to_string()),
+            (200, "sharer@example.com".to_string()),
+        ];
+        assert_eq!(profiles(&aggregate), want);
+
+        let replacement = peer.replace(
+            r#""192.0.2.1/32"]"#,
+            r#""192.0.2.1/32"], "AllowedIPs": ["192.0.2.1/32", "192.0.2.2/32"]"#,
+        );
+        aggregate
+            .apply(
+                format!(r#"{{"PeersChanged": [{replacement}]}}"#).as_bytes(),
+                t0(),
+            )
+            .unwrap();
+        assert_eq!(
+            profiles(&aggregate),
+            want,
+            "an upsert without profiles keeps them"
+        );
+        aggregate
+            .apply(
+                br#"{"PeersChangedPatch": [{"NodeID": 1, "Endpoints": ["192.0.2.9:1111"]}]}"#,
+                t0(),
+            )
+            .unwrap();
+        assert_eq!(profiles(&aggregate), want, "a patch keeps them");
+
+        aggregate
+            .apply(
+                br#"{"UserProfiles": [{"ID": 100, "LoginName": "renamed@example.com"}]}"#,
+                t0(),
+            )
+            .unwrap();
+        assert_eq!(
+            profiles(&aggregate),
+            [
+                (100, "renamed@example.com".to_string()),
+                (200, "sharer@example.com".to_string())
+            ]
+        );
     }
 }

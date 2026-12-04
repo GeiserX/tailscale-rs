@@ -476,6 +476,14 @@ struct MapSession {
 /// token; anything beyond this is rejected to avoid unbounded memory growth and log injection.
 const MAX_SESSION_HANDLE_LEN: usize = 256;
 
+/// Whether `handle` is a map-session handle this client stores and offers back: non-empty, at
+/// most [`MAX_SESSION_HANDLE_LEN`] bytes, all `ascii_graphic`.
+pub(super) fn is_valid_session_handle(handle: &str) -> bool {
+    !handle.is_empty()
+        && handle.len() <= MAX_SESSION_HANDLE_LEN
+        && handle.bytes().all(|b| b.is_ascii_graphic())
+}
+
 /// Advance the resume cursor from a freshly received [`StateUpdate`]. The handle is assigned once
 /// (first response of a session); `seq` advances on substantive responses and is 0 on keep-alives.
 ///
@@ -485,9 +493,7 @@ const MAX_SESSION_HANDLE_LEN: usize = 256;
 /// is left unchanged) to bound memory and prevent log injection.
 fn advance_session(session: &mut MapSession, update: &StateUpdate) {
     if let Some(handle) = &update.session_handle {
-        let valid = !handle.is_empty()
-            && handle.len() <= MAX_SESSION_HANDLE_LEN
-            && handle.bytes().all(|b| b.is_ascii_graphic());
+        let valid = is_valid_session_handle(handle);
         if valid && *handle != session.handle {
             session.handle = handle.clone();
             session.seq = 0;
