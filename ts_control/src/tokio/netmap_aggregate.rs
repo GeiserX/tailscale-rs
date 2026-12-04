@@ -35,6 +35,11 @@ pub(crate) enum NetmapAggregateError {
     /// cached to apply an update").
     #[error("no self node in the netmap")]
     NoSelfNode,
+    /// An earlier frame of this poll did not decode, so the poll is over: Go stops reading it
+    /// (`direct.go:1295-1297`). Nothing folds until the next poll begins
+    /// ([`begin_stream`](NetmapAggregate::begin_stream)).
+    #[error("an earlier frame of this map poll did not decode")]
+    PollEnded,
 }
 
 impl From<serde_json::Error> for NetmapAggregateError {
@@ -161,6 +166,8 @@ pub(crate) struct NetmapAggregate {
     stream_start: Option<String>,
     /// The next non-keep-alive frame starts a new session.
     reset_pending: bool,
+    /// A frame of this poll did not decode: every later frame of the poll is refused.
+    poll_ended: bool,
 
     node: Option<SelfNode>,
     peers: BTreeMap<NodeId, Peer>,
@@ -245,6 +252,7 @@ impl NetmapAggregate {
             session: None,
             stream_start: Some(String::new()),
             reset_pending: true,
+            poll_ended: false,
             node: None,
             peers: BTreeMap::new(),
             user_profiles: BTreeMap::new(),
@@ -281,6 +289,7 @@ impl NetmapAggregate {
     /// the session the aggregate holds.
     pub fn begin_stream(&mut self, requested: &str) {
         self.stream_start = Some(requested.to_string());
+        self.poll_ended = false;
     }
 
     /// Forget everything (Go `Cache.Clear`).
@@ -303,23 +312,32 @@ impl NetmapAggregate {
     ///
     /// The frame is checked whole before anything changes: one that does not decode as a
     /// `MapResponse`, or that would leave the aggregate without a self node, is an error and the
-    /// netmap is exactly as it was. After an error the aggregate takes no more deltas: the next
-    /// frame that is not a keep-alive must open a new session, as Go ends the poll on a frame it
-    /// cannot decode (`direct.go:1295-1297`). Otherwise later deltas would fold onto a netmap that
-    /// missed the refused frame's changes.
+    /// netmap is exactly as it was.
+    ///
+    /// A frame that does not decode ends the poll, as Go stops reading a poll at such a frame
+    /// (`direct.go:1295-1297`): every later frame of the poll is refused with
+    /// [`NetmapAggregateError::PollEnded`], self-only updates and full netmaps included, and the
+    /// next poll ([`begin_stream`](Self::begin_stream)) starts a new session even if control
+    /// resumes. Otherwise later frames would fold onto a netmap that missed the refused frame's
+    /// changes. A frame refused for want of a self node ends nothing: it had no netmap to fold onto,
+    /// and neither does the next delta.
     pub fn apply(
         &mut self,
         frame: &[u8],
         now: DateTime<Utc>,
     ) -> Result<FoldOutcome, NetmapAggregateError> {
+        if self.poll_ended {
+            return Err(NetmapAggregateError::PollEnded);
+        }
         let outcome = self.fold_frame(frame, now);
-        if outcome.is_err() {
+        if matches!(outcome, Err(NetmapAggregateError::NotAMapResponse { .. })) {
+            self.poll_ended = true;
             self.reset_pending = true;
         }
         outcome
     }
 
-    /// [`apply`](Self::apply), without the reset after an error.
+    /// [`apply`](Self::apply), without ending the poll after an undecodable frame.
     fn fold_frame(
         &mut self,
         frame: &[u8],
@@ -1724,6 +1742,7 @@ pub(super) mod tests {
             br#"{"Peers": 5}"#,
             br#"{"PeersChanged": [{"ID": "secret-value"}]}"#,
         ] {
+            aggregate.begin_stream("");
             let err = aggregate.apply(frame, t0()).unwrap_err();
             assert!(matches!(err, NetmapAggregateError::NotAMapResponse { .. }));
             assert!(!err.to_string().contains("secret-value"));
@@ -1731,22 +1750,28 @@ pub(super) mod tests {
         }
     }
 
-    /// After a refused frame the aggregate takes no more deltas until a new session opens, as Go
-    /// ends the poll on a frame it cannot decode. The netmap it held stays as it was.
+    /// A frame that does not decode ends the poll, as Go stops reading a poll at such a frame:
+    /// nothing more of that poll folds, not a peer delta, not a self-only update and not a full
+    /// netmap, and the netmap held stays as it was. The next poll starts a new session, even one
+    /// that control resumes.
     #[test]
-    fn a_refused_frame_ends_the_session() {
+    fn a_refused_frame_ends_the_poll() {
         let mut aggregate = aggregate(&[&test_map()]);
+        aggregate.begin_stream("sess-1");
         let before = frame_of(&aggregate);
         assert!(aggregate.apply(b"{", t0()).is_err());
         assert_eq!(frame_of(&aggregate), before);
 
         let delta = br#"{"PeersRemoved": [99001]}"#;
-        assert_eq!(
-            aggregate.apply(delta, t0()),
-            Err(NetmapAggregateError::NoSelfNode)
-        );
-        assert_eq!(frame_of(&aggregate), before);
+        let self_only = br#"{"Node": {"ID": 1, "Addresses": ["192.0.2.1/32"]}}"#;
+        for frame in [&delta[..], self_only, test_map().as_bytes()] {
+            assert!(aggregate.apply(frame, t0()).is_err());
+            assert_eq!(frame_of(&aggregate), before);
+        }
 
+        aggregate.begin_stream("sess-1");
+        assert!(aggregate.apply(delta, t0()).is_err());
+        assert_eq!(frame_of(&aggregate), before);
         assert_eq!(
             aggregate.apply(test_map().as_bytes(), t0()),
             Ok(FoldOutcome::NewSession)
