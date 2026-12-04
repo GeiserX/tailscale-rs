@@ -261,15 +261,12 @@ impl kameo::Actor for ControlRunner {
                         .send_replace(crate::DeviceState::NeedsMachineAuth);
                     tokio::time::sleep(Duration::from_secs(5)).await;
                 }
-                Err(ControlError::RateLimited(retry_after)) => {
-                    // Control asked us to slow down (HTTP 429). Wait exactly the server-requested
-                    // cooldown and retry — this is transient, NOT a terminal `Failed`, so we must
-                    // not stop the runner (mirrors Go's `authRoutine` sleeping `rle.retryAfter`).
-                    tracing::warn!(
-                        ?retry_after,
-                        "control rate-limited registration; waiting before retry"
-                    );
-                    tokio::time::sleep(retry_after).await;
+                Err(ControlError::RateLimited(rle)) => {
+                    // Control asked us to slow down (429, or 503 with a `Retry-After`). Wait the
+                    // delay it asked for, capped at five minutes, and retry: this is transient, NOT
+                    // a terminal `Failed`, so the runner must not stop (Go's `authRoutine` calls
+                    // `waitRetryAfter` instead of its backoff).
+                    ts_control::wait_retry_after("authRoutine", &rle).await;
                 }
                 Err(e) => {
                     // Followup auth path gone: while long-polling a STABLE AuthURL, control returns
@@ -350,12 +347,8 @@ impl kameo::Actor for ControlRunner {
 
             match bring_up.await {
                 Ok(client) => break client,
-                Err(ControlRunnerError::Control(ControlError::RateLimited(retry_after))) => {
-                    tracing::warn!(
-                        ?retry_after,
-                        "control rate-limited the session bring-up; waiting before retry"
-                    );
-                    tokio::time::sleep(retry_after).await;
+                Err(ControlRunnerError::Control(ControlError::RateLimited(rle))) => {
+                    ts_control::wait_retry_after("session bring-up", &rle).await;
                 }
                 Err(ControlRunnerError::Control(ControlError::NeedsMachineAuth)) => {
                     // `connect` issues its OWN `machine/register` POST (a second one after

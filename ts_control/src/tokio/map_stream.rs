@@ -16,7 +16,7 @@ use super::{
 };
 use crate::{DialPlan, NodeId};
 
-#[derive(Debug, thiserror::Error, Clone, Copy, Eq, PartialEq)]
+#[derive(Debug, thiserror::Error, Clone, Eq, PartialEq)]
 pub enum MapStreamError {
     #[error("serialization error")]
     SerDe,
@@ -24,6 +24,10 @@ pub enum MapStreamError {
     Http,
     #[error("Network error")]
     NetworkError,
+    /// Control rate-limited the map request: HTTP 429, or 503 with a `Retry-After` (Go
+    /// `sendMapRequest`, capability version 147).
+    #[error("map request {0}")]
+    RateLimited(crate::RateLimitError),
 }
 
 impl From<serde_json::Error> for MapStreamError {
@@ -58,6 +62,7 @@ impl From<MapStreamError> for crate::Error {
             MapStreamError::NetworkError => {
                 crate::Error::NetworkError(crate::Operation::MapRequest)
             }
+            MapStreamError::RateLimited(rle) => crate::Error::RateLimited(rle),
         }
     }
 }
@@ -657,6 +662,15 @@ pub async fn send_map_request(
     let status = resp.status();
     tracing::trace!(?status, "received map response");
 
+    // A rate limit is a typed error carrying control's delay, so the caller waits that long
+    // instead of its own backoff (Go `sendMapRequest`, `control/controlclient/direct.go`). Any other
+    // failure stays the generic one, including a 503 without a `Retry-After`.
+    if super::rate_limit::is_rate_limited_response(&resp) {
+        let rle = super::rate_limit::parse_rate_limit_error(resp).await;
+        tracing::warn!(status = status.as_u16(), error = %rle, "control rate-limited the map request");
+        return Err(MapStreamError::RateLimited(rle));
+    }
+
     if !status.is_success() {
         tracing::error!(
             status = status.as_u16(),
@@ -702,6 +716,92 @@ mod tests {
             buf.extend_from_slice(body.as_bytes());
         }
         buf
+    }
+
+    /// Go `TestMapRequestRateLimited`, case for case, against a fake control on 127.0.0.1: the
+    /// first map request is rejected with the case's status and `Retry-After` and "slow down".
+    /// `429` and `503` with a header are a rate limit with that delay and message; `503` without
+    /// one is the generic failure. The second request succeeds and its body decodes to a netmap,
+    /// and control saw exactly two map requests.
+    #[tokio::test]
+    async fn map_request_rate_limited_matches_go() {
+        use core::{
+            sync::atomic::{AtomicUsize, Ordering},
+            time::Duration,
+        };
+        use std::sync::Arc;
+
+        use crate::tokio::fake_control::{FakeControl, Rejection, connect_loopback_with};
+
+        for (name, status, retry_after, want) in [
+            (
+                "429-with-header",
+                429,
+                Some("30"),
+                Some(Duration::from_secs(30)),
+            ),
+            (
+                "503-with-header",
+                503,
+                Some("45"),
+                Some(Duration::from_secs(45)),
+            ),
+            ("503-no-header", 503, None, None),
+        ] {
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let control = FakeControl {
+                reject: Some(Arc::new({
+                    let attempts = attempts.clone();
+                    move |path: &str, _: &serde_json::Value| {
+                        (path == "/machine/map" && attempts.fetch_add(1, Ordering::SeqCst) == 0)
+                            .then_some(Rejection {
+                                status,
+                                retry_after,
+                                body: "slow down",
+                            })
+                    }
+                })),
+                stream_prefix: frame(&[r#"{"Seq":1}"#]).into(),
+                ..Default::default()
+            };
+            let (h2_client, _received) = connect_loopback_with(control).await;
+            let node_keys = ts_keys::NodeState::generate();
+            let url: Url = "http://127.0.0.1/machine/map".parse().unwrap();
+            let request = || {
+                crate::map_request_builder::MapRequestBuilder::new(&node_keys)
+                    .stream(true)
+                    .build()
+            };
+
+            let Err(err) = send_map_request(request(), &url, &h2_client).await else {
+                panic!("{name}: want an error on the first map request");
+            };
+            match want {
+                Some(retry_after) => {
+                    let MapStreamError::RateLimited(rle) = &err else {
+                        panic!("{name}: want a rate limit, got {err:?}");
+                    };
+                    assert_eq!(rle.retry_after, retry_after, "{name}");
+                    assert_eq!(rle.msg, "slow down", "{name}");
+                    assert!(
+                        matches!(
+                            crate::Error::from(err.clone()),
+                            crate::Error::RateLimited(_)
+                        ),
+                        "{name}"
+                    );
+                }
+                None => assert_eq!(err, MapStreamError::Http, "{name}"),
+            }
+
+            let reader = send_map_request(request(), &url, &h2_client)
+                .await
+                .unwrap_or_else(|e| panic!("{name}: map request after the rejection: {e:?}"));
+            let mut stream = core::pin::pin!(map_stream(reader, None));
+            let update = stream.next().await.expect("a netmap");
+            assert_eq!(update.seq, 1, "{name}");
+            assert_eq!(attempts.load(Ordering::SeqCst), 2, "{name}");
+        }
     }
 
     /// An `AsyncRead` that serves `prefix` bytes and then stalls forever (always `Pending`),

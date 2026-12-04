@@ -10,10 +10,10 @@ use ts_http_util::{BytesBody, Http2};
 use url::Url;
 
 use crate::{
-    ControlDialer, Error,
+    ControlDialer, Error, RateLimitError,
     map_request_builder::MapRequestBuilder,
     tokio::{
-        map_stream::{StateUpdate, map_stream_with_watchdog, send_map_request},
+        map_stream::{MapStreamError, StateUpdate, map_stream_with_watchdog, send_map_request},
         map_watchdog::{MapPollWatchdog, PollPhase},
         netmap_cache::NetmapCache,
         ping::handle_ping,
@@ -595,6 +595,23 @@ fn reconnect_delay_after_poll(
     backoff.next_delay(rng)
 }
 
+/// How long to wait before the next map-poll reconnect, given how the poll ended. A rate-limited
+/// poll (its re-register or its map request answered 429, or 503 with a `Retry-After`) waits the
+/// delay control asked for, capped at [`MAX_RETRY_WINDOW`](crate::MAX_RETRY_WINDOW), and leaves the
+/// local backoff alone, as Go `mapRoutine` skips `bo.BackOff` and calls `waitRetryAfter`
+/// (`control/controlclient/auto.go`). Any other ending takes [`reconnect_delay_after_poll`].
+fn reconnect_delay(
+    outcome: &Result<(), Error>,
+    received_frame: bool,
+    backoff: &mut ControlBackoff,
+    rng: &mut impl rand::RngExt,
+) -> core::time::Duration {
+    match outcome {
+        Err(Error::RateLimited(rle)) => rle.wait(),
+        _ => reconnect_delay_after_poll(received_frame, backoff, rng),
+    }
+}
+
 /// Surface a mid-session re-auth URL to the embedder without disturbing the retry loop.
 ///
 /// On a live map-poll re-register, control returning [`Error::MachineNotAuthorized`] means the
@@ -743,21 +760,18 @@ pub async fn run(
             clear_reauth_url(&auth_url_tx);
         }
 
-        // Decide how long to wait before reconnecting. A control-issued rate-limit (HTTP 429 →
-        // `Error::RateLimited`) overrides the local backoff: wait EXACTLY the server-requested
-        // cooldown and do NOT advance the backoff counter, mirroring Go's `authRoutine`, which sleeps
-        // `time.After(rle.retryAfter)` *instead of* `bo.BackOff`. Otherwise back off before every
-        // reconnect on BOTH the clean-EOF and error paths — Go's `mapRoutine` runs `bo.BackOff` after
-        // every poll regardless of how it ended. The clean-EOF arm (`Ok(())`) previously reconnected
+        // Decide how long to wait before reconnecting (`reconnect_delay`). A rate limit on the
+        // re-register or the map request (`Error::RateLimited`) overrides the local backoff: wait
+        // the delay control asked for, capped at five minutes, and do NOT advance the backoff
+        // counter, as Go's `mapRoutine` calls `waitRetryAfter` *instead of* `bo.BackOff`. Otherwise
+        // back off before every reconnect on BOTH the clean-EOF and error paths — Go's `mapRoutine`
+        // runs `bo.BackOff` after every poll regardless of how it ended. The clean-EOF arm (`Ok(())`) previously reconnected
         // with ZERO delay: a control server that returns 200 then closes the body (or sends one frame
         // the stream swallows to `None`) would spin a full-speed connect→TLS→Noise→register loop,
         // hammering control and pinning CPU. The reset is gated on `received_frame` (see
         // `reconnect_delay_after_poll`), so a healthy long-lived poll that delivered frames reconnects
         // promptly while a zero-progress server escalates up the n²·10ms schedule.
-        let delay = match &outcome {
-            Err(Error::RateLimited(retry_after)) => *retry_after,
-            _ => reconnect_delay_after_poll(received_frame, &mut backoff, &mut rand::rng()),
-        };
+        let delay = reconnect_delay(&outcome, received_frame, &mut backoff, &mut rand::rng());
         match outcome {
             Ok(()) => {
                 tracing::warn!(
@@ -767,12 +781,14 @@ pub async fn run(
                     "netmap stream ended without error, attempting restart"
                 );
             }
-            Err(Error::RateLimited(retry_after)) => {
+            Err(Error::RateLimited(rle)) => {
                 tracing::warn!(
-                    ?retry_after,
+                    routine = "mapRoutine",
+                    error = %rle,
+                    wait = ?delay,
                     resume_handle = %session.handle,
                     resume_seq = session.seq,
-                    "control rate-limited the map-poll re-register; waiting the server-requested delay"
+                    "control rate-limited the map poll; waiting the delay it asked for"
                 );
             }
             Err(e) => {
@@ -920,17 +936,38 @@ async fn poll_connection(
     let startup_request = requests.update(&startup_state);
     let mut hostinfo_update = core::pin::pin!(async {
         watchdog.startup_request_started();
-        if let Err(e) = send_map_request(startup_request, &map_url, h2_client).await {
-            tracing::warn!(error = %e, "initial hostinfo update failed");
-        }
+        let rate_limited = match send_map_request(startup_request, &map_url, h2_client).await {
+            Ok(_) => None,
+            Err(MapStreamError::RateLimited(rle)) => Some(rle),
+            Err(e) => {
+                tracing::warn!(error = %e, "initial hostinfo update failed");
+                None
+            }
+        };
         watchdog.startup_request_finished();
+        rate_limited
     });
     let mut hostinfo_sent = false;
+    // When control rate-limited a non-streaming update: the time the current state may next be
+    // sent. Until then a side command only records its state in `carried`, and the retry sends it
+    // all at once. The poll itself carries on. Go's `updateRoutine` waits the same way
+    // (`waitRetryAfter`, then a send of the latest state), separately from its map poll.
+    let mut update_retry: Option<tokio::time::Instant> = None;
 
     loop {
         watchdog.resume_stream();
         tokio::select! {
-            () = &mut hostinfo_update, if !hostinfo_sent => hostinfo_sent = true,
+            rate_limited = &mut hostinfo_update, if !hostinfo_sent => {
+                hostinfo_sent = true;
+                update_retry = rate_limited.as_ref().map(update_retry_deadline);
+            }
+
+            () = tokio::time::sleep_until(update_retry.unwrap_or_else(tokio::time::Instant::now)),
+                if update_retry.is_some() =>
+            {
+                watchdog.set_phase(PollPhase::RetryMapUpdate);
+                update_retry = send_update(requests.update(carried), &map_url, h2_client).await?;
+            }
 
             state_update = stream.next() => {
                 let Some(state_update) = state_update else {
@@ -982,8 +1019,16 @@ async fn poll_connection(
                 if !hostinfo_sent && !matches!(command, Command::Reauth) {
                     watchdog.set_phase(PollPhase::StartupMapRequest);
                 }
-                begin_side_command(&command, carried, hostinfo_update.as_mut(), &mut hostinfo_sent)
-                    .await;
+                if let Some(rle) = begin_side_command(
+                    &command,
+                    carried,
+                    hostinfo_update.as_mut(),
+                    &mut hostinfo_sent,
+                )
+                .await
+                {
+                    update_retry = Some(update_retry_deadline(&rle));
+                }
                 let phase = match command {
                     Command::SetDerpHomeRegion { .. } => PollPhase::SetDerpHomeRegion,
                     Command::SetEndpoints { .. } => PollPhase::SetEndpoints,
@@ -1005,9 +1050,12 @@ async fn poll_connection(
                 // updated, so it also carries the previously learned NetInfo, endpoints, routes
                 // and hostname rather than nulling or reverting them at control. Runtime routes and
                 // hostname reach here only through their commands: `config` is a frozen clone.
-                let req = requests.update(carried);
+                // While control's rate limit lasts, the state waits in `carried` for the retry.
+                if update_retry.is_some() {
+                    continue;
+                }
                 watchdog.set_phase(phase);
-                drop(send_map_request(req, &map_url, h2_client).await?);
+                update_retry = send_update(requests.update(carried), &map_url, h2_client).await?;
             }
         }
     }
@@ -1015,8 +1063,36 @@ async fn poll_connection(
     Ok(())
 }
 
+/// Send a non-streaming map update. A rate limit does not end the poll: it returns the time the
+/// update may be retried. Any other failure ends the poll, as before.
+async fn send_update(
+    request: ts_control_serde::MapRequest<'_>,
+    map_url: &Url,
+    h2_client: &Http2<BytesBody>,
+) -> Result<Option<tokio::time::Instant>, Error> {
+    match send_map_request(request, map_url, h2_client).await {
+        Ok(_) => Ok(None),
+        Err(MapStreamError::RateLimited(rle)) => Ok(Some(update_retry_deadline(&rle))),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// When a rate-limited update may be retried: after [`RateLimitError::wait`], which caps control's
+/// delay at five minutes (Go `updateRoutine` calls `waitRetryAfter`).
+fn update_retry_deadline(rle: &RateLimitError) -> tokio::time::Instant {
+    let wait = rle.wait();
+    tracing::warn!(
+        routine = "updateRoutine",
+        error = %rle,
+        ?wait,
+        "control rate-limited a map update; sending the current state after the delay"
+    );
+    tokio::time::Instant::now() + wait
+}
+
 /// Start a side command: record the state it carries, then finish the post-connect Hostinfo
 /// update if it is still unsent or in flight. The caller then sends the command's own update.
+/// Returns the post-connect update's rate limit, if this call finished it and control limited it.
 ///
 /// The Hostinfo update carries the state from when the poll started; a side command sends newer
 /// state. Both are separate requests on the same connection, so if they overlapped, the older one
@@ -1029,9 +1105,9 @@ async fn poll_connection(
 async fn begin_side_command(
     command: &Command,
     carried: &mut CarriedNodeState,
-    startup: core::pin::Pin<&mut impl core::future::Future<Output = ()>>,
+    startup: core::pin::Pin<&mut impl core::future::Future<Output = Option<RateLimitError>>>,
     startup_sent: &mut bool,
-) {
+) -> Option<RateLimitError> {
     match command {
         Command::SetDerpHomeRegion { id, latencies } => {
             carried.preferred_derp = Some(*id);
@@ -1048,12 +1124,14 @@ async fn begin_side_command(
         } => carried.set_endpoints(endpoints.clone(), *stun, *port_map),
         Command::SetRoutableIPs { routes } => carried.routes = Some(routes.clone()),
         Command::SetHostname { hostname } => carried.hostname = Some(hostname.clone()),
-        Command::Reauth => return,
+        Command::Reauth => return None,
     }
-    if !*startup_sent {
-        startup.await;
-        *startup_sent = true;
+    if *startup_sent {
+        return None;
     }
+    let rate_limited = startup.await;
+    *startup_sent = true;
+    rate_limited
 }
 
 fn netmap_stream(
@@ -1654,6 +1732,7 @@ mod tests {
                 async move {
                     let _ = released.await;
                     applied.lock().unwrap().push("startup snapshot");
+                    None::<RateLimitError>
                 }
             };
             let mut startup = core::pin::pin!(startup);
@@ -1708,7 +1787,7 @@ mod tests {
         let watchdog = MapPollWatchdog::new(watch::channel(false).0);
         let poll = async {
             // Control never answers the Hostinfo update.
-            let mut startup = core::pin::pin!(core::future::pending::<()>());
+            let mut startup = core::pin::pin!(core::future::pending::<Option<RateLimitError>>());
             let mut sent = false;
             begin_side_command(&command, &mut carried, startup.as_mut(), &mut sent).await;
             Ok(())
@@ -1725,7 +1804,7 @@ mod tests {
 
     /// Record `command` the way the run loop does, after the post-connect Hostinfo update went out.
     async fn record(carried: &mut CarriedNodeState, command: Command) {
-        let mut startup = core::pin::pin!(core::future::pending::<()>());
+        let mut startup = core::pin::pin!(core::future::pending::<Option<RateLimitError>>());
         begin_side_command(&command, carried, startup.as_mut(), &mut true).await;
     }
 
@@ -1793,7 +1872,8 @@ mod tests {
             let watchdog = MapPollWatchdog::new(watch::channel(false).0);
             let poll = async {
                 // Control never answers the Hostinfo update.
-                let mut startup = core::pin::pin!(core::future::pending::<()>());
+                let mut startup =
+                    core::pin::pin!(core::future::pending::<Option<RateLimitError>>());
                 let mut sent = false;
                 begin_side_command(&command, &mut carried, startup.as_mut(), &mut sent).await;
                 Ok(())
@@ -2195,7 +2275,7 @@ mod tests {
             let mut requests = Vec::new();
             let mut updates = 0;
             while updates < 5 {
-                let (path, json) = received.recv().await.expect("the poll is still running");
+                let (path, json, _) = received.recv().await.expect("the poll is still running");
                 if path == "/machine/map" && json["Stream"] != true {
                     updates += 1;
                 }
@@ -2296,6 +2376,205 @@ mod tests {
         );
     }
 
+    /// A rate-limited poll waits the delay control asked for, capped at five minutes, and neither
+    /// advances nor resets the local backoff (Go `mapRoutine`: no `bo.BackOff` when rate-limited,
+    /// then `waitRetryAfter`). Any other ending still backs off.
+    #[test]
+    fn rate_limited_poll_skips_backoff_and_caps_the_wait() {
+        let mut rng = rand::rng();
+        let rate_limited = |secs| {
+            Err(Error::RateLimited(RateLimitError::new(
+                core::time::Duration::from_secs(secs),
+                "",
+            )))
+        };
+        for (secs, want) in [(30, 30), (299, 299), (300, 300), (301, 300), (3600, 300)] {
+            for received_frame in [false, true] {
+                let mut backoff = ControlBackoff { n: 3 };
+                assert_eq!(
+                    reconnect_delay(&rate_limited(secs), received_frame, &mut backoff, &mut rng),
+                    core::time::Duration::from_secs(want),
+                    "Retry-After {secs}s, received_frame={received_frame}"
+                );
+                assert_eq!(backoff.n, 3, "a rate limit leaves the backoff alone");
+            }
+        }
+        let mut backoff = ControlBackoff { n: 3 };
+        let failed = Err(Error::Internal(
+            crate::InternalErrorKind::Http,
+            crate::Operation::MapRequest,
+        ));
+        reconnect_delay(&failed, false, &mut backoff, &mut rng);
+        assert_eq!(backoff.n, 4, "any other failure backs off");
+    }
+
+    /// The streaming map request of a poll answered with `429` and `Retry-After: 30` ends the poll
+    /// with that rate limit, so `run` waits 30 s (`reconnect_delay`) instead of its backoff. Before
+    /// capability version 147 this was an opaque HTTP error.
+    #[tokio::test]
+    async fn rate_limited_map_poll_ends_with_the_rate_limit() {
+        use crate::tokio::fake_control::{FakeControl, Rejection};
+
+        let control = FakeControl {
+            reject: Some(Arc::new(|path: &str, json: &serde_json::Value| {
+                (path == "/machine/map" && json["Stream"] == true).then_some(Rejection {
+                    status: 429,
+                    retry_after: Some("30"),
+                    body: "slow down\n",
+                })
+            })),
+            ..Default::default()
+        };
+        let (h2_client, _received) = crate::tokio::fake_control::connect_with(control).await;
+        let (_command_tx, mut command_rx) = mpsc::channel(4);
+        let (state_tx, _state_rx) = broadcast::channel(4);
+        let watchdog = MapPollWatchdog::new(watch::channel(false).0);
+        let (auth_url_tx, _auth_url_rx) = watch::channel(None);
+        let node_keys = ts_keys::NodeState::generate();
+        let (mut received_frame, mut reauth_requested, mut register_succeeded) =
+            (false, false, false);
+        let outcome = poll_connection(
+            &h2_client,
+            &state_tx,
+            &mut command_rx,
+            &"http://control.example/".parse().unwrap(),
+            &node_keys,
+            None,
+            &crate::Config::default(),
+            &mut ControlDialer::default(),
+            &mut MapSession::default(),
+            &mut CarriedNodeState::default(),
+            &mut received_frame,
+            &mut reauth_requested,
+            &mut register_succeeded,
+            &auth_url_tx,
+            &watchdog,
+        )
+        .await;
+        assert!(register_succeeded);
+        assert_eq!(
+            outcome,
+            Err(Error::RateLimited(RateLimitError::new(
+                core::time::Duration::from_secs(30),
+                "slow down"
+            )))
+        );
+        let mut backoff = ControlBackoff::default();
+        assert_eq!(
+            reconnect_delay(&outcome, received_frame, &mut backoff, &mut rand::rng()),
+            core::time::Duration::from_secs(30)
+        );
+    }
+
+    /// A rate-limited non-streaming update (Go's lite `SendUpdate`) does not end the poll. The
+    /// update is retried once the delay control asked for has passed, capped at five minutes,
+    /// with the state as it is then: a side command that arrives during the wait is not sent on
+    /// its own, but rides on the retry. Once a retry succeeds, the next command is sent at once.
+    /// Go `updateRoutine` waits with `waitRetryAfter` and then sends the latest state.
+    ///
+    /// Run for the post-connect Hostinfo update (`429`, `Retry-After: 30`) and for a side update
+    /// (`503`, `Retry-After: 600`, which waits the five-minute cap).
+    #[tokio::test(start_paused = true)]
+    async fn rate_limited_update_waits_then_sends_the_latest_state() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::tokio::fake_control::{FakeControl, Rejection};
+
+        let hostname = |name: &str| Command::SetHostname {
+            hostname: name.to_owned(),
+        };
+        for (name, rejected, status, retry_after, want_wait) in [
+            ("post-connect update, 429", 0, 429, "30", 30),
+            ("side update, 503, capped", 1, 503, "600", 300),
+        ] {
+            let updates = Arc::new(AtomicUsize::new(0));
+            let control = FakeControl {
+                reject: Some(Arc::new({
+                    let updates = updates.clone();
+                    move |path: &str, json: &serde_json::Value| {
+                        (path == "/machine/map"
+                            && json["Stream"] != true
+                            && updates.fetch_add(1, Ordering::SeqCst) == rejected)
+                            .then_some(Rejection {
+                                status,
+                                retry_after: Some(retry_after),
+                                body: "slow down",
+                            })
+                    }
+                })),
+                keep_alive: Some(core::time::Duration::from_secs(60)),
+                ..Default::default()
+            };
+            let (h2_client, mut received) = crate::tokio::fake_control::connect_with(control).await;
+            let (command_tx, mut command_rx) = mpsc::channel(4);
+            if rejected == 1 {
+                command_tx.send(hostname("one")).await.unwrap();
+            }
+            let (state_tx, _state_rx) = broadcast::channel(4);
+            let watchdog = MapPollWatchdog::new(watch::channel(false).0);
+            let (auth_url_tx, _auth_url_rx) = watch::channel(None);
+            let node_keys = ts_keys::NodeState::generate();
+            let config = crate::Config::default();
+            let control_url: Url = "http://control.example/".parse().unwrap();
+            let (mut dialer, mut session, mut carried) = Default::default();
+            let (mut received_frame, mut reauth_requested, mut register_succeeded) =
+                (false, false, false);
+            let poll = poll_connection(
+                &h2_client,
+                &state_tx,
+                &mut command_rx,
+                &control_url,
+                &node_keys,
+                None,
+                &config,
+                &mut dialer,
+                &mut session,
+                &mut carried,
+                &mut received_frame,
+                &mut reauth_requested,
+                &mut register_succeeded,
+                &auth_url_tx,
+                &watchdog,
+            );
+            let script = async {
+                let mut next_update = async || loop {
+                    let (path, json, at) = received.recv().await.expect("the poll is running");
+                    if path == "/machine/map" && json["Stream"] != true {
+                        return (json, at);
+                    }
+                };
+                let mut rejected_at = None;
+                for _ in 0..=rejected {
+                    rejected_at = Some(next_update().await.1);
+                }
+                let rejected_at = rejected_at.unwrap();
+
+                tokio::time::sleep(core::time::Duration::from_secs(10)).await;
+                command_tx.send(hostname("two")).await.unwrap();
+                let (retry, retried_at) = next_update().await;
+                assert_eq!(
+                    retried_at - rejected_at,
+                    core::time::Duration::from_secs(want_wait),
+                    "{name}: the retry waits out the rate limit, and the command does not jump it"
+                );
+                assert_eq!(retry["Hostinfo"]["Hostname"], "two", "{name}: {retry}");
+
+                command_tx.send(hostname("three")).await.unwrap();
+                let (update, sent_at) = next_update().await;
+                assert_eq!(
+                    sent_at, retried_at,
+                    "{name}: no wait after a successful retry"
+                );
+                assert_eq!(update["Hostinfo"]["Hostname"], "three", "{name}: {update}");
+            };
+            tokio::select! {
+                outcome = poll => panic!("{name}: the poll ended: {outcome:?}"),
+                () = script => {}
+            }
+            assert_eq!(updates.load(Ordering::SeqCst), rejected + 3, "{name}");
+        }
+    }
+
     /// The register request `register()` sends carries the carried runtime routes and hostname in
     /// its Hostinfo, not the start-up ones from `config`, so the re-register on a reconnect does
     /// not revert them at control. Read from the request body a fake control server received.
@@ -2337,7 +2616,7 @@ mod tests {
         .await
         .expect("the fake control accepts the registration");
 
-        let (path, json) = received.try_recv().expect("a register request");
+        let (path, json, _) = received.try_recv().expect("a register request");
         assert_eq!(path, "/machine/register");
         assert_eq!(
             json["Hostinfo"]["RoutableIPs"],

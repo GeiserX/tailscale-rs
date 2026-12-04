@@ -10,6 +10,7 @@ pub use netmap_cache::{
     NETMAP_CACHE_FILE, NODE_ATTR_CACHE_NETWORK_MAPS, NODE_ATTR_DISABLE_CACHE_NETWORK_MAPS,
     NetmapCache, TKA_CHAIN_CACHE_FILE, netmap_caching_enabled,
 };
+pub use rate_limit::wait_retry_after;
 use register::register;
 // `set_dns` is a generic control RPC. It is exposed unconditionally because the `tailscale` facade
 // surfaces it as `Device::set_dns` (Go `LocalClient.SetDNS`), independent of the `acme` feature;
@@ -31,6 +32,7 @@ mod map_watchdog;
 mod netmap_cache;
 mod ping;
 mod prefixed_reader;
+mod rate_limit;
 mod register;
 mod set_dns;
 mod tka_mutation;
