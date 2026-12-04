@@ -726,6 +726,8 @@ impl From<&Config> for ts_control::Config {
             allow_http_key_fetch: value.allow_http_key_fetch,
             remote_config: value.remote_config,
             local_api: value.c2n_local_api.clone(),
+            // Installed by `ts_runtime` when it starts, over the Tailnet Lock chain it syncs.
+            tailnet_lock_log: None,
         }
     }
 }

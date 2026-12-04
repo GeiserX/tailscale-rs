@@ -71,6 +71,7 @@ pub mod taildrop;
 pub mod taildrop_send;
 /// Tailnet-Lock (TKA) chain-sync orchestration: bootstrap + offer/send driver (the runtime layer
 /// that bridges the `ts_control` sync RPCs and the `ts_tka` chain logic).
+mod tailnet_lock_log;
 mod tka_sync;
 #[cfg(feature = "tun")]
 mod tun_actor;
@@ -470,6 +471,14 @@ impl Runtime {
         // Control self-messages (stream pump and TKA sync results), so keep its mailbox
         // unbounded too. Publishers never wait for broker handling or subscriber capacity.
         // A stalled handler can accumulate inputs; supervision covers death, not stalls.
+        // The Tailnet Lock chain the c2n `/debug/tka/log` handler reads (capability version 138):
+        // the control runner publishes each chain it enforces, and the handler, which runs inside
+        // the map poll, only reads the cell, so it never waits on the control runner actor.
+        let (tka_log_tx, tka_log_rx) = watch::channel(None);
+        let mut config = config;
+        config.tailnet_lock_log = Some(std::sync::Arc::new(
+            tailnet_lock_log::RuntimeTailnetLockLog::new(tka_log_rx),
+        ));
         let control = ControlRunner::spawn_with_mailbox(
             control_runner::Params {
                 config,
@@ -477,6 +486,7 @@ impl Runtime {
                 env: env.clone(),
                 state_tx,
                 tka_authority: tka_authority_tx,
+                tka_log: tka_log_tx,
                 home_region: home_region_tx,
             },
             kameo::mailbox::unbounded(),

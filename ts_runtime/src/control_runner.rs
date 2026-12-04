@@ -168,6 +168,11 @@ pub struct Params {
     /// disabled (admit all).
     pub(crate) tka_authority: watch::Sender<Option<Arc<ts_tka::Authority>>>,
 
+    /// Sender for the Tailnet Lock chain the c2n `/debug/tka/log` handler reads (capability
+    /// version 138). Written beside [`Self::tka_authority`]: the chain of the authority enforced,
+    /// or `None` when the lock is off (Go `b.tka == nil`, answered `400 tailnet lock not active`).
+    pub(crate) tka_log: crate::tailnet_lock_log::TkaLogCell,
+
     /// Sender for the selected DERP home region (the **smoothed** `bestRecent` + hysteresis choice,
     /// Go `report.PreferredDERP`). Created in [`Runtime::spawn`](crate::Runtime); the runner is the
     /// sole writer and [`Multiderp`](crate::multiderp) holds the `Receiver`, so the local DERP relay
@@ -510,6 +515,7 @@ impl ControlRunner {
             // head) — it is so a disabled lock leaves nothing of itself on disk.
             self.tka_chain.discard().await;
             self.tka_authority.send_replace(None);
+            crate::tailnet_lock_log::publish_tka_log(&self.params.tka_log, None);
             return;
         }
         if self.tka_syncing {
@@ -586,6 +592,9 @@ impl ControlRunner {
                     synced.authority.clone(),
                 )
                 .await;
+                // The c2n Tailnet Lock log reads this chain from now on (Go reads the storage of
+                // the same `b.tka` it enforces).
+                crate::tailnet_lock_log::publish_tka_log(&self.params.tka_log, Some(&synced));
 
                 // Observability (Go `tkaFilterNetmapLocked`'s self check → `LockedOut` health
                 // warning): verify SELF's own node-key signature against the freshly-synced
@@ -625,6 +634,7 @@ impl ControlRunner {
                 // process persisted outlives the synced state this one holds.
                 self.tka_chain.discard().await;
                 self.tka_authority.send_replace(None);
+                crate::tailnet_lock_log::publish_tka_log(&self.params.tka_log, None);
             }
             Err(e) => {
                 // Transport or verify failure: log and leave the prior authority in place (a failed
