@@ -21,7 +21,8 @@ use crate::{
     kem::{self, DecapKey},
     macs::{MACReceiver, MACSender},
     messages::{
-        HandshakeInitiationHybrid, KEM_EK_SEALED_LEN, Message, SessionId, is_retry, set_retry,
+        HandshakeInitiationHybrid, HandshakeResponseHybrid, KEM_EK_SEALED_LEN, Message, SessionId,
+        is_retry, set_retry,
     },
     session::ReceiveSession,
     time::TAI64N,
@@ -432,6 +433,54 @@ fn response_of_the_other_kind_is_rejected() {
     };
     assert!(finish(&mut hs, false).is_none());
     assert!(finish(&mut hs, true).is_some());
+}
+
+/// `consume_response` checks the kind itself, not only through the AEAD. A response that skips
+/// the KEM step has a valid auth tag over the transcript without it: a classic response to a
+/// hybrid initiation, or a hybrid-length response to a classic one whose KEM field is never read.
+/// Only the genuine responder can build one, but it must still be dropped.
+#[test]
+fn authentic_response_of_the_other_kind_is_rejected() {
+    let (_, cases) = vectors();
+    for c in &cases {
+        let (sent, init) = rust_initiation(c);
+        let rx = received(c, &init).unwrap_or_else(|| panic!("{}: Rust initiation", c.name));
+        let psk = Psk::from(c.psk);
+        let macs = MACSender::new(&c.init_static.public);
+        let e_r = x25519_dalek::StaticSecret::from(c.resp_ephemeral);
+        // Answer without the KEM step: a classic response over this initiation's transcript.
+        let (_, classic) = rx.respond_with(&e_r, None, c.resp_index, &psk, &macs);
+        let resp = if c.hybrid {
+            classic
+        } else {
+            // Positive control: the classic response completes the classic handshake.
+            assert!(
+                sent.consume_response(as_resp(&classic), &psk).is_some(),
+                "{}",
+                c.name
+            );
+            // The same fields and auth tag in the hybrid layout, with a zero KEM field.
+            let r = as_resp(&classic);
+            let mut pkt = PacketMut::from(
+                HandshakeResponseHybrid {
+                    sender_id: r.sender_id(),
+                    receiver_id: r.receiver_id(),
+                    ephemeral_pub: *r.ephemeral_pub(),
+                    auth_tag: *r.auth_tag(),
+                    ..Default::default()
+                }
+                .as_bytes(),
+            );
+            macs.write_macs(pkt.as_mut());
+            pkt
+        };
+        assert_eq!(as_resp(&resp).is_hybrid(), !c.hybrid, "{}", c.name);
+        assert!(
+            sent.consume_response(as_resp(&resp), &psk).is_none(),
+            "{}: response of the other kind accepted",
+            c.name
+        );
+    }
 }
 
 /// Only 148/1348-byte initiations and 92/1196-byte responses parse, with or without the retry
