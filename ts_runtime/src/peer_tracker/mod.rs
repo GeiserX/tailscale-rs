@@ -3561,8 +3561,8 @@ pub(crate) mod tka_tests {
 
     /// `PeersChangedPatch` Cap semantics end to end (Go `control/controlclient/map.go`,
     /// `if pc.Cap != 0 { mut.Cap = pc.Cap }`; Go has no dedicated test). Wire patches go through
-    /// the same decode path as the map poll: an absent or zero `Cap` leaves the peer's version
-    /// alone, a non-zero one replaces it. A whole node without `Cap` is a different thing: it
+    /// the same decode path as the map poll: an absent, zero or null `Cap` leaves the peer's
+    /// version alone, and any non-zero one (the undefined 1 included) replaces it. A whole node without `Cap` is a different thing: it
     /// replaces the peer, so its version becomes zero, whether it arrives in a full peer list or
     /// as a `PeersChanged` delta upsert.
     #[tokio::test]
@@ -3590,13 +3590,24 @@ pub(crate) mod tka_tests {
             ts_control::PeerChange::from(&wire)
         };
 
-        for no_change in [r#"{"NodeID": 1}"#, r#"{"NodeID": 1, "Cap": 0}"#] {
+        for no_change in [
+            r#"{"NodeID": 1}"#,
+            r#"{"NodeID": 1, "Cap": 0}"#,
+            r#"{"NodeID": 1, "Cap": null}"#,
+        ] {
             let patch = wire_patch(no_change);
             tracker.apply_peer_patches(std::slice::from_ref(&patch), local_now());
             assert_eq!(cap_of(&tracker), CapabilityVersion::V130, "{no_change}");
         }
 
         let cap_152 = wire_patch(r#"{"NodeID": 1, "Cap": 152}"#);
+        tracker.apply_peer_patches(std::slice::from_ref(&cap_152), local_now());
+        assert_eq!(cap_of(&tracker), CapabilityVersion::V152);
+
+        // Go applies any nonzero patch, so lowering to an undefined version (here 1) lowers it.
+        let cap_1 = wire_patch(r#"{"NodeID": 1, "Cap": 1}"#);
+        tracker.apply_peer_patches(std::slice::from_ref(&cap_1), local_now());
+        assert_eq!(u16::from(cap_of(&tracker)), 1, "patch to 1");
         tracker.apply_peer_patches(std::slice::from_ref(&cap_152), local_now());
         assert_eq!(cap_of(&tracker), CapabilityVersion::V152);
 

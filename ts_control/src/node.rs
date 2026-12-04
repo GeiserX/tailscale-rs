@@ -1380,9 +1380,8 @@ pub(crate) mod tests {
     }
 
     /// A `PeersChangedPatch` entry keeps Go's `if pc.Cap != 0` rule (`control/controlclient/
-    /// map.go`): absent or zero is "no change", a defined non-zero version is the new version.
-    /// (The patch decoder also folds the undefined versions 1, 2 and 35 to "no change", where Go
-    /// would apply them; no real client reports those.)
+    /// map.go`): absent, zero or null is "no change", and any nonzero value (the undefined 1, 2
+    /// and 35 included) is the new version.
     #[test]
     fn wire_patch_cap_absent_or_zero_is_no_change() {
         let patch = |json: &str| {
@@ -1391,10 +1390,12 @@ pub(crate) mod tests {
         };
         assert_eq!(patch(r#"{"NodeID": 9}"#), None);
         assert_eq!(patch(r#"{"NodeID": 9, "Cap": 0}"#), None);
+        assert_eq!(patch(r#"{"NodeID": 9, "Cap": null}"#), None);
         assert_eq!(
             patch(r#"{"NodeID": 9, "Cap": 152}"#),
             Some(CapabilityVersion::V152)
         );
+        assert_eq!(patch(r#"{"NodeID": 9, "Cap": 1}"#).map(u16::from), Some(1));
     }
 
     /// The wire `Node.User` id must be carried onto the domain `Node.user_id` by the `From` impl

@@ -110,17 +110,28 @@ crate::mk_option_deserializer!(
     core::num::NonZeroU32::new(id).map(crate::DerpRegionId::from)
 });
 
-crate::mk_option_deserializer!(
-    /// Deserialize a `PeerChange.Cap` capability version into an optional
-    /// [`CapabilityVersion`][ts_capabilityversion::CapabilityVersion]. A zero value is treated as
-    /// `None` ("no change"), mirroring Go's `if pc.Cap != 0` guard in
-    /// `control/controlclient/map.go` — without this, a wire `"Cap":0` would deserialize to
-    /// `Some(CapabilityVersion(0))` and clobber the peer's real capability version. Reusing
-    /// [`CapabilityVersion::new`][ts_capabilityversion::CapabilityVersion::new] also folds the other
-    /// undefined versions (1, 2, 35) to `None`, which `new` already rejects.
-    pub cap_version, u16, ts_capabilityversion::CapabilityVersion, |v| {
-    ts_capabilityversion::CapabilityVersion::new(v)
-});
+/// Deserialize a `PeerChange.Cap` capability version into an optional
+/// [`CapabilityVersion`][ts_capabilityversion::CapabilityVersion], with Go's patch semantics: Go
+/// applies `pc.Cap` only `if pc.Cap != 0` (`control/controlclient/map.go`), so a wire `0` (or
+/// `null`, which Go's `encoding/json` leaves at zero) is `None` ("no change"), and every nonzero
+/// integer is the new version, verbatim. Without the zero rule a wire `"Cap":0` would clobber the
+/// peer's real capability version.
+///
+/// This deliberately does not go through
+/// [`CapabilityVersion::new`][ts_capabilityversion::CapabilityVersion::new], which rejects the
+/// undefined versions 1, 2 and 35: Go applies those, and a full node's `Cap` already carries them
+/// verbatim (see `cap_or_zero`).
+pub fn cap_version<'de, D>(
+    d: D,
+) -> Result<Option<ts_capabilityversion::CapabilityVersion>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(
+        Option::<ts_capabilityversion::CapabilityVersion>::deserialize(d)?
+            .filter(|cap| *cap != ts_capabilityversion::CapabilityVersion::ZERO),
+    )
+}
 
 /// The value a node's `Cap` takes when control did not send one: Go's zero value,
 /// [`CapabilityVersion::ZERO`][ts_capabilityversion::CapabilityVersion::ZERO].
