@@ -116,7 +116,7 @@ impl<'de> Deserialize<'de> for HardwareAttestationPublic {
 /// Encoding is standard base64 with padding. Decoding is Go's `encoding/json` into a `[]byte`:
 /// `null` (or an absent field) is empty; a string is `base64.StdEncoding` (padding required,
 /// `\r` and `\n` ignored, nonzero trailing bits accepted); an array is one number from 0 to 255 per
-/// byte.
+/// byte, a `null` element being 0.
 pub(crate) mod go_bytes {
     use base64::engine::{GeneralPurpose, GeneralPurposeConfig};
 
@@ -163,8 +163,9 @@ pub(crate) mod go_bytes {
 
         fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<u8>, A::Error> {
             let mut bytes = Vec::new();
-            while let Some(byte) = seq.next_element::<u8>()? {
-                bytes.push(byte);
+            // Go leaves a `null` element at its zero value.
+            while let Some(byte) = seq.next_element::<Option<u8>>()? {
+                bytes.push(byte.unwrap_or_default());
             }
             Ok(bytes)
         }
@@ -181,8 +182,9 @@ pub(crate) mod go_bytes {
 /// Decoding is Go's RFC 3339 parser (`time.parseRFC3339`, which `Time.UnmarshalJSON` tries first):
 /// `YYYY-MM-DDTHH:MM:SS`, an optional `.` and digits (beyond nine, truncated), then `Z` or
 /// `±HH:MM` with the hour below 24, all upper case and at fixed positions. Go's zero time decodes
-/// to `None`. Inputs only Go's fallback parser (`time.Parse(time.RFC3339, …)`) takes are refused:
-/// a `,` before the fraction, and an offset hour of 24 or more.
+/// to `None`. Every input that only Go's fallback parser (`time.Parse(time.RFC3339, …)`) takes is
+/// refused, among them a `,` before the fraction, a one-digit hour, and an offset hour of 24 or more
+/// or minute of 60 or more.
 pub(crate) mod go_time {
     use chrono::{NaiveDate, TimeDelta};
 
@@ -518,6 +520,14 @@ mod tests {
             ),
             (r#"{"HardwareAttestationKeySignature":[256]}"#, None),
             (
+                r#"{"HardwareAttestationKeySignature":[null]}"#,
+                Some(vec![0]),
+            ),
+            (
+                r#"{"HardwareAttestationKeySignature":[0,null,255]}"#,
+                Some(vec![0, 0, 255]),
+            ),
+            (
                 r#"{"HardwareAttestationKeySignature":"AQ==\r\n"}"#,
                 Some(vec![1]),
             ),
@@ -560,11 +570,13 @@ mod tests {
         ] {
             assert_eq!(timestamp(text).ok(), want, "{text}");
         }
-        // Go takes these through its fallback parser (`time.Parse`), as 16:30:21.5 and as a
-        // day earlier; this decoder, which implements Go's RFC 3339 fast path only, refuses them.
+        // Go takes these through its fallback parser (`time.Parse`); this decoder, which implements
+        // Go's RFC 3339 fast path only, refuses them, and every other fallback-only form.
         for go_fallback_only in [
             r#""2026-12-04T16:30:21,5Z""#,
             r#""2026-12-04T16:30:21+24:00""#,
+            r#""2026-12-04T6:30:21Z""#,
+            r#""2026-12-04T16:30:21+01:60""#,
         ] {
             assert!(timestamp(go_fallback_only).is_err(), "{go_fallback_only}");
         }
