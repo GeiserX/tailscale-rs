@@ -1862,6 +1862,41 @@ pub(super) mod tests {
         assert_eq!(aggregate.peer_ids().collect::<Vec<_>>(), [7]);
     }
 
+    /// After a frame that did not decode, a poll that opens a new session with a keep-alive clears
+    /// the refusal, as an opening netmap does: the new session's netmap folds, and a later poll can
+    /// resume that session.
+    #[test]
+    fn a_new_session_opened_by_a_keep_alive_after_a_refused_frame_can_be_resumed() {
+        let mut aggregate = aggregate(&[&test_map()]);
+        aggregate.begin_stream("sess-1");
+        assert!(aggregate.apply(b"{", t0()).is_err());
+
+        aggregate.begin_stream("sess-1");
+        assert_eq!(
+            aggregate.apply(
+                br#"{"MapSessionHandle": "sess-2", "KeepAlive": true}"#,
+                t0()
+            ),
+            Ok(FoldOutcome::KeepAlive)
+        );
+        let netmap = test_map().replace(r#""MapSessionHandle": "sess-1","#, "");
+        assert!(!netmap.contains("MapSessionHandle"));
+        assert_eq!(
+            aggregate.apply(netmap.as_bytes(), t0()),
+            Ok(FoldOutcome::NewSession)
+        );
+
+        aggregate.begin_stream("sess-2");
+        assert_eq!(
+            aggregate.apply(
+                br#"{"MapSessionHandle": "sess-2", "PeersRemoved": [99002]}"#,
+                t0()
+            ),
+            Ok(FoldOutcome::Update)
+        );
+        assert_eq!(aggregate.peer_ids().collect::<Vec<_>>(), [99001]);
+    }
+
     /// A frame with no `PacketFilter` and an empty `PacketFilters` changes no filter, as the live
     /// decoder reads it, so the emitted frame carries no filter either. An explicit `"*": null`
     /// still clears.
