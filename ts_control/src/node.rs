@@ -1308,6 +1308,54 @@ pub struct PeerChange {
     pub last_seen: Option<DateTime<Utc>>,
 }
 
+impl PeerChange {
+    /// Apply this patch to `node`: every field the patch carries replaces the node's, and every
+    /// field it does not carry is left alone (Go `updatePeersStateFromResponse`,
+    /// `control/controlclient/map.go:620-668`).
+    ///
+    /// Which wire values count as "carried" is decided once, when the patch is decoded
+    /// (`From<&ts_control_serde::PeerChange>`): a zero `DERPRegion` or `Cap` and a `null` field are
+    /// not, while an empty `Endpoints` list or `CapMap` is, and replaces the node's. This is the one
+    /// place the field rules live: the runtime's peer tracker applies it to the peers it holds, and
+    /// `NetmapAggregate`'s wire-level patch is tested against it field by field.
+    ///
+    /// It does not touch anything this node derives for itself (the expiry flag, a disco key
+    /// learned over TSMP); those are the caller's.
+    pub fn apply_to(&self, node: &mut Node) {
+        if let Some(endpoints) = &self.underlay_addresses {
+            node.underlay_addresses = endpoints.clone();
+        }
+        if let Some(derp) = self.derp_region {
+            node.derp_region = Some(derp);
+        }
+        if let Some(cap) = self.cap {
+            node.cap = cap;
+        }
+        if let Some(cap_map) = &self.cap_map {
+            node.cap_map = cap_map.clone();
+        }
+        if let Some(disco_key) = self.disco_key {
+            node.disco_key = Some(disco_key);
+        }
+        if let Some(expiry) = self.node_key_expiry {
+            node.node_key_expiry = Some(expiry);
+        }
+        // A patch only ever *sets* liveness (never back to unknown).
+        if let Some(online) = self.online {
+            node.online = Some(online);
+        }
+        if let Some(last_seen) = self.last_seen {
+            node.last_seen = Some(last_seen);
+        }
+        if let Some(node_key) = self.node_key {
+            node.node_key = node_key;
+        }
+        if let Some(sig) = &self.key_signature {
+            node.key_signature = sig.clone();
+        }
+    }
+}
+
 impl From<&ts_control_serde::PeerChange<'_>> for PeerChange {
     fn from(value: &ts_control_serde::PeerChange) -> Self {
         Self {

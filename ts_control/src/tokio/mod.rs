@@ -6,6 +6,7 @@ pub use connect::{
 pub use id_token::{IdTokenError, fetch_id_token};
 pub use logout::{LogoutError, LogoutInternalErrorKind, logout};
 pub use map_stream::{FilterUpdate, NetmapFrameDecoder, PeerUpdate, StateUpdate};
+pub use netmap_aggregate::{FoldOutcome, NetmapAggregate, NetmapAggregateError};
 pub use netmap_cache::{
     NETMAP_CACHE_FILE, NODE_ATTR_CACHE_NETWORK_MAPS, NODE_ATTR_DISABLE_CACHE_NETWORK_MAPS,
     NetmapCache, TKA_CHAIN_CACHE_FILE, netmap_caching_enabled,
@@ -29,6 +30,7 @@ mod id_token;
 mod logout;
 mod map_stream;
 mod map_watchdog;
+mod netmap_aggregate;
 mod netmap_cache;
 mod ping;
 mod prefixed_reader;

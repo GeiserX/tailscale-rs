@@ -15,8 +15,9 @@
 //!
 //! **What is persisted.** Go stores the assembled `netmap.NetworkMap` column by column
 //! (`netmapcache.Cache.Store` writes the self node, DNS config, DERP map and packet filter whether
-//! or not the map has peers). This port has no `NetworkMap` aggregate (the netmap is consumed as a
-//! [`StateUpdate`] stream), so the cache keeps the *raw decompressed `MapResponse` JSON* of the last
+//! or not the map has peers). The runtime consumes the netmap as a [`StateUpdate`] stream, and the
+//! aggregate that folds it as Go does ([`NetmapAggregate`](super::NetmapAggregate)) is not wired into
+//! the cache yet, so the cache keeps the *raw decompressed `MapResponse` JSON* of the last
 //! **self-contained netmap frame** and replays it through the same decoder the live poll uses. A
 //! frame is self-contained when it carries a self node and either control's complete peer list
 //! (`MapResponse.Peers` non-empty — Go's own "if non-empty, is the complete list" signal) or no peer
@@ -435,7 +436,7 @@ impl NetmapCache {
 /// A JSON object as its members in document order, duplicates included, each value as its raw
 /// text. Re-serializing it changes nothing but the members a caller replaced, so a value this
 /// module does not touch keeps its exact bytes (large integers, precise decimals, unknown fields).
-struct RawObject<'a>(Vec<(String, Cow<'a, RawValue>)>);
+pub(super) struct RawObject<'a>(pub(super) Vec<(String, Cow<'a, RawValue>)>);
 
 impl<'de> serde::Deserialize<'de> for RawObject<'de> {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -511,7 +512,7 @@ fn go_field_name_matches(key: &str, field: &str) -> bool {
 /// this checks every member Go would read as the self node, its `CapMap` or its `Capabilities`, and
 /// strips them all. Capability names match exactly, as in Go; JSON escapes in names are decoded
 /// first. Peers are not touched.
-fn strip_log_upload_auth(frame: &[u8]) -> Result<Option<Vec<u8>>, serde_json::Error> {
+pub(super) fn strip_log_upload_auth(frame: &[u8]) -> Result<Option<Vec<u8>>, serde_json::Error> {
     let mut response: RawObject = serde_json::from_slice(frame)?;
     let mut changed = false;
     for (name, node) in &mut response.0 {
@@ -556,7 +557,7 @@ fn strip_log_upload_auth(frame: &[u8]) -> Result<Option<Vec<u8>>, serde_json::Er
 /// unpaired surrogate escape (`"\ud800"`) fails here, while Go's `encoding/json` reads the object
 /// anyway (with U+FFFD in that name) and would see a `log-upload-auth` next to it. The caller then
 /// refuses the frame rather than writing it unchecked.
-fn raw_object(raw: &RawValue) -> Result<Option<RawObject<'_>>, serde_json::Error> {
+pub(super) fn raw_object(raw: &RawValue) -> Result<Option<RawObject<'_>>, serde_json::Error> {
     if !raw.get().starts_with('{') {
         return Ok(None);
     }
@@ -1973,5 +1974,44 @@ mod tests {
             NODE_ATTR_CACHE_NETWORK_MAPS,
             NODE_ATTR_DISABLE_CACHE_NETWORK_MAPS
         ])));
+    }
+
+    /// Go `netmapcache_test.go` `TestRoundTrip/FileStore`: the frame a netmap aggregate emits
+    /// survives this cache's file store byte for byte and loads back into the same aggregate.
+    #[tokio::test]
+    async fn aggregate_round_trips_through_the_file_store() {
+        use super::super::netmap_aggregate::{NetmapAggregate, tests};
+
+        let dir = scratch_dir("aggregate-round-trip");
+        let mut aggregate = NetmapAggregate::new();
+        aggregate
+            .apply(tests::test_map().as_bytes(), tests::t0())
+            .unwrap();
+        let frame = aggregate.to_frame().unwrap();
+
+        let cache = NetmapCache::new(&dir);
+        cache.store(&frame).await.expect("stores");
+        let stored = NetmapCache::new(&dir).load().await.expect("loads");
+        assert_eq!(stored, frame);
+        let loaded = NetmapAggregate::from_frame(&stored, tests::t0()).unwrap();
+        assert_eq!(loaded.to_frame().unwrap(), frame);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Go `netmapcache_test.go` `TestOpenStore/non_exist`: a cache whose directory does not exist
+    /// loads nothing and does not create it. (`TestOpenStore/exist` is
+    /// [`cached_netmap_is_used_on_cold_start`]: a cache written by one `NetmapCache` is opened by a
+    /// fresh one.)
+    #[tokio::test]
+    async fn a_missing_cache_directory_loads_nothing_and_is_not_created() {
+        let dir = scratch_dir("open-non-exist").join("not").join("here");
+        let cache = NetmapCache::new(&dir);
+        assert!(cache.load_state_update().await.is_none());
+        assert!(cache.load_tka_chain().await.is_none());
+        assert!(
+            !dir.exists() && !dir.parent().unwrap().exists(),
+            "opening must not create the directory"
+        );
     }
 }

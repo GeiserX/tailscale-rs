@@ -1884,53 +1884,25 @@ impl PeerTracker {
             };
 
             let mut node = existing.clone();
-            if let Some(endpoints) = &patch.underlay_addresses {
-                node.underlay_addresses = endpoints.clone();
-            }
-            if let Some(derp) = patch.derp_region {
-                node.derp_region = Some(derp);
-            }
-            if let Some(cap) = patch.cap {
-                node.cap = cap;
-            }
-            if let Some(cap_map) = &patch.cap_map {
-                node.cap_map = cap_map.clone();
-            }
             // The db entry carries the EFFECTIVE disco key, which may have been learned over TSMP,
             // so restate what CONTROL last said before folding the patch in. Otherwise a patch that
             // says nothing about the disco key would hand a TSMP-learned key back as if control had
             // sent it, and `upsert_from_control` would write it into control's slot — losing the key
             // control actually gave us, on a patch that never mentioned the disco key at all.
             node.disco_key = self.control_disco_key(&node.node_key);
-            if let Some(disco_key) = patch.disco_key {
-                node.disco_key = Some(disco_key);
-            }
-            if let Some(expiry) = patch.node_key_expiry {
-                node.node_key_expiry = Some(expiry);
-            }
-            // Online/last-seen liveness deltas (`PeerChange.Online`/`LastSeen`) — the dominant
-            // channel by which peer online transitions arrive mid-session. A patch only ever *sets*
-            // a value (never patches back to unknown), so apply when present.
-            if let Some(online) = patch.online {
-                node.online = Some(online);
-            }
-            if let Some(last_seen) = patch.last_seen {
-                node.last_seen = Some(last_seen);
-            }
-            // Key rotation: a patch may swap the node key (and its TKA signature). Apply both
-            // together so the trust gate below verifies the new signature against the new key, never
-            // a mismatched pair.
-            if let Some(node_key) = patch.node_key {
-                node.node_key = node_key;
+            // The field rules themselves (which patch fields are carried, and that each replaces
+            // the node's) live in `ts_control::PeerChange::apply_to`, which the netmap aggregate is
+            // tested against too. Key rotation swaps the node key and its TKA signature together, so
+            // the trust gate below verifies the new signature against the new key, never a
+            // mismatched pair.
+            patch.apply_to(&mut node);
+            if patch.node_key.is_some() {
                 // Control restated the key, so this node's own break of it (if the peer had
                 // expired) no longer applies: clear the client-set flag and let the expiry pass in
                 // `upsert_from_control` decide again against the (possibly also patched) expiry.
                 // Go gets this for free — it patches a pristine node and re-runs `flagExpiredPeers`
                 // over the result.
                 node.expired = false;
-            }
-            if let Some(sig) = &patch.key_signature {
-                node.key_signature = sig.clone();
             }
 
             // Re-run the tailnet-lock gate on the patched node: a patch that rotates the key must
