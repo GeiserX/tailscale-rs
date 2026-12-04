@@ -109,9 +109,12 @@ the implementation's burden, *not* covered by any protocol proof; see §4):
 - **Rekey limits (§6.1 of the whitepaper):** `REKEY_AFTER_MESSAGES = 2^60`;
   `REJECT_AFTER_MESSAGES = 2^64 − 2^13 − 1` (the `2^13 = 8192` slack reserves a full replay window
   so the counter can never reach `2^64`); `REKEY_AFTER_TIME = 120s`, `REJECT_AFTER_TIME = 180s`.
-  The ceiling binds both directions: we never send at or past it, and, like wireguard-go's
-  `ValidateCounter(counter, RejectAfterMessages)`, we drop a received frame at or past it even when
-  it authenticates. **Only the initiator** initiates rekey.
+  On receive, like wireguard-go's `ValidateCounter(counter, RejectAfterMessages)`, we drop a frame
+  at or past the ceiling even when it authenticates. On send, `TransmitSession::expired` checks the
+  ceiling once before each send call, not for each frame as Go does, so a batch that starts just
+  below it could seal frames at or past it. This is a known gap. It cannot occur in practice: a
+  session stops sending after `REJECT_AFTER_TIME` (180s), long before its counter can near `2^64`.
+  **Only the initiator** initiates rekey.
 - **TAI64N timestamp** replay defense (12-byte: 8-byte BE seconds-since-1970-TAI + 4-byte BE
   nanoseconds; store greatest-per-peer, big-endian so `memcmp` orders correctly), hardened against
   NTP rollback (the class of CVE-2021-46873).
