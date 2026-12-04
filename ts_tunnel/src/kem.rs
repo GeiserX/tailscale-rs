@@ -39,7 +39,10 @@ impl DecapKey {
     /// (implicit rejection), so the handshake fails later at the authentication tag.
     pub fn decapsulate(&self, ct: &[u8; CT_LEN]) -> Zeroizing<[u8; 32]> {
         let mut ss = self.0.decapsulate(&(*ct).into());
-        wiped_secret(&mut ss)
+        let out = wiped_secret(&mut ss);
+        #[cfg(test)]
+        tests::note_raw_secret_after_use(&ss);
+        out
     }
 }
 
@@ -56,7 +59,10 @@ impl EncapKey {
     /// Encapsulate a fresh secret with randomness from the OS CSPRNG.
     pub fn encapsulate(&self) -> Encapsulated {
         let (ct, mut ss) = self.0.encapsulate_with_rng(&mut UnwrapErr(SysRng));
-        (Box::new(ct.into()), wiped_secret(&mut ss))
+        let out = wiped_secret(&mut ss);
+        #[cfg(test)]
+        tests::note_raw_secret_after_use(&ss);
+        (Box::new(ct.into()), out)
     }
 }
 
@@ -68,8 +74,6 @@ fn wiped_secret(ss: &mut [u8]) -> Zeroizing<[u8; 32]> {
     let mut out = Zeroizing::new([0; 32]);
     out.copy_from_slice(ss);
     ss.zeroize();
-    #[cfg(test)]
-    tests::WIPES.with(|n| n.set(n.get() + 1));
     out
 }
 
@@ -80,19 +84,28 @@ mod tests {
     use super::*;
 
     thread_local! {
-        /// How many shared secrets this thread has passed through [`wiped_secret`].
-        pub(super) static WIPES: Cell<usize> = const { Cell::new(0) };
+        /// How many raw shared secrets this thread's KEM calls held all-zero once done with them.
+        static WIPED: Cell<usize> = const { Cell::new(0) };
     }
 
-    /// Run `f` and return how many secrets it wiped on this thread.
+    /// Called by [`EncapKey::encapsulate`] and [`DecapKey::decapsulate`] with their own raw
+    /// `SharedKey` once they are done with it; counts it if it is all zero.
+    pub(super) fn note_raw_secret_after_use(ss: &[u8]) {
+        if ss.iter().all(|&b| b == 0) {
+            WIPED.with(|n| n.set(n.get() + 1));
+        }
+    }
+
+    /// Run `f` and return how many raw secrets it left wiped on this thread.
     fn wipes_during<T>(f: impl FnOnce() -> T) -> (T, usize) {
-        let before = WIPES.with(Cell::get);
+        let before = WIPED.with(Cell::get);
         let out = f();
-        (out, WIPES.with(Cell::get) - before)
+        (out, WIPED.with(Cell::get) - before)
     }
 
-    /// Both production paths hand their raw shared secret to [`wiped_secret`], exactly once each.
-    /// Converting the `SharedKey` directly would skip the wipe and still agree on the secret, so
+    /// Both production paths leave their own raw shared secret zeroed, exactly once each.
+    /// Converting the `SharedKey` directly, or wiping a copy of it, would leave the raw value
+    /// behind and still agree on the secret, so
     /// [`encapsulated_secret_decapsulates_to_the_same_value`] alone cannot catch that.
     #[test]
     fn encapsulate_and_decapsulate_each_wipe_their_raw_secret() {

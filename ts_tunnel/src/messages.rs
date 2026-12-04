@@ -467,7 +467,15 @@ mod tests {
             assert!(!is_retry(&pkt), "type {ty} without the retry bit");
             pkt[3] |= 0x80;
             assert!(is_retry(&pkt), "type {ty} with the retry bit");
+            // Go reads only the four-byte type word.
+            assert!(is_retry(&pkt[..4]), "type {ty}: the type word alone");
             assert_eq!(type_word(&pkt), 0x8000_0000 | ty);
+            // Only bit 31 counts, not the whole last byte.
+            pkt[3] |= 0x01;
+            assert!(
+                is_retry(&pkt[..4]),
+                "type {ty}: the retry bit beside another bit"
+            );
         }
     }
 

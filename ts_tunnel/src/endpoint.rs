@@ -4106,22 +4106,26 @@ mod tests {
     /// Port of wireguard-go `TestDuplicateHandshakeInitiation`: the same initiation delivered many
     /// times (Go hands it to 64 concurrent consumers, as when it arrives over DERP and direct UDP
     /// at once) is answered exactly once, and a later copy is dropped too. Like Go's loop, each
-    /// round sends a fresh initiation (here A's retransmit, as its answer is never delivered),
-    /// which must still be answered once: the duplicates of the previous one must not block it. Go
-    /// repeats 100 times to catch a data race; `recv` takes `&mut self`, so a few rounds cover the
-    /// same sequence.
+    /// round sends a fresh initiation (A's first send, then its retransmits, as no answer is
+    /// delivered), which must still be answered once: the duplicates of the previous one must not
+    /// block it. Go repeats 100 times to catch a data race; `recv` takes `&mut self`, so a few
+    /// rounds cover the same sequence.
     #[test]
     fn duplicate_initiation_is_answered_once() {
         for hybrid in [false, true] {
             let (mut a_ep, mut b_ep, a_peer, b_peer) = hybrid_endpoints(hybrid, hybrid);
-            let mut now = Instant::now();
             let mut resp = Vec::new();
             for round in 0..5 {
                 let init = if round == 0 {
                     send_test_data(&mut a_ep, a_peer, b"x")
                 } else {
-                    now += REKEY_TIMEOUT * 2;
-                    to(&mut a_ep.dispatch_events(now).to_peers, a_peer)
+                    // Fire A's retransmit timer at its own deadline: the timer is armed from the
+                    // real clock, so a fixed offset from a reading taken earlier could miss it.
+                    let at = a_ep
+                        .next_event()
+                        .expect("A's retransmit timer is armed")
+                        .end();
+                    to(&mut a_ep.dispatch_events(at).to_peers, a_peer)
                 };
                 assert_eq!(init.len(), 1, "hybrid {hybrid} round {round}");
                 resp = to(&mut b_ep.recv(vec![init[0].clone(); 64]).to_peers, b_peer);
