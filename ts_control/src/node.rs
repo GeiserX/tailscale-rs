@@ -1295,6 +1295,9 @@ impl PeerChange {
     /// place the field rules live: the runtime's peer tracker applies it to the peers it holds, and
     /// `NetmapAggregate`'s wire-level patch is tested against it field by field.
     ///
+    /// [`Node::service_vips`] is read from the cap map, so a patch that replaces the cap map
+    /// replaces it too.
+    ///
     /// It does not touch anything this node derives for itself (the expiry flag, a disco key
     /// learned over TSMP); those are the caller's.
     pub fn apply_to(&self, node: &mut Node) {
@@ -1309,6 +1312,8 @@ impl PeerChange {
         }
         if let Some(cap_map) = &self.cap_map {
             node.cap_map = cap_map.clone();
+            // Derived from the cap map, so it follows it, as decoding the patched node whole would.
+            node.service_vips = service_vips_from_cap_map(&node.cap_map);
         }
         if let Some(disco_key) = self.disco_key {
             node.disco_key = Some(disco_key);
@@ -1415,6 +1420,37 @@ pub(crate) mod tests {
         );
         let wire: ts_control_serde::Node = serde_json::from_str(&json).expect("wire node decodes");
         Node::from(&wire)
+    }
+
+    /// A patch that replaces the cap map also replaces the service VIPs read from it, so the
+    /// patched node equals the node decoded whole with the new cap map. An empty cap map clears
+    /// them, and a patch without one leaves both alone.
+    #[test]
+    fn a_cap_map_patch_refreshes_the_service_vips() {
+        let host =
+            |ip: &str| format!(r#""CapMap": {{"service-host": [{{"svc:samba": ["{ip}"]}}]}}"#);
+        let patch = |json: &str| {
+            let wire: ts_control_serde::PeerChange = serde_json::from_str(json).unwrap();
+            PeerChange::from(&wire)
+        };
+        let mut node = peer_from_wire(&format!(", {}", host("100.65.32.1")));
+        assert_eq!(
+            node.service_addresses_for("svc:samba"),
+            ["100.65.32.1".parse::<IpAddr>().unwrap()]
+        );
+
+        patch(&format!(r#"{{"NodeID": 9, {}}}"#, host("100.65.32.2"))).apply_to(&mut node);
+        assert_eq!(
+            node.service_addresses_for("svc:samba"),
+            ["100.65.32.2".parse::<IpAddr>().unwrap()]
+        );
+        assert_eq!(node, peer_from_wire(&format!(", {}", host("100.65.32.2"))));
+
+        patch(r#"{"NodeID": 9}"#).apply_to(&mut node);
+        assert_eq!(node.service_addresses_for("svc:samba").len(), 1);
+
+        patch(r#"{"NodeID": 9, "CapMap": {}}"#).apply_to(&mut node);
+        assert!(node.service_vips.is_empty());
     }
 
     /// Go `peerCanProxyDNS` (`ipn/ipnlocal/local.go`): `Cap >= 26`, else the `peerapi-dns-proxy`
