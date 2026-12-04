@@ -198,15 +198,16 @@ and no §A row's tree-side evidence lives in `ts_magicsock`: row 133's is in `ts
 `ts_runtime::magic_dns`, 135's in `ts_control`'s netmap cache, 137's and 147's in `ts_control`'s
 register, map-stream and client modules, 142's in `ts_control`'s c2n responder, and 144's in
 `ts_packet`, `ts_tunnel` and `ts_dataplane`. #468 adds Rust only under `checks`, and #470 moves version
-numbers in the root manifests. `git diff --stat 9675565..HEAD -- ts_host_net ts_control ts_runtime
-ts_packet ts_tunnel ts_dataplane ts_capabilityversion ts_derp ts_control_serde src` is empty, so every
-§A row's evidence on both sides is the bytes the previous revision checked. That is worth stating rather
+numbers in the root manifests. `git diff --stat 9675565..8758325 -- ts_host_net ts_control ts_runtime
+ts_packet ts_tunnel ts_dataplane ts_capabilityversion ts_derp ts_control_serde src` is empty (`8758325`
+is #470, the tree that revision checked), so every §A row's evidence on both sides was the bytes the
+revision before it checked. That is worth stating rather
 than skipping: an §A section that reports "no change" after a re-derivation it did not run is
 indistinguishable from one that ran it, and the diff and the counts are what tell the two apart.
 Row **133** is re-stated below on that unchanged evidence. Row **137**
-keeps its *already covered* verdict and the caveat the previous revision gave it — upstream's register
-path now tests `isRateLimitedResponse(res)`, which also accepts a `503` carrying a `Retry-After` — and
-that widening is still row 147's business rather than 137's. The rows earlier revisions flipped (135,
+kept its *already covered* verdict at that revision, with the caveat that upstream's register path
+now tests `isRateLimitedResponse(res)`, which also accepts a `503` carrying a `Retry-After`. Both 137
+and 147 are now *ported*, as the table says. The rows earlier revisions flipped (135,
 142, 144) still say why they flipped, because that history is what makes the row re-checkable.
 
 One cross-check is the cheapest confirmation this section has, and re-run at this revision it returned
