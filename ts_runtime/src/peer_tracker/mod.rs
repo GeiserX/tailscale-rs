@@ -2874,9 +2874,10 @@ pub(crate) mod tka_tests {
     /// update that does not re-send the peers does not bring it back (Go writes the netmap
     /// `setNetMapLocked` installed, after `tkaFilterNetmapLocked`).
     ///
-    /// The tracker installs exactly the frame the cache folds ([`installed_from_frame`]), and the
-    /// cached peer it kept is compared whole: id, stable id, node key, addresses, and its
-    /// signature, which the cache holds in Go's wire form.
+    /// The tracker installs the same decoded frame the cache folds ([`installed_from_frame`]), with
+    /// one documented test-only correction: the peer's `KeySignature` is decoded from the base64
+    /// text the inherited decoder keeps. The cached peer it kept is compared whole: id, stable id,
+    /// node key, addresses, and its signature, which the cache holds in Go's wire form.
     #[tokio::test]
     async fn the_netmap_cache_holds_the_peers_this_tracker_installed() {
         use base64::Engine as _;
@@ -3275,6 +3276,72 @@ pub(crate) mod tka_tests {
         );
         assert!(rewritten, "the first live update writes the cache again");
         assert_eq!(raw, 0, "without the rejected peer");
+    }
+
+    /// Review 63 (codex's `review63_authority_is_unpublished_while_discard_waits_for_io`):
+    /// `enforce_tka_authority` publishes the authority only once the cache is gone. The test above
+    /// cannot tell "remove, then publish" from "publish, then remove": both leave no file by the
+    /// time the tracker has evicted. Here the runtime's only blocking worker is held, so the
+    /// removal cannot finish, and the authority must not be visible while it waits.
+    #[test]
+    fn the_authority_is_published_only_after_the_cache_is_removed() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .expect("a runtime");
+        runtime.block_on(async {
+            let dir = std::env::temp_dir().join(format!(
+                "ts-rs-netmap-cache-enforce-order-{}",
+                std::process::id()
+            ));
+            std::fs::remove_dir_all(&dir).ok();
+            let cache = ts_control::NetmapCache::new(&dir);
+            let writer = ts_control::NetmapCacheWriter::new(cache.clone());
+            writer
+                .fold(
+                    br#"{"Node": {"ID": 9, "StableID": "self", "CapMap": {"cache-network-maps": null}}}"#,
+                    chrono::DateTime::UNIX_EPOCH,
+                )
+                .expect("an acknowledgement")
+                .installed()
+                .await;
+            let written = cache.path().exists();
+            let (authority, _) = authority_and_valid_sig();
+            let (cell, _rx) = watch::channel(None);
+
+            // Hold the only blocking worker, so the cache's file removal queues behind it.
+            let (held_tx, held_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let holder = tokio::task::spawn_blocking(move || {
+                held_tx.send(()).ok();
+                release_rx.recv().ok();
+            });
+            held_rx.await.expect("the blocking worker is held");
+
+            let mut enforcing = std::pin::pin!(crate::control_runner::enforce_tka_authority(
+                Some(&writer),
+                &cell,
+                Arc::new(authority),
+            ));
+            let waiting = futures::poll!(enforcing.as_mut()).is_pending();
+            let while_waiting = (cache.path().exists(), cell.borrow().is_some());
+
+            release_tx.send(()).ok();
+            holder.await.expect("the holder finishes");
+            enforcing.await;
+            let after = (cache.path().exists(), cell.borrow().is_some());
+            std::fs::remove_dir_all(&dir).ok();
+
+            assert!(written, "the granted netmap is cached");
+            assert!(waiting, "the removal waits for the blocking worker");
+            assert_eq!(
+                while_waiting,
+                (true, false),
+                "the authority was published before the cache was removed"
+            );
+            assert_eq!(after, (false, true));
+        });
     }
 
     /// Review 62, round 3: an authority that evicts nothing still removes the cache first
