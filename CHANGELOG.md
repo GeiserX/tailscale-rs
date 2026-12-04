@@ -6,7 +6,7 @@ Record breaking or significant changes here. All dates are UTC.
 
 ### Features
 
-* **tunnel:** speak Tailscale's hybrid post-quantum WireGuard handshake (X25519 + ML-KEM-768, 1348/1196-byte messages, byte-compatible with wireguard-go) per peer through `PeerConfig::hybrid`. It is off by default and every tailnet peer stays classic until we declare capability version 152.
+* **tunnel:** speak Tailscale's hybrid post-quantum WireGuard handshake (X25519 + ML-KEM-768, 1348/1196-byte messages, byte-compatible with wireguard-go) per peer through `PeerConfig::hybrid`. It is off by default and every tailnet peer stays classic until we declare capability version 152. **API note:** `PeerConfig::hybrid` is a new public field, so code that builds `PeerConfig` with a struct literal must set it (`false` keeps the classic handshake).
 
 ### Bug Fixes
 

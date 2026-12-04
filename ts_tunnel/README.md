@@ -53,13 +53,15 @@ ID, and it is up to the caller to track endpoint location and deliver the packet
 separation of concerns for Tailscale, since we provide more complex underlay network routing with additional features
 (e.g. path discovery with NAT traversal, fallback relaying through DERP) that should be kept separate from the core
 cryptographic state machines.
+
 ## Hybrid post-quantum handshake
 
 `PeerConfig::hybrid` selects Tailscale's hybrid handshake (`Noise_IKhfs+psk2_25519+MLKEM768`,
 Tailscale v1.106) for a peer: an ephemeral ML-KEM-768 exchange on top of the X25519 handshake,
 byte-compatible with wireguard-go. Both peers must agree, since a handshake of the other kind is
-dropped without fallback. It is off by default; Go tailscaled only uses it with peers advertising
-capability version 152. See `docs/CRYPTOGRAPHY.md` §2.1.1.
+dropped without fallback. It is off by default. Go tailscaled uses it with a peer that advertises
+capability version 152 or later, unless control gives that peer the `disable-hybrid-handshakes`
+node capability. See `docs/CRYPTOGRAPHY.md` §2.1.1.
 
 ## Transport AEAD backend
 
