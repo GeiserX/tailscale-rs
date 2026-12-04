@@ -551,7 +551,8 @@ pub struct PeerChange<'a> {
     #[serde(rename = "NodeID")]
     pub node_id: NodeId,
 
-    /// If present, the node's home derp region is updated to the new value.
+    /// If present, the node's home derp region is updated to the new value. A wire `0` or `null`
+    /// is `None` ("no change"), as Go applies `pc.DERPRegion` only `if pc.DERPRegion != 0`.
     #[serde(
         rename = "DERPRegion",
         deserialize_with = "crate::util::derp_region_id"
@@ -972,6 +973,24 @@ mod test {
         let null = serde_json::from_str::<PeerChange>(r#"{ "NodeID": 1, "Cap": null }"#)
             .expect("PeerChange with Cap:null must decode");
         assert_eq!(null.cap, None);
+    }
+
+    /// `PeerChange.DERPRegion` follows the same zero rule as `Cap` (Go `if pc.DERPRegion != 0`,
+    /// `control/controlclient/map.go`): `0`, `null` and an absent value are "no change", and a
+    /// `null` must not fail the decode of the whole patch.
+    #[test]
+    fn peer_change_derp_region_zero_or_null_is_no_change() {
+        for json in [
+            r#"{ "NodeID": 1, "DERPRegion": 0 }"#,
+            r#"{ "NodeID": 1, "DERPRegion": null }"#,
+            r#"{ "NodeID": 1 }"#,
+        ] {
+            let change = serde_json::from_str::<PeerChange>(json).expect("PeerChange must decode");
+            assert_eq!(change.derp_region, None, "{json}");
+        }
+        let set = serde_json::from_str::<PeerChange>(r#"{ "NodeID": 1, "DERPRegion": 7 }"#)
+            .expect("PeerChange must decode");
+        assert_eq!(set.derp_region.map(u32::from), Some(7));
     }
 
     /// Go applies every nonzero `PeerChange.Cap` (`if pc.Cap != 0`), including the versions

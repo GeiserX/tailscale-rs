@@ -105,9 +105,10 @@ macro_rules! mk_option_deserializer {
 
 crate::mk_option_deserializer!(
     /// Deserialize a derp region id into an optional
-    /// [`DerpRegionId`][crate::DerpRegionId]. Zero values are treated as `None`.
-    pub derp_region_id, u32, crate::DerpRegionId, |id| {
-    core::num::NonZeroU32::new(id).map(crate::DerpRegionId::from)
+    /// [`DerpRegionId`][crate::DerpRegionId]. Zero and `null` are treated as `None`: Go's
+    /// `encoding/json` leaves an integer at zero for `null`, and zero means no region.
+    pub derp_region_id, Option<u32>, crate::DerpRegionId, |id: Option<u32>| {
+    id.and_then(core::num::NonZeroU32::new).map(crate::DerpRegionId::from)
 });
 
 /// Deserialize a `PeerChange.Cap` capability version into an optional
