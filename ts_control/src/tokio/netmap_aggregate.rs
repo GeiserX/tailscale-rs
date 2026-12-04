@@ -1,4 +1,7 @@
 //! [`NetmapAggregate`]: the installed netmap as one value (capability versions 135 and 149).
+//!
+//! Crate-internal until the netmap cache stores it; only the cache's tests use it so far.
+#![cfg_attr(not(test), allow(dead_code))]
 
 use alloc::{
     borrow::Cow,
@@ -14,7 +17,7 @@ use super::netmap_cache::{RawObject, raw_object, strip_log_upload_auth};
 /// Why a frame could not be folded into a [`NetmapAggregate`], or why the aggregate has no netmap to
 /// give.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum NetmapAggregateError {
+pub(crate) enum NetmapAggregateError {
     /// The frame is not a `MapResponse` this client decodes. Carries the parser's category and
     /// position only: a `serde_json` message quotes the value it rejected, which could be the
     /// self node's log-upload token.
@@ -27,8 +30,9 @@ pub enum NetmapAggregateError {
         /// The column it reported.
         column: usize,
     },
-    /// There is no self node: the aggregate is empty, or the frame would have left it without one
-    /// (Go `ErrCacheNotAvailable`, and `UpdatePeers` on an empty cache).
+    /// There is no self node: the aggregate is empty (Go `Load`'s `ErrCacheNotAvailable`), or the
+    /// frame would have left it without one (Go `UpdatePeers` on an empty cache: "no netmap is
+    /// cached to apply an update").
     #[error("no self node in the netmap")]
     NoSelfNode,
 }
@@ -45,7 +49,7 @@ impl From<serde_json::Error> for NetmapAggregateError {
 
 /// What folding one frame did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FoldOutcome {
+pub(crate) enum FoldOutcome {
     /// A keep-alive: nothing changed.
     KeepAlive,
     /// The first frame of a new map session: the aggregate now holds this frame's netmap alone.
@@ -75,8 +79,8 @@ struct SelfNode {
 /// Go's netmap cache stores the assembled `netmap.NetworkMap`, not the frames control sent:
 /// `netmapcache.Cache.Store` writes the self node, DNS config, DERP map, packet filter, SSH policy,
 /// TKA state and the other "misc" fields alongside the peers and user profiles
-/// (`ipn/ipnlocal/netmapcache/netmapcache.go:223`), and peer deltas are written into that same
-/// aggregate (`UpdatePeers`). The aggregate itself is built by `controlclient`'s `mapSession`, which
+/// (`ipn/ipnlocal/netmapcache/netmapcache.go:153-182`, and `updateSelfOnly` at `:225-261`), and peer
+/// deltas are written into that same aggregate (`UpdatePeers`, `:191-221`). The aggregate itself is built by `controlclient`'s `mapSession`, which
 /// folds each `MapResponse` into the state it keeps (`updateStateFromResponse` and
 /// `updatePeersStateFromResponse`, `control/controlclient/map.go:368-672`) and assembles the netmap
 /// from it (`netmap()`, `map.go:1007`).
@@ -99,7 +103,7 @@ struct SelfNode {
 /// |---|---|---|---|
 /// | `Node` | no change | — | replaces the self node |
 /// | `Peers` | not a full peer set | not a full peer set | replaces every peer; the frame's other peer fields are ignored |
-/// | `PeersRemoved`, `PeersChanged` | no change | no change | removes, then upserts, whole nodes |
+/// | `PeersRemoved`, `PeersChanged` | no change | no change | removes, then upserts, whole nodes (see below) |
 /// | `PeerSeenChange`, `OnlineChange` | no change | no change | sets `LastSeen` (now, or none) / `Online` on known peers |
 /// | `PeersChangedPatch` | no change | no change | patches known peers ([`PeerChange::apply_to`](crate::PeerChange::apply_to)'s rules) |
 /// | `UserProfiles` | no change | no change | upserts by id; only the profiles of the netmap's users are emitted |
@@ -111,6 +115,16 @@ struct SelfNode {
 /// | `CollectServices` | no change | — | replaces |
 /// | `Health` | no change | replaces (all good) | replaces |
 /// | `DisplayMessages` | no change | no change | `"*": null` clears; `id: null` removes; `id: msg` sets |
+///
+/// A `PeersChanged` node replaces the whole peer, as this runtime's peer tracker does. Go first turns
+/// a changed node for a known peer into a patch (`patchifyPeersChanged`, `map.go:210`), so a field
+/// such a node leaves out (`Online`, `LastSeen`, `Endpoints`, `HomeDERP`, `Cap`, `KeySignature`)
+/// keeps its old value in Go and is dropped here. The aggregate follows the runtime on purpose, so
+/// that a replay installs what the runtime ran; porting the patchify step means changing both.
+///
+/// The `DERPMap` rules are Go's, and here the runtime differs: its DERP fold only ever adds the
+/// regions a frame carries and never removes one. A replay of a frame from this aggregate can
+/// therefore name fewer regions than the running node had.
 ///
 /// A keep-alive frame changes nothing. Session fields (`MapSessionHandle`, `Seq`, `PingRequest`,
 /// `PopBrowserURL`, `ControlDialPlan`, `ControlTime`, `ClientVersion`, `Debug`) are not part of the
@@ -138,7 +152,7 @@ struct SelfNode {
 /// The self node's log-upload bearer token (capability version 151) is removed from every frame
 /// before it is folded in, so no aggregate, and no frame made from one, holds it.
 #[derive(Debug, Clone)]
-pub struct NetmapAggregate {
+pub(crate) struct NetmapAggregate {
     /// The map session the aggregate holds, when control named one with a handle this client
     /// would offer back.
     session: Option<String>,
@@ -289,8 +303,24 @@ impl NetmapAggregate {
     ///
     /// The frame is checked whole before anything changes: one that does not decode as a
     /// `MapResponse`, or that would leave the aggregate without a self node, is an error and the
-    /// aggregate is exactly as it was.
+    /// netmap is exactly as it was. After an error the aggregate takes no more deltas: the next
+    /// frame that is not a keep-alive must open a new session, as Go ends the poll on a frame it
+    /// cannot decode (`direct.go:1295-1297`). Otherwise later deltas would fold onto a netmap that
+    /// missed the refused frame's changes.
     pub fn apply(
+        &mut self,
+        frame: &[u8],
+        now: DateTime<Utc>,
+    ) -> Result<FoldOutcome, NetmapAggregateError> {
+        let outcome = self.fold_frame(frame, now);
+        if outcome.is_err() {
+            self.reset_pending = true;
+        }
+        outcome
+    }
+
+    /// [`apply`](Self::apply), without the reset after an error.
+    fn fold_frame(
         &mut self,
         frame: &[u8],
         now: DateTime<Utc>,
@@ -1699,6 +1729,29 @@ pub(super) mod tests {
             assert!(!err.to_string().contains("secret-value"));
             assert_eq!(frame_of(&aggregate), before);
         }
+    }
+
+    /// After a refused frame the aggregate takes no more deltas until a new session opens, as Go
+    /// ends the poll on a frame it cannot decode. The netmap it held stays as it was.
+    #[test]
+    fn a_refused_frame_ends_the_session() {
+        let mut aggregate = aggregate(&[&test_map()]);
+        let before = frame_of(&aggregate);
+        assert!(aggregate.apply(b"{", t0()).is_err());
+        assert_eq!(frame_of(&aggregate), before);
+
+        let delta = br#"{"PeersRemoved": [99001]}"#;
+        assert_eq!(
+            aggregate.apply(delta, t0()),
+            Err(NetmapAggregateError::NoSelfNode)
+        );
+        assert_eq!(frame_of(&aggregate), before);
+
+        assert_eq!(
+            aggregate.apply(test_map().as_bytes(), t0()),
+            Ok(FoldOutcome::NewSession)
+        );
+        assert_eq!(aggregate.apply(delta, t0()), Ok(FoldOutcome::Update));
     }
 
     // ---------------------------------------------------------------------------------------------

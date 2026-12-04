@@ -16,7 +16,7 @@
 //! **What is persisted.** Go stores the assembled `netmap.NetworkMap` column by column
 //! (`netmapcache.Cache.Store` writes the self node, DNS config, DERP map and packet filter whether
 //! or not the map has peers). The runtime consumes the netmap as a [`StateUpdate`] stream, and the
-//! aggregate that folds it as Go does ([`NetmapAggregate`](super::NetmapAggregate)) is not wired into
+//! aggregate that folds it as Go does (`NetmapAggregate`, in `netmap_aggregate.rs`) is not wired into
 //! the cache yet, so the cache keeps the *raw decompressed `MapResponse` JSON* of the last
 //! **self-contained netmap frame** and replays it through the same decoder the live poll uses. A
 //! frame is self-contained when it carries a self node and either control's complete peer list
