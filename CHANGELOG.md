@@ -4,8 +4,13 @@ Record breaking or significant changes here. All dates are UTC.
 
 ## Unreleased
 
+### Features
+
+* **tunnel:** speak Tailscale's hybrid post-quantum WireGuard handshake (X25519 + ML-KEM-768, 1348/1196-byte messages, byte-compatible with wireguard-go) per peer through `PeerConfig::hybrid`. It is off by default and every tailnet peer stays classic until we declare capability version 152. **API note:** `PeerConfig::hybrid` is a new public field, so code that builds `PeerConfig` with a struct literal must set it (`false` keeps the classic handshake).
+
 ### Bug Fixes
 
+* **tunnel:** drop received transport frames whose counter is at or past `REJECT_AFTER_MESSAGES`, as wireguard-go's `ValidateCounter` does; only the send side enforced the ceiling.
 * **control:** send the node's advertised endpoints on every map request, not only on `SetEndpoints`; the post-connect Hostinfo, DERP-home, routes and hostname updates cleared them at control, leaving peers without a direct candidate.
 * **control:** keep the routes and hostname set at runtime on every later map request and on the re-register after a reconnect; the next DERP-home or endpoints update, and every request after a reconnect, rebuilt them from the start-up config and reverted them at control.
 

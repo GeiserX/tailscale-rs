@@ -97,6 +97,9 @@ hyper = { version = "1", default-features = false, features = ["http2"] }
 hyper-util = { version = "0.1", default-features = false, features = ["http1"] }
 ipnet = { version = "2.12", default-features = false }
 lazy_static = "1.5"
+# ML-KEM-768 (FIPS 203) for the hybrid post-quantum WireGuard handshake in ts_tunnel. Pure Rust,
+# no_std, ring-clean. 0.3.4 or later: 0.3.3 removed secret-dependent CBD lookups.
+ml-kem = { version = "0.3.4", default-features = false }
 pin-project-lite = "0.2"
 # Drop-in 64-bit atomics for targets without native 64-bit atomic instructions (e.g. 32-bit
 # mipsel-unknown-linux-musl and other 32-bit routers/embedded targets). On such targets

@@ -192,6 +192,32 @@ mod test {
         assert!(tai3 < tai2);
     }
 
+    /// wireguard-go `tai64n/tai64n_test.go` `TestMonotonic`, case for case: the converter (Go
+    /// `stamp`, here `TAI64N::from(SystemTime)`) whitens away everything finer than ~16.8 ms, so
+    /// from Go's start of Unix 0 + 123456789 ns a step of 10 ns, 10 us, 1 ms or 10 ms gives a
+    /// timestamp that is not after the first, and a step of 20 ms gives one that is. Called on the
+    /// converter directly: the clock's clamp would make every step look "after".
+    #[test]
+    fn tai64n_whitening_matches_go_test_monotonic() {
+        let start = UNIX_EPOCH + Duration::from_nanos(123_456_789);
+        for (name, step, want_after) in [
+            ("after_10_ns", Duration::from_nanos(10), false),
+            ("after_10_us", Duration::from_micros(10), false),
+            ("after_1_ms", Duration::from_millis(1), false),
+            ("after_10_ms", Duration::from_millis(10), false),
+            ("after_20_ms", Duration::from_millis(20), true),
+        ] {
+            let (ts1, ts2) = (TAI64N::from(start), TAI64N::from(start + step));
+            assert_eq!(ts2 > ts1, want_after, "{name}");
+            // Go's `After` is a big-endian byte compare; the wire bytes must order the same way.
+            assert_eq!(
+                ts2.as_bytes() > ts1.as_bytes(),
+                want_after,
+                "{name} (bytes)"
+            );
+        }
+    }
+
     #[test]
     fn tai64n_clamp() {
         let now = TAI64N::now();
