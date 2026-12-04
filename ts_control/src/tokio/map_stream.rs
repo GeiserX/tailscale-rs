@@ -460,9 +460,7 @@ fn map_stream_inner(
             // stream (`None`) so the caller reconnects, mirroring the other frame-read failure paths.
             let decoded = decompress_frame(&mut zstd, buf.as_ref())?;
 
-            let map_response = parse_frame(&decoded)?;
-            let holds_log_upload_auth = self_holds_log_upload_auth(&map_response);
-            let update = state_update_from_response(map_response);
+            let update = state_update_from_frame(&decoded)?;
             if let Some(watchdog) = watchdog {
                 watchdog.frame_received();
             }
@@ -470,19 +468,10 @@ fn map_stream_inner(
             // Offer the frame to the netmap cache before yielding it. The cache reads the self node's
             // attributes out of this very frame, so an attribute that was just granted takes effect on
             // the frame that granted it and one that was just removed drops the cache on the frame that
-            // removed it — Go applies the same test on every netmap it installs.
-            //
-            // A frame whose self node carries the log-upload bearer token is offered without it (Go
-            // strips it before the netmap reaches its disk cache). If it cannot be re-encoded, the
-            // cache is dropped rather than handed the token.
+            // removed it — Go applies the same test on every netmap it installs. The cache removes the
+            // log-upload bearer token from the frame before it writes it.
             if let Some(cache) = cache.as_ref() {
-                if !holds_log_upload_auth {
-                    cache.observe(&update, &decoded).await;
-                } else if let Some(redacted) = redact_log_upload_auth(&decoded) {
-                    cache.observe(&update, &redacted).await;
-                } else {
-                    cache.discard().await;
-                }
+                cache.observe(&update, &decoded).await;
             }
 
             Some((update, (reader, cache, watchdog, zstd)))
@@ -519,59 +508,6 @@ fn without_log_upload_auth(node: &mut ts_control_serde::Node<'_>) {
         .retain(|cap| *cap != crate::NODE_ATTR_LOG_UPLOAD_AUTH);
 }
 
-/// Whether the self node of `map_response` carries
-/// [`NODE_ATTR_LOG_UPLOAD_AUTH`](crate::NODE_ATTR_LOG_UPLOAD_AUTH) in its `CapMap` or its
-/// `Capabilities` (Go checks `CapMap` and `AllCaps`, the union of both).
-///
-/// Exact for the frame it was decoded from: capability names decode as borrowed strings, so a name
-/// written with a JSON escape fails the whole frame rather than slipping past this check.
-pub(crate) fn self_holds_log_upload_auth(map_response: &MapResponse<'_>) -> bool {
-    map_response.node.as_ref().is_some_and(|node| {
-        #[allow(deprecated)] // Go strips the deprecated `Capabilities` list too.
-        let in_capabilities = node
-            .capabilities
-            .contains(&crate::NODE_ATTR_LOG_UPLOAD_AUTH);
-        node.cap_map.contains_key(crate::NODE_ATTR_LOG_UPLOAD_AUTH) || in_capabilities
-    })
-}
-
-/// `frame`, a decompressed `MapResponse`, re-encoded without
-/// [`NODE_ATTR_LOG_UPLOAD_AUTH`](crate::NODE_ATTR_LOG_UPLOAD_AUTH) in the self node's `CapMap` and
-/// `Capabilities`; every other byte of meaning is kept. This is the frame the netmap cache may
-/// hold. `None` when `frame` is not JSON.
-///
-/// Only called on a frame [`self_holds_log_upload_auth`] flagged, which is a token push from control
-/// and therefore rare, so the generic re-encode costs nothing on the common path: every other
-/// frame is cached byte for byte as before. The field names are the wire `MapResponse`'s
-/// (`Node`, `CapMap`, `Capabilities`), the same ones the decode above reads.
-pub(crate) fn redact_log_upload_auth(frame: &[u8]) -> Option<alloc::vec::Vec<u8>> {
-    use serde_json::Value;
-
-    let mut value: Value = serde_json::from_slice(frame)
-        .inspect_err(|e| tracing::error!(error = %e, "re-encoding netmap frame"))
-        .ok()?;
-    if let Some(node) = value.get_mut("Node").and_then(Value::as_object_mut) {
-        if let Some(cap_map) = node.get_mut("CapMap").and_then(Value::as_object_mut) {
-            cap_map.remove(crate::NODE_ATTR_LOG_UPLOAD_AUTH);
-        }
-        if let Some(caps) = node.get_mut("Capabilities").and_then(Value::as_array_mut) {
-            caps.retain(|cap| cap.as_str() != Some(crate::NODE_ATTR_LOG_UPLOAD_AUTH));
-        }
-    }
-    serde_json::to_vec(&value)
-        .inspect_err(|e| tracing::error!(error = %e, "re-encoding netmap frame"))
-        .ok()
-}
-
-/// Parse one decompressed map-poll frame as a `MapResponse`, logging a frame that is not one.
-fn parse_frame(decoded: &[u8]) -> Option<MapResponse<'_>> {
-    serde_json::from_slice(decoded)
-        .inspect_err(|e| {
-            tracing::error!(error = %e, "deserializing netmap");
-        })
-        .ok()
-}
-
 /// Decode one decompressed map-poll frame (the raw `MapResponse` JSON) into a [`StateUpdate`].
 ///
 /// The single netmap decode in the crate: the live map poll ([`map_stream_with_watchdog`]) feeds it every frame
@@ -580,11 +516,20 @@ fn parse_frame(decoded: &[u8]) -> Option<MapResponse<'_>> {
 /// it when it arrived. `None` on a frame that is not decodable as a `MapResponse`, which the live
 /// stream turns into "end the stream and reconnect".
 pub(crate) fn state_update_from_frame(decoded: &[u8]) -> Option<StateUpdate> {
-    parse_frame(decoded).map(state_update_from_response)
-}
+    let map_response: MapResponse = serde_json::from_slice(decoded)
+        .inspect_err(|e| {
+            // The error's category and position only: a `serde_json` message quotes the value it
+            // rejected, and in a malformed frame that can be the self node's log-upload bearer
+            // token (`"log-upload-auth": "<token>"` without its array, say).
+            tracing::error!(
+                category = ?e.classify(),
+                line = e.line(),
+                column = e.column(),
+                "deserializing netmap"
+            );
+        })
+        .ok()?;
 
-/// Build the [`StateUpdate`] for one parsed `MapResponse` (see [`state_update_from_frame`]).
-fn state_update_from_response(map_response: MapResponse<'_>) -> StateUpdate {
     // The wire trace is taken before `Node::from_peer` drops a peer's `StableTailnetID` and
     // `Node::from_self` drops the self node's log-upload bearer token below, so trace a copy that
     // drops both: control sends that id on the self node only, so a peer that carries one must not
@@ -642,7 +587,7 @@ fn state_update_from_response(map_response: MapResponse<'_>) -> StateUpdate {
         None
     };
 
-    StateUpdate {
+    Some(StateUpdate {
         session_handle: (!map_response.map_session_handle.is_empty())
             .then(|| map_response.map_session_handle.to_owned()),
         seq: map_response.seq,
@@ -693,7 +638,7 @@ fn state_update_from_response(map_response: MapResponse<'_>) -> StateUpdate {
         // Control's clock, when this response carried it. The consumer keeps the delta against the
         // local clock and makes every expiry comparison against the adjusted time.
         control_time: map_response.control_time,
-    }
+    })
 }
 
 fn packet_filter(map_response: &MapResponse<'_>) -> Option<FilterUpdate> {
@@ -1375,76 +1320,22 @@ mod tests {
         assert!(!logs_contain(refreshed));
     }
 
-    /// The frame the netmap cache is offered: [`redact_log_upload_auth`] removes the self node's
-    /// `log-upload-auth` from `CapMap` and from `Capabilities`, keeps `debug` in both and a peer's
-    /// own attribute, and decodes to the same update. A duplicated key (which the decode resolves
-    /// to its last value) loses every copy. The input frame is a borrowed slice and is left as it
-    /// was (Go: the control client's copy is not mutated).
+    /// A frame that fails to decode is logged without the value the decoder rejected. A
+    /// `serde_json` error message quotes it, and here it is the log-upload token, sent as a bare
+    /// string instead of the array `CapMap` values are. The error is still logged.
     #[test]
-    fn redacted_frame_drops_only_the_self_log_upload_auth() {
-        let original = log_upload_auth_frame(LOG_UPLOAD_TOKEN, true);
-        let parsed: MapResponse = serde_json::from_str(&original).unwrap();
-        assert!(self_holds_log_upload_auth(&parsed));
-
-        let redacted = redact_log_upload_auth(original.as_bytes()).expect("a JSON frame");
-        assert!(original.contains(LOG_UPLOAD_TOKEN), "source not mutated");
-        let text = core::str::from_utf8(&redacted).unwrap();
-        assert!(!text.contains(LOG_UPLOAD_TOKEN));
-
-        let value: serde_json::Value = serde_json::from_slice(&redacted).unwrap();
-        assert_eq!(
-            value["Node"]["CapMap"],
-            serde_json::json!({"debug": ["keep-me"]})
-        );
-        assert_eq!(value["Node"]["Capabilities"], serde_json::json!(["debug"]));
-        assert_eq!(
-            value["Peers"][0]["CapMap"],
-            serde_json::json!({"log-upload-auth": ["peer-own-value"]})
-        );
-        let reparsed: MapResponse = serde_json::from_slice(&redacted).unwrap();
-        assert!(!self_holds_log_upload_auth(&reparsed));
-
-        // Same update either way: the decode already strips, the redaction only cleans the bytes.
-        let from_original = format!("{:?}", state_update_from_frame(original.as_bytes()));
-        let from_redacted = format!("{:?}", state_update_from_frame(&redacted));
-        assert_eq!(from_original, from_redacted);
-
-        // `Capabilities` alone is enough to flag the frame, and is cleaned too.
-        let caps_only = br#"{"Node": {"ID": 7, "Capabilities": ["log-upload-auth"]}}"#;
-        assert!(self_holds_log_upload_auth(
-            &serde_json::from_slice(caps_only).unwrap()
-        ));
-        let value: serde_json::Value =
-            serde_json::from_slice(&redact_log_upload_auth(caps_only).unwrap()).unwrap();
-        assert_eq!(value["Node"]["Capabilities"], serde_json::json!([]));
-
-        let duplicated = br#"{"Node": {"ID": 7, "CapMap": {"log-upload-auth": ["first-copy"], "log-upload-auth": ["second-copy"]}}}"#;
-        assert!(self_holds_log_upload_auth(
-            &serde_json::from_slice(duplicated).unwrap()
-        ));
-        let redacted = redact_log_upload_auth(duplicated).unwrap();
-        let text = core::str::from_utf8(&redacted).unwrap();
-        assert!(!text.contains("first-copy") && !text.contains("second-copy"));
-
-        // A peer carrying it does not flag the frame, and neither does a frame without a self node.
+    #[tracing_test::traced_test]
+    fn decode_error_log_omits_the_rejected_value() {
         for body in [
-            r#"{"Peers": [{"ID": 8, "CapMap": {"log-upload-auth": ["x"]}}]}"#,
-            r#"{"Node": {"ID": 7, "CapMap": {"debug": ["keep-me"]}}}"#,
+            format!(
+                r#"{{"Node": {{"ID": 7, "CapMap": {{"log-upload-auth": "{LOG_UPLOAD_TOKEN}"}}}}}}"#
+            ),
+            format!(r#"{{"Node": {{"ID": 7, "Capabilities": "{LOG_UPLOAD_TOKEN}"}}}}"#),
         ] {
-            assert!(
-                !self_holds_log_upload_auth(&serde_json::from_str(body).unwrap()),
-                "{body}"
-            );
+            assert!(state_update_from_frame(body.as_bytes()).is_none(), "{body}");
         }
-
-        // A capability name written with a JSON escape fails the whole frame, so it cannot slip
-        // past the check above with the token still in it.
-        assert!(
-            state_update_from_frame(
-                br#"{"Node": {"ID": 7, "CapMap": {"log\u002dupload-auth": ["x"]}}}"#
-            )
-            .is_none()
-        );
+        assert!(logs_contain("deserializing netmap"));
+        assert!(!logs_contain(LOG_UPLOAD_TOKEN));
     }
 
     /// The subtle fallthrough edge: an empty `"Peers": []` co-present with a delta must produce a

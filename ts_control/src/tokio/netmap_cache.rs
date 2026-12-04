@@ -55,12 +55,14 @@
 //! authority the cached peers were admitted under, so a cold start can run that vouching before
 //! control has answered. This module never decodes that entry — it stores and vets bytes.
 
-use std::path::{Path, PathBuf};
-
-use super::map_stream::{
-    PeerUpdate, StateUpdate, redact_log_upload_auth, self_holds_log_upload_auth,
-    state_update_from_frame,
+use std::{
+    borrow::Cow,
+    path::{Path, PathBuf},
 };
+
+use serde_json::value::RawValue;
+
+use super::map_stream::{PeerUpdate, StateUpdate, state_update_from_frame};
 use crate::NodeCapMap;
 
 /// The node attribute by which control asks this node to persist network maps and use them on the
@@ -198,8 +200,14 @@ impl NetmapCache {
     /// DNS configuration and the packet filter. A directory that is not private to this user is
     /// refused ([`create_dir_private`]) and nothing is written; the caller logs and carries on
     /// without a cache, which is always a safe outcome.
+    ///
+    /// The self node's log-upload bearer token is removed first ([`strip_log_upload_auth`]): Go
+    /// strips it before a netmap reaches its disk cache. A frame without it is written byte for
+    /// byte, and one that is not a JSON object is not written at all.
     async fn store(&self, frame: &[u8]) -> std::io::Result<()> {
-        self.store_entry(NETMAP_CACHE_FILE, NETMAP_CACHE_TMP_FILE, frame)
+        let stripped = strip_log_upload_auth(frame).map_err(not_a_netmap)?;
+        let bytes = stripped.as_deref().unwrap_or(frame);
+        self.store_entry(NETMAP_CACHE_FILE, NETMAP_CACHE_TMP_FILE, bytes)
             .await
     }
 
@@ -257,23 +265,24 @@ impl NetmapCache {
     /// if the rewrite fails, the cache is discarded instead. Either way the token leaves the disk.
     async fn load(&self) -> Option<Vec<u8>> {
         let frame = self.load_entry(NETMAP_CACHE_FILE).await?;
-        let holds_token = serde_json::from_slice::<ts_control_serde::MapResponse>(&frame)
-            .is_ok_and(|map_response| self_holds_log_upload_auth(&map_response));
-        if !holds_token {
-            return Some(frame);
-        }
-
-        let Some(redacted) = redact_log_upload_auth(&frame) else {
-            self.discard().await;
-            return None;
+        let stripped = match strip_log_upload_auth(&frame) {
+            Ok(None) => return Some(frame),
+            Ok(Some(stripped)) => stripped,
+            // Not a JSON object, so not a netmap a cold start could use, and nothing here can say
+            // whether it holds the token.
+            Err(e) => {
+                tracing::warn!(error = %not_a_netmap(e), path = %self.path().display(), "discarding netmap cache");
+                self.discard().await;
+                return None;
+            }
         };
-        if let Err(e) = self.store(&redacted).await {
+        if let Err(e) = self.store(&stripped).await {
             tracing::warn!(error = %e, path = %self.path().display(), "rewriting netmap cache");
             self.discard().await;
             return None;
         }
         tracing::info!("removed the log-upload token from the cached netmap");
-        Some(redacted)
+        Some(stripped)
     }
 
     /// Whether the netmap currently on disk carries a peer list, i.e. whether replacing it with a
@@ -421,6 +430,170 @@ impl NetmapCache {
 
         Some(update)
     }
+}
+
+/// A JSON object as its members in document order, duplicates included, each value as its raw
+/// text. Re-serializing it changes nothing but the members a caller replaced, so a value this
+/// module does not touch keeps its exact bytes (large integers, precise decimals, unknown fields).
+struct RawObject<'a>(Vec<(String, Cow<'a, RawValue>)>);
+
+impl<'de> serde::Deserialize<'de> for RawObject<'de> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Members;
+
+        impl<'de> serde::de::Visitor<'de> for Members {
+            type Value = RawObject<'de>;
+
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut members = Vec::new();
+                while let Some((key, value)) = map.next_entry::<String, &'de RawValue>()? {
+                    members.push((key, Cow::Borrowed(value)));
+                }
+                Ok(RawObject(members))
+            }
+        }
+
+        deserializer.deserialize_map(Members)
+    }
+}
+
+impl serde::Serialize for RawObject<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap as _;
+
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (key, value) in &self.0 {
+            map.serialize_entry(key, value)?;
+        }
+        map.end()
+    }
+}
+
+/// Whether the JSON member name `key` selects the struct field `field` under Go's `encoding/json`
+/// rules: an exact match, or a case-insensitive one under Unicode simple case folding. For the
+/// ASCII names used here that is ASCII case-insensitivity plus `ſ` (U+017F) for `s` and the Kelvin
+/// sign (U+212A) for `k`.
+fn go_field_name_matches(key: &str, field: &str) -> bool {
+    let mut key = key.chars();
+    for want in field.chars() {
+        let got = match key.next() {
+            Some('\u{017F}') => 's',
+            Some('\u{212A}') => 'k',
+            Some(c) => c.to_ascii_lowercase(),
+            None => return false,
+        };
+        if got != want.to_ascii_lowercase() {
+            return false;
+        }
+    }
+    key.next().is_none()
+}
+
+/// `frame`, a decompressed `MapResponse`, without
+/// [`NODE_ATTR_LOG_UPLOAD_AUTH`](crate::NODE_ATTR_LOG_UPLOAD_AUTH) in the self node's `CapMap` and
+/// `Capabilities`: the frame the cache may hold (Go strips the attribute before a netmap reaches its
+/// disk cache, `stripLogUploadAuth` in `ipn/ipnlocal/logauth.go`).
+///
+/// `Ok(None)` when there is nothing to strip, so the frame is cached as it is; `Ok(Some(_))` is the
+/// frame with every other value's raw text unchanged. `Err` when `frame` is not a JSON object.
+///
+/// The decoder ignores member names it does not know, while Go's `encoding/json` also accepts a
+/// case-insensitive match (`node`, `capmap`, ...). An ignored member is still in the raw frame, so
+/// this checks every member Go would read as the self node, its `CapMap` or its `Capabilities`, and
+/// strips them all. Capability names match exactly, as in Go; JSON escapes in names are decoded
+/// first. Peers are not touched.
+fn strip_log_upload_auth(frame: &[u8]) -> Result<Option<Vec<u8>>, serde_json::Error> {
+    let mut response: RawObject = serde_json::from_slice(frame)?;
+    let mut changed = false;
+    for (name, node) in &mut response.0 {
+        if !go_field_name_matches(name, "Node") {
+            continue;
+        }
+        let stripped = {
+            // `null` or not an object: no self node to strip.
+            let Ok(mut fields) = serde_json::from_str::<RawObject>(node.get()) else {
+                continue;
+            };
+            let mut node_changed = false;
+            for (field, value) in &mut fields.0 {
+                let stripped = if go_field_name_matches(field, "CapMap") {
+                    strip_cap_map(value.get())?
+                } else if go_field_name_matches(field, "Capabilities") {
+                    strip_capabilities(value.get())?
+                } else {
+                    None
+                };
+                if let Some(stripped) = stripped {
+                    *value = Cow::Owned(stripped);
+                    node_changed = true;
+                }
+            }
+            if !node_changed {
+                continue;
+            }
+            serde_json::value::to_raw_value(&fields)?
+        };
+        *node = Cow::Owned(stripped);
+        changed = true;
+    }
+    if !changed {
+        return Ok(None);
+    }
+    serde_json::to_vec(&response).map(Some)
+}
+
+/// A self node's raw `CapMap` without [`NODE_ATTR_LOG_UPLOAD_AUTH`](crate::NODE_ATTR_LOG_UPLOAD_AUTH)
+/// (every copy, if the key is repeated), or `None` when it has none (or is `null` or not an object).
+fn strip_cap_map(raw: &str) -> Result<Option<Box<RawValue>>, serde_json::Error> {
+    let Ok(mut caps) = serde_json::from_str::<RawObject>(raw) else {
+        return Ok(None);
+    };
+    let before = caps.0.len();
+    caps.0
+        .retain(|(name, _)| name != crate::NODE_ATTR_LOG_UPLOAD_AUTH);
+    if caps.0.len() == before {
+        return Ok(None);
+    }
+    serde_json::value::to_raw_value(&caps).map(Some)
+}
+
+/// A self node's raw `Capabilities` list without
+/// [`NODE_ATTR_LOG_UPLOAD_AUTH`](crate::NODE_ATTR_LOG_UPLOAD_AUTH), or `None` when it has none (or
+/// is `null` or not an array).
+fn strip_capabilities(raw: &str) -> Result<Option<Box<RawValue>>, serde_json::Error> {
+    let Ok(mut caps) = serde_json::from_str::<Vec<&RawValue>>(raw) else {
+        return Ok(None);
+    };
+    let before = caps.len();
+    caps.retain(|cap| {
+        serde_json::from_str::<String>(cap.get()).ok().as_deref()
+            != Some(crate::NODE_ATTR_LOG_UPLOAD_AUTH)
+    });
+    if caps.len() == before {
+        return Ok(None);
+    }
+    serde_json::value::to_raw_value(&caps).map(Some)
+}
+
+/// The error for a cache entry that is not a JSON object, carrying the parser's category and
+/// position only: a `serde_json` message quotes the value it rejected, which could be the token.
+fn not_a_netmap(e: serde_json::Error) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        alloc::format!(
+            "netmap frame is not a JSON object ({:?} at line {}, column {})",
+            e.classify(),
+            e.line(),
+            e.column()
+        ),
+    )
 }
 
 /// What one decoded frame is worth to the cache.
@@ -1056,12 +1229,22 @@ mod tests {
     /// too and still sees the cached peers.
     #[tokio::test]
     async fn a_cache_holding_the_log_upload_token_is_rewritten() {
+        /// Write `frame` as an older client did, without stripping it.
+        async fn write_legacy(cache: &NetmapCache, frame: &str) {
+            cache
+                .store_entry(NETMAP_CACHE_FILE, NETMAP_CACHE_TMP_FILE, frame.as_bytes())
+                .await
+                .expect("store");
+            let on_disk = std::fs::read_to_string(cache.path()).expect("cached");
+            assert!(on_disk.contains("super-secret-log-token"));
+        }
+
         let dir = scratch_dir("log-upload-auth-legacy");
         let cache = NetmapCache::new(&dir);
         let legacy = full_netmap(CAPS_WITH_LOG_UPLOAD_TOKEN);
 
         // Cold start over the legacy file.
-        cache.store(legacy.as_bytes()).await.expect("store");
+        write_legacy(&cache, &legacy).await;
         let replayed = NetmapCache::new(&dir)
             .load_state_update()
             .await
@@ -1083,7 +1266,7 @@ mod tests {
         }
 
         // The peerless-frame check over the legacy file.
-        cache.store(legacy.as_bytes()).await.expect("store");
+        write_legacy(&cache, &legacy).await;
         poll_one(&peerless_netmap(r#"{"cache-network-maps": null}"#), &cache).await;
         let rewritten = std::fs::read_to_string(cache.path()).expect("still cached");
         assert!(!rewritten.contains("super-secret-log-token"));
@@ -1093,6 +1276,162 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Members Go's `encoding/json` reads as the self node or its capability fields under another
+    /// spelling (`encoding/json` matches field names case-insensitively; this decoder ignores them)
+    /// still reach the raw frame, so the cache strips them too: through the live map poll, a
+    /// lower-case `capmap` next to the canonical grant, and a top-level `node` next to `Node`. A
+    /// legacy file holding such a member is rewritten on load.
+    #[tokio::test]
+    async fn case_variant_self_fields_never_reach_the_cache() {
+        let token = r#""log-upload-auth": ["super-secret-log-token"]"#;
+        for (label, body) in [
+            (
+                "capmap",
+                full_netmap(&format!(
+                    r#"{{"cache-network-maps": null}}, "capmap": {{{token}, "debug": ["keep-me"]}}"#
+                )),
+            ),
+            (
+                "node",
+                full_netmap_with(
+                    r#"{"cache-network-maps": null, "debug": ["keep-me"]}"#,
+                    &format!(r#""node": {{"ID": 1, "CAPMAP": {{{token}}}}},"#),
+                ),
+            ),
+        ] {
+            let dir = scratch_dir(&format!("log-upload-auth-variant-{label}"));
+            let cache = NetmapCache::new(&dir);
+
+            poll_one(&body, &cache).await;
+            let cached = std::fs::read_to_string(cache.path())
+                .unwrap_or_else(|e| panic!("{label}: no cached netmap: {e}"));
+            assert!(!cached.contains("super-secret-log-token"), "{label}");
+            assert!(cached.contains("keep-me"), "{label}: other caps are kept");
+
+            // The same frame written by an older client is rewritten on load.
+            cache
+                .store_entry(NETMAP_CACHE_FILE, NETMAP_CACHE_TMP_FILE, body.as_bytes())
+                .await
+                .expect("store");
+            assert!(
+                std::fs::read_to_string(cache.path())
+                    .expect("cached")
+                    .contains("super-secret-log-token")
+            );
+            NetmapCache::new(&dir)
+                .load_state_update()
+                .await
+                .unwrap_or_else(|| panic!("{label}: not replayable"));
+            let rewritten = std::fs::read_to_string(cache.path()).expect("still cached");
+            assert!(!rewritten.contains("super-secret-log-token"), "{label}");
+
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    /// Stripping the token re-encodes only the members it changes: a value elsewhere in the frame
+    /// keeps its exact text, so a cold start replays the capability values the live update had,
+    /// down to integers beyond `u64` and decimals beyond `f64`.
+    #[tokio::test]
+    async fn stripping_the_token_keeps_other_values_exactly() {
+        let dir = scratch_dir("log-upload-auth-exact");
+        let cache = NetmapCache::new(&dir);
+        let body = full_netmap(
+            r#"{"cache-network-maps": null, "log-upload-auth": ["super-secret-log-token"],
+                "debug": [18446744073709551617, 0.1234567890123456789, 1e400]}"#,
+        );
+        let live = state_update_from_frame(body.as_bytes()).expect("a decodable frame");
+
+        poll_one(&body, &cache).await;
+        let cached = std::fs::read_to_string(cache.path()).expect("a cached netmap");
+        assert!(!cached.contains("super-secret-log-token"));
+        assert!(cached.contains("[18446744073709551617, 0.1234567890123456789, 1e400]"));
+
+        let replayed = NetmapCache::new(&dir)
+            .load_state_update()
+            .await
+            .expect("replayable");
+        let debug = |update: &StateUpdate| update.node.as_ref().unwrap().cap_map["debug"].clone();
+        assert_eq!(debug(&replayed), debug(&live));
+        assert_eq!(
+            debug(&live),
+            ["18446744073709551617", "0.1234567890123456789", "1e400"]
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// [`strip_log_upload_auth`] case by case: what it removes, what it keeps, and when it leaves a
+    /// frame alone.
+    #[test]
+    fn strip_log_upload_auth_removes_only_the_self_attribute() {
+        let strip = |frame: &str| {
+            strip_log_upload_auth(frame.as_bytes())
+                .unwrap_or_else(|e| panic!("{frame}: {e}"))
+                .map(|bytes| String::from_utf8(bytes).unwrap())
+        };
+        let value = |json: &str| serde_json::from_str::<serde_json::Value>(json).unwrap();
+
+        // `CapMap` and `Capabilities` of the self node lose it; `debug` stays in both, and a
+        // peer's own attribute stays (Go strips the self node only).
+        let frame = r#"{"Node": {"ID": 7, "Capabilities": ["log-upload-auth", "debug"],
+            "CapMap": {"log-upload-auth": ["tok"], "debug": ["keep-me"]}},
+            "Peers": [{"ID": 8, "CapMap": {"log-upload-auth": ["peer-own"]}}]}"#;
+        let stripped = value(&strip(frame).expect("stripped"));
+        assert_eq!(
+            stripped["Node"]["CapMap"],
+            serde_json::json!({"debug": ["keep-me"]})
+        );
+        assert_eq!(
+            stripped["Node"]["Capabilities"],
+            serde_json::json!(["debug"])
+        );
+        assert_eq!(
+            stripped["Peers"][0]["CapMap"],
+            serde_json::json!({"log-upload-auth": ["peer-own"]})
+        );
+
+        // Left alone: no attribute, only a peer's, no self node, a `null` self node or fields, and
+        // members whose names are not Go's spellings of the fields.
+        for frame in [
+            r#"{"Node": {"ID": 7, "CapMap": {"debug": ["keep-me"]}}}"#,
+            r#"{"Peers": [{"ID": 8, "CapMap": {"log-upload-auth": ["x"]}}]}"#,
+            r#"{"Seq": 1}"#,
+            r#"{"Node": null}"#,
+            r#"{"Node": {"CapMap": null, "Capabilities": null}}"#,
+            r#"{"Nodes": {"CapMap": {"log-upload-auth": ["x"]}}}"#,
+            r#"{"Node": {"CapMaps": {"log-upload-auth": ["x"]}, "Caps": ["log-upload-auth"]}}"#,
+            r#"{"Node": {"CapMap": {"LOG-UPLOAD-AUTH": ["x"]}}}"#,
+        ] {
+            assert_eq!(strip(frame), None, "{frame}");
+        }
+
+        // Every spelling Go's decoder reads as the field, every duplicate, and escaped names.
+        for frame in [
+            r#"{"node": {"capmap": {"log-upload-auth": ["tok"]}}}"#,
+            r#"{"NODE": {"Capabilitieſ": ["log-upload-auth"]}}"#,
+            r#"{"Node": {"ID": 7}, "node": {"CapMap": {"log-upload-auth": ["tok"]}}}"#,
+            r#"{"node": {"CapMap": {"log-upload-auth": ["tok"]}}, "node": {"ID": 7}}"#,
+            r#"{"Node": {"CapMap": {"log-upload-auth": ["a"], "log-upload-auth": ["b"]}}}"#,
+            r#"{"Node": {"CapMap": {"log-upload-auth": ["tok"]}}}"#,
+            r#"{"Node": {"Capabilities": ["log-upload-auth"]}}"#,
+        ] {
+            let stripped = strip(frame).unwrap_or_else(|| panic!("{frame}: not stripped"));
+            assert!(
+                !stripped.contains("tok") && !stripped.contains(r#"["a"]"#),
+                "{stripped}"
+            );
+            assert!(
+                !stripped.contains("log-upload-auth") && !stripped.contains("upload-auth"),
+                "{stripped}"
+            );
+        }
+
+        // Not a JSON object: an error that does not quote the input.
+        let err = strip_log_upload_auth(br#""super-secret-log-token""#).unwrap_err();
+        assert!(!not_a_netmap(err).to_string().contains("super-secret"));
     }
 
     /// The classifier itself, over the frame shapes control actually sends.
