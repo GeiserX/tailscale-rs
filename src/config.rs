@@ -435,6 +435,10 @@ pub struct Config {
     /// when it builds the device. A bare [`Device`](crate::Device) has no LocalAPI, so the c2n prefix
     /// route does not exist for it and the path takes the responder's `unknown c2n path` `400`
     /// regardless of this pref (matching an upstream build with the `remoteconfig` feature omitted).
+    ///
+    /// The node advertises `Hostinfo.RemoteConfig` to control (capability version 142) under the
+    /// same rule as Go: only while this pref is on **and** a LocalAPI is installed, so a bare
+    /// `Device` with the pref set does not claim it.
     pub remote_config: bool,
 
     /// This node's LocalAPI, for control's c2n `/remoteapi/localapi/*` proxy to dispatch into

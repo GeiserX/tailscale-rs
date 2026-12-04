@@ -194,6 +194,9 @@ pub(super) fn register_hostinfo<'a>(
         // Auto-update-apply advertise (Go `Prefs.AutoUpdate.Apply` -> `hi.AllowsUpdate`): the node
         // accepts admin-console remote update triggers. This fork runs no updater; advertise only.
         allows_update: config.auto_update_apply == Some(true),
+        // Go `hi.RemoteConfig` (capability version 142): the pref and a registered
+        // `/remoteapi/localapi/*` handler, which here is an installed LocalAPI.
+        remote_config: config.advertises_remote_config(),
         // Advertise-side VIP services hash (empty when no services are advertised).
         services_hash,
         ..Default::default()

@@ -650,6 +650,10 @@ pub struct Config {
     /// Appropriate when the tailnet admin owns the machine (a corporate fleet device); not
     /// appropriate on a personal or BYOD device. Defaults to `false` (fail-closed): the c2n
     /// proxy answers `403 remote config not enabled by local machine` until it is set.
+    ///
+    /// With a [`local_api`](Config::local_api) installed, `true` is also advertised to control as
+    /// `Hostinfo.RemoteConfig` (capability version 142); see
+    /// [`advertises_remote_config`](Config::advertises_remote_config).
     #[serde(default)]
     pub remote_config: bool,
 
@@ -750,6 +754,21 @@ pub enum TailnetLockLogError {
 }
 
 impl Config {
+    /// Whether this node advertises `Hostinfo.RemoteConfig` (capability version 142): the
+    /// [`remote_config`](Config::remote_config) pref is on **and** a [`LocalApi`] is installed on
+    /// [`local_api`](Config::local_api).
+    ///
+    /// Go sets `hi.RemoteConfig = buildfeatures.HasRemoteConfig && prefs.RemoteConfig() &&
+    /// feature.IsRegistered("remoteconfig")` (`applyPrefsToHostinfoLocked`,
+    /// `ipn/ipnlocal/local.go`): the pref alone is not enough, the `/remoteapi/localapi/*` handler
+    /// must be registered too, so a `tsnet` build with the pref set reports `false`. Here the
+    /// handler is registered exactly when a LocalAPI is installed, so this is true exactly when the
+    /// c2n proxy serves control's requests rather than refusing (`403`) or not knowing the path
+    /// (`400`).
+    pub fn advertises_remote_config(&self) -> bool {
+        self.remote_config && self.local_api.is_some()
+    }
+
     /// Get the full client name as a string.
     ///
     /// This takes the form `tailscale-rs ({client_name})`, where the parenthetical is only

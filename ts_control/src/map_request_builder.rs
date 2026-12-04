@@ -263,6 +263,16 @@ impl<'a> MapRequestBuilder<'a> {
         self
     }
 
+    /// Advertise that this node lets the tailnet admin manage it through the c2n
+    /// `/remoteapi/localapi/*` proxy (`HostInfo.RemoteConfig`, capability version 142). Pass
+    /// [`Config::advertises_remote_config`](crate::Config::advertises_remote_config), as Go's
+    /// `applyPrefsToHostinfoLocked` sets `hi.RemoteConfig` from the pref and the registered
+    /// handler. `false` (the default) omits the field, a Go `omitzero` bool.
+    pub fn remote_config(mut self, value: bool) -> Self {
+        self.host_info_mut().remote_config = value;
+        self
+    }
+
     /// Set the opaque VIP-services hash this node advertises (`HostInfo.ServicesHash`), the
     /// advertise-side signal that tells control to (re)fetch the node's hosted VIP-service list via
     /// the c2n `GET /vip-services` endpoint when it changes. Compute it with

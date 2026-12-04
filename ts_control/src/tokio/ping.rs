@@ -871,6 +871,8 @@ mod tests {
         for raw in [
             "GET /remoteapi/localapi/v0/status HTTP/1.1\r\nHost: c2n\r\n\r\n",
             "POST /remoteapi/localapi/v0/prefs HTTP/1.1\r\nHost: c2n\r\n\r\n",
+            // Go `feature/remoteconfig/integration_test.go:TestRemoteConfigIntegration` case 1.
+            "GET /remoteapi/localapi/v0/prefs HTTP/1.1\r\nHost: c2n\r\n\r\n",
         ] {
             let resp = build_c2n_response(&c2n_request(raw), &config).await;
             assert_eq!(
@@ -905,6 +907,8 @@ mod tests {
             "GET /remoteapi HTTP/1.1\r\nHost: c2n\r\n\r\n",
             "GET /localapi/v0/status HTTP/1.1\r\nHost: c2n\r\n\r\n",
             "GET /remoteapi/localapi?v0/status HTTP/1.1\r\nHost: c2n\r\n\r\n",
+            // Go `TestRemoteConfigIntegration` case 5 (a path outside the prefix is not served).
+            "GET /remoteapi/nope HTTP/1.1\r\nHost: c2n\r\n\r\n",
         ] {
             let resp = build_c2n_response(&c2n_request(raw), &config).await;
             assert_eq!(

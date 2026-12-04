@@ -1341,6 +1341,8 @@ fn with_hostinfo<'a>(
         // and auto-update-apply advertise (Go `Prefs.AutoUpdate.Apply` -> `Hostinfo.AllowsUpdate`).
         .app_connector(config.advertise_app_connector)
         .allows_update(config.auto_update_apply == Some(true))
+        // Go `hi.RemoteConfig`: the pref and a registered `/remoteapi/localapi/*` handler.
+        .remote_config(config.advertises_remote_config())
 }
 
 #[cfg(test)]
@@ -2196,6 +2198,8 @@ mod tests {
             wire_ingress: true,
             advertise_app_connector: true,
             auto_update_apply: Some(true),
+            remote_config: true,
+            local_api: Some(Arc::new(NoLocalApiCalls)),
             ..Default::default()
         };
         let client_name = config.format_client_name();
@@ -2225,6 +2229,21 @@ mod tests {
         assert!(hi.wire_ingress);
         assert_eq!(hi.app_connector, Some(true));
         assert!(hi.allows_update);
+        assert!(hi.remote_config);
+    }
+
+    /// A LocalAPI for a config whose Hostinfo is built but whose c2n proxy is never called.
+    struct NoLocalApiCalls;
+
+    impl crate::LocalApi for NoLocalApiCalls {
+        fn serve<'a>(
+            &'a self,
+            _method: &'a str,
+            _target: &'a str,
+            _body: &'a str,
+        ) -> core::pin::Pin<Box<dyn core::future::Future<Output = String> + Send + 'a>> {
+            unreachable!("only the Hostinfo is built")
+        }
     }
 
     fn region(n: u32) -> ts_derp::RegionId {
@@ -3733,6 +3752,86 @@ mod nodeattr_inert_tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    /// A LocalAPI that answers every request with `200`.
+    struct OkLocalApi;
+
+    impl crate::LocalApi for OkLocalApi {
+        fn serve<'a>(
+            &'a self,
+            _method: &'a str,
+            _target: &'a str,
+            _body: &'a str,
+        ) -> core::pin::Pin<Box<dyn core::future::Future<Output = String> + Send + 'a>> {
+            Box::pin(async { "HTTP/1.1 200 OK\r\n\r\n{}".to_owned() })
+        }
+    }
+
+    /// Capability version 142: the node advertises `Hostinfo.RemoteConfig` only when the pref is
+    /// on **and** the `/remoteapi/localapi/*` handler is registered, as Go's
+    /// `applyPrefsToHostinfoLocked` sets `hi.RemoteConfig = HasRemoteConfig && prefs.RemoteConfig()
+    /// && feature.IsRegistered("remoteconfig")` (`ipn/ipnlocal/local.go`). Here the handler is
+    /// registered when a LocalAPI is installed on the config.
+    ///
+    /// For each of the four combinations, through the client's own register and map poll against
+    /// the fake control server, and across a reconnect: every request carries
+    /// `"RemoteConfig":true` exactly when both hold, and no key otherwise (Go `omitzero`). The
+    /// advertisement agrees with the handler: control's `GET /remoteapi/localapi/v0/prefs` (Go
+    /// `TestRemoteConfigIntegration`'s request) reaches the LocalAPI (`200`) exactly when the node
+    /// advertises it; otherwise it is the `403` of case 1 (pref off) or the `400 unknown c2n path`
+    /// of a build without the handler.
+    #[tokio::test(start_paused = true)]
+    async fn remote_config_is_advertised_with_the_pref_and_a_local_api() {
+        let body = r#"{"Node": {"ID": 1, "StableID": "self-1"}}"#;
+        for remote_config in [false, true] {
+            for local_api in [false, true] {
+                let config = crate::Config {
+                    remote_config,
+                    local_api: local_api.then(|| Arc::new(OkLocalApi) as Arc<dyn crate::LocalApi>),
+                    ..Default::default()
+                };
+                let advertised = remote_config && local_api;
+                assert_eq!(config.advertises_remote_config(), advertised);
+
+                let node_keys = ts_keys::NodeState::generate();
+                let mut client = Client::default();
+                for _reconnect in 0..2 {
+                    let poll = client.poll(&config, &node_keys, body).await;
+                    for (path, host_info) in poll.host_infos() {
+                        assert!(host_info.is_object(), "{path} carries a Hostinfo");
+                        if advertised {
+                            assert_eq!(
+                                host_info["RemoteConfig"], true,
+                                "{path}: pref {remote_config}, LocalAPI {local_api}"
+                            );
+                        } else {
+                            assert!(
+                                host_info.get("RemoteConfig").is_none(),
+                                "{path}: pref {remote_config}, LocalAPI {local_api}: {host_info}"
+                            );
+                        }
+                    }
+                }
+
+                let answer = crate::tokio::ping::answer_c2n_request(
+                    "GET /remoteapi/localapi/v0/prefs HTTP/1.1\r\nHost: c2n\r\n\r\n",
+                    &config,
+                )
+                .await
+                .expect("the request parses");
+                let status = answer.lines().next().unwrap_or_default();
+                let want = match (remote_config, local_api) {
+                    (_, false) => "HTTP/1.1 400 Bad Request",
+                    (false, true) => "HTTP/1.1 403 Forbidden",
+                    (true, true) => "HTTP/1.1 200 OK",
+                };
+                assert_eq!(
+                    status, want,
+                    "pref {remote_config}, LocalAPI {local_api}: {answer}"
+                );
             }
         }
     }

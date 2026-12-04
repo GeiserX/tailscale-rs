@@ -108,6 +108,13 @@ pub struct HostInfo<'a> {
     pub sharee_node: bool,
     /// Indicates the user has opted out of sending logs and receiving support from Tailscale.
     pub no_logs_no_support: bool,
+    /// Whether this node lets the tailnet admin manage it through the c2n `/remoteapi/localapi/*`
+    /// proxy (capability version 142, Go `tailcfg.Hostinfo.RemoteConfig`, `json:",omitzero"`).
+    ///
+    /// Go sets it only when the pref is on *and* the proxy's handler is registered
+    /// (`applyPrefsToHostinfoLocked`, `ipn/ipnlocal/local.go`); `ts_control` sets it from
+    /// `Config::remote_config` and an installed LocalAPI. Omitted when `false`.
+    pub remote_config: bool,
     /// Indicates this Tailscale node would like to be wired up server-side (DNS, etc) to be
     /// able to use Tailscale Funnel, even if it's not currently enabled.
     ///
@@ -171,15 +178,15 @@ pub struct HostInfo<'a> {
     /// Indicates whether the Tailscale node is running the app-connector service.
     pub app_connector: Option<bool>,
 
+    /// Opaque hash of the most recent list of Tailnet services. A change in the hash value
+    /// indicates the control server should fetch the new list of services from the Tailscale node
+    /// via c2n (control-to-node).
+    pub services_hash: &'a str,
     /// Whether this node is willing to relay traffic for other peers as a **peer relay**
     /// (`Hostinfo.PeerRelay` in Go; the node runs a UDP relay server other peers can allocate
     /// endpoints on). This fork is a relay *client* only and never sets this true for itself, but
     /// parses it off peers so it can recognize which peers offer a relay.
     pub peer_relay: bool,
-    /// Opaque hash of the most recent list of Tailnet services. A change in the hash value
-    /// indicates the control server should fetch the new list of services from the Tailscale node
-    /// via c2n (control-to-node).
-    pub services_hash: &'a str,
 
     /// The Tailscale node's selected exit node. Empty when unselected. Wire key `ExitNodeID` (Go's
     /// `ID` acronym), not the `PascalCase` default `ExitNodeId`.
@@ -373,5 +380,141 @@ mod tests {
         let back: HostInfo = serde_json::from_str(r#"{"Container":true,"Env":"k8s"}"#).unwrap();
         assert_eq!(back.container, Some(true));
         assert_eq!(back.env, crate::EnvType::Kubernetes);
+    }
+
+    /// The top-level keys of a JSON object, in the order they appear.
+    fn keys_in_order(json: &str) -> Vec<alloc::string::String> {
+        struct Keys;
+        impl<'de> serde::de::Visitor<'de> for Keys {
+            type Value = Vec<alloc::string::String>;
+            fn expecting(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut keys = Vec::new();
+                while let Some((key, serde::de::IgnoredAny)) = map.next_entry()? {
+                    keys.push(key);
+                }
+                Ok(keys)
+            }
+        }
+        serde::Deserializer::deserialize_map(&mut serde_json::Deserializer::from_str(json), Keys)
+            .unwrap()
+    }
+
+    /// Go `tailcfg/tailcfg_test.go:TestHostinfoEqual` pins `tailcfg.Hostinfo`'s field list, in
+    /// order, so that `Hostinfo.Equal` cannot fall out of step with it. The counterpart here is the
+    /// wire: a Hostinfo with every field set decodes and encodes with exactly Go v1.106.0's fields,
+    /// in Go's order (`encoding/json` writes struct order). Go's list is copied from that test;
+    /// `SSH_HostKeys` is the one field with an explicit JSON name, `sshHostKeys`. Capability
+    /// version 142 added `RemoteConfig` between `NoLogsNoSupport` and `WireIngress`.
+    #[test]
+    fn field_list_matches_go_hostinfo() {
+        const GO_HOSTINFO_FIELDS: [&str; 43] = [
+            "IPNVersion",
+            "FrontendLogID",
+            "BackendLogID",
+            "OS",
+            "OSVersion",
+            "Container",
+            "Env",
+            "Distro",
+            "DistroVersion",
+            "DistroCodeName",
+            "App",
+            "Desktop",
+            "Package",
+            "DeviceModel",
+            "PushDeviceToken",
+            "Hostname",
+            "ShieldsUp",
+            "ShareeNode",
+            "NoLogsNoSupport",
+            "RemoteConfig",
+            "WireIngress",
+            "IngressEnabled",
+            "AllowsUpdate",
+            "Machine",
+            "GoArch",
+            "GoArchVar",
+            "GoVersion",
+            "RoutableIPs",
+            "RequestTags",
+            "WoLMACs",
+            "Services",
+            "NetInfo",
+            "SSH_HostKeys",
+            "Cloud",
+            "Userspace",
+            "UserspaceRouter",
+            "AppConnector",
+            "ServicesHash",
+            "PeerRelay",
+            "ExitNodeID",
+            "Location",
+            "TPM",
+            "StateEncrypted",
+        ];
+        let wire_keys: Vec<&str> = GO_HOSTINFO_FIELDS
+            .iter()
+            .map(|&field| match field {
+                "SSH_HostKeys" => "sshHostKeys",
+                field => field,
+            })
+            .collect();
+
+        // Every field set to a value Go would not omit.
+        let full = r#"{
+            "IPNVersion": "1.106.0", "FrontendLogID": "f", "BackendLogID": "b", "OS": "linux",
+            "OSVersion": "6.8.0", "Container": true, "Env": "kn", "Distro": "debian",
+            "DistroVersion": "13", "DistroCodeName": "trixie", "App": "tsnet", "Desktop": true,
+            "Package": "tsnet", "DeviceModel": "m", "PushDeviceToken": "t", "Hostname": "h",
+            "ShieldsUp": true, "ShareeNode": true, "NoLogsNoSupport": true, "RemoteConfig": true,
+            "WireIngress": true, "IngressEnabled": true, "AllowsUpdate": true, "Machine": "arm64",
+            "GoArch": "arm64", "GoArchVar": "v8", "GoVersion": "go1.27",
+            "RoutableIPs": ["192.0.2.0/24"], "RequestTags": ["tag:a"],
+            "WoLMACs": ["00:00:5e:00:53:01"], "Services": [], "NetInfo": {},
+            "sshHostKeys": ["ssh-ed25519 AAAA"], "Cloud": "c", "Userspace": true,
+            "UserspaceRouter": true, "AppConnector": true, "ServicesHash": "s", "PeerRelay": true,
+            "ExitNodeID": "n", "Location": {"City": "c"}, "TPM": {}, "StateEncrypted": true
+        }"#;
+        assert_eq!(
+            keys_in_order(full),
+            wire_keys,
+            "the input names Go's fields"
+        );
+
+        let hi: HostInfo = serde_json::from_str(full).unwrap();
+        let encoded = serde_json::to_string(&hi).unwrap();
+        assert_eq!(
+            keys_in_order(&encoded),
+            wire_keys,
+            "every Go field decodes, and encodes in Go's order: {encoded}"
+        );
+    }
+
+    /// `RemoteConfig` (capability version 142) is a Go `omitzero` bool: `true` is written as
+    /// `"RemoteConfig":true`, `false` is omitted, and both decode.
+    #[test]
+    fn remote_config_wire_parity_with_go() {
+        let on = HostInfo {
+            remote_config: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_string(&on).unwrap(),
+            r#"{"RemoteConfig":true}"#
+        );
+        assert_eq!(serde_json::to_string(&HostInfo::default()).unwrap(), "{}");
+
+        let back: HostInfo = serde_json::from_str(r#"{"RemoteConfig":true}"#).unwrap();
+        assert!(back.remote_config);
+        let back: HostInfo = serde_json::from_str(r#"{"RemoteConfig":false}"#).unwrap();
+        assert!(!back.remote_config);
+        let back: HostInfo = serde_json::from_str("{}").unwrap();
+        assert!(!back.remote_config);
     }
 }
