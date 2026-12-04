@@ -274,8 +274,8 @@ control server) read as 125 and passed Go's `capVerIsRelayCapable` and `peerCanP
 gates. With 152 declared it would also have passed the hybrid-handshake predicate
 (`ipn/ipnlocal/node_backend.go`: `peer.Cap() >= 152 && !peer.HasCap(nodecap.DisableHybridHandshakes)`)
 and been sent initiations it cannot answer. A `PeersChangedPatch` entry keeps Go's rule that an
-absent or zero `Cap` means "no change", and applies every nonzero value (`control/controlclient/map.go`). The kill switch is named as
-`ts_control::NODE_ATTR_DISABLE_HYBRID_HANDSHAKES` and is read nowhere yet.
+absent or zero `Cap` means "no change", and applies every nonzero value (`control/controlclient/map.go`). The kill switch
+(`nodecap.DisableHybridHandshakes`) gets its constant with the code that reads it.
 
 Row 133 was re-derived against the tree at this revision — against a tree whose one behaviour change
 is in `ts_magicsock`, outside every crate this row names, which is as weak a check as the previous

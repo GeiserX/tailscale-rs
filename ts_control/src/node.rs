@@ -26,16 +26,6 @@ use crate::dns::Resolver;
 /// [`Node::check_funnel_port`]); the values are retained for capabilities that carry argument data.
 pub type NodeCapMap = BTreeMap<String, Vec<String>>;
 
-/// The node attribute control uses as the kill switch for hybrid post-quantum WireGuard
-/// handshakes (Go `nodecap.DisableHybridHandshakes`, `tailcfg/nodecap/nodecap.go`).
-///
-/// Go's predicate is `peer.Cap() >= 152 && !peer.HasCap(DisableHybridHandshakes)`
-/// (`ipn/ipnlocal/node_backend.go`), evaluated over each **peer's** cap map. Upstream documents it as
-/// a temporary rollout safeguard (2026-11-03). Nothing reads it yet: this tree declares
-/// [`CapabilityVersion::CURRENT`] below 152, so it never negotiates a hybrid handshake.
-pub const NODE_ATTR_DISABLE_HYBRID_HANDSHAKES: &str =
-    "https://tailscale.com/cap/disable-hybrid-handshakes";
-
 /// The node attribute by which control hands this node the bearer token for authenticated log
 /// uploads (Go `nodecap.LogUploadAuth`, capability version 151). The self node's `CapMap` value is
 /// a JSON string holding the token, and control pushes a refreshed one before it expires.

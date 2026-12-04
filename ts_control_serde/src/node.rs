@@ -155,13 +155,13 @@ pub struct Node<'a> {
     /// omits it for WireGuard-only peers (e.g. Mullvad exit nodes) and old control servers never
     /// send it. It must **not** fall back to this node's own [`CapabilityVersion::CURRENT`]: every
     /// peer-capability gate (`capVerIsRelayCapable`, `peerCanProxyDNS`, the hybrid-handshake
-    /// predicate) would then say yes for a peer that reported nothing. The field-level default
-    /// pins that independently of the container-level `default` above. Serialized only when
+    /// predicate) would then say yes for a peer that reported nothing. [`CapabilityVersion`]'s
+    /// `Default` is `ZERO`, so the shared default helpers give Go's rules. Serialized only when
     /// non-zero, like Go's `omitzero`.
     #[serde(
-        default = "crate::util::cap_absent",
-        deserialize_with = "crate::util::cap_or_zero",
-        skip_serializing_if = "crate::util::cap_is_absent"
+        default,
+        deserialize_with = "crate::util::null_to_default",
+        skip_serializing_if = "crate::util::is_default"
     )]
     pub cap: CapabilityVersion,
 

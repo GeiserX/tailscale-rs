@@ -121,7 +121,7 @@ crate::mk_option_deserializer!(
 /// This deliberately does not go through
 /// [`CapabilityVersion::new`][ts_capabilityversion::CapabilityVersion::new], which rejects the
 /// undefined versions 1, 2 and 35: Go applies those, and a full node's `Cap` already carries them
-/// verbatim (see `cap_or_zero`).
+/// verbatim.
 pub fn cap_version<'de, D>(
     d: D,
 ) -> Result<Option<ts_capabilityversion::CapabilityVersion>, D::Error>
@@ -131,33 +131,6 @@ where
     Ok(
         Option::<ts_capabilityversion::CapabilityVersion>::deserialize(d)?
             .filter(|cap| *cap != ts_capabilityversion::CapabilityVersion::ZERO),
-    )
-}
-
-/// The value a node's `Cap` takes when control did not send one: Go's zero value,
-/// [`CapabilityVersion::ZERO`][ts_capabilityversion::CapabilityVersion::ZERO].
-pub(crate) const fn cap_absent() -> ts_capabilityversion::CapabilityVersion {
-    ts_capabilityversion::CapabilityVersion::ZERO
-}
-
-/// Report whether a node's `Cap` is the "not reported" zero value (Go `omitzero`).
-#[allow(clippy::trivially_copy_pass_by_ref)] // serde's `skip_serializing_if` passes a reference
-pub(crate) fn cap_is_absent(cap: &ts_capabilityversion::CapabilityVersion) -> bool {
-    *cap == ts_capabilityversion::CapabilityVersion::ZERO
-}
-
-/// Deserialize a node's `Cap`, reading a wire `null` as
-/// [`CapabilityVersion::ZERO`][ts_capabilityversion::CapabilityVersion::ZERO] the way Go's
-/// `encoding/json` leaves an integer field at zero for `null`. A number is taken as-is, `0`
-/// included: unlike a `PeerChange.Cap` patch (see [`cap_version`]), a full node's `Cap` of `0`
-/// is the value, not "no change".
-pub(crate) fn cap_or_zero<'de, D>(d: D) -> Result<ts_capabilityversion::CapabilityVersion, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Ok(
-        Option::<ts_capabilityversion::CapabilityVersion>::deserialize(d)?
-            .unwrap_or(ts_capabilityversion::CapabilityVersion::ZERO),
     )
 }
 
