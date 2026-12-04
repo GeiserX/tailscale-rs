@@ -570,6 +570,75 @@ mod tests {
         );
     }
 
+    /// Go `ipn/ipnlocal/logauth_test.go:TestLogUploadAuthNotPublished`, for what this runtime
+    /// publishes. The netmap is decoded from Go's own node (`log-upload-auth` and `debug` in both
+    /// `Capabilities` and `CapMap`) by the live map poll's frame decoder, first as a full netmap and
+    /// then as a self-only frame carrying a refreshed token (Go's `SelfChange` netmap):
+    ///
+    /// - the installed self node (what `retain_self_node` keeps and node-attribute gates read) lacks
+    ///   the cap and keeps `debug` (Go `CapMap`/`AllCaps`/`Capabilities`);
+    /// - the [`Status`] and its self [`StatusNode`] (what `Runtime::status` and the netmap watch
+    ///   carry) do not contain the token;
+    /// - a [`WhoIs`] for the self node (Go `WhoIs(self)`) lists `debug` but not the cap, and does
+    ///   not contain the token. `Runtime::whois` resolves peers only, so this is the builder it
+    ///   would use, not the actor call.
+    #[test]
+    fn log_upload_auth_not_published_matches_go() {
+        const TOK: &str = "super-secret-log-token";
+        let frame = |token: &str| {
+            format!(
+                r#"{{"Node": {{"ID": 7, "StableID": "nself", "Name": "self.example.com.",
+                    "User": 1, "Addresses": ["192.0.2.7/32"],
+                    "Capabilities": ["log-upload-auth", "debug"],
+                    "CapMap": {{"log-upload-auth": ["{token}"], "debug": ["keep-me"]}}}},
+                    "UserProfiles": [{{"ID": 1, "LoginName": "ada@example.com"}}]}}"#
+            )
+        };
+        let mut decoder = ts_control::NetmapFrameDecoder::default();
+
+        for (name, token) in [("netmap", TOK), ("self change", "refreshed-log-token")] {
+            let update = decoder
+                .state_update(frame(token).as_bytes())
+                .expect("a decodable frame");
+            let self_node = update.node.as_ref().expect("self node");
+
+            assert!(
+                !self_node.has_node_attr(ts_control::NODE_ATTR_LOG_UPLOAD_AUTH),
+                "{name}: installed CapMap still contains log-upload-auth"
+            );
+            assert!(
+                self_node.has_node_attr("debug"),
+                "{name}: installed CapMap dropped debug"
+            );
+
+            let status = Status::from_parts(Some(self_node), vec![], None, vec![]);
+            assert!(
+                status.self_node.is_some(),
+                "{name}: status self node is nil"
+            );
+
+            let profile = update.user_profiles.first().cloned();
+            let whois = WhoIs::from_node_with_profile(self_node.clone(), profile);
+            let caps: Vec<&str> = whois
+                .capabilities
+                .iter()
+                .map(|(cap, _)| cap.as_str())
+                .collect();
+            assert_eq!(caps, ["debug"], "{name}: WhoIs capabilities");
+
+            for (what, blob) in [
+                ("update", format!("{update:?}")),
+                ("status", format!("{status:?}")),
+                ("WhoIs", format!("{whois:?}")),
+            ] {
+                assert!(
+                    !blob.contains(token),
+                    "{name}: {what} contains the log upload token"
+                );
+            }
+        }
+    }
+
     /// `from_parts` keeps the projections `Runtime::status` built inline before it: the self
     /// `StatusNode` and the MagicDNS suffix come from the self node.
     #[test]

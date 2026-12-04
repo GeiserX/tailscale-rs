@@ -57,7 +57,10 @@
 
 use std::path::{Path, PathBuf};
 
-use super::map_stream::{PeerUpdate, StateUpdate, state_update_from_frame};
+use super::map_stream::{
+    PeerUpdate, StateUpdate, redact_log_upload_auth, self_holds_log_upload_auth,
+    state_update_from_frame,
+};
 use crate::NodeCapMap;
 
 /// The node attribute by which control asks this node to persist network maps and use them on the
@@ -247,8 +250,30 @@ impl NetmapCache {
     /// A refusal — an unreadable file, a directory or file that is not private to this user, a
     /// symlink where the cache file should be — is `None` here and therefore a cold start with no
     /// cache, which is exactly the behaviour of a node that never cached anything.
+    ///
+    /// A cached frame whose self node still carries the log-upload bearer token
+    /// ([`NODE_ATTR_LOG_UPLOAD_AUTH`](crate::NODE_ATTR_LOG_UPLOAD_AUTH)) was written before this
+    /// client stripped it. It is rewritten without the token, and the rewritten frame is returned;
+    /// if the rewrite fails, the cache is discarded instead. Either way the token leaves the disk.
     async fn load(&self) -> Option<Vec<u8>> {
-        self.load_entry(NETMAP_CACHE_FILE).await
+        let frame = self.load_entry(NETMAP_CACHE_FILE).await?;
+        let holds_token = serde_json::from_slice::<ts_control_serde::MapResponse>(&frame)
+            .is_ok_and(|map_response| self_holds_log_upload_auth(&map_response));
+        if !holds_token {
+            return Some(frame);
+        }
+
+        let Some(redacted) = redact_log_upload_auth(&frame) else {
+            self.discard().await;
+            return None;
+        };
+        if let Err(e) = self.store(&redacted).await {
+            tracing::warn!(error = %e, path = %self.path().display(), "rewriting netmap cache");
+            self.discard().await;
+            return None;
+        }
+        tracing::info!("removed the log-upload token from the cached netmap");
+        Some(redacted)
     }
 
     /// Whether the netmap currently on disk carries a peer list, i.e. whether replacing it with a
@@ -964,6 +989,107 @@ mod tests {
         assert!(
             !cache.path().exists(),
             "a frame that carries only the self node is not a netmap a cold start can start from"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A self cap map granting the cache and carrying the log-upload bearer token (capability
+    /// version 151) next to another capability.
+    const CAPS_WITH_LOG_UPLOAD_TOKEN: &str = r#"{"cache-network-maps": null,
+        "log-upload-auth": ["super-secret-log-token"], "debug": ["keep-me"]}"#;
+
+    /// Go `TestLogUploadAuthNotPublished`'s disk-cache case (Go strips the token before the netmap
+    /// reaches `netmapcache`): through the live map poll, neither a full netmap nor a peerless one
+    /// leaves the token in `netmap.json`, while the rest of the self cap map is kept and a cold
+    /// start replays it. A frame without the token is still cached byte for byte.
+    #[tokio::test]
+    async fn the_cached_netmap_never_holds_the_log_upload_token() {
+        for (label, body) in [
+            ("full", full_netmap(CAPS_WITH_LOG_UPLOAD_TOKEN)),
+            ("peerless", peerless_netmap(CAPS_WITH_LOG_UPLOAD_TOKEN)),
+        ] {
+            let dir = scratch_dir(&format!("log-upload-auth-{label}"));
+            let cache = NetmapCache::new(&dir);
+
+            poll_one(&body, &cache).await;
+
+            let cached = std::fs::read_to_string(cache.path())
+                .unwrap_or_else(|e| panic!("{label}: no cached netmap: {e}"));
+            assert!(!cached.contains("super-secret-log-token"), "{label}");
+            assert!(
+                !cached.contains(crate::NODE_ATTR_LOG_UPLOAD_AUTH),
+                "{label}"
+            );
+            assert!(cached.contains("keep-me"), "{label}: other caps are kept");
+
+            let replayed = NetmapCache::new(&dir)
+                .load_state_update()
+                .await
+                .unwrap_or_else(|| panic!("{label}: not replayable"));
+            let node = replayed.node.as_ref().expect("self node");
+            assert!(!node.cap_map.contains_key(crate::NODE_ATTR_LOG_UPLOAD_AUTH));
+            assert!(netmap_caching_enabled(&node.cap_map), "{label}");
+            assert_eq!(
+                node.cap_map.get("debug"),
+                Some(&vec![r#""keep-me""#.to_string()])
+            );
+
+            std::fs::remove_dir_all(&dir).ok();
+        }
+
+        let dir = scratch_dir("log-upload-auth-absent");
+        let cache = NetmapCache::new(&dir);
+        let body = full_netmap(r#"{"cache-network-maps": null}"#);
+        poll_one(&body, &cache).await;
+        assert_eq!(
+            std::fs::read(cache.path()).expect("a cached netmap"),
+            body.as_bytes(),
+            "a frame without the token is stored as control sent it"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A `netmap.json` written before this client stripped the token still holds it. The first load
+    /// rewrites it without the token, through the same private write, and replays the netmap; the
+    /// peerless-frame check (`cached_netmap_has_peers`), which also reads the cache, rewrites it
+    /// too and still sees the cached peers.
+    #[tokio::test]
+    async fn a_cache_holding_the_log_upload_token_is_rewritten() {
+        let dir = scratch_dir("log-upload-auth-legacy");
+        let cache = NetmapCache::new(&dir);
+        let legacy = full_netmap(CAPS_WITH_LOG_UPLOAD_TOKEN);
+
+        // Cold start over the legacy file.
+        cache.store(legacy.as_bytes()).await.expect("store");
+        let replayed = NetmapCache::new(&dir)
+            .load_state_update()
+            .await
+            .expect("replayable");
+        let node = replayed.node.as_ref().expect("self node");
+        assert!(!node.cap_map.contains_key(crate::NODE_ATTR_LOG_UPLOAD_AUTH));
+        assert!(matches!(replayed.peer_update, Some(PeerUpdate::Full(ref p)) if p.len() == 1));
+        let rewritten = std::fs::read_to_string(cache.path()).expect("still cached");
+        assert!(!rewritten.contains("super-secret-log-token"));
+        assert!(rewritten.contains("keep-me"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(cache.path())
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "rewritten through the private write");
+        }
+
+        // The peerless-frame check over the legacy file.
+        cache.store(legacy.as_bytes()).await.expect("store");
+        poll_one(&peerless_netmap(r#"{"cache-network-maps": null}"#), &cache).await;
+        let rewritten = std::fs::read_to_string(cache.path()).expect("still cached");
+        assert!(!rewritten.contains("super-secret-log-token"));
+        assert!(
+            rewritten.contains("peer-2"),
+            "the cached peers are still seen, so the peerless frame does not replace them"
         );
 
         std::fs::remove_dir_all(&dir).ok();

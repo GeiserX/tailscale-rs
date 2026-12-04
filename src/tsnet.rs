@@ -2808,6 +2808,34 @@ mod tests {
         assert!(json(&status(None))["current_tailnet"].is_null());
     }
 
+    /// Go `TestLogUploadAuthNotPublished`'s status-JSON check, for the LocalAPI `/status` body: a
+    /// self node decoded by the live map poll's frame decoder from a node carrying the log-upload
+    /// token (capability version 151) does not put the token in the JSON.
+    #[test]
+    fn status_json_omits_the_log_upload_token() {
+        const TOK: &str = "super-secret-log-token";
+        let frame = format!(
+            r#"{{"Node": {{"ID": 7, "StableID": "nself", "Name": "self.example.com.",
+                "Addresses": ["192.0.2.7/32"], "Capabilities": ["log-upload-auth"],
+                "CapMap": {{"log-upload-auth": ["{TOK}"]}}}}}}"#
+        );
+        let update = ts_control::NetmapFrameDecoder::default()
+            .state_update(frame.as_bytes())
+            .expect("a decodable frame");
+        let self_node = update.node.expect("self node");
+        let status = Status {
+            self_node: Some(StatusNode::from_node(&self_node)),
+            peers: vec![],
+            active_exit_node: None,
+            magic_dns_suffix: None,
+            current_tailnet: None,
+            health: vec![],
+        };
+        let json = String::from_utf8(status_json(&status)).expect("UTF-8 JSON");
+        assert!(json.contains("nself"), "the self node is in the body");
+        assert!(!json.contains(TOK));
+    }
+
     #[tokio::test]
     async fn localapi_server_authenticates_and_routes_over_real_socket() {
         // Bind the real in-process LocalAPI server on 127.0.0.1 with a mock status backend, then

@@ -36,6 +36,18 @@ pub type NodeCapMap = BTreeMap<String, Vec<String>>;
 pub const NODE_ATTR_DISABLE_HYBRID_HANDSHAKES: &str =
     "https://tailscale.com/cap/disable-hybrid-handshakes";
 
+/// The node attribute by which control hands this node the bearer token for authenticated log
+/// uploads (Go `nodecap.LogUploadAuth`, capability version 151). The self node's `CapMap` value is
+/// a JSON string holding the token, and control pushes a refreshed one before it expires.
+///
+/// **The value is a secret.** Go caches it for its log uploader and then removes the attribute from
+/// the netmap before anything else sees it (`stripLogUploadAuth`, `ipn/ipnlocal/logauth.go`), so
+/// the token never reaches status, WhoIs, netmap notifications, the netmap disk cache or debug
+/// dumps. This port has no log uploader, so it only strips: [`Node::from_self`] drops the attribute
+/// from the self node, and the map poll removes it from the self node's `CapMap` and `Capabilities`
+/// in the frame it traces and caches.
+pub const NODE_ATTR_LOG_UPLOAD_AUTH: &str = "log-upload-auth";
+
 /// Whether `addr` falls in a range Tailscale assigns to nodes: the CGNAT range for IPv4
 /// (`100.64.0.0/10`, excluding the ChromeOS VM carve-out `100.115.92.0/23`) and the Tailscale
 /// ULA for IPv6 (`fd7a:115c:a1e0::/48`).
@@ -1110,7 +1122,26 @@ impl Node {
     }
 }
 
+impl Node {
+    /// Build the **self** [`Node`] from its wire form (`MapResponse.Node`): as [`From`], but without
+    /// [`NODE_ATTR_LOG_UPLOAD_AUTH`], whose value is a bearer token for log uploads.
+    ///
+    /// Go removes the attribute from the self node before installing a netmap
+    /// (`stripLogUploadAuth`, called first thing in `LocalBackend.setNetMapLocked`, both in
+    /// `ipn/ipnlocal`), and does so whether or not it has a log uploader to hand the token to. This
+    /// port has none, so the token is dropped here, and every consumer of the self node (status,
+    /// WhoIs, the netmap watch, node-attribute gates) sees a node without it. Every other
+    /// capability is kept. The wire node is borrowed, not changed.
+    pub fn from_self(value: &ts_control_serde::Node<'_>) -> Self {
+        let mut node = Self::from(value);
+        node.cap_map.remove(NODE_ATTR_LOG_UPLOAD_AUTH);
+        node
+    }
+}
+
 impl From<&ts_control_serde::Node<'_>> for Node {
+    /// Converts a wire node with every capability it carries. The map-poll decode uses
+    /// [`Node::from_self`] for the self node and [`Node::from_peer`] for peers instead.
     fn from(value: &ts_control_serde::Node) -> Self {
         let fqdn_without_trailing_dot = value.name.strip_suffix('.').unwrap_or(&value.name);
 
@@ -1907,6 +1938,48 @@ pub(crate) mod tests {
         let mut peer = Node::from_peer(&wire);
         peer.stable_tailnet_id = Node::from(&wire).stable_tailnet_id;
         assert_eq!(peer, Node::from(&wire));
+    }
+
+    /// Go `ipn/ipnlocal/logauth_test.go:TestLogUploadAuthNotPublished`'s installed-node checks,
+    /// against [`Node::from_self`] (Go `stripLogUploadAuth`): the self node loses
+    /// [`NODE_ATTR_LOG_UPLOAD_AUTH`] and keeps `debug` with its value, and the wire node it was built
+    /// from still carries both (Go: "the control-client node and cap set must be left intact").
+    /// [`From`] keeps every capability; only the self-node conversion strips.
+    #[test]
+    fn from_self_drops_log_upload_auth_and_keeps_other_caps() {
+        const TOK: &str = "super-secret-log-token";
+        let json = format!(
+            r#"{{"ID": 7, "User": 1, "Addresses": ["192.0.2.7/32"],
+                "Capabilities": ["log-upload-auth", "debug"],
+                "CapMap": {{"log-upload-auth": ["{TOK}"], "debug": ["keep-me"]}}}}"#
+        );
+        let wire: ts_control_serde::Node = serde_json::from_str(&json).unwrap();
+
+        let node = Node::from_self(&wire);
+        assert!(!node.cap_map.contains_key(NODE_ATTR_LOG_UPLOAD_AUTH));
+        assert!(!node.has_node_attr(NODE_ATTR_LOG_UPLOAD_AUTH));
+        assert_eq!(
+            node.cap_map.get("debug"),
+            Some(&vec![r#""keep-me""#.to_string()])
+        );
+        assert!(!format!("{node:?}").contains(TOK));
+
+        // The source is not mutated.
+        assert!(wire.cap_map.contains_key(NODE_ATTR_LOG_UPLOAD_AUTH));
+        #[allow(deprecated)]
+        let caps = &wire.capabilities;
+        assert_eq!(caps, &vec![NODE_ATTR_LOG_UPLOAD_AUTH, "debug"]);
+
+        // Nothing else differs from the plain conversion, which keeps the attribute.
+        let mut plain = Node::from(&wire);
+        assert!(plain.cap_map.contains_key(NODE_ATTR_LOG_UPLOAD_AUTH));
+        plain.cap_map.remove(NODE_ATTR_LOG_UPLOAD_AUTH);
+        assert_eq!(plain, node);
+
+        // A self node without the attribute converts exactly as before.
+        let without: ts_control_serde::Node =
+            serde_json::from_str(r#"{"ID": 7, "CapMap": {"debug": ["keep-me"]}}"#).unwrap();
+        assert_eq!(Node::from_self(&without), Node::from(&without));
     }
 
     /// Go `tailcfg_test.go:TestNodeEqual`'s three `StableTailnetID` cases, against the domain
