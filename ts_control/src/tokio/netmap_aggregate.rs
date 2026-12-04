@@ -40,6 +40,11 @@ pub(crate) enum NetmapAggregateError {
     /// ([`begin_stream`](NetmapAggregate::begin_stream)).
     #[error("an earlier frame of this map poll did not decode")]
     PollEnded,
+    /// Control resumed the session the aggregate holds, but a frame of that session did not
+    /// decode, so the aggregate cannot tell what the resumed frames build on. The whole poll is
+    /// refused; the aggregate waits for a poll that opens a new session.
+    #[error("a map session with an undecodable frame cannot be resumed")]
+    ResumedAfterRefusal,
 }
 
 impl From<serde_json::Error> for NetmapAggregateError {
@@ -168,6 +173,9 @@ pub(crate) struct NetmapAggregate {
     reset_pending: bool,
     /// A frame of this poll did not decode: every later frame of the poll is refused.
     poll_ended: bool,
+    /// A frame of the held session did not decode: a poll that resumes the session is refused
+    /// whole, and only a poll that opens a new session folds again.
+    needs_fresh_session: bool,
 
     node: Option<SelfNode>,
     peers: BTreeMap<NodeId, Peer>,
@@ -253,6 +261,7 @@ impl NetmapAggregate {
             stream_start: Some(String::new()),
             reset_pending: true,
             poll_ended: false,
+            needs_fresh_session: false,
             node: None,
             peers: BTreeMap::new(),
             user_profiles: BTreeMap::new(),
@@ -316,10 +325,13 @@ impl NetmapAggregate {
     ///
     /// A frame that does not decode ends the poll, as Go stops reading a poll at such a frame
     /// (`direct.go:1295-1297`): every later frame of the poll is refused with
-    /// [`NetmapAggregateError::PollEnded`], self-only updates and full netmaps included, and the
-    /// next poll ([`begin_stream`](Self::begin_stream)) starts a new session even if control
-    /// resumes. Otherwise later frames would fold onto a netmap that missed the refused frame's
-    /// changes. A frame refused for want of a self node ends nothing: it had no netmap to fold onto,
+    /// [`NetmapAggregateError::PollEnded`], self-only updates and full netmaps included. Otherwise
+    /// later frames would fold onto a netmap that missed the refused frame's changes. The netmap
+    /// stays as it was. A later poll that resumes the session is refused whole with
+    /// [`NetmapAggregateError::ResumedAfterRefusal`]: its frames build on a session state the
+    /// aggregate does not hold, and a resumed frame need not restate what it leaves out. A poll
+    /// that opens a new session folds as usual. Go never resumes a session, so it never meets this
+    /// case. A frame refused for want of a self node ends nothing: it had no netmap to fold onto,
     /// and neither does the next delta.
     pub fn apply(
         &mut self,
@@ -330,9 +342,13 @@ impl NetmapAggregate {
             return Err(NetmapAggregateError::PollEnded);
         }
         let outcome = self.fold_frame(frame, now);
-        if matches!(outcome, Err(NetmapAggregateError::NotAMapResponse { .. })) {
-            self.poll_ended = true;
-            self.reset_pending = true;
+        match outcome {
+            Err(NetmapAggregateError::NotAMapResponse { .. }) => {
+                self.poll_ended = true;
+                self.needs_fresh_session = true;
+            }
+            Err(NetmapAggregateError::ResumedAfterRefusal) => self.poll_ended = true,
+            _ => {}
         }
         outcome
     }
@@ -352,10 +368,15 @@ impl NetmapAggregate {
         // not, since that is the one control puts the session handle on.
         let mut session = self.session.clone();
         let mut reset = self.reset_pending;
+        let mut needs_fresh_session = self.needs_fresh_session;
         if let Some(requested) = &self.stream_start {
             let handle = typed.map_session_handle;
             let resumed =
                 !handle.is_empty() && handle == requested && session.as_deref() == Some(handle);
+            if resumed && needs_fresh_session {
+                return Err(NetmapAggregateError::ResumedAfterRefusal);
+            }
+            needs_fresh_session = false;
             // A reset still pending from an earlier poll that saw only keep-alives stays pending:
             // the aggregate never received that session's netmap, so it has nothing to resume.
             reset = self.reset_pending || !resumed;
@@ -371,6 +392,7 @@ impl NetmapAggregate {
             self.session = session;
             self.stream_start = None;
             self.reset_pending = reset;
+            self.needs_fresh_session = needs_fresh_session;
             return Ok(FoldOutcome::KeepAlive);
         }
 
@@ -384,6 +406,7 @@ impl NetmapAggregate {
         next.session = session;
         next.stream_start = None;
         next.reset_pending = false;
+        next.needs_fresh_session = needs_fresh_session;
         *self = next;
 
         Ok(if reset {
@@ -1774,14 +1797,69 @@ pub(super) mod tests {
             assert_eq!(frame_of(&aggregate), before);
         }
 
+        // The next poll folds again once control opens a new session.
         aggregate.begin_stream("sess-1");
         assert!(aggregate.apply(delta, t0()).is_err());
         assert_eq!(frame_of(&aggregate), before);
+        let fresh = test_map().replace(r#""sess-1""#, r#""sess-2""#);
         assert_eq!(
-            aggregate.apply(test_map().as_bytes(), t0()),
+            aggregate.apply(fresh.as_bytes(), t0()),
             Ok(FoldOutcome::NewSession)
         );
         assert_eq!(aggregate.apply(delta, t0()), Ok(FoldOutcome::Update));
+    }
+
+    /// After a frame that did not decode, a later poll that resumes the session is refused whole:
+    /// its frames build on a session state the aggregate does not hold, and a resumed self-only
+    /// frame must not drop the peers, DERP map and filters. A poll that opens a new session folds
+    /// as usual, a self-only opening netmap included, and can be resumed in turn.
+    #[test]
+    fn a_resumed_poll_after_a_refused_frame_keeps_the_netmap() {
+        let self_only = |handle: &str| {
+            format!(
+                r#"{{"MapSessionHandle": "{handle}", "Node": {{"ID": 12345, "Addresses": ["192.0.2.1/32"]}}}}"#
+            )
+        };
+        let mut aggregate = aggregate(&[&test_map()]);
+        let before = frame_of(&aggregate);
+        aggregate.begin_stream("sess-1");
+        assert!(aggregate.apply(b"{", t0()).is_err());
+
+        for opening in [
+            self_only("sess-1"),
+            r#"{"MapSessionHandle": "sess-1", "KeepAlive": true}"#.to_string(),
+            test_map(),
+        ] {
+            aggregate.begin_stream("sess-1");
+            assert!(
+                aggregate.apply(opening.as_bytes(), t0()).is_err(),
+                "{opening}"
+            );
+            // The rest of the poll carries no handle, and is refused too.
+            for later in [
+                &br#"{"PeersRemoved": [99002]}"#[..],
+                self_only("").as_bytes(),
+            ] {
+                assert!(aggregate.apply(later, t0()).is_err());
+            }
+            assert_eq!(frame_of(&aggregate), before, "{opening}");
+        }
+
+        aggregate.begin_stream("sess-1");
+        assert_eq!(
+            aggregate.apply(self_only("sess-2").as_bytes(), t0()),
+            Ok(FoldOutcome::NewSession)
+        );
+        assert_eq!(members(&frame_of(&aggregate)), ["Node"]);
+        aggregate.begin_stream("sess-2");
+        assert_eq!(
+            aggregate.apply(
+                br#"{"MapSessionHandle": "sess-2", "Peers": [{"ID": 7, "Name": "p"}]}"#,
+                t0()
+            ),
+            Ok(FoldOutcome::Update)
+        );
+        assert_eq!(aggregate.peer_ids().collect::<Vec<_>>(), [7]);
     }
 
     /// A frame with no `PacketFilter` and an empty `PacketFilters` changes no filter, as the live
