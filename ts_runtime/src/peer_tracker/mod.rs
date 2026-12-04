@@ -3091,6 +3091,86 @@ pub(crate) mod tka_tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// Review 62, round 2: the same eviction after a missed map-poll frame. The writer then holds
+    /// writes for the rest of the session, so the cache on disk is the first netmap, written before
+    /// the lock was on, with the unsigned peer. A cold start replays such a cache without a lock
+    /// check, so the eviction must remove it. Before, it stayed, and `load_cached_netmap` (the
+    /// production cold-start load) brought the evicted peer back.
+    #[tokio::test]
+    async fn an_authority_change_after_a_missed_frame_removes_the_unlocked_cache() {
+        use kameo::actor::Spawn as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ts-rs-netmap-cache-tracker-missed-{}",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        let cache = ts_control::NetmapCache::new(&dir);
+        let writer = ts_control::NetmapCacheWriter::new(cache.clone());
+
+        let (authority, _) = authority_and_valid_sig();
+        let (tka_tx, tka_rx) = watch::channel(None);
+        let tracker = PeerTracker::spawn((test_env(), tka_rx));
+        assert!(
+            tracker
+                .ask(AllPeers)
+                .await
+                .expect("peer tracker started")
+                .is_empty()
+        );
+        let install = async |frame: &str| {
+            let mut update = ts_control::NetmapFrameDecoder::default()
+                .state_update(frame.as_bytes())
+                .expect("an update");
+            update.netmap_cache = writer.fold(frame.as_bytes(), chrono::DateTime::UNIX_EPOCH);
+            tracker
+                .ask(Arc::new(update))
+                .await
+                .expect("peer tracker is alive");
+        };
+
+        install(
+            r#"{"Node": {"ID": 9, "StableID": "self", "CapMap": {"cache-network-maps": null}},
+                "Peers": [{"ID": 2, "StableID": "unsigned"}]}"#,
+        )
+        .await;
+        assert!(cache.path().exists());
+
+        // Folded by the map poll, never installed.
+        let _missed = writer.fold(
+            br#"{"DNSConfig": {"Domains": ["example.ts.net"]}}"#,
+            chrono::DateTime::UNIX_EPOCH,
+        );
+        install(&format!(
+            r#"{{"TKAInfo": {{"Head": "{}", "Disabled": false}}}}"#,
+            authority.head().to_base32()
+        ))
+        .await;
+        assert!(
+            cache.path().exists(),
+            "a missed frame holds writes; the first netmap stays"
+        );
+
+        tka_tx.send_replace(Some(Arc::new(authority)));
+        await_peer_count(&tracker, 0).await;
+        let replayed: Vec<_> = match crate::control_runner::load_cached_netmap(&cache)
+            .await
+            .and_then(|update| update.peer_update)
+        {
+            Some(ts_control::PeerUpdate::Full(peers)) => {
+                peers.into_iter().map(|p| p.stable_id.0).collect()
+            }
+            _ => Vec::new(),
+        };
+        let remains = cache.path().exists();
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(
+            (remains, replayed),
+            (false, Vec::<String>::new()),
+            "the unlocked cache outlived the eviction and replays the evicted peer"
+        );
+    }
+
     /// Degenerate input: two DISTINCT nodes sharing one `stable_id` in a single `Full`, one with a
     /// valid signature and one unsigned, under an active lock. Each node is judged by its OWN verdict
     /// (the per-node `admits` vector), so the unsigned node is never admitted on the strength of its

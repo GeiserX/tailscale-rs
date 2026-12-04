@@ -31,14 +31,18 @@
 //! authority arrives or changes, the peer tracker evicts the peers it no longer admits. Go never
 //! sees this case, because it syncs the authority and filters the netmap before it installs it; here
 //! the tracker reports the new set ([`NetmapCacheAck::installed_peers_changed`]) and the writer
-//! rewrites the cache with it.
+//! rewrites the cache with it, or removes it when the netmap it holds is not the installed one.
 //!
 //! The writer also keeps this node's home DERP region (Go `nodeBackend.homeDERP`) and writes it on
 //! the cached self node, so a cold start can rejoin its old home region before control answers. A
-//! home region that only a folded, not yet installed DERP map has is held until that map's
-//! acknowledgement, and checked then.
+//! home-region change to a region that only a folded, not yet installed DERP map has is held, with
+//! every change after it, in order, until that map's acknowledgement, and checked then.
 
-use alloc::{collections::BTreeSet, sync::Arc, vec::Vec};
+use alloc::{
+    collections::{BTreeSet, VecDeque},
+    sync::Arc,
+    vec::Vec,
+};
 use std::sync::{Mutex, MutexGuard};
 
 use chrono::{DateTime, Utc};
@@ -95,9 +99,10 @@ struct WriterState {
     installed_peers: Option<BTreeSet<NodeId>>,
     /// This node's home DERP region, `0` for none (Go `nodeBackend.homeDERP`).
     home_derp: u32,
-    /// A home-region change to a region that only a folded, not yet installed DERP map has. Checked
-    /// against that map once it is installed.
-    held_home: Option<HeldHome>,
+    /// Home-region changes waiting for a DERP map to be installed, oldest first: one to a region
+    /// that only a folded, not yet installed map has, and every change after it, so they are
+    /// checked in the order they came. At most [`MAX_HELD_HOMES`].
+    held_home: VecDeque<HeldHome>,
     /// Whether a cache may be on disk. Starts `true`: an earlier process may have left one. Keeps a
     /// node that does not cache from removing two absent files on every netmap.
     maybe_on_disk: bool,
@@ -105,8 +110,14 @@ struct WriterState {
     next_op: u64,
 }
 
+/// The most home-region changes held at once. A home region changes when this node's latency to
+/// the DERP regions changes, so a handful arrive while one netmap is being installed; past this the
+/// oldest is dropped, and the changes after it then fail the old-region check, as a stale event
+/// does in Go. A home region is a cold-start hint, so losing one costs a reconnect, not safety.
+const MAX_HELD_HOMES: usize = 16;
+
 /// A home-region change from `old` to `new`, waiting for the acknowledgement of `generation`, the
-/// newest frame folded when it came, whose DERP map has `new`.
+/// newest frame folded when it came.
 #[derive(Debug, Clone, Copy)]
 struct HeldHome {
     old: u32,
@@ -179,10 +190,12 @@ impl NetmapCacheAck {
     /// filters the netmap before installing it (`tkaSyncIfNeeded`, then `tkaFilterNetmapLocked`,
     /// `local.go:2106-2131`), so its cache never holds such a peer.
     ///
-    /// Rewrites the cache with the new peer set if the netmap is the installed one; otherwise the
-    /// pending acknowledgement writes it, with the peers the runtime reports then. If this is not
-    /// the newest acknowledgement, the peer set cannot be matched to the netmap the writer holds,
-    /// so the cache is discarded instead.
+    /// Rewrites the cache with the new peer set if the netmap is the installed one. Otherwise the
+    /// cache on disk is an older netmap that may still hold an evicted peer, perhaps one written
+    /// before the lock was on, which a cold start would replay unchecked; it is discarded, and a
+    /// later acknowledgement writes the netmap again, with the peers the runtime reports then. If
+    /// this is not the newest acknowledgement, the peer set cannot be matched to the netmap the
+    /// writer holds, so the cache is discarded too.
     pub async fn installed_peers_changed(&self, installed: BTreeSet<NodeId>) {
         let op = self.writer.on_peers_changed(self, installed);
         self.writer.perform(op).await;
@@ -203,7 +216,7 @@ impl NetmapCacheWriter {
                 installed_regions: Arc::default(),
                 installed_peers: None,
                 home_derp: 0,
-                held_home: None,
+                held_home: VecDeque::new(),
                 maybe_on_disk: true,
                 next_op: 0,
             })),
@@ -295,8 +308,8 @@ impl NetmapCacheWriter {
     /// from the netmap as received, so a change can arrive before the runtime has installed the
     /// DERP map it comes from. A change to a region that only a folded, not yet installed DERP map
     /// has is therefore held, and checked against that map, region and old value, when its
-    /// acknowledgement comes. A later change that continues the held one (its `old` is the held
-    /// `new`) replaces it.
+    /// acknowledgement comes. Every later change is held behind it, so the changes are checked in
+    /// the order they came, each against the region the one before it recorded.
     pub async fn on_home_derp_update(&self, old: u32, new: u32) {
         let op = self.lock().on_home_derp_update(old, new);
         self.perform(op).await;
@@ -317,13 +330,15 @@ impl NetmapCacheWriter {
         if ack.new_session || st.installed.is_some_and(|g| g + 1 == ack.generation) {
             st.installed = Some(ack.generation);
         }
-        // A home-region change held for this DERP map: checked now, as Go checks it, before the
-        // write below, which carries it.
-        if let Some(held) = st.held_home.take_if(|h| ack.generation >= h.generation)
-            && st.installed_regions.contains(&held.new)
-            && st.home_derp == held.old
+        // Home-region changes held for this DERP map: checked now, in order, as Go checks each,
+        // before the write below, which carries them.
+        while let Some(&held) = st.held_home.front()
+            && ack.generation >= held.generation
         {
-            st.home_derp = held.new;
+            st.held_home.pop_front();
+            if st.installed_regions.contains(&held.new) && st.home_derp == held.old {
+                st.home_derp = held.new;
+            }
         }
         if !ack.grants {
             // Go `setNetMapLocked`: "We treat [...] disabling the feature by policy" as a reason to
@@ -349,7 +364,14 @@ impl NetmapCacheWriter {
             return st.discard();
         }
         st.installed_peers = Some(peers);
-        st.write_if_installed()
+        if let Some(write) = st.write_if_installed() {
+            return Some(write);
+        }
+        // The cache on disk was written from an older netmap: a newer frame is on its way, or one
+        // was missed. It may hold a peer just evicted, under a lock state that admits it (one
+        // written before the lock was on is replayed unchecked), so it goes; the next write
+        // carries the peers the runtime reports then.
+        st.discard()
     }
 
     async fn perform(&self, op: Option<Op>) {
@@ -380,29 +402,30 @@ impl WriterState {
 
     /// See [`NetmapCacheWriter::on_home_derp_update`].
     fn on_home_derp_update(&mut self, old: u32, new: u32) -> Option<Op> {
-        let held = self.held_home.take();
-        // A change that continues a held one starts from the region the held one started from.
-        let from = match held {
-            Some(h) if h.new == old => h.old,
-            _ => old,
-        };
-        if self.installed_regions.contains(&new) {
-            if self.home_derp == from {
-                self.home_derp = new;
-                return self.write_if_installed();
+        let installed = self.installed_regions.contains(&new);
+        if self.held_home.is_empty() && installed {
+            // Go's order: the installed map has the region, so check the recorded one and write.
+            if self.home_derp != old {
+                return None;
             }
-        } else if self.aggregate.has_derp_region(new) {
-            // Only a folded map can have a region the installed one lacks: once every frame is
-            // installed, the two are the same map.
-            self.held_home = Some(HeldHome {
-                old: from,
-                new,
-                generation: self.generation,
-            });
+            self.home_derp = new;
+            return self.write_if_installed();
+        }
+        if !installed && !self.aggregate.has_derp_region(new) {
+            // No map has the region: ignored, as Go ignores it.
             return None;
         }
-        // Ignored, as Go ignores it; a held change stays held.
-        self.held_home = held;
+        // Only a folded map can have a region the installed one lacks (once every frame is
+        // installed, the two are the same map), and a change after a held one waits behind it.
+        if self.held_home.len() == MAX_HELD_HOMES {
+            self.held_home.pop_front();
+            tracing::warn!("netmap cache: too many home-region changes held; dropping the oldest");
+        }
+        self.held_home.push_back(HeldHome {
+            old,
+            new,
+            generation: self.generation,
+        });
         None
     }
 
@@ -1189,7 +1212,7 @@ mod tests {
     /// Review 62: the same for a region that only a pending DERP map introduces. The installed map
     /// has regions 1 to 11; the pending one has only 12. The change to 12 is held, recorded and
     /// written when the pending map is installed, and a change that continues it (12 to 3, before
-    /// that acknowledgement) is checked as one change from 0. A held change whose map, once
+    /// that acknowledgement) waits behind it and is checked after it. A held change whose map, once
     /// installed, lacks the region is dropped, as Go drops it.
     #[tokio::test]
     async fn a_home_derp_update_to_a_pending_region_is_held_for_its_install() {
@@ -1226,8 +1249,8 @@ mod tests {
             std::fs::remove_dir_all(&dir).ok();
         }
 
-        // A change that continues the held one replaces it: 0 to 12, then 12 to 3, with 3 in the
-        // pending map too, records 3.
+        // A change after a held one waits behind it: 0 to 12, then 12 to 3, with 3 in both maps,
+        // records 12 and then 3 when the pending map is installed.
         {
             let dir = scratch_dir("home-derp-pending-chain");
             let cache = NetmapCache::new(&dir);
@@ -1241,8 +1264,8 @@ mod tests {
             writer.on_home_derp_update(12, 3).await;
             assert_eq!(
                 writer.home_derp(),
-                3,
-                "3 is in the installed map, and the change starts from the held one's 0"
+                0,
+                "3 is in the installed map, but the change continues one that is still held"
             );
             pending.installed().await;
             assert_eq!(writer.home_derp(), 3);
@@ -1452,22 +1475,25 @@ mod tests {
         assert_eq!(cached_home_derp(&cache), Some(7));
         assert_eq!(cached_peers().await, ["signed"], "and later writes keep it");
 
-        // While a newer frame is pending, the change is not written; that frame's acknowledgement
-        // writes the peers the runtime reports then.
+        // While a newer frame is pending, the netmap the writer holds is not the installed one, so
+        // the older cache on disk, which still has the evicted peer, is removed; that frame's
+        // acknowledgement writes the peers the runtime reports then.
         let pending = writer
             .fold(
                 br#"{"DNSConfig": {"Domains": ["example.ts.net"]}}"#,
                 epoch(),
             )
             .expect("an acknowledgement");
+        cache.store_tka_chain(b"chain").await;
         ack.installed_peers_changed(BTreeSet::new()).await;
-        assert_eq!(
-            cached_peers().await,
-            ["signed"],
-            "a newer frame is pending, so nothing is written yet"
+        assert!(
+            !cache.path().exists(),
+            "a newer frame is pending, so the older cache cannot be rewritten and is removed"
         );
-        pending.installed_with_peers(BTreeSet::from([2])).await;
-        assert_eq!(cached_peers().await, ["signed"]);
+        assert!(cache.load_tka_chain().await.is_none(), "with its chain");
+        pending.installed_with_peers(BTreeSet::new()).await;
+        assert!(cached_peers().await.is_empty(), "written with the new set");
+        assert!(cache.load_state_update().await.is_some());
 
         // A change reported against an acknowledgement that is no longer the newest cannot be
         // matched to the netmap the writer holds, so the cache is discarded.
@@ -1475,6 +1501,115 @@ mod tests {
         assert!(
             !cache.path().exists(),
             "an unmatched peer set discards the cache"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Review 62, round 2: when a frame was missed, nothing is written for the rest of the map
+    /// session, so the cache on disk is the netmap installed before it. A peer the runtime then
+    /// evicts (a lock turned on) must not stay in it: a cache written before the lock was on is
+    /// replayed on a cold start without a lock check. The cache is removed.
+    #[tokio::test]
+    async fn a_peer_set_change_after_a_missed_frame_removes_the_older_cache() {
+        let dir = scratch_dir("peers-changed-missed");
+        let cache = NetmapCache::new(&dir);
+        let writer = NetmapCacheWriter::new(cache.clone());
+        let netmap = cache_test_netmap(GRANT, None).replacen(
+            '{',
+            r#"{"Peers": [{"ID": 2, "StableID": "unsigned", "User": 1}],"#,
+            1,
+        );
+        writer
+            .fold(netmap.as_bytes(), epoch())
+            .expect("an acknowledgement")
+            .installed_with_peers(BTreeSet::from([2]))
+            .await;
+        assert!(cache.path().exists());
+
+        let _missed = writer.fold(
+            br#"{"DNSConfig": {"Domains": ["example.ts.net"]}}"#,
+            epoch(),
+        );
+        let newest = writer
+            .fold(br#"{"DNSConfig": {"Domains": ["other.ts.net"]}}"#, epoch())
+            .expect("an acknowledgement");
+        newest.installed_with_peers(BTreeSet::from([2])).await;
+        assert!(
+            cache.path().exists(),
+            "a missed frame holds writes, and the older cache stays"
+        );
+
+        newest.installed_peers_changed(BTreeSet::new()).await;
+        assert!(
+            !cache.path().exists(),
+            "the older cache still had the evicted peer"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Review 62, round 2: home-region changes measured from several folded DERP maps, while the
+    /// runtime is still installing them, are checked in the order they came. Maps {12}, {13} and
+    /// {12} are folded; the node moves 0 to 12, 12 to 13 and 13 to 12; then the maps are
+    /// installed. It ends in 12, as Go, which sees each map installed before the change measured
+    /// from it, ends. Before, the change to 13 (a region the newest map lacks) was ignored, and the
+    /// change back to 12 replaced the held 0 to 12, so the node stayed at 0.
+    #[tokio::test]
+    async fn home_region_changes_across_pending_maps_keep_their_order() {
+        let map = |id: u32| {
+            format!(
+                r#"{{"DERPMap": {{"Regions": {{"{id}": {{"RegionID": {id}, "RegionCode": "r{id}", "RegionName": "R{id}", "Nodes": []}}}}}}}}"#
+            )
+        };
+        let dir = scratch_dir("home-derp-order");
+        let cache = NetmapCache::new(&dir);
+        let writer = NetmapCacheWriter::new(cache.clone());
+        install(&writer, &cache_test_netmap(GRANT, None)).await;
+
+        let acks: Vec<_> = [12, 13, 12]
+            .into_iter()
+            .map(|id| {
+                writer
+                    .fold(map(id).as_bytes(), epoch())
+                    .expect("an acknowledgement")
+            })
+            .collect();
+        writer.on_home_derp_update(0, 12).await;
+        writer.on_home_derp_update(12, 13).await;
+        writer.on_home_derp_update(13, 12).await;
+        for ack in &acks {
+            ack.installed().await;
+        }
+        assert_eq!(writer.home_derp(), 12);
+        assert_eq!(cached_home_derp(&cache), Some(12));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Review 62, round 2: held home-region changes are bounded. Past [`MAX_HELD_HOMES`] the oldest
+    /// is dropped, the changes after it fail the old-region check, and nothing more is held.
+    #[tokio::test]
+    async fn held_home_region_changes_are_bounded() {
+        let dir = scratch_dir("home-derp-bounded");
+        let cache = NetmapCache::new(&dir);
+        let writer = NetmapCacheWriter::new(cache.clone());
+        install(&writer, &cache_test_netmap(GRANT, None)).await;
+        let pending = writer
+            .fold(
+                br#"{"DERPMap": {"Regions": {"12": {"RegionID": 12, "RegionCode": "r12", "RegionName": "R12", "Nodes": []}, "13": {"RegionID": 13, "RegionCode": "r13", "RegionName": "R13", "Nodes": []}}}}"#,
+                epoch(),
+            )
+            .expect("an acknowledgement");
+        writer.on_home_derp_update(0, 12).await;
+        for i in 0..MAX_HELD_HOMES {
+            let (old, new) = if i % 2 == 0 { (12, 13) } else { (13, 12) };
+            writer.on_home_derp_update(old, new).await;
+        }
+        assert_eq!(writer.lock().held_home.len(), MAX_HELD_HOMES);
+        pending.installed().await;
+        assert!(writer.lock().held_home.is_empty());
+        assert_eq!(
+            writer.home_derp(),
+            0,
+            "the first change was dropped, so every later one is stale"
         );
         std::fs::remove_dir_all(&dir).ok();
     }
