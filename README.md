@@ -10,6 +10,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/github/license/GeiserX/tailscale-rs" alt="License"></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/MSRV-1.94.1-orange.svg" alt="MSRV 1.94.1"></a>
   <a href="https://github.com/tailscale/tailscale-rs"><img src="https://img.shields.io/badge/fork%20of-tailscale%2Ftailscale--rs-purple" alt="fork of tailscale/tailscale-rs"></a>
+  <a href="https://owndata.club/projects/tailscale-rs/"><img src="https://owndata.club/assets/badge/member.svg" alt="Member of OwnDataClub"></a>
 </p>
 
 A fork of [tailscale/tailscale-rs](https://github.com/tailscale/tailscale-rs).
