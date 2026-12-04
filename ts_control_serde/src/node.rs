@@ -149,7 +149,20 @@ pub struct Node<'a> {
     pub host_info: HostInfo<'a>,
     /// The date/time this Tailscale node was created (added to the Tailnet for the first time).
     pub created: DateTime<Utc>,
-    /// The node's [`CapabilityVersion`]; old servers may not send this value across the wire.
+    /// The node's [`CapabilityVersion`] (Go `tailcfg.Node.Cap`, `json:",omitzero"`).
+    ///
+    /// Absent, `0` or `null` on the wire all read as [`CapabilityVersion::ZERO`], as in Go: control
+    /// omits it for WireGuard-only peers (e.g. Mullvad exit nodes) and old control servers never
+    /// send it. It must **not** fall back to this node's own [`CapabilityVersion::CURRENT`]: every
+    /// peer-capability gate (`capVerIsRelayCapable`, `peerCanProxyDNS`, the hybrid-handshake
+    /// predicate) would then say yes for a peer that reported nothing. The field-level default
+    /// pins that independently of the container-level `default` above. Serialized only when
+    /// non-zero, like Go's `omitzero`.
+    #[serde(
+        default = "crate::util::cap_absent",
+        deserialize_with = "crate::util::cap_or_zero",
+        skip_serializing_if = "crate::util::cap_is_absent"
+    )]
     pub cap: CapabilityVersion,
 
     /// The list of ACL tags applied to this node. Tags take the form of `tag:<value>` where
@@ -317,5 +330,76 @@ pub mod legacy_derp_string {
             }
             None => "".serialize(s),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ts_capabilityversion::CapabilityVersion;
+
+    use super::Node;
+
+    fn decode(json: &str) -> Node<'_> {
+        serde_json::from_str::<Node>(json).expect("node decodes")
+    }
+
+    /// A node control sends without `Cap` (a WireGuard-only peer such as a Mullvad exit node, or any
+    /// node from an old control server) reads as Go's zero value, not as this node's own
+    /// `CapabilityVersion::CURRENT`. Go `tailcfg.Node.Cap` is `omitzero`, so absent and `0` are the
+    /// same thing on the wire, and `null` leaves a Go integer at zero.
+    #[test]
+    fn absent_zero_or_null_cap_reads_as_zero() {
+        let wireguard_only = decode(r#"{"ID": 7, "IsWireGuardOnly": true}"#);
+        assert_eq!(wireguard_only.cap, CapabilityVersion::ZERO);
+        assert_ne!(wireguard_only.cap, CapabilityVersion::CURRENT);
+
+        assert_eq!(decode(r#"{"ID": 7}"#).cap, CapabilityVersion::ZERO);
+        assert_eq!(
+            decode(r#"{"ID": 7, "Cap": 0}"#).cap,
+            CapabilityVersion::ZERO
+        );
+        assert_eq!(
+            decode(r#"{"ID": 7, "Cap": null}"#).cap,
+            CapabilityVersion::ZERO
+        );
+    }
+
+    /// A reported `Cap` is carried verbatim, including versions above this node's own declaration.
+    #[test]
+    fn reported_cap_is_carried_verbatim() {
+        assert_eq!(
+            decode(r#"{"ID": 7, "Cap": 120}"#).cap,
+            CapabilityVersion::V120
+        );
+        assert_eq!(
+            decode(r#"{"ID": 7, "Cap": 121}"#).cap,
+            CapabilityVersion::V121
+        );
+        assert_eq!(
+            decode(r#"{"ID": 7, "Cap": 152}"#).cap,
+            CapabilityVersion::V152
+        );
+    }
+
+    /// The derived `Default` (used by fixtures and by the container-level `#[serde(default)]`)
+    /// agrees with the wire: a node built without a `Cap` has none.
+    #[test]
+    fn default_node_has_no_cap() {
+        assert_eq!(Node::default().cap, CapabilityVersion::ZERO);
+    }
+
+    /// Serialization follows Go's `omitzero`: no `Cap` key for the zero value, the number
+    /// otherwise.
+    #[test]
+    fn cap_serializes_like_go_omitzero() {
+        let absent = serde_json::to_value(Node::default()).unwrap();
+        assert!(absent.get("Cap").is_none(), "zero Cap must be omitted");
+
+        let node = Node {
+            cap: CapabilityVersion::V152,
+            ..Default::default()
+        };
+        let present = serde_json::to_value(&node).unwrap();
+        assert_eq!(present["Cap"], 152);
     }
 }

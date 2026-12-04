@@ -26,6 +26,16 @@ use crate::dns::Resolver;
 /// [`Node::check_funnel_port`]); the values are retained for capabilities that carry argument data.
 pub type NodeCapMap = BTreeMap<String, Vec<String>>;
 
+/// The node attribute control uses as the kill switch for hybrid post-quantum WireGuard
+/// handshakes (Go `nodecap.DisableHybridHandshakes`, `tailcfg/nodecap/nodecap.go`).
+///
+/// Go's predicate is `peer.Cap() >= 152 && !peer.HasCap(DisableHybridHandshakes)`
+/// (`ipn/ipnlocal/node_backend.go`), evaluated over each **peer's** cap map. Upstream documents it as
+/// a temporary rollout safeguard (2026-11-03). Nothing reads it yet: this tree declares
+/// [`CapabilityVersion::CURRENT`] below 152, so it never negotiates a hybrid handshake.
+pub const NODE_ATTR_DISABLE_HYBRID_HANDSHAKES: &str =
+    "https://tailscale.com/cap/disable-hybrid-handshakes";
+
 /// Whether `addr` falls in a range Tailscale assigns to nodes: the CGNAT range for IPv4
 /// (`100.64.0.0/10`, excluding the ChromeOS VM carve-out `100.115.92.0/23`) and the Tailscale
 /// ULA for IPv6 (`fd7a:115c:a1e0::/48`).
@@ -270,9 +280,12 @@ pub struct Node {
     /// The DERP region for this node, if known.
     pub derp_region: Option<ts_derp::RegionId>,
 
-    /// This node's advertised capability version (`Node.Cap` in Go). Old control servers may not
-    /// send it, in which case it defaults to [`CapabilityVersion::default`]. Used to gate features
-    /// that require a minimum peer capability, e.g. exit-node DNS proxying (`peerCanProxyDNS`).
+    /// This node's advertised capability version (`Node.Cap` in Go). Control omits it for
+    /// WireGuard-only peers and old control servers never send it; it is then
+    /// [`CapabilityVersion::ZERO`], as in Go, so every minimum-capability gate is false for the
+    /// node. Used to gate features that require a minimum peer capability, e.g. exit-node DNS
+    /// proxying (`peerCanProxyDNS`) and the peer-relay `CallMeMaybeVia` check
+    /// (`capVerIsRelayCapable`).
     pub cap: CapabilityVersion,
 
     /// This node's capability map (`Node.CapMap` in Go). Keys are capability names/URLs; values are
@@ -1306,6 +1319,84 @@ impl UserProfile {
 pub(crate) mod tests {
     use super::*;
 
+    /// Decode a wire peer the way the map poll does (JSON → `ts_control_serde::Node` → domain
+    /// `Node`) with a peerAPI on 100.64.0.5:8080, plus `extra` JSON fields.
+    fn peer_from_wire(extra: &str) -> Node {
+        let json = format!(
+            r#"{{"ID": 9, "Name": "exit.tail.ts.net.", "Addresses": ["100.64.0.5/32"],
+                "Hostinfo": {{"Services": [{{"Proto": "peerapi4", "Port": 8080}}]}}{extra}}}"#
+        );
+        let wire: ts_control_serde::Node = serde_json::from_str(&json).expect("wire node decodes");
+        Node::from(&wire)
+    }
+
+    /// Go `peerCanProxyDNS` (`ipn/ipnlocal/local.go`): `Cap >= 26`, else the `peerapi-dns-proxy`
+    /// Hostinfo service; Go's own fixtures mark a DoH-capable exit node with `Cap: 26`
+    /// (`dnsconfig_test.go` "extension-split-dns-with-exit-node",
+    /// `TestDNSConfigForNetmapForExitNodeConfigs`). A peer whose `Cap` control did not send reads
+    /// as 0 in Go and is not DNS-proxy capable from its version; it used to read as this node's own
+    /// `CURRENT` (125) here, which made it one.
+    #[test]
+    fn wire_peer_without_cap_cannot_proxy_dns_by_version() {
+        let no_cap = peer_from_wire("");
+        assert_eq!(no_cap.cap, CapabilityVersion::ZERO);
+        assert_eq!(no_cap.peerapi_port, Some(8080));
+        assert_eq!(no_cap.peerapi_doh_addr(), None);
+
+        let zero = peer_from_wire(r#", "Cap": 0"#);
+        assert_eq!(zero.peerapi_doh_addr(), None);
+
+        let cap_26 = peer_from_wire(r#", "Cap": 26"#);
+        assert_eq!(
+            cap_26.peerapi_doh_addr(),
+            Some("100.64.0.5:8080".parse().unwrap())
+        );
+
+        // Go's fallback when `Cap` is not populated: the explicit `peerapi-dns-proxy` service.
+        let json = r#"{"ID": 9, "Addresses": ["100.64.0.5/32"], "Hostinfo": {"Services": [
+            {"Proto": "peerapi4", "Port": 8080}, {"Proto": "peerapi-dns-proxy", "Port": 1}]}}"#;
+        let wire: ts_control_serde::Node = serde_json::from_str(json).unwrap();
+        let by_service = Node::from(&wire);
+        assert_eq!(by_service.cap, CapabilityVersion::ZERO);
+        assert_eq!(
+            by_service.peerapi_doh_addr(),
+            Some("100.64.0.5:8080".parse().unwrap())
+        );
+    }
+
+    /// Go `capVerIsRelayCapable(n.Cap())`: a peer with no `Cap` is not relay capable, `Cap: 120`
+    /// is not (Go `TestConn_SetNetworkMap_updateRelayServersSet`, "intentionally lower to fail
+    /// capVer check"), and `Cap: 121` is (Go `Test_endpoint_updateFromNodeAfterDiscoKeyChange`).
+    #[test]
+    fn wire_peer_relay_capability_follows_its_own_cap() {
+        assert!(!peer_from_wire("").cap.is_relay_capable());
+        assert!(!peer_from_wire(r#", "Cap": 0"#).cap.is_relay_capable());
+        assert!(!peer_from_wire(r#", "Cap": 120"#).cap.is_relay_capable());
+        assert!(peer_from_wire(r#", "Cap": 121"#).cap.is_relay_capable());
+        assert_eq!(
+            peer_from_wire(r#", "Cap": 152"#).cap,
+            CapabilityVersion::V152
+        );
+    }
+
+    /// A `PeersChangedPatch` entry keeps Go's `if pc.Cap != 0` rule (`control/controlclient/
+    /// map.go`): absent or zero is "no change", a defined non-zero version is the new version.
+    /// (The patch decoder also folds the undefined versions 1, 2 and 35 to "no change", where Go
+    /// would apply them; no real client reports those.)
+    #[test]
+    fn wire_patch_cap_absent_or_zero_is_no_change() {
+        let patch = |json: &str| {
+            let wire: ts_control_serde::PeerChange = serde_json::from_str(json).unwrap();
+            PeerChange::from(&wire).cap
+        };
+        assert_eq!(patch(r#"{"NodeID": 9}"#), None);
+        assert_eq!(patch(r#"{"NodeID": 9, "Cap": 0}"#), None);
+        assert_eq!(
+            patch(r#"{"NodeID": 9, "Cap": 152}"#),
+            Some(CapabilityVersion::V152)
+        );
+    }
+
     /// The wire `Node.User` id must be carried onto the domain `Node.user_id` by the `From` impl
     /// (the field the runtime joins against the netmap `UserProfiles` table for `WhoIs.user`).
     /// Guards against the `From` impl wiring the wrong serde field or dropping it.
@@ -1751,7 +1842,7 @@ pub(crate) mod tests {
             accepted_routes: vec![],
             underlay_addresses: vec![],
             derp_region: None,
-            cap: CapabilityVersion::default(),
+            cap: CapabilityVersion::ZERO,
             cap_map: NodeCapMap::new(),
             peerapi_port: None,
             peerapi_dns_proxy: false,

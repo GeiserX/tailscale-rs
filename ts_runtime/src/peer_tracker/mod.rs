@@ -3559,6 +3559,72 @@ pub(crate) mod tka_tests {
         assert_eq!(after.node_key_expiry, Some(expiry));
     }
 
+    /// `PeersChangedPatch` Cap semantics end to end (Go `control/controlclient/map.go`,
+    /// `if pc.Cap != 0 { mut.Cap = pc.Cap }`; Go has no dedicated test). Wire patches go through
+    /// the same decode path as the map poll: an absent or zero `Cap` leaves the peer's version
+    /// alone, a non-zero one replaces it. A whole node without `Cap` is a different thing: it
+    /// replaces the peer, so its version becomes zero, whether it arrives in a full peer list or
+    /// as a `PeersChanged` delta upsert.
+    #[tokio::test]
+    async fn patch_cap_absent_or_zero_keeps_version_and_nonzero_replaces_it() {
+        use ts_capabilityversion::CapabilityVersion;
+
+        let (mut tracker, _tka_tx) = PeerTracker::for_test(test_env(), None);
+        let mut peer = peer_node("versioned", [1u8; 32], vec![]); // id == 1
+        peer.cap = CapabilityVersion::V130;
+        tracker.apply_peer_update(
+            &ts_control::PeerUpdate::Full(vec![peer.clone()]),
+            local_now(),
+        );
+
+        let cap_of = |tracker: &PeerTracker| {
+            tracker
+                .peer_db
+                .get(&(1 as ts_control::NodeId))
+                .unwrap()
+                .1
+                .cap
+        };
+        let wire_patch = |json: &str| {
+            let wire: ts_control_serde::PeerChange = serde_json::from_str(json).unwrap();
+            ts_control::PeerChange::from(&wire)
+        };
+
+        for no_change in [r#"{"NodeID": 1}"#, r#"{"NodeID": 1, "Cap": 0}"#] {
+            let patch = wire_patch(no_change);
+            tracker.apply_peer_patches(std::slice::from_ref(&patch), local_now());
+            assert_eq!(cap_of(&tracker), CapabilityVersion::V130, "{no_change}");
+        }
+
+        let cap_152 = wire_patch(r#"{"NodeID": 1, "Cap": 152}"#);
+        tracker.apply_peer_patches(std::slice::from_ref(&cap_152), local_now());
+        assert_eq!(cap_of(&tracker), CapabilityVersion::V152);
+
+        // The same peer re-sent whole, decoded from wire JSON that carries no `Cap`.
+        let wire: ts_control_serde::Node = serde_json::from_str(
+            r#"{"ID": 1, "StableID": "versioned", "Name": "versioned.ts.net.",
+                "Addresses": ["100.64.0.1/32"]}"#,
+        )
+        .unwrap();
+        let mut no_cap = ts_control::Node::from(&wire);
+        no_cap.node_key = peer.node_key;
+        assert_eq!(no_cap.cap, CapabilityVersion::ZERO);
+
+        tracker.apply_peer_update(
+            &ts_control::PeerUpdate::Delta {
+                upsert: vec![no_cap.clone()],
+                remove: vec![],
+            },
+            local_now(),
+        );
+        assert_eq!(cap_of(&tracker), CapabilityVersion::ZERO, "delta upsert");
+
+        tracker.apply_peer_patches(std::slice::from_ref(&cap_152), local_now());
+        assert_eq!(cap_of(&tracker), CapabilityVersion::V152);
+        tracker.apply_peer_update(&ts_control::PeerUpdate::Full(vec![no_cap]), local_now());
+        assert_eq!(cap_of(&tracker), CapabilityVersion::ZERO, "full peer list");
+    }
+
     /// Channel B: a `PeerChange.online` patch flips a peer's online state without a full node.
     #[tokio::test]
     async fn patch_updates_online() {

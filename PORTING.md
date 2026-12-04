@@ -251,6 +251,20 @@ not applicable to an embedded userspace node (138 and 146 among them, once the d
 below the versions that promise them). The count is unchanged from the previous revision: nothing that
 was open closed, and nothing that was closed reopened.
 
+**Above the pin (148–152): transcription only, plus one prerequisite.** `ts_capabilityversion` now
+carries the constants `V134` through `V152`, transcribed from upstream `tailcfg/tailcfg.go` at
+`v1.106.0` (where `CurrentCapabilityVersion = 152`). They document what each version means. None is
+declared, and rows 148–152 are not assessed at this revision. One prerequisite for ever declaring
+152 has landed: a peer whose wire `Node` has no `Cap` now reads as **0**, as in Go
+(`tailcfg.Node.Cap` is `omitzero`), instead of as this node's own declaration. Before, a peer that
+reported no version (a WireGuard-only peer such as a Mullvad exit node, or any node from an old
+control server) read as 125 and passed Go's `capVerIsRelayCapable` and `peerCanProxyDNS` version
+gates. With 152 declared it would also have passed the hybrid-handshake predicate
+(`ipn/ipnlocal/node_backend.go`: `peer.Cap() >= 152 && !peer.HasCap(nodecap.DisableHybridHandshakes)`)
+and been sent initiations it cannot answer. A `PeersChangedPatch` entry keeps Go's rule that an
+absent or zero `Cap` means "no change" (`control/controlclient/map.go`). The kill switch is named as
+`ts_control::NODE_ATTR_DISABLE_HYBRID_HANDSHAKES` and is read nowhere yet.
+
 Row 133 was re-derived against the tree at this revision — against a tree whose one behaviour change
 is in `ts_magicsock`, outside every crate this row names, which is as weak a check as the previous
 revision's and is recorded as such — and is still open: `ts_host_net::HostDns::nameservers`

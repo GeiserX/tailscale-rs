@@ -6834,6 +6834,10 @@ mod tests {
         }
 
         assert!(
+            !handshake_started(CapabilityVersion::ZERO).await,
+            "a peer that reported no capability version (Go reads it as 0) is not relay capable"
+        );
+        assert!(
             !handshake_started(CapabilityVersion::V120).await,
             "a peer at capability version 120 is below Go's relay floor: no bind handshake"
         );
