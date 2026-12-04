@@ -78,6 +78,13 @@ pub(super) struct CarriedNodeState {
     /// The hostname from the last `SetHostname` (Go `Hostinfo.Hostname`). `None` until the first
     /// one, which sends `config.hostname`.
     hostname: Option<String>,
+    /// When control rate-limited a non-streaming update: the time the current state may next be
+    /// sent. No update goes out before it, the post-connect one of a later poll included; the
+    /// poll's retry sends the state as it is then. It lives here rather than in the poll because
+    /// an ordinary reconnect (EOF, transport error, watchdog) must not cut control's wait short:
+    /// Go's `updateRoutine` waits on `c.mapCtx` (`auto.go:76,98`), which a failed map poll does
+    /// not cancel. Only a reauth clears it, as Go's `Login` cancels `mapCtx`.
+    update_retry: Option<tokio::time::Instant>,
 }
 
 impl CarriedNodeState {
@@ -948,25 +955,36 @@ async fn poll_connection(
         rate_limited
     });
     let mut hostinfo_sent = false;
-    // When control rate-limited a non-streaming update: the time the current state may next be
-    // sent. Until then a side command only records its state in `carried`, and the retry sends it
-    // all at once. The poll itself carries on. Go's `updateRoutine` waits the same way
-    // (`waitRetryAfter`, then a send of the latest state), separately from its map poll.
-    let mut update_retry: Option<tokio::time::Instant> = None;
+    // While control's rate limit on non-streaming updates lasts (`carried.update_retry`, kept
+    // across reconnects), a side command only records its state in `carried`, and the retry sends
+    // it all at once. The poll itself carries on. Go's `updateRoutine` waits the same way
+    // (`waitRetryAfter`, then a send of the latest state), separately from its map poll. A wait
+    // left by an earlier poll also holds back this poll's post-connect update: the retry sends
+    // the same current state at the deadline instead. A deadline that has passed is dropped, and
+    // the post-connect update sends the state as usual.
+    if let Some(deadline) = carried.update_retry {
+        if deadline <= tokio::time::Instant::now() {
+            carried.update_retry = None;
+        } else {
+            hostinfo_sent = true;
+        }
+    }
 
     loop {
         watchdog.resume_stream();
         tokio::select! {
             rate_limited = &mut hostinfo_update, if !hostinfo_sent => {
                 hostinfo_sent = true;
-                update_retry = rate_limited.as_ref().map(update_retry_deadline);
+                carried.update_retry = rate_limited.as_ref().map(update_retry_deadline);
             }
 
-            () = tokio::time::sleep_until(update_retry.unwrap_or_else(tokio::time::Instant::now)),
-                if update_retry.is_some() =>
+            () = tokio::time::sleep_until(
+                carried.update_retry.unwrap_or_else(tokio::time::Instant::now),
+            ), if carried.update_retry.is_some() =>
             {
                 watchdog.set_phase(PollPhase::RetryMapUpdate);
-                update_retry = send_update(requests.update(carried), &map_url, h2_client).await?;
+                carried.update_retry =
+                    send_update(requests.update(carried), &map_url, h2_client).await?;
             }
 
             state_update = stream.next() => {
@@ -1027,7 +1045,7 @@ async fn poll_connection(
                 )
                 .await
                 {
-                    update_retry = Some(update_retry_deadline(&rle));
+                    carried.update_retry = Some(update_retry_deadline(&rle));
                 }
                 let phase = match command {
                     Command::SetDerpHomeRegion { .. } => PollPhase::SetDerpHomeRegion,
@@ -1041,7 +1059,11 @@ async fn poll_connection(
                         // `run_once` re-registers with the rotated key + `OldNodeKey` (Go `doLogin`).
                         // Return `Ok(())` (via the post-loop return) so `run` takes the immediate
                         // reauth reconnect path, not the error/backoff path.
+                        // A reauth ends a pending update wait, as Go's `Login` cancels the
+                        // `mapCtx` that `updateRoutine` waits on: the re-registered poll's
+                        // post-connect update sends the current state at once.
                         tracing::info!("reauth requested; breaking poll loop to rotate node key");
+                        carried.update_retry = None;
                         *reauth_requested = true;
                         break;
                     },
@@ -1051,11 +1073,12 @@ async fn poll_connection(
                 // and hostname rather than nulling or reverting them at control. Runtime routes and
                 // hostname reach here only through their commands: `config` is a frozen clone.
                 // While control's rate limit lasts, the state waits in `carried` for the retry.
-                if update_retry.is_some() {
+                if carried.update_retry.is_some() {
                     continue;
                 }
                 watchdog.set_phase(phase);
-                update_retry = send_update(requests.update(carried), &map_url, h2_client).await?;
+                carried.update_retry =
+                    send_update(requests.update(carried), &map_url, h2_client).await?;
             }
         }
     }
@@ -2503,14 +2526,7 @@ mod tests {
                             })
                     }
                 })),
-                // A keep-alive at once and then every minute, as control sends them.
-                stream_prefix: {
-                    let keep_alive = br#"{"KeepAlive":true}"#;
-                    let mut frame = (keep_alive.len() as u32).to_le_bytes().to_vec();
-                    frame.extend_from_slice(keep_alive);
-                    frame.into()
-                },
-                keep_alive: Some(core::time::Duration::from_secs(60)),
+                ..FakeControl::with_keep_alives()
             };
             let (h2_client, mut received) = crate::tokio::fake_control::connect_with(control).await;
             let (command_tx, mut command_rx) = mpsc::channel(4);
@@ -2588,8 +2604,10 @@ mod tests {
     }
 
     /// A rate-limit wait does not hold a silent poll open: with no keep-alives, the watchdog still
-    /// ends the poll at its 120 s deadline, before the 300 s retry. The state of a command that
-    /// arrived during the wait is not lost: the next poll's post-connect update carries it.
+    /// ends the poll at its 120 s deadline, before the 300 s retry. The wait outlives the poll:
+    /// the next poll holds back its post-connect update, and a command that arrives then, until
+    /// the 300 s are up, as Go's `updateRoutine` keeps waiting on `mapCtx` while the map poll
+    /// restarts. That update carries the state of every command that arrived during the wait.
     #[tokio::test(start_paused = true)]
     async fn rate_limited_update_state_survives_a_watchdog_restart() {
         use core::sync::atomic::{AtomicUsize, Ordering};
@@ -2671,12 +2689,17 @@ mod tests {
             1,
             "no update after the rejected one"
         );
-        drop(received.try_recv());
+        let rejected_at = core::iter::from_fn(|| received.try_recv().ok())
+            .find(|(path, json, _)| path == "/machine/map" && json["Stream"] != true)
+            .expect("the rejected update")
+            .2;
 
-        // Next poll: its post-connect update carries the command's state.
-        let (h2_client, mut received) = crate::tokio::fake_control::connect().await;
+        // Next poll, kept up by keep-alives: no update until the wait is over, and then one that
+        // carries both commands' state.
+        let (h2_client, mut received) =
+            crate::tokio::fake_control::connect_with(FakeControl::with_keep_alives()).await;
         let watchdog = MapPollWatchdog::new(watch::channel(false).0);
-        let poll = poll_connection(
+        let poll = watchdog.run(poll_connection(
             &h2_client,
             &state_tx,
             &mut command_rx,
@@ -2692,20 +2715,211 @@ mod tests {
             &mut register_succeeded,
             &auth_url_tx,
             &watchdog,
-        );
+        ));
         let post_connect = async {
+            tokio::time::sleep(core::time::Duration::from_secs(60)).await;
+            command_tx.send(hostname("three")).await.unwrap();
             loop {
-                let (path, json, _) = received.recv().await.expect("the poll is running");
+                let (path, json, at) = received.recv().await.expect("the poll is running");
                 if path == "/machine/map" && json["Stream"] != true {
-                    return json;
+                    return (json, at);
                 }
             }
         };
-        let update = tokio::select! {
+        let (update, sent_at) = tokio::select! {
             outcome = poll => panic!("the poll ended: {outcome:?}"),
             update = post_connect => update,
         };
-        assert_eq!(update["Hostinfo"]["Hostname"], "two", "{update}");
+        assert_eq!(
+            sent_at - rejected_at,
+            core::time::Duration::from_secs(300),
+            "the reconnect does not cut the capped 300 s wait short"
+        );
+        assert_eq!(update["Hostinfo"]["Hostname"], "three", "{update}");
+        assert_eq!(
+            updates.load(Ordering::SeqCst),
+            1,
+            "the first control saw no more"
+        );
+    }
+
+    /// Drive one [`poll_connection`] under its [`MapPollWatchdog`], as `run_once` does, with
+    /// fresh per-poll state and the given run-owned `carried` state.
+    async fn drive_poll(
+        h2_client: &Http2<BytesBody>,
+        command_rx: &mut mpsc::Receiver<Command>,
+        carried: &mut CarriedNodeState,
+        reauth_requested: &mut bool,
+    ) -> Result<(), Error> {
+        let node_keys = ts_keys::NodeState::generate();
+        let control_url: Url = "http://control.example/".parse().unwrap();
+        let config = crate::Config::default();
+        let (state_tx, _state_rx) = broadcast::channel(4);
+        let (auth_url_tx, _auth_url_rx) = watch::channel(None);
+        let watchdog = MapPollWatchdog::new(watch::channel(false).0);
+        let (mut received_frame, mut register_succeeded) = (false, false);
+        watchdog
+            .run(poll_connection(
+                h2_client,
+                &state_tx,
+                command_rx,
+                &control_url,
+                &node_keys,
+                None,
+                &config,
+                &mut ControlDialer::default(),
+                &mut MapSession::default(),
+                carried,
+                &mut received_frame,
+                reauth_requested,
+                &mut register_succeeded,
+                &auth_url_tx,
+                &watchdog,
+            ))
+            .await
+    }
+
+    /// The first non-streaming map request `received`, and when it arrived.
+    async fn next_update(
+        received: &mut mpsc::UnboundedReceiver<crate::tokio::fake_control::Received>,
+    ) -> (serde_json::Value, tokio::time::Instant) {
+        loop {
+            let (path, json, at) = received.recv().await.expect("the poll is running");
+            if path == "/machine/map" && json["Stream"] != true {
+                return (json, at);
+            }
+        }
+    }
+
+    /// Control closes the poll at 1 s, right after it rate-limited the post-connect update for
+    /// 30 s, and a command arrives before the next poll. A poll that reconnects within the 30 s
+    /// sends nothing until they are up, and then one update that carries the command. One that
+    /// reconnects after them sends its post-connect update at once, and the command's own update
+    /// right after it. Go's `updateRoutine` wait does not end with the map poll
+    /// (`auto.go:76,98`).
+    #[tokio::test(start_paused = true)]
+    async fn rate_limited_update_wait_survives_an_early_eof() {
+        use crate::tokio::fake_control::{FakeControl, Rejection};
+
+        for (name, reconnect_after, want_sent_after, held_back) in [
+            ("within the wait", 5, 30, true),
+            ("after the wait", 40, 40, false),
+        ] {
+            let control = FakeControl {
+                reject: Some(Arc::new(|path: &str, json: &serde_json::Value| {
+                    (path == "/machine/map" && json["Stream"] != true).then_some(Rejection {
+                        status: 429,
+                        retry_after: Some("30"),
+                        body: "slow down",
+                    })
+                })),
+                stream_ends_after: Some(core::time::Duration::from_secs(1)),
+                ..FakeControl::with_keep_alives()
+            };
+            let (h2_client, mut received) = crate::tokio::fake_control::connect_with(control).await;
+            let (command_tx, mut command_rx) = mpsc::channel(4);
+            let mut carried = CarriedNodeState::default();
+            let mut reauth_requested = false;
+            let start = tokio::time::Instant::now();
+            let outcome = drive_poll(
+                &h2_client,
+                &mut command_rx,
+                &mut carried,
+                &mut reauth_requested,
+            )
+            .await;
+            assert_eq!(outcome, Ok(()), "{name}: control closed the poll");
+            assert_eq!(
+                start.elapsed(),
+                core::time::Duration::from_secs(1),
+                "{name}"
+            );
+            let rejected_at = next_update(&mut received).await.1;
+            assert_eq!(rejected_at, start, "{name}");
+
+            command_tx
+                .send(Command::SetHostname {
+                    hostname: "two".to_owned(),
+                })
+                .await
+                .unwrap();
+            tokio::time::sleep_until(start + core::time::Duration::from_secs(reconnect_after))
+                .await;
+            let (h2_client, mut received) =
+                crate::tokio::fake_control::connect_with(FakeControl::with_keep_alives()).await;
+            let (update, sent_at) = tokio::select! {
+                outcome = drive_poll(&h2_client, &mut command_rx, &mut carried, &mut reauth_requested) =>
+                    panic!("{name}: the poll ended: {outcome:?}"),
+                updates = async {
+                    let (first, sent_at) = next_update(&mut received).await;
+                    if held_back {
+                        return (first, sent_at);
+                    }
+                    // The post-connect update carries the state from the start of the poll; the
+                    // command's own update follows it at once.
+                    let (second, second_at) = next_update(&mut received).await;
+                    assert_eq!(second_at, sent_at, "{name}");
+                    (second, sent_at)
+                } => updates,
+            };
+            assert_eq!(
+                sent_at - rejected_at,
+                core::time::Duration::from_secs(want_sent_after),
+                "{name}"
+            );
+            assert_eq!(update["Hostinfo"]["Hostname"], "two", "{name}: {update}");
+        }
+    }
+
+    /// A reauth ends a pending update wait, as Go's `Login` cancels the `mapCtx` its
+    /// `updateRoutine` waits on: the poll breaks for the reauth at once, and the re-registered
+    /// poll sends its post-connect update straight away.
+    #[tokio::test(start_paused = true)]
+    async fn reauth_ends_a_rate_limited_update_wait() {
+        use crate::tokio::fake_control::{FakeControl, Rejection};
+
+        let control = FakeControl {
+            reject: Some(Arc::new(|path: &str, json: &serde_json::Value| {
+                (path == "/machine/map" && json["Stream"] != true).then_some(Rejection {
+                    status: 503,
+                    retry_after: Some("600"),
+                    body: "slow down",
+                })
+            })),
+            ..FakeControl::with_keep_alives()
+        };
+        let (h2_client, mut received) = crate::tokio::fake_control::connect_with(control).await;
+        let (command_tx, mut command_rx) = mpsc::channel(4);
+        let mut carried = CarriedNodeState::default();
+        let mut reauth_requested = false;
+        let start = tokio::time::Instant::now();
+        let reauth = async {
+            tokio::time::sleep(core::time::Duration::from_secs(10)).await;
+            command_tx.send(Command::Reauth).await.unwrap();
+            core::future::pending::<()>().await;
+        };
+        let outcome = tokio::select! {
+            outcome = drive_poll(&h2_client, &mut command_rx, &mut carried, &mut reauth_requested) =>
+                outcome,
+            () = reauth => unreachable!(),
+        };
+        assert_eq!(outcome, Ok(()));
+        assert!(reauth_requested);
+        assert_eq!(start.elapsed(), core::time::Duration::from_secs(10));
+        assert_eq!(
+            next_update(&mut received).await.1,
+            start,
+            "the rejected update"
+        );
+
+        let (h2_client, mut received) =
+            crate::tokio::fake_control::connect_with(FakeControl::with_keep_alives()).await;
+        let sent_at = tokio::select! {
+            outcome = drive_poll(&h2_client, &mut command_rx, &mut carried, &mut reauth_requested) =>
+                panic!("the poll ended: {outcome:?}"),
+            update = next_update(&mut received) => update.1,
+        };
+        assert_eq!(sent_at - start, core::time::Duration::from_secs(10));
     }
 
     /// The register request `register()` sends carries the carried runtime routes and hostname in

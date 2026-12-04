@@ -472,11 +472,16 @@ mod tests {
     }
 
     /// `parse_http_date` against Go 1.27's `http.ParseTime` on the same inputs (run with
-    /// `TZ=UTC`, so no zone name is the local one). `None` is Go's error.
+    /// `TZ=UTC`, so no zone name is the local one). `None` is Go's error. The first six rows are
+    /// Go's own `TestParseTime` cases; the other 36 cover the date language beyond them.
     #[test]
     fn http_dates_parse_as_go_parses_them() {
         const RFC_9110_EXAMPLE: Option<(i64, u32)> = Some((784_111_777, 0));
         for (value, want) in [
+            // Go `net/http` `TestParseTime`, all six `parseTimeTests` rows, in order.
+            ("", None),
+            ("invalid", None),
+            ("1994-11-06T08:49:37Z00:00", None),
             ("Sun, 06 Nov 1994 08:49:37 GMT", RFC_9110_EXAMPLE),
             ("Sunday, 06-Nov-94 08:49:37 GMT", RFC_9110_EXAMPLE),
             ("Sun Nov  6 08:49:37 1994", RFC_9110_EXAMPLE),

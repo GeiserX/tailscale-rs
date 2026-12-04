@@ -41,6 +41,29 @@ pub(crate) struct FakeControl {
     /// If set, a streaming map response then sends a `{"KeepAlive":true}` frame at this interval,
     /// as control does about once a minute, so the client's read watchdog does not end the stream.
     pub(crate) keep_alive: Option<core::time::Duration>,
+    /// If set, a streaming map response ends cleanly this long after it started, as when control
+    /// closes the poll.
+    pub(crate) stream_ends_after: Option<core::time::Duration>,
+}
+
+impl FakeControl {
+    /// A control server that keeps its streaming map responses alive: a keep-alive frame at once
+    /// and then every minute, as control sends them.
+    pub(crate) fn with_keep_alives() -> Self {
+        Self {
+            stream_prefix: keep_alive_frame(),
+            keep_alive: Some(core::time::Duration::from_secs(60)),
+            ..Default::default()
+        }
+    }
+}
+
+/// One length-prefixed `{"KeepAlive":true}` map response frame.
+fn keep_alive_frame() -> Bytes {
+    const KEEP_ALIVE: &[u8] = br#"{"KeepAlive":true}"#;
+    let mut frame = (KEEP_ALIVE.len() as u32).to_le_bytes().to_vec();
+    frame.extend_from_slice(KEEP_ALIVE);
+    frame.into()
 }
 
 /// Connect to a default fake control server over an in-memory duplex. Each request is sent on the
@@ -123,12 +146,17 @@ fn serve(
                         return core::future::pending().await;
                     };
                     tokio::time::sleep(every).await;
-                    const KEEP_ALIVE: &[u8] = br#"{"KeepAlive":true}"#;
-                    let mut frame = (KEEP_ALIVE.len() as u32).to_le_bytes().to_vec();
-                    frame.extend_from_slice(KEEP_ALIVE);
-                    Some((Ok(Frame::data(Bytes::from(frame))), Some(every)))
+                    Some((Ok(Frame::data(keep_alive_frame())), Some(every)))
                 });
-                StreamBody::new(futures_util::StreamExt::chain(prefix, keep_alives)).boxed()
+                let frames = futures_util::StreamExt::chain(prefix, keep_alives);
+                match control.stream_ends_after {
+                    Some(after) => StreamBody::new(futures_util::StreamExt::take_until(
+                        frames,
+                        tokio::time::sleep(after),
+                    ))
+                    .boxed(),
+                    None => StreamBody::new(frames).boxed(),
+                }
             } else {
                 full("")
             };
