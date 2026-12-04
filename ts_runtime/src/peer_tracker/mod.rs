@@ -874,10 +874,35 @@ pub(crate) struct PeerState {
 impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
     type Reply = ();
 
+    /// Install a netmap update, then acknowledge it to the netmap cache with the peers it left
+    /// installed.
+    ///
+    /// The peer tracker is this runtime's node backend: it holds the installed peer set, after the
+    /// Tailnet-Lock filter. Go writes its netmap cache once `setNetMapLocked` has installed the
+    /// netmap and from the views it installed (`ipn/ipnlocal/local.go:7907`, and `:2717` for
+    /// deltas), so a frame is written only once it is applied here, and a peer this tracker
+    /// rejected is not written at all. Updates arrive in the order control sent them, so they are
+    /// acknowledged in that order.
     async fn handle(
         &mut self,
         msg: Arc<ts_control::StateUpdate>,
         ctx: &mut Context<Self, Self::Reply>,
+    ) {
+        let cache_ack = msg.netmap_cache.clone();
+        self.install_state_update(msg, ctx).await;
+        if let Some(ack) = cache_ack {
+            let installed = self.peer_db.peers().values().map(|node| node.id).collect();
+            ack.installed_with_peers(installed).await;
+        }
+    }
+}
+
+impl PeerTracker {
+    /// The body of the netmap-update handler: apply one update to the peer set and publish it.
+    async fn install_state_update(
+        &mut self,
+        msg: Arc<ts_control::StateUpdate>,
+        ctx: &mut Context<Self, ()>,
     ) {
         // Accumulate user profiles first — control sends them incrementally and a response may
         // carry profiles with no peer delta (or peers that reference a profile from an earlier
@@ -2731,6 +2756,75 @@ pub(crate) mod tka_tests {
             peers[0].stable_id, good.stable_id,
             "only the authorized peer survives the authority install"
         );
+    }
+
+    /// The netmap cache is written by this tracker once it has installed an update, with the peers
+    /// it kept: under an active lock, an unsigned peer control sent is not written, and a later
+    /// update that does not re-send the peers does not bring it back (Go writes the netmap
+    /// `setNetMapLocked` installed, after `tkaFilterNetmapLocked`).
+    #[tokio::test]
+    async fn the_netmap_cache_holds_the_peers_this_tracker_installed() {
+        use kameo::actor::Spawn as _;
+
+        let dir =
+            std::env::temp_dir().join(format!("ts-rs-netmap-cache-tracker-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let cache = ts_control::NetmapCache::new(&dir);
+        let writer = ts_control::NetmapCacheWriter::new(cache.clone());
+
+        let (authority, sig) = authority_and_valid_sig();
+        let env = test_env();
+        let (_tka_tx, tka_rx) = watch::channel(Some(Arc::new(authority)));
+        let tracker = PeerTracker::spawn((env.clone(), tka_rx));
+        assert!(
+            tracker
+                .ask(AllPeers)
+                .await
+                .expect("peer tracker started")
+                .is_empty()
+        );
+
+        // The frame the cache folds, and the update the runtime installs from it.
+        let frame = br#"{
+            "Node": {"ID": 9, "StableID": "self", "CapMap": {"cache-network-maps": null}},
+            "Peers": [{"ID": 1, "StableID": "good"}, {"ID": 2, "StableID": "unsigned"}]
+        }"#;
+        let mut good = peer_node("good", NODE_KEY_BYTES, sig);
+        good.id = 1;
+        let mut unsigned = peer_node("unsigned", [8u8; 32], vec![]);
+        unsigned.id = 2;
+        let mut update = netmap_with_peers(vec![good, unsigned]);
+        update.netmap_cache = writer.fold(frame, chrono::DateTime::UNIX_EPOCH);
+        env.publish(Arc::new(update)).await.expect("publish netmap");
+        await_peer_count(&tracker, 1).await;
+
+        let cached_peers = async || match ts_control::NetmapCache::new(&dir)
+            .load_state_update_vouched(|_, peers| peers)
+            .await
+            .expect("cached")
+            .peer_update
+        {
+            Some(ts_control::PeerUpdate::Full(peers)) => {
+                peers.into_iter().map(|p| p.stable_id.0).collect::<Vec<_>>()
+            }
+            _ => Vec::new(),
+        };
+        assert_eq!(cached_peers().await, ["good"]);
+
+        let mut later = netmap_with_peers(Vec::new());
+        later.peer_update = None;
+        later.netmap_cache = writer.fold(
+            br#"{"DNSConfig": {"Domains": ["example.ts.net"]}}"#,
+            chrono::DateTime::UNIX_EPOCH,
+        );
+        env.publish(Arc::new(later)).await.expect("publish update");
+        await_peer_count(&tracker, 1).await;
+        assert_eq!(
+            cached_peers().await,
+            ["good"],
+            "the rejected peer stays out"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// Degenerate input: two DISTINCT nodes sharing one `stable_id` in a single `Full`, one with a

@@ -1677,9 +1677,22 @@ async fn issue_cert_pair_inner(
 /// the netmap cache writer.
 async fn replay_cached_netmap(params: &Params) -> Option<ts_derp::RegionId> {
     let dir = params.config.netmap_cache_dir.as_ref()?;
-    let cache = ts_control::NetmapCache::new(dir);
+    replay_netmap_cache(
+        &ts_control::NetmapCache::new(dir),
+        &params.env,
+        &params.home_region,
+    )
+    .await
+}
 
-    let update = load_cached_netmap(&cache).await?;
+/// The body of [`replay_cached_netmap`], over the pieces it uses, so a test can run a cold start
+/// against a real bus.
+async fn replay_netmap_cache(
+    cache: &ts_control::NetmapCache,
+    env: &crate::Env,
+    home_region: &watch::Sender<Option<ts_derp::RegionId>>,
+) -> Option<ts_derp::RegionId> {
+    let update = load_cached_netmap(cache).await?;
 
     let peers = match update.peer_update.as_ref() {
         Some(ts_control::PeerUpdate::Full(peers)) => peers.len(),
@@ -1687,14 +1700,14 @@ async fn replay_cached_netmap(params: &Params) -> Option<ts_derp::RegionId> {
     };
     tracing::info!(peers, "replaying cached netmap on cold start");
 
-    if let Err(e) = params.env.publish(Arc::new(update)).await {
+    if let Err(e) = env.publish(Arc::new(update)).await {
         tracing::warn!(error = %e, "publishing the cached netmap");
         return None;
     }
 
     let home = cache.load_home_derp().await?;
     tracing::info!(region_id = %home, "restoring the cached home DERP region");
-    params.home_region.send_replace(Some(home));
+    home_region.send_replace(Some(home));
     Some(home)
 }
 
@@ -1981,7 +1994,10 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
                 // sticky semantics (update only on a new non-empty URL; never reset to `None`).
                 sticky_update_pop_browser_url(&self.pop_browser_url, msg.pop_browser_url.as_ref());
 
-                if let Err(e) = publish_netmap_update(&self.params.env, msg).await {
+                // The netmap cache is acknowledged by the peer tracker once it has installed this
+                // update (`ts_control::NetmapCacheAck`), not here: handing it to the bus is not
+                // installing it.
+                if let Err(e) = self.params.env.publish(msg).await {
                     tracing::error!(error = %e, "publishing netmap update");
                 }
             }
@@ -1991,24 +2007,6 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
             }
         }
     }
-}
-
-/// Hand a live netmap update to every netmap subscriber, then acknowledge it to the netmap cache.
-///
-/// The cache is written from the installed netmap, once the update has reached every subscriber
-/// and this actor has applied it to its own state (Go writes after `setNetMapLocked` has applied
-/// the netmap, `ipn/ipnlocal/local.go:7907`, and after `UpdateNetmapDelta`, `:2717`). An update
-/// that could not be handed on is not acknowledged, so the cache never holds it.
-async fn publish_netmap_update(
-    env: &crate::Env,
-    update: Arc<StateUpdate>,
-) -> Result<(), crate::Error> {
-    let cache_ack = update.netmap_cache.clone();
-    env.publish(update).await?;
-    if let Some(ack) = cache_ack {
-        ack.installed().await;
-    }
-    Ok(())
 }
 
 /// The outcome of a spawned TKA bootstrap+sync task, delivered back to the actor thread so the
@@ -2093,26 +2091,51 @@ impl Message<DerpLatencyMeasurement> for ControlRunner {
         // The home region the relay uses, which a cold start may have restored from the cache.
         let previous_home = *self.params.home_region.borrow();
         self.home_region = Some((selected_id, selected_latency));
-        // Advertise the smoothed home to control AND drive the local DERP relay to the same region
+        // Without a live map poll, keep the home region the relay has: peers could not learn of a
+        // new one (Go `maybeSetNearestDERP`, which a cached home region relies on).
+        let home = relay_home(selected_id, previous_home, self.client.is_connected());
+        if home != selected_id {
+            tracing::debug!(
+                home_region_id = %home,
+                selected_region_id = %selected_id,
+                "not connected to control; keeping the home region"
+            );
+        }
+        // Advertise the home to control AND drive the local DERP relay to the same region
         // (Go `report.PreferredDERP` feeds both). `send_replace` wakes the watch on every send (it
         // does NOT coalesce same-value writes), so Multiderp's bridge sees a `SetHomeRegion` each
         // cycle; the de-dup is one layer down — `home_transition` returns `Unchanged` for a
         // re-selection of the current home, so the relay only churns on an actual home change.
-        self.client.set_home_region(selected_id, iter).await;
-        self.params.home_region.send_replace(Some(selected_id));
+        self.client.set_home_region(home, iter).await;
+        self.params.home_region.send_replace(Some(home));
 
         // Record a new home region in the netmap cache (Go magicsock publishes `HomeDERPChanged`
         // and `onHomeDERPUpdate` writes it to the cached self node, `local.go:811-856`).
-        if previous_home != Some(selected_id)
+        if previous_home != Some(home)
             && let Some(cache) = self.client.netmap_cache()
         {
             cache
-                .on_home_derp_update(
-                    previous_home.map_or(0, |id| id.0.get()),
-                    selected_id.0.get(),
-                )
+                .on_home_derp_update(previous_home.map_or(0, |id| id.0.get()), home.0.get())
                 .await;
         }
+    }
+}
+
+/// The home DERP region the relay uses after a measurement selected `selected`.
+///
+/// Go `maybeSetNearestDERP` (`wgengine/magicsock/derp.go:159-195`): without a live map poll the
+/// node keeps a home region it already has, because control could not tell peers about a new one
+/// and they would lose it. A node with no home region yet takes the selection anyway, since any
+/// region beats none. This is what keeps a home region restored from the netmap cache in place
+/// until control answers.
+fn relay_home(
+    selected: ts_derp::RegionId,
+    previous: Option<ts_derp::RegionId>,
+    connected: bool,
+) -> ts_derp::RegionId {
+    match previous {
+        Some(previous) if !connected => previous,
+        _ => selected,
     }
 }
 
@@ -3309,50 +3332,89 @@ mod self_lockout_tests {
 }
 
 #[cfg(test)]
-mod netmap_cache_install_tests {
-    //! The live half of the netmap cache: an update is written once the runtime has installed it.
+mod netmap_cache_cold_start_tests {
+    //! The cold start from the netmap cache, against a real bus and peer tracker, and the home
+    //! region held while control is unreachable.
 
-    use std::sync::Arc;
+    use kameo::actor::Spawn as _;
+    use tokio::sync::watch;
 
-    use super::publish_netmap_update;
+    use super::{relay_home, replay_netmap_cache};
+    use crate::peer_tracker::{
+        PeerTracker,
+        tka_tests::{await_peer_count, test_env},
+    };
 
-    const GRANTED_NETMAP: &str = r#"{
-        "Node": {"ID": 1, "StableID": "self-1", "Addresses": ["100.64.0.1/32"],
-                 "CapMap": {"cache-network-maps": null}},
-        "Peers": [{"ID": 2, "StableID": "peer-2", "Addresses": ["100.64.0.2/32"]}]
-    }"#;
+    fn region(id: u32) -> ts_derp::RegionId {
+        ts_derp::RegionId(core::num::NonZeroU32::new(id).unwrap())
+    }
 
-    /// An update carrying a netmap-cache acknowledgement is written to the cache once it has been
-    /// handed to the netmap subscribers, and not before. Go writes after `setNetMapLocked`.
+    /// Go `TestLoadCachedNetMap` starts the backend and checks the netmap it ends up with; here a
+    /// cold start replays the cache onto a real bus, the peer tracker installs the cached peer,
+    /// and the relay's home region is the one the cached self node records (Go
+    /// `ForceSetNearestDERP(cachedHome)`). The cache is written by the cache writer, as a live
+    /// node writes it.
+    #[cfg(unix)]
     #[tokio::test]
-    async fn a_netmap_update_is_cached_once_it_is_published() {
-        let dir =
-            std::env::temp_dir().join(format!("ts-rs-netmap-cache-install-{}", std::process::id()));
+    async fn a_cold_start_installs_the_cached_netmap_and_home_region() {
+        let dir = std::env::temp_dir().join(format!(
+            "ts-rs-netmap-cache-cold-start-{}",
+            std::process::id()
+        ));
         std::fs::remove_dir_all(&dir).ok();
         let cache = ts_control::NetmapCache::new(&dir);
         let writer = ts_control::NetmapCacheWriter::new(cache.clone());
+        writer.restore_home_derp(3);
+        let frame = br#"{
+            "Node": {"ID": 1, "StableID": "self-1", "Addresses": ["100.64.0.1/32"],
+                     "CapMap": {"cache-network-maps": null}},
+            "Peers": [{"ID": 2, "StableID": "peer-2", "Addresses": ["100.64.0.2/32"],
+                       "Key": "nodekey:0202020202020202020202020202020202020202020202020202020202020202"}],
+            "DERPMap": {"Regions": {"3": {"RegionID": 3, "RegionCode": "tst", "RegionName": "Test",
+                                          "Nodes": []}}}
+        }"#;
+        writer
+            .fold(frame, chrono::DateTime::UNIX_EPOCH)
+            .expect("an acknowledgement")
+            .installed()
+            .await;
 
-        let mut update = ts_control::NetmapFrameDecoder::default()
-            .state_update(GRANTED_NETMAP.as_bytes())
-            .expect("a netmap");
-        update.netmap_cache = writer.fold(GRANTED_NETMAP.as_bytes(), chrono::DateTime::UNIX_EPOCH);
-        assert!(update.netmap_cache.is_some());
+        let env = test_env();
+        let (_tka_tx, tka_rx) = watch::channel(None);
+        let tracker = PeerTracker::spawn((env.clone(), tka_rx));
         assert!(
-            !cache.path().exists(),
-            "nothing is written before it is installed"
+            tracker
+                .ask(crate::peer_tracker::AllPeers)
+                .await
+                .expect("peer tracker started")
+                .is_empty()
         );
+        let (home_tx, home_rx) = watch::channel(None);
 
-        let env = crate::peer_tracker::tka_tests::test_env();
-        publish_netmap_update(&env, Arc::new(update))
-            .await
-            .expect("published");
-
-        let cached = ts_control::NetmapCache::new(&dir)
-            .load_state_update()
-            .await
-            .expect("the installed netmap is cached");
-        assert_eq!(cached.node.expect("self node").stable_id.0, "self-1");
+        let restored =
+            replay_netmap_cache(&ts_control::NetmapCache::new(&dir), &env, &home_tx).await;
+        assert_eq!(restored, Some(region(3)));
+        assert_eq!(
+            *home_rx.borrow(),
+            Some(region(3)),
+            "the relay's home is the cached one"
+        );
+        let peers = await_peer_count(&tracker, 1).await;
+        assert_eq!(
+            peers[0].stable_id.0, "peer-2",
+            "the cached peer is installed"
+        );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Go `maybeSetNearestDERP`'s cases: connected, the selection wins; not connected with a home
+    /// region (a restored one, say), it is kept; not connected without one, the selection wins.
+    #[test]
+    fn the_home_region_is_held_without_control() {
+        assert_eq!(relay_home(region(11), Some(region(7)), true), region(11));
+        assert_eq!(relay_home(region(11), Some(region(7)), false), region(7));
+        assert_eq!(relay_home(region(11), None, false), region(11));
+        assert_eq!(relay_home(region(11), None, true), region(11));
     }
 }
 

@@ -614,7 +614,7 @@ impl NetmapAggregate {
     /// [`NetmapAggregateError::NoSelfNode`] for an aggregate without a self node.
     pub fn to_frame(&self) -> Result<Vec<u8>, NetmapAggregateError> {
         let node = self.node.as_ref().ok_or(NetmapAggregateError::NoSelfNode)?;
-        self.frame_with_self_node(node, &node.raw)
+        self.frame_with_self_node(node, &node.raw, None)
     }
 
     /// [`to_frame`](Self::to_frame), with the self node's `HomeDERP` set to `home` (and its
@@ -626,12 +626,25 @@ impl NetmapAggregate {
     /// Go's `omitzero` does. The aggregate itself is not changed: like Go, which patches a copy of
     /// the self node, the netmap it holds keeps the self node control sent.
     pub fn to_frame_with_home_derp(&self, home: u32) -> Result<Vec<u8>, NetmapAggregateError> {
+        self.to_frame_for_cache(home, None)
+    }
+
+    /// [`to_frame_with_home_derp`](Self::to_frame_with_home_derp), keeping only the peers in
+    /// `installed` when it is given: the peers the runtime kept when it installed the netmap, after
+    /// its Tailnet-Lock filter. Go writes the netmap `setNetMapLocked` installed, which
+    /// `tkaFilterNetmapLocked` has already filtered (`ipn/ipnlocal/local.go`), so a peer the runtime
+    /// rejected never reaches the cache. The user profiles follow the peers that are kept.
+    pub fn to_frame_for_cache(
+        &self,
+        home: u32,
+        installed: Option<&BTreeSet<NodeId>>,
+    ) -> Result<Vec<u8>, NetmapAggregateError> {
         let node = self.node.as_ref().ok_or(NetmapAggregateError::NoSelfNode)?;
         let home = (home != 0)
             .then(|| serde_json::value::to_raw_value(&home))
             .transpose()?;
         let patched = set_members(&node.raw, [("HomeDERP", home), ("DERP", None)])?;
-        self.frame_with_self_node(node, &patched)
+        self.frame_with_self_node(node, &patched, installed)
     }
 
     /// The self node as this client decodes it (without the log-upload token), or `None` for an
@@ -664,21 +677,28 @@ impl NetmapAggregate {
     /// Whether the netmap's DERP map has a region `id` (Go `DERPMap().Regions[id]`, the check
     /// `onHomeDERPUpdateLocked` makes before it records a new home region).
     pub fn has_derp_region(&self, id: u32) -> bool {
+        self.derp_region_ids().contains(&id)
+    }
+
+    /// The ids of the regions in the netmap's DERP map, empty without one.
+    pub fn derp_region_ids(&self) -> BTreeSet<u32> {
         #[derive(serde::Deserialize)]
         struct Regions<'a> {
             #[serde(borrow, default, rename = "Regions")]
             regions: Option<BTreeMap<String, &'a RawValue>>,
         }
         let Some(derp_map) = &self.derp_map else {
-            return false;
+            return BTreeSet::new();
         };
         let Ok(map) = serde_json::from_str::<Regions<'_>>(derp_map.get()) else {
-            return false;
+            return BTreeSet::new();
         };
         map.regions
             .into_iter()
             .flatten()
-            .any(|(key, region)| !is_null(region) && key.parse::<u32>().is_ok_and(|key| key == id))
+            .filter(|(_, region)| !is_null(region))
+            .filter_map(|(key, _)| key.parse::<u32>().ok())
+            .collect()
     }
 
     /// The netmap with `node_raw` as its self node: the body of [`to_frame`](Self::to_frame).
@@ -686,23 +706,31 @@ impl NetmapAggregate {
         &self,
         node: &SelfNode,
         node_raw: &RawValue,
+        installed: Option<&BTreeSet<NodeId>>,
     ) -> Result<Vec<u8>, NetmapAggregateError> {
         let mut members: Vec<(String, Cow<'_, RawValue>)> = Vec::new();
         let mut push = |name: &str, value| members.push((name.to_string(), value));
+
+        let kept: Vec<&Peer> = self
+            .peers
+            .iter()
+            .filter(|(id, _)| installed.is_none_or(|ids| ids.contains(id)))
+            .map(|(_, peer)| peer)
+            .collect();
 
         push("Node", borrowed(node_raw));
         if let Some(derp_map) = &self.derp_map {
             push("DERPMap", borrowed(derp_map));
         }
-        if !self.peers.is_empty() {
-            let peers: Vec<&RawValue> = self.peers.values().map(|p| &*p.raw).collect();
+        if !kept.is_empty() {
+            let peers: Vec<&RawValue> = kept.iter().map(|p| &*p.raw).collect();
             push(
                 "Peers",
                 Cow::Owned(serde_json::value::to_raw_value(&peers)?),
             );
         }
         let users: BTreeSet<UserId> = core::iter::once(node.user)
-            .chain(self.peers.values().flat_map(|p| [p.user, p.sharer]))
+            .chain(kept.iter().flat_map(|p| [p.user, p.sharer]))
             .filter(|id| *id != 0)
             .collect();
         let profiles: Vec<&RawValue> = users

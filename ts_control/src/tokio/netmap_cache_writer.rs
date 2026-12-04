@@ -13,23 +13,28 @@
 //!
 //! 1. The map poll folds every frame into the writer's [`NetmapAggregate`] as it decodes it, and
 //!    attaches a [`NetmapCacheAck`] to the [`StateUpdate`](super::StateUpdate) it yields.
-//! 2. The runtime installs the update and then calls [`NetmapCacheAck::installed`].
-//! 3. Only then does the writer persist the aggregate, and only if the aggregate is exactly the
-//!    netmap the runtime has installed: every frame up to and including this one has been
-//!    acknowledged, and no later frame has been folded yet. A later frame's acknowledgement writes
-//!    the newer netmap instead.
+//! 2. The runtime's peer tracker, its node backend, applies the update and then calls
+//!    [`NetmapCacheAck::installed_with_peers`] with the peers it kept after its Tailnet-Lock
+//!    filter.
+//! 3. Only then does the writer persist the aggregate, with exactly those peers, and only if the
+//!    aggregate is exactly the netmap the runtime has installed: every frame up to and including
+//!    this one has been acknowledged, and no later frame has been folded yet. A later frame's
+//!    acknowledgement writes the newer netmap instead.
 //!
-//! The decision to cache or discard is taken from the installed self node's attributes, so a
-//! self-only `CapMap` update that grants or withdraws `cache-network-maps` takes effect when it is
-//! installed (Go `SelfHasCap` after `SetNetMap`).
+//! The decision to cache or discard is taken from the self node as of each frame, so a self-only
+//! `CapMap` update that grants or withdraws `cache-network-maps` takes effect when it is installed
+//! (Go `SelfHasCap` after `SetNetMap`). Discarding needs no complete history: a withdrawal, or a
+//! frame the aggregate could not fold, drops the cache once installed even when an earlier update
+//! was missed.
 //!
 //! The writer also keeps this node's home DERP region (Go `nodeBackend.homeDERP`) and writes it on
 //! the cached self node, so a cold start can rejoin its old home region before control answers.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{collections::BTreeSet, sync::Arc, vec::Vec};
 use std::sync::{Mutex, MutexGuard};
 
 use chrono::{DateTime, Utc};
+use ts_control_serde::NodeId;
 
 use super::{
     netmap_aggregate::{FoldOutcome, NetmapAggregate},
@@ -71,6 +76,12 @@ struct WriterState {
     in_step: bool,
     /// The newest generation the runtime has installed with every earlier frame of its session.
     installed: Option<u64>,
+    /// The DERP regions of the netmap the runtime installed last. A home-region change is checked
+    /// against these, not against a netmap that is folded but not installed yet.
+    installed_regions: Arc<BTreeSet<u32>>,
+    /// The peers the runtime kept from the netmap it installed last, after its Tailnet-Lock filter;
+    /// `None` when the acknowledgement did not say, and then every peer is kept.
+    installed_peers: Option<BTreeSet<NodeId>>,
     /// This node's home DERP region, `0` for none (Go `nodeBackend.homeDERP`).
     home_derp: u32,
     /// Whether a cache may be on disk. Starts `true`: an earlier process may have left one. Keeps a
@@ -89,15 +100,20 @@ enum Op {
 }
 
 /// A frame the map poll folded into the cache's netmap, to be acknowledged once the runtime has
-/// installed it ([`installed`](Self::installed)).
+/// installed it ([`installed_with_peers`](Self::installed_with_peers)).
 ///
 /// Carried on [`StateUpdate::netmap_cache`](super::StateUpdate::netmap_cache). Exactly one
-/// consumer, the one that installs the netmap, may acknowledge it.
+/// consumer, the one that installs the netmap, may acknowledge it, in the order the updates came.
 #[derive(Clone)]
 pub struct NetmapCacheAck {
     writer: NetmapCacheWriter,
     generation: u64,
     new_session: bool,
+    /// Whether the netmap as of this frame lets the node cache. `false` for a frame the aggregate
+    /// refused: nothing can say what it changed, so the cache is dropped once it is installed.
+    grants: bool,
+    /// The DERP regions of the netmap as of this frame.
+    regions: Arc<BTreeSet<u32>>,
 }
 
 impl core::fmt::Debug for NetmapCacheAck {
@@ -105,19 +121,32 @@ impl core::fmt::Debug for NetmapCacheAck {
         f.debug_struct("NetmapCacheAck")
             .field("generation", &self.generation)
             .field("new_session", &self.new_session)
+            .field("grants", &self.grants)
             .finish_non_exhaustive()
     }
 }
 
 impl NetmapCacheAck {
-    /// The runtime has installed this frame's update: persist the netmap if it is now the
-    /// installed one, or discard the cache if the installed self node withdrew the grant (Go
-    /// `setNetMapLocked` and `UpdateNetmapDelta`, `local.go:7907`, `:2717`).
+    /// The runtime has installed this frame's update and kept exactly the peers `installed` (by
+    /// control node id), after its Tailnet-Lock filter. Persist the netmap with those peers if it
+    /// is now the installed one, or discard the cache if the netmap as of this frame does not let
+    /// the node cache (Go `setNetMapLocked` and `UpdateNetmapDelta`, `local.go:7907`, `:2717`; Go
+    /// writes the netmap `tkaFilterNetmapLocked` has filtered).
+    ///
+    /// A withdrawn grant discards the cache even when an earlier update was missed: deleting is
+    /// always safe, while writing needs every earlier frame installed.
     ///
     /// Awaited, so the write has happened by the time this returns. I/O errors are logged and
     /// swallowed: a cache is an optimisation.
+    pub async fn installed_with_peers(&self, installed: BTreeSet<NodeId>) {
+        let op = self.writer.on_installed(self, Some(installed));
+        self.writer.perform(op).await;
+    }
+
+    /// [`installed_with_peers`](Self::installed_with_peers) for a consumer that keeps every peer
+    /// control sent.
     pub async fn installed(&self) {
-        let op = self.writer.on_installed(self.generation, self.new_session);
+        let op = self.writer.on_installed(self, None);
         self.writer.perform(op).await;
     }
 }
@@ -132,6 +161,8 @@ impl NetmapCacheWriter {
                 generation: 0,
                 in_step: false,
                 installed: None,
+                installed_regions: Arc::default(),
+                installed_peers: None,
                 home_derp: 0,
                 maybe_on_disk: true,
                 next_op: 0,
@@ -156,39 +187,43 @@ impl NetmapCacheWriter {
     }
 
     /// Fold one decompressed frame into the netmap, and return the acknowledgement the runtime
-    /// sends once it has installed the frame's update. `None` for a keep-alive, and for a frame the
-    /// aggregate refuses: then nothing is written until the next map session, and the cache keeps
-    /// the last netmap the runtime installed.
+    /// sends once it has installed the frame's update. `None` for a keep-alive.
+    ///
+    /// A frame the aggregate refuses still gets an acknowledgement: once it is installed, the
+    /// cache is discarded, because nothing can say what that frame changed, and nothing is written
+    /// until the next map session starts the netmap afresh.
     ///
     /// The control client's map poll calls this for every frame it decodes, and puts the result on
     /// [`StateUpdate::netmap_cache`](super::StateUpdate::netmap_cache).
     pub fn fold(&self, frame: &[u8], now: DateTime<Utc>) -> Option<NetmapCacheAck> {
         let mut st = self.lock();
-        match st.aggregate.apply(frame, now) {
-            Ok(FoldOutcome::KeepAlive) => None,
+        let (new_session, grants) = match st.aggregate.apply(frame, now) {
+            Ok(FoldOutcome::KeepAlive) => return None,
             Ok(outcome) => {
-                st.generation += 1;
                 let new_session = outcome == FoldOutcome::NewSession;
                 if new_session {
                     st.in_step = true;
                 }
-                Some(NetmapCacheAck {
-                    writer: self.clone(),
-                    generation: st.generation,
-                    new_session,
-                })
+                (new_session, st.caching_enabled())
             }
             Err(e) => {
-                st.generation += 1;
                 st.in_step = false;
                 tracing::warn!(
                     error = %e,
-                    "netmap cache: could not fold a map-poll frame; not updating the cache until \
-                     the next map session"
+                    "netmap cache: could not fold a map-poll frame; discarding the cache once it is \
+                     installed, and not writing it until the next map session"
                 );
-                None
+                (false, false)
             }
-        }
+        };
+        st.generation += 1;
+        Some(NetmapCacheAck {
+            writer: self.clone(),
+            generation: st.generation,
+            new_session,
+            grants,
+            regions: Arc::new(st.aggregate.derp_region_ids()),
+        })
     }
 
     /// This node's home DERP region as the cache records it, `0` for none.
@@ -218,14 +253,14 @@ impl NetmapCacheWriter {
     pub async fn on_home_derp_update(&self, old: u32, new: u32) {
         let op = {
             let mut st = self.lock();
-            if !st.aggregate.has_derp_region(new) || st.home_derp != old {
+            if !st.installed_regions.contains(&new) || st.home_derp != old {
                 return;
             }
             st.home_derp = new;
             if !st.caching_enabled() || !st.in_step || st.installed != Some(st.generation) {
                 return;
             }
-            st.decide()
+            st.write()
         };
         self.perform(op).await;
     }
@@ -242,16 +277,23 @@ impl NetmapCacheWriter {
         self.perform(op).await;
     }
 
-    fn on_installed(&self, generation: u64, new_session: bool) -> Option<Op> {
+    fn on_installed(&self, ack: &NetmapCacheAck, peers: Option<BTreeSet<NodeId>>) -> Option<Op> {
         let mut st = self.lock();
-        if new_session || st.installed.is_some_and(|g| g + 1 == generation) {
-            st.installed = Some(generation);
+        st.installed_regions = ack.regions.clone();
+        st.installed_peers = peers;
+        if ack.new_session || st.installed.is_some_and(|g| g + 1 == ack.generation) {
+            st.installed = Some(ack.generation);
         }
-        if !st.in_step || st.installed != Some(generation) || st.generation != generation {
+        if !ack.grants {
+            // Go `setNetMapLocked`: "We treat [...] disabling the feature by policy" as a reason to
+            // "clean up the cache".
+            return st.discard();
+        }
+        if !st.in_step || st.installed != Some(ack.generation) || st.generation != ack.generation {
             // A frame was not installed, or a newer one is on its way: its acknowledgement writes.
             return None;
         }
-        st.decide()
+        st.write()
     }
 
     async fn perform(&self, op: Option<Op>) {
@@ -280,19 +322,23 @@ impl WriterState {
             .is_some_and(|node| netmap_caching_enabled(&node.cap_map))
     }
 
-    /// Write the installed netmap if the installed self node grants the cache, and discard the
-    /// cache otherwise (Go `setNetMapLocked`: "We treat [...] disabling the feature by policy" as a
-    /// reason to "clean up the cache").
-    fn decide(&mut self) -> Option<Op> {
-        if !self.caching_enabled() {
-            if !self.maybe_on_disk {
-                return None;
-            }
-            self.maybe_on_disk = false;
-            self.next_op += 1;
-            return Some(Op::Discard(self.next_op));
+    /// Remove the cache, unless nothing can be on disk.
+    fn discard(&mut self) -> Option<Op> {
+        if !self.maybe_on_disk {
+            return None;
         }
-        match self.aggregate.to_frame_with_home_derp(self.home_derp) {
+        self.maybe_on_disk = false;
+        self.next_op += 1;
+        Some(Op::Discard(self.next_op))
+    }
+
+    /// Write the installed netmap, with the installed peers and the recorded home region. The
+    /// callers have checked that the netmap grants the cache.
+    fn write(&mut self) -> Option<Op> {
+        match self
+            .aggregate
+            .to_frame_for_cache(self.home_derp, self.installed_peers.as_ref())
+        {
             Ok(frame) => {
                 self.maybe_on_disk = true;
                 self.next_op += 1;
@@ -438,6 +484,7 @@ mod tests {
 
         let node = loaded.node.as_ref().expect("self node");
         assert_eq!(node.stable_id.0, "self-1");
+        assert_eq!(node.user_id, 1);
         assert_eq!(node.addresses, ["100.64.2.4/32".parse().unwrap()]);
         assert!(
             netmap_caching_enabled(&node.cap_map),
@@ -447,24 +494,37 @@ mod tests {
         let Some(PeerUpdate::Full(peers)) = loaded.peer_update.as_ref() else {
             panic!("the stored peers, got {:?}", loaded.peer_update);
         };
-        let summary: Vec<(&str, &[String], u8)> = peers
+        let summary: Vec<_> = peers
             .iter()
             .map(|p| {
                 (
+                    p.id,
                     p.stable_id.0.as_str(),
-                    p.tags.as_slice(),
-                    p.node_key.to_bytes()[0],
+                    p.user_id,
+                    p.tags.clone(),
+                    p.node_key.to_bytes(),
+                    p.addresses.clone(),
                 )
             })
             .collect();
         assert_eq!(
             summary,
             [
-                ("n601FAKE", &[][..], 1),
                 (
+                    601,
+                    "n601FAKE",
+                    1,
+                    Vec::<String>::new(),
+                    [1u8; 32],
+                    vec!["100.64.2.5/32".parse().unwrap()],
+                ),
+                (
+                    602,
                     "n602FAKE",
-                    &["tag:server".to_string(), "tag:test".to_string()][..],
-                    2
+                    1,
+                    vec!["tag:server".to_string(), "tag:test".to_string()],
+                    [2u8; 32],
+                    vec!["100.64.2.6/32".parse().unwrap()],
                 ),
             ]
         );
@@ -472,9 +532,9 @@ mod tests {
             loaded
                 .user_profiles
                 .iter()
-                .map(|p| (p.id, p.login_name.as_str()))
+                .map(|p| (p.id, p.login_name.as_str(), p.display_name.as_deref()))
                 .collect::<Vec<_>>(),
-            [(1, "amelie@example.com")]
+            [(1, "amelie@example.com", Some("Amelie du Pangoline"))]
         );
 
         std::fs::remove_dir_all(&dir).ok();
@@ -781,36 +841,160 @@ mod tests {
     }
 
     /// A frame the aggregate cannot fold (here a self node whose log-upload token it cannot check)
-    /// leaves it behind the runtime, so nothing is written until the next map session.
+    /// leaves it behind the runtime. Nothing can say what the frame changed, possibly the grant, so
+    /// once it is installed the cache is discarded, and nothing is written until the next map
+    /// session.
     #[tokio::test]
-    async fn a_refused_frame_holds_writes_until_the_next_session() {
+    async fn a_refused_frame_drops_the_cache_until_the_next_session() {
         let dir = scratch_dir("refused");
         let cache = NetmapCache::new(&dir);
         let writer = NetmapCacheWriter::new(cache.clone());
         install(&writer, &cache_test_netmap(GRANT, None)).await;
-        let written = std::fs::read(cache.path()).expect("cached");
+        assert!(cache.path().exists());
 
+        let refused = writer
+            .fold(
+                br#"{"Node": {"ID": 1, "User": 1}, "node": {"\ud800": null}}"#,
+                epoch(),
+            )
+            .expect("an acknowledgement");
         assert!(
-            writer
-                .fold(
-                    br#"{"Node": {"ID": 1, "User": 1}, "node": {"\ud800": null}}"#,
-                    epoch()
-                )
-                .is_none(),
-            "the frame is refused"
+            cache.path().exists(),
+            "nothing happens before it is installed"
         );
+        refused.installed().await;
+        assert!(
+            !cache.path().exists(),
+            "the installed refusal drops the cache"
+        );
+
         install(
             &writer,
             r#"{"PeersChanged": [{"ID": 4, "StableID": "peer-4"}]}"#,
         )
         .await;
-        assert_eq!(std::fs::read(cache.path()).expect("cached"), written);
+        assert!(
+            !cache.path().exists(),
+            "and nothing is written in this session"
+        );
 
         writer.begin_stream("");
         install(&writer, &cache_test_netmap(GRANT, None)).await;
         assert!(
             cache.load_state_update().await.is_some(),
             "the next session writes"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A withdrawn grant discards the cache once it is installed, even after an update the runtime
+    /// missed (which stops writes): deleting needs no complete history. The Tailnet-Lock chain
+    /// beside the netmap goes too. Before, a missed update kept the old cache on disk for the rest
+    /// of the map session.
+    #[tokio::test]
+    async fn an_installed_withdrawal_discards_after_a_missed_update() {
+        for (label, cap_map) in [
+            ("dropped", "{}"),
+            (
+                "overridden",
+                r#"{"cache-network-maps": null, "disable-cache-network-maps": null}"#,
+            ),
+        ] {
+            let dir = scratch_dir(&format!("missed-withdrawal-{label}"));
+            let cache = NetmapCache::new(&dir);
+            let writer = NetmapCacheWriter::new(cache.clone());
+            install(&writer, &cache_test_netmap(GRANT, None)).await;
+            cache.store_tka_chain(b"chain").await;
+
+            let _missed = writer.fold(
+                br#"{"PeersChanged": [{"ID": 3, "StableID": "peer-3"}]}"#,
+                epoch(),
+            );
+            install(
+                &writer,
+                &format!(r#"{{"Node": {{"ID": 1, "User": 1, "CapMap": {cap_map}}}}}"#),
+            )
+            .await;
+            assert!(
+                !cache.path().exists(),
+                "{label}: the installed withdrawal discards"
+            );
+            assert!(
+                cache.load_tka_chain().await.is_none(),
+                "{label}: with the chain"
+            );
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    /// A home-region change is checked against the DERP map the runtime installed, not against one
+    /// that is folded but not installed yet (Go checks the node backend's current map). Here the
+    /// pending netmap replaces region 11 with region 12; the change to 11, which the installed map
+    /// has, is recorded, and the later change from 11 to 12 then matches.
+    #[tokio::test]
+    async fn a_home_derp_update_uses_the_installed_derp_map() {
+        let dir = scratch_dir("home-derp-installed-map");
+        let cache = NetmapCache::new(&dir);
+        let writer = NetmapCacheWriter::new(cache.clone());
+        install(&writer, &cache_test_netmap(GRANT, None)).await;
+
+        let pending = writer
+            .fold(
+                br#"{"DERPMap": {"Regions": {"12": {"RegionID": 12, "RegionCode": "r12", "RegionName": "R12", "Nodes": []}}}}"#,
+                epoch(),
+            )
+            .expect("an acknowledgement");
+        writer.on_home_derp_update(0, 11).await;
+        assert_eq!(writer.home_derp(), 11, "11 is in the installed map");
+
+        pending.installed().await;
+        writer.on_home_derp_update(11, 12).await;
+        assert_eq!(writer.home_derp(), 12);
+        assert_eq!(cached_home_derp(&cache), Some(12));
+        writer.on_home_derp_update(12, 11).await;
+        assert_eq!(writer.home_derp(), 12, "11 left the installed map");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The cache holds the peers the runtime installed, not every peer control sent: a peer the
+    /// runtime's Tailnet-Lock filter rejected is not written, and stays out when a later update
+    /// turns the lock off without re-sending the peers (Go writes the netmap `setNetMapLocked`
+    /// installed, after `tkaFilterNetmapLocked`).
+    #[tokio::test]
+    async fn the_cache_holds_the_peers_the_runtime_installed() {
+        let dir = scratch_dir("installed-peers");
+        let cache = NetmapCache::new(&dir);
+        let writer = NetmapCacheWriter::new(cache.clone());
+        let netmap = cache_test_netmap(GRANT, None).replacen(
+            '{',
+            r#"{"Peers": [{"ID": 2, "StableID": "signed", "User": 1}, {"ID": 3, "StableID": "unsigned", "User": 2}],"#,
+            1,
+        );
+        let installed = || BTreeSet::from([2]);
+
+        let ack = writer
+            .fold(netmap.as_bytes(), epoch())
+            .expect("an acknowledgement");
+        ack.installed_with_peers(installed()).await;
+        let peers = |update: &crate::StateUpdate| match update.peer_update.as_ref() {
+            Some(PeerUpdate::Full(peers)) => peers
+                .iter()
+                .map(|p| p.stable_id.0.clone())
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        };
+        let loaded = cache.load_state_update().await.expect("cached");
+        assert_eq!(peers(&loaded), ["signed"]);
+
+        let ack = writer
+            .fold(br#"{"TKAInfo": {"Head": "", "Disabled": true}}"#, epoch())
+            .expect("an acknowledgement");
+        ack.installed_with_peers(installed()).await;
+        let loaded = cache.load_state_update().await.expect("cached");
+        assert_eq!(
+            peers(&loaded),
+            ["signed"],
+            "turning the lock off brings nothing back"
         );
         std::fs::remove_dir_all(&dir).ok();
     }

@@ -173,9 +173,9 @@ pub struct StateUpdate {
     /// expires peers early or never notices they expired at all.
     pub control_time: Option<chrono::DateTime<chrono::Utc>>,
     /// The acknowledgement the consumer that installs this update sends once it has
-    /// ([`NetmapCacheAck::installed`](crate::NetmapCacheAck::installed)), so the netmap cache is
-    /// written from the installed netmap (Go writes it after `setNetMapLocked`). `None` when no
-    /// cache is configured, for a keep-alive, for an update the cache could not fold, and for a
+    /// ([`NetmapCacheAck::installed_with_peers`](crate::NetmapCacheAck::installed_with_peers); the
+    /// runtime's peer tracker), so the netmap cache is written from the installed netmap (Go writes
+    /// it after `setNetMapLocked`). `None` when no cache is configured, for a keep-alive, and for a
     /// netmap replayed from the cache.
     pub netmap_cache: Option<crate::NetmapCacheAck>,
 }

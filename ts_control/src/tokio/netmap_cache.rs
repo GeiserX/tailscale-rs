@@ -19,9 +19,10 @@
 //! installed (`setNetMapLocked`, `UpdateNetmapDelta`). Here the
 //! [`NetmapCacheWriter`](super::NetmapCacheWriter) folds every map-poll frame into a
 //! `NetmapAggregate` (`netmap_aggregate.rs`) and writes the aggregate's self-contained
-//! `MapResponse` once the runtime acknowledges that it installed the update, so peer deltas,
-//! patches and self-only updates reach the cache, and a frame the runtime never installed does
-//! not. The cached frame replays through the same decoder the live poll uses.
+//! `MapResponse`, with the peers the runtime kept, once the runtime's peer tracker acknowledges that
+//! it installed the update, so peer deltas, patches and self-only updates reach the cache, and a
+//! frame or peer the runtime never installed does not. The cached frame replays through the same
+//! decoder the live poll uses.
 //!
 //! Go writes the self node with this node's own home DERP region on it, and so does this cache;
 //! a cold start reads it back ([`NetmapCache::load_home_derp`]).
@@ -316,9 +317,9 @@ impl NetmapCache {
     /// lock is on for this node, absent means it believes it is off.
     ///
     /// Go writes only the peers that passed its filter (`setNetMapLocked` receives a netmap
-    /// `tkaFilterNetmapLocked` has filtered). This cache holds control's peers and filters them here
-    /// instead, against the authority that the runtime persisted for that very lock head, so the
-    /// peers a cold start dials are the same ones.
+    /// `tkaFilterNetmapLocked` has filtered), and so does this cache: the writer keeps the peers the
+    /// runtime's peer tracker installed. This load-time filter is a second check, against the
+    /// authority persisted for that very lock head, as Go's cold start runs its filter again.
     ///
     /// Peer *patches* (`MapResponse.PeersChangedPatch`) are always dropped under an active lock: a
     /// patch carries no `key_signature`, so there is nothing for `vouch` to judge, and Go's filter
