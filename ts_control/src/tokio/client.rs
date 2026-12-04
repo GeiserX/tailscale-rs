@@ -814,19 +814,15 @@ pub async fn run(
                 );
             }
         }
-        if wait_before_reconnect(delay, &mut command_rx, &mut carried).await {
-            // A reauth ends the wait, as Go's `Login` cancels the `mapCtx` that `mapRoutine`'s
-            // `waitRetryAfter` and backoff wait on. Rotate now; the next poll re-registers at once.
-            tracing::info!("reauth requested while waiting to reconnect; rotating node key");
-            carried.update_retry = None;
-            node_keys.rotate_node_key();
-        }
+        wait_before_reconnect(delay, &mut command_rx, &mut carried, &mut node_keys).await;
     }
 }
 
-/// Wait `delay` before the next map-poll reconnect, reading commands meanwhile. Returns `true`
-/// when a [`Command::Reauth`] ends the wait early. Any other command is recorded into `carried`,
-/// so the next poll's post-connect update sends it, and the wait goes on.
+/// Wait `delay` before the next map-poll reconnect, reading commands meanwhile. A
+/// [`Command::Reauth`] ends the wait early: it drops any pending update wait, rotates the node key
+/// and returns `true`, so the next poll re-registers with the new key at once. Any other command
+/// is recorded into `carried`, so the next poll's post-connect update sends it, and the wait goes
+/// on.
 ///
 /// Go waits on `mapCtx` here (`mapRoutine`'s `waitRetryAfter` or `bo.BackOff`, in
 /// `control/controlclient/auto.go`), and `Login` cancels it. Without this, a reauth sent during a
@@ -835,6 +831,7 @@ async fn wait_before_reconnect(
     delay: core::time::Duration,
     command_rx: &mut mpsc::Receiver<Command>,
     carried: &mut CarriedNodeState,
+    node_keys: &mut ts_keys::NodeState,
 ) -> bool {
     let sleep = tokio::time::sleep(delay);
     tokio::pin!(sleep);
@@ -842,7 +839,12 @@ async fn wait_before_reconnect(
         tokio::select! {
             () = &mut sleep => return false,
             command = command_rx.recv() => match command {
-                Some(Command::Reauth) => return true,
+                Some(Command::Reauth) => {
+                    tracing::info!("reauth requested while waiting to reconnect; rotating node key");
+                    carried.update_retry = None;
+                    node_keys.rotate_node_key();
+                    return true;
+                }
                 Some(command) => record_command(&command, carried),
                 // Every sender is gone, so nothing can end the wait early.
                 None => {
@@ -3076,7 +3078,12 @@ mod tests {
         use core::time::Duration;
 
         let (command_tx, mut command_rx) = mpsc::channel(4);
-        let mut carried = CarriedNodeState::default();
+        let mut carried = CarriedNodeState {
+            update_retry: Some(tokio::time::Instant::now() + crate::MAX_RETRY_WINDOW),
+            ..CarriedNodeState::default()
+        };
+        let mut node_keys = ts_keys::NodeState::generate();
+        let first_key = node_keys.node_keys.public;
         let start = tokio::time::Instant::now();
         let commands = async {
             tokio::time::sleep(Duration::from_secs(5)).await;
@@ -3091,26 +3098,37 @@ mod tests {
             core::future::pending::<()>().await;
         };
         let reauth = tokio::select! {
-            reauth = wait_before_reconnect(crate::MAX_RETRY_WINDOW, &mut command_rx, &mut carried) =>
-                reauth,
+            reauth = wait_before_reconnect(
+                crate::MAX_RETRY_WINDOW,
+                &mut command_rx,
+                &mut carried,
+                &mut node_keys,
+            ) => reauth,
             () = commands => unreachable!(),
         };
         assert!(reauth, "the reauth ended the wait");
         assert_eq!(start.elapsed(), Duration::from_secs(10));
         assert_eq!(carried.hostname.as_deref(), Some("renamed"));
+        // The reauth rotated the node key, keeping the old one as the anchor, and dropped the
+        // pending update wait, as Go's `Login` cancels `mapCtx`.
+        assert_ne!(node_keys.node_keys.public, first_key);
+        assert_eq!(node_keys.old_node_key, Some(first_key));
+        assert_eq!(carried.update_retry, None);
+        let rotated = node_keys.node_keys.public;
 
         // Without a command the wait lasts its delay, and so it does once every sender is gone.
         let start = tokio::time::Instant::now();
-        assert!(
-            !wait_before_reconnect(Duration::from_secs(30), &mut command_rx, &mut carried).await
-        );
-        assert_eq!(start.elapsed(), Duration::from_secs(30));
+        let wait = Duration::from_secs(30);
+        assert!(!wait_before_reconnect(wait, &mut command_rx, &mut carried, &mut node_keys).await);
+        assert_eq!(start.elapsed(), wait);
         drop(command_tx);
         let start = tokio::time::Instant::now();
-        assert!(
-            !wait_before_reconnect(Duration::from_secs(30), &mut command_rx, &mut carried).await
+        assert!(!wait_before_reconnect(wait, &mut command_rx, &mut carried, &mut node_keys).await);
+        assert_eq!(start.elapsed(), wait);
+        assert_eq!(
+            node_keys.node_keys.public, rotated,
+            "no reauth, no rotation"
         );
-        assert_eq!(start.elapsed(), Duration::from_secs(30));
     }
 
     /// The register request `register()` sends carries the carried runtime routes and hostname in
