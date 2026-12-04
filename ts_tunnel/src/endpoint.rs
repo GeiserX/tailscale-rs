@@ -4269,20 +4269,24 @@ mod tests {
     /// `net/batching`'s `neverGSOEqualTailSentinelPayload` (shape: `conn_linux_test.go`,
     /// `Test_linuxBatchingConn_coalesceMessages`, `wantLens` `{3, 3, 1}`).
     ///
-    /// Before this was ported, such a datagram read as receiver id 0, went to the handshake bucket
-    /// and logged `error!("message parsing failed")`; a 16-31 byte prefix of a real transport
+    /// Before this was ported, such a datagram handed to the tunnel (magicsock already dropped one
+    /// from an unknown UDP source) read as receiver id 0, went to the handshake bucket and logged
+    /// `error!("message parsing failed")`; a 16-31 byte prefix of a real transport
     /// packet went on to the session lookup and logged `error!("decryption failed")`. Now every
     /// datagram shorter than 32 bytes, empty included, is dropped with no handshake work, no
     /// session lookup and no log line: where trace is compiled in, the only thing the tunnel emits
     /// is its "processing packets" trace with nothing to process. A valid datagram
-    /// in the same batch is still delivered, and a 32-byte keepalive is still received.
+    /// in the same batch is still delivered, and an authenticated 32-byte keepalive is still
+    /// received.
     #[test]
     fn sub_min_message_size_datagrams_are_dropped_silently() {
         // wireguard-go's `MinMessageSize`, written out so that the test does not follow the
         // constant under test.
         const GO_MIN_MESSAGE_SIZE: usize = 32;
         // A release-style build with `tracing/release_max_level_*` compiles trace out; the log
-        // assertions then expect nothing at all.
+        // assertions then expect nothing at all. Without the drop the old path logs an `ERROR`,
+        // and that event is this test's signal for a removed drop: a build that compiles out
+        // `ERROR` too (`tracing/max_level_off`) still runs the test but cannot catch that.
         let trace_compiled =
             tracing::level_filters::STATIC_MAX_LEVEL == tracing::level_filters::LevelFilter::TRACE;
 
@@ -4304,17 +4308,33 @@ mod tests {
             // Type-byte fixtures, otherwise zero. Where it fits, B's live id sits in the field the
             // full message would read as its receiver id (bytes 4-8 of a cookie reply, 8-12 of a
             // handshake response); an initiation's bytes 4-8 are a sender id, and 0 and 7 are no
-            // WireGuard type at all.
-            for (msg_type, id_at) in [(0u8, 4), (1, 4), (2, 8), (3, 4), (7, 4)] {
+            // WireGuard type at all. From 4 bytes up, a handshake initiation and response also
+            // come with the hybrid retry mark (`0x80` in byte 3, `messages::set_retry`).
+            for (msg_type, id_at, retry) in [
+                (0u8, 4, false),
+                (1, 4, false),
+                (2, 8, false),
+                (3, 4, false),
+                (7, 4, false),
+                (1, 4, true),
+                (2, 8, true),
+            ] {
+                if retry && len < 4 {
+                    continue;
+                }
                 let mut runt = vec![0u8; len];
                 runt[0] = msg_type;
+                if retry {
+                    runt[3] = 0x80;
+                }
                 if len >= id_at + 4 {
                     runt[id_at..id_at + 4].copy_from_slice(&live_id);
                 }
-                runts.push((format!("{len}-byte type {msg_type}"), runt));
+                let mark = if retry { " retry-marked" } else { "" };
+                runts.push((format!("{len}-byte{mark} type {msg_type}"), runt));
             }
         }
-        assert_eq!(runts.len(), 2 + 31 * 6);
+        assert_eq!(runts.len(), 2 + 31 * 6 + 28 * 2);
 
         // Checks what the tunnel logged for input that must be dropped silently.
         let assert_silent = |lines: Vec<String>, what: &str| {
