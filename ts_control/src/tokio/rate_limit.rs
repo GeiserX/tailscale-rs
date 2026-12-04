@@ -105,7 +105,8 @@ fn parse_http_date(value: &str) -> Option<SystemTime> {
 /// comes first. Go `waitRetryAfter`, with `cancelled` in the place of its context.
 ///
 /// Returns `true` if the whole delay passed and `false` if the wait was cancelled, so a caller can
-/// stop rather than try again.
+/// stop rather than try again. A cancellation that is ready when the delay ends wins, so a caller
+/// never tries again after it was told to stop.
 pub async fn wait_retry_after(
     cancelled: impl Future<Output = ()>,
     routine: &str,
@@ -119,6 +120,7 @@ pub async fn wait_retry_after(
         "control rate-limited the request; waiting before the next attempt"
     );
     tokio::select! {
+        biased;
         () = cancelled => false,
         () = tokio::time::sleep(wait) => true,
     }
@@ -330,6 +332,17 @@ mod tests {
             let full =
                 wait_retry_after(cancelled, "test", &RateLimitError::new(retry_after, "")).await;
             assert_eq!((start.elapsed(), full), (want, want_full), "{name}");
+        }
+    }
+
+    /// A cancellation ready when the delay ends wins every time, so a caller told to stop never
+    /// tries again. Both futures here end at the same instant.
+    #[tokio::test(start_paused = true)]
+    async fn cancellation_wins_when_the_delay_ends_with_it() {
+        let wait = Duration::from_secs(30);
+        for _ in 0..64 {
+            let cancelled = tokio::time::sleep(wait);
+            assert!(!wait_retry_after(cancelled, "test", &RateLimitError::new(wait, "")).await);
         }
     }
 }
