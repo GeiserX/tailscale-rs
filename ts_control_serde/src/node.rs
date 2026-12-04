@@ -283,6 +283,20 @@ pub struct Node<'a> {
     /// as an exit node.
     #[serde(rename = "ExitNodeDNSResolvers", borrow)]
     pub exit_node_dns_resolvers: Vec<DnsResolver<'a>>,
+
+    /// The stable, opaque identifier of the tailnet this node is a member of, as the Tailscale API
+    /// names it (Go `tailcfg.Node.StableTailnetID`, capability version 148).
+    ///
+    /// Control only populates it on the self node (`MapResponse.Node`); it is empty for peers.
+    /// Absent, `""` and `null` all read as empty, as Go's `string` field does, and the empty value
+    /// is not serialized (Go `omitzero`).
+    #[serde(
+        rename = "StableTailnetID",
+        default,
+        deserialize_with = "crate::util::null_to_default",
+        skip_serializing_if = "str::is_empty"
+    )]
+    pub stable_tailnet_id: Cow<'a, str>,
 }
 
 pub mod legacy_derp_string {
@@ -401,5 +415,42 @@ mod tests {
         };
         let present = serde_json::to_value(&node).unwrap();
         assert_eq!(present["Cap"], 152);
+    }
+
+    /// `StableTailnetID` (capability version 148) is a Go `string` with `omitzero`: absent, `""` and
+    /// `null` are the empty value, a value (escapes included) is carried verbatim, and only a
+    /// non-empty one is serialized.
+    #[test]
+    fn stable_tailnet_id_decodes_and_serializes_like_go() {
+        for json in [
+            r#"{"ID": 7}"#,
+            r#"{"ID": 7, "StableTailnetID": ""}"#,
+            r#"{"ID": 7, "StableTailnetID": null}"#,
+        ] {
+            assert_eq!(decode(json).stable_tailnet_id, "", "{json}");
+        }
+        assert_eq!(
+            decode(r#"{"ID": 7, "StableTailnetID": "tailnet-abcd"}"#).stable_tailnet_id,
+            "tailnet-abcd"
+        );
+        // An escaped string must not fail the whole node (a borrowed `&str` would).
+        assert_eq!(
+            decode(r#"{"ID": 7, "StableTailnetID": "tailnet-abcd"}"#).stable_tailnet_id,
+            "tailnet-abcd"
+        );
+
+        let absent = serde_json::to_value(Node::default()).unwrap();
+        assert!(
+            absent.get("StableTailnetID").is_none(),
+            "empty StableTailnetID must be omitted"
+        );
+        let node = Node {
+            stable_tailnet_id: "tailnet-abcd".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&node).unwrap()["StableTailnetID"],
+            "tailnet-abcd"
+        );
     }
 }

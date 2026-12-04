@@ -66,6 +66,14 @@ pub type Id = i64;
 )]
 pub struct StableId(pub String);
 
+/// The stable, opaque identifier of a tailnet, as the Tailscale API names it (Go
+/// `tailcfg.StableTailnetID`). Unique across the tailnets of one control server, not necessarily
+/// across servers.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+pub struct StableTailnetId(pub String);
+
 /// How this node selects which peer to use as its exit node (`--exit-node` in the Go client).
 ///
 /// Mirrors the Go client's `--exit-node`, which accepts a tailnet IP, a MagicDNS name, or a stable
@@ -331,6 +339,15 @@ pub struct Node {
     /// order otherwise preserved. Use [`Node::service_addresses`] for the flattened set (netstack
     /// accept list) and [`Node::service_addresses_for`] for a specific service's VIPs.
     pub service_vips: alloc::collections::BTreeMap<String, Vec<IpAddr>>,
+
+    /// The tailnet this node is a member of (Go `tailcfg.Node.StableTailnetID`, capability version
+    /// 148). `None` when control sent none (Go's empty string).
+    ///
+    /// Control only sends it on the self node (`MapResponse.Node`). A peer's is never kept: the
+    /// map-poll decode builds every node in `Peers` and `PeersChanged` with [`Node::from_peer`],
+    /// which drops it, so it cannot reach a peer's status entry, WhoIs or the netmap watch. Read
+    /// it from the self node.
+    pub stable_tailnet_id: Option<StableTailnetId>,
 }
 
 impl Node {
@@ -1080,6 +1097,19 @@ impl TailnetAddress {
     }
 }
 
+impl Node {
+    /// Build a **peer** [`Node`] from its wire form: as [`From`], but without
+    /// [`stable_tailnet_id`](Node::stable_tailnet_id), which control only sends on the self node
+    /// (Go `tailcfg.go`: "it is empty for peers"; `peerChangeDiff` ignores it for the same
+    /// reason). A peer that carries one anyway does not get it into this node's view of the peer.
+    pub fn from_peer(value: &ts_control_serde::Node<'_>) -> Self {
+        Self {
+            stable_tailnet_id: None,
+            ..Self::from(value)
+        }
+    }
+}
+
 impl From<&ts_control_serde::Node<'_>> for Node {
     fn from(value: &ts_control_serde::Node) -> Self {
         let fqdn_without_trailing_dot = value.name.strip_suffix('.').unwrap_or(&value.name);
@@ -1198,6 +1228,8 @@ impl From<&ts_control_serde::Node<'_>> for Node {
                 .map(|keys| keys.iter().map(|k| k.to_string()).collect())
                 .unwrap_or_default(),
             service_vips,
+            stable_tailnet_id: (!value.stable_tailnet_id.is_empty())
+                .then(|| StableTailnetId(value.stable_tailnet_id.to_string())),
         }
     }
 }
@@ -1849,11 +1881,45 @@ pub(crate) mod tests {
             peerapi_dns_proxy: false,
             is_wireguard_only: false,
             exit_node_dns_resolvers: vec![],
+            stable_tailnet_id: None,
             peer_relay: false,
             ssh_host_keys: vec![],
             service_vips: Default::default(),
             unsigned_peer_api_only: false,
         }
+    }
+
+    /// `StableTailnetID` (capability version 148) on the self node's wire form reaches the domain
+    /// node; [`Node::from_peer`] drops it, as control only sends it on the self node.
+    #[test]
+    fn from_wire_node_carries_stable_tailnet_id_and_from_peer_drops_it() {
+        let wire: ts_control_serde::Node =
+            serde_json::from_str(r#"{"ID": 1, "StableTailnetID": "tailnet-abcd"}"#).unwrap();
+        assert_eq!(
+            Node::from(&wire).stable_tailnet_id,
+            Some(StableTailnetId("tailnet-abcd".to_string()))
+        );
+        assert_eq!(Node::from_peer(&wire).stable_tailnet_id, None);
+
+        let without: ts_control_serde::Node = serde_json::from_str(r#"{"ID": 1}"#).unwrap();
+        assert_eq!(Node::from(&without).stable_tailnet_id, None);
+        // `from_peer` changes nothing else.
+        let mut peer = Node::from_peer(&wire);
+        peer.stable_tailnet_id = Node::from(&wire).stable_tailnet_id;
+        assert_eq!(peer, Node::from(&wire));
+    }
+
+    /// Go `tailcfg_test.go:TestNodeEqual`'s three `StableTailnetID` cases, against the domain
+    /// node's equality: set vs empty and two different ids are unequal, the same id is equal.
+    #[test]
+    fn node_equal_compares_stable_tailnet_id() {
+        let with = |id: Option<&str>| Node {
+            stable_tailnet_id: id.map(|id| StableTailnetId(id.to_string())),
+            ..node("host", None)
+        };
+        assert_ne!(with(Some("tailnet-abcd")), with(None));
+        assert_ne!(with(Some("tailnet-abcd")), with(Some("tailnet-efgh")));
+        assert_eq!(with(Some("tailnet-abcd")), with(Some("tailnet-abcd")));
     }
 
     #[test]

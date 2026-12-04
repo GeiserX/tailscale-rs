@@ -20,7 +20,7 @@ use std::{
     net::SocketAddr,
 };
 
-use crate::{TOKIO_RUNTIME, device, ffi_guard, net_types::sockaddr};
+use crate::{TOKIO_RUNTIME, device, ffi_guard, into_c_string, net_types::sockaddr};
 
 /// A single node in a [`ts_status`] / [`ts_whois`] result.
 ///
@@ -163,6 +163,58 @@ pub unsafe extern "C" fn ts_status(
     })
 }
 
+/// Fetch the stable id of the tailnet this device is in (Go `Status.CurrentTailnet.StableID`,
+/// from `Node.StableTailnetID` on the self node, capability version 148).
+///
+/// Returns 0 and writes a newly-allocated, NUL-terminated id to `*out` (the caller frees it with
+/// [`ts_string_free`](crate::ts_string_free)). Returns 1 and writes `NULL` when there is no id:
+/// no netmap has arrived yet, or control sent none. Returns a negative number on error (and
+/// writes `NULL`).
+///
+/// # Safety
+///
+/// `out` must be a valid, writable pointer to a `char *`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ts_current_tailnet_stable_id(
+    dev: &device,
+    out: *mut *mut c_char,
+) -> ffi::c_int {
+    ffi_guard(move || match TOKIO_RUNTIME.block_on(dev.0.status()) {
+        // SAFETY: `out` is a valid writable pointer by precondition.
+        Ok(status) => unsafe { write_current_tailnet_stable_id(&status, out) },
+        Err(e) => {
+            tracing::error!(err = %e, "current_tailnet_stable_id");
+            // SAFETY: `out` is a valid writable pointer by precondition.
+            unsafe { *out = std::ptr::null_mut() };
+            -1
+        }
+    })
+}
+
+/// The body of [`ts_current_tailnet_stable_id`] once the status is in hand.
+///
+/// # Safety
+///
+/// `out` must be a valid, writable pointer to a `char *`.
+unsafe fn write_current_tailnet_stable_id(
+    status: &tailscale::Status,
+    out: *mut *mut c_char,
+) -> ffi::c_int {
+    let id = status
+        .current_tailnet
+        .as_ref()
+        .and_then(|tailnet| tailnet.stable_id.as_ref());
+    let Some(id) = id else {
+        // SAFETY: `out` is a valid writable pointer by precondition.
+        unsafe { *out = std::ptr::null_mut() };
+        return 1;
+    };
+    let ptr = into_c_string(id.0.clone());
+    // SAFETY: `out` is a valid writable pointer by precondition.
+    unsafe { *out = ptr };
+    if ptr.is_null() { -1 } else { 0 }
+}
+
 /// Look up the tailnet node that owns the IP of `addr` (like `tsnet`'s `WhoIs`).
 ///
 /// On a match, invokes `visit` exactly once with a borrowed [`status_node`] for the owning node
@@ -219,4 +271,49 @@ pub unsafe extern "C" fn ts_whois(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status(current_tailnet: Option<tailscale::TailnetStatus>) -> tailscale::Status {
+        tailscale::Status {
+            self_node: None,
+            peers: vec![],
+            active_exit_node: None,
+            magic_dns_suffix: None,
+            current_tailnet,
+            health: vec![],
+        }
+    }
+
+    /// Call the body of `ts_current_tailnet_stable_id` and take ownership of what it wrote.
+    fn stable_id(status: &tailscale::Status) -> (ffi::c_int, Option<String>) {
+        let mut out: *mut c_char = std::ptr::dangling_mut();
+        // SAFETY: `out` is a valid writable `char *` slot.
+        let rc = unsafe { write_current_tailnet_stable_id(status, &mut out) };
+        let id = (!out.is_null()).then(|| {
+            // SAFETY: a non-null result came from `into_c_string` and is freed exactly once here.
+            unsafe { CString::from_raw(out) }
+                .into_string()
+                .expect("UTF-8 id")
+        });
+        (rc, id)
+    }
+
+    /// The C mirror of Go `CurrentTailnet.StableID`: 0 and the id when control sent one, 1 and
+    /// `NULL` when it sent none or before the first netmap.
+    #[test]
+    fn current_tailnet_stable_id_mirrors_status() {
+        let populated = status(Some(tailscale::TailnetStatus {
+            stable_id: Some(tailscale::StableTailnetId("tailnet-abcd".to_string())),
+        }));
+        assert_eq!(stable_id(&populated), (0, Some("tailnet-abcd".to_string())));
+
+        let missing = status(Some(tailscale::TailnetStatus { stable_id: None }));
+        assert_eq!(stable_id(&missing), (1, None));
+
+        assert_eq!(stable_id(&status(None)), (1, None));
+    }
 }

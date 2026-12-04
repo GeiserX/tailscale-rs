@@ -1382,6 +1382,11 @@ fn status_json(s: &Status) -> Vec<u8> {
         "peers": s.peers.iter().map(status_node_json).collect::<Vec<_>>(),
         "active_exit_node": s.active_exit_node.as_ref().map(|id| id.0.clone()),
         "magic_dns_suffix": s.magic_dns_suffix,
+        // Go `ipnstate.Status.CurrentTailnet`: `null` before the first netmap; `stable_id` is
+        // `null` when control sent no `StableTailnetID` (Go's empty string).
+        "current_tailnet": s.current_tailnet.as_ref().map(|t| serde_json::json!({
+            "stable_id": t.stable_id.as_ref().map(|id| id.0.clone()),
+        })),
         // Go `ipnstate.Status.Health`: empty means no known problem.
         "health": s.health,
     });
@@ -2751,6 +2756,7 @@ mod tests {
             peers: vec![],
             active_exit_node: None,
             magic_dns_suffix: Some("tail0.ts.net".to_string()),
+            current_tailnet: None,
             health: vec!["warning text".to_string()],
         };
         let bytes = status_json(&status);
@@ -2764,6 +2770,42 @@ mod tests {
         assert!(v["peers"].as_array().unwrap().is_empty());
         assert!(v["active_exit_node"].is_null());
         assert_eq!(v["health"], serde_json::json!(["warning text"]));
+        assert!(v["current_tailnet"].is_null());
+    }
+
+    /// LocalAPI `/status` carries Go's `CurrentTailnet.StableID` (capability version 148) as
+    /// `current_tailnet.stable_id`: the id when control sent one, `null` when it sent none, and
+    /// `current_tailnet` itself `null` before the first netmap.
+    #[test]
+    fn status_json_carries_the_current_tailnet_stable_id() {
+        use crate::{StableTailnetId, TailnetStatus};
+        let status = |current_tailnet| Status {
+            self_node: None,
+            peers: vec![],
+            active_exit_node: None,
+            magic_dns_suffix: None,
+            current_tailnet,
+            health: vec![],
+        };
+        let json = |s: &Status| -> serde_json::Value {
+            serde_json::from_slice(&status_json(s)).expect("valid JSON")
+        };
+
+        let populated = json(&status(Some(TailnetStatus {
+            stable_id: Some(StableTailnetId("tailnet-abcd".to_string())),
+        })));
+        assert_eq!(
+            populated["current_tailnet"],
+            serde_json::json!({"stable_id": "tailnet-abcd"})
+        );
+
+        let missing = json(&status(Some(TailnetStatus { stable_id: None })));
+        assert_eq!(
+            missing["current_tailnet"],
+            serde_json::json!({"stable_id": null})
+        );
+
+        assert!(json(&status(None))["current_tailnet"].is_null());
     }
 
     #[tokio::test]

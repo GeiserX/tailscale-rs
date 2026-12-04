@@ -76,8 +76,8 @@ pub use expiry::{
 pub use net_facets::{PortMapFacets, StunFacts};
 pub use node::{
     ExitNodeSelector, Id as NodeId, NODE_ATTR_DISABLE_HYBRID_HANDSHAKES, Node, NodeCapMap,
-    PeerChange, StableId as StableNodeId, TailnetAddress, UserProfile, is_tailscale_ip,
-    validate_service_name,
+    PeerChange, StableId as StableNodeId, StableTailnetId, TailnetAddress, UserProfile,
+    is_tailscale_ip, validate_service_name,
 };
 pub use rate_limit::{MAX_RETRY_WINDOW, RateLimitError};
 #[cfg(feature = "async_tokio")]

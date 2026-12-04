@@ -755,6 +755,7 @@ mod tests {
             peerapi_dns_proxy: false,
             is_wireguard_only,
             exit_node_dns_resolvers: vec![],
+            stable_tailnet_id: None,
             peer_relay: false,
             ssh_host_keys: vec![],
             service_vips: Default::default(),

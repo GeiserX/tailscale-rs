@@ -47,7 +47,7 @@ pub use net_types::{
     sockaddr_in6,
 };
 pub(crate) use panic_guard::ffi_guard;
-pub use status::{status_node, status_visitor, ts_status, ts_whois};
+pub use status::{status_node, status_visitor, ts_current_tailnet_stable_id, ts_status, ts_whois};
 pub use taildrop::{
     ts_taildrop_delete_file, ts_taildrop_file_size, ts_taildrop_save_file,
     ts_taildrop_waiting_files,

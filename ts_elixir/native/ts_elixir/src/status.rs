@@ -41,11 +41,29 @@ impl<'a> StatusNode<'a> {
     }
 }
 
+/// The tailnet this node is in (Go `ipnstate.TailnetStatus`).
+#[derive(Debug, PartialEq, Eq, rustler::NifStruct)]
+#[module = "Tailscale.TailnetStatus"]
+struct TailnetStatus {
+    /// The tailnet's stable id (Go `TailnetStatus.StableID`), or `nil` when control sent none.
+    stable_id: Option<String>,
+}
+
+impl From<tailscale::TailnetStatus> for TailnetStatus {
+    fn from(value: tailscale::TailnetStatus) -> Self {
+        Self {
+            stable_id: value.stable_id.map(|id| id.0),
+        }
+    }
+}
+
 #[derive(rustler::NifStruct)]
 #[module = "Tailscale.Status"]
 struct Status<'a> {
     self_node: Option<StatusNode<'a>>,
     peers: Vec<StatusNode<'a>>,
+    /// `nil` before the first netmap.
+    current_tailnet: Option<TailnetStatus>,
 }
 
 impl<'a> Status<'a> {
@@ -57,6 +75,7 @@ impl<'a> Status<'a> {
                 .into_iter()
                 .map(|n| StatusNode::from_node(env, n))
                 .collect(),
+            current_tailnet: value.current_tailnet.map(TailnetStatus::from),
         }
     }
 }
@@ -140,5 +159,23 @@ fn netmap(env: rustler::Env<'_>, dev: ResourceArc<Device>) -> impl Encoder {
                 .collect::<Vec<_>>(),
         )
             .encode(env),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `Tailscale.Status.current_tailnet.stable_id` mirrors Go `CurrentTailnet.StableID`: the id,
+    /// or `nil` when control sent none.
+    #[test]
+    fn tailnet_status_mirrors_the_stable_id() {
+        let populated = TailnetStatus::from(tailscale::TailnetStatus {
+            stable_id: Some(tailscale::StableTailnetId("tailnet-abcd".to_string())),
+        });
+        assert_eq!(populated.stable_id.as_deref(), Some("tailnet-abcd"));
+
+        let missing = TailnetStatus::from(tailscale::TailnetStatus { stable_id: None });
+        assert_eq!(missing.stable_id, None);
     }
 }

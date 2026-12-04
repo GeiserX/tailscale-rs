@@ -253,10 +253,16 @@ below the versions that promise them). The count changed at this revision: 147 w
 rate-limit handling on register, the map poll and map updates), and 137 with it, whose register-path
 caveat was 147's widening. The declaration stays 125; §B still holds it below 126.
 
-**Above the pin (148–152): transcription only, plus one prerequisite.** `ts_capabilityversion` now
+**Above the pin (148–152): transcription, one row ported, plus one prerequisite.** `ts_capabilityversion` now
 carries the constants `V134` through `V152`, transcribed from upstream `tailcfg/tailcfg.go` at
 `v1.106.0` (where `CurrentCapabilityVersion = 152`). They document what each version means. None is
-declared, and rows 148–152 are not assessed at this revision. One prerequisite for ever declaring
+declared, and rows 149–152 are not assessed at this revision.
+
+| Version | Date | Upstream adds | Status here |
+|---|---|---|---|
+| 148 | 2026-09-15 | Client understands `Node.StableTailnetID` | **ported** — `ts_control_serde::Node::stable_tailnet_id` decodes it (absent, `""` and `null` are empty; serialized only when non-empty, Go `omitzero`) and `ts_control::Node::stable_tailnet_id` carries it on the self node. Control only sends it there (`tailcfg/tailcfg.go:573`), and the map-poll decode builds `Peers`/`PeersChanged` nodes with `Node::from_peer`, which drops it, so a peer that carries one does not get it into status, WhoIs or the netmap watch (Go's `peerChangeDiff` ignores it for peers, `control/controlclient/map.go:778`). `ts_runtime::Status::current_tailnet` is Go `Status.CurrentTailnet` (`ipn/ipnlocal/local.go:1587`): present once there is a self node, with `stable_id` taken from it (Go `NetworkMap.StableTailnetID`, `types/netmap/netmap.go:303`). It reaches the tsnet LocalAPI `/status` JSON as `current_tailnet.stable_id`, `ts_ffi` as `ts_current_tailnet_stable_id`, Python as `status()["current_tailnet"]` and Elixir as `Tailscale.Status.current_tailnet`. Tests port `TestStableTailnetID`, `TestStatusStableTailnetID` and `TestNodeEqual`'s three `StableTailnetID` cases: `stable_tailnet_id_matches_go`, `status_stable_tailnet_id_matches_go` and `node_equal_compares_stable_tailnet_id`, plus `stable_tailnet_id_decodes_and_serializes_like_go`, `self_node_stable_tailnet_id_is_decoded`, `peer_stable_tailnet_id_is_dropped` and the LocalAPI and binding mirrors. Not ported: Go's `tailscale whois` CLI output, which has no counterpart here |
+
+One prerequisite for ever declaring
 152 has landed: a peer whose wire `Node` has no `Cap` now reads as **0**, as in Go
 (`tailcfg.Node.Cap` is `omitzero`), instead of as this node's own declaration. Before, a peer that
 reported no version (a WireGuard-only peer such as a Mullvad exit node, or any node from an old

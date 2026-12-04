@@ -525,7 +525,9 @@ pub(crate) fn state_update_from_frame(decoded: &[u8]) -> Option<StateUpdate> {
     // becomes a no-op delta instead. (`tailcfg.go`: "Peers, if non-empty, is the complete list".)
     let peer_update = if nonempty(&map_response.peers) {
         let full_map = map_response.peers.unwrap_or_default();
-        Some(PeerUpdate::Full(full_map.iter().map(Into::into).collect()))
+        Some(PeerUpdate::Full(
+            full_map.iter().map(crate::Node::from_peer).collect(),
+        ))
     } else if nonempty(&map_response.peers_removed) || nonempty(&map_response.peers_changed) {
         Some(PeerUpdate::Delta {
             remove: map_response.peers_removed.unwrap_or_default(),
@@ -533,7 +535,7 @@ pub(crate) fn state_update_from_frame(decoded: &[u8]) -> Option<StateUpdate> {
                 .peers_changed
                 .unwrap_or_default()
                 .iter()
-                .map(Into::into)
+                .map(crate::Node::from_peer)
                 .collect(),
         })
     } else {
@@ -1109,6 +1111,69 @@ mod tests {
                 assert_eq!(peers.len(), 1, "the one peer is the full set")
             }
             other => panic!("a non-empty Peers must be PeerUpdate::Full, got {other:?}"),
+        }
+    }
+
+    /// The self node's `StableTailnetID` (capability version 148, Go `TestStableTailnetID`'s
+    /// input) reaches the domain self node: no `Node` in the frame leaves no self node; a self
+    /// node without the field, or with Go's zero values `""`/`null`, has none; a populated one
+    /// carries it.
+    #[test]
+    fn self_node_stable_tailnet_id_is_decoded() {
+        let self_id = |body: &str| {
+            state_update_from_frame(body.as_bytes())
+                .expect("a decodable frame")
+                .node
+                .map(|node| node.stable_tailnet_id)
+        };
+        assert_eq!(self_id(r#"{"Seq": 1}"#), None, "no self node");
+        for body in [
+            r#"{"Node": {"ID": 1, "StableID": "nself"}}"#,
+            r#"{"Node": {"ID": 1, "StableID": "nself", "StableTailnetID": ""}}"#,
+            r#"{"Node": {"ID": 1, "StableID": "nself", "StableTailnetID": null}}"#,
+        ] {
+            assert_eq!(self_id(body), Some(None), "{body}");
+        }
+        assert_eq!(
+            self_id(
+                r#"{"Node": {"ID": 1, "StableID": "nself", "StableTailnetID": "tailnet-abcd"}}"#
+            ),
+            Some(Some(crate::StableTailnetId("tailnet-abcd".to_string())))
+        );
+    }
+
+    /// Control sends `StableTailnetID` on the self node only (Go `tailcfg.Node`: "it is empty for
+    /// peers"). A peer that carries one anyway, in a full `Peers` set or in `PeersChanged`, does
+    /// not keep it, and it does not become the self node's.
+    #[test]
+    fn peer_stable_tailnet_id_is_dropped() {
+        let full = state_update_from_frame(
+            br#"{
+                "Node": {"ID": 1, "StableID": "nself"},
+                "Peers": [{"ID": 2, "StableID": "npeer", "StableTailnetID": "tailnet-other"}]
+            }"#,
+        )
+        .expect("a decodable frame");
+        assert_eq!(full.node.expect("self node").stable_tailnet_id, None);
+        match full.peer_update {
+            Some(PeerUpdate::Full(peers)) => {
+                assert_eq!(peers.len(), 1);
+                assert_eq!(peers[0].stable_tailnet_id, None);
+            }
+            other => panic!("expected a full peer set, got {other:?}"),
+        }
+
+        let delta = state_update_from_frame(
+            br#"{"PeersChanged": [{"ID": 2, "StableID": "npeer", "StableTailnetID": "tailnet-other"}]}"#,
+        )
+        .expect("a decodable frame");
+        assert!(delta.node.is_none());
+        match delta.peer_update {
+            Some(PeerUpdate::Delta { upsert, .. }) => {
+                assert_eq!(upsert.len(), 1);
+                assert_eq!(upsert[0].stable_tailnet_id, None);
+            }
+            other => panic!("expected a delta, got {other:?}"),
         }
     }
 

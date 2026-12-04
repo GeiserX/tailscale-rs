@@ -2175,6 +2175,7 @@ pub(crate) mod tka_tests {
             peerapi_dns_proxy: false,
             is_wireguard_only: false,
             exit_node_dns_resolvers: Vec::new(),
+            stable_tailnet_id: None,
             peer_relay: false,
             ssh_host_keys: Vec::new(),
             service_vips: Default::default(),

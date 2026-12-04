@@ -27,7 +27,7 @@ use std::{
     net::{IpAddr, SocketAddr},
 };
 
-use ts_control::{Node, StableNodeId, UserId, UserProfile};
+use ts_control::{Node, StableNodeId, StableTailnetId, UserId, UserProfile};
 
 /// A snapshot of the local netmap: this node plus every known peer.
 ///
@@ -51,10 +51,60 @@ pub struct Status {
     /// **not** from the DNS config and **not** from the tailnet `Domain` name. `None` before the first
     /// netmap, or when the self FQDN has no tailnet component (a bare hostname).
     pub magic_dns_suffix: Option<String>,
+    /// The tailnet this node is in (Go `ipnstate.Status.CurrentTailnet`). `Some` once a netmap
+    /// with a self node has arrived, as Go's is non-nil once there is a netmap; `None` before.
+    pub current_tailnet: Option<TailnetStatus>,
     /// The text of every health warning currently raised (Go `ipnstate.Status.Health`). Empty when
     /// healthy. Includes a disconnected control map poll and Go's `invalid-packet-filter`
     /// warning for a filter granting an unlocked peer access.
     pub health: Vec<String>,
+}
+
+impl Status {
+    /// Assemble a snapshot from the self node, the peer entries, the active exit node and the
+    /// health warnings. The self-node projections (the [`StatusNode`], the MagicDNS suffix and
+    /// [`current_tailnet`](Status::current_tailnet)) are all taken from `self_node`, as Go's
+    /// status builder takes them from the netmap's self node.
+    pub(crate) fn from_parts(
+        self_node: Option<&Node>,
+        peers: Vec<StatusNode>,
+        active_exit_node: Option<StableNodeId>,
+        health: Vec<String>,
+    ) -> Self {
+        Self {
+            self_node: self_node.map(StatusNode::from_node),
+            peers,
+            active_exit_node,
+            // The MagicDNS suffix is the self node's FQDN minus its host label — already split
+            // into `Node.tailnet` at decode time (Go derives it the same way in
+            // `NetworkMap.MagicDNSSuffix`).
+            magic_dns_suffix: self_node.and_then(|n| n.tailnet.clone()),
+            current_tailnet: TailnetStatus::from_self_node(self_node),
+            health,
+        }
+    }
+}
+
+/// The tailnet this node is a member of — Go `ipnstate.TailnetStatus`, the subset carried here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TailnetStatus {
+    /// The tailnet's stable, opaque identifier, as the Tailscale API names it (Go
+    /// `TailnetStatus.StableID`, from `Node.StableTailnetID` on the self node, capability version
+    /// 148). `None` when control sent none (Go's empty string), e.g. a control server older than
+    /// 148 or one that does not implement it.
+    pub stable_id: Option<StableTailnetId>,
+}
+
+impl TailnetStatus {
+    /// The tailnet status for a netmap whose self node is `self_node` (Go
+    /// `NetworkMap.StableTailnetID`): `None` without a self node, otherwise the self node's
+    /// tailnet id. Only the self node is read; a peer's id is never kept (see
+    /// [`Node::from_peer`]).
+    pub fn from_self_node(self_node: Option<&Node>) -> Option<Self> {
+        self_node.map(|node| Self {
+            stable_id: node.stable_tailnet_id.clone(),
+        })
+    }
 }
 
 /// A single node entry in a [`Status`] snapshot.
@@ -437,11 +487,108 @@ mod tests {
             peerapi_dns_proxy: false,
             is_wireguard_only: false,
             exit_node_dns_resolvers: vec![],
+            stable_tailnet_id: None,
             peer_relay: false,
             ssh_host_keys: vec![],
             service_vips: Default::default(),
             unsigned_peer_api_only: false,
         }
+    }
+
+    fn self_node_with(stable_tailnet_id: Option<&str>) -> Node {
+        Node {
+            stable_tailnet_id: stable_tailnet_id.map(|id| StableTailnetId(id.to_string())),
+            ..node("nself", "self", Some("example.com"), "100.101.101.101")
+        }
+    }
+
+    /// Go `types/netmap/netmap_test.go:TestStableTailnetID`, case for case, against
+    /// [`TailnetStatus::from_self_node`] (Go `NetworkMap.StableTailnetID`). Go's `nil_map` and
+    /// `invalid_self_node` are both "no self node" here: the runtime holds the self node as an
+    /// `Option` and has no netmap without one.
+    #[test]
+    fn stable_tailnet_id_matches_go() {
+        let stable_id = |self_node: Option<&Node>| {
+            TailnetStatus::from_self_node(self_node).and_then(|tailnet| tailnet.stable_id)
+        };
+        // nil_map / invalid_self_node
+        assert_eq!(TailnetStatus::from_self_node(None), None);
+        assert_eq!(stable_id(None), None);
+        // missing_id
+        assert_eq!(stable_id(Some(&self_node_with(None))), None);
+        // populated
+        assert_eq!(
+            stable_id(Some(&self_node_with(Some("tailnet-abcd")))),
+            Some(StableTailnetId("tailnet-abcd".to_string()))
+        );
+    }
+
+    /// Go `ipn/ipnlocal/local_test.go:TestStatusStableTailnetID`: {populated, missing} ×
+    /// {with peers, without peers}, through [`Status::from_parts`], which `Runtime::status`
+    /// returns. `current_tailnet` is present in every case once there is a self node (Go: non-nil
+    /// `CurrentTailnet`), and carries the self node's id or none. The peers are decoded from
+    /// wire nodes that each carry a *different* `StableTailnetID`, which must not show up.
+    #[test]
+    fn status_stable_tailnet_id_matches_go() {
+        let peers: Vec<StatusNode> = ["tailnet-peer-1", "tailnet-peer-2"]
+            .iter()
+            .enumerate()
+            .map(|(i, id)| {
+                let json = format!(
+                    r#"{{"ID": {}, "StableID": "npeer{i}", "Name": "peer{i}.example.com.",
+                        "Addresses": ["100.64.0.{}/32"], "StableTailnetID": "{id}"}}"#,
+                    i + 2,
+                    i + 2,
+                );
+                let wire: ts_control_serde::Node = serde_json::from_str(&json).unwrap();
+                StatusNode::from_node(&Node::from_peer(&wire))
+            })
+            .collect();
+
+        for (name, stable_id) in [("populated", Some("tailnet-abcd")), ("missing", None)] {
+            let self_node = self_node_with(stable_id);
+            for (with, peers) in [("with_peers", peers.clone()), ("without_peers", vec![])] {
+                let status = Status::from_parts(Some(&self_node), peers, None, vec![]);
+                let current = status
+                    .current_tailnet
+                    .unwrap_or_else(|| panic!("{name}/{with}: CurrentTailnet is nil"));
+                assert_eq!(
+                    current.stable_id,
+                    stable_id.map(|id| StableTailnetId(id.to_string())),
+                    "{name}/{with}"
+                );
+            }
+        }
+
+        // Before the first netmap there is no current tailnet (Go: nil `CurrentTailnet`).
+        assert_eq!(
+            Status::from_parts(None, peers, None, vec![]).current_tailnet,
+            None
+        );
+    }
+
+    /// `from_parts` keeps the projections `Runtime::status` built inline before it: the self
+    /// `StatusNode` and the MagicDNS suffix come from the self node.
+    #[test]
+    fn status_from_parts_projects_the_self_node() {
+        let self_node = self_node_with(Some("tailnet-abcd"));
+        let status = Status::from_parts(
+            Some(&self_node),
+            vec![],
+            Some(StableNodeId("nexit".to_string())),
+            vec!["warning".to_string()],
+        );
+        assert_eq!(status.self_node, Some(StatusNode::from_node(&self_node)));
+        assert_eq!(status.magic_dns_suffix.as_deref(), Some("example.com"));
+        assert_eq!(
+            status.active_exit_node,
+            Some(StableNodeId("nexit".to_string()))
+        );
+        assert_eq!(status.health, vec!["warning".to_string()]);
+
+        let empty = Status::from_parts(None, vec![], None, vec![]);
+        assert_eq!(empty.self_node, None);
+        assert_eq!(empty.magic_dns_suffix, None);
     }
 
     #[test]
