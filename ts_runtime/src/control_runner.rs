@@ -578,9 +578,14 @@ impl ControlRunner {
                 // Deliver the verified Authority to the peer tracker's enforcement cell. The tracker
                 // reads it on every peer upsert and drops unauthorized peers. `Some(..)` = enforce; a
                 // `None` is written on disable. `watch` is the sole channel (last-write-wins, never
-                // dropped, ordered by this actor) — no bus, no re-publish-for-replay needed.
-                self.tka_authority
-                    .send_replace(Some(synced.authority.clone()));
+                // dropped, ordered by this actor) — no bus, no re-publish-for-replay needed. The
+                // netmap cache is invalidated first (see `enforce_tka_authority`).
+                enforce_tka_authority(
+                    self.client.netmap_cache(),
+                    &self.tka_authority,
+                    synced.authority.clone(),
+                )
+                .await;
 
                 // Observability (Go `tkaFilterNetmapLocked`'s self check → `LockedOut` health
                 // warning): verify SELF's own node-key signature against the freshly-synced
@@ -1709,6 +1714,30 @@ async fn replay_netmap_cache(
     tracing::info!(region_id = %home, "restoring the cached home DERP region");
     home_region.send_replace(Some(home));
     Some(home)
+}
+
+/// Start enforcing `authority`: invalidate the netmap cache, then publish it to the peer tracker's
+/// enforcement cell.
+///
+/// The authority may reject peers the cache on disk holds, and the tracker evicts them as soon as
+/// it reads the cell. The tracker can tell the cache only through the acknowledgement of a live
+/// update it installed, and on a cold start it may have none yet: the peers came from the cache,
+/// and the first live update can still be on its way when the sync lands, because the cell and the
+/// netmap bus are not ordered. A cache written before the lock was on is replayed without a lock
+/// check, so it would bring the evicted peer back on the next cold start. Removing it first, before
+/// any peer is evicted, leaves nothing to replay; the next installed update, or the tracker's report
+/// of the peers it kept, writes it again (Go has no window here: it syncs the authority, filters
+/// the netmap and writes the cache in one `setControlClientStatusLocked` call,
+/// `ipn/ipnlocal/local.go:2106-2131` and `:7907-7928`).
+pub(crate) async fn enforce_tka_authority(
+    cache: Option<&ts_control::NetmapCacheWriter>,
+    cell: &watch::Sender<Option<Arc<ts_tka::Authority>>>,
+    authority: Arc<ts_tka::Authority>,
+) {
+    if let Some(cache) = cache {
+        cache.invalidate_peers().await;
+    }
+    cell.send_replace(Some(authority));
 }
 
 /// Read the cached netmap, vouching for its peers with the Tailnet-Lock authority persisted beside
