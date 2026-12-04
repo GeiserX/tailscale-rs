@@ -158,7 +158,9 @@ ML-KEM-768 exchange to the handshake, in the token order of the Noise HFS extens
   and there is no fallback. A mode change applies from the next handshake.
 - **Retry bit** (bit 31 of the little-endian type word): set on retried hybrid initiations and
   echoed on the hybrid response, so that a retry can take a more reliable path. It is outside the
-  transcript and unauthenticated; classic messages never carry it.
+  transcript and unauthenticated; classic messages never carry it. A hybrid message whose type
+  word has any other reserved bit set is dropped, as in Go's `parseTypeField`; classic parsing
+  keeps its historical leniency.
 
 **Who uses it.** Go tailscaled enables it for a peer whose `Cap >= 152` that lacks the
 `disable-hybrid-handshakes` node capability. This fork advertises capability version 125, so every

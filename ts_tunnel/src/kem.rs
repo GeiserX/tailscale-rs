@@ -5,7 +5,7 @@ use ml_kem::{
     Decapsulate, DecapsulationKey, Encapsulate, EncapsulationKey, Generate, KeyExport, MlKem768,
 };
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Length of an encoded ML-KEM-768 encapsulation key.
 pub const EK_LEN: usize = 1184;
@@ -38,7 +38,8 @@ impl DecapKey {
     /// Decapsulate. A ciphertext that was not made for this key yields an unrelated secret
     /// (implicit rejection), so the handshake fails later at the authentication tag.
     pub fn decapsulate(&self, ct: &[u8; CT_LEN]) -> Zeroizing<[u8; 32]> {
-        Zeroizing::new(self.0.decapsulate(&(*ct).into()).into())
+        let mut ss = self.0.decapsulate(&(*ct).into());
+        wiped_secret(&mut ss)
     }
 }
 
@@ -54,7 +55,42 @@ impl EncapKey {
 
     /// Encapsulate a fresh secret with randomness from the OS CSPRNG.
     pub fn encapsulate(&self) -> Encapsulated {
-        let (ct, ss) = self.0.encapsulate_with_rng(&mut UnwrapErr(SysRng));
-        (Box::new(ct.into()), Zeroizing::new(ss.into()))
+        let (ct, mut ss) = self.0.encapsulate_with_rng(&mut UnwrapErr(SysRng));
+        (Box::new(ct.into()), wiped_secret(&mut ss))
+    }
+}
+
+/// Copy a KEM shared secret into a `Zeroizing` buffer and wipe the source. `ml_kem::SharedKey` is
+/// a plain `Copy` array with no drop wipe, so converting it with `into()` would leave the raw
+/// value behind on the stack. This covers the values this module owns, not the backend's own
+/// scratch.
+fn wiped_secret(ss: &mut [u8]) -> Zeroizing<[u8; 32]> {
+    let mut out = Zeroizing::new([0; 32]);
+    out.copy_from_slice(ss);
+    ss.zeroize();
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Both sides of the exchange end up with the same, non-zero secret: the copy into the
+    /// `Zeroizing` buffer happens before the source is wiped.
+    #[test]
+    fn encapsulated_secret_decapsulates_to_the_same_value() {
+        let dk = DecapKey::generate();
+        let ek = EncapKey::new(&dk.ek_bytes()).expect("a generated key is valid");
+        let (ct, ss) = ek.encapsulate();
+        assert_ne!(*ss, [0; 32]);
+        assert_eq!(*dk.decapsulate(&ct), *ss);
+    }
+
+    #[test]
+    fn wiped_secret_copies_then_wipes_the_source() {
+        let mut raw = [7u8; 32];
+        let out = wiped_secret(&mut raw);
+        assert_eq!(*out, [7; 32]);
+        assert_eq!(raw, [0; 32]);
     }
 }

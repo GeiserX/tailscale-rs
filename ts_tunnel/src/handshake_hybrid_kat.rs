@@ -477,3 +477,32 @@ fn handshake_messages_parse_by_exact_length() {
     ));
     assert!(Message::try_from(&buf[..65]).is_err());
 }
+
+/// Go's hybrid messages with a reserved type-word bit set, and re-MACed so that only the type
+/// check can reject them, are dropped at parse time (wireguard-go `parseTypeField`). The retry
+/// bit alone still parses, and the untouched message still completes.
+#[test]
+fn hybrid_message_with_reserved_type_bits_is_dropped() {
+    let c = hybrid_case();
+    for (msg, mac_key) in [
+        (&c.initiation, &c.resp_static.public),
+        (&c.response, &c.init_static.public),
+    ] {
+        for (at, bits) in [(1, 0x01), (2, 0x80), (3, 0x01), (3, 0x40)] {
+            let mut pkt = PacketMut::from(&msg[..]);
+            pkt.as_mut()[at] |= bits;
+            MACSender::new(mac_key).write_macs(pkt.as_mut());
+            assert!(
+                Message::try_from(pkt.as_ref()).is_err(),
+                "{} bytes, byte {at} |= {bits:#04x}",
+                msg.len()
+            );
+        }
+        let mut pkt = PacketMut::from(&msg[..]);
+        set_retry(pkt.as_mut());
+        MACSender::new(mac_key).write_macs(pkt.as_mut());
+        assert!(Message::try_from(pkt.as_ref()).is_ok());
+    }
+    let init = PacketMut::from(&c.initiation[..]);
+    assert!(received(&c, &init).is_some());
+}

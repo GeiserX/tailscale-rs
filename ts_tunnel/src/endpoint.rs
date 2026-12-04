@@ -4102,4 +4102,73 @@ mod tests {
         assert_eq!(wire(&resp), [(1196, true)]);
         assert_eq!(a_ep.recv(resp).sessions_established, [a_peer]);
     }
+
+    /// Port of wireguard-go `TestDuplicateHandshakeInitiation`: the same initiation delivered many
+    /// times (Go hands it to 64 concurrent consumers, as when it arrives over DERP and direct UDP
+    /// at once) is answered exactly once, and a later copy is dropped too.
+    #[test]
+    fn duplicate_initiation_is_answered_once() {
+        for hybrid in [false, true] {
+            let (mut a_ep, mut b_ep, a_peer, b_peer) = hybrid_endpoints(hybrid, hybrid);
+            let init = send_test_data(&mut a_ep, a_peer, b"x");
+            assert_eq!(init.len(), 1);
+            let resp = to(&mut b_ep.recv(vec![init[0].clone(); 64]).to_peers, b_peer);
+            assert_eq!(resp.len(), 1, "hybrid {hybrid}: one response for 64 copies");
+            assert_eq!(
+                b_ep.session_id_count(),
+                1,
+                "hybrid {hybrid}: one responder id"
+            );
+            let late = b_ep.recv(init);
+            assert!(late.to_peers.is_empty() && late.to_local.is_empty());
+            assert_eq!(b_ep.session_id_count(), 1);
+            assert_eq!(a_ep.recv(resp).sessions_established, [a_peer]);
+        }
+    }
+
+    /// Port of wireguard-go `TestDuplicateHandshakeResponse` (tailscale/tailscale#21884): a
+    /// duplicated response is accepted once, over five handshakes, and the second copy does not
+    /// evict the keypair being retired, on which the responder keeps sending until it sees traffic
+    /// on the new one.
+    #[test]
+    fn duplicate_response_is_accepted_once_and_keeps_the_retiring_session() {
+        for hybrid in [false, true] {
+            let (mut a_ep, mut b_ep, a_peer, b_peer) = hybrid_endpoints(hybrid, hybrid);
+            for round in 0..5 {
+                let mut out = EventResult::default();
+                let Endpoint { state, peers } = &mut a_ep;
+                peers
+                    .get_mut(&a_peer)
+                    .unwrap()
+                    .start_handshake(state, &mut out, false);
+                let init = to(&mut out.to_peers, a_peer);
+                let resp = to(&mut b_ep.recv(init).to_peers, b_peer);
+                assert_eq!(resp.len(), 1);
+                // B has not seen traffic on the new keypair yet, so it still sends on the old one.
+                let on_retiring =
+                    (round > 0).then(|| send_test_data(&mut b_ep, b_peer, b"retiring"));
+
+                let mut first = a_ep.recv(resp.clone());
+                assert_eq!(first.sessions_established, [a_peer], "round {round}");
+                let ids = a_ep.session_id_count();
+                let dup = a_ep.recv(resp);
+                assert!(
+                    dup.sessions_established.is_empty() && dup.to_peers.is_empty(),
+                    "hybrid {hybrid} round {round}: duplicate response accepted"
+                );
+                assert_eq!(a_ep.session_id_count(), ids, "round {round}: ids changed");
+
+                if let Some(pkts) = on_retiring {
+                    assert_eq!(
+                        to(&mut a_ep.recv(pkts).to_local, a_peer),
+                        [pad16(b"retiring")],
+                        "hybrid {hybrid} round {round}: retiring keypair evicted"
+                    );
+                }
+                b_ep.recv(to(&mut first.to_peers, a_peer));
+                let data = send_test_data(&mut a_ep, a_peer, b"new");
+                assert_eq!(to(&mut b_ep.recv(data).to_local, b_peer), [pad16(b"new")]);
+            }
+        }
+    }
 }

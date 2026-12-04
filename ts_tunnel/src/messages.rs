@@ -186,6 +186,17 @@ impl Default for HandshakeResponseHybrid {
 /// no authenticity: never base a security decision on it.
 const RETRY_BIT: u8 = 0x80;
 
+/// Check a hybrid message's little-endian type word with only the retry bit masked, as
+/// wireguard-go `parseTypeField` does: the three bytes after the type byte must be zero apart from
+/// the retry bit, or the message is dropped.
+fn hybrid_type_word(raw: &[u8], ty: MessageType) -> Result<(), ()> {
+    let word = raw.first_chunk::<4>().map(|w| u32::from_le_bytes(*w));
+    match word {
+        Some(w) if w & !(u32::from(RETRY_BIT) << 24) == ty as u32 => Ok(()),
+        _ => Err(()),
+    }
+}
+
 /// Whether a handshake message carries the retry bit.
 pub fn is_retry(msg: &[u8]) -> bool {
     msg.get(3).is_some_and(|b| b & RETRY_BIT != 0)
@@ -351,20 +362,30 @@ impl<'packet> TryFrom<&'packet [u8]> for Message<'packet> {
 
         // Handshake messages are told apart by their exact length (wireguard-go `receive.go`):
         // 148 or 1348 bytes for an initiation, 92 or 1196 for a response. The type byte ignores
-        // the retry bit, which lives in the last byte of the type word.
+        // the retry bit, which lives in the last byte of the type word. Classic messages keep the
+        // historical leniency about the other reserved bytes; hybrid ones must match Go's
+        // `parseTypeField` exactly.
         match msg_type {
             MessageType::HandshakeInitiation => HandshakeInitiation::try_ref_from_bytes(raw)
                 .map(Initiation::Classic)
-                .or_else(|_| {
-                    HandshakeInitiationHybrid::try_ref_from_bytes(raw).map(Initiation::Hybrid)
+                .map_err(|_| ())
+                .or_else(|()| {
+                    hybrid_type_word(raw, MessageType::HandshakeInitiation)?;
+                    HandshakeInitiationHybrid::try_ref_from_bytes(raw)
+                        .map(Initiation::Hybrid)
+                        .map_err(|_| ())
                 })
-                .map(Message::HandshakeInitiation)
-                .map_err(|_| ()),
+                .map(Message::HandshakeInitiation),
             MessageType::HandshakeResponse => HandshakeResponse::try_ref_from_bytes(raw)
                 .map(Response::Classic)
-                .or_else(|_| HandshakeResponseHybrid::try_ref_from_bytes(raw).map(Response::Hybrid))
-                .map(Message::HandshakeResponse)
-                .map_err(|_| ()),
+                .map_err(|_| ())
+                .or_else(|()| {
+                    hybrid_type_word(raw, MessageType::HandshakeResponse)?;
+                    HandshakeResponseHybrid::try_ref_from_bytes(raw)
+                        .map(Response::Hybrid)
+                        .map_err(|_| ())
+                })
+                .map(Message::HandshakeResponse),
             MessageType::TransportData => TransportDataHeader::try_ref_from_prefix(raw)
                 .map(|(header, _)| Message::TransportDataHeader(header))
                 .map_err(|_| ()),
@@ -383,5 +404,92 @@ impl Message<'_> {
             Message::TransportDataHeader(data) => Some(data.receiver_id),
             Message::CookieReply(cookie) => Some(cookie.receiver_id),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn type_word(msg: &[u8]) -> u32 {
+        u32::from_le_bytes(*msg.first_chunk().unwrap())
+    }
+
+    /// Port of wireguard-go `TestRetryEncoding`: the type word of each kind, with and without the
+    /// retry bit, and `is_retry` on it.
+    #[test]
+    fn retry_encoding_matches_go() {
+        let init = HandshakeInitiation::default();
+        assert_eq!(type_word(init.as_bytes()), 1, "classic initiation");
+        let resp = HandshakeResponse::default();
+        assert_eq!(type_word(resp.as_bytes()), 2, "classic response");
+
+        let hybrid_init = HandshakeInitiationHybrid::default();
+        let mut init = hybrid_init.as_bytes().to_vec();
+        assert_eq!(init.len(), 1348);
+        assert_eq!(type_word(&init), 1, "hybrid initiation");
+        assert!(!is_retry(&init));
+        set_retry(&mut init);
+        assert_eq!(
+            type_word(&init),
+            0x8000_0001,
+            "hybrid initiation with retry"
+        );
+        assert!(is_retry(&init));
+
+        let hybrid_resp = HandshakeResponseHybrid::default();
+        let mut resp = hybrid_resp.as_bytes().to_vec();
+        assert_eq!(resp.len(), 1196);
+        assert_eq!(type_word(&resp), 2, "hybrid response");
+        assert!(!is_retry(&resp));
+        set_retry(&mut resp);
+        assert_eq!(type_word(&resp), 0x8000_0002, "hybrid response with retry");
+        assert!(is_retry(&resp));
+
+        // Go `parseTypeField` reports no retry for a packet shorter than the type word.
+        for len in 0..=3 {
+            assert!(!is_retry(&[0x80; 3][..len]));
+        }
+    }
+
+    /// A hybrid message parses only if its little-endian type word, with the retry bit masked,
+    /// is exactly the message type (wireguard-go `parseTypeField`). Every other bit of the three
+    /// reserved bytes drops it. Classic messages keep their historical leniency.
+    #[test]
+    fn hybrid_type_word_must_match_with_only_the_retry_bit_masked() {
+        let hybrid_init = HandshakeInitiationHybrid::default();
+        let hybrid_resp = HandshakeResponseHybrid::default();
+        let classic_init = HandshakeInitiation::default();
+        let classic_resp = HandshakeResponse::default();
+        for bit in 8..32 {
+            let flip = 1u32 << bit;
+            for (msg, hybrid) in [
+                (hybrid_init.as_bytes(), true),
+                (hybrid_resp.as_bytes(), true),
+                (classic_init.as_bytes(), false),
+                (classic_resp.as_bytes(), false),
+            ] {
+                let mut msg = msg.to_vec();
+                let word = type_word(&msg) | flip;
+                msg[..4].copy_from_slice(&word.to_le_bytes());
+                let parsed = match Message::try_from(&msg[..]) {
+                    Ok(Message::HandshakeInitiation(m)) => Some(m.is_hybrid()),
+                    Ok(Message::HandshakeResponse(m)) => Some(m.is_hybrid()),
+                    Ok(_) => panic!("type word {word:#010x} parsed as another type"),
+                    Err(()) => None,
+                };
+                let want = (!hybrid || bit == 31).then_some(hybrid);
+                assert_eq!(parsed, want, "type word {word:#010x}, {} bytes", msg.len());
+            }
+        }
+
+        // The example from review: byte 1 set on an otherwise valid hybrid initiation.
+        let mut msg = hybrid_init.as_bytes().to_vec();
+        msg[1] = 1;
+        assert_eq!(type_word(&msg), 0x0000_0101);
+        assert!(Message::try_from(&msg[..]).is_err());
+        // All reserved bits at once, retry included.
+        msg[1..4].fill(0xff);
+        assert!(Message::try_from(&msg[..]).is_err());
     }
 }

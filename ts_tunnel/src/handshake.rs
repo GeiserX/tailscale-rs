@@ -68,8 +68,11 @@ fn must_cipher(key: &[u8]) -> ChaCha20Poly1305 {
     ChaCha20Poly1305::new_from_slice(key).unwrap()
 }
 
-/// Use HKDF to derive two 32-byte values.
-fn must_hkdf2(chaining_key: &[u8; 32], key: &[u8]) -> ([u8; 32], [u8; 32]) {
+/// Use HKDF to derive two 32-byte values (wireguard-go `KDF2`; the first is `KDF1`).
+///
+/// The chaining key is always 32 bytes in the handshake; it is a slice so that the KDF can be
+/// checked against Go's `TestKDF` vectors, whose keys have other lengths.
+fn must_hkdf2(chaining_key: &[u8], key: &[u8]) -> ([u8; 32], [u8; 32]) {
     let kdf = SimpleHkdf::<Blake2s256>::new(Some(chaining_key), key);
     // `Zeroizing` wipes the derived key material (the next chaining key + an AEAD key) when this
     // buffer drops, rather than leaving it in freed stack memory. The returned halves flow into a
@@ -84,8 +87,8 @@ fn must_hkdf2(chaining_key: &[u8; 32], key: &[u8]) -> ([u8; 32], [u8; 32]) {
     )
 }
 
-/// Use HKDF to derive three 32-byte values.
-fn must_hkdf3(chaining_key: &[u8; 32], key: &[u8]) -> ([u8; 32], [u8; 32], [u8; 32]) {
+/// Use HKDF to derive three 32-byte values (wireguard-go `KDF3`).
+fn must_hkdf3(chaining_key: &[u8], key: &[u8]) -> ([u8; 32], [u8; 32], [u8; 32]) {
     let kdf = SimpleHkdf::<Blake2s256>::new(Some(chaining_key), key);
     // Zeroized on drop — see `must_hkdf2`.
     let mut expanded = zeroize::Zeroizing::new([0u8; 96]);
@@ -1200,6 +1203,50 @@ pub(crate) mod tests {
         }
     }
 
+    /// Port of wireguard-go `TestKDF`: `KDF1`, `KDF2` and `KDF3` on Go's three vectors (HKDF
+    /// with BLAKE2s, the key as the HMAC key).
+    #[test]
+    fn kdf_matches_go_vectors() {
+        let vectors: [(&[u8], &[u8], [&str; 3]); 3] = [
+            (
+                b"test-key",
+                b"test-input",
+                [
+                    "6f0e5ad38daba1bea8a0d213688736f19763239305e0f58aba697f9ffc41c633",
+                    "df1194df20802a4fe594cde27e92991c8cae66c366e8106aaa937a55fa371e8a",
+                    "fac6e2745a325f5dc5d11a5b165aad08b0ada28e7b4e666b7c077934a4d76c24",
+                ],
+            ),
+            (
+                b"wireguard",
+                b"wireguard",
+                [
+                    "491d43bbfdaa8750aaf535e334ecbfe5129967cd64635101c566d4caefda96e8",
+                    "1e71a379baefd8a79aa4662212fcafe19a23e2b609a3db7d6bcba8f560e3d25f",
+                    "31e1ae48bddfbe5de38f295e5452b1909a1b4e38e183926af3780b0c1e1f0160",
+                ],
+            ),
+            (
+                b"",
+                b"",
+                [
+                    "8387b46bf43eccfcf349552a095d8315c4055beb90208fb1be23b894bc2ed5d0",
+                    "58a0e5f6faefccf4807bff1f05fa8a9217945762040bcec2f4b4a62bdfe0e86e",
+                    "0ce6ea98ec548f8e281e93e32db65621c45eb18dc6f0a7ad94178610a2f7338e",
+                ],
+            ),
+        ];
+        for (key, input, [t0, t1, t2]) in vectors {
+            let (a, b, c) = must_hkdf3(key, input);
+            assert_eq!(
+                [hex::encode(a), hex::encode(b), hex::encode(c)],
+                [t0, t1, t2]
+            );
+            let (a, b) = must_hkdf2(key, input);
+            assert_eq!([hex::encode(a), hex::encode(b)], [t0, t1]);
+        }
+    }
+
     #[test]
     fn test_handshake() {
         handshake_round_trip(false);
@@ -1237,12 +1284,23 @@ pub(crate) mod tests {
 
         // Peer B receives it and responds
         let init_pkt = as_init(&init_pkt);
+        assert_eq!(init_pkt.is_hybrid(), hybrid);
+        if let Some(sealed) = init_pkt.kem_ek_sealed() {
+            // Go `TestHybridHandshake`: the (sealed) ML-KEM key is not the all-zero key.
+            assert_ne!(sealed[..], [0; KEM_EK_SEALED_LEN][..]);
+        }
         let b_mac_send = MACSender::new(&a_static.public);
         let b_mac_recv = MACReceiver::new(&b_static.public);
         let b_handshake = ReceivedHandshake::new(init_pkt, &b_static, &b_mac_recv)
             .expect("peer B should successfully process A's handshake initiation");
         assert_eq!(b_handshake.peer_static, a_static.public);
         assert_eq!(b_handshake.timestamp, a_init_time);
+        assert_eq!(b_handshake.is_hybrid(), hybrid);
+        // Go `TestNoiseHandshake`: after the initiation both sides hold the same chaining key and
+        // transcript hash.
+        let a_state = &a_handshake.initiated.as_ref().unwrap().0.handshake;
+        assert_eq!(a_state.chaining_key, b_handshake.handshake.chaining_key);
+        assert_eq!(a_state.hash, b_handshake.handshake.hash);
         let b_session = SessionId::random(); // B wants to receive at this ID
         let (mut b_session, response_pkt) =
             b_handshake.respond(b_session, &psk, &b_mac_send, Instant::now());
@@ -1250,6 +1308,9 @@ pub(crate) mod tests {
         // Peer A receives response
         assert_eq!(response_pkt.as_ref().len(), if hybrid { 1196 } else { 92 });
         let response_pkt = as_resp(&response_pkt);
+        if let Some(sealed) = response_pkt.kem_ct_sealed() {
+            assert_ne!(sealed[..], [0; KEM_CT_SEALED_LEN][..]);
+        }
         let Some(mut a_session) =
             a_handshake.finish(response_pkt, &psk, &a_mac_recv, hybrid, Instant::now())
         else {
