@@ -16,6 +16,7 @@ use crate::{
         map_stream::{MapStreamError, StateUpdate, map_stream_with_watchdog, send_map_request},
         map_watchdog::{MapPollWatchdog, PollPhase},
         netmap_cache::NetmapCache,
+        netmap_cache_writer::NetmapCacheWriter,
         ping::handle_ping,
     },
 };
@@ -174,6 +175,7 @@ pub struct AsyncControlClient {
     state_tx: broadcast::Sender<Arc<StateUpdate>>,
     command_tx: mpsc::Sender<Command>,
     connected_rx: watch::Receiver<bool>,
+    netmap_cache: Option<NetmapCacheWriter>,
     _tasks: JoinSet<()>,
 }
 
@@ -262,6 +264,12 @@ impl AsyncControlClient {
         let (state_tx, state_rx) = broadcast::channel(32);
         let (command_tx, command_rx) = mpsc::channel(32);
         let (connected_tx, connected_rx) = watch::channel(false);
+        // One writer for the life of the client, across map polls: a resumed map session continues
+        // the netmap it holds. `None` when the embedder configured no cache directory.
+        let netmap_cache = config
+            .netmap_cache_dir
+            .as_ref()
+            .map(|dir| NetmapCacheWriter::new(NetmapCache::new(dir)));
 
         tasks.spawn({
             let state_tx = state_tx.clone();
@@ -269,6 +277,7 @@ impl AsyncControlClient {
             let node_keys = node_keys.clone();
             let auth_key = auth_key.map(ToOwned::to_owned);
             let config = config.clone();
+            let netmap_cache = netmap_cache.clone();
 
             async move {
                 run(
@@ -280,6 +289,7 @@ impl AsyncControlClient {
                     config,
                     auth_url_tx,
                     connected_tx,
+                    netmap_cache,
                 )
                 .await
             }
@@ -291,6 +301,7 @@ impl AsyncControlClient {
                 state_tx,
                 command_tx,
                 connected_rx,
+                netmap_cache,
                 _tasks: tasks,
             },
             netmap_stream(state_rx),
@@ -417,6 +428,13 @@ impl AsyncControlClient {
     /// Get a stream of all netmap updates.
     pub fn netmap_stream(&self) -> impl Stream<Item = Arc<StateUpdate>> + Send + Sync + use<> {
         netmap_stream(self.state_tx.subscribe())
+    }
+
+    /// The netmap cache writer, when the embedder configured
+    /// [`Config::netmap_cache_dir`](crate::Config::netmap_cache_dir): the runtime tells it about
+    /// home DERP changes and a home region restored from the cache.
+    pub fn netmap_cache(&self) -> Option<&NetmapCacheWriter> {
+        self.netmap_cache.as_ref()
     }
 }
 
@@ -682,6 +700,7 @@ pub async fn run(
     config: crate::Config,
     auth_url_tx: watch::Sender<Option<Url>>,
     connected_tx: watch::Sender<bool>,
+    netmap_cache: Option<NetmapCacheWriter>,
 ) {
     let mut dialer = ControlDialer::default();
     let mut session = MapSession::default();
@@ -727,6 +746,7 @@ pub async fn run(
                 &mut register_succeeded,
                 &auth_url_tx,
                 &watchdog,
+                netmap_cache.as_ref(),
             ))
             .await;
 
@@ -871,6 +891,7 @@ async fn run_once(
     register_succeeded: &mut bool,
     auth_url_tx: &watch::Sender<Option<Url>>,
     watchdog: &MapPollWatchdog,
+    netmap_cache: Option<&NetmapCacheWriter>,
 ) -> Result<(), Error> {
     watchdog.set_phase(PollPhase::Connect);
     let h2_client = control_dialer
@@ -897,6 +918,7 @@ async fn run_once(
         register_succeeded,
         auth_url_tx,
         watchdog,
+        netmap_cache,
     )
     .await
 }
@@ -920,6 +942,7 @@ async fn poll_connection(
     register_succeeded: &mut bool,
     auth_url_tx: &watch::Sender<Option<Url>>,
     watchdog: &MapPollWatchdog,
+    netmap_cache: Option<&NetmapCacheWriter>,
 ) -> Result<(), Error> {
     // Re-register on every reconnect. On a mid-session re-auth (key expiry/revoke) control answers
     // `MachineNotAuthorized(Some(url))`: surface that URL to the embedder (→ "needs login") via
@@ -969,12 +992,18 @@ async fn poll_connection(
     watchdog.set_phase(PollPhase::MapResponseHeaders);
     let reader = send_map_request(request, &map_url, h2_client).await?;
 
-    // The netmap cache is maintained from inside the stream, on the raw frame bytes, because that
+    // The netmap cache folds each frame from inside the stream, on the raw frame bytes, because that
     // is the only place they still exist — a `StateUpdate` is the decoded netmap, not the wire
-    // message. `None` when the embedder configured no cache directory, which makes the stream
-    // byte-for-byte the pre-cache one.
-    let cache = config.netmap_cache_dir.as_ref().map(NetmapCache::new);
-    let mut stream = core::pin::pin!(map_stream_with_watchdog(reader, cache, watchdog));
+    // message. The poll's first frame starts the cache's netmap afresh unless control resumed the
+    // session this request asked for. `None` when the embedder configured no cache directory.
+    if let Some(cache) = netmap_cache {
+        cache.begin_stream(&session.handle);
+    }
+    let mut stream = core::pin::pin!(map_stream_with_watchdog(
+        reader,
+        netmap_cache.cloned(),
+        watchdog
+    ));
     tracing::info!("netmap stream started");
 
     // Publish this node's Hostinfo: control ignores it on the streaming request above, so without
@@ -1345,6 +1374,7 @@ mod tests {
             online_change: Default::default(),
             peer_seen_change: Default::default(),
             control_time: None,
+            netmap_cache: None,
         }
     }
 
@@ -2243,6 +2273,7 @@ mod tests {
             base_url: "https://control.example/".parse().unwrap(),
             state_tx,
             command_tx,
+            netmap_cache: None,
             _tasks: JoinSet::new(),
         };
 
@@ -2342,6 +2373,7 @@ mod tests {
             &mut register_succeeded,
             &auth_url_tx,
             &watchdog,
+            None,
         );
         // Every request, in order: the register, the streaming map request, then the non-streaming
         // map requests (the post-connect Hostinfo update and one per side command). Each is sent
@@ -2524,6 +2556,7 @@ mod tests {
             &mut register_succeeded,
             &auth_url_tx,
             &watchdog,
+            None,
         )
         .await;
         assert!(register_succeeded);
@@ -2611,6 +2644,7 @@ mod tests {
                 &mut register_succeeded,
                 &auth_url_tx,
                 &watchdog,
+                None,
             );
             let script = async {
                 let mut next_update = async || loop {
@@ -2716,6 +2750,7 @@ mod tests {
             &mut register_succeeded,
             &auth_url_tx,
             &watchdog,
+            None,
         ));
         let command = async {
             tokio::time::sleep(core::time::Duration::from_secs(10)).await;
@@ -2767,6 +2802,7 @@ mod tests {
             &mut register_succeeded,
             &auth_url_tx,
             &watchdog,
+            None,
         ));
         let post_connect = async {
             tokio::time::sleep(core::time::Duration::from_secs(60)).await;
@@ -2827,8 +2863,115 @@ mod tests {
                 &mut register_succeeded,
                 &auth_url_tx,
                 &watchdog,
+                None,
             ))
             .await
+    }
+
+    /// The netmap cache follows the map polls the client runs: a poll that control answers with a
+    /// fresh session starts the cached netmap afresh (Go starts every poll with a new
+    /// `mapSession`), and one it resumes continues it. Each poll asks to resume the session the
+    /// one before it named, and every update is acknowledged as the runtime does once it has
+    /// installed it.
+    #[tokio::test(start_paused = true)]
+    async fn map_polls_mark_the_cached_netmaps_sessions() {
+        use crate::tokio::{
+            fake_control::FakeControl, netmap_cache::NetmapCache,
+            netmap_cache_writer::NetmapCacheWriter,
+        };
+
+        fn frames(bodies: &[&str]) -> bytes::Bytes {
+            let mut out = Vec::new();
+            for body in bodies {
+                out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+                out.extend_from_slice(body.as_bytes());
+            }
+            out.into()
+        }
+        const OPENING: &str = r#"{"MapSessionHandle": "sess-1", "Seq": 1,
+            "Node": {"ID": 1, "StableID": "self-1", "CapMap": {"cache-network-maps": null}},
+            "Peers": [{"ID": 2, "StableID": "peer-2"}]}"#;
+
+        for (name, second, want_peers) in [
+            (
+                "fresh session",
+                r#"{"MapSessionHandle": "sess-2", "Seq": 1,
+                    "Node": {"ID": 1, "StableID": "self-1", "CapMap": {"cache-network-maps": null}}}"#,
+                0,
+            ),
+            (
+                "resumed session",
+                r#"{"MapSessionHandle": "sess-1", "Seq": 2,
+                    "PeersChanged": [{"ID": 3, "StableID": "peer-3"}]}"#,
+                2,
+            ),
+        ] {
+            let dir = std::env::temp_dir().join(format!(
+                "ts-rs-netmap-cache-polls-{}-{}",
+                std::process::id(),
+                name.replace(' ', "-")
+            ));
+            std::fs::remove_dir_all(&dir).ok();
+            let writer = NetmapCacheWriter::new(NetmapCache::new(&dir));
+            let node_keys = ts_keys::NodeState::generate();
+            let control_url: Url = "http://control.example/".parse().unwrap();
+            let config = crate::Config::default();
+            let (auth_url_tx, _auth_url_rx) = watch::channel(None);
+            let (_command_tx, mut command_rx) = mpsc::channel(4);
+            let (mut carried, mut session) = Default::default();
+
+            for body in [OPENING, second] {
+                let control = FakeControl {
+                    stream_prefix: frames(&[body]),
+                    stream_ends_after: Some(core::time::Duration::from_secs(1)),
+                    ..Default::default()
+                };
+                let (h2_client, _received) =
+                    crate::tokio::fake_control::connect_with(control).await;
+                let (state_tx, mut state_rx) = broadcast::channel(4);
+                let watchdog = MapPollWatchdog::new(watch::channel(false).0);
+                let (mut received_frame, mut reauth_requested, mut register_succeeded) =
+                    (false, false, false);
+                let outcome = watchdog
+                    .run(poll_connection(
+                        &h2_client,
+                        &state_tx,
+                        &mut command_rx,
+                        &control_url,
+                        &node_keys,
+                        None,
+                        &config,
+                        &mut ControlDialer::default(),
+                        &mut session,
+                        &mut carried,
+                        &mut received_frame,
+                        &mut reauth_requested,
+                        &mut register_succeeded,
+                        &auth_url_tx,
+                        &watchdog,
+                        Some(&writer),
+                    ))
+                    .await;
+                assert_eq!(outcome, Ok(()), "{name}: control closed the poll");
+                while let Ok(update) = state_rx.try_recv() {
+                    if let Some(ack) = update.netmap_cache.as_ref() {
+                        ack.installed().await;
+                    }
+                }
+            }
+
+            let cached = NetmapCache::new(&dir)
+                .load_state_update()
+                .await
+                .unwrap_or_else(|| panic!("{name}: nothing cached"));
+            let peers = match cached.peer_update {
+                Some(crate::PeerUpdate::Full(peers)) => peers.len(),
+                None => 0,
+                other => panic!("{name}: {other:?}"),
+            };
+            assert_eq!(peers, want_peers, "{name}");
+            std::fs::remove_dir_all(&dir).ok();
+        }
     }
 
     /// The first non-streaming map request `received`, and when it arrived.

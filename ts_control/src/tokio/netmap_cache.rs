@@ -13,23 +13,18 @@
 //! policy document can override the grant and "takes precedence over `CacheNetworkMaps`". Both are
 //! honoured here — see [`netmap_caching_enabled`].
 //!
-//! **What is persisted.** Go stores the assembled `netmap.NetworkMap` column by column
-//! (`netmapcache.Cache.Store` writes the self node, DNS config, DERP map and packet filter whether
-//! or not the map has peers). The runtime consumes the netmap as a [`StateUpdate`] stream, and the
-//! aggregate that folds it as Go does (`NetmapAggregate`, in `netmap_aggregate.rs`) is not wired into
-//! the cache yet, so the cache keeps the *raw decompressed `MapResponse` JSON* of the last
-//! **self-contained netmap frame** and replays it through the same decoder the live poll uses. A
-//! frame is self-contained when it carries a self node and either control's complete peer list
-//! (`MapResponse.Peers` non-empty — Go's own "if non-empty, is the complete list" signal) or no peer
-//! information at all alongside a DERP map, which is control's opening netmap for a node with no
-//! visible peers. See `cacheable`.
+//! **What is persisted, and when.** Go stores the assembled `netmap.NetworkMap`
+//! (`netmapcache.Cache.Store` writes the self node, DNS config, DERP map, packet filter, SSH
+//! policy, TKA state and misc fields, then the peers), and it writes only after the netmap is
+//! installed (`setNetMapLocked`, `UpdateNetmapDelta`). Here the
+//! [`NetmapCacheWriter`](super::NetmapCacheWriter) folds every map-poll frame into a
+//! `NetmapAggregate` (`netmap_aggregate.rs`) and writes the aggregate's self-contained
+//! `MapResponse` once the runtime acknowledges that it installed the update, so peer deltas,
+//! patches and self-only updates reach the cache, and a frame the runtime never installed does
+//! not. The cached frame replays through the same decoder the live poll uses.
 //!
-//! Delta frames are never persisted, because replaying a delta on a cold start would install a
-//! partial netmap, and a peerless frame never evicts a cached peer list. The cache therefore holds
-//! the last self-contained netmap, not a continuously-updated one: Go's per-peer delta merge into
-//! the cache (`writePeerDeltaToDiskLocked` → `netmapcache.Cache.UpdatePeers`) is **not** ported, so
-//! between two full netmaps the cached peer list ages by every delta control sends, and a cold start
-//! can replay a peer that has since been removed until control's first netmap lands.
+//! Go writes the self node with this node's own home DERP region on it, and so does this cache;
+//! a cold start reads it back ([`NetmapCache::load_home_derp`]).
 //!
 //! **The persisted material is sensitive.** A `MapResponse` carries the tailnet's peer list with
 //! their node/disco public keys and endpoints, the DNS configuration, and the compiled packet
@@ -75,9 +70,10 @@ pub const NODE_ATTR_CACHE_NETWORK_MAPS: &str = "cache-network-maps";
 /// tailscale/tailscale#19947). It exists so a policy document can override the grant, and Go
 /// documents it as taking precedence — so it is checked first and wins.
 ///
-/// **Deliberately ahead of the shipped Go.** Upstream declares this attribute and aliases it as
-/// `tailcfg.NodeAttrDisableCacheNetworkMaps`, but as of `9ea7cba44591e0cd840c6c94d23274dd222059bf`
-/// no code reads it: both cache decision sites in `ipn/ipnlocal/local.go` gate on
+/// **A deliberate deviation from the shipped Go.** Upstream declares this attribute and aliases it
+/// as `tailcfg.NodeAttrDisableCacheNetworkMaps`, but as of v1.106.0 (`959d056b4`, capability
+/// version 152) no client code reads it: every cache decision site in `ipn/ipnlocal/local.go`
+/// (`setNetMapLocked`, `UpdateNetmapDelta`, `onHomeDERPUpdateLocked`) gates on
 /// `SelfHasCap(nodecap.CacheNetworkMaps)` and the `TS_USE_CACHED_NETMAP` envknob alone, so a Go node
 /// granted both attributes still caches. This port implements the contract the attribute documents
 /// rather than the one the current tree happens to enforce, because the attribute exists to let a
@@ -118,7 +114,7 @@ pub fn netmap_caching_enabled(cap_map: &NodeCapMap) -> bool {
         && cap_map.contains_key(NODE_ATTR_CACHE_NETWORK_MAPS)
 }
 
-/// An on-disk cache of the last full network map, rooted at one directory.
+/// An on-disk cache of the installed network map, rooted at one directory.
 ///
 /// Constructed from [`Config::netmap_cache_dir`](crate::Config::netmap_cache_dir). Cheap to clone
 /// (it is a path); all I/O errors are logged and swallowed — a cache is an optimization, and losing
@@ -146,49 +142,12 @@ impl NetmapCache {
         self.dir.join(TKA_CHAIN_CACHE_FILE)
     }
 
-    /// Apply the cache policy to one decoded netmap frame and the raw bytes it was decoded from.
-    ///
-    /// Mirrors the two Go call sites that maintain the cache on every installed netmap
-    /// (`ipnlocal.setNetMapLocked`): persist when control grants the attribute, otherwise discard
-    /// whatever is on disk. The decision is taken from the **self node carried by this frame**, so
-    /// a frame that carries no self node leaves the cache exactly as it was (control sends plenty of
-    /// peer-only and keep-alive frames, and none of them re-state the node's attributes).
-    ///
-    /// What counts as a frame worth persisting is `cacheable`'s job.
-    pub async fn observe(&self, update: &StateUpdate, frame: &[u8]) {
-        let Some(node) = update.node.as_ref() else {
-            return;
-        };
-
-        if !netmap_caching_enabled(&node.cap_map) {
-            // Go: "When this attribute is absent (or removed), a node that supports netmap caching
-            // will ignore and discard existing cached maps, and will not store any."
-            self.discard().await;
-            return;
-        }
-
-        match cacheable(update) {
-            // A delta frame, or anything else that is only a piece of the netmap. Replaying one on a
-            // cold start would install a partial netmap (the peers that happened to change last, and
-            // nothing else), which is worse than no cache at all.
-            Cacheable::No => return,
-            Cacheable::WithPeers => {}
-            // A netmap with no peers in it. Go caches these — its `Store` writes the self node, DNS
-            // config, DERP map and packet filter whatever the peer count — and they are the only
-            // netmap a node with no visible peers ever gets, so without this such a node has no cache
-            // at all. But this port classifies frames, not an assembled map, so it declines to let
-            // one *replace* a cached peer list: a frame that looks peerless because control chose to
-            // re-state the netmap head without repeating the peers would otherwise throw the peers
-            // away. Go cannot make that mistake (it always writes back a complete aggregate), and
-            // keeping the richer cache is the same answer this cache gave before peerless netmaps
-            // were stored at all.
-            Cacheable::WithoutPeers => {
-                if self.cached_netmap_has_peers().await {
-                    return;
-                }
-            }
-        }
-
+    /// Persist `frame`, a self-contained `MapResponse` such as
+    /// `NetmapAggregate::to_frame` emits, as the cached netmap.
+    /// Errors are logged and swallowed. The netmap cache writer calls this once the runtime has
+    /// installed the netmap and the self node grants the cache; see
+    /// [`NetmapCacheWriter`](super::NetmapCacheWriter).
+    pub(crate) async fn store_netmap(&self, frame: &[u8]) {
         if let Err(e) = self.store(frame).await {
             tracing::warn!(error = %e, path = %self.path().display(), "writing netmap cache");
         }
@@ -266,22 +225,6 @@ impl NetmapCache {
         self.load_entry(NETMAP_CACHE_FILE).await
     }
 
-    /// Whether the netmap currently on disk carries a peer list, i.e. whether replacing it with a
-    /// peerless frame would lose peers a cold start could otherwise dial.
-    ///
-    /// `false` when there is nothing cached, when what is cached fails the vetting, and when it no
-    /// longer decodes — in all three cases there are no peers to protect, and the caller should go
-    /// ahead and write. Only consulted for a [peerless][Cacheable::WithoutPeers] frame, which is
-    /// control's opening netmap for a peerless node rather than anything mid-session, so this costs
-    /// one read per map session at most.
-    async fn cached_netmap_has_peers(&self) -> bool {
-        let Some(frame) = self.load().await else {
-            return false;
-        };
-        state_update_from_frame(&frame)
-            .is_some_and(|cached| matches!(cached.peer_update, Some(PeerUpdate::Full(_))))
-    }
-
     /// Read the cache entry `name`, or `None` when it is absent or fails the vetting below.
     async fn load_entry(&self, name: &str) -> Option<Vec<u8>> {
         let path = self.dir.join(name);
@@ -335,7 +278,7 @@ impl NetmapCache {
     /// Loading is *not* gated on the node attributes: nothing is ever written without the grant, so
     /// (as Go puts it) the presence of a cache is itself the record that the node was told to keep
     /// one. If the grant has since been withdrawn, the first netmap of this session says so and
-    /// [`observe`](Self::observe) discards the cache then.
+    /// the [`NetmapCacheWriter`](super::NetmapCacheWriter) discards the cache once it is installed.
     ///
     /// **Peers cached under an active Tailnet Lock are replayed only if a caller vouches for them**
     /// — this method has no vouching caller, so it withholds them. Use
@@ -366,10 +309,16 @@ impl NetmapCache {
     ///
     /// `vouch` is **not** consulted when the cached frame says the lock was off — there is nothing to
     /// enforce then and every peer replays, exactly as Go's filter returns early on `b.tka == nil`.
-    /// Reading the lock state from the cached frame is sound for the frames this cache holds: only a
-    /// self-contained, non-delta netmap is ever stored (see `cacheable`), and `tailcfg` documents
-    /// `TKAInfo` on a non-delta `MapResponse` as authoritative in both directions — populated means
-    /// control believes the lock is on for this node, absent means it believes it is off.
+    /// Reading the lock state from the cached frame is sound for the frames this cache holds: the
+    /// cache holds the netmap a map session assembled, whose `TKAInfo` is the one its opening netmap
+    /// stated or a later frame replaced, and `tailcfg` documents `TKAInfo` on a non-delta
+    /// `MapResponse` as authoritative in both directions — populated means control believes the
+    /// lock is on for this node, absent means it believes it is off.
+    ///
+    /// Go writes only the peers that passed its filter (`setNetMapLocked` receives a netmap
+    /// `tkaFilterNetmapLocked` has filtered). This cache holds control's peers and filters them here
+    /// instead, against the authority that the runtime persisted for that very lock head, so the
+    /// peers a cold start dials are the same ones.
     ///
     /// Peer *patches* (`MapResponse.PeersChangedPatch`) are always dropped under an active lock: a
     /// patch carries no `key_signature`, so there is nothing for `vouch` to judge, and Go's filter
@@ -391,7 +340,7 @@ impl NetmapCache {
 
         let cached = match update.peer_update.take() {
             Some(PeerUpdate::Full(peers)) => peers,
-            // Only a self-contained netmap is ever cached, and a peerless one carries no peer set to
+            // The cache holds an assembled netmap, and one without peers carries no peer set to
             // vouch for, so there is nothing to replay.
             _ => Vec::new(),
         };
@@ -410,6 +359,30 @@ impl NetmapCache {
         update.peer_patches.clear();
 
         Some(update)
+    }
+
+    /// The home DERP region the cached self node records (Go `SelfNode.HomeDERP()` on a netmap
+    /// loaded from the cache, `local.go:2172`), or `None` when nothing is cached, none is recorded,
+    /// or the cached DERP map has no such region: the relay could not connect to it, and Go's
+    /// `onHomeDERPUpdateLocked` would not record it as the home region either.
+    ///
+    /// A cold start makes it the home region before control answers, so peers that last saw this
+    /// node there can still reach it (Go `ForceSetNearestDERP(cachedHome)`). Read separately from
+    /// [`load_state_update_vouched`](Self::load_state_update_vouched) because only the cache's own
+    /// `HomeDERP` field is this node's record of its home; the decoder's fallbacks (a legacy `DERP`
+    /// string, the Hostinfo's preferred region) are not.
+    pub async fn load_home_derp(&self) -> Option<ts_derp::RegionId> {
+        let frame = self.load().await?;
+        let cached = super::netmap_aggregate::NetmapAggregate::from_frame(
+            &frame,
+            chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
+        )
+        .ok()?;
+        let home = cached.self_home_derp();
+        if !cached.has_derp_region(home) {
+            return None;
+        }
+        core::num::NonZeroU32::new(home).map(ts_derp::RegionId)
     }
 }
 
@@ -592,54 +565,6 @@ fn not_a_netmap(e: serde_json::Error) -> std::io::Error {
     )
 }
 
-/// What one decoded frame is worth to the cache.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Cacheable {
-    /// A netmap carrying control's complete peer list. Always persisted.
-    WithPeers,
-    /// A netmap carrying no peer information at all. Persisted only over a cache that has no peers
-    /// of its own — see [`NetmapCache::observe`].
-    WithoutPeers,
-    /// A piece of a netmap: a delta, a patch, an online/last-seen flip, or a self-node update with
-    /// nothing else in it. Never persisted.
-    No,
-}
-
-/// Classify one frame for the cache.
-///
-/// Go never has to do this: `ipnlocal` caches the *assembled* `netmap.NetworkMap`, so every install
-/// writes a complete map back. Here the unit of storage is the frame control sent, so the frame has
-/// to be complete on its own or a cold start replays a fragment.
-///
-/// * **[`WithPeers`](Cacheable::WithPeers)** — `MapResponse.Peers` non-empty, which `tailcfg`
-///   defines as the complete peer list. This is control's opening netmap for a node with peers.
-/// * **[`WithoutPeers`](Cacheable::WithoutPeers)** — no peer information of any kind (no `Peers`,
-///   no `PeersChanged`/`PeersRemoved`/`PeersChangedPatch`, no `OnlineChange`/`PeerSeenChange`) plus
-///   a DERP map. Control's opening netmap always carries the DERP map, and a node that sees no peers
-///   gets no other kind of netmap, so this is how a peerless tailnet gets a cache — the case Go
-///   covers with `netmapcache.Cache.Store` over a zero-peer `NetworkMap`. Requiring the DERP map is
-///   what keeps a mid-session self-node update (a cap-map or endpoint change, which carries a self
-///   node and nothing else) out of the cache.
-/// * **[`No`](Cacheable::No)** — anything else.
-///
-/// The caller has already established that the frame carries a self node.
-fn cacheable(update: &StateUpdate) -> Cacheable {
-    if matches!(update.peer_update, Some(PeerUpdate::Full(_))) {
-        return Cacheable::WithPeers;
-    }
-
-    let carries_peer_deltas = update.peer_update.is_some()
-        || !update.peer_patches.is_empty()
-        || !update.online_change.is_empty()
-        || !update.peer_seen_change.is_empty();
-
-    if !carries_peer_deltas && update.derp.is_some() {
-        Cacheable::WithoutPeers
-    } else {
-        Cacheable::No
-    }
-}
-
 /// Remove one cache entry, logging (never propagating) anything but its absence — the entry is being
 /// thrown away, so failing to throw it away is not something a caller can act on.
 async fn remove_entry(path: &Path) {
@@ -794,9 +719,9 @@ mod tests {
     use super::{super::map_stream::map_stream, *};
 
     /// Frame a JSON body the way control does on a real map poll: zstd-compressed, prefixed with a
-    /// little-endian `u32` length. Feeding the cache through [`map_stream`] rather than calling
-    /// [`NetmapCache::observe`] directly is deliberate — the tests then exercise the same path a
-    /// live netmap takes, frame bytes and all.
+    /// little-endian `u32` length. Feeding the cache through [`map_stream`] and the
+    /// [`NetmapCacheWriter`](super::super::NetmapCacheWriter) is deliberate — the tests then
+    /// exercise the same path a live netmap takes, frame bytes and all.
     fn frame(body: &str) -> Vec<u8> {
         let compressed = zrip::compress(body.as_bytes(), 1).expect("compress test frame");
         let mut buf = (compressed.len() as u32).to_le_bytes().to_vec();
@@ -906,12 +831,30 @@ mod tests {
         )
     }
 
-    /// Run one framed netmap through the production map-poll stream with `cache` attached, exactly
-    /// as the live control session does.
+    /// Run framed netmaps through the production map-poll stream into `writer`, one map poll, and
+    /// acknowledge each update as the runtime does once it has installed it.
+    async fn poll_installed(
+        bodies: &[&str],
+        writer: &super::super::NetmapCacheWriter,
+    ) -> Vec<StateUpdate> {
+        let buf: Vec<u8> = bodies.iter().flat_map(|body| frame(body)).collect();
+        let mut stream = core::pin::pin!(map_stream(&buf[..], Some(writer.clone())));
+        let mut updates = Vec::new();
+        while let Some(update) = stream.next().await {
+            if let Some(ack) = update.netmap_cache.as_ref() {
+                ack.installed().await;
+            }
+            updates.push(update);
+        }
+        assert_eq!(updates.len(), bodies.len(), "every frame decodes");
+        updates
+    }
+
+    /// Run one framed netmap through the production map-poll stream, as a fresh process's first map
+    /// poll, and install it.
     async fn poll_one(body: &str, cache: &NetmapCache) {
-        let buf = frame(body);
-        let mut stream = core::pin::pin!(map_stream(&buf[..], Some(cache.clone())));
-        stream.next().await.expect("one netmap");
+        let writer = super::super::NetmapCacheWriter::new(cache.clone());
+        poll_installed(&[body], &writer).await;
     }
 
     /// The headline behaviour: with `cache-network-maps` granted, a full netmap is persisted, and a
@@ -1037,32 +980,37 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// Only a frame whose peer list control marked complete is cacheable. A delta frame — the
-    /// common case mid-session — must leave the cached full netmap alone rather than replace it
-    /// with the handful of peers that happened to change.
+    /// A delta frame folds into the cached netmap: the cache follows the netmap the runtime
+    /// installed, not the last full frame (Go `UpdateNetmapDelta` → `writePeerDeltaToDiskLocked`).
+    /// Before, the cache kept the full frame and a cold start replayed a peer list missing every
+    /// peer added since.
     #[tokio::test]
-    async fn delta_frames_do_not_replace_the_cached_full_netmap() {
+    async fn delta_frames_are_folded_into_the_cached_netmap() {
         let dir = scratch_dir("delta");
         let cache = NetmapCache::new(&dir);
+        let writer = super::super::NetmapCacheWriter::new(cache.clone());
 
-        poll_one(&full_netmap(r#"{"cache-network-maps": null}"#), &cache).await;
-        let cached = std::fs::read(cache.path()).expect("cached netmap");
-
-        poll_one(
-            r#"{
-                "Seq": 10,
-                "Node": { "ID": 1, "StableID": "self-1", "CapMap": {"cache-network-maps": null} },
-                "PeersChanged": [{ "ID": 3, "StableID": "peer-3", "Name": "late.example.ts.net." }]
-            }"#,
-            &cache,
+        poll_installed(
+            &[
+                &full_netmap(r#"{"cache-network-maps": null}"#),
+                r#"{
+                    "Seq": 10,
+                    "PeersChanged": [{ "ID": 3, "StableID": "peer-3", "Name": "late.example.ts.net." }]
+                }"#,
+            ],
+            &writer,
         )
         .await;
 
-        assert_eq!(
-            std::fs::read(cache.path()).expect("cached netmap"),
-            cached,
-            "a delta frame must not overwrite the cached full netmap"
-        );
+        let replayed = NetmapCache::new(&dir)
+            .load_state_update()
+            .await
+            .expect("cached");
+        let Some(PeerUpdate::Full(peers)) = replayed.peer_update.as_ref() else {
+            panic!("a full peer set, got {:?}", replayed.peer_update);
+        };
+        let ids: Vec<&str> = peers.iter().map(|p| p.stable_id.0.as_str()).collect();
+        assert_eq!(ids, ["peer-2", "peer-3"], "the delta's peer is cached too");
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -1104,15 +1052,14 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// A peerless frame refreshes a peerless cache but never replaces a cache that has peers in it.
-    ///
-    /// Go writes back a complete assembled `NetworkMap` every time, so it cannot lose peers this way;
-    /// this port stores the frame control sent, so a frame that re-states the netmap head without
-    /// repeating the peers would throw away the peer list a cold start exists to dial. Keeping the
-    /// richer cache is the conservative half of caching peerless netmaps at all.
+    /// A map session's opening netmap defines the whole netmap, so one with no peers leaves a
+    /// cache with no peers (Go starts every map poll with a new `mapSession`, and `Cache.Store`
+    /// writes the netmap it assembles). The old frame cache refused to let a peerless frame
+    /// replace a peer list, because it could not tell an opening netmap from a frame that only
+    /// re-stated the netmap head.
     #[tokio::test]
-    async fn a_peerless_netmap_never_evicts_cached_peers() {
-        let dir = scratch_dir("peerless-keeps-peers");
+    async fn a_new_session_without_peers_replaces_the_cached_peers() {
+        let dir = scratch_dir("peerless-session");
         let cache = NetmapCache::new(&dir);
 
         poll_one(&full_netmap(r#"{"cache-network-maps": null}"#), &cache).await;
@@ -1123,41 +1070,59 @@ mod tests {
             .await
             .expect("the cached netmap survives");
         assert!(
-            matches!(replayed.peer_update, Some(PeerUpdate::Full(ref p)) if p[0].stable_id.0 == "peer-2"),
-            "the peer-bearing netmap must still be the cached one, got {:?}",
+            replayed.peer_update.is_none(),
+            "the new session's netmap has no peers, got {:?}",
             replayed.peer_update
+        );
+        assert!(
+            replayed.dns_config.is_some(),
+            "the new session's DNS config"
         );
 
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// The narrowness that makes the above safe: a mid-session self-node update — a cap-map or
-    /// endpoint change, carrying a self node and nothing else — is not a netmap and is not cached.
-    /// Without the DERP map it is indistinguishable from the head of one, so the frame is refused
-    /// and whatever is cached stays.
+    /// A mid-session self-node update (here a `CapMap` change) is folded into the cached netmap
+    /// with the peers kept, so a cold start reads the node attributes the node last had. The old
+    /// frame cache refused such a frame, and a cold start replayed the attributes of the last full
+    /// netmap (Go `setNetMapLocked` stores every installed netmap, self-only ones included).
     #[tokio::test]
-    async fn a_self_only_update_is_not_a_netmap() {
+    async fn a_self_only_update_is_cached_with_the_netmap() {
         let dir = scratch_dir("self-only");
         let cache = NetmapCache::new(&dir);
+        let writer = super::super::NetmapCacheWriter::new(cache.clone());
 
-        poll_one(
-            r#"{
-                "Seq": 4,
-                "Node": {
-                    "ID": 1,
-                    "StableID": "self-1",
-                    "Name": "self.example.ts.net.",
-                    "Addresses": ["100.64.0.1/32"],
-                    "CapMap": {"cache-network-maps": null}
-                }
-            }"#,
-            &cache,
+        poll_installed(
+            &[
+                &full_netmap(r#"{"cache-network-maps": null}"#),
+                r#"{
+                    "Seq": 4,
+                    "Node": {
+                        "ID": 1,
+                        "StableID": "self-1",
+                        "Name": "self.example.ts.net.",
+                        "Addresses": ["100.64.0.1/32"],
+                        "CapMap": {"cache-network-maps": null, "debug-always-stun": null}
+                    }
+                }"#,
+            ],
+            &writer,
         )
         .await;
 
+        let replayed = NetmapCache::new(&dir)
+            .load_state_update()
+            .await
+            .expect("cached");
+        let node = replayed.node.as_ref().expect("self node");
         assert!(
-            !cache.path().exists(),
-            "a frame that carries only the self node is not a netmap a cold start can start from"
+            node.force_background_stun(),
+            "the self-only update's attribute is cached"
+        );
+        assert!(
+            matches!(replayed.peer_update, Some(PeerUpdate::Full(ref p)) if p.len() == 1),
+            "and the peers are kept, got {:?}",
+            replayed.peer_update
         );
 
         std::fs::remove_dir_all(&dir).ok();
@@ -1213,18 +1178,24 @@ mod tests {
         let cache = NetmapCache::new(&dir);
         let body = full_netmap(r#"{"cache-network-maps": null}"#);
         poll_one(&body, &cache).await;
+        let assembled = super::super::netmap_aggregate::NetmapAggregate::from_frame(
+            body.as_bytes(),
+            chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
+        )
+        .expect("a netmap")
+        .to_frame_with_home_derp(0)
+        .expect("a frame");
         assert_eq!(
             std::fs::read(cache.path()).expect("a cached netmap"),
-            body.as_bytes(),
-            "a frame without the token is stored as control sent it"
+            assembled,
+            "a netmap without the token is stored as the aggregate assembled it"
         );
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// Loading the cache never writes it, on a cold start or in the peerless-frame check
-    /// (`cached_netmap_has_peers`). A frame is stripped of the log-upload token when it is stored,
-    /// and the replay builds the self node with `Node::from_self`; so even a file holding the token,
-    /// which no released client wrote, replays without it and stays as it is.
+    /// Loading the cache never writes it. A frame is stripped of the log-upload token when it is
+    /// stored, and the replay builds the self node with `Node::from_self`; so even a file holding
+    /// the token, which no released client wrote, replays without it and stays as it is.
     #[tokio::test]
     async fn loading_the_cache_never_writes_it() {
         let dir = scratch_dir("log-upload-auth-load");
@@ -1246,13 +1217,6 @@ mod tests {
             std::fs::read(cache.path()).expect("still cached"),
             frame.as_bytes(),
             "a cold start does not write the cache"
-        );
-
-        poll_one(&peerless_netmap(r#"{"cache-network-maps": null}"#), &cache).await;
-        assert_eq!(
-            std::fs::read(cache.path()).expect("still cached"),
-            frame.as_bytes(),
-            "the peerless-frame check does not write the cache, and the cached peers stay"
         );
 
         std::fs::remove_dir_all(&dir).ok();
@@ -1432,34 +1396,6 @@ mod tests {
 
             std::fs::remove_dir_all(&dir).ok();
         }
-    }
-
-    /// The classifier itself, over the frame shapes control actually sends.
-    #[test]
-    fn only_self_contained_netmap_frames_are_cacheable() {
-        let classify = |body: &str| {
-            cacheable(&state_update_from_frame(body.as_bytes()).expect("a decodable frame"))
-        };
-
-        assert_eq!(classify(&full_netmap("{}")), Cacheable::WithPeers);
-        assert_eq!(classify(&peerless_netmap("{}")), Cacheable::WithoutPeers);
-        // A peer delta, even one that also re-states the DERP map, is a piece of a netmap.
-        assert_eq!(
-            classify(
-                r#"{"Node": {"ID": 1}, "PeersChanged": [{"ID": 3, "StableID": "peer-3"}],
-                    "DERPMap": { "Regions": {} }}"#
-            ),
-            Cacheable::No
-        );
-        // So is a standalone online flip, which carries no peer body at all.
-        assert_eq!(
-            classify(
-                r#"{"Node": {"ID": 1}, "OnlineChange": {"3": true}, "DERPMap": {"Regions": {}}}"#
-            ),
-            Cacheable::No
-        );
-        // And so is a self-node update with no DERP map behind it.
-        assert_eq!(classify(r#"{"Node": {"ID": 1}}"#), Cacheable::No);
     }
 
     /// The cached frame is the tailnet's peer list, keys, DNS config and packet filter, so it is

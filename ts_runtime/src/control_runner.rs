@@ -231,12 +231,12 @@ impl kameo::Actor for ControlRunner {
         // get the last-known peers, DERP map and rules while this node is still doing its
         // register/poll round trips, so peer connectivity can start coming up before control has
         // said a word. Control's own first netmap lands on the same bus moments later and replaces
-        // it, and a netmap that no longer carries the attribute deletes the cache (see
-        // `NetmapCache::observe`).
+        // it, and a netmap that no longer carries the attribute deletes the cache once it is
+        // installed (see `ts_control::NetmapCacheWriter`).
         //
         // Nothing here can fail the start-up: no cache configured, nothing cached, or an
         // undecodable cache all mean "carry on without one".
-        replay_cached_netmap(&params).await;
+        let cached_home_derp = replay_cached_netmap(&params).await;
 
         // The interactive AuthURL, captured on the first unauthorized reply and reused as the
         // `followup` on every subsequent poll so control long-polls ONE stable URL (rather than
@@ -413,6 +413,14 @@ impl kameo::Actor for ControlRunner {
                 }
             }
         };
+
+        // The netmap cache writer records the home region a cold start restored, so the netmap it
+        // writes next carries it (Go: seeding magicsock from the cached self node publishes
+        // `HomeDERPChanged{Old: 0, New: cached}`, which `onHomeDERPUpdate` records). No update has
+        // been acknowledged yet: that happens in this actor's handlers, after `on_start`.
+        if let (Some(home), Some(cache)) = (cached_home_derp, client.netmap_cache()) {
+            cache.restore_home_derp(home.0.get());
+        }
 
         // The netmap stream is attached: the node is up. The stream `Next` handler keeps this
         // current (and flips to `Expired` if the self-node's key lapses).
@@ -628,10 +636,10 @@ impl ControlRunner {
     /// Written only where the netmap itself is written: with no
     /// [`netmap_cache_dir`](ts_control::Config::netmap_cache_dir) there is nothing to vouch for, and
     /// with the `cache-network-maps` grant absent or overridden nothing is cached either, so the
-    /// chain is removed instead of written — the same withdrawal rule `NetmapCache::observe` applies
-    /// to the netmap. The grant is read from the last self node control sent, which is the same
-    /// source `observe` reads it from: nothing is ever cached before one arrives, so "no self node
-    /// yet" is also "nothing to vouch for". A write failure is logged inside the cache and changes
+    /// chain is removed instead of written — the same withdrawal rule the netmap cache writer
+    /// applies to the netmap. The grant is read from the last self node control sent, the same
+    /// self node the writer reads it from once the update is installed: nothing is ever cached
+    /// before one arrives, so "no self node yet" is also "nothing to vouch for". A write failure is logged inside the cache and changes
     /// nothing: the next cold start simply withholds the cached peers.
     async fn persist_tka_chain(&mut self, synced: &crate::tka_sync::SyncedTka) {
         // Scoped so the `watch` borrow is dropped before the awaits below (it is not `Send`).
@@ -1660,14 +1668,18 @@ async fn issue_cert_pair_inner(
 /// `on_start` with no I/O in the way, while this path awaits a file read first — so in practice the
 /// subscribers are there. A subscriber that is not simply misses the head start and is brought
 /// current by control's first netmap, which is exactly the behaviour of a node with no cache.
-async fn replay_cached_netmap(params: &Params) {
-    let Some(dir) = params.config.netmap_cache_dir.as_ref() else {
-        return;
-    };
+///
+/// The cached self node also records the home DERP region this node last used. It becomes the home
+/// region now, before control answers, so peers that last saw this node there can still reach it
+/// (Go `ForceSetNearestDERP(cachedHome)` on a cached netmap, `ipn/ipnlocal/local.go:2172-2184`).
+/// Only the relay is pointed at it: the latency history is left empty, so the first measurement
+/// after control connects picks a home on its own, as Go's netcheck does. Returns that region, for
+/// the netmap cache writer.
+async fn replay_cached_netmap(params: &Params) -> Option<ts_derp::RegionId> {
+    let dir = params.config.netmap_cache_dir.as_ref()?;
+    let cache = ts_control::NetmapCache::new(dir);
 
-    let Some(update) = load_cached_netmap(&ts_control::NetmapCache::new(dir)).await else {
-        return;
-    };
+    let update = load_cached_netmap(&cache).await?;
 
     let peers = match update.peer_update.as_ref() {
         Some(ts_control::PeerUpdate::Full(peers)) => peers.len(),
@@ -1677,7 +1689,13 @@ async fn replay_cached_netmap(params: &Params) {
 
     if let Err(e) = params.env.publish(Arc::new(update)).await {
         tracing::warn!(error = %e, "publishing the cached netmap");
+        return None;
     }
+
+    let home = cache.load_home_derp().await?;
+    tracing::info!(region_id = %home, "restoring the cached home DERP region");
+    params.home_region.send_replace(Some(home));
+    Some(home)
 }
 
 /// Read the cached netmap, vouching for its peers with the Tailnet-Lock authority persisted beside
@@ -1963,7 +1981,7 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
                 // sticky semantics (update only on a new non-empty URL; never reset to `None`).
                 sticky_update_pop_browser_url(&self.pop_browser_url, msg.pop_browser_url.as_ref());
 
-                if let Err(e) = self.params.env.publish(msg).await {
+                if let Err(e) = publish_netmap_update(&self.params.env, msg).await {
                     tracing::error!(error = %e, "publishing netmap update");
                 }
             }
@@ -1973,6 +1991,24 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
             }
         }
     }
+}
+
+/// Hand a live netmap update to every netmap subscriber, then acknowledge it to the netmap cache.
+///
+/// The cache is written from the installed netmap, once the update has reached every subscriber
+/// and this actor has applied it to its own state (Go writes after `setNetMapLocked` has applied
+/// the netmap, `ipn/ipnlocal/local.go:7907`, and after `UpdateNetmapDelta`, `:2717`). An update
+/// that could not be handed on is not acknowledged, so the cache never holds it.
+async fn publish_netmap_update(
+    env: &crate::Env,
+    update: Arc<StateUpdate>,
+) -> Result<(), crate::Error> {
+    let cache_ack = update.netmap_cache.clone();
+    env.publish(update).await?;
+    if let Some(ack) = cache_ack {
+        ack.installed().await;
+    }
+    Ok(())
 }
 
 /// The outcome of a spawned TKA bootstrap+sync task, delivered back to the actor thread so the
@@ -2054,6 +2090,8 @@ impl Message<DerpLatencyMeasurement> for ControlRunner {
         if self.home_region.map(|(id, _)| id) != Some(selected_id) {
             tracing::debug!(selected_region_id = ?selected_id, "updating home region");
         }
+        // The home region the relay uses, which a cold start may have restored from the cache.
+        let previous_home = *self.params.home_region.borrow();
         self.home_region = Some((selected_id, selected_latency));
         // Advertise the smoothed home to control AND drive the local DERP relay to the same region
         // (Go `report.PreferredDERP` feeds both). `send_replace` wakes the watch on every send (it
@@ -2062,6 +2100,19 @@ impl Message<DerpLatencyMeasurement> for ControlRunner {
         // re-selection of the current home, so the relay only churns on an actual home change.
         self.client.set_home_region(selected_id, iter).await;
         self.params.home_region.send_replace(Some(selected_id));
+
+        // Record a new home region in the netmap cache (Go magicsock publishes `HomeDERPChanged`
+        // and `onHomeDERPUpdate` writes it to the cached self node, `local.go:811-856`).
+        if previous_home != Some(selected_id)
+            && let Some(cache) = self.client.netmap_cache()
+        {
+            cache
+                .on_home_derp_update(
+                    previous_home.map_or(0, |id| id.0.get()),
+                    selected_id.0.get(),
+                )
+                .await;
+        }
     }
 }
 
@@ -3254,6 +3305,54 @@ mod self_lockout_tests {
             matches!(verdict, SelfLockVerdict::LockedOut(_)),
             "a signature the lock cannot authorize must classify as LockedOut, got {verdict:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod netmap_cache_install_tests {
+    //! The live half of the netmap cache: an update is written once the runtime has installed it.
+
+    use std::sync::Arc;
+
+    use super::publish_netmap_update;
+
+    const GRANTED_NETMAP: &str = r#"{
+        "Node": {"ID": 1, "StableID": "self-1", "Addresses": ["100.64.0.1/32"],
+                 "CapMap": {"cache-network-maps": null}},
+        "Peers": [{"ID": 2, "StableID": "peer-2", "Addresses": ["100.64.0.2/32"]}]
+    }"#;
+
+    /// An update carrying a netmap-cache acknowledgement is written to the cache once it has been
+    /// handed to the netmap subscribers, and not before. Go writes after `setNetMapLocked`.
+    #[tokio::test]
+    async fn a_netmap_update_is_cached_once_it_is_published() {
+        let dir =
+            std::env::temp_dir().join(format!("ts-rs-netmap-cache-install-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let cache = ts_control::NetmapCache::new(&dir);
+        let writer = ts_control::NetmapCacheWriter::new(cache.clone());
+
+        let mut update = ts_control::NetmapFrameDecoder::default()
+            .state_update(GRANTED_NETMAP.as_bytes())
+            .expect("a netmap");
+        update.netmap_cache = writer.fold(GRANTED_NETMAP.as_bytes(), chrono::DateTime::UNIX_EPOCH);
+        assert!(update.netmap_cache.is_some());
+        assert!(
+            !cache.path().exists(),
+            "nothing is written before it is installed"
+        );
+
+        let env = crate::peer_tracker::tka_tests::test_env();
+        publish_netmap_update(&env, Arc::new(update))
+            .await
+            .expect("published");
+
+        let cached = ts_control::NetmapCache::new(&dir)
+            .load_state_update()
+            .await
+            .expect("the installed netmap is cached");
+        assert_eq!(cached.node.expect("self node").stable_id.0, "self-1");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
 

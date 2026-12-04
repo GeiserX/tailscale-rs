@@ -614,11 +614,83 @@ impl NetmapAggregate {
     /// [`NetmapAggregateError::NoSelfNode`] for an aggregate without a self node.
     pub fn to_frame(&self) -> Result<Vec<u8>, NetmapAggregateError> {
         let node = self.node.as_ref().ok_or(NetmapAggregateError::NoSelfNode)?;
+        self.frame_with_self_node(node, &node.raw)
+    }
 
+    /// [`to_frame`](Self::to_frame), with the self node's `HomeDERP` set to `home` (and its
+    /// legacy `DERP` string removed): the frame the netmap cache writes (Go
+    /// `patchNetmapHomeDERPLocked`, `ipn/ipnlocal/diskcache.go`).
+    ///
+    /// Go stores this node's own home DERP region on the cached self node, because a cold start
+    /// reads it back from there (`local.go:2172`). `0` means none, and the field is then omitted, as
+    /// Go's `omitzero` does. The aggregate itself is not changed: like Go, which patches a copy of
+    /// the self node, the netmap it holds keeps the self node control sent.
+    pub fn to_frame_with_home_derp(&self, home: u32) -> Result<Vec<u8>, NetmapAggregateError> {
+        let node = self.node.as_ref().ok_or(NetmapAggregateError::NoSelfNode)?;
+        let home = (home != 0)
+            .then(|| serde_json::value::to_raw_value(&home))
+            .transpose()?;
+        let patched = set_members(&node.raw, [("HomeDERP", home), ("DERP", None)])?;
+        self.frame_with_self_node(node, &patched)
+    }
+
+    /// The self node as this client decodes it (without the log-upload token), or `None` for an
+    /// aggregate without one. The netmap cache reads its node attributes from here, so the
+    /// decision to cache follows the installed self node, including a self-only `CapMap` update
+    /// (Go `SelfHasCap` on the current netmap).
+    pub fn self_node(&self) -> Option<crate::Node> {
+        let node = self.node.as_ref()?;
+        let wire: ts_control_serde::Node<'_> = serde_json::from_str(node.raw.get()).ok()?;
+        Some(crate::Node::from_self(&wire))
+    }
+
+    /// The self node's `HomeDERP` member, `0` when it has none: what a cold start reads back as the
+    /// home DERP region this node last used (Go `SelfNode.HomeDERP()`, `local.go:2172`). Only the
+    /// field the cache writes is read; a legacy `DERP` string or the Hostinfo's preferred region,
+    /// which the decoder falls back to, is not this node's own record of its home.
+    pub fn self_home_derp(&self) -> u32 {
+        #[derive(serde::Deserialize)]
+        struct HomeDerp {
+            #[serde(default, rename = "HomeDERP")]
+            home_derp: Option<u32>,
+        }
+        self.node
+            .as_ref()
+            .and_then(|node| serde_json::from_str::<HomeDerp>(node.raw.get()).ok())
+            .and_then(|node| node.home_derp)
+            .unwrap_or(0)
+    }
+
+    /// Whether the netmap's DERP map has a region `id` (Go `DERPMap().Regions[id]`, the check
+    /// `onHomeDERPUpdateLocked` makes before it records a new home region).
+    pub fn has_derp_region(&self, id: u32) -> bool {
+        #[derive(serde::Deserialize)]
+        struct Regions<'a> {
+            #[serde(borrow, default, rename = "Regions")]
+            regions: Option<BTreeMap<String, &'a RawValue>>,
+        }
+        let Some(derp_map) = &self.derp_map else {
+            return false;
+        };
+        let Ok(map) = serde_json::from_str::<Regions<'_>>(derp_map.get()) else {
+            return false;
+        };
+        map.regions
+            .into_iter()
+            .flatten()
+            .any(|(key, region)| !is_null(region) && key.parse::<u32>().is_ok_and(|key| key == id))
+    }
+
+    /// The netmap with `node_raw` as its self node: the body of [`to_frame`](Self::to_frame).
+    fn frame_with_self_node(
+        &self,
+        node: &SelfNode,
+        node_raw: &RawValue,
+    ) -> Result<Vec<u8>, NetmapAggregateError> {
         let mut members: Vec<(String, Cow<'_, RawValue>)> = Vec::new();
         let mut push = |name: &str, value| members.push((name.to_string(), value));
 
-        push("Node", borrowed(&node.raw));
+        push("Node", borrowed(node_raw));
         if let Some(derp_map) = &self.derp_map {
             push("DERPMap", borrowed(derp_map));
         }

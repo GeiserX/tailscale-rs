@@ -2080,7 +2080,7 @@ pub(crate) mod tka_tests {
 
     /// Build a real [`Env`] for the tracker. Only the bus/keys/shutdown plumbing matters here; the
     /// TKA gate reads neither, so the forwarding preferences are all benign defaults.
-    pub(super) fn test_env() -> Env {
+    pub(crate) fn test_env() -> Env {
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         Env::new(
             ts_keys::NodeState::generate(),
@@ -2633,6 +2633,7 @@ pub(crate) mod tka_tests {
             online_change: Default::default(),
             peer_seen_change: Default::default(),
             control_time: None,
+            netmap_cache: None,
         }
     }
 

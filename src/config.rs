@@ -459,7 +459,7 @@ pub struct Config {
     /// [`taildrop_delete_file`](crate::Device::taildrop_delete_file) methods.
     pub taildrop_dir: Option<std::path::PathBuf>,
 
-    /// Directory the last full network map is cached in, or `None` (the default) to never persist
+    /// Directory the installed network map is cached in, or `None` (the default) to never persist
     /// one — the cold-start netmap cache (Go `nodecap.CacheNetworkMaps`, capability version 135).
     ///
     /// A configured directory only makes caching *possible*. Nothing is written unless control also

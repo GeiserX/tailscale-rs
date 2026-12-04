@@ -364,12 +364,13 @@ pub struct Config {
     #[serde(default)]
     pub taildrop_dir: Option<std::path::PathBuf>,
 
-    /// Directory the last full network map is cached in, or `None` (the default) to never persist
+    /// Directory the installed network map is cached in, or `None` (the default) to never persist
     /// one.
     ///
     /// Unlike the other dataplane fields on this struct, `ts_control` **does** read this one: the
-    /// map-poll loop builds a [`NetmapCache`](crate::NetmapCache) from it and the control runner
-    /// replays what it finds there on a cold start, before control has answered. Setting it only
+    /// control client builds a [`NetmapCacheWriter`](crate::NetmapCacheWriter) from it, which writes
+    /// the netmap once the runtime has installed each update, and the control runner replays what it
+    /// finds there on a cold start, before control has answered. Setting it only
     /// makes caching *possible* — nothing is written unless control also grants the node
     /// `cache-network-maps` and withholds `disable-cache-network-maps` (Go
     /// `nodecap.CacheNetworkMaps` / `DisableCacheNetworkMaps`), and a netmap that withdraws the
