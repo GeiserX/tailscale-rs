@@ -1,0 +1,723 @@
+[
+  {
+    "name": "TestAppDNSRoutes/no-apps",
+    "capMap": {
+      "tailscale.com/app-connectors": [],
+      "tailscale.com/app-connectors-experimental-ippools": [
+        {}
+      ]
+    },
+    "tags": null
+  },
+  {
+    "name": "TestAppDNSRoutes/only-subnet-apps",
+    "capMap": {
+      "tailscale.com/app-connectors": [
+        {
+          "name": "subnet-app",
+          "domains": [
+            "subnet.example.com"
+          ],
+          "connectors": [
+            "tag:subnet-app"
+          ],
+          "mode": "subnet"
+        }
+      ],
+      "tailscale.com/app-connectors-experimental-ippools": [
+        {}
+      ]
+    },
+    "tags": null
+  },
+  {
+    "name": "TestAppDNSRoutes/single-app",
+    "capMap": {
+      "tailscale.com/app-connectors": [
+        {
+          "name": "app1",
+          "domains": [
+            "example.com"
+          ],
+          "connectors": [
+            "tag:app1"
+          ],
+          "mode": "magicip"
+        }
+      ],
+      "tailscale.com/app-connectors-experimental-ippools": [
+        {}
+      ]
+    },
+    "tags": null
+  },
+  {
+    "name": "TestAppDNSRoutes/single-app-multi-domain",
+    "capMap": {
+      "tailscale.com/app-connectors": [
+        {
+          "name": "app3",
+          "domains": [
+            "woo.b.example.com",
+            "hoo.b.example.com"
+          ],
+          "connectors": [
+            "tag:app3"
+          ],
+          "mode": "magicip"
+        }
+      ],
+      "tailscale.com/app-connectors-experimental-ippools": [
+        {}
+      ]
+    },
+    "tags": null
+  },
+  {
+    "name": "TestAppDNSRoutes/multi-app-no-overlap",
+    "capMap": {
+      "tailscale.com/app-connectors": [
+        {
+          "name": "app1",
+          "domains": [
+            "example.com"
+          ],
+          "connectors": [
+            "tag:app1"
+          ],
+          "mode": "magicip"
+        },
+        {
+          "name": "app2",
+          "domains": [
+            "a.example.com"
+          ],
+          "connectors": [
+            "tag:app2"
+          ],
+          "mode": "magicip"
+        }
+      ],
+      "tailscale.com/app-connectors-experimental-ippools": [
+        {}
+      ]
+    },
+    "tags": null
+  },
+  {
+    "name": "TestAppDNSRoutes/domain-collision-last-wins",
+    "capMap": {
+      "tailscale.com/app-connectors": [
+        {
+          "name": "app3",
+          "domains": [
+            "woo.b.example.com",
+            "hoo.b.example.com"
+          ],
+          "connectors": [
+            "tag:app3"
+          ],
+          "mode": "magicip"
+        },
+        {
+          "name": "app4",
+          "domains": [
+            "woo.b.example.com",
+            "c.example.com"
+          ],
+          "connectors": [
+            "tag:app4"
+          ],
+          "mode": "magicip"
+        }
+      ],
+      "tailscale.com/app-connectors-experimental-ippools": [
+        {}
+      ]
+    },
+    "tags": null
+  },
+  {
+    "name": "TestAppDNSRoutes/wildcard-collision-last-wins",
+    "capMap": {
+      "tailscale.com/app-connectors": [
+        {
+          "name": "app1",
+          "domains": [
+            "*.example.com"
+          ],
+          "connectors": [
+            "tag:app1"
+          ],
+          "mode": "magicip"
+        },
+        {
+          "name": "app2",
+          "domains": [
+            "*.example.com"
+          ],
+          "connectors": [
+            "tag:app2"
+          ],
+          "mode": "magicip"
+        }
+      ],
+      "tailscale.com/app-connectors-experimental-ippools": [
+        {}
+      ]
+    },
+    "tags": null
+  },
+  {
+    "name": "TestAppDNSRoutes/exact-beats-wildcard",
+    "capMap": {
+      "tailscale.com/app-connectors": [
+        {
+          "name": "app1",
+          "domains": [
+            "example.com"
+          ],
+          "connectors": [
+            "tag:app1"
+          ],
+          "mode": "magicip"
+        },
+        {
+          "name": "app2",
+          "domains": [
+            "*.example.com"
+          ],
+          "connectors": [
+            "tag:app2"
+          ],
+          "mode": "magicip"
+        }
+      ],
+      "tailscale.com/app-connectors-experimental-ippools": [
+        {}
+      ]
+    },
+    "tags": null
+  },
+  {
+    "name": "TestAppDNSRoutes/wildcards-are-stripped-and-deduped",
+    "capMap": {
+      "tailscale.com/app-connectors": [
+        {
+          "name": "app5",
+          "domains": [
+            "*.example.com",
+            "example.com"
+          ],
+          "connectors": [
+            "tag:app5"
+          ],
+          "mode": "magicip"
+        }
+      ],
+      "tailscale.com/app-connectors-experimental-ippools": [
+        {}
+      ]
+    },
+    "tags": null
+  },
+  {
+    "name": "TestAppDNSRoutes/domains-are-normalized-and-deduped",
+    "capMap": {
+      "tailscale.com/app-connectors": [
+        {
+          "name": "app6",
+          "domains": [
+            "*.Example.com",
+            "EXAMPLE.com",
+            "EXAMPLE.COM",
+            "example.com."
+          ],
+          "connectors": [
+            "tag:app6"
+          ],
+          "mode": "magicip"
+        }
+      ],
+      "tailscale.com/app-connectors-experimental-ippools": [
+        {}
+      ]
+    },
+    "tags": null
+  },
+  {
+    "name": "TestAppDNSRoutes/sub-domains-and-top-domains-do-not-collide",
+    "capMap": {
+      "tailscale.com/app-connectors": [
+        {
+          "name": "app2",
+          "domains": [
+            "a.example.com"
+          ],
+          "connectors": [
+            "tag:app2"
+          ],
+          "mode": "magicip"
+        },
+        {
+          "name": "app5",
+          "domains": [
+            "*.example.com",
+            "example.com"
+          ],
+          "connectors": [
+            "tag:app5"
+          ],
+          "mode": "magicip"
+        }
+      ],
+      "tailscale.com/app-connectors-experimental-ippools": [
+        {}
+      ]
+    },
+    "tags": null
+  },
+  {
+    "name": "TestAppDNSRoutes/only-conn25-processed",
+    "capMap": {
+      "tailscale.com/app-connectors": [
+        {
+          "name": "app1",
+          "domains": [
+            "example.com"
+          ],
+          "connectors": [
+            "tag:app1"
+          ],
+          "mode": "magicip"
+        },
+        {
+          "name": "subnet-app",
+          "domains": [
+            "subnet.example.com"
+          ],
+          "connectors": [
+            "tag:subnet-app"
+          ],
+          "mode": "subnet"
+        }
+      ],
+      "tailscale.com/app-connectors-experimental-ippools": [
+        {}
+      ]
+    },
+    "tags": null
+  },
+  {
+    "name": "TestConfigFromNodeView/bad-app-config",
+    "capMap": {
+      "tailscale.com/app-connectors": [
+        "bad"
+      ],
+      "tailscale.com/app-connectors-experimental-ippools": [
+        {}
+      ]
+    },
+    "tags": null
+  },
+  {
+    "name": "TestConfigFromNodeView/bad-pool-config",
+    "capMap": {
+      "tailscale.com/app-connectors": [
+        {
+          "name": "one",
+          "domains": [
+            "a.example.com"
+          ],
+          "connectors": [
+            "tag:one"
+          ],
+          "mode": "magicip"
+        }
+      ],
+      "tailscale.com/app-connectors-experimental-ippools": [
+        "bad"
+      ]
+    },
+    "tags": null
+  },
+  {
+    "name": "TestConfigFromNodeView/simple",
+    "capMap": {
+      "tailscale.com/app-connectors": [
+        {
+          "name": "one",
+          "domains": [
+            "a.example.com"
+          ],
+          "connectors": [
+            "tag:one"
+          ],
+          "mode": "magicip"
+        },
+        {
+          "name": "two",
+          "domains": [
+            "b.example.com"
+          ],
+          "connectors": [
+            "tag:two"
+          ],
+          "mode": "magicip"
+        }
+      ],
+      "tailscale.com/app-connectors-experimental-ippools": [
+        {}
+      ]
+    },
+    "tags": [
+      "tag:one"
+    ]
+  },
+  {
+    "name": "TestConfigFromNodeView/old-and-new-implicit",
+    "capMap": {
+      "tailscale.com/app-connectors": [
+        {
+          "name": "one",
+          "domains": [
+            "a.example.com"
+          ],
+          "connectors": [
+            "tag:one"
+          ],
+          "mode": "magicip"
+        },
+        {
+          "name": "two",
+          "domains": [
+            "b.example.com"
+          ],
+          "connectors": [
+            "tag:one"
+          ]
+        }
+      ],
+      "tailscale.com/app-connectors-experimental-ippools": [
+        {}
+      ]
+    },
+    "tags": [
+      "tag:one"
+    ]
+  },
+  {
+    "name": "TestConfigFromNodeView/old-and-new-explicit",
+    "capMap": {
+      "tailscale.com/app-connectors": [
+        {
+          "name": "one",
+          "domains": [
+            "a.example.com"
+          ],
+          "connectors": [
+            "tag:one"
+          ],
+          "mode": "magicip"
+        },
+        {
+          "name": "two",
+          "domains": [
+            "b.example.com"
+          ],
+          "connectors": [
+            "tag:one"
+          ],
+          "mode": "subnet"
+        }
+      ],
+      "tailscale.com/app-connectors-experimental-ippools": [
+        {}
+      ]
+    },
+    "tags": [
+      "tag:one"
+    ]
+  },
+  {
+    "name": "TestConfigFromNodeView/more-complex-with-connector-self-domains",
+    "capMap": {
+      "tailscale.com/app-connectors": [
+        {
+          "name": "one",
+          "domains": [
+            "1.a.example.com",
+            "1.b.example.com"
+          ],
+          "connectors": [
+            "tag:one",
+            "tag:onea"
+          ],
+          "mode": "magicip"
+        },
+        {
+          "name": "two",
+          "domains": [
+            "2.b.example.com",
+            "2.c.example.com"
+          ],
+          "connectors": [
+            "tag:two",
+            "tag:twoa"
+          ],
+          "mode": "magicip"
+        },
+        {
+          "name": "three",
+          "domains": [
+            "1.b.example.com",
+            "1.c.example.com"
+          ],
+          "mode": "magicip"
+        },
+        {
+          "name": "four",
+          "domains": [
+            "4.b.example.com",
+            "4.d.example.com"
+          ],
+          "connectors": [
+            "tag:four"
+          ],
+          "mode": "magicip"
+        }
+      ],
+      "tailscale.com/app-connectors-experimental-ippools": [
+        {}
+      ]
+    },
+    "tags": [
+      "tag:onea",
+      "tag:four",
+      "tag:unrelated"
+    ]
+  },
+  {
+    "name": "TestConfigFromNodeView/eligible-connector-no-matching-tag-no-self-domains",
+    "capMap": {
+      "tailscale.com/app-connectors": [
+        {
+          "name": "one",
+          "domains": [
+            "a.example.com"
+          ],
+          "connectors": [
+            "tag:one"
+          ],
+          "mode": "magicip"
+        },
+        {
+          "name": "two",
+          "domains": [
+            "b.example.com"
+          ],
+          "connectors": [
+            "tag:two"
+          ],
+          "mode": "magicip"
+        }
+      ],
+      "tailscale.com/app-connectors-experimental-ippools": [
+        {}
+      ]
+    },
+    "tags": [
+      "tag:unrelated"
+    ]
+  },
+  {
+    "name": "TestConfigFromNodeView/wildcard-collapse-and-deduplication",
+    "capMap": {
+      "tailscale.com/app-connectors": [
+        {
+          "name": "one",
+          "domains": [
+            "*.example.com",
+            "example.com"
+          ],
+          "connectors": [
+            "tag:one"
+          ],
+          "mode": "magicip"
+        },
+        {
+          "name": "two",
+          "domains": [
+            "example.com",
+            "sub.example.com"
+          ],
+          "connectors": [
+            "tag:two"
+          ],
+          "mode": "magicip"
+        }
+      ],
+      "tailscale.com/app-connectors-experimental-ippools": [
+        {}
+      ]
+    },
+    "tags": [
+      "tag:one",
+      "tag:two"
+    ]
+  },
+  {
+    "name": "TestConfigFromNodeView/case-variant-exact-domains-deduplicated-within-app",
+    "capMap": {
+      "tailscale.com/app-connectors": [
+        {
+          "name": "one",
+          "domains": [
+            "EXAMPLE.com",
+            "example.COM",
+            "Example.COM"
+          ],
+          "connectors": [
+            "tag:one"
+          ],
+          "mode": "magicip"
+        }
+      ],
+      "tailscale.com/app-connectors-experimental-ippools": [
+        {}
+      ]
+    },
+    "tags": [
+      "tag:one"
+    ]
+  },
+  {
+    "name": "TestConfigFromNodeView/case-variant-wildcard-domains-deduplicated-within-app",
+    "capMap": {
+      "tailscale.com/app-connectors": [
+        {
+          "name": "one",
+          "domains": [
+            "*.EXAMPLE.com",
+            "*.example.COM"
+          ],
+          "connectors": [
+            "tag:one"
+          ],
+          "mode": "magicip"
+        }
+      ],
+      "tailscale.com/app-connectors-experimental-ippools": [
+        {}
+      ]
+    },
+    "tags": [
+      "tag:one"
+    ]
+  },
+  {
+    "name": "TestConfigFromNodeView/too-many-pools",
+    "capMap": {
+      "tailscale.com/app-connectors": [
+        {
+          "name": "one",
+          "domains": [
+            "a.example.com"
+          ],
+          "connectors": [
+            "tag:one"
+          ],
+          "mode": "magicip"
+        }
+      ],
+      "tailscale.com/app-connectors-experimental-ippools": [
+        {},
+        {}
+      ]
+    },
+    "tags": null
+  },
+  {
+    "name": "TestExtraDNSRoutesHook",
+    "capMap": {
+      "tailscale.com/app-connectors": [
+        {
+          "name": "app1",
+          "domains": [
+            "example.com",
+            "*.wild.example.com"
+          ],
+          "connectors": [
+            "tag:woo"
+          ],
+          "mode": "magicip"
+        }
+      ],
+      "tailscale.com/app-connectors-experimental-ippools": [
+        {}
+      ]
+    },
+    "tags": null
+  },
+  {
+    "name": "TestExtraDNSRoutesHook (pre-150 name)",
+    "capMap": {
+      "tailscale.com/app-connectors-experimental": [
+        {
+          "name": "app1",
+          "domains": [
+            "example.com",
+            "*.wild.example.com"
+          ],
+          "connectors": [
+            "tag:woo"
+          ],
+          "mode": "magicip"
+        }
+      ],
+      "tailscale.com/app-connectors-experimental-ippools": [
+        {}
+      ]
+    },
+    "tags": null
+  },
+  {
+    "name": "TestReconfigureAppConnector/magicip",
+    "capMap": {
+      "tailscale.com/app-connectors": [
+        {
+          "name": "example",
+          "domains": [
+            "example.com"
+          ],
+          "connectors": [
+            "tag:example"
+          ],
+          "mode": "magicip"
+        }
+      ]
+    },
+    "tags": [
+      "tag:example"
+    ]
+  },
+  {
+    "name": "TestReconfigureAppConnector/subnet",
+    "capMap": {
+      "tailscale.com/app-connectors": [
+        {
+          "name": "example",
+          "domains": [
+            "example.com"
+          ],
+          "connectors": [
+            "tag:example"
+          ]
+        }
+      ]
+    },
+    "tags": [
+      "tag:example"
+    ]
+  }
+]

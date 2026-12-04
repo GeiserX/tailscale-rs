@@ -3413,3 +3413,313 @@ mod watchdog_reconnect_tests {
         }
     }
 }
+
+/// Node attributes this client correctly ignores (capability versions 130, 131, 143 and 150),
+/// driven through the client's own register and map poll against a fake control server.
+#[cfg(test)]
+mod nodeattr_inert_tests {
+    use super::*;
+    use crate::tokio::fake_control::{FakeControl, connect_with};
+
+    /// One length-prefixed, uncompressed map response frame per body.
+    fn frames(bodies: &[&str]) -> bytes::Bytes {
+        let mut out = Vec::new();
+        for body in bodies {
+            out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            out.extend_from_slice(body.as_bytes());
+        }
+        out.into()
+    }
+
+    /// What one map poll sent and published.
+    struct Poll {
+        /// Every request the client sent, in order: its path and JSON body.
+        requests: Vec<(String, serde_json::Value)>,
+        /// Every update the poll published.
+        updates: Vec<Arc<StateUpdate>>,
+    }
+
+    impl Poll {
+        /// The `Hostinfo` of every request, with its path.
+        fn host_infos(&self) -> Vec<(String, serde_json::Value)> {
+            self.requests
+                .iter()
+                .map(|(path, json)| (path.clone(), json["Hostinfo"].clone()))
+                .collect()
+        }
+
+        /// The self node of the one update that carries one.
+        fn self_node(&self) -> &crate::Node {
+            let mut nodes = self.updates.iter().filter_map(|u| u.node.as_ref());
+            let node = nodes.next().expect("the frame was decoded into an update");
+            assert!(nodes.next().is_none());
+            node
+        }
+    }
+
+    /// The client's state across polls, as `run` keeps it across reconnects.
+    #[derive(Default)]
+    struct Client {
+        carried: CarriedNodeState,
+        session: MapSession,
+    }
+
+    impl Client {
+        /// Register and run one map poll that control answers with `body` and then closes.
+        async fn poll(
+            &mut self,
+            config: &crate::Config,
+            node_keys: &ts_keys::NodeState,
+            body: &str,
+        ) -> Poll {
+            let control = FakeControl {
+                stream_prefix: frames(&[body]),
+                stream_ends_after: Some(core::time::Duration::from_secs(1)),
+                ..Default::default()
+            };
+            let (h2_client, mut received) = connect_with(control).await;
+            let control_url: Url = "http://control.example/".parse().unwrap();
+            let (state_tx, mut state_rx) = broadcast::channel(16);
+            let (auth_url_tx, _auth_url_rx) = watch::channel(None);
+            let (_command_tx, mut command_rx) = mpsc::channel(4);
+            let watchdog = MapPollWatchdog::new(watch::channel(false).0);
+            let (mut received_frame, mut reauth_requested, mut register_succeeded) =
+                (false, false, false);
+            let outcome = watchdog
+                .run(poll_connection(
+                    &h2_client,
+                    &state_tx,
+                    &mut command_rx,
+                    &control_url,
+                    node_keys,
+                    None,
+                    config,
+                    &mut ControlDialer::default(),
+                    &mut self.session,
+                    &mut self.carried,
+                    &mut received_frame,
+                    &mut reauth_requested,
+                    &mut register_succeeded,
+                    &auth_url_tx,
+                    &watchdog,
+                    None,
+                ))
+                .await;
+            assert_eq!(outcome, Ok(()), "control closed the poll: {body}");
+            assert!(received_frame, "the frame was read: {body}");
+
+            let mut requests = Vec::new();
+            while let Ok((path, json, _)) = received.try_recv() {
+                requests.push((path, json));
+            }
+            assert!(
+                requests.iter().any(|(path, _)| path == "/machine/register")
+                    && requests.iter().any(|(path, _)| path == "/machine/map"),
+                "{requests:?}"
+            );
+            let mut updates = Vec::new();
+            while let Ok(update) = state_rx.try_recv() {
+                updates.push(update);
+            }
+            Poll { requests, updates }
+        }
+    }
+
+    /// The `MapRequest` fields of capability version 130.
+    const HARDWARE_ATTESTATION_FIELDS: [&str; 3] = [
+        "HardwareAttestationKey",
+        "HardwareAttestationKeySignature",
+        "HardwareAttestationKeySignatureTimestamp",
+    ];
+
+    /// Capability version 131: control sends the tailnet's default auto-update setting as the
+    /// `default-auto-update` node attribute, and as the older top-level `DefaultAutoUpdate`.
+    ///
+    /// Go `ipn/ipnlocal/local_test.go:TestOnTailnetDefaultAutoUpdate` and
+    /// `tstest/integration/integration_test.go:TestAutoUpdateDefaults` /
+    /// `TestAutoUpdateDefaults_cap`, as a build where `feature.CanAutoUpdate()` is false. That is
+    /// this client: it has no updater, so, as Go's unit test expects of such a build
+    /// (`if !feature.CanAutoUpdate() { want = tt.before }`), the default never becomes the node's
+    /// setting. For every setting the node starts with (unset, which is Go's `""` and `"unset"`;
+    /// `false`; `true`), each delivery form, and Go's integration sequences (default `true` then
+    /// `false` on reconnect, and `false` then `true`; `true` comes first, because a remembered
+    /// `false` advertises the same as no setting):
+    ///
+    /// - every frame is decoded into an update, the attribute's value carried on the self node as
+    ///   sent, including the value Go logs as `[unexpected]` (`"x"`) and a top-level `null`;
+    /// - every register and map request advertises the node's own setting
+    ///   (`Hostinfo.AllowsUpdate` only for `true`), before and after;
+    /// - no request carries a hardware-attestation field (capability version 130; Go
+    ///   `TestHardwareAttested`'s default: a node without a hardware key sends none).
+    #[tokio::test(start_paused = true)]
+    async fn default_auto_update_changes_nothing() {
+        let self_node = |cap_map: &str| {
+            format!(r#"{{"Node": {{"ID": 1, "StableID": "self-1", "CapMap": {{{cap_map}}}}}}}"#)
+        };
+        let as_cap = |value: &str| self_node(&format!(r#""default-auto-update": [{value}]"#));
+        let top_level = |value: &str| {
+            format!(
+                r#"{{"Node": {{"ID": 1, "StableID": "self-1"}}, "DefaultAutoUpdate": {value}}}"#
+            )
+        };
+
+        for before in [None, Some(false), Some(true)] {
+            let config = crate::Config {
+                auto_update_apply: before,
+                ..Default::default()
+            };
+            let node_keys = ts_keys::NodeState::generate();
+            for (form, sequence) in [
+                ("cap", [as_cap("true"), as_cap("false")]),
+                ("cap", [as_cap("false"), as_cap("true")]),
+                ("cap", [as_cap(r#""x""#), as_cap("true")]),
+                ("top-level", [top_level("true"), top_level("false")]),
+                ("top-level", [top_level("false"), top_level("true")]),
+                ("top-level", [top_level("null"), top_level("true")]),
+            ] {
+                let mut client = Client::default();
+                for body in &sequence {
+                    let poll = client.poll(&config, &node_keys, body).await;
+                    let node = poll.self_node();
+                    if form == "cap" {
+                        let sent: serde_json::Value = serde_json::from_str(body).unwrap();
+                        let carried: Vec<serde_json::Value> = node.cap_map["default-auto-update"]
+                            .iter()
+                            .map(|v| serde_json::from_str(v).unwrap())
+                            .collect();
+                        assert_eq!(
+                            serde_json::Value::from(carried),
+                            sent["Node"]["CapMap"]["default-auto-update"],
+                            "{body}"
+                        );
+                    }
+                    for (path, json) in &poll.requests {
+                        let allows_update = &json["Hostinfo"]["AllowsUpdate"];
+                        if before == Some(true) {
+                            assert_eq!(allows_update, true, "{before:?} {path} after {body}");
+                        } else {
+                            assert!(allows_update.is_null(), "{before:?} {path} after {body}");
+                        }
+                        for field in HARDWARE_ATTESTATION_FIELDS {
+                            assert!(json.get(field).is_none(), "{field} in {path}: {json}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The self-node `CapMap`s and tags of Go v1.106.0's conn25 and app-connector tests, as Go
+    /// marshals them (`feature/conn25/conn25_test.go`: every case of `TestAppDNSRoutes` and
+    /// `TestConfigFromNodeView`, and `TestExtraDNSRoutesHook`'s node, also under the pre-150
+    /// attribute name `tailscale.com/app-connectors-experimental`;
+    /// `ipn/ipnlocal/local_test.go:TestReconfigureAppConnector`'s `magicip` and subnet configs).
+    /// `TestConfigFromNodeView`'s raw `bad` values, which are not JSON and so cannot be sent, are
+    /// the JSON string `"bad"`, which fails to decode the same way.
+    const CONN25_SELF_CAP_MAPS: &str = include_str!("../../testdata/conn25_self_cap_maps.json");
+
+    /// Capability versions 143 and 150: control sends app-connector configuration in the self
+    /// node's `tailscale.com/app-connectors` attribute (`"mode": "magicip"` for conn25, since 150),
+    /// in `tailscale.com/app-connectors-experimental` (the name before 150) and in
+    /// `tailscale.com/app-connectors-experimental-ippools`. This client has no conn25, as Go's
+    /// `ts_omit_conn25` build, and no app-connector data path, so it must ignore all of them.
+    /// (Go's classic connector would configure the subnet-mode apps of a node that advertises
+    /// itself; this client never has: `crate::Config::advertise_app_connector` sets
+    /// `Hostinfo.AppConnector` only.)
+    ///
+    /// The Go tests' assertions inverted (Go `TestAppDNSRoutes`, `TestExtraDNSRoutesHook`,
+    /// `TestConfigFromNodeView`, `TestReconfigureAppConnector`): for each of their self nodes,
+    /// with the node advertising itself as an app connector and not (Go `Prefs.AppConnector`):
+    ///
+    /// - the update's DNS configuration is the one control sent, no split-DNS route added, the
+    ///   same as for the node without the attributes;
+    /// - the self node is that node's, the attributes carried in its `CapMap` as sent and nothing
+    ///   else changed;
+    /// - every register and map request has the `Hostinfo` it has without the attributes, and
+    ///   `Hostinfo.AppConnector` follows the node's own setting only (Go's
+    ///   `TestReconfigureAppConnector` checks the same of `b.hostinfo.AppConnector`).
+    #[tokio::test(start_paused = true)]
+    async fn app_connector_attributes_change_nothing() {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Case {
+            name: String,
+            cap_map: serde_json::Map<String, serde_json::Value>,
+            tags: Option<Vec<String>>,
+        }
+        let cases: Vec<Case> = serde_json::from_str(CONN25_SELF_CAP_MAPS).unwrap();
+        assert_eq!(cases.len(), 27);
+
+        let frame =
+            |tags: &[String], cap_map: Option<&serde_json::Map<String, serde_json::Value>>| {
+                let mut node = serde_json::json!({
+                    "ID": 1, "StableID": "self-1", "Name": "example.ts.net.", "Tags": tags,
+                });
+                if let Some(cap_map) = cap_map {
+                    node["CapMap"] = cap_map.clone().into();
+                }
+                serde_json::json!({
+                    "Node": node,
+                    "DNSConfig": {
+                        "Resolvers": [{"Addr": "192.0.2.53"}],
+                        "Routes": {"corp.example.": [{"Addr": "192.0.2.54"}]},
+                        "Domains": ["example.ts.net"],
+                    },
+                })
+                .to_string()
+            };
+
+        for advertise in [false, true] {
+            let config = crate::Config {
+                advertise_app_connector: advertise,
+                ..Default::default()
+            };
+            let node_keys = ts_keys::NodeState::generate();
+            for case in &cases {
+                let tags = case.tags.clone().unwrap_or_default();
+                let without = Client::default()
+                    .poll(&config, &node_keys, &frame(&tags, None))
+                    .await;
+                let with = Client::default()
+                    .poll(&config, &node_keys, &frame(&tags, Some(&case.cap_map)))
+                    .await;
+                let name = format!("{} (advertise {advertise})", case.name);
+
+                let dns = |poll: &Poll| {
+                    let mut configs = poll.updates.iter().filter_map(|u| u.dns_config.clone());
+                    configs.next().expect("a DNS configuration")
+                };
+                assert_eq!(dns(&with), dns(&without), "{name}");
+                assert_eq!(dns(&with).routes.len(), 1, "{name}: only control's route");
+
+                let mut node = with.self_node().clone();
+                let carried = core::mem::take(&mut node.cap_map);
+                assert_eq!(&node, without.self_node(), "{name}");
+                let sent: BTreeMap<String, serde_json::Value> = case
+                    .cap_map
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                let carried: BTreeMap<String, serde_json::Value> = carried
+                    .into_iter()
+                    .map(|(k, values)| {
+                        let values: Vec<serde_json::Value> = values
+                            .iter()
+                            .map(|v| serde_json::from_str(v).unwrap())
+                            .collect();
+                        (k, values.into())
+                    })
+                    .collect();
+                assert_eq!(carried, sent, "{name}");
+
+                assert_eq!(with.host_infos(), without.host_infos(), "{name}");
+                for (path, host_info) in with.host_infos() {
+                    assert_eq!(
+                        host_info["AppConnector"], advertise,
+                        "{name}: {path} {host_info}"
+                    );
+                }
+            }
+        }
+    }
+}

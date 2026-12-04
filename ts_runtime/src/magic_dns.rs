@@ -4694,6 +4694,79 @@ mod tests {
         }
     }
 
+    /// App-connector attributes on the self node (capability versions 143 and 150) add no DNS
+    /// route: with each of them, every app domain is answered exactly as without, forwarded to
+    /// the tailnet's resolver rather than routed to the app (Go conn25's `tailscale-app:<name>`
+    /// route, `TestAppDNSRoutes` / `TestExtraDNSRoutesHook`). This client has no conn25, as Go's
+    /// `ts_omit_conn25` build; the control-side half is
+    /// `ts_control`'s `app_connector_attributes_change_nothing`.
+    #[test]
+    fn app_connector_attributes_add_no_dns_route() {
+        let magicip = r#"{"name":"app1","domains":["example.com","*.wild.example.com"],"connectors":["tag:woo"],"mode":"magicip"}"#;
+        let subnet = r#"{"name":"subnet-app","domains":["subnet.example.com"],"connectors":["tag:subnet-app"],"mode":"subnet"}"#;
+        let attributes: [&[(&str, &[&str])]; 4] = [
+            &[
+                ("tailscale.com/app-connectors", &[magicip, subnet]),
+                ("tailscale.com/app-connectors-experimental-ippools", &["{}"]),
+            ],
+            &[("tailscale.com/app-connectors-experimental", &[magicip])],
+            &[("tailscale.com/app-connectors", &[subnet])],
+            &[("tailscale.com/app-connectors", &[r#""bad""#])],
+        ];
+
+        let mut base = view_with_peer();
+        base.cfg.fallback_resolvers = vec![udp("192.0.2.53:53")];
+        base.cfg
+            .routes
+            .insert("corp.example".to_string(), vec![udp("192.0.2.54:53")]);
+        base.self_node = Some(test_node());
+
+        let summary = |view: &DnsView, buf: &[u8]| match decide(view, buf) {
+            Some(Decision::Reply(reply)) => (Some(reply), vec![], false),
+            Some(Decision::Forward {
+                upstreams,
+                recursive,
+                ..
+            }) => (None, upstreams, recursive),
+            None => panic!("no decision"),
+        };
+        let names: [&[&str]; 6] = [
+            &["example", "com"],
+            &["wild", "example", "com"],
+            &["a", "wild", "example", "com"],
+            &["subnet", "example", "com"],
+            &["host", "corp", "example"],
+            &["host", "user", "ts", "net"],
+        ];
+        for caps in attributes {
+            let mut node = test_node();
+            for (cap, values) in caps {
+                node.cap_map.insert(
+                    (*cap).to_string(),
+                    values.iter().map(|v| (*v).to_string()).collect(),
+                );
+            }
+            let mut view = base.clone();
+            view.self_node = Some(node);
+            for labels in names {
+                for qtype in [1, 28, 65] {
+                    let buf = build_query(0x501, labels, qtype, 1);
+                    assert_eq!(
+                        summary(&view, &buf),
+                        summary(&base, &buf),
+                        "{caps:?} {labels:?} {qtype}"
+                    );
+                }
+            }
+            let buf = build_query(0x502, &["example", "com"], 1, 1);
+            assert_eq!(
+                summary(&view, &buf).1,
+                vec!["192.0.2.53:53".parse::<SocketAddr>().unwrap()],
+                "forwarded to the tailnet's resolver"
+            );
+        }
+    }
+
     /// An off-path injector must not be able to buy a TCP connection to a resolver with a datagram
     /// it forged. A `TC`-marked datagram from the wrong source, or one that does not echo the
     /// question we asked, is relayed to [`forward_walk`] exactly as before — which discards it — and
