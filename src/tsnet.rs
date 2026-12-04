@@ -1382,8 +1382,10 @@ fn status_json(s: &Status) -> Vec<u8> {
         "peers": s.peers.iter().map(status_node_json).collect::<Vec<_>>(),
         "active_exit_node": s.active_exit_node.as_ref().map(|id| id.0.clone()),
         "magic_dns_suffix": s.magic_dns_suffix,
-        // Go `ipnstate.Status.CurrentTailnet`: `null` before the first netmap; `stable_id` is
-        // `null` when control sent no `StableTailnetID` (Go's empty string).
+        // Go `ipnstate.Status.CurrentTailnet`: `null` for a snapshot without a self node;
+        // `stable_id` is `null` when control sent no `StableTailnetID` (Go's empty string). The
+        // live `/status` never returns the first case: `Runtime::status` waits for the first self
+        // node.
         "current_tailnet": s.current_tailnet.as_ref().map(|t| serde_json::json!({
             "stable_id": t.stable_id.as_ref().map(|id| id.0.clone()),
         })),
@@ -2775,7 +2777,7 @@ mod tests {
 
     /// LocalAPI `/status` carries Go's `CurrentTailnet.StableID` (capability version 148) as
     /// `current_tailnet.stable_id`: the id when control sent one, `null` when it sent none, and
-    /// `current_tailnet` itself `null` before the first netmap.
+    /// `current_tailnet` itself `null` for a snapshot without a self node.
     #[test]
     fn status_json_carries_the_current_tailnet_stable_id() {
         use crate::{StableTailnetId, TailnetStatus};
