@@ -479,19 +479,10 @@ fn map_stream_inner(
     )
 }
 
-/// `map_response` as the wire trace shows it: the `StableTailnetID` of every `Peers`/`PeersChanged`
-/// node cleared (the self node's is kept), and the self node's log-upload bearer token removed
+/// `map_response` as the wire trace shows it: the self node's log-upload bearer token removed
 /// ([`without_log_upload_auth`]).
 fn for_trace<'a>(map_response: &MapResponse<'a>) -> MapResponse<'a> {
     let mut sanitized = map_response.clone();
-    for peer in sanitized
-        .peers
-        .iter_mut()
-        .chain(sanitized.peers_changed.iter_mut())
-        .flatten()
-    {
-        peer.stable_tailnet_id = Default::default();
-    }
     if let Some(node) = sanitized.node.as_mut() {
         without_log_upload_auth(node);
     }
@@ -530,11 +521,8 @@ pub(crate) fn state_update_from_frame(decoded: &[u8]) -> Option<StateUpdate> {
         })
         .ok()?;
 
-    // The wire trace is taken before `Node::from_peer` drops a peer's `StableTailnetID` and
-    // `Node::from_self` drops the self node's log-upload bearer token below, so trace a copy that
-    // drops both: control sends that id on the self node only, so a peer that carries one must not
-    // get it into the logs either, and the token is a secret (Go removes it before the netmap is
-    // installed, logged or dumped).
+    // The wire trace is taken before `Node::from_self` drops the self node's log-upload bearer
+    // token below, so trace a copy without it: the token is a secret.
     if tracing::enabled!(tracing::Level::TRACE) {
         tracing::trace!(map_response = ?for_trace(&map_response));
     }
@@ -571,7 +559,7 @@ pub(crate) fn state_update_from_frame(decoded: &[u8]) -> Option<StateUpdate> {
     let peer_update = if nonempty(&map_response.peers) {
         let full_map = map_response.peers.unwrap_or_default();
         Some(PeerUpdate::Full(
-            full_map.iter().map(crate::Node::from_peer).collect(),
+            full_map.iter().map(crate::Node::from).collect(),
         ))
     } else if nonempty(&map_response.peers_removed) || nonempty(&map_response.peers_changed) {
         Some(PeerUpdate::Delta {
@@ -580,7 +568,7 @@ pub(crate) fn state_update_from_frame(decoded: &[u8]) -> Option<StateUpdate> {
                 .peers_changed
                 .unwrap_or_default()
                 .iter()
-                .map(crate::Node::from_peer)
+                .map(crate::Node::from)
                 .collect(),
         })
     } else {
@@ -1189,10 +1177,12 @@ mod tests {
     }
 
     /// Control sends `StableTailnetID` on the self node only (Go `tailcfg.Node`: "it is empty for
-    /// peers"). A peer that carries one anyway, in a full `Peers` set or in `PeersChanged`, does
-    /// not keep it, and it does not become the self node's.
+    /// peers"). A peer that carries one anyway, in a full `Peers` set or in `PeersChanged`, keeps
+    /// it, as Go stores peer nodes as received (`control/controlclient/map.go`) and returns them
+    /// whole from WhoIs. It does not become the self node's.
     #[test]
-    fn peer_stable_tailnet_id_is_dropped() {
+    fn peer_stable_tailnet_id_is_kept_as_sent() {
+        let other = Some(crate::StableTailnetId("tailnet-other".to_string()));
         let full = state_update_from_frame(
             br#"{
                 "Node": {"ID": 1, "StableID": "nself"},
@@ -1204,7 +1194,7 @@ mod tests {
         match full.peer_update {
             Some(PeerUpdate::Full(peers)) => {
                 assert_eq!(peers.len(), 1);
-                assert_eq!(peers[0].stable_tailnet_id, None);
+                assert_eq!(peers[0].stable_tailnet_id, other);
             }
             other => panic!("expected a full peer set, got {other:?}"),
         }
@@ -1217,34 +1207,10 @@ mod tests {
         match delta.peer_update {
             Some(PeerUpdate::Delta { upsert, .. }) => {
                 assert_eq!(upsert.len(), 1);
-                assert_eq!(upsert[0].stable_tailnet_id, None);
+                assert_eq!(upsert[0].stable_tailnet_id, other);
             }
             other => panic!("expected a delta, got {other:?}"),
         }
-    }
-
-    /// The wire trace of a frame does not contain a peer's `StableTailnetID`, from `Peers` or
-    /// `PeersChanged`, while it still shows the self node's (so the trace did fire).
-    #[test]
-    #[tracing_test::traced_test]
-    fn wire_trace_omits_peer_stable_tailnet_ids() {
-        for body in [
-            r#"{
-                "Node": {"ID": 1, "StableID": "nself", "StableTailnetID": "tailnet-self-sentinel"},
-                "Peers": [{"ID": 2, "StableID": "npeer", "StableTailnetID": "tailnet-peer-sentinel"}]
-            }"#,
-            r#"{
-                "Node": {"ID": 1, "StableID": "nself", "StableTailnetID": "tailnet-self-sentinel"},
-                "PeersChanged": [{"ID": 2, "StableID": "npeer", "StableTailnetID": "tailnet-peer-sentinel"}]
-            }"#,
-        ] {
-            state_update_from_frame(body.as_bytes()).expect("a decodable frame");
-        }
-        assert!(
-            logs_contain("tailnet-self-sentinel"),
-            "the wire trace fired"
-        );
-        assert!(!logs_contain("tailnet-peer-sentinel"));
     }
 
     /// The log-upload bearer token of `log_upload_auth_frame`.

@@ -345,10 +345,9 @@ pub struct Node {
     /// The tailnet this node is a member of (Go `tailcfg.Node.StableTailnetID`, capability version
     /// 148). `None` when control sent none (Go's empty string).
     ///
-    /// Control only sends it on the self node (`MapResponse.Node`). A peer's is never kept: the
-    /// map-poll decode builds every node in `Peers` and `PeersChanged` with [`Node::from_peer`],
-    /// which drops it, so it cannot reach a peer's status entry, WhoIs or the netmap watch. Read
-    /// it from the self node.
+    /// Control only sends it on the self node (`MapResponse.Node`; Go `tailcfg.go`: "it is empty
+    /// for peers"), and the tailnet is read from there (`Status::current_tailnet`). A peer node
+    /// keeps whatever control sent, as Go stores peers as received.
     pub stable_tailnet_id: Option<StableTailnetId>,
 }
 
@@ -1100,19 +1099,6 @@ impl TailnetAddress {
 }
 
 impl Node {
-    /// Build a **peer** [`Node`] from its wire form: as [`From`], but without
-    /// [`stable_tailnet_id`](Node::stable_tailnet_id), which control only sends on the self node
-    /// (Go `tailcfg.go`: "it is empty for peers"; `peerChangeDiff` ignores it for the same
-    /// reason). A peer that carries one anyway does not get it into this node's view of the peer.
-    pub fn from_peer(value: &ts_control_serde::Node<'_>) -> Self {
-        Self {
-            stable_tailnet_id: None,
-            ..Self::from(value)
-        }
-    }
-}
-
-impl Node {
     /// Build the **self** [`Node`] from its wire form (`MapResponse.Node`): as [`From`], but without
     /// [`NODE_ATTR_LOG_UPLOAD_AUTH`], whose value is a bearer token for log uploads.
     ///
@@ -1130,8 +1116,8 @@ impl Node {
 }
 
 impl From<&ts_control_serde::Node<'_>> for Node {
-    /// Converts a wire node with every capability it carries. The map-poll decode uses
-    /// [`Node::from_self`] for the self node and [`Node::from_peer`] for peers instead.
+    /// Converts a wire node with every capability it carries. The map-poll decode uses it for
+    /// peers, and [`Node::from_self`] for the self node.
     fn from(value: &ts_control_serde::Node) -> Self {
         let fqdn_without_trailing_dot = value.name.strip_suffix('.').unwrap_or(&value.name);
 
@@ -1958,24 +1944,18 @@ pub(crate) mod tests {
         }
     }
 
-    /// `StableTailnetID` (capability version 148) on the self node's wire form reaches the domain
-    /// node; [`Node::from_peer`] drops it, as control only sends it on the self node.
+    /// `StableTailnetID` (capability version 148) on a wire node reaches the domain node.
     #[test]
-    fn from_wire_node_carries_stable_tailnet_id_and_from_peer_drops_it() {
+    fn from_wire_node_carries_stable_tailnet_id() {
         let wire: ts_control_serde::Node =
             serde_json::from_str(r#"{"ID": 1, "StableTailnetID": "tailnet-abcd"}"#).unwrap();
         assert_eq!(
             Node::from(&wire).stable_tailnet_id,
             Some(StableTailnetId("tailnet-abcd".to_string()))
         );
-        assert_eq!(Node::from_peer(&wire).stable_tailnet_id, None);
 
         let without: ts_control_serde::Node = serde_json::from_str(r#"{"ID": 1}"#).unwrap();
         assert_eq!(Node::from(&without).stable_tailnet_id, None);
-        // `from_peer` changes nothing else.
-        let mut peer = Node::from_peer(&wire);
-        peer.stable_tailnet_id = Node::from(&wire).stable_tailnet_id;
-        assert_eq!(peer, Node::from(&wire));
     }
 
     /// Go `ipn/ipnlocal/logauth_test.go:TestLogUploadAuthNotPublished`'s installed-node checks,

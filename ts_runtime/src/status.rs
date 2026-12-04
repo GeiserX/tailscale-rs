@@ -98,8 +98,7 @@ pub struct TailnetStatus {
 impl TailnetStatus {
     /// The tailnet status for a netmap whose self node is `self_node` (Go
     /// `NetworkMap.StableTailnetID`): `None` without a self node, otherwise the self node's
-    /// tailnet id. Only the self node is read; a peer's id is never kept (see
-    /// [`Node::from_peer`]).
+    /// tailnet id. Only the self node is read, as in Go.
     pub fn from_self_node(self_node: Option<&Node>) -> Option<Self> {
         self_node.map(|node| Self {
             stable_id: node.stable_tailnet_id.clone(),
@@ -544,7 +543,7 @@ mod tests {
                     i + 2,
                 );
                 let wire: ts_control_serde::Node = serde_json::from_str(&json).unwrap();
-                StatusNode::from_node(&Node::from_peer(&wire))
+                StatusNode::from_node(&Node::from(&wire))
             })
             .collect();
 

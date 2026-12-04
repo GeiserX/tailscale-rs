@@ -890,7 +890,7 @@ pub(super) mod tests {
 
     fn peer_node(raw: &RawValue) -> crate::Node {
         let wire: ts_control_serde::Node = serde_json::from_str(raw.get()).unwrap();
-        crate::Node::from_peer(&wire)
+        crate::Node::from(&wire)
     }
 
     fn nodes(json: &[&str]) -> Vec<crate::Node> {
