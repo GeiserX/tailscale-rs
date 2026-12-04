@@ -47,7 +47,7 @@ use chrono::{DateTime, Utc};
 use ts_control_serde::NodeId;
 
 use super::{
-    netmap_aggregate::{FoldOutcome, NetmapAggregate},
+    netmap_aggregate::{FoldOutcome, NetmapAggregate, NetmapAggregateError},
     netmap_cache::{NetmapCache, netmap_caching_enabled},
 };
 
@@ -224,7 +224,7 @@ impl NetmapCacheWriter {
     ///
     /// A frame the aggregate refuses still gets an acknowledgement: once it is installed, the
     /// cache is discarded, because nothing can say what that frame changed, and nothing is written
-    /// until the next map session starts the netmap afresh.
+    /// until a later map poll opens a session and starts the netmap afresh.
     ///
     /// The control client's map poll calls this for every frame it decodes, and puts the result on
     /// [`StateUpdate::netmap_cache`](super::StateUpdate::netmap_cache).
@@ -233,7 +233,13 @@ impl NetmapCacheWriter {
         let (new_session, grants) = match st.aggregate.apply(frame, now) {
             Ok(FoldOutcome::KeepAlive) => return None,
             Ok(outcome) => {
-                let new_session = outcome == FoldOutcome::NewSession;
+                // Only a session a poll opens restores writing. After a refused frame the aggregate
+                // can still restart from a frame that is not a whole netmap: a later frame of a poll
+                // that refused one for want of a self node, or the first frame of a poll that
+                // resumes a session the aggregate never held (a refused frame carried its handle).
+                // Writes stay held until a poll that control does not resume opens a session.
+                let new_session =
+                    outcome == FoldOutcome::NewSession && st.aggregate.opened_a_session();
                 if new_session {
                     st.in_step = true;
                 }
@@ -241,11 +247,16 @@ impl NetmapCacheWriter {
             }
             Err(e) => {
                 st.in_step = false;
-                tracing::warn!(
-                    error = %e,
-                    "netmap cache: could not fold a map-poll frame; discarding the cache once it is \
-                     installed, and not writing it until the next map session"
-                );
+                if e == NetmapAggregateError::PollEnded {
+                    // Already reported for the frame that ended the poll.
+                    tracing::debug!("netmap cache: skipping the rest of a refused map poll");
+                } else {
+                    tracing::warn!(
+                        error = %e,
+                        "netmap cache: could not fold a map-poll frame; discarding the cache once \
+                         it is installed, and not writing it until a later map poll opens a session"
+                    );
+                }
                 (false, false)
             }
         };
@@ -1010,6 +1021,88 @@ mod tests {
             cache.load_state_update().await.is_some(),
             "the next session writes"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Review 67: after an installed refusal, nothing that is not a new session's netmap is
+    /// written: not the rest of that map poll, not a poll that resumes the session, and not a poll
+    /// that resumes a session whose handle only the refused frame carried, which the aggregate
+    /// restarts from a self-only update. Writing that would cache a netmap without the peers, DERP
+    /// map or DNS the runtime still runs, so nothing is written until a later poll opens a session.
+    #[tokio::test]
+    async fn a_self_only_update_after_a_refused_frame_writes_nothing() {
+        let dir = scratch_dir("refused-self-only");
+        let cache = NetmapCache::new(&dir);
+        let writer = NetmapCacheWriter::new(cache.clone());
+        writer.begin_stream("");
+        install(&writer, &cache_test_netmap(GRANT, None)).await;
+        assert!(cache.path().exists());
+
+        install(
+            &writer,
+            r#"{"Node": {"ID": 1, "User": 1}, "node": {"\ud800": null}}"#,
+        )
+        .await;
+        assert!(
+            !cache.path().exists(),
+            "the installed refusal drops the cache"
+        );
+
+        install(
+            &writer,
+            &format!(r#"{{"Node": {{"ID": 1, "User": 1, "CapMap": {GRANT}}}}}"#),
+        )
+        .await;
+        assert!(
+            !cache.path().exists(),
+            "a self-only update after the refusal writes nothing"
+        );
+        install(
+            &writer,
+            r#"{"PeersChanged": [{"ID": 4, "StableID": "peer-4"}]}"#,
+        )
+        .await;
+        assert!(!cache.path().exists(), "nor does a later delta");
+
+        // A reconnect that resumes the session a refused first frame opened: the aggregate never
+        // held it, so it restarts from the self node, and still writes nothing.
+        for (keep_alive_first, handle) in [(false, "sess-9"), (true, "sess-10")] {
+            writer.begin_stream("");
+            install(
+                &writer,
+                &format!(r#"{{"MapSessionHandle": "{handle}", "Node": {{"ID": 1, "User": 1}}, "node": {{"\ud800": null}}}}"#),
+            )
+            .await;
+            writer.begin_stream(handle);
+            if keep_alive_first {
+                install(
+                    &writer,
+                    &format!(r#"{{"MapSessionHandle": "{handle}", "KeepAlive": true}}"#),
+                )
+                .await;
+            }
+            install(
+                &writer,
+                &format!(
+                    r#"{{"MapSessionHandle": "{handle}", "Node": {{"ID": 1, "User": 1, "CapMap": {GRANT}}}}}"#
+                ),
+            )
+            .await;
+            writer.on_home_derp_update(0, 3).await;
+            assert!(
+                !cache.path().exists(),
+                "a resumed session after a refused first frame writes nothing \
+                 (keep-alive first: {keep_alive_first})"
+            );
+        }
+
+        writer.begin_stream("");
+        install(&writer, &cache_test_netmap(GRANT, None)).await;
+        let cached = cache
+            .load_state_update()
+            .await
+            .expect("the next session writes");
+        assert!(cached.derp.is_some(), "the whole netmap is written");
         std::fs::remove_dir_all(&dir).ok();
     }
 

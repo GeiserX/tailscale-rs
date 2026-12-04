@@ -2986,7 +2986,14 @@ pub(crate) mod tka_tests {
 
         cache.store_tka_chain(b"chain").await;
         install(br#"{"Node": {"ID": 9, "StableID": "self", "CapMap": {}}}"#).await;
-        eventually("the withdrawal", &|c| c.is_none()).await;
+        // Wait for both files: a load returns nothing once the netmap is gone, but the discard
+        // removes the chain beside it after that.
+        for _ in 0..2000 {
+            if !cache.path().exists() && !cache.tka_chain_path().exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
         assert!(
             !cache.path().exists(),
             "a self-only withdrawal discards the netmap"
