@@ -548,8 +548,13 @@ impl NetmapAggregate {
 
     /// Go's named packet filters (`map.go:447-479`): `PacketFilter` is the filter named `base`,
     /// and `PacketFilters` patches the set, `"*": null` clearing it first.
+    ///
+    /// A frame with no `PacketFilter` and an empty `PacketFilters` changes nothing, as the live
+    /// decoder reads it (`packet_filter` in `map_stream.rs`): left in, it would start an empty
+    /// set that [`to_frame`](Self::to_frame) emits as an explicit clear.
     fn fold_packet_filters(&mut self, raw: &RawFrame<'_>) {
-        if raw.packet_filter.is_none() && raw.packet_filters.is_none() {
+        if raw.packet_filter.is_none() && raw.packet_filters.as_ref().is_none_or(BTreeMap::is_empty)
+        {
             return;
         }
         let filters = self.packet_filters.get_or_insert_with(BTreeMap::new);
@@ -1777,6 +1782,27 @@ pub(super) mod tests {
             Ok(FoldOutcome::NewSession)
         );
         assert_eq!(aggregate.apply(delta, t0()), Ok(FoldOutcome::Update));
+    }
+
+    /// A frame with no `PacketFilter` and an empty `PacketFilters` changes no filter, as the live
+    /// decoder reads it, so the emitted frame carries no filter either. An explicit `"*": null`
+    /// still clears.
+    #[test]
+    fn an_empty_packet_filters_object_changes_nothing() {
+        let mut aggregate = aggregate(&[SELF]);
+        aggregate.apply(br#"{"PacketFilters": {}}"#, t0()).unwrap();
+        let emitted = frame_of(&aggregate);
+        assert!(!members(&emitted).contains(&"PacketFilters".to_string()));
+        assert!(!members(&emitted).contains(&"PacketFilter".to_string()));
+
+        aggregate
+            .apply(br#"{"PacketFilters": {"*": null}}"#, t0())
+            .unwrap();
+        let emitted = String::from_utf8(frame_of(&aggregate)).unwrap();
+        assert!(
+            emitted.contains(r#""PacketFilters":{"*":null}"#),
+            "{emitted}"
+        );
     }
 
     // ---------------------------------------------------------------------------------------------
