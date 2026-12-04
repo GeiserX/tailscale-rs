@@ -980,6 +980,74 @@ pub(super) mod tests {
         assert!(got.ping.is_none());
     }
 
+    /// The text of the member at `path` inside the JSON object `raw`.
+    fn member_text(raw: &RawValue, path: &[&str]) -> String {
+        let mut current = raw.to_owned();
+        for name in path {
+            let next = {
+                let object = raw_object(&current).unwrap().expect("an object");
+                member(&object, name)
+                    .unwrap_or_else(|| panic!("no member {name}"))
+                    .to_owned()
+            };
+            current = next;
+        }
+        current.get().to_string()
+    }
+
+    /// The aggregate keeps control's bytes, as its `RawValue` fields promise: an unknown self-node
+    /// member and a capability payload, with unusual whitespace, escapes and numbers no `f64`
+    /// holds, come back with their exact text through `apply`, `to_frame` and `from_frame`. So do
+    /// an unpatched peer's members, and the untouched members of a patched one. A fold that
+    /// re-encodes through `serde_json::Value` fails this.
+    #[test]
+    fn control_bytes_are_kept_exactly() {
+        const FUTURE: &str =
+            r#"{ "a" :  "xA\"y\n" ,"n":0.1000000000000000000000000001 , "e": 1E+2 }"#;
+        const CAP: &str = r#"[ {"v" : 1.0000000000000000000001,"w":"\/"} ]"#;
+        let opening = format!(
+            r#"{{"Node": {{"ID": 1, "Name": "self.example.com.", "Future":  {FUTURE},
+                    "CapMap": {{"example.com/cap": {CAP}}}}},
+                "Peers": [{{"ID": 2, "Name": "a", "Future": {FUTURE}}},
+                          {{"ID": 3, "Name": "b", "Future": {FUTURE}}}]}}"#
+        );
+        let patch = r#"{"PeersChangedPatch": [{"NodeID": 3, "DERPRegion": 9}]}"#;
+        let aggregate = aggregate(&[&opening, patch]);
+
+        let check = |aggregate: &NetmapAggregate, when: &str| {
+            let node = &aggregate.node.as_ref().expect("a self node").raw;
+            assert_eq!(member_text(node, &["Future"]), FUTURE, "self node, {when}");
+            assert_eq!(
+                member_text(node, &["CapMap", "example.com/cap"]),
+                CAP,
+                "self capability, {when}"
+            );
+            for id in [2, 3] {
+                let peer = &aggregate.peers[&id].raw;
+                assert_eq!(member_text(peer, &["Future"]), FUTURE, "peer {id}, {when}");
+            }
+            let patched = &aggregate.peers[&3].raw;
+            assert_eq!(
+                member_text(patched, &["HomeDERP"]),
+                "9",
+                "the patch, {when}"
+            );
+        };
+        check(&aggregate, "after apply");
+
+        // The emitted frame carries the same text, and so does an aggregate loaded from it.
+        let frame = frame_of(&aggregate);
+        let emitted = RawValue::from_string(String::from_utf8(frame.clone()).unwrap()).unwrap();
+        assert_eq!(member_text(&emitted, &["Node", "Future"]), FUTURE);
+        assert_eq!(
+            member_text(&emitted, &["Node", "CapMap", "example.com/cap"]),
+            CAP
+        );
+        let loaded = NetmapAggregate::from_frame(&frame, t0()).expect("loads");
+        check(&loaded, "after from_frame");
+        assert_eq!(frame_of(&loaded), frame);
+    }
+
     /// Go `TestRoundTrip/Twice`: folding the same netmap twice changes nothing.
     #[test]
     fn round_trip_twice_matches_go() {
@@ -1652,8 +1720,8 @@ pub(super) mod tests {
     }
 
     /// Go `TestUpdatePeersStateFromResponse`, every case; the resulting peers are compared as the
-    /// runtime decodes them. Go's `updateStats` counters have no counterpart here. Go's `1.2.3.4`
-    /// endpoints are `192.0.2.4` here.
+    /// runtime decodes them. Go's `updateStats` counters have no counterpart here. Go's example
+    /// endpoint is `192.0.2.4` here.
     #[test]
     fn update_peers_state_from_response_matches_go() {
         let at = |secs: i64| DateTime::from_timestamp(secs, 0).unwrap();
@@ -1856,7 +1924,7 @@ pub(super) mod tests {
     /// named-filter sequence, compared by content and in Go's sorted-by-name order.
     #[test]
     fn netmap_for_response_matches_go() {
-        // implicit_packetfilter (Go's `10.2.3.4` is `192.0.2.4` here)
+        // implicit_packetfilter (Go's example destination is `192.0.2.4` here)
         let rule = r#"[{"SrcIPs": ["*"], "DstPorts": [{"IP": "192.0.2.4", "Ports": {"First": 22, "Last": 22}}]}]"#;
         let nm1 = frame_of(&aggregate(&[&format!(
             r#"{{"Node": {{"ID": 1}}, "PacketFilter": {rule}}}"#
@@ -1920,7 +1988,7 @@ pub(super) mod tests {
         assert_eq!(value(&nm1, "Node"), serde_json::json!({"Name": "foo"}));
         assert_eq!(value(&nm2, "Node"), value(&nm1, "Node"), "implicit_node");
 
-        // named_packetfilter (Go's `10.0.0.1`/`10.0.0.2` are `192.0.2.1`/`192.0.2.2` here)
+        // named_packetfilter (Go's two example sources are `192.0.2.1`/`192.0.2.2` here)
         let pf = |src: &str| {
             format!(
                 r#"[{{"SrcIPs": ["{src}"], "DstPorts": [{{"IP": "192.0.2.4", "Ports": {{"First": 22, "Last": 22}}}}]}}]"#
@@ -2001,9 +2069,9 @@ pub(super) mod tests {
             .collect()
     }
 
-    /// Go `TestDeltaDERPMap`, every case and step (Go's `169.254.169.254` is `192.0.2.10` here),
-    /// plus the two rules it has no case for: `omitDefaultRegions` is inherited with the regions,
-    /// and a `null` region is dropped.
+    /// Go `TestDeltaDERPMap`, every case and step (Go's example DERP node address is `192.0.2.10`
+    /// here), plus the two rules it has no case for: `omitDefaultRegions` is inherited with the
+    /// regions, and a `null` region is dropped.
     #[test]
     fn delta_derp_map_matches_go() {
         let region = |ipv4: &str| {
