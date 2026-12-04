@@ -171,6 +171,14 @@ impl ReplayWindow {
         self.blocks[block_idx] & bit_mask == 0
     }
 
+    /// [`check`](Self::check), plus wireguard-go `ValidateCounter`'s first test: a counter at or
+    /// above `limit` (the caller passes `RejectAfterMessages`) is rejected before the window is
+    /// consulted. A keypair can never legitimately send at or past that count, so a frame carrying
+    /// one is refused even when it authenticates.
+    pub fn check_below(&self, counter: u64, limit: u64) -> bool {
+        counter < limit && self.check(counter)
+    }
+
     /// Update the replay window to mark the given counter as seen and accepted
     ///
     /// # Panics
@@ -232,6 +240,7 @@ mod tests {
     use std::{cmp::max, collections::HashSet};
 
     use super::*;
+    use crate::session::REJECT_AFTER_MESSAGES;
 
     #[test]
     fn just_advance() {
@@ -308,29 +317,37 @@ mod tests {
         );
     }
 
-    /// Authoritative parity oracle: a direct port of wireguard-go `replay/replay_test.go`
-    /// `TestReplay`. `check_and_set` has the same accept-and-advance semantics as Go's
-    /// `ValidateCounter`, minus the separate `counter >= limit` (`RejectAfterMessages`) guard, which
-    /// in this crate lives on the nonce ceiling in `session.rs` — so we port the pure sliding-window
-    /// vectors (Go tests 1..=24 and the reset-and-bulk loops). The decisive ones are the
-    /// distance-exactly-`WINDOW_SIZE` cases (Go test 18, bulk 6's `T(0, true)` at head ==
-    /// `WINDOW_SIZE`): Go accepts them via its strict `last - counter > windowSize`. They fail under
-    /// a `WINDOW_SIZE - 1` boundary, so this test is what pins the boundary to Go's exact value.
+    /// Authoritative parity oracle: a case-for-case port of wireguard-go `replay/replay_test.go`
+    /// `TestReplay` — linear tests 1..=34 and bulk tests 1..=6. `t` is Go's
+    /// `ValidateCounter(n, RejectAfterMessages)`: [`ReplayWindow::check_below`] with the same limit
+    /// `session.rs` passes on receive, then [`ReplayWindow::set`]. The decisive window cases are the
+    /// distance-exactly-`WINDOW_SIZE` ones (Go test 18, bulk 6's `T(0, true)` at head ==
+    /// `WINDOW_SIZE`): Go accepts them via its strict `last - counter > windowSize`, and they fail
+    /// under a `WINDOW_SIZE - 1` boundary. Tests 25..=34 pin the `counter >= limit` rejection.
     #[test]
     fn replay_matches_wireguard_go_vectors() {
         fn t(window: &mut ReplayWindow, n: u64, expected: bool) {
+            let accept = window.check_below(n, REJECT_AFTER_MESSAGES);
+            if accept {
+                window.set(n);
+            }
             assert_eq!(
-                window.check_and_set(n),
-                expected,
-                "ValidateCounter({n}) should be {expected}"
+                accept, expected,
+                "ValidateCounter({n}, RejectAfterMessages) should be {expected}"
             );
         }
+
+        // Go's test file defines its own `RejectAfterMessages = 1<<64 - 1<<13 - 1`, the same value
+        // as `device/constants.go` and as ours.
+        assert_eq!(
+            u128::from(REJECT_AFTER_MESSAGES),
+            (1u128 << 64) - (1 << 13) - 1
+        );
 
         // T_LIM = windowSize + 1 in Go's test.
         let t_lim = ReplayWindow::WINDOW_SIZE + 1;
 
-        // Linear sequence (Go tests 1..=24); 25..=34 exercise the RejectAfterMessages limit, which
-        // is enforced outside the window in this crate, so they are intentionally not ported here.
+        // Linear sequence (Go tests 1..=34).
         let mut w = ReplayWindow::default();
         t(&mut w, 0, true); // 1
         t(&mut w, 1, true); // 2
@@ -356,6 +373,17 @@ mod tests {
         t(&mut w, t_lim * 4 - (t_lim - 2), true); // 22 — distance == WINDOW_SIZE - 1, accepted
         t(&mut w, t_lim * 4 + 1 - t_lim, false); // 23 — replay of test 18's counter
         t(&mut w, 0, false); // 24 — far too old
+        const L: u64 = REJECT_AFTER_MESSAGES;
+        t(&mut w, L, false); // 25 — at the limit
+        t(&mut w, L - 1, true); // 26
+        t(&mut w, L, false); // 27
+        t(&mut w, L - 1, false); // 28 — replay
+        t(&mut w, L - 2, true); // 29
+        t(&mut w, L + 1, false); // 30 — past the limit
+        t(&mut w, L + 2, false); // 31
+        t(&mut w, L - 2, false); // 32 — replay
+        t(&mut w, L - 3, true); // 33
+        t(&mut w, 0, false); // 34
 
         let ws = ReplayWindow::WINDOW_SIZE;
 
@@ -367,12 +395,28 @@ mod tests {
         t(&mut w, 0, true);
         t(&mut w, 0, false);
 
+        // Bulk 2: fill 2..=windowSize+1 ascending, then 1 sits exactly WINDOW_SIZE behind the head
+        // and is accepted, and 0 is one past it.
+        let mut w = ReplayWindow::default();
+        for i in 2..=(ws + 1) {
+            t(&mut w, i, true);
+        }
+        t(&mut w, 1, true);
+        t(&mut w, 0, false);
+
         // Bulk 3: fill windowSize+1 down to 1 — the all-descending case that walks the window to its
         // full depth; the final `T(1, true)` sits exactly WINDOW_SIZE behind the head (t_lim).
         let mut w = ReplayWindow::default();
         for i in (1..=(ws + 1)).rev() {
             t(&mut w, i, true);
         }
+
+        // Bulk 4: windowSize+2 down to 2, then 0 is WINDOW_SIZE + 2 behind the head: too old.
+        let mut w = ReplayWindow::default();
+        for i in (2..=(ws + 2)).rev() {
+            t(&mut w, i, true);
+        }
+        t(&mut w, 0, false);
 
         // Bulk 5: windowSize..=1 descending, then advance one past the window, then 0 is too old.
         let mut w = ReplayWindow::default();

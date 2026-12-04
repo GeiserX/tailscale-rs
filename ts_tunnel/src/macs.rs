@@ -485,6 +485,60 @@ mod tests {
         );
     }
 
+    /// Port of wireguard-go `TestCookieMAC1`, with Go's message lengths plus the hybrid ones
+    /// (1348 and 1196 bytes). The bytes Go uses are arbitrary, so these are a fixed pattern.
+    #[test]
+    fn cookie_mac1_mac2_round_trip_matches_go() {
+        let responder = NodeKeyPair::new();
+        let mut sender = MACSender::new(&responder.public);
+        let receiver = MACReceiver::new(&responder.public);
+        let mut checker = CookieGenerator::new(&responder.public);
+        let now = Instant::now();
+        // Go binds to the source address and port; RFC 5737 here.
+        let src: &[u8] = &[192, 0, 2, 37, 10, 10];
+        let msg = |len: usize| -> Vec<u8> { (0..len).map(|i| (i * 37 + 11) as u8).collect() };
+
+        // check mac1: valid, and no mac2 before any cookie.
+        for len in [128, 64, 32, 1348, 1196] {
+            let mut m = msg(len);
+            sender.write_macs(&mut m);
+            assert!(receiver.verify_macs(&m), "mac1, {len} bytes");
+            assert!(
+                !checker.check_mac2(&m, src, now),
+                "mac2 before a cookie, {len} bytes"
+            );
+        }
+
+        // exchange cookie reply
+        let mut m = msg(128);
+        let mac1 = sender.write_macs(&mut m);
+        let reply = checker
+            .create_reply(&m, SessionId::from(1377), src, now)
+            .expect("cookie reply");
+        sender.receive_cookie(&reply, &mac1);
+
+        // check mac2
+        for len in [64, 256, 1348, 1196] {
+            let mut m = msg(len);
+            sender.write_macs(&mut m);
+            assert!(receiver.verify_macs(&m), "mac1, {len} bytes");
+            assert!(checker.check_mac2(&m, src, now), "mac2, {len} bytes");
+
+            m[5] ^= 0x20;
+            assert!(!receiver.verify_macs(&m), "mac1 after a flip, {len} bytes");
+            assert!(
+                !checker.check_mac2(&m, src, now),
+                "mac2 after a flip, {len} bytes"
+            );
+            m[5] ^= 0x20;
+
+            let src_bad1: &[u8] = &[192, 0, 2, 37, 40, 1];
+            assert!(!checker.check_mac2(&m, src_bad1, now), "other port");
+            let src_bad2: &[u8] = &[192, 0, 2, 38, 10, 10];
+            assert!(!checker.check_mac2(&m, src_bad2, now), "other address");
+        }
+    }
+
     #[test]
     fn verify_macs_rejects_bad_mac1_even_with_nonzero_mac2() {
         // A forged mac1 must stay rejected regardless of mac2 (ignoring mac2 must not weaken mac1).

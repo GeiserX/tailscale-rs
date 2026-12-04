@@ -18,6 +18,7 @@ set. These vectors are the guard against that silent wire-incompatibility. They 
 |---|---|---|---|
 | `control_noise_be_aead.json` | Control plane (TS2021) transport AEAD with the **big-endian** nonce counter | `golang.org/x/crypto/chacha20poly1305` v0.52.0 | The forked `ChaCha20Poly1305BigEndian` (the `to_le_bytes` → `to_be_bytes` edit in `ts_control_noise`) produces the identical ciphertext + Poly1305 tag for each `(key, counter, ad, pt)`. |
 | `wireguard_handshake_transport.json` | WireGuard data-plane (`Noise_IKpsk2`) transport-nonce AEAD + a full handshake transcript with fixed ephemerals | `golang.org/x/crypto` v0.52.0 (`chacha20poly1305`, `blake2s`, `curve25519`) | The `ts_tunnel` transport cipher matches the little-endian-nonce KAT ciphertexts, and the real `HandshakeState` mix sequence driven with the recorded ephemerals/statics/psk derives the same send/recv transport keys (an independent Go reimplementation of wireguard-go's construction agrees byte-for-byte). |
+| `wireguard_hybrid_handshake.json` | Tailscale's hybrid post-quantum WireGuard handshake (`Noise_IKhfs+psk2_25519+MLKEM768`): 1348/1196-byte messages, retry bit, split keys, transport frames | `github.com/tailscale/wireguard-go` `a8c4fbf` (its own `device` package), Go 1.27.2 `crypto/mlkem` | The `ts_tunnel` initiator and responder, fed the recorded ephemerals, reproduce Go's initiation and response byte for byte (MACs included), consume Go's messages to the same split keys, and open Go's transport frames. |
 | `ed25519_zip215_go_verdicts.json` | The two Ed25519 verifiers TKA dispatches between, over the 12 `ed25519-speccheck` vectors | Go `crypto/ed25519` (standard) + `github.com/hdevalence/ed25519consensus` v0.2.0 (ZIP-215) | `ed25519-dalek` reproduces the `std_accept` column and `ed25519-zebra` reproduces the `zip215_accept` column for all 12 indices — the discriminating accept/reject split TKA relies on. |
 | `tka_cbor_sighash_golden.json` | Tailnet Lock (TKA) `NodeKeySignature` CTAP2-CBOR encoding + SigHash | `tailscale.com/tka` v1.100.0 | `ts_tka`'s CTAP2-canonical CBOR encoder produces the identical `cbor_full_hex` bytes, and `BLAKE2s-256` over them yields the recorded `sig_hash_hex`, for the Direct / Credential / Rotation signature kinds. |
 
@@ -45,6 +46,16 @@ go run ./aead   > ../control_noise_be_aead.json
 go run ./zip215 > ../ed25519_zip215_go_verdicts.json
 go run ./tka    > ../tka_cbor_sighash_golden.json
 go run ./wg     > ../wireguard_handshake_transport.json
+```
+
+`wireguard_hybrid_handshake.json` is not a `go run` generator: `gen/wg_hybrid/gen.sh` copies
+`geiserx_vectors_test.go` into package `device` of wireguard-go `a8c4fbf` (fetched with
+`go mod download`, or `WG_GO_DIR=<checkout at a8c4fbf>`) and runs it there with Go 1.26 or later,
+so the bytes come from wireguard-go's own handshake code. `cryptotest.SetGlobalRandom` and a
+`synctest` clock make the output deterministic; a second run gives an identical file.
+
+```sh
+./wg_hybrid/gen.sh            # writes ../wireguard_hybrid_handshake.json
 ```
 
 > **These vectors are committed, not git-ignored.** After any Go-Tailscale rebase that could touch

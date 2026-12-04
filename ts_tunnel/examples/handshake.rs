@@ -47,6 +47,11 @@ pub struct Args {
     /// Our private key. Can be hex or base64.
     #[clap(long, value_parser = parse_key)]
     pub private_key: chacha20poly1305::Key,
+
+    /// Use Tailscale's hybrid post-quantum handshake (the peer must be configured for it too,
+    /// e.g. wireguard-go with `hybrid=true` over UAPI).
+    #[clap(long)]
+    pub hybrid: bool,
 }
 
 type BoxResult<T> = Result<T, Box<dyn core::error::Error + Send + Sync>>;
@@ -96,6 +101,7 @@ async fn main() -> BoxResult<()> {
                 key: peer_key,
                 psk: [0; 32].into(),
                 persistent_keepalive_interval: None,
+                hybrid: args.hybrid,
             }
         )
         .is_none()
@@ -107,7 +113,7 @@ async fn main() -> BoxResult<()> {
     let mut pinger = interval_at(Instant::now().into(), Duration::from_secs(10));
 
     loop {
-        let mut buf = [0u8; 1024];
+        let mut buf = [0u8; 2048];
 
         select! {
             _ = pinger.tick() => {

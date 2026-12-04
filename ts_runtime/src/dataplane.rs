@@ -699,6 +699,12 @@ fn apply_tunnel_peer(
             psk: [0u8; 32].into(),
             // Keep the peer's path warm; None is the embedder's opt-out.
             persistent_keepalive_interval,
+            // Classic for every peer. Go enables hybrid toward a peer when `peer.Cap >= 152`
+            // (tailscale `ipn/ipnlocal/node_backend.go`, `peerUsesHybridHandshakes`); we advertise
+            // 125, so every Go peer is classic toward us and drops a hybrid handshake from us.
+            // Porting that predicate needs our own advertised capability >= 152 as well, and must
+            // read an absent `Cap` as 0.
+            hybrid: false,
         },
     );
 }

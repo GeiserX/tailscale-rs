@@ -75,6 +75,17 @@ pub struct PeerConfig {
     /// [`PeerConfig::effective_persistent_keepalive`] instead, which normalizes zero/sub-minimum
     /// intervals so a misconfigured `Some(0)` can't turn into a keepalive send-flood.
     pub persistent_keepalive_interval: Option<Duration>,
+    /// Use Tailscale's hybrid post-quantum handshake (`Noise_IKhfs+psk2_25519+MLKEM768`, Tailscale
+    /// v1.106 / capability version 152) with this peer instead of classic WireGuard.
+    ///
+    /// Both peers must agree. There is no fallback between the two kinds: a handshake of the
+    /// other kind is dropped silently in either role, as in wireguard-go, so a mismatch is an
+    /// outage for that pair. A change applies from the next handshake; live sessions are kept.
+    ///
+    /// Go tailscaled enables it for a peer when `peer.Cap >= 152` and the peer lacks the
+    /// `disable-hybrid-handshakes` node capability. This crate advertises capability version 125,
+    /// so Go peers always configure it classic: leave this `false` for them.
+    pub hybrid: bool,
 }
 
 impl PeerConfig {
@@ -111,6 +122,7 @@ mod tests {
             key: NodePublicKey::from([0xABu8; 32]),
             psk: Psk::from([0u8; 32]),
             persistent_keepalive_interval: interval,
+            hybrid: false,
         }
     }
 

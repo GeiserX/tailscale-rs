@@ -15,7 +15,7 @@ use crate::{
     config::{PeerConfig, PeerId},
     handshake::{Handshake, ReceivedHandshake, SessionPair, initiate_handshake},
     macs::{CookieGenerator, MACReceiver, MACSender},
-    messages::{CookieReply, HandshakeResponse, Message, SessionId},
+    messages::{CookieReply, Initiation, Message, Response, SessionId, set_retry},
     session::{ReceiveSession, TransmitSession},
     time::{TAI64N, TAI64NClock},
 };
@@ -606,13 +606,14 @@ impl Peer {
     fn recv_handshake_response(
         &mut self,
         endpoint: &mut EndpointState,
-        packet: &HandshakeResponse,
+        packet: Response<'_>,
         out: &mut RecvResult,
     ) {
         let Some(session) = self.handshake.finish(
             packet,
             &self.config.psk,
             &endpoint.my_cookie,
+            self.config.hybrid,
             Instant::now(),
         ) else {
             tracing::error!("handshake failed to complete");
@@ -745,6 +746,17 @@ impl Peer {
         handshake: ReceivedHandshake,
         out: &mut RecvResult,
     ) {
+        // The initiation must be of the kind this peer is configured for. There is no fallback
+        // between kinds: drop it silently, before it can touch the replay state or allocate an
+        // id (wireguard-go `ConsumeMessageInitiation` checks this before the timestamp).
+        if handshake.is_hybrid() != self.config.hybrid {
+            tracing::debug!(
+                peer_id = ?self.id,
+                hybrid = self.config.hybrid,
+                "dropping handshake initiation of the other kind (hybrid vs classic)"
+            );
+            return;
+        }
         if let Some(timestamp) = self.last_seen_timestamp
             && handshake.timestamp <= timestamp
         {
@@ -941,7 +953,7 @@ impl Peer {
         }
         // TODO most of this logic might be better in the `handshake` module.
         let session_id = endpoint.ids.allocate_session(self.id);
-        let (handshake, packet) = initiate_handshake(
+        let (handshake, mut packet) = initiate_handshake(
             // `.clone()`: `initiate_handshake` takes the private key by value (it stores it in the
             // returned `SentHandshake`), and the key is no longer `Copy`. The endpoint keeps its
             // own long-lived copy in `endpoint.my_key.private`; this clones it for the new session.
@@ -949,9 +961,13 @@ impl Peer {
             self.config.key,
             session_id,
             endpoint.timestamps.now(),
+            self.config.hybrid,
         );
-
-        let mut packet = PacketMut::from(packet.as_bytes());
+        // Tailscale marks retried hybrid initiations so they can take a more reliable path
+        // (wireguard-go `SendHandshakeInitiation`). Classic ones stay standard WireGuard.
+        if is_retry && self.config.hybrid {
+            set_retry(packet.as_mut());
+        }
         let mac = self.cookie_sender.write_macs(packet.as_mut());
 
         tracing::debug!(peer_id = ?self.id, ?session_id, "enqueue handshake start");
@@ -1286,7 +1302,7 @@ impl Endpoint {
     fn send_cookie_reply(
         &mut self,
         from: PeerId,
-        init: &crate::messages::HandshakeInitiation,
+        init: Initiation<'_>,
         binding: &[u8],
         now: Instant,
         out: &mut RecvResult,
@@ -1294,7 +1310,7 @@ impl Endpoint {
         let Some(reply) =
             self.state
                 .cookies
-                .create_reply(init.as_bytes(), init.sender_id, binding, now)
+                .create_reply(init.as_bytes(), init.sender_id(), binding, now)
         else {
             tracing::warn!("could not build a cookie reply for a handshake initiation");
             return;
@@ -1594,8 +1610,6 @@ const MAX_TIMER_HANDSHAKES: u32 = 18;
 mod tests {
     use std::time::Duration as StdDuration;
 
-    use zerocopy::TryFromBytes;
-
     use super::*;
     use crate::{config::PeerConfig, session::ReceiveSession};
 
@@ -1841,6 +1855,7 @@ mod tests {
                     key: b_static.public,
                     psk: psk.clone(),
                     persistent_keepalive_interval: None,
+                    hybrid: false,
                 },
             )
             .is_none()
@@ -1853,6 +1868,7 @@ mod tests {
                     key: a_static.public,
                     psk: psk.clone(),
                     persistent_keepalive_interval: None,
+                    hybrid: false,
                 },
             )
             .is_none()
@@ -1978,6 +1994,7 @@ mod tests {
                 key: b_static.public,
                 psk: psk.clone(),
                 persistent_keepalive_interval: a_keepalive,
+                hybrid: false,
             },
         );
         b_ep.upsert_peer(
@@ -1986,6 +2003,7 @@ mod tests {
                 key: a_static.public,
                 psk: psk.clone(),
                 persistent_keepalive_interval: None,
+                hybrid: false,
             },
         );
 
@@ -2036,6 +2054,7 @@ mod tests {
                     key: c_key.public,
                     psk: psk.clone(),
                     persistent_keepalive_interval: Some(Duration::from_secs(25)),
+                    hybrid: false,
                 },
             )
             .unwrap();
@@ -2056,6 +2075,7 @@ mod tests {
                 key: a.state.my_key.public,
                 psk: psk.clone(),
                 persistent_keepalive_interval: None,
+                hybrid: false,
             },
         );
         assert!(
@@ -2071,6 +2091,7 @@ mod tests {
                 key: a.state.my_key.public,
                 psk,
                 persistent_keepalive_interval: None,
+                hybrid: false,
             },
         );
         // Also checks MAC1 is generated for C rather than the replaced peer B.
@@ -2087,6 +2108,7 @@ mod tests {
                 key,
                 psk: [7; 32].into(),
                 persistent_keepalive_interval: None,
+                hybrid: false,
             },
         );
         assert!(a.state.ids.sessions.is_empty());
@@ -2101,6 +2123,7 @@ mod tests {
                 key: a.state.my_key.public,
                 psk: [7; 32].into(),
                 persistent_keepalive_interval: None,
+                hybrid: false,
             },
         );
         complete_test_handshake(&mut b, &mut a, id);
@@ -2136,6 +2159,7 @@ mod tests {
                 key: b.state.my_key.public,
                 psk: [8; 32].into(),
                 persistent_keepalive_interval: Some(Duration::from_secs(25)),
+                hybrid: false,
             },
         );
         assert!(a.state.ids.sessions.is_empty());
@@ -2163,6 +2187,7 @@ mod tests {
                 key: b.state.my_key.public,
                 psk: a.peers[&id].config.psk.clone(),
                 persistent_keepalive_interval: Some(Duration::from_secs(25)),
+                hybrid: false,
             },
         );
         assert_eq!(a.state.ids.sessions, ids);
@@ -2184,6 +2209,7 @@ mod tests {
                 key,
                 psk: [0; 32].into(),
                 persistent_keepalive_interval: None,
+                hybrid: false,
             },
         );
         send_test_data(&mut ep, id, b"belongs to old identity");
@@ -2194,6 +2220,7 @@ mod tests {
                 key,
                 psk: [1; 32].into(),
                 persistent_keepalive_interval: None,
+                hybrid: false,
             },
         );
         assert!(matches!(&ep.peers[&id].session, SessionState::None(q) if q.0.is_empty()));
@@ -2211,6 +2238,7 @@ mod tests {
                 key: other,
                 psk: [0; 32].into(),
                 persistent_keepalive_interval: None,
+                hybrid: false,
             },
         );
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2220,6 +2248,7 @@ mod tests {
                     key: other,
                     psk: [0; 32].into(),
                     persistent_keepalive_interval: None,
+                    hybrid: false,
                 },
             );
         }));
@@ -2272,6 +2301,7 @@ mod tests {
                 key: b_static.public,
                 psk: psk.clone(),
                 persistent_keepalive_interval: None,
+                hybrid: false,
             },
         );
         b_ep.upsert_peer(
@@ -2280,6 +2310,7 @@ mod tests {
                 key: a_static.public,
                 psk: psk.clone(),
                 persistent_keepalive_interval: None,
+                hybrid: false,
             },
         );
 
@@ -2389,6 +2420,7 @@ mod tests {
                 key: peer_static.public,
                 psk: rand::random::<crate::config::Psk>(),
                 persistent_keepalive_interval: None,
+                hybrid: false,
             },
         );
         assert!(
@@ -2605,6 +2637,7 @@ mod tests {
                 key: NodeKeyPair::new().public,
                 psk: rand::random::<crate::config::Psk>(),
                 persistent_keepalive_interval: None,
+                hybrid: false,
             },
         );
 
@@ -2754,6 +2787,7 @@ mod tests {
                     key: remote_static.public,
                     psk: psk.clone(),
                     persistent_keepalive_interval: keepalive,
+                    hybrid: false,
                 },
             );
             remote.upsert_peer(
@@ -2762,6 +2796,7 @@ mod tests {
                     key: a_static.public,
                     psk: psk.clone(),
                     persistent_keepalive_interval: None,
+                    hybrid: false,
                 },
             );
 
@@ -2871,6 +2906,7 @@ mod tests {
                 key: peer_key,
                 psk: psk.clone(),
                 persistent_keepalive_interval: None,
+                hybrid: false,
             },
         );
         let now = Instant::now();
@@ -2892,6 +2928,7 @@ mod tests {
                 key: peer_key,
                 psk: psk.clone(),
                 persistent_keepalive_interval: Some(interval),
+                hybrid: false,
             },
         );
         assert!(
@@ -3008,6 +3045,7 @@ mod tests {
                 key: b_static.public,
                 psk: psk.clone(),
                 persistent_keepalive_interval: None,
+                hybrid: false,
             },
         );
         b_ep.upsert_peer(
@@ -3016,6 +3054,7 @@ mod tests {
                 key: a_static.public,
                 psk,
                 persistent_keepalive_interval: None,
+                hybrid: false,
             },
         );
         (a_ep, b_ep)
@@ -3213,6 +3252,7 @@ mod tests {
                 key: b_static.public,
                 psk: psk.clone(),
                 persistent_keepalive_interval: None,
+                hybrid: false,
             },
         );
         b_ep.upsert_peer(
@@ -3221,6 +3261,7 @@ mod tests {
                 key: a_static.public,
                 psk: psk.clone(),
                 persistent_keepalive_interval: None,
+                hybrid: false,
             },
         );
 
@@ -3345,9 +3386,13 @@ mod tests {
         timestamp: TAI64N,
         scheduler: &mut Scheduler<Event>,
     ) -> (Handshake, PacketMut) {
-        let (sent, init) =
-            initiate_handshake(from.private.clone(), to.public, session_id, timestamp);
-        let mut pkt = PacketMut::from(init.as_bytes());
+        let (sent, mut pkt) = initiate_handshake(
+            from.private.clone(),
+            to.public,
+            session_id,
+            timestamp,
+            false,
+        );
         // The initiation's mac1 must verify against the *recipient's* key (responder); the returned
         // mac1 is what an initiator keeps to authenticate a cookie reply.
         let mac1 = MACSender::new(&to.public).write_macs(pkt.as_mut());
@@ -3405,6 +3450,7 @@ mod tests {
                 key: c_static.public,
                 psk: psk.clone(),
                 persistent_keepalive_interval: None,
+                hybrid: false,
             },
         );
         assert_eq!(a_ep.session_id_count(), 0, "no ids before any handshake");
@@ -3467,13 +3513,11 @@ mod tests {
         // (c) A still converges on the SECOND handshake: C finishes A's reply, sends a confirming
         // transport packet under the new keys, and A confirms its (replacement) responder session
         // and delivers C's payload locally — the tunnel works after the displacement.
-        let response_ref = HandshakeResponse::try_ref_from_bytes(
-            resp_second.first().expect("a response packet").as_ref(),
-        )
-        .expect("valid handshake response");
+        let response_ref =
+            crate::handshake::tests::as_resp(resp_second.first().expect("a response packet"));
         let c_mac_recv = MACReceiver::new(&c_static.public);
         let c_session = c_second
-            .finish(response_ref, &psk, &c_mac_recv, Instant::now())
+            .finish(response_ref, &psk, &c_mac_recv, false, Instant::now())
             .expect("C finishes A's reply to the second initiation");
 
         let payload = b"c-confirms-after-displacement";
@@ -3533,6 +3577,7 @@ mod tests {
                 key: b_static.public,
                 psk: rand::random(),
                 persistent_keepalive_interval: None,
+                hybrid: false,
             },
         );
 
@@ -3654,6 +3699,7 @@ mod tests {
                 key: c_static.public,
                 psk: psk.clone(),
                 persistent_keepalive_interval: None,
+                hybrid: false,
             },
         );
 
@@ -3751,6 +3797,7 @@ mod tests {
                 key: b_static.public,
                 psk: psk.clone(),
                 persistent_keepalive_interval: None,
+                hybrid: false,
             },
         );
         b_ep.upsert_peer(
@@ -3759,6 +3806,7 @@ mod tests {
                 key: a_static.public,
                 psk: psk.clone(),
                 persistent_keepalive_interval: None,
+                hybrid: false,
             },
         );
 
@@ -3851,5 +3899,276 @@ mod tests {
             0,
             "teardown must reclaim B's live and in-flight ids — no leak"
         );
+    }
+
+    /// Peered endpoints with each side's hybrid setting applied through `upsert_peer`.
+    fn hybrid_endpoints(a_hybrid: bool, b_hybrid: bool) -> (Endpoint, Endpoint, PeerId, PeerId) {
+        let (a_static, b_static) = (NodeKeyPair::new(), NodeKeyPair::new());
+        let (a_peer, b_peer) = (PeerId(1), PeerId(2));
+        let (mut a_ep, mut b_ep) = peered_endpoints(&a_static, &b_static, a_peer, b_peer);
+        set_hybrid(&mut a_ep, a_peer, a_hybrid);
+        set_hybrid(&mut b_ep, b_peer, b_hybrid);
+        (a_ep, b_ep, a_peer, b_peer)
+    }
+
+    fn set_hybrid(ep: &mut Endpoint, id: PeerId, hybrid: bool) {
+        let old = &ep.peers[&id].config;
+        let cfg = PeerConfig {
+            key: old.key,
+            psk: old.psk.clone(),
+            persistent_keepalive_interval: None,
+            hybrid,
+        };
+        ep.upsert_peer(id, cfg);
+    }
+
+    /// (length, retry bit) of each packet.
+    fn wire(packets: &[PacketMut]) -> Vec<(usize, bool)> {
+        packets
+            .iter()
+            .map(|p| (p.as_ref().len(), crate::messages::is_retry(p.as_ref())))
+            .collect()
+    }
+
+    fn to(map: &mut HashMap<PeerId, Vec<PacketMut>>, peer: PeerId) -> Vec<PacketMut> {
+        map.remove(&peer).unwrap_or_default()
+    }
+
+    /// Hybrid on both sides: 1348/1196-byte handshakes, and data flows both ways whichever side
+    /// initiates.
+    #[test]
+    fn hybrid_endpoints_handshake_and_pass_data() {
+        for b_initiates in [false, true] {
+            let (a_ep, b_ep, a_peer, b_peer) = hybrid_endpoints(true, true);
+            let (mut i_ep, mut r_ep, i_peer, r_peer) = if b_initiates {
+                (b_ep, a_ep, b_peer, a_peer)
+            } else {
+                (a_ep, b_ep, a_peer, b_peer)
+            };
+            let init = send_test_data(&mut i_ep, i_peer, b"ping");
+            assert_eq!(wire(&init), [(1348, false)]);
+            let resp = to(&mut r_ep.recv(init).to_peers, r_peer);
+            assert_eq!(wire(&resp), [(1196, false)]);
+            let data = to(&mut i_ep.recv(resp).to_peers, i_peer);
+            assert_eq!(to(&mut r_ep.recv(data).to_local, r_peer), [pad16(b"ping")]);
+            let back = send_test_data(&mut r_ep, r_peer, b"pong");
+            assert_eq!(to(&mut i_ep.recv(back).to_local, i_peer), [pad16(b"pong")]);
+        }
+    }
+
+    /// Both sides initiate at once: each answers the other's hybrid initiation and both converge.
+    #[test]
+    fn hybrid_simultaneous_initiation_converges() {
+        let (mut a_ep, mut b_ep, a_peer, b_peer) = hybrid_endpoints(true, true);
+        let a_init = send_test_data(&mut a_ep, a_peer, b"from a");
+        let b_init = send_test_data(&mut b_ep, b_peer, b"from b");
+        let b_resp = to(&mut b_ep.recv(a_init).to_peers, b_peer);
+        let a_resp = to(&mut a_ep.recv(b_init).to_peers, a_peer);
+        assert_eq!(wire(&a_resp), [(1196, false)]);
+        assert_eq!(wire(&b_resp), [(1196, false)]);
+        let a_data = to(&mut a_ep.recv(b_resp).to_peers, a_peer);
+        let b_data = to(&mut b_ep.recv(a_resp).to_peers, b_peer);
+        assert_eq!(
+            to(&mut b_ep.recv(a_data).to_local, b_peer),
+            [pad16(b"from a")]
+        );
+        assert_eq!(
+            to(&mut a_ep.recv(b_data).to_local, a_peer),
+            [pad16(b"from b")]
+        );
+    }
+
+    /// A hybrid/classic mismatch is dropped silently in both orientations: no response, no
+    /// session, and the initiator keeps retrying in its own mode (no fallback).
+    #[test]
+    fn hybrid_mode_mismatch_is_dropped_without_fallback() {
+        for a_hybrid in [true, false] {
+            let (mut a_ep, mut b_ep, a_peer, b_peer) = hybrid_endpoints(a_hybrid, !a_hybrid);
+            let len = if a_hybrid { 1348 } else { 148 };
+            let init = send_test_data(&mut a_ep, a_peer, b"x");
+            assert_eq!(wire(&init), [(len, false)]);
+            let ids = b_ep.session_id_count();
+            let out = b_ep.recv(init);
+            assert!(out.to_peers.is_empty() && out.to_local.is_empty());
+            assert_eq!(b_ep.session_id_count(), ids, "no id allocated");
+            assert!(
+                b_ep.peers[&b_peer].last_seen_timestamp.is_none(),
+                "replay state untouched"
+            );
+
+            let mut now = Instant::now();
+            for _ in 0..3 {
+                now += REKEY_TIMEOUT * 2;
+                let retry = to(&mut a_ep.dispatch_events(now).to_peers, a_peer);
+                assert_eq!(wire(&retry), [(len, a_hybrid)], "a_hybrid {a_hybrid}");
+                assert!(b_ep.recv(retry).to_peers.is_empty());
+            }
+        }
+    }
+
+    /// The retry bit is set on retried hybrid initiations only and echoed on the response; a
+    /// classic handshake never carries it.
+    #[test]
+    fn retry_bit_only_on_hybrid_retries() {
+        for hybrid in [true, false] {
+            let (mut a_ep, mut b_ep, a_peer, b_peer) = hybrid_endpoints(hybrid, hybrid);
+            let (init_len, resp_len) = if hybrid { (1348, 1196) } else { (148, 92) };
+            let first = send_test_data(&mut a_ep, a_peer, b"x");
+            assert_eq!(wire(&first), [(init_len, false)]);
+            // The first initiation is lost; the retransmit carries the bit, and so does the answer.
+            let retry = to(
+                &mut a_ep
+                    .dispatch_events(Instant::now() + REKEY_TIMEOUT * 2)
+                    .to_peers,
+                a_peer,
+            );
+            assert_eq!(wire(&retry), [(init_len, hybrid)]);
+            let resp = to(&mut b_ep.recv(retry).to_peers, b_peer);
+            assert_eq!(wire(&resp), [(resp_len, hybrid)]);
+            assert_eq!(a_ep.recv(resp).sessions_established, [a_peer]);
+        }
+    }
+
+    /// Switching a peer's mode keeps its live session, drops a response to an initiation of the
+    /// old kind, and uses the new kind from the next handshake.
+    #[test]
+    fn hybrid_switch_applies_at_the_next_handshake() {
+        let (mut a_ep, mut b_ep, a_peer, b_peer) = hybrid_endpoints(true, true);
+        let init = send_test_data(&mut a_ep, a_peer, b"up");
+        let resp = to(&mut b_ep.recv(init).to_peers, b_peer);
+        let data = to(&mut a_ep.recv(resp).to_peers, a_peer);
+        assert_eq!(to(&mut b_ep.recv(data).to_local, b_peer), [pad16(b"up")]);
+
+        // A starts a hybrid rekey, and B answers it.
+        let mut out = EventResult::default();
+        let Endpoint { state, peers } = &mut a_ep;
+        peers
+            .get_mut(&a_peer)
+            .unwrap()
+            .start_handshake(state, &mut out, false);
+        let init = to(&mut out.to_peers, a_peer);
+        assert_eq!(wire(&init), [(1348, false)]);
+        let resp = to(&mut b_ep.recv(init).to_peers, b_peer);
+        assert_eq!(wire(&resp), [(1196, false)]);
+
+        // Both sides switch to classic before the response arrives: A drops it.
+        set_hybrid(&mut a_ep, a_peer, false);
+        set_hybrid(&mut b_ep, b_peer, false);
+        assert!(a_ep.recv(resp).sessions_established.is_empty());
+
+        // The live hybrid session still carries data.
+        let data = send_test_data(&mut a_ep, a_peer, b"still up");
+        assert_eq!(
+            to(&mut b_ep.recv(data).to_local, b_peer),
+            [pad16(b"still up")]
+        );
+
+        // A's next attempt is classic, and completes.
+        let retry = to(
+            &mut a_ep
+                .dispatch_events(Instant::now() + REKEY_TIMEOUT * 2)
+                .to_peers,
+            a_peer,
+        );
+        assert_eq!(wire(&retry), [(148, false)]);
+        let resp = to(&mut b_ep.recv(retry).to_peers, b_peer);
+        assert_eq!(wire(&resp), [(92, false)]);
+        assert_eq!(a_ep.recv(resp).sessions_established, [a_peer]);
+    }
+
+    /// Under load a 1348-byte initiation gets a cookie reply bound to its mac1, and the
+    /// retransmit carrying the matching mac2 is answered.
+    #[test]
+    fn hybrid_initiation_under_load_gets_a_cookie() {
+        let (mut a_ep, mut b_ep, a_peer, b_peer) = hybrid_endpoints(true, true);
+        let init = first_initiation(&mut a_ep, a_peer);
+        let flood: Vec<PacketMut> = (0..UNDER_LOAD_INITIATIONS).map(junk_initiation).collect();
+        b_ep.recv_from(Some(b_peer), flood);
+        let reply = to(&mut b_ep.recv_from(Some(b_peer), init).to_peers, b_peer);
+        assert!(matches!(
+            Message::try_from(reply[0].as_ref()),
+            Ok(Message::CookieReply(_))
+        ));
+        a_ep.recv(reply);
+        let retry = to(
+            &mut a_ep
+                .dispatch_events(Instant::now() + REKEY_TIMEOUT * 2)
+                .to_peers,
+            a_peer,
+        );
+        assert_eq!(wire(&retry), [(1348, true)]);
+        assert_ne!(retry[0].as_ref()[1332..], [0; 16], "mac2 from the cookie");
+        let resp = to(&mut b_ep.recv_from(Some(b_peer), retry).to_peers, b_peer);
+        assert_eq!(wire(&resp), [(1196, true)]);
+        assert_eq!(a_ep.recv(resp).sessions_established, [a_peer]);
+    }
+
+    /// Port of wireguard-go `TestDuplicateHandshakeInitiation`: the same initiation delivered many
+    /// times (Go hands it to 64 concurrent consumers, as when it arrives over DERP and direct UDP
+    /// at once) is answered exactly once, and a later copy is dropped too.
+    #[test]
+    fn duplicate_initiation_is_answered_once() {
+        for hybrid in [false, true] {
+            let (mut a_ep, mut b_ep, a_peer, b_peer) = hybrid_endpoints(hybrid, hybrid);
+            let init = send_test_data(&mut a_ep, a_peer, b"x");
+            assert_eq!(init.len(), 1);
+            let resp = to(&mut b_ep.recv(vec![init[0].clone(); 64]).to_peers, b_peer);
+            assert_eq!(resp.len(), 1, "hybrid {hybrid}: one response for 64 copies");
+            assert_eq!(
+                b_ep.session_id_count(),
+                1,
+                "hybrid {hybrid}: one responder id"
+            );
+            let late = b_ep.recv(init);
+            assert!(late.to_peers.is_empty() && late.to_local.is_empty());
+            assert_eq!(b_ep.session_id_count(), 1);
+            assert_eq!(a_ep.recv(resp).sessions_established, [a_peer]);
+        }
+    }
+
+    /// Port of wireguard-go `TestDuplicateHandshakeResponse` (tailscale/tailscale#21884): a
+    /// duplicated response is accepted once, over five handshakes, and the second copy does not
+    /// evict the keypair being retired, on which the responder keeps sending until it sees traffic
+    /// on the new one.
+    #[test]
+    fn duplicate_response_is_accepted_once_and_keeps_the_retiring_session() {
+        for hybrid in [false, true] {
+            let (mut a_ep, mut b_ep, a_peer, b_peer) = hybrid_endpoints(hybrid, hybrid);
+            for round in 0..5 {
+                let mut out = EventResult::default();
+                let Endpoint { state, peers } = &mut a_ep;
+                peers
+                    .get_mut(&a_peer)
+                    .unwrap()
+                    .start_handshake(state, &mut out, false);
+                let init = to(&mut out.to_peers, a_peer);
+                let resp = to(&mut b_ep.recv(init).to_peers, b_peer);
+                assert_eq!(resp.len(), 1);
+                // B has not seen traffic on the new keypair yet, so it still sends on the old one.
+                let on_retiring =
+                    (round > 0).then(|| send_test_data(&mut b_ep, b_peer, b"retiring"));
+
+                let mut first = a_ep.recv(resp.clone());
+                assert_eq!(first.sessions_established, [a_peer], "round {round}");
+                let ids = a_ep.session_id_count();
+                let dup = a_ep.recv(resp);
+                assert!(
+                    dup.sessions_established.is_empty() && dup.to_peers.is_empty(),
+                    "hybrid {hybrid} round {round}: duplicate response accepted"
+                );
+                assert_eq!(a_ep.session_id_count(), ids, "round {round}: ids changed");
+
+                if let Some(pkts) = on_retiring {
+                    assert_eq!(
+                        to(&mut a_ep.recv(pkts).to_local, a_peer),
+                        [pad16(b"retiring")],
+                        "hybrid {hybrid} round {round}: retiring keypair evicted"
+                    );
+                }
+                b_ep.recv(to(&mut first.to_peers, a_peer));
+                let data = send_test_data(&mut a_ep, a_peer, b"new");
+                assert_eq!(to(&mut b_ep.recv(data).to_local, b_peer), [pad16(b"new")]);
+            }
+        }
     }
 }
