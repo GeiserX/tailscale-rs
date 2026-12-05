@@ -493,8 +493,9 @@ mod tests {
     }
 
     /// Go `net/dns/manager_tcp_test.go:TestDNSOverTCP_TooLarge`: a valid EDNS request, then one
-    /// larger than 4096 bytes on the same connection. The first is answered; the second closes the
-    /// connection unanswered.
+    /// larger than 4096 bytes on the same connection. The second closes the connection unanswered.
+    /// Go's test checks only that close. Here the first request is also answered before the close,
+    /// because this port answers in order; Go answers each query on its own goroutine.
     #[tokio::test]
     async fn a_request_over_4096_bytes_closes_the_connection() {
         let ok = with_edns_padding(&a_query(0x0005, "host.user.ts.net"), 0);
