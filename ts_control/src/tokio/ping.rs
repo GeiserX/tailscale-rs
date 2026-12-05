@@ -31,14 +31,26 @@ const C2N_REMOTE_API_STRIP: &str = "/remoteapi";
 /// What a stripped [`C2N_PREFIX_REMOTE_API`] path must begin with to be a LocalAPI path. Go
 /// re-checks this after the strip so a mis-registered prefix cannot proxy somewhere else.
 const C2N_LOCAL_API_PREFIX: &str = "/localapi/";
+/// Go's `http.Error(w, message, status)` as `feature/c2n`'s `answerC2NPing` serializes it
+/// (`httprec.ResponseRecorder.Result().Write`), byte for byte: `http.Error` sets the two headers
+/// and writes the message with a trailing newline, and with no `Content-Length` the HTTP/1.1
+/// response is written with `Connection: close`. `$status` is the status code and reason phrase.
+/// Every refusal of this responder is a Go `http.Error`, so every one is framed this way.
+macro_rules! go_http_error {
+    ($status:literal, $message:literal) => {
+        concat!(
+            "HTTP/1.1 ",
+            $status,
+            "\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\n",
+            "X-Content-Type-Options: nosniff\r\n\r\n",
+            $message,
+            "\n"
+        )
+    };
+}
 /// HTTP 400 Bad Request response sent for all unimplemented C2N methods/paths: Go `handleC2N`'s
-/// `http.Error(w, "unknown c2n path", http.StatusBadRequest)` (`ipn/ipnlocal/c2n.go:154`) as
-/// `feature/c2n`'s `answerC2NPing` serializes it (`httprec.ResponseRecorder.Result().Write`), byte
-/// for byte. `http.Error` sets the two headers and writes the message with a trailing newline;
-/// with no `Content-Length` the HTTP/1.1 response is written with `Connection: close`.
-const C2N_PATH_UNKNOWN: &str = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\
-     Content-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\n\r\n\
-     unknown c2n path\n";
+/// `http.Error(w, "unknown c2n path", http.StatusBadRequest)` (`ipn/ipnlocal/c2n.go:154`).
+const C2N_PATH_UNKNOWN: &str = go_http_error!("400 Bad Request", "unknown c2n path");
 /// HTTP 405 Method Not Allowed response sent when a path this node *does* serve is requested with
 /// a method that path does not serve.
 ///
@@ -47,18 +59,22 @@ const C2N_PATH_UNKNOWN: &str = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\
 /// `http.Error(w, "bad method", http.StatusMethodNotAllowed)`, and only a path outside it gets
 /// [`C2N_PATH_UNKNOWN`]. The distinction is the useful half of the answer, because it tells control
 /// "this build has the feature, retry it correctly" rather than "this build does not have it".
-const C2N_BAD_METHOD: &str = "HTTP/1.1 405 Method Not Allowed\r\n\r\nbad method";
+/// (`ipn/ipnlocal/c2n.go:152`.)
+const C2N_BAD_METHOD: &str = go_http_error!("405 Method Not Allowed", "bad method");
 /// HTTP 403 Forbidden response sent when control invokes the `/remoteapi/localapi/*` proxy but the
 /// local machine has not opted in via [`crate::Config::remote_config`] (Go
 /// `handleC2NRemoteAPI`'s `http.Error(w, "remote config not enabled by local machine",
-/// http.StatusForbidden)`).
-const C2N_REMOTE_CONFIG_DISABLED: &str =
-    "HTTP/1.1 403 Forbidden\r\n\r\nremote config not enabled by local machine";
+/// http.StatusForbidden)`, `feature/remoteconfig/remoteconfig.go:59`).
+const C2N_REMOTE_CONFIG_DISABLED: &str = go_http_error!(
+    "403 Forbidden",
+    "remote config not enabled by local machine"
+);
 /// HTTP 400 Bad Request response sent when a `/remoteapi/…` path does not survive the
 /// `/remoteapi` strip into a `/localapi/` path (Go `handleC2NRemoteAPI`'s three
-/// `http.Error(w, "unexpected remote-config path", http.StatusBadRequest)` refusals).
+/// `http.Error(w, "unexpected remote-config path", http.StatusBadRequest)` refusals,
+/// `feature/remoteconfig/remoteconfig.go:63`, `:78` and `:82`).
 const C2N_REMOTE_API_BAD_PATH: &str =
-    "HTTP/1.1 400 Bad Request\r\n\r\nunexpected remote-config path";
+    go_http_error!("400 Bad Request", "unexpected remote-config path");
 /// The start of an HTTP/1.1 200 response with no headers, just missing the body. Intended for use
 /// with C2N echo responses, which can append the request body.
 const C2N_RESPONSE_ECHO_PREAMBLE: &str = "HTTP/1.1 200 OK\r\n\r\n";
@@ -549,7 +565,10 @@ mod tests {
         ] {
             let resp = build_c2n_response(&c2n_request(raw), &config).await;
             assert_eq!(
-                resp, "HTTP/1.1 403 Forbidden\r\n\r\nremote config not enabled by local machine",
+                resp,
+                "HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Type: text/plain; \
+                 charset=utf-8\r\nX-Content-Type-Options: nosniff\r\n\r\n\
+                 remote config not enabled by local machine\n",
                 "{raw} must be refused while the local machine has not opted in"
             );
         }
@@ -643,7 +662,10 @@ mod tests {
         ] {
             let resp = handle_c2n_remote_api(&c2n_request(raw), &local_api, true).await;
             assert_eq!(
-                resp, "HTTP/1.1 400 Bad Request\r\n\r\nunexpected remote-config path",
+                resp,
+                "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Type: text/plain; \
+                 charset=utf-8\r\nX-Content-Type-Options: nosniff\r\n\r\n\
+                 unexpected remote-config path\n",
                 "{raw} is not rewritable into a LocalAPI path"
             );
         }
@@ -710,7 +732,10 @@ mod tests {
         ] {
             let resp = build_c2n_response(&c2n_request(raw), &config).await;
             assert_eq!(
-                resp, "HTTP/1.1 405 Method Not Allowed\r\n\r\nbad method",
+                resp,
+                "HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\nContent-Type: \
+                 text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\n\r\n\
+                 bad method\n",
                 "{raw} is a known path with a method it does not serve"
             );
         }

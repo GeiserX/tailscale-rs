@@ -1893,8 +1893,8 @@ revision does not re-derive them.
   `health.Tracker.CurrentState()`, and this fork has no health subsystem. Go's
   `TestHandleC2NDebugNetmap`, `TestHandleC2NDebugTKA` and integration `TestC2NDebugNetmap` test
   handlers those builds leave out and have no counterpart here. The other refusals of the responder
-  (`405 bad method`, the `/remoteapi` `403` and `400`) keep this tree's earlier framing, without
-  Go's headers and trailing newline; this revision does not change them. The declaration is **125**, not 126: capver 126 (seamless key renewal) is not
+  (`405 bad method`, the `/remoteapi` `403` and `400`) are Go `http.Error`s too, and carry the same
+  framing. The declaration is **125**, not 126: capver 126 (seamless key renewal) is not
   implemented here — this tree's expiry recovery is a node-key rotation plus a full re-register
   (`ts_control::Config::reauth_on_expiry`), which is upstream's *non*-seamless path. 125 is also the
   capability version Tailscale `v1.88.0` declares, so it pairs with a real release for the

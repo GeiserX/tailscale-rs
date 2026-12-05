@@ -3913,7 +3913,7 @@ mod nodeattr_inert_tests {
                         (_, None) => ("HTTP/1.1 400 Bad Request", "unknown c2n path\n"),
                         (false, Some(_)) => (
                             "HTTP/1.1 403 Forbidden",
-                            "remote config not enabled by local machine",
+                            "remote config not enabled by local machine\n",
                         ),
                         (true, Some(_)) => ("HTTP/1.1 200 OK", r#"{"RemoteConfig":true}"#),
                     };
