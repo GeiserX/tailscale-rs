@@ -453,11 +453,12 @@ mod tests {
     }
 
     /// Port of tailscale v1.106.0 magicsock `Test_packetLooksLike` subtest
-    /// `retry-fixtures-packet-is-retry`, and the retry bit of its rows
-    /// `naked-WireGuard-{Initiation,Response}-type[-retry-set]`: `device.PacketIsRetry` reads only
-    /// the type word, so a bare 46-byte fixture (Geneve header + disco magic + key length) is a
-    /// retry exactly when byte 3 has `0x80`, whatever the message length. The rows' magicsock
-    /// classification (`packetLooksLikeWireGuard`) lands with DERP mirroring.
+    /// `retry-fixtures-packet-is-retry`, with the same fixtures: a zeroed 46-byte buffer (Geneve
+    /// header + disco magic + key length) that starts with the type word, and byte 3 `|= 0x80`.
+    /// Go asserts only that the two retry fixtures are retries. `device.PacketIsRetry` reads only
+    /// the type word, so this test also checks the fixtures without the bit, the bare type word
+    /// and a second bit in byte 3. The magicsock classification of these fixtures
+    /// (`packetLooksLikeWireGuard`) lands with DERP mirroring.
     #[test]
     fn retry_bit_on_bare_type_word_fixtures_matches_go() {
         const FIXTURE_LEN: usize = 8 + 6 + 32;

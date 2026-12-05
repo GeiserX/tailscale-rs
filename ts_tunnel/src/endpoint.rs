@@ -4109,7 +4109,10 @@ mod tests {
     /// round sends a fresh initiation (A's first send, then its retransmits, as no answer is
     /// delivered), which must still be answered once: the duplicates of the previous one must not
     /// block it. Go repeats 100 times to catch a data race; `recv` takes `&mut self`, so a few
-    /// rounds cover the same sequence.
+    /// rounds cover the same sequence. Go also sleeps between rounds to clear its 20 ms
+    /// per-peer initiation flood gate (`HandshakeInitationRate`); ts_tunnel has no such gate
+    /// yet, so the rounds here run back to back. A port of that gate must space the rounds out
+    /// here too, since B reads the real clock when it responds.
     #[test]
     fn duplicate_initiation_is_answered_once() {
         for hybrid in [false, true] {
