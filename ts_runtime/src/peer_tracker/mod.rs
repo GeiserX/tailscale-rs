@@ -1185,6 +1185,27 @@ impl Message<TkaAuthorityChanged> for PeerTracker {
     async fn handle(&mut self, _msg: TkaAuthorityChanged, _ctx: &mut Context<Self, Self::Reply>) {
         let deletions = self.tka_reevaluate_peer_db();
 
+        // An evicted peer must lose its data path, not just its db row, so republish the snapshot
+        // the `Arc<PeerState>` subscribers (route updater, source filter, dataplane) resolve
+        // against — the same publish the netmap handler does after a peer set changes. Published
+        // before the cache rewrite below, so the eviction does not wait on cache I/O.
+        if !deletions.is_empty() {
+            self.peer_watch.send_replace(self.status_peers());
+
+            if let Err(e) = self
+                .env
+                .publish(Arc::new(PeerState {
+                    upserts: HashSet::default(),
+                    deletions,
+                    peers: Arc::new(self.peer_db.clone()),
+                    silent_disco: self.silent_disco(),
+                }))
+                .await
+            {
+                tracing::error!(error = %e, "publishing peer state after a TKA authority change");
+            }
+        }
+
         // The netmap cache must not keep a peer this tracker just evicted. Go never has to do this:
         // it syncs the authority and filters the netmap before installing it, and so before writing
         // it (`tkaSyncIfNeeded`, then `tkaFilterNetmapLocked`, `local.go:2106-2131`). The control
@@ -1194,28 +1215,6 @@ impl Message<TkaAuthorityChanged> for PeerTracker {
         // start's peers came from the cache) the next installed update writes it.
         if let Some(ack) = &self.last_cache_ack {
             ack.installed_peers_changed(self.installed_peer_ids()).await;
-        }
-        if deletions.is_empty() {
-            // The common case: enforcement is inactive, or every admitted peer still verifies.
-            return;
-        }
-
-        // An evicted peer must lose its data path, not just its db row, so republish the snapshot
-        // the `Arc<PeerState>` subscribers (route updater, source filter, dataplane) resolve
-        // against — the same publish the netmap handler does after a peer set changes.
-        self.peer_watch.send_replace(self.status_peers());
-
-        if let Err(e) = self
-            .env
-            .publish(Arc::new(PeerState {
-                upserts: HashSet::default(),
-                deletions,
-                peers: Arc::new(self.peer_db.clone()),
-                silent_disco: self.silent_disco(),
-            }))
-            .await
-        {
-            tracing::error!(error = %e, "publishing peer state after a TKA authority change");
         }
     }
 }
@@ -3349,6 +3348,78 @@ pub(crate) mod tka_tests {
                 "the authority was published before the cache was removed"
             );
             assert_eq!(after, (false, true));
+        });
+    }
+
+    /// An authority change that evicts a peer publishes the eviction before it rewrites the netmap
+    /// cache, so the dataplane does not keep the evicted peer while the cache I/O waits. Here the
+    /// runtime's only blocking worker is held, so the rewrite cannot finish, and the eviction must
+    /// still reach the `Arc<PeerState>` subscribers. Before, the tracker awaited the rewrite first.
+    #[test]
+    fn an_eviction_is_published_before_the_cache_is_rewritten() {
+        use kameo::actor::Spawn as _;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .expect("a runtime");
+        runtime.block_on(async {
+            let dir = std::env::temp_dir().join(format!(
+                "ts-rs-netmap-cache-eviction-order-{}",
+                std::process::id()
+            ));
+            std::fs::remove_dir_all(&dir).ok();
+            let writer = ts_control::NetmapCacheWriter::new(ts_control::NetmapCache::new(&dir));
+            let (authority, sig) = authority_and_valid_sig();
+            let env = test_env();
+            let (tka_tx, tka_rx) = watch::channel(None);
+            let tracker = PeerTracker::spawn((env.clone(), tka_rx));
+            let seen: Arc<std::sync::Mutex<Vec<bool>>> = Default::default();
+            let tap = SilentDiscoTap::spawn(seen.clone());
+            env.subscribe::<Arc<PeerState>>(&tap)
+                .await
+                .expect("subscribe the tap");
+
+            // Installed with no authority: both peers admitted, and the cache written.
+            tracker
+                .ask(Arc::new(installed_from_frame(
+                    &signed_cache_frame(&sig),
+                    &writer,
+                )))
+                .await
+                .expect("peer tracker is alive");
+            await_cached_peers(&dir, &["good", "unsigned"]).await;
+            let published = await_tap(&seen, 1).await.len();
+
+            // Hold the only blocking worker, so the cache rewrite queues behind it.
+            let (held_tx, held_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let holder = tokio::task::spawn_blocking(move || {
+                held_tx.send(()).ok();
+                release_rx.recv().ok();
+            });
+            held_rx.await.expect("the blocking worker is held");
+
+            // The authority evicts `unsigned`.
+            tka_tx.send_replace(Some(Arc::new(authority)));
+            let mut evicted = false;
+            for _ in 0..200 {
+                if seen.lock().expect("tap mutex").len() > published {
+                    evicted = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+
+            release_tx.send(()).ok();
+            holder.await.expect("the holder finishes");
+            await_cached_peers(&dir, &["good"]).await;
+            std::fs::remove_dir_all(&dir).ok();
+            assert!(
+                evicted,
+                "the eviction waited for the netmap cache rewrite before reaching the dataplane"
+            );
         });
     }
 
