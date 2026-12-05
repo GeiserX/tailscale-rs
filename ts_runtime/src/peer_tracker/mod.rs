@@ -4930,6 +4930,101 @@ pub(crate) mod tka_tests {
             "the peer presenting the rotated-away key is dropped (Go tkaFilterNetmapLocked)"
         );
     }
+
+    /// Go `TestTKAFilterNetmap`'s rotated-node rows (`ipn/ipnlocal/tailnet-lock_test.go`), with the
+    /// rotations made by [`ts_tka::resign_nks`]: a rotated-away key is dropped, two nodes re-signed
+    /// from one chain are both dropped, and a chain re-signed 100 times (trimmed on the way) still
+    /// obsoletes the key it rotated away. Node keys are the raw 32 bytes the filter compares today.
+    #[test]
+    fn tka_filter_netmap_rotated_rows() {
+        use ts_tka::{NodeKeySignature, SigKind, resign_nks};
+
+        let nl = SigningKey::from_bytes(&[0x21; 32]);
+        let nl_pub = nl.verifying_key().to_bytes().to_vec();
+        let authority = Authority::from_state(
+            AumHash([0; 32]),
+            State {
+                keys: vec![Key {
+                    kind: KeyKind::Ed25519,
+                    votes: 2,
+                    public: nl_pub.clone(),
+                }],
+            },
+        );
+        let n1 = [0x01; 32];
+        let n1_sig = NodeKeySignature::sign_direct(&n1, &nl).serialize();
+
+        // Go `signNodeKey` with a `RotationPubkey`: a Direct signature naming n5's tailnet-lock key.
+        // Unsigned, `serialize` is the signature-hash preimage.
+        let n5 = [0x05; 32];
+        let n5_nl = SigningKey::from_bytes(&[0x25; 32]);
+        let mut n5_initial = NodeKeySignature {
+            sig_kind: SigKind::Direct,
+            pubkey: n5.to_vec(),
+            key_id: nl_pub,
+            signature: Vec::new(),
+            nested: None,
+            wrapping_pubkey: n5_nl.verifying_key().to_bytes().to_vec(),
+        };
+        let sig_hash = ts_tka::aum_hash(&n5_initial.serialize()).0;
+        n5_initial.signature = nl.sign(&sig_hash).to_bytes().to_vec();
+        let n5_initial = n5_initial.serialize();
+
+        let mut next_key = 0x50u8;
+        let mut resign = |sig: &[u8]| {
+            next_key += 1;
+            let key = [next_key; 32];
+            (key, resign_nks(&n5_nl, &key, sig).unwrap())
+        };
+        let keep = |peers: &[([u8; 32], &Vec<u8>)]| {
+            let nodes: Vec<Node> = peers
+                .iter()
+                .enumerate()
+                .map(|(i, (key, sig))| peer_node(&format!("p{i}"), *key, sig.to_vec()))
+                .collect();
+            PeerTracker::tka_keep_verdicts(Some(&authority), &nodes.iter().collect::<Vec<_>>())
+        };
+
+        let (n5_rotated, n5_rotated_sig) = resign(&n5_initial);
+        assert_eq!(
+            keep(&[
+                (n1, &n1_sig),
+                (n5, &n5_initial),
+                (n5_rotated, &n5_rotated_sig)
+            ]),
+            [true, false, true]
+        );
+
+        // Two more nodes re-signed from n5's rotated signature share its chain: both are dropped.
+        let (n7, n7_sig) = resign(&n5_rotated_sig);
+        let (n8, n8_sig) = resign(&n5_rotated_sig);
+        assert_eq!(
+            keep(&[
+                (n1, &n1_sig),
+                (n5, &n5_initial),
+                (n5_rotated, &n5_rotated_sig),
+                (n7, &n7_sig),
+                (n8, &n8_sig)
+            ]),
+            [true, false, false, false, false]
+        );
+
+        // Repeated rotation: the chain grows until it names 15 previous keys, then every re-sign
+        // trims it, so it stabilizes at 16 signatures, and it still obsoletes its last key.
+        let (mut n5_rotated, mut n5_rotated_sig) = (n5_rotated, n5_rotated_sig);
+        for _ in 0..100 {
+            (n5_rotated, n5_rotated_sig) = resign(&n5_rotated_sig);
+        }
+        let (n51, n51_sig) = resign(&n5_rotated_sig);
+        assert_eq!(
+            keep(&[
+                (n1, &n1_sig),
+                (n5_rotated, &n5_rotated_sig),
+                (n51, &n51_sig)
+            ]),
+            [true, false, true]
+        );
+    }
 }
 
 #[cfg(test)]

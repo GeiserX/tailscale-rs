@@ -1157,13 +1157,16 @@ revision does not re-derive them.
   `old_node_key` and the register path already logs `re-registering with OldNodeKey set`, and
   `network_lock_keys` is persisted and its public half already goes out as `RegisterRequest.nl_key` —
   which is precisely the declaration on the strength of which control sends the signature back.
+  `ResignNKS` and its trim are ported as `ts_tka::resign_nks`, matching Go byte for byte on the
+  Go-generated golden cases; nothing calls it yet. As in Go, 15 rotations over a credential are not
+  trimmed and the re-signed chain is too deep to decode, so the register loop must handle that case.
   The port is the loop, not the crypto: classify the two fields into the existing typed error set,
   re-sign or regenerate, and retry **once**. Go's single retry is the behaviour to copy, not an
   unbounded loop. The refusals to carry: the signature is used verbatim when it already covers the
-  key being registered rather than being needlessly re-wrapped; a chain at the 15-key limit is
-  trimmed rather than extended; a re-sign failure is logged and registration proceeds *without* a
-  signature (Go's `ResignNKS` error path does not abort the register); and `regen` together with
-  `NodeKeyExpired` is an error, not a third attempt.
+  key being registered rather than being needlessly re-wrapped; a chain that already names more
+  than 15 node keys is trimmed before it is wrapped; a re-sign failure is logged and registration
+  proceeds *without* a signature (Go's `ResignNKS` error path does not abort the register); and
+  `regen` together with `NodeKeyExpired` is an error, not a third attempt.
 
 - **MagicDNS `AAAA` answers are gated on a local flag, not on the `magicdns-aaaa` node capability**
   (`ipn/ipnlocal/node_backend.go`: `magicDNSAddrs`, `magicDNSHostAddrs`, and the
