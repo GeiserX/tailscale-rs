@@ -43,10 +43,14 @@ where
     B::Error: Send + Sync + 'static,
 {
     async fn send(&self, req: Request<B>) -> Result<Response<Incoming>, Error> {
-        let mut client = self.inner.client.lock().await;
+        // Hold the lock only to queue the request, not while waiting for the response: HTTP/2
+        // multiplexes requests, and a caller can leave a request's future unpolled while it sends
+        // another on the same connection. The map poll does exactly that: while its post-connect
+        // update is in flight it may answer a c2n ping, and holding the lock across the update's
+        // response would leave the c2n answer waiting for a future nobody polls.
+        let response = self.inner.client.lock().await.send_request(req);
 
-        client
-            .send_request(req)
+        response
             .await
             .inspect_err(|e| {
                 tracing::error!(error = %e, "sending request");

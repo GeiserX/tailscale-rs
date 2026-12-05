@@ -12,7 +12,7 @@ use url::Url;
 
 use super::{
     map_watchdog::{FramePart, MAP_RESPONSE_TIMEOUT as MAP_READ_WATCHDOG, MapPollWatchdog},
-    netmap_cache::NetmapCache,
+    netmap_cache_writer::NetmapCacheWriter,
 };
 use crate::{DialPlan, NodeId};
 
@@ -172,6 +172,12 @@ pub struct StateUpdate {
     /// control's clock rather than this host's. Without it a node with a skewed clock either
     /// expires peers early or never notices they expired at all.
     pub control_time: Option<chrono::DateTime<chrono::Utc>>,
+    /// The acknowledgement the consumer that installs this update sends once it has
+    /// ([`NetmapCacheAck::installed_with_peers`](crate::NetmapCacheAck::installed_with_peers); the
+    /// runtime's peer tracker), so the netmap cache is written from the installed netmap (Go writes
+    /// it after `setNetMapLocked`). `None` when no cache is configured, for a keep-alive, and for a
+    /// netmap replayed from the cache.
+    pub netmap_cache: Option<crate::NetmapCacheAck>,
 }
 
 /// Upper bound on a single netmap frame as read off the wire, checked before allocating the read
@@ -320,21 +326,20 @@ impl NetmapFrameDecoder {
 #[cfg(test)]
 pub fn map_stream(
     reader: impl AsyncRead + Unpin,
-    cache: Option<NetmapCache>,
+    cache: Option<NetmapCacheWriter>,
 ) -> impl Stream<Item = StateUpdate> {
     map_stream_inner(reader, cache, None)
 }
 
 /// The live netmap poll: decode each length-prefixed frame off `reader` into a [`StateUpdate`].
 ///
-/// When `cache` is `Some`, every decoded frame is also offered to [`NetmapCache::observe`], which
-/// decides — from the self node's own attributes in that frame — whether to persist it, discard a
-/// previously persisted one, or do nothing. `None` disables persistence entirely (no storage
-/// configured), which is what Go does when the node has no writable state directory, and makes the
-/// stream byte-for-byte the pre-cache one.
+/// When `cache` is `Some`, every decoded frame is also folded into the netmap cache's netmap, and
+/// the update carries the [acknowledgement](StateUpdate::netmap_cache) its consumer sends once it
+/// has installed it; the cache is written then, not here. `None` disables persistence entirely (no
+/// storage configured), which is what Go does when the node has no writable state directory.
 pub(super) fn map_stream_with_watchdog(
     reader: impl AsyncRead + Unpin,
-    cache: Option<NetmapCache>,
+    cache: Option<NetmapCacheWriter>,
     watchdog: &MapPollWatchdog,
 ) -> impl Stream<Item = StateUpdate> {
     map_stream_inner(reader, cache, Some(watchdog))
@@ -362,7 +367,7 @@ async fn read_exact_observed(
 
 fn map_stream_inner(
     reader: impl AsyncRead + Unpin,
-    cache: Option<NetmapCache>,
+    cache: Option<NetmapCacheWriter>,
     watchdog: Option<&MapPollWatchdog>,
 ) -> impl Stream<Item = StateUpdate> {
     // One zstd context per map poll: its decoder tables and buffers are reused across frames.
@@ -460,18 +465,17 @@ fn map_stream_inner(
             // stream (`None`) so the caller reconnects, mirroring the other frame-read failure paths.
             let decoded = decompress_frame(&mut zstd, buf.as_ref())?;
 
-            let update = state_update_from_frame(&decoded)?;
+            let mut update = state_update_from_frame(&decoded)?;
             if let Some(watchdog) = watchdog {
                 watchdog.frame_received();
             }
 
-            // Offer the frame to the netmap cache before yielding it. The cache reads the self node's
-            // attributes out of this very frame, so an attribute that was just granted takes effect on
-            // the frame that granted it and one that was just removed drops the cache on the frame that
-            // removed it — Go applies the same test on every netmap it installs. The cache removes the
-            // log-upload bearer token from the frame before it writes it.
+            // Fold the frame into the netmap cache's netmap. Nothing is written here: the update
+            // carries an acknowledgement, and the cache is written once the runtime has installed
+            // the update (Go writes after `setNetMapLocked`, `ipn/ipnlocal/local.go`). The fold
+            // removes the log-upload bearer token before the netmap holds it.
             if let Some(cache) = cache.as_ref() {
-                cache.observe(&update, &decoded).await;
+                update.netmap_cache = cache.fold(&decoded, super::netmap_cache_writer::now());
             }
 
             Some((update, (reader, cache, watchdog, zstd)))
@@ -626,6 +630,7 @@ pub(crate) fn state_update_from_frame(decoded: &[u8]) -> Option<StateUpdate> {
         // Control's clock, when this response carried it. The consumer keeps the delta against the
         // local clock and makes every expiry comparison against the adjusted time.
         control_time: map_response.control_time,
+        netmap_cache: None,
     })
 }
 

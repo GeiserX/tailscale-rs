@@ -667,4 +667,81 @@ mod tests {
         assert_eq!(paths.peer_for_server(&key(9), 8), None);
         assert_eq!(paths.peer_for_server(&key(8), 7), None);
     }
+
+    /// Go `relaymanager_test.go:TestRelayManager_handleNewServerEndpointRunLoop` (capability
+    /// version 129 reworked the Go code it tests), for the cases this per-peer model shares with
+    /// Go's per-`(endpoint, server)` one: an allocation from the same relay server for the same
+    /// peer supersedes on a higher Lamport id whether or not the VNI changes
+    /// (`eq-server-ep-neq-VNI-higher-lamport`, `eq-server-endpoint-vni-higher-lamport`), a lower
+    /// one changes nothing on either VNI (both `…-lower-lamport` cases) and neither does an equal
+    /// one, and stopping the work leaves both
+    /// lookups empty (Go's cleanup, `wantHandshakeWorkCount(t, rm, 0)`).
+    #[test]
+    fn same_server_supersedes_by_lamport_and_remove_empties_both_maps() {
+        let mut paths = RelayPaths::default();
+        let relay: SocketAddr = "192.0.2.10:41641".parse().unwrap();
+        let observed: SocketAddr = "192.0.2.10:50000".parse().unwrap();
+        // The stored path's handshake generation is asserted too: the bind we send for an
+        // allocation and the challenge answer we derive from the stored path must carry the same
+        // one (Go's relay server refuses an answer whose generation differs from the bind's,
+        // `net/udprelay/server.go`).
+        let assert_only =
+            |paths: &RelayPaths, peer: DiscoPublicKey, lamport: u64, vni: u32, generation: u32| {
+                let path = paths.get(&peer).expect("path");
+                assert_eq!(
+                    (path.endpoint.lamport_id, path.endpoint.vni, path.generation),
+                    (lamport, vni, generation)
+                );
+                assert_eq!(paths.peer_for_server(&key(9), vni), Some(peer));
+                assert_eq!(paths.by_addr_vni.len(), 2);
+                assert_eq!(paths.peer_for_addr(relay, vni), Some(peer));
+                assert_eq!(paths.peer_for_addr(observed, vni), Some(peer));
+            };
+
+        // Lamport 1 / VNI 1, then lamport 2 / VNI 2, from the same server for the same peer.
+        assert!(paths.insert(key(2), endpoint(1, 1, "192.0.2.10:41641"), 1));
+        paths.set_confirmed_addrs(key(2), [relay, observed], 1);
+        assert_only(&paths, key(2), 1, 1, 1);
+        assert!(paths.insert(key(2), endpoint(2, 2, "192.0.2.10:41641"), 2));
+        assert_eq!(
+            paths.peer_for_server(&key(9), 1),
+            None,
+            "the superseded allocation must no longer match a server challenge"
+        );
+        assert!(
+            paths.by_addr_vni.is_empty(),
+            "the superseded allocation's attributions must go with it"
+        );
+        paths.set_confirmed_addrs(key(2), [relay, observed], 2);
+        assert_only(&paths, key(2), 2, 2, 2);
+
+        // An older allocation arriving late, on another VNI (`eq-server-ep-neq-VNI-lower-lamport`)
+        // or on the same one (`eq-server-endpoint-vni-lower-lamport`), or an equal Lamport id,
+        // changes nothing.
+        for (lamport, vni) in [(1, 1), (1, 2), (2, 2), (2, 1)] {
+            assert!(
+                !paths.insert(key(2), endpoint(lamport, vni, "192.0.2.10:41641"), 3),
+                "lamport {lamport} / VNI {vni} must not supersede lamport 2"
+            );
+            assert_only(&paths, key(2), 2, 2, 2);
+        }
+
+        // The same VNI on a higher Lamport id supersedes too.
+        assert!(paths.insert(key(2), endpoint(3, 2, "192.0.2.10:41641"), 4));
+        assert!(paths.by_addr_vni.is_empty());
+        paths.set_confirmed_addrs(key(2), [relay, observed], 2);
+        assert_only(&paths, key(2), 3, 2, 4);
+
+        paths.remove(&key(2));
+        assert!(
+            paths.by_peer.is_empty(),
+            "remove must empty the per-peer map"
+        );
+        assert!(
+            paths.by_addr_vni.is_empty(),
+            "remove must empty the address attribution map"
+        );
+        assert_eq!(paths.peer_for_server(&key(9), 2), None);
+        assert_eq!(paths.peer_for_addr(relay, 2), None);
+    }
 }

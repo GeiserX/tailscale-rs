@@ -14,7 +14,9 @@ use tokio::{
 };
 use ts_http_util::{BytesBody, Http2, Request, Response};
 
-/// A request the fake control server received: its path, its JSON body, and when it arrived.
+/// A request the fake control server received: its path (with the query, if any), its JSON body,
+/// and when it arrived. A body that is not JSON, such as a c2n answer, is a JSON string holding the
+/// body's text.
 pub(crate) type Received = (String, serde_json::Value, Instant);
 
 /// A canned failure response, as Go testcontrol's `MaybeRejectRequest` returns one: the status,
@@ -111,9 +113,24 @@ fn serve(
         let tx = tx.clone();
         let control = control.clone();
         async move {
-            let path = req.uri().path().to_owned();
+            let path = req
+                .uri()
+                .path_and_query()
+                .map_or_else(|| req.uri().path().to_owned(), |pq| pq.as_str().to_owned());
+            let method = req.method().clone();
             let body = req.into_body().collect().await?.to_bytes();
-            let json: serde_json::Value = serde_json::from_slice(&body).expect("a JSON body");
+            // Go testcontrol's `serveC2N` takes a c2n answer only by `POST` and answers anything
+            // else with a 500, never handing the answer on; do the same, so a test reading the
+            // answers cannot be satisfied by one sent with another method.
+            if path.starts_with("/c2n/") && method != hyper::Method::POST {
+                return Ok(Response::builder()
+                    .status(hyper::StatusCode::INTERNAL_SERVER_ERROR)
+                    .body(full("POST required\n"))
+                    .unwrap());
+            }
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap_or_else(|_| {
+                serde_json::Value::String(String::from_utf8_lossy(&body).into_owned())
+            });
             let streaming = json["Stream"] == true;
             let rejection = control
                 .reject

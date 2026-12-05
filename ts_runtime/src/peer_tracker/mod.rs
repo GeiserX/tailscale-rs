@@ -248,6 +248,11 @@ pub struct PeerTracker {
     /// firing. Aborting rather than letting a stale timer run is this fork's equivalent of Go's
     /// `numClientStatusCalls` generation check.
     expiry_timer: Option<tokio::task::JoinHandle<()>>,
+    /// The newest netmap-cache acknowledgement this tracker sent. When the Tailnet-Lock authority
+    /// changes, and with it perhaps the installed peer set, the cache is told the peers kept through
+    /// it, so it is written again without a peer this tracker dropped. Before the first live update
+    /// there is none; the control runner removed the cache before enforcing the authority.
+    last_cache_ack: Option<ts_control::NetmapCacheAck>,
     env: Env,
 }
 
@@ -631,6 +636,7 @@ impl kameo::Actor for PeerTracker {
             expiry: ExpiryManager::new(),
             self_node: None,
             expiry_timer: None,
+            last_cache_ack: None,
             env,
         })
     }
@@ -874,10 +880,41 @@ pub(crate) struct PeerState {
 impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
     type Reply = ();
 
+    /// Install a netmap update, then acknowledge it to the netmap cache with the peers it left
+    /// installed.
+    ///
+    /// The peer tracker is this runtime's node backend: it holds the installed peer set, after the
+    /// Tailnet-Lock filter. Go writes its netmap cache once `setNetMapLocked` has installed the
+    /// netmap and from the views it installed (`ipn/ipnlocal/local.go:7907`, and `:2717` for
+    /// deltas), so a frame is written only once it is applied here, and a peer this tracker
+    /// rejected is not written at all. Updates arrive in the order control sent them, so they are
+    /// acknowledged in that order.
     async fn handle(
         &mut self,
         msg: Arc<ts_control::StateUpdate>,
         ctx: &mut Context<Self, Self::Reply>,
+    ) {
+        let cache_ack = msg.netmap_cache.clone();
+        self.install_state_update(msg, ctx).await;
+        if let Some(ack) = cache_ack {
+            ack.installed_with_peers(self.installed_peer_ids()).await;
+            self.last_cache_ack = Some(ack);
+        }
+    }
+}
+
+impl PeerTracker {
+    /// The control node ids of the peers this tracker has installed, which is what the netmap cache
+    /// may hold.
+    fn installed_peer_ids(&self) -> std::collections::BTreeSet<ts_control::NodeId> {
+        self.peer_db.peers().values().map(|node| node.id).collect()
+    }
+
+    /// The body of the netmap-update handler: apply one update to the peer set and publish it.
+    async fn install_state_update(
+        &mut self,
+        msg: Arc<ts_control::StateUpdate>,
+        ctx: &mut Context<Self, ()>,
     ) {
         // Accumulate user profiles first — control sends them incrementally and a response may
         // carry profiles with no peer delta (or peers that reference a profile from an earlier
@@ -1147,27 +1184,37 @@ impl Message<TkaAuthorityChanged> for PeerTracker {
 
     async fn handle(&mut self, _msg: TkaAuthorityChanged, _ctx: &mut Context<Self, Self::Reply>) {
         let deletions = self.tka_reevaluate_peer_db();
-        if deletions.is_empty() {
-            // The common case: enforcement is inactive, or every admitted peer still verifies.
-            return;
-        }
 
         // An evicted peer must lose its data path, not just its db row, so republish the snapshot
         // the `Arc<PeerState>` subscribers (route updater, source filter, dataplane) resolve
-        // against — the same publish the netmap handler does after a peer set changes.
-        self.peer_watch.send_replace(self.status_peers());
+        // against — the same publish the netmap handler does after a peer set changes. Published
+        // before the cache rewrite below, so the eviction does not wait on cache I/O.
+        if !deletions.is_empty() {
+            self.peer_watch.send_replace(self.status_peers());
 
-        if let Err(e) = self
-            .env
-            .publish(Arc::new(PeerState {
-                upserts: HashSet::default(),
-                deletions,
-                peers: Arc::new(self.peer_db.clone()),
-                silent_disco: self.silent_disco(),
-            }))
-            .await
-        {
-            tracing::error!(error = %e, "publishing peer state after a TKA authority change");
+            if let Err(e) = self
+                .env
+                .publish(Arc::new(PeerState {
+                    upserts: HashSet::default(),
+                    deletions,
+                    peers: Arc::new(self.peer_db.clone()),
+                    silent_disco: self.silent_disco(),
+                }))
+                .await
+            {
+                tracing::error!(error = %e, "publishing peer state after a TKA authority change");
+            }
+        }
+
+        // The netmap cache must not keep a peer this tracker just evicted. Go never has to do this:
+        // it syncs the authority and filters the netmap before installing it, and so before writing
+        // it (`tkaSyncIfNeeded`, then `tkaFilterNetmapLocked`, `local.go:2106-2131`). The control
+        // runner removed the cache before it published the authority
+        // (`control_runner::enforce_tka_authority`), so the peers kept are reported even when none
+        // was evicted: that writes the cache again. Without a live acknowledgement yet (a cold
+        // start's peers came from the cache) the next installed update writes it.
+        if let Some(ack) = &self.last_cache_ack {
+            ack.installed_peers_changed(self.installed_peer_ids()).await;
         }
     }
 }
@@ -2006,6 +2053,7 @@ impl PeerTracker {
             expiry: ExpiryManager::new(),
             self_node: None,
             expiry_timer: None,
+            last_cache_ack: None,
             env,
         };
         (tracker, tka_tx)
@@ -2080,7 +2128,7 @@ pub(crate) mod tka_tests {
 
     /// Build a real [`Env`] for the tracker. Only the bus/keys/shutdown plumbing matters here; the
     /// TKA gate reads neither, so the forwarding preferences are all benign defaults.
-    pub(super) fn test_env() -> Env {
+    pub(crate) fn test_env() -> Env {
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         Env::new(
             ts_keys::NodeState::generate(),
@@ -2633,6 +2681,7 @@ pub(crate) mod tka_tests {
             online_change: Default::default(),
             peer_seen_change: Default::default(),
             control_time: None,
+            netmap_cache: None,
         }
     }
 
@@ -2729,6 +2778,695 @@ pub(crate) mod tka_tests {
         assert_eq!(
             peers[0].stable_id, good.stable_id,
             "only the authorized peer survives the authority install"
+        );
+    }
+
+    /// One map-poll frame, as Go's control sends it: a self node granted the cache, a DERP map with
+    /// region 7, and two peers with whole node keys and addresses. Peer 1 (`good`) carries a valid
+    /// `KeySignature` under [`authority_and_valid_sig`]'s authority, in Go's wire form (base64,
+    /// `tkatype.MarshaledSignature` is a `[]byte`); peer 2 (`unsigned`) carries none.
+    fn signed_cache_frame(signature: &[u8]) -> String {
+        use base64::Engine as _;
+        let key = |byte: u8| format!("nodekey:{}", format!("{byte:02x}").repeat(32));
+        format!(
+            r#"{{
+                "Node": {{"ID": 9, "StableID": "self", "CapMap": {{"cache-network-maps": null}}}},
+                "DERPMap": {{"Regions": {{"7": {{"RegionID": 7, "RegionCode": "r7", "RegionName": "R7", "Nodes": []}}}}}},
+                "Peers": [
+                    {{"ID": 1, "StableID": "good", "Key": "{good}", "KeySignature": "{sig}",
+                      "Addresses": ["100.64.0.2/32"]}},
+                    {{"ID": 2, "StableID": "unsigned", "Key": "{unsigned}",
+                      "Addresses": ["100.64.0.3/32"]}}
+                ]
+            }}"#,
+            good = key(NODE_KEY_BYTES[0]),
+            unsigned = key(8),
+            sig = base64::engine::general_purpose::STANDARD.encode(signature),
+        )
+    }
+
+    /// The update the runtime installs from `frame`: exactly what the map poll's decoder makes of
+    /// it, with the netmap cache's acknowledgement for that same frame.
+    ///
+    /// One field is put right by hand. The decoder keeps a peer's `KeySignature` as the bytes of
+    /// its JSON string (`ts_control_serde::MarshaledSignature` is a borrowed `&[u8]`), not as the
+    /// signature that base64 encodes, so under an active lock no peer control signs verifies. That
+    /// is inherited, and tracked in PORTING §A row 135 as a prerequisite of a lock-enabled cache;
+    /// here the signature is decoded so that the tracker admits `good`.
+    fn installed_from_frame(
+        frame: &str,
+        writer: &ts_control::NetmapCacheWriter,
+    ) -> ts_control::StateUpdate {
+        use base64::Engine as _;
+        let mut update = ts_control::NetmapFrameDecoder::default()
+            .state_update(frame.as_bytes())
+            .expect("an update");
+        if let Some(ts_control::PeerUpdate::Full(peers)) = update.peer_update.as_mut() {
+            for peer in peers.iter_mut().filter(|p| !p.key_signature.is_empty()) {
+                peer.key_signature = base64::engine::general_purpose::STANDARD
+                    .decode(&peer.key_signature)
+                    .expect("the decoder kept the base64 text of KeySignature");
+            }
+        }
+        update.netmap_cache = writer.fold(frame.as_bytes(), chrono::DateTime::UNIX_EPOCH);
+        update
+    }
+
+    /// The peers in the cache at `dir`, as a cold start reads them before its lock check.
+    async fn cached_peers_at(dir: &std::path::Path) -> Vec<Node> {
+        match ts_control::NetmapCache::new(dir)
+            .load_state_update_vouched(|_, peers| peers)
+            .await
+            .and_then(|update| update.peer_update)
+        {
+            Some(ts_control::PeerUpdate::Full(peers)) => peers,
+            _ => Vec::new(),
+        }
+    }
+
+    /// Wait for the cache at `dir` to hold exactly the peers with stable ids `want`: the bus
+    /// delivers to the tracker on its own schedule.
+    async fn await_cached_peers(dir: &std::path::Path, want: &[&str]) -> Vec<Node> {
+        for _ in 0..2000 {
+            let peers = cached_peers_at(dir).await;
+            if peers
+                .iter()
+                .map(|p| p.stable_id.0.as_str())
+                .eq(want.iter().copied())
+            {
+                return peers;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!(
+            "the cache never held {want:?}; it holds {:?}",
+            cached_peers_at(dir)
+                .await
+                .iter()
+                .map(|p| p.stable_id.0.clone())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// The netmap cache is written by this tracker once it has installed an update, with the peers
+    /// it kept: under an active lock, an unsigned peer control sent is not written, and a later
+    /// update that does not re-send the peers does not bring it back (Go writes the netmap
+    /// `setNetMapLocked` installed, after `tkaFilterNetmapLocked`).
+    ///
+    /// The tracker installs the same decoded frame the cache folds ([`installed_from_frame`]), with
+    /// one documented test-only correction: the peer's `KeySignature` is decoded from the base64
+    /// text the inherited decoder keeps. The cached peer it kept is compared whole: id, stable id,
+    /// node key, addresses, and its signature, which the cache holds in Go's wire form.
+    #[tokio::test]
+    async fn the_netmap_cache_holds_the_peers_this_tracker_installed() {
+        use base64::Engine as _;
+        use kameo::actor::Spawn as _;
+
+        let dir =
+            std::env::temp_dir().join(format!("ts-rs-netmap-cache-tracker-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let cache = ts_control::NetmapCache::new(&dir);
+        let writer = ts_control::NetmapCacheWriter::new(cache.clone());
+
+        let (authority, sig) = authority_and_valid_sig();
+        let env = test_env();
+        let (_tka_tx, tka_rx) = watch::channel(Some(Arc::new(authority)));
+        let tracker = PeerTracker::spawn((env.clone(), tka_rx));
+        assert!(
+            tracker
+                .ask(AllPeers)
+                .await
+                .expect("peer tracker started")
+                .is_empty()
+        );
+
+        let frame = signed_cache_frame(&sig);
+        env.publish(Arc::new(installed_from_frame(&frame, &writer)))
+            .await
+            .expect("publish netmap");
+        let installed = await_peer_count(&tracker, 1).await;
+        assert_eq!(installed[0].stable_id.0, "good");
+
+        let cached = await_cached_peers(&dir, &["good"]).await;
+        let summary = |p: &Node| {
+            (
+                p.id,
+                p.stable_id.0.clone(),
+                p.node_key.to_bytes(),
+                p.addresses.clone(),
+            )
+        };
+        assert_eq!(summary(&cached[0]), summary(&installed[0]));
+        assert_eq!(cached[0].node_key.to_bytes(), NODE_KEY_BYTES);
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(&cached[0].key_signature)
+                .expect("the cached signature is control's base64"),
+            installed[0].key_signature,
+            "the cache holds the signature the tracker admitted"
+        );
+        assert_eq!(installed[0].key_signature, sig);
+
+        let cached_peers = async || {
+            cached_peers_at(&dir)
+                .await
+                .into_iter()
+                .map(|p| p.stable_id.0)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(cached_peers().await, ["good"]);
+
+        // Every later update form reaches the disk once installed: one with no peer change, a
+        // peer patch, and a self-only withdrawal, which removes the netmap and the chain beside it.
+        let install = async |frame: &[u8]| {
+            let mut update = ts_control::NetmapFrameDecoder::default()
+                .state_update(frame)
+                .expect("an update");
+            update.netmap_cache = writer.fold(frame, chrono::DateTime::UNIX_EPOCH);
+            env.publish(Arc::new(update)).await.expect("publish update");
+        };
+        // The bus delivers to the tracker on its own schedule, so wait for the disk to change.
+        let eventually =
+            async |what: &str, check: &dyn Fn(Option<ts_control::StateUpdate>) -> bool| {
+                for _ in 0..2000 {
+                    let cached = ts_control::NetmapCache::new(&dir)
+                        .load_state_update_vouched(|_, peers| peers)
+                        .await;
+                    if check(cached) {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                panic!("the cache never showed {what}");
+            };
+
+        install(br#"{"DNSConfig": {"Domains": ["example.ts.net"]}}"#).await;
+        eventually("the DNS-only update", &|c| {
+            c.is_some_and(|c| c.dns_config.is_some())
+        })
+        .await;
+        assert_eq!(
+            cached_peers().await,
+            ["good"],
+            "the rejected peer stays out"
+        );
+
+        install(br#"{"PeersChangedPatch": [{"NodeID": 1, "Endpoints": ["192.0.2.9:41641"]}]}"#)
+            .await;
+        let patched: std::net::SocketAddr = "192.0.2.9:41641".parse().unwrap();
+        eventually("the patch-only update", &|c| {
+            matches!(
+                c.and_then(|c| c.peer_update),
+                Some(ts_control::PeerUpdate::Full(peers))
+                    if peers.len() == 1 && peers[0].underlay_addresses == [patched]
+            )
+        })
+        .await;
+
+        cache.store_tka_chain(b"chain").await;
+        install(br#"{"Node": {"ID": 9, "StableID": "self", "CapMap": {}}}"#).await;
+        // Wait for both files: a load returns nothing once the netmap is gone, but the discard
+        // removes the chain beside it after that.
+        for _ in 0..2000 {
+            if !cache.path().exists() && !cache.tka_chain_path().exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(
+            !cache.path().exists(),
+            "a self-only withdrawal discards the netmap"
+        );
+        assert!(cache.load_tka_chain().await.is_none(), "and the chain");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Review 62: a Tailnet-Lock authority that arrives, or is replaced, after a netmap is installed
+    /// evicts peers without a control update, and the netmap cache follows: it is rewritten with
+    /// the peers the tracker kept, and a later home-only rewrite keeps that set. Before, the cache
+    /// writer kept the peer set of the last control update, and a home-region change wrote the
+    /// evicted peer back to disk.
+    ///
+    /// The runtime's ordinary first sync: the netmap is installed with no authority yet (both
+    /// peers admitted), then the verified authority arrives (the unsigned peer is evicted), then a
+    /// replacement authority that does not trust `good`'s signer (both evicted).
+    #[tokio::test]
+    async fn an_authority_change_rewrites_the_netmap_cache_with_the_peers_kept() {
+        use kameo::actor::Spawn as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ts-rs-netmap-cache-tracker-authority-{}",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        let cache = ts_control::NetmapCache::new(&dir);
+        let writer = ts_control::NetmapCacheWriter::new(cache.clone());
+
+        let (authority, sig) = authority_and_valid_sig();
+        let env = test_env();
+        let (tka_tx, tka_rx) = watch::channel(None);
+        let tracker = PeerTracker::spawn((env.clone(), tka_rx));
+        assert!(
+            tracker
+                .ask(AllPeers)
+                .await
+                .expect("peer tracker started")
+                .is_empty()
+        );
+        let tracker_ids = async || {
+            let mut ids: Vec<_> = tracker
+                .ask(AllPeers)
+                .await
+                .expect("peer tracker is alive")
+                .into_iter()
+                .map(|p| p.id)
+                .collect();
+            ids.sort_unstable();
+            ids
+        };
+        let cached_ids = async || {
+            cached_peers_at(&dir)
+                .await
+                .into_iter()
+                .map(|p| p.id)
+                .collect::<Vec<_>>()
+        };
+
+        let frame = signed_cache_frame(&sig);
+        env.publish(Arc::new(installed_from_frame(&frame, &writer)))
+            .await
+            .expect("publish netmap");
+        await_peer_count(&tracker, 2).await;
+        await_cached_peers(&dir, &["good", "unsigned"]).await;
+
+        // The verified authority arrives; no netmap follows.
+        tka_tx.send_replace(Some(Arc::new(authority)));
+        await_peer_count(&tracker, 1).await;
+        await_cached_peers(&dir, &["good"]).await;
+        assert_eq!(cached_ids().await, tracker_ids().await);
+
+        // A home-only rewrite writes the peers the tracker holds, not those of the last update.
+        writer.on_home_derp_update(0, 7).await;
+        assert_eq!(
+            cache.load_home_derp().await,
+            Some(ts_derp::RegionId(core::num::NonZeroU32::new(7).unwrap()))
+        );
+        assert_eq!(
+            cached_ids().await,
+            tracker_ids().await,
+            "a home rewrite cached a peer the authority change evicted"
+        );
+
+        // A replacement authority that trusts another key evicts `good` too.
+        let other = SigningKey::from_bytes(&[43u8; 32]);
+        tka_tx.send_replace(Some(Arc::new(Authority::from_state(
+            AumHash([1; 32]),
+            State {
+                keys: vec![Key {
+                    kind: KeyKind::Ed25519,
+                    votes: 1,
+                    public: other.verifying_key().to_bytes().to_vec(),
+                }],
+            },
+        ))));
+        await_peer_count(&tracker, 0).await;
+        await_cached_peers(&dir, &[]).await;
+        writer.on_home_derp_update(7, 7).await;
+        assert!(
+            cached_ids().await.is_empty(),
+            "a later write brings no evicted peer back"
+        );
+        assert!(
+            cache.load_state_update().await.is_some(),
+            "the netmap itself stays cached"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Review 62, round 2: the same eviction after a missed map-poll frame. The writer then holds
+    /// writes for the rest of the session. The cache on disk was the first netmap, written before
+    /// the lock was on, with the unsigned peer, and a cold start replays such a cache without a
+    /// lock check. The missed frame removes it, and the eviction must not bring it back. Before,
+    /// it stayed, and `load_cached_netmap` (the production cold-start load) brought the evicted
+    /// peer back.
+    #[tokio::test]
+    async fn an_authority_change_after_a_missed_frame_removes_the_unlocked_cache() {
+        use kameo::actor::Spawn as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ts-rs-netmap-cache-tracker-missed-{}",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        let cache = ts_control::NetmapCache::new(&dir);
+        let writer = ts_control::NetmapCacheWriter::new(cache.clone());
+
+        let (authority, _) = authority_and_valid_sig();
+        let (tka_tx, tka_rx) = watch::channel(None);
+        let tracker = PeerTracker::spawn((test_env(), tka_rx));
+        assert!(
+            tracker
+                .ask(AllPeers)
+                .await
+                .expect("peer tracker started")
+                .is_empty()
+        );
+        let install = async |frame: &str| {
+            let mut update = ts_control::NetmapFrameDecoder::default()
+                .state_update(frame.as_bytes())
+                .expect("an update");
+            update.netmap_cache = writer.fold(frame.as_bytes(), chrono::DateTime::UNIX_EPOCH);
+            tracker
+                .ask(Arc::new(update))
+                .await
+                .expect("peer tracker is alive");
+        };
+
+        install(
+            r#"{"Node": {"ID": 9, "StableID": "self", "CapMap": {"cache-network-maps": null}},
+                "Peers": [{"ID": 2, "StableID": "unsigned"}]}"#,
+        )
+        .await;
+        assert!(cache.path().exists());
+
+        // Folded by the map poll, never installed.
+        let _missed = writer.fold(
+            br#"{"DNSConfig": {"Domains": ["example.ts.net"]}}"#,
+            chrono::DateTime::UNIX_EPOCH,
+        );
+        install(&format!(
+            r#"{{"TKAInfo": {{"Head": "{}", "Disabled": false}}}}"#,
+            authority.head().to_base32()
+        ))
+        .await;
+        assert!(
+            !cache.path().exists(),
+            "a missed frame holds writes and removes the first netmap"
+        );
+
+        tka_tx.send_replace(Some(Arc::new(authority)));
+        await_peer_count(&tracker, 0).await;
+        let replayed: Vec<_> = match crate::control_runner::load_cached_netmap(&cache)
+            .await
+            .and_then(|update| update.peer_update)
+        {
+            Some(ts_control::PeerUpdate::Full(peers)) => {
+                peers.into_iter().map(|p| p.stable_id.0).collect()
+            }
+            _ => Vec::new(),
+        };
+        let remains = cache.path().exists();
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(
+            (remains, replayed),
+            (false, Vec::<String>::new()),
+            "the unlocked cache outlived the eviction and replays the evicted peer"
+        );
+    }
+
+    /// The stable ids of the peers the production cold-start load replays from `cache`.
+    async fn replayed_peers(cache: &ts_control::NetmapCache) -> Vec<String> {
+        match crate::control_runner::load_cached_netmap(cache)
+            .await
+            .and_then(|update| update.peer_update)
+        {
+            Some(ts_control::PeerUpdate::Full(peers)) => {
+                peers.into_iter().map(|p| p.stable_id.0).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Review 62, round 3 (`review62_cold_start_eviction_before_first_live_ack_removes_cache`): the
+    /// eviction on a cold start, before this tracker has installed any live update. An earlier
+    /// process cached the netmap while the lock was off, with an unsigned peer that has a real node
+    /// key and address. This process replays it, then folds control's first netmap, which turns the
+    /// lock on; its delivery to the tracker is held back until the verified authority is enforced,
+    /// as the authority cell and the netmap bus allow. The tracker has no acknowledgement to tell
+    /// the cache through, so the control runner's `enforce_tka_authority` must already have removed
+    /// it. Before, the unlocked file stayed, and `load_cached_netmap` replayed the evicted peer.
+    #[tokio::test]
+    async fn an_authority_enforced_before_the_first_live_update_removes_the_unlocked_cache() {
+        use kameo::actor::Spawn as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ts-rs-netmap-cache-tracker-cold-start-{}",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        let cache = ts_control::NetmapCache::new(&dir);
+        let unsigned_key = format!("nodekey:{}", "08".repeat(32));
+        let unsigned_peer = format!(
+            r#"{{"ID": 2, "StableID": "unsigned", "Key": "{unsigned_key}", "Addresses": ["100.64.0.3/32"]}}"#
+        );
+        let self_node =
+            r#""Node": {"ID": 9, "StableID": "self", "CapMap": {"cache-network-maps": null}}"#;
+
+        // The earlier process: an unlocked, granted cache with the unsigned peer.
+        let earlier = ts_control::NetmapCacheWriter::new(cache.clone());
+        let frame = format!(r#"{{{self_node}, "Peers": [{unsigned_peer}]}}"#);
+        earlier
+            .fold(frame.as_bytes(), chrono::DateTime::UNIX_EPOCH)
+            .expect("an acknowledgement")
+            .installed()
+            .await;
+        assert_eq!(replayed_peers(&cache).await, ["unsigned"]);
+
+        // This process replays it into a fresh tracker; no live update is installed yet.
+        let writer = ts_control::NetmapCacheWriter::new(cache.clone());
+        let (authority, _) = authority_and_valid_sig();
+        let (tka_tx, tka_rx) = watch::channel(None);
+        let tracker = PeerTracker::spawn((test_env(), tka_rx));
+        let replay = crate::control_runner::load_cached_netmap(&cache)
+            .await
+            .expect("a cached netmap");
+        assert!(replay.netmap_cache.is_none());
+        tracker
+            .ask(Arc::new(replay))
+            .await
+            .expect("peer tracker is alive");
+        assert_eq!(
+            await_peer_count(&tracker, 1).await[0].node_key.to_bytes(),
+            [8; 32]
+        );
+
+        // Control's first netmap turns the lock on. The map poll folds it; the tracker has not
+        // received it yet.
+        let live = format!(
+            r#"{{{self_node}, "TKAInfo": {{"Head": "{}", "Disabled": false}}, "Peers": [{unsigned_peer}]}}"#,
+            authority.head().to_base32()
+        );
+        let mut delayed = ts_control::NetmapFrameDecoder::default()
+            .state_update(live.as_bytes())
+            .expect("an update");
+        delayed.netmap_cache = writer.fold(live.as_bytes(), chrono::DateTime::UNIX_EPOCH);
+
+        // The verified authority is enforced, and evicts the cached peer.
+        crate::control_runner::enforce_tka_authority(Some(&writer), &tka_tx, Arc::new(authority))
+            .await;
+        await_peer_count(&tracker, 0).await;
+        let after_eviction = (cache.path().exists(), replayed_peers(&cache).await);
+
+        // The live update arrives: the tracker rejects the unsigned peer, and the cache is written
+        // again, from the locked netmap, without it.
+        tracker
+            .ask(Arc::new(delayed))
+            .await
+            .expect("peer tracker is alive");
+        let rewritten = cache.path().exists();
+        let raw = cached_peers_at(&dir).await.len();
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(
+            after_eviction,
+            (false, Vec::<String>::new()),
+            "the unlocked cache outlived the eviction and replays the evicted peer"
+        );
+        assert!(rewritten, "the first live update writes the cache again");
+        assert_eq!(raw, 0, "without the rejected peer");
+    }
+
+    /// Review 63 (codex's `review63_authority_is_unpublished_while_discard_waits_for_io`):
+    /// `enforce_tka_authority` publishes the authority only once the cache is gone. The test above
+    /// cannot tell "remove, then publish" from "publish, then remove": both leave no file by the
+    /// time the tracker has evicted. Here the runtime's only blocking worker is held, so the
+    /// removal cannot finish, and the authority must not be visible while it waits.
+    #[test]
+    fn the_authority_is_published_only_after_the_cache_is_removed() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .expect("a runtime");
+        runtime.block_on(async {
+            let dir = std::env::temp_dir().join(format!(
+                "ts-rs-netmap-cache-enforce-order-{}",
+                std::process::id()
+            ));
+            std::fs::remove_dir_all(&dir).ok();
+            let cache = ts_control::NetmapCache::new(&dir);
+            let writer = ts_control::NetmapCacheWriter::new(cache.clone());
+            writer
+                .fold(
+                    br#"{"Node": {"ID": 9, "StableID": "self", "CapMap": {"cache-network-maps": null}}}"#,
+                    chrono::DateTime::UNIX_EPOCH,
+                )
+                .expect("an acknowledgement")
+                .installed()
+                .await;
+            let written = cache.path().exists();
+            let (authority, _) = authority_and_valid_sig();
+            let (cell, _rx) = watch::channel(None);
+
+            // Hold the only blocking worker, so the cache's file removal queues behind it.
+            let (held_tx, held_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let holder = tokio::task::spawn_blocking(move || {
+                held_tx.send(()).ok();
+                release_rx.recv().ok();
+            });
+            held_rx.await.expect("the blocking worker is held");
+
+            let mut enforcing = std::pin::pin!(crate::control_runner::enforce_tka_authority(
+                Some(&writer),
+                &cell,
+                Arc::new(authority),
+            ));
+            let waiting = futures::poll!(enforcing.as_mut()).is_pending();
+            let while_waiting = (cache.path().exists(), cell.borrow().is_some());
+
+            release_tx.send(()).ok();
+            holder.await.expect("the holder finishes");
+            enforcing.await;
+            let after = (cache.path().exists(), cell.borrow().is_some());
+            std::fs::remove_dir_all(&dir).ok();
+
+            assert!(written, "the granted netmap is cached");
+            assert!(waiting, "the removal waits for the blocking worker");
+            assert_eq!(
+                while_waiting,
+                (true, false),
+                "the authority was published before the cache was removed"
+            );
+            assert_eq!(after, (false, true));
+        });
+    }
+
+    /// An authority change that evicts a peer publishes the eviction before it rewrites the netmap
+    /// cache, so the dataplane does not keep the evicted peer while the cache I/O waits. Here the
+    /// runtime's only blocking worker is held, so the rewrite cannot finish, and the eviction must
+    /// still reach the `Arc<PeerState>` subscribers. Before, the tracker awaited the rewrite first.
+    #[test]
+    fn an_eviction_is_published_before_the_cache_is_rewritten() {
+        use kameo::actor::Spawn as _;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .expect("a runtime");
+        runtime.block_on(async {
+            let dir = std::env::temp_dir().join(format!(
+                "ts-rs-netmap-cache-eviction-order-{}",
+                std::process::id()
+            ));
+            std::fs::remove_dir_all(&dir).ok();
+            let writer = ts_control::NetmapCacheWriter::new(ts_control::NetmapCache::new(&dir));
+            let (authority, sig) = authority_and_valid_sig();
+            let env = test_env();
+            let (tka_tx, tka_rx) = watch::channel(None);
+            let tracker = PeerTracker::spawn((env.clone(), tka_rx));
+            let seen: Arc<std::sync::Mutex<Vec<bool>>> = Default::default();
+            let tap = SilentDiscoTap::spawn(seen.clone());
+            env.subscribe::<Arc<PeerState>>(&tap)
+                .await
+                .expect("subscribe the tap");
+
+            // Installed with no authority: both peers admitted, and the cache written.
+            tracker
+                .ask(Arc::new(installed_from_frame(
+                    &signed_cache_frame(&sig),
+                    &writer,
+                )))
+                .await
+                .expect("peer tracker is alive");
+            await_cached_peers(&dir, &["good", "unsigned"]).await;
+            let published = await_tap(&seen, 1).await.len();
+
+            // Hold the only blocking worker, so the cache rewrite queues behind it.
+            let (held_tx, held_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let holder = tokio::task::spawn_blocking(move || {
+                held_tx.send(()).ok();
+                release_rx.recv().ok();
+            });
+            held_rx.await.expect("the blocking worker is held");
+
+            // The authority evicts `unsigned`.
+            tka_tx.send_replace(Some(Arc::new(authority)));
+            let mut evicted = false;
+            for _ in 0..200 {
+                if seen.lock().expect("tap mutex").len() > published {
+                    evicted = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+
+            release_tx.send(()).ok();
+            holder.await.expect("the holder finishes");
+            await_cached_peers(&dir, &["good"]).await;
+            std::fs::remove_dir_all(&dir).ok();
+            assert!(
+                evicted,
+                "the eviction waited for the netmap cache rewrite before reaching the dataplane"
+            );
+        });
+    }
+
+    /// Review 62, round 3: an authority that evicts nothing still removes the cache first
+    /// (`enforce_tka_authority`), and the tracker, holding a live acknowledgement, writes it again
+    /// at once with the peers it kept, rather than leaving it absent until control's next netmap.
+    #[tokio::test]
+    async fn an_authority_that_evicts_nothing_leaves_the_cache_written() {
+        use kameo::actor::Spawn as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ts-rs-netmap-cache-tracker-no-eviction-{}",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        let cache = ts_control::NetmapCache::new(&dir);
+        let writer = ts_control::NetmapCacheWriter::new(cache.clone());
+        let (authority, _) = authority_and_valid_sig();
+        let (tka_tx, tka_rx) = watch::channel(None);
+        let tracker = PeerTracker::spawn((test_env(), tka_rx));
+
+        let frame =
+            br#"{"Node": {"ID": 9, "StableID": "self", "CapMap": {"cache-network-maps": null}}}"#;
+        let mut update = ts_control::NetmapFrameDecoder::default()
+            .state_update(frame)
+            .expect("an update");
+        update.netmap_cache = writer.fold(frame, chrono::DateTime::UNIX_EPOCH);
+        tracker
+            .ask(Arc::new(update))
+            .await
+            .expect("peer tracker is alive");
+        assert!(cache.path().exists());
+
+        crate::control_runner::enforce_tka_authority(Some(&writer), &tka_tx, Arc::new(authority))
+            .await;
+        let mut written = false;
+        for _ in 0..2000 {
+            if cache.path().exists() {
+                written = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(
+            written,
+            "the cache stayed removed after an authority that evicted nothing"
         );
     }
 

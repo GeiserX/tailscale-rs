@@ -31,8 +31,26 @@ const C2N_REMOTE_API_STRIP: &str = "/remoteapi";
 /// What a stripped [`C2N_PREFIX_REMOTE_API`] path must begin with to be a LocalAPI path. Go
 /// re-checks this after the strip so a mis-registered prefix cannot proxy somewhere else.
 const C2N_LOCAL_API_PREFIX: &str = "/localapi/";
-/// HTTP 400 Bad Request response sent for all unimplemented C2N methods/paths.
-const C2N_PATH_UNKNOWN: &str = "HTTP/1.1 400 Bad Request\r\n\r\nunknown c2n path";
+/// Go's `http.Error(w, message, status)` as `feature/c2n`'s `answerC2NPing` serializes it
+/// (`httprec.ResponseRecorder.Result().Write`), byte for byte: `http.Error` sets the two headers
+/// and writes the message with a trailing newline, and with no `Content-Length` the HTTP/1.1
+/// response is written with `Connection: close`. `$status` is the status code and reason phrase.
+/// Every refusal of this responder is a Go `http.Error`, so every one is framed this way.
+macro_rules! go_http_error {
+    ($status:literal, $message:literal) => {
+        concat!(
+            "HTTP/1.1 ",
+            $status,
+            "\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\n",
+            "X-Content-Type-Options: nosniff\r\n\r\n",
+            $message,
+            "\n"
+        )
+    };
+}
+/// HTTP 400 Bad Request response sent for all unimplemented C2N methods/paths: Go `handleC2N`'s
+/// `http.Error(w, "unknown c2n path", http.StatusBadRequest)` (`ipn/ipnlocal/c2n.go:154`).
+const C2N_PATH_UNKNOWN: &str = go_http_error!("400 Bad Request", "unknown c2n path");
 /// HTTP 405 Method Not Allowed response sent when a path this node *does* serve is requested with
 /// a method that path does not serve.
 ///
@@ -41,18 +59,22 @@ const C2N_PATH_UNKNOWN: &str = "HTTP/1.1 400 Bad Request\r\n\r\nunknown c2n path
 /// `http.Error(w, "bad method", http.StatusMethodNotAllowed)`, and only a path outside it gets
 /// [`C2N_PATH_UNKNOWN`]. The distinction is the useful half of the answer, because it tells control
 /// "this build has the feature, retry it correctly" rather than "this build does not have it".
-const C2N_BAD_METHOD: &str = "HTTP/1.1 405 Method Not Allowed\r\n\r\nbad method";
+/// (`ipn/ipnlocal/c2n.go:152`.)
+const C2N_BAD_METHOD: &str = go_http_error!("405 Method Not Allowed", "bad method");
 /// HTTP 403 Forbidden response sent when control invokes the `/remoteapi/localapi/*` proxy but the
 /// local machine has not opted in via [`crate::Config::remote_config`] (Go
 /// `handleC2NRemoteAPI`'s `http.Error(w, "remote config not enabled by local machine",
-/// http.StatusForbidden)`).
-const C2N_REMOTE_CONFIG_DISABLED: &str =
-    "HTTP/1.1 403 Forbidden\r\n\r\nremote config not enabled by local machine";
+/// http.StatusForbidden)`, `feature/remoteconfig/remoteconfig.go:59`).
+const C2N_REMOTE_CONFIG_DISABLED: &str = go_http_error!(
+    "403 Forbidden",
+    "remote config not enabled by local machine"
+);
 /// HTTP 400 Bad Request response sent when a `/remoteapi/…` path does not survive the
 /// `/remoteapi` strip into a `/localapi/` path (Go `handleC2NRemoteAPI`'s three
-/// `http.Error(w, "unexpected remote-config path", http.StatusBadRequest)` refusals).
+/// `http.Error(w, "unexpected remote-config path", http.StatusBadRequest)` refusals,
+/// `feature/remoteconfig/remoteconfig.go:63`, `:78` and `:82`).
 const C2N_REMOTE_API_BAD_PATH: &str =
-    "HTTP/1.1 400 Bad Request\r\n\r\nunexpected remote-config path";
+    go_http_error!("400 Bad Request", "unexpected remote-config path");
 /// The start of an HTTP/1.1 200 response with no headers, just missing the body. Intended for use
 /// with C2N echo responses, which can append the request body.
 const C2N_RESPONSE_ECHO_PREAMBLE: &str = "HTTP/1.1 200 OK\r\n\r\n";
@@ -107,32 +129,30 @@ fn build_vip_services_response(config: &crate::Config) -> String {
 /// control does not yet know to send one. The route is here so that raising the declaration is a
 /// declaration change and not also a port.
 ///
-/// ## Debug paths this node deliberately does not serve
+/// ## Debug paths
 ///
-/// Upstream gained three c2n debug endpoints that this tree has no subsystem to answer, so they
-/// take the 400 fallthrough like any other unregistered path:
+/// Four debug paths take the 400 fallthrough like any other unregistered path, and that is the
+/// answer Go builds that declare capability version 152 give too:
 ///
-/// - `GET|POST /debug/netmap` (Go `handleC2NDebugNetMap`, `ipn/ipnlocal/c2n.go`) marshals the
-///   client's whole `netmap.NetworkMap` — returned as an opaque `json.RawMessage` inside
-///   `tailcfg.C2NDebugNetmapResponse` precisely because that struct is Go-internal and unstable —
-///   and, for a `POST`, re-derives a *candidate* netmap from a supplied `MapResponse` via
-///   `controlclient.NetmapFromMapResponseForDebug`. There is no `NetworkMap` aggregate in this
-///   tree at all: the netmap arrives as a stream of [`StateUpdate`] deltas and is accumulated by
-///   the runtime's peer tracker, which this responder cannot see. Answering with an approximation
-///   would be worse than the 400 — control unmarshals the body into Go's `netmap.NetworkMap`, so
-///   every field we could not fill would silently read back as a zero value rather than as
-///   "unknown".
-/// - `/debug/health` (Go `handleC2NDebugHealth`, `ipn/ipnlocal/c2n.go`) marshals
-///   `health.Tracker.CurrentState()`. This fork has no health subsystem — see the `LockedOut`
-///   discussion in `ts_runtime::control_runner`, which logs where Go would raise a health warning.
-/// - `/debug/tka/log` (Go `handleC2NDebugTKALog`, `feature/tailnetlock/tailnetlock.go`) serves the
-///   Tailnet Lock AUM chain. The chain exists here (`ts_tka`), but it is held by
-///   `ts_runtime::tka_sync`, and `ts_control` deliberately does not depend on `ts_tka` — this crate
-///   carries only the wire-level [`crate::TkaStatus`] head/disabled signal.
+/// - `/debug/tka/log` (138, Go `handleC2NDebugTKALog`) is registered by `feature/tailnetlock`,
+///   which only `tailscaled` links (through `feature/condregister`). Go's `tsnet`, the Go
+///   component this crate maps to, does not link it (`tsnet/depaware.txt` lists no
+///   `feature/tailnetlock`), so a stock `tsnet` node answers it with `handleC2N`'s
+///   `unknown c2n path` (`ipn/ipnlocal/c2n.go:154`).
+/// - `GET|POST /debug/netmap` (127, Go `handleC2NDebugNetMap`) and `/debug/health` (128, Go
+///   `handleC2NDebugHealth`) are registered only under `buildfeatures.HasDebug`
+///   (`ipn/ipnlocal/c2n.go:50-65`), so a `ts_omit_debug` build answers both with the same 400.
+///   `/debug/netmap` marshals Go's internal `netmap.NetworkMap`, which control unmarshals back
+///   into that struct, and `/debug/health` marshals `health.Tracker.CurrentState()`; this fork has
+///   neither the struct's exact shape nor a health tracker, and a body with zero values would read
+///   as facts rather than as unknown.
+/// - `GET /debug/rejects` (146, Go `feature/connreject`) is registered only by `tailscaled`
+///   (through `feature/condregister`, and only without `ts_omit_connreject`); `tsnet` does not
+///   link it either, so it is answered the same way.
 ///
-/// The declared [`CapabilityVersion::CURRENT`](ts_capabilityversion::CapabilityVersion::CURRENT) is
-/// held below the versions that promise these handlers (127, 128 and 138) so the declaration and
-/// the responder agree; see that constant's documentation before raising it.
+/// Capability versions are declared by the source tree, not by the build, so `tsnet` and those
+/// builds still declare 152 (`tailcfg.CurrentCapabilityVersion`). Control therefore already has
+/// to accept this 400 from a node that declares 127, 128, 138 and 146.
 async fn build_c2n_response(request: &Request<String>, config: &crate::Config) -> String {
     let c2n_request_path = request.uri().path();
     let c2n_request_method = request.method();
@@ -339,7 +359,10 @@ pub async fn handle_ping(
 
         let c2n_response = build_c2n_response(&c2n_request, config).await;
 
-        let ping_response_url = control_url.join(ping_request.url.path())?;
+        // Go posts to `PingRequest.URL` as sent (`feature/c2n/c2n.go`), query included. This posts
+        // over the Noise connection to control, so only the path and query are taken from it.
+        let mut ping_response_url = control_url.join(ping_request.url.path())?;
+        ping_response_url.set_query(ping_request.url.query());
         tracing::trace!(%ping_response_url, ?c2n_response, "posting c2n response");
         let response = http2_client
             .post(&ping_response_url, None, c2n_response.into())
@@ -367,36 +390,41 @@ mod tests {
         parse_c2n_ping(raw).expect("control sends a well-formed HTTP/1.1 c2n request")
     }
 
-    /// The three c2n debug endpoints upstream added above this node's declared capability version
-    /// must answer with Go's exact fallthrough: `handleC2N` (`ipn/ipnlocal/c2n.go`) ends with
-    /// `http.Error(w, "unknown c2n path", http.StatusBadRequest)` for any path with no registered
-    /// handler, and none of these three is registered here.
-    ///
-    /// - `/debug/netmap` — Go `handleC2NDebugNetMap` (capver 127); needs a `netmap.NetworkMap`
-    ///   aggregate this tree does not have.
-    /// - `/debug/health` — Go `handleC2NDebugHealth` (capver 128); needs a `health.Tracker`
-    ///   this fork does not have.
-    /// - `/debug/tka/log` — Go `handleC2NDebugTKALog`
-    ///   (`feature/tailnetlock/tailnetlock.go`, capver 138); needs the AUM chain, which lives in
-    ///   `ts_runtime`, not in this crate.
-    ///
-    /// The query-string case pins that the match is on the path alone, so
-    /// `/debug/tka/log?limit=60` (the form Go's handler reads its `limit` from) cannot accidentally
-    /// route somewhere else.
+    /// Go `handleC2N`'s `http.Error(w, "unknown c2n path", http.StatusBadRequest)` as Go's
+    /// `answerC2NPing` posts it to control, byte for byte (Go v1.106.0, `httprec` and
+    /// `http.Response.Write`): the two `http.Error` headers, `Connection: close` for a body without
+    /// a length, and the message's trailing newline. Written out rather than taken from the
+    /// constant it tests.
+    const GO_UNKNOWN_C2N_PATH: &str = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\
+        Content-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\n\r\n\
+        unknown c2n path\n";
+
+    /// Capability versions 127, 128, 138 and 146 as Go builds that declare 152 answer them.
+    /// `/debug/tka/log` (138) and `GET /debug/rejects` (146) are registered only by `tailscaled`'s
+    /// `feature/condregister`, which Go's `tsnet` does not link, and `/debug/netmap` (127) and
+    /// `/debug/health` (128) only under `buildfeatures.HasDebug` (`ipn/ipnlocal/c2n.go:50-65`). So
+    /// `tsnet`, or a `ts_omit_debug` build, answers each with `handleC2N`'s 400 (`c2n.go:154`).
+    /// Go's `TestHandleC2NDebugNetmap`, `TestHandleC2NDebugTKA` and integration
+    /// `TestC2NDebugNetmap` cover handlers those builds leave out, so they have no counterpart
+    /// here; this is the answer instead. `/debug/tka` alone is not a Go route either way. The
+    /// query-string cases pin that the match is on the path alone.
     #[tokio::test]
-    async fn c2n_debug_endpoints_answer_unknown_path() {
+    async fn c2n_debug_endpoints_answer_like_go_tsnet() {
         let config = crate::Config::default();
         for raw in [
             "GET /debug/netmap HTTP/1.1\r\nHost: c2n\r\n\r\n",
             "POST /debug/netmap HTTP/1.1\r\nHost: c2n\r\nContent-Length: 2\r\n\r\n{}",
             "GET /debug/health HTTP/1.1\r\nHost: c2n\r\n\r\n",
+            "POST /debug/health HTTP/1.1\r\nHost: c2n\r\n\r\n",
+            "GET /debug/rejects HTTP/1.1\r\nHost: c2n\r\n\r\n",
+            "GET /debug/rejects?limit=5 HTTP/1.1\r\nHost: c2n\r\n\r\n",
             "GET /debug/tka HTTP/1.1\r\nHost: c2n\r\n\r\n",
             "GET /debug/tka/log HTTP/1.1\r\nHost: c2n\r\n\r\n",
             "GET /debug/tka/log?limit=60 HTTP/1.1\r\nHost: c2n\r\n\r\n",
         ] {
             let resp = build_c2n_response(&c2n_request(raw), &config).await;
             assert_eq!(
-                resp, "HTTP/1.1 400 Bad Request\r\n\r\nunknown c2n path",
+                resp, GO_UNKNOWN_C2N_PATH,
                 "{raw} must take the unknown-c2n-path fallthrough"
             );
         }
@@ -417,7 +445,7 @@ mod tests {
         ] {
             let resp = build_c2n_response(&c2n_request(raw), &config).await;
             assert_eq!(
-                resp, "HTTP/1.1 400 Bad Request\r\n\r\nunknown c2n path",
+                resp, GO_UNKNOWN_C2N_PATH,
                 "{raw} must take the unknown-c2n-path fallthrough"
             );
         }
@@ -532,10 +560,15 @@ mod tests {
         for raw in [
             "GET /remoteapi/localapi/v0/status HTTP/1.1\r\nHost: c2n\r\n\r\n",
             "POST /remoteapi/localapi/v0/prefs HTTP/1.1\r\nHost: c2n\r\n\r\n",
+            // Go `feature/remoteconfig/integration_test.go:TestRemoteConfigIntegration` case 1.
+            "GET /remoteapi/localapi/v0/prefs HTTP/1.1\r\nHost: c2n\r\n\r\n",
         ] {
             let resp = build_c2n_response(&c2n_request(raw), &config).await;
             assert_eq!(
-                resp, "HTTP/1.1 403 Forbidden\r\n\r\nremote config not enabled by local machine",
+                resp,
+                "HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Type: text/plain; \
+                 charset=utf-8\r\nX-Content-Type-Options: nosniff\r\n\r\n\
+                 remote config not enabled by local machine\n",
                 "{raw} must be refused while the local machine has not opted in"
             );
         }
@@ -566,10 +599,12 @@ mod tests {
             "GET /remoteapi HTTP/1.1\r\nHost: c2n\r\n\r\n",
             "GET /localapi/v0/status HTTP/1.1\r\nHost: c2n\r\n\r\n",
             "GET /remoteapi/localapi?v0/status HTTP/1.1\r\nHost: c2n\r\n\r\n",
+            // Go `TestRemoteConfigIntegration` case 5 (a path outside the prefix is not served).
+            "GET /remoteapi/nope HTTP/1.1\r\nHost: c2n\r\n\r\n",
         ] {
             let resp = build_c2n_response(&c2n_request(raw), &config).await;
             assert_eq!(
-                resp, "HTTP/1.1 400 Bad Request\r\n\r\nunknown c2n path",
+                resp, GO_UNKNOWN_C2N_PATH,
                 "{raw} must take the unknown-c2n-path fallthrough"
             );
         }
@@ -602,7 +637,7 @@ mod tests {
             )
             .await;
             assert_eq!(
-                resp, "HTTP/1.1 400 Bad Request\r\n\r\nunknown c2n path",
+                resp, GO_UNKNOWN_C2N_PATH,
                 "with no LocalAPI to proxy into, the prefix route does not exist \
                  (remote_config = {remote_config})"
             );
@@ -627,7 +662,10 @@ mod tests {
         ] {
             let resp = handle_c2n_remote_api(&c2n_request(raw), &local_api, true).await;
             assert_eq!(
-                resp, "HTTP/1.1 400 Bad Request\r\n\r\nunexpected remote-config path",
+                resp,
+                "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Type: text/plain; \
+                 charset=utf-8\r\nX-Content-Type-Options: nosniff\r\n\r\n\
+                 unexpected remote-config path\n",
                 "{raw} is not rewritable into a LocalAPI path"
             );
         }
@@ -694,7 +732,10 @@ mod tests {
         ] {
             let resp = build_c2n_response(&c2n_request(raw), &config).await;
             assert_eq!(
-                resp, "HTTP/1.1 405 Method Not Allowed\r\n\r\nbad method",
+                resp,
+                "HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\nContent-Type: \
+                 text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\n\r\n\
+                 bad method\n",
                 "{raw} is a known path with a method it does not serve"
             );
         }
@@ -746,7 +787,7 @@ mod tests {
         ] {
             let resp = build_c2n_response(&c2n_request(raw), &config).await;
             assert_eq!(
-                resp, "HTTP/1.1 400 Bad Request\r\n\r\nunknown c2n path",
+                resp, GO_UNKNOWN_C2N_PATH,
                 "{raw} has no handler here under any method"
             );
         }
@@ -812,5 +853,45 @@ mod tests {
         let services = json["VIPServices"].as_array().unwrap();
         assert_eq!(services.len(), 1);
         assert_eq!(services[0]["Name"].as_str().unwrap(), "svc:good");
+    }
+
+    /// The map poll answers a c2n ping while its post-connect update may still be in flight, and
+    /// does not poll the update's future while it answers. The c2n answer's `POST` must not wait
+    /// for that request: with the HTTP/2 client's lock held until a response was read, a ping in
+    /// the poll's first frame stalled the poll until the read watchdog restarted it.
+    #[tokio::test(start_paused = true)]
+    async fn a_c2n_answer_does_not_wait_for_an_unpolled_request() {
+        let (h2_client, mut received) = crate::tokio::fake_control::connect().await;
+        let control_url: Url = "http://control.example/".parse().unwrap();
+
+        // The update: polled once, so it is sent and is waiting for its response.
+        let update_url = control_url.join("machine/map").unwrap();
+        let update = h2_client.post(&update_url, None, bytes::Bytes::from_static(b"{}").into());
+        let mut update = core::pin::pin!(update);
+        assert!(
+            tokio::time::timeout(core::time::Duration::ZERO, &mut update)
+                .await
+                .is_err(),
+            "the update is waiting for its response"
+        );
+
+        // The c2n answer, with the update still unpolled.
+        let answer_url = control_url.join("c2n/s1/n/abc").unwrap();
+        let answer = h2_client.post(
+            &answer_url,
+            None,
+            String::from("HTTP/1.1 200 OK\r\n\r\n").into(),
+        );
+        let response = tokio::time::timeout(core::time::Duration::from_secs(10), answer)
+            .await
+            .expect("the answer is not held up by the unpolled update")
+            .expect("control accepts the answer");
+        assert!(response.status().is_success());
+        let paths: Vec<String> = core::iter::from_fn(|| received.try_recv().ok())
+            .map(|(path, _, _)| path)
+            .collect();
+        assert_eq!(paths, ["/machine/map", "/c2n/s1/n/abc"]);
+
+        update.await.expect("the update completes once polled");
     }
 }

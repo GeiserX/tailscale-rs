@@ -176,6 +176,16 @@ pub(crate) struct NetmapAggregate {
     /// A frame of the held session did not decode: a poll that resumes the session is refused
     /// whole, and only a poll that opens a new session folds again.
     needs_fresh_session: bool,
+    /// The next non-keep-alive frame opens a map session. Set at the start of a poll that control
+    /// did not resume (it returned a handle other than the one offered); cleared by a folded frame
+    /// and by a refused one, so after a refusal only a later poll that control does not resume
+    /// opens a session.
+    opening_pending: bool,
+    /// The last frame folded opened such a session, rather than restarting the netmap after a
+    /// refused frame. See [`opened_a_session`](Self::opened_a_session).
+    opened_session: bool,
+    /// This poll has refused a frame, so none of its later frames opens a session.
+    refused_in_poll: bool,
 
     node: Option<SelfNode>,
     peers: BTreeMap<NodeId, Peer>,
@@ -262,6 +272,9 @@ impl NetmapAggregate {
             reset_pending: true,
             poll_ended: false,
             needs_fresh_session: false,
+            opening_pending: false,
+            opened_session: false,
+            refused_in_poll: false,
             node: None,
             peers: BTreeMap::new(),
             user_profiles: BTreeMap::new(),
@@ -299,6 +312,7 @@ impl NetmapAggregate {
     pub fn begin_stream(&mut self, requested: &str) {
         self.stream_start = Some(requested.to_string());
         self.poll_ended = false;
+        self.refused_in_poll = false;
     }
 
     /// Forget everything (Go `Cache.Clear`).
@@ -342,6 +356,12 @@ impl NetmapAggregate {
             return Err(NetmapAggregateError::PollEnded);
         }
         let outcome = self.fold_frame(frame, now);
+        if outcome.is_err() {
+            // Whatever the reason, nothing later in this poll opens a session.
+            self.opening_pending = false;
+            self.opened_session = false;
+            self.refused_in_poll = true;
+        }
         match outcome {
             Err(NetmapAggregateError::NotAMapResponse { .. }) => {
                 self.poll_ended = true;
@@ -351,6 +371,15 @@ impl NetmapAggregate {
             _ => {}
         }
         outcome
+    }
+
+    /// Whether the last frame [`apply`](Self::apply) folded opened a map session that its poll
+    /// did not resume. A [`FoldOutcome::NewSession`] in a poll that resumes a session the aggregate
+    /// never held (a refused frame carried its handle), or later in a poll that refused a frame,
+    /// restarts the netmap from a frame that need not be a session's opening netmap; this is
+    /// `false` for it.
+    pub fn opened_a_session(&self) -> bool {
+        self.opened_session
     }
 
     /// [`apply`](Self::apply), without ending the poll after an undecodable frame.
@@ -369,6 +398,7 @@ impl NetmapAggregate {
         let mut session = self.session.clone();
         let mut reset = self.reset_pending;
         let mut needs_fresh_session = self.needs_fresh_session;
+        let mut opening = self.opening_pending;
         if let Some(requested) = &self.stream_start {
             let handle = typed.map_session_handle;
             let resumed =
@@ -380,6 +410,13 @@ impl NetmapAggregate {
             // A reset still pending from an earlier poll that saw only keep-alives stays pending:
             // the aggregate never received that session's netmap, so it has nothing to resume.
             reset = self.reset_pending || !resumed;
+            // Whether this poll opens a session is control's answer alone: it resumed when it
+            // returned the handle the poll offered. The aggregate may not hold that session (a
+            // refused frame can have carried its handle), and then it restarts the netmap, but that
+            // is not an opening. A session opened by an earlier poll that saw only keep-alives
+            // still opens with its first netmap.
+            let resumed_by_control = !handle.is_empty() && handle == requested;
+            opening = (self.opening_pending || !resumed_by_control) && !self.refused_in_poll;
             if !resumed {
                 // A fresh session: it is named by its own handle, or by none. A handle this client
                 // would not offer back can never be resumed, so it is not kept either.
@@ -393,6 +430,7 @@ impl NetmapAggregate {
             self.stream_start = None;
             self.reset_pending = reset;
             self.needs_fresh_session = needs_fresh_session;
+            self.opening_pending = opening;
             return Ok(FoldOutcome::KeepAlive);
         }
 
@@ -407,6 +445,9 @@ impl NetmapAggregate {
         next.stream_start = None;
         next.reset_pending = false;
         next.needs_fresh_session = needs_fresh_session;
+        next.opening_pending = false;
+        next.opened_session = reset && opening;
+        next.refused_in_poll = self.refused_in_poll;
         *self = next;
 
         Ok(if reset {
@@ -506,41 +547,43 @@ impl NetmapAggregate {
         };
 
         if let Some(peers) = typed.peers.as_ref().filter(|p| !p.is_empty()) {
-            // "Peers precludes all other delta operations so just return."
+            // "Peers precludes all other delta operations so just return." Go returns here
+            // (`map.go:578`) and drops the frame's patches too. This runtime's peer tracker applies
+            // a frame's patches after its full peer set, and the aggregate keeps what the runtime
+            // installed, so the patches below still apply.
             self.peers = peers
                 .iter()
                 .zip(raw.peers.iter().flatten())
                 .map(|(node, raw)| (node.id, peer(node, raw)))
                 .collect();
-            return Ok(());
-        }
-
-        for id in typed.peers_removed.iter().flatten() {
-            self.peers.remove(id);
-        }
-        for (node, raw) in typed
-            .peers_changed
-            .iter()
-            .flatten()
-            .zip(raw.peers_changed.iter().flatten())
-        {
-            self.peers.insert(node.id, peer(node, raw));
-        }
-
-        for (id, seen) in &typed.peer_seen_change {
-            if let Some(peer) = self.peers.get_mut(id) {
-                let last_seen = if *seen {
-                    Some(serde_json::value::to_raw_value(&now)?)
-                } else {
-                    None
-                };
-                peer.raw = set_members(&peer.raw, [("LastSeen", last_seen)])?;
+        } else {
+            for id in typed.peers_removed.iter().flatten() {
+                self.peers.remove(id);
             }
-        }
-        for (id, online) in &typed.online_change {
-            if let Some(peer) = self.peers.get_mut(id) {
-                let online = serde_json::value::to_raw_value(online)?;
-                peer.raw = set_members(&peer.raw, [("Online", Some(online))])?;
+            for (node, raw) in typed
+                .peers_changed
+                .iter()
+                .flatten()
+                .zip(raw.peers_changed.iter().flatten())
+            {
+                self.peers.insert(node.id, peer(node, raw));
+            }
+
+            for (id, seen) in &typed.peer_seen_change {
+                if let Some(peer) = self.peers.get_mut(id) {
+                    let last_seen = if *seen {
+                        Some(serde_json::value::to_raw_value(&now)?)
+                    } else {
+                        None
+                    };
+                    peer.raw = set_members(&peer.raw, [("LastSeen", last_seen)])?;
+                }
+            }
+            for (id, online) in &typed.online_change {
+                if let Some(peer) = self.peers.get_mut(id) {
+                    let online = serde_json::value::to_raw_value(online)?;
+                    peer.raw = set_members(&peer.raw, [("Online", Some(online))])?;
+                }
             }
         }
 
@@ -614,23 +657,123 @@ impl NetmapAggregate {
     /// [`NetmapAggregateError::NoSelfNode`] for an aggregate without a self node.
     pub fn to_frame(&self) -> Result<Vec<u8>, NetmapAggregateError> {
         let node = self.node.as_ref().ok_or(NetmapAggregateError::NoSelfNode)?;
+        self.frame_with_self_node(node, &node.raw, None)
+    }
 
+    /// [`to_frame`](Self::to_frame), with the self node's `HomeDERP` set to `home` (and its
+    /// legacy `DERP` string removed): the frame the netmap cache writes (Go
+    /// `patchNetmapHomeDERPLocked`, `ipn/ipnlocal/diskcache.go`).
+    ///
+    /// Go stores this node's own home DERP region on the cached self node, because a cold start
+    /// reads it back from there (`local.go:2172`). `0` means none, and the field is then omitted, as
+    /// Go's `omitzero` does. The aggregate itself is not changed: like Go, which patches a copy of
+    /// the self node, the netmap it holds keeps the self node control sent.
+    pub fn to_frame_with_home_derp(&self, home: u32) -> Result<Vec<u8>, NetmapAggregateError> {
+        self.to_frame_for_cache(home, None)
+    }
+
+    /// [`to_frame_with_home_derp`](Self::to_frame_with_home_derp), keeping only the peers in
+    /// `installed` when it is given: the peers the runtime kept when it installed the netmap, after
+    /// its Tailnet-Lock filter. Go writes the netmap `setNetMapLocked` installed, which
+    /// `tkaFilterNetmapLocked` has already filtered (`ipn/ipnlocal/local.go`), so a peer the runtime
+    /// rejected never reaches the cache. The user profiles follow the peers that are kept.
+    pub fn to_frame_for_cache(
+        &self,
+        home: u32,
+        installed: Option<&BTreeSet<NodeId>>,
+    ) -> Result<Vec<u8>, NetmapAggregateError> {
+        let node = self.node.as_ref().ok_or(NetmapAggregateError::NoSelfNode)?;
+        let home = (home != 0)
+            .then(|| serde_json::value::to_raw_value(&home))
+            .transpose()?;
+        let patched = set_members(&node.raw, [("HomeDERP", home), ("DERP", None)])?;
+        self.frame_with_self_node(node, &patched, installed)
+    }
+
+    /// The self node as this client decodes it (without the log-upload token), or `None` for an
+    /// aggregate without one. The netmap cache reads its node attributes from here, so the
+    /// decision to cache follows the installed self node, including a self-only `CapMap` update
+    /// (Go `SelfHasCap` on the current netmap).
+    pub fn self_node(&self) -> Option<crate::Node> {
+        let node = self.node.as_ref()?;
+        let wire: ts_control_serde::Node<'_> = serde_json::from_str(node.raw.get()).ok()?;
+        Some(crate::Node::from_self(&wire))
+    }
+
+    /// The self node's `HomeDERP` member, `0` when it has none: what a cold start reads back as the
+    /// home DERP region this node last used (Go `SelfNode.HomeDERP()`, `local.go:2172`). Only the
+    /// field the cache writes is read; a legacy `DERP` string or the Hostinfo's preferred region,
+    /// which the decoder falls back to, is not this node's own record of its home.
+    pub fn self_home_derp(&self) -> u32 {
+        #[derive(serde::Deserialize)]
+        struct HomeDerp {
+            #[serde(default, rename = "HomeDERP")]
+            home_derp: Option<u32>,
+        }
+        self.node
+            .as_ref()
+            .and_then(|node| serde_json::from_str::<HomeDerp>(node.raw.get()).ok())
+            .and_then(|node| node.home_derp)
+            .unwrap_or(0)
+    }
+
+    /// Whether the netmap's DERP map has a region `id` (Go `DERPMap().Regions[id]`, the check
+    /// `onHomeDERPUpdateLocked` makes before it records a new home region).
+    pub fn has_derp_region(&self, id: u32) -> bool {
+        self.derp_region_ids().contains(&id)
+    }
+
+    /// The ids of the regions in the netmap's DERP map, empty without one.
+    pub fn derp_region_ids(&self) -> BTreeSet<u32> {
+        #[derive(serde::Deserialize)]
+        struct Regions<'a> {
+            #[serde(borrow, default, rename = "Regions")]
+            regions: Option<BTreeMap<String, &'a RawValue>>,
+        }
+        let Some(derp_map) = &self.derp_map else {
+            return BTreeSet::new();
+        };
+        let Ok(map) = serde_json::from_str::<Regions<'_>>(derp_map.get()) else {
+            return BTreeSet::new();
+        };
+        map.regions
+            .into_iter()
+            .flatten()
+            .filter(|(_, region)| !is_null(region))
+            .filter_map(|(key, _)| key.parse::<u32>().ok())
+            .collect()
+    }
+
+    /// The netmap with `node_raw` as its self node: the body of [`to_frame`](Self::to_frame).
+    fn frame_with_self_node(
+        &self,
+        node: &SelfNode,
+        node_raw: &RawValue,
+        installed: Option<&BTreeSet<NodeId>>,
+    ) -> Result<Vec<u8>, NetmapAggregateError> {
         let mut members: Vec<(String, Cow<'_, RawValue>)> = Vec::new();
         let mut push = |name: &str, value| members.push((name.to_string(), value));
 
-        push("Node", borrowed(&node.raw));
+        let kept: Vec<&Peer> = self
+            .peers
+            .iter()
+            .filter(|(id, _)| installed.is_none_or(|ids| ids.contains(id)))
+            .map(|(_, peer)| peer)
+            .collect();
+
+        push("Node", borrowed(node_raw));
         if let Some(derp_map) = &self.derp_map {
             push("DERPMap", borrowed(derp_map));
         }
-        if !self.peers.is_empty() {
-            let peers: Vec<&RawValue> = self.peers.values().map(|p| &*p.raw).collect();
+        if !kept.is_empty() {
+            let peers: Vec<&RawValue> = kept.iter().map(|p| &*p.raw).collect();
             push(
                 "Peers",
                 Cow::Owned(serde_json::value::to_raw_value(&peers)?),
             );
         }
         let users: BTreeSet<UserId> = core::iter::once(node.user)
-            .chain(self.peers.values().flat_map(|p| [p.user, p.sharer]))
+            .chain(kept.iter().flat_map(|p| [p.user, p.sharer]))
             .filter(|id| *id != 0)
             .collect();
         let profiles: Vec<&RawValue> = users
@@ -1282,7 +1425,10 @@ pub(super) mod tests {
     }
 
     /// `map.go` `updatePeersStateFromResponse`: "Peers precludes all other delta operations", so
-    /// a frame with a full peer list ignores its other peer fields.
+    /// a frame with a full peer list ignores its other peer deltas. Its patches still apply, after
+    /// the full list, because the runtime's peer tracker applies them, and a cold start must replay
+    /// the peer the runtime installed, not the one before the patch. Go drops them too
+    /// (`map.go:578`).
     #[test]
     fn a_full_peer_list_ignores_the_frames_peer_deltas() {
         let frame = format!(
@@ -1291,7 +1437,8 @@ pub(super) mod tests {
                 "PeersChangedPatch": [{{"NodeID": 99001, "DERPRegion": 9}}]}}"#
         );
         let aggregate = aggregate(&[&test_map(), &frame]);
-        assert_eq!(peers(&aggregate), nodes(&[TEST_NODE_1]));
+        let patched = TEST_NODE_1.replacen('{', r#"{"HomeDERP": 9, "#, 1);
+        assert_eq!(peers(&aggregate), nodes(&[&patched]));
     }
 
     /// Within a delta, removals come first and upserts after them (`map.go:584-603`), so a peer
@@ -1916,6 +2063,138 @@ pub(super) mod tests {
             emitted.contains(r#""PacketFilters":{"*":null}"#),
             "{emitted}"
         );
+    }
+
+    /// Review 67: the netmap a refused frame's reset restarts from is not a session's opening
+    /// netmap, so it does not count as opening a session: not when the next poll resumes, and not
+    /// from a whole netmap later in a poll that refused a frame. Only a later poll that control
+    /// does not resume opens one.
+    #[test]
+    fn only_a_poll_opens_a_session_after_a_refused_frame() {
+        let self_only = br#"{"Node": {"ID": 1, "User": 1}}"#;
+        let delta = br#"{"PeersRemoved": [99001]}"#;
+
+        let mut aggregate = NetmapAggregate::new();
+        aggregate.begin_stream("");
+        assert_eq!(
+            aggregate.apply(test_map().as_bytes(), t0()),
+            Ok(FoldOutcome::NewSession)
+        );
+        assert!(aggregate.opened_a_session(), "a fresh poll opens a session");
+        assert_eq!(aggregate.apply(delta, t0()), Ok(FoldOutcome::Update));
+        assert!(!aggregate.opened_a_session());
+
+        // Same poll: a frame that does not decode ends the poll.
+        assert!(aggregate.apply(b"{", t0()).is_err());
+        assert_eq!(
+            aggregate.apply(self_only, t0()),
+            Err(NetmapAggregateError::PollEnded)
+        );
+
+        // The next poll resumes, and is refused whole.
+        aggregate.begin_stream("sess-1");
+        let resumed = br#"{"MapSessionHandle": "sess-1", "Node": {"ID": 1, "User": 1}}"#;
+        assert_eq!(
+            aggregate.apply(resumed, t0()),
+            Err(NetmapAggregateError::ResumedAfterRefusal)
+        );
+
+        // A fresh poll whose first frame is refused for want of a self node, which ends nothing.
+        aggregate.begin_stream("");
+        assert_eq!(
+            aggregate.apply(delta, t0()),
+            Err(NetmapAggregateError::NoSelfNode)
+        );
+        assert_eq!(
+            aggregate.apply(test_map().as_bytes(), t0()),
+            Ok(FoldOutcome::NewSession)
+        );
+        assert!(
+            !aggregate.opened_a_session(),
+            "nothing in a poll that refused a frame opens a session"
+        );
+
+        // A keep-alive, then the netmap, in a later poll control did not resume.
+        aggregate.begin_stream("sess-1");
+        assert_eq!(
+            aggregate.apply(
+                br#"{"MapSessionHandle": "sess-2", "KeepAlive": true}"#,
+                t0()
+            ),
+            Ok(FoldOutcome::KeepAlive)
+        );
+        assert_eq!(
+            aggregate.apply(test_map().as_bytes(), t0()),
+            Ok(FoldOutcome::NewSession)
+        );
+        assert!(aggregate.opened_a_session(), "a later fresh poll opens one");
+
+        // A fresh poll that sees a keep-alive and then refuses a delta that has no netmap to fold
+        // onto (which does not end the poll); the next poll resumes it.
+        aggregate.begin_stream("");
+        let keep_alive = br#"{"MapSessionHandle": "sess-3", "KeepAlive": true}"#;
+        assert_eq!(
+            aggregate.apply(keep_alive, t0()),
+            Ok(FoldOutcome::KeepAlive)
+        );
+        assert_eq!(
+            aggregate.apply(delta, t0()),
+            Err(NetmapAggregateError::NoSelfNode)
+        );
+        aggregate.begin_stream("sess-3");
+        let resumed = br#"{"MapSessionHandle": "sess-3", "Node": {"ID": 1, "User": 1}}"#;
+        assert_eq!(aggregate.apply(resumed, t0()), Ok(FoldOutcome::NewSession));
+        assert!(
+            !aggregate.opened_a_session(),
+            "the refusal ended the opening the keep-alive left pending"
+        );
+
+        // A fresh poll that sees only a keep-alive: the next poll resumes that session, and its
+        // first netmap is the session's opening one.
+        aggregate.begin_stream("");
+        let keep_alive = br#"{"MapSessionHandle": "sess-4", "KeepAlive": true}"#;
+        assert_eq!(
+            aggregate.apply(keep_alive, t0()),
+            Ok(FoldOutcome::KeepAlive)
+        );
+        aggregate.begin_stream("sess-4");
+        let opening = br#"{"MapSessionHandle": "sess-4", "Node": {"ID": 1, "User": 1}}"#;
+        assert_eq!(aggregate.apply(opening, t0()), Ok(FoldOutcome::NewSession));
+        assert!(
+            aggregate.opened_a_session(),
+            "a session whose netmap never came opens with it"
+        );
+
+        // A fresh poll whose first frame, refused here, carried a new handle that the client took
+        // (the live decoder reads it), and a reconnect that resumes that session, with or without a
+        // keep-alive first. The aggregate never held the session, so it restarts, but control
+        // resumed: nothing opens.
+        for (keep_alive_first, handle) in [(false, "sess-5"), (true, "sess-6")] {
+            aggregate.begin_stream("");
+            let refused = format!(
+                r#"{{"MapSessionHandle": "{handle}", "Node": {{"ID": 1, "User": 1}}, "node": {{"\ud800": null}}}}"#
+            );
+            assert!(aggregate.apply(refused.as_bytes(), t0()).is_err());
+            aggregate.begin_stream(handle);
+            if keep_alive_first {
+                let keep_alive =
+                    format!(r#"{{"MapSessionHandle": "{handle}", "KeepAlive": true}}"#);
+                assert_eq!(
+                    aggregate.apply(keep_alive.as_bytes(), t0()),
+                    Ok(FoldOutcome::KeepAlive)
+                );
+            }
+            let resumed =
+                format!(r#"{{"MapSessionHandle": "{handle}", "Node": {{"ID": 1, "User": 1}}}}"#);
+            assert_eq!(
+                aggregate.apply(resumed.as_bytes(), t0()),
+                Ok(FoldOutcome::NewSession)
+            );
+            assert!(
+                !aggregate.opened_a_session(),
+                "control resumed the refused frame's session (keep-alive first: {keep_alive_first})"
+            );
+        }
     }
 
     // ---------------------------------------------------------------------------------------------

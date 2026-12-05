@@ -13,6 +13,7 @@ mod dial_plan;
 mod dns;
 mod env_type;
 mod host_info;
+mod hwattest;
 mod id_token;
 mod location;
 mod net_info;
@@ -43,6 +44,7 @@ pub use dns::{
 };
 pub use env_type::EnvType;
 pub use host_info::HostInfo;
+pub use hwattest::HardwareAttestationPublic;
 pub use id_token::{TokenRequest, TokenResponse};
 pub use net_info::{DerpLatencyMap, LinkType, NetInfo};
 pub use netmap::{
