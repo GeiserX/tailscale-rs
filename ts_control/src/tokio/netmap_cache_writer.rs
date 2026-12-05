@@ -19,7 +19,8 @@
 //! 3. Only then does the writer persist the aggregate, with exactly those peers, and only if the
 //!    aggregate is exactly the netmap the runtime has installed: every frame up to and including
 //!    this one has been acknowledged, and no later frame has been folded yet. A later frame's
-//!    acknowledgement writes the newer netmap instead.
+//!    acknowledgement writes the newer netmap instead, and until then the older cache on disk is
+//!    removed: it may still hold a peer the installed netmap no longer has.
 //!
 //! The decision to cache or discard is taken from the self node as of each frame, so a self-only
 //! `CapMap` update that grants or withdraws `cache-network-maps` takes effect when it is installed
@@ -144,8 +145,8 @@ impl core::fmt::Debug for NetmapCacheAck {
 impl NetmapCacheAck {
     /// The runtime has installed this frame's update and kept exactly the peers `installed` (by
     /// control node id), after its Tailnet-Lock filter. Persist the netmap with those peers if it
-    /// is now the installed one, or discard the cache if the netmap as of this frame does not let
-    /// the node cache (Go `setNetMapLocked` and `UpdateNetmapDelta`, `local.go:7907`, `:2717`; Go
+    /// is now the installed one. Otherwise discard the cache: the netmap as of this frame does not
+    /// let the node cache, or the cache on disk is older than the netmap just installed (Go `setNetMapLocked` and `UpdateNetmapDelta`, `local.go:7907`, `:2717`; Go
     /// writes the netmap `tkaFilterNetmapLocked` has filtered).
     ///
     /// A withdrawn grant discards the cache even when an earlier update was missed: deleting is
@@ -360,7 +361,10 @@ impl NetmapCacheWriter {
         }
         if !st.in_step || st.installed != Some(ack.generation) || st.generation != ack.generation {
             // A frame was not installed, or a newer one is on its way: its acknowledgement writes.
-            return None;
+            // The cache on disk is older than the netmap just installed and may still hold a peer
+            // this update removed, so it goes until then. Go writes after every install, so its
+            // cache never lags.
+            return st.discard();
         }
         st.write()
     }
@@ -915,15 +919,16 @@ mod tests {
     }
 
     /// When a newer frame has been folded but not installed yet, an older frame's acknowledgement
-    /// writes nothing: the aggregate is already ahead of what the runtime installed. The newer
-    /// frame's acknowledgement writes both.
+    /// writes nothing: the aggregate is already ahead of what the runtime installed. It removes the
+    /// older cache instead, which is behind the installed netmap. The newer frame's acknowledgement
+    /// writes both.
     #[tokio::test]
     async fn a_newer_frame_holds_the_write_until_it_is_installed() {
         let dir = scratch_dir("newer-frame");
         let cache = NetmapCache::new(&dir);
         let writer = NetmapCacheWriter::new(cache.clone());
         install(&writer, &cache_test_netmap(GRANT, None)).await;
-        let written = std::fs::read(cache.path()).expect("cached");
+        assert!(cache.path().exists());
 
         let first = writer
             .fold(
@@ -939,10 +944,10 @@ mod tests {
             .expect("an acknowledgement");
 
         first.installed().await;
-        assert_eq!(
-            std::fs::read(cache.path()).expect("cached"),
-            written,
-            "peer 4 is not installed yet, so the netmap holding it is not written"
+        assert!(
+            !cache.path().exists(),
+            "peer 4 is not installed yet, so the netmap holding it is not written, and the older \
+             one goes"
         );
 
         second.installed().await;
@@ -964,6 +969,46 @@ mod tests {
             Some(PeerUpdate::Full(peers)) => peers.into_iter().map(|p| p.stable_id.0).collect(),
             _ => Vec::new(),
         }
+    }
+
+    /// An installed update that removes a peer, acknowledged while a newer frame is still on its
+    /// way, cannot be written yet. The older cache on disk still holds the removed peer, so it is
+    /// removed until the newer frame's acknowledgement writes the netmap again. Before, it stayed,
+    /// and a stop before that acknowledgement left a cache that replays the removed peer.
+    #[tokio::test]
+    async fn a_removed_peer_is_not_left_on_disk_while_a_newer_frame_is_installed() {
+        let dir = scratch_dir("removed-peer-pending");
+        let cache = NetmapCache::new(&dir);
+        let writer = NetmapCacheWriter::new(cache.clone());
+        let netmap = cache_test_netmap(GRANT, None).replacen(
+            '{',
+            r#"{"Peers": [{"ID": 2, "StableID": "kept", "User": 1}, {"ID": 3, "StableID": "removed", "User": 1}],"#,
+            1,
+        );
+        install(&writer, &netmap).await;
+        assert_eq!(cached_peer_ids(&cache).await, ["kept", "removed"]);
+
+        let removal = writer
+            .fold(br#"{"PeersRemoved": [3]}"#, epoch())
+            .expect("an acknowledgement");
+        let dns = writer
+            .fold(
+                br#"{"DNSConfig": {"Domains": ["example.ts.net"]}}"#,
+                epoch(),
+            )
+            .expect("an acknowledgement");
+
+        removal.installed().await;
+        assert!(
+            !cached_peer_ids(&cache)
+                .await
+                .contains(&"removed".to_string()),
+            "a cold start now would replay the removed peer"
+        );
+
+        dns.installed().await;
+        assert_eq!(cached_peer_ids(&cache).await, ["kept"]);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// Make every removal of the cached netmap fail, as a directory that refuses writes would: the
