@@ -723,31 +723,6 @@ impl Node {
         self.has_node_attr(Self::NODE_ATTR_DEBUG_FORCE_BACKGROUND_STUN)
     }
 
-    /// The node attribute by which control asks this node to register only the IPv4 MagicDNS
-    /// service IP with the host resolver (Go `tailcfg/nodecap`'s `ForceRegisterMagicDNSIPv4Only`,
-    /// read into `controlknobs.Knobs.ForceRegisterMagicDNSIPv4Only`). Read by
-    /// [`force_register_magic_dns_ipv4_only`](Self::force_register_magic_dns_ipv4_only).
-    const NODE_ATTR_FORCE_REGISTER_MAGIC_DNS_IPV4_ONLY: &'static str =
-        "force-register-magicdns-ipv4-only";
-
-    /// Report whether control has asked this node to register only `100.100.100.100` with the host
-    /// resolver, not the IPv6 service IP as well. Go honours it only when the node is not IPv6-only
-    /// and `TS_DEBUG_MAGIC_DNS_DUAL_STACK` is off (`net/dns/config.go`, `Config.serviceIPs`).
-    ///
-    /// Since capability version 133 a Go client registers both MagicDNS service IPs with the OS by
-    /// default; this attribute is control's rollback to the IPv4-only registration
-    /// (tailscale/tailscale#15404). Go reads it off the **self** node into
-    /// `Knobs.ShouldForceRegisterMagicDNSIPv4Only`, which `net/dns`'s `Config.serviceIPs` consults.
-    /// It changes what is *registered*, never what is *served*: the service IPs answer either way.
-    ///
-    /// Decoded for introspection only; nothing in this tree acts on it, so setting or clearing it
-    /// changes nothing. Whenever TUN mode registers a host resolver it registers
-    /// `100.100.100.100` alone: Go's list under this attribute for a node that is not IPv6-only
-    /// (and without `TS_DEBUG_MAGIC_DNS_DUAL_STACK`). Go's IPv6 registration is not ported.
-    pub fn force_register_magic_dns_ipv4_only(&self) -> bool {
-        self.has_node_attr(Self::NODE_ATTR_FORCE_REGISTER_MAGIC_DNS_IPV4_ONLY)
-    }
-
     /// The node attribute by which control asks this node to collapse its per-peer CGNAT host
     /// routes into the single `100.64.0.0/10` (Go `tailcfg/nodecap`'s `OneCGNATEnable`).
     ///
@@ -2580,21 +2555,6 @@ pub(crate) mod tests {
         assert!(
             n.force_background_stun(),
             "the debug-always-stun attribute keeps the background sweep running"
-        );
-    }
-
-    /// Go `nodecap.ForceRegisterMagicDNSIPv4Only` is the literal
-    /// `force-register-magicdns-ipv4-only`, and Go's knob is set by the key's presence. This checks
-    /// only that decode; nothing in this tree acts on the attribute (PORTING row 133).
-    #[test]
-    fn force_register_magic_dns_ipv4_only_reads_the_node_attribute() {
-        let mut n = node("self", Some("ts.net"));
-        assert!(!n.force_register_magic_dns_ipv4_only(), "key absent: false");
-        n.cap_map
-            .insert("force-register-magicdns-ipv4-only".to_string(), vec![]);
-        assert!(
-            n.force_register_magic_dns_ipv4_only(),
-            "key present (no values): true"
         );
     }
 
