@@ -628,9 +628,26 @@ fn classify_service_ip(pkt: &[u8]) -> ServiceIpPacket<'_> {
     // length, UDP length or TCP data offset): still absorbed, silently. Returning `Foreign` would
     // hand it to the overlay router, whose fixed-offset read of the destination matches a selected
     // exit node's default route.
+    // An IPv6 payload length of zero means a jumbogram (RFC 2675), which needs more than the 64 KiB
+    // a TUN MTU allows. Etherparse would read the rest of the buffer as that payload with no Jumbo
+    // Payload option to bound it, so such a packet is absorbed before it is sliced. Go's netstack
+    // (gVisor) has no jumbogram support and reads the payload as the declared length, so the
+    // packet reaches no transport there either.
+    if pkt.first().map(|b| b >> 4) == Some(6) && pkt.get(4..6) == Some(&[0, 0][..]) {
+        return ServiceIpPacket::Absorbed { reset: None };
+    }
     let Ok(sliced) = etherparse::SlicedPacket::from_ip(pkt) else {
         return ServiceIpPacket::Absorbed { reset: None };
     };
+    // A UDP length of zero is valid only in a jumbogram. Etherparse falls back to the slice's
+    // length for it, while its checksum would use the zero field as the pseudo-header length, so
+    // it is absorbed here on either family. Go's netstack drops a UDP length under 8
+    // (gVisor `header/parse.UDP`).
+    if let Some(etherparse::TransportSlice::Udp(udp)) = &sliced.transport
+        && udp.length() == 0
+    {
+        return ServiceIpPacket::Absorbed { reset: None };
+    }
     // An IPv6 TCP or UDP packet with a wrong checksum is absorbed with no answer: see
     // [`ipv6_transport_checksum_ok`].
     if !ipv6_transport_checksum_ok(src_ip, dst_ip, sliced.transport.as_ref()) {
@@ -3374,13 +3391,20 @@ mod tests {
 
     /// A delta carrying neither a DNS config nor the self node keeps both from the previous view
     /// (Go keeps them in its netmap until a response replaces them); a later full response still
-    /// replaces them.
+    /// replaces them. The IPv6 gate survives every rebuild: the view starts with IPv6 on, as the
+    /// actor seeds it from `Env::enable_ipv6`, and a rebuild that dropped it would stop the pump
+    /// serving `fd7a:115c:a1e0::53` while the IPv6 DNS-over-TCP listener stayed bound.
     #[tokio::test]
     async fn rebuild_dns_view_keeps_dns_config_and_self_node_across_deltas() {
-        let env = test_env(None);
+        let env = test_env_with(None, true);
+        let seeded = DnsView {
+            enable_ipv6: true,
+            ..DnsView::default()
+        };
         let full = dns_update(vec![]);
-        let view = rebuild_dns_view(&env, &full, &DnsView::default());
+        let view = rebuild_dns_view(&env, &full, &seeded);
         assert!(view.cfg.magic_dns);
+        assert!(view.enable_ipv6, "IPv6 kept across a full update");
 
         let mut delta = dns_update(vec![]);
         delta.dns_config = None;
@@ -3388,6 +3412,7 @@ mod tests {
         let view = rebuild_dns_view(&env, &delta, &view);
         assert_eq!(Some(&view.cfg), full.dns_config.as_ref(), "dns config kept");
         assert_eq!(view.self_node, full.node, "self node kept");
+        assert!(view.enable_ipv6, "IPv6 kept across a delta");
 
         let mut replaced = dns_update(vec![]);
         replaced.dns_config = Some(ts_control::DnsConfig::default());
@@ -3395,6 +3420,10 @@ mod tests {
         assert!(
             !view.cfg.magic_dns,
             "a present config replaces the kept one"
+        );
+        assert!(
+            view.enable_ipv6,
+            "IPv6 kept when the DNS config is replaced"
         );
     }
 
@@ -4441,14 +4470,184 @@ mod tests {
         ));
     }
 
+    /// Go `wgengine/netstack/gro:Test_RXChecksumOffload`'s two IPv6 rows, `tcp6 with ext header
+    /// valid csum` and `tcp6 with ext header invalid csum`, on the IPv6 service IP: Go's segment
+    /// (ACK|PSH, seq 1, ack 1, window 3000, 100 bytes of data) behind an 8-byte destination-options
+    /// header, sent to TCP/53. With a valid checksum it is handed to the service netstack, Go's
+    /// `wantPB = true`. With byte 16 of the TCP header inverted, as Go does, it is absorbed with no
+    /// injection and no RST, Go's `wantPB = false`. The checksum is checked past the extension
+    /// chain, not only on a bare TCP header. The same pair on an unserved port shows the RST
+    /// follows the same rule. Go's four IPv4 rows are out of scope: this PR leaves the IPv4
+    /// checksum policy and fragment handling as they were.
+    #[tokio::test]
+    async fn ipv6_service_ip_tcp_behind_destination_options_go_rx_checksum_offload() {
+        use super::{ServiceIpPacket, classify_service_ip};
+
+        let on = build_dns_view(&test_env_with(None, true), &dns_update(vec![]), None, true);
+        let client: Ipv6Addr = "fd7a:115c:a1e0::1".parse().unwrap();
+        let payload = [0x5a_u8; 100];
+        // Go's `tcp6ExtHeader`: IPv6 (next header 60) + destination options (next header TCP,
+        // length 0, six Pad1 bytes) + TCP + payload.
+        let segment = |dst_port: u16| {
+            let mut tcp = etherparse::TcpHeader::new(1, dst_port, 1, 3000);
+            tcp.ack = true;
+            tcp.psh = true;
+            tcp.acknowledgment_number = 1;
+            tcp.checksum = tcp
+                .calc_checksum_ipv6_raw(client.octets(), MAGIC_DNS_IP_V6.octets(), &payload)
+                .unwrap();
+            let tcp = tcp.to_bytes();
+            assert_eq!(tcp.len(), 20, "Go's DataOffset 20");
+            let mut out = vec![0x60, 0, 0, 0];
+            out.extend_from_slice(&u16::try_from(8 + 20 + payload.len()).unwrap().to_be_bytes());
+            out.extend_from_slice(&[60, 64]);
+            out.extend_from_slice(&client.octets());
+            out.extend_from_slice(&MAGIC_DNS_IP_V6.octets());
+            out.extend_from_slice(&[6, 0, 0, 0, 0, 0, 0, 0]);
+            out.extend_from_slice(&tcp);
+            out.extend_from_slice(&payload);
+            out
+        };
+        // Go's `tcp6ExtHeaderInvalidCsum`: `at = 40 + 8 + 16`, inverted.
+        let invalid = |mut pkt: Vec<u8>| {
+            pkt[40 + 8 + 16] = !pkt[40 + 8 + 16];
+            pkt
+        };
+
+        // tcp6 with ext header valid csum: reaches the service netstack.
+        let valid = segment(53);
+        assert!(matches!(
+            classify_service_ip(&valid),
+            ServiceIpPacket::DnsStream
+        ));
+        assert!(
+            matches!(plan_intercept(&on, &valid), Intercept::DnsStream),
+            "a valid TCP/53 segment behind destination options is injected"
+        );
+
+        // tcp6 with ext header invalid csum: absorbed, not injected, no RST.
+        let bad = invalid(segment(53));
+        assert!(matches!(
+            classify_service_ip(&bad),
+            ServiceIpPacket::Absorbed { reset: None }
+        ));
+        assert!(
+            matches!(
+                plan_intercept(&on, &bad),
+                Intercept::Absorbed { reset: None }
+            ),
+            "an invalid TCP/53 segment behind destination options is dropped unanswered"
+        );
+
+        // The same pair on an unserved port: the valid segment is answered with a RST, the
+        // invalid one with nothing.
+        assert!(matches!(
+            plan_intercept(&on, &segment(853)),
+            Intercept::Absorbed { reset: Some(_) }
+        ));
+        assert!(matches!(
+            plan_intercept(&on, &invalid(segment(853))),
+            Intercept::Absorbed { reset: None }
+        ));
+    }
+
+    /// Zero-length transport forms are valid only in a jumbogram, which no TUN MTU can carry:
+    /// an IPv6 payload length of zero (with no Jumbo Payload option) and a UDP length of zero.
+    /// Each is absorbed unanswered, even when the transport checksum matches. Etherparse reads
+    /// both as "use the rest of the buffer", so without the check a query that is otherwise
+    /// ordinary would be answered, or forwarded upstream.
+    #[tokio::test]
+    async fn service_ip_zero_length_transport_forms_are_absorbed_unanswered() {
+        use super::{ServiceIpPacket, classify_service_ip};
+
+        let on = build_dns_view(&test_env_with(None, true), &dns_update(vec![]), None, true);
+        let client: Ipv6Addr = "fd7a:115c:a1e0::1".parse().unwrap();
+        let query = build_query(0x600a, &["nope", "user", "ts", "net"]);
+        let udp6 = {
+            let b = etherparse::PacketBuilder::ipv6(client.octets(), MAGIC_DNS_IP_V6.octets(), 64)
+                .udp(34567, 53);
+            let mut out = Vec::new();
+            b.write(&mut out, &query).unwrap();
+            out
+        };
+        let udp4 = {
+            let b = etherparse::PacketBuilder::ipv4([100, 64, 0, 7], MAGIC_DNS_IP.octets(), 64)
+                .udp(34567, 53);
+            let mut out = Vec::new();
+            b.write(&mut out, &query).unwrap();
+            out
+        };
+        for (pkt, what) in [(&udp6, "IPv6"), (&udp4, "IPv4")] {
+            assert!(
+                matches!(plan_intercept(&on, pkt), Intercept::Reply { .. }),
+                "the {what} fixture is answered"
+            );
+        }
+
+        // IPv6 payload length (bytes 4..6) zeroed; nothing else changes, so the UDP checksum
+        // still matches.
+        let mut zero_plen = udp6.clone();
+        zero_plen[4..6].copy_from_slice(&[0, 0]);
+        // The same for a TCP/53 SYN, which would otherwise be injected.
+        let mut zero_plen_tcp = service_probe(IpAddr::V6(MAGIC_DNS_IP_V6), true, 53);
+        assert!(matches!(
+            plan_intercept(&on, &zero_plen_tcp),
+            Intercept::DnsStream
+        ));
+        zero_plen_tcp[4..6].copy_from_slice(&[0, 0]);
+
+        // IPv6 UDP length (bytes 44..46) zeroed, with the checksum recomputed the way etherparse
+        // computes it for that header, so only the length check can reject it.
+        let mut zero_udp6 = udp6.clone();
+        zero_udp6[44..46].copy_from_slice(&[0, 0]);
+        let sum = etherparse::UdpHeader {
+            source_port: 34567,
+            destination_port: 53,
+            length: 0,
+            checksum: 0,
+        }
+        .calc_checksum_ipv6_raw(client.octets(), MAGIC_DNS_IP_V6.octets(), &query)
+        .unwrap();
+        zero_udp6[46..48].copy_from_slice(&sum.to_be_bytes());
+
+        // IPv4 UDP length (bytes 24..26) zeroed, with no UDP checksum (allowed over IPv4).
+        let mut zero_udp4 = udp4.clone();
+        zero_udp4[24..26].copy_from_slice(&[0, 0]);
+        zero_udp4[26..28].copy_from_slice(&[0, 0]);
+
+        for (pkt, what) in [
+            (zero_plen, "a UDP/53 query with IPv6 payload length 0"),
+            (zero_plen_tcp, "a TCP/53 SYN with IPv6 payload length 0"),
+            (zero_udp6, "an IPv6 UDP/53 query with UDP length 0"),
+            (zero_udp4, "an IPv4 UDP/53 query with UDP length 0"),
+        ] {
+            assert!(
+                matches!(
+                    classify_service_ip(&pkt),
+                    ServiceIpPacket::Absorbed { reset: None }
+                ),
+                "{what}: absorbed"
+            );
+            assert!(
+                matches!(
+                    plan_intercept(&on, &pkt),
+                    Intercept::Absorbed { reset: None }
+                ),
+                "{what}: no reply, no forward"
+            );
+        }
+    }
+
     /// IPv6 extension headers in front of a query to the IPv6 service IP. A UDP/53 query behind a
     /// destination-options header is served like a bare one (etherparse walks the extension
-    /// chain; the checksum covers the UDP header and payload only). A first fragment, whose
-    /// transport cannot be read before reassembly, and an extension header whose length runs past
-    /// the packet are both absorbed with no reply: the service IP does not reassemble, as the
-    /// netstack-less inline responder has nothing to reassemble with. TCP behind an extension header
-    /// is classified as a DNS stream but the service netstack may drop it; that is documented, not
-    /// claimed.
+    /// chain; the checksum covers the UDP header and payload only). A well-formed first fragment
+    /// (More Fragments set, a payload that is a multiple of eight bytes, the UDP header's length
+    /// and checksum for the whole datagram) is absorbed with no reply: its transport cannot be
+    /// classified before reassembly, and the service IP does not reassemble, as the netstack-less
+    /// inline responder has nothing to reassemble with. An atomic fragment (offset 0, More
+    /// Fragments clear) is the whole datagram (RFC 8200 §4.5) and is served. An extension header
+    /// whose length runs past the packet is absorbed. TCP behind an extension header is covered by
+    /// [`ipv6_service_ip_tcp_behind_destination_options_go_rx_checksum_offload`].
     #[tokio::test]
     async fn ipv6_service_ip_extension_headers_and_fragments() {
         use super::{ServiceIpPacket, classify_service_ip};
@@ -4494,12 +4693,32 @@ mod tests {
             Intercept::Reply { .. }
         ));
 
-        // A first fragment (44): next header UDP, offset 0, more-fragments set.
-        let fragment = with_ext(44, &[17, 0, 0, 1, 0, 0, 0, 7]);
+        // An atomic fragment (44): next header UDP, offset 0, More Fragments clear.
+        let atomic = with_ext(44, &[17, 0, 0, 0, 0, 0, 0, 7]);
+        let ServiceIpPacket::DnsQuery(q) = classify_service_ip(&atomic) else {
+            panic!("an atomic fragment is the whole datagram");
+        };
+        assert_eq!(q.dns_payload, &query[..]);
+
+        // A first fragment (44): next header UDP, offset 0, More Fragments set, carrying the UDP
+        // header and the first 8 bytes of the query (16 bytes, a multiple of 8). The UDP length
+        // and checksum are those of the whole datagram, which the full `with_ext` packet carries.
+        let first_fragment = {
+            let whole = with_ext(44, &[17, 0, 0, 1, 0, 0, 0, 8]);
+            let mut pkt = whole[..40 + 8 + 16].to_vec();
+            pkt[4..6].copy_from_slice(&(8u16 + 16).to_be_bytes());
+            pkt
+        };
+        assert_eq!((first_fragment.len() - 48) % 8, 0);
+        assert!(
+            usize::from(u16::from_be_bytes([first_fragment[52], first_fragment[53]]))
+                > first_fragment.len() - 48,
+            "the UDP length names the whole datagram"
+        );
         // A destination-options header claiming 200 × 8 more bytes than the packet has.
         let overlong = with_ext(60, &[17, 200, 1, 4, 0, 0, 0, 0]);
         for (pkt, what) in [
-            (fragment, "a first fragment"),
+            (first_fragment, "a first fragment"),
             (overlong, "an overlong extension"),
         ] {
             assert!(

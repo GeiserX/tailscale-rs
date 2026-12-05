@@ -506,7 +506,10 @@ mod tests {
     }
 
     /// The limit is inclusive, as Go's `reqLen > maxReqSizeTCP`: a request of exactly 4096 bytes
-    /// (a literal, so moving the constant fails this test) is read and answered.
+    /// (a literal) is read and answered. This test catches a cap moved below 4096; a cap moved
+    /// above it still answers here and is caught by the literal 4097-byte prefix in
+    /// [`an_oversized_length_prefix_closes_before_any_body_is_read`]. Together the two pin both
+    /// sides of the limit.
     #[tokio::test]
     async fn a_request_of_exactly_4096_bytes_is_answered() {
         let base = a_query(0x0007, "host.user.ts.net");
