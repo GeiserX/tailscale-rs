@@ -1,16 +1,24 @@
 use alloc::{collections::BTreeMap, sync::Arc};
+use core::{
+    pin::Pin,
+    task::{Context, Poll},
+};
 
-use futures_util::{Stream, StreamExt};
+use futures_util::{
+    Stream, StreamExt,
+    future::BoxFuture,
+    stream::{BoxStream, FuturesUnordered},
+};
 use tokio::{
-    sync::{broadcast, mpsc, watch},
+    sync::{mpsc, oneshot, watch},
     task::JoinSet,
 };
-use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
+use tokio_stream::wrappers::WatchStream;
 use ts_http_util::{BytesBody, Http2};
 use url::Url;
 
 use crate::{
-    ControlDialer, Error, RateLimitError,
+    ControlDialer, DialPlan, Error, RateLimitError,
     map_request_builder::MapRequestBuilder,
     tokio::{
         map_stream::{MapStreamError, StateUpdate, map_stream_with_watchdog, send_map_request},
@@ -18,6 +26,13 @@ use crate::{
         netmap_cache::NetmapCache,
         netmap_cache_writer::NetmapCacheWriter,
         ping::handle_ping,
+        register::RegistrationError,
+        status::{
+            AuthFailure, AuthKind, AuthOutcome, CONSENT_URL_QUEUE, ControlTimeSample, Epoch,
+            FoldCursor, LoginGen, MapChange, MapUpdate, OUTBOX_BOUND, Outbox, Persist,
+            STATUS_CHANNEL, SessionId, SessionOpen, Sideband, Status, StatusError, StatusReceiver,
+            StatusSource,
+        },
     },
 };
 
@@ -79,29 +94,50 @@ pub(super) struct CarriedNodeState {
     /// The hostname from the last `SetHostname` (Go `Hostinfo.Hostname`). `None` until the first
     /// one, which sends `config.hostname`.
     hostname: Option<String>,
-    /// When control rate-limited a non-streaming update: the time the current state may next be
-    /// sent. No update goes out before it, the post-connect one of a later poll included; the
-    /// poll's retry sends the state as it is then. It lives here rather than in the poll because
-    /// an ordinary reconnect (EOF, transport error, watchdog) must not cut control's wait short:
-    /// Go's `updateRoutine` waits on `c.mapCtx` (`auto.go:76,98`), which a failed map poll does
-    /// not cancel. Only a reauth clears it, as Go's `Login` cancels `mapCtx`.
-    update_retry: Option<tokio::time::Instant>,
 }
 
 impl CarriedNodeState {
-    /// Record a `SetEndpoints`: the endpoints and the NAT facets that come with them. Both ride on
-    /// every later request, including those after a reconnect, so endpoints whose own request was
-    /// lost are sent again.
+    /// Record the endpoints and the NAT facets that come with them. Both ride on every later
+    /// request, including those after a reconnect, so endpoints whose own request was lost are
+    /// sent again. Returns whether anything changed.
     fn set_endpoints(
         &mut self,
         endpoints: Vec<ts_control_serde::Endpoint>,
         stun: crate::StunFacts,
         port_map: Option<crate::PortMapFacets>,
-    ) {
+    ) -> bool {
+        let changed = self.endpoints != endpoints
+            || self.working_udp != Some(stun.working_udp)
+            || self.mapping_varies_by_dest_ip != Some(stun.mapping_varies)
+            || self.port_map != port_map;
         self.working_udp = Some(stun.working_udp);
         self.mapping_varies_by_dest_ip = Some(stun.mapping_varies);
         self.port_map = port_map;
         self.endpoints = endpoints;
+        changed
+    }
+
+    /// Record the home DERP region and the per-region latencies. Returns whether they changed.
+    fn set_home_region(&mut self, id: ts_derp::RegionId, latencies: BTreeMap<String, f64>) -> bool {
+        let changed =
+            self.preferred_derp != Some(id) || self.derp_latency.as_ref() != Some(&latencies);
+        self.preferred_derp = Some(id);
+        self.derp_latency = Some(latencies);
+        changed
+    }
+
+    /// Record the routable IP prefixes. Returns whether they changed.
+    fn set_routes(&mut self, routes: Vec<ipnet::IpNet>) -> bool {
+        let changed = self.routes.as_ref() != Some(&routes);
+        self.routes = Some(routes);
+        changed
+    }
+
+    /// Record the hostname. Returns whether it changed.
+    fn set_hostname(&mut self, hostname: String) -> bool {
+        let changed = self.hostname.as_ref() != Some(&hostname);
+        self.hostname = Some(hostname);
+        changed
     }
 
     /// Set the node's current routes and hostname on a [`MapRequestBuilder`]: the runtime ones when
@@ -172,9 +208,7 @@ impl CarriedNodeState {
 #[derive(Debug)]
 pub struct AsyncControlClient {
     base_url: Url,
-    state_tx: broadcast::Sender<Arc<StateUpdate>>,
-    command_tx: mpsc::Sender<Command>,
-    connected_rx: watch::Receiver<bool>,
+    handle: ControlHandle,
     netmap_cache: Option<NetmapCacheWriter>,
     _tasks: JoinSet<()>,
 }
@@ -211,19 +245,84 @@ impl AsyncControlClient {
         Ok(())
     }
 
+    /// Connect to the control plane, register this node, and start the client's run loop, which
+    /// reports everything it learns as one ordered [`Status`] stream (Go `controlclient.Auto`).
+    ///
+    /// `epoch` is stamped on every status until a logout replaces it, and `gen` is the login goal
+    /// this registration and every reconnect's registration run under until a new login replaces
+    /// it. The caller records both before it calls this, so the first status it receives already
+    /// matches what it accepts.
+    ///
+    /// The run loop ends when every [`ControlHandle`] is gone, when the [`StatusReceiver`] is
+    /// dropped, or when this client is dropped.
+    #[tracing::instrument(skip_all, fields(control_url = %config.server_url))]
+    pub async fn start_registered(
+        config: &crate::Config,
+        node_keys: &ts_keys::NodeState,
+        auth_key: Option<&str>,
+        epoch: Epoch,
+        login_gen: LoginGen,
+    ) -> Result<(Self, StatusReceiver, Sideband), Error> {
+        let control_url = &config.server_url;
+        let h2_client = crate::tokio::connect(
+            control_url,
+            &node_keys.machine_keys,
+            config.allow_http_key_fetch,
+        )
+        .await?;
+        tracing::info!("connected to control, registering");
+        crate::tokio::register(
+            config,
+            &CarriedNodeState::default(),
+            control_url,
+            auth_key,
+            None,
+            node_keys,
+            &h2_client,
+        )
+        .await?;
+        tracing::info!("registered, starting the map poll");
+
+        // One writer for the life of the client, across map polls: a resumed map session continues
+        // the netmap it holds. `None` when the embedder configured no cache directory.
+        let netmap_cache = config
+            .netmap_cache_dir
+            .as_ref()
+            .map(|dir| NetmapCacheWriter::new(NetmapCache::new(dir)));
+        let connector = Connector::dial(config, node_keys);
+        let (client_loop, handle, statuses, sideband) = ClientLoop::new(LoopParams {
+            config: config.clone(),
+            keys: node_keys.clone(),
+            auth_key: auth_key.map(ToOwned::to_owned),
+            epoch,
+            login_gen,
+            connector,
+            netmap_cache: netmap_cache.clone(),
+        });
+        let mut tasks = JoinSet::new();
+        tasks.spawn(client_loop.run());
+        Ok((
+            Self {
+                base_url: control_url.clone(),
+                handle,
+                netmap_cache,
+                _tasks: tasks,
+            },
+            statuses,
+            sideband,
+        ))
+    }
+
     /// Connects to the control plane, registers this Tailscale node, and starts handling the
     /// message stream from control.
     ///
-    /// The second element of the return value is a netmap stream which started listening
-    /// _before_ the client connected, i.e. it will not miss any updates from control.
+    /// The second element of the return value is every map response of the client's
+    /// [`Status`] stream, in order: a slow reader makes the client wait, it does not lose a
+    /// response. Keep-alives are not in it.
     ///
-    /// `auth_url_tx` is the embedder-owned "current pending re-auth URL" cell: if the live
-    /// map-poll loop hits a mid-session re-auth (control returns
-    /// [`MachineNotAuthorized`](crate::Error::MachineNotAuthorized) on a re-register because the
-    /// node key expired or was revoked), `run` publishes that URL here without tearing the loop
-    /// down, so the embedder can prompt the user to re-authorize while registration keeps retrying.
-    /// The caller creates the channel and keeps the [`Receiver`](watch::Receiver) (this crate must
-    /// not depend on the embedder's device-state types, so the cell carries a bare `Option<Url>`).
+    /// `auth_url_tx` gets the URL a registration on a reconnect returns when the node must be
+    /// authorized again, and is cleared by the next status that reports the node logged in with
+    /// no login pending. Both are updated as the returned stream is read.
     #[tracing::instrument(skip_all, fields(control_url = %config.server_url))]
     pub async fn connect(
         config: &crate::Config,
@@ -237,185 +336,82 @@ impl AsyncControlClient {
         ),
         Error,
     > {
-        let control_url = &config.server_url;
-        let mut tasks = JoinSet::new();
-
-        let h2_client = crate::tokio::connect(
-            control_url,
-            &node_keys.machine_keys,
-            config.allow_http_key_fetch,
-        )
-        .await?;
-        tracing::info!("connected to control, registering");
-
-        crate::tokio::register(
+        let (client, statuses, _sideband) = Self::start_registered(
             config,
-            &CarriedNodeState::default(),
-            control_url,
-            auth_key,
-            None,
             node_keys,
-            &h2_client,
+            auth_key,
+            Epoch::initial(),
+            LoginGen::next(),
         )
         .await?;
-
-        tracing::info!("registered, starting netmap stream");
-
-        let (state_tx, state_rx) = broadcast::channel(32);
-        let (command_tx, command_rx) = mpsc::channel(32);
-        let (connected_tx, connected_rx) = watch::channel(false);
-        // One writer for the life of the client, across map polls: a resumed map session continues
-        // the netmap it holds. `None` when the embedder configured no cache directory.
-        let netmap_cache = config
-            .netmap_cache_dir
-            .as_ref()
-            .map(|dir| NetmapCacheWriter::new(NetmapCache::new(dir)));
-
-        tasks.spawn({
-            let state_tx = state_tx.clone();
-            let control_url = control_url.clone();
-            let node_keys = node_keys.clone();
-            let auth_key = auth_key.map(ToOwned::to_owned);
-            let config = config.clone();
-            let netmap_cache = netmap_cache.clone();
-
-            async move {
-                run(
-                    state_tx,
-                    command_rx,
-                    control_url.clone(),
-                    node_keys.clone(),
-                    auth_key,
-                    config,
-                    auth_url_tx,
-                    connected_tx,
-                    netmap_cache,
-                )
-                .await
+        let frames = statuses.into_stream().filter_map(move |st| {
+            if let Some(AuthKind::Url(url)) = st.auth.map(|auth| auth.kind) {
+                auth_url_tx.send_if_modified(|current| {
+                    let changed = current.as_ref() != Some(&url);
+                    *current = Some(url);
+                    changed
+                });
+            } else if st.logged_in {
+                // Logged in with no login pending: a URL shown before is stale.
+                auth_url_tx.send_if_modified(|current| current.take().is_some());
             }
+            core::future::ready(st.map.map(|map| match map.change {
+                MapChange::Frame(frame) => frame,
+            }))
         });
+        Ok((client, frames))
+    }
 
-        Ok((
-            Self {
-                base_url: control_url.clone(),
-                state_tx,
-                command_tx,
-                connected_rx,
-                netmap_cache,
-                _tasks: tasks,
-            },
-            netmap_stream(state_rx),
-        ))
+    /// The handle to this client's run loop.
+    pub fn handle(&self) -> &ControlHandle {
+        &self.handle
     }
 
     /// Whether the current map poll has received a response and has not disconnected.
     /// Reconnection attempts and registration do not count until a map response arrives.
     pub fn is_connected(&self) -> bool {
-        self.connected_rx.has_changed().is_ok() && *self.connected_rx.borrow()
+        self.handle.is_connected()
     }
 
     /// Set the DERP home region for this node.
-    #[tracing::instrument(skip_all, fields(map_url = %self.map_url(), %region_id), level = "trace")]
     pub async fn set_home_region<'c>(
         &mut self,
         region_id: ts_derp::RegionId,
         latencies: impl IntoIterator<Item = (&'c str, f64)>,
     ) {
-        tracing::trace!(region = %region_id, "reporting home derp to control server");
-
-        if let Err(e) = self
-            .command_tx
-            .send(Command::SetDerpHomeRegion {
-                id: region_id,
-                latencies: latencies
-                    .into_iter()
-                    .map(|(name, sample)| (name.to_owned(), sample))
-                    .collect(),
-            })
-            .await
-        {
-            tracing::error!(error = %e, "setting home derp region");
-        }
+        self.handle.set_home_region(
+            region_id,
+            latencies
+                .into_iter()
+                .map(|(name, sample)| (name.to_owned(), sample))
+                .collect(),
+        );
     }
 
     /// Advertise this node's magicsock UDP endpoints (ip:port candidates) to the control server
     /// so peers can learn where to attempt direct connections, with the NetInfo facts that go with
     /// them: `stun` (computed from the reflexive set before de-duplication) and `port_map` (`None`
     /// when no port mapper runs).
-    #[tracing::instrument(skip_all, fields(map_url = %self.map_url(), n_endpoints), level = "trace")]
     pub async fn set_endpoints(
         &mut self,
         endpoints: Vec<ts_control_serde::Endpoint>,
         stun: crate::StunFacts,
         port_map: Option<crate::PortMapFacets>,
     ) {
-        tracing::Span::current().record("n_endpoints", endpoints.len());
-        tracing::trace!("reporting magicsock endpoints to control server");
-
-        if let Err(e) = self
-            .command_tx
-            .send(Command::SetEndpoints {
-                endpoints,
-                stun,
-                port_map,
-            })
-            .await
-        {
-            tracing::error!(error = %e, "setting endpoints");
-        }
+        self.handle.set_endpoints(endpoints, stun, port_map);
     }
 
     /// Re-advertise this node's routable IP prefixes (`Hostinfo.RoutableIPs`) to control mid-session
     /// — the wire half of a runtime `set_advertise_routes`. `routes` is the final advertised set
-    /// (already filtered); it is sent on the live map-poll connection without tearing down the
-    /// long-poll, exactly like [`set_endpoints`](Self::set_endpoints).
-    #[tracing::instrument(skip_all, fields(map_url = %self.map_url(), n_routes = routes.len()), level = "trace")]
+    /// (already filtered).
     pub async fn set_routable_ips(&mut self, routes: Vec<ipnet::IpNet>) {
-        tracing::trace!("reporting routable IPs to control server");
-
-        if let Err(e) = self
-            .command_tx
-            .send(Command::SetRoutableIPs { routes })
-            .await
-        {
-            tracing::error!(error = %e, "setting routable IPs");
-        }
+        self.handle.set_routable_ips(routes);
     }
 
     /// Update this node's `Hostinfo.Hostname` to `hostname` at control mid-session — the wire half of
-    /// a runtime `set_hostname`. Sent on the live map-poll connection without tearing down the
-    /// long-poll, exactly like [`set_routable_ips`](Self::set_routable_ips).
-    #[tracing::instrument(skip_all, fields(map_url = %self.map_url()), level = "trace")]
+    /// a runtime `set_hostname`.
     pub async fn set_hostname(&mut self, hostname: String) {
-        tracing::trace!("reporting hostname to control server");
-
-        if let Err(e) = self
-            .command_tx
-            .send(Command::SetHostname { hostname })
-            .await
-        {
-            tracing::error!(error = %e, "setting hostname");
-        }
-    }
-
-    /// Request a node-key re-authentication on the live map-poll loop (Go `doLogin`): the loop
-    /// rotates its node key (recording the prior key as `OldNodeKey`) and re-registers with the
-    /// stored auth key, recovering a node whose key expired without tearing down the connection.
-    ///
-    /// Send this when control reports the self-node's key has expired (the runtime's
-    /// `Reauthenticating` decision; `ts_control` cannot name the runtime's `DeviceState`). Best-effort
-    /// like the `set_*` commands: if the channel is closed (the run loop ended) the error is logged
-    /// and dropped — the runtime's terminal-state handling owns the final outcome.
-    #[tracing::instrument(skip_all, fields(map_url = %self.map_url()))]
-    pub async fn reauth(&mut self) {
-        tracing::info!("requesting node-key reauth on the live map-poll loop");
-
-        if let Err(e) = self.command_tx.send(Command::Reauth).await {
-            // A closed channel here is a benign teardown race (the run loop already ended), so the
-            // error is logged and dropped — the runtime's terminal-state handling owns the final
-            // outcome. `debug!`, not `error!`: this is expected at shutdown, not a fault.
-            tracing::debug!(error = %e, "requesting reauth");
-        }
+        self.handle.set_hostname(hostname);
     }
 
     /// Construct the URL that should be used to fetch the netmap.
@@ -423,11 +419,6 @@ impl AsyncControlClient {
         self.base_url
             .join("machine/map")
             .expect("map_url was parsed without issue before")
-    }
-
-    /// Get a stream of all netmap updates.
-    pub fn netmap_stream(&self) -> impl Stream<Item = Arc<StateUpdate>> + Send + Sync + use<> {
-        netmap_stream(self.state_tx.subscribe())
     }
 
     /// The netmap cache writer, when the embedder configured
@@ -438,45 +429,157 @@ impl AsyncControlClient {
     }
 }
 
-/// A command sent to the live map-poll [`run`] loop over the [`AsyncControlClient`] command
-/// channel. Most variants are a "set X on the next map request" mutation (each mirrors a
-/// control-side field a side MapRequest carries); [`Reauth`](Command::Reauth) is the exception — it
-/// drives a node-key rotation + re-register (Go `doLogin`), so it cannot be a side request and is
-/// propagated up to [`run`] (which owns the key state) instead of handled in `run_once`.
+/// Everything the runtime or an embedder may ask of the client's run loop. Cloneable; the run
+/// loop ends when every handle is gone.
+///
+/// The node state that rides on every map request (endpoints, home DERP, routes, hostname) is a
+/// latest-value cell: setting it never waits, and setting an unchanged value sends nothing. The
+/// rare commands (login, logout) go through a small queue the run loop always reads.
+#[derive(Clone, Debug)]
+pub struct ControlHandle {
+    cmd: mpsc::Sender<ControlCommand>,
+    carried: watch::Sender<CarriedNodeState>,
+    connected: watch::Receiver<bool>,
+    pauses: Arc<core::sync::atomic::AtomicU64>,
+}
+
+/// How many commands the run loop's queue holds, and how many it reads per iteration.
+const COMMAND_QUEUE: usize = 8;
+
+/// Why a command was not submitted.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, thiserror::Error)]
+pub enum SubmitError {
+    /// The command queue is full; nothing was submitted.
+    #[error("the control client's command queue is full")]
+    Busy,
+    /// The run loop has ended.
+    #[error("the control client has stopped")]
+    Closed,
+}
+
+/// How a login goal logs in (Go `LoginFlags`, as far as this client implements them).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct LoginFlags {
+    /// Register a newly generated node key, keeping the current one as `OldNodeKey` until control
+    /// accepts the new one (the re-authentication after a key expiry).
+    pub new_node_key: bool,
+}
+
+/// A reserved slot in the run loop's command queue for one login goal (Go `Auto.Login`).
+///
+/// Reserving before the goal's [`LoginGen`] exists lets the submitter record the goal it will
+/// accept results for before the client can produce one: reserve, allocate and record the
+/// generation, then [`send`](Self::send). Dropping the permit submits nothing.
 #[derive(Debug)]
-pub enum Command {
-    SetDerpHomeRegion {
-        id: ts_derp::RegionId,
-        latencies: BTreeMap<String, f64>,
-    },
-    SetEndpoints {
+pub struct LoginPermit(mpsc::OwnedPermit<ControlCommand>);
+
+impl LoginPermit {
+    /// Submit the goal `gen`: the client replaces its current goal with it, drops any
+    /// registration in flight and restarts its map poll.
+    pub fn send(self, login_gen: LoginGen, flags: LoginFlags) {
+        self.0.send(ControlCommand::Login { login_gen, flags });
+    }
+}
+
+impl ControlHandle {
+    /// Reserve a slot for a login goal without waiting; a full queue is
+    /// [`Busy`](SubmitError::Busy).
+    pub fn try_reserve_login(&self) -> Result<LoginPermit, SubmitError> {
+        self.cmd
+            .clone()
+            .try_reserve_owned()
+            .map(LoginPermit)
+            .map_err(|e| match e {
+                mpsc::error::TrySendError::Full(_) => SubmitError::Busy,
+                mpsc::error::TrySendError::Closed(_) => SubmitError::Closed,
+            })
+    }
+
+    /// Log out (Go `Auto.Logout`) without waiting for room: the client drops its login goal,
+    /// everything it holds for the consumer and its map session, stamps every later status with
+    /// `epoch`, and expires the node key control accepted, as Go's `TryLogout` does. A key that a
+    /// rotating login only proposed is dropped, not expired: if its registration already reached
+    /// control, it stays registered until it expires (Go has the same gap). The returned future
+    /// resolves with the result of the one expiry request. A logout while one is in flight shares
+    /// its request; when eight are already waiting, the client still logs out locally but the
+    /// future resolves to an error at once.
+    pub fn submit_logout(
+        &self,
+        epoch: Epoch,
+    ) -> Result<
+        impl Future<Output = Result<(), crate::tokio::LogoutError>> + Send + use<>,
+        SubmitError,
+    > {
+        let (done, result) = oneshot::channel();
+        self.cmd
+            .try_send(ControlCommand::Logout { epoch, done })
+            .map_err(|e| match e {
+                mpsc::error::TrySendError::Full(_) => SubmitError::Busy,
+                mpsc::error::TrySendError::Closed(_) => SubmitError::Closed,
+            })?;
+        Ok(async move {
+            result
+                .await
+                .unwrap_or(Err(crate::tokio::LogoutError::NetworkError))
+        })
+    }
+
+    /// Whether the current map poll has received a response and has not disconnected.
+    pub fn is_connected(&self) -> bool {
+        self.connected.has_changed().is_ok() && *self.connected.borrow()
+    }
+
+    /// How many times the client has paused its map poll because the status consumer fell
+    /// behind by the client's whole bound. Each pause is also logged.
+    pub fn status_pauses(&self) -> u64 {
+        self.pauses.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Set this node's home DERP region and the per-region latencies (Go `NetInfo.PreferredDERP`,
+    /// `DERPLatency`).
+    pub fn set_home_region(&self, id: ts_derp::RegionId, latencies: BTreeMap<String, f64>) {
+        self.carried
+            .send_if_modified(|carried| carried.set_home_region(id, latencies));
+    }
+
+    /// Set this node's endpoints and the NAT facets that come with them.
+    pub fn set_endpoints(
+        &self,
         endpoints: Vec<ts_control_serde::Endpoint>,
-        /// `WorkingUDP` / `MappingVariesByDestIP`, from the reflexive set.
         stun: crate::StunFacts,
-        /// `UPnP` / `PMP` / `PCP` / `HavePortMap`, or `None` without a port mapper.
         port_map: Option<crate::PortMapFacets>,
+    ) {
+        self.carried
+            .send_if_modified(|carried| carried.set_endpoints(endpoints, stun, port_map));
+    }
+
+    /// Set this node's routable IP prefixes (`Hostinfo.RoutableIPs`).
+    pub fn set_routable_ips(&self, routes: Vec<ipnet::IpNet>) {
+        self.carried
+            .send_if_modified(|carried| carried.set_routes(routes));
+    }
+
+    /// Set this node's `Hostinfo.Hostname`.
+    pub fn set_hostname(&self, hostname: String) {
+        self.carried
+            .send_if_modified(|carried| carried.set_hostname(hostname));
+    }
+}
+
+/// A command for the run loop: the rare, ordered requests that change its login state.
+#[derive(Debug)]
+pub(crate) enum ControlCommand {
+    /// Go `Auto.Login`: replace the login goal, drop registration in flight, restart the map poll.
+    Login {
+        login_gen: LoginGen,
+        flags: LoginFlags,
     },
-    /// Re-advertise this node's routable IP prefixes (`Hostinfo.RoutableIPs`) mid-session — the wire
-    /// half of a runtime `set_advertise_routes`. The routes travel IN the command (not read from the
-    /// run-loop's frozen `config` clone), already filtered to the final advertised set the caller
-    /// wants control to see.
-    /// Every later map request carries these routes too, including those after a reconnect.
-    SetRoutableIPs { routes: Vec<ipnet::IpNet> },
-    /// Update this node's `Hostinfo.Hostname` mid-session — the wire half of a runtime
-    /// `set_hostname`. The hostname travels IN the command (the run-loop's `config` clone is frozen,
-    /// so a runtime change can only reach here through the command). Hostname is display-only, so
-    /// there is no local/dataplane half; control reflects the new name on the next netmap. Every
-    /// later map request carries it too, including those after a reconnect.
-    SetHostname { hostname: String },
-    /// Re-authenticate after a node-key expiry: rotate the node key (recording the prior key as
-    /// `OldNodeKey`) and re-register over the live connection, mirroring Go's `doLogin` (a fresh node
-    /// key re-registered against `/machine/register` with the stored auth key). Carries no fields —
-    /// the rotation acts on the loop's owned key state. Unlike the `Set*` variants this cannot be
-    /// applied as a side MapRequest in `run_once` (which only borrows the keys `&`): `run_once` breaks
-    /// its poll loop and signals reauth back to [`run`], which owns the `NodeState` and performs the
-    /// rotation, then reconnects immediately (skipping the backoff, as this is an intentional
-    /// re-register).
-    Reauth,
+    /// Go `Auto.Logout`: clear the goal, the held statuses and the map session, stamp later
+    /// statuses with `epoch`, and expire the node key at control.
+    Logout {
+        epoch: Epoch,
+        done: oneshot::Sender<Result<(), crate::tokio::LogoutError>>,
+    },
 }
 
 /// Identifies a map-poll session so a reconnect can resume the delta stream instead of
@@ -488,6 +591,9 @@ pub enum Command {
 struct MapSession {
     handle: String,
     seq: i64,
+    /// A non-keep-alive response of this session was folded and queued, so a resume has a
+    /// baseline to continue. Only then is the handle offered.
+    baseline: bool,
 }
 
 /// Upper bound on the control-supplied session handle we will store/echo. The handle is an opaque
@@ -515,6 +621,7 @@ fn advance_session(session: &mut MapSession, update: &StateUpdate) {
         if valid && *handle != session.handle {
             session.handle = handle.clone();
             session.seq = 0;
+            session.baseline = false;
         } else if !valid {
             tracing::warn!(
                 handle_len = handle.len(),
@@ -643,524 +750,1030 @@ fn reconnect_delay(
     }
 }
 
-/// Surface a mid-session re-auth URL to the embedder without disturbing the retry loop.
-///
-/// On a live map-poll re-register, control returning [`Error::MachineNotAuthorized`] means the
-/// node key lapsed (expiry/revoke) and the user must re-authorize at the carried URL. Unlike the
-/// initial-registration path (which the runtime's `check_auth` loop already surfaces), the live
-/// `run` loop only logs and backs off, dropping the URL — so we publish it into the
-/// embedder-owned `auth_url_tx` cell here (→ the runtime maps it to its "needs login" state). The
-/// caller still propagates the error so `run` backs off and retries; a later successful
-/// re-register clears the state for free (Go's `authRoutine` keeps `urlToVisit` and keeps polling).
-///
-/// **Only `MachineNotAuthorized` sets the cell.** `MachineNotAuthorized(None)` (no auth URL on
-/// offer) maps upstream to [`Error::NeedsMachineAuth`], not this variant, so it correctly does
-/// *not* set a (nonexistent) URL. The write is sticky via
-/// [`send_if_modified`](watch::Sender::send_if_modified): the cell is updated only when the URL
-/// actually differs from its current value, so a re-auth URL that persists across several failed
-/// re-register attempts does not thrash the cell or wake the runtime's bridge spuriously.
-///
-/// Factored out of [`run_once`] so this classify-then-surface decision is unit-testable against a
-/// plain `watch` channel without the real network round-trip [`crate::tokio::register`] performs.
-fn surface_reauth_url(err: &Error, auth_url_tx: &watch::Sender<Option<Url>>) {
-    if let Error::MachineNotAuthorized(url) = err {
-        auth_url_tx.send_if_modified(|current| {
-            if current.as_ref() == Some(url) {
-                false
-            } else {
-                *current = Some(url.clone());
-                true
-            }
-        });
+/// How the run loop opens a control connection: a dial through the [`ControlDialer`], which a
+/// map response's dial plan updates; tests hand it a fake control server.
+#[derive(Clone)]
+pub(super) enum Connector {
+    Dial {
+        dialer: Arc<tokio::sync::Mutex<ControlDialer>>,
+        control_url: Url,
+        machine_keys: ts_keys::MachineKeyPair,
+        allow_http_key_fetch: bool,
+    },
+    #[cfg(test)]
+    Fake(Arc<dyn Fn() -> BoxFuture<'static, Result<Http2<BytesBody>, Error>> + Send + Sync>),
+}
+
+impl Connector {
+    fn dial(config: &crate::Config, node_keys: &ts_keys::NodeState) -> Self {
+        Self::Dial {
+            dialer: Arc::default(),
+            control_url: config.server_url.clone(),
+            machine_keys: node_keys.machine_keys.clone(),
+            allow_http_key_fetch: config.allow_http_key_fetch,
+        }
     }
-}
 
-/// Clear any pending re-auth URL (set the cell back to `None`), used when a re-register succeeds or
-/// a poll delivers a frame — both prove the node is authorized again so the surfaced URL is stale.
-/// Sticky `send_if_modified` so an already-`None` cell never wakes the runtime bridge. Clearing at
-/// register-success (rather than only at stream end) is what prevents a recovering poll from leaving
-/// a stale `Some(url)` for the bridge to re-read and clobber the netmap's `Running` flip with.
-fn clear_reauth_url(auth_url_tx: &watch::Sender<Option<Url>>) {
-    auth_url_tx.send_if_modified(|current| {
-        if current.is_some() {
-            *current = None;
-            true
-        } else {
-            false
-        }
-    });
-}
-
-pub async fn run(
-    state_tx: broadcast::Sender<Arc<StateUpdate>>,
-    mut command_rx: mpsc::Receiver<Command>,
-    control_url: Url,
-    mut node_keys: ts_keys::NodeState,
-    auth_key: Option<String>,
-    config: crate::Config,
-    auth_url_tx: watch::Sender<Option<Url>>,
-    connected_tx: watch::Sender<bool>,
-    netmap_cache: Option<NetmapCacheWriter>,
-) {
-    let mut dialer = ControlDialer::default();
-    let mut session = MapSession::default();
-    let mut backoff = ControlBackoff::default();
-    // The node's NetInfo, endpoints, routes and hostname, carried across reconnects so every map
-    // request (including the post-reconnect streaming re-register) sends the WHOLE current state —
-    // Go's `c.netinfo` / `c.endpoints` / `c.hostinfo` invariant. Mutated by the side commands in
-    // `run_once`; persists here so a reconnect re-sends the last known state rather than reverting
-    // to the start-up config.
-    let mut carried = CarriedNodeState::default();
-
-    loop {
-        // `run_once` sets this to `true` the moment it receives its first frame on this poll, so
-        // the flag survives an error that occurs *after* frames flowed (a poll that worked then
-        // dropped still counts as progress and reconnects promptly).
-        let mut received_frame = false;
-        // Set by `run_once` when a `Command::Reauth` breaks the poll loop: `run` owns `node_keys`,
-        // so the node-key rotation must happen HERE (the poll loop only borrows the keys `&`). When
-        // true we rotate + reconnect IMMEDIATELY, skipping the backoff sleep — an intentional
-        // re-register (Go `doLogin`), not a failure retry.
-        let mut reauth_requested = false;
-        // Set by `run_once` when its re-register SUCCEEDS. `run` owns `node_keys`, so the
-        // `old_node_key` rotation-anchor lifecycle is managed HERE: a successful register confirms the
-        // (possibly rotated) node key as control's known identity, so the anchor is released
-        // (`clear_old_node_key`) — the next genuine rotation then re-anchors on the now-current key.
-        // Paired with `rotate_node_key`'s preserve-if-`Some` guard, this keeps the ORIGINAL pre-expiry
-        // key pinned across repeated rotations *before* a success, and re-anchors correctly *after* one.
-        let mut register_succeeded = false;
-        let watchdog = MapPollWatchdog::new(connected_tx.clone());
-        let outcome = watchdog
-            .run(run_once(
-                &state_tx,
-                &mut command_rx,
-                &control_url,
-                &node_keys,
-                auth_key.as_deref(),
-                &config,
-                &mut dialer,
-                &mut session,
-                &mut carried,
-                &mut received_frame,
-                &mut reauth_requested,
-                &mut register_succeeded,
-                &auth_url_tx,
-                &watchdog,
-                netmap_cache.as_ref(),
-            ))
-            .await;
-
-        // Release the rotation anchor on a successful re-register (before the reauth/backoff branches
-        // below): once control accepts the node key, that key IS the node's identity, so a later
-        // rotation must capture it fresh rather than re-send a stale prior key. Done before the
-        // `reauth_requested` rotation just below so the FIRST rotation of an episode still captures the
-        // pre-rotation key as its anchor (the clear is a no-op when no anchor is held — the steady
-        // state — so this does not disturb a normal map-poll re-register).
-        if register_succeeded {
-            node_keys.clear_old_node_key();
-        }
-
-        // A `Command::Reauth` was received mid-poll: rotate the node key (recording the prior key as
-        // `OldNodeKey`) and reconnect at once so the next `run_once` re-registers with the rotated key
-        // + `OldNodeKey` (Go `doLogin` links the new key to the existing node identity). Only the node
-        // key rotates — disco/machine keys are untouched, so established tunnels do not flap. This is
-        // checked BEFORE the backoff decision so the re-register is immediate, not delayed by the
-        // n²·10ms schedule. `run_once` always returns `Ok(())` when it breaks for reauth (the command
-        // arm `break`s the poll loop), so no error is dropped here.
-        if reauth_requested {
-            node_keys.rotate_node_key();
-            tracing::info!("rotated node key for reauth; reconnecting to re-register (Go doLogin)");
-            // TODO(tsr-ajvm): refresh magicsock our_node_key after rotation. magicsock embeds the
-            // (now-stale) old node key as the claimed-sender identity inside outbound disco pings
-            // (ts_magicsock seal_ping), so until the next netmap re-syncs peers a peer may reject a
-            // ping whose claimed node key no longer matches its netmap — a brief path-rediscovery
-            // hiccup, NOT a tunnel teardown (established WG sessions key on disco/machine/per-peer
-            // keys, which do not rotate, so they persist). Self-healing either way. Wiring a refresh
-            // is a cross-actor change (ControlRunner rotates here; the DataplaneActor owns the
-            // Arc<MagicSock>, whose our_node_key is an immutable field) plus an interior-mutable
-            // our_node_key + an update path on MagicSock — deferred as a follow-up rather than
-            // bolting on a fragile cross-actor channel for a self-healing transient.
-            continue;
-        }
-
-        // A poll that delivered any frame proves the connect→register→poll path works again, so a
-        // re-auth URL surfaced by an earlier failed re-register is stale: clear the cell. The
-        // primary clear is at register-success above (so the cell empties before the bridge can
-        // re-read a stale `Some(url)` on recovery); this is a secondary clear for the case where the
-        // stream itself delivered frames after a register that did not need re-auth. Sticky
-        // `send_if_modified` so we never wake the bridge unless the cell actually changes.
-        if received_frame {
-            clear_reauth_url(&auth_url_tx);
-        }
-
-        // Decide how long to wait before reconnecting (`reconnect_delay`). A rate limit on the
-        // re-register or the map request (`Error::RateLimited`) overrides the local backoff: wait
-        // the delay control asked for, capped at five minutes, and do NOT advance the backoff
-        // counter, as Go's `mapRoutine` calls `waitRetryAfter` *instead of* `bo.BackOff`. Otherwise
-        // back off before every reconnect on BOTH the clean-EOF and error paths — Go's `mapRoutine`
-        // runs `bo.BackOff` after every poll regardless of how it ended. The clean-EOF arm (`Ok(())`) previously reconnected
-        // with ZERO delay: a control server that returns 200 then closes the body (or sends one frame
-        // the stream swallows to `None`) would spin a full-speed connect→TLS→Noise→register loop,
-        // hammering control and pinning CPU. The reset is gated on `received_frame` (see
-        // `reconnect_delay_after_poll`), so a healthy long-lived poll that delivered frames reconnects
-        // promptly while a zero-progress server escalates up the n²·10ms schedule.
-        let delay = reconnect_delay(&outcome, received_frame, &mut backoff, &mut rand::rng());
-        match outcome {
-            Ok(()) => {
-                tracing::warn!(
-                    resume_handle = %session.handle,
-                    resume_seq = session.seq,
-                    backoff_ms = delay.as_millis() as u64,
-                    "netmap stream ended without error, attempting restart"
-                );
+    async fn connect(&self) -> Result<Http2<BytesBody>, Error> {
+        match self {
+            Self::Dial {
+                dialer,
+                control_url,
+                machine_keys,
+                allow_http_key_fetch,
+            } => {
+                dialer
+                    .lock()
+                    .await
+                    .full_connect_next(control_url, machine_keys, *allow_http_key_fetch)
+                    .await
             }
-            Err(Error::RateLimited(rle)) => {
-                tracing::warn!(
-                    routine = "mapRoutine",
-                    error = %rle,
-                    wait = ?delay,
-                    resume_handle = %session.handle,
-                    resume_seq = session.seq,
-                    "control rate-limited the map poll; waiting the delay it asked for"
-                );
-            }
-            Err(e) => {
-                tracing::error!(
-                    error = %e,
-                    resume_handle = %session.handle,
-                    resume_seq = session.seq,
-                    backoff_ms = delay.as_millis() as u64,
-                    "netmap stream failed, attempting restart"
-                );
-            }
+            #[cfg(test)]
+            Self::Fake(connect) => connect().await,
         }
-        wait_before_reconnect(delay, &mut command_rx, &mut carried, &mut node_keys).await;
     }
-}
 
-/// Wait `delay` before the next map-poll reconnect, reading commands meanwhile. A
-/// [`Command::Reauth`] ends the wait early: it drops any pending update wait, rotates the node key
-/// and returns `true`, so the next poll re-registers with the new key at once. Any other command
-/// is recorded into `carried`, so the next poll's post-connect update sends it, and the wait goes
-/// on.
-///
-/// Go waits on `mapCtx` here (`mapRoutine`'s `waitRetryAfter` or `bo.BackOff`, in
-/// `control/controlclient/auto.go`), and `Login` cancels it. Without this, a reauth sent during a
-/// rate-limit wait of up to five minutes waited it out, and the command channel filled up behind it.
-async fn wait_before_reconnect(
-    delay: core::time::Duration,
-    command_rx: &mut mpsc::Receiver<Command>,
-    carried: &mut CarriedNodeState,
-    node_keys: &mut ts_keys::NodeState,
-) -> bool {
-    let sleep = tokio::time::sleep(delay);
-    tokio::pin!(sleep);
-    loop {
-        tokio::select! {
-            () = &mut sleep => return false,
-            command = command_rx.recv() => match command {
-                Some(Command::Reauth) => {
-                    tracing::info!("reauth requested while waiting to reconnect; rotating node key");
-                    carried.update_retry = None;
-                    node_keys.rotate_node_key();
-                    return true;
+    fn update_dial_plan(&self, plan: &DialPlan) {
+        match self {
+            Self::Dial { dialer, .. } => match dialer.try_lock() {
+                Ok(mut dialer) => {
+                    if dialer.update_dial_plan(plan) {
+                        tracing::trace!(new_dial_plan = ?plan);
+                    }
                 }
-                Some(command) => record_command(&command, carried),
-                // Every sender is gone, so nothing can end the wait early.
-                None => {
-                    sleep.await;
-                    return false;
-                }
+                Err(_) => tracing::debug!("dialer busy; keeping the previous dial plan"),
             },
+            #[cfg(test)]
+            Self::Fake(_) => {}
         }
     }
 }
 
-async fn run_once(
-    state_tx: &broadcast::Sender<Arc<StateUpdate>>,
-    command_rx: &mut mpsc::Receiver<Command>,
-    control_url: &Url,
-    node_keys: &ts_keys::NodeState,
-    auth_key: Option<&str>,
-    config: &crate::Config,
-    control_dialer: &mut ControlDialer,
-    session: &mut MapSession,
-    carried: &mut CarriedNodeState,
-    received_frame: &mut bool,
-    reauth_requested: &mut bool,
-    register_succeeded: &mut bool,
-    auth_url_tx: &watch::Sender<Option<Url>>,
-    watchdog: &MapPollWatchdog,
-    netmap_cache: Option<&NetmapCacheWriter>,
-) -> Result<(), Error> {
-    watchdog.set_phase(PollPhase::Connect);
-    let h2_client = control_dialer
-        .full_connect_next(
-            control_url,
-            &node_keys.machine_keys,
-            config.allow_http_key_fetch,
-        )
-        .await?;
-
-    poll_connection(
-        &h2_client,
-        state_tx,
-        command_rx,
-        control_url,
-        node_keys,
-        auth_key,
-        config,
-        control_dialer,
-        session,
-        carried,
-        received_frame,
-        reauth_requested,
-        register_succeeded,
-        auth_url_tx,
-        watchdog,
-        netmap_cache,
-    )
-    .await
+/// What the run loop starts from.
+pub(super) struct LoopParams {
+    pub(super) config: crate::Config,
+    pub(super) keys: ts_keys::NodeState,
+    pub(super) auth_key: Option<String>,
+    pub(super) epoch: Epoch,
+    pub(super) login_gen: LoginGen,
+    pub(super) connector: Connector,
+    pub(super) netmap_cache: Option<NetmapCacheWriter>,
 }
 
-/// Register and run the map poll over an established control connection: the part of
-/// [`run_once`] after the connect, split out so tests can drive it over a fake control connection
-/// and read the requests it sends.
-async fn poll_connection(
-    h2_client: &Http2<BytesBody>,
-    state_tx: &broadcast::Sender<Arc<StateUpdate>>,
-    command_rx: &mut mpsc::Receiver<Command>,
-    control_url: &Url,
-    node_keys: &ts_keys::NodeState,
-    auth_key: Option<&str>,
-    config: &crate::Config,
-    control_dialer: &mut ControlDialer,
-    session: &mut MapSession,
-    carried: &mut CarriedNodeState,
-    received_frame: &mut bool,
-    reauth_requested: &mut bool,
-    register_succeeded: &mut bool,
-    auth_url_tx: &watch::Sender<Option<Url>>,
-    watchdog: &MapPollWatchdog,
-    netmap_cache: Option<&NetmapCacheWriter>,
-) -> Result<(), Error> {
-    // Re-register on every reconnect. On a mid-session re-auth (key expiry/revoke) control answers
-    // `MachineNotAuthorized(Some(url))`: surface that URL to the embedder (→ "needs login") via
-    // `surface_reauth_url`, then still propagate the error so `run` backs off and retries — Go's
-    // `authRoutine` keeps the URL and keeps polling, and a later successful re-register recovers.
-    // It sends the carried routes and hostname too, like every map request, so a reconnect does not
-    // briefly revert a runtime change at control (Go `doLogin` uses the same `hostInfoLocked`).
-    watchdog.set_phase(PollPhase::Register);
-    let registered = crate::tokio::register(
-        config,
-        carried,
-        control_url,
-        auth_key,
-        None,
-        node_keys,
-        h2_client,
-    )
-    .await;
-    match registered {
-        Ok(()) => {
-            // Re-register succeeded — clear any pending re-auth URL NOW (not at stream end), so a
-            // recovering poll empties the cell BEFORE the runtime bridge can wake and re-read a
-            // stale `Some(url)`. Without this, the bridge could clobber the netmap's `Running` flip
-            // back to `NeedsLogin` on recovery (a recovered node would show "needs login" until the
-            // next keep-alive).
-            clear_reauth_url(auth_url_tx);
-            // Signal `run` to release the node-key rotation anchor (`old_node_key`): control has
-            // accepted this node key, so it is now the node's known identity. `run` owns `node_keys`
-            // (this fn only borrows `&`), so the actual `clear_old_node_key` happens there.
-            *register_succeeded = true;
-        }
-        Err(e) => {
-            let err = Error::from(e);
-            surface_reauth_url(&err, auth_url_tx);
-            return Err(err);
-        }
-    }
+/// What every map attempt shares with the loop.
+struct Shared {
+    config: crate::Config,
+    auth_key: Option<String>,
+    connector: Connector,
+    netmap_cache: Option<NetmapCacheWriter>,
+    map_url: Url,
+}
 
-    let requests = MapRequests::new(node_keys, config);
-    // Carry the whole current state on the streaming re-register too (Go attaches `c.netinfo` and
-    // `c.hostinfo` to every `sendMapRequest`), so a reconnect re-advertises the last-known
-    // home/UDP/NAT facets, routes and hostname instead of the start-up ones.
-    let request = requests.streaming(session, carried);
+/// Go `Auto.loginGoal`.
+#[derive(Debug)]
+struct Goal {
+    /// The URL control returned for this goal, once it has (Go `goal.url`).
+    url: Option<Url>,
+}
 
-    let map_url = control_url.join("machine/map").unwrap();
+/// The login state (Go `authRoutine`'s): the goal, the generation registrations run under, and
+/// raw `loggedIn`.
+///
+/// Until the auth and map routines are split, the client registers at the start of every map
+/// attempt as before; the registration runs under the last submitted goal's generation, and
+/// this machine decides what its outcome means.
+struct AuthMachine {
+    goal: Option<Goal>,
+    login_gen: LoginGen,
+    logged_in: bool,
+}
 
-    watchdog.set_phase(PollPhase::MapResponseHeaders);
-    let reader = send_map_request(request, &map_url, h2_client).await?;
-
-    // The netmap cache folds each frame from inside the stream, on the raw frame bytes, because that
-    // is the only place they still exist — a `StateUpdate` is the decoded netmap, not the wire
-    // message. The poll's first frame starts the cache's netmap afresh unless control resumed the
-    // session this request asked for. `None` when the embedder configured no cache directory.
-    if let Some(cache) = netmap_cache {
-        cache.begin_stream(&session.handle);
-    }
-    let mut stream = core::pin::pin!(map_stream_with_watchdog(
-        reader,
-        netmap_cache.cloned(),
-        watchdog
-    ));
-    tracing::info!("netmap stream started");
-
-    // Publish this node's Hostinfo: control ignores it on the streaming request above, so without
-    // this a node keeps whatever Hostinfo it registered with (Go sends the same non-streaming
-    // update from `SendUpdate` once the map poll is up). Go sends it from its own update
-    // goroutine, so it runs alongside the netmap loop here rather than before it: a slow control
-    // server must not hold up the first netmap on every reconnect. It is dropped with the poll.
-    // The carried state is cloned because the loop below mutates it.
-    let startup_state = carried.clone();
-    let startup_request = requests.update(&startup_state);
-    let mut hostinfo_update = core::pin::pin!(async {
-        watchdog.startup_request_started();
-        let rate_limited = match send_map_request(startup_request, &map_url, h2_client).await {
-            Ok(_) => None,
-            Err(MapStreamError::RateLimited(rle)) => Some(rle),
-            Err(e) => {
-                tracing::warn!(error = %e, "initial hostinfo update failed");
-                None
+impl AuthMachine {
+    /// The outcome a registration under `self.gen` reports, and its effect on the goal. A
+    /// successful registration on a reconnect, with no goal, reports nothing, as Go does not
+    /// register then.
+    fn on_registered(&mut self, result: Result<(), RegistrationError>) -> Option<AuthOutcome> {
+        let login_gen = self.login_gen;
+        let kind = match result {
+            Ok(()) => {
+                self.logged_in = true;
+                self.goal.take()?;
+                AuthKind::Succeeded
             }
+            Err(RegistrationError::MachineNotAuthorized(Some(url))) => {
+                self.goal = Some(Goal {
+                    url: Some(url.clone()),
+                });
+                AuthKind::Url(url)
+            }
+            Err(RegistrationError::MachineNotAuthorized(None)) => {
+                self.goal.get_or_insert(Goal { url: None });
+                AuthKind::NeedsMachineApproval
+            }
+            Err(RegistrationError::Rejected(reason)) => {
+                self.goal = None;
+                AuthKind::Rejected(reason)
+            }
+            Err(e) => AuthKind::Failed(AuthFailure {
+                error: Arc::new(e.into()),
+                repeats: 1,
+            }),
         };
-        watchdog.startup_request_finished();
-        rate_limited
-    });
-    let mut hostinfo_sent = false;
-    // While control's rate limit on non-streaming updates lasts (`carried.update_retry`, kept
-    // across reconnects), a side command only records its state in `carried`, and the retry sends
-    // it all at once. The poll itself carries on. Go's `updateRoutine` waits the same way
-    // (`waitRetryAfter`, then a send of the latest state), separately from its map poll. A wait
-    // left by an earlier poll also holds back this poll's post-connect update: the retry sends
-    // the same current state at the deadline instead. A deadline that has passed is dropped, and
-    // the post-connect update sends the state as usual.
-    if let Some(deadline) = carried.update_retry {
-        if deadline <= tokio::time::Instant::now() {
-            carried.update_retry = None;
-        } else {
-            hostinfo_sent = true;
+        Some(AuthOutcome { login_gen, kind })
+    }
+}
+
+/// One map attempt's events: connect, register, the streaming request, then each frame.
+enum AttemptEvent {
+    Registered(Result<(), RegistrationError>),
+    Streaming(Http2<BytesBody>),
+    Frame(Box<StateUpdate>),
+    Ended(Result<(), Error>),
+}
+
+/// The in-flight map attempt. Every piece of in-flight I/O (a dial, a register request, a
+/// partially read frame) lives inside `events`, so not polling it pauses it without losing
+/// anything.
+struct Attempt {
+    events: BoxStream<'static, AttemptEvent>,
+    watchdog: MapPollWatchdog,
+    deadline: Pin<Box<tokio::time::Sleep>>,
+    /// The handle this attempt asked to resume, empty for none.
+    requested: String,
+    /// How the session opened, decided by the attempt's first frame.
+    open: Option<SessionOpen>,
+    /// Whether the first map status of the attempt has been produced.
+    opened_map: bool,
+    received_frame: bool,
+    register_failed: bool,
+    conn: Option<Http2<BytesBody>>,
+}
+
+/// Go `mapRoutine`: the map attempt, its backoff and the session it resumes.
+#[derive(Default)]
+struct MapMachine {
+    attempt: Option<Attempt>,
+    wait: Option<Pin<Box<tokio::time::Sleep>>>,
+    backoff: ControlBackoff,
+    session: MapSession,
+    session_id: u64,
+    cursor_n: u64,
+    in_map_poll: bool,
+}
+
+/// Go `updateRoutine`: one non-streaming update in flight, and whether the node state changed
+/// since it started.
+#[derive(Default)]
+struct LiteMachine {
+    inflight: Option<BoxFuture<'static, Result<Option<tokio::time::Instant>, Error>>>,
+    pending: bool,
+    /// While control's rate limit, or a failure's backoff, lasts. It outlives a map attempt: only
+    /// a login ends it, as Go's `Login` cancels the context the update routine waits on.
+    retry: Option<Pin<Box<tokio::time::Sleep>>>,
+    backoff: ControlBackoff,
+}
+
+/// How many c2n pings are answered at once (Go `go c.answerPing(pr)`); more are dropped.
+const MAX_PINGS: usize = 4;
+
+/// The run loop's ordinary work sources, polled round-robin.
+struct Machines {
+    map: MapMachine,
+    lite: LiteMachine,
+    pings: FuturesUnordered<BoxFuture<'static, Url>>,
+    pinging: Vec<Url>,
+    carried: WatchStream<CarriedNodeState>,
+    logout: Option<BoxFuture<'static, Result<(), crate::tokio::LogoutError>>>,
+    /// The status stream is at its bound: the map attempt (register and frame reads) and the
+    /// reconnect wait are not polled.
+    paused: bool,
+    next: usize,
+}
+
+enum Work {
+    Map(AttemptEvent),
+    Watchdog,
+    Reconnect,
+    Lite(Result<Option<tokio::time::Instant>, Error>),
+    LiteRetry,
+    Ping(Url),
+    Carried,
+    LoggedOut(Result<(), crate::tokio::LogoutError>),
+}
+
+const WORK_SOURCES: usize = 5;
+
+impl Machines {
+    fn poll_source(&mut self, i: usize, cx: &mut Context<'_>) -> Poll<Work> {
+        match i {
+            0 if !self.paused => {
+                if let Some(attempt) = self.map.attempt.as_mut() {
+                    let deadline = attempt.watchdog.deadline();
+                    if attempt.deadline.deadline() != deadline {
+                        attempt.deadline.as_mut().reset(deadline);
+                    }
+                    if attempt.deadline.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(Work::Watchdog);
+                    }
+                    if let Poll::Ready(event) = attempt.events.poll_next_unpin(cx) {
+                        let event = event.unwrap_or(AttemptEvent::Ended(Ok(())));
+                        return Poll::Ready(Work::Map(event));
+                    }
+                } else if let Some(wait) = self.map.wait.as_mut()
+                    && wait.as_mut().poll(cx).is_ready()
+                {
+                    self.map.wait = None;
+                    return Poll::Ready(Work::Reconnect);
+                }
+                Poll::Pending
+            }
+            1 => {
+                if let Some(inflight) = self.lite.inflight.as_mut()
+                    && let Poll::Ready(result) = inflight.as_mut().poll(cx)
+                {
+                    self.lite.inflight = None;
+                    return Poll::Ready(Work::Lite(result));
+                }
+                if let Some(retry) = self.lite.retry.as_mut()
+                    && retry.as_mut().poll(cx).is_ready()
+                {
+                    self.lite.retry = None;
+                    return Poll::Ready(Work::LiteRetry);
+                }
+                Poll::Pending
+            }
+            2 => match self.pings.poll_next_unpin(cx) {
+                Poll::Ready(Some(url)) => Poll::Ready(Work::Ping(url)),
+                _ => Poll::Pending,
+            },
+            3 => match self.carried.poll_next_unpin(cx) {
+                Poll::Ready(Some(_)) => Poll::Ready(Work::Carried),
+                _ => Poll::Pending,
+            },
+            4 => match self.logout.as_mut().map(|f| f.as_mut().poll(cx)) {
+                Some(Poll::Ready(result)) => {
+                    self.logout = None;
+                    Poll::Ready(Work::LoggedOut(result))
+                }
+                _ => Poll::Pending,
+            },
+            _ => Poll::Pending,
         }
     }
 
-    loop {
-        watchdog.resume_stream();
-        tokio::select! {
-            rate_limited = &mut hostinfo_update, if !hostinfo_sent => {
-                hostinfo_sent = true;
-                carried.update_retry = rate_limited.as_ref().map(update_retry_deadline);
+    /// The next ordinary work item, starting each search after the source that produced the last
+    /// one, so a busy source cannot starve another.
+    async fn next(&mut self) -> Work {
+        core::future::poll_fn(|cx| {
+            for k in 0..WORK_SOURCES {
+                let i = (self.next + k) % WORK_SOURCES;
+                if let Poll::Ready(work) = self.poll_source(i, cx) {
+                    self.next = (i + 1) % WORK_SOURCES;
+                    return Poll::Ready(work);
+                }
             }
+            Poll::Pending
+        })
+        .await
+    }
+}
 
-            () = tokio::time::sleep_until(
-                carried.update_retry.unwrap_or_else(tokio::time::Instant::now),
-            ), if carried.update_retry.is_some() =>
-            {
-                watchdog.set_phase(PollPhase::RetryMapUpdate);
-                carried.update_retry =
-                    send_update(requests.update(carried), &map_url, h2_client).await?;
-            }
+/// The control client's run loop (Go `controlclient.Auto`): one task that does all control I/O
+/// through independent machines, reads every command promptly, and hands its statuses to the
+/// consumer in production order without ever waiting for it.
+///
+/// Each iteration reads the queued commands, delivers what the status channel has room for, then
+/// waits for one ordinary work item, a command, or room in the channel. When the consumer falls
+/// behind and the held statuses reach their bound, the map attempt (its registration and frame
+/// reads) and the reconnect wait pause until one is delivered; commands, the non-streaming
+/// updates, c2n pings and the watchdog-free timers keep running. Nothing is dropped.
+pub(super) struct ClientLoop {
+    shared: Arc<Shared>,
+    /// The keys the next registration uses: after a login with a new node key, the proposed one.
+    keys: ts_keys::NodeState,
+    /// The keys control last accepted, which a logout expires.
+    accepted_keys: ts_keys::NodeState,
+    epoch: Epoch,
+    auth: AuthMachine,
+    m: Machines,
+    cmd_rx: mpsc::Receiver<ControlCommand>,
+    cmd_peek: Option<ControlCommand>,
+    carried: watch::Receiver<CarriedNodeState>,
+    status_tx: mpsc::Sender<Status>,
+    outbox: Outbox,
+    pauses: Arc<core::sync::atomic::AtomicU64>,
+    paused_at: Option<tokio::time::Instant>,
+    control_time: watch::Sender<Option<ControlTimeSample>>,
+    consent_urls: mpsc::Sender<(Epoch, Url)>,
+    last_consent_url: Option<Url>,
+    connected: watch::Sender<bool>,
+    /// Everyone waiting for the logout request in flight.
+    logout_done: Vec<oneshot::Sender<Result<(), crate::tokio::LogoutError>>>,
+}
 
-            state_update = stream.next() => {
-                let Some(state_update) = state_update else {
-                    break;
-                };
+enum Wake {
+    Closed,
+    Work(Work),
+    Command(Option<ControlCommand>),
+    Room,
+}
 
-                // Every complete response, including KeepAlive, proves poll liveness.
-                // Do this before awaiting side work, which must not disable the watchdog.
-                watchdog.response_received();
+impl ClientLoop {
+    pub(super) fn new(p: LoopParams) -> (Self, ControlHandle, StatusReceiver, Sideband) {
+        let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_QUEUE);
+        let (carried_tx, carried) = watch::channel(CarriedNodeState::default());
+        let (connected, connected_rx) = watch::channel(false);
+        let (status_tx, status_rx) = mpsc::channel(STATUS_CHANNEL);
+        let (control_time, control_time_rx) = watch::channel(None);
+        let (consent_urls, consent_urls_rx) = mpsc::channel(CONSENT_URL_QUEUE);
+        let map_url = p
+            .config
+            .server_url
+            .join("machine/map")
+            .expect("the control URL takes a path");
+        let client_loop = Self {
+            shared: Arc::new(Shared {
+                config: p.config,
+                auth_key: p.auth_key,
+                connector: p.connector,
+                netmap_cache: p.netmap_cache,
+                map_url,
+            }),
+            accepted_keys: p.keys.clone(),
+            keys: p.keys,
+            epoch: p.epoch,
+            // The caller registered under `gen` before the loop starts.
+            auth: AuthMachine {
+                goal: None,
+                login_gen: p.login_gen,
+                logged_in: true,
+            },
+            m: Machines {
+                map: MapMachine::default(),
+                lite: LiteMachine::default(),
+                pings: FuturesUnordered::new(),
+                pinging: Vec::new(),
+                carried: WatchStream::from_changes(carried.clone()),
+                logout: None,
+                paused: false,
+                next: 0,
+            },
+            cmd_rx,
+            cmd_peek: None,
+            carried,
+            status_tx,
+            outbox: Outbox::default(),
+            pauses: Arc::default(),
+            paused_at: None,
+            control_time,
+            consent_urls,
+            last_consent_url: None,
+            connected,
+            logout_done: Vec::new(),
+        };
+        let handle = ControlHandle {
+            cmd: cmd_tx,
+            carried: carried_tx,
+            connected: connected_rx,
+            pauses: client_loop.pauses.clone(),
+        };
+        let sideband = Sideband {
+            control_time: control_time_rx,
+            consent_urls: consent_urls_rx,
+        };
+        (client_loop, handle, StatusReceiver(status_rx), sideband)
+    }
 
-                // A *substantive* (non-keep-alive) frame proves the full
-                // connect→register→poll→netmap path works, so record it and `run` resets the
-                // reconnect backoff. This mirrors Go, which resets its map-poll backoff only in
-                // `UpdateFullNetmap` (control/controlclient/auto.go `bo.Reset()`), reached only via
-                // `HandleNonKeepAliveMapResponse`; a bare keep-alive does
-                // `metricMapResponseKeepAlives.Add(1); continue` in Go (direct.go) and never resets.
-                // The discriminator is the `KeepAlive` flag, NOT `seq` (see `frame_resets_backoff`) —
-                // a substantive netmap can carry `seq == 0` on a control plane without map-session
-                // resumption (e.g. Headscale), so gating on `seq` would wrongly withhold the reset.
-                // Gating on `!keep_alive` keeps a keep-alive-only-then-close control server from
-                // pinning the backoff at the bottom while still resetting on every real netmap. The
-                // reset decision itself lives in `reconnect_delay_after_poll` (the single tested
-                // gate); here we only flag substantive progress.
-                if frame_resets_backoff(&state_update) {
-                    *received_frame = true;
-                }
-
-                // Track the session cursor so a reconnect can resume after the last processed
-                // message instead of cold-restarting.
-                advance_session(session, &state_update);
-
-                watchdog.set_phase(PollPhase::C2nPing);
-                let _ = handle_ping(&state_update, control_url, h2_client, config).await;
-                watchdog.set_phase(PollPhase::ProcessingResponse);
-
-                if let Some(dial_plan) = &state_update.dial_plan
-                    && control_dialer.update_dial_plan(dial_plan)
-                {
-                    tracing::trace!(new_dial_plan = ?dial_plan);
-                }
-
-                // This errors only if there are no receivers. That's not semantically an error for
-                // us, so just ignore it.
-                let _ignore = state_tx.send(Arc::new(state_update));
-            }
-
-            command = command_rx.recv() => {
-                let command = command.unwrap();
-                if !hostinfo_sent && !matches!(command, Command::Reauth) {
-                    watchdog.set_phase(PollPhase::StartupMapRequest);
-                }
-                if let Some(rle) = begin_side_command(
-                    &command,
-                    carried,
-                    hostinfo_update.as_mut(),
-                    &mut hostinfo_sent,
-                )
-                .await
-                {
-                    carried.update_retry = Some(update_retry_deadline(&rle));
-                }
-                let phase = match command {
-                    Command::SetDerpHomeRegion { .. } => PollPhase::SetDerpHomeRegion,
-                    Command::SetEndpoints { .. } => PollPhase::SetEndpoints,
-                    Command::SetRoutableIPs { .. } => PollPhase::SetRoutableIps,
-                    Command::SetHostname { .. } => PollPhase::SetHostname,
-                    Command::Reauth => {
-                        // A node-key rotation cannot be applied here: `run_once` only borrows
-                        // `node_keys` `&`, while a rotation mutates it. Signal `run` (which OWNS the
-                        // key state) to rotate + reconnect, and break the poll loop so the next
-                        // `run_once` re-registers with the rotated key + `OldNodeKey` (Go `doLogin`).
-                        // Return `Ok(())` (via the post-loop return) so `run` takes the immediate
-                        // reauth reconnect path, not the error/backoff path.
-                        // A reauth ends a pending update wait, as Go's `Login` cancels the
-                        // `mapCtx` that `updateRoutine` waits on: the re-registered poll's
-                        // post-connect update sends the current state at once.
-                        tracing::info!("reauth requested; breaking poll loop to rotate node key");
-                        carried.update_retry = None;
-                        *reauth_requested = true;
-                        break;
+    pub(super) async fn run(mut self) {
+        loop {
+            // Commands: everything queued now, at most a queue's worth, before this iteration's
+            // delivery, so a goal change purges obsolete login results before they go out.
+            for _ in 0..COMMAND_QUEUE {
+                let command = match self.cmd_peek.take() {
+                    Some(command) => command,
+                    None => match self.cmd_rx.try_recv() {
+                        Ok(command) => command,
+                        Err(mpsc::error::TryRecvError::Empty) => break,
+                        Err(mpsc::error::TryRecvError::Disconnected) => return self.finish(),
                     },
                 };
-                // Every side update sends the WHOLE carried state that `begin_side_command` just
-                // updated, so it also carries the previously learned NetInfo, endpoints, routes
-                // and hostname rather than nulling or reverting them at control. Runtime routes and
-                // hostname reach here only through their commands: `config` is a frozen clone.
-                // While control's rate limit lasts, the state waits in `carried` for the retry.
-                if carried.update_retry.is_some() {
-                    continue;
+                self.on_command(command);
+            }
+            // Delivery: a few statuses, each only with room in the channel.
+            let mut closed = false;
+            for _ in 0..DELIVERY_BUDGET {
+                if !self.outbox.has_pending() {
+                    break;
                 }
-                watchdog.set_phase(phase);
-                carried.update_retry =
-                    send_update(requests.update(carried), &map_url, h2_client).await?;
+                match self.status_tx.try_reserve() {
+                    Ok(permit) => permit.send(self.outbox.pop().expect("pending")),
+                    Err(mpsc::error::TrySendError::Full(())) => break,
+                    Err(mpsc::error::TrySendError::Closed(())) => {
+                        closed = true;
+                        break;
+                    }
+                }
+            }
+            if closed {
+                return self.finish();
+            }
+            self.update_pause();
+            self.maybe_start_attempt();
+            self.maybe_start_lite();
+
+            let pending = self.outbox.has_pending();
+            let wake = tokio::select! {
+                biased;
+                () = self.status_tx.closed() => Wake::Closed,
+                work = self.m.next() => Wake::Work(work),
+                command = self.cmd_rx.recv(), if self.cmd_peek.is_none() => Wake::Command(command),
+                permit = self.status_tx.reserve(), if pending => match permit {
+                    Ok(permit) => {
+                        permit.send(self.outbox.pop().expect("pending"));
+                        Wake::Room
+                    }
+                    Err(_) => Wake::Closed,
+                },
+            };
+            match wake {
+                Wake::Closed | Wake::Command(None) => return self.finish(),
+                Wake::Command(Some(command)) => self.cmd_peek = Some(command),
+                Wake::Room => {}
+                Wake::Work(work) => self.on_work(work),
             }
         }
     }
 
-    Ok(())
+    fn finish(mut self) {
+        tracing::debug!("control client run loop ended");
+        self.end_attempt();
+    }
+
+    /// A status with the login and map-poll facts as they are now.
+    fn status(&self) -> Status {
+        Status {
+            source: StatusSource::Client,
+            epoch: self.epoch,
+            auth: None,
+            err: None,
+            logged_in: self.auth.logged_in && self.auth.goal.is_none(),
+            auth_cant_continue: !self.auth.logged_in
+                && self.auth.goal.as_ref().is_none_or(|g| g.url.is_some()),
+            in_map_poll: self.m.map.in_map_poll,
+            map: None,
+            persist: None,
+        }
+    }
+
+    fn update_pause(&mut self) {
+        let at_bound = self.outbox.at_bound();
+        if at_bound == self.m.paused {
+            return;
+        }
+        self.m.paused = at_bound;
+        let now = tokio::time::Instant::now();
+        if at_bound {
+            let pauses = self
+                .pauses
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+                + 1;
+            self.paused_at = Some(now);
+            tracing::warn!(
+                held = OUTBOX_BOUND,
+                pauses,
+                "control status consumer is behind; pausing the map poll until it catches up"
+            );
+        } else {
+            let paused_for = self.paused_at.take().map(|at| now - at).unwrap_or_default();
+            tracing::info!(?paused_for, "control status consumer caught up; resuming");
+            // The stalled read was ours: give the attempt a fresh watchdog period, and do not let
+            // the pause count against a reconnect wait.
+            if let Some(attempt) = self.m.map.attempt.as_mut() {
+                attempt.watchdog.rearm();
+            }
+            if let Some(wait) = self.m.map.wait.as_mut() {
+                let deadline = wait.deadline() + paused_for;
+                wait.as_mut().reset(deadline);
+            }
+        }
+    }
+
+    fn on_command(&mut self, command: ControlCommand) {
+        match command {
+            ControlCommand::Login { login_gen, flags } => {
+                tracing::info!(?flags, "login requested");
+                self.outbox.purge_auth(Some(login_gen));
+                self.auth.login_gen = login_gen;
+                self.auth.goal = Some(Goal { url: None });
+                if flags.new_node_key {
+                    self.keys.rotate_node_key();
+                    // A new key cannot resume the old key's map session.
+                    self.m.map.session = MapSession::default();
+                }
+                // Go's `Login` cancels the context the update routine waits on.
+                self.m.lite.retry = None;
+                self.cancel_attempt();
+                self.m.map.wait = None;
+            }
+            ControlCommand::Logout { epoch, done } => {
+                tracing::info!("logout requested");
+                // Go `TryLogout`: the goal that proposed a key is gone, and so is its proposal.
+                // The expiry below names the key control accepted, and a later login registers
+                // that key again, as a re-login does. A proposal whose registration already
+                // reached control is not expired: Go has the same gap, since its logout names
+                // only `persist.PrivateNodeKey`.
+                if self.keys.node_keys.public != self.accepted_keys.node_keys.public {
+                    tracing::warn!(
+                        "logout during a key rotation: only the accepted node key is expired"
+                    );
+                }
+                self.keys = self.accepted_keys.clone();
+                self.end_attempt();
+                self.epoch = epoch;
+                self.outbox.clear();
+                self.auth.goal = None;
+                self.auth.logged_in = false;
+                self.m.map.wait = None;
+                self.m.map.session = MapSession::default();
+                self.m.lite = LiteMachine::default();
+                self.last_consent_url = None;
+                self.outbox.push(self.status());
+                // One expiry request at a time: a second logout waits for the one in flight,
+                // which expires the same key. The waiters are bounded like the command queue.
+                self.logout_done.retain(|waiter| !waiter.is_closed());
+                if self.logout_done.len() >= COMMAND_QUEUE {
+                    drop(done.send(Err(crate::tokio::LogoutError::NetworkError)));
+                } else {
+                    self.logout_done.push(done);
+                }
+                if self.m.logout.is_some() {
+                    return;
+                }
+                // Expire the key control accepted, not one a login only proposed.
+                let shared = self.shared.clone();
+                let keys = self.accepted_keys.clone();
+                self.m.logout = Some(Box::pin(async move {
+                    let rpc = async {
+                        let conn = shared.connector.connect().await.map_err(|e| {
+                            tracing::warn!(error = %e, "connecting to control to log out");
+                            crate::tokio::LogoutError::NetworkError
+                        })?;
+                        let control_url = &shared.config.server_url;
+                        crate::tokio::logout::logout_with(&shared.config, control_url, &keys, &conn)
+                            .await
+                    };
+                    tokio::time::timeout(crate::tokio::logout::LOGOUT_TIMEOUT, rpc)
+                        .await
+                        .unwrap_or(Err(crate::tokio::LogoutError::NetworkError))
+                }));
+            }
+        }
+    }
+
+    fn on_work(&mut self, work: Work) {
+        match work {
+            Work::Map(event) => self.on_map_event(event),
+            Work::Watchdog => {
+                if let Some(attempt) = self.m.map.attempt.as_ref() {
+                    attempt.watchdog.log_timeout();
+                }
+                self.on_attempt_end(Err(Error::NetworkError(crate::Operation::MapRequest)));
+            }
+            Work::Reconnect => {}
+            Work::Lite(result) => self.on_lite_done(result),
+            Work::LiteRetry => self.m.lite.pending = true,
+            Work::Ping(url) => self.m.pinging.retain(|u| *u != url),
+            Work::Carried => self.m.lite.pending = true,
+            Work::LoggedOut(result) => {
+                for done in self.logout_done.drain(..) {
+                    drop(done.send(result.clone()));
+                }
+            }
+        }
+    }
+
+    /// Start a map attempt when the client is logged in or has a goal, no attempt runs, the
+    /// reconnect wait is over and the status stream is not at its bound.
+    fn maybe_start_attempt(&mut self) {
+        let map = &mut self.m.map;
+        // A login waits for a logout's expiry request, so the expiry cannot land after the new
+        // registration of the same key.
+        if self.m.paused
+            || self.m.logout.is_some()
+            || map.attempt.is_some()
+            || map.wait.is_some()
+            || !(self.auth.logged_in || self.auth.goal.is_some())
+        {
+            return;
+        }
+        let requested = if map.session.baseline {
+            map.session.handle.clone()
+        } else {
+            String::new()
+        };
+        // Go dedups consent URLs per map session (`sess.lastPopBrowserURL`).
+        self.last_consent_url = None;
+        let watchdog = MapPollWatchdog::new(self.connected.clone());
+        let deadline = Box::pin(tokio::time::sleep_until(watchdog.deadline()));
+        let events = attempt_events(
+            self.shared.clone(),
+            self.keys.clone(),
+            self.carried.clone(),
+            MapSession {
+                handle: requested.clone(),
+                seq: if requested.is_empty() {
+                    0
+                } else {
+                    map.session.seq
+                },
+                baseline: !requested.is_empty(),
+            },
+            watchdog.clone(),
+        );
+        map.attempt = Some(Attempt {
+            events,
+            watchdog,
+            deadline,
+            requested,
+            open: None,
+            opened_map: false,
+            received_frame: false,
+            register_failed: false,
+            conn: None,
+        });
+    }
+
+    /// Drop the map attempt and everything that used its connection. Returns it, and whether
+    /// the client was in the map poll.
+    fn end_attempt(&mut self) -> Option<(Attempt, bool)> {
+        let attempt = self.m.map.attempt.take()?;
+        self.connected.send_replace(false);
+        self.m.lite.inflight = None;
+        Some((attempt, core::mem::take(&mut self.m.map.in_map_poll)))
+    }
+
+    /// Cancel the map attempt (a login, logout or shutdown), reporting that the map poll stopped.
+    fn cancel_attempt(&mut self) {
+        if let Some((_, true)) = self.end_attempt() {
+            let st = self.status();
+            self.outbox.push(st);
+        }
+    }
+
+    fn on_attempt_end(&mut self, outcome: Result<(), Error>) {
+        let Some((attempt, was_in_poll)) = self.end_attempt() else {
+            return;
+        };
+        // The poll's end is reported with its error; a failed registration has reported its
+        // own outcome already.
+        match &outcome {
+            Err(e) if !attempt.register_failed => {
+                let st = Status {
+                    err: Some(StatusError::Poll(Arc::new(e.clone()))),
+                    ..self.status()
+                };
+                self.outbox.push(st);
+            }
+            _ if was_in_poll => {
+                let st = self.status();
+                self.outbox.push(st);
+            }
+            _ => {}
+        }
+        let map = &mut self.m.map;
+        let delay = reconnect_delay(
+            &outcome,
+            attempt.received_frame,
+            &mut map.backoff,
+            &mut rand::rng(),
+        );
+        match &outcome {
+            Ok(()) => tracing::warn!(
+                backoff_ms = delay.as_millis() as u64,
+                "netmap stream ended without error, attempting restart"
+            ),
+            Err(Error::RateLimited(rle)) => tracing::warn!(
+                routine = "mapRoutine",
+                error = %rle,
+                wait = ?delay,
+                "control rate-limited the map poll; waiting the delay it asked for"
+            ),
+            Err(e) => tracing::error!(
+                error = %e,
+                backoff_ms = delay.as_millis() as u64,
+                "netmap stream failed, attempting restart"
+            ),
+        }
+        map.wait = Some(Box::pin(tokio::time::sleep(delay)));
+    }
+
+    fn on_map_event(&mut self, event: AttemptEvent) {
+        match event {
+            AttemptEvent::Registered(result) => {
+                if let Some(attempt) = self.m.map.attempt.as_mut() {
+                    attempt.register_failed = result.is_err();
+                }
+                if result.is_ok() {
+                    // Control accepted this node key: a later rotation anchors on it.
+                    self.keys.clear_old_node_key();
+                    self.accepted_keys = self.keys.clone();
+                }
+                if let Some(outcome) = self.auth.on_registered(result) {
+                    self.outbox.push(Status {
+                        auth: Some(outcome),
+                        ..self.status()
+                    });
+                }
+            }
+            AttemptEvent::Streaming(conn) => {
+                if let Some(attempt) = self.m.map.attempt.as_mut() {
+                    attempt.conn = Some(conn);
+                }
+                // Publish this node's Hostinfo: control ignores it on the streaming request (Go
+                // sends the same non-streaming update once the map poll is up).
+                self.m.lite.pending = true;
+            }
+            AttemptEvent::Frame(update) => self.on_frame(*update),
+            AttemptEvent::Ended(outcome) => self.on_attempt_end(outcome),
+        }
+    }
+
+    /// One decoded frame: decide the session, hand the out-of-band values on, start a c2n
+    /// answer, and queue the map status, with no await in between.
+    fn on_frame(&mut self, update: StateUpdate) {
+        let map = &mut self.m.map;
+        let Some(attempt) = map.attempt.as_mut() else {
+            return;
+        };
+        attempt.watchdog.response_received();
+        attempt.watchdog.resume_stream();
+        // The first frame of an attempt decides whether control resumed the session.
+        if attempt.open.is_none() {
+            let resumed = !attempt.requested.is_empty()
+                && update.session_handle.as_deref() == Some(attempt.requested.as_str());
+            if resumed {
+                attempt.open = Some(SessionOpen::Resumed);
+            } else {
+                // A new session: the old one's handle and cursor can no longer be resumed.
+                attempt.open = Some(SessionOpen::Fresh);
+                map.session = MapSession::default();
+                map.session_id += 1;
+                map.cursor_n = 0;
+            }
+        }
+        advance_session(&mut map.session, &update);
+        if frame_resets_backoff(&update) {
+            attempt.received_frame = true;
+        }
+        if let Some(dial_plan) = &update.dial_plan {
+            self.shared.connector.update_dial_plan(dial_plan);
+        }
+
+        let now = crate::tokio::netmap_cache_writer::now();
+        // Go ignores a zero `ControlTime` (`direct.go:1323`).
+        if let Some(control) = update.control_time
+            && control != go_zero_time()
+        {
+            self.control_time.send_replace(Some(ControlTimeSample {
+                epoch: self.epoch,
+                control,
+                local_at_receive: now,
+            }));
+        }
+        if let Some(url) = &update.pop_browser_url
+            && self.last_consent_url.as_ref() != Some(url)
+        {
+            self.last_consent_url = Some(url.clone());
+            if let Err(mpsc::error::TrySendError::Full(_)) =
+                self.consent_urls.try_send((self.epoch, url.clone()))
+            {
+                tracing::warn!("consent URL queue full; dropping the new URL");
+            }
+        }
+        if let (Some(ping), Some(conn)) = (&update.ping, &attempt.conn) {
+            if self.m.pinging.contains(&ping.url) {
+                tracing::debug!("c2n ping already being answered; ignoring the duplicate");
+            } else if self.m.pinging.len() >= MAX_PINGS {
+                tracing::warn!("too many c2n pings in flight; dropping one");
+            } else {
+                self.m.pinging.push(ping.url.clone());
+                let (ping, conn, shared) = (ping.clone(), conn.clone(), self.shared.clone());
+                self.m.pings.push(Box::pin(async move {
+                    let answer =
+                        handle_ping(&ping, &shared.config.server_url, &conn, &shared.config);
+                    if tokio::time::timeout(SIDE_REQUEST_TIMEOUT, answer)
+                        .await
+                        .is_err()
+                    {
+                        tracing::warn!("c2n answer timed out");
+                    }
+                    ping.url
+                }));
+            }
+        }
+
+        if update.keep_alive {
+            return;
+        }
+        map.session.baseline = true;
+        map.in_map_poll = true;
+        map.cursor_n += 1;
+        let open = if attempt.opened_map {
+            SessionOpen::Continuing
+        } else {
+            attempt.opened_map = true;
+            attempt.open.unwrap_or(SessionOpen::Fresh)
+        };
+        let cursor = FoldCursor {
+            session: SessionId::new(map.session_id),
+            n: map.cursor_n,
+        };
+        // Go sends a netmap status only while logged in and in the map poll.
+        if !self.auth.logged_in {
+            return;
+        }
+        let persist = Persist::new(self.keys.node_keys.public, self.keys.old_node_key);
+        self.outbox.push(Status {
+            map: Some(MapUpdate {
+                cursor,
+                open,
+                change: MapChange::Frame(Arc::new(update)),
+            }),
+            persist: Some(persist),
+            ..self.status()
+        });
+    }
+
+    /// Send the node's current state in one non-streaming update when it changed, nothing is in
+    /// flight, a map attempt has its connection, and no rate limit or failure backoff is running.
+    fn maybe_start_lite(&mut self) {
+        let lite = &mut self.m.lite;
+        if !lite.pending || lite.inflight.is_some() || lite.retry.is_some() {
+            return;
+        }
+        let Some(attempt) = self.m.map.attempt.as_ref() else {
+            return;
+        };
+        let Some(conn) = attempt.conn.clone() else {
+            return;
+        };
+        lite.pending = false;
+        let (shared, keys) = (self.shared.clone(), self.keys.clone());
+        let carried = self.carried.borrow().clone();
+        let watchdog = attempt.watchdog.clone();
+        lite.inflight = Some(Box::pin(async move {
+            watchdog.startup_request_started();
+            let request = MapRequests::new(&keys, &shared.config);
+            let result = tokio::time::timeout(
+                SIDE_REQUEST_TIMEOUT,
+                send_update(request.update(&carried), &shared.map_url, &conn),
+            )
+            .await
+            .unwrap_or_else(|_elapsed| {
+                tracing::warn!("map update timed out");
+                Err(Error::NetworkError(crate::Operation::MapRequest))
+            });
+            watchdog.startup_request_finished();
+            result
+        }));
+    }
+
+    fn on_lite_done(&mut self, result: Result<Option<tokio::time::Instant>, Error>) {
+        let lite = &mut self.m.lite;
+        match result {
+            Ok(None) => lite.backoff.reset(),
+            Ok(Some(deadline)) => {
+                lite.pending = true;
+                lite.retry = Some(Box::pin(tokio::time::sleep_until(deadline)));
+            }
+            Err(e) => {
+                let delay = lite.backoff.next_delay(&mut rand::rng());
+                tracing::warn!(error = %e, ?delay, "map update failed; retrying");
+                lite.pending = true;
+                lite.retry = Some(Box::pin(tokio::time::sleep(delay)));
+            }
+        }
+    }
 }
 
-/// Send a non-streaming map update. A rate limit does not end the poll: it returns the time the
-/// update may be retried. Any other failure ends the poll, as before.
+/// Go's zero `time.Time`, 0001-01-01T00:00:00Z.
+fn go_zero_time() -> chrono::DateTime<chrono::Utc> {
+    chrono::NaiveDate::from_ymd_opt(1, 1, 1)
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
+        .expect("a valid date")
+        .and_utc()
+}
+
+/// How long a non-streaming update or a c2n answer may take before it is given up: Go bounds
+/// each request (the map request's two-minute watchdog, c2n's one minute to handle and one to
+/// reply).
+const SIDE_REQUEST_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(120);
+
+/// How many statuses one iteration hands to the channel before it does other work.
+const DELIVERY_BUDGET: usize = 4;
+
+#[cfg(test)]
+#[path = "client_loop_tests.rs"]
+mod loop_tests;
+
+/// One map attempt as a stream of events: connect, register, send the streaming request, then
+/// decode each frame (folding it into the netmap cache). Everything in flight lives in the
+/// stream, so the loop pauses the attempt by not polling it.
+fn attempt_events(
+    shared: Arc<Shared>,
+    keys: ts_keys::NodeState,
+    carried: watch::Receiver<CarriedNodeState>,
+    session: MapSession,
+    watchdog: MapPollWatchdog,
+) -> BoxStream<'static, AttemptEvent> {
+    enum Step {
+        Connect,
+        Request(Http2<BytesBody>),
+        Frames(BoxStream<'static, Result<StateUpdate, Error>>),
+        Fail(Error),
+        Done,
+    }
+    futures_util::stream::unfold(Step::Connect, move |step| {
+        let (shared, keys, carried, session, watchdog) = (
+            shared.clone(),
+            keys.clone(),
+            carried.clone(),
+            session.clone(),
+            watchdog.clone(),
+        );
+        async move {
+            match step {
+                Step::Connect => {
+                    watchdog.set_phase(PollPhase::Connect);
+                    let conn = match shared.connector.connect().await {
+                        Ok(conn) => conn,
+                        Err(e) => return Some((AttemptEvent::Ended(Err(e)), Step::Done)),
+                    };
+                    // Re-register on every reconnect, with the current routes and hostname, so a
+                    // reconnect does not revert a runtime change at control.
+                    watchdog.set_phase(PollPhase::Register);
+                    let state = carried.borrow().clone();
+                    let result = crate::tokio::register(
+                        &shared.config,
+                        &state,
+                        &shared.config.server_url,
+                        shared.auth_key.as_deref(),
+                        None,
+                        &keys,
+                        &conn,
+                    )
+                    .await;
+                    let next = match &result {
+                        Ok(()) => Step::Request(conn),
+                        Err(e) => Step::Fail(e.clone().into()),
+                    };
+                    Some((AttemptEvent::Registered(result), next))
+                }
+                Step::Request(conn) => {
+                    let state = carried.borrow().clone();
+                    let requests = MapRequests::new(&keys, &shared.config);
+                    watchdog.set_phase(PollPhase::MapResponseHeaders);
+                    match send_map_request(
+                        requests.streaming(&session, &state),
+                        &shared.map_url,
+                        &conn,
+                    )
+                    .await
+                    {
+                        Ok(reader) => {
+                            // The cache folds each frame on its raw bytes; the poll's first frame
+                            // starts its netmap afresh unless control resumed `session`.
+                            if let Some(cache) = &shared.netmap_cache {
+                                cache.begin_stream(&session.handle);
+                            }
+                            tracing::info!("netmap stream started");
+                            let frames = map_stream_with_watchdog(
+                                reader,
+                                shared.netmap_cache.clone(),
+                                watchdog.clone(),
+                            )
+                            .boxed();
+                            Some((AttemptEvent::Streaming(conn), Step::Frames(frames)))
+                        }
+                        Err(e) => Some((AttemptEvent::Ended(Err(e.into())), Step::Done)),
+                    }
+                }
+                Step::Frames(mut frames) => Some(match frames.next().await {
+                    Some(Ok(update)) => {
+                        (AttemptEvent::Frame(Box::new(update)), Step::Frames(frames))
+                    }
+                    Some(Err(e)) => (AttemptEvent::Ended(Err(e)), Step::Done),
+                    None => (AttemptEvent::Ended(Ok(())), Step::Done),
+                }),
+                Step::Fail(e) => Some((AttemptEvent::Ended(Err(e)), Step::Done)),
+                Step::Done => None,
+            }
+        }
+    })
+    .boxed()
+}
+
+/// Send a non-streaming map update. A rate limit returns the time the update may be retried.
 async fn send_update(
     request: ts_control_serde::MapRequest<'_>,
     map_url: &Url,
@@ -1184,70 +1797,6 @@ fn update_retry_deadline(rle: &RateLimitError) -> tokio::time::Instant {
         "control rate-limited a map update; sending the current state after the delay"
     );
     tokio::time::Instant::now() + wait
-}
-
-/// Start a side command: record the state it carries, then finish the post-connect Hostinfo
-/// update if it is still unsent or in flight. The caller then sends the command's own update.
-/// Returns the post-connect update's rate limit, if this call finished it and control limited it.
-///
-/// The Hostinfo update carries the state from when the poll started; a side command sends newer
-/// state. Both are separate requests on the same connection, so if they overlapped, the older one
-/// could be applied last and undo the newer one, for example clearing endpoints the command had
-/// just advertised. Go sends all of these from one `updateRoutine`, one at a time
-/// (`control/controlclient/auto.go:61-109`).
-///
-/// The state is recorded first because the wait can end in a watchdog restart, which drops the
-/// command. The carried state outlives the poll, so the next one sends it.
-async fn begin_side_command(
-    command: &Command,
-    carried: &mut CarriedNodeState,
-    startup: core::pin::Pin<&mut impl core::future::Future<Output = Option<RateLimitError>>>,
-    startup_sent: &mut bool,
-) -> Option<RateLimitError> {
-    if matches!(command, Command::Reauth) {
-        return None;
-    }
-    record_command(command, carried);
-    if *startup_sent {
-        return None;
-    }
-    let rate_limited = startup.await;
-    *startup_sent = true;
-    rate_limited
-}
-
-/// Record the state a side command carries into `carried`. A [`Command::Reauth`] carries none.
-fn record_command(command: &Command, carried: &mut CarriedNodeState) {
-    match command {
-        Command::SetDerpHomeRegion { id, latencies } => {
-            carried.preferred_derp = Some(*id);
-            carried.derp_latency = Some(latencies.clone());
-        }
-        // The NAT facets come with the endpoints, computed by the runtime from the reflexive set
-        // before de-duplication (a reflexive address equal to the port-mapped one still counts):
-        // working_udp = a STUN reflexive was learned; mapping_varies = >= 2 DISTINCT IPv4
-        // reflexive addrs.
-        Command::SetEndpoints {
-            endpoints,
-            stun,
-            port_map,
-        } => carried.set_endpoints(endpoints.clone(), *stun, *port_map),
-        Command::SetRoutableIPs { routes } => carried.routes = Some(routes.clone()),
-        Command::SetHostname { hostname } => carried.hostname = Some(hostname.clone()),
-        Command::Reauth => {}
-    }
-}
-
-fn netmap_stream(
-    rx: broadcast::Receiver<Arc<StateUpdate>>,
-) -> impl Stream<Item = Arc<StateUpdate>> + Send + Sync {
-    tokio_stream::wrappers::BroadcastStream::new(rx).filter_map(async |x| {
-        if let Err(BroadcastStreamRecvError::Lagged(n)) = &x {
-            tracing::warn!(messages_missed = n, "map_stream lagged");
-        }
-
-        x.ok()
-    })
 }
 
 /// Builds the map requests a poll sends, each from the whole current [`CarriedNodeState`], so none
@@ -1395,6 +1944,7 @@ mod tests {
         let mut session = MapSession {
             handle: "sess-1".to_owned(),
             seq: 7,
+            baseline: false,
         };
 
         // Keep-alive: no handle, seq == 0. The cursor must not regress.
@@ -1409,6 +1959,7 @@ mod tests {
         let mut session = MapSession {
             handle: "sess-1".to_owned(),
             seq: 42,
+            baseline: false,
         };
 
         // Control started a fresh session: a new handle must reset seq so we never carry a stale
@@ -1424,6 +1975,7 @@ mod tests {
         let mut session = MapSession {
             handle: "sess-1".to_owned(),
             seq: 10,
+            baseline: false,
         };
 
         // Re-issuing the same handle (not a new session) must not reset the cursor.
@@ -1608,94 +2160,6 @@ mod tests {
         assert_eq!(backoff.n, 1, "reset then one draw leaves the counter at 1");
     }
 
-    fn auth_url() -> Url {
-        "https://login.example/a/abc123".parse().unwrap()
-    }
-
-    /// A mid-session `MachineNotAuthorized(url)` sets the re-auth cell to `Some(url)` — the exact
-    /// drop the bug fixes (the live `run` loop used to discard this URL and only log+backoff).
-    #[test]
-    fn mid_session_machine_not_authorized_sets_auth_url_cell() {
-        let (tx, rx) = watch::channel(None);
-        let url = auth_url();
-
-        surface_reauth_url(&Error::MachineNotAuthorized(url.clone()), &tx);
-
-        assert_eq!(*rx.borrow(), Some(url));
-    }
-
-    /// `MachineNotAuthorized(None)` (control offered no auth URL) maps upstream to
-    /// `Error::NeedsMachineAuth`, NOT `Error::MachineNotAuthorized`, so the helper must leave the
-    /// cell untouched (there is no URL to surface). Built from the *exact* upstream mapping
-    /// (register.rs `From<RegistrationError> for Error`) so this stays honest if that mapping ever
-    /// changes.
-    #[test]
-    fn machine_not_authorized_none_does_not_set_url_cell() {
-        let (tx, rx) = watch::channel(None);
-        let err =
-            Error::from(crate::tokio::register::RegistrationError::MachineNotAuthorized(None));
-        // Confirm the mapping is the no-URL await-approval variant (the precondition for the
-        // assertion): it is the distinct `NeedsMachineAuth`, not a URL-carrying re-auth signal.
-        assert!(matches!(err, Error::NeedsMachineAuth));
-
-        surface_reauth_url(&err, &tx);
-
-        assert_eq!(
-            *rx.borrow(),
-            None,
-            "no auth URL on offer must not set the cell"
-        );
-    }
-
-    /// A non-auth error (e.g. a transient network failure) must never set the cell either — only
-    /// `MachineNotAuthorized` is a re-auth signal.
-    #[test]
-    fn non_auth_error_does_not_set_url_cell() {
-        let (tx, rx) = watch::channel(None);
-
-        surface_reauth_url(&Error::NetworkError(crate::Operation::Registration), &tx);
-
-        assert_eq!(*rx.borrow(), None);
-    }
-
-    /// The clear path: a re-register success (or a poll that delivered a frame) means a
-    /// previously-surfaced re-auth URL is stale, so `clear_reauth_url` resets the cell to `None`.
-    /// This is the recovery half of the fix — clearing at register-success (run_once's `Ok` arm)
-    /// empties the cell before the runtime bridge can re-read a stale `Some(url)` and clobber the
-    /// netmap's `Running` flip back to `NeedsLogin` (the review's recovery-race finding).
-    #[test]
-    fn clear_reauth_url_resets_a_pending_url() {
-        let (tx, rx) = watch::channel(Some(auth_url()));
-        clear_reauth_url(&tx);
-        assert_eq!(*rx.borrow(), None);
-    }
-
-    /// Clearing an already-`None` cell is a no-op that does NOT notify (so the runtime bridge isn't
-    /// woken spuriously on every frame of a healthy, never-deauthorized session).
-    #[test]
-    fn clear_reauth_url_on_empty_cell_does_not_notify() {
-        let (tx, rx) = watch::channel::<Option<Url>>(None);
-        clear_reauth_url(&tx);
-        // No change was published, so the receiver sees nothing new.
-        assert!(!rx.has_changed().unwrap());
-        assert_eq!(*rx.borrow(), None);
-    }
-
-    /// Recovery sequence at the cell level: surface a URL (failed re-register), then clear it
-    /// (the next re-register succeeds). The terminal cell state is `None`, so when the bridge next
-    /// reads it there is no stale `Some(url)` to re-assert `NeedsLogin` from.
-    #[test]
-    fn surface_then_clear_leaves_cell_empty() {
-        let (tx, rx) = watch::channel(None);
-        let url = auth_url();
-
-        surface_reauth_url(&Error::MachineNotAuthorized(url.clone()), &tx);
-        assert_eq!(*rx.borrow(), Some(url));
-
-        clear_reauth_url(&tx); // models run_once's `Ok(())` arm on the recovering poll
-        assert_eq!(*rx.borrow(), None);
-    }
-
     fn ep(addr: &str, ty: ts_control_serde::EndpointType) -> ts_control_serde::Endpoint {
         ts_control_serde::Endpoint {
             endpoint: addr.parse().unwrap(),
@@ -1823,96 +2287,55 @@ mod tests {
         assert!(json.get("EndpointTypes").is_none(), "{json}");
     }
 
-    /// A side command that arrives while the post-connect Hostinfo update is unsent or in flight
-    /// must wait for it. Otherwise control could apply that older snapshot after the command's
-    /// update and undo it.
-    #[tokio::test]
-    async fn startup_update_is_applied_before_a_side_update() {
-        use std::sync::Mutex;
+    /// One change of the node state, as the runtime makes it through a [`ControlHandle`] setter.
+    #[derive(Debug)]
+    #[allow(
+        clippy::enum_variant_names,
+        reason = "named after the runtime's setters"
+    )]
+    pub(super) enum Command {
+        SetDerpHomeRegion {
+            id: ts_derp::RegionId,
+            latencies: BTreeMap<String, f64>,
+        },
+        SetEndpoints {
+            endpoints: Vec<ts_control_serde::Endpoint>,
+            stun: crate::StunFacts,
+            port_map: Option<crate::PortMapFacets>,
+        },
+        SetRoutableIPs {
+            routes: Vec<ipnet::IpNet>,
+        },
+        SetHostname {
+            hostname: String,
+        },
+    }
 
-        for in_flight in [false, true] {
-            // Control applies each update when its request completes; the last one applied wins.
-            let applied = Arc::new(Mutex::new(Vec::new()));
-            let (release_startup, released) = tokio::sync::oneshot::channel::<()>();
-            let startup = {
-                let applied = applied.clone();
-                async move {
-                    let _ = released.await;
-                    applied.lock().unwrap().push("startup snapshot");
-                    None::<RateLimitError>
-                }
-            };
-            let mut startup = core::pin::pin!(startup);
-            let mut sent = false;
-            if in_flight {
-                // Sent, but control has not answered yet.
-                let polled =
-                    core::future::poll_fn(|cx| core::task::Poll::Ready(startup.as_mut().poll(cx)))
-                        .await;
-                assert!(polled.is_pending());
+    impl Command {
+        /// Make the change on `handle`.
+        pub(super) fn send(self, handle: &ControlHandle) {
+            handle.carried.send_modify(|carried| {
+                self.apply(carried);
+            });
+        }
+
+        fn apply(self, carried: &mut CarriedNodeState) -> bool {
+            match self {
+                Self::SetDerpHomeRegion { id, latencies } => carried.set_home_region(id, latencies),
+                Self::SetEndpoints {
+                    endpoints,
+                    stun,
+                    port_map,
+                } => carried.set_endpoints(endpoints, stun, port_map),
+                Self::SetRoutableIPs { routes } => carried.set_routes(routes),
+                Self::SetHostname { hostname } => carried.set_hostname(hostname),
             }
-
-            let command = Command::SetHostname {
-                hostname: "renamed".to_owned(),
-            };
-            let mut carried = CarriedNodeState::default();
-            let side_update = async {
-                begin_side_command(&command, &mut carried, startup.as_mut(), &mut sent).await;
-                applied.lock().unwrap().push("side update");
-            };
-            let respond = async {
-                tokio::task::yield_now().await;
-                release_startup.send(()).unwrap();
-            };
-            tokio::join!(side_update, respond);
-
-            assert!(sent, "in_flight={in_flight}");
-            assert_eq!(
-                *applied.lock().unwrap(),
-                ["startup snapshot", "side update"],
-                "in_flight={in_flight}"
-            );
         }
     }
 
-    /// A side command's state is recorded before it waits for the post-connect Hostinfo update.
-    /// If that update stalls, the watchdog drops the poll and the dequeued command with it; the
-    /// next poll must still send the command's endpoints, because the runtime does not advertise
-    /// an unchanged set again.
-    #[tokio::test(start_paused = true)]
-    async fn side_command_state_survives_a_watchdog_restart_while_waiting_for_startup() {
-        use ts_control_serde::EndpointType::PortMapped;
-        let node_keys = ts_keys::NodeState::generate();
-        let endpoints = vec![ep("203.0.113.7:41642", PortMapped)];
-        let command = Command::SetEndpoints {
-            endpoints: endpoints.clone(),
-            stun: crate::StunFacts::from_reflexive(&[]),
-            port_map: None,
-        };
-        let mut carried = CarriedNodeState::default();
-
-        let watchdog = MapPollWatchdog::new(watch::channel(false).0);
-        let poll = async {
-            // Control never answers the Hostinfo update.
-            let mut startup = core::pin::pin!(core::future::pending::<Option<RateLimitError>>());
-            let mut sent = false;
-            begin_side_command(&command, &mut carried, startup.as_mut(), &mut sent).await;
-            Ok(())
-        };
-        assert!(
-            watchdog.run(poll).await.is_err(),
-            "the watchdog restarts the poll"
-        );
-
-        // The next poll's requests, built from the carried state.
-        let req = carried.apply(MapRequestBuilder::new(&node_keys)).build();
-        assert_eq!(req.endpoints, endpoints);
-    }
-
-    /// Record `command` the way the run loop does, after the post-connect Hostinfo update went out.
+    /// Record `command` the way the run loop's node state does.
     async fn record(carried: &mut CarriedNodeState, command: Command) {
-        let mut startup = core::pin::pin!(core::future::pending::<Option<RateLimitError>>());
-        begin_side_command(&command, carried, startup.as_mut(), &mut true).await;
+        command.apply(carried);
     }
 
     /// Which request, and the `HostInfo.RoutableIPs` and `HostInfo.Hostname` it sent.
@@ -1953,49 +2376,6 @@ mod tests {
                 requests.update(&after_reconnect),
             ),
         ]
-    }
-
-    /// Runtime routes and hostname are recorded before the wait for the post-connect Hostinfo
-    /// update, like endpoints, so a watchdog restart during that wait does not lose them.
-    #[tokio::test(start_paused = true)]
-    async fn runtime_routes_and_hostname_survive_a_watchdog_restart_while_waiting_for_startup() {
-        let runtime: ipnet::IpNet = "192.168.50.0/24".parse().unwrap();
-        let config = crate::Config {
-            advertise_routes: vec!["10.0.0.0/24".parse().unwrap()],
-            hostname: Some("start-up".to_owned()),
-            ..Default::default()
-        };
-        let mut carried = CarriedNodeState::default();
-
-        let commands = [
-            Command::SetRoutableIPs {
-                routes: vec![runtime],
-            },
-            Command::SetHostname {
-                hostname: "renamed".to_owned(),
-            },
-        ];
-        for command in commands {
-            let watchdog = MapPollWatchdog::new(watch::channel(false).0);
-            let poll = async {
-                // Control never answers the Hostinfo update.
-                let mut startup =
-                    core::pin::pin!(core::future::pending::<Option<RateLimitError>>());
-                let mut sent = false;
-                begin_side_command(&command, &mut carried, startup.as_mut(), &mut sent).await;
-                Ok(())
-            };
-            assert!(
-                watchdog.run(poll).await.is_err(),
-                "{command:?}: the watchdog restarts the poll"
-            );
-        }
-
-        // The next poll's requests, built from the carried state.
-        for (what, routes, hostname) in routes_and_hostname(&carried, &config) {
-            assert_eq!(routes, Some(vec![runtime]), "{what}");
-            assert_eq!(hostname.as_deref(), Some("renamed"), "{what}");
-        }
     }
 
     /// Routes set at runtime ride on every later map request. Control replaces the node's Hostinfo
@@ -2283,229 +2663,6 @@ mod tests {
         assert_eq!(node_keys.machine_keys.public, machine_before);
     }
 
-    /// `AsyncControlClient::reauth` enqueues a `Command::Reauth` on the command channel — the wire
-    /// that carries the runtime's reauth decision to the live `run` loop (where `run_once`'s select
-    /// arm turns it into the break-for-reauth). Drive the public method against the raw receiver so
-    /// the test exercises the exact send path the runtime uses, without a control server.
-    #[tokio::test]
-    async fn reauth_enqueues_reauth_command() {
-        let (command_tx, mut command_rx) = mpsc::channel(4);
-        let (state_tx, _state_rx) = broadcast::channel(4);
-        let mut client = AsyncControlClient {
-            connected_rx: watch::channel(false).1,
-            base_url: "https://control.example/".parse().unwrap(),
-            state_tx,
-            command_tx,
-            netmap_cache: None,
-            _tasks: JoinSet::new(),
-        };
-
-        client.reauth().await;
-
-        let cmd = command_rx.try_recv().expect("a command was enqueued");
-        assert!(
-            matches!(cmd, Command::Reauth),
-            "reauth() must enqueue Command::Reauth, got {cmd:?}"
-        );
-    }
-
-    /// Every request a poll sends carries the whole current state on the wire. The poll starts
-    /// from a carried state left by an earlier connection (routes, hostname and endpoints set at
-    /// runtime), as after a reconnect: the re-register, the streaming map request and the
-    /// post-connect Hostinfo update carry that state, not the start-up one from `config`. Then,
-    /// after a `SetEndpoints` and a `SetRoutableIPs`, both the `SetRoutableIPs` update and a later
-    /// `SetDerpHomeRegion` update carry the new routes and the last endpoints, and a final empty
-    /// `SetRoutableIPs` withdraws every route instead of falling back to `config`. Read from the
-    /// requests a fake control server received, so a send site that built its request from
-    /// `config` (or from a fresh state) fails here even though the builders are right.
-    #[tokio::test]
-    async fn side_updates_on_the_wire_carry_runtime_routes_and_last_endpoints() {
-        let runtime: ipnet::IpNet = "192.168.50.0/24".parse().unwrap();
-        let config = crate::Config {
-            advertise_routes: vec!["10.0.0.0/24".parse().unwrap()],
-            hostname: Some("start-up".to_owned()),
-            ..Default::default()
-        };
-        // The state an earlier connection left behind.
-        let mut carried = CarriedNodeState::default();
-        for command in [
-            Command::SetEndpoints {
-                endpoints: vec![ep(
-                    "198.51.100.1:41641",
-                    ts_control_serde::EndpointType::Local,
-                )],
-                stun: crate::StunFacts::from_reflexive(&[]),
-                port_map: None,
-            },
-            Command::SetRoutableIPs {
-                routes: vec!["172.16.0.0/24".parse().unwrap()],
-            },
-            Command::SetHostname {
-                hostname: "renamed".to_owned(),
-            },
-        ] {
-            record(&mut carried, command).await;
-        }
-        let node_keys = ts_keys::NodeState::generate();
-        let control_url: Url = "http://control.example/".parse().unwrap();
-        let (h2_client, mut received) = crate::tokio::fake_control::connect().await;
-
-        let (command_tx, mut command_rx) = mpsc::channel(4);
-        let commands = [
-            Command::SetEndpoints {
-                endpoints: vec![ep(
-                    "203.0.113.7:41642",
-                    ts_control_serde::EndpointType::Local,
-                )],
-                stun: crate::StunFacts::from_reflexive(&[]),
-                port_map: None,
-            },
-            Command::SetRoutableIPs {
-                routes: vec![runtime],
-            },
-            Command::SetDerpHomeRegion {
-                id: region(4),
-                latencies: BTreeMap::new(),
-            },
-            Command::SetRoutableIPs { routes: Vec::new() },
-        ];
-        for command in commands {
-            command_tx.send(command).await.unwrap();
-        }
-
-        let (state_tx, _state_rx) = broadcast::channel(4);
-        let watchdog = MapPollWatchdog::new(watch::channel(false).0);
-        let (auth_url_tx, _auth_url_rx) = watch::channel(None);
-        let mut dialer = ControlDialer::default();
-        let mut session = MapSession::default();
-        let (mut received_frame, mut reauth_requested, mut register_succeeded) =
-            (false, false, false);
-        let poll = poll_connection(
-            &h2_client,
-            &state_tx,
-            &mut command_rx,
-            &control_url,
-            &node_keys,
-            None,
-            &config,
-            &mut dialer,
-            &mut session,
-            &mut carried,
-            &mut received_frame,
-            &mut reauth_requested,
-            &mut register_succeeded,
-            &auth_url_tx,
-            &watchdog,
-            None,
-        );
-        // Every request, in order: the register, the streaming map request, then the non-streaming
-        // map requests (the post-connect Hostinfo update and one per side command). Each is sent
-        // only after the one before it was answered.
-        let requests = async {
-            let mut requests = Vec::new();
-            let mut updates = 0;
-            while updates < 5 {
-                let (path, json, _) = received.recv().await.expect("the poll is still running");
-                if path == "/machine/map" && json["Stream"] != true {
-                    updates += 1;
-                }
-                requests.push((path, json));
-            }
-            requests
-        };
-        let requests = tokio::time::timeout(core::time::Duration::from_secs(10), async {
-            tokio::select! {
-                outcome = poll => panic!("the poll ended early: {outcome:?}"),
-                requests = requests => requests,
-            }
-        })
-        .await
-        .expect("five map updates within 10s");
-        let paths: Vec<&str> = requests.iter().map(|(p, _)| p.as_str()).collect();
-        assert_eq!(
-            paths,
-            [
-                "/machine/register",
-                "/machine/map",
-                "/machine/map",
-                "/machine/map",
-                "/machine/map",
-                "/machine/map",
-                "/machine/map"
-            ]
-        );
-        let (register, streaming) = (&requests[0].1, &requests[1].1);
-        assert_eq!(streaming["Stream"], true, "{streaming}");
-        let updates: Vec<&serde_json::Value> = requests[2..].iter().map(|(_, j)| j).collect();
-
-        // The reconnect's requests carry the state the earlier connection left.
-        for (what, request) in [
-            ("register", register),
-            ("streaming", streaming),
-            ("post-connect update", updates[0]),
-        ] {
-            assert_eq!(
-                request["Hostinfo"]["RoutableIPs"],
-                serde_json::json!(["172.16.0.0/24"]),
-                "{what}: {request}"
-            );
-            assert_eq!(
-                request["Hostinfo"]["Hostname"], "renamed",
-                "{what}: {request}"
-            );
-        }
-        // The endpoints ride on the streaming request and the post-connect update too.
-        for (what, request) in [
-            ("streaming", streaming),
-            ("post-connect update", updates[0]),
-        ] {
-            assert_eq!(
-                request["Endpoints"],
-                serde_json::json!(["198.51.100.1:41641"]),
-                "{what}: {request}"
-            );
-        }
-
-        // The side updates carry the new routes and the last endpoints, and keep the hostname.
-        for (what, update) in [
-            ("SetRoutableIPs", &updates[2]),
-            ("SetDerpHomeRegion", &updates[3]),
-        ] {
-            assert_eq!(
-                update["Hostinfo"]["RoutableIPs"],
-                serde_json::json!(["192.168.50.0/24"]),
-                "{what}: {update}"
-            );
-            assert_eq!(
-                update["Endpoints"],
-                serde_json::json!(["203.0.113.7:41642"]),
-                "{what}: {update}"
-            );
-            assert_eq!(
-                update["Hostinfo"]["Hostname"], "renamed",
-                "{what}: {update}"
-            );
-        }
-        assert_eq!(
-            updates[3]["Hostinfo"]["NetInfo"]["PreferredDERP"], 4,
-            "{}",
-            updates[3]
-        );
-
-        // An empty SetRoutableIPs withdraws every route; the start-up routes do not come back.
-        assert_eq!(
-            updates[4]["Hostinfo"]["RoutableIPs"],
-            serde_json::Value::Null,
-            "empty SetRoutableIPs: {}",
-            updates[4]
-        );
-        assert_eq!(
-            updates[4]["Hostinfo"]["Hostname"], "renamed",
-            "{}",
-            updates[4]
-        );
-    }
-
     /// A rate-limited poll waits the delay control asked for, capped at five minutes, and neither
     /// advances nor resets the local backoff (Go `mapRoutine`: no `bo.BackOff` when rate-limited,
     /// then `waitRetryAfter`). Any other ending still backs off.
@@ -2536,765 +2693,6 @@ mod tests {
         ));
         reconnect_delay(&failed, false, &mut backoff, &mut rng);
         assert_eq!(backoff.n, 4, "any other failure backs off");
-    }
-
-    /// The streaming map request of a poll answered with `429` and `Retry-After: 30` ends the poll
-    /// with that rate limit, so `run` waits 30 s (`reconnect_delay`) instead of its backoff. Before
-    /// capability version 147 this was an opaque HTTP error.
-    #[tokio::test]
-    async fn rate_limited_map_poll_ends_with_the_rate_limit() {
-        use crate::tokio::fake_control::{FakeControl, Rejection};
-
-        let control = FakeControl {
-            reject: Some(Arc::new(|path: &str, json: &serde_json::Value| {
-                (path == "/machine/map" && json["Stream"] == true).then_some(Rejection {
-                    status: 429,
-                    retry_after: Some("30"),
-                    body: "slow down\n",
-                })
-            })),
-            ..Default::default()
-        };
-        let (h2_client, _received) = crate::tokio::fake_control::connect_with(control).await;
-        let (_command_tx, mut command_rx) = mpsc::channel(4);
-        let (state_tx, _state_rx) = broadcast::channel(4);
-        let watchdog = MapPollWatchdog::new(watch::channel(false).0);
-        let (auth_url_tx, _auth_url_rx) = watch::channel(None);
-        let node_keys = ts_keys::NodeState::generate();
-        let (mut received_frame, mut reauth_requested, mut register_succeeded) =
-            (false, false, false);
-        let outcome = poll_connection(
-            &h2_client,
-            &state_tx,
-            &mut command_rx,
-            &"http://control.example/".parse().unwrap(),
-            &node_keys,
-            None,
-            &crate::Config::default(),
-            &mut ControlDialer::default(),
-            &mut MapSession::default(),
-            &mut CarriedNodeState::default(),
-            &mut received_frame,
-            &mut reauth_requested,
-            &mut register_succeeded,
-            &auth_url_tx,
-            &watchdog,
-            None,
-        )
-        .await;
-        assert!(register_succeeded);
-        assert_eq!(
-            outcome,
-            Err(Error::RateLimited(RateLimitError::new(
-                core::time::Duration::from_secs(30),
-                "slow down"
-            )))
-        );
-        let mut backoff = ControlBackoff::default();
-        assert_eq!(
-            reconnect_delay(&outcome, received_frame, &mut backoff, &mut rand::rng()),
-            core::time::Duration::from_secs(30)
-        );
-    }
-
-    /// A rate-limited non-streaming update (Go's lite `SendUpdate`) does not end the poll. The
-    /// update is retried once the delay control asked for has passed, capped at five minutes,
-    /// with the state as it is then: a side command that arrives during the wait is not sent on
-    /// its own, but rides on the retry. Once a retry succeeds, the next command is sent at once.
-    /// Go `updateRoutine` waits with `waitRetryAfter` and then sends the latest state.
-    ///
-    /// Run for the post-connect Hostinfo update (`429`, `Retry-After: 30`) and for a side update
-    /// (`503`, `Retry-After: 600`, which waits the five-minute cap), under the production watchdog:
-    /// control's keep-alives keep the poll connected through a wait longer than its 120 s deadline.
-    #[tokio::test(start_paused = true)]
-    async fn rate_limited_update_waits_then_sends_the_latest_state() {
-        use core::sync::atomic::{AtomicUsize, Ordering};
-
-        use crate::tokio::fake_control::{FakeControl, Rejection};
-
-        let hostname = |name: &str| Command::SetHostname {
-            hostname: name.to_owned(),
-        };
-        for (name, rejected, status, retry_after, want_wait) in [
-            ("post-connect update, 429", 0, 429, "30", 30),
-            ("side update, 503, capped", 1, 503, "600", 300),
-        ] {
-            let updates = Arc::new(AtomicUsize::new(0));
-            let control = FakeControl {
-                reject: Some(Arc::new({
-                    let updates = updates.clone();
-                    move |path: &str, json: &serde_json::Value| {
-                        (path == "/machine/map"
-                            && json["Stream"] != true
-                            && updates.fetch_add(1, Ordering::SeqCst) == rejected)
-                            .then_some(Rejection {
-                                status,
-                                retry_after: Some(retry_after),
-                                body: "slow down",
-                            })
-                    }
-                })),
-                ..FakeControl::with_keep_alives()
-            };
-            let (h2_client, mut received) = crate::tokio::fake_control::connect_with(control).await;
-            let (command_tx, mut command_rx) = mpsc::channel(4);
-            if rejected == 1 {
-                command_tx.send(hostname("one")).await.unwrap();
-            }
-            let (state_tx, _state_rx) = broadcast::channel(4);
-            let (connected_tx, connected) = watch::channel(false);
-            let watchdog = MapPollWatchdog::new(connected_tx);
-            let (auth_url_tx, _auth_url_rx) = watch::channel(None);
-            let node_keys = ts_keys::NodeState::generate();
-            let config = crate::Config::default();
-            let control_url: Url = "http://control.example/".parse().unwrap();
-            let (mut dialer, mut session, mut carried) = Default::default();
-            let (mut received_frame, mut reauth_requested, mut register_succeeded) =
-                (false, false, false);
-            let poll = poll_connection(
-                &h2_client,
-                &state_tx,
-                &mut command_rx,
-                &control_url,
-                &node_keys,
-                None,
-                &config,
-                &mut dialer,
-                &mut session,
-                &mut carried,
-                &mut received_frame,
-                &mut reauth_requested,
-                &mut register_succeeded,
-                &auth_url_tx,
-                &watchdog,
-                None,
-            );
-            let script = async {
-                let mut next_update = async || loop {
-                    let (path, json, at) = received.recv().await.expect("the poll is running");
-                    if path == "/machine/map" && json["Stream"] != true {
-                        return (json, at);
-                    }
-                };
-                let mut rejected_at = None;
-                for _ in 0..=rejected {
-                    rejected_at = Some(next_update().await.1);
-                }
-                let rejected_at = rejected_at.unwrap();
-
-                tokio::time::sleep(core::time::Duration::from_secs(10)).await;
-                command_tx.send(hostname("two")).await.unwrap();
-                let (retry, retried_at) = next_update().await;
-                assert_eq!(
-                    retried_at - rejected_at,
-                    core::time::Duration::from_secs(want_wait),
-                    "{name}: the retry waits out the rate limit, and the command does not jump it"
-                );
-                assert_eq!(retry["Hostinfo"]["Hostname"], "two", "{name}: {retry}");
-                assert!(
-                    *connected.borrow(),
-                    "{name}: still connected after the wait"
-                );
-
-                command_tx.send(hostname("three")).await.unwrap();
-                let (update, sent_at) = next_update().await;
-                assert_eq!(
-                    sent_at, retried_at,
-                    "{name}: no wait after a successful retry"
-                );
-                assert_eq!(update["Hostinfo"]["Hostname"], "three", "{name}: {update}");
-            };
-            tokio::select! {
-                outcome = watchdog.run(poll) => panic!("{name}: the poll ended: {outcome:?}"),
-                () = script => {}
-            }
-            assert_eq!(updates.load(Ordering::SeqCst), rejected + 3, "{name}");
-        }
-    }
-
-    /// A rate-limit wait does not hold a silent poll open: with no keep-alives, the watchdog still
-    /// ends the poll at its 120 s deadline, before the 300 s retry. The wait outlives the poll:
-    /// the next poll holds back its post-connect update, and a command that arrives then, until
-    /// the 300 s are up, as Go's `updateRoutine` keeps waiting on `mapCtx` while the map poll
-    /// restarts. That update carries the state of every command that arrived during the wait.
-    #[tokio::test(start_paused = true)]
-    async fn rate_limited_update_state_survives_a_watchdog_restart() {
-        use core::sync::atomic::{AtomicUsize, Ordering};
-
-        use crate::tokio::fake_control::{FakeControl, Rejection};
-
-        let hostname = |name: &str| Command::SetHostname {
-            hostname: name.to_owned(),
-        };
-        let node_keys = ts_keys::NodeState::generate();
-        let config = crate::Config::default();
-        let control_url: Url = "http://control.example/".parse().unwrap();
-        let (state_tx, _state_rx) = broadcast::channel(4);
-        let (auth_url_tx, _auth_url_rx) = watch::channel(None);
-        let (command_tx, mut command_rx) = mpsc::channel(4);
-        let (mut dialer, mut session, mut carried) = Default::default();
-
-        // First poll: control rejects the post-connect update for 600 s and then goes silent.
-        let updates = Arc::new(AtomicUsize::new(0));
-        let control = FakeControl {
-            reject: Some(Arc::new({
-                let updates = updates.clone();
-                move |path: &str, json: &serde_json::Value| {
-                    (path == "/machine/map"
-                        && json["Stream"] != true
-                        && updates.fetch_add(1, Ordering::SeqCst) == 0)
-                        .then_some(Rejection {
-                            status: 503,
-                            retry_after: Some("600"),
-                            body: "slow down",
-                        })
-                }
-            })),
-            ..Default::default()
-        };
-        let (h2_client, mut received) = crate::tokio::fake_control::connect_with(control).await;
-        let watchdog = MapPollWatchdog::new(watch::channel(false).0);
-        let start = tokio::time::Instant::now();
-        let (mut received_frame, mut reauth_requested, mut register_succeeded) =
-            (false, false, false);
-        let poll = watchdog.run(poll_connection(
-            &h2_client,
-            &state_tx,
-            &mut command_rx,
-            &control_url,
-            &node_keys,
-            None,
-            &config,
-            &mut dialer,
-            &mut session,
-            &mut carried,
-            &mut received_frame,
-            &mut reauth_requested,
-            &mut register_succeeded,
-            &auth_url_tx,
-            &watchdog,
-            None,
-        ));
-        let command = async {
-            tokio::time::sleep(core::time::Duration::from_secs(10)).await;
-            command_tx.send(hostname("two")).await.unwrap();
-            core::future::pending::<()>().await;
-        };
-        let outcome = tokio::select! {
-            outcome = poll => outcome,
-            () = command => unreachable!(),
-        };
-        // The stream's body-read watchdog (the stream ends) and the poll watchdog (a network
-        // error) share the 120 s deadline, so either may end the poll.
-        assert!(
-            matches!(
-                outcome,
-                Ok(()) | Err(Error::NetworkError(crate::Operation::MapRequest))
-            ),
-            "{outcome:?}"
-        );
-        assert_eq!(start.elapsed(), core::time::Duration::from_secs(120));
-        assert_eq!(
-            updates.load(Ordering::SeqCst),
-            1,
-            "no update after the rejected one"
-        );
-        let rejected_at = core::iter::from_fn(|| received.try_recv().ok())
-            .find(|(path, json, _)| path == "/machine/map" && json["Stream"] != true)
-            .expect("the rejected update")
-            .2;
-
-        // Next poll, kept up by keep-alives: no update until the wait is over, and then one that
-        // carries both commands' state.
-        let (h2_client, mut received) =
-            crate::tokio::fake_control::connect_with(FakeControl::with_keep_alives()).await;
-        let watchdog = MapPollWatchdog::new(watch::channel(false).0);
-        let poll = watchdog.run(poll_connection(
-            &h2_client,
-            &state_tx,
-            &mut command_rx,
-            &control_url,
-            &node_keys,
-            None,
-            &config,
-            &mut dialer,
-            &mut session,
-            &mut carried,
-            &mut received_frame,
-            &mut reauth_requested,
-            &mut register_succeeded,
-            &auth_url_tx,
-            &watchdog,
-            None,
-        ));
-        let post_connect = async {
-            tokio::time::sleep(core::time::Duration::from_secs(60)).await;
-            command_tx.send(hostname("three")).await.unwrap();
-            loop {
-                let (path, json, at) = received.recv().await.expect("the poll is running");
-                if path == "/machine/map" && json["Stream"] != true {
-                    return (json, at);
-                }
-            }
-        };
-        let (update, sent_at) = tokio::select! {
-            outcome = poll => panic!("the poll ended: {outcome:?}"),
-            update = post_connect => update,
-        };
-        assert_eq!(
-            sent_at - rejected_at,
-            core::time::Duration::from_secs(300),
-            "the reconnect does not cut the capped 300 s wait short"
-        );
-        assert_eq!(update["Hostinfo"]["Hostname"], "three", "{update}");
-        assert_eq!(
-            updates.load(Ordering::SeqCst),
-            1,
-            "the first control saw no more"
-        );
-    }
-
-    /// Drive one [`poll_connection`] under its [`MapPollWatchdog`], as `run_once` does, with
-    /// fresh per-poll state and the given run-owned `carried` state.
-    async fn drive_poll(
-        h2_client: &Http2<BytesBody>,
-        command_rx: &mut mpsc::Receiver<Command>,
-        carried: &mut CarriedNodeState,
-        reauth_requested: &mut bool,
-    ) -> Result<(), Error> {
-        let node_keys = ts_keys::NodeState::generate();
-        let control_url: Url = "http://control.example/".parse().unwrap();
-        let config = crate::Config::default();
-        let (state_tx, _state_rx) = broadcast::channel(4);
-        let (auth_url_tx, _auth_url_rx) = watch::channel(None);
-        let watchdog = MapPollWatchdog::new(watch::channel(false).0);
-        let (mut received_frame, mut register_succeeded) = (false, false);
-        watchdog
-            .run(poll_connection(
-                h2_client,
-                &state_tx,
-                command_rx,
-                &control_url,
-                &node_keys,
-                None,
-                &config,
-                &mut ControlDialer::default(),
-                &mut MapSession::default(),
-                carried,
-                &mut received_frame,
-                reauth_requested,
-                &mut register_succeeded,
-                &auth_url_tx,
-                &watchdog,
-                None,
-            ))
-            .await
-    }
-
-    /// The netmap cache follows the map polls the client runs: a poll that control answers with a
-    /// fresh session starts the cached netmap afresh (Go starts every poll with a new
-    /// `mapSession`), and one it resumes continues it. Each poll asks to resume the session the
-    /// one before it named, and every update is acknowledged as the runtime does once it has
-    /// installed it.
-    #[tokio::test(start_paused = true)]
-    async fn map_polls_mark_the_cached_netmaps_sessions() {
-        use crate::tokio::{
-            fake_control::FakeControl, netmap_cache::NetmapCache,
-            netmap_cache_writer::NetmapCacheWriter,
-        };
-
-        fn frames(bodies: &[&str]) -> bytes::Bytes {
-            let mut out = Vec::new();
-            for body in bodies {
-                out.extend_from_slice(&(body.len() as u32).to_le_bytes());
-                out.extend_from_slice(body.as_bytes());
-            }
-            out.into()
-        }
-        const OPENING: &str = r#"{"MapSessionHandle": "sess-1", "Seq": 1,
-            "Node": {"ID": 1, "StableID": "self-1", "CapMap": {"cache-network-maps": null}},
-            "Peers": [{"ID": 2, "StableID": "peer-2"}]}"#;
-
-        for (name, second, want_peers) in [
-            (
-                "fresh session",
-                r#"{"MapSessionHandle": "sess-2", "Seq": 1,
-                    "Node": {"ID": 1, "StableID": "self-1", "CapMap": {"cache-network-maps": null}}}"#,
-                0,
-            ),
-            (
-                "resumed session",
-                r#"{"MapSessionHandle": "sess-1", "Seq": 2,
-                    "PeersChanged": [{"ID": 3, "StableID": "peer-3"}]}"#,
-                2,
-            ),
-        ] {
-            let dir = std::env::temp_dir().join(format!(
-                "ts-rs-netmap-cache-polls-{}-{}",
-                std::process::id(),
-                name.replace(' ', "-")
-            ));
-            std::fs::remove_dir_all(&dir).ok();
-            let writer = NetmapCacheWriter::new(NetmapCache::new(&dir));
-            let node_keys = ts_keys::NodeState::generate();
-            let control_url: Url = "http://control.example/".parse().unwrap();
-            let config = crate::Config::default();
-            let (auth_url_tx, _auth_url_rx) = watch::channel(None);
-            let (_command_tx, mut command_rx) = mpsc::channel(4);
-            let (mut carried, mut session) = Default::default();
-
-            for body in [OPENING, second] {
-                let control = FakeControl {
-                    stream_prefix: frames(&[body]),
-                    stream_ends_after: Some(core::time::Duration::from_secs(1)),
-                    ..Default::default()
-                };
-                let (h2_client, _received) =
-                    crate::tokio::fake_control::connect_with(control).await;
-                let (state_tx, mut state_rx) = broadcast::channel(4);
-                let watchdog = MapPollWatchdog::new(watch::channel(false).0);
-                let (mut received_frame, mut reauth_requested, mut register_succeeded) =
-                    (false, false, false);
-                let outcome = watchdog
-                    .run(poll_connection(
-                        &h2_client,
-                        &state_tx,
-                        &mut command_rx,
-                        &control_url,
-                        &node_keys,
-                        None,
-                        &config,
-                        &mut ControlDialer::default(),
-                        &mut session,
-                        &mut carried,
-                        &mut received_frame,
-                        &mut reauth_requested,
-                        &mut register_succeeded,
-                        &auth_url_tx,
-                        &watchdog,
-                        Some(&writer),
-                    ))
-                    .await;
-                assert_eq!(outcome, Ok(()), "{name}: control closed the poll");
-                while let Ok(update) = state_rx.try_recv() {
-                    if let Some(ack) = update.netmap_cache.as_ref() {
-                        ack.installed().await;
-                    }
-                }
-            }
-
-            let cached = NetmapCache::new(&dir)
-                .load_state_update()
-                .await
-                .unwrap_or_else(|| panic!("{name}: nothing cached"));
-            let peers = match cached.peer_update {
-                Some(crate::PeerUpdate::Full(peers)) => peers.len(),
-                None => 0,
-                other => panic!("{name}: {other:?}"),
-            };
-            assert_eq!(peers, want_peers, "{name}");
-            std::fs::remove_dir_all(&dir).ok();
-        }
-    }
-
-    /// The first non-streaming map request `received`, and when it arrived.
-    async fn next_update(
-        received: &mut mpsc::UnboundedReceiver<crate::tokio::fake_control::Received>,
-    ) -> (serde_json::Value, tokio::time::Instant) {
-        loop {
-            let (path, json, at) = received.recv().await.expect("the poll is running");
-            if path == "/machine/map" && json["Stream"] != true {
-                return (json, at);
-            }
-        }
-    }
-
-    /// Control closes the poll at 1 s, right after it rate-limited the post-connect update for
-    /// 30 s, and a command arrives before the next poll. A poll that reconnects within the 30 s
-    /// sends nothing until they are up, and then one update that carries the command. One that
-    /// reconnects after them sends its post-connect update at once, and the command's own update
-    /// right after it. Go's `updateRoutine` wait does not end with the map poll
-    /// (`auto.go:76,98`).
-    #[tokio::test(start_paused = true)]
-    async fn rate_limited_update_wait_survives_an_early_eof() {
-        use crate::tokio::fake_control::{FakeControl, Rejection};
-
-        for (name, reconnect_after, want_sent_after, held_back) in [
-            ("within the wait", 5, 30, true),
-            ("after the wait", 40, 40, false),
-        ] {
-            let control = FakeControl {
-                reject: Some(Arc::new(|path: &str, json: &serde_json::Value| {
-                    (path == "/machine/map" && json["Stream"] != true).then_some(Rejection {
-                        status: 429,
-                        retry_after: Some("30"),
-                        body: "slow down",
-                    })
-                })),
-                stream_ends_after: Some(core::time::Duration::from_secs(1)),
-                ..FakeControl::with_keep_alives()
-            };
-            let (h2_client, mut received) = crate::tokio::fake_control::connect_with(control).await;
-            let (command_tx, mut command_rx) = mpsc::channel(4);
-            let mut carried = CarriedNodeState::default();
-            let mut reauth_requested = false;
-            let start = tokio::time::Instant::now();
-            let outcome = drive_poll(
-                &h2_client,
-                &mut command_rx,
-                &mut carried,
-                &mut reauth_requested,
-            )
-            .await;
-            assert_eq!(outcome, Ok(()), "{name}: control closed the poll");
-            assert_eq!(
-                start.elapsed(),
-                core::time::Duration::from_secs(1),
-                "{name}"
-            );
-            let rejected_at = next_update(&mut received).await.1;
-            assert_eq!(rejected_at, start, "{name}");
-
-            command_tx
-                .send(Command::SetHostname {
-                    hostname: "two".to_owned(),
-                })
-                .await
-                .unwrap();
-            tokio::time::sleep_until(start + core::time::Duration::from_secs(reconnect_after))
-                .await;
-            let (h2_client, mut received) =
-                crate::tokio::fake_control::connect_with(FakeControl::with_keep_alives()).await;
-            let (update, sent_at) = tokio::select! {
-                outcome = drive_poll(&h2_client, &mut command_rx, &mut carried, &mut reauth_requested) =>
-                    panic!("{name}: the poll ended: {outcome:?}"),
-                updates = async {
-                    let (first, sent_at) = next_update(&mut received).await;
-                    if held_back {
-                        return (first, sent_at);
-                    }
-                    // The post-connect update carries the state from the start of the poll; the
-                    // command's own update follows it at once.
-                    let (second, second_at) = next_update(&mut received).await;
-                    assert_eq!(second_at, sent_at, "{name}");
-                    (second, sent_at)
-                } => updates,
-            };
-            assert_eq!(
-                sent_at - rejected_at,
-                core::time::Duration::from_secs(want_sent_after),
-                "{name}"
-            );
-            assert_eq!(update["Hostinfo"]["Hostname"], "two", "{name}: {update}");
-        }
-    }
-
-    /// A reconnect that fails during a 30 s update wait, at the re-register or at the streaming
-    /// map request, ends its poll with an error and does not end the wait: the poll after it
-    /// still holds the update back until the 30 s are up. Go's `updateRoutine` wait does not end
-    /// with a failed map poll either (`auto.go:76,98`).
-    #[tokio::test(start_paused = true)]
-    async fn rate_limited_update_wait_survives_a_failed_reconnect() {
-        use crate::tokio::fake_control::{FakeControl, Rejection};
-
-        let server_error = Rejection {
-            status: 500,
-            retry_after: None,
-            body: "internal error",
-        };
-        for (name, failing) in [
-            ("register", "/machine/register"),
-            ("streaming map request", "/machine/map"),
-        ] {
-            let control = FakeControl {
-                reject: Some(Arc::new(|path: &str, json: &serde_json::Value| {
-                    (path == "/machine/map" && json["Stream"] != true).then_some(Rejection {
-                        status: 429,
-                        retry_after: Some("30"),
-                        body: "slow down",
-                    })
-                })),
-                stream_ends_after: Some(core::time::Duration::from_secs(1)),
-                ..FakeControl::with_keep_alives()
-            };
-            let (h2_client, mut received) = crate::tokio::fake_control::connect_with(control).await;
-            let (command_tx, mut command_rx) = mpsc::channel(4);
-            let mut carried = CarriedNodeState::default();
-            let mut reauth_requested = false;
-            let start = tokio::time::Instant::now();
-            let outcome = drive_poll(
-                &h2_client,
-                &mut command_rx,
-                &mut carried,
-                &mut reauth_requested,
-            )
-            .await;
-            assert_eq!(outcome, Ok(()), "{name}: control closed the poll");
-            let rejected_at = next_update(&mut received).await.1;
-            assert_eq!(rejected_at, start, "{name}");
-
-            // A reconnect at 5 s fails before any update is sent.
-            tokio::time::sleep_until(start + core::time::Duration::from_secs(5)).await;
-            let control = FakeControl {
-                reject: Some(Arc::new(move |path: &str, json: &serde_json::Value| {
-                    (path == failing && (path != "/machine/map" || json["Stream"] == true))
-                        .then_some(server_error)
-                })),
-                ..FakeControl::with_keep_alives()
-            };
-            let (h2_client, mut received) = crate::tokio::fake_control::connect_with(control).await;
-            let outcome = drive_poll(
-                &h2_client,
-                &mut command_rx,
-                &mut carried,
-                &mut reauth_requested,
-            )
-            .await;
-            assert!(outcome.is_err(), "{name}: the reconnect fails: {outcome:?}");
-            let paths: Vec<_> = core::iter::from_fn(|| received.try_recv().ok())
-                .map(|(path, json, _)| (path, json["Stream"] == true))
-                .collect();
-            assert!(
-                paths
-                    .iter()
-                    .all(|(path, streaming)| path != "/machine/map" || *streaming),
-                "{name}: no update from the failed poll: {paths:?}"
-            );
-
-            // The next poll, at 10 s, still waits for the 30 s, then sends the command's state.
-            command_tx
-                .send(Command::SetHostname {
-                    hostname: "two".to_owned(),
-                })
-                .await
-                .unwrap();
-            tokio::time::sleep_until(start + core::time::Duration::from_secs(10)).await;
-            let (h2_client, mut received) =
-                crate::tokio::fake_control::connect_with(FakeControl::with_keep_alives()).await;
-            let (update, sent_at) = tokio::select! {
-                outcome = drive_poll(&h2_client, &mut command_rx, &mut carried, &mut reauth_requested) =>
-                    panic!("{name}: the poll ended: {outcome:?}"),
-                update = next_update(&mut received) => update,
-            };
-            assert_eq!(
-                sent_at - rejected_at,
-                core::time::Duration::from_secs(30),
-                "{name}"
-            );
-            assert_eq!(update["Hostinfo"]["Hostname"], "two", "{name}: {update}");
-        }
-    }
-
-    /// A reauth ends a pending update wait, as Go's `Login` cancels the `mapCtx` its
-    /// `updateRoutine` waits on: the poll breaks for the reauth at once, and the re-registered
-    /// poll sends its post-connect update straight away.
-    #[tokio::test(start_paused = true)]
-    async fn reauth_ends_a_rate_limited_update_wait() {
-        use crate::tokio::fake_control::{FakeControl, Rejection};
-
-        let control = FakeControl {
-            reject: Some(Arc::new(|path: &str, json: &serde_json::Value| {
-                (path == "/machine/map" && json["Stream"] != true).then_some(Rejection {
-                    status: 503,
-                    retry_after: Some("600"),
-                    body: "slow down",
-                })
-            })),
-            ..FakeControl::with_keep_alives()
-        };
-        let (h2_client, mut received) = crate::tokio::fake_control::connect_with(control).await;
-        let (command_tx, mut command_rx) = mpsc::channel(4);
-        let mut carried = CarriedNodeState::default();
-        let mut reauth_requested = false;
-        let start = tokio::time::Instant::now();
-        let reauth = async {
-            tokio::time::sleep(core::time::Duration::from_secs(10)).await;
-            command_tx.send(Command::Reauth).await.unwrap();
-            core::future::pending::<()>().await;
-        };
-        let outcome = tokio::select! {
-            outcome = drive_poll(&h2_client, &mut command_rx, &mut carried, &mut reauth_requested) =>
-                outcome,
-            () = reauth => unreachable!(),
-        };
-        assert_eq!(outcome, Ok(()));
-        assert!(reauth_requested);
-        assert_eq!(start.elapsed(), core::time::Duration::from_secs(10));
-        assert_eq!(
-            next_update(&mut received).await.1,
-            start,
-            "the rejected update"
-        );
-
-        let (h2_client, mut received) =
-            crate::tokio::fake_control::connect_with(FakeControl::with_keep_alives()).await;
-        let sent_at = tokio::select! {
-            outcome = drive_poll(&h2_client, &mut command_rx, &mut carried, &mut reauth_requested) =>
-                panic!("the poll ended: {outcome:?}"),
-            update = next_update(&mut received) => update.1,
-        };
-        assert_eq!(sent_at - start, core::time::Duration::from_secs(10));
-    }
-
-    /// A reauth ends the wait before a map-poll reconnect (up to five minutes after a rate limit),
-    /// as Go's `Login` cancels the `mapCtx` that `mapRoutine` waits on (`auto.go`). Another command
-    /// sent during the wait is recorded for the next poll, and the wait goes on.
-    #[tokio::test(start_paused = true)]
-    async fn reauth_ends_the_reconnect_wait() {
-        use core::time::Duration;
-
-        let (command_tx, mut command_rx) = mpsc::channel(4);
-        let mut carried = CarriedNodeState {
-            update_retry: Some(tokio::time::Instant::now() + crate::MAX_RETRY_WINDOW),
-            ..CarriedNodeState::default()
-        };
-        let mut node_keys = ts_keys::NodeState::generate();
-        let first_key = node_keys.node_keys.public;
-        let start = tokio::time::Instant::now();
-        let commands = async {
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            command_tx
-                .send(Command::SetHostname {
-                    hostname: "renamed".to_owned(),
-                })
-                .await
-                .unwrap();
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            command_tx.send(Command::Reauth).await.unwrap();
-            core::future::pending::<()>().await;
-        };
-        let reauth = tokio::select! {
-            reauth = wait_before_reconnect(
-                crate::MAX_RETRY_WINDOW,
-                &mut command_rx,
-                &mut carried,
-                &mut node_keys,
-            ) => reauth,
-            () = commands => unreachable!(),
-        };
-        assert!(reauth, "the reauth ended the wait");
-        assert_eq!(start.elapsed(), Duration::from_secs(10));
-        assert_eq!(carried.hostname.as_deref(), Some("renamed"));
-        // The reauth rotated the node key, keeping the old one as the anchor, and dropped the
-        // pending update wait, as Go's `Login` cancels `mapCtx`.
-        assert_ne!(node_keys.node_keys.public, first_key);
-        assert_eq!(node_keys.old_node_key, Some(first_key));
-        assert_eq!(carried.update_retry, None);
-        let rotated = node_keys.node_keys.public;
-
-        // Without a command the wait lasts its delay, and so it does once every sender is gone.
-        let start = tokio::time::Instant::now();
-        let wait = Duration::from_secs(30);
-        assert!(!wait_before_reconnect(wait, &mut command_rx, &mut carried, &mut node_keys).await);
-        assert_eq!(start.elapsed(), wait);
-        drop(command_tx);
-        let start = tokio::time::Instant::now();
-        assert!(!wait_before_reconnect(wait, &mut command_rx, &mut carried, &mut node_keys).await);
-        assert_eq!(start.elapsed(), wait);
-        assert_eq!(
-            node_keys.node_keys.public, rotated,
-            "no reauth, no rotation"
-        );
     }
 
     /// The register request `register()` sends carries the carried runtime routes and hostname in
@@ -3442,7 +2840,7 @@ mod watchdog_reconnect_tests {
 #[cfg(test)]
 mod nodeattr_inert_tests {
     use super::*;
-    use crate::tokio::fake_control::{FakeControl, connect_with};
+    use crate::tokio::fake_control::FakeControl;
 
     /// One length-prefixed, uncompressed map response frame per body.
     fn frames(bodies: &[&str]) -> bytes::Bytes {
@@ -3481,11 +2879,12 @@ mod nodeattr_inert_tests {
         }
     }
 
-    /// The client's state across polls, as `run` keeps it across reconnects.
+    /// One client across polls: each [`poll`](Self::poll) hands its run loop the control server
+    /// for its next map attempt.
     #[derive(Default)]
     struct Client {
-        carried: CarriedNodeState,
-        session: MapSession,
+        client: Option<super::loop_tests::Loop>,
+        bodies: Option<mpsc::UnboundedSender<String>>,
     }
 
     impl Client {
@@ -3500,55 +2899,65 @@ mod nodeattr_inert_tests {
                 .await
         }
 
-        /// [`poll`](Self::poll), with `commands` queued for the poll as the runtime sends them.
+        /// [`poll`](Self::poll), with `commands` made once the poll's post-connect update is out.
         async fn poll_with_commands(
             &mut self,
             config: &crate::Config,
             node_keys: &ts_keys::NodeState,
             body: &str,
-            commands: Vec<Command>,
+            commands: Vec<super::tests::Command>,
         ) -> Poll {
-            let control = FakeControl {
-                stream_prefix: frames(&[body]),
-                stream_ends_after: Some(core::time::Duration::from_secs(1)),
-                ..Default::default()
-            };
-            let (h2_client, mut received) = connect_with(control).await;
-            let control_url: Url = "http://control.example/".parse().unwrap();
-            let (state_tx, mut state_rx) = broadcast::channel(16);
-            let (auth_url_tx, _auth_url_rx) = watch::channel(None);
-            let (command_tx, mut command_rx) = mpsc::channel(4);
-            for command in commands {
-                command_tx.try_send(command).expect("room for the command");
+            if self.client.is_none() {
+                let (tx, rx) = mpsc::unbounded_channel::<String>();
+                let rx = Arc::new(tokio::sync::Mutex::new(rx));
+                let setup = super::loop_tests::Setup {
+                    config: config.clone(),
+                    keys: node_keys.clone(),
+                    ..Default::default()
+                };
+                self.client = Some(super::loop_tests::start_waiting(setup, move |_| {
+                    let rx = rx.clone();
+                    Box::pin(async move {
+                        let body = rx.lock().await.recv().await.unwrap_or_default();
+                        FakeControl {
+                            stream_prefix: frames(&[&body]),
+                            stream_ends_after: Some(core::time::Duration::from_secs(1)),
+                            ..Default::default()
+                        }
+                    })
+                }));
+                self.bodies = Some(tx);
             }
-            let watchdog = MapPollWatchdog::new(watch::channel(false).0);
-            let (mut received_frame, mut reauth_requested, mut register_succeeded) =
-                (false, false, false);
-            let outcome = watchdog
-                .run(poll_connection(
-                    &h2_client,
-                    &state_tx,
-                    &mut command_rx,
-                    &control_url,
-                    node_keys,
-                    None,
-                    config,
-                    &mut ControlDialer::default(),
-                    &mut self.session,
-                    &mut self.carried,
-                    &mut received_frame,
-                    &mut reauth_requested,
-                    &mut register_succeeded,
-                    &auth_url_tx,
-                    &watchdog,
-                    None,
-                ))
-                .await;
-            assert_eq!(outcome, Ok(()), "control closed the poll: {body}");
-            assert!(received_frame, "the frame was read: {body}");
+            let client = self.client.as_mut().unwrap();
+            self.bodies.as_ref().unwrap().send(body.to_owned()).unwrap();
 
             let mut requests = Vec::new();
-            while let Ok((path, json, _)) = received.try_recv() {
+            let mut updates = Vec::new();
+            let mut commands = Some(commands);
+            loop {
+                tokio::select! {
+                    request = client.received.recv() => {
+                        let (path, json, _) = request.expect("control is reachable");
+                        let update = path == "/machine/map" && json["Stream"] != true;
+                        requests.push((path, json));
+                        if update && let Some(commands) = commands.take() {
+                            for command in commands {
+                                command.send(&client.handle);
+                            }
+                        }
+                    }
+                    st = client.statuses.recv() => {
+                        let st = st.expect("the client is running");
+                        if let Some(map) = st.map {
+                            let MapChange::Frame(frame) = map.change;
+                            updates.push(frame);
+                        } else if !st.in_map_poll && !updates.is_empty() {
+                            break;
+                        }
+                    }
+                }
+            }
+            while let Ok((path, json, _)) = client.received.try_recv() {
                 requests.push((path, json));
             }
             // A register, the streaming map request and at least one non-streaming update (the
@@ -3564,10 +2973,6 @@ mod nodeattr_inert_tests {
                     && map(false),
                 "{requests:?}"
             );
-            let mut updates = Vec::new();
-            while let Ok(update) = state_rx.try_recv() {
-                updates.push(update);
-            }
             Poll { requests, updates }
         }
     }
@@ -3868,7 +3273,7 @@ mod nodeattr_inert_tests {
                     // A new name on each poll, so the reconnect's requests, which carry the
                     // previous poll's name, cannot stand in for this poll's side update.
                     let renamed = format!("renamed-{reconnect}");
-                    let hostname = Command::SetHostname {
+                    let hostname = super::tests::Command::SetHostname {
                         hostname: renamed.clone(),
                     };
                     let poll = client

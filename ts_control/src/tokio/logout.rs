@@ -38,7 +38,7 @@ const LOAD_BALANCER_HEADER_KEY: &str = "Ts-Lb";
 ///
 /// A hung control plane must not pin a half-open connection forever; on expiry the RPC is abandoned
 /// and reported as a transient [`LogoutError::NetworkError`]. Same budget as the id-token RPC.
-const LOGOUT_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const LOGOUT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How far in the past to backdate the node-key expiry, in seconds. Any past instant deregisters the
 /// node; a small fixed skew avoids a borderline "is now in the past yet?" race against control's

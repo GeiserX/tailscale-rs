@@ -359,7 +359,10 @@ impl Runtime {
         // stale `Some`. `None` = no lock synced / disabled (admit all).
         let (tka_authority_tx, tka_authority_rx) =
             watch::channel::<Option<std::sync::Arc<ts_tka::Authority>>>(None);
-        let peer_tracker = PeerTracker::spawn((env.clone(), tka_authority_rx));
+        // The control runner forwards control's clock (Go `onControlTime`) to the peer tracker,
+        // which judges peer expiry against it.
+        let (control_time_tx, control_time_rx) = watch::channel(None);
+        let peer_tracker = PeerTracker::spawn((env.clone(), tka_authority_rx, control_time_rx));
         security.watch(&peer_tracker);
         security.ready(&peer_tracker).await?;
 
@@ -478,6 +481,7 @@ impl Runtime {
                 state_tx,
                 tka_authority: tka_authority_tx,
                 home_region: home_region_tx,
+                control_time: control_time_tx,
             },
             kameo::mailbox::unbounded(),
         );

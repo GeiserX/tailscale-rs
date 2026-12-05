@@ -1,10 +1,8 @@
 use alloc::string::String;
 
-use ts_control_serde::{C2NVIPServicesResponse, PingType};
+use ts_control_serde::{C2NVIPServicesResponse, PingRequest, PingType};
 use ts_http_util::{BytesBody, ClientExt, Http2, Method, Request};
 use url::Url;
-
-use crate::StateUpdate;
 
 /// Path requested via a Control-to-Node (C2N) [`ts_control_serde::PingRequest`] to invoke the C2N
 /// echo handler, which writes the request body back.
@@ -326,15 +324,11 @@ fn parse_c2n_ping(payload: &str) -> Result<Request<String>, PingError> {
 /// plane for any unimplemented C2N path, and — as upstream does — an HTTP 405 Method Not Allowed
 /// for a path it does implement under a different method.
 pub async fn handle_ping(
-    state: &StateUpdate,
+    ping_request: &PingRequest,
     control_url: &Url,
     http2_client: &Http2<BytesBody>,
     config: &crate::Config,
 ) -> Result<(), PingError> {
-    let Some(ping_request) = &state.ping else {
-        return Ok(());
-    };
-
     tracing::trace!(request = ?ping_request, "handling ping request");
     for typ in &ping_request.types {
         if typ != &PingType::C2N {
