@@ -105,7 +105,8 @@ the implementation's burden, *not* covered by any protocol proof; see §4):
   defers to RFC 6479 (or RFC 2401 App. C) for the algorithm. The "roughly 2000" on the protocol page
   and the **8192-bit (8128 usable)** value are *implementation* facts (kernel + wireguard-go), not
   spec. A reimplementation should use the RFC 6479 8192-bit bitmap to match deployed peers' reordering
-  tolerance. The replay check runs **after** AEAD authentication succeeds, never before.
+  tolerance. Replay state advances only **after** AEAD authentication succeeds; a read-only
+  precheck of the window (`check_below`) may reject a frame earlier, before decryption.
 - **Rekey limits (§6.1 of the whitepaper):** `REKEY_AFTER_MESSAGES = 2^60`;
   `REJECT_AFTER_MESSAGES = 2^64 − 2^13 − 1` (the `2^13 = 8192` slack reserves a full replay window
   so the counter can never reach `2^64`); `REKEY_AFTER_TIME = 120s`, `REJECT_AFTER_TIME = 180s`.
