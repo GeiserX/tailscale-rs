@@ -3854,6 +3854,8 @@ mod nodeattr_inert_tests {
                 let config = crate::Config {
                     remote_config,
                     local_api: api.clone().map(|api| api as Arc<dyn crate::LocalApi>),
+                    // Not the machine's name, which could be one of the names below.
+                    hostname: Some("starting-name".to_owned()),
                     ..Default::default()
                 };
                 let case = format!("pref {remote_config}, LocalAPI {local_api:?}");
