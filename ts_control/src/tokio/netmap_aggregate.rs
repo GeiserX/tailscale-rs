@@ -547,41 +547,43 @@ impl NetmapAggregate {
         };
 
         if let Some(peers) = typed.peers.as_ref().filter(|p| !p.is_empty()) {
-            // "Peers precludes all other delta operations so just return."
+            // "Peers precludes all other delta operations so just return." Go returns here
+            // (`map.go:578`) and drops the frame's patches too. This runtime's peer tracker applies
+            // a frame's patches after its full peer set, and the aggregate keeps what the runtime
+            // installed, so the patches below still apply.
             self.peers = peers
                 .iter()
                 .zip(raw.peers.iter().flatten())
                 .map(|(node, raw)| (node.id, peer(node, raw)))
                 .collect();
-            return Ok(());
-        }
-
-        for id in typed.peers_removed.iter().flatten() {
-            self.peers.remove(id);
-        }
-        for (node, raw) in typed
-            .peers_changed
-            .iter()
-            .flatten()
-            .zip(raw.peers_changed.iter().flatten())
-        {
-            self.peers.insert(node.id, peer(node, raw));
-        }
-
-        for (id, seen) in &typed.peer_seen_change {
-            if let Some(peer) = self.peers.get_mut(id) {
-                let last_seen = if *seen {
-                    Some(serde_json::value::to_raw_value(&now)?)
-                } else {
-                    None
-                };
-                peer.raw = set_members(&peer.raw, [("LastSeen", last_seen)])?;
+        } else {
+            for id in typed.peers_removed.iter().flatten() {
+                self.peers.remove(id);
             }
-        }
-        for (id, online) in &typed.online_change {
-            if let Some(peer) = self.peers.get_mut(id) {
-                let online = serde_json::value::to_raw_value(online)?;
-                peer.raw = set_members(&peer.raw, [("Online", Some(online))])?;
+            for (node, raw) in typed
+                .peers_changed
+                .iter()
+                .flatten()
+                .zip(raw.peers_changed.iter().flatten())
+            {
+                self.peers.insert(node.id, peer(node, raw));
+            }
+
+            for (id, seen) in &typed.peer_seen_change {
+                if let Some(peer) = self.peers.get_mut(id) {
+                    let last_seen = if *seen {
+                        Some(serde_json::value::to_raw_value(&now)?)
+                    } else {
+                        None
+                    };
+                    peer.raw = set_members(&peer.raw, [("LastSeen", last_seen)])?;
+                }
+            }
+            for (id, online) in &typed.online_change {
+                if let Some(peer) = self.peers.get_mut(id) {
+                    let online = serde_json::value::to_raw_value(online)?;
+                    peer.raw = set_members(&peer.raw, [("Online", Some(online))])?;
+                }
             }
         }
 
@@ -1423,7 +1425,10 @@ pub(super) mod tests {
     }
 
     /// `map.go` `updatePeersStateFromResponse`: "Peers precludes all other delta operations", so
-    /// a frame with a full peer list ignores its other peer fields.
+    /// a frame with a full peer list ignores its other peer deltas. Its patches still apply, after
+    /// the full list, because the runtime's peer tracker applies them, and a cold start must replay
+    /// the peer the runtime installed, not the one before the patch. Go drops them too
+    /// (`map.go:578`).
     #[test]
     fn a_full_peer_list_ignores_the_frames_peer_deltas() {
         let frame = format!(
@@ -1432,7 +1437,8 @@ pub(super) mod tests {
                 "PeersChangedPatch": [{{"NodeID": 99001, "DERPRegion": 9}}]}}"#
         );
         let aggregate = aggregate(&[&test_map(), &frame]);
-        assert_eq!(peers(&aggregate), nodes(&[TEST_NODE_1]));
+        let patched = TEST_NODE_1.replacen('{', r#"{"HomeDERP": 9, "#, 1);
+        assert_eq!(peers(&aggregate), nodes(&[&patched]));
     }
 
     /// Within a delta, removals come first and upserts after them (`map.go:584-603`), so a peer
