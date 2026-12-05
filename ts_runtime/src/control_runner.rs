@@ -3693,6 +3693,74 @@ mod cached_replay_tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// A peer set written under the authority being replaced stays fail-closed on a cold start. The
+    /// runner removes the cache before it publishes a new authority (`enforce_tka_authority`), and
+    /// the tracker can still acknowledge an update it installed under the old one in between. That
+    /// write is the newest netmap the map poll folded, which carries the `TKAInfo` that started the
+    /// sync, so a cold start vouches for its peers with the chain persisted at that head: before
+    /// the chain is persisted no peer replays, and after it the peer the new authority rejects does
+    /// not.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_peer_set_written_under_the_old_authority_replays_no_rejected_peer() {
+        let signer = SigningKey::from_bytes(&[42u8; 32]);
+        let (store, oldest, authority) = locked_tailnet(&signer);
+        let dir =
+            std::env::temp_dir().join(format!("ts-rs-old-authority-write-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let cache = ts_control::NetmapCache::new(&dir);
+        let writer = ts_control::NetmapCacheWriter::new(cache.clone());
+
+        // Control's netmap that turns the lock on, as the map poll folds it.
+        let frame = format!(
+            r#"{{"Node": {{"ID": 1, "StableID": "self-1", "Addresses": ["100.64.0.1/32"],
+                          "CapMap": {{"cache-network-maps": null}}}},
+                "TKAInfo": {{"Head": "{}", "Disabled": false}},
+                "Peers": [{UNSIGNED_CACHED_PEER}]}}"#,
+            authority.head().to_base32()
+        );
+        let ack = writer
+            .fold(frame.as_bytes(), chrono::DateTime::UNIX_EPOCH)
+            .expect("an acknowledgement");
+
+        // The runner starts enforcing, and the tracker, still without an authority, then
+        // acknowledges the update with the unsigned peer it admitted.
+        writer.invalidate_peers().await;
+        ack.installed_with_peers(std::collections::BTreeSet::from([2]))
+            .await;
+        let on_disk = match cache
+            .load_state_update_vouched(|_, peers| peers)
+            .await
+            .and_then(|update| update.peer_update)
+        {
+            Some(ts_control::PeerUpdate::Full(peers)) => peers.len(),
+            _ => 0,
+        };
+
+        let before_chain = super::load_cached_netmap(&cache)
+            .await
+            .expect("the cached netmap replays");
+        cache
+            .store_tka_chain(&crate::tka_sync::encode_chain(&store, oldest).expect("encode"))
+            .await;
+        let after_chain = super::load_cached_netmap(&cache)
+            .await
+            .expect("the cached netmap replays");
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert_eq!(on_disk, 1, "the old authority's peer set was written");
+        assert!(
+            before_chain.peer_update.is_none(),
+            "replayed without a chain: {:?}",
+            before_chain.peer_update
+        );
+        assert!(
+            after_chain.peer_update.is_none(),
+            "the new authority's chain replayed the unsigned peer: {:?}",
+            after_chain.peer_update
+        );
+    }
+
     /// A netmap cached while the lock was **off** replays whole: there is no authority to consult and
     /// nothing to enforce (Go's filter returns early on `b.tka == nil`).
     #[cfg(unix)]
