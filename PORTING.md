@@ -250,10 +250,10 @@ it, and it had to come from the delta.
 
 Net: of the seventeen versions upstream added, **one needs a port** — 133, host-OS-facing — **none is
 partial** without Tailnet Lock (135's cache now persists the installed netmap; under an active lock
-it replays no peer until the inherited `KeySignature` decoding is fixed), **six are already covered or
-ported** (135, 137, 138, 142, 144, 147), and the remaining ten are
-not applicable to an embedded userspace node (146 among them: it is answered as Go's
-`ts_omit_connreject` build answers it). 138 moved at this revision: the c2n Tailnet Lock log is served. 142 now also carries `Hostinfo.RemoteConfig`, never advertised, as in Go's `tsnet`; its proxy forwards into a LocalAPI without Go's prefs routes. The count changed at this revision: 147 was ported (the
+it replays no peer until the inherited `KeySignature` decoding is fixed), **five are already covered or
+ported** (135, 137, 142, 144, 147), and the remaining eleven are
+not applicable to an embedded userspace node (138 and 146 among them: each is answered as Go's
+`tsnet` answers it, with no handler). 142 now also carries `Hostinfo.RemoteConfig`, never advertised, as in Go's `tsnet`; its proxy forwards into a LocalAPI without Go's prefs routes. The count changed at this revision: 147 was ported (the
 rate-limit handling on register, the map poll and map updates), and 137 with it, whose register-path
 caveat was 147's widening. The declaration stays 125; §B still holds it below 126.
 
