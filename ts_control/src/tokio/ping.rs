@@ -31,24 +31,11 @@ const C2N_REMOTE_API_STRIP: &str = "/remoteapi";
 /// What a stripped [`C2N_PREFIX_REMOTE_API`] path must begin with to be a LocalAPI path. Go
 /// re-checks this after the strip so a mis-registered prefix cannot proxy somewhere else.
 const C2N_LOCAL_API_PREFIX: &str = "/localapi/";
-/// Path of the c2n Tailnet Lock log (capability version 138). Go `feature/tailnetlock` registers
-/// it as `RegisterC2N("/debug/tka/log", handleC2NDebugTKALog)` — the no-method form, so every
-/// method reaches it — and only in a build with the `tailnetlock` feature. Here it is registered
-/// only when a [`TailnetLockLog`](crate::TailnetLockLog) is installed on the config.
-const C2N_PATH_DEBUG_TKA_LOG: &str = "/debug/tka/log";
-/// Go `feature/tailnetlock`'s `defaultC2NLogLimit`: the log length when `limit` is missing or is
-/// not a number.
-const C2N_TKA_LOG_DEFAULT_LIMIT: i64 = 50;
-/// Go `feature/tailnetlock`'s `maxC2NLogLimit`: the largest `limit` honoured.
-const C2N_TKA_LOG_MAX_LIMIT: i64 = 1000;
-/// Go `net/url`'s `defaultMaxParams`: a query with more `&`-separated parameters than this parses
-/// to no values at all (`urlParamsWithinMax`, Go 1.27).
-const GO_MAX_QUERY_PARAMS: usize = 10_000;
 /// HTTP 400 Bad Request response sent for all unimplemented C2N methods/paths: Go `handleC2N`'s
-/// `http.Error(w, "unknown c2n path", http.StatusBadRequest)` as `feature/c2n`'s `answerC2NPing`
-/// serializes it (`httprec.ResponseRecorder.Result().Write`), byte for byte. `http.Error` sets the
-/// two headers and writes the message with a trailing newline; with no `Content-Length` the
-/// HTTP/1.1 response is written with `Connection: close`.
+/// `http.Error(w, "unknown c2n path", http.StatusBadRequest)` (`ipn/ipnlocal/c2n.go:154`) as
+/// `feature/c2n`'s `answerC2NPing` serializes it (`httprec.ResponseRecorder.Result().Write`), byte
+/// for byte. `http.Error` sets the two headers and writes the message with a trailing newline;
+/// with no `Content-Length` the HTTP/1.1 response is written with `Connection: close`.
 const C2N_PATH_UNKNOWN: &str = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\
      Content-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\n\r\n\
      unknown c2n path\n";
@@ -75,122 +62,6 @@ const C2N_REMOTE_API_BAD_PATH: &str =
 /// The start of an HTTP/1.1 200 response with no headers, just missing the body. Intended for use
 /// with C2N echo responses, which can append the request body.
 const C2N_RESPONSE_ECHO_PREAMBLE: &str = "HTTP/1.1 200 OK\r\n\r\n";
-
-/// Go's `http.Error(w, message, status)` as `answerC2NPing` serializes it: see
-/// [`C2N_PATH_UNKNOWN`]. `status` is the status code and reason phrase, e.g. `400 Bad Request`.
-fn go_http_error(status: &str, message: &str) -> String {
-    format!(
-        "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\n\
-         X-Content-Type-Options: nosniff\r\n\r\n{message}\n"
-    )
-}
-
-/// Go `url.QueryUnescape`: `%XX` is a byte, `+` is a space, and a `%` not followed by two hex
-/// digits makes the whole component invalid (`None`).
-fn go_query_unescape(component: &str) -> Option<alloc::vec::Vec<u8>> {
-    go_unescape(component, true)
-}
-
-/// Go `url.PathUnescape`, which `http.ReadRequest` applies to the request target to give
-/// `r.URL.Path`, the path `handleC2N` dispatches on: `%XX` is a byte and `+` stays a `+`. A `%`
-/// not followed by two hex digits is `None`; Go's `ReadRequest` then fails and the request is not
-/// answered at all.
-fn go_path_unescape(path: &str) -> Option<alloc::vec::Vec<u8>> {
-    go_unescape(path, false)
-}
-
-/// Go `net/url`'s `unescape` for query components (`plus_is_space`) and paths.
-fn go_unescape(component: &str, plus_is_space: bool) -> Option<alloc::vec::Vec<u8>> {
-    fn hex(digit: u8) -> Option<u8> {
-        (digit as char).to_digit(16).map(|value| value as u8)
-    }
-    let bytes = component.as_bytes();
-    let mut out = alloc::vec::Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'%' => {
-                let high = bytes.get(i + 1).copied().and_then(hex)?;
-                let low = bytes.get(i + 2).copied().and_then(hex)?;
-                out.push(high << 4 | low);
-                i += 3;
-            }
-            b'+' if plus_is_space => {
-                out.push(b' ');
-                i += 1;
-            }
-            byte => {
-                out.push(byte);
-                i += 1;
-            }
-        }
-    }
-    Some(out)
-}
-
-/// Go `url.URL.Query().Get(key)`: the first value `url.ParseQuery` gives `key`, or `None`.
-///
-/// `ParseQuery` splits on `&` only, skips a parameter that contains `;` or does not unescape, and
-/// gives no values at all to a query of more than [`GO_MAX_QUERY_PARAMS`] parameters. So a
-/// malformed first `limit` is skipped and a later one is used, as in Go.
-fn go_query_get(raw_query: &str, key: &str) -> Option<alloc::vec::Vec<u8>> {
-    if raw_query.matches('&').count() + 1 > GO_MAX_QUERY_PARAMS {
-        return None;
-    }
-    raw_query
-        .split('&')
-        .filter(|param| !param.is_empty() && !param.contains(';'))
-        .find_map(|param| {
-            let (name, value) = param.split_once('=').unwrap_or((param, ""));
-            let name = go_query_unescape(name)?;
-            let value = go_query_unescape(value)?;
-            (name == key.as_bytes()).then_some(value)
-        })
-}
-
-/// The `limit` of a c2n `/debug/tka/log` request, as Go `handleC2NDebugTKALog` reads it: 50 when
-/// the parameter is missing, empty or not a decimal `int` (`strconv.Atoi`, which takes an optional
-/// sign and 64-bit range), otherwise the value capped at 1000. It stays **signed**: Go passes a zero
-/// or negative value on to `TailnetLockLog`, whose `for range maxEntries` then reads no AUM, so the
-/// answer is an empty log rather than the default.
-fn c2n_tka_log_limit(raw_query: Option<&str>) -> i64 {
-    let Some(value) = go_query_get(raw_query.unwrap_or(""), "limit") else {
-        return C2N_TKA_LOG_DEFAULT_LIMIT;
-    };
-    if value.is_empty() {
-        return C2N_TKA_LOG_DEFAULT_LIMIT;
-    }
-    match core::str::from_utf8(&value)
-        .ok()
-        .and_then(|text| text.parse::<i64>().ok())
-    {
-        Some(parsed) => parsed.min(C2N_TKA_LOG_MAX_LIMIT),
-        None => C2N_TKA_LOG_DEFAULT_LIMIT,
-    }
-}
-
-/// Answer a c2n `/debug/tka/log` request (capability version 138): Go `handleC2NDebugTKALog`
-/// (`feature/tailnetlock/tailnetlock.go`) in a build with the debug handlers.
-///
-/// - `200` with `Content-Type: application/json` and the `tslockjsonv1.LogResponse` document
-///   followed by a newline, as `json.NewEncoder(w).Encode` writes it;
-/// - `400 tailnet lock not active` when this node has no authority;
-/// - `500 failed to get tailnet lock log: …` when the log cannot be read or encoded.
-fn handle_c2n_debug_tka_log(request: &Request<String>, log: &dyn crate::TailnetLockLog) -> String {
-    let limit = c2n_tka_log_limit(request.uri().query());
-    match log.log_response(limit) {
-        Ok(json) => format!(
-            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{json}\n"
-        ),
-        Err(crate::TailnetLockLogError::NotActive) => {
-            go_http_error("400 Bad Request", "tailnet lock not active")
-        }
-        Err(crate::TailnetLockLogError::Failed(error)) => go_http_error(
-            "500 Internal Server Error",
-            &format!("failed to get tailnet lock log: {error}"),
-        ),
-    }
-}
 
 /// Build the full HTTP/1.1 response to a c2n `GET /vip-services` request from a node's config: a
 /// `200 OK` with a JSON [`C2NVIPServicesResponse`] body listing the validated hosted VIP services
@@ -244,45 +115,32 @@ fn build_vip_services_response(config: &crate::Config) -> String {
 ///
 /// ## Debug paths
 ///
-/// `/debug/tka/log` (capability version 138, Go `handleC2NDebugTKALog` in
-/// `feature/tailnetlock/tailnetlock.go`) is served when a [`TailnetLockLog`](crate::TailnetLockLog)
-/// is installed on the config, as `ts_runtime` does: see [`handle_c2n_debug_tka_log`]. Without one
-/// it takes the 400, as in a Go build without the `tailnetlock` feature.
+/// Four debug paths take the 400 fallthrough like any other unregistered path, and that is the
+/// answer Go builds that declare capability version 152 give too:
 ///
-/// Three other debug paths take the 400 fallthrough like any other unregistered path, and that is
-/// the answer some Go builds that declare capability version 152 give too:
-///
+/// - `/debug/tka/log` (138, Go `handleC2NDebugTKALog`) is registered by `feature/tailnetlock`,
+///   which only `tailscaled` links (through `feature/condregister`). Go's `tsnet`, the Go
+///   component this crate maps to, does not link it (`tsnet/depaware.txt` lists no
+///   `feature/tailnetlock`), so a stock `tsnet` node answers it with `handleC2N`'s
+///   `unknown c2n path` (`ipn/ipnlocal/c2n.go:154`).
 /// - `GET|POST /debug/netmap` (127, Go `handleC2NDebugNetMap`) and `/debug/health` (128, Go
 ///   `handleC2NDebugHealth`) are registered only under `buildfeatures.HasDebug`
-///   (`ipn/ipnlocal/c2n.go:50-65`), so a `ts_omit_debug` build answers both with `handleC2N`'s
-///   `unknown c2n path` (`c2n.go:151`). `/debug/netmap` marshals Go's internal
-///   `netmap.NetworkMap`, which control unmarshals back into that struct, and `/debug/health`
-///   marshals `health.Tracker.CurrentState()`; this fork has neither the struct's exact shape nor
-///   a health tracker, and a body with zero values would read as facts rather than as unknown.
-/// - `GET /debug/rejects` (146, Go `feature/connreject`) is registered only without
-///   `ts_omit_connreject`, so that build answers it the same way.
+///   (`ipn/ipnlocal/c2n.go:50-65`), so a `ts_omit_debug` build answers both with the same 400.
+///   `/debug/netmap` marshals Go's internal `netmap.NetworkMap`, which control unmarshals back
+///   into that struct, and `/debug/health` marshals `health.Tracker.CurrentState()`; this fork has
+///   neither the struct's exact shape nor a health tracker, and a body with zero values would read
+///   as facts rather than as unknown.
+/// - `GET /debug/rejects` (146, Go `feature/connreject`) is registered only by `tailscaled`
+///   (through `feature/condregister`, and only without `ts_omit_connreject`); `tsnet` does not
+///   link it either, so it is answered the same way.
 ///
-/// Capability versions are declared by the source tree, not by the build, so those builds still
-/// declare 152 (`tailcfg.CurrentCapabilityVersion`). Control therefore already has to accept this
-/// 400 from a node that declares 127, 128 and 146. The combination here — the Tailnet Lock log
-/// served, the other debug handlers absent — is not one Go build: a `ts_omit_debug` build answers
-/// `/debug/tka/log` with `501` (`feature.ErrUnavailable`). Each answer is one a Go build gives.
+/// Capability versions are declared by the source tree, not by the build, so `tsnet` and those
+/// builds still declare 152 (`tailcfg.CurrentCapabilityVersion`). Control therefore already has
+/// to accept this 400 from a node that declares 127, 128, 138 and 146.
 async fn build_c2n_response(request: &Request<String>, config: &crate::Config) -> String {
     let c2n_request_path = request.uri().path();
     let c2n_request_method = request.method();
     // Exact-path handlers first, each matching on the method its upstream registration names.
-    // `/debug/tka/log` is registered with no method, so it serves every method, and only when a
-    // log is installed (Go registers it only in a build with the `tailnetlock` feature).
-    //
-    // Go matches on `r.URL.Path`, which is percent-decoded, so `/debug/tka/%6cog` and
-    // `/debug%2Ftka/log` reach the handler too. This route matches on the decoded path; the older
-    // routes below still match the target as sent.
-    if let Some(log) = &config.tailnet_lock_log
-        && go_path_unescape(c2n_request_path).as_deref() == Some(C2N_PATH_DEBUG_TKA_LOG.as_bytes())
-    {
-        tracing::trace!(c2n_request_path, "handling c2n tailnet lock log");
-        return handle_c2n_debug_tka_log(request, log.as_ref());
-    }
     match c2n_request_path {
         // Go registers this one as `req("/echo")` — the no-method form, which its comment documents
         // as the fallback for *any* method — so every method reaches the echo handler.
@@ -426,18 +284,6 @@ fn parse_c2n_ping(payload: &str) -> Result<Request<String>, PingError> {
     Ok(req)
 }
 
-/// The HTTP/1.1 response [`handle_ping`] posts back to control for one c2n request `payload` (the
-/// raw HTTP/1.1 request a [`ts_control_serde::PingRequest`] carries), or `None` for a payload that
-/// does not parse, which `handle_ping` ignores.
-///
-/// **Unstable test seam**: `#[doc(hidden)]`, no semver guarantee. It is `pub` so that `ts_runtime`
-/// can test the handlers it installs on [`Config`](crate::Config) through the real responder.
-#[doc(hidden)]
-pub async fn answer_c2n_request(payload: &str, config: &crate::Config) -> Option<String> {
-    let request = parse_c2n_ping(payload).ok()?;
-    Some(build_c2n_response(&request, config).await)
-}
-
 /// Handles [`ts_control_serde::PingRequest`]s from the control plane to this Tailscale node.
 /// Handles Control-to-Node (C2N) `/echo` (echo back the body, any method, as upstream registers it),
 /// `GET /vip-services` (report the VIP services this node hosts, from `config`) and — when a
@@ -537,19 +383,17 @@ mod tests {
         Content-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\n\r\n\
         unknown c2n path\n";
 
-    /// Capability versions 127, 128 and 146 as Go's omit builds answer them. `/debug/netmap` (127)
-    /// and `/debug/health` (128) are registered only under `buildfeatures.HasDebug`
-    /// (`ipn/ipnlocal/c2n.go:50-65`) and `GET /debug/rejects` (146) only without
-    /// `ts_omit_connreject` (`feature/connreject`), so a `ts_omit_debug` or `ts_omit_connreject`
-    /// build — which still declares 152 — answers each with `handleC2N`'s 400 (`c2n.go:151`).
-    /// Go's `TestHandleC2NDebugNetmap` and integration `TestC2NDebugNetmap` cover the handler
-    /// those builds leave out, so they have no counterpart here; this is the answer instead.
-    ///
-    /// Without a [`TailnetLockLog`](crate::TailnetLockLog) installed, `/debug/tka/log` (138) takes
-    /// the same 400, as in a Go build without the `tailnetlock` feature; `/debug/tka` alone is not
-    /// a Go route either way. The query-string cases pin that the match is on the path alone.
+    /// Capability versions 127, 128, 138 and 146 as Go builds that declare 152 answer them.
+    /// `/debug/tka/log` (138) and `GET /debug/rejects` (146) are registered only by `tailscaled`'s
+    /// `feature/condregister`, which Go's `tsnet` does not link, and `/debug/netmap` (127) and
+    /// `/debug/health` (128) only under `buildfeatures.HasDebug` (`ipn/ipnlocal/c2n.go:50-65`). So
+    /// `tsnet`, or a `ts_omit_debug` build, answers each with `handleC2N`'s 400 (`c2n.go:154`).
+    /// Go's `TestHandleC2NDebugNetmap`, `TestHandleC2NDebugTKA` and integration
+    /// `TestC2NDebugNetmap` cover handlers those builds leave out, so they have no counterpart
+    /// here; this is the answer instead. `/debug/tka` alone is not a Go route either way. The
+    /// query-string cases pin that the match is on the path alone.
     #[tokio::test]
-    async fn c2n_debug_endpoints_answer_like_go_omit_builds() {
+    async fn c2n_debug_endpoints_answer_like_go_tsnet() {
         let config = crate::Config::default();
         for raw in [
             "GET /debug/netmap HTTP/1.1\r\nHost: c2n\r\n\r\n",
@@ -568,180 +412,6 @@ mod tests {
                 "{raw} must take the unknown-c2n-path fallthrough"
             );
         }
-
-        // With the Tailnet Lock log installed, only `/debug/tka/log` changes.
-        let config = crate::Config {
-            tailnet_lock_log: Some(alloc::sync::Arc::new(FakeTailnetLockLog::default())),
-            ..Default::default()
-        };
-        for raw in [
-            "GET /debug/netmap HTTP/1.1\r\nHost: c2n\r\n\r\n",
-            "GET /debug/health HTTP/1.1\r\nHost: c2n\r\n\r\n",
-            "GET /debug/rejects HTTP/1.1\r\nHost: c2n\r\n\r\n",
-            "GET /debug/tka HTTP/1.1\r\nHost: c2n\r\n\r\n",
-            "GET /debug/tka/log/ HTTP/1.1\r\nHost: c2n\r\n\r\n",
-        ] {
-            let resp = build_c2n_response(&c2n_request(raw), &config).await;
-            assert_eq!(resp, GO_UNKNOWN_C2N_PATH, "{raw}");
-        }
-    }
-
-    /// A [`crate::TailnetLockLog`] that records each `limit` it is asked for and answers with
-    /// `answer`.
-    #[derive(Default)]
-    struct FakeTailnetLockLog {
-        limits: std::sync::Mutex<alloc::vec::Vec<i64>>,
-        answer: Option<Result<String, crate::TailnetLockLogError>>,
-    }
-
-    impl crate::TailnetLockLog for FakeTailnetLockLog {
-        fn log_response(&self, limit: i64) -> Result<String, crate::TailnetLockLogError> {
-            self.limits.lock().unwrap().push(limit);
-            self.answer
-                .clone()
-                .unwrap_or_else(|| Ok(String::from(r#"{"SchemaVersion":"1","Messages":[]}"#)))
-        }
-    }
-
-    /// `/debug/tka/log` with a log installed (capability version 138, Go `handleC2NDebugTKALog`):
-    /// every method reaches it (Go registers it without one), and each outcome is framed as Go
-    /// frames it — the JSON with `Content-Type: application/json` and the encoder's newline, `400
-    /// tailnet lock not active`, and `500 failed to get tailnet lock log: …` — byte for byte as Go
-    /// v1.106.0 writes them.
-    #[tokio::test]
-    async fn c2n_tka_log_is_served_and_framed_as_go() {
-        let log = alloc::sync::Arc::new(FakeTailnetLockLog::default());
-        let config = crate::Config {
-            tailnet_lock_log: Some(log.clone()),
-            ..Default::default()
-        };
-        for method in ["GET", "POST", "PUT", "DELETE"] {
-            let raw = format!("{method} /debug/tka/log?limit=7 HTTP/1.1\r\nHost: c2n\r\n\r\n");
-            assert_eq!(
-                build_c2n_response(&c2n_request(&raw), &config).await,
-                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n\
-                 {\"SchemaVersion\":\"1\",\"Messages\":[]}\n",
-                "{method}"
-            );
-        }
-        assert_eq!(*log.limits.lock().unwrap(), [7, 7, 7, 7]);
-
-        // Go dispatches on the percent-decoded `r.URL.Path`, so escaped spellings of the path
-        // reach the handler too (Go 1.27's `http.ReadRequest` gives `/debug/tka/log` for both).
-        // A `+` is not decoded in a path, and an escape of the query separator is part of the path.
-        for raw in [
-            "GET /debug/tka/%6cog HTTP/1.1\r\nHost: c2n\r\n\r\n",
-            "GET /debug%2Ftka/log?limit=7 HTTP/1.1\r\nHost: c2n\r\n\r\n",
-        ] {
-            assert_eq!(
-                build_c2n_response(&c2n_request(raw), &config).await,
-                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n\
-                 {\"SchemaVersion\":\"1\",\"Messages\":[]}\n",
-                "{raw}"
-            );
-        }
-        for raw in [
-            "GET /debug/tka/lo+g HTTP/1.1\r\nHost: c2n\r\n\r\n",
-            "GET /debug/tka/log%3Flimit=7 HTTP/1.1\r\nHost: c2n\r\n\r\n",
-            "GET /debug/tka/lo%6 HTTP/1.1\r\nHost: c2n\r\n\r\n",
-        ] {
-            assert_eq!(
-                build_c2n_response(&c2n_request(raw), &config).await,
-                GO_UNKNOWN_C2N_PATH,
-                "{raw}"
-            );
-        }
-
-        let not_active = crate::Config {
-            tailnet_lock_log: Some(alloc::sync::Arc::new(FakeTailnetLockLog {
-                answer: Some(Err(crate::TailnetLockLogError::NotActive)),
-                ..Default::default()
-            })),
-            ..Default::default()
-        };
-        assert_eq!(
-            build_c2n_response(
-                &c2n_request("GET /debug/tka/log HTTP/1.1\r\nHost: c2n\r\n\r\n"),
-                &not_active
-            )
-            .await,
-            "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Type: text/plain; \
-             charset=utf-8\r\nX-Content-Type-Options: nosniff\r\n\r\ntailnet lock not active\n"
-        );
-
-        let failed = crate::Config {
-            tailnet_lock_log: Some(alloc::sync::Arc::new(FakeTailnetLockLog {
-                answer: Some(Err(crate::TailnetLockLogError::Failed(String::from(
-                    "incorrect AUM hash: got A, want B",
-                )))),
-                ..Default::default()
-            })),
-            ..Default::default()
-        };
-        assert_eq!(
-            build_c2n_response(
-                &c2n_request("GET /debug/tka/log HTTP/1.1\r\nHost: c2n\r\n\r\n"),
-                &failed
-            )
-            .await,
-            "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Type: text/plain; \
-             charset=utf-8\r\nX-Content-Type-Options: nosniff\r\n\r\nfailed to get tailnet lock \
-             log: incorrect AUM hash: got A, want B\n"
-        );
-    }
-
-    /// The `limit` Go `handleC2NDebugTKALog` reads (`r.URL.Query().Get("limit")`, `strconv.Atoi`,
-    /// `min(parsed, 1000)`, default 50), checked against Go: every row was run through those Go
-    /// v1.106.0 lines, on Go 1.27, and gave the value here. It stays signed: zero and negative
-    /// values are passed on (Go's `TailnetLockLog` then reads nothing).
-    #[test]
-    fn c2n_tka_log_limit_matches_go() {
-        let many = |n: usize| format!("{}limit=3", "a&".repeat(n));
-        for (query, want) in [
-            ("", 50),
-            ("limit=60", 60),
-            ("limit=0", 0),
-            ("limit=-1", -1),
-            ("limit=abc", 50),
-            ("limit=", 50),
-            ("limit=5000", 1000),
-            ("limit=1000", 1000),
-            ("limit=1001", 1000),
-            // `+` in a query is a space, and Atoi takes no spaces; `%2B` is a real plus.
-            ("limit=+5", 50),
-            ("limit=%2B5", 5),
-            ("limit=%2D5", -5),
-            ("limit=007", 7),
-            ("limit= 5", 50),
-            ("limit=5 ", 50),
-            ("limit=0x10", 50),
-            ("limit=1_0", 50),
-            ("limit=9223372036854775807", 1000),
-            ("limit=9223372036854775808", 50),
-            ("limit=-9223372036854775808", i64::MIN),
-            ("limit=-9223372036854775809", 50),
-            // A parameter that does not unescape, or holds `;`, is skipped; the next one counts.
-            ("limit=%zz&limit=7", 7),
-            ("limit=5;x&limit=7", 7),
-            // The first value counts, even an empty one.
-            ("limit=&limit=7", 50),
-            ("x=1&limit=8&limit=9", 8),
-            ("LIMIT=7", 50),
-            ("limit", 50),
-            ("limit=%36%30", 60),
-            ("limit=6%30", 60),
-            ("limit=%", 50),
-            ("&&limit=3&&", 3),
-            ("limit=3=4", 50),
-            ("l%69mit=12", 12),
-            ("limit=12#frag", 50),
-        ] {
-            assert_eq!(c2n_tka_log_limit(Some(query)), want, "{query:?}");
-        }
-        assert_eq!(c2n_tka_log_limit(None), 50, "no query");
-        // Go's `defaultMaxParams`: 10000 parameters parse, 10001 parse to nothing.
-        assert_eq!(c2n_tka_log_limit(Some(&many(9_999))), 3);
-        assert_eq!(c2n_tka_log_limit(Some(&many(10_000))), 50);
     }
 
     /// The 400 fallthrough is the contract for *every* unregistered path, not just the three debug

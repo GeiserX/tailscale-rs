@@ -672,20 +672,6 @@ pub struct Config {
     /// `None` after a serde round-trip.
     #[serde(skip, default)]
     pub local_api: Option<std::sync::Arc<dyn LocalApi>>,
-
-    /// This node's Tailnet Lock log, for the c2n `/debug/tka/log` handler (capability version
-    /// 138, Go `feature/tailnetlock`'s `handleC2NDebugTKALog`).
-    ///
-    /// `None` — the default — means no handler is registered, so `/debug/tka/log` takes the
-    /// responder's `unknown c2n path` `400`, as in a Go build without the `tailnetlock` feature.
-    /// `ts_runtime` installs its log here when it starts (replacing any value set here), over the
-    /// Tailnet Lock chain its control runner syncs; an embedder that drives `ts_control` directly
-    /// can install its own.
-    ///
-    /// Not serialized — it is a live in-process handler, not persisted configuration, so it is
-    /// `None` after a serde round-trip.
-    #[serde(skip, default)]
-    pub tailnet_lock_log: Option<std::sync::Arc<dyn TailnetLockLog>>,
 }
 
 /// This node's LocalAPI, as reachable by the control plane through the c2n
@@ -746,43 +732,6 @@ pub trait LocalApi: Send + Sync {
     fn supports_remote_config(&self) -> bool {
         false
     }
-}
-
-/// The Tailnet Lock log the c2n `/debug/tka/log` handler serves (capability version 138).
-///
-/// Go splits the handler in two: `LocalBackend.TailnetLockLog(limit)` reads up to `limit` AUMs
-/// from the head of the chain (`ipn/ipnlocal/tailnet-lock.go`), and `tslockjsonv1.LogResponse`
-/// turns them into the JSON the handler writes (`feature/tailnetlock/tslockjsonv1/log.go`). Both
-/// halves need the AUM chain and its CBOR, which live in `ts_tka`, and this crate does not depend
-/// on `ts_tka`; so the implementation does both and lives outside this crate (`ts_runtime`
-/// installs one on [`Config::tailnet_lock_log`]). `ts_control` keeps what is HTTP: the route, the
-/// `limit` query parameter, and Go's status codes and response framing.
-pub trait TailnetLockLog: Send + Sync {
-    /// The `tslockjsonv1.LogResponse` JSON document for the newest `limit` AUMs, head first,
-    /// without the trailing newline Go's `json.Encoder` adds (the responder adds it).
-    ///
-    /// `limit` keeps Go's signed semantics: the responder has already applied the default (50)
-    /// and the cap (1000), and a zero or negative `limit` means no entries (Go's
-    /// `for range maxEntries`), not an error.
-    ///
-    /// # Errors
-    ///
-    /// [`TailnetLockLogError::NotActive`] when there is no Tailnet Lock authority (Go
-    /// `errTailnetLockNotActive`), and [`TailnetLockLogError::Failed`] when the log cannot be
-    /// read or encoded.
-    fn log_response(&self, limit: i64) -> Result<String, TailnetLockLogError>;
-}
-
-/// Why [`TailnetLockLog::log_response`] produced no log.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TailnetLockLogError {
-    /// This node has no Tailnet Lock authority (Go `errTailnetLockNotActive`). The c2n handler
-    /// answers `400 tailnet lock not active`.
-    NotActive,
-    /// The log could not be read or encoded: Go's `TailnetLockLog` or `LogResponse` error, such as
-    /// an AUM whose hash does not match. The c2n handler answers
-    /// `500 failed to get tailnet lock log: <message>`.
-    Failed(String),
 }
 
 impl Config {
@@ -1009,7 +958,6 @@ impl Default for Config {
             exit_node_allow_lan_access: false,
             remote_config: false,
             local_api: None,
-            tailnet_lock_log: None,
             reauth_on_expiry: default_true(),
             allow_http_key_fetch: false,
         }

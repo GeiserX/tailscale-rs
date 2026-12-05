@@ -394,21 +394,18 @@ impl CapabilityVersion {
     ///   (`ts_control::Config::reauth_on_expiry`, Go `doLogin`) — that is upstream's *non*-seamless
     ///   path, so connections do break across a renewal.
     ///
-    /// The c2n debug versions above it no longer hold the declaration down:
-    ///
-    /// - **138** — c2n `/debug/tka/log` (Go `handleC2NDebugTKALog`, `feature/tailnetlock`) is
-    ///   served: `ts_runtime` installs its Tailnet Lock log on `ts_control::Config`, and the
-    ///   responder answers with Go's `tslockjsonv1.LogResponse`, Go's signed `limit` and Go's
-    ///   `400`/`500` refusals.
-    /// - **127** (c2n `/debug/netmap`), **128** (`/debug/health`) and **146** (`GET
-    ///   /debug/rejects`) answer `400 unknown c2n path`, byte for byte as Go's `handleC2N` writes
-    ///   it for an unregistered path (`ipn/ipnlocal/c2n.go:151`). That is what Go's own
-    ///   `ts_omit_debug` build answers for the first two (they are registered only under
-    ///   `buildfeatures.HasDebug`, `c2n.go:50-65`) and its `ts_omit_connreject` build for the
-    ///   third — and those builds still declare 152, because the capability version is set by the
-    ///   source tree, not by the build. Control therefore already accepts this answer from a node
-    ///   that declares these versions. This tree has no `netmap.NetworkMap` in Go's internal shape
-    ///   and no health tracker, and a body of zero values would read as facts.
+    /// The c2n debug versions above it no longer hold the declaration down. **127** (c2n
+    /// `/debug/netmap`), **128** (`/debug/health`), **138** (`/debug/tka/log`) and **146** (`GET
+    /// /debug/rejects`) answer `400 unknown c2n path`, byte for byte as Go's `handleC2N` writes it
+    /// for an unregistered path (`ipn/ipnlocal/c2n.go:154`). Go's own `tsnet`, the Go component
+    /// this tree maps to, gives that answer for 138 and 146: their handlers are registered by
+    /// `feature/tailnetlock` and `feature/connreject`, which only `tailscaled` links (through
+    /// `feature/condregister`), and `tsnet/depaware.txt` lists neither. A `ts_omit_debug` build
+    /// gives it for 127 and 128, which are registered only under `buildfeatures.HasDebug`
+    /// (`c2n.go:50-65`). Both still declare 152, because the capability version is set by the
+    /// source tree, not by the build, so control already accepts this answer from a node that
+    /// declares these versions. This tree has no `netmap.NetworkMap` in Go's internal shape and no
+    /// health tracker, and a body of zero values would read as facts.
     ///
     /// 125 is also a version a real client shipped (Tailscale `v1.88.0` declares it), which keeps
     /// this coherent with the `IPNVersion` advertised in `ts_control::hostinfo`.

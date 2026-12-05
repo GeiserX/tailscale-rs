@@ -11,7 +11,6 @@ pub use netmap_cache::{
     NetmapCache, TKA_CHAIN_CACHE_FILE, netmap_caching_enabled,
 };
 pub use netmap_cache_writer::{NetmapCacheAck, NetmapCacheWriter};
-pub use ping::answer_c2n_request;
 pub use rate_limit::wait_retry_after;
 use register::register;
 // `set_dns` is a generic control RPC. It is exposed unconditionally because the `tailscale` facade
