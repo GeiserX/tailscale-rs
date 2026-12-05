@@ -10,10 +10,6 @@
 //! overlay egress is used for the DNS itself (anti-leak). Other netstack-only public APIs surface
 //! [`ErrorKind::UnsupportedInTunMode`](crate::ErrorKind::UnsupportedInTunMode).
 //!
-//! The IPv6 service IP `fd7a:115c:a1e0::53` is absorbed the same way, and with `Config::enable_ipv6`
-//! served the same way. It is not registered with the host resolver or routed into the TUN: see
-//! [`MAGIC_DNS_IP_V6`].
-//!
 //! The service IP absorbs EVERYTHING, not just DNS. `100.100.100.100` is this node's own address:
 //! no peer owns it, and nothing outside this host may ever see a packet addressed to it. So the UP
 //! pump consumes every quad-100 packet whatever its IP protocol or port ([`classify_service_ip`]) —
@@ -23,10 +19,13 @@
 //! `handleLocalPackets`, which absorbs the service IP unconditionally "so such traffic never reaches
 //! the conntrack / peer-routing layers", plus `acceptTCP`'s split between the `hittingDNS` handler
 //! for port 53 and the `r.Complete(true)` RST for a quad-100 port the node does not serve.
+//!
+//! The IPv6 service IP `fd7a:115c:a1e0::53` is absorbed too, as Go's `handleLocalPackets` absorbs
+//! both, but it is not served: see [`MAGIC_DNS_IP_V6`].
 
 use core::num::NonZeroU16;
 use std::{
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4},
     sync::Arc,
 };
 
@@ -62,35 +61,19 @@ use crate::{
 
 /// The MagicDNS service IP. Mirrors `magic_dns::MAGIC_DNS_IP` (kept private to that module). In TUN
 /// mode the host routes queries to this address into the TUN (see [`host_routes_from_node`]) where
-/// the UP pump intercepts them. Its IPv6 twin is [`MAGIC_DNS_IP_V6`], absorbed like it and served
-/// only with `Config::enable_ipv6`.
+/// the UP pump intercepts them.
 const MAGIC_DNS_IP: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 100);
 
 /// The IPv6 MagicDNS service IP, Go `tsaddr.TailscaleServiceIPv6` (`fd7a:115c:a1e0::53`).
 ///
-/// The UP pump absorbs every packet to it, as it does quad-100, and with `Config::enable_ipv6`
-/// answers DNS on its port 53 (UDP inline, TCP through the service netstack). It is **not**
-/// registered with the host resolver and no route to it is installed: `ts_host_net` is IPv4-only,
-/// and the TUN has no IPv6 address to source host queries from. So the host registers
-/// `100.100.100.100` alone, which is what Go registers under control's
-/// `force-register-magicdns-ipv4-only` (capability version 133) for a node that is not IPv6-only.
-/// A packet reaches this address in the TUN only over a route the operator installs.
-///
-/// Only plain TCP and UDP are served on it: a packet with an IPv6 extension header (a fragment
-/// included) or a payload length that does not match the packet is absorbed silently, and a TCP or
-/// UDP packet with a wrong checksum is absorbed unanswered (Go `gro.RXChecksumOffload`). See
-/// [`ipv6_plain_tcp_or_udp`].
-///
-/// The application netstack does not own it: an interface address there is also a source-address
-/// candidate, and smoltcp's longest-prefix choice would pick it over the node's own IPv6 address
-/// for some tailnet destinations.
+/// The UP pump absorbs every packet to it and answers none of them: no DNS reply, no TCP stream,
+/// no RST. Nothing in this tree reaches it. The TUN carries an IPv4 prefix only, no IPv6 route is
+/// installed into it ([`host_routes_from_node`]), and the host resolver is given `100.100.100.100`
+/// alone ([`host_dns_from_dns_config`]). Go serves this address because it also registers it with
+/// the host (capability version 133); that registration is not ported. The absorb exists so a
+/// packet to it can never reach the overlay router, where a selected exit node's default route
+/// would match it.
 const MAGIC_DNS_IP_V6: Ipv6Addr = Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0x53);
-
-/// Whether `ip` is one of the two MagicDNS service IPs (Go `tsaddr.TailscaleServiceIP` and
-/// `TailscaleServiceIPv6`), the addresses the UP pump absorbs.
-fn is_service_ip(ip: IpAddr) -> bool {
-    ip == IpAddr::V4(MAGIC_DNS_IP) || ip == IpAddr::V6(MAGIC_DNS_IP_V6)
-}
 
 /// The DNS service port.
 const MAGIC_DNS_PORT: u16 = 53;
@@ -559,12 +542,11 @@ pub(crate) fn host_dns_from_dns_config(
 
 /// A MagicDNS query peeled off the TUN datapath: the inner DNS payload plus the original query's
 /// source endpoint (so the synthesized reply can be addressed back to it). Returned by
-/// [`classify_service_ip`] when (and only when) an inbound packet is UDP destined to port 53 of a
-/// service IP (`100.100.100.100`, or `fd7a:115c:a1e0::53` over IPv6).
+/// [`classify_service_ip`] when (and only when) an inbound packet is IPv4/UDP destined to
+/// `100.100.100.100:53`.
 struct MagicDnsQuery<'a> {
-    /// The original query's source `IP:port` (the host stub resolver). The reply's destination, and
-    /// its family picks the service IP the reply comes from.
-    src: SocketAddr,
+    /// The original query's source `IP:port` (the host stub resolver). The reply's destination.
+    src: SocketAddrV4,
     /// The DNS wire-format query payload (UDP body), fed verbatim to [`decide`].
     dns_payload: &'a [u8],
 }
@@ -574,9 +556,9 @@ struct MagicDnsQuery<'a> {
 enum ServiceIpPacket<'a> {
     /// Not addressed to the service IP: none of our business, forwarded to the overlay unchanged.
     Foreign,
-    /// A MagicDNS query: UDP to port 53 of a service IP. Handed to the in-datapath responder.
+    /// A MagicDNS query: IPv4/UDP to `100.100.100.100:53`. Handed to the in-datapath responder.
     DnsQuery(MagicDnsQuery<'a>),
-    /// A segment of a DNS-over-TCP connection: TCP to port 53 of a service IP. Absorbed like
+    /// A segment of a DNS-over-TCP connection: IPv4/TCP to `100.100.100.100:53`. Absorbed like
     /// everything else addressed to the service IP, but *terminated* rather than dropped — it is
     /// injected into the service netstack, which runs the TCP state machine and hands the framed
     /// query to [`dns_over_tcp`](crate::dns_over_tcp). Mirrors upstream's
@@ -598,8 +580,8 @@ enum ServiceIpPacket<'a> {
 ///
 /// A packet NOT addressed to the service IP is [`ServiceIpPacket::Foreign`] and is forwarded to the
 /// overlay unchanged. Everything addressed to the service IP is consumed here whatever its port or
-/// IP protocol — UDP to `:53` as a [`ServiceIpPacket::DnsQuery`] for the in-datapath responder,
-/// TCP to `:53` as a [`ServiceIpPacket::DnsStream`] for the service netstack to terminate,
+/// IP protocol — IPv4/UDP to `:53` as a [`ServiceIpPacket::DnsQuery`] for the in-datapath responder,
+/// IPv4/TCP to `:53` as a [`ServiceIpPacket::DnsStream`] for the service netstack to terminate,
 /// anything else as [`ServiceIpPacket::Absorbed`]. This is Go `wgengine/netstack`'s
 /// `handleLocalPackets`, which absorbs the service IP unconditionally rather than for an allow-list
 /// of ports, "so such traffic never reaches the conntrack / peer-routing layers". The absorb is what
@@ -608,61 +590,44 @@ enum ServiceIpPacket<'a> {
 /// selected exit node's `0.0.0.0/0` as `RouteAction::Wireguard(peer)`, which matches quad-100, so a
 /// forwarded service-IP packet would be encrypted and sent to that peer.
 ///
-/// Both service IPs are classified the same way, `100.100.100.100` over IPv4 and
-/// `fd7a:115c:a1e0::53` over IPv6, as Go's `handleLocalPackets` absorbs both. This is the packet's
-/// shape only: whether the IPv6 service IP is *served* (`Config::enable_ipv6`) is decided by
-/// [`plan_intercept`], which absorbs it silently otherwise. Unparseable bytes are `Foreign`: we
-/// cannot tell where they are addressed, and the overlay router drops what it cannot read a
-/// destination from.
+/// Only quad-100 is served. The IPv6 service IP `fd7a:115c:a1e0::53` is absorbed silently whatever
+/// it carries ([`MAGIC_DNS_IP_V6`]).
+///
+/// The destination is read at the fixed offsets of the base IP header, the same read the overlay
+/// router makes ([`base_header_addrs`]). So a packet to a service IP is absorbed even when what
+/// follows the base header does not parse: Go never forwards one either (`handleLocalPackets`
+/// absorbs it, and Go's packet filter drops one cut short of its IP length). Bytes with no readable
+/// base header are `Foreign`: the overlay router cannot read a destination from them either, and
+/// drops them.
 fn classify_service_ip(pkt: &[u8]) -> ServiceIpPacket<'_> {
-    // The destination comes from the base IP header alone — the same fixed-offset read the overlay
-    // router makes — so a packet to a service IP is ours even when what follows the base header
-    // does not parse.
     let Some((src_ip, dst_ip)) = base_header_addrs(pkt) else {
         return ServiceIpPacket::Foreign;
     };
-    if !is_service_ip(dst_ip) {
-        return ServiceIpPacket::Foreign;
-    }
-    // Addressed to a service IP but malformed or unsupported past the base header (an IPv4 header
-    // length, UDP length or TCP data offset that does not fit, an IPv6 extension header): still
-    // absorbed, silently. Returning `Foreign` would hand it to the overlay router, whose
-    // fixed-offset read of the destination matches a selected exit node's default route.
-    //
-    // Over IPv6 only the plain form is served: TCP or UDP directly after the fixed header, with a
-    // payload length naming exactly the bytes that follow it. See [`ipv6_plain_tcp_or_udp`].
-    if dst_ip.is_ipv6() && !ipv6_plain_tcp_or_udp(pkt) {
-        return ServiceIpPacket::Absorbed { reset: None };
-    }
+    let src_ip = match (src_ip, dst_ip) {
+        (IpAddr::V4(src), IpAddr::V4(dst)) if dst == MAGIC_DNS_IP => src,
+        (_, IpAddr::V6(dst)) if dst == MAGIC_DNS_IP_V6 => {
+            return ServiceIpPacket::Absorbed { reset: None };
+        }
+        _ => return ServiceIpPacket::Foreign,
+    };
+    // Malformed past the base header (an IHL, TCP data offset or UDP length that does not fit):
+    // still ours, absorbed silently.
     let Ok(sliced) = etherparse::SlicedPacket::from_ip(pkt) else {
         return ServiceIpPacket::Absorbed { reset: None };
     };
-    // The UDP length must cover the whole datagram. Over IPv6 that is the whole payload, a rule
-    // of Rust's own: Go checksums everything after the fixed header with that length in the
-    // pseudo-header (`gro.RXChecksumOffload`), which catches most mismatches but checks no length,
-    // while etherparse would cut the slice to the UDP length and check only that prefix. Over IPv4 a UDP length of zero, valid only in an IPv6 jumbogram, is
-    // absorbed: etherparse falls back to the slice's length for it. Go's netstack drops a UDP
-    // length under 8 (gVisor `header/parse.UDP`).
-    if let Some(etherparse::TransportSlice::Udp(udp)) = &sliced.transport {
-        let whole = if dst_ip.is_ipv6() {
-            usize::from(udp.length()) == pkt.len() - IPV6_FIXED_HEADER_LEN
-        } else {
-            udp.length() != 0
-        };
-        if !whole {
-            return ServiceIpPacket::Absorbed { reset: None };
-        }
-    }
-    // An IPv6 TCP or UDP packet with a wrong checksum is absorbed with no answer: see
-    // [`ipv6_transport_checksum_ok`].
-    if !ipv6_transport_checksum_ok(src_ip, dst_ip, sliced.transport.as_ref()) {
+    // A UDP length of zero is absorbed too: etherparse reads it as "the rest of the slice" (the
+    // IPv6 jumbogram rule), while Go's netstack drops a UDP length under 8 (gVisor
+    // `header/parse.UDP`).
+    if let Some(etherparse::TransportSlice::Udp(udp)) = &sliced.transport
+        && udp.length() == 0
+    {
         return ServiceIpPacket::Absorbed { reset: None };
     }
 
     match sliced.transport {
         Some(etherparse::TransportSlice::Udp(udp)) if udp.destination_port() == MAGIC_DNS_PORT => {
             ServiceIpPacket::DnsQuery(MagicDnsQuery {
-                src: SocketAddr::new(src_ip, udp.source_port()),
+                src: SocketAddrV4::new(src_ip, udp.source_port()),
                 // The UDP payload is the DNS wire message.
                 dns_payload: udp.payload(),
             })
@@ -683,80 +648,16 @@ fn classify_service_ip(pkt: &[u8]) -> ServiceIpPacket<'_> {
         Some(etherparse::TransportSlice::Tcp(tcp)) => ServiceIpPacket::Absorbed {
             reset: build_tcp_reset(src_ip, &tcp),
         },
-        // Every other IP protocol (and an IPv4 fragment whose transport header we cannot read) is
+        // Every other IP protocol (and a fragment whose transport header we cannot read) is
         // absorbed silently.
         _ => ServiceIpPacket::Absorbed { reset: None },
     }
 }
 
-/// The length of the fixed IPv6 header.
-const IPV6_FIXED_HEADER_LEN: usize = 40;
-
-/// Whether an IPv6 packet (at least [`IPV6_FIXED_HEADER_LEN`] bytes, as [`base_header_addrs`]
-/// requires) is the plain form the IPv6 service IP serves: TCP or UDP directly after the fixed
-/// header, and a payload length equal to the bytes that follow it. Anything else to the IPv6
-/// service IP is absorbed silently, with no reply and no RST.
-///
-/// - **No extension headers, Hop-by-Hop included.** Serving one means honouring it: a
-///   destination option whose action bits demand a discard, a routing header with segments left,
-///   a fragment (RFC 8200 §4). And the private service netstack (smoltcp 0.14) accepts only a
-///   leading Hop-by-Hop header before TCP, so a valid TCP/53 segment behind any other would be
-///   dropped there. A host stub resolver does not send extension headers to a local DNS service.
-///   Go's netstack (gVisor) parses them, so this is a narrower service than Go's.
-/// - **An exact payload length.** Rust's own rule, stricter than Go's. Go checks no length here:
-///   `gro.RXChecksumOffload` checksums the transport over the whole rest of the buffer with that
-///   length in the pseudo-header, which drops the mismatched packets of the tests here but can
-///   pass extra bytes that leave the sum unchanged. Requiring the length outright also turns away
-///   a payload length of zero with transport bytes behind it, which etherparse would otherwise
-///   read as a jumbogram (RFC 2675) running to the end of the buffer.
-fn ipv6_plain_tcp_or_udp(pkt: &[u8]) -> bool {
-    const TCP: u8 = 6;
-    const UDP: u8 = 17;
-    let payload_len = usize::from(u16::from_be_bytes([pkt[4], pkt[5]]));
-    matches!(pkt[6], TCP | UDP) && pkt.len() == IPV6_FIXED_HEADER_LEN + payload_len
-}
-
-/// Whether an IPv6 TCP or UDP packet to the IPv6 service IP carries a correct transport checksum.
-/// `true` for IPv4 and for any other IP protocol.
-///
-/// The UDP query is answered inline from the raw packet, and a segment to an unserved TCP port is
-/// answered with a RST built from it, so nothing else would check either. (TCP/53 goes to the
-/// service netstack, whose smoltcp interface checks it too; one rule for the whole family is
-/// simpler.) Go validates both before its netstack sees the packet
-/// (`wgengine/netstack/gro.RXChecksumOffload`) and drops a failure without an answer. Rust also
-/// refuses a zero IPv6 UDP checksum field, which RFC 8200 §8.1 forbids; Go's check does not single
-/// it out. The IPv4 path keeps its behaviour from before this PR (no check).
-fn ipv6_transport_checksum_ok(
-    src: IpAddr,
-    dst: IpAddr,
-    transport: Option<&etherparse::TransportSlice<'_>>,
-) -> bool {
-    let (IpAddr::V6(src), IpAddr::V6(dst)) = (src, dst) else {
-        return true;
-    };
-    let (src, dst) = (src.octets(), dst.octets());
-    match transport {
-        Some(etherparse::TransportSlice::Udp(udp)) => udp
-            .to_header()
-            .calc_checksum_ipv6_raw(src, dst, udp.payload())
-            .is_ok_and(|sum| sum == udp.checksum()),
-        // `0x0000` and `0xffff` are the same value in ones' complement; a TCP sender may write
-        // either. (UDP has no such freedom over IPv6: etherparse already maps a computed zero to
-        // `0xffff`, and a transmitted zero is invalid.)
-        Some(etherparse::TransportSlice::Tcp(tcp)) => {
-            tcp.calc_checksum_ipv6(src, dst).is_ok_and(|sum| {
-                let got = tcp.checksum();
-                sum == got || (sum | got == 0xffff && (sum == 0 || got == 0))
-            })
-        }
-        _ => true,
-    }
-}
-
-/// The source and destination of an IP packet, read at the fixed offsets of its base header — the
+/// The source and destination of an IP packet, read at the fixed offsets of its base header: the
 /// same read, with the same length requirement, as the overlay router's
 /// (`ts_packet::PacketMut::get_dst_addr`), so nothing the router would send to a service IP escapes
-/// this check. `None` when not even those bytes are there.
+/// [`classify_service_ip`]. `None` when not even those bytes are there.
 fn base_header_addrs(pkt: &[u8]) -> Option<(IpAddr, IpAddr)> {
     match pkt.first()? >> 4 {
         4 => {
@@ -783,26 +684,30 @@ fn base_header_addrs(pkt: &[u8]) -> Option<(IpAddr, IpAddr)> {
 /// RST whose sequence number is that ACK; a segment without ACK is answered with RST|ACK carrying
 /// `SEG.SEQ + SEG.LEN` (the payload plus one for each of SYN and FIN, which occupy sequence space).
 /// A window of 0 is correct for a RST — the sender is being told to give up, not to send more.
-fn build_tcp_reset(dst_ip: IpAddr, tcp: &etherparse::TcpSlice<'_>) -> Option<Vec<u8>> {
+fn build_tcp_reset(dst_ip: Ipv4Addr, tcp: &etherparse::TcpSlice<'_>) -> Option<Vec<u8>> {
     // Never reply to a RST with a RST: that is how two ends ping-pong resets forever.
     if tcp.rst() {
         return None;
     }
 
-    let builder = service_ip_packet(dst_ip)
-        .tcp(
-            tcp.destination_port(),
-            tcp.source_port(),
-            // Acknowledged data is where the peer already believes our send sequence is; an
-            // unacknowledged segment gets a reply at sequence 0.
-            if tcp.ack() {
-                tcp.acknowledgment_number()
-            } else {
-                0
-            },
-            0,
-        )
-        .rst();
+    let builder = etherparse::PacketBuilder::ipv4(
+        MAGIC_DNS_IP.octets(),
+        dst_ip.octets(),
+        SERVICE_IP_REPLY_TTL,
+    )
+    .tcp(
+        tcp.destination_port(),
+        tcp.source_port(),
+        // Acknowledged data is where the peer already believes our send sequence is; an
+        // unacknowledged segment gets a reply at sequence 0.
+        if tcp.ack() {
+            tcp.acknowledgment_number()
+        } else {
+            0
+        },
+        0,
+    )
+    .rst();
     // Only the un-ACKed case carries an ACK of its own (SYN and FIN each consume one sequence
     // number on top of the payload).
     let builder = if tcp.ack() {
@@ -817,41 +722,28 @@ fn build_tcp_reset(dst_ip: IpAddr, tcp: &etherparse::TcpSlice<'_>) -> Option<Vec
     // failures, which a `Vec` never produces.
     builder
         .write(&mut out, &[])
-        .expect("writing an IP+TCP packet into a Vec is infallible");
+        .expect("writing an IPv4+TCP packet into a Vec is infallible");
     Some(out)
 }
 
-/// The IP layer of a packet from the service IP of `dst`'s family to `dst`: `100.100.100.100` for
-/// an IPv4 querier, `fd7a:115c:a1e0::53` for an IPv6 one.
-fn service_ip_packet(dst: IpAddr) -> etherparse::PacketBuilderStep<etherparse::IpHeaders> {
-    match dst {
-        IpAddr::V4(dst) => etherparse::PacketBuilder::ipv4(
-            MAGIC_DNS_IP.octets(),
-            dst.octets(),
-            SERVICE_IP_REPLY_TTL,
-        ),
-        IpAddr::V6(dst) => etherparse::PacketBuilder::ipv6(
-            MAGIC_DNS_IP_V6.octets(),
-            dst.octets(),
-            SERVICE_IP_REPLY_TTL,
-        ),
-    }
-}
-
-/// Build the UDP response packet carrying `dns_response` from the service IP's port 53 back to the
-/// original query's source `dst` (the host stub resolver), recomputing the IP and UDP checksums.
-/// The service IP is the one of `dst`'s family (`100.100.100.100` or `fd7a:115c:a1e0::53`).
+/// Build the IPv4+UDP response packet carrying `dns_response` from `100.100.100.100:53` back to the
+/// original query's source `dst` (the host stub resolver), recomputing IPv4 + UDP checksums.
 /// Pure: the src/dst are swapped relative to the query (we answer FROM the service IP TO the
 /// querier). The returned bytes are an IP packet ready to write into the TUN.
-fn build_dns_response(dst: SocketAddr, dns_response: &[u8]) -> Vec<u8> {
-    let builder = service_ip_packet(dst.ip()).udp(MAGIC_DNS_PORT, dst.port());
+fn build_dns_response(dst: SocketAddrV4, dns_response: &[u8]) -> Vec<u8> {
+    let builder = etherparse::PacketBuilder::ipv4(
+        MAGIC_DNS_IP.octets(),
+        dst.ip().octets(),
+        SERVICE_IP_REPLY_TTL,
+    )
+    .udp(MAGIC_DNS_PORT, dst.port());
 
     let mut out = Vec::with_capacity(builder.size(dns_response.len()));
     // Writing into a `Vec<u8>` is infallible; `PacketBuilder::write` only errors on I/O write
     // failures, which a `Vec` never produces.
     builder
         .write(&mut out, dns_response)
-        .expect("writing an IP+UDP packet into a Vec is infallible");
+        .expect("writing an IPv4+UDP packet into a Vec is infallible");
     out
 }
 
@@ -942,7 +834,7 @@ enum Intercept {
         /// The RST reply packet, if one is owed.
         reset: Option<Vec<u8>>,
     },
-    /// A segment of a DNS-over-TCP connection to a service IP's port 53. The pump injects the packet
+    /// A segment of a DNS-over-TCP connection to `100.100.100.100:53`. The pump injects the packet
     /// into the service netstack, which terminates the connection and answers through
     /// [`dns_over_tcp`](crate::dns_over_tcp); the reply segments come back out of that netstack and
     /// are written into the TUN. Never forwarded to the overlay — quad-100 is ours.
@@ -951,11 +843,10 @@ enum Intercept {
     /// are carried out for the pump to write back into the TUN INLINE (the fast path — no overlay
     /// round-trip). The pump must NOT forward the packet to the overlay.
     Reply {
-        /// The DNS wire response to wrap in an IP+UDP packet (of `src`'s family) and write back
-        /// into the TUN.
+        /// The DNS wire response to wrap in an IPv4+UDP packet and write back into the TUN.
         response: Vec<u8>,
         /// The reply's destination (the host stub resolver) — the query's source endpoint.
-        src: SocketAddr,
+        src: SocketAddrV4,
     },
     /// A [`Decision::Forward`] (recursive / split-DNS). The slow overlay round-trip must be SPAWNED
     /// by the pump rather than awaited inline (anti-HOL-blocking). Carries the already-resolved
@@ -979,7 +870,7 @@ enum Intercept {
         /// same reason the plan is: the spawned forward no longer has the view.
         retry: TcpRetry,
         /// The reply's destination (the host stub resolver) — the query's source endpoint.
-        src: SocketAddr,
+        src: SocketAddrV4,
     },
 }
 
@@ -1009,17 +900,7 @@ enum Intercept {
 /// is carried into the spawned task and written on forward failure — same as before, just from the
 /// spawned task rather than inline.
 fn plan_intercept(view: &DnsView, pkt: &[u8]) -> Intercept {
-    let class = classify_service_ip(pkt);
-    // The IPv6 service IP is served only with `Config::enable_ipv6`. Without it a packet to it is
-    // still ours (absorbed, never forwarded), but gets no answer: no DNS reply, no TCP stream, no
-    // RST.
-    if !view.enable_ipv6
-        && !matches!(class, ServiceIpPacket::Foreign)
-        && pkt.first().map(|b| b >> 4) == Some(6)
-    {
-        return Intercept::Absorbed { reset: None };
-    }
-    let query = match class {
+    let query = match classify_service_ip(pkt) {
         ServiceIpPacket::Foreign => return Intercept::NotIntercepted,
         // Addressed to the service IP but not DNS: absorbed without ever consulting the responder.
         ServiceIpPacket::Absorbed { reset } => return Intercept::Absorbed { reset },
@@ -1071,9 +952,9 @@ fn plan_intercept(view: &DnsView, pkt: &[u8]) -> Intercept {
 }
 
 /// Write an authoritative MagicDNS reply (the fast path) back into the TUN inline. The synthesized
-/// IP+UDP packet, from the service IP of the querier's family, goes straight back to the querier
-/// via `device` — no host loopback socket and no overlay egress for the DNS itself (anti-leak).
-async fn send_dns_reply(device: &Arc<AsyncTunTransport>, src: SocketAddr, response: &[u8]) {
+/// IPv4+UDP packet goes straight back to the querier via `device` — no host loopback socket and no
+/// overlay egress for the DNS itself (anti-leak).
+async fn send_dns_reply(device: &Arc<AsyncTunTransport>, src: SocketAddrV4, response: &[u8]) {
     send_local_reply(
         device,
         build_dns_response(src, response),
@@ -1108,12 +989,12 @@ async fn send_local_reply(device: &Arc<AsyncTunTransport>, pkt: Vec<u8>, what: &
 /// - For every received packet it runs the PURE [`plan_intercept`] against the latest MagicDNS
 ///   [`DnsView`] (read fresh per packet; the borrow guard is never held across an `await`):
 ///   - [`Intercept::NotIntercepted`] — forward the original packet to the overlay (`up`) unchanged.
-///   - [`Intercept::Absorbed`] — a packet to a service IP (`100.100.100.100`, or
-///     `fd7a:115c:a1e0::53`) that is not a DNS query, or not served: consumed whatever its port
-///     or protocol, never forwarded; a TCP segment gets a RST written back when one is owed.
-///   - [`Intercept::DnsStream`] — a TCP/53 segment to a service IP: injected into the service
-///     netstack (`dns_tcp_tx`), which terminates the connection and answers it over DNS-over-TCP.
-///   - [`Intercept::Dropped`] — a malformed DNS query to a service IP: consumed, never forwarded.
+///   - [`Intercept::Absorbed`] — a quad-100 packet that is not a DNS query, or any packet to the
+///     IPv6 service IP: consumed whatever its port or protocol, never forwarded; a TCP segment to
+///     quad-100 gets a RST written back.
+///   - [`Intercept::DnsStream`] — a quad-100 TCP/53 segment: injected into the service netstack
+///     (`dns_tcp_tx`), which terminates the connection and answers it over DNS-over-TCP.
+///   - [`Intercept::Dropped`] — a malformed quad-100 query: consumed, never forwarded.
 ///   - [`Intercept::Reply`] — an authoritative reply written straight back into the TUN INLINE
 ///     (the fast path — no overlay round-trip, no host socket; anti-leak).
 ///   - [`Intercept::Forward`] — the SLOW recursive / split-DNS overlay round-trip is SPAWNED onto
@@ -1239,7 +1120,7 @@ async fn run_forward(
     query: Vec<u8>,
     servfail: Vec<u8>,
     retry: TcpRetry,
-    src: SocketAddr,
+    src: SocketAddrV4,
 ) {
     let response = match plan {
         RecursivePlan::Udp(ups) => {
@@ -1331,12 +1212,6 @@ async fn spawn_dns_tcp_service(
 /// The half of [`spawn_dns_tcp_service`] that has no TUN in it: build the stack, give it the
 /// service IP, start the server, and hand both ends of its packet pipe back.
 ///
-/// With the view's [`DnsView::enable_ipv6`] (`Config::enable_ipv6`) the stack also owns
-/// `fd7a:115c:a1e0::53` and serves DNS over TCP on its port 53 too (Go's netstack serves both
-/// service IPs). The gate is read from `dns_view_rx`, the same view the UP pump hands
-/// [`plan_intercept`], so the listener and the packet dispatch cannot disagree about it; the actor
-/// seeds that view from `Env::enable_ipv6` and every rebuild keeps it.
-///
 /// Split out so the whole thing — address assignment, listener, TCP termination, the DNS-over-TCP
 /// framing and the responder behind it — is exercisable by feeding raw IP packets in one end and
 /// reading raw IP packets out the other, which is exactly what the UP pump and the TUN do to it.
@@ -1346,7 +1221,6 @@ async fn spawn_dns_tcp_netstack(
     dns_view_rx: watch::Receiver<Arc<DnsView>>,
     forward_channel: Channel,
 ) -> (netstack::WakingPipeSender, netstack::WakingPipeReceiver) {
-    let serve_ipv6 = dns_view_rx.borrow().enable_ipv6;
     let config = netstack::netcore::Config {
         // Match the TUN's MTU so the MSS this stack advertises fits the interface the segments
         // actually traverse.
@@ -1371,48 +1245,28 @@ async fn spawn_dns_tcp_netstack(
 
     // Assign the service IP before any segment is pumped in: a stack with no address drops what it
     // cannot claim, and the run loop is already up so this round-trips.
-    let mut service_ips = vec![IpAddr::V4(MAGIC_DNS_IP)];
-    if serve_ipv6 {
-        service_ips.push(IpAddr::V6(MAGIC_DNS_IP_V6));
-    }
-    if let Err(e) = channel.set_ips(service_ips.iter().copied()).await {
+    if let Err(e) = channel.set_ips([core::net::IpAddr::V4(MAGIC_DNS_IP)]).await {
         tracing::error!(error = %e, "magic dns tcp netstack address assignment failed; dns over tcp inert");
         return (up_tx, down_rx);
     }
 
     // Bind here rather than inside the server task so the listener exists before the pump can hand
-    // this stack its first SYN. One listener, and one server, per service IP.
-    for ip in service_ips {
-        let addr = SocketAddr::new(ip, MAGIC_DNS_PORT);
-        match channel.tcp_listen(addr).await {
-            Ok(listener) => {
-                joinset.spawn(crate::dns_over_tcp::serve(
-                    listener,
-                    dns_view_rx.clone(),
-                    forward_channel.clone(),
-                ));
-            }
-            Err(e) => {
-                tracing::error!(error = %e, %addr, "magic dns tcp listen failed; dns over tcp inert");
-            }
+    // this stack its first SYN.
+    let addr = SocketAddr::V4(SocketAddrV4::new(MAGIC_DNS_IP, MAGIC_DNS_PORT));
+    match channel.tcp_listen(addr).await {
+        Ok(listener) => {
+            joinset.spawn(crate::dns_over_tcp::serve(
+                listener,
+                dns_view_rx,
+                forward_channel,
+            ));
+        }
+        Err(e) => {
+            tracing::error!(error = %e, %addr, "magic dns tcp listen failed; dns over tcp inert");
         }
     }
 
     (up_tx, down_rx)
-}
-
-/// The MagicDNS view the actor starts with: the runtime IPv6 gate (`Env::enable_ipv6`, default
-/// off) and the current accept-dns value. Control and peer updates clone and modify it, re-reading
-/// accept-dns each time and keeping the IPv6 gate ([`rebuild_dns_view`]). Mirrors
-/// `MagicDnsActor::on_start`. No query is served before the first `StateUpdate`, but the IPv6 gate
-/// set here is the one the UP pump and the service netstack's IPv6 listener keep for the device's
-/// life.
-fn initial_dns_view(env: &Env) -> DnsView {
-    DnsView {
-        enable_ipv6: env.enable_ipv6,
-        accept_dns: env.accept_dns(),
-        ..DnsView::default()
-    }
 }
 
 impl kameo::Actor for TunActor {
@@ -1438,7 +1292,15 @@ impl kameo::Actor for TunActor {
         // authoritatively — mirrors `MagicDnsActor`'s `PeerState` subscription.
         env.subscribe::<Arc<PeerState>>(&slf).await?;
 
-        let (dns_view, _) = watch::channel(Arc::new(initial_dns_view(&env)));
+        // Seed the MagicDNS view with the runtime IPv6 gate (default off) + the current accept-dns
+        // value; control/peer updates clone-and-modify it (re-reading accept-dns live each time).
+        // Mirrors `MagicDnsActor::on_start`. The seed is moot (no query served before the first
+        // StateUpdate) but keeps the pre-update view internally consistent.
+        let (dns_view, _) = watch::channel(Arc::new(DnsView {
+            enable_ipv6: env.enable_ipv6,
+            accept_dns: env.accept_dns(),
+            ..DnsView::default()
+        }));
 
         Ok(Self {
             _joinset: JoinSet::new(),
@@ -1714,23 +1576,18 @@ mod tests {
     use super::{
         CGNAT_THRESHOLD, Intercept, MAGIC_DNS_IP, MAGIC_DNS_IP_V6, MAGIC_DNS_PORT, build_dns_view,
         cgnat_threshold, collapse_cgnat_routes, host_dns_from_dns_config, host_routes_from_node,
-        initial_dns_view, one_cgnat_route_for, plan_intercept, rebuild_dns_view,
-        should_use_one_cgnat_route, spawn_dns_tcp_netstack, tun_config_from_control,
+        one_cgnat_route_for, plan_intercept, rebuild_dns_view, should_use_one_cgnat_route,
+        spawn_dns_tcp_netstack, tun_config_from_control,
     };
     use crate::{
         env::{Env, ForwarderConfig},
-        magic_dns::{Decision, RecursivePlan, decide, recursive_plan},
+        magic_dns::{Decision, DnsView, RecursivePlan, decide, recursive_plan},
         peer_tracker::PeerDb,
     };
 
     /// Build a benign [`Env`] for `build_dns_view`. Only `exit_node` matters for these tests; every
     /// other forwarding preference is a default. `exit_node` is the caller-supplied selector.
     fn test_env(exit_node: Option<ts_control::ExitNodeSelector>) -> Env {
-        test_env_with(exit_node, false)
-    }
-
-    /// [`test_env`] with `enable_ipv6` chosen.
-    fn test_env_with(exit_node: Option<ts_control::ExitNodeSelector>, enable_ipv6: bool) -> Env {
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         Env::new(
             ts_keys::NodeState::generate(),
@@ -1749,7 +1606,7 @@ mod tests {
                 exit_node_dns: None,
                 peerapi_port: None,
                 taildrop_dir: None,
-                enable_ipv6,
+                enable_ipv6: false,
                 wireguard_listen_port: None,
                 network_monitor: false,
                 port_mapper: None,
@@ -3014,12 +2871,12 @@ mod tests {
         let ServiceIpPacket::DnsQuery(q) = classify_service_ip(&query_pkt) else {
             panic!("quad-100/udp/53 is classified as DNS");
         };
-        assert_eq!(q.src, SocketAddr::V4(client), "source endpoint extracted");
+        assert_eq!(q.src, client, "source endpoint extracted");
         assert_eq!(q.dns_payload, payload, "DNS payload extracted");
 
         // Build a response carrying a (different) payload and confirm src/dst swap + payload.
         let resp_payload = b"a-dns-answer";
-        let reply_pkt = build_dns_response(SocketAddr::V4(client), resp_payload);
+        let reply_pkt = build_dns_response(client, resp_payload);
         let sliced = etherparse::SlicedPacket::from_ip(&reply_pkt).expect("reply parses");
         match sliced.net {
             Some(etherparse::NetSlice::Ipv4(ip)) => {
@@ -3429,27 +3286,13 @@ mod tests {
 
     /// A delta carrying neither a DNS config nor the self node keeps both from the previous view
     /// (Go keeps them in its netmap until a response replaces them); a later full response still
-    /// replaces them. The IPv6 gate survives every rebuild: the view starts from the actor's own
-    /// start-up view ([`initial_dns_view`]) with `Env::enable_ipv6` on, and a seed or rebuild that
-    /// dropped it would stop the pump serving `fd7a:115c:a1e0::53` (and, at start-up, the IPv6
-    /// DNS-over-TCP listener with it) although the embedder enabled IPv6.
+    /// replaces them.
     #[tokio::test]
     async fn rebuild_dns_view_keeps_dns_config_and_self_node_across_deltas() {
-        let env = test_env_with(None, true);
-        let seeded = initial_dns_view(&env);
-        assert!(seeded.enable_ipv6, "the start-up view takes IPv6 from Env");
-        assert!(
-            seeded.accept_dns,
-            "the start-up view takes accept-dns from Env"
-        );
-        assert!(
-            !initial_dns_view(&test_env_with(None, false)).enable_ipv6,
-            "IPv6 stays off when the embedder left it off"
-        );
+        let env = test_env(None);
         let full = dns_update(vec![]);
-        let view = rebuild_dns_view(&env, &full, &seeded);
+        let view = rebuild_dns_view(&env, &full, &DnsView::default());
         assert!(view.cfg.magic_dns);
-        assert!(view.enable_ipv6, "IPv6 kept across a full update");
 
         let mut delta = dns_update(vec![]);
         delta.dns_config = None;
@@ -3457,7 +3300,6 @@ mod tests {
         let view = rebuild_dns_view(&env, &delta, &view);
         assert_eq!(Some(&view.cfg), full.dns_config.as_ref(), "dns config kept");
         assert_eq!(view.self_node, full.node, "self node kept");
-        assert!(view.enable_ipv6, "IPv6 kept across a delta");
 
         let mut replaced = dns_update(vec![]);
         replaced.dns_config = Some(ts_control::DnsConfig::default());
@@ -3465,10 +3307,6 @@ mod tests {
         assert!(
             !view.cfg.magic_dns,
             "a present config replaces the kept one"
-        );
-        assert!(
-            view.enable_ipv6,
-            "IPv6 kept when the DNS config is replaced"
         );
     }
 
@@ -3603,7 +3441,7 @@ mod tests {
 
         match plan_intercept(&view, &pkt) {
             Intercept::Reply { src, response } => {
-                assert_eq!(src, SocketAddr::V4(client));
+                assert_eq!(src, client);
                 assert!(
                     response.len() > 20,
                     "the fixture only works if the answer overflows the advertised 20 bytes"
@@ -3660,8 +3498,7 @@ mod tests {
                 plan, src, query, ..
             } => {
                 assert_eq!(
-                    src,
-                    SocketAddr::V4(client),
+                    src, client,
                     "forward reply is addressed back to the querier"
                 );
                 assert!(
@@ -3688,8 +3525,7 @@ mod tests {
         match plan_intercept(&view, &reply_pkt) {
             Intercept::Reply { src, response } => {
                 assert_eq!(
-                    src,
-                    SocketAddr::V4(client),
+                    src, client,
                     "the inline reply is addressed back to the querier"
                 );
                 assert!(
@@ -3869,385 +3705,8 @@ mod tests {
         assert_eq!(dev_big.mtu.get(), 9000, "a valid mtu must be honored");
     }
 
-    // ---- The IPv6 MagicDNS service IP `fd7a:115c:a1e0::53` ----
+    // ---- The IPv6 MagicDNS service IP `fd7a:115c:a1e0::53`, and malformed service-IP packets ----
 
-    /// An IPv6/UDP query to `[fd7a:115c:a1e0::53]:53` is a MagicDNS query, and its reply comes
-    /// back FROM that address over IPv6 TO the querier.
-    #[tokio::test]
-    async fn ipv6_service_ip_udp_query_round_trips() {
-        use super::{ServiceIpPacket, build_dns_response, classify_service_ip};
-
-        let client: SocketAddr = "[fd7a:115c:a1e0::1]:34567".parse().unwrap();
-        let payload = b"hello-dns-query";
-        let IpAddr::V6(client_ip) = client.ip() else {
-            unreachable!()
-        };
-        let query_pkt = {
-            let b =
-                etherparse::PacketBuilder::ipv6(client_ip.octets(), MAGIC_DNS_IP_V6.octets(), 64)
-                    .udp(client.port(), 53);
-            let mut out = Vec::new();
-            b.write(&mut out, payload).unwrap();
-            out
-        };
-        let ServiceIpPacket::DnsQuery(q) = classify_service_ip(&query_pkt) else {
-            panic!("[fd7a:115c:a1e0::53]:53/udp is a MagicDNS query");
-        };
-        assert_eq!(q.src, client);
-        assert_eq!(q.dns_payload, payload);
-
-        let reply = build_dns_response(client, b"an-answer");
-        let sliced = etherparse::SlicedPacket::from_ip(&reply).expect("reply parses");
-        let Some(etherparse::NetSlice::Ipv6(ip)) = sliced.net else {
-            panic!("the reply to an IPv6 querier is IPv6");
-        };
-        assert_eq!(ip.header().source_addr(), MAGIC_DNS_IP_V6);
-        assert_eq!(ip.header().destination_addr(), client_ip);
-        assert_eq!(ip.header().hop_limit(), 64, "the reply's hop limit");
-        let Some(etherparse::TransportSlice::Udp(udp)) = sliced.transport else {
-            panic!("the reply is UDP");
-        };
-        assert_eq!(udp.source_port(), 53);
-        assert_eq!(udp.destination_port(), client.port());
-        assert_eq!(udp.payload(), b"an-answer");
-        assert_eq!(
-            udp.to_header()
-                .calc_checksum_ipv6_raw(MAGIC_DNS_IP_V6.octets(), client_ip.octets(), udp.payload())
-                .unwrap(),
-            udp.checksum(),
-            "the IPv6 UDP checksum (mandatory) covers the pseudo-header"
-        );
-
-        // And the pump answers it inline, like quad-100, with IPv6 enabled.
-        let view = build_dns_view(&test_env_with(None, true), &dns_update(vec![]), None, true);
-        let query = build_query(0x6006, &["nope", "user", "ts", "net"]);
-        let pkt = {
-            let b =
-                etherparse::PacketBuilder::ipv6(client_ip.octets(), MAGIC_DNS_IP_V6.octets(), 64)
-                    .udp(client.port(), 53);
-            let mut out = Vec::new();
-            b.write(&mut out, &query).unwrap();
-            out
-        };
-        assert!(
-            matches!(plan_intercept(&view, &pkt), Intercept::Reply { src, .. } if src == client),
-            "an IPv6 MagicDNS query is answered, never forwarded to the overlay"
-        );
-    }
-
-    /// The IPv6 service IP absorbs everything, as quad-100 does (Go `handleLocalPackets` absorbs
-    /// both): TCP/53 goes to the DNS-over-TCP service, another TCP port gets an IPv6 RST from the
-    /// service IP, other UDP is dropped. An IPv6 packet to any other address is not ours.
-    #[test]
-    fn ipv6_service_ip_absorbs_everything() {
-        use super::{ServiceIpPacket, classify_service_ip};
-
-        let client: Ipv6Addr = "fd7a:115c:a1e0::1".parse().unwrap();
-        let tcp = |dst: Ipv6Addr, port: u16| {
-            let b = etherparse::PacketBuilder::ipv6(client.octets(), dst.octets(), 64)
-                .tcp(44321, port, 1000, 1024)
-                .syn();
-            let mut out = Vec::new();
-            b.write(&mut out, &[]).unwrap();
-            out
-        };
-        let udp = |dst: Ipv6Addr, port: u16| {
-            let b =
-                etherparse::PacketBuilder::ipv6(client.octets(), dst.octets(), 64).udp(44321, port);
-            let mut out = Vec::new();
-            b.write(&mut out, b"x").unwrap();
-            out
-        };
-
-        assert!(matches!(
-            classify_service_ip(&tcp(MAGIC_DNS_IP_V6, 53)),
-            ServiceIpPacket::DnsStream
-        ));
-        let ServiceIpPacket::Absorbed { reset: Some(rst) } =
-            classify_service_ip(&tcp(MAGIC_DNS_IP_V6, 853))
-        else {
-            panic!("an unserved IPv6 service IP TCP port is reset");
-        };
-        let sliced = etherparse::SlicedPacket::from_ip(&rst).unwrap();
-        let Some(etherparse::NetSlice::Ipv6(ip)) = sliced.net else {
-            panic!("the RST to an IPv6 prober is IPv6");
-        };
-        assert_eq!(ip.header().source_addr(), MAGIC_DNS_IP_V6);
-        assert_eq!(ip.header().destination_addr(), client);
-        assert_eq!(ip.header().hop_limit(), 64, "the RST's hop limit");
-        let Some(etherparse::TransportSlice::Tcp(seg)) = sliced.transport else {
-            panic!("the RST is TCP");
-        };
-        assert!(seg.rst() && seg.ack(), "an un-ACKed SYN gets RST|ACK");
-        assert_eq!((seg.source_port(), seg.destination_port()), (853, 44321));
-        assert_eq!(seg.sequence_number(), 0);
-        assert_eq!(
-            seg.acknowledgment_number(),
-            1001,
-            "SYN occupies one sequence number"
-        );
-        assert_eq!(
-            seg.calc_checksum_ipv6(MAGIC_DNS_IP_V6.octets(), client.octets())
-                .unwrap(),
-            seg.checksum(),
-            "the IPv6 TCP checksum covers the pseudo-header"
-        );
-        assert!(matches!(
-            classify_service_ip(&udp(MAGIC_DNS_IP_V6, 443)),
-            ServiceIpPacket::Absorbed { reset: None }
-        ));
-
-        let elsewhere: Ipv6Addr = "fd7a:115c:a1e0::2".parse().unwrap();
-        assert!(matches!(
-            classify_service_ip(&udp(elsewhere, 53)),
-            ServiceIpPacket::Foreign
-        ));
-        assert!(matches!(
-            classify_service_ip(&tcp(elsewhere, 53)),
-            ServiceIpPacket::Foreign
-        ));
-    }
-
-    /// Go `net/dns/manager_tcp_test.go:TestDNSOverTCP`, over the IPv6 service IP: two
-    /// length-prefixed `A` queries written back to back on one connection to
-    /// `[fd7a:115c:a1e0::53]:53` are both answered on it, each with its name's address. Driven
-    /// through the UP pump's admission (`plan_intercept`) and the production service netstack
-    /// exactly as the TUN drives them.
-    #[tokio::test]
-    async fn dns_over_tcp_on_the_ipv6_service_ip() {
-        use netstack::{CreateSocket, HasChannel, netcore::NetstackControl};
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let client: SocketAddr = "[fd7a:115c:a1e0::1]:44321".parse().unwrap();
-        let mut joinset = tokio::task::JoinSet::new();
-
-        // Go's two hosts, `dave` and `bradfitz`, as two tailnet peers.
-        let mut dave = exit_peer("dave", "100.64.0.4", 1080);
-        dave.tailnet = Some("user.ts.net".to_owned());
-        let mut brad = exit_peer("bradfitz", "100.64.0.5", 1080);
-        brad.tailnet = Some("user.ts.net".to_owned());
-        brad.id = 3;
-        brad.node_key = [2u8; 32].into();
-        brad.tailnet_address.ipv6 = "fd7a:115c:a1e0::3/128".parse().unwrap();
-        let mut db = PeerDb::default();
-        db.upsert(&dave);
-        db.upsert(&brad);
-        // `enable_ipv6` on in the view: that is what gives the service netstack its IPv6 listener.
-        let view = build_dns_view(
-            &test_env(None),
-            &dns_update(vec![]),
-            Some(Arc::new(db)),
-            true,
-        );
-        let (_view_tx, view_rx) = watch::channel(Arc::new(view));
-        // The bridge below stands in for the UP pump: each IPv6 segment the client sends goes
-        // through `plan_intercept` first, as the pump's admission does, so a classifier that
-        // turned away ordinary segments (a SYN carrying MSS or window-scale options, a segment
-        // with data) fails here. Records that both kinds were seen.
-        let pump_view = view_rx.clone();
-        let saw_syn_with_options = Arc::new(AtomicBool::new(false));
-        let saw_data = Arc::new(AtomicBool::new(false));
-        let (pump_syn, pump_data) = (saw_syn_with_options.clone(), saw_data.clone());
-
-        let (unused_stack, _unused_pipe) = netstack::piped(netstack::netcore::Config::default());
-        let forward_channel = unused_stack.command_channel();
-        let (service_tx, mut service_rx) =
-            spawn_dns_tcp_netstack(&mut joinset, 1280, view_rx, forward_channel).await;
-
-        let (mut client_stack, mut client_pipe) = netstack::piped(netstack::netcore::Config {
-            mtu: 1280,
-            ..Default::default()
-        });
-        let client_channel = client_stack.command_channel();
-        joinset.spawn(async move { client_stack.run_tokio().await });
-        // The client holds both families, so the same stack also checks quad-100 with IPv6 on.
-        client_channel
-            .set_ips([client.ip(), IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1))])
-            .await
-            .expect("client netstack takes its addresses");
-        let client_out = client_pipe.tx.clone();
-        joinset.spawn(async move {
-            while let Some(pkt) = service_rx.recv_async().await {
-                client_out.send_async(&pkt).await;
-            }
-        });
-        joinset.spawn(async move {
-            while let Some(pkt) = client_pipe.rx.recv_async().await {
-                if pkt.first().map(|b| b >> 4) == Some(6) {
-                    let parsed = etherparse::SlicedPacket::from_ip(&pkt).expect("an IPv6 packet");
-                    let Some(etherparse::TransportSlice::Tcp(tcp)) = parsed.transport else {
-                        panic!("the client sends only TCP");
-                    };
-                    if tcp.syn() && tcp.data_offset() > 5 {
-                        pump_syn.store(true, Ordering::Relaxed);
-                    }
-                    if !tcp.payload().is_empty() {
-                        pump_data.store(true, Ordering::Relaxed);
-                    }
-                    assert!(
-                        matches!(
-                            plan_intercept(&pump_view.borrow(), &pkt),
-                            Intercept::DnsStream
-                        ),
-                        "the UP pump admits every client segment to [fd7a:115c:a1e0::53]:53"
-                    );
-                }
-                service_tx.send_async(&pkt).await;
-            }
-        });
-
-        let mut stream = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            client_channel.tcp_connect(
-                client,
-                SocketAddr::new(MAGIC_DNS_IP_V6.into(), MAGIC_DNS_PORT),
-            ),
-        )
-        .await
-        .expect("the handshake completes")
-        .expect("the service netstack accepts on the IPv6 service IP");
-
-        let want = [
-            (0x0d0d_u16, "dave", [100, 64, 0, 4]),
-            (0x0b0b_u16, "bradfitz", [100, 64, 0, 5]),
-        ];
-        for (id, host, _) in want {
-            // Go's requests carry an EDNS(0) OPT record (`addEDNS`).
-            let query = build_edns_query(id, &[host, "user", "ts", "net"], 4095);
-            let len = u16::try_from(query.len()).unwrap();
-            stream.write_all(&len.to_be_bytes()).await.unwrap();
-            stream.write_all(&query).await.unwrap();
-        }
-        for (id, host, addr) in want {
-            let mut len_buf = [0u8; 2];
-            stream
-                .read_exact(&mut len_buf)
-                .await
-                .expect("length prefix");
-            let mut answer = vec![0u8; usize::from(u16::from_be_bytes(len_buf))];
-            stream.read_exact(&mut answer).await.expect("answer");
-            assert_eq!(
-                u16::from_be_bytes([answer[0], answer[1]]),
-                id,
-                "{host}: in order"
-            );
-            assert_eq!(answer[3] & 0x0F, 0, "{host}: NOERROR");
-            assert_eq!(
-                u16::from_be_bytes([answer[6], answer[7]]),
-                1,
-                "{host}: one answer"
-            );
-            // Go parses the question back, then the first answer's type and A data.
-            let question = build_query(id, &[host, "user", "ts", "net"]);
-            assert_eq!(
-                answer[12..question.len()],
-                question[12..],
-                "{host}: the question is echoed"
-            );
-            let rr = question.len();
-            let rr = if answer[rr] & 0xC0 == 0xC0 {
-                rr + 2
-            } else {
-                rr + answer[rr..].iter().position(|b| *b == 0).unwrap() + 1
-            };
-            assert_eq!(
-                u16::from_be_bytes([answer[rr], answer[rr + 1]]),
-                1,
-                "{host}: an A record"
-            );
-            assert_eq!(
-                u16::from_be_bytes([answer[rr + 8], answer[rr + 9]]),
-                4,
-                "{host}: four bytes of A data"
-            );
-            assert_eq!(answer[rr + 10..rr + 14], addr, "{host}: its address");
-        }
-
-        assert!(
-            saw_syn_with_options.load(Ordering::Relaxed),
-            "admission saw a SYN carrying TCP options"
-        );
-        assert!(
-            saw_data.load(Ordering::Relaxed),
-            "admission saw a segment carrying data"
-        );
-
-        // With IPv6 on the service stack still serves quad-100.
-        let v4_client = SocketAddr::from((Ipv4Addr::new(100, 64, 0, 1), 44323));
-        let mut v4 = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            client_channel.tcp_connect(
-                v4_client,
-                SocketAddr::new(MAGIC_DNS_IP.into(), MAGIC_DNS_PORT),
-            ),
-        )
-        .await
-        .expect("the handshake completes")
-        .expect("quad-100 is still accepted with IPv6 on");
-        let query = build_query(0x0404, &["dave", "user", "ts", "net"]);
-        let len = u16::try_from(query.len()).unwrap();
-        v4.write_all(&len.to_be_bytes()).await.unwrap();
-        v4.write_all(&query).await.unwrap();
-        let mut len_buf = [0u8; 2];
-        v4.read_exact(&mut len_buf).await.expect("length prefix");
-        let mut answer = vec![0u8; usize::from(u16::from_be_bytes(len_buf))];
-        v4.read_exact(&mut answer).await.expect("answer");
-        assert_eq!(u16::from_be_bytes([answer[0], answer[1]]), 0x0404);
-        assert_eq!(&answer[answer.len() - 4..], &[100, 64, 0, 4]);
-    }
-
-    /// Without `enable_ipv6` the service netstack owns only quad-100: a connection to the IPv6
-    /// service IP is never accepted (nothing routes it there either).
-    #[tokio::test]
-    async fn dns_over_tcp_is_not_served_on_ipv6_when_ipv6_is_off() {
-        use netstack::{CreateSocket, HasChannel, netcore::NetstackControl};
-
-        let client: SocketAddr = "[fd7a:115c:a1e0::1]:44322".parse().unwrap();
-        let mut joinset = tokio::task::JoinSet::new();
-        let view = build_dns_view(&test_env(None), &dns_update(vec![]), None, false);
-        let (_view_tx, view_rx) = watch::channel(Arc::new(view));
-        let (unused_stack, _unused_pipe) = netstack::piped(netstack::netcore::Config::default());
-        let (service_tx, mut service_rx) =
-            spawn_dns_tcp_netstack(&mut joinset, 1280, view_rx, unused_stack.command_channel())
-                .await;
-
-        let (mut client_stack, mut client_pipe) = netstack::piped(netstack::netcore::Config {
-            mtu: 1280,
-            ..Default::default()
-        });
-        let client_channel = client_stack.command_channel();
-        joinset.spawn(async move { client_stack.run_tokio().await });
-        client_channel.set_ips([client.ip()]).await.unwrap();
-        let client_out = client_pipe.tx.clone();
-        joinset.spawn(async move {
-            while let Some(pkt) = service_rx.recv_async().await {
-                client_out.send_async(&pkt).await;
-            }
-        });
-        joinset.spawn(async move {
-            while let Some(pkt) = client_pipe.rx.recv_async().await {
-                service_tx.send_async(&pkt).await;
-            }
-        });
-
-        let connected = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            client_channel.tcp_connect(
-                client,
-                SocketAddr::new(MAGIC_DNS_IP_V6.into(), MAGIC_DNS_PORT),
-            ),
-        )
-        .await;
-        assert!(
-            !matches!(connected, Ok(Ok(_))),
-            "the IPv6 service IP is not served without enable_ipv6"
-        );
-    }
-
-    /// Go `net/tsaddr/tsaddr_test.go:TestTailscaleServiceIPv6`: the IPv6 service IP prints as
-    /// `fd7a:115c:a1e0::53`.
     #[test]
     fn tailscale_service_ipv6() {
         assert_eq!(MAGIC_DNS_IP_V6.to_string(), "fd7a:115c:a1e0::53");
@@ -4358,53 +3817,52 @@ mod tests {
     }
 
     /// Go `wgengine/netstack:TestHandleLocalPackets`'s seven named `ShouldNotLeakQuad100_*` cases:
-    /// each is absorbed by the UP pump, never forwarded to the overlay. An unserved TCP port is
-    /// answered with a RST from the service IP (Go's `acceptTCP` RST); UDP is dropped.
+    /// each is absorbed by the UP pump, never forwarded to the overlay. An unserved quad-100 TCP
+    /// port is answered with a RST (Go's `acceptTCP` RST). The IPv6 service IP is not served here,
+    /// so its cases are absorbed with no RST.
     #[tokio::test]
     async fn service_ip_go_leak_cases_are_absorbed() {
-        let view = build_dns_view(&test_env_with(None, true), &dns_update(vec![]), None, true);
-        for (name, tcp, dst, port) in [
-            ("TCP-853-DoT-v4", true, IpAddr::V4(MAGIC_DNS_IP), 853),
-            ("TCP-443-DoH-v4", true, IpAddr::V4(MAGIC_DNS_IP), 443),
-            ("TCP-9000-stray-v4", true, IpAddr::V4(MAGIC_DNS_IP), 9000),
-            ("UDP-853-DoQ-v4", false, IpAddr::V4(MAGIC_DNS_IP), 853),
-            ("UDP-443-v4", false, IpAddr::V4(MAGIC_DNS_IP), 443),
-            ("TCP-853-DoT-v6", true, IpAddr::V6(MAGIC_DNS_IP_V6), 853),
-            ("UDP-443-v6", false, IpAddr::V6(MAGIC_DNS_IP_V6), 443),
-        ] {
-            match plan_intercept(&view, &service_probe(dst, tcp, port)) {
-                Intercept::Absorbed { reset } => {
-                    assert_eq!(reset.is_some(), tcp, "{name}: RST for TCP only");
+        for enable_ipv6 in [false, true] {
+            let view = build_dns_view(&test_env(None), &dns_update(vec![]), None, enable_ipv6);
+            for (name, tcp, dst, port) in [
+                ("TCP-853-DoT-v4", true, IpAddr::V4(MAGIC_DNS_IP), 853),
+                ("TCP-443-DoH-v4", true, IpAddr::V4(MAGIC_DNS_IP), 443),
+                ("TCP-9000-stray-v4", true, IpAddr::V4(MAGIC_DNS_IP), 9000),
+                ("UDP-853-DoQ-v4", false, IpAddr::V4(MAGIC_DNS_IP), 853),
+                ("UDP-443-v4", false, IpAddr::V4(MAGIC_DNS_IP), 443),
+                ("TCP-853-DoT-v6", true, IpAddr::V6(MAGIC_DNS_IP_V6), 853),
+                ("UDP-443-v6", false, IpAddr::V6(MAGIC_DNS_IP_V6), 443),
+            ] {
+                match plan_intercept(&view, &service_probe(dst, tcp, port)) {
+                    Intercept::Absorbed { reset } => assert_eq!(
+                        reset.is_some(),
+                        tcp && dst.is_ipv4(),
+                        "{name}: RST for quad-100 TCP only"
+                    ),
+                    _ => panic!("{name} (enable_ipv6={enable_ipv6}): leaked (not absorbed)"),
                 }
-                _ => panic!("{name}: leaked (not absorbed)"),
             }
         }
     }
 
     /// Go `TestHandleLocalPackets/ShouldNotLeakQuad100_AllPorts`: every port 1–65535, TCP and UDP,
-    /// on both service IPs, stays in the pump. Port 53 is served (UDP answered or dropped as
-    /// malformed, TCP handed to the DNS-over-TCP netstack); every other port is absorbed. With
-    /// `enable_ipv6` off the IPv6 service IP is still absorbed on every port, with no answer at all.
+    /// on both service IPs, stays in the pump. Quad-100 port 53 is served (the one-byte UDP probe
+    /// is a malformed query and dropped, TCP goes to the DNS-over-TCP netstack); every other
+    /// quad-100 port is absorbed. The IPv6 service IP is absorbed silently on every port, whatever
+    /// `enable_ipv6` says.
     #[tokio::test]
     async fn service_ip_absorbs_every_port_on_both_families() {
         for enable_ipv6 in [true, false] {
-            let view = build_dns_view(
-                &test_env_with(None, enable_ipv6),
-                &dns_update(vec![]),
-                None,
-                enable_ipv6,
-            );
+            let view = build_dns_view(&test_env(None), &dns_update(vec![]), None, enable_ipv6);
             for dst in [IpAddr::V4(MAGIC_DNS_IP), IpAddr::V6(MAGIC_DNS_IP_V6)] {
-                let served = dst.is_ipv4() || enable_ipv6;
+                let served = dst.is_ipv4();
                 for tcp in [true, false] {
                     for port in 1..=u16::MAX {
                         let plan = plan_intercept(&view, &service_probe(dst, tcp, port));
                         let ok = match (&plan, served, port == MAGIC_DNS_PORT, tcp) {
                             (Intercept::Absorbed { reset: None }, false, _, _) => true,
                             (Intercept::DnsStream, true, true, true) => true,
-                            (Intercept::Dropped | Intercept::Reply { .. }, true, true, false) => {
-                                true
-                            }
+                            (Intercept::Dropped, true, true, false) => true,
                             (Intercept::Absorbed { reset }, true, false, _) => {
                                 reset.is_some() == tcp
                             }
@@ -4421,402 +3879,75 @@ mod tests {
         }
     }
 
-    /// Without `Config::enable_ipv6` the IPv6 service IP is absorbed but not served: a UDP/53
-    /// query gets no reply, a TCP/53 SYN is not handed to the DNS-over-TCP netstack and an unserved
-    /// port gets no RST. Quad-100 is served either way.
+    /// The IPv6 service IP is absorbed and never answered, even with `Config::enable_ipv6` on: a
+    /// valid UDP/53 query gets no reply and no forward, a TCP/53 SYN is not handed to the
+    /// DNS-over-TCP netstack, and an unserved TCP port gets no RST. Nothing in this tree routes or
+    /// registers the address, so there is no client to answer. The same packets to quad-100 are
+    /// served, and an IPv6 packet to any other address is not the pump's business.
     #[tokio::test]
-    async fn ipv6_service_ip_is_not_served_when_ipv6_is_off() {
-        let off = build_dns_view(
-            &test_env_with(None, false),
-            &dns_update(vec![]),
-            None,
-            false,
-        );
-        let on = build_dns_view(&test_env_with(None, true), &dns_update(vec![]), None, true);
+    async fn ipv6_service_ip_is_absorbed_unanswered_even_with_ipv6_on() {
         let query = build_query(0x6007, &["nope", "user", "ts", "net"]);
-        let udp6 = {
-            let b = etherparse::PacketBuilder::ipv6(
-                "fd7a:115c:a1e0::1".parse::<Ipv6Addr>().unwrap().octets(),
-                MAGIC_DNS_IP_V6.octets(),
-                64,
-            )
-            .udp(34567, 53);
+        let udp53 = |dst: IpAddr| {
+            let b = match dst {
+                IpAddr::V4(dst) => {
+                    etherparse::PacketBuilder::ipv4([100, 64, 0, 7], dst.octets(), 64)
+                }
+                IpAddr::V6(dst) => etherparse::PacketBuilder::ipv6(
+                    "fd7a:115c:a1e0::1".parse::<Ipv6Addr>().unwrap().octets(),
+                    dst.octets(),
+                    64,
+                ),
+            };
             let mut out = Vec::new();
-            b.write(&mut out, &query).unwrap();
+            b.udp(34567, 53).write(&mut out, &query).unwrap();
             out
         };
-        assert!(matches!(
-            plan_intercept(&on, &udp6),
-            Intercept::Reply { .. }
-        ));
-        assert!(matches!(
-            plan_intercept(&off, &udp6),
-            Intercept::Absorbed { reset: None }
-        ));
-        let v6 = IpAddr::V6(MAGIC_DNS_IP_V6);
-        assert!(matches!(
-            plan_intercept(&on, &service_probe(v6, true, 53)),
-            Intercept::DnsStream
-        ));
-        for (tcp, port) in [(true, 53), (true, 853), (false, 443)] {
-            assert!(
-                matches!(
-                    plan_intercept(&off, &service_probe(v6, tcp, port)),
-                    Intercept::Absorbed { reset: None }
-                ),
-                "tcp={tcp} port={port}: absorbed silently with IPv6 off"
-            );
-        }
         let v4 = IpAddr::V4(MAGIC_DNS_IP);
-        assert!(matches!(
-            plan_intercept(&off, &service_probe(v4, true, 53)),
-            Intercept::DnsStream
-        ));
-        assert!(matches!(
-            plan_intercept(&off, &service_probe(v4, true, 853)),
-            Intercept::Absorbed { reset: Some(_) }
-        ));
-    }
-
-    /// Go validates the TCP and UDP checksum of every packet before its netstack sees it
-    /// (`gro.RXChecksumOffload`; `Test_RXChecksumOffload`'s bad-checksum rows) and drops a failure
-    /// unanswered. Here that holds for the IPv6 service IP: a UDP/53 query with a wrong checksum
-    /// (or a zero checksum field, which Rust refuses outright over IPv6 and Go does not single
-    /// out) gets no reply and no forward, a TCP/53 segment with a wrong checksum is not injected
-    /// into the service netstack, and one to an unserved port gets no RST. The IPv4 path is
-    /// unchanged by this PR: a quad-100 UDP query with no checksum (legal over IPv4) is still
-    /// answered.
-    #[tokio::test]
-    async fn ipv6_service_ip_packets_with_a_bad_checksum_are_absorbed_unanswered() {
-        use super::{ServiceIpPacket, classify_service_ip};
-
-        let on = build_dns_view(&test_env_with(None, true), &dns_update(vec![]), None, true);
-        let client: Ipv6Addr = "fd7a:115c:a1e0::1".parse().unwrap();
-        let query = build_query(0x6008, &["nope", "user", "ts", "net"]);
-        let udp6 = {
-            let b = etherparse::PacketBuilder::ipv6(client.octets(), MAGIC_DNS_IP_V6.octets(), 64)
-                .udp(34567, 53);
-            let mut out = Vec::new();
-            b.write(&mut out, &query).unwrap();
-            out
-        };
-        assert!(
-            matches!(plan_intercept(&on, &udp6), Intercept::Reply { .. }),
-            "the fixture with its correct checksum is answered"
-        );
-        // The UDP checksum is at bytes 6..8 of the UDP header, after the 40-byte IPv6 header.
-        for (bad, what) in [
-            ([0, 0], "zero (invalid over IPv6)"),
-            ([0xde, 0xad], "wrong"),
-        ] {
-            let mut pkt = udp6.clone();
-            pkt[46..48].copy_from_slice(&bad);
-            assert!(
-                matches!(
-                    classify_service_ip(&pkt),
-                    ServiceIpPacket::Absorbed { reset: None }
-                ),
-                "UDP/53 with a {what} checksum: absorbed"
-            );
-            assert!(
-                matches!(
-                    plan_intercept(&on, &pkt),
-                    Intercept::Absorbed { reset: None }
-                ),
-                "UDP/53 with a {what} checksum: no reply, no forward"
-            );
-        }
-
-        // The TCP checksum is at bytes 16..18 of the TCP header.
         let v6 = IpAddr::V6(MAGIC_DNS_IP_V6);
-        for port in [53, 853] {
-            let mut pkt = service_probe(v6, true, port);
-            pkt[56] ^= 0xff;
+        let elsewhere = IpAddr::V6("fd7a:115c:a1e0::2".parse().unwrap());
+        for enable_ipv6 in [true, false] {
+            let view = build_dns_view(&test_env(None), &dns_update(vec![]), None, enable_ipv6);
+            assert!(
+                matches!(plan_intercept(&view, &udp53(v4)), Intercept::Reply { .. }),
+                "enable_ipv6={enable_ipv6}: the quad-100 query is answered"
+            );
             assert!(
                 matches!(
-                    plan_intercept(&on, &pkt),
+                    plan_intercept(&view, &udp53(v6)),
                     Intercept::Absorbed { reset: None }
                 ),
-                "TCP/{port} with a wrong checksum: not injected, no RST"
+                "enable_ipv6={enable_ipv6}: the IPv6 service IP query is absorbed unanswered"
             );
-        }
-
-        // IPv4 keeps its behaviour: a UDP checksum of zero means "none" and is answered.
-        let mut udp4 = {
-            let b = etherparse::PacketBuilder::ipv4([100, 64, 0, 7], MAGIC_DNS_IP.octets(), 64)
-                .udp(34567, 53);
-            let mut out = Vec::new();
-            b.write(&mut out, &query).unwrap();
-            out
-        };
-        udp4[26..28].copy_from_slice(&[0, 0]);
-        assert!(matches!(
-            plan_intercept(&on, &udp4),
-            Intercept::Reply { .. }
-        ));
-    }
-
-    /// Go `wgengine/netstack/gro:Test_RXChecksumOffload`'s two IPv6 rows, `tcp6 with ext header
-    /// valid csum` and `tcp6 with ext header invalid csum`, on the IPv6 service IP: Go's segment
-    /// (ACK|PSH, seq 1, ack 1, window 3000, 100 bytes of data) behind an 8-byte destination-options
-    /// header, sent to TCP/53. The invalid row matches Go: byte 16 of the TCP header inverted, the
-    /// segment is absorbed with no injection and no RST (Go's `wantPB = false`). The valid row is
-    /// not ported. It shows only that Go admits the packet to gVisor, which parses the extension
-    /// header; it runs no TCP/53 exchange. Here any extension header to the IPv6 service IP is
-    /// absorbed silently ([`super::ipv6_plain_tcp_or_udp`]), because the private service netstack
-    /// (smoltcp 0.14) drops a TCP segment behind a destination-options header. The same segment
-    /// without the extension header is injected, so the extension header alone decides it. On an unserved port neither gets a RST. Go's four
-    /// IPv4 rows are out of scope: this PR leaves the IPv4 checksum policy and fragment handling as
-    /// they were.
-    #[tokio::test]
-    async fn ipv6_service_ip_tcp_behind_destination_options_is_absorbed() {
-        use super::{ServiceIpPacket, classify_service_ip};
-
-        let on = build_dns_view(&test_env_with(None, true), &dns_update(vec![]), None, true);
-        let client: Ipv6Addr = "fd7a:115c:a1e0::1".parse().unwrap();
-        let payload = [0x5a_u8; 100];
-        // Go's `tcp6ExtHeader`: IPv6 (next header 60) + destination options (next header TCP,
-        // length 0, six Pad1 bytes) + TCP + payload.
-        let segment = |dst_port: u16| {
-            let mut tcp = etherparse::TcpHeader::new(1, dst_port, 1, 3000);
-            tcp.ack = true;
-            tcp.psh = true;
-            tcp.acknowledgment_number = 1;
-            tcp.checksum = tcp
-                .calc_checksum_ipv6_raw(client.octets(), MAGIC_DNS_IP_V6.octets(), &payload)
-                .unwrap();
-            let tcp = tcp.to_bytes();
-            assert_eq!(tcp.len(), 20, "Go's DataOffset 20");
-            let mut out = vec![0x60, 0, 0, 0];
-            out.extend_from_slice(&u16::try_from(8 + 20 + payload.len()).unwrap().to_be_bytes());
-            out.extend_from_slice(&[60, 64]);
-            out.extend_from_slice(&client.octets());
-            out.extend_from_slice(&MAGIC_DNS_IP_V6.octets());
-            out.extend_from_slice(&[6, 0, 0, 0, 0, 0, 0, 0]);
-            out.extend_from_slice(&tcp);
-            out.extend_from_slice(&payload);
-            out
-        };
-        // Go's `tcp6ExtHeaderInvalidCsum`: `at = 40 + 8 + 16`, inverted.
-        let invalid = |mut pkt: Vec<u8>| {
-            pkt[40 + 8 + 16] = !pkt[40 + 8 + 16];
-            pkt
-        };
-        // The same packet with the extension header taken out: next header TCP, 8 bytes shorter.
-        let bare = |pkt: &[u8]| {
-            let mut out = pkt[..40].to_vec();
-            out[6] = 6;
-            let plen = u16::from_be_bytes([pkt[4], pkt[5]]) - 8;
-            out[4..6].copy_from_slice(&plen.to_be_bytes());
-            out.extend_from_slice(&pkt[48..]);
-            out
-        };
-
-        assert!(
-            matches!(
-                plan_intercept(&on, &bare(&segment(53))),
-                Intercept::DnsStream
-            ),
-            "the segment itself is valid: bare, it is injected"
-        );
-        assert!(matches!(
-            plan_intercept(&on, &bare(&segment(853))),
-            Intercept::Absorbed { reset: Some(_) }
-        ));
-        for (pkt, what) in [
-            (segment(53), "a valid TCP/53 segment (Go: delivered)"),
-            (
-                invalid(segment(53)),
-                "an invalid TCP/53 segment (Go: dropped)",
-            ),
-            (segment(853), "a valid TCP/853 segment"),
-            (invalid(segment(853)), "an invalid TCP/853 segment"),
-        ] {
-            assert!(
-                matches!(
-                    classify_service_ip(&pkt),
-                    ServiceIpPacket::Absorbed { reset: None }
-                ),
-                "{what} behind destination options: absorbed"
-            );
-            assert!(
-                matches!(
-                    plan_intercept(&on, &pkt),
-                    Intercept::Absorbed { reset: None }
-                ),
-                "{what} behind destination options: not injected, no RST"
-            );
+            for (tcp, port) in [(true, 53), (true, 853), (false, 443)] {
+                assert!(
+                    matches!(
+                        plan_intercept(&view, &service_probe(v6, tcp, port)),
+                        Intercept::Absorbed { reset: None }
+                    ),
+                    "enable_ipv6={enable_ipv6} tcp={tcp} port={port}: absorbed silently"
+                );
+            }
+            for tcp in [true, false] {
+                assert!(
+                    matches!(
+                        plan_intercept(&view, &service_probe(elsewhere, tcp, 53)),
+                        Intercept::NotIntercepted
+                    ),
+                    "enable_ipv6={enable_ipv6} tcp={tcp}: another IPv6 address is forwarded"
+                );
+            }
         }
     }
 
-    /// The IPv6 UDP and TCP checksums when the computed value is zero. A TCP sender may write it
-    /// as `0x0000` or `0xffff` (the two zeros of ones' complement), and both are accepted. A UDP
-    /// sender must write `0xffff`: over IPv6 `0x0000` means "no checksum", which is invalid
-    /// (RFC 8200 §8.1), so it is absorbed unanswered. The fixtures put the value that makes the
-    /// sum come out zero in a 16-bit field the classifier does not otherwise read: the TCP window
-    /// and the DNS message ID.
+    /// A UDP length of zero on a quad-100 query is absorbed unanswered. Etherparse reads it as
+    /// "use the rest of the buffer", so without the check an otherwise ordinary query would be
+    /// answered; Go's netstack drops a UDP length under 8 (gVisor `header/parse.UDP`).
     #[tokio::test]
-    async fn ipv6_service_ip_computed_zero_checksum_encodings() {
+    async fn quad100_udp_length_zero_is_absorbed_unanswered() {
         use super::{ServiceIpPacket, classify_service_ip};
 
-        let on = build_dns_view(&test_env_with(None, true), &dns_update(vec![]), None, true);
-        let client: Ipv6Addr = "fd7a:115c:a1e0::1".parse().unwrap();
-        let builder =
-            || etherparse::PacketBuilder::ipv6(client.octets(), MAGIC_DNS_IP_V6.octets(), 64);
-
-        // TCP: the checksum is at bytes 16..18 of the TCP header (56..58 of the packet).
-        let syn = |window: u16| {
-            let mut out = Vec::new();
-            builder()
-                .tcp(9999, 53, 1000, window)
-                .syn()
-                .write(&mut out, &[])
-                .unwrap();
-            out
-        };
-        let filler = u16::from_be_bytes(syn(0)[56..58].try_into().unwrap());
-        let zero_tcp = syn(filler);
-        assert_eq!(
-            zero_tcp[56..58],
-            [0, 0],
-            "the TCP checksum computes to zero"
-        );
-        let mut ones_tcp = zero_tcp.clone();
-        ones_tcp[56..58].copy_from_slice(&[0xff, 0xff]);
-        for (pkt, what) in [(&zero_tcp, "0x0000"), (&ones_tcp, "0xffff")] {
-            assert!(
-                matches!(classify_service_ip(pkt), ServiceIpPacket::DnsStream),
-                "TCP/53 with a zero sum written as {what}: injected"
-            );
-        }
-        let mut wrong_tcp = zero_tcp.clone();
-        wrong_tcp[56..58].copy_from_slice(&[0xff, 0xfe]);
-        assert!(matches!(
-            classify_service_ip(&wrong_tcp),
-            ServiceIpPacket::Absorbed { reset: None }
-        ));
-
-        // UDP: the checksum is at bytes 6..8 of the UDP header (46..48 of the packet).
-        let query = |id: u16| {
-            let mut out = Vec::new();
-            builder()
-                .udp(34567, 53)
-                .write(&mut out, &build_query(id, &["nope", "user", "ts", "net"]))
-                .unwrap();
-            out
-        };
-        let filler = u16::from_be_bytes(query(0)[46..48].try_into().unwrap());
-        let ones_udp = query(filler);
-        assert_eq!(
-            ones_udp[46..48],
-            [0xff, 0xff],
-            "a UDP sum of zero is written as 0xffff"
-        );
-        assert!(matches!(
-            classify_service_ip(&ones_udp),
-            ServiceIpPacket::DnsQuery(_)
-        ));
-        assert!(matches!(
-            plan_intercept(&on, &ones_udp),
-            Intercept::Reply { .. }
-        ));
-        let mut zero_udp = ones_udp.clone();
-        zero_udp[46..48].copy_from_slice(&[0, 0]);
-        assert!(
-            matches!(
-                plan_intercept(&on, &zero_udp),
-                Intercept::Absorbed { reset: None }
-            ),
-            "UDP/53 with a zero sum written as 0x0000: no reply, no forward"
-        );
-    }
-
-    /// The IPv6 payload length must name exactly the bytes after the fixed header, and the UDP
-    /// length must be all of them. Go checksums the whole rest of the buffer with that length in
-    /// the pseudo-header (`gro.RXChecksumOffload`), so it drops both cases below, while etherparse
-    /// would cut each to its declared length and check only that. Rust requires the exact lengths
-    /// outright, which is stricter than Go: Go's sum can pass extra bytes that leave it unchanged.
-    /// Each is absorbed unanswered, with the UDP header and checksum left as they were for the
-    /// query itself.
-    #[tokio::test]
-    async fn ipv6_service_ip_length_mismatches_are_absorbed_unanswered() {
-        use super::{ServiceIpPacket, classify_service_ip};
-
-        let on = build_dns_view(&test_env_with(None, true), &dns_update(vec![]), None, true);
-        let client: Ipv6Addr = "fd7a:115c:a1e0::1".parse().unwrap();
-        let udp6 = {
-            let mut out = Vec::new();
-            etherparse::PacketBuilder::ipv6(client.octets(), MAGIC_DNS_IP_V6.octets(), 64)
-                .udp(34567, 53)
-                .write(
-                    &mut out,
-                    &build_query(0x600b, &["nope", "user", "ts", "net"]),
-                )
-                .unwrap();
-            out
-        };
-        assert!(matches!(
-            plan_intercept(&on, &udp6),
-            Intercept::Reply { .. }
-        ));
-        let plen = u16::from_be_bytes([udp6[4], udp6[5]]);
-
-        // Two more bytes inside the IPv6 payload, past the UDP length (review 71's case).
-        let mut longer_payload = udp6.clone();
-        longer_payload[4..6].copy_from_slice(&(plen + 2).to_be_bytes());
-        longer_payload.extend_from_slice(&[0, 0]);
-        // Two bytes after the IPv6 payload.
-        let mut trailing = udp6.clone();
-        trailing.extend_from_slice(&[0, 0]);
-        // The same for a TCP/53 SYN, which would otherwise be injected.
-        let mut trailing_tcp = service_probe(IpAddr::V6(MAGIC_DNS_IP_V6), true, 53);
-        assert!(matches!(
-            plan_intercept(&on, &trailing_tcp),
-            Intercept::DnsStream
-        ));
-        trailing_tcp.extend_from_slice(&[0, 0]);
-
-        for (pkt, what) in [
-            (longer_payload, "a UDP length shorter than the IPv6 payload"),
-            (trailing, "UDP bytes after the IPv6 payload"),
-            (trailing_tcp, "TCP bytes after the IPv6 payload"),
-        ] {
-            assert!(
-                matches!(
-                    classify_service_ip(&pkt),
-                    ServiceIpPacket::Absorbed { reset: None }
-                ),
-                "{what}: absorbed"
-            );
-            assert!(
-                matches!(
-                    plan_intercept(&on, &pkt),
-                    Intercept::Absorbed { reset: None }
-                ),
-                "{what}: no reply, no forward"
-            );
-        }
-    }
-
-    /// Zero lengths with transport bytes behind them: an IPv6 payload length of zero (a jumbogram's,
-    /// RFC 2675, but with no Jumbo Payload option) in front of a UDP query or a TCP SYN, and a UDP
-    /// length of zero on either family. Each is absorbed unanswered, even when the transport
-    /// checksum matches. Etherparse reads each as "use the rest of the buffer", so without the
-    /// checks a query that is otherwise ordinary would be answered, or forwarded upstream.
-    #[tokio::test]
-    async fn service_ip_zero_length_transport_forms_are_absorbed_unanswered() {
-        use super::{ServiceIpPacket, classify_service_ip};
-
-        let on = build_dns_view(&test_env_with(None, true), &dns_update(vec![]), None, true);
-        let client: Ipv6Addr = "fd7a:115c:a1e0::1".parse().unwrap();
+        let view = build_dns_view(&test_env(None), &dns_update(vec![]), None, false);
         let query = build_query(0x600a, &["nope", "user", "ts", "net"]);
-        let udp6 = {
-            let b = etherparse::PacketBuilder::ipv6(client.octets(), MAGIC_DNS_IP_V6.octets(), 64)
-                .udp(34567, 53);
-            let mut out = Vec::new();
-            b.write(&mut out, &query).unwrap();
-            out
-        };
         let udp4 = {
             let b = etherparse::PacketBuilder::ipv4([100, 64, 0, 7], MAGIC_DNS_IP.octets(), 64)
                 .udp(34567, 53);
@@ -4824,192 +3955,21 @@ mod tests {
             b.write(&mut out, &query).unwrap();
             out
         };
-        for (pkt, what) in [(&udp6, "IPv6"), (&udp4, "IPv4")] {
-            assert!(
-                matches!(plan_intercept(&on, pkt), Intercept::Reply { .. }),
-                "the {what} fixture is answered"
-            );
-        }
-
-        // IPv6 payload length (bytes 4..6) zeroed; nothing else changes, so the UDP checksum
-        // still matches.
-        let mut zero_plen = udp6.clone();
-        zero_plen[4..6].copy_from_slice(&[0, 0]);
-        // The same for a TCP/53 SYN, which would otherwise be injected.
-        let mut zero_plen_tcp = service_probe(IpAddr::V6(MAGIC_DNS_IP_V6), true, 53);
-        assert!(matches!(
-            plan_intercept(&on, &zero_plen_tcp),
-            Intercept::DnsStream
-        ));
-        zero_plen_tcp[4..6].copy_from_slice(&[0, 0]);
-
-        // IPv6 UDP length (bytes 44..46) zeroed, with the checksum recomputed the way etherparse
-        // computes it for that header, so only the length check can reject it.
-        let mut zero_udp6 = udp6.clone();
-        zero_udp6[44..46].copy_from_slice(&[0, 0]);
-        let sum = etherparse::UdpHeader {
-            source_port: 34567,
-            destination_port: 53,
-            length: 0,
-            checksum: 0,
-        }
-        .calc_checksum_ipv6_raw(client.octets(), MAGIC_DNS_IP_V6.octets(), &query)
-        .unwrap();
-        zero_udp6[46..48].copy_from_slice(&sum.to_be_bytes());
-
-        // IPv4 UDP length (bytes 24..26) zeroed, with no UDP checksum (allowed over IPv4).
-        let mut zero_udp4 = udp4.clone();
-        zero_udp4[24..26].copy_from_slice(&[0, 0]);
-        zero_udp4[26..28].copy_from_slice(&[0, 0]);
-
-        for (pkt, what) in [
-            (zero_plen, "a UDP/53 query with IPv6 payload length 0"),
-            (zero_plen_tcp, "a TCP/53 SYN with IPv6 payload length 0"),
-            (zero_udp6, "an IPv6 UDP/53 query with UDP length 0"),
-            (zero_udp4, "an IPv4 UDP/53 query with UDP length 0"),
-        ] {
-            assert!(
-                matches!(
-                    classify_service_ip(&pkt),
-                    ServiceIpPacket::Absorbed { reset: None }
-                ),
-                "{what}: absorbed"
-            );
-            assert!(
-                matches!(
-                    plan_intercept(&on, &pkt),
-                    Intercept::Absorbed { reset: None }
-                ),
-                "{what}: no reply, no forward"
-            );
-        }
-    }
-
-    /// IPv6 extension headers in front of a query to the IPv6 service IP. Only TCP or UDP
-    /// directly after the fixed header is served ([`super::ipv6_plain_tcp_or_udp`]), so each of
-    /// these, in front of an otherwise valid UDP/53 query, is absorbed with no reply and no forward:
-    /// Hop-by-Hop and destination options with only padding, a destination option whose action
-    /// bits demand a silent discard, a routing header with segments left, an authentication
-    /// header, an atomic fragment (offset 0, More Fragments clear), a well-formed first fragment
-    /// (More Fragments set, 16 aligned bytes, the whole datagram's UDP length and checksum) and a
-    /// destination-options header longer than the packet. The bare query is answered. TCP behind
-    /// an extension header is covered by [`ipv6_service_ip_tcp_behind_destination_options_is_absorbed`].
-    #[tokio::test]
-    async fn ipv6_service_ip_extension_headers_and_fragments_are_absorbed() {
-        use super::{ServiceIpPacket, classify_service_ip};
-
-        let on = build_dns_view(&test_env_with(None, true), &dns_update(vec![]), None, true);
-        let client: Ipv6Addr = "fd7a:115c:a1e0::1".parse().unwrap();
-        let query = build_query(0x6009, &["nope", "user", "ts", "net"]);
-
-        // The 40-byte IPv6 header, then `ext` (whose first byte names UDP), then UDP + `query`.
-        let with_ext = |next_header: u8, ext: &[u8]| {
-            let udp_len = u16::try_from(8 + query.len()).unwrap();
-            let udp = etherparse::UdpHeader {
-                source_port: 34567,
-                destination_port: 53,
-                length: udp_len,
-                checksum: 0,
-            };
-            let checksum = udp
-                .calc_checksum_ipv6_raw(client.octets(), MAGIC_DNS_IP_V6.octets(), &query)
-                .unwrap();
-            let mut out = vec![0x60, 0, 0, 0];
-            out.extend_from_slice(&(u16::try_from(ext.len()).unwrap() + udp_len).to_be_bytes());
-            out.extend_from_slice(&[next_header, 64]);
-            out.extend_from_slice(&client.octets());
-            out.extend_from_slice(&MAGIC_DNS_IP_V6.octets());
-            out.extend_from_slice(ext);
-            out.extend_from_slice(&34567u16.to_be_bytes());
-            out.extend_from_slice(&53u16.to_be_bytes());
-            out.extend_from_slice(&udp_len.to_be_bytes());
-            out.extend_from_slice(&checksum.to_be_bytes());
-            out.extend_from_slice(&query);
-            out
-        };
-
-        let bare = with_ext(17, &[]);
-        let ServiceIpPacket::DnsQuery(q) = classify_service_ip(&bare) else {
-            panic!("the bare query is a MagicDNS query");
-        };
-        assert_eq!(q.dns_payload, &query[..]);
-        assert!(matches!(
-            plan_intercept(&on, &bare),
-            Intercept::Reply { .. }
-        ));
-
-        // A first fragment (44): next header UDP, offset 0, More Fragments set, carrying the UDP
-        // header and the first 8 bytes of the query (16 bytes, a multiple of 8). The UDP length
-        // and checksum are those of the whole datagram, which the full `with_ext` packet carries.
-        let first_fragment = {
-            let whole = with_ext(44, &[17, 0, 0, 1, 0, 0, 0, 8]);
-            let mut pkt = whole[..40 + 8 + 16].to_vec();
-            pkt[4..6].copy_from_slice(&(8u16 + 16).to_be_bytes());
-            pkt
-        };
-        assert_eq!((first_fragment.len() - 48) % 8, 0);
         assert!(
-            usize::from(u16::from_be_bytes([first_fragment[52], first_fragment[53]]))
-                > first_fragment.len() - 48,
-            "the UDP length names the whole datagram"
+            matches!(plan_intercept(&view, &udp4), Intercept::Reply { .. }),
+            "the fixture is answered"
         );
-        for (pkt, what) in [
-            // Hop-by-Hop (0): next header UDP, length 0 (8 bytes), one PadN option.
-            (
-                with_ext(0, &[17, 0, 1, 4, 0, 0, 0, 0]),
-                "Hop-by-Hop padding",
-            ),
-            // Destination options (60), the same padding.
-            (
-                with_ext(60, &[17, 0, 1, 4, 0, 0, 0, 0]),
-                "destination-options padding",
-            ),
-            // Destination options with option type 0x5e: action bits 01, "discard the packet".
-            (
-                with_ext(60, &[17, 0, 0x5e, 4, 0, 0, 0, 0]),
-                "a discard-required destination option",
-            ),
-            // Routing (43): type 4 (segment routing), Segments Left 1, one 16-byte segment.
-            (
-                with_ext(43, &{
-                    let mut rh = vec![17, 2, 4, 1, 0, 0, 0, 0];
-                    rh.extend_from_slice(&"2001:db8::1".parse::<Ipv6Addr>().unwrap().octets());
-                    rh
-                }),
-                "a routing header with segments left",
-            ),
-            // Authentication header (51): payload length 2 (16 bytes), SPI 0x100, sequence 1, and
-            // a 4-byte ICV nobody checks.
-            (
-                with_ext(51, &[17, 2, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0]),
-                "an authentication header",
-            ),
-            // Fragment (44): next header UDP, offset 0, More Fragments clear.
-            (
-                with_ext(44, &[17, 0, 0, 0, 0, 0, 0, 7]),
-                "an atomic fragment",
-            ),
-            (first_fragment, "a first fragment"),
-            // A destination-options header claiming 200 × 8 more bytes than the packet has.
-            (
-                with_ext(60, &[17, 200, 1, 4, 0, 0, 0, 0]),
-                "an overlong extension",
-            ),
-        ] {
-            assert!(
-                matches!(
-                    classify_service_ip(&pkt),
-                    ServiceIpPacket::Absorbed { reset: None }
-                ),
-                "{what}: absorbed"
-            );
-            assert!(
-                matches!(
-                    plan_intercept(&on, &pkt),
-                    Intercept::Absorbed { reset: None }
-                ),
-                "{what}: no reply, no forward"
-            );
-        }
+        // UDP length (bytes 24..26) zeroed, with no UDP checksum (allowed over IPv4).
+        let mut zero = udp4;
+        zero[24..26].copy_from_slice(&[0, 0]);
+        zero[26..28].copy_from_slice(&[0, 0]);
+        assert!(matches!(
+            classify_service_ip(&zero),
+            ServiceIpPacket::Absorbed { reset: None }
+        ));
+        assert!(matches!(
+            plan_intercept(&view, &zero),
+            Intercept::Absorbed { reset: None }
+        ));
     }
 }
