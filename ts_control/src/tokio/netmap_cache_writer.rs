@@ -341,12 +341,21 @@ impl NetmapCacheWriter {
         st.installed_regions = ack.regions.clone();
         st.installed_peers = peers;
         st.acknowledged = Some(ack.generation);
-        if ack.new_session || st.installed.is_some_and(|g| g + 1 == ack.generation) {
+        let follows = ack.new_session || st.installed.is_some_and(|g| g + 1 == ack.generation);
+        if follows {
             st.installed = Some(ack.generation);
         }
         if !ack.grants {
             // Go `setNetMapLocked`: "We treat [...] disabling the feature by policy" as a reason to
             // "clean up the cache".
+            return st.discard();
+        }
+        if !follows {
+            // An earlier update was never acknowledged (the runtime lagged and missed it). The
+            // cache on disk is older than the installed netmap and may still hold a peer removed
+            // since, so it goes. Go writes after every install, so its cache never lags. Nothing
+            // is written again until a map poll opens a new session.
+            tracing::debug!("netmap cache: an update was missed; discarding the cache");
             return st.discard();
         }
         if !st.in_step || st.installed != Some(ack.generation) || st.generation != ack.generation {
@@ -940,15 +949,16 @@ mod tests {
     }
 
     /// An update the runtime never acknowledged (it lagged and missed it) means the aggregate holds
-    /// something the runtime did not install. Nothing is written until the next map session
-    /// defines the netmap afresh.
+    /// something the runtime did not install. The cache on disk is older than the installed
+    /// netmap, so it is removed, and nothing is written until the next map session defines the
+    /// netmap afresh.
     #[tokio::test]
     async fn a_missed_update_holds_writes_until_the_next_session() {
         let dir = scratch_dir("missed");
         let cache = NetmapCache::new(&dir);
         let writer = NetmapCacheWriter::new(cache.clone());
         install(&writer, &cache_test_netmap(GRANT, None)).await;
-        let written = std::fs::read(cache.path()).expect("cached");
+        assert!(cache.path().exists(), "cached");
 
         let _missed = writer.fold(
             br#"{"PeersChanged": [{"ID": 3, "StableID": "peer-3"}]}"#,
@@ -959,7 +969,19 @@ mod tests {
             r#"{"PeersChanged": [{"ID": 4, "StableID": "peer-4"}]}"#,
         )
         .await;
-        assert_eq!(std::fs::read(cache.path()).expect("cached"), written);
+        assert!(
+            !cache.path().exists(),
+            "the cache written before the missed update is removed, not kept"
+        );
+        install(
+            &writer,
+            r#"{"PeersChanged": [{"ID": 5, "StableID": "peer-5"}]}"#,
+        )
+        .await;
+        assert!(
+            !cache.path().exists(),
+            "and nothing is written in the same session"
+        );
 
         writer.begin_stream("");
         let with_dns = cache_test_netmap(GRANT, None).replacen(
@@ -1476,9 +1498,9 @@ mod tests {
     }
 
     /// Review 62, round 2: when a frame was missed, nothing is written for the rest of the map
-    /// session, so the cache on disk is the netmap installed before it. A peer the runtime then
-    /// evicts (a lock turned on) must not stay in it: a cache written before the lock was on is
-    /// replayed on a cold start without a lock check. The cache is removed.
+    /// session, and the cache on disk, the netmap installed before it, is removed at once. A peer
+    /// the runtime then evicts (a lock turned on) cannot bring it back: a cache written before the
+    /// lock was on is replayed on a cold start without a lock check.
     #[tokio::test]
     async fn a_peer_set_change_after_a_missed_frame_removes_the_older_cache() {
         let dir = scratch_dir("peers-changed-missed");
@@ -1505,14 +1527,14 @@ mod tests {
             .expect("an acknowledgement");
         newest.installed_with_peers(BTreeSet::from([2])).await;
         assert!(
-            cache.path().exists(),
-            "a missed frame holds writes, and the older cache stays"
+            !cache.path().exists(),
+            "a missed frame holds writes and removes the older cache"
         );
 
         newest.installed_peers_changed(BTreeSet::new()).await;
         assert!(
             !cache.path().exists(),
-            "the older cache still had the evicted peer"
+            "the older cache had the evicted peer, and it stays removed"
         );
         std::fs::remove_dir_all(&dir).ok();
     }

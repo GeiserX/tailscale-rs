@@ -3105,10 +3105,11 @@ pub(crate) mod tka_tests {
     }
 
     /// Review 62, round 2: the same eviction after a missed map-poll frame. The writer then holds
-    /// writes for the rest of the session, so the cache on disk is the first netmap, written before
-    /// the lock was on, with the unsigned peer. A cold start replays such a cache without a lock
-    /// check, so the eviction must remove it. Before, it stayed, and `load_cached_netmap` (the
-    /// production cold-start load) brought the evicted peer back.
+    /// writes for the rest of the session. The cache on disk was the first netmap, written before
+    /// the lock was on, with the unsigned peer, and a cold start replays such a cache without a
+    /// lock check. The missed frame removes it, and the eviction must not bring it back. Before,
+    /// it stayed, and `load_cached_netmap` (the production cold-start load) brought the evicted
+    /// peer back.
     #[tokio::test]
     async fn an_authority_change_after_a_missed_frame_removes_the_unlocked_cache() {
         use kameo::actor::Spawn as _;
@@ -3160,8 +3161,8 @@ pub(crate) mod tka_tests {
         ))
         .await;
         assert!(
-            cache.path().exists(),
-            "a missed frame holds writes; the first netmap stays"
+            !cache.path().exists(),
+            "a missed frame holds writes and removes the first netmap"
         );
 
         tka_tx.send_replace(Some(Arc::new(authority)));
