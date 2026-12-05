@@ -204,11 +204,6 @@ impl NetmapCacheWriter {
         }
     }
 
-    /// The cache this writer writes.
-    pub fn cache(&self) -> &NetmapCache {
-        &self.cache
-    }
-
     fn lock(&self) -> MutexGuard<'_, WriterState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -271,7 +266,8 @@ impl NetmapCacheWriter {
     }
 
     /// This node's home DERP region as the cache records it, `0` for none.
-    pub fn home_derp(&self) -> u32 {
+    #[cfg(test)]
+    pub(crate) fn home_derp(&self) -> u32 {
         self.lock().home_derp
     }
 
@@ -330,8 +326,10 @@ impl NetmapCacheWriter {
     }
 
     /// Remove the cached netmap now (Go `ClearNetmapCache`). The netmap the writer holds stays, so
-    /// the next installed update writes the cache again if the node may cache.
-    pub async fn clear(&self) {
+    /// the next installed update writes the cache again if the node may cache. No caller outside
+    /// tests yet: nothing in this tree exposes Go's LocalAPI route for it.
+    #[cfg(test)]
+    pub(crate) async fn clear(&self) {
         let op = self.lock().clear();
         self.perform(op).await;
     }
