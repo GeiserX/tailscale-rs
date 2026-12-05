@@ -20,7 +20,8 @@
 //! for a TCP client is the one case the forwarder's relay cap leaves whole.
 //!
 //! Framing is RFC 1035 §4.2.2: each message, in both directions, is preceded by a two-byte
-//! big-endian length. Queries on one connection are answered **in order**: RFC 7766 §6.2.1 permits
+//! big-endian length; a query longer than [`MAX_REQ_SIZE_TCP`] closes the connection, as in Go. Queries
+//! on one connection are answered **in order**: RFC 7766 §6.2.1 permits
 //! a server to answer out of order but does not require it, and in-order keeps a connection to a
 //! single task with no reply-matching state. The connection is reused until the client closes it or
 //! [`IDLE_TIMEOUT`] elapses with no new query.
@@ -91,6 +92,10 @@ async fn answer_query(view: &DnsView, channel: &Channel, query: &[u8]) -> Option
         }),
     }
 }
+
+/// The largest query accepted on a connection, in bytes. Go `net/dns`'s `maxReqSizeTCP`: a length
+/// prefix above it closes the connection before the body is read or allocated.
+const MAX_REQ_SIZE_TCP: usize = 4096;
 
 /// How long a connection may sit with no new query before we close it.
 ///
@@ -196,7 +201,11 @@ where
             tracing::debug!("magic dns tcp: zero-length message; closing");
             return;
         }
-        // Bounded by construction: the length is a `u16`, so this allocates at most 64 KiB.
+        if len > MAX_REQ_SIZE_TCP {
+            // Go `dnsTCPSession.handleReads`: "tcp request too large", and the connection closes.
+            tracing::debug!(len, "magic dns tcp: request too large; closing");
+            return;
+        }
         let mut query = vec![0u8; len];
         match timeout(MESSAGE_TIMEOUT, stream.read_exact(&mut query)).await {
             Ok(Ok(_)) => {}
@@ -463,5 +472,85 @@ mod tests {
 
         assert_eq!(replies.len(), 1, "the refusal is still an answer");
         assert_eq!(response_rcode(&replies[0]), 5, "REFUSED");
+    }
+
+    /// `query` with an EDNS OPT record appended whose one option carries `pad` bytes, so the
+    /// message is `query.len() + 15 + pad` bytes long (Go's `mkLargeDNSRequest` builds the same
+    /// shape: an OPT with a 4096-byte option).
+    fn with_edns_padding(query: &[u8], pad: usize) -> Vec<u8> {
+        let mut out = query.to_vec();
+        out[10..12].copy_from_slice(&1u16.to_be_bytes()); // ARCOUNT
+        out.push(0); // root owner name
+        out.extend_from_slice(&41u16.to_be_bytes()); // TYPE: OPT
+        out.extend_from_slice(&4095u16.to_be_bytes()); // CLASS: UDP payload size
+        out.extend_from_slice(&0u32.to_be_bytes()); // TTL: extended RCODE and flags
+        let pad16 = u16::try_from(pad).unwrap();
+        out.extend_from_slice(&(pad16 + 4).to_be_bytes()); // RDLENGTH
+        out.extend_from_slice(&1234u16.to_be_bytes()); // option code (Go's test uses 1234)
+        out.extend_from_slice(&pad16.to_be_bytes()); // option length
+        out.extend(std::iter::repeat_n(b'A', pad));
+        out
+    }
+
+    /// Go `net/dns/manager_tcp_test.go:TestDNSOverTCP_TooLarge`: a valid EDNS request, then one
+    /// larger than 4096 bytes on the same connection. The second closes the connection unanswered.
+    /// Go's test checks only that close. Here the first request is also answered before the close,
+    /// because this port answers in order; Go answers each query on its own goroutine.
+    #[tokio::test]
+    async fn a_request_over_4096_bytes_closes_the_connection() {
+        let ok = with_edns_padding(&a_query(0x0005, "host.user.ts.net"), 0);
+        let large = with_edns_padding(&a_query(0x0006, "host.user.ts.net"), MAX_REQ_SIZE_TCP);
+        assert!(large.len() > MAX_REQ_SIZE_TCP);
+        let replies = framed_exchange(forwardless_view(), &[framed(&ok), framed(&large)]).await;
+        assert_eq!(replies.len(), 1, "only the first request is answered");
+        assert_eq!(replies[0][0..2], ok[0..2]);
+    }
+
+    /// The limit is inclusive, as Go's `reqLen > maxReqSizeTCP`: a request of exactly 4096 bytes
+    /// (a literal) is read and answered. This test catches a cap moved below 4096; a cap moved
+    /// above it still answers here and is caught by the literal 4097-byte prefix in
+    /// [`an_oversized_length_prefix_closes_before_any_body_is_read`]. Together the two pin both
+    /// sides of the limit.
+    #[tokio::test]
+    async fn a_request_of_exactly_4096_bytes_is_answered() {
+        let base = a_query(0x0007, "host.user.ts.net");
+        let exact = with_edns_padding(&base, 4096 - base.len() - 15);
+        assert_eq!(exact.len(), 4096);
+        let replies = framed_exchange(forwardless_view(), &[framed(&exact)]).await;
+        assert_eq!(replies.len(), 1, "a 4096-byte request is within the limit");
+        assert_eq!(replies[0][0..2], exact[0..2]);
+    }
+
+    /// The limit is checked on the length prefix alone: a 4097-byte prefix (a literal) closes the
+    /// connection at once, with the client's write side still open and no body sent. A server that
+    /// read the body first, or whose cap were a byte higher, would sit in the body read until
+    /// [`MESSAGE_TIMEOUT`] instead.
+    #[tokio::test]
+    async fn an_oversized_length_prefix_closes_before_any_body_is_read() {
+        let (netstack, _pipe) = netstack::piped(netstack::netcore::Config::default());
+        let channel = netstack.command_channel();
+        let (_view_tx, view_rx) = watch::channel(Arc::new(forwardless_view()));
+
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let served = tokio::spawn(serve_conn(server, view_rx, channel));
+        client
+            .write_all(&4097u16.to_be_bytes())
+            .await
+            .expect("write the length prefix");
+
+        // Well under `MESSAGE_TIMEOUT` (5 s): the close must come from the size check, not the
+        // stalled-body timeout.
+        let deadline = Duration::from_secs(1);
+        assert!(deadline < MESSAGE_TIMEOUT);
+        timeout(deadline, served)
+            .await
+            .expect("an oversized prefix closes the connection without waiting for a body")
+            .expect("serve_conn must not panic");
+        let mut rest = Vec::new();
+        client
+            .read_to_end(&mut rest)
+            .await
+            .expect("the server's side is closed");
+        assert!(rest.is_empty(), "no reply to an oversized request");
     }
 }
