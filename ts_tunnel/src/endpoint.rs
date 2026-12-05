@@ -4118,23 +4118,48 @@ mod tests {
 
     /// Port of wireguard-go `TestDuplicateHandshakeInitiation`: the same initiation delivered many
     /// times (Go hands it to 64 concurrent consumers, as when it arrives over DERP and direct UDP
-    /// at once) is answered exactly once, and a later copy is dropped too.
+    /// at once) is answered exactly once, and a later copy is dropped too. Like Go's loop, each
+    /// round sends a fresh initiation (A's first send, then its retransmits, as no answer is
+    /// delivered), which must still be answered once: the duplicates of the previous one must not
+    /// block it. Go repeats 100 times to catch a data race; `recv` takes `&mut self`, so a few
+    /// rounds cover the same sequence. Go also sleeps between rounds to clear its 20 ms
+    /// per-peer initiation flood gate (`HandshakeInitationRate`); ts_tunnel has no such gate
+    /// yet, so the rounds here run back to back. A port of that gate must space the rounds out
+    /// here too, since B reads the real clock when it responds.
     #[test]
     fn duplicate_initiation_is_answered_once() {
         for hybrid in [false, true] {
             let (mut a_ep, mut b_ep, a_peer, b_peer) = hybrid_endpoints(hybrid, hybrid);
-            let init = send_test_data(&mut a_ep, a_peer, b"x");
-            assert_eq!(init.len(), 1);
-            let resp = to(&mut b_ep.recv(vec![init[0].clone(); 64]).to_peers, b_peer);
-            assert_eq!(resp.len(), 1, "hybrid {hybrid}: one response for 64 copies");
-            assert_eq!(
-                b_ep.session_id_count(),
-                1,
-                "hybrid {hybrid}: one responder id"
-            );
-            let late = b_ep.recv(init);
-            assert!(late.to_peers.is_empty() && late.to_local.is_empty());
-            assert_eq!(b_ep.session_id_count(), 1);
+            let mut resp = Vec::new();
+            for round in 0..5 {
+                let init = if round == 0 {
+                    send_test_data(&mut a_ep, a_peer, b"x")
+                } else {
+                    // Fire A's retransmit timer at its own deadline: the timer is armed from the
+                    // real clock, so a fixed offset from a reading taken earlier could miss it.
+                    let at = a_ep
+                        .next_event()
+                        .expect("A's retransmit timer is armed")
+                        .end();
+                    to(&mut a_ep.dispatch_events(at).to_peers, a_peer)
+                };
+                assert_eq!(init.len(), 1, "hybrid {hybrid} round {round}");
+                resp = to(&mut b_ep.recv(vec![init[0].clone(); 64]).to_peers, b_peer);
+                assert_eq!(
+                    resp.len(),
+                    1,
+                    "hybrid {hybrid} round {round}: one response for 64 copies"
+                );
+                assert_eq!(
+                    b_ep.session_id_count(),
+                    1,
+                    "hybrid {hybrid} round {round}: one responder id"
+                );
+                let late = b_ep.recv(init);
+                assert!(late.to_peers.is_empty() && late.to_local.is_empty());
+                assert_eq!(b_ep.session_id_count(), 1);
+            }
+            // The answer to the last initiation completes the handshake.
             assert_eq!(a_ep.recv(resp).sessions_established, [a_peer]);
         }
     }

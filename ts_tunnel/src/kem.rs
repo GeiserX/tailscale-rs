@@ -39,7 +39,10 @@ impl DecapKey {
     /// (implicit rejection), so the handshake fails later at the authentication tag.
     pub fn decapsulate(&self, ct: &[u8; CT_LEN]) -> Zeroizing<[u8; 32]> {
         let mut ss = self.0.decapsulate(&(*ct).into());
-        wiped_secret(&mut ss)
+        let out = wiped_secret(&mut ss);
+        #[cfg(test)]
+        tests::note_raw_secret_after_use(&ss);
+        out
     }
 }
 
@@ -56,7 +59,10 @@ impl EncapKey {
     /// Encapsulate a fresh secret with randomness from the OS CSPRNG.
     pub fn encapsulate(&self) -> Encapsulated {
         let (ct, mut ss) = self.0.encapsulate_with_rng(&mut UnwrapErr(SysRng));
-        (Box::new(ct.into()), wiped_secret(&mut ss))
+        let out = wiped_secret(&mut ss);
+        #[cfg(test)]
+        tests::note_raw_secret_after_use(&ss);
+        (Box::new(ct.into()), out)
     }
 }
 
@@ -73,7 +79,44 @@ fn wiped_secret(ss: &mut [u8]) -> Zeroizing<[u8; 32]> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
+
+    thread_local! {
+        /// How many raw shared secrets this thread's KEM calls held all-zero once done with them.
+        static WIPED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Called by [`EncapKey::encapsulate`] and [`DecapKey::decapsulate`] with their own raw
+    /// `SharedKey` once they are done with it; counts it if it is all zero.
+    pub(super) fn note_raw_secret_after_use(ss: &[u8]) {
+        if ss.iter().all(|&b| b == 0) {
+            WIPED.with(|n| n.set(n.get() + 1));
+        }
+    }
+
+    /// Run `f` and return how many raw secrets it left wiped on this thread.
+    fn wipes_during<T>(f: impl FnOnce() -> T) -> (T, usize) {
+        let before = WIPED.with(Cell::get);
+        let out = f();
+        (out, WIPED.with(Cell::get) - before)
+    }
+
+    /// Both production paths leave their own raw shared secret zeroed, exactly once each.
+    /// Converting the `SharedKey` directly, or wiping a copy of it, would leave the raw value
+    /// behind and still agree on the secret, so
+    /// [`encapsulated_secret_decapsulates_to_the_same_value`] alone cannot catch that.
+    #[test]
+    fn encapsulate_and_decapsulate_each_wipe_their_raw_secret() {
+        let dk = DecapKey::generate();
+        let ek = EncapKey::new(&dk.ek_bytes()).expect("a generated key is valid");
+        let ((ct, ss), wiped) = wipes_during(|| ek.encapsulate());
+        assert_eq!(wiped, 1, "encapsulate must wipe its raw secret");
+        let (dss, wiped) = wipes_during(|| dk.decapsulate(&ct));
+        assert_eq!(wiped, 1, "decapsulate must wipe its raw secret");
+        assert_eq!(*dss, *ss);
+    }
 
     /// Both sides of the exchange end up with the same, non-zero secret: the copy into the
     /// `Zeroizing` buffer happens before the source is wiped.

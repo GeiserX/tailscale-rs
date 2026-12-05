@@ -1127,6 +1127,49 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// A write decided while an older removal waits for the cache I/O keeps the writer's record of
+    /// a cache on disk. The removal runs first and finds both files gone, but the write runs after
+    /// it and puts the netmap back, so the next withdrawal must remove it again.
+    #[tokio::test]
+    async fn a_write_decided_during_a_removal_is_removed_by_the_next_withdrawal() {
+        let dir = scratch_dir("write-during-removal");
+        let cache = NetmapCache::new(&dir);
+        let writer = NetmapCacheWriter::new(cache.clone());
+        let grant = cache_test_netmap(GRANT, None);
+        install(&writer, &grant).await;
+        let withdraw = r#"{"Node": {"ID": 1, "StableID": "self-1", "CapMap": {}}}"#;
+        let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+
+        let io = writer.io.lock().await;
+        let withdrawn = writer
+            .fold(withdraw.as_bytes(), epoch())
+            .expect("an acknowledgement");
+        let mut removal = std::pin::pin!(withdrawn.installed());
+        assert!(
+            removal.as_mut().poll(&mut cx).is_pending(),
+            "the removal waits for the cache I/O"
+        );
+        let regranted = writer
+            .fold(grant.as_bytes(), epoch())
+            .expect("an acknowledgement");
+        let mut write = std::pin::pin!(regranted.installed());
+        assert!(
+            write.as_mut().poll(&mut cx).is_pending(),
+            "the write waits behind the removal"
+        );
+        drop(io);
+        removal.await;
+        write.await;
+        assert!(cache.path().exists(), "the regrant wrote the netmap again");
+
+        install(&writer, withdraw).await;
+        assert!(
+            !cache.path().exists(),
+            "the next withdrawal left the cache on disk"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// An update the runtime never acknowledged (it lagged and missed it) means the aggregate holds
     /// something the runtime did not install. The cache on disk is older than the installed
     /// netmap, so it is removed, and nothing is written until the next map session defines the
