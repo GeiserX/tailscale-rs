@@ -260,8 +260,17 @@ impl NetmapCache {
     /// replayed, so keeping it after the netmap it describes is gone would leave a tailnet's key
     /// authority on disk for nothing.
     pub async fn discard(&self) {
-        remove_entry(&self.path()).await;
-        remove_entry(&self.tka_chain_path()).await;
+        self.remove_both().await;
+    }
+
+    /// [`discard`](Self::discard), saying whether both entries are now gone: removed, or absent
+    /// already. `false` when a removal failed, so the
+    /// [`NetmapCacheWriter`](super::NetmapCacheWriter) tries again rather than taking the cache for
+    /// gone.
+    pub(crate) async fn remove_both(&self) -> bool {
+        let netmap = remove_entry(&self.path()).await;
+        let chain = remove_entry(&self.tka_chain_path()).await;
+        netmap && chain
     }
 
     /// The cached netmap, decoded into a [`StateUpdate`] ready to publish on a cold start.
@@ -566,14 +575,18 @@ fn not_a_netmap(e: serde_json::Error) -> std::io::Error {
     )
 }
 
-/// Remove one cache entry, logging (never propagating) anything but its absence — the entry is being
-/// thrown away, so failing to throw it away is not something a caller can act on.
-async fn remove_entry(path: &Path) {
+/// Remove one cache entry, logging (never propagating) anything but its absence, and return whether
+/// the entry is gone: removed, or absent already.
+async fn remove_entry(path: &Path) -> bool {
     match tokio::fs::remove_file(path).await {
-        Ok(()) => tracing::debug!(path = %path.display(), "discarded netmap cache entry"),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(()) => {
+            tracing::debug!(path = %path.display(), "discarded netmap cache entry");
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
         Err(e) => {
-            tracing::warn!(error = %e, path = %path.display(), "discarding netmap cache entry")
+            tracing::warn!(error = %e, path = %path.display(), "discarding netmap cache entry");
+            false
         }
     }
 }

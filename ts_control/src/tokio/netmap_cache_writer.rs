@@ -98,7 +98,9 @@ struct WriterState {
     /// This node's home DERP region, `0` for none (Go `nodeBackend.homeDERP`).
     home_derp: u32,
     /// Whether a cache may be on disk. Starts `true`: an earlier process may have left one. Keeps a
-    /// node that does not cache from removing two absent files on every netmap.
+    /// node that does not cache from removing two absent files on every netmap. Cleared only once a
+    /// removal has run and found both files gone, so a removal that failed, or was cancelled before
+    /// it ran, is tried again by the next one.
     maybe_on_disk: bool,
     /// The number of the newest operation handed out.
     next_op: u64,
@@ -399,7 +401,15 @@ impl NetmapCacheWriter {
         *newest = number;
         match op {
             Op::Write(_, frame) => self.cache.store_netmap(&frame).await,
-            Op::Discard(_) => self.cache.discard().await,
+            Op::Discard(_) => {
+                if self.cache.remove_both().await {
+                    // Both files are gone, unless a write was decided since.
+                    let mut st = self.lock();
+                    if st.next_op == number {
+                        st.maybe_on_disk = false;
+                    }
+                }
+            }
         }
     }
 }
@@ -424,7 +434,6 @@ impl WriterState {
     }
 
     fn clear(&mut self) -> Option<Op> {
-        self.maybe_on_disk = false;
         self.next_op += 1;
         Some(Op::Discard(self.next_op))
     }
@@ -443,7 +452,6 @@ impl WriterState {
         if !self.maybe_on_disk {
             return None;
         }
-        self.maybe_on_disk = false;
         self.next_op += 1;
         Some(Op::Discard(self.next_op))
     }
@@ -943,6 +951,134 @@ mod tests {
             panic!("peers, got {:?}", loaded.peer_update);
         };
         assert_eq!(peers.len(), 2);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The stable ids of the peers cached at `cache`, empty when nothing is cached.
+    async fn cached_peer_ids(cache: &NetmapCache) -> Vec<String> {
+        match cache
+            .load_state_update()
+            .await
+            .and_then(|update| update.peer_update)
+        {
+            Some(PeerUpdate::Full(peers)) => peers.into_iter().map(|p| p.stable_id.0).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Make every removal of the cached netmap fail, as a directory that refuses writes would: the
+    /// file moves aside and a directory takes its place, which `remove_file` cannot remove, even
+    /// as root. [`allow_removal`] puts the file back.
+    fn refuse_removal(cache: &NetmapCache) {
+        let aside = cache.path().with_extension("aside");
+        std::fs::rename(cache.path(), &aside).expect("move the cached netmap aside");
+        std::fs::create_dir(cache.path()).expect("a directory in its place");
+        std::fs::write(cache.path().join("entry"), b"x").expect("not empty");
+    }
+
+    /// Undo [`refuse_removal`]: the cached netmap is back, as it was, and removable again.
+    fn allow_removal(cache: &NetmapCache) {
+        std::fs::remove_dir_all(cache.path()).expect("remove the directory");
+        std::fs::rename(cache.path().with_extension("aside"), cache.path())
+            .expect("put the cached netmap back");
+    }
+
+    /// A removal that fails leaves the cache on disk, and the writer tries again on the next
+    /// withdrawal. Before, the writer took the cache for gone once it had decided to remove it, so
+    /// no later withdrawal removed it, and a cold start replayed the netmap of a node that is no
+    /// longer granted the cache.
+    #[tokio::test]
+    async fn a_failed_removal_is_tried_again() {
+        let dir = scratch_dir("failed-removal");
+        let cache = NetmapCache::new(&dir);
+        let writer = NetmapCacheWriter::new(cache.clone());
+        install(&writer, &cache_test_netmap(GRANT, None)).await;
+        let withdraw = r#"{"Node": {"ID": 1, "StableID": "self-1", "CapMap": {}}}"#;
+
+        refuse_removal(&cache);
+        install(&writer, withdraw).await;
+        allow_removal(&cache);
+        assert!(
+            cache.load_state_update().await.is_some(),
+            "the removal failed"
+        );
+
+        install(&writer, withdraw).await;
+        assert!(
+            cache.load_state_update().await.is_none(),
+            "the next withdrawal left the cache on disk"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// [`NetmapCacheWriter::invalidate_peers`] before a new Tailnet-Lock authority is enforced may
+    /// fail to remove a cache written before the lock was on, which a cold start replays without a
+    /// lock check. The runtime's next report of the peers it keeps tries again. Before, the writer
+    /// took the cache for gone and the report removed nothing.
+    #[tokio::test]
+    async fn a_failed_invalidation_is_tried_again() {
+        let dir = scratch_dir("failed-invalidation");
+        let cache = NetmapCache::new(&dir);
+        let writer = NetmapCacheWriter::new(cache.clone());
+        let netmap = cache_test_netmap(GRANT, None).replacen(
+            '{',
+            r#"{"Peers": [{"ID": 2, "StableID": "unsigned", "User": 1}],"#,
+            1,
+        );
+        let ack = writer
+            .fold(netmap.as_bytes(), epoch())
+            .expect("an acknowledgement");
+        ack.installed_with_peers(BTreeSet::from([2])).await;
+        // A newer frame is on its way, so the report below cannot write the cache again.
+        let _pending = writer.fold(
+            br#"{"DNSConfig": {"Domains": ["example.ts.net"]}}"#,
+            epoch(),
+        );
+
+        refuse_removal(&cache);
+        writer.invalidate_peers().await;
+        allow_removal(&cache);
+        assert_eq!(cached_peer_ids(&cache).await, ["unsigned"], "it failed");
+
+        ack.installed_peers_changed(BTreeSet::new()).await;
+        assert!(
+            !cache.path().exists(),
+            "the cache written before the lock outlived the eviction"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A removal whose acknowledgement is dropped while it waits for the cache I/O never runs, and
+    /// the next withdrawal runs it. Before, the writer took the cache for gone as soon as it had
+    /// decided to remove it.
+    #[tokio::test]
+    async fn a_cancelled_removal_is_tried_again() {
+        let dir = scratch_dir("cancelled-removal");
+        let cache = NetmapCache::new(&dir);
+        let writer = NetmapCacheWriter::new(cache.clone());
+        install(&writer, &cache_test_netmap(GRANT, None)).await;
+        let withdraw = r#"{"Node": {"ID": 1, "StableID": "self-1", "CapMap": {}}}"#;
+
+        let io = writer.io.lock().await;
+        let ack = writer
+            .fold(withdraw.as_bytes(), epoch())
+            .expect("an acknowledgement");
+        {
+            let mut removal = std::pin::pin!(ack.installed());
+            let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+            assert!(
+                removal.as_mut().poll(&mut cx).is_pending(),
+                "the removal waits for the cache I/O"
+            );
+        }
+        drop(io);
+        assert!(cache.path().exists(), "the cancelled removal never ran");
+
+        install(&writer, withdraw).await;
+        assert!(
+            !cache.path().exists(),
+            "the next withdrawal left the cache on disk"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
