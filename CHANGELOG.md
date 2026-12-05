@@ -41,7 +41,7 @@ Record breaking or significant changes here. All dates are UTC.
 * **control:** advertise Hostinfo.RemoteConfig when the pref is on and a LocalAPI is installed (capver 142) ([0f6c57f](https://github.com/GeiserX/tailscale-rs/commit/0f6c57fe56e51793249c81db5ce9d686d11992b9))
 * **control:** carry the self node's StableTailnetID into Status (capver 148) ([f3712a8](https://github.com/GeiserX/tailscale-rs/commit/f3712a8c6f903fe21518a12e0fd9b6b6343c4efd))
 * **control:** honour 429/503 Retry-After on register, map and lite updates (capver 137, 147) ([a27d3b8](https://github.com/GeiserX/tailscale-rs/commit/a27d3b86a8a38957a2aff171e0b82ac8a988a0ab))
-* **control:** answer c2n /debug/netmap, /debug/health, /debug/rejects and /debug/tka/log as Go's tsnet does (capver 127, 128, 138, 146) ([4c4289e](https://github.com/GeiserX/tailscale-rs/commit/4c4289e2176065b653b05f4f0d7543baeddfebc9))
+* **control:** answer c2n /debug/netmap, /debug/health and /debug/rejects with Go tsnet's 400 unknown c2n path (capver 127, 128, 146) ([4c4289e](https://github.com/GeiserX/tailscale-rs/commit/4c4289e2176065b653b05f4f0d7543baeddfebc9))
 * meet capability versions 127 to 150 as Go's tsnet does, and write the netmap cache from the installed netmap ([#710](https://github.com/GeiserX/tailscale-rs/issues/710)) ([02b0e23](https://github.com/GeiserX/tailscale-rs/commit/02b0e23afe99247724256117ca1958107fd19d7f))
 * **tunnel:** hybrid post-quantum WireGuard handshake (ML-KEM-768), off by default ([#696](https://github.com/GeiserX/tailscale-rs/issues/696)) ([e54982a](https://github.com/GeiserX/tailscale-rs/commit/e54982a9abcce2fa9989a1c349a3ac2b3c1013cf))
 
