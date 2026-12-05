@@ -31,6 +31,60 @@ Record breaking or significant changes here. All dates are UTC.
 * **control:** zstd map-poll frames decode with zrip instead of ruzstd, 3.7-4.8x faster (1.3-2x with the `MapResponse` parse). The 64 MiB output bound, Go's 512 MiB window limit and checksum verification are unchanged.
 * **exit node:** forwarded TCP flows run without Nagle, the underlay UDP sockets ask for Go's 7 MiB buffers, netstack egress goes out in batches of up to 64 packets, and the netstack tracks 32 receive holes for uploads. Kernel receive batching, splice coalescing, targeted replay and Apple connected UDP sockets are opt-in experiments, off unless their variable is `1`.
 
+## [0.59.0](https://github.com/GeiserX/tailscale-rs/compare/v0.58.10...v0.59.0) (2026-12-05)
+
+
+### Features
+
+* **control:** a netmap aggregate that folds deltas, self and misc updates like Go's netmapcache (capver 135/149) ([88e2cb7](https://github.com/GeiserX/tailscale-rs/commit/88e2cb702a179f3e551621c9e061094cbc6a1300))
+* **control:** a netmap aggregate that folds deltas, self and misc updates like Go's netmapcache (capver 135/149) ([#704](https://github.com/GeiserX/tailscale-rs/issues/704)) ([1daadaa](https://github.com/GeiserX/tailscale-rs/commit/1daadaa810452a69168f68f9a7697dcca29e9916))
+* **control:** advertise Hostinfo.RemoteConfig when the pref is on and a LocalAPI is installed (capver 142) ([0f6c57f](https://github.com/GeiserX/tailscale-rs/commit/0f6c57fe56e51793249c81db5ce9d686d11992b9))
+* **control:** carry the self node's StableTailnetID into Status (capver 148) ([f3712a8](https://github.com/GeiserX/tailscale-rs/commit/f3712a8c6f903fe21518a12e0fd9b6b6343c4efd))
+* **control:** honour 429/503 Retry-After on register, map and lite updates (capver 137, 147) ([a27d3b8](https://github.com/GeiserX/tailscale-rs/commit/a27d3b86a8a38957a2aff171e0b82ac8a988a0ab))
+* **control:** answer c2n /debug/netmap, /debug/health and /debug/rejects with Go tsnet's 400 unknown c2n path (capver 127, 128, 146) ([4c4289e](https://github.com/GeiserX/tailscale-rs/commit/4c4289e2176065b653b05f4f0d7543baeddfebc9))
+* meet capability versions 127 to 150 as Go's tsnet does, and write the netmap cache from the installed netmap ([#710](https://github.com/GeiserX/tailscale-rs/issues/710)) ([02b0e23](https://github.com/GeiserX/tailscale-rs/commit/02b0e23afe99247724256117ca1958107fd19d7f))
+* **tunnel:** hybrid post-quantum WireGuard handshake (ML-KEM-768), off by default ([#696](https://github.com/GeiserX/tailscale-rs/issues/696)) ([e54982a](https://github.com/GeiserX/tailscale-rs/commit/e54982a9abcce2fa9989a1c349a3ac2b3c1013cf))
+
+
+### Bug Fixes
+
+* **control-serde:** apply every nonzero PeerChange Cap, as Go does ([bedab33](https://github.com/GeiserX/tailscale-rs/commit/bedab333f50058ebef29ed28c4d01885878f4382))
+* **control-serde:** decode the hwattest fields as Go's encoding/json does; omit a Go zero time; test app-connector state across reconnects; review 62 ([13713a7](https://github.com/GeiserX/tailscale-rs/commit/13713a766e0d360299cc16bf001c5bf3de798ed9))
+* **control-serde:** read a null DERPRegion as no change, as Go does (layer of [#700](https://github.com/GeiserX/tailscale-rs/issues/700)) ([65b7757](https://github.com/GeiserX/tailscale-rs/commit/65b775782132a74a73feb84f7ea68554d156ec05))
+* **control-serde:** read a null signature-array element as 0, as Go does; name every fallback-only timestamp form; review 62 round 2 ([69d99b9](https://github.com/GeiserX/tailscale-rs/commit/69d99b901a253b7b3797c31459d08362f1809e59))
+* **control-serde:** read an absent node Cap as 0, as Go does; transcribe capability versions 134-152 ([9d6320f](https://github.com/GeiserX/tailscale-rs/commit/9d6320fd73631d5758ce784eec62ca9fa9d794a9))
+* **control:** advertise Hostinfo.RemoteConfig only from a LocalAPI that supports remote management; stop a c2n answer waiting on the HTTP/2 lock; review 71 ([c34f8d5](https://github.com/GeiserX/tailscale-rs/commit/c34f8d52809a757138c780e2a61cf2856c262546))
+* **control:** cache the patches a full peer list carries, as the tracker installs them (layer of [#705](https://github.com/GeiserX/tailscale-rs/issues/705)) ([ca9caf2](https://github.com/GeiserX/tailscale-rs/commit/ca9caf2261a8e7074b617fcc8b8780a278a771e2))
+* **control:** end start-up rate-limit waits on shutdown; parse HTTP dates as Go does ([f808cc9](https://github.com/GeiserX/tailscale-rs/commit/f808cc932124aaf7e8fa8820d98f79463b4e8992))
+* **control:** end the aggregate's poll at an undecodable frame (layer of [#704](https://github.com/GeiserX/tailscale-rs/issues/704)) ([d8287de](https://github.com/GeiserX/tailscale-rs/commit/d8287de019695f4f0730ee2fb9a2a67b03fa59d2))
+* **control:** frame every c2n refusal as Go's http.Error does (layer of [#706](https://github.com/GeiserX/tailscale-rs/issues/706)) ([8e2ee29](https://github.com/GeiserX/tailscale-rs/commit/8e2ee29b98e1506e0e56ba43d330d6c5e3fef1e3))
+* **control:** keep a lite update's rate-limit wait across reconnects ([b735f5b](https://github.com/GeiserX/tailscale-rs/commit/b735f5b2e712b07ccf301a0445d531d17ab3aca6))
+* **control:** keep a peer's StableTailnetID as sent, as Go does (layer of [#702](https://github.com/GeiserX/tailscale-rs/issues/702)) ([0d097fc](https://github.com/GeiserX/tailscale-rs/commit/0d097fcd2730b0729be550ad68c7d252fd68c42d))
+* **control:** keep an empty PacketFilters from turning into a clear (layer of [#704](https://github.com/GeiserX/tailscale-rs/issues/704)) ([7ad8f82](https://github.com/GeiserX/tailscale-rs/commit/7ad8f8202ac97fb7c6a52ff03e178e72c115f898))
+* **control:** keep peer tailnet ids out of the map trace; NULL FFI out on panic ([97fa51c](https://github.com/GeiserX/tailscale-rs/commit/97fa51cfc240db532f6b9b3301e437358a05f98b))
+* **control:** keep the netmap aggregate crate-internal and end its session on a refused frame (layer of [#704](https://github.com/GeiserX/tailscale-rs/issues/704)) ([dab698a](https://github.com/GeiserX/tailscale-rs/commit/dab698af8a439901859eecd01c431b881063fa0b))
+* **control:** let a reauth end the wait before a map-poll reconnect (layer of [#701](https://github.com/GeiserX/tailscale-rs/issues/701)) ([ac93cc3](https://github.com/GeiserX/tailscale-rs/commit/ac93cc3753f8b4434bbb1eea2e7c7637924c29eb))
+* **control:** let a shutdown win over a rate-limit wait that ends with it (layer of [#701](https://github.com/GeiserX/tailscale-rs/issues/701)) ([aaed05f](https://github.com/GeiserX/tailscale-rs/commit/aaed05f1de13497fff667ae903024809cbbce9fd))
+* **control:** netmap aggregate review fixes; decode null DERP regions and a null Domain as Go does ([5842528](https://github.com/GeiserX/tailscale-rs/commit/58425285e29503f1ec788754d73cd0cb6ee5c173))
+* **control:** refresh a peer's service VIPs when a patch replaces its CapMap (layer of [#704](https://github.com/GeiserX/tailscale-rs/issues/704)) ([b343b0f](https://github.com/GeiserX/tailscale-rs/commit/b343b0f4f4aa99e0001d6b9f5c66019a979362cf))
+* **control:** refuse a resumed poll after an undecodable frame (layer of [#704](https://github.com/GeiserX/tailscale-rs/issues/704)) ([cd2c2c3](https://github.com/GeiserX/tailscale-rs/commit/cd2c2c3d4488a38798b94f60d6f1de51bd0d3f2b))
+* **control:** refuse to cache a self-node object the log-upload-auth strip cannot read ([f771f5b](https://github.com/GeiserX/tailscale-rs/commit/f771f5ba1f2f128aaf189179e803c27528a78821))
+* **control:** remove the older netmap cache while a newer frame is installed (layer of [#705](https://github.com/GeiserX/tailscale-rs/issues/705)) ([5c23ec0](https://github.com/GeiserX/tailscale-rs/commit/5c23ec05d1c04496a3dfd8853bc8561091bfce8c))
+* **control:** retry a netmap-cache removal that failed or never ran (layer of [#705](https://github.com/GeiserX/tailscale-rs/issues/705)) ([7d75a51](https://github.com/GeiserX/tailscale-rs/commit/7d75a51f38239703adbaf785f11d2938a72e3c14))
+* **control:** stop rewriting the netmap cache on load (layer of [#703](https://github.com/GeiserX/tailscale-rs/issues/703)) ([46881e7](https://github.com/GeiserX/tailscale-rs/commit/46881e7c1e7836ea484a90f35f6ce181d5b3436e))
+* **control:** strip log-upload-auth in the netmap cache's write path; keep decode errors from quoting it ([a1e5606](https://github.com/GeiserX/tailscale-rs/commit/a1e5606fd8d599faf26f2d55fe4e1a008719b7ce))
+* **control:** strip the log-upload-auth bearer token from the self node before anything sees it (capver 151) ([134b7b9](https://github.com/GeiserX/tailscale-rs/commit/134b7b96c15815d500c453e4356421e7a42669b6))
+* **runtime:** acknowledge netmap-cache installs from the peer tracker; review 66 fixes ([1c257a1](https://github.com/GeiserX/tailscale-rs/commit/1c257a1c660bb60a99179a397514f33207c7e87c))
+* **runtime:** drop the netmap cache when an update is missed (layer of [#705](https://github.com/GeiserX/tailscale-rs/issues/705)) ([72c3e3a](https://github.com/GeiserX/tailscale-rs/commit/72c3e3a82683625847431c9002faa5bf58c66c41))
+* **runtime:** hold netmap-cache writes after a refused frame until a poll opens a session; review 67 ([60e7ba5](https://github.com/GeiserX/tailscale-rs/commit/60e7ba56cf69641aaa170cd979971c68809372d8))
+* **runtime:** netmap cache drops an older cache on eviction; keep held home-DERP changes in order; review 62 round 2 ([ae4863e](https://github.com/GeiserX/tailscale-rs/commit/ae4863e60a9d7139c2c491c21721aff05140f3d3))
+* **runtime:** netmap cache follows lock-authority evictions; hold early home-DERP changes; review 62 fixes ([073b43f](https://github.com/GeiserX/tailscale-rs/commit/073b43f4723f7852adea6cec5a083adc22335d1d))
+* **runtime:** netmap cache removed before a lock authority is enforced; home-DERP check as Go's; review 62 round 3 ([e33c01a](https://github.com/GeiserX/tailscale-rs/commit/e33c01a1a352a64706edfaebede2e821893ca868))
+* **runtime:** persist the netmap cache from the installed aggregate, not the last full frame (capver 135/149) ([b99eda4](https://github.com/GeiserX/tailscale-rs/commit/b99eda4ee6783a66df97b0c3bced05781c48c9c3))
+* **runtime:** publish a Tailnet-Lock eviction before rewriting the netmap cache (layer of [#705](https://github.com/GeiserX/tailscale-rs/issues/705)) ([97d2b4c](https://github.com/GeiserX/tailscale-rs/commit/97d2b4cf3097fcf61f2b18799276c382aa3cf354))
+* **runtime:** withhold cached peers that predate the lock on a cold start (layer of [#705](https://github.com/GeiserX/tailscale-rs/issues/705)) ([e36521e](https://github.com/GeiserX/tailscale-rs/commit/e36521e36ebef4cfc4a1735bb0a48fa9bfd165b8))
+* **tunnel:** drop sub-32-byte datagrams silently like wireguard-go; relay supersede test (capver 129, 141) ([1928dc2](https://github.com/GeiserX/tailscale-rs/commit/1928dc297cfcaa7089d959da165dda2f3085c8c4))
+
 ## [0.58.10](https://github.com/GeiserX/tailscale-rs/compare/v0.58.9...v0.58.10) (2026-11-24)
 
 
