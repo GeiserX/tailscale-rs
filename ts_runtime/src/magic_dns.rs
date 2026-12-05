@@ -4721,8 +4721,17 @@ mod tests {
             .insert("corp.example".to_string(), vec![udp("192.0.2.54:53")]);
         base.self_node = Some(test_node());
 
+        // A negative answer's SOA SERIAL is the time of the reply (`soa_serial`), so two replies
+        // a second apart differ there alone. It is zeroed before the replies are compared.
         let summary = |view: &DnsView, buf: &[u8]| match decide(view, buf) {
-            Some(Decision::Reply(reply)) => (Some(reply), vec![], false),
+            Some(Decision::Reply(mut reply)) => {
+                if parse_header(&reply).2 == 0 && parse_soa(&reply).is_some() {
+                    // The SOA is the last record, and SERIAL is 20 bytes from its end.
+                    let serial = reply.len() - 20;
+                    reply[serial..serial + 4].fill(0);
+                }
+                (Some(reply), vec![], false)
+            }
             Some(Decision::Forward {
                 upstreams,
                 recursive,
