@@ -637,10 +637,10 @@ fn classify_service_ip(pkt: &[u8]) -> ServiceIpPacket<'_> {
     let Ok(sliced) = etherparse::SlicedPacket::from_ip(pkt) else {
         return ServiceIpPacket::Absorbed { reset: None };
     };
-    // The UDP length must cover the whole datagram. Over IPv6 that is the whole payload: Go
-    // checksums everything after the fixed header with that length in the pseudo-header
-    // (`gro.RXChecksumOffload`), while etherparse would cut the slice to the UDP length and check
-    // only that prefix. Over IPv4 a UDP length of zero, valid only in an IPv6 jumbogram, is
+    // The UDP length must cover the whole datagram. Over IPv6 that is the whole payload, a rule
+    // of Rust's own: Go checksums everything after the fixed header with that length in the
+    // pseudo-header (`gro.RXChecksumOffload`), which catches most mismatches but checks no length,
+    // while etherparse would cut the slice to the UDP length and check only that prefix. Over IPv4 a UDP length of zero, valid only in an IPv6 jumbogram, is
     // absorbed: etherparse falls back to the slice's length for it. Go's netstack drops a UDP
     // length under 8 (gVisor `header/parse.UDP`).
     if let Some(etherparse::TransportSlice::Udp(udp)) = &sliced.transport {
@@ -703,11 +703,12 @@ const IPV6_FIXED_HEADER_LEN: usize = 40;
 ///   leading Hop-by-Hop header before TCP, so a valid TCP/53 segment behind any other would be
 ///   dropped there. A host stub resolver does not send extension headers to a local DNS service.
 ///   Go's netstack (gVisor) parses them, so this is a narrower service than Go's.
-/// - **An exact payload length.** Go checksums the transport over the whole rest of the buffer,
-///   with that length in the pseudo-header (`gro.RXChecksumOffload`), so bytes beyond the declared
-///   payload fail there. That includes a payload length of zero with transport bytes behind it,
-///   which etherparse would otherwise read as a jumbogram (RFC 2675) running to the end of the
-///   buffer.
+/// - **An exact payload length.** Rust's own rule, stricter than Go's. Go checks no length here:
+///   `gro.RXChecksumOffload` checksums the transport over the whole rest of the buffer with that
+///   length in the pseudo-header, which drops the mismatched packets of the tests here but can
+///   pass extra bytes that leave the sum unchanged. Requiring the length outright also turns away
+///   a payload length of zero with transport bytes behind it, which etherparse would otherwise
+///   read as a jumbogram (RFC 2675) running to the end of the buffer.
 fn ipv6_plain_tcp_or_udp(pkt: &[u8]) -> bool {
     const TCP: u8 = 6;
     const UDP: u8 = 17;
@@ -722,9 +723,9 @@ fn ipv6_plain_tcp_or_udp(pkt: &[u8]) -> bool {
 /// answered with a RST built from it, so nothing else would check either. (TCP/53 goes to the
 /// service netstack, whose smoltcp interface checks it too; one rule for the whole family is
 /// simpler.) Go validates both before its netstack sees the packet
-/// (`wgengine/netstack/gro.RXChecksumOffload`) and drops a failure without an answer. Over IPv6 the
-/// UDP checksum is mandatory (RFC 8200 §8.1), so a zero one fails too. The IPv4 path keeps its
-/// behaviour from before this PR (no check).
+/// (`wgengine/netstack/gro.RXChecksumOffload`) and drops a failure without an answer. Rust also
+/// refuses a zero IPv6 UDP checksum field, which RFC 8200 §8.1 forbids; Go's check does not single
+/// it out. The IPv4 path keeps its behaviour from before this PR (no check).
 fn ipv6_transport_checksum_ok(
     src: IpAddr,
     dst: IpAddr,
@@ -4010,10 +4011,13 @@ mod tests {
     /// Go `net/dns/manager_tcp_test.go:TestDNSOverTCP`, over the IPv6 service IP: two
     /// length-prefixed `A` queries written back to back on one connection to
     /// `[fd7a:115c:a1e0::53]:53` are both answered on it, each with its name's address. Driven
-    /// through the production service netstack exactly as the TUN drives it.
+    /// through the UP pump's admission (`plan_intercept`) and the production service netstack
+    /// exactly as the TUN drives them.
     #[tokio::test]
     async fn dns_over_tcp_on_the_ipv6_service_ip() {
         use netstack::{CreateSocket, HasChannel, netcore::NetstackControl};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let client: SocketAddr = "[fd7a:115c:a1e0::1]:44321".parse().unwrap();
@@ -4038,6 +4042,14 @@ mod tests {
             true,
         );
         let (_view_tx, view_rx) = watch::channel(Arc::new(view));
+        // The bridge below stands in for the UP pump: each IPv6 segment the client sends goes
+        // through `plan_intercept` first, as the pump's admission does, so a classifier that
+        // turned away ordinary segments (a SYN carrying MSS or window-scale options, a segment
+        // with data) fails here. Records that both kinds were seen.
+        let pump_view = view_rx.clone();
+        let saw_syn_with_options = Arc::new(AtomicBool::new(false));
+        let saw_data = Arc::new(AtomicBool::new(false));
+        let (pump_syn, pump_data) = (saw_syn_with_options.clone(), saw_data.clone());
 
         let (unused_stack, _unused_pipe) = netstack::piped(netstack::netcore::Config::default());
         let forward_channel = unused_stack.command_channel();
@@ -4063,6 +4075,25 @@ mod tests {
         });
         joinset.spawn(async move {
             while let Some(pkt) = client_pipe.rx.recv_async().await {
+                if pkt.first().map(|b| b >> 4) == Some(6) {
+                    let parsed = etherparse::SlicedPacket::from_ip(&pkt).expect("an IPv6 packet");
+                    let Some(etherparse::TransportSlice::Tcp(tcp)) = parsed.transport else {
+                        panic!("the client sends only TCP");
+                    };
+                    if tcp.syn() && tcp.data_offset() > 5 {
+                        pump_syn.store(true, Ordering::Relaxed);
+                    }
+                    if !tcp.payload().is_empty() {
+                        pump_data.store(true, Ordering::Relaxed);
+                    }
+                    assert!(
+                        matches!(
+                            plan_intercept(&pump_view.borrow(), &pkt),
+                            Intercept::DnsStream
+                        ),
+                        "the UP pump admits every client segment to [fd7a:115c:a1e0::53]:53"
+                    );
+                }
                 service_tx.send_async(&pkt).await;
             }
         });
@@ -4133,6 +4164,15 @@ mod tests {
             );
             assert_eq!(answer[rr + 10..rr + 14], addr, "{host}: its address");
         }
+
+        assert!(
+            saw_syn_with_options.load(Ordering::Relaxed),
+            "admission saw a SYN carrying TCP options"
+        );
+        assert!(
+            saw_data.load(Ordering::Relaxed),
+            "admission saw a segment carrying data"
+        );
 
         // With IPv6 on the service stack still serves quad-100.
         let v4_client = SocketAddr::from((Ipv4Addr::new(100, 64, 0, 1), 44323));
@@ -4440,10 +4480,12 @@ mod tests {
 
     /// Go validates the TCP and UDP checksum of every packet before its netstack sees it
     /// (`gro.RXChecksumOffload`; `Test_RXChecksumOffload`'s bad-checksum rows) and drops a failure
-    /// unanswered. Here that holds for the IPv6 service IP: a UDP/53 query with a wrong or zero
-    /// checksum gets no reply and no forward, a TCP/53 segment with a wrong checksum is not
-    /// injected into the service netstack, and one to an unserved port gets no RST. The IPv4 path is unchanged by this PR: a quad-100 UDP query with
-    /// no checksum (legal over IPv4) is still answered.
+    /// unanswered. Here that holds for the IPv6 service IP: a UDP/53 query with a wrong checksum
+    /// (or a zero checksum field, which Rust refuses outright over IPv6 and Go does not single
+    /// out) gets no reply and no forward, a TCP/53 segment with a wrong checksum is not injected
+    /// into the service netstack, and one to an unserved port gets no RST. The IPv4 path is
+    /// unchanged by this PR: a quad-100 UDP query with no checksum (legal over IPv4) is still
+    /// answered.
     #[tokio::test]
     async fn ipv6_service_ip_packets_with_a_bad_checksum_are_absorbed_unanswered() {
         use super::{ServiceIpPacket, classify_service_ip};
@@ -4518,12 +4560,12 @@ mod tests {
     /// valid csum` and `tcp6 with ext header invalid csum`, on the IPv6 service IP: Go's segment
     /// (ACK|PSH, seq 1, ack 1, window 3000, 100 bytes of data) behind an 8-byte destination-options
     /// header, sent to TCP/53. The invalid row matches Go: byte 16 of the TCP header inverted, the
-    /// segment is absorbed with no injection and no RST (Go's `wantPB = false`). The valid row does
-    /// not: Go hands it to gVisor, which parses the extension header, while here any extension
-    /// header to the IPv6 service IP is absorbed silently too ([`super::ipv6_plain_tcp_or_udp`]),
-    /// because the private service netstack (smoltcp 0.14) drops a TCP segment behind a
-    /// destination-options header. The same segment without the extension header is injected,
-    /// so the extension header alone decides it. On an unserved port neither gets a RST. Go's four
+    /// segment is absorbed with no injection and no RST (Go's `wantPB = false`). The valid row is
+    /// not ported. It shows only that Go admits the packet to gVisor, which parses the extension
+    /// header; it runs no TCP/53 exchange. Here any extension header to the IPv6 service IP is
+    /// absorbed silently ([`super::ipv6_plain_tcp_or_udp`]), because the private service netstack
+    /// (smoltcp 0.14) drops a TCP segment behind a destination-options header. The same segment
+    /// without the extension header is injected, so the extension header alone decides it. On an unserved port neither gets a RST. Go's four
     /// IPv4 rows are out of scope: this PR leaves the IPv4 checksum policy and fragment handling as
     /// they were.
     #[tokio::test]
@@ -4692,8 +4734,10 @@ mod tests {
     /// The IPv6 payload length must name exactly the bytes after the fixed header, and the UDP
     /// length must be all of them. Go checksums the whole rest of the buffer with that length in
     /// the pseudo-header (`gro.RXChecksumOffload`), so it drops both cases below, while etherparse
-    /// would cut each to its declared length and check only that. Each is absorbed unanswered,
-    /// with the UDP header and checksum left as they were for the query itself.
+    /// would cut each to its declared length and check only that. Rust requires the exact lengths
+    /// outright, which is stricter than Go: Go's sum can pass extra bytes that leave it unchanged.
+    /// Each is absorbed unanswered, with the UDP header and checksum left as they were for the
+    /// query itself.
     #[tokio::test]
     async fn ipv6_service_ip_length_mismatches_are_absorbed_unanswered() {
         use super::{ServiceIpPacket, classify_service_ip};
