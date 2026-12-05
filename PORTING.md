@@ -1900,10 +1900,11 @@ revision does not re-derive them.
   capability version Tailscale `v1.88.0` declares, so it pairs with a real release for the
   `IPNVersion` in `ts_control::hostinfo`. **The declaration is what gates row 142.** A capability
   version is a contiguous claim, not a set: to declare 142 a node must implement everything from 126
-  up, so the c2n LocalAPI proxy now sits behind 126 (130 is met: `MapRequest`'s
-  `HardwareAttestationKey`, `…KeySignature` and `…KeySignatureTimestamp` are written as Go's
-  `encoding/json` writes them, `ts_control_serde::HardwareAttestationPublic`, and this client, which
-  has no hardware key, sends none of them). Control will not
+  up, so the c2n LocalAPI proxy now sits behind 126 (130 is met because this client,
+  which has no hardware key, sends none of `MapRequest`'s `HardwareAttestationKey`,
+  `…KeySignature` and `…KeySignatureTimestamp`, as a Go client without one sends none; it was met
+  before too, since the fields were never set. Their encoder was also corrected, so that a future
+  sender writes them as Go's `encoding/json` does: `ts_control_serde::HardwareAttestationPublic`). Control will not
   send `/remoteapi/localapi/*` to a node declaring 125, so that handler is correct, tested and
   dormant, and will stay dormant until that whole run is closed. (129 — a sleep/wake deadlock fix in
   Go's own peer-relay code — is a bug fix in an implementation this tree does not share, so it costs
