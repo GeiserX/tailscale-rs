@@ -1760,8 +1760,15 @@ pub(crate) async fn enforce_tka_authority(
 /// * its head must equal the head the **cached frame** recorded (`MapResponse.TKAInfo.Head`) — see
 ///   [`vouch_cached_peers`]. Go does not need that check because it has no second file to reconcile,
 ///   only the chonk.
+///
+/// A netmap cached while the lock was off is replayed whole **only when no chain is on disk**. The
+/// lock-off paths remove the chain, so a chain beside a lock-off netmap means the lock came on after
+/// that netmap was written and its removal failed or never ran. Then the cached peers were never
+/// judged by the lock, and they are withheld until control's first netmap.
 pub(crate) async fn load_cached_netmap(cache: &ts_control::NetmapCache) -> Option<StateUpdate> {
-    let authority = match cache.load_tka_chain().await {
+    let chain = cache.load_tka_chain().await;
+    let chain_on_disk = chain.is_some();
+    let authority = match chain {
         None => None,
         Some(blob) => match crate::tka_sync::authority_from_encoded_chain(&blob) {
             Ok(authority) => Some(authority),
@@ -1776,9 +1783,27 @@ pub(crate) async fn load_cached_netmap(cache: &ts_control::NetmapCache) -> Optio
         },
     };
 
-    cache
+    let mut update = cache
         .load_state_update_vouched(|tka, peers| vouch_cached_peers(authority.as_ref(), tka, peers))
-        .await
+        .await?;
+
+    if peers_predate_the_lock(chain_on_disk, update.tka.as_ref()) {
+        tracing::warn!(
+            "a tailnet-lock chain is on disk beside a netmap cached with the lock off; withholding \
+             its peers until control's first netmap"
+        );
+        update.peer_update = None;
+        update.peer_patches.clear();
+    }
+
+    Some(update)
+}
+
+/// Whether the cached peers were written before the lock came on: a chain is on disk, but the
+/// cached frame says the lock is off. The lock-off paths remove the chain, so this pair means a
+/// removal of the older netmap failed or never ran, and no lock has judged its peers.
+fn peers_predate_the_lock(chain_on_disk: bool, cached_lock: Option<&TkaStatus>) -> bool {
+    chain_on_disk && !cached_lock.is_some_and(TkaStatus::is_enabled)
 }
 
 /// The peers of a netmap cached under an **active** Tailnet Lock that may be replayed on this cold
@@ -3779,6 +3804,54 @@ mod cached_replay_tests {
         );
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A netmap cached with the lock **off** next to a persisted chain was written before the lock
+    /// came on, and the removal that should have followed failed. Its peers were never judged by the
+    /// lock, so none of them replays; the rest of the netmap still does.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_lock_off_netmap_beside_a_persisted_chain_replays_no_peer() {
+        let signer = SigningKey::from_bytes(&[42u8; 32]);
+        let (store, oldest, _authority) = locked_tailnet(&signer);
+
+        let dir = cache_dir_with("lock-off-with-chain", "", UNSIGNED_CACHED_PEER);
+        let cache = ts_control::NetmapCache::new(&dir);
+        cache
+            .store_tka_chain(&crate::tka_sync::encode_chain(&store, oldest).expect("encode"))
+            .await;
+
+        let replayed = super::load_cached_netmap(&cache)
+            .await
+            .expect("the cached netmap replays");
+        assert!(
+            replayed.peer_update.is_none(),
+            "a peer cached before the lock came on must not be dialed: {:?}",
+            replayed.peer_update
+        );
+        assert!(replayed.peer_patches.is_empty());
+        assert!(replayed.node.is_some());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Only a lock-off frame beside a chain predates the lock. A locked frame beside its chain is
+    /// judged by [`vouch_cached_peers`] instead, and a lock-off frame with no chain replays whole.
+    #[test]
+    fn only_a_lock_off_frame_beside_a_chain_predates_the_lock() {
+        let on = TkaStatus {
+            head: "head".into(),
+            disabled: false,
+        };
+        let off = TkaStatus {
+            head: "head".into(),
+            disabled: true,
+        };
+        assert!(super::peers_predate_the_lock(true, None));
+        assert!(super::peers_predate_the_lock(true, Some(&off)));
+        assert!(!super::peers_predate_the_lock(true, Some(&on)));
+        assert!(!super::peers_predate_the_lock(false, None));
+        assert!(!super::peers_predate_the_lock(false, Some(&off)));
     }
 
     /// A chain that does not verify is no authority at all, so the cached peers are withheld — the
