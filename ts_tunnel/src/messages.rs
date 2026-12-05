@@ -458,6 +458,34 @@ mod tests {
         }
     }
 
+    /// Port of tailscale v1.106.0 magicsock `Test_packetLooksLike` subtest
+    /// `retry-fixtures-packet-is-retry`, with the same fixtures: a zeroed 46-byte buffer (Geneve
+    /// header + disco magic + key length) that starts with the type word, and byte 3 `|= 0x80`.
+    /// Go asserts only that the two retry fixtures are retries. `device.PacketIsRetry` reads only
+    /// the type word, so this test also checks the fixtures without the bit, the bare type word
+    /// and a second bit in byte 3. The magicsock classification of these fixtures
+    /// (`packetLooksLikeWireGuard`) lands with DERP mirroring.
+    #[test]
+    fn retry_bit_on_bare_type_word_fixtures_matches_go() {
+        const FIXTURE_LEN: usize = 8 + 6 + 32;
+        for ty in [1u32, 2] {
+            let mut pkt = [0u8; FIXTURE_LEN];
+            pkt[..4].copy_from_slice(&ty.to_le_bytes());
+            assert!(!is_retry(&pkt), "type {ty} without the retry bit");
+            pkt[3] |= 0x80;
+            assert!(is_retry(&pkt), "type {ty} with the retry bit");
+            // Go reads only the four-byte type word.
+            assert!(is_retry(&pkt[..4]), "type {ty}: the type word alone");
+            assert_eq!(type_word(&pkt), 0x8000_0000 | ty);
+            // Only bit 31 counts, not the whole last byte.
+            pkt[3] |= 0x01;
+            assert!(
+                is_retry(&pkt[..4]),
+                "type {ty}: the retry bit beside another bit"
+            );
+        }
+    }
+
     /// A hybrid message parses only if its little-endian type word, with the retry bit masked,
     /// is exactly the message type (wireguard-go `parseTypeField`). Every other bit of the three
     /// reserved bytes drops it. Classic messages keep their historical leniency.
