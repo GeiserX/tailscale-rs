@@ -731,7 +731,8 @@ impl Node {
         "force-register-magicdns-ipv4-only";
 
     /// Report whether control has asked this node to register only `100.100.100.100` with the host
-    /// resolver, not the IPv6 service IP as well.
+    /// resolver, not the IPv6 service IP as well. Go honours it only when the node is not IPv6-only
+    /// and `TS_DEBUG_MAGIC_DNS_DUAL_STACK` is off (`net/dns/config.go`, `Config.serviceIPs`).
     ///
     /// Since capability version 133 a Go client registers both MagicDNS service IPs with the OS by
     /// default; this attribute is control's rollback to the IPv4-only registration
@@ -2583,19 +2584,17 @@ pub(crate) mod tests {
     }
 
     /// Go `nodecap.ForceRegisterMagicDNSIPv4Only` is the literal
-    /// `force-register-magicdns-ipv4-only`; absent, Go registers both service IPs.
+    /// `force-register-magicdns-ipv4-only`, and Go's knob is set by the key's presence. This checks
+    /// only that decode; nothing in this tree acts on the attribute (PORTING row 133).
     #[test]
     fn force_register_magic_dns_ipv4_only_reads_the_node_attribute() {
         let mut n = node("self", Some("ts.net"));
-        assert!(
-            !n.force_register_magic_dns_ipv4_only(),
-            "no attribute: Go registers both service IPs (the 133 default)"
-        );
+        assert!(!n.force_register_magic_dns_ipv4_only(), "key absent: false");
         n.cap_map
             .insert("force-register-magicdns-ipv4-only".to_string(), vec![]);
         assert!(
             n.force_register_magic_dns_ipv4_only(),
-            "the attribute: Go registers IPv4 only"
+            "key present (no values): true"
         );
     }
 
