@@ -16,6 +16,7 @@ use crate::{
         map_stream::{MapStreamError, StateUpdate, map_stream_with_watchdog, send_map_request},
         map_watchdog::{MapPollWatchdog, PollPhase},
         netmap_cache::NetmapCache,
+        netmap_cache_writer::NetmapCacheWriter,
         ping::handle_ping,
     },
 };
@@ -174,6 +175,7 @@ pub struct AsyncControlClient {
     state_tx: broadcast::Sender<Arc<StateUpdate>>,
     command_tx: mpsc::Sender<Command>,
     connected_rx: watch::Receiver<bool>,
+    netmap_cache: Option<NetmapCacheWriter>,
     _tasks: JoinSet<()>,
 }
 
@@ -262,6 +264,12 @@ impl AsyncControlClient {
         let (state_tx, state_rx) = broadcast::channel(32);
         let (command_tx, command_rx) = mpsc::channel(32);
         let (connected_tx, connected_rx) = watch::channel(false);
+        // One writer for the life of the client, across map polls: a resumed map session continues
+        // the netmap it holds. `None` when the embedder configured no cache directory.
+        let netmap_cache = config
+            .netmap_cache_dir
+            .as_ref()
+            .map(|dir| NetmapCacheWriter::new(NetmapCache::new(dir)));
 
         tasks.spawn({
             let state_tx = state_tx.clone();
@@ -269,6 +277,7 @@ impl AsyncControlClient {
             let node_keys = node_keys.clone();
             let auth_key = auth_key.map(ToOwned::to_owned);
             let config = config.clone();
+            let netmap_cache = netmap_cache.clone();
 
             async move {
                 run(
@@ -280,6 +289,7 @@ impl AsyncControlClient {
                     config,
                     auth_url_tx,
                     connected_tx,
+                    netmap_cache,
                 )
                 .await
             }
@@ -291,6 +301,7 @@ impl AsyncControlClient {
                 state_tx,
                 command_tx,
                 connected_rx,
+                netmap_cache,
                 _tasks: tasks,
             },
             netmap_stream(state_rx),
@@ -417,6 +428,13 @@ impl AsyncControlClient {
     /// Get a stream of all netmap updates.
     pub fn netmap_stream(&self) -> impl Stream<Item = Arc<StateUpdate>> + Send + Sync + use<> {
         netmap_stream(self.state_tx.subscribe())
+    }
+
+    /// The netmap cache writer, when the embedder configured
+    /// [`Config::netmap_cache_dir`](crate::Config::netmap_cache_dir): the runtime tells it about
+    /// home DERP changes and a home region restored from the cache.
+    pub fn netmap_cache(&self) -> Option<&NetmapCacheWriter> {
+        self.netmap_cache.as_ref()
     }
 }
 
@@ -682,6 +700,7 @@ pub async fn run(
     config: crate::Config,
     auth_url_tx: watch::Sender<Option<Url>>,
     connected_tx: watch::Sender<bool>,
+    netmap_cache: Option<NetmapCacheWriter>,
 ) {
     let mut dialer = ControlDialer::default();
     let mut session = MapSession::default();
@@ -727,6 +746,7 @@ pub async fn run(
                 &mut register_succeeded,
                 &auth_url_tx,
                 &watchdog,
+                netmap_cache.as_ref(),
             ))
             .await;
 
@@ -871,6 +891,7 @@ async fn run_once(
     register_succeeded: &mut bool,
     auth_url_tx: &watch::Sender<Option<Url>>,
     watchdog: &MapPollWatchdog,
+    netmap_cache: Option<&NetmapCacheWriter>,
 ) -> Result<(), Error> {
     watchdog.set_phase(PollPhase::Connect);
     let h2_client = control_dialer
@@ -897,6 +918,7 @@ async fn run_once(
         register_succeeded,
         auth_url_tx,
         watchdog,
+        netmap_cache,
     )
     .await
 }
@@ -920,6 +942,7 @@ async fn poll_connection(
     register_succeeded: &mut bool,
     auth_url_tx: &watch::Sender<Option<Url>>,
     watchdog: &MapPollWatchdog,
+    netmap_cache: Option<&NetmapCacheWriter>,
 ) -> Result<(), Error> {
     // Re-register on every reconnect. On a mid-session re-auth (key expiry/revoke) control answers
     // `MachineNotAuthorized(Some(url))`: surface that URL to the embedder (→ "needs login") via
@@ -969,12 +992,18 @@ async fn poll_connection(
     watchdog.set_phase(PollPhase::MapResponseHeaders);
     let reader = send_map_request(request, &map_url, h2_client).await?;
 
-    // The netmap cache is maintained from inside the stream, on the raw frame bytes, because that
+    // The netmap cache folds each frame from inside the stream, on the raw frame bytes, because that
     // is the only place they still exist — a `StateUpdate` is the decoded netmap, not the wire
-    // message. `None` when the embedder configured no cache directory, which makes the stream
-    // byte-for-byte the pre-cache one.
-    let cache = config.netmap_cache_dir.as_ref().map(NetmapCache::new);
-    let mut stream = core::pin::pin!(map_stream_with_watchdog(reader, cache, watchdog));
+    // message. The poll's first frame starts the cache's netmap afresh unless control resumed the
+    // session this request asked for. `None` when the embedder configured no cache directory.
+    if let Some(cache) = netmap_cache {
+        cache.begin_stream(&session.handle);
+    }
+    let mut stream = core::pin::pin!(map_stream_with_watchdog(
+        reader,
+        netmap_cache.cloned(),
+        watchdog
+    ));
     tracing::info!("netmap stream started");
 
     // Publish this node's Hostinfo: control ignores it on the streaming request above, so without
@@ -1312,6 +1341,8 @@ fn with_hostinfo<'a>(
         // and auto-update-apply advertise (Go `Prefs.AutoUpdate.Apply` -> `Hostinfo.AllowsUpdate`).
         .app_connector(config.advertise_app_connector)
         .allows_update(config.auto_update_apply == Some(true))
+        // Go `hi.RemoteConfig`: the pref and a registered `/remoteapi/localapi/*` handler.
+        .remote_config(config.advertises_remote_config())
 }
 
 #[cfg(test)]
@@ -1345,6 +1376,7 @@ mod tests {
             online_change: Default::default(),
             peer_seen_change: Default::default(),
             control_time: None,
+            netmap_cache: None,
         }
     }
 
@@ -2166,6 +2198,8 @@ mod tests {
             wire_ingress: true,
             advertise_app_connector: true,
             auto_update_apply: Some(true),
+            remote_config: true,
+            local_api: Some(Arc::new(NoLocalApiCalls)),
             ..Default::default()
         };
         let client_name = config.format_client_name();
@@ -2195,6 +2229,25 @@ mod tests {
         assert!(hi.wire_ingress);
         assert_eq!(hi.app_connector, Some(true));
         assert!(hi.allows_update);
+        assert!(hi.remote_config);
+    }
+
+    /// A LocalAPI for a config whose Hostinfo is built but whose c2n proxy is never called.
+    struct NoLocalApiCalls;
+
+    impl crate::LocalApi for NoLocalApiCalls {
+        fn serve<'a>(
+            &'a self,
+            _method: &'a str,
+            _target: &'a str,
+            _body: &'a str,
+        ) -> core::pin::Pin<Box<dyn core::future::Future<Output = String> + Send + 'a>> {
+            unreachable!("only the Hostinfo is built")
+        }
+
+        fn supports_remote_config(&self) -> bool {
+            true
+        }
     }
 
     fn region(n: u32) -> ts_derp::RegionId {
@@ -2243,6 +2296,7 @@ mod tests {
             base_url: "https://control.example/".parse().unwrap(),
             state_tx,
             command_tx,
+            netmap_cache: None,
             _tasks: JoinSet::new(),
         };
 
@@ -2342,6 +2396,7 @@ mod tests {
             &mut register_succeeded,
             &auth_url_tx,
             &watchdog,
+            None,
         );
         // Every request, in order: the register, the streaming map request, then the non-streaming
         // map requests (the post-connect Hostinfo update and one per side command). Each is sent
@@ -2524,6 +2579,7 @@ mod tests {
             &mut register_succeeded,
             &auth_url_tx,
             &watchdog,
+            None,
         )
         .await;
         assert!(register_succeeded);
@@ -2611,6 +2667,7 @@ mod tests {
                 &mut register_succeeded,
                 &auth_url_tx,
                 &watchdog,
+                None,
             );
             let script = async {
                 let mut next_update = async || loop {
@@ -2716,6 +2773,7 @@ mod tests {
             &mut register_succeeded,
             &auth_url_tx,
             &watchdog,
+            None,
         ));
         let command = async {
             tokio::time::sleep(core::time::Duration::from_secs(10)).await;
@@ -2767,6 +2825,7 @@ mod tests {
             &mut register_succeeded,
             &auth_url_tx,
             &watchdog,
+            None,
         ));
         let post_connect = async {
             tokio::time::sleep(core::time::Duration::from_secs(60)).await;
@@ -2827,8 +2886,115 @@ mod tests {
                 &mut register_succeeded,
                 &auth_url_tx,
                 &watchdog,
+                None,
             ))
             .await
+    }
+
+    /// The netmap cache follows the map polls the client runs: a poll that control answers with a
+    /// fresh session starts the cached netmap afresh (Go starts every poll with a new
+    /// `mapSession`), and one it resumes continues it. Each poll asks to resume the session the
+    /// one before it named, and every update is acknowledged as the runtime does once it has
+    /// installed it.
+    #[tokio::test(start_paused = true)]
+    async fn map_polls_mark_the_cached_netmaps_sessions() {
+        use crate::tokio::{
+            fake_control::FakeControl, netmap_cache::NetmapCache,
+            netmap_cache_writer::NetmapCacheWriter,
+        };
+
+        fn frames(bodies: &[&str]) -> bytes::Bytes {
+            let mut out = Vec::new();
+            for body in bodies {
+                out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+                out.extend_from_slice(body.as_bytes());
+            }
+            out.into()
+        }
+        const OPENING: &str = r#"{"MapSessionHandle": "sess-1", "Seq": 1,
+            "Node": {"ID": 1, "StableID": "self-1", "CapMap": {"cache-network-maps": null}},
+            "Peers": [{"ID": 2, "StableID": "peer-2"}]}"#;
+
+        for (name, second, want_peers) in [
+            (
+                "fresh session",
+                r#"{"MapSessionHandle": "sess-2", "Seq": 1,
+                    "Node": {"ID": 1, "StableID": "self-1", "CapMap": {"cache-network-maps": null}}}"#,
+                0,
+            ),
+            (
+                "resumed session",
+                r#"{"MapSessionHandle": "sess-1", "Seq": 2,
+                    "PeersChanged": [{"ID": 3, "StableID": "peer-3"}]}"#,
+                2,
+            ),
+        ] {
+            let dir = std::env::temp_dir().join(format!(
+                "ts-rs-netmap-cache-polls-{}-{}",
+                std::process::id(),
+                name.replace(' ', "-")
+            ));
+            std::fs::remove_dir_all(&dir).ok();
+            let writer = NetmapCacheWriter::new(NetmapCache::new(&dir));
+            let node_keys = ts_keys::NodeState::generate();
+            let control_url: Url = "http://control.example/".parse().unwrap();
+            let config = crate::Config::default();
+            let (auth_url_tx, _auth_url_rx) = watch::channel(None);
+            let (_command_tx, mut command_rx) = mpsc::channel(4);
+            let (mut carried, mut session) = Default::default();
+
+            for body in [OPENING, second] {
+                let control = FakeControl {
+                    stream_prefix: frames(&[body]),
+                    stream_ends_after: Some(core::time::Duration::from_secs(1)),
+                    ..Default::default()
+                };
+                let (h2_client, _received) =
+                    crate::tokio::fake_control::connect_with(control).await;
+                let (state_tx, mut state_rx) = broadcast::channel(4);
+                let watchdog = MapPollWatchdog::new(watch::channel(false).0);
+                let (mut received_frame, mut reauth_requested, mut register_succeeded) =
+                    (false, false, false);
+                let outcome = watchdog
+                    .run(poll_connection(
+                        &h2_client,
+                        &state_tx,
+                        &mut command_rx,
+                        &control_url,
+                        &node_keys,
+                        None,
+                        &config,
+                        &mut ControlDialer::default(),
+                        &mut session,
+                        &mut carried,
+                        &mut received_frame,
+                        &mut reauth_requested,
+                        &mut register_succeeded,
+                        &auth_url_tx,
+                        &watchdog,
+                        Some(&writer),
+                    ))
+                    .await;
+                assert_eq!(outcome, Ok(()), "{name}: control closed the poll");
+                while let Ok(update) = state_rx.try_recv() {
+                    if let Some(ack) = update.netmap_cache.as_ref() {
+                        ack.installed().await;
+                    }
+                }
+            }
+
+            let cached = NetmapCache::new(&dir)
+                .load_state_update()
+                .await
+                .unwrap_or_else(|| panic!("{name}: nothing cached"));
+            let peers = match cached.peer_update {
+                Some(crate::PeerUpdate::Full(peers)) => peers.len(),
+                None => 0,
+                other => panic!("{name}: {other:?}"),
+            };
+            assert_eq!(peers, want_peers, "{name}");
+            std::fs::remove_dir_all(&dir).ok();
+        }
     }
 
     /// The first non-streaming map request `received`, and when it arrived.
@@ -3267,6 +3433,504 @@ mod watchdog_reconnect_tests {
             }
             assert_eq!(attempts, 2);
             assert!(started.elapsed() < core::time::Duration::from_secs(121));
+        }
+    }
+}
+
+/// Node attributes this client correctly ignores (capability versions 130, 131, 143 and 150),
+/// driven through the client's own register and map poll against a fake control server.
+#[cfg(test)]
+mod nodeattr_inert_tests {
+    use super::*;
+    use crate::tokio::fake_control::{FakeControl, connect_with};
+
+    /// One length-prefixed, uncompressed map response frame per body.
+    fn frames(bodies: &[&str]) -> bytes::Bytes {
+        let mut out = Vec::new();
+        for body in bodies {
+            out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            out.extend_from_slice(body.as_bytes());
+        }
+        out.into()
+    }
+
+    /// What one map poll sent and published.
+    struct Poll {
+        /// Every request the client sent, in order: its path and JSON body.
+        requests: Vec<(String, serde_json::Value)>,
+        /// Every update the poll published.
+        updates: Vec<Arc<StateUpdate>>,
+    }
+
+    impl Poll {
+        /// The `Hostinfo` of every register and map request, with its path.
+        fn host_infos(&self) -> Vec<(String, serde_json::Value)> {
+            self.requests
+                .iter()
+                .filter(|(path, _)| path.starts_with("/machine/"))
+                .map(|(path, json)| (path.clone(), json["Hostinfo"].clone()))
+                .collect()
+        }
+
+        /// The self node of the one update that carries one.
+        fn self_node(&self) -> &crate::Node {
+            let mut nodes = self.updates.iter().filter_map(|u| u.node.as_ref());
+            let node = nodes.next().expect("the frame was decoded into an update");
+            assert!(nodes.next().is_none());
+            node
+        }
+    }
+
+    /// The client's state across polls, as `run` keeps it across reconnects.
+    #[derive(Default)]
+    struct Client {
+        carried: CarriedNodeState,
+        session: MapSession,
+    }
+
+    impl Client {
+        /// Register and run one map poll that control answers with `body` and then closes.
+        async fn poll(
+            &mut self,
+            config: &crate::Config,
+            node_keys: &ts_keys::NodeState,
+            body: &str,
+        ) -> Poll {
+            self.poll_with_commands(config, node_keys, body, Vec::new())
+                .await
+        }
+
+        /// [`poll`](Self::poll), with `commands` queued for the poll as the runtime sends them.
+        async fn poll_with_commands(
+            &mut self,
+            config: &crate::Config,
+            node_keys: &ts_keys::NodeState,
+            body: &str,
+            commands: Vec<Command>,
+        ) -> Poll {
+            let control = FakeControl {
+                stream_prefix: frames(&[body]),
+                stream_ends_after: Some(core::time::Duration::from_secs(1)),
+                ..Default::default()
+            };
+            let (h2_client, mut received) = connect_with(control).await;
+            let control_url: Url = "http://control.example/".parse().unwrap();
+            let (state_tx, mut state_rx) = broadcast::channel(16);
+            let (auth_url_tx, _auth_url_rx) = watch::channel(None);
+            let (command_tx, mut command_rx) = mpsc::channel(4);
+            for command in commands {
+                command_tx.try_send(command).expect("room for the command");
+            }
+            let watchdog = MapPollWatchdog::new(watch::channel(false).0);
+            let (mut received_frame, mut reauth_requested, mut register_succeeded) =
+                (false, false, false);
+            let outcome = watchdog
+                .run(poll_connection(
+                    &h2_client,
+                    &state_tx,
+                    &mut command_rx,
+                    &control_url,
+                    node_keys,
+                    None,
+                    config,
+                    &mut ControlDialer::default(),
+                    &mut self.session,
+                    &mut self.carried,
+                    &mut received_frame,
+                    &mut reauth_requested,
+                    &mut register_succeeded,
+                    &auth_url_tx,
+                    &watchdog,
+                    None,
+                ))
+                .await;
+            assert_eq!(outcome, Ok(()), "control closed the poll: {body}");
+            assert!(received_frame, "the frame was read: {body}");
+
+            let mut requests = Vec::new();
+            while let Ok((path, json, _)) = received.try_recv() {
+                requests.push((path, json));
+            }
+            // A register, the streaming map request and at least one non-streaming update (the
+            // post-connect Hostinfo update), so a test reading every request covers all three.
+            let map = |streaming: bool| {
+                requests.iter().any(|(path, json)| {
+                    path == "/machine/map" && (json["Stream"] == true) == streaming
+                })
+            };
+            assert!(
+                requests.iter().any(|(path, _)| path == "/machine/register")
+                    && map(true)
+                    && map(false),
+                "{requests:?}"
+            );
+            let mut updates = Vec::new();
+            while let Ok(update) = state_rx.try_recv() {
+                updates.push(update);
+            }
+            Poll { requests, updates }
+        }
+    }
+
+    /// The `MapRequest` fields of capability version 130.
+    const HARDWARE_ATTESTATION_FIELDS: [&str; 3] = [
+        "HardwareAttestationKey",
+        "HardwareAttestationKeySignature",
+        "HardwareAttestationKeySignatureTimestamp",
+    ];
+
+    /// Capability version 131: control sends the tailnet's default auto-update setting as the
+    /// `default-auto-update` node attribute, and as the older top-level `DefaultAutoUpdate`.
+    ///
+    /// Go `ipn/ipnlocal/local_test.go:TestOnTailnetDefaultAutoUpdate` and
+    /// `tstest/integration/integration_test.go:TestAutoUpdateDefaults` /
+    /// `TestAutoUpdateDefaults_cap`, as a build where `feature.CanAutoUpdate()` is false. That is
+    /// this client: it has no updater, so, as Go's unit test expects of such a build
+    /// (`if !feature.CanAutoUpdate() { want = tt.before }`), the default never becomes the node's
+    /// setting. For every setting the node starts with (unset, which is Go's `""` and `"unset"`;
+    /// `false`; `true`), each delivery form, and Go's integration sequences (default `true` then
+    /// `false` on reconnect, and `false` then `true`; `true` comes first, because a remembered
+    /// `false` advertises the same as no setting):
+    ///
+    /// - every frame is decoded into an update, the attribute's value carried on the self node as
+    ///   sent, including the value Go logs as `[unexpected]` (`"x"`) and a top-level `null`;
+    /// - every register and map request advertises the node's own setting
+    ///   (`Hostinfo.AllowsUpdate` only for `true`), before and after;
+    /// - no request carries a hardware-attestation field (capability version 130; Go
+    ///   `TestHardwareAttested`'s default: a node without a hardware key sends none).
+    #[tokio::test(start_paused = true)]
+    async fn default_auto_update_changes_nothing() {
+        let self_node = |cap_map: &str| {
+            format!(r#"{{"Node": {{"ID": 1, "StableID": "self-1", "CapMap": {{{cap_map}}}}}}}"#)
+        };
+        let as_cap = |value: &str| self_node(&format!(r#""default-auto-update": [{value}]"#));
+        let top_level = |value: &str| {
+            format!(
+                r#"{{"Node": {{"ID": 1, "StableID": "self-1"}}, "DefaultAutoUpdate": {value}}}"#
+            )
+        };
+
+        for before in [None, Some(false), Some(true)] {
+            let config = crate::Config {
+                auto_update_apply: before,
+                ..Default::default()
+            };
+            let node_keys = ts_keys::NodeState::generate();
+            for (form, sequence) in [
+                ("cap", [as_cap("true"), as_cap("false")]),
+                ("cap", [as_cap("false"), as_cap("true")]),
+                ("cap", [as_cap(r#""x""#), as_cap("true")]),
+                ("top-level", [top_level("true"), top_level("false")]),
+                ("top-level", [top_level("false"), top_level("true")]),
+                ("top-level", [top_level("null"), top_level("true")]),
+            ] {
+                let mut client = Client::default();
+                for body in &sequence {
+                    let poll = client.poll(&config, &node_keys, body).await;
+                    let node = poll.self_node();
+                    if form == "cap" {
+                        let sent: serde_json::Value = serde_json::from_str(body).unwrap();
+                        let carried: Vec<serde_json::Value> = node.cap_map["default-auto-update"]
+                            .iter()
+                            .map(|v| serde_json::from_str(v).unwrap())
+                            .collect();
+                        assert_eq!(
+                            serde_json::Value::from(carried),
+                            sent["Node"]["CapMap"]["default-auto-update"],
+                            "{body}"
+                        );
+                    }
+                    for (path, json) in &poll.requests {
+                        let allows_update = &json["Hostinfo"]["AllowsUpdate"];
+                        if before == Some(true) {
+                            assert_eq!(allows_update, true, "{before:?} {path} after {body}");
+                        } else {
+                            assert!(allows_update.is_null(), "{before:?} {path} after {body}");
+                        }
+                        for field in HARDWARE_ATTESTATION_FIELDS {
+                            assert!(json.get(field).is_none(), "{field} in {path}: {json}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The self-node `CapMap`s and tags of Go v1.106.0's conn25 and app-connector tests, as Go
+    /// marshals them (`feature/conn25/conn25_test.go`: every case of `TestAppDNSRoutes` and
+    /// `TestConfigFromNodeView`, and `TestExtraDNSRoutesHook`'s node, also under the pre-150
+    /// attribute name `tailscale.com/app-connectors-experimental`;
+    /// `ipn/ipnlocal/local_test.go:TestReconfigureAppConnector`'s `magicip` and subnet configs).
+    /// `TestConfigFromNodeView`'s raw `bad` values, which are not JSON and so cannot be sent, are
+    /// the JSON string `"bad"`, which fails to decode the same way.
+    const CONN25_SELF_CAP_MAPS: &str = include_str!("../../testdata/conn25_self_cap_maps.json");
+
+    /// Capability versions 143 and 150: control sends app-connector configuration in the self
+    /// node's `tailscale.com/app-connectors` attribute (`"mode": "magicip"` for conn25, since 150),
+    /// in `tailscale.com/app-connectors-experimental` (the name before 150) and in
+    /// `tailscale.com/app-connectors-experimental-ippools`. This client has no conn25, as Go's
+    /// `ts_omit_conn25` build, and no app-connector data path, so it must ignore all of them.
+    /// (Go's classic connector would configure the subnet-mode apps of a node that advertises
+    /// itself; this client never has: `crate::Config::advertise_app_connector` sets
+    /// `Hostinfo.AppConnector` only.)
+    ///
+    /// The Go tests' assertions inverted (Go `TestAppDNSRoutes`, `TestExtraDNSRoutesHook`,
+    /// `TestConfigFromNodeView`, `TestReconfigureAppConnector`): for each of their self nodes,
+    /// with the node advertising itself as an app connector and not (Go `Prefs.AppConnector`):
+    ///
+    /// - the update's DNS configuration is the one control sent, no split-DNS route added, the
+    ///   same as for the node without the attributes;
+    /// - the self node is that node's, the attributes carried in its `CapMap` as sent and nothing
+    ///   else changed;
+    /// - every register and map request has the `Hostinfo` it has without the attributes, and
+    ///   `Hostinfo.AppConnector` follows the node's own setting only (Go's
+    ///   `TestReconfigureAppConnector` checks the same of `b.hostinfo.AppConnector`);
+    /// - all of this on a reconnect that sends them again, and on one after control stops sending
+    ///   them, so nothing learned from them is kept.
+    #[tokio::test(start_paused = true)]
+    async fn app_connector_attributes_change_nothing() {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Case {
+            name: String,
+            cap_map: serde_json::Map<String, serde_json::Value>,
+            tags: Option<Vec<String>>,
+        }
+        let cases: Vec<Case> = serde_json::from_str(CONN25_SELF_CAP_MAPS).unwrap();
+        assert_eq!(cases.len(), 27);
+
+        let frame =
+            |tags: &[String], cap_map: Option<&serde_json::Map<String, serde_json::Value>>| {
+                let mut node = serde_json::json!({
+                    "ID": 1, "StableID": "self-1", "Name": "example.ts.net.", "Tags": tags,
+                });
+                if let Some(cap_map) = cap_map {
+                    node["CapMap"] = cap_map.clone().into();
+                }
+                serde_json::json!({
+                    "Node": node,
+                    "DNSConfig": {
+                        "Resolvers": [{"Addr": "192.0.2.53"}],
+                        "Routes": {"corp.example.": [{"Addr": "192.0.2.54"}]},
+                        "Domains": ["example.ts.net"],
+                    },
+                })
+                .to_string()
+            };
+
+        for advertise in [false, true] {
+            let config = crate::Config {
+                advertise_app_connector: advertise,
+                ..Default::default()
+            };
+            let node_keys = ts_keys::NodeState::generate();
+            for case in &cases {
+                let tags = case.tags.clone().unwrap_or_default();
+                let (plain, attributed) = (frame(&tags, None), frame(&tags, Some(&case.cap_map)));
+                // One client always without the attributes, and one that gets them on two polls
+                // (a reconnect) and then loses them: a client that learned anything from them
+                // would show it in a later poll's requests.
+                let (mut without_client, mut with_client) = (Client::default(), Client::default());
+                for (poll, attributes) in [(1, true), (2, true), (3, false)] {
+                    let without = without_client.poll(&config, &node_keys, &plain).await;
+                    let with = with_client
+                        .poll(
+                            &config,
+                            &node_keys,
+                            if attributes { &attributed } else { &plain },
+                        )
+                        .await;
+                    let name = format!("{} (advertise {advertise}, poll {poll})", case.name);
+
+                    let dns = |poll: &Poll| {
+                        let mut configs = poll.updates.iter().filter_map(|u| u.dns_config.clone());
+                        configs.next().expect("a DNS configuration")
+                    };
+                    assert_eq!(dns(&with), dns(&without), "{name}");
+                    assert_eq!(dns(&with).routes.len(), 1, "{name}: only control's route");
+
+                    let mut node = with.self_node().clone();
+                    let carried = core::mem::take(&mut node.cap_map);
+                    assert_eq!(&node, without.self_node(), "{name}");
+                    let sent: BTreeMap<String, serde_json::Value> = if attributes {
+                        case.cap_map
+                            .iter()
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect()
+                    } else {
+                        BTreeMap::new()
+                    };
+                    let carried: BTreeMap<String, serde_json::Value> = carried
+                        .into_iter()
+                        .map(|(k, values)| {
+                            let values: Vec<serde_json::Value> = values
+                                .iter()
+                                .map(|v| serde_json::from_str(v).unwrap())
+                                .collect();
+                            (k, values.into())
+                        })
+                        .collect();
+                    assert_eq!(carried, sent, "{name}");
+
+                    assert_eq!(with.host_infos(), without.host_infos(), "{name}");
+                    for (path, host_info) in with.host_infos() {
+                        assert_eq!(
+                            host_info["AppConnector"], advertise,
+                            "{name}: {path} {host_info}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The `200` answer [`TestLocalApi`] gives every request.
+    const LOCAL_API_ANSWER: &str =
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"RemoteConfig\":true}";
+
+    /// A LocalAPI that answers every request with [`LOCAL_API_ANSWER`], records the targets it
+    /// served, and declares remote-management support when `manages` is set.
+    #[derive(Default)]
+    struct TestLocalApi {
+        manages: bool,
+        served: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl crate::LocalApi for TestLocalApi {
+        fn serve<'a>(
+            &'a self,
+            method: &'a str,
+            target: &'a str,
+            _body: &'a str,
+        ) -> core::pin::Pin<Box<dyn core::future::Future<Output = String> + Send + 'a>> {
+            self.served
+                .lock()
+                .unwrap()
+                .push(format!("{method} {target}"));
+            Box::pin(async { LOCAL_API_ANSWER.to_owned() })
+        }
+
+        fn supports_remote_config(&self) -> bool {
+            self.manages
+        }
+    }
+
+    /// Capability version 142: the node advertises `Hostinfo.RemoteConfig` only when the pref is
+    /// on **and** the LocalAPI behind the `/remoteapi/localapi/*` proxy declares remote-management
+    /// support, as Go's `applyPrefsToHostinfoLocked` sets `hi.RemoteConfig = HasRemoteConfig &&
+    /// prefs.RemoteConfig() && feature.IsRegistered("remoteconfig")` (`ipn/ipnlocal/local.go`).
+    /// A LocalAPI that does not declare it (the `tsnet` facade's) is still the proxy's target, but
+    /// is not advertised, as Go's `tsnet` never advertises.
+    ///
+    /// For the pref and no LocalAPI, a LocalAPI without the declaration, and one with it, through
+    /// the client's own register and map poll against the fake control server, and across a
+    /// reconnect:
+    ///
+    /// - the register, the streaming map request, the post-connect update and the update a
+    ///   `SetHostname` side command sends (each poll renames the node anew, and both updates are
+    ///   required) all carry `"RemoteConfig":true` exactly when advertised,
+    ///   and no key otherwise (Go `omitzero`);
+    /// - control's c2n `GET /remoteapi/localapi/v0/prefs` (Go `TestRemoteConfigIntegration`'s
+    ///   request), arriving as a Go-shaped `PingRequest` in the poll's first frame, is answered by a
+    ///   `POST` to the ping's URL, query included (the fake server, as Go testcontrol, takes no
+    ///   other method): `200` with the LocalAPI's body when the pref is
+    ///   on and a LocalAPI is installed, the `403` of case 1 with the pref off, and the
+    ///   `400 unknown c2n path` of a build without the handler.
+    #[tokio::test(start_paused = true)]
+    async fn remote_config_is_advertised_with_the_pref_and_a_managing_local_api() {
+        let body = r#"{"Node": {"ID": 1, "StableID": "self-1"}, "PingRequest": {
+            "URL": "https://unused/c2n/s1/nNodeKey/abc123?ttl=60", "URLIsNoise": true,
+            "Types": "c2n", "IP": "",
+            "Payload": "R0VUIC9yZW1vdGVhcGkvbG9jYWxhcGkvdjAvcHJlZnMgSFRUUC8xLjENCkhvc3Q6IA0KVXNlci1BZ2VudDogR28taHR0cC1jbGllbnQvMS4xDQoNCg=="
+        }}"#;
+        for remote_config in [false, true] {
+            for local_api in [None, Some(false), Some(true)] {
+                let api = local_api.map(|manages| {
+                    Arc::new(TestLocalApi {
+                        manages,
+                        ..Default::default()
+                    })
+                });
+                let config = crate::Config {
+                    remote_config,
+                    local_api: api.clone().map(|api| api as Arc<dyn crate::LocalApi>),
+                    // Not the machine's name, which could be one of the names below.
+                    hostname: Some("starting-name".to_owned()),
+                    ..Default::default()
+                };
+                let case = format!("pref {remote_config}, LocalAPI {local_api:?}");
+                let advertised = remote_config && local_api == Some(true);
+                assert_eq!(config.advertises_remote_config(), advertised, "{case}");
+
+                let node_keys = ts_keys::NodeState::generate();
+                let mut client = Client::default();
+                for reconnect in 0..2 {
+                    // A new name on each poll, so the reconnect's requests, which carry the
+                    // previous poll's name, cannot stand in for this poll's side update.
+                    let renamed = format!("renamed-{reconnect}");
+                    let hostname = Command::SetHostname {
+                        hostname: renamed.clone(),
+                    };
+                    let poll = client
+                        .poll_with_commands(&config, &node_keys, body, alloc::vec![hostname])
+                        .await;
+                    // Both non-streaming updates were sent: the post-connect one, still under the
+                    // poll's starting name, and the side command's, under the new one.
+                    let updates: Vec<&serde_json::Value> = poll
+                        .requests
+                        .iter()
+                        .filter(|(path, json)| path == "/machine/map" && json["Stream"] != true)
+                        .map(|(_, json)| &json["Hostinfo"]["Hostname"])
+                        .collect();
+                    assert!(
+                        updates.iter().any(|name| **name != *renamed.as_str())
+                            && updates.iter().any(|name| **name == *renamed.as_str()),
+                        "{case}: the post-connect and side-command updates: {updates:?}"
+                    );
+                    let host_infos = poll.host_infos();
+                    for (path, host_info) in host_infos {
+                        assert!(host_info.is_object(), "{case}: {path} carries a Hostinfo");
+                        if advertised {
+                            assert_eq!(host_info["RemoteConfig"], true, "{case}: {path}");
+                        } else {
+                            assert!(
+                                host_info.get("RemoteConfig").is_none(),
+                                "{case}: {path}: {host_info}"
+                            );
+                        }
+                    }
+
+                    let answers: Vec<&str> = poll
+                        .requests
+                        .iter()
+                        .filter(|(path, _)| path == "/c2n/s1/nNodeKey/abc123?ttl=60")
+                        .map(|(_, answer)| answer.as_str().expect("an HTTP answer"))
+                        .collect();
+                    let [answer] = answers[..] else {
+                        panic!("{case}: one c2n answer: {:?}", poll.requests);
+                    };
+                    let (head, answer_body) = answer.split_once("\r\n\r\n").expect("a full answer");
+                    let status = head.lines().next().unwrap_or_default();
+                    let (want_status, want_body) = match (remote_config, local_api) {
+                        (_, None) => ("HTTP/1.1 400 Bad Request", "unknown c2n path\n"),
+                        (false, Some(_)) => (
+                            "HTTP/1.1 403 Forbidden",
+                            "remote config not enabled by local machine\n",
+                        ),
+                        (true, Some(_)) => ("HTTP/1.1 200 OK", r#"{"RemoteConfig":true}"#),
+                    };
+                    assert_eq!((status, answer_body), (want_status, want_body), "{case}");
+                }
+                if let Some(api) = api {
+                    let served = api.served.lock().unwrap().clone();
+                    let want: Vec<String> = if remote_config {
+                        alloc::vec!["GET /localapi/v0/prefs".to_owned(); 2]
+                    } else {
+                        Vec::new()
+                    };
+                    assert_eq!(served, want, "{case}");
+                }
+            }
         }
     }
 }

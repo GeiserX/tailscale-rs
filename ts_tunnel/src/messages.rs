@@ -284,6 +284,12 @@ impl<'p> Response<'p> {
     }
 }
 
+/// The shortest datagram that can be any WireGuard message: a transport header plus the
+/// Poly1305 tag of an empty payload, i.e. a keepalive (wireguard-go `MinMessageSize` =
+/// `MessageKeepaliveSize`, 32 bytes). wireguard-go's receive loop skips anything shorter before
+/// it reads the type field (`device/receive.go`, `RoutineReceiveIncoming`).
+pub(crate) const MIN_MESSAGE_SIZE: usize = size_of::<TransportDataHeader>() + 16;
+
 #[repr(C)]
 #[derive(TryFromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
 pub struct TransportDataHeader {

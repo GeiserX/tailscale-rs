@@ -385,25 +385,27 @@ impl CapabilityVersion {
     ///
     /// # Upper bound: below 126
     ///
-    /// The declaration is held at **125** because the next three versions each name a behaviour
-    /// this tree does not have:
+    /// The declaration is held at **125** because the next version names a behaviour this tree
+    /// does not have:
     ///
     /// - **126** — seamless key renewal. Go renews the node key ahead of expiry without breaking
     ///   connections (`controlknobs.Knobs.SeamlessKeyRenewal`). This tree's expiry recovery is a
     ///   node-key rotation plus a full re-register with the stored auth key
     ///   (`ts_control::Config::reauth_on_expiry`, Go `doLogin`) — that is upstream's *non*-seamless
     ///   path, so connections do break across a renewal.
-    /// - **127** — c2n `GET|POST /debug/netmap` (Go `handleC2NDebugNetMap`,
-    ///   `ipn/ipnlocal/c2n.go`). Needs a `netmap.NetworkMap` aggregate to marshal; this tree has
-    ///   none — the netmap arrives as a stream of deltas accumulated by the runtime's peer tracker.
-    /// - **128** — c2n `/debug/health` (Go `handleC2NDebugHealth`, `ipn/ipnlocal/c2n.go`). Needs a
-    ///   `health.Tracker`; this fork has no health subsystem.
     ///
-    /// and **138** (c2n `/debug/tka/log`, Go `handleC2NDebugTKALog` in
-    /// `feature/tailnetlock/tailnetlock.go`) is unimplemented for the same reason: the AUM chain
-    /// lives in `ts_runtime`, and the c2n responder in `ts_control` cannot reach it. All three
-    /// paths take the responder's `400 Bad Request` / `unknown c2n path` fallthrough, which is
-    /// exactly what Go's `handleC2N` writes for an unregistered path.
+    /// The c2n debug versions above it no longer hold the declaration down. **127** (c2n
+    /// `/debug/netmap`), **128** (`/debug/health`), **138** (`/debug/tka/log`) and **146** (`GET
+    /// /debug/rejects`) answer `400 unknown c2n path`, byte for byte as Go's `handleC2N` writes it
+    /// for an unregistered path (`ipn/ipnlocal/c2n.go:154`). Go's own `tsnet`, the Go component
+    /// this tree maps to, gives that answer for 138 and 146: their handlers are registered by
+    /// `feature/tailnetlock` and `feature/connreject`, which only `tailscaled` links (through
+    /// `feature/condregister`), and `tsnet/depaware.txt` lists neither. A `ts_omit_debug` build
+    /// gives it for 127 and 128, which are registered only under `buildfeatures.HasDebug`
+    /// (`c2n.go:50-65`). Both still declare 152, because the capability version is set by the
+    /// source tree, not by the build, so control already accepts this answer from a node that
+    /// declares these versions. This tree has no `netmap.NetworkMap` in Go's internal shape and no
+    /// health tracker, and a body of zero values would read as facts.
     ///
     /// 125 is also a version a real client shipped (Tailscale `v1.88.0` declares it), which keeps
     /// this coherent with the `IPNVersion` advertised in `ts_control::hostinfo`.
@@ -419,8 +421,8 @@ impl CapabilityVersion {
     /// relay module) — but it never serves as a relay (Go `net/udprelay.Server`,
     /// `feature/relayserver`) and never originates an allocation request of its own.
     ///
-    /// That is a real overclaim, and it is deliberately **not** resolved the way 126, 127, 128 and
-    /// 138 were, because here the two directions are not symmetric:
+    /// That is a real overclaim, and it is deliberately **not** resolved the way 126 is (by holding
+    /// the declaration below it), because here the two directions are not symmetric:
     ///
     /// - **Lowering would be unconditionally destructive.** An upstream peer decides whether we may
     ///   be offered a relay path from our declared version alone, with
@@ -435,9 +437,9 @@ impl CapabilityVersion {
     ///   relay-server candidate only if it *also* holds `peercap.RelayTarget`
     ///   (`tailscale.com/cap/relay-target`) on us (`Conn.updateRelayServersSet`), a grant an
     ///   operator writes into the policy file. Absent it no peer ever asks us to allocate, and an
-    ///   `AllocateUDPRelayEndpointRequest` that does arrive is decoded and dropped. Contrast
-    ///   127/128/138, which control acts on unilaterally the moment the version is declared — which
-    ///   is why *those* were resolved by lowering and this one is not.
+    ///   `AllocateUDPRelayEndpointRequest` that does arrive is decoded and dropped. Contrast 126,
+    ///   which control acts on unilaterally the moment the version is declared — which is why
+    ///   *that* is resolved by holding the declaration below it and this one is not.
     ///
     /// Closing it for real means porting the relay server, which was ruled out of scope for an
     /// embedded client when the peer-relay client half landed. Until then it is a recorded,
@@ -510,9 +512,9 @@ impl TryFrom<u16> for CapabilityVersion {
 mod tests {
     use super::CapabilityVersion;
 
-    /// Upper bound. 126 (seamless key renewal), 127 (c2n `/debug/netmap`) and 128 (c2n
-    /// `/debug/health`) are all unimplemented, so 125 is the ceiling; see
-    /// [`CapabilityVersion::CURRENT`] for the evidence behind each. This test exists so raising the
+    /// Upper bound. 126 (seamless key renewal) is unimplemented, so 125 is the ceiling; see
+    /// [`CapabilityVersion::CURRENT`] for the evidence, and for why 127, 128, 138 and 146 (the c2n
+    /// debug versions) no longer are. This test exists so raising the
     /// constant without doing the port fails here rather than silently on the wire.
     #[test]
     fn current_is_not_declared_above_what_is_implemented() {

@@ -231,12 +231,12 @@ impl kameo::Actor for ControlRunner {
         // get the last-known peers, DERP map and rules while this node is still doing its
         // register/poll round trips, so peer connectivity can start coming up before control has
         // said a word. Control's own first netmap lands on the same bus moments later and replaces
-        // it, and a netmap that no longer carries the attribute deletes the cache (see
-        // `NetmapCache::observe`).
+        // it, and a netmap that no longer carries the attribute deletes the cache once it is
+        // installed (see `ts_control::NetmapCacheWriter`).
         //
         // Nothing here can fail the start-up: no cache configured, nothing cached, or an
         // undecodable cache all mean "carry on without one".
-        replay_cached_netmap(&params).await;
+        let cached_home_derp = replay_cached_netmap(&params).await;
 
         // The interactive AuthURL, captured on the first unauthorized reply and reused as the
         // `followup` on every subsequent poll so control long-polls ONE stable URL (rather than
@@ -414,6 +414,14 @@ impl kameo::Actor for ControlRunner {
             }
         };
 
+        // The netmap cache writer records the home region a cold start restored, so the netmap it
+        // writes next carries it (Go: seeding magicsock from the cached self node publishes
+        // `HomeDERPChanged{Old: 0, New: cached}`, which `onHomeDERPUpdate` records). No update has
+        // been acknowledged yet: that happens in this actor's handlers, after `on_start`.
+        if let (Some(home), Some(cache)) = (cached_home_derp, client.netmap_cache()) {
+            cache.restore_home_derp(home.0.get());
+        }
+
         // The netmap stream is attached: the node is up. The stream `Next` handler keeps this
         // current (and flips to `Expired` if the self-node's key lapses).
         params.state_tx.send_replace(crate::DeviceState::Running);
@@ -570,9 +578,14 @@ impl ControlRunner {
                 // Deliver the verified Authority to the peer tracker's enforcement cell. The tracker
                 // reads it on every peer upsert and drops unauthorized peers. `Some(..)` = enforce; a
                 // `None` is written on disable. `watch` is the sole channel (last-write-wins, never
-                // dropped, ordered by this actor) — no bus, no re-publish-for-replay needed.
-                self.tka_authority
-                    .send_replace(Some(synced.authority.clone()));
+                // dropped, ordered by this actor) — no bus, no re-publish-for-replay needed. The
+                // netmap cache is invalidated first (see `enforce_tka_authority`).
+                enforce_tka_authority(
+                    self.client.netmap_cache(),
+                    &self.tka_authority,
+                    synced.authority.clone(),
+                )
+                .await;
 
                 // Observability (Go `tkaFilterNetmapLocked`'s self check → `LockedOut` health
                 // warning): verify SELF's own node-key signature against the freshly-synced
@@ -628,10 +641,10 @@ impl ControlRunner {
     /// Written only where the netmap itself is written: with no
     /// [`netmap_cache_dir`](ts_control::Config::netmap_cache_dir) there is nothing to vouch for, and
     /// with the `cache-network-maps` grant absent or overridden nothing is cached either, so the
-    /// chain is removed instead of written — the same withdrawal rule `NetmapCache::observe` applies
-    /// to the netmap. The grant is read from the last self node control sent, which is the same
-    /// source `observe` reads it from: nothing is ever cached before one arrives, so "no self node
-    /// yet" is also "nothing to vouch for". A write failure is logged inside the cache and changes
+    /// chain is removed instead of written — the same withdrawal rule the netmap cache writer
+    /// applies to the netmap. The grant is read from the last self node control sent, the same
+    /// self node the writer reads it from once the update is installed: nothing is ever cached
+    /// before one arrives, so "no self node yet" is also "nothing to vouch for". A write failure is logged inside the cache and changes
     /// nothing: the next cold start simply withholds the cached peers.
     async fn persist_tka_chain(&mut self, synced: &crate::tka_sync::SyncedTka) {
         // Scoped so the `watch` borrow is dropped before the awaits below (it is not `Send`).
@@ -1660,14 +1673,31 @@ async fn issue_cert_pair_inner(
 /// `on_start` with no I/O in the way, while this path awaits a file read first — so in practice the
 /// subscribers are there. A subscriber that is not simply misses the head start and is brought
 /// current by control's first netmap, which is exactly the behaviour of a node with no cache.
-async fn replay_cached_netmap(params: &Params) {
-    let Some(dir) = params.config.netmap_cache_dir.as_ref() else {
-        return;
-    };
+///
+/// The cached self node also records the home DERP region this node last used. It becomes the home
+/// region now, before control answers, so peers that last saw this node there can still reach it
+/// (Go `ForceSetNearestDERP(cachedHome)` on a cached netmap, `ipn/ipnlocal/local.go:2172-2184`).
+/// Only the relay is pointed at it: the latency history is left empty, so the first measurement
+/// after control connects picks a home on its own, as Go's netcheck does. Returns that region, for
+/// the netmap cache writer.
+async fn replay_cached_netmap(params: &Params) -> Option<ts_derp::RegionId> {
+    let dir = params.config.netmap_cache_dir.as_ref()?;
+    replay_netmap_cache(
+        &ts_control::NetmapCache::new(dir),
+        &params.env,
+        &params.home_region,
+    )
+    .await
+}
 
-    let Some(update) = load_cached_netmap(&ts_control::NetmapCache::new(dir)).await else {
-        return;
-    };
+/// The body of [`replay_cached_netmap`], over the pieces it uses, so a test can run a cold start
+/// against a real bus.
+async fn replay_netmap_cache(
+    cache: &ts_control::NetmapCache,
+    env: &crate::Env,
+    home_region: &watch::Sender<Option<ts_derp::RegionId>>,
+) -> Option<ts_derp::RegionId> {
+    let update = load_cached_netmap(cache).await?;
 
     let peers = match update.peer_update.as_ref() {
         Some(ts_control::PeerUpdate::Full(peers)) => peers.len(),
@@ -1675,9 +1705,39 @@ async fn replay_cached_netmap(params: &Params) {
     };
     tracing::info!(peers, "replaying cached netmap on cold start");
 
-    if let Err(e) = params.env.publish(Arc::new(update)).await {
+    if let Err(e) = env.publish(Arc::new(update)).await {
         tracing::warn!(error = %e, "publishing the cached netmap");
+        return None;
     }
+
+    let home = cache.load_home_derp().await?;
+    tracing::info!(region_id = %home, "restoring the cached home DERP region");
+    home_region.send_replace(Some(home));
+    Some(home)
+}
+
+/// Start enforcing `authority`: invalidate the netmap cache, then publish it to the peer tracker's
+/// enforcement cell.
+///
+/// The authority may reject peers the cache on disk holds, and the tracker evicts them as soon as
+/// it reads the cell. The tracker can tell the cache only through the acknowledgement of a live
+/// update it installed, and on a cold start it may have none yet: the peers came from the cache,
+/// and the first live update can still be on its way when the sync lands, because the cell and the
+/// netmap bus are not ordered. A cache written before the lock was on is replayed without a lock
+/// check, so it would bring the evicted peer back on the next cold start. Removing it first, before
+/// any peer is evicted, leaves nothing to replay; the next installed update, or the tracker's report
+/// of the peers it kept, writes it again (Go has no window here: it syncs the authority, filters
+/// the netmap and writes the cache in one `setControlClientStatusLocked` call,
+/// `ipn/ipnlocal/local.go:2106-2131` and `:7907-7928`).
+pub(crate) async fn enforce_tka_authority(
+    cache: Option<&ts_control::NetmapCacheWriter>,
+    cell: &watch::Sender<Option<Arc<ts_tka::Authority>>>,
+    authority: Arc<ts_tka::Authority>,
+) {
+    if let Some(cache) = cache {
+        cache.invalidate_peers().await;
+    }
+    cell.send_replace(Some(authority));
 }
 
 /// Read the cached netmap, vouching for its peers with the Tailnet-Lock authority persisted beside
@@ -1700,8 +1760,15 @@ async fn replay_cached_netmap(params: &Params) {
 /// * its head must equal the head the **cached frame** recorded (`MapResponse.TKAInfo.Head`) — see
 ///   [`vouch_cached_peers`]. Go does not need that check because it has no second file to reconcile,
 ///   only the chonk.
+///
+/// A netmap cached while the lock was off is replayed whole **only when no chain is on disk**. The
+/// lock-off paths remove the chain, so a chain beside a lock-off netmap means the lock came on after
+/// that netmap was written and its removal failed or never ran. Then the cached peers were never
+/// judged by the lock, and they are withheld until control's first netmap.
 pub(crate) async fn load_cached_netmap(cache: &ts_control::NetmapCache) -> Option<StateUpdate> {
-    let authority = match cache.load_tka_chain().await {
+    let chain = cache.load_tka_chain().await;
+    let chain_on_disk = chain.is_some();
+    let authority = match chain {
         None => None,
         Some(blob) => match crate::tka_sync::authority_from_encoded_chain(&blob) {
             Ok(authority) => Some(authority),
@@ -1716,9 +1783,27 @@ pub(crate) async fn load_cached_netmap(cache: &ts_control::NetmapCache) -> Optio
         },
     };
 
-    cache
+    let mut update = cache
         .load_state_update_vouched(|tka, peers| vouch_cached_peers(authority.as_ref(), tka, peers))
-        .await
+        .await?;
+
+    if peers_predate_the_lock(chain_on_disk, update.tka.as_ref()) {
+        tracing::warn!(
+            "a tailnet-lock chain is on disk beside a netmap cached with the lock off; withholding \
+             its peers until control's first netmap"
+        );
+        update.peer_update = None;
+        update.peer_patches.clear();
+    }
+
+    Some(update)
+}
+
+/// Whether the cached peers were written before the lock came on: a chain is on disk, but the
+/// cached frame says the lock is off. The lock-off paths remove the chain, so this pair means a
+/// removal of the older netmap failed or never ran, and no lock has judged its peers.
+fn peers_predate_the_lock(chain_on_disk: bool, cached_lock: Option<&TkaStatus>) -> bool {
+    chain_on_disk && !cached_lock.is_some_and(TkaStatus::is_enabled)
 }
 
 /// The peers of a netmap cached under an **active** Tailnet Lock that may be replayed on this cold
@@ -1963,6 +2048,9 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
                 // sticky semantics (update only on a new non-empty URL; never reset to `None`).
                 sticky_update_pop_browser_url(&self.pop_browser_url, msg.pop_browser_url.as_ref());
 
+                // The netmap cache is acknowledged by the peer tracker once it has installed this
+                // update (`ts_control::NetmapCacheAck`), not here: handing it to the bus is not
+                // installing it.
                 if let Err(e) = self.params.env.publish(msg).await {
                     tracing::error!(error = %e, "publishing netmap update");
                 }
@@ -2054,14 +2142,54 @@ impl Message<DerpLatencyMeasurement> for ControlRunner {
         if self.home_region.map(|(id, _)| id) != Some(selected_id) {
             tracing::debug!(selected_region_id = ?selected_id, "updating home region");
         }
+        // The home region the relay uses, which a cold start may have restored from the cache.
+        let previous_home = *self.params.home_region.borrow();
         self.home_region = Some((selected_id, selected_latency));
-        // Advertise the smoothed home to control AND drive the local DERP relay to the same region
+        // Without a live map poll, keep the home region the relay has: peers could not learn of a
+        // new one (Go `maybeSetNearestDERP`, which a cached home region relies on).
+        let home = relay_home(selected_id, previous_home, self.client.is_connected());
+        if home != selected_id {
+            tracing::debug!(
+                home_region_id = %home,
+                selected_region_id = %selected_id,
+                "not connected to control; keeping the home region"
+            );
+        }
+        // Advertise the home to control AND drive the local DERP relay to the same region
         // (Go `report.PreferredDERP` feeds both). `send_replace` wakes the watch on every send (it
         // does NOT coalesce same-value writes), so Multiderp's bridge sees a `SetHomeRegion` each
         // cycle; the de-dup is one layer down — `home_transition` returns `Unchanged` for a
         // re-selection of the current home, so the relay only churns on an actual home change.
-        self.client.set_home_region(selected_id, iter).await;
-        self.params.home_region.send_replace(Some(selected_id));
+        self.client.set_home_region(home, iter).await;
+        self.params.home_region.send_replace(Some(home));
+
+        // Record a new home region in the netmap cache (Go magicsock publishes `HomeDERPChanged`
+        // and `onHomeDERPUpdate` writes it to the cached self node, `local.go:811-856`).
+        if previous_home != Some(home)
+            && let Some(cache) = self.client.netmap_cache()
+        {
+            cache
+                .on_home_derp_update(previous_home.map_or(0, |id| id.0.get()), home.0.get())
+                .await;
+        }
+    }
+}
+
+/// The home DERP region the relay uses after a measurement selected `selected`.
+///
+/// Go `maybeSetNearestDERP` (`wgengine/magicsock/derp.go:159-195`): without a live map poll the
+/// node keeps a home region it already has, because control could not tell peers about a new one
+/// and they would lose it. A node with no home region yet takes the selection anyway, since any
+/// region beats none. This is what keeps a home region restored from the netmap cache in place
+/// until control answers.
+fn relay_home(
+    selected: ts_derp::RegionId,
+    previous: Option<ts_derp::RegionId>,
+    connected: bool,
+) -> ts_derp::RegionId {
+    match previous {
+        Some(previous) if !connected => previous,
+        _ => selected,
     }
 }
 
@@ -3258,6 +3386,144 @@ mod self_lockout_tests {
 }
 
 #[cfg(test)]
+mod netmap_cache_cold_start_tests {
+    //! The cold start from the netmap cache, against a real bus and peer tracker, and the home
+    //! region held while control is unreachable.
+
+    #[cfg(unix)]
+    use std::sync::{Arc, Mutex};
+
+    #[cfg(unix)]
+    use kameo::{actor::Spawn as _, message::Context, prelude::Message};
+    #[cfg(unix)]
+    use tokio::sync::watch;
+
+    use super::relay_home;
+    #[cfg(unix)]
+    use super::replay_netmap_cache;
+    #[cfg(unix)]
+    use crate::peer_tracker::{
+        PeerState, PeerTracker,
+        tka_tests::{await_peer_count, test_env},
+    };
+
+    /// A netmap subscriber that records the `silent_disco` knob of every peer snapshot the tracker
+    /// publishes: the knob the direct manager reads, set from the self node's `silent-disco`.
+    #[cfg(unix)]
+    struct KnobTap(Arc<Mutex<Vec<bool>>>);
+    #[cfg(unix)]
+    impl kameo::Actor for KnobTap {
+        type Args = Arc<Mutex<Vec<bool>>>;
+        type Error = crate::Error;
+        async fn on_start(
+            seen: Self::Args,
+            _: kameo::actor::ActorRef<Self>,
+        ) -> Result<Self, Self::Error> {
+            Ok(Self(seen))
+        }
+    }
+    #[cfg(unix)]
+    impl Message<Arc<PeerState>> for KnobTap {
+        type Reply = ();
+        async fn handle(&mut self, m: Arc<PeerState>, _: &mut Context<Self, Self::Reply>) {
+            self.0.lock().unwrap().push(m.silent_disco);
+        }
+    }
+
+    fn region(id: u32) -> ts_derp::RegionId {
+        ts_derp::RegionId(core::num::NonZeroU32::new(id).unwrap())
+    }
+
+    /// Go `TestLoadCachedNetMap` starts the backend and checks the netmap it ends up with, and that
+    /// the knobs were set from the cached self node; here a cold start replays the cache onto a real
+    /// bus, the peer tracker installs the cached peer and publishes the self node's `silent-disco`
+    /// knob to its subscribers, and the relay's home region is the one the cached self node records
+    /// (Go `ForceSetNearestDERP(cachedHome)`). The cache is written by the cache writer, as a live
+    /// node writes it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cold_start_installs_the_cached_netmap_and_home_region() {
+        let dir = std::env::temp_dir().join(format!(
+            "ts-rs-netmap-cache-cold-start-{}",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        let cache = ts_control::NetmapCache::new(&dir);
+        let writer = ts_control::NetmapCacheWriter::new(cache.clone());
+        writer.restore_home_derp(3);
+        let frame = br#"{
+            "Node": {"ID": 1, "StableID": "self-1", "Addresses": ["100.64.0.1/32"],
+                     "CapMap": {"cache-network-maps": null, "silent-disco": null}},
+            "Peers": [{"ID": 2, "StableID": "peer-2", "Addresses": ["100.64.0.2/32"],
+                       "Key": "nodekey:0202020202020202020202020202020202020202020202020202020202020202"}],
+            "DERPMap": {"Regions": {"3": {"RegionID": 3, "RegionCode": "tst", "RegionName": "Test",
+                                          "Nodes": []}}}
+        }"#;
+        writer
+            .fold(frame, chrono::DateTime::UNIX_EPOCH)
+            .expect("an acknowledgement")
+            .installed()
+            .await;
+
+        let env = test_env();
+        let (_tka_tx, tka_rx) = watch::channel(None);
+        let tracker = PeerTracker::spawn((env.clone(), tka_rx));
+        assert!(
+            tracker
+                .ask(crate::peer_tracker::AllPeers)
+                .await
+                .expect("peer tracker started")
+                .is_empty()
+        );
+        let seen: Arc<Mutex<Vec<bool>>> = Arc::default();
+        let tap = KnobTap::spawn(seen.clone());
+        env.subscribe::<Arc<PeerState>>(&tap)
+            .await
+            .expect("subscribe the tap");
+        let (home_tx, home_rx) = watch::channel(None);
+
+        let restored =
+            replay_netmap_cache(&ts_control::NetmapCache::new(&dir), &env, &home_tx).await;
+        assert_eq!(restored, Some(region(3)));
+        assert_eq!(
+            *home_rx.borrow(),
+            Some(region(3)),
+            "the relay's home is the cached one"
+        );
+        let peers = await_peer_count(&tracker, 1).await;
+        assert_eq!(
+            peers[0].stable_id.0, "peer-2",
+            "the cached peer is installed"
+        );
+        let knob = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(knob) = seen.lock().unwrap().last().copied() {
+                    return knob;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("a peer snapshot");
+        assert!(
+            knob,
+            "the cached self node's silent-disco reaches the subscribers"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Go `maybeSetNearestDERP`'s cases: connected, the selection wins; not connected with a home
+    /// region (a restored one, say), it is kept; not connected without one, the selection wins.
+    #[test]
+    fn the_home_region_is_held_without_control() {
+        assert_eq!(relay_home(region(11), Some(region(7)), true), region(11));
+        assert_eq!(relay_home(region(11), Some(region(7)), false), region(7));
+        assert_eq!(relay_home(region(11), None, false), region(11));
+        assert_eq!(relay_home(region(11), None, true), region(11));
+    }
+}
+
+#[cfg(test)]
 mod cached_replay_tests {
     //! The cold-start replay of a netmap cached under Tailnet Lock: which of its peers this node
     //! dials before control has answered.
@@ -3452,6 +3718,74 @@ mod cached_replay_tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// A peer set written under the authority being replaced stays fail-closed on a cold start. The
+    /// runner removes the cache before it publishes a new authority (`enforce_tka_authority`), and
+    /// the tracker can still acknowledge an update it installed under the old one in between. That
+    /// write is the newest netmap the map poll folded, which carries the `TKAInfo` that started the
+    /// sync, so a cold start vouches for its peers with the chain persisted at that head: before
+    /// the chain is persisted no peer replays, and after it the peer the new authority rejects does
+    /// not.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_peer_set_written_under_the_old_authority_replays_no_rejected_peer() {
+        let signer = SigningKey::from_bytes(&[42u8; 32]);
+        let (store, oldest, authority) = locked_tailnet(&signer);
+        let dir =
+            std::env::temp_dir().join(format!("ts-rs-old-authority-write-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let cache = ts_control::NetmapCache::new(&dir);
+        let writer = ts_control::NetmapCacheWriter::new(cache.clone());
+
+        // Control's netmap that turns the lock on, as the map poll folds it.
+        let frame = format!(
+            r#"{{"Node": {{"ID": 1, "StableID": "self-1", "Addresses": ["100.64.0.1/32"],
+                          "CapMap": {{"cache-network-maps": null}}}},
+                "TKAInfo": {{"Head": "{}", "Disabled": false}},
+                "Peers": [{UNSIGNED_CACHED_PEER}]}}"#,
+            authority.head().to_base32()
+        );
+        let ack = writer
+            .fold(frame.as_bytes(), chrono::DateTime::UNIX_EPOCH)
+            .expect("an acknowledgement");
+
+        // The runner starts enforcing, and the tracker, still without an authority, then
+        // acknowledges the update with the unsigned peer it admitted.
+        writer.invalidate_peers().await;
+        ack.installed_with_peers(std::collections::BTreeSet::from([2]))
+            .await;
+        let on_disk = match cache
+            .load_state_update_vouched(|_, peers| peers)
+            .await
+            .and_then(|update| update.peer_update)
+        {
+            Some(ts_control::PeerUpdate::Full(peers)) => peers.len(),
+            _ => 0,
+        };
+
+        let before_chain = super::load_cached_netmap(&cache)
+            .await
+            .expect("the cached netmap replays");
+        cache
+            .store_tka_chain(&crate::tka_sync::encode_chain(&store, oldest).expect("encode"))
+            .await;
+        let after_chain = super::load_cached_netmap(&cache)
+            .await
+            .expect("the cached netmap replays");
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert_eq!(on_disk, 1, "the old authority's peer set was written");
+        assert!(
+            before_chain.peer_update.is_none(),
+            "replayed without a chain: {:?}",
+            before_chain.peer_update
+        );
+        assert!(
+            after_chain.peer_update.is_none(),
+            "the new authority's chain replayed the unsigned peer: {:?}",
+            after_chain.peer_update
+        );
+    }
+
     /// A netmap cached while the lock was **off** replays whole: there is no authority to consult and
     /// nothing to enforce (Go's filter returns early on `b.tka == nil`).
     #[cfg(unix)]
@@ -3470,6 +3804,54 @@ mod cached_replay_tests {
         );
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A netmap cached with the lock **off** next to a persisted chain was written before the lock
+    /// came on, and the removal that should have followed failed. Its peers were never judged by the
+    /// lock, so none of them replays; the rest of the netmap still does.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_lock_off_netmap_beside_a_persisted_chain_replays_no_peer() {
+        let signer = SigningKey::from_bytes(&[42u8; 32]);
+        let (store, oldest, _authority) = locked_tailnet(&signer);
+
+        let dir = cache_dir_with("lock-off-with-chain", "", UNSIGNED_CACHED_PEER);
+        let cache = ts_control::NetmapCache::new(&dir);
+        cache
+            .store_tka_chain(&crate::tka_sync::encode_chain(&store, oldest).expect("encode"))
+            .await;
+
+        let replayed = super::load_cached_netmap(&cache)
+            .await
+            .expect("the cached netmap replays");
+        assert!(
+            replayed.peer_update.is_none(),
+            "a peer cached before the lock came on must not be dialed: {:?}",
+            replayed.peer_update
+        );
+        assert!(replayed.peer_patches.is_empty());
+        assert!(replayed.node.is_some());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Only a lock-off frame beside a chain predates the lock. A locked frame beside its chain is
+    /// judged by [`vouch_cached_peers`] instead, and a lock-off frame with no chain replays whole.
+    #[test]
+    fn only_a_lock_off_frame_beside_a_chain_predates_the_lock() {
+        let on = TkaStatus {
+            head: "head".into(),
+            disabled: false,
+        };
+        let off = TkaStatus {
+            head: "head".into(),
+            disabled: true,
+        };
+        assert!(super::peers_predate_the_lock(true, None));
+        assert!(super::peers_predate_the_lock(true, Some(&off)));
+        assert!(!super::peers_predate_the_lock(true, Some(&on)));
+        assert!(!super::peers_predate_the_lock(false, None));
+        assert!(!super::peers_predate_the_lock(false, Some(&off)));
     }
 
     /// A chain that does not verify is no authority at all, so the cached peers are withheld — the

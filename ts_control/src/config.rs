@@ -364,12 +364,13 @@ pub struct Config {
     #[serde(default)]
     pub taildrop_dir: Option<std::path::PathBuf>,
 
-    /// Directory the last full network map is cached in, or `None` (the default) to never persist
+    /// Directory the installed network map is cached in, or `None` (the default) to never persist
     /// one.
     ///
     /// Unlike the other dataplane fields on this struct, `ts_control` **does** read this one: the
-    /// map-poll loop builds a [`NetmapCache`](crate::NetmapCache) from it and the control runner
-    /// replays what it finds there on a cold start, before control has answered. Setting it only
+    /// control client builds a [`NetmapCacheWriter`](crate::NetmapCacheWriter) from it, which writes
+    /// the netmap once the runtime has installed each update, and the control runner replays what it
+    /// finds there on a cold start, before control has answered. Setting it only
     /// makes caching *possible* — nothing is written unless control also grants the node
     /// `cache-network-maps` and withholds `disable-cache-network-maps` (Go
     /// `nodecap.CacheNetworkMaps` / `DisableCacheNetworkMaps`), and a netmap that withdraws the
@@ -649,6 +650,11 @@ pub struct Config {
     /// Appropriate when the tailnet admin owns the machine (a corporate fleet device); not
     /// appropriate on a personal or BYOD device. Defaults to `false` (fail-closed): the c2n
     /// proxy answers `403 remote config not enabled by local machine` until it is set.
+    ///
+    /// With a [`local_api`](Config::local_api) installed that declares
+    /// [`supports_remote_config`](LocalApi::supports_remote_config), `true` is also advertised to
+    /// control as `Hostinfo.RemoteConfig` (capability version 142); see
+    /// [`advertises_remote_config`](Config::advertises_remote_config).
     #[serde(default)]
     pub remote_config: bool,
 
@@ -695,9 +701,59 @@ pub trait LocalApi: Send + Sync {
         target: &'a str,
         body: &'a str,
     ) -> core::pin::Pin<alloc::boxed::Box<dyn core::future::Future<Output = String> + Send + 'a>>;
+
+    /// Whether this LocalAPI can carry control's remote management, so that the node may advertise
+    /// `Hostinfo.RemoteConfig` (capability version 142) while the
+    /// [`remote_config`](Config::remote_config) pref is on. Defaults to `false`.
+    ///
+    /// Go documents `Hostinfo.RemoteConfig` as handing control the management of the node's prefs
+    /// and LocalAPI (`tailcfg.go:951`, `ipn/prefs.go:303`), and control acts on it through the
+    /// proxy. Return `true` only from a LocalAPI that does all of this:
+    ///
+    /// - serves Go's prefs routes, `GET` and `PATCH /localapi/v0/prefs`, including a hostname change
+    ///   and turning `RemoteConfig` itself off (Go
+    ///   `feature/remoteconfig/integration_test.go:TestRemoteConfigIntegration` cases 2-4);
+    /// - makes that opt-out take effect at once *itself*. `ts_control` has no live opt-out path: the
+    ///   proxy gates on the [`remote_config`](Config::remote_config) value copied into the client at
+    ///   startup, not on this hook, so after a disable `PATCH` the LocalAPI must refuse every later
+    ///   proxied call on its own (Go answers `403 remote config not enabled by local machine`). The
+    ///   client samples this hook only when it builds a register, map or logout request, so on an
+    ///   idle poll control keeps the old advertisement until an existing trigger (a Hostinfo
+    ///   change, a reconnect) sends a fresh one. Before returning `true`, add a trigger that
+    ///   refreshes Hostinfo after a live pref edit, and test the disable `PATCH`, the `403` that
+    ///   follows and the updated advertisement together;
+    /// - answers without waiting on the map poll: the c2n request is answered on the poll's reader,
+    ///   so a handler that waits for the self node (which the poll publishes only after the answer)
+    ///   stalls the poll.
+    ///
+    /// No LocalAPI in this tree does. The `tsnet` facade's one-route LocalAPI keeps the default, as
+    /// Go's `tsnet` does not link `feature/remoteconfig` (`tsnet/tsnet_test.go:TestDeps`) and so
+    /// never advertises the field.
+    fn supports_remote_config(&self) -> bool {
+        false
+    }
 }
 
 impl Config {
+    /// Whether this node advertises `Hostinfo.RemoteConfig` (capability version 142): the
+    /// [`remote_config`](Config::remote_config) pref is on **and** the [`LocalApi`] installed on
+    /// [`local_api`](Config::local_api) declares
+    /// [`supports_remote_config`](LocalApi::supports_remote_config).
+    ///
+    /// Go sets `hi.RemoteConfig = buildfeatures.HasRemoteConfig && prefs.RemoteConfig() &&
+    /// feature.IsRegistered("remoteconfig")` (`applyPrefsToHostinfoLocked`,
+    /// `ipn/ipnlocal/local.go:7055-7062`): the pref alone is not enough, the feature that serves
+    /// control's management must be linked too, so a `tsnet` build with the pref set reports
+    /// `false`. Installing a LocalAPI registers the c2n proxy route here, but that alone does not
+    /// make control's management work, so the LocalAPI has to declare it.
+    pub fn advertises_remote_config(&self) -> bool {
+        self.remote_config
+            && self
+                .local_api
+                .as_ref()
+                .is_some_and(|local_api| local_api.supports_remote_config())
+    }
+
     /// Get the full client name as a string.
     ///
     /// This takes the form `tailscale-rs ({client_name})`, where the parenthetical is only

@@ -212,6 +212,9 @@ pub(crate) async fn logout_with(
             machine: &host.machine,
             package: crate::hostinfo::PACKAGE_TSNET,
             userspace: Some(true),
+            // Go's `TryLogout` goes through `doLogin` with the current Hostinfo, so the logout
+            // request advertises `RemoteConfig` exactly as the register and the map poll do.
+            remote_config: config.advertises_remote_config(),
             ..Default::default()
         },
         ..Default::default()
@@ -336,6 +339,57 @@ mod tests {
         // A non-2xx with a non-UTF8 body must not panic; it logs a placeholder and returns Http.
         let err = classify_logout_response(StatusCode::BAD_GATEWAY, &[0xff, 0xfe]).unwrap_err();
         assert_eq!(err, LogoutError::Internal(LogoutInternalErrorKind::Http));
+    }
+
+    /// A LocalAPI that declares remote-management support and is never called.
+    struct ManagedLocalApi;
+
+    impl crate::LocalApi for ManagedLocalApi {
+        fn serve<'a>(
+            &'a self,
+            _method: &'a str,
+            _target: &'a str,
+            _body: &'a str,
+        ) -> core::pin::Pin<alloc::boxed::Box<dyn core::future::Future<Output = String> + Send + 'a>>
+        {
+            unreachable!("a logout calls no LocalAPI route")
+        }
+
+        fn supports_remote_config(&self) -> bool {
+            true
+        }
+    }
+
+    /// Go's `TryLogout` sends the logout through `doLogin` with the node's current Hostinfo
+    /// (`control/controlclient/direct.go`), so `Hostinfo.RemoteConfig` (capability version 142) is
+    /// on the logout `/machine/register` exactly when the register and map requests carry it, and
+    /// omitted otherwise.
+    #[tokio::test]
+    async fn logout_advertises_remote_config_like_register() {
+        for advertised in [false, true] {
+            let config = crate::Config {
+                remote_config: true,
+                local_api: advertised.then(|| {
+                    alloc::sync::Arc::new(ManagedLocalApi) as alloc::sync::Arc<dyn crate::LocalApi>
+                }),
+                ..Default::default()
+            };
+            assert_eq!(config.advertises_remote_config(), advertised);
+            let (h2_client, mut received) = crate::tokio::fake_control::connect().await;
+            let control_url: Url = "http://control.example/".parse().unwrap();
+            let node_keys = ts_keys::NodeState::generate();
+            logout_with(&config, &control_url, &node_keys, &h2_client)
+                .await
+                .expect("control accepts the logout");
+            let (path, json, _) = received.try_recv().expect("the logout was sent");
+            assert_eq!(path, "/machine/register");
+            assert!(json["Expiry"].is_string(), "{json}");
+            if advertised {
+                assert_eq!(json["Hostinfo"]["RemoteConfig"], true, "{json}");
+            } else {
+                assert!(json["Hostinfo"].get("RemoteConfig").is_none(), "{json}");
+            }
+        }
     }
 
     /// The computed expiry must be strictly in the past so control expires the node (not schedule a

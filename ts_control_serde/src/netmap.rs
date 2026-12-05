@@ -13,6 +13,7 @@ use crate::{
     derp_map::DerpMap,
     dial_plan::ControlDialPlan,
     host_info::HostInfo,
+    hwattest::HardwareAttestationPublic,
     node::{Node, NodeId},
     ping::PingRequest,
     ssh_policy::SSHPolicy,
@@ -56,14 +57,24 @@ pub struct MapRequest<'a> {
     /// connections with peer nodes in the Tailnet.
     pub disco_key: DiscoPublicKey,
 
-    /// If populated, the public key of the node's hardware-backed identity attestation key.
-    pub hardware_attestation_key: Option<Vec<u8>>,
-    /// If populated, the signature of "$UNIX_TIMESTAMP|$NODE_PUBLIC_KEY" as signed by the
-    /// hardware attestation key.
-    pub hardware_attestation_key_signature: Option<Vec<u8>>,
-    /// If populated, the time at which the [`MapRequest::hardware_attestation_key_signature`] was
-    /// created.
-    #[serde_as(as = "serde_with::TimestampSeconds<i64>")]
+    /// The public key of the node's hardware-backed identity attestation key, if any (capability
+    /// version 130). `hwattestpub:<hex>` on the wire, omitted when zero (Go `omitzero`). This client
+    /// has no hardware key and never sets it.
+    #[serde(skip_serializing_if = "HardwareAttestationPublic::is_zero")]
+    pub hardware_attestation_key: HardwareAttestationPublic,
+    /// The signature of the SHA-256 digest of `"$UNIX_TIMESTAMP|$NODE_KEY"` by the hardware
+    /// attestation key, if any. Standard base64 on the wire, omitted when empty (Go `[]byte`,
+    /// `omitempty`).
+    #[serde(with = "crate::hwattest::go_bytes")]
+    pub hardware_attestation_key_signature: Vec<u8>,
+    /// When [`MapRequest::hardware_attestation_key_signature`] was made, if it was. RFC 3339 on
+    /// the wire, as Go's `time.Time`, and omitted when `None` or Go's zero time (Go `omitzero`).
+    #[serde_with(skip_apply)]
+    #[serde(
+        default,
+        with = "crate::hwattest::go_time",
+        skip_serializing_if = "crate::hwattest::go_time::is_unset"
+    )]
     pub hardware_attestation_key_signature_timestamp: Option<DateTime<Utc>>,
 
     /// Whether or not this Tailscale node wants to receive multiple [`MapResponse`]s over the same

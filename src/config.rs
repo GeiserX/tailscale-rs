@@ -435,6 +435,12 @@ pub struct Config {
     /// when it builds the device. A bare [`Device`](crate::Device) has no LocalAPI, so the c2n prefix
     /// route does not exist for it and the path takes the responder's `unknown c2n path` `400`
     /// regardless of this pref (matching an upstream build with the `remoteconfig` feature omitted).
+    ///
+    /// The node advertises `Hostinfo.RemoteConfig` to control (capability version 142) only while
+    /// this pref is on **and** the installed LocalAPI declares
+    /// [`supports_remote_config`](ts_control::LocalApi::supports_remote_config). Neither a bare
+    /// `Device` nor the `tsnet` facade (whose LocalAPI serves only `/localapi/v0/status`) claims
+    /// it, as Go's `tsnet` does not.
     pub remote_config: bool,
 
     /// This node's LocalAPI, for control's c2n `/remoteapi/localapi/*` proxy to dispatch into
@@ -459,7 +465,7 @@ pub struct Config {
     /// [`taildrop_delete_file`](crate::Device::taildrop_delete_file) methods.
     pub taildrop_dir: Option<std::path::PathBuf>,
 
-    /// Directory the last full network map is cached in, or `None` (the default) to never persist
+    /// Directory the installed network map is cached in, or `None` (the default) to never persist
     /// one — the cold-start netmap cache (Go `nodecap.CacheNetworkMaps`, capability version 135).
     ///
     /// A configured directory only makes caching *possible*. Nothing is written unless control also

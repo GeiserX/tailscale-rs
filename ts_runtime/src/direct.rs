@@ -2849,6 +2849,44 @@ mod tests {
         assert!(!has_reflexive_candidate(&[]));
     }
 
+    /// Go `TestLoadCachedNetMap`'s knobs half: a netmap loaded from the cache feeds its self node's
+    /// attributes into the control knobs (`UpdateFromNodeAttributes`, `local.go:3414`). Here the
+    /// cold start publishes the cached update like a live one, and the knobs this manager owns are
+    /// set from its self node.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cached_self_node_sets_the_knobs_on_a_cold_start() {
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+        let dir = std::env::temp_dir().join(format!("ts-rs-cached-knobs-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dir.join(ts_control::NETMAP_CACHE_FILE))
+            .expect("cache file");
+        std::io::Write::write_all(
+            &mut file,
+            br#"{"Node": {"ID": 1, "StableID": "self-1", "Addresses": ["100.64.0.1/32"],
+                "CapMap": {"cache-network-maps": null, "debug-always-stun": null}}}"#,
+        )
+        .expect("write cached netmap");
+
+        let cached = crate::control_runner::load_cached_netmap(&ts_control::NetmapCache::new(&dir))
+            .await
+            .expect("a cached netmap");
+        let force = AtomicBool::new(false);
+        apply_self_node_knobs(cached.node.as_ref(), &force, None);
+        assert!(
+            force.load(Ordering::Relaxed),
+            "the cached self node's debug-always-stun reaches the knob"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[tokio::test]
     async fn only_tcp_443_rides_the_self_node_to_the_underlay_socket() {
         let sock = MagicSock::bind(

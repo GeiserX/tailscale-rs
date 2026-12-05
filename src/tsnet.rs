@@ -734,7 +734,7 @@ impl Server {
         // device — so it goes in empty and is attached the instant `Device::new` returns. Registering
         // it is not the same as enabling it: the proxy stays refused until the local machine opts in
         // with `Config::remote_config` (Go `Prefs.RemoteConfig`), which the `configure` hook above
-        // may have just set.
+        // may have just set. Nor does it advertise `Hostinfo.RemoteConfig`: see `C2nLocalApi`.
         let c2n_local_api = Arc::new(C2nLocalApi::default());
         config.c2n_local_api = Some(c2n_local_api.clone());
 
@@ -1253,12 +1253,17 @@ impl Drop for LoopbackRt {
 /// [`attach`](Self::attach) the moment [`Device::new`] returns. Like the loopback server it holds a
 /// [`Weak`], so an in-flight c2n request never blocks [`Server::close`] from reclaiming the device.
 ///
-/// One state answers without reaching a route at all: before `attach`, a window that closes in the
-/// statement after the one that opens it — control cannot have delivered a c2n ping inside it, since
-/// the map poll that would carry one has not been read yet. That answers `503 device unavailable`
-/// rather than pretending the endpoint does not exist. Once attached, a device that has since been
-/// reclaimed is the *backend's* failure and surfaces as the LocalAPI's own `500`, exactly as it does
-/// for a loopback request.
+/// One state answers without reaching a route at all: before `attach`. `Device::new` starts the
+/// control runner, so a c2n ping that arrives before it returns finds no backend and answers
+/// `503 device unavailable` rather than pretending the endpoint does not exist. Once attached, a
+/// device that has since been reclaimed is the *backend's* failure and surfaces as the LocalAPI's
+/// own `500`, exactly as it does for a loopback request.
+///
+/// It does not declare [`supports_remote_config`](ts_control::LocalApi::supports_remote_config), so
+/// the node never advertises `Hostinfo.RemoteConfig`, as Go's `tsnet` (which does not link
+/// `feature/remoteconfig`) never does. It serves no prefs route, it can answer `503` before
+/// `attach`, and its status waits for the self node, which the map poll publishes only after the
+/// c2n answer.
 #[derive(Default)]
 struct C2nLocalApi {
     /// The LocalAPI status backend, set once by [`attach`](Self::attach).
@@ -2635,6 +2640,27 @@ mod tests {
         .expect("a full HTTP/1.1 response");
         assert_eq!(code, 503);
         assert_eq!(body, b"device unavailable");
+    }
+
+    /// Go `tsnet/tsnet_test.go:TestDeps` keeps `feature/remoteconfig` out of `tsnet`, so
+    /// `feature.IsRegistered("remoteconfig")` is false there and `applyPrefsToHostinfoLocked` never
+    /// sets `Hostinfo.RemoteConfig`, whatever the pref. This facade installs a LocalAPI with only
+    /// the status route, so it does not declare remote-management support either: with the pref on
+    /// and the hook installed, the control config still does not advertise the field.
+    #[test]
+    fn facade_local_api_does_not_advertise_remote_config() {
+        use ts_control::LocalApi as _;
+
+        let hook = Arc::new(C2nLocalApi::default());
+        assert!(!hook.supports_remote_config());
+        let config = crate::Config {
+            remote_config: true,
+            c2n_local_api: Some(hook),
+            ..Default::default()
+        };
+        let control = ts_control::Config::from(&config);
+        assert!(control.remote_config && control.local_api.is_some());
+        assert!(!control.advertises_remote_config());
     }
 
     #[test]
