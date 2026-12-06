@@ -127,6 +127,9 @@ pub struct ControlRunner {
     epoch: Epoch,
     /// The current epoch, for the sideband reader.
     epoch_tx: watch::Sender<Epoch>,
+    /// The client's latest control time, copied to the peer tracker's cell before each netmap
+    /// is published (see [`forward_control_time`]).
+    client_clock: watch::Receiver<Option<ControlTimeSample>>,
     /// The login goal whose results this runner accepts (the backend's `current_login`): the one
     /// it submitted last. `None` after a logout.
     current_login: Option<LoginGen>,
@@ -440,6 +443,7 @@ impl kameo::Actor for ControlRunner {
         // straight to their cells.
         let (epoch_tx, epoch_rx) = watch::channel(epoch);
         let pop_browser_url = watch::Sender::new(None);
+        let client_clock = sideband.control_time.clone();
         let tasks = vec![
             spawn_status_pump(statuses, slf.downgrade()),
             spawn_sideband_reader(
@@ -480,6 +484,7 @@ impl kameo::Actor for ControlRunner {
             reauth_attempts: 0,
             epoch,
             epoch_tx,
+            client_clock,
             current_login: Some(login_gen),
             rotated: false,
             tasks,
@@ -1996,17 +2001,9 @@ fn spawn_sideband_reader(
                         clock_open = false;
                         continue;
                     }
-                    let sample = *sideband.control_time.borrow_and_update();
-                    // Publish while holding the epoch: a logout's `enter_epoch` changes the
-                    // epoch first and then clears the cell, so it cannot slip in between the
-                    // check and the write.
-                    let current = epoch.borrow();
-                    if let Some(sample) = sample
-                        && sample.epoch == *current
-                    {
-                        control_time.send_replace(Some(sample));
-                    }
-                    drop(current);
+                    forward_control_time(&mut sideband.control_time, &control_time, || {
+                        *epoch.borrow()
+                    });
                 }
                 url = sideband.consent_urls.recv(), if urls_open => {
                     let Some((at, url)) = url else {
@@ -2022,6 +2019,31 @@ fn spawn_sideband_reader(
             }
         }
     })
+}
+
+/// Copy the client's latest control time to the peer tracker's cell, if it is of the current
+/// epoch. Two writers do this: the sideband reader, for keep-alives, and the runner before it
+/// publishes each netmap, so that the tracker finds that netmap's sample, or a later one, when it
+/// installs the netmap. The cell then always holds the latest sample in the order the client
+/// received them, as Go's expiry manager keeps the last `ControlTime` it was sent. Each write
+/// reads the client's latest value and the epoch under the cell's lock, so neither writer can
+/// put back an older sample than the other wrote, and a logout's `enter_epoch` (which changes
+/// the epoch first and then clears the cell) cannot slip in between the check and the write.
+fn forward_control_time(
+    latest: &mut watch::Receiver<Option<ControlTimeSample>>,
+    cell: &watch::Sender<Option<ControlTimeSample>>,
+    current_epoch: impl FnOnce() -> Epoch,
+) {
+    cell.send_if_modified(|held| {
+        let Some(sample) = *latest.borrow_and_update() else {
+            return false;
+        };
+        if sample.epoch != current_epoch() || *held == Some(sample) {
+            return false;
+        }
+        *held = Some(sample);
+        true
+    });
 }
 
 impl ControlRunner {
@@ -2179,6 +2201,11 @@ impl ControlRunner {
             &self.cert_domains,
             msg.dns_config.as_ref(),
         );
+
+        // The client wrote this update's control time before it sent the update, so after this
+        // copy the cell holds that sample or a later one when the peer tracker installs it.
+        let epoch = self.epoch;
+        forward_control_time(&mut self.client_clock, &self.params.control_time, || epoch);
 
         // The netmap cache is acknowledged by the peer tracker once it has installed this
         // update (`ts_control::NetmapCacheAck`), not here: handing it to the bus is not
@@ -4251,5 +4278,49 @@ mod persisted_tka_chain_tests {
         let mut chain = PersistedTkaChain::new(None);
         chain.store(CHAIN).await;
         chain.discard().await;
+    }
+}
+
+#[cfg(test)]
+mod forward_control_time_tests {
+    use super::*;
+
+    fn sample(epoch: Epoch, secs: i64) -> ControlTimeSample {
+        let at = chrono::DateTime::from_timestamp(secs, 0).unwrap();
+        ControlTimeSample {
+            epoch,
+            control: at,
+            local_at_receive: at,
+        }
+    }
+
+    /// The cell takes the client's latest sample of the current epoch, in the order the client
+    /// received them, whichever writer copies it, and a second copy of the same sample is not
+    /// a new change for the peer tracker.
+    #[test]
+    fn the_cell_takes_the_clients_latest_sample_of_the_current_epoch() {
+        let epoch = Epoch::initial();
+        let (client, mut reader) = watch::channel(None);
+        let mut runner = client.subscribe();
+        let (cell, mut tracker) = watch::channel(None);
+
+        // Control's clock stepped back two hours between these two frames.
+        client.send_replace(Some(sample(epoch, 10_000)));
+        client.send_replace(Some(sample(epoch, 2_800)));
+        forward_control_time(&mut runner, &cell, || epoch);
+        assert_eq!(
+            *tracker.borrow_and_update(),
+            Some(sample(epoch, 2_800)),
+            "the sample received last, not the larger control time"
+        );
+
+        // The sideband reader copies the same sample after the runner did.
+        forward_control_time(&mut reader, &cell, || epoch);
+        assert!(!tracker.has_changed().unwrap(), "no second notice");
+
+        // A sample of another epoch is not copied.
+        client.send_replace(Some(sample(epoch.next(), 20_000)));
+        forward_control_time(&mut reader, &cell, || epoch);
+        assert_eq!(*tracker.borrow(), Some(sample(epoch, 2_800)));
     }
 }

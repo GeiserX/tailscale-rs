@@ -628,8 +628,9 @@ impl kameo::Actor for PeerTracker {
         });
 
         // Control's clock also arrives outside the netmap updates, keep-alives included (Go
-        // `onControlTime`); the control runner writes only samples of its current epoch. An
-        // update's own sample is applied when the update is installed, so this cell may lag it.
+        // `onControlTime`); the control runner writes only samples of its current epoch. It also
+        // writes the latest sample before it publishes an update, and the install applies the
+        // cell, so a change noticed here may already be applied.
         let mut control_time_changes = control_time.clone();
         let notify = slf.downgrade();
         tokio::spawn(async move {
@@ -949,26 +950,30 @@ impl PeerTracker {
         // derives it from `SystemTime` the same way the control runner / ssh-policy paths do.
         let now = local_now();
 
-        // This update's own clock sample, before anything reads expiry (Go `onControlTime`, which
-        // Go publishes before it builds the netmap). The control-time cell carries the same sample
-        // with the local time its frame arrived, but reaches this actor on its own path, so it may
-        // not be here yet: take the cell when it holds this sample or a newer one, and judge this
-        // update's time against `now` only when it does not.
+        // Control's latest clock sample, before anything reads expiry (Go publishes `ControlTime`
+        // before it builds the netmap, and judges expiry against the last one it received). The
+        // control runner copies the latest sample to the cell before it publishes an update, so
+        // the cell holds this update's sample or a later one, with the local time its frame
+        // arrived. The order the samples arrived in decides, not their control times, which go
+        // back when control's clock steps back. Without a sample in the cell (no runner in
+        // front, or a logout cleared it), this update's own time is judged against `now`.
         let clock_before = self.expiry.clock_delta();
-        if let Some(control) = msg.control_time {
-            let sample = *self.control_time.borrow();
-            let delta = match sample {
-                Some(sample) if sample.control >= control => self
-                    .expiry
+        let sample = *self.control_time.borrow();
+        let delta = match (sample, msg.control_time) {
+            (Some(sample), _) => Some(
+                self.expiry
                     .on_control_time(sample.control, sample.local_at_receive),
-                _ => self.expiry.on_control_time(control, now),
-            };
-            if !delta.is_zero() {
-                tracing::debug!(
-                    delta_secs = delta.num_seconds(),
-                    "control's clock differs from ours; expiry is judged against control's time"
-                );
-            }
+            ),
+            (None, Some(control)) => Some(self.expiry.on_control_time(control, now)),
+            (None, None) => None,
+        };
+        if let Some(delta) = delta
+            && !delta.is_zero()
+        {
+            tracing::debug!(
+                delta_secs = delta.num_seconds(),
+                "control's clock differs from ours; expiry is judged against control's time"
+            );
         }
         // A new offset can put a peer this update does not restate past its expiry, and nothing
         // else would judge it again: `ControlTimeChanged` finds this offset already applied, and
@@ -6440,6 +6445,34 @@ mod expiry_tests {
         assert!(
             peers[0].expired,
             "the offset is taken at the frame's arrival"
+        );
+    }
+
+    /// The sample that arrived last decides, not the larger control time. Control's clock stepped
+    /// back two hours: a later frame's sample is in the cell, and an update that waited in a queue
+    /// still carries the time from before the step. Judged by that time, a peer with an hour left
+    /// would be flagged.
+    #[tokio::test]
+    async fn the_latest_sample_decides_when_controls_clock_steps_back() {
+        let env = test_env();
+        let (_tka_tx, tka_rx) = watch::channel(None);
+        let now = local_now();
+        let (_time_tx, time_rx) = watch::channel(Some(ts_control::ControlTimeSample {
+            epoch: ts_control::Epoch::initial(),
+            control: now,
+            local_at_receive: now,
+        }));
+        let tracker = PeerTracker::spawn((env.clone(), tka_rx, time_rx));
+        assert!(tracker.ask(AllPeers).await.unwrap().is_empty());
+
+        let peer = expiring_peer("sTePpEd", 6, Some(now + TimeDelta::hours(1)));
+        let mut update = netmap_with_peers(vec![peer]);
+        update.control_time = Some(now + TimeDelta::hours(2));
+        env.publish(Arc::new(update)).await.unwrap();
+        let peers = await_peer_count(&tracker, 1).await;
+        assert!(
+            !peers[0].expired,
+            "the later sample in the cell leaves the peer an hour"
         );
     }
 
