@@ -584,6 +584,11 @@ async fn watchdog_reconnects_a_silent_poll_and_recovers_health() {
         assert!(at - start < Duration::from_secs(121), "{:?}", at - start);
         let ended = client.next_status().await;
         assert!(ended.err.is_some() && !ended.in_map_poll, "{ended:?}");
+        client.next_frame().await;
+        assert!(
+            client.handle.is_connected(),
+            "the replacement poll restores health"
+        );
     }
 }
 
