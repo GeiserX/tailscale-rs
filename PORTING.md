@@ -1131,10 +1131,10 @@ revision does not re-derive them.
 - **The register response's two instructions — re-sign this node key, and regenerate the expired one
   — are both ignored** (`control/controlclient/direct.go`: `doLoginOrRegen`, the
   `if len(resp.NodeKeySignature) > 0` and `if resp.NodeKeyExpired` arms of `doLogin`, and the
-  `tka.ResignNKS(persist.NetworkLockKey, tryingNewKey.Public(), opt.OldNodeKeySignature)` call;
-  `tka/sig.go`: `ResignNKS`, `maybeTrimRotationSignatureChain`) — **needs port**, and it is the row
-  most likely to present as a node that simply stops working one day rather than as a node that never
-  worked.
+  `tka.ResignNKS(persist.NetworkLockKey, tryingNewKey.Public(), opt.OldNodeKeySignature)` call) —
+  **needs port**, and it is the row most likely to present as a node that simply stops working one
+  day rather than as a node that never worked. The crypto it calls (`tka/sig.go`: `ResignNKS`,
+  `maybeTrimRotationSignatureChain`) is ported as `ts_tka::resign_nks`, with no caller yet.
   Upstream's registration is a two-shot loop, and the shape is `doLoginOrRegen`: call `doLogin`; if it
   comes back with `mustRegen`, set `opt.Regen` and `opt.OldNodeKeySignature` from what the first call
   returned and call it exactly once more. Two things in the response set `mustRegen`. **`NodeKeySignature`
