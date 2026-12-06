@@ -1221,6 +1221,36 @@ async fn a_dropped_login_permit_submits_nothing() {
     ));
 }
 
+/// A logout that meets a full command queue is refused before anything is sent: the client never
+/// sees it, so its map poll keeps running and control is not asked to expire the key. The
+/// runtime's and `Device`'s logout docs describe this case.
+#[tokio::test(start_paused = true)]
+async fn a_logout_on_a_full_queue_is_not_submitted() {
+    let (cmd, mut cmd_rx) = mpsc::channel(1);
+    let handle = ControlHandle {
+        cmd,
+        carried: watch::Sender::new(CarriedNodeState::default()),
+        connected: watch::channel(false).1,
+        pauses: Arc::default(),
+    };
+    handle
+        .try_reserve_login()
+        .unwrap()
+        .send(LoginGen::next(), LoginFlags::default());
+    assert_eq!(
+        handle.submit_logout(Epoch::initial().next()).err(),
+        Some(SubmitError::Busy)
+    );
+    assert!(matches!(
+        cmd_rx.try_recv(),
+        Ok(ControlCommand::Login { .. })
+    ));
+    assert!(
+        cmd_rx.try_recv().is_err(),
+        "the logout never reached the client"
+    );
+}
+
 /// Keep-alives are not statuses, but their consent URL and control time reach the sideband even
 /// while nobody reads the status stream.
 #[tokio::test(start_paused = true)]
