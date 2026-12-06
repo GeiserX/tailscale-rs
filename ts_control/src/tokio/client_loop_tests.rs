@@ -126,8 +126,10 @@ impl Loop {
         path: &str,
         want: impl Fn(&serde_json::Value) -> bool,
     ) -> (serde_json::Value, Instant) {
+        // One deadline for the search, so requests that do not match cannot extend it.
+        let deadline = Instant::now() + WAIT;
         loop {
-            let (p, json, at) = tokio::time::timeout(WAIT, self.received.recv())
+            let (p, json, at) = tokio::time::timeout_at(deadline, self.received.recv())
                 .await
                 .expect("a request within the wait")
                 .expect("control is reachable");
@@ -153,8 +155,14 @@ impl Loop {
 
     /// The decoded frame of the next status that carries a map.
     pub(super) async fn next_frame(&mut self) -> (MapUpdate, Arc<StateUpdate>) {
+        // One deadline for the search, so statuses without a map cannot extend it.
+        let deadline = Instant::now() + WAIT;
         loop {
-            if let Some(map) = self.next_status().await.map {
+            let st = tokio::time::timeout_at(deadline, self.statuses.recv())
+                .await
+                .expect("a map status within the wait")
+                .expect("the client is running");
+            if let Some(map) = st.map {
                 let MapChange::Frame(frame) = map.change.clone();
                 return (map, frame);
             }
@@ -1265,12 +1273,18 @@ async fn keep_alive_sideband_reaches_its_consumers_with_an_unread_stream() {
         ]),
         ..FakeControl::with_keep_alives()
     });
-    let (epoch, url) = client.sideband.consent_urls.recv().await.unwrap();
+    let (epoch, url) = tokio::time::timeout(WAIT, client.sideband.consent_urls.recv())
+        .await
+        .expect("a consent URL within the wait")
+        .unwrap();
     assert_eq!(
         (epoch, url.as_str()),
         (Epoch::initial(), "https://login.example/pop")
     );
-    client.sideband.control_time.changed().await.unwrap();
+    tokio::time::timeout(WAIT, client.sideband.control_time.changed())
+        .await
+        .expect("a control time within the wait")
+        .unwrap();
     let sample = client.sideband.control_time.borrow().unwrap();
     assert_eq!(sample.control.timestamp(), 1_767_323_045);
     assert_eq!(sample.epoch, Epoch::initial());
