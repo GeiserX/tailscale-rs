@@ -235,6 +235,8 @@ pub struct PeerTracker {
     /// [`upsert_from_control`](PeerTracker::upsert_from_control), so putting the pass there is what
     /// makes "no peer is ever installed unflagged" true by construction rather than by review.
     expiry: ExpiryManager,
+    /// The control runner's cell holding control's latest clock sample of its current epoch.
+    control_time: watch::Receiver<Option<ts_control::ControlTimeSample>>,
     /// The most recent self node control sent, kept only so it can be folded into
     /// [`ExpiryManager::next_peer_expiry`] exactly as Go folds in `nm.SelfNode` — this node's own
     /// key expiry must arm the timer too. Never entered into the peer db (self is not a peer) and
@@ -588,11 +590,15 @@ impl kameo::Actor for PeerTracker {
     /// `None` when the lock is disabled. A `watch` cell (not a bus message) so the latest value is
     /// always readable on demand, never dropped, and never reordered (see the control runner's
     /// `tka_authority` cell).
-    type Args = (Env, watch::Receiver<Option<Arc<ts_tka::Authority>>>);
+    type Args = (
+        Env,
+        watch::Receiver<Option<Arc<ts_tka::Authority>>>,
+        watch::Receiver<Option<ts_control::ControlTimeSample>>,
+    );
     type Error = Error;
 
     async fn on_start(
-        (env, tka_authority): Self::Args,
+        (env, tka_authority, control_time): Self::Args,
         slf: ActorRef<Self>,
     ) -> Result<Self, Self::Error> {
         env.subscribe::<Arc<ts_control::StateUpdate>>(&slf).await?;
@@ -621,6 +627,23 @@ impl kameo::Actor for PeerTracker {
             }
         });
 
+        // Control's clock also arrives outside the netmap updates, keep-alives included (Go
+        // `onControlTime`); the control runner writes only samples of its current epoch. It also
+        // writes the latest sample before it publishes an update, and the install applies the
+        // cell, so a change noticed here may already be applied.
+        let mut control_time_changes = control_time.clone();
+        let notify = slf.downgrade();
+        tokio::spawn(async move {
+            while control_time_changes.changed().await.is_ok() {
+                let Some(tracker) = notify.upgrade() else {
+                    break;
+                };
+                if tracker.tell(ControlTimeChanged).await.is_err() {
+                    break;
+                }
+            }
+        });
+
         let (peer_watch, _) = watch::channel(Vec::new());
 
         Ok(Self {
@@ -634,6 +657,7 @@ impl kameo::Actor for PeerTracker {
             // Go's `b.tka == nil`); the control runner flips it to `Some` on the first sync.
             tka_authority,
             expiry: ExpiryManager::new(),
+            control_time,
             self_node: None,
             expiry_timer: None,
             last_cache_ack: None,
@@ -926,19 +950,36 @@ impl PeerTracker {
         // derives it from `SystemTime` the same way the control runner / ssh-policy paths do.
         let now = local_now();
 
-        // Record control's own clock BEFORE anything reads expiry — Go `onControlTime`, delivered
-        // to the expiry manager as its own event. From here on every expiry comparison is made
-        // against control's time, not this host's, so a node with a skewed clock neither expires
-        // peers early nor misses that they expired at all.
-        if let Some(control_time) = msg.control_time {
-            let delta = self.expiry.on_control_time(control_time, now);
-            if !delta.is_zero() {
-                tracing::debug!(
-                    delta_secs = delta.num_seconds(),
-                    "control's clock differs from ours; expiry is judged against control's time"
-                );
-            }
+        // Control's latest clock sample, before anything reads expiry (Go publishes `ControlTime`
+        // before it builds the netmap, and judges expiry against the last one it received). The
+        // control runner copies the latest sample to the cell before it publishes an update, so
+        // the cell holds this update's sample or a later one, with the local time its frame
+        // arrived. The order the samples arrived in decides, not their control times, which go
+        // back when control's clock steps back. Without a sample in the cell (no runner in
+        // front, or a logout cleared it), this update's own time is judged against `now`.
+        let clock_before = self.expiry.clock_delta();
+        let sample = *self.control_time.borrow();
+        let delta = match (sample, msg.control_time) {
+            (Some(sample), _) => Some(
+                self.expiry
+                    .on_control_time(sample.control, sample.local_at_receive),
+            ),
+            (None, Some(control)) => Some(self.expiry.on_control_time(control, now)),
+            (None, None) => None,
+        };
+        if let Some(delta) = delta
+            && !delta.is_zero()
+        {
+            tracing::debug!(
+                delta_secs = delta.num_seconds(),
+                "control's clock differs from ours; expiry is judged against control's time"
+            );
         }
+        // A new offset can put a peer this update does not restate past its expiry, and nothing
+        // else would judge it again: `ControlTimeChanged` finds this offset already applied, and
+        // the timer skips a peer already past its expiry. So the peers left in place are judged
+        // again below, once the update is in, as `ControlTimeChanged` does.
+        let clock_moved = self.expiry.clock_delta() != clock_before;
 
         // Remember the self node so it can be folded into the next-expiry computation below, exactly as Go
         // folds `nm.SelfNode` into `nextPeerExpiry`. Self is never a peer and is never flagged
@@ -958,7 +999,13 @@ impl PeerTracker {
 
         if msg.peer_update.is_none() && msg.peer_patches.is_empty() {
             // No peer set or patch, so the peer expiries are unchanged — but the self node or the
-            // clock delta may have moved, so the timer still has to be re-aimed.
+            // clock delta may have moved, so the peers are judged again if the clock moved, and
+            // the timer still has to be re-aimed.
+            let expired = if clock_moved {
+                self.reevaluate_expiry(now)
+            } else {
+                HashSet::default()
+            };
             self.rearm_expiry_timer(now, ctx.actor_ref());
 
             // A response carrying the self node is a full netmap even without `Peers`: control
@@ -970,15 +1017,16 @@ impl PeerTracker {
                 self.peer_watch.send_replace(self.status_peers());
             }
 
-            // No peer set or patch this response. If a liveness delta still mutated the netmap,
-            // publish the refreshed snapshot so watchers (and `GetStatus`) see the new online state.
-            if liveness_changed {
+            // No peer set or patch this response. If a liveness delta or the moved clock still
+            // changed the netmap, publish the refreshed snapshot so watchers (and `GetStatus`)
+            // see the new online state and the newly expired peers.
+            if liveness_changed || !expired.is_empty() {
                 self.service_pending_requests();
                 self.peer_watch.send_replace(self.status_peers());
                 if let Err(e) = self
                     .env
                     .publish(Arc::new(PeerState {
-                        upserts: HashSet::default(),
+                        upserts: expired,
                         deletions: HashSet::default(),
                         peers: Arc::new(self.peer_db.clone()),
                         silent_disco: self.silent_disco(),
@@ -1018,6 +1066,11 @@ impl PeerTracker {
             }
             upserts.extend(patch_upserts);
             deletions.extend(patch_deletions);
+        }
+
+        if clock_moved {
+            // The peers this response did not restate, against the new offset.
+            upserts.extend(self.reevaluate_expiry(now));
         }
 
         tracing::debug!(
@@ -1168,6 +1221,38 @@ impl Message<ExpiryTimerFired> for PeerTracker {
         {
             tracing::error!(error = %e, "publishing peer state after a peer key expired");
         }
+    }
+}
+
+/// The control-time cell changed: control's clock, sampled when its frame arrived (Go
+/// `onControlTime`, `expiry.go:65`). Every
+/// expiry comparison is made against control's time, so a node with a skewed clock neither
+/// expires peers early nor misses that they expired. When the offset moves, expiry is
+/// re-evaluated now and the timer re-aimed, as the timer firing does.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ControlTimeChanged;
+
+impl Message<ControlTimeChanged> for PeerTracker {
+    type Reply = ();
+
+    async fn handle(&mut self, _msg: ControlTimeChanged, ctx: &mut Context<Self, Self::Reply>) {
+        // The cell's value now, not when the change was noticed: the control runner clears it at
+        // a logout, so a sample from before the logout is never applied after it.
+        let Some(sample) = *self.control_time.borrow() else {
+            return;
+        };
+        let before = self.expiry.clock_delta();
+        let delta = self
+            .expiry
+            .on_control_time(sample.control, sample.local_at_receive);
+        if delta == before {
+            return;
+        }
+        tracing::debug!(
+            delta_secs = delta.num_seconds(),
+            "control's clock differs from ours; expiry is judged against control's time"
+        );
+        Message::<ExpiryTimerFired>::handle(self, ExpiryTimerFired, ctx).await;
     }
 }
 
@@ -2051,6 +2136,7 @@ impl PeerTracker {
             endpoint_disco: HashMap::new(),
             tka_authority: tka_rx,
             expiry: ExpiryManager::new(),
+            control_time: watch::channel(None).1,
             self_node: None,
             expiry_timer: None,
             last_cache_ack: None,
@@ -2713,7 +2799,8 @@ pub(crate) mod tka_tests {
 
         let env = test_env();
         let (_tka_tx, tka_rx) = watch::channel(None);
-        let tracker = PeerTracker::spawn((env.clone(), tka_rx));
+        let tracker =
+            PeerTracker::spawn((env.clone(), tka_rx, tokio::sync::watch::channel(None).1));
         let pending = tokio::spawn({
             let tracker = tracker.clone();
             async move { tracker.ask(GetStatus).await }
@@ -2747,7 +2834,8 @@ pub(crate) mod tka_tests {
         let (authority, sig) = authority_and_valid_sig();
         let env = test_env();
         let (tka_tx, tka_rx) = watch::channel(None);
-        let tracker = PeerTracker::spawn((env.clone(), tka_rx));
+        let tracker =
+            PeerTracker::spawn((env.clone(), tka_rx, tokio::sync::watch::channel(None).1));
 
         // Await one reply first: the actor's `on_start` (which registers it on the bus) has then
         // completed, so the netmap published below cannot race the subscription.
@@ -2891,7 +2979,8 @@ pub(crate) mod tka_tests {
         let (authority, sig) = authority_and_valid_sig();
         let env = test_env();
         let (_tka_tx, tka_rx) = watch::channel(Some(Arc::new(authority)));
-        let tracker = PeerTracker::spawn((env.clone(), tka_rx));
+        let tracker =
+            PeerTracker::spawn((env.clone(), tka_rx, tokio::sync::watch::channel(None).1));
         assert!(
             tracker
                 .ask(AllPeers)
@@ -3025,7 +3114,8 @@ pub(crate) mod tka_tests {
         let (authority, sig) = authority_and_valid_sig();
         let env = test_env();
         let (tka_tx, tka_rx) = watch::channel(None);
-        let tracker = PeerTracker::spawn((env.clone(), tka_rx));
+        let tracker =
+            PeerTracker::spawn((env.clone(), tka_rx, tokio::sync::watch::channel(None).1));
         assert!(
             tracker
                 .ask(AllPeers)
@@ -3123,7 +3213,7 @@ pub(crate) mod tka_tests {
 
         let (authority, _) = authority_and_valid_sig();
         let (tka_tx, tka_rx) = watch::channel(None);
-        let tracker = PeerTracker::spawn((test_env(), tka_rx));
+        let tracker = PeerTracker::spawn((test_env(), tka_rx, tokio::sync::watch::channel(None).1));
         assert!(
             tracker
                 .ask(AllPeers)
@@ -3236,7 +3326,7 @@ pub(crate) mod tka_tests {
         let writer = ts_control::NetmapCacheWriter::new(cache.clone());
         let (authority, _) = authority_and_valid_sig();
         let (tka_tx, tka_rx) = watch::channel(None);
-        let tracker = PeerTracker::spawn((test_env(), tka_rx));
+        let tracker = PeerTracker::spawn((test_env(), tka_rx, tokio::sync::watch::channel(None).1));
         let replay = crate::control_runner::load_cached_netmap(&cache)
             .await
             .expect("a cached netmap");
@@ -3374,7 +3464,8 @@ pub(crate) mod tka_tests {
             let (authority, sig) = authority_and_valid_sig();
             let env = test_env();
             let (tka_tx, tka_rx) = watch::channel(None);
-            let tracker = PeerTracker::spawn((env.clone(), tka_rx));
+            let tracker =
+                PeerTracker::spawn((env.clone(), tka_rx, tokio::sync::watch::channel(None).1));
             let seen: Arc<std::sync::Mutex<Vec<bool>>> = Default::default();
             let tap = SilentDiscoTap::spawn(seen.clone());
             env.subscribe::<Arc<PeerState>>(&tap)
@@ -3439,7 +3530,7 @@ pub(crate) mod tka_tests {
         let writer = ts_control::NetmapCacheWriter::new(cache.clone());
         let (authority, _) = authority_and_valid_sig();
         let (tka_tx, tka_rx) = watch::channel(None);
-        let tracker = PeerTracker::spawn((test_env(), tka_rx));
+        let tracker = PeerTracker::spawn((test_env(), tka_rx, tokio::sync::watch::channel(None).1));
 
         let frame =
             br#"{"Node": {"ID": 9, "StableID": "self", "CapMap": {"cache-network-maps": null}}}"#;
@@ -4067,7 +4158,8 @@ pub(crate) mod tka_tests {
 
         let env = test_env();
         let (_tka_tx, tka_rx) = watch::channel(None);
-        let tracker = PeerTracker::spawn((env.clone(), tka_rx));
+        let tracker =
+            PeerTracker::spawn((env.clone(), tka_rx, tokio::sync::watch::channel(None).1));
 
         // Await one reply first so `on_start` (which subscribes the actor to the bus) has run.
         assert!(
@@ -4147,7 +4239,8 @@ pub(crate) mod tka_tests {
 
         let env = test_env();
         let (_tka_tx, tka_rx) = watch::channel(None);
-        let tracker = PeerTracker::spawn((env.clone(), tka_rx));
+        let tracker =
+            PeerTracker::spawn((env.clone(), tka_rx, tokio::sync::watch::channel(None).1));
         let seen: Arc<std::sync::Mutex<Vec<bool>>> = Default::default();
         let tap = SilentDiscoTap::spawn(seen.clone());
         env.subscribe::<Arc<PeerState>>(&tap)
@@ -6101,7 +6194,7 @@ mod expiry_tests {
     async fn a_key_expiring_with_no_netmap_in_between_is_caught_by_the_live_timer() {
         let env = test_env();
         let (_tka_tx, tka_rx) = watch::channel(None);
-        let live = PeerTracker::spawn((env.clone(), tka_rx));
+        let live = PeerTracker::spawn((env.clone(), tka_rx, tokio::sync::watch::channel(None).1));
         assert!(live.ask(AllPeers).await.expect("started").is_empty());
 
         // Expires shortly, but strictly in the future: the install-time pass must NOT flag it. The
@@ -6223,7 +6316,7 @@ mod expiry_tests {
     async fn peer_by_stable_id_answers_with_the_current_flagged_record() {
         let env = test_env();
         let (_tka_tx, tka_rx) = watch::channel(None);
-        let live = PeerTracker::spawn((env.clone(), tka_rx));
+        let live = PeerTracker::spawn((env.clone(), tka_rx, tokio::sync::watch::channel(None).1));
 
         let peer = expiring_peer("eXpIrEd", 7, Some(local_now() - TimeDelta::hours(1)));
 
@@ -6260,6 +6353,191 @@ mod expiry_tests {
             None,
             "so a peerAPI dial resolved from it is refused"
         );
+    }
+
+    /// Control's clock reaches the tracker on its own cell, keep-alives included (Go
+    /// `onControlTime`), not inside a netmap update: a sample that puts a peer's key expiry in the
+    /// past expires the peer through the live actor with no netmap after it.
+    #[tokio::test]
+    async fn a_control_time_sample_expires_a_peer_through_the_live_actor() {
+        let env = test_env();
+        let (_tka_tx, tka_rx) = watch::channel(None);
+        let (time_tx, time_rx) = watch::channel(None);
+        let tracker = PeerTracker::spawn((env.clone(), tka_rx, time_rx));
+        assert!(tracker.ask(AllPeers).await.unwrap().is_empty());
+
+        let now = local_now();
+        // Local time says this expires in an hour.
+        let peer = expiring_peer("sKeWeD", 5, Some(now + TimeDelta::hours(1)));
+        env.publish(Arc::new(netmap_with_peers(vec![peer])))
+            .await
+            .unwrap();
+        let peers = await_peer_count(&tracker, 1).await;
+        assert!(!peers[0].expired);
+
+        // Control's clock is two hours ahead of ours.
+        time_tx.send_replace(Some(ts_control::ControlTimeSample {
+            epoch: ts_control::Epoch::initial(),
+            control: now + TimeDelta::hours(2),
+            local_at_receive: now,
+        }));
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !tracker.ask(AllPeers).await.unwrap()[0].expired {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("expired against control's clock");
+    }
+
+    /// An update's own control time is applied before its peers are judged, even when the
+    /// control-time cell has not caught up: the cell reaches the tracker on its own path, so the
+    /// netmap can arrive first. Here the host is two hours ahead of control, and the peer's key
+    /// expires an hour from now by control's clock.
+    #[tokio::test]
+    async fn an_updates_control_time_is_applied_before_its_peers_are_judged() {
+        let env = test_env();
+        let (_tka_tx, tka_rx) = watch::channel(None);
+        let (_time_tx, time_rx) = watch::channel(None);
+        let tracker = PeerTracker::spawn((env.clone(), tka_rx, time_rx));
+        assert!(tracker.ask(AllPeers).await.unwrap().is_empty());
+
+        let now = local_now();
+        let peer = expiring_peer("sKeWeD", 5, Some(now - TimeDelta::hours(1)));
+        let mut update = netmap_with_peers(vec![peer]);
+        update.control_time = Some(now - TimeDelta::hours(2));
+        env.publish(Arc::new(update)).await.unwrap();
+        let peers = await_peer_count(&tracker, 1).await;
+        assert!(
+            !peers[0].expired,
+            "the update's control time puts the expiry an hour in the future"
+        );
+    }
+
+    /// When the cell already holds the update's sample, its arrival time is used, not the time
+    /// the update is installed, so an update that waited in a queue does not skew the offset.
+    /// The sample is in the cell from the start, so only the install applies it.
+    #[tokio::test]
+    async fn an_update_queued_after_its_sample_keeps_the_arrival_time() {
+        let env = test_env();
+        let (_tka_tx, tka_rx) = watch::channel(None);
+        let now = local_now();
+        // Control is two hours ahead; the frame arrived ten minutes before it is installed.
+        let arrived = now - TimeDelta::minutes(10);
+        let control = arrived + TimeDelta::hours(2);
+        let (_time_tx, time_rx) = watch::channel(Some(ts_control::ControlTimeSample {
+            epoch: ts_control::Epoch::initial(),
+            control,
+            local_at_receive: arrived,
+        }));
+        let tracker = PeerTracker::spawn((env.clone(), tka_rx, time_rx));
+        assert!(tracker.ask(AllPeers).await.unwrap().is_empty());
+
+        // By control's clock this key went five minutes ago. With the offset taken at install
+        // (an hour and fifty minutes) it would have five minutes left, and with no offset almost
+        // two hours.
+        let expiry = now + TimeDelta::hours(2) - TimeDelta::minutes(5);
+        let peer = expiring_peer("qUeUeD", 6, Some(expiry));
+        let mut update = netmap_with_peers(vec![peer]);
+        update.control_time = Some(control);
+        env.publish(Arc::new(update)).await.unwrap();
+        let peers = await_peer_count(&tracker, 1).await;
+        assert!(
+            peers[0].expired,
+            "the offset is taken at the frame's arrival"
+        );
+    }
+
+    /// The sample that arrived last decides, not the larger control time. Control's clock stepped
+    /// back two hours: a later frame's sample is in the cell, and an update that waited in a queue
+    /// still carries the time from before the step. Judged by that time, a peer with an hour left
+    /// would be flagged.
+    #[tokio::test]
+    async fn the_latest_sample_decides_when_controls_clock_steps_back() {
+        let env = test_env();
+        let (_tka_tx, tka_rx) = watch::channel(None);
+        let now = local_now();
+        let (_time_tx, time_rx) = watch::channel(Some(ts_control::ControlTimeSample {
+            epoch: ts_control::Epoch::initial(),
+            control: now,
+            local_at_receive: now,
+        }));
+        let tracker = PeerTracker::spawn((env.clone(), tka_rx, time_rx));
+        assert!(tracker.ask(AllPeers).await.unwrap().is_empty());
+
+        let peer = expiring_peer("sTePpEd", 6, Some(now + TimeDelta::hours(1)));
+        let mut update = netmap_with_peers(vec![peer]);
+        update.control_time = Some(now + TimeDelta::hours(2));
+        env.publish(Arc::new(update)).await.unwrap();
+        let peers = await_peer_count(&tracker, 1).await;
+        assert!(
+            !peers[0].expired,
+            "the later sample in the cell leaves the peer an hour"
+        );
+    }
+
+    /// When an update's own clock sample moves the offset, the peers it does not restate are
+    /// judged again too. `ControlTimeChanged` then finds the offset already applied, and the timer
+    /// skips a peer already past its expiry, so nothing else would flag them. Both shapes of
+    /// update that leave a peer in place: a self-only netmap and a delta.
+    #[tokio::test]
+    async fn a_clock_moved_by_an_update_judges_the_peers_it_keeps() {
+        let now = local_now();
+        let mut self_only = netmap_with_peers(vec![]);
+        self_only.peer_update = None;
+        self_only.node = Some(expiring_peer("sElF", 9, None));
+        let mut delta = netmap_with_peers(vec![]);
+        delta.peer_update = Some(ts_control::PeerUpdate::Delta {
+            upsert: vec![expiring_peer("oThEr", 8, None)],
+            remove: Vec::new(),
+        });
+
+        for (shape, mut update) in [("self-only", self_only), ("delta", delta)] {
+            let env = test_env();
+            let (_tka_tx, tka_rx) = watch::channel(None);
+            let (time_tx, time_rx) = watch::channel(None);
+            let tracker = PeerTracker::spawn((env.clone(), tka_rx, time_rx));
+            assert!(tracker.ask(AllPeers).await.unwrap().is_empty());
+
+            // An hour left by this host's clock, which control's agrees with so far.
+            let kept = expiring_peer("kEpT", 5, Some(now + TimeDelta::hours(1)));
+            env.publish(Arc::new(netmap_with_peers(vec![kept.clone()])))
+                .await
+                .unwrap();
+            assert!(!await_peer_count(&tracker, 1).await[0].expired);
+
+            // Control is two hours ahead. The sample is in the cell, but its change has not been
+            // noticed yet: it is written without a notice, so only the install applies it.
+            let control = now + TimeDelta::hours(2);
+            time_tx.send_if_modified(|cell| {
+                *cell = Some(ts_control::ControlTimeSample {
+                    epoch: ts_control::Epoch::initial(),
+                    control,
+                    local_at_receive: now,
+                });
+                false
+            });
+            update.control_time = Some(control);
+            env.publish(Arc::new(update)).await.unwrap();
+
+            let flagged = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    let peers = tracker.ask(AllPeers).await.expect("peer tracker is alive");
+                    if peers
+                        .iter()
+                        .any(|p| p.stable_id == kept.stable_id && p.expired)
+                    {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await;
+            assert!(
+                flagged.is_ok(),
+                "{shape}: the kept peer is judged against the new offset"
+            );
+        }
     }
 
     /// `MapResponse.ControlTime` is the reason the comparison is exact rather than approximate: a

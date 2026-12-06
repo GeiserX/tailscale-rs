@@ -359,7 +359,10 @@ impl Runtime {
         // stale `Some`. `None` = no lock synced / disabled (admit all).
         let (tka_authority_tx, tka_authority_rx) =
             watch::channel::<Option<std::sync::Arc<ts_tka::Authority>>>(None);
-        let peer_tracker = PeerTracker::spawn((env.clone(), tka_authority_rx));
+        // The control runner forwards control's clock (Go `onControlTime`) to the peer tracker,
+        // which judges peer expiry against it.
+        let (control_time_tx, control_time_rx) = watch::channel(None);
+        let peer_tracker = PeerTracker::spawn((env.clone(), tka_authority_rx, control_time_rx));
         security.watch(&peer_tracker);
         security.ready(&peer_tracker).await?;
 
@@ -478,6 +481,7 @@ impl Runtime {
                 state_tx,
                 tka_authority: tka_authority_tx,
                 home_region: home_region_tx,
+                control_time: control_time_tx,
             },
             kameo::mailbox::unbounded(),
         );
@@ -965,13 +969,19 @@ impl Runtime {
 
     /// Log this node out of the tailnet: deregister it by expiring its current node key.
     ///
-    /// Forwards to the control runner, which re-POSTs `/machine/register` with a past expiry over a
-    /// fresh Noise channel. This is a control-plane state change only — it does NOT shut the runtime
-    /// down (the caller follows with [`graceful_shutdown`](Self::graceful_shutdown)) and does not
-    /// touch the on-disk node key. The kameo delegated-reply send error is flattened the same way as
-    /// `fetch_id_token`: a handler error carries the real
-    /// [`ts_control::LogoutError`]; any other send failure (actor shutdown / mailbox closed) is
-    /// surfaced as [`ts_control::LogoutError::NetworkError`].
+    /// Forwards to the control runner, which moves to a new epoch and has the control client log
+    /// out: the client stops its map poll, drops what it held from before, and re-POSTs
+    /// `/machine/register` with a past expiry for the node key control last accepted. Once the
+    /// client accepts the logout, the map poll stays stopped whether or not the expiry request
+    /// succeeds. If the client's command queue is full, the runner returns
+    /// [`ts_control::LogoutError::NetworkError`] at once: the logout was not submitted, the map
+    /// poll keeps running, and no expiry request was sent. So an error never confirms
+    /// deregistration. The caller shuts the runtime down after a logout either way (with
+    /// [`graceful_shutdown`](Self::graceful_shutdown)); the logout does not do it, and does not
+    /// touch the on-disk node key. The kameo delegated-reply send error is flattened the same way
+    /// as `fetch_id_token`: a handler error carries the real [`ts_control::LogoutError`]; any other
+    /// send failure (actor shutdown / mailbox closed) is surfaced as
+    /// [`ts_control::LogoutError::NetworkError`].
     pub async fn logout(&self) -> Result<(), ts_control::LogoutError> {
         self.control
             .ask(control_runner::Logout)

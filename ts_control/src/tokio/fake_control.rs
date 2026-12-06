@@ -46,6 +46,16 @@ pub(crate) struct FakeControl {
     /// If set, a streaming map response ends cleanly this long after it started, as when control
     /// closes the poll.
     pub(crate) stream_ends_after: Option<core::time::Duration>,
+    /// If set, the first streaming map response sends these chunks, as the test writes them,
+    /// after `stream_prefix`, so a test can split a frame across reads.
+    pub(crate) stream_chunks: Option<Arc<std::sync::Mutex<Option<mpsc::UnboundedReceiver<Bytes>>>>>,
+    /// If set, a non-streaming map request is answered this long after it arrived.
+    pub(crate) update_delay: Option<core::time::Duration>,
+    /// If set, a logout (a register with an `Expiry`) is answered this long after it arrived.
+    pub(crate) logout_delay: Option<core::time::Duration>,
+    /// If set, a registration (a register without an `Expiry`) is answered this long after it
+    /// arrived.
+    pub(crate) register_delay: Option<core::time::Duration>,
 }
 
 impl FakeControl {
@@ -136,6 +146,7 @@ fn serve(
                 .reject
                 .as_ref()
                 .and_then(|reject| reject(&path, &json));
+            let logout = path == "/machine/register" && !json["Expiry"].is_null();
             drop(tx.send((path.clone(), json, Instant::now())));
             if let Some(Rejection {
                 status,
@@ -148,6 +159,21 @@ fn serve(
                     response = response.header("Retry-After", retry_after);
                 }
                 return Ok(response.body(full(body)).unwrap());
+            }
+            if path == "/machine/map"
+                && !streaming
+                && let Some(delay) = control.update_delay
+            {
+                tokio::time::sleep(delay).await;
+            }
+            if path == "/machine/register"
+                && !logout
+                && let Some(delay) = control.register_delay
+            {
+                tokio::time::sleep(delay).await;
+            }
+            if logout && let Some(delay) = control.logout_delay {
+                tokio::time::sleep(delay).await;
             }
             let body = if path == "/machine/register" {
                 full(
@@ -165,7 +191,19 @@ fn serve(
                     tokio::time::sleep(every).await;
                     Some((Ok(Frame::data(keep_alive_frame())), Some(every)))
                 });
-                let frames = futures_util::StreamExt::chain(prefix, keep_alives);
+                let chunks = control
+                    .stream_chunks
+                    .as_ref()
+                    .and_then(|chunks| chunks.lock().unwrap().take());
+                let chunks = futures_util::stream::unfold(chunks, async |chunks| {
+                    let mut chunks = chunks?;
+                    let chunk = chunks.recv().await?;
+                    Some((Ok(Frame::data(chunk)), Some(chunks)))
+                });
+                let frames = futures_util::StreamExt::chain(
+                    futures_util::StreamExt::chain(prefix, chunks),
+                    keep_alives,
+                );
                 match control.stream_ends_after {
                     Some(after) => StreamBody::new(futures_util::StreamExt::take_until(
                         frames,

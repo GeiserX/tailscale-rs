@@ -165,7 +165,7 @@ pub struct StateUpdate {
     pub peer_seen_change: alloc::collections::BTreeMap<crate::NodeId, bool>,
     /// Control's own clock at the moment it wrote this response (`MapResponse.ControlTime`), when
     /// it sent one. `None` on responses that carry no timestamp (most of them — control sends it
-    /// periodically, not on every response).
+    /// periodically, not on every response) or Go's zero time.
     ///
     /// Fed to [`ExpiryManager::on_control_time`](crate::ExpiryManager::on_control_time), which
     /// stores the local-to-control offset so every node-key expiry comparison is made against
@@ -328,7 +328,8 @@ pub fn map_stream(
     reader: impl AsyncRead + Unpin,
     cache: Option<NetmapCacheWriter>,
 ) -> impl Stream<Item = StateUpdate> {
-    map_stream_inner(reader, cache, None)
+    use futures_util::StreamExt as _;
+    map_stream_inner(reader, cache, None).filter_map(|frame| core::future::ready(frame.ok()))
 }
 
 /// The live netmap poll: decode each length-prefixed frame off `reader` into a [`StateUpdate`].
@@ -337,150 +338,168 @@ pub fn map_stream(
 /// the update carries the [acknowledgement](StateUpdate::netmap_cache) its consumer sends once it
 /// has installed it; the cache is written then, not here. `None` disables persistence entirely (no
 /// storage configured), which is what Go does when the node has no writable state directory.
+///
+/// The stream ends after control closes the body at a frame boundary, or after the one error
+/// (a read failure, a frame cut short, the read watchdog, an oversized or undecodable frame) that
+/// ends the poll.
 pub(super) fn map_stream_with_watchdog(
     reader: impl AsyncRead + Unpin,
     cache: Option<NetmapCacheWriter>,
-    watchdog: &MapPollWatchdog,
-) -> impl Stream<Item = StateUpdate> {
+    watchdog: MapPollWatchdog,
+) -> impl Stream<Item = Result<StateUpdate, crate::Error>> {
     map_stream_inner(reader, cache, Some(watchdog))
 }
 
 // Observe each successful read, including bytes buffered by an incomplete read_exact.
 // Never inspect or retain the bytes in the watchdog itself.
+// `Ok(false)`: the reader ended before the first byte.
 async fn read_exact_observed(
     reader: &mut (impl AsyncRead + Unpin),
     mut buf: &mut [u8],
     watchdog: Option<&MapPollWatchdog>,
-) -> std::io::Result<()> {
+) -> std::io::Result<bool> {
+    let mut first = true;
     while !buf.is_empty() {
         let count = reader.read(buf).await?;
         if count == 0 {
+            if first {
+                return Ok(false);
+            }
             return Err(std::io::ErrorKind::UnexpectedEof.into());
         }
+        first = false;
         if let Some(watchdog) = watchdog {
             watchdog.frame_bytes_received(count);
         }
         buf = &mut buf[count..];
     }
-    Ok(())
+    Ok(true)
 }
 
 fn map_stream_inner(
     reader: impl AsyncRead + Unpin,
     cache: Option<NetmapCacheWriter>,
-    watchdog: Option<&MapPollWatchdog>,
-) -> impl Stream<Item = StateUpdate> {
+    watchdog: Option<MapPollWatchdog>,
+) -> impl Stream<Item = Result<StateUpdate, crate::Error>> {
     // One zstd context per map poll: its decoder tables and buffers are reused across frames.
     futures_util::stream::unfold(
-        (reader, cache, watchdog, zrip::DecompressContext::new()),
-        async |(mut reader, cache, watchdog, mut zstd)| {
-            // One deadline for the complete response: a late prefix must not extend the body wait.
-            let deadline = tokio::time::Instant::now() + MAP_READ_WATCHDOG;
-            // Watchdog the length read: this is where the stream idles between frames, so a silently
-            // dead long poll blocks here. A timeout ends the stream (returns `None`) → reconnect.
-            if let Some(watchdog) = watchdog {
-                watchdog.reading_frame_part(FramePart::Prefix, 4);
+        Some((reader, cache, watchdog, zrip::DecompressContext::new())),
+        async |state| {
+            let (mut reader, cache, watchdog, mut zstd) = state?;
+            match next_frame(&mut reader, cache.as_ref(), watchdog.as_ref(), &mut zstd).await {
+                Ok(Some(update)) => Some((Ok(update), Some((reader, cache, watchdog, zstd)))),
+                Ok(None) => None,
+                Err(e) => Some((Err(e), None)),
             }
-            let mut prefix = [0; 4];
-            match tokio::time::timeout_at(
-                deadline,
-                read_exact_observed(&mut reader, &mut prefix, watchdog),
-            )
-            .await
-            {
-                Ok(res) => res
-                    .inspect_err(|e| {
-                        tracing::error!(error = %e, "could not read netmap length");
-                    })
-                    .ok()?,
-                Err(_elapsed) => {
-                    if let Some(watchdog) = watchdog {
-                        watchdog.log_timeout();
-                    } else {
-                        tracing::warn!(
-                            watchdog_secs = MAP_READ_WATCHDOG.as_secs(),
-                            "no netmap frame within the keep-alive watchdog; ending stream to reconnect"
-                        );
-                    }
-                    return None;
-                }
-            };
-
-            let msg_len = u32::from_le_bytes(prefix);
-
-            // Bound the frame before allocating: a `u32` length of `0xFFFF_FFFF` would otherwise force a
-            // ~4 GiB zeroed allocation (OOM). End the stream on an over-large frame rather than abort.
-            if msg_len > MAX_NETMAP_FRAME {
-                tracing::error!(
-                    ?msg_len,
-                    max = MAX_NETMAP_FRAME,
-                    "netmap frame too large; ending stream"
-                );
-                return None;
-            }
-
-            let mut buf = PacketMut::new(msg_len as usize);
-            tracing::trace!(?msg_len, "reading netmap");
-
-            // Watchdog the body read too: once the length is in, the body should follow promptly. A
-            // stall here (announced length, body never delivered) is the same dead-connection signal.
-            if let Some(watchdog) = watchdog {
-                watchdog.reading_frame_part(FramePart::Body, msg_len as usize);
-            }
-            match tokio::time::timeout_at(
-                deadline,
-                read_exact_observed(&mut reader, buf.as_mut(), watchdog),
-            )
-            .await
-            {
-                Ok(res) => res
-                    .inspect_err(|e| {
-                        tracing::error!(error = %e, "could not read netmap");
-                    })
-                    .ok()?,
-                Err(_elapsed) => {
-                    if let Some(watchdog) = watchdog {
-                        watchdog.log_timeout();
-                    } else {
-                        tracing::warn!(
-                            watchdog_secs = MAP_READ_WATCHDOG.as_secs(),
-                            "netmap body did not arrive within the watchdog; ending stream to reconnect"
-                        );
-                    }
-                    return None;
-                }
-            };
-
-            if let Some(watchdog) = watchdog {
-                watchdog.processing_frame();
-            }
-
-            // We advertise `Compress = "zstd"` on every map request, so control frames each `MapResponse`
-            // as an independent zstd frame (Go `control/controlclient/direct.go` does the same and
-            // unconditionally `zstdframe.AppendDecode`s the reply). Decompress before deserializing,
-            // bounding the decompressed size against a zstd bomb. A frame that is NOT zstd-framed (a
-            // control plane that ignored our `Compress` request and replied uncompressed) is parsed
-            // as-is — graceful degradation, never a silent stall, at no wire-fingerprint cost (the
-            // request is byte-identical to Go's either way). A malformed/oversized zstd frame ends the
-            // stream (`None`) so the caller reconnects, mirroring the other frame-read failure paths.
-            let decoded = decompress_frame(&mut zstd, buf.as_ref())?;
-
-            let mut update = state_update_from_frame(&decoded)?;
-            if let Some(watchdog) = watchdog {
-                watchdog.frame_received();
-            }
-
-            // Fold the frame into the netmap cache's netmap. Nothing is written here: the update
-            // carries an acknowledgement, and the cache is written once the runtime has installed
-            // the update (Go writes after `setNetMapLocked`, `ipn/ipnlocal/local.go`). The fold
-            // removes the log-upload bearer token before the netmap holds it.
-            if let Some(cache) = cache.as_ref() {
-                update.netmap_cache = cache.fold(&decoded, super::netmap_cache_writer::now());
-            }
-
-            Some((update, (reader, cache, watchdog, zstd)))
         },
     )
+}
+
+/// Read, decode and fold the next frame. `Ok(None)`: control closed the body at a frame boundary.
+async fn next_frame(
+    reader: &mut (impl AsyncRead + Unpin),
+    cache: Option<&NetmapCacheWriter>,
+    wd: Option<&MapPollWatchdog>,
+    zstd: &mut zrip::DecompressContext,
+) -> Result<Option<StateUpdate>, crate::Error> {
+    let network = || crate::Error::NetworkError(crate::Operation::MapRequest);
+    let format = || {
+        crate::Error::Internal(
+            crate::InternalErrorKind::MessageFormat,
+            crate::Operation::MapRequest,
+        )
+    };
+    let timed_out = || {
+        if let Some(watchdog) = wd {
+            watchdog.log_timeout();
+        } else {
+            tracing::warn!(
+                watchdog_secs = MAP_READ_WATCHDOG.as_secs(),
+                "no complete netmap frame within the keep-alive watchdog; ending stream to reconnect"
+            );
+        }
+        network()
+    };
+    // One deadline for the complete response: a late prefix must not extend the body wait.
+    let deadline = tokio::time::Instant::now() + MAP_READ_WATCHDOG;
+    // Watchdog the length read: this is where the stream idles between frames, so a silently
+    // dead long poll blocks here. A timeout ends the stream → reconnect.
+    if let Some(watchdog) = wd {
+        watchdog.reading_frame_part(FramePart::Prefix, 4);
+    }
+    let mut prefix = [0; 4];
+    match tokio::time::timeout_at(deadline, read_exact_observed(reader, &mut prefix, wd)).await {
+        Ok(Ok(true)) => {}
+        Ok(Ok(false)) => return Ok(None),
+        Ok(Err(e)) => {
+            tracing::error!(error = %e, "could not read netmap length");
+            return Err(network());
+        }
+        Err(_elapsed) => return Err(timed_out()),
+    }
+
+    let msg_len = u32::from_le_bytes(prefix);
+
+    // Bound the frame before allocating: a `u32` length of `0xFFFF_FFFF` would otherwise force a
+    // ~4 GiB zeroed allocation (OOM). End the stream on an over-large frame rather than abort.
+    if msg_len > MAX_NETMAP_FRAME {
+        tracing::error!(
+            ?msg_len,
+            max = MAX_NETMAP_FRAME,
+            "netmap frame too large; ending stream"
+        );
+        return Err(format());
+    }
+
+    let mut buf = PacketMut::new(msg_len as usize);
+    tracing::trace!(?msg_len, "reading netmap");
+
+    // Watchdog the body read too: once the length is in, the body should follow promptly. A
+    // stall here (announced length, body never delivered) is the same dead-connection signal.
+    if let Some(watchdog) = wd {
+        watchdog.reading_frame_part(FramePart::Body, msg_len as usize);
+    }
+    match tokio::time::timeout_at(deadline, read_exact_observed(reader, buf.as_mut(), wd)).await {
+        Ok(Ok(true)) => {}
+        Ok(Ok(false)) => {
+            tracing::error!("netmap body cut short");
+            return Err(network());
+        }
+        Ok(Err(e)) => {
+            tracing::error!(error = %e, "could not read netmap");
+            return Err(network());
+        }
+        Err(_elapsed) => return Err(timed_out()),
+    }
+
+    if let Some(watchdog) = wd {
+        watchdog.processing_frame();
+    }
+
+    // We advertise `Compress = "zstd"` on every map request, so control frames each `MapResponse`
+    // as an independent zstd frame (Go `control/controlclient/direct.go` does the same and
+    // unconditionally `zstdframe.AppendDecode`s the reply). Decompress before deserializing,
+    // bounding the decompressed size against a zstd bomb. A frame that is NOT zstd-framed (a
+    // control plane that ignored our `Compress` request and replied uncompressed) is parsed
+    // as-is — graceful degradation, never a silent stall, at no wire-fingerprint cost (the
+    // request is byte-identical to Go's either way). A malformed/oversized zstd frame ends the
+    // stream with an error so the caller reconnects, mirroring the other frame-read failures.
+    let decoded = decompress_frame(zstd, buf.as_ref()).ok_or_else(format)?;
+
+    let mut update = state_update_from_frame(&decoded).ok_or_else(format)?;
+    if let Some(watchdog) = wd {
+        watchdog.frame_received();
+    }
+
+    // Fold the frame into the netmap cache's netmap. Nothing is written here: the update
+    // carries an acknowledgement, and the cache is written once the runtime has installed
+    // the update (Go writes after `setNetMapLocked`, `ipn/ipnlocal/local.go`). The fold
+    // removes the log-upload bearer token before the netmap holds it.
+    if let Some(cache) = cache {
+        update.netmap_cache = cache.fold(&decoded, super::netmap_cache_writer::now());
+    }
+
+    Ok(Some(update))
 }
 
 /// `map_response` as the wire trace shows it: the self node's log-upload bearer token removed
@@ -628,8 +647,11 @@ pub(crate) fn state_update_from_frame(decoded: &[u8]) -> Option<StateUpdate> {
         online_change: map_response.online_change.clone(),
         peer_seen_change: map_response.peer_seen_change.clone(),
         // Control's clock, when this response carried it. The consumer keeps the delta against the
-        // local clock and makes every expiry comparison against the adjusted time.
-        control_time: map_response.control_time,
+        // local clock and makes every expiry comparison against the adjusted time. Go ignores a
+        // zero `ControlTime` (`direct.go:1323`).
+        control_time: map_response
+            .control_time
+            .filter(|t| *t != super::client::go_zero_time()),
         netmap_cache: None,
     })
 }
@@ -1178,6 +1200,26 @@ mod tests {
                 r#"{"Node": {"ID": 1, "StableID": "nself", "StableTailnetID": "tailnet-abcd"}}"#
             ),
             Some(Some(crate::StableTailnetId("tailnet-abcd".to_string())))
+        );
+    }
+
+    /// Go ignores a zero `ControlTime` (`direct.go:1323`), so an update carries none for it.
+    #[test]
+    fn a_zero_control_time_is_none() {
+        let control_time = |body: &str| {
+            state_update_from_frame(body.as_bytes())
+                .expect("a decodable frame")
+                .control_time
+                .map(|t| t.timestamp())
+        };
+        assert_eq!(control_time(r#"{"Seq": 1}"#), None);
+        assert_eq!(
+            control_time(r#"{"Seq": 1, "ControlTime": "0001-01-01T00:00:00Z"}"#),
+            None
+        );
+        assert_eq!(
+            control_time(r#"{"Seq": 1, "ControlTime": "2026-01-02T03:04:05Z"}"#),
+            Some(1_767_323_045)
         );
     }
 

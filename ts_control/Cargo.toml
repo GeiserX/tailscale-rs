@@ -61,7 +61,7 @@ url = { workspace = true, features = ["serde", "std"] }
 zerocopy.workspace = true
 
 # Required dependencies for the async_tokio feature.
-futures-util = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true, features = ["alloc"] }
 tokio = { workspace = true, optional = true, features = ["fs", "io-util", "time"] }
 tokio-stream = { version = "0.1", optional = true, default-features = false, features = ["sync"] }
 # Jittered reconnect backoff for the map-poll loop (`ControlBackoff`, mirrors Go `util/backoff`);

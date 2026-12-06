@@ -2,6 +2,7 @@
 
 use tokio::{sync::watch, time::Instant};
 
+#[cfg(test)]
 use crate::{Error, Operation};
 
 /// Go's `controlclient.watchdogTimeout`. Keep-alives count as responses.
@@ -15,12 +16,6 @@ pub(super) enum PollPhase {
     MapResponseHeaders,
     StartupMapRequest,
     ReadingFrame,
-    C2nPing,
-    SetDerpHomeRegion,
-    SetEndpoints,
-    SetRoutableIps,
-    SetHostname,
-    RetryMapUpdate,
     ProcessingResponse,
 }
 
@@ -32,12 +27,6 @@ impl PollPhase {
             Self::MapResponseHeaders => "map_response_headers",
             Self::StartupMapRequest => "startup_map_request",
             Self::ReadingFrame => "reading_frame",
-            Self::C2nPing => "c2n_ping",
-            Self::SetDerpHomeRegion => "side_map_request_set_derp_home_region",
-            Self::SetEndpoints => "side_map_request_set_endpoints",
-            Self::SetRoutableIps => "side_map_request_set_routable_ips",
-            Self::SetHostname => "side_map_request_set_hostname",
-            Self::RetryMapUpdate => "side_map_request_retry_after_rate_limit",
             Self::ProcessingResponse => "processing_response",
         }
     }
@@ -86,8 +75,10 @@ struct TimeoutDiagnostics {
     startup_request_secs: u64,
 }
 
-/// Owned by one poll attempt; its timer runs even while a side RPC is awaiting headers.
+/// Owned by one poll attempt (clones share it); the run loop arms a timer at its
+/// [`deadline`](Self::deadline) while the attempt is not paused.
 /// HTTP/2 PING ACKs prove transport liveness, not map-poll progress.
+#[derive(Clone)]
 pub(super) struct MapPollWatchdog {
     state: watch::Sender<PollState>,
     connected: watch::Sender<bool>,
@@ -113,6 +104,18 @@ impl MapPollWatchdog {
             .0,
             connected,
         }
+    }
+
+    /// When the attempt times out unless a response arrives first.
+    pub(super) fn deadline(&self) -> Instant {
+        self.state.borrow().last_response + MAP_RESPONSE_TIMEOUT
+    }
+
+    /// Start a fresh timeout period without counting a response: the run loop paused the
+    /// attempt, so the stalled read was its own, not control's.
+    pub(super) fn rearm(&self) {
+        self.state
+            .send_modify(|state| state.last_response = Instant::now());
     }
 
     pub(super) fn set_phase(&self, phase: PollPhase) {
@@ -227,8 +230,9 @@ impl MapPollWatchdog {
         );
     }
 
-    /// Dropping the attempt on timeout also drops its HTTP/2 client and pending RPCs.
-    /// The caller's existing reconnect/backoff loop handles the returned network error.
+    /// Run `poll` under the watchdog, as the run loop does with its deadline timer. Dropping
+    /// the attempt on timeout also drops its HTTP/2 client and pending RPCs.
+    #[cfg(test)]
     pub(super) async fn run(
         &self,
         poll: impl Future<Output = Result<(), Error>>,
@@ -348,44 +352,12 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn timeout_reports_each_named_side_request() {
-        for (phase, label) in [
-            (
-                PollPhase::SetDerpHomeRegion,
-                "side_map_request_set_derp_home_region",
-            ),
-            (PollPhase::SetEndpoints, "side_map_request_set_endpoints"),
-            (
-                PollPhase::SetRoutableIps,
-                "side_map_request_set_routable_ips",
-            ),
-            (PollPhase::SetHostname, "side_map_request_set_hostname"),
-        ] {
-            let watchdog = MapPollWatchdog::new(watch::channel(false).0);
-            let poll = async {
-                tokio::time::sleep(core::time::Duration::from_secs(5)).await;
-                watchdog.frame_received();
-                watchdog.response_received();
-                tokio::time::sleep(core::time::Duration::from_secs(5)).await;
-                watchdog.set_phase(phase);
-                core::future::pending().await
-            };
-            assert!(watchdog.run(poll).await.is_err());
-            let diagnostic = watchdog.timeout_diagnostics();
-            assert_eq!(diagnostic.state.phase.as_str(), label);
-            assert_eq!(diagnostic.phase_secs, 115);
-            assert_eq!(diagnostic.since_last_map_response_secs, 120);
-            assert_eq!(diagnostic.state.frames_received, 1);
-            assert_eq!(diagnostic.attempt_age_secs, 125);
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn timeout_reports_real_partial_prefix_without_extending_deadline() {
         let watchdog = MapPollWatchdog::new(watch::channel(false).0);
         let (reader, mut writer) = tokio::io::duplex(64);
         let poll = async {
-            let mut stream = core::pin::pin!(map_stream_with_watchdog(reader, None, &watchdog));
+            let mut stream =
+                core::pin::pin!(map_stream_with_watchdog(reader, None, watchdog.clone()));
             let write_prefix = async {
                 tokio::time::sleep(core::time::Duration::from_secs(119)).await;
                 writer.write_all(&[64, 0]).await.unwrap();
@@ -419,7 +391,8 @@ mod tests {
             let (reader, mut writer) = tokio::io::duplex(64);
             writer.write_all(&bytes).await.unwrap();
             let poll = async {
-                let mut stream = core::pin::pin!(map_stream_with_watchdog(reader, None, &watchdog));
+                let mut stream =
+                    core::pin::pin!(map_stream_with_watchdog(reader, None, watchdog.clone()));
                 let _response = stream.next().await;
                 Ok(())
             };
@@ -496,7 +469,8 @@ mod tests {
         let watchdog = MapPollWatchdog::new(watch::channel(false).0);
         let mut bytes = frame(br#"{"KeepAlive":true}"#);
         bytes.extend_from_slice(&frame(br#"{"Seq":1}"#));
-        let mut stream = core::pin::pin!(map_stream_with_watchdog(&bytes[..], None, &watchdog));
+        let mut stream =
+            core::pin::pin!(map_stream_with_watchdog(&bytes[..], None, watchdog.clone()));
         for expected in 1..=2 {
             let _response = stream.next().await.unwrap();
             // Count is already available even before the consumer processes the response.

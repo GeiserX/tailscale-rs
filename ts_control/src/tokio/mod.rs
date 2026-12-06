@@ -1,4 +1,4 @@
-pub use client::AsyncControlClient;
+pub use client::{AsyncControlClient, ControlHandle, LoginFlags, LoginPermit, SubmitError};
 use connect::connect;
 pub use connect::{
     CONTROL_PROTOCOL_VERSION, fetch_control_key, read_challenge_packet, upgrade_ts2021,
@@ -13,6 +13,11 @@ pub use netmap_cache::{
 pub use netmap_cache_writer::{NetmapCacheAck, NetmapCacheWriter};
 pub use rate_limit::wait_retry_after;
 use register::register;
+pub use status::{
+    AuthFailure, AuthKind, AuthOutcome, ControlTimeSample, Epoch, FoldCursor, LoginGen, MapChange,
+    MapUpdate, Persist, SessionId, SessionOpen, Sideband, Status, StatusError, StatusReceiver,
+    StatusSource,
+};
 // `set_dns` is a generic control RPC. It is exposed unconditionally because the `tailscale` facade
 // surfaces it as `Device::set_dns` (Go `LocalClient.SetDNS`), independent of the `acme` feature;
 // the (feature-gated) ACME DNS-01 engine is a second caller, not the only one.
@@ -38,5 +43,6 @@ mod prefixed_reader;
 mod rate_limit;
 mod register;
 mod set_dns;
+mod status;
 mod tka_mutation;
 mod tka_sync;
