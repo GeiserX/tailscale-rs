@@ -325,8 +325,9 @@ impl AsyncControlClient {
     ///
     /// `auth_url_tx` gets the URL a registration on a reconnect returns when the node must be
     /// authorized again, and is cleared by the next status that reports the node logged in with
-    /// no login pending, or by the first status of a new epoch (a logout). It is updated as the statuses are read for the stream, at most one
-    /// response ahead of its reader, and also after the stream is dropped.
+    /// no login pending, or by the first status of a new epoch (a logout). It is updated as the
+    /// statuses are read for the stream, at most one response ahead of its reader, and also after
+    /// the stream is dropped.
     #[tracing::instrument(skip_all, fields(control_url = %config.server_url))]
     pub async fn connect(
         config: &crate::Config,
