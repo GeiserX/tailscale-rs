@@ -416,6 +416,101 @@ async fn the_loop_ends_with_its_handles_or_its_receiver() {
         .unwrap();
 }
 
+/// Take the loop's status receiver, leaving a closed one in its place.
+fn take_statuses(client: &mut Loop) -> StatusReceiver {
+    core::mem::replace(&mut client.statuses, StatusReceiver(mpsc::channel(1).1))
+}
+
+/// `connect`'s stream can be dropped, as `ts_cli_util::set_closest_derp` does once it has the
+/// DERP map: the client keeps polling and sends the node state set after the drop, as it did
+/// when the stream was a broadcast subscriber.
+#[tokio::test(start_paused = true)]
+async fn dropping_connects_stream_keeps_the_client_running() {
+    let bodies = vec![r#"{"OnlineChange": {"2": true}}"#; 200];
+    let mut client = start(move |_| FakeControl {
+        stream_prefix: frames(&bodies),
+        ..FakeControl::with_keep_alives()
+    });
+    let mut tasks = JoinSet::new();
+    let (auth_url_tx, _auth_url_rx) = watch::channel(None);
+    let mut stream = Box::pin(map_frames(
+        take_statuses(&mut client),
+        auth_url_tx,
+        &mut tasks,
+    ));
+    assert!(stream.next().await.is_some(), "a map response");
+    drop(stream);
+    client.handle.set_hostname("after-the-drop".to_owned());
+    client
+        .next_request("/machine/map", |json| {
+            json["Stream"] != true && json["Hostinfo"]["Hostname"] == "after-the-drop"
+        })
+        .await;
+    let pauses = client.handle.status_pauses();
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    assert!(!client.task.is_finished(), "the loop still runs");
+    assert_eq!(
+        client.handle.status_pauses(),
+        pauses,
+        "nothing waits on the dropped stream"
+    );
+}
+
+/// `connect`'s URL cell: a reconnect registration's URL sets it, and the next status that reports
+/// the node logged in with no login pending clears it.
+#[tokio::test(start_paused = true)]
+async fn connects_url_cell_follows_the_login() {
+    const URL_RESPONSE: &str = r#"{"User":{"ID":1},"Login":{"ID":2,"Provider":"","LoginName":""},"NodeKeyExpired":false,"MachineAuthorized":false,"AuthURL":"https://login.example/again","Error":""}"#;
+    // The second attempt waits for the test, so the URL can be seen before the login succeeds.
+    let authorized = Arc::new(tokio::sync::Notify::new());
+    let mut client = start_waiting(Setup::default(), {
+        let authorized = authorized.clone();
+        move |attempt| {
+            let authorized = authorized.clone();
+            Box::pin(async move {
+                if attempt == 0 {
+                    return rejecting(|path, _| {
+                        (path == "/machine/register").then_some(Rejection {
+                            status: 200,
+                            retry_after: None,
+                            body: URL_RESPONSE,
+                        })
+                    });
+                }
+                authorized.notified().await;
+                FakeControl {
+                    stream_prefix: frames(&[SELF_AND_PEER]),
+                    ..FakeControl::with_keep_alives()
+                }
+            })
+        }
+    });
+    let mut tasks = JoinSet::new();
+    let (auth_url_tx, mut auth_url_rx) = watch::channel(None);
+    let mut stream = Box::pin(map_frames(
+        take_statuses(&mut client),
+        auth_url_tx,
+        &mut tasks,
+    ));
+    tokio::time::timeout(WAIT, auth_url_rx.wait_for(Option::is_some))
+        .await
+        .expect("the URL within the wait")
+        .unwrap();
+    assert_eq!(
+        auth_url_rx.borrow().as_ref().map(Url::as_str),
+        Some("https://login.example/again")
+    );
+    authorized.notify_one();
+    tokio::time::timeout(WAIT, stream.next())
+        .await
+        .expect("a map response within the wait")
+        .expect("the client is running");
+    tokio::time::timeout(WAIT, auth_url_rx.wait_for(Option::is_none))
+        .await
+        .expect("the URL cleared within the wait")
+        .unwrap();
+}
+
 /// A silent poll is ended by the watchdog at 120 s and the client reconnects, reporting the poll
 /// disconnected in between; a stalled non-streaming update does not hold the poll open.
 #[tokio::test(start_paused = true)]

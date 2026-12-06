@@ -318,11 +318,13 @@ impl AsyncControlClient {
     ///
     /// The second element of the return value is every map response of the client's
     /// [`Status`] stream, in order: a slow reader makes the client wait, it does not lose a
-    /// response. Keep-alives are not in it.
+    /// response. Keep-alives are not in it. Dropping the stream does not stop the client: it
+    /// keeps polling, and discards what it would have sent, until it is dropped.
     ///
     /// `auth_url_tx` gets the URL a registration on a reconnect returns when the node must be
     /// authorized again, and is cleared by the next status that reports the node logged in with
-    /// no login pending. Both are updated as the returned stream is read.
+    /// no login pending. It is updated as the statuses are read for the stream, at most one
+    /// response ahead of its reader, and also after the stream is dropped.
     #[tracing::instrument(skip_all, fields(control_url = %config.server_url))]
     pub async fn connect(
         config: &crate::Config,
@@ -336,7 +338,7 @@ impl AsyncControlClient {
         ),
         Error,
     > {
-        let (client, statuses, _sideband) = Self::start_registered(
+        let (mut client, statuses, _sideband) = Self::start_registered(
             config,
             node_keys,
             auth_key,
@@ -344,21 +346,7 @@ impl AsyncControlClient {
             LoginGen::next(),
         )
         .await?;
-        let frames = statuses.into_stream().filter_map(move |st| {
-            if let Some(AuthKind::Url(url)) = st.auth.map(|auth| auth.kind) {
-                auth_url_tx.send_if_modified(|current| {
-                    let changed = current.as_ref() != Some(&url);
-                    *current = Some(url);
-                    changed
-                });
-            } else if st.logged_in {
-                // Logged in with no login pending: a URL shown before is stale.
-                auth_url_tx.send_if_modified(|current| current.take().is_some());
-            }
-            core::future::ready(st.map.map(|map| match map.change {
-                MapChange::Frame(frame) => frame,
-            }))
-        });
+        let frames = map_frames(statuses, auth_url_tx, &mut client._tasks);
         Ok((client, frames))
     }
 
@@ -807,6 +795,38 @@ impl Connector {
             Self::Fake(_) => {}
         }
     }
+}
+
+/// [`AsyncControlClient::connect`]'s stream: the map responses of `statuses`, in order, with
+/// `auth_url_tx` kept in step. A task in `tasks` reads the statuses, so the run loop ends with
+/// its handles, as it did when the stream was a broadcast subscriber, not when the stream is
+/// dropped. A reader that falls behind still makes the client wait.
+fn map_frames(
+    mut statuses: StatusReceiver,
+    auth_url_tx: watch::Sender<Option<Url>>,
+    tasks: &mut JoinSet<()>,
+) -> impl Stream<Item = Arc<StateUpdate>> + Send + Sync + use<> {
+    let (tx, rx) = mpsc::channel(1);
+    tasks.spawn(async move {
+        while let Some(st) = statuses.recv().await {
+            if let Some(AuthKind::Url(url)) = st.auth.map(|auth| auth.kind) {
+                auth_url_tx.send_if_modified(|current| {
+                    let changed = current.as_ref() != Some(&url);
+                    *current = Some(url);
+                    changed
+                });
+            } else if st.logged_in {
+                // Logged in with no login pending: a URL shown before is stale.
+                auth_url_tx.send_if_modified(|current| current.take().is_some());
+            }
+            if let Some(map) = st.map {
+                let MapChange::Frame(frame) = map.change;
+                // A dropped stream discards the response; the client keeps running.
+                let _ignore = tx.send(frame).await;
+            }
+        }
+    });
+    tokio_stream::wrappers::ReceiverStream::new(rx)
 }
 
 /// What the run loop starts from.
