@@ -21,6 +21,7 @@ set. These vectors are the guard against that silent wire-incompatibility. They 
 | `wireguard_hybrid_handshake.json` | Tailscale's hybrid post-quantum WireGuard handshake (`Noise_IKhfs+psk2_25519+MLKEM768`): 1348/1196-byte messages, retry bit, split keys, transport frames | `github.com/tailscale/wireguard-go` `a8c4fbf` (its own `device` package), Go 1.27.2 `crypto/mlkem` | The `ts_tunnel` initiator and responder, fed the recorded ephemerals, reproduce Go's initiation and response byte for byte (MACs included), consume Go's messages to the same split keys, and open Go's transport frames. |
 | `ed25519_zip215_go_verdicts.json` | The two Ed25519 verifiers TKA dispatches between, over the 12 `ed25519-speccheck` vectors | Go `crypto/ed25519` (standard) + `github.com/hdevalence/ed25519consensus` v0.2.0 (ZIP-215) | `ed25519-dalek` reproduces the `std_accept` column and `ed25519-zebra` reproduces the `zip215_accept` column for all 12 indices — the discriminating accept/reject split TKA relies on. |
 | `tka_cbor_sighash_golden.json` | Tailnet Lock (TKA) `NodeKeySignature` CTAP2-CBOR encoding + SigHash | `tailscale.com/tka` v1.100.0 | `ts_tka`'s CTAP2-canonical CBOR encoder produces the identical `cbor_full_hex` bytes, and `BLAKE2s-256` over them yields the recorded `sig_hash_hex`, for the Direct / Credential / Rotation signature kinds. |
+| `ts_tka/tests/data/tka_resign_nks_golden.json` (kept inside the crate so the published `geiserx_ts_tka` package carries it) | Tailnet Lock `ResignNKS`: wrapping a node-key signature for a rotated node key, including the trim of a chain past 15 keys | `tailscale.com/tka` v1.100.0 (`ResignNKS` is unchanged in v1.106.0 apart from the `NLPrivate` to `TLPrivate` rename) | `ts_tka::resign_nks`, fed the same fixed keys, rebuilds the same old signatures (by BLAKE2s-256 digest), returns the same re-signed bytes (`out_hex`), and its decoder accepts them exactly when Go's does (`out_go_decodes`). |
 
 ## Provenance
 
@@ -45,6 +46,7 @@ The Go generators live in `gen/` (`aead/`, `zip215/`, `tka/`, `wg/`, each with a
 go run ./aead   > ../control_noise_be_aead.json
 go run ./zip215 > ../ed25519_zip215_go_verdicts.json
 go run ./tka    > ../tka_cbor_sighash_golden.json
+go run ./tka_resign > ../../../ts_tka/tests/data/tka_resign_nks_golden.json
 go run ./wg     > ../wireguard_handshake_transport.json
 ```
 

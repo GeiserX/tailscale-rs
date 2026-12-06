@@ -585,6 +585,120 @@ impl NodeKeySignature {
     }
 }
 
+/// The most node keys a rotation chain may name before [`resign_nks`] trims it (Go `maxPrevKeys` in
+/// `maybeTrimRotationSignatureChain`). It counts keys, not maps: a chain over a direct signature in
+/// which every rotation names a key is 15 maps deep at 15 keys, so one more wrap reaches the 16 nested
+/// maps Go's signature decoder allows (`MaxNestedLevels`). A signature that names no key (a
+/// credential, or a rotation with an empty pubkey) adds a map but no key, so a chain with one is
+/// already 16 maps deep at 15 keys and its wrap is 17 (see the Limits section of [`resign_nks`]).
+const MAX_PREV_KEYS: usize = 15;
+
+/// Re-sign a node-key signature for a new node key (Go `tka.ResignNKS`, `tka/sig.go`).
+///
+/// On a locked tailnet a rotated node key invalidates the node's signature. This wraps the old
+/// signature `old_nks` in a [`SigKind::Rotation`] signature that certifies `node_key`, signed by the
+/// node's own tailnet-lock key `signing_key` (the old chain's wrapping key). If `old_nks` already
+/// names `node_key` as its `pubkey`, `old_nks` is returned unchanged. A chain that already names more
+/// than 15 node keys is first trimmed to its newest 14 rotations over its original signature.
+///
+/// `node_key` is recorded verbatim and compared byte for byte with the old signature's `pubkey`, so it
+/// must be in the form signatures name node keys in: Go's `key.NodePublic.MarshalBinary` for a
+/// signature Go accepts.
+///
+/// `Ok` means only that `old_nks` decoded and was re-signed or passed through. Nothing here checks
+/// that `old_nks` is authentic: the same-key pass-through compares pubkeys, not signatures. Whether
+/// the result certifies the node is for authority verification
+/// ([`Authority::node_key_authorized`]) to decide.
+///
+/// # Limits
+///
+/// Like Go, the trim counts only the node keys a chain names. A signature that names none, a
+/// [`SigKind::Credential`] or a rotation with an empty pubkey, adds a nested map but is not counted.
+/// So 15 rotations over a credential, or 15 rotations over a direct signature with one empty pubkey,
+/// name 15 keys and are not trimmed, and the re-signed chain is 17 maps deep: past the 16 nested
+/// levels that both Go's signature decoder and this crate's accept. For such an input this returns
+/// `Ok` with bytes no decoder accepts, as Go's `ResignNKS` does, and Go's register path sends them
+/// unchanged.
+///
+/// # Errors
+///
+/// [`TkaError::Decode`] if `old_nks` is not a node-key signature.
+pub fn resign_nks(
+    signing_key: &ed25519_dalek::SigningKey,
+    node_key: &[u8],
+    old_nks: &[u8],
+) -> Result<Vec<u8>, TkaError> {
+    let old_sig = decode_node_key_signature(old_nks)?;
+    if node_key == old_sig.pubkey.as_slice() {
+        // The old signature names the node key we are using as its pubkey, so use it verbatim (Go:
+        // "valid for"; only the pubkeys are compared).
+        return Ok(old_nks.to_vec());
+    }
+    let nested = maybe_trim_rotation_signature_chain(old_sig, signing_key);
+    Ok(sign_rotation_wrap(node_key, Some(nested), signing_key).serialize())
+}
+
+/// Truncate a rotation chain so it names at most [`MAX_PREV_KEYS`] node keys (Go
+/// `maybeTrimRotationSignatureChain`): the original signature keeps its place at the bottom, wrapped
+/// again in the newest 14 rotations, each re-signed by `signing_key`. A non-rotation signature, or a
+/// chain within the limit, is returned as it is. Go's version can only fail in signing, which cannot
+/// fail here.
+fn maybe_trim_rotation_signature_chain(
+    sig: NodeKeySignature,
+    signing_key: &ed25519_dalek::SigningKey,
+) -> NodeKeySignature {
+    if sig.sig_kind != SigKind::Rotation {
+        return sig;
+    }
+
+    // Collect all the previous node keys, ordered from newest to oldest.
+    let mut prev_pubkeys: Vec<&[u8]> = alloc::vec![&sig.pubkey];
+    let mut nested = sig.nested.as_deref();
+    while let Some(n) = nested {
+        if !n.pubkey.is_empty() {
+            prev_pubkeys.push(&n.pubkey);
+        }
+        if n.sig_kind != SigKind::Rotation {
+            break;
+        }
+        nested = n.nested.as_deref();
+    }
+
+    if prev_pubkeys.len() <= MAX_PREV_KEYS {
+        return sig;
+    }
+
+    // Rebuild the chain on the original signature, direct or credential (`nested`, as Go's loop leaves
+    // it), wrapping it in `prev_pubkeys[13]` first and `prev_pubkeys[0]` last.
+    let innermost = MAX_PREV_KEYS - 2;
+    let mut result = sign_rotation_wrap(prev_pubkeys[innermost], nested.cloned(), signing_key);
+    for pubkey in prev_pubkeys[..innermost].iter().rev() {
+        result = sign_rotation_wrap(pubkey, Some(result), signing_key);
+    }
+    result
+}
+
+/// A [`SigKind::Rotation`] signature over `pubkey` nesting `nested`, signed by `signing_key` (Go's
+/// `NodeKeySignature{SigKind: SigRotation, Pubkey, Nested}` followed by `TLPrivate.SignNKS`).
+fn sign_rotation_wrap(
+    pubkey: &[u8],
+    nested: Option<NodeKeySignature>,
+    signing_key: &ed25519_dalek::SigningKey,
+) -> NodeKeySignature {
+    use ed25519_dalek::Signer;
+    let mut sig = NodeKeySignature {
+        sig_kind: SigKind::Rotation,
+        pubkey: pubkey.to_vec(),
+        key_id: Vec::new(),
+        signature: Vec::new(),
+        nested: nested.map(alloc::boxed::Box::new),
+        wrapping_pubkey: Vec::new(),
+    };
+    let sig_hash = sig.sig_hash();
+    sig.signature = signing_key.sign(&sig_hash).to_bytes().to_vec();
+    sig
+}
+
 /// The current authority state (Go `tka.State`): the set of trusted keys at a given chain head.
 /// This is the minimal slice a client needs for [`Authority::node_key_authorized`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -6753,5 +6867,292 @@ mod tests {
             auth.node_key_authorized_with_details(&node_key, &bad)
                 .is_err(),
         );
+    }
+
+    // ----- tka.ResignNKS (Go `tka/sig_test.go`) -----
+
+    /// Sign `sig` with `key` over its signature hash, as Go's tests do (`ed25519.Sign`).
+    fn signed(mut sig: NodeKeySignature, key: &ed25519_dalek::SigningKey) -> NodeKeySignature {
+        use ed25519_dalek::Signer;
+        sig.signature = key.sign(&sig.sig_hash()).to_bytes().to_vec();
+        sig
+    }
+
+    /// Go `TestResignNKS`'s fixture with fixed keys: the trusted key (seed 1), the node's
+    /// tailnet-lock key (seed 2), and the direct signature of the original node key `node(0x30)`,
+    /// whose wrapping key is the tailnet-lock key. `node` gives a node key in the form signatures
+    /// carry it.
+    fn resign_fixture(
+        node: fn(u8) -> Vec<u8>,
+    ) -> (Key, ed25519_dalek::SigningKey, NodeKeySignature) {
+        let auth = ed25519_dalek::SigningKey::from_bytes(&[1u8; 32]);
+        let tl = ed25519_dalek::SigningKey::from_bytes(&[2u8; 32]);
+        let auth_key = Key {
+            kind: KeyKind::Ed25519,
+            votes: 2,
+            public: auth.verifying_key().to_bytes().to_vec(),
+        };
+        let direct = signed(
+            NodeKeySignature {
+                sig_kind: SigKind::Direct,
+                pubkey: node(0x30),
+                key_id: auth_key.public.clone(),
+                signature: Vec::new(),
+                nested: None,
+                wrapping_pubkey: tl.verifying_key().to_bytes().to_vec(),
+            },
+            &auth,
+        );
+        (auth_key, tl, direct)
+    }
+
+    /// Go `mkSig`: `direct` wrapped in one rotation per id, over `node(0x40 + id)`.
+    fn resign_chain(
+        direct: &NodeKeySignature,
+        tl: &ed25519_dalek::SigningKey,
+        node: fn(u8) -> Vec<u8>,
+        ids: core::ops::Range<u8>,
+    ) -> Vec<u8> {
+        ids.fold(direct.clone(), |sig, i| {
+            sign_rotation_wrap(&node(0x40 + i), Some(sig), tl)
+        })
+        .serialize()
+    }
+
+    /// The number of signatures in a chain (Go `sigChainLength`).
+    fn sig_chain_length(sig: &NodeKeySignature) -> usize {
+        1 + sig.nested.as_deref().map_or(0, sig_chain_length)
+    }
+
+    /// Go `TestResignNKS`, case for case: the re-signed chain verifies for the new key, names the
+    /// expected previous keys, and a 16-key chain is trimmed to 15. Node keys are the raw 32 bytes,
+    /// the form this crate's verifier compares today.
+    #[test]
+    fn resign_nks_go_cases() {
+        let raw = |b: u8| alloc::vec![b; 32];
+        let (auth_key, tl, direct) = resign_fixture(raw);
+        let cases = [
+            ("first-rotation", direct.serialize(), alloc::vec![0x30]),
+            (
+                "second-rotation",
+                resign_chain(&direct, &tl, raw, 0..1),
+                alloc::vec![0x40, 0x30],
+            ),
+            (
+                "truncate-chain",
+                resign_chain(&direct, &tl, raw, 0..15),
+                (0x41..=0x4e).rev().chain([0x30]).collect(),
+            ),
+        ];
+        for (name, old, want_prev) in cases {
+            let new_node = raw(0x90);
+            let got = resign_nks(&tl, &new_node, &old).unwrap();
+            let got = decode_node_key_signature(&got).unwrap();
+            got.verify_signature(&new_node, &auth_key)
+                .unwrap_or_else(|e| panic!("{name}: verify: {e}"));
+            let details = got.rotation_details().unwrap().unwrap();
+            let want: Vec<Vec<u8>> = want_prev.into_iter().map(raw).collect();
+            assert_eq!(sig_chain_length(&got), want.len() + 1, "{name}");
+            assert_eq!(details.prev_node_keys, want, "{name}");
+        }
+    }
+
+    /// `ResignNKS` returns the old signature unchanged when it already certifies the node key (Go's
+    /// early return, which `TestResignNKS` does not reach).
+    #[test]
+    fn resign_nks_same_key_returns_old_signature() {
+        let raw = |b: u8| alloc::vec![b; 32];
+        let (_, tl, direct) = resign_fixture(raw);
+        let old = resign_chain(&direct, &tl, raw, 0..1);
+        assert_eq!(resign_nks(&tl, &raw(0x40), &old).unwrap(), old);
+        assert!(matches!(
+            resign_nks(&tl, &raw(0x40), &old[..old.len() - 1]),
+            Err(TkaError::Decode(_))
+        ));
+    }
+
+    /// Byte parity with Go's `tka.ResignNKS` (`ts_tka/tests/data/tka_resign_nks_golden.json`, from
+    /// `tests/vectors/gen/tka_resign`): the same fixture, with node keys in Go's binary form (`np`
+    /// and the 32 bytes), gives the same old signature and the same re-signed bytes, and this crate's
+    /// decoder accepts the result exactly when Go's does. Go's does not accept the two chains of 15
+    /// keys that hold a signature naming no key (a credential at the bottom, or a rotation with an
+    /// empty pubkey): they are not trimmed, and their re-signed form is 17 maps deep.
+    #[test]
+    fn resign_nks_matches_go_golden() {
+        let golden: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("../tests/data/tka_resign_nks_golden.json")).unwrap();
+        let np = |b: u8| [&b"np"[..], &[b; 32]].concat();
+        let (_, tl, direct) = resign_fixture(np);
+        let auth = ed25519_dalek::SigningKey::from_bytes(&[1u8; 32]);
+        let credential = signed(
+            NodeKeySignature {
+                sig_kind: SigKind::Credential,
+                pubkey: Vec::new(),
+                key_id: auth.verifying_key().to_bytes().to_vec(),
+                signature: Vec::new(),
+                nested: None,
+                wrapping_pubkey: tl.verifying_key().to_bytes().to_vec(),
+            },
+            &auth,
+        );
+        // "empty-pubkey-15-keys": Go `mkSig(seq(15)...)` with no pubkey on rotation 7.
+        let empty_pubkey = (0..15u8)
+            .fold(direct.clone(), |sig, i| {
+                let pubkey = if i == 7 { Vec::new() } else { np(0x40 + i) };
+                sign_rotation_wrap(&pubkey, Some(sig), &tl)
+            })
+            .serialize();
+        // "repeated": 32 successive re-signs from the direct signature, step j to `np(0xc0 + j)`.
+        let repeated = (0..32u8).fold(direct.serialize(), |sig, j| {
+            resign_nks(&tl, &np(0xc0 + j), &sig).unwrap()
+        });
+        let cases = [
+            ("first-rotation", direct.serialize(), 0x90, None),
+            (
+                "second-rotation",
+                resign_chain(&direct, &tl, np, 0..1),
+                0x90,
+                None,
+            ),
+            (
+                "no-trim-at-15-keys",
+                resign_chain(&direct, &tl, np, 0..14),
+                0x90,
+                None,
+            ),
+            (
+                "truncate-chain",
+                resign_chain(&direct, &tl, np, 0..15),
+                0x90,
+                None,
+            ),
+            ("same-key", resign_chain(&direct, &tl, np, 0..1), 0x40, None),
+            (
+                "credential-root-15-keys",
+                resign_chain(&credential, &tl, np, 0..15),
+                0x90,
+                None,
+            ),
+            ("empty-pubkey-15-keys", empty_pubkey, 0x90, None),
+            ("repeated", direct.serialize(), 0xc0 + 31, Some(repeated)),
+        ];
+        assert_eq!(golden.len(), cases.len());
+        for ((name, old, new_key, out), want) in cases.into_iter().zip(&golden) {
+            let field = |k: &str| want[k].as_str().unwrap();
+            assert_eq!(field("desc"), name);
+            assert_eq!(
+                hex(&blake2s_256(&old)),
+                field("old_blake2s_hex"),
+                "{name}: old"
+            );
+            assert_eq!(
+                hex(&np(new_key)),
+                field("new_node_key_hex"),
+                "{name}: new key"
+            );
+            let want_out = unhex(field("out_hex"));
+            assert_eq!(
+                hex(&blake2s_256(&want_out)),
+                field("out_blake2s_hex"),
+                "{name}"
+            );
+            assert_eq!(
+                want_out.len() as u64,
+                want["out_len"].as_u64().unwrap(),
+                "{name}"
+            );
+
+            let out = out.unwrap_or_else(|| resign_nks(&tl, &np(new_key), &old).unwrap());
+            assert!(out == want_out, "{name}: re-signed bytes differ from Go's");
+            assert_eq!(
+                decode_node_key_signature(&out).is_ok(),
+                want["out_go_decodes"].as_bool().unwrap(),
+                "{name}: decodes"
+            );
+        }
+    }
+
+    /// Go `TestNodeKeySignatureRotationDetails`, case for case: each signature verifies for its node
+    /// key, and the details name the previous keys and the initial signature's kind and wrapping key.
+    #[test]
+    fn node_key_signature_rotation_details_go_cases() {
+        let k_priv = ed25519_dalek::SigningKey::from_bytes(&[1u8; 32]);
+        let pubk = k_priv.verifying_key().to_bytes().to_vec();
+        let k = Key {
+            kind: KeyKind::Ed25519,
+            votes: 2,
+            public: pubk.clone(),
+        };
+        let c_priv = ed25519_dalek::SigningKey::from_bytes(&[2u8; 32]);
+        let c_pub = c_priv.verifying_key().to_bytes().to_vec();
+        let (n1, n2, n3) = (
+            alloc::vec![0x11; 32],
+            alloc::vec![0x12; 32],
+            alloc::vec![0x13; 32],
+        );
+        fn sig(
+            sig_kind: SigKind,
+            pubkey: &[u8],
+            key_id: &[u8],
+            wrapping: &[u8],
+            nested: Option<NodeKeySignature>,
+        ) -> NodeKeySignature {
+            NodeKeySignature {
+                sig_kind,
+                pubkey: pubkey.to_vec(),
+                key_id: key_id.to_vec(),
+                signature: Vec::new(),
+                nested: nested.map(alloc::boxed::Box::new),
+                wrapping_pubkey: wrapping.to_vec(),
+            }
+        }
+        let initial = signed(sig(SigKind::Direct, &n1, &pubk, &c_pub, None), &k_priv);
+        let rotation = signed(
+            sig(SigKind::Rotation, &n2, &[], &[], Some(initial.clone())),
+            &c_priv,
+        );
+        let credential = signed(sig(SigKind::Credential, &[], &pubk, &c_pub, None), &k_priv);
+        let details = |prev: &[&Vec<u8>], kind| RotationDetails {
+            prev_node_keys: prev.iter().map(|p| p.to_vec()).collect(),
+            initial_sig_kind: kind,
+            initial_wrapping_pubkey: c_pub.clone(),
+        };
+        let cases = [
+            (
+                "SigDirect",
+                &n1,
+                signed(sig(SigKind::Direct, &n1, &pubk, &[], None), &k_priv),
+                None,
+            ),
+            (
+                "SigWrappedCredential",
+                &n1,
+                signed(
+                    sig(SigKind::Rotation, &n1, &[], &[], Some(credential)),
+                    &c_priv,
+                ),
+                Some(details(&[], SigKind::Credential)),
+            ),
+            (
+                "SigRotation",
+                &n2,
+                rotation.clone(),
+                Some(details(&[&n1], SigKind::Direct)),
+            ),
+            (
+                "SigRotationNestedTwice",
+                &n3,
+                signed(
+                    sig(SigKind::Rotation, &n3, &[], &[], Some(rotation)),
+                    &c_priv,
+                ),
+                Some(details(&[&n2, &n1], SigKind::Direct)),
+            ),
+        ];
+        for (name, node_key, s, want) in cases {
+            s.verify_signature(node_key, &k)
+                .unwrap_or_else(|e| panic!("{name}: verify: {e}"));
+            assert_eq!(s.rotation_details().unwrap(), want, "{name}");
+        }
     }
 }
