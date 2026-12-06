@@ -318,7 +318,9 @@ impl AsyncControlClient {
     ///
     /// The second element of the return value is every map response of the client's
     /// [`Status`] stream, in order: a slow reader makes the client wait, it does not lose a
-    /// response. Keep-alives are not in it. Dropping the stream does not stop the client: it
+    /// response. Keep-alives are not in it. Control time and consent URLs, keep-alives' included,
+    /// are on the [`Sideband`] that [`start_registered`](Self::start_registered) returns, which
+    /// this method discards. Dropping the stream does not stop the client: it
     /// keeps polling, and discards what it would have sent, until it is dropped.
     ///
     /// `auth_url_tx` gets the URL a registration on a reconnect returns when the node must be
