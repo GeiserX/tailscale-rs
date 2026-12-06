@@ -896,7 +896,6 @@ impl AuthMachine {
             }
             Err(e) => AuthKind::Failed(AuthFailure {
                 error: Arc::new(e.into()),
-                repeats: 1,
             }),
         };
         Some(AuthOutcome { login_gen, kind })

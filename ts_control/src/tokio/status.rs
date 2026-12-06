@@ -181,8 +181,6 @@ pub enum AuthKind {
 pub struct AuthFailure {
     /// The error.
     pub error: Arc<Error>,
-    /// How many adjacent failures with the same message this one stands for (at least 1).
-    pub repeats: u32,
 }
 
 /// A map-poll failure.
@@ -379,12 +377,13 @@ pub(super) const STATUS_CHANNEL: usize = 32;
 /// How many statuses the client holds for a slow consumer before it pauses its producers. Only
 /// the map attempt produces while the client runs, so the bound is reached right after a status
 /// is queued, never in the middle of a frame read or a registration. A command can still add one
-/// status past it (a login's "map poll stopped"); repeated ones collapse into it.
+/// status past it (a login's "map poll stopped"); a later login adds none, since the attempt
+/// it would stop is gone.
 pub(super) const OUTBOX_BOUND: usize = 64;
 
 /// The client's statuses not yet handed to the channel, in production order (Go's
-/// `observerQueue`). A status is never reordered; only the rules in [`push`](Self::push),
-/// [`purge_auth`](Self::purge_auth) and [`clear`](Self::clear) replace or remove one.
+/// `observerQueue`). A status is never reordered or replaced; only
+/// [`purge_auth`](Self::purge_auth) and [`clear`](Self::clear) remove one.
 #[derive(Debug, Default)]
 pub(super) struct Outbox {
     queue: VecDeque<Status>,
@@ -409,32 +408,10 @@ impl Outbox {
         self.queue.pop_front()
     }
 
-    /// Queue `st` behind everything held. A status without a login result or a map replaces an
-    /// adjacent one of the same kind; two adjacent transient failures of the same goal with the
-    /// same message become one with a repeat count. Maps and other login results are never
-    /// replaced.
+    /// Queue `st` behind everything held. Nothing held is replaced: Go's `canSkipStatus` never
+    /// skips a status with an error or a URL, or one without a netmap (`auto.go:797-835`), and
+    /// the netmap case waits for the folded map.
     pub(super) fn push(&mut self, st: Status) {
-        if let Some(last) = self.queue.back_mut() {
-            match (kind(last), kind(&st)) {
-                (Kind::Facts, Kind::Facts)
-                | (Kind::Poll, Kind::Poll)
-                | (Kind::NodeRemoved, Kind::NodeRemoved) => {
-                    *last = st;
-                    return;
-                }
-                (Kind::Failed, Kind::Failed) => {
-                    if let (Some(a), Some(b)) = (&mut last.auth, &st.auth)
-                        && let (AuthKind::Failed(fa), AuthKind::Failed(fb)) = (&mut a.kind, &b.kind)
-                        && a.login_gen == b.login_gen
-                        && fa.error.to_string() == fb.error.to_string()
-                    {
-                        fa.repeats = fa.repeats.saturating_add(fb.repeats);
-                        return;
-                    }
-                }
-                _ => {}
-            }
-        }
         self.queue.push_back(st);
     }
 
@@ -451,32 +428,6 @@ impl Outbox {
     /// Drop everything held (logout).
     pub(super) fn clear(&mut self) {
         self.queue.clear();
-    }
-}
-
-#[derive(Eq, PartialEq)]
-enum Kind {
-    Facts,
-    Poll,
-    NodeRemoved,
-    Failed,
-    Other,
-}
-
-fn kind(st: &Status) -> Kind {
-    match (&st.auth, &st.err, &st.map) {
-        (None, None, None) => Kind::Facts,
-        (None, Some(StatusError::Poll(_)), None) => Kind::Poll,
-        (None, Some(StatusError::NodeRemoved), None) => Kind::NodeRemoved,
-        (
-            Some(AuthOutcome {
-                kind: AuthKind::Failed(_),
-                ..
-            }),
-            None,
-            None,
-        ) => Kind::Failed,
-        _ => Kind::Other,
     }
 }
 
@@ -580,7 +531,6 @@ pub(super) mod tests {
             login_gen,
             kind: AuthKind::Failed(AuthFailure {
                 error: Arc::new(Error::NetworkError(crate::Operation::MapRequest)),
-                repeats: 1,
             }),
         };
         let url = AuthOutcome {
@@ -707,7 +657,6 @@ pub(super) mod tests {
                 login_gen,
                 kind: AuthKind::Failed(AuthFailure {
                     error: Arc::new(msg),
-                    repeats: 1,
                 }),
             }),
             ..status()
@@ -747,10 +696,11 @@ pub(super) mod tests {
         ));
     }
 
-    /// The outbox keeps every map and login result in order; only facts, poll errors and repeated
-    /// transient failures of one goal collapse, and a goal change purges obsolete login results.
+    /// The outbox keeps every status in order: facts, poll errors and repeated transient failures
+    /// all reach the consumer, as Go's `canSkipStatus` never skips them. Only a goal change purges
+    /// obsolete login results.
     #[test]
-    fn outbox_supersession_rules() {
+    fn outbox_keeps_every_status_in_order() {
         let mut outbox = Outbox::default();
         let (a, b) = (LoginGen::next(), LoginGen::next());
         let poll = || Status {
@@ -779,36 +729,29 @@ pub(super) mod tests {
             b,
             Error::NetworkError(crate::Operation::Registration),
         ));
+        outbox.push(failed(
+            b,
+            Error::NetworkError(crate::Operation::Registration),
+        ));
         outbox.push(with_map(status(), 2));
-        outbox.push(with_map(status(), 3));
-        assert_eq!(outbox.len(), 7);
+        assert_eq!(outbox.len(), 10);
 
         outbox.purge_auth(Some(b));
         let got: Vec<Status> = core::iter::from_fn(|| outbox.pop()).collect();
-        assert_eq!(got.len(), 6);
+        assert_eq!(got.len(), 8);
         assert_eq!(got[0].map.as_ref().unwrap().cursor.n, 1);
-        assert!(got[1].in_map_poll, "the later facts replaced the earlier");
-        assert!(got[2].err.is_some());
-        let Some(AuthKind::Failed(f)) = got[3].auth.as_ref().map(|a| &a.kind) else {
-            panic!("{:?}", got[3]);
-        };
-        assert_eq!((got[3].auth.as_ref().unwrap().login_gen, f.repeats), (b, 1));
-        assert_eq!(got[4].map.as_ref().unwrap().cursor.n, 2);
-        assert_eq!(got[5].map.as_ref().unwrap().cursor.n, 3);
-
-        // Two transient failures of one goal with the same message become one.
-        outbox.push(failed(
-            a,
-            Error::NetworkError(crate::Operation::Registration),
-        ));
-        outbox.push(failed(
-            a,
-            Error::NetworkError(crate::Operation::Registration),
-        ));
-        let Some(AuthKind::Failed(f)) = outbox.pop().and_then(|st| st.auth).map(|a| a.kind) else {
-            panic!();
-        };
-        assert_eq!(f.repeats, 2);
-        assert!(!outbox.has_pending());
+        assert!(!got[1].in_map_poll, "the earlier facts stay");
+        assert!(got[2].in_map_poll);
+        assert!(
+            got[3].err.is_some() && got[4].err.is_some(),
+            "both poll errors"
+        );
+        for st in &got[5..7] {
+            assert!(
+                matches!(st.auth.as_ref(), Some(AuthOutcome { login_gen, kind: AuthKind::Failed(_) }) if *login_gen == b),
+                "{st:?}"
+            );
+        }
+        assert_eq!(got[7].map.as_ref().unwrap().cursor.n, 2);
     }
 }

@@ -2070,7 +2070,6 @@ impl ControlRunner {
             AuthKind::Rejected(reason) => tracing::warn!(%reason, "control rejected the login"),
             AuthKind::Failed(failure) => tracing::warn!(
                 error = %failure.error,
-                repeats = failure.repeats,
                 "login attempt failed; the client retries"
             ),
             _ => {}
