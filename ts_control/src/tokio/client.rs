@@ -491,6 +491,12 @@ impl ControlHandle {
     /// resolves with the result of the one expiry request. A logout while one is in flight shares
     /// its request; when eight are already waiting, the client still logs out locally but the
     /// future resolves to an error at once.
+    ///
+    /// The client stops its map poll and drops its state before the expiry request, whatever its
+    /// outcome; a caller shuts the client down after a logout either way. Go's `Auto.Logout`
+    /// stops only once `TryLogout` succeeds (`auto.go:871-880`), but its caller,
+    /// `LocalBackend.Logout`, has already set `WantRunning=false` and `LoggedOut` by then
+    /// (`ipn/ipnlocal/local.go:7505-7511`).
     pub fn submit_logout(
         &self,
         epoch: Epoch,
@@ -952,7 +958,9 @@ struct LiteMachine {
     backoff: ControlBackoff,
 }
 
-/// How many c2n pings are answered at once (Go `go c.answerPing(pr)`); more are dropped.
+/// How many c2n pings are answered at once; more are dropped. Go starts a goroutine for each
+/// ping whose URL differs from the last one, with no cap (`go c.answerPing(pr)`,
+/// `direct.go:1307-1309`).
 const MAX_PINGS: usize = 4;
 
 /// The run loop's ordinary work sources, polled round-robin.

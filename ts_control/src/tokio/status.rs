@@ -379,6 +379,12 @@ pub(super) const STATUS_CHANNEL: usize = 32;
 /// is queued, never in the middle of a frame read or a registration. A command can still add one
 /// status past it (a login's "map poll stopped"); a later login adds none, since the attempt
 /// it would stop is gone.
+///
+/// Go's map poll waits for its consumer too: it hands each delta to the observer and waits up
+/// to 2 s for it (`UpdateNetmapDelta`, `auto.go:491-526`), and only then falls back to a full
+/// netmap (`map.go:214-240`), which its queue holds without a bound and `canSkipStatus`
+/// collapses. Every frame here is a delta, so the poll waits with no time limit until the folded
+/// map can stand in for Go's full netmap.
 pub(super) const OUTBOX_BOUND: usize = 64;
 
 /// The client's statuses not yet handed to the channel, in production order (Go's

@@ -1447,9 +1447,9 @@ impl Device {
     /// Log this node out of the tailnet — deregister it from the control plane (the equivalent of
     /// Go `tsnet`'s `LocalClient.Logout`).
     ///
-    /// Re-`POST`s `/machine/register` with this node's current node key and a past expiry, which the
-    /// control plane honors by **expiring the node now**: it drops out of every peer's netmap and
-    /// must re-register (re-authenticate) to rejoin.
+    /// Re-`POST`s `/machine/register` with the node key control last accepted and a past expiry,
+    /// which the control plane honors by **expiring the node now**: it drops out of every peer's
+    /// netmap and must re-register (re-authenticate) to rejoin.
     ///
     /// This is primarily for **non-ephemeral** nodes. An ephemeral node is garbage-collected by
     /// control shortly after it disconnects, but a persistent node lingers in the tailnet
@@ -1458,9 +1458,10 @@ impl Device {
     /// immediately. Calling it on an ephemeral node simply brings the GC forward; it is idempotent,
     /// so logging out an already-gone node is not an error.
     ///
-    /// This is a **control-plane state change only**: it does not tear down the local datapath (do
-    /// that via [`shutdown`](Self::shutdown)), and it does not delete or rotate the on-disk node key
-    /// — re-registering with the same key (a fresh [`Device::new`]) is the re-login path.
+    /// It stops this device's map poll, whether or not control acknowledges the expiry, so follow
+    /// it with [`shutdown`](Self::shutdown) even when it returns an error. It does not tear down
+    /// the local datapath itself, and it does not delete or rotate the on-disk node key —
+    /// re-registering with the same key (a fresh [`Device::new`]) is the re-login path.
     pub async fn logout(&self) -> Result<(), ts_control::LogoutError> {
         self.runtime.logout().await
     }
