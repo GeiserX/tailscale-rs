@@ -1563,10 +1563,8 @@ impl ClientLoop {
         }
 
         let now = crate::tokio::netmap_cache_writer::now();
-        // Go ignores a zero `ControlTime` (`direct.go:1323`).
-        if let Some(control) = update.control_time
-            && control != go_zero_time()
-        {
+        // A zero `ControlTime` is already `None` here, as Go ignores it (`direct.go:1323`).
+        if let Some(control) = update.control_time {
             self.control_time.send_replace(Some(ControlTimeSample {
                 epoch: self.epoch,
                 control,
@@ -1690,7 +1688,7 @@ impl ClientLoop {
 }
 
 /// Go's zero `time.Time`, 0001-01-01T00:00:00Z.
-fn go_zero_time() -> chrono::DateTime<chrono::Utc> {
+pub(super) fn go_zero_time() -> chrono::DateTime<chrono::Utc> {
     chrono::NaiveDate::from_ymd_opt(1, 1, 1)
         .and_then(|d| d.and_hms_opt(0, 0, 0))
         .expect("a valid date")

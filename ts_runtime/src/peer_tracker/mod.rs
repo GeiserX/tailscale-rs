@@ -627,8 +627,9 @@ impl kameo::Actor for PeerTracker {
             }
         });
 
-        // Control's clock arrives outside the netmap updates, keep-alives included (Go
-        // `onControlTime`); the control runner writes only samples of its current epoch.
+        // Control's clock also arrives outside the netmap updates, keep-alives included (Go
+        // `onControlTime`); the control runner writes only samples of its current epoch. An
+        // update's own sample is applied when the update is installed, so this cell may lag it.
         let mut control_time_changes = control_time.clone();
         let notify = slf.downgrade();
         tokio::spawn(async move {
@@ -947,6 +948,27 @@ impl PeerTracker {
         // instant. chrono is built without its `clock` feature in this workspace, so `local_now`
         // derives it from `SystemTime` the same way the control runner / ssh-policy paths do.
         let now = local_now();
+
+        // This update's own clock sample, before anything reads expiry (Go `onControlTime`, which
+        // Go publishes before it builds the netmap). The control-time cell carries the same sample
+        // with the local time its frame arrived, but reaches this actor on its own path, so it may
+        // not be here yet: take the cell when it holds this sample or a newer one, and judge this
+        // update's time against `now` only when it does not.
+        if let Some(control) = msg.control_time {
+            let sample = *self.control_time.borrow();
+            let delta = match sample {
+                Some(sample) if sample.control >= control => self
+                    .expiry
+                    .on_control_time(sample.control, sample.local_at_receive),
+                _ => self.expiry.on_control_time(control, now),
+            };
+            if !delta.is_zero() {
+                tracing::debug!(
+                    delta_secs = delta.num_seconds(),
+                    "control's clock differs from ours; expiry is judged against control's time"
+                );
+            }
+        }
 
         // Remember the self node so it can be folded into the next-expiry computation below, exactly as Go
         // folds `nm.SelfNode` into `nextPeerExpiry`. Self is never a peer and is never flagged
@@ -6343,6 +6365,64 @@ mod expiry_tests {
         })
         .await
         .expect("expired against control's clock");
+    }
+
+    /// An update's own control time is applied before its peers are judged, even when the
+    /// control-time cell has not caught up: the cell reaches the tracker on its own path, so the
+    /// netmap can arrive first. Here the host is two hours ahead of control, and the peer's key
+    /// expires an hour from now by control's clock.
+    #[tokio::test]
+    async fn an_updates_control_time_is_applied_before_its_peers_are_judged() {
+        let env = test_env();
+        let (_tka_tx, tka_rx) = watch::channel(None);
+        let (_time_tx, time_rx) = watch::channel(None);
+        let tracker = PeerTracker::spawn((env.clone(), tka_rx, time_rx));
+        assert!(tracker.ask(AllPeers).await.unwrap().is_empty());
+
+        let now = local_now();
+        let peer = expiring_peer("sKeWeD", 5, Some(now - TimeDelta::hours(1)));
+        let mut update = netmap_with_peers(vec![peer]);
+        update.control_time = Some(now - TimeDelta::hours(2));
+        env.publish(Arc::new(update)).await.unwrap();
+        let peers = await_peer_count(&tracker, 1).await;
+        assert!(
+            !peers[0].expired,
+            "the update's control time puts the expiry an hour in the future"
+        );
+    }
+
+    /// When the cell already holds the update's sample, its arrival time is used, not the time
+    /// the update is installed, so an update that waited in a queue does not skew the offset.
+    /// The sample is in the cell from the start, so only the install applies it.
+    #[tokio::test]
+    async fn an_update_queued_after_its_sample_keeps_the_arrival_time() {
+        let env = test_env();
+        let (_tka_tx, tka_rx) = watch::channel(None);
+        let now = local_now();
+        // Control is two hours ahead; the frame arrived ten minutes before it is installed.
+        let arrived = now - TimeDelta::minutes(10);
+        let control = arrived + TimeDelta::hours(2);
+        let (_time_tx, time_rx) = watch::channel(Some(ts_control::ControlTimeSample {
+            epoch: ts_control::Epoch::initial(),
+            control,
+            local_at_receive: arrived,
+        }));
+        let tracker = PeerTracker::spawn((env.clone(), tka_rx, time_rx));
+        assert!(tracker.ask(AllPeers).await.unwrap().is_empty());
+
+        // By control's clock this key went five minutes ago. With the offset taken at install
+        // (an hour and fifty minutes) it would have five minutes left, and with no offset almost
+        // two hours.
+        let expiry = now + TimeDelta::hours(2) - TimeDelta::minutes(5);
+        let peer = expiring_peer("qUeUeD", 6, Some(expiry));
+        let mut update = netmap_with_peers(vec![peer]);
+        update.control_time = Some(control);
+        env.publish(Arc::new(update)).await.unwrap();
+        let peers = await_peer_count(&tracker, 1).await;
+        assert!(
+            peers[0].expired,
+            "the offset is taken at the frame's arrival"
+        );
     }
 
     /// `MapResponse.ControlTime` is the reason the comparison is exact rather than approximate: a

@@ -165,7 +165,7 @@ pub struct StateUpdate {
     pub peer_seen_change: alloc::collections::BTreeMap<crate::NodeId, bool>,
     /// Control's own clock at the moment it wrote this response (`MapResponse.ControlTime`), when
     /// it sent one. `None` on responses that carry no timestamp (most of them — control sends it
-    /// periodically, not on every response).
+    /// periodically, not on every response) or Go's zero time.
     ///
     /// Fed to [`ExpiryManager::on_control_time`](crate::ExpiryManager::on_control_time), which
     /// stores the local-to-control offset so every node-key expiry comparison is made against
@@ -647,8 +647,11 @@ pub(crate) fn state_update_from_frame(decoded: &[u8]) -> Option<StateUpdate> {
         online_change: map_response.online_change.clone(),
         peer_seen_change: map_response.peer_seen_change.clone(),
         // Control's clock, when this response carried it. The consumer keeps the delta against the
-        // local clock and makes every expiry comparison against the adjusted time.
-        control_time: map_response.control_time,
+        // local clock and makes every expiry comparison against the adjusted time. Go ignores a
+        // zero `ControlTime` (`direct.go:1323`).
+        control_time: map_response
+            .control_time
+            .filter(|t| *t != super::client::go_zero_time()),
         netmap_cache: None,
     })
 }
@@ -1197,6 +1200,26 @@ mod tests {
                 r#"{"Node": {"ID": 1, "StableID": "nself", "StableTailnetID": "tailnet-abcd"}}"#
             ),
             Some(Some(crate::StableTailnetId("tailnet-abcd".to_string())))
+        );
+    }
+
+    /// Go ignores a zero `ControlTime` (`direct.go:1323`), so an update carries none for it.
+    #[test]
+    fn a_zero_control_time_is_none() {
+        let control_time = |body: &str| {
+            state_update_from_frame(body.as_bytes())
+                .expect("a decodable frame")
+                .control_time
+                .map(|t| t.timestamp())
+        };
+        assert_eq!(control_time(r#"{"Seq": 1}"#), None);
+        assert_eq!(
+            control_time(r#"{"Seq": 1, "ControlTime": "0001-01-01T00:00:00Z"}"#),
+            None
+        );
+        assert_eq!(
+            control_time(r#"{"Seq": 1, "ControlTime": "2026-01-02T03:04:05Z"}"#),
+            Some(1_767_323_045)
         );
     }
 
