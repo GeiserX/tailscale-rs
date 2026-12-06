@@ -34,6 +34,8 @@ ed25519-zebra = "4"
 thiserror = { workspace = true }
 
 [dev-dependencies]
+# Reads the Go-generated JSON golden in tests/data (dev-only).
+serde_json.workspace = true
 # Project Wycheproof Ed25519 adversarial vectors (dev-only KAT). See VENDOR.md.
 wycheproof.workspace = true
 

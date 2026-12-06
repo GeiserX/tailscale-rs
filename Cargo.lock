@@ -2461,6 +2461,7 @@ dependencies = [
  "blake2 0.10.6",
  "ed25519-dalek 2.2.0",
  "ed25519-zebra",
+ "serde_json",
  "thiserror 2.0.21",
  "wycheproof",
 ]
