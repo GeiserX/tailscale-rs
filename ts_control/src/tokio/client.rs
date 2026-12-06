@@ -323,7 +323,7 @@ impl AsyncControlClient {
     ///
     /// `auth_url_tx` gets the URL a registration on a reconnect returns when the node must be
     /// authorized again, and is cleared by the next status that reports the node logged in with
-    /// no login pending. It is updated as the statuses are read for the stream, at most one
+    /// no login pending, or by the first status of a new epoch (a logout). It is updated as the statuses are read for the stream, at most one
     /// response ahead of its reader, and also after the stream is dropped.
     #[tracing::instrument(skip_all, fields(control_url = %config.server_url))]
     pub async fn connect(
@@ -814,7 +814,13 @@ fn map_frames(
 ) -> impl Stream<Item = Arc<StateUpdate>> + Send + Sync + use<> {
     let (tx, rx) = mpsc::channel(1);
     tasks.spawn(async move {
+        let mut epoch = None;
         while let Some(st) = statuses.recv().await {
+            // A new epoch is a logout: a URL shown before it is stale, and the stopped poll may
+            // send no later status to clear it.
+            if epoch.replace(st.epoch).is_some_and(|e| e != st.epoch) {
+                auth_url_tx.send_if_modified(|current| current.take().is_some());
+            }
             if let Some(AuthKind::Url(url)) = st.auth.map(|auth| auth.kind) {
                 auth_url_tx.send_if_modified(|current| {
                     let changed = current.as_ref() != Some(&url);

@@ -511,6 +511,47 @@ async fn connects_url_cell_follows_the_login() {
         .unwrap();
 }
 
+/// `connect`'s URL cell is cleared by a logout: its first status is of a new epoch, with no login
+/// result and the node logged out, and the stopped poll sends nothing after it.
+#[tokio::test(start_paused = true)]
+async fn connects_url_cell_clears_on_logout() {
+    const URL_RESPONSE: &str = r#"{"User":{"ID":1},"Login":{"ID":2,"Provider":"","LoginName":""},"NodeKeyExpired":false,"MachineAuthorized":false,"AuthURL":"https://login.example/again","Error":""}"#;
+    let mut client = start(|_| {
+        rejecting(|path, json| {
+            let login = json.get("Expiry").is_none_or(serde_json::Value::is_null);
+            (path == "/machine/register" && login).then_some(Rejection {
+                status: 200,
+                retry_after: None,
+                body: URL_RESPONSE,
+            })
+        })
+    });
+    let mut tasks = JoinSet::new();
+    let (auth_url_tx, mut auth_url_rx) = watch::channel(None);
+    let _stream = Box::pin(map_frames(
+        take_statuses(&mut client),
+        auth_url_tx,
+        &mut tasks,
+    ));
+    tokio::time::timeout(WAIT, auth_url_rx.wait_for(Option::is_some))
+        .await
+        .expect("the URL within the wait")
+        .unwrap();
+
+    let done = client
+        .handle
+        .submit_logout(Epoch::initial().next())
+        .unwrap();
+    tokio::time::timeout(WAIT, done)
+        .await
+        .expect("the logout within the wait")
+        .unwrap();
+    tokio::time::timeout(WAIT, auth_url_rx.wait_for(Option::is_none))
+        .await
+        .expect("the URL cleared by the logout within the wait")
+        .unwrap();
+}
+
 /// A silent poll is ended by the watchdog at 120 s and the client reconnects, reporting the poll
 /// disconnected in between; a stalled non-streaming update does not hold the poll open.
 #[tokio::test(start_paused = true)]
