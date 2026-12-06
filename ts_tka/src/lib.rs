@@ -586,10 +586,11 @@ impl NodeKeySignature {
 }
 
 /// The most node keys a rotation chain may name before [`resign_nks`] trims it (Go `maxPrevKeys` in
-/// `maybeTrimRotationSignatureChain`). It counts keys, not maps: a chain over a direct signature that
-/// names 15 keys is 15 maps deep, so one more wrap reaches the 16 nested maps Go's signature decoder
-/// allows (`MaxNestedLevels`). A credential names no key, so 15 rotations over one are already 16
-/// maps deep and their wrap is 17 (see the Limits section of [`resign_nks`]).
+/// `maybeTrimRotationSignatureChain`). It counts keys, not maps: a chain over a direct signature in
+/// which every rotation names a key is 15 maps deep at 15 keys, so one more wrap reaches the 16 nested
+/// maps Go's signature decoder allows (`MaxNestedLevels`). A signature that names no key (a
+/// credential, or a rotation with an empty pubkey) adds a map but no key, so a chain with one is
+/// already 16 maps deep at 15 keys and its wrap is 17 (see the Limits section of [`resign_nks`]).
 const MAX_PREV_KEYS: usize = 15;
 
 /// Re-sign a node-key signature for a new node key (Go `tka.ResignNKS`, `tka/sig.go`).
@@ -611,11 +612,13 @@ const MAX_PREV_KEYS: usize = 15;
 ///
 /// # Limits
 ///
-/// Like Go, the trim counts only the node keys a chain names, and a [`SigKind::Credential`] names
-/// none. So a chain of 15 rotations over a credential names 15 keys and is not trimmed, and the
-/// re-signed chain is 17 maps deep: past the 16 nested levels that both Go's signature decoder and
-/// this crate's accept. For that input this returns `Ok` with bytes peers reject, as Go's `ResignNKS`
-/// returns them without an error. A caller that sends the result to control must handle that case.
+/// Like Go, the trim counts only the node keys a chain names. A signature that names none, a
+/// [`SigKind::Credential`] or a rotation with an empty pubkey, adds a nested map but is not counted.
+/// So 15 rotations over a credential, or 15 rotations over a direct signature with one empty pubkey,
+/// name 15 keys and are not trimmed, and the re-signed chain is 17 maps deep: past the 16 nested
+/// levels that both Go's signature decoder and this crate's accept. For such an input this returns
+/// `Ok` with bytes no decoder accepts, as Go's `ResignNKS` does, and Go's register path sends them
+/// unchanged.
 ///
 /// # Errors
 ///
@@ -6971,8 +6974,9 @@ mod tests {
     /// Byte parity with Go's `tka.ResignNKS` (`ts_tka/tests/data/tka_resign_nks_golden.json`, from
     /// `tests/vectors/gen/tka_resign`): the same fixture, with node keys in Go's binary form (`np`
     /// and the 32 bytes), gives the same old signature and the same re-signed bytes, and this crate's
-    /// decoder accepts the result exactly when Go's does. Go's does not accept the credential-rooted
-    /// chain of 15 keys: it is not trimmed, and its re-signed form is 17 maps deep.
+    /// decoder accepts the result exactly when Go's does. Go's does not accept the two chains of 15
+    /// keys that hold a signature naming no key (a credential at the bottom, or a rotation with an
+    /// empty pubkey): they are not trimmed, and their re-signed form is 17 maps deep.
     #[test]
     fn resign_nks_matches_go_golden() {
         let golden: Vec<serde_json::Value> =
@@ -6991,6 +6995,13 @@ mod tests {
             },
             &auth,
         );
+        // "empty-pubkey-15-keys": Go `mkSig(seq(15)...)` with no pubkey on rotation 7.
+        let empty_pubkey = (0..15u8)
+            .fold(direct.clone(), |sig, i| {
+                let pubkey = if i == 7 { Vec::new() } else { np(0x40 + i) };
+                sign_rotation_wrap(&pubkey, Some(sig), &tl)
+            })
+            .serialize();
         // "repeated": 32 successive re-signs from the direct signature, step j to `np(0xc0 + j)`.
         let repeated = (0..32u8).fold(direct.serialize(), |sig, j| {
             resign_nks(&tl, &np(0xc0 + j), &sig).unwrap()
@@ -7022,6 +7033,7 @@ mod tests {
                 0x90,
                 None,
             ),
+            ("empty-pubkey-15-keys", empty_pubkey, 0x90, None),
             ("repeated", direct.serialize(), 0xc0 + 31, Some(repeated)),
         ];
         assert_eq!(golden.len(), cases.len());

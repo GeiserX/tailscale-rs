@@ -6,7 +6,8 @@ package main
 // NLPrivate -> TLPrivate rename). Ed25519 signing is deterministic, so the Rust ts_tka
 // resign_nks must reproduce the same bytes from the same inputs. Each case also records whether Go's
 // own signature decoder (NodeKeySignature.Unserialize, which allows 16 nested levels) accepts the
-// re-signed bytes: the credential-rooted case does not. (Backs ts_tka `resign_nks_matches_go_golden`.)
+// re-signed bytes: the two cases with a signature that names no node key do not. (Backs ts_tka
+// `resign_nks_matches_go_golden`.)
 //
 // Inputs, mirroring Go's TestResignNKS with fixed keys:
 //   - the trusted key is ed25519 seed 0x01 x32; the node's tailnet-lock key is seed 0x02 x32;
@@ -16,6 +17,7 @@ package main
 //   - mkSig(ids...) wraps it in one rotation per id, signed by the tailnet-lock key;
 //   - "credential-root-15-keys" wraps 15 rotations around a SigCredential (KeyID = the trusted key,
 //     WrappingPubkey = the tailnet-lock key) instead of the direct signature;
+//   - "empty-pubkey-15-keys" is mkSig(seq(15)...) with no Pubkey on rotation 7;
 //   - the new node key is 0x90 x32, except in "same-key" (the old signature's own key) and
 //     "repeated" (32 successive re-signs, step j using (0xc0+j) x32, starting from the direct one).
 //
@@ -86,10 +88,16 @@ func main() {
 	h := directSig.SigHash()
 	directSig.Signature = ed25519.Sign(authPriv, h[:])
 
-	chain := func(base tka.NodeKeySignature, ids ...int) tkatype.MarshaledSignature {
+	// chain wraps base in one rotation per id, over nodeBin(0x40 + id); the rotation for id noKey
+	// names no node key (-1: every rotation names one).
+	chain := func(base tka.NodeKeySignature, noKey int, ids ...int) tkatype.MarshaledSignature {
 		sig := &base
 		for _, i := range ids {
-			sig = &tka.NodeKeySignature{SigKind: tka.SigRotation, Pubkey: nodeBin(byte(0x40 + i)), Nested: sig}
+			var pub []byte
+			if i != noKey {
+				pub = nodeBin(byte(0x40 + i))
+			}
+			sig = &tka.NodeKeySignature{SigKind: tka.SigRotation, Pubkey: pub, Nested: sig}
 			h := sig.SigHash()
 			var err error
 			if sig.Signature, err = tlPriv.SignNKS(h); err != nil {
@@ -98,7 +106,7 @@ func main() {
 		}
 		return sig.Serialize()
 	}
-	mkSig := func(ids ...int) tkatype.MarshaledSignature { return chain(directSig, ids...) }
+	mkSig := func(ids ...int) tkatype.MarshaledSignature { return chain(directSig, -1, ids...) }
 	seq := func(n int) []int {
 		out := make([]int, n)
 		for i := range out {
@@ -126,7 +134,12 @@ func main() {
 	credSig := tka.NodeKeySignature{SigKind: tka.SigCredential, KeyID: authPub, WrappingPubkey: tlPriv.Public().Verifier()}
 	h = credSig.SigHash()
 	credSig.Signature = ed25519.Sign(authPriv, h[:])
-	add("credential-root-15-keys", chain(credSig, seq(15)...), 0x90)
+	add("credential-root-15-keys", chain(credSig, -1, seq(15)...), 0x90)
+
+	// The trim skips any signature that names no node key, not only a credential: 15 rotations
+	// over the direct signature, one with no Pubkey, name 15 keys and are not trimmed either, and
+	// the re-signed chain is again 17 maps deep.
+	add("empty-pubkey-15-keys", chain(directSig, 7, seq(15)...), 0x90)
 
 	sig := directSig.Serialize()
 	for j := 0; j < 32; j++ {

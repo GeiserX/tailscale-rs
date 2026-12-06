@@ -1143,8 +1143,9 @@ revision does not re-derive them.
   it already covers the key being registered, otherwise wraps it in a fresh `SigRotation` signed by
   this node's network-lock private key, and the result goes out as `RegisterRequest.NodeKeySignature`.
   `maybeTrimRotationSignatureChain` is the bound that makes the wrap safe to repeat: a rotation chain
-  may name at most 15 previous node keys, because CBOR nesting is capped at 16, and past that the
-  chain is rebuilt from the original `Direct` leaf forward. **`NodeKeyExpired`** means the key just
+  may name at most 15 node keys (the key count is Go's proxy for the 16-level CBOR nesting cap), and
+  past that it is rebuilt over its original bottom signature, direct or credential, with the newest
+  14 rotations re-signed. **`NodeKeyExpired`** means the key just
   offered is expired; Go logs it without PII and returns `mustRegen` so the second pass generates a
   fresh node key (moving the current one to `OldPrivateNodeKey`), and it treats `regen=true` *with*
   `NodeKeyExpired` as a contradiction and errors — `weird: regen=true but server says NodeKeyExpired`.
@@ -1158,8 +1159,10 @@ revision does not re-derive them.
   `network_lock_keys` is persisted and its public half already goes out as `RegisterRequest.nl_key` —
   which is precisely the declaration on the strength of which control sends the signature back.
   `ResignNKS` and its trim are ported as `ts_tka::resign_nks`, matching Go byte for byte on the
-  Go-generated golden cases; nothing calls it yet. As in Go, 15 rotations over a credential are not
-  trimmed and the re-signed chain is too deep to decode, so the register loop must handle that case.
+  Go-generated golden cases; nothing calls it yet. As in Go, a signature that names no node key (a
+  credential, or a rotation with an empty pubkey) is not counted, so a chain of 15 keys that holds
+  one is not trimmed and its re-signed form is too deep for either decoder. Go returns those bytes
+  without an error, and its register path sends them unchanged.
   The port is the loop, not the crypto: classify the two fields into the existing typed error set,
   re-sign or regenerate, and retry **once**. Go's single retry is the behaviour to copy, not an
   unbounded loop. The refusals to carry: the signature is used verbatim when it already covers the
