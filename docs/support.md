@@ -4,11 +4,11 @@ tailscale-rs is free and open source, built and maintained by one developer. The
 
 ## Hosting and hardware
 
-**Disclosure.** The links in this table are affiliate or referral links: if you sign up or buy through them, the maintainer earns a commission at no extra cost to you.
+Some links below are referral links — using them supports this project at no extra cost to you.
 
 | What you get | Provider | Good for |
 |---|---|---|
-| 20% off your first plan (code `ZETQINFOOMAB`) | [Hostinger VPS](https://www.hostinger.com/vps-hosting?REFERRALCODE=ZETQINFOOMAB) | a Linux VPS to run an always-on node built on tailscale-rs |
+| up to 20% off your first 12+ month plan | [Hostinger VPS](https://www.hostinger.com/vps-hosting?REFERRALCODE=ZETQINFOOMAB) | a Linux VPS to run an always-on node built on tailscale-rs |
 | Seeed's current referral promotions (code `z9chjIn`), which vary and are not always on | [Seeed Studio](https://www.seeedstudio.com/?ref=z9chjIn) | single-board computers and mini PCs to run tailnet nodes at home |
 
 See every affiliate offer and way to support GeiserX on [geiserx.github.io/referrals](https://geiserx.github.io/referrals/).
@@ -21,5 +21,4 @@ See every affiliate offer and way to support GeiserX on [geiserx.github.io/refer
 
 - A star on [GitHub](https://github.com/GeiserX/tailscale-rs) helps other people find the project.
 - [GitHub Sponsors](https://github.com/sponsors/geiserx)
-- [Patreon](https://www.patreon.com/geiser)
 - [Buy Me a Coffee](https://www.buymeacoffee.com/geiser)
