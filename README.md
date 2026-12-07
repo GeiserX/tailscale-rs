@@ -73,13 +73,17 @@ the upstream project this is forked from.
 
 WireGuard is a registered trademark of Jason A. Donenfeld.
 
-## Support this project
+## Useful tools & discounts
 
-Some links below are referral links — using them supports this project at no extra cost to you.
+If you run tailscale-rs on a home box or a VPS, these tools and discounts can help:
 
-- Hosting and hardware offers for running tailscale-rs are on the [support page](https://geiserx.github.io/tailscale-rs/support/), and every GeiserX offer is on [geiserx.github.io/referrals](https://geiserx.github.io/referrals/).
-- [CashPilot](https://github.com/GeiserX/CashPilot) runs passive-income apps on hardware you already have. What it earns depends on your country, ISP and hardware.
-- A star on GitHub helps other people find the project. You can also back the work on [GitHub Sponsors](https://github.com/sponsors/geiserx) or [Buy Me a Coffee](https://www.buymeacoffee.com/geiser).
+- **[Seeed Studio](https://www.seeedstudio.com/?ref=z9chjIn)** — reComputer mini PCs and single-board computers to run tailnet nodes at home.
+- **[Hostinger VPS](https://www.hostinger.com/vps-hosting?REFERRALCODE=ZETQINFOOMAB)** — a Linux VPS to run an always-on node built on tailscale-rs; **up to 20% off** your first 12+ month plan (code `ZETQINFOOMAB`).
+- **[AdGuard DNS](https://adguard-dns.io?aid=138805)** — encrypted DNS filtering for every device and router on your network.
+- **[CashPilot](https://github.com/GeiserX/CashPilot)** — another project by the same author: a self-hosted dashboard that puts idle homelab hardware to work.
+- More tools and discounts across GeiserX projects: **[geiserx.github.io/referrals](https://geiserx.github.io/referrals/)**, and for this project the **[Tools & Discounts](https://geiserx.github.io/tailscale-rs/tools/)** page.
+
+<sub>Some links above may be affiliate links — if you use them, the author may earn a small commission at no extra cost to you, which helps keep this project maintained. Direct support: [GitHub Sponsors](https://github.com/sponsors/geiserx) · [Buy Me a Coffee](https://www.buymeacoffee.com/geiser).</sub>
 
 ## License
 

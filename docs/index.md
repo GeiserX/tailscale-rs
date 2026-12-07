@@ -109,9 +109,9 @@ The C, Elixir and Python bindings live in this repository and build from it: [C]
 - A security problem: report it privately through a [GitHub security advisory](https://github.com/GeiserX/tailscale-rs/security/advisories/new), as the [security policy](https://github.com/GeiserX/tailscale-rs/blob/main/SECURITY.md) says, never in a public issue.
 - Building, testing and the code layout: [CONTRIBUTING.md](https://github.com/GeiserX/tailscale-rs/blob/main/CONTRIBUTING.md) and [ARCHITECTURE.md](https://github.com/GeiserX/tailscale-rs/blob/main/ARCHITECTURE.md). Release notes: [CHANGELOG.md](https://github.com/GeiserX/tailscale-rs/blob/main/CHANGELOG.md).
 
-## Support this project
+## Useful tools & discounts
 
-tailscale-rs is free. Hosting and hardware offers, CashPilot and the direct ways to back the work are on [Support this project](support.md).
+Looking for a mini PC or a VPS to run an always-on tailnet node, or encrypted DNS filtering for the rest of your network? See [Tools & Discounts](tools.md).
 
 ## License
 
