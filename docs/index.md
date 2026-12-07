@@ -111,7 +111,7 @@ The C, Elixir and Python bindings live in this repository and build from it: [C]
 
 ## Support this project
 
-tailscale-rs is free. Hosting and hardware discounts, CashPilot and the direct ways to back the work are on [Support this project](support.md).
+tailscale-rs is free. Hosting and hardware offers, CashPilot and the direct ways to back the work are on [Support this project](support.md).
 
 ## License
 
