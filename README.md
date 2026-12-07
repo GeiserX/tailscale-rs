@@ -73,6 +73,14 @@ the upstream project this is forked from.
 
 WireGuard is a registered trademark of Jason A. Donenfeld.
 
+## Support this project
+
+**Disclosure.** The referrals hub, the support page and [CashPilot](https://github.com/GeiserX/CashPilot) include affiliate and referral links: if you sign up through them, the maintainer earns a commission at no extra cost to you.
+
+- Hosting and hardware offers for running tailscale-rs are on the [support page](https://geiserx.github.io/tailscale-rs/support/), and every GeiserX offer is on [geiserx.github.io/referrals](https://geiserx.github.io/referrals/).
+- [CashPilot](https://github.com/GeiserX/CashPilot) runs passive-income apps on hardware you already have. What it earns depends on your country, ISP and hardware.
+- A star on GitHub helps other people find the project. You can also back the work on [GitHub Sponsors](https://github.com/sponsors/geiserx), [Patreon](https://www.patreon.com/geiser) or [Buy Me a Coffee](https://www.buymeacoffee.com/geiser).
+
 ## License
 
 [BSD-3-Clause](LICENSE).
