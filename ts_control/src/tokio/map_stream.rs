@@ -10,10 +10,7 @@ use ts_packetfilter as pf;
 use ts_packetfilter_state as pf_state;
 use url::Url;
 
-use super::{
-    map_watchdog::{FramePart, MAP_RESPONSE_TIMEOUT as MAP_READ_WATCHDOG, MapPollWatchdog},
-    netmap_cache_writer::NetmapCacheWriter,
-};
+use super::map_watchdog::{FramePart, MAP_RESPONSE_TIMEOUT as MAP_READ_WATCHDOG, MapPollWatchdog};
 use crate::{DialPlan, NodeId};
 
 #[derive(Debug, thiserror::Error, Clone, Eq, PartialEq)]
@@ -80,6 +77,20 @@ pub enum PeerUpdate {
         /// Peer [`NodeId`]s removed from the state.
         remove: Vec<NodeId>,
     },
+
+    /// A continuing map session's whole folded peer set, as the runtime's compatibility
+    /// publication sends it (design §2d.5): the rows that changed since the set it published last
+    /// and the ids that left it, for a consumer that tracks the set, and every row, shared by
+    /// `Arc`, for one that admits the whole set again (the peer tracker's Tailnet-Lock pass).
+    /// Applying `remove` then `upsert` to the last published set gives `all`.
+    Rebuild {
+        /// Peers added to or changed in the set.
+        upsert: Vec<crate::Node>,
+        /// Peer [`NodeId`]s that left the set.
+        remove: Vec<NodeId>,
+        /// The whole set.
+        all: super::fold::PeerMap,
+    },
 }
 
 /// The components of a packet filter update.
@@ -121,10 +132,12 @@ pub struct StateUpdate {
     /// ignored (the wire contract — a patch never creates a node). Control uses these for
     /// mid-session reachability changes — chiefly a peer's UDP endpoints / home DERP when it
     /// re-establishes connectivity — so they MUST be applied or the netmap keeps stale endpoints and
-    /// the peer can't re-handshake. A **separate channel** from [`peer_update`](Self::peer_update):
-    /// Go's `controlclient` applies the `Peers*` set first and then `PeersChangedPatch`, so when a
-    /// response carries both they are *both* applied in that order (the consumer applies
-    /// `peer_update` then `peer_patches`). Empty when this response carried no patches.
+    /// the peer can't re-handshake. A **separate channel** from [`peer_update`](Self::peer_update),
+    /// filled only by the legacy frame decoder (the netmap cache's replay): a response with a
+    /// non-empty `Peers` list has no patches here, as Go drops them (`map.go:578`); otherwise the
+    /// consumer applies `peer_update` then `peer_patches`. The live map status never fills it:
+    /// the client's fold has already applied every patch to the rows it publishes. Empty when
+    /// this response carried no patches.
     pub peer_patches: Vec<crate::PeerChange>,
     /// User profiles (`MapResponse.UserProfiles`) carried by this response: the owner identity for
     /// nodes, keyed by user id. Control sends these incrementally — only new or changed profiles
@@ -324,30 +337,24 @@ impl NetmapFrameDecoder {
 }
 
 #[cfg(test)]
-pub fn map_stream(
-    reader: impl AsyncRead + Unpin,
-    cache: Option<NetmapCacheWriter>,
-) -> impl Stream<Item = StateUpdate> {
+pub fn map_stream(reader: impl AsyncRead + Unpin) -> impl Stream<Item = StateUpdate> {
     use futures_util::StreamExt as _;
-    map_stream_inner(reader, cache, None).filter_map(|frame| core::future::ready(frame.ok()))
+    map_stream_inner(reader, None).filter_map(|frame| {
+        core::future::ready(frame.ok().and_then(|f| state_update_from_frame(&f)))
+    })
 }
 
-/// The live netmap poll: decode each length-prefixed frame off `reader` into a [`StateUpdate`].
-///
-/// When `cache` is `Some`, every decoded frame is also folded into the netmap cache's netmap, and
-/// the update carries the [acknowledgement](StateUpdate::netmap_cache) its consumer sends once it
-/// has installed it; the cache is written then, not here. `None` disables persistence entirely (no
-/// storage configured), which is what Go does when the node has no writable state directory.
+/// The live netmap poll: read each length-prefixed frame off `reader` and decompress it into the
+/// `MapResponse` JSON, which the client's run loop decodes and folds in one step.
 ///
 /// The stream ends after control closes the body at a frame boundary, or after the one error
-/// (a read failure, a frame cut short, the read watchdog, an oversized or undecodable frame) that
-/// ends the poll.
+/// (a read failure, a frame cut short, the read watchdog, an oversized or undecompressable frame)
+/// that ends the poll.
 pub(super) fn map_stream_with_watchdog(
     reader: impl AsyncRead + Unpin,
-    cache: Option<NetmapCacheWriter>,
     watchdog: MapPollWatchdog,
-) -> impl Stream<Item = Result<StateUpdate, crate::Error>> {
-    map_stream_inner(reader, cache, Some(watchdog))
+) -> impl Stream<Item = Result<alloc::vec::Vec<u8>, crate::Error>> {
+    map_stream_inner(reader, Some(watchdog))
 }
 
 // Observe each successful read, including bytes buffered by an incomplete read_exact.
@@ -378,16 +385,15 @@ async fn read_exact_observed(
 
 fn map_stream_inner(
     reader: impl AsyncRead + Unpin,
-    cache: Option<NetmapCacheWriter>,
     watchdog: Option<MapPollWatchdog>,
-) -> impl Stream<Item = Result<StateUpdate, crate::Error>> {
+) -> impl Stream<Item = Result<alloc::vec::Vec<u8>, crate::Error>> {
     // One zstd context per map poll: its decoder tables and buffers are reused across frames.
     futures_util::stream::unfold(
-        Some((reader, cache, watchdog, zrip::DecompressContext::new())),
+        Some((reader, watchdog, zrip::DecompressContext::new())),
         async |state| {
-            let (mut reader, cache, watchdog, mut zstd) = state?;
-            match next_frame(&mut reader, cache.as_ref(), watchdog.as_ref(), &mut zstd).await {
-                Ok(Some(update)) => Some((Ok(update), Some((reader, cache, watchdog, zstd)))),
+            let (mut reader, watchdog, mut zstd) = state?;
+            match next_frame(&mut reader, watchdog.as_ref(), &mut zstd).await {
+                Ok(Some(update)) => Some((Ok(update), Some((reader, watchdog, zstd)))),
                 Ok(None) => None,
                 Err(e) => Some((Err(e), None)),
             }
@@ -395,13 +401,12 @@ fn map_stream_inner(
     )
 }
 
-/// Read, decode and fold the next frame. `Ok(None)`: control closed the body at a frame boundary.
+/// Read and decompress the next frame. `Ok(None)`: control closed the body at a frame boundary.
 async fn next_frame(
     reader: &mut (impl AsyncRead + Unpin),
-    cache: Option<&NetmapCacheWriter>,
     wd: Option<&MapPollWatchdog>,
     zstd: &mut zrip::DecompressContext,
-) -> Result<Option<StateUpdate>, crate::Error> {
+) -> Result<Option<alloc::vec::Vec<u8>>, crate::Error> {
     let network = || crate::Error::NetworkError(crate::Operation::MapRequest);
     let format = || {
         crate::Error::Internal(
@@ -485,26 +490,15 @@ async fn next_frame(
     // request is byte-identical to Go's either way). A malformed/oversized zstd frame ends the
     // stream with an error so the caller reconnects, mirroring the other frame-read failures.
     let decoded = decompress_frame(zstd, buf.as_ref()).ok_or_else(format)?;
-
-    let mut update = state_update_from_frame(&decoded).ok_or_else(format)?;
     if let Some(watchdog) = wd {
         watchdog.frame_received();
     }
-
-    // Fold the frame into the netmap cache's netmap. Nothing is written here: the update
-    // carries an acknowledgement, and the cache is written once the runtime has installed
-    // the update (Go writes after `setNetMapLocked`, `ipn/ipnlocal/local.go`). The fold
-    // removes the log-upload bearer token before the netmap holds it.
-    if let Some(cache) = cache {
-        update.netmap_cache = cache.fold(&decoded, super::netmap_cache_writer::now());
-    }
-
-    Ok(Some(update))
+    Ok(Some(decoded))
 }
 
 /// `map_response` as the wire trace shows it: the self node's log-upload bearer token removed
 /// ([`without_log_upload_auth`]).
-fn for_trace<'a>(map_response: &MapResponse<'a>) -> MapResponse<'a> {
+pub(super) fn for_trace<'a>(map_response: &MapResponse<'a>) -> MapResponse<'a> {
     let mut sanitized = map_response.clone();
     if let Some(node) = sanitized.node.as_mut() {
         without_log_upload_auth(node);
@@ -524,11 +518,10 @@ fn without_log_upload_auth(node: &mut ts_control_serde::Node<'_>) {
 
 /// Decode one decompressed map-poll frame (the raw `MapResponse` JSON) into a [`StateUpdate`].
 ///
-/// The single netmap decode in the crate: the live map poll ([`map_stream_with_watchdog`]) feeds it every frame
-/// it reads off the wire, and the cold-start netmap cache ([`NetmapCache::load_state_update`])
-/// feeds it the frame it persisted, so a replayed netmap is built by exactly the code that built
-/// it when it arrived. `None` on a frame that is not decodable as a `MapResponse`, which the live
-/// stream turns into "end the stream and reconnect".
+/// The cold-start netmap cache ([`NetmapCache::load_state_update`]) decodes the frame it persisted
+/// with this, in the cache's own format until the cache stores the installed netmap. The live map
+/// poll folds each response in the client's run loop instead. `None` on a frame that is not
+/// decodable as a `MapResponse`.
 pub(crate) fn state_update_from_frame(decoded: &[u8]) -> Option<StateUpdate> {
     let map_response: MapResponse = serde_json::from_slice(decoded)
         .inspect_err(|e| {
@@ -557,18 +550,19 @@ pub(crate) fn state_update_from_frame(decoded: &[u8]) -> Option<StateUpdate> {
         x.as_ref().is_some_and(|x| !x.is_empty())
     }
 
-    // `peers_changed_patch` carries field-level patches to already-known peers. Go's
-    // `controlclient` applies the whole-node `Peers*` set first and then `PeersChangedPatch`, so
-    // patches are a SEPARATE always-populated channel (`peer_patches`) rather than a third
-    // `peer_update` variant: when a response carries both a full/delta AND patches, the consumer
-    // applies the peer set then the patches, in that order. (Previously patches shared the single
-    // `peer_update` slot and a co-occurring full/delta took precedence, silently dropping them.)
-    let peer_patches: Vec<crate::PeerChange> = map_response
-        .peers_changed_patch
-        .iter()
-        .flatten()
-        .map(crate::PeerChange::from)
-        .collect();
+    // `peers_changed_patch` carries field-level patches to already-known peers, a SEPARATE
+    // channel (`peer_patches`) the consumer applies after a delta. A non-empty `Peers` list
+    // precludes them, as Go returns before the patches (`map.go:578`) and the client's fold does.
+    let peer_patches: Vec<crate::PeerChange> = if nonempty(&map_response.peers) {
+        Vec::new()
+    } else {
+        map_response
+            .peers_changed_patch
+            .iter()
+            .flatten()
+            .map(crate::PeerChange::from)
+            .collect()
+    };
 
     // A full peer set is signalled by a NON-EMPTY `peers`, matching Go `controlclient`
     // `updatePeersStateFromResponse` (`if len(resp.Peers) > 0`): Go treats a nil OR zero-length
@@ -860,7 +854,7 @@ mod tests {
             let reader = send_map_request(request(), &url, &h2_client)
                 .await
                 .unwrap_or_else(|e| panic!("{name}: map request after the rejection: {e:?}"));
-            let mut stream = core::pin::pin!(map_stream(reader, None));
+            let mut stream = core::pin::pin!(map_stream(reader));
             let update = stream.next().await.expect("a netmap");
             assert_eq!(update.seq, 1, "{name}");
             assert_eq!(attempts.load(Ordering::SeqCst), 2, "{name}");
@@ -911,7 +905,7 @@ mod tests {
     async fn map_stream_watchdog_ends_stream_on_silent_connection() {
         let reader = StallAfter::new(&frame(&[r#"{"MapSessionHandle":"sess-1","Seq":1}"#]));
 
-        let mut stream = core::pin::pin!(map_stream(reader, None));
+        let mut stream = core::pin::pin!(map_stream(reader));
 
         // First frame arrives normally.
         let update = stream.next().await.expect("first frame");
@@ -930,7 +924,7 @@ mod tests {
     async fn map_stream_watchdog_ends_stream_when_no_frame_ever_arrives() {
         let reader = StallAfter::new(&[]);
 
-        let mut stream = core::pin::pin!(map_stream(reader, None));
+        let mut stream = core::pin::pin!(map_stream(reader));
 
         assert!(
             stream.next().await.is_none(),
@@ -947,7 +941,7 @@ mod tests {
         bytes.extend_from_slice(b"abc");
         let reader = StallAfter::new(&bytes);
 
-        let mut stream = core::pin::pin!(map_stream(reader, None));
+        let mut stream = core::pin::pin!(map_stream(reader));
 
         assert!(
             stream.next().await.is_none(),
@@ -965,7 +959,7 @@ mod tests {
             writer.write_all(&64u32.to_le_bytes()).await.unwrap();
             core::future::pending::<()>().await;
         });
-        let mut stream = core::pin::pin!(map_stream(reader, None));
+        let mut stream = core::pin::pin!(map_stream(reader));
         let started = tokio::time::Instant::now();
         let result = tokio::time::timeout(
             MAP_READ_WATCHDOG + core::time::Duration::from_secs(1),
@@ -984,7 +978,7 @@ mod tests {
     async fn map_stream_carries_session_handle_and_seq() {
         let buf = frame(&[r#"{"MapSessionHandle":"sess-xyz","Seq":12}"#]);
 
-        let mut stream = core::pin::pin!(map_stream(&buf[..], None));
+        let mut stream = core::pin::pin!(map_stream(&buf[..]));
         let update = stream.next().await.expect("one update");
 
         assert_eq!(update.session_handle.as_deref(), Some("sess-xyz"));
@@ -1008,7 +1002,7 @@ mod tests {
             }]
         }"#]);
 
-        let mut stream = core::pin::pin!(map_stream(&buf[..], None));
+        let mut stream = core::pin::pin!(map_stream(&buf[..]));
         let update = stream.next().await.expect("one update");
 
         let profile = update
@@ -1030,7 +1024,7 @@ mod tests {
             r#"{"Seq": 3, "UserProfiles": [{"ID": 42, "LoginName": "alice@example.com"}]}"#,
         ]);
 
-        let mut stream = core::pin::pin!(map_stream(&buf[..], None));
+        let mut stream = core::pin::pin!(map_stream(&buf[..]));
         let update = stream.next().await.expect("one update");
 
         let profile = update
@@ -1048,7 +1042,7 @@ mod tests {
         // backoff-reset gate can tell it apart from a substantive netmap.
         let buf = frame(&[r#"{"KeepAlive":true}"#]);
 
-        let mut stream = core::pin::pin!(map_stream(&buf[..], None));
+        let mut stream = core::pin::pin!(map_stream(&buf[..]));
         let update = stream.next().await.expect("one update");
 
         assert_eq!(update.session_handle, None);
@@ -1066,7 +1060,7 @@ mod tests {
         // backoff-reset gate must treat as progress (gating on `seq` would wrongly skip it).
         let buf = frame(&[r#"{ "Node": { "Name": "n" } }"#]);
 
-        let mut stream = core::pin::pin!(map_stream(&buf[..], None));
+        let mut stream = core::pin::pin!(map_stream(&buf[..]));
         let update = stream.next().await.expect("one update");
 
         assert_eq!(update.seq, 0, "this fixture omits Seq (Headscale-style)");
@@ -1088,7 +1082,7 @@ mod tests {
             ]
         }"#]);
 
-        let mut stream = core::pin::pin!(map_stream(&buf[..], None));
+        let mut stream = core::pin::pin!(map_stream(&buf[..]));
         let update = stream.next().await.expect("one update");
 
         // Patches ride their own channel; with no `Peers*` set there is no `peer_update`.
@@ -1123,7 +1117,7 @@ mod tests {
             "PeersChangedPatch": [ { "NodeID": 1, "DERPRegion": 9 } ]
         }"#]);
 
-        let mut stream = core::pin::pin!(map_stream(&buf[..], None));
+        let mut stream = core::pin::pin!(map_stream(&buf[..]));
         let update = stream.next().await.expect("one update");
 
         // The whole-node delta is present...
@@ -1146,7 +1140,7 @@ mod tests {
     #[tokio::test]
     async fn empty_peers_array_is_noop_not_full_wipe() {
         let buf = frame(&[r#"{ "Seq": 9, "Peers": [] }"#]);
-        let mut stream = core::pin::pin!(map_stream(&buf[..], None));
+        let mut stream = core::pin::pin!(map_stream(&buf[..]));
         let update = stream.next().await.expect("one update");
         assert!(
             update.peer_update.is_none(),
@@ -1165,7 +1159,7 @@ mod tests {
                   "Key": "nodekey:0000000000000000000000000000000000000000000000000000000000000000" }
             ]
         }"#]);
-        let mut stream = core::pin::pin!(map_stream(&buf[..], None));
+        let mut stream = core::pin::pin!(map_stream(&buf[..]));
         let update = stream.next().await.expect("one update");
         match update.peer_update {
             Some(PeerUpdate::Full(peers)) => {
@@ -1301,7 +1295,7 @@ mod tests {
             &log_upload_auth_frame(LOG_UPLOAD_TOKEN, true),
             &log_upload_auth_frame(refreshed, false),
         ]);
-        let updates: Vec<StateUpdate> = map_stream(&buf[..], None).collect().await;
+        let updates: Vec<StateUpdate> = map_stream(&buf[..]).collect().await;
         assert_eq!(updates.len(), 2);
 
         for (name, update) in ["full netmap", "self-only rotation"].iter().zip(&updates) {
@@ -1385,7 +1379,7 @@ mod tests {
     #[tokio::test]
     async fn empty_peers_with_delta_is_delta_not_noop() {
         let buf = frame(&[r#"{ "Seq": 11, "Peers": [], "PeersRemoved": [42] }"#]);
-        let mut stream = core::pin::pin!(map_stream(&buf[..], None));
+        let mut stream = core::pin::pin!(map_stream(&buf[..]));
         let update = stream.next().await.expect("one update");
         match update.peer_update {
             Some(PeerUpdate::Delta { remove, upsert }) => {
@@ -1427,7 +1421,7 @@ mod tests {
         let mut buf = (GOLDEN_ZSTD_FRAME.len() as u32).to_le_bytes().to_vec();
         buf.extend_from_slice(GOLDEN_ZSTD_FRAME);
 
-        let mut stream = core::pin::pin!(map_stream(&buf[..], None));
+        let mut stream = core::pin::pin!(map_stream(&buf[..]));
         let update = stream
             .next()
             .await
@@ -1445,7 +1439,7 @@ mod tests {
     async fn decodes_uncompressed_frame_when_control_ignores_compress() {
         let buf = frame_uncompressed(&[r#"{"MapSessionHandle":"sess-plain","Seq":3}"#]);
 
-        let mut stream = core::pin::pin!(map_stream(&buf[..], None));
+        let mut stream = core::pin::pin!(map_stream(&buf[..]));
         let update = stream
             .next()
             .await
@@ -1463,7 +1457,7 @@ mod tests {
         // The helper really did compress (zstd magic present after the 4-byte length prefix).
         assert_eq!(&buf[4..8], &ZSTD_MAGIC);
 
-        let mut stream = core::pin::pin!(map_stream(&buf[..], None));
+        let mut stream = core::pin::pin!(map_stream(&buf[..]));
         let update = stream
             .next()
             .await
@@ -1497,7 +1491,7 @@ mod tests {
         let mut buf = (compressed.len() as u32).to_le_bytes().to_vec();
         buf.extend_from_slice(&compressed);
 
-        let mut stream = core::pin::pin!(map_stream(&buf[..], None));
+        let mut stream = core::pin::pin!(map_stream(&buf[..]));
         assert!(
             stream.next().await.is_none(),
             "a frame decompressing past MAX_DECODED_NETMAP must end the stream, not allocate it"
@@ -1713,7 +1707,7 @@ mod tests {
         // Sanity: the decompressed body really is ~1 MiB (far above a keep-alive, far below the cap).
         assert!(body.len() as u64 > 1_000_000 && (body.len() as u64) < MAX_DECODED_NETMAP);
 
-        let mut stream = core::pin::pin!(map_stream(&buf[..], None));
+        let mut stream = core::pin::pin!(map_stream(&buf[..]));
         let update = stream
             .next()
             .await
@@ -1735,7 +1729,7 @@ mod tests {
         buf.extend_from_slice(&(bad.len() as u32).to_le_bytes());
         buf.extend_from_slice(&bad);
 
-        let mut stream = core::pin::pin!(map_stream(&buf[..], None));
+        let mut stream = core::pin::pin!(map_stream(&buf[..]));
         let first = stream
             .next()
             .await
@@ -1758,7 +1752,7 @@ mod tests {
         let mut buf = (body.len() as u32).to_le_bytes().to_vec();
         buf.extend_from_slice(&body);
 
-        let mut stream = core::pin::pin!(map_stream(&buf[..], None));
+        let mut stream = core::pin::pin!(map_stream(&buf[..]));
         assert!(
             stream.next().await.is_none(),
             "a malformed zstd frame must end the stream cleanly"

@@ -39,11 +39,12 @@ flowchart LR
     Dialer --> Upstream
 ```
 
-The control plane is trusted today for the lock *toggle*: it can enable or disable Tailnet Lock. Once
-a verified lock has been synced, the client rejects peer node-keys that lack a signature from a key in
-the cryptographically verified chain — so a malicious or compromised control plane **cannot** forge a
-trusted key to admit an unauthorized peer. It can still *disable* the lock (downgrade to admit-all),
-and disablement-secret verification is not yet implemented (see below).
+The control plane is trusted today to *enable* Tailnet Lock. Once a verified lock has been synced, the
+client rejects peer node-keys that lack a signature from a key in the cryptographically verified chain —
+so a malicious or compromised control plane **cannot** forge a trusted key to admit an unauthorized
+peer, and it cannot turn a verified lock off either: Go turns the lock off only for a disablement
+secret the chain verifies, that check is not ported yet, so a verified chain stays in force (see
+below).
 
 ## Unaudited cryptography
 
@@ -71,8 +72,11 @@ peer-trust chokepoint (`ts_runtime`'s `peer_tracker`), matching Go's `tkaFilterN
 verified lock `Authority` has been synced from control, the chokepoint fails **closed**: a peer
 presenting a missing or unauthorized `key_signature` is **dropped** at the peer-db upsert path —
 neither is admitted into the peer database. With no lock synced, every peer is admitted (identical to
-Go's `b.tka == nil` early return / pre-TKA behavior); when the lock is disabled, enforcement clears
-and all peers are admitted again.
+Go's `b.tka == nil` early return / pre-TKA behavior). A verified chain is the profile's own store: it is
+re-opened and enforced at start-up, before any cached or live netmap, and it changes only when a sync
+verifies a newer chain and the store commits it. Control reporting the lock disabled, an absent genesis
+or a failed sync leave it in force; only a disablement the chain verifies may clear it, which is not
+ported yet (Go `tailnet-lock.go:400-425`).
 
 Installing a freshly-synced authority also **re-filters the peers already in the peer database**,
 not just the ones a later netmap brings. Go filters the very netmap it synced from
@@ -86,14 +90,16 @@ authority is delivered from the control runner to the peer tracker over an inter
 **Self is structurally never filtered** — the self node never enters the peer database, so a node
 cannot lock itself out of its own netmap via this path.
 
-**Threat model.** Control is trusted for the enable/disable *toggle* only. A malicious or compromised
-control plane can **disable** the lock (downgrade to admit-all), but it **cannot** forge a trusted
-key to admit a specific unauthorized peer: admission still requires a signature from a key in the
-cryptographically verified chain. Two caveats remain, tracked as deferred work in
+**Threat model.** Control is trusted to *enable* the lock. A malicious or compromised control plane
+**cannot** forge a trusted key to admit a specific unauthorized peer: admission still requires a
+signature from a key in the cryptographically verified chain; and it cannot downgrade a verified lock
+to admit-all. Two caveats remain, tracked as deferred work in
 [`docs/PARITY_ROADMAP.md`](docs/PARITY_ROADMAP.md):
 
-- **Disablement-secret verification is deferred.** The cryptographic proof that a given disable is
-  authorized is not yet checked, so a disable is currently taken at face value.
+- **Disablement-secret verification is deferred.** Without it no disable is accepted, so a node whose
+  tailnet really turned the lock off keeps enforcing its last verified chain (newly added, unsigned
+  peers are not admitted) until the check is ported or its chain file is removed. That is the
+  fail-closed direction: a connectivity cost, not a trust gap.
 - **Known under-enforcement gaps versus Go** — both make us *more permissive* or are
   connectivity-only; neither opens a new attack surface, but document them honestly:
   - **Rotation-obsolete dropping now ships.** Go's `rotationTracker` drops a peer whose key was

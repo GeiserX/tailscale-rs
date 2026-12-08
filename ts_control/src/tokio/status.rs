@@ -12,7 +12,8 @@ use chrono::{DateTime, Utc};
 use tokio::sync::{mpsc, watch};
 use url::Url;
 
-use crate::{Error, NetmapCacheAck, StateUpdate};
+use super::fold::FoldedMap;
+use crate::{Error, NetmapCacheAck};
 
 /// The backend's client identity, Go's `b.cc`: bumped on logout (and, later, on profile change,
 /// client replacement and shutdown). The client stamps it on every status it produces, and the
@@ -67,7 +68,7 @@ impl LoginGen {
 
 /// A logical map session. It changes exactly when control does not resume the session the client
 /// asked for, and stays the same across a reconnect that control resumed.
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct SessionId(u64);
 
 impl SessionId {
@@ -77,7 +78,7 @@ impl SessionId {
 }
 
 /// The position of a non-keep-alive map response in its session: 1, 2, 3, ... with no gaps.
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct FoldCursor {
     /// The session the response belongs to.
     pub session: SessionId,
@@ -96,24 +97,41 @@ pub enum SessionOpen {
     Continuing,
 }
 
+impl SessionOpen {
+    /// How strongly a status says the session began: `Fresh`, then `Resumed`, then
+    /// `Continuing`. A status that replaces earlier ones keeps the strongest of them.
+    fn strength(self) -> u8 {
+        match self {
+            Self::Fresh => 2,
+            Self::Resumed => 1,
+            Self::Continuing => 0,
+        }
+    }
+}
+
 /// A map response as the status stream carries it.
 #[derive(Clone, Debug)]
 pub struct MapUpdate {
-    /// Its place in the map session.
+    /// Its place in the map session: the last response folded into it.
     pub cursor: FoldCursor,
-    /// Whether it opened its map poll, and how.
-    pub open: SessionOpen,
     /// What it changes.
     pub change: MapChange,
+    /// The acknowledgement the consumer sends once it has installed this update, so the netmap
+    /// cache is written from the installed netmap: the newest response's, when the update stands
+    /// for several. Attached until the cache writes from the installed netmap itself.
+    pub cache_ack: Option<NetmapCacheAck>,
 }
 
 impl MapUpdate {
-    /// The acknowledgement the consumer sends once it has installed this update, so the netmap
-    /// cache is written from the installed netmap. It rides on the decoded frame until the
-    /// client folds the map.
+    /// See [`MapUpdate::cache_ack`].
     pub fn cache_ack(&self) -> Option<&NetmapCacheAck> {
+        self.cache_ack.as_ref()
+    }
+
+    /// Whether the update opened its map poll, and how.
+    pub fn open(&self) -> SessionOpen {
         match &self.change {
-            MapChange::Frame(frame) => frame.netmap_cache.as_ref(),
+            MapChange::Rebuild { open, .. } => *open,
         }
     }
 }
@@ -122,9 +140,14 @@ impl MapUpdate {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum MapChange {
-    /// One decoded map response, a delta: later responses can omit what it changed, so every
-    /// one is delivered. The client's folded map replaces this.
-    Frame(Arc<StateUpdate>),
+    /// The whole folded map (Go `UpdateFullNetmap`). The first map status of every map poll says
+    /// how the session opened, so the consumer learns where a session begins.
+    Rebuild {
+        /// How the map poll opened, or `Continuing`.
+        open: SessionOpen,
+        /// The folded map.
+        map: Arc<FoldedMap>,
+    },
 }
 
 /// The node identity that travels with a map (Go `persist.PersistView`), public halves only.
@@ -302,13 +325,6 @@ impl PartialEq for Status {
 
 /// Go `canSkipStatus`: whether `s1` can be skipped, knowing `s2` was queued after it. `s1` and `s2`
 /// being the same queued status (Go's `s1 == s2`) is pointer identity here.
-///
-/// The client does not apply it yet: a map status carries a delta, which a later status does not
-/// repeat. It decides supersession once the client folds the map.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "applied once the client folds the map")
-)]
 pub(crate) fn can_skip_status(s1: &Status, s2: Option<&Status>) -> bool {
     let Some(s2) = s2 else {
         return false;
@@ -383,9 +399,14 @@ pub(super) const STATUS_CHANNEL: usize = 32;
 /// Go's map poll waits for its consumer too: it hands each delta to the observer and waits up
 /// to 2 s for it (`UpdateNetmapDelta`, `auto.go:491-526`), and only then falls back to a full
 /// netmap (`map.go:214-240`), which its queue holds without a bound and `canSkipStatus`
-/// collapses. Every frame here is a delta, so the poll waits with no time limit until the folded
-/// map can stand in for Go's full netmap.
+/// collapses. Here every map status is the whole folded netmap, which [`Outbox::push`] collapses
+/// as `canSkipStatus` does, and the poll pauses at [`SNAPSHOT_BOUND`] held maps, with no time
+/// limit, rather than hold them without a bound.
 pub(super) const OUTBOX_BOUND: usize = 64;
+
+/// How many map statuses (each a folded-map snapshot) the client holds before it pauses its
+/// status producers.
+pub(super) const SNAPSHOT_BOUND: usize = 4;
 
 /// The client's statuses not yet handed to the channel, in production order (Go's
 /// `observerQueue`). A status is never reordered or replaced; only
@@ -393,6 +414,8 @@ pub(super) const OUTBOX_BOUND: usize = 64;
 #[derive(Debug, Default)]
 pub(super) struct Outbox {
     queue: VecDeque<Status>,
+    /// Keep every map status (Go `DisableSkipStatusQueue`, from control's node attribute).
+    pub(super) keep_maps: bool,
 }
 
 impl Outbox {
@@ -400,9 +423,10 @@ impl Outbox {
         !self.queue.is_empty()
     }
 
-    /// At the bound the client pauses its status producers until a status is delivered.
+    /// At either bound the client pauses its status producers until a status is delivered.
     pub(super) fn at_bound(&self) -> bool {
-        self.queue.len() >= OUTBOX_BOUND
+        let (held, maps) = self.occupancy();
+        held >= OUTBOX_BOUND || maps >= SNAPSHOT_BOUND
     }
 
     #[cfg(test)]
@@ -410,14 +434,40 @@ impl Outbox {
         self.queue.len()
     }
 
+    /// The envelopes held, and how many of them carry a map snapshot (the two bounds).
+    pub(super) fn occupancy(&self) -> (usize, usize) {
+        (
+            self.queue.len(),
+            self.queue.iter().filter(|st| st.map.is_some()).count(),
+        )
+    }
+
     pub(super) fn pop(&mut self) -> Option<Status> {
         self.queue.pop_front()
     }
 
-    /// Queue `st` behind everything held. Nothing held is replaced: Go's `canSkipStatus` never
-    /// skips a status with an error or a URL, or one without a netmap (`auto.go:797-835`), and
-    /// the netmap case waits for the folded map.
-    pub(super) fn push(&mut self, st: Status) {
+    /// Queue `st` behind everything held. A map replaces an adjacent map that Go's
+    /// [`can_skip_status`] lets it skip (`auto.go:797-835`), unless
+    /// [`keep_maps`](Self::keep_maps): the later map is the newer fold, and it keeps the strongest
+    /// opening of the two, so it owes the consumer the rebuild the skipped one would have been.
+    /// Nothing else is replaced: Go's `canSkipStatus` never skips a status with an error or a URL,
+    /// or one without a netmap.
+    pub(super) fn push(&mut self, mut st: Status) {
+        if let Some(last) = self.queue.back_mut()
+            && !self.keep_maps
+            && can_skip_status(last, Some(&st))
+        {
+            let (Some(old), Some(new)) = (&last.map, &mut st.map) else {
+                unreachable!("can_skip_status holds only for two maps");
+            };
+            let (MapChange::Rebuild { open: was, .. }, MapChange::Rebuild { open, .. }) =
+                (&old.change, &mut new.change);
+            if was.strength() > open.strength() {
+                *open = *was;
+            }
+            *last = st;
+            return;
+        }
         self.queue.push_back(st);
     }
 
@@ -455,17 +505,22 @@ pub(super) mod tests {
         }
     }
 
-    fn with_map(st: Status, n: u64) -> Status {
+    pub(crate) fn with_map(st: Status, n: u64) -> Status {
+        let cursor = FoldCursor {
+            session: SessionId(1),
+            n,
+        };
         Status {
             map: Some(MapUpdate {
-                cursor: FoldCursor {
-                    session: SessionId(1),
-                    n,
+                cursor,
+                change: MapChange::Rebuild {
+                    open: SessionOpen::Continuing,
+                    map: Arc::new(FoldedMap {
+                        cursor,
+                        ..FoldedMap::default()
+                    }),
                 },
-                open: SessionOpen::Continuing,
-                change: MapChange::Frame(Arc::new(
-                    crate::tokio::map_stream::state_update_from_frame(b"{}").unwrap(),
-                )),
+                cache_ack: None,
             }),
             ..st
         }
@@ -670,12 +725,18 @@ pub(super) mod tests {
     }
 
     /// Filling up to the bound drops nothing: a URL followed by a transient failure of the same
-    /// goal, queued behind maps, both stay, in order, and the bound is then reached.
+    /// goal, queued behind other goals' URLs, both stay, in order, and the bound is then reached.
     #[test]
     fn a_url_survives_a_later_failure_at_capacity() {
         let mut outbox = Outbox::default();
         for n in 1..=OUTBOX_BOUND as u64 - 2 {
-            outbox.push(with_map(status(), n));
+            outbox.push(Status {
+                auth: Some(AuthOutcome {
+                    login_gen: LoginGen::next(),
+                    kind: AuthKind::Url(format!("https://login.example/{n}").parse().unwrap()),
+                }),
+                ..status()
+            });
         }
         let goal = LoginGen::next();
         outbox.push(Status {
@@ -703,8 +764,8 @@ pub(super) mod tests {
     }
 
     /// The outbox keeps every status in order: facts, poll errors and repeated transient failures
-    /// all reach the consumer, as Go's `canSkipStatus` never skips them. Only a goal change purges
-    /// obsolete login results.
+    /// all reach the consumer, as Go's `canSkipStatus` never skips them. Only a map that a later
+    /// map may skip is replaced, and a goal change purges obsolete login results.
     #[test]
     fn outbox_keeps_every_status_in_order() {
         let mut outbox = Outbox::default();
@@ -740,7 +801,8 @@ pub(super) mod tests {
             Error::NetworkError(crate::Operation::Registration),
         ));
         outbox.push(with_map(status(), 2));
-        assert_eq!(outbox.len(), 10);
+        outbox.push(with_map(status(), 3));
+        assert_eq!(outbox.len(), 10, "map 3 skips map 2");
 
         outbox.purge_auth(Some(b));
         let got: Vec<Status> = core::iter::from_fn(|| outbox.pop()).collect();
@@ -758,6 +820,107 @@ pub(super) mod tests {
                 "{st:?}"
             );
         }
-        assert_eq!(got[7].map.as_ref().unwrap().cursor.n, 2);
+        assert_eq!(got[7].map.as_ref().unwrap().cursor.n, 3);
+    }
+
+    /// Go `canSkipStatus` applied at the outbox: a map that a later one may skip is replaced by it,
+    /// keeping the strongest session opening (an owed rebuild), unless control set
+    /// `disable-skip-status-queue`; maps separated by a facts change are both kept, and at four held
+    /// maps the producers pause.
+    #[test]
+    fn skippable_maps_become_one_owed_rebuild() {
+        let opened = |st: Status, open| {
+            let mut st = st;
+            if let Some(MapChange::Rebuild { open: o, .. }) = st.map.as_mut().map(|m| &mut m.change)
+            {
+                *o = open;
+            }
+            st
+        };
+        let mut outbox = Outbox::default();
+        outbox.push(opened(with_map(status(), 1), SessionOpen::Fresh));
+        outbox.push(with_map(status(), 2));
+        assert_eq!(outbox.len(), 1);
+        let owed = outbox.pop().unwrap().map.unwrap();
+        assert_eq!((owed.cursor.n, owed.open()), (2, SessionOpen::Fresh));
+
+        outbox.keep_maps = true;
+        outbox.push(with_map(status(), 3));
+        outbox.push(with_map(status(), 4));
+        assert_eq!(outbox.len(), 2, "disable-skip-status-queue keeps both");
+
+        outbox.keep_maps = false;
+        let polling = |n| {
+            with_map(
+                Status {
+                    in_map_poll: true,
+                    ..status()
+                },
+                n,
+            )
+        };
+        outbox.push(polling(5));
+        outbox.push(with_map(status(), 6));
+        assert_eq!(outbox.len(), 4, "a facts change is never skipped over");
+        assert!(outbox.at_bound(), "four held snapshots pause the producers");
+    }
+
+    /// Review 88 M10 (design F2a-4): the owed rebuild carries the newer map's own facts, not the
+    /// skipped one's. `auth_cant_continue` is a fact Go's `canSkipStatus` does not compare, so two
+    /// maps that differ in it merge, and the newer value wins while the earlier, stronger opening
+    /// survives. A login, poll or persist change between them keeps both maps.
+    #[test]
+    fn an_owed_rebuild_takes_the_newer_facts_and_the_stronger_opening() {
+        let opened = |mut st: Status, open| {
+            if let Some(MapChange::Rebuild { open: o, .. }) = st.map.as_mut().map(|m| &mut m.change)
+            {
+                *o = open;
+            }
+            st
+        };
+        let mut outbox = Outbox::default();
+        outbox.push(opened(with_map(status(), 1), SessionOpen::Fresh));
+        outbox.push(with_map(
+            Status {
+                auth_cant_continue: true,
+                ..status()
+            },
+            2,
+        ));
+        assert_eq!(outbox.len(), 1);
+        let owed = outbox.pop().unwrap();
+        assert!(owed.auth_cant_continue, "the newer facts win");
+        let map = owed.map.unwrap();
+        assert_eq!((map.cursor.n, map.open()), (2, SessionOpen::Fresh));
+
+        let persist = Persist::new(ts_keys::NodeState::generate().node_keys.public, None);
+        for (name, changed) in [
+            (
+                "logged_in",
+                Status {
+                    logged_in: !status().logged_in,
+                    ..status()
+                },
+            ),
+            (
+                "in_map_poll",
+                Status {
+                    in_map_poll: !status().in_map_poll,
+                    ..status()
+                },
+            ),
+            (
+                "persist",
+                Status {
+                    persist: Some(persist),
+                    ..status()
+                },
+            ),
+        ] {
+            let mut outbox = Outbox::default();
+            outbox.push(with_map(status(), 1));
+            outbox.push(with_map(changed, 2));
+            assert_eq!(outbox.len(), 2, "a {name} change is a barrier");
+        }
     }
 }

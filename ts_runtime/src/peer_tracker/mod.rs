@@ -181,10 +181,58 @@ impl EndpointDisco {
     }
 }
 
+/// The last whole peer set control offered, as it arrived ([`PeerTracker::candidate`]).
+#[derive(Clone, Debug)]
+enum Candidate {
+    /// A session's opening set (or a replayed cache), row for row.
+    Rows(Arc<Vec<Node>>),
+    /// A continuing map's folded set, shared with the fold.
+    Folded(ts_control::PeerMap),
+}
+
+impl Candidate {
+    /// The set after a legacy delta: every removal before every upsert (DS1), so an id both
+    /// removed and upserted keeps the upserted row.
+    fn with_delta(self, upsert: &[Node], remove: &[ts_control::NodeId]) -> Self {
+        let gone: HashSet<ts_control::NodeId> = remove
+            .iter()
+            .copied()
+            .chain(upsert.iter().map(|row| row.id))
+            .collect();
+        let mut rows: Vec<Node> = match self {
+            Self::Rows(rows) => (*rows).clone(),
+            Self::Folded(all) => all.values().map(|row| (**row).clone()).collect(),
+        };
+        rows.retain(|row| !gone.contains(&row.id));
+        rows.extend(upsert.iter().cloned());
+        Self::Rows(Arc::new(rows))
+    }
+}
+
 /// Actor that tracks peer delta updates and emits new states.
 pub struct PeerTracker {
     peer_db: PeerDb,
+    /// The last whole peer set control offered, before admission: every row of the latest map,
+    /// including the ones the expiry pass or the Tailnet-Lock filter kept out. Go keeps the
+    /// unfiltered netmap in the status it installs and runs the whole admission again over it when
+    /// the lock changes or a peer's key expires (`SetControlClientStatus` from the expiry timer,
+    /// `local.go:2255-2270`; `tkaFilterNetmapLocked` after a sync), so a peer kept out under the old
+    /// verdicts comes back once the new ones admit it (review 88 R2-H2). `None` before the first
+    /// whole set, and after a response this tracker patched in place, until the next whole set.
+    candidate: Option<Candidate>,
+    /// The control epoch the retained [`candidate`](Self::candidate) belongs to: the one the last
+    /// [`EpochStarted`] fence named. A candidate is re-admitted only while the control runner is
+    /// still in that epoch (review 88 R3-H4): a logout moves the runner's epoch at once, so from
+    /// then on neither the expiry timer nor an authority change installs a peer of the old
+    /// session, and the fence, which reaches this tracker after every update the old epoch
+    /// published, drops the old set.
+    candidate_epoch: ts_control::Epoch,
+    /// The control runner's current epoch (Go's `b.cc`), bumped by a logout before anything else.
+    epoch: watch::Receiver<ts_control::Epoch>,
     seen_state_update: bool,
+    /// A test hook that holds the next re-admission just after its epoch check.
+    #[cfg(test)]
+    readmit_pause: Option<ReadmitPause>,
     pending_requests: Vec<Pending>,
     /// Latest peer snapshot, published on every netmap update so embedders can watch for peer
     /// changes ([`WatchNetmap`]).
@@ -594,14 +642,16 @@ impl kameo::Actor for PeerTracker {
         Env,
         watch::Receiver<Option<Arc<ts_tka::Authority>>>,
         watch::Receiver<Option<ts_control::ControlTimeSample>>,
+        watch::Receiver<ts_control::Epoch>,
     );
     type Error = Error;
 
     async fn on_start(
-        (env, tka_authority, control_time): Self::Args,
+        (env, tka_authority, control_time, epoch): Self::Args,
         slf: ActorRef<Self>,
     ) -> Result<Self, Self::Error> {
         env.subscribe::<Arc<ts_control::StateUpdate>>(&slf).await?;
+        env.subscribe::<EpochStarted>(&slf).await?;
         env.subscribe::<PeerDiscoKeyAdvertisement>(&slf).await?;
         env.subscribe::<DiscoKeyObserved>(&slf).await?;
 
@@ -645,11 +695,17 @@ impl kameo::Actor for PeerTracker {
         });
 
         let (peer_watch, _) = watch::channel(Vec::new());
+        let candidate_epoch = *epoch.borrow();
 
         Ok(Self {
             peer_db: PeerDb::default(),
+            candidate: None,
+            candidate_epoch,
+            epoch,
             pending_requests: Default::default(),
             seen_state_update: false,
+            #[cfg(test)]
+            readmit_pause: None,
             peer_watch,
             user_profiles: HashMap::new(),
             endpoint_disco: HashMap::new(),
@@ -1051,6 +1107,8 @@ impl PeerTracker {
             .unwrap_or_default();
 
         if !msg.peer_patches.is_empty() {
+            // The patched rows live in the peer db only; the next whole set restores the candidate.
+            self.candidate = None;
             // `apply_peer_patch_set`, not `apply_peer_patches`: control can switch this node off
             // the incremental path with the `disable-delta-updates` node attribute, in which case
             // the same patches are applied as a full netmap update instead of as mutations.
@@ -1079,6 +1137,18 @@ impl PeerTracker {
             peer_count = self.peer_db.peers().len(),
             "new peer state"
         );
+
+        // The runner installs every map whole; one that changed no peer and carried no new self
+        // node (whose attributes ride the snapshot) has nothing to publish.
+        if upserts.is_empty()
+            && deletions.is_empty()
+            && !liveness_changed
+            && msg.node.is_none()
+            && self.seen_state_update
+        {
+            self.rearm_expiry_timer(now, ctx.actor_ref());
+            return;
+        }
 
         // Aim the timer at the soonest expiry in the peer set this response just installed — Go
         // `setControlClientStatusLocked`, which stops the old timer and starts a new one on every
@@ -1193,13 +1263,19 @@ impl Message<ExpiryTimerFired> for PeerTracker {
 
     async fn handle(&mut self, _msg: ExpiryTimerFired, ctx: &mut Context<Self, Self::Reply>) {
         let now = local_now();
-        let upserts = self.reevaluate_expiry(now);
+        let installed = self.installed_peer_ids();
+        // Go's timer installs the last status again, so the whole admission runs over every peer
+        // control offered: a newly expired rotation successor no longer obsoletes its predecessor
+        // (`local.go:2255-2270`, review 88 R2-H2).
+        let (upserts, deletions) = self
+            .readmit_candidate(now)
+            .unwrap_or_else(|| (self.reevaluate_expiry(now), HashSet::default()));
 
         // Re-aim at the next expiry after this one, whether or not anything was flagged: a timer
         // that fired early (clock skew, or the slack) must not be the last one armed.
         self.rearm_expiry_timer(now, ctx.actor_ref());
 
-        if upserts.is_empty() {
+        if upserts.is_empty() && deletions.is_empty() {
             return;
         }
 
@@ -1213,13 +1289,23 @@ impl Message<ExpiryTimerFired> for PeerTracker {
             .env
             .publish(Arc::new(PeerState {
                 upserts,
-                deletions: HashSet::default(),
+                deletions,
                 peers: Arc::new(self.peer_db.clone()),
                 silent_disco: self.silent_disco(),
             }))
             .await
         {
             tracing::error!(error = %e, "publishing peer state after a peer key expired");
+        }
+
+        // A re-admission that changed which peers are installed changes what the netmap cache
+        // may hold, as an authority change does: Go writes the netmap the timer installed
+        // (review 88 R3-M2). A peer that only got flagged keeps its id, and the cache keeps it.
+        if let Some(ack) = &self.last_cache_ack {
+            let now_installed = self.installed_peer_ids();
+            if now_installed != installed {
+                ack.installed_peers_changed(now_installed).await;
+            }
         }
     }
 }
@@ -1267,20 +1353,30 @@ pub(crate) struct TkaAuthorityChanged;
 impl Message<TkaAuthorityChanged> for PeerTracker {
     type Reply = ();
 
-    async fn handle(&mut self, _msg: TkaAuthorityChanged, _ctx: &mut Context<Self, Self::Reply>) {
-        let deletions = self.tka_reevaluate_peer_db();
+    async fn handle(&mut self, _msg: TkaAuthorityChanged, ctx: &mut Context<Self, Self::Reply>) {
+        // The whole admission over the last offered set, as Go filters the netmap it holds with
+        // the authority it just synced: a peer the new authority signs comes back, one it does not
+        // leaves (review 88 R2-H2). Without a retained set, the installed peers are re-judged.
+        let now = local_now();
+        let (upserts, deletions) = self
+            .readmit_candidate(now)
+            .unwrap_or_else(|| (HashSet::default(), self.tka_reevaluate_peer_db()));
+        // A peer the new authority admitted may now hold the soonest key expiry, so the timer is
+        // aimed again from the installed set, at the same instant, as after every install
+        // (review 88 R3-H2).
+        self.rearm_expiry_timer(now, ctx.actor_ref());
 
         // An evicted peer must lose its data path, not just its db row, so republish the snapshot
         // the `Arc<PeerState>` subscribers (route updater, source filter, dataplane) resolve
         // against — the same publish the netmap handler does after a peer set changes. Published
         // before the cache rewrite below, so the eviction does not wait on cache I/O.
-        if !deletions.is_empty() {
+        if !upserts.is_empty() || !deletions.is_empty() {
             self.peer_watch.send_replace(self.status_peers());
 
             if let Err(e) = self
                 .env
                 .publish(Arc::new(PeerState {
-                    upserts: HashSet::default(),
+                    upserts,
                     deletions,
                     peers: Arc::new(self.peer_db.clone()),
                     silent_disco: self.silent_disco(),
@@ -1294,13 +1390,39 @@ impl Message<TkaAuthorityChanged> for PeerTracker {
         // The netmap cache must not keep a peer this tracker just evicted. Go never has to do this:
         // it syncs the authority and filters the netmap before installing it, and so before writing
         // it (`tkaSyncIfNeeded`, then `tkaFilterNetmapLocked`, `local.go:2106-2131`). The control
-        // runner removed the cache before it published the authority
-        // (`control_runner::enforce_tka_authority`), so the peers kept are reported even when none
-        // was evicted: that writes the cache again. Without a live acknowledgement yet (a cold
+        // runner tried to remove the cache before it published the authority
+        // (`control_runner::enforce_tka_authority`; a failed removal is tried again by the next
+        // discard), so the peers kept are reported even when none was evicted: that writes the
+        // cache again. Without a live acknowledgement yet (a cold
         // start's peers came from the cache) the next installed update writes it.
         if let Some(ack) = &self.last_cache_ack {
             ack.installed_peers_changed(self.installed_peer_ids()).await;
         }
+    }
+}
+
+/// A held re-admission (test only): `entered` fires once it has passed its epoch check, and it
+/// goes on when `release` fires.
+#[cfg(test)]
+type ReadmitPause = (
+    tokio::sync::oneshot::Sender<()>,
+    std::sync::mpsc::Receiver<()>,
+);
+
+/// The control runner moved to a new epoch (a logout, Go's new `b.cc`), published on the bus
+/// after every update of the old epoch. The peer set the old session offered is dropped, so
+/// neither the expiry timer nor an authority change re-admits a peer of it; the installed peers
+/// stay until the next map or the runtime's shutdown, as before (review 88 R3-H4). The next
+/// whole set, of the new epoch, is retained again.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EpochStarted(pub(crate) ts_control::Epoch);
+
+impl Message<EpochStarted> for PeerTracker {
+    type Reply = ();
+
+    async fn handle(&mut self, msg: EpochStarted, _ctx: &mut Context<Self, Self::Reply>) {
+        self.candidate = None;
+        self.candidate_epoch = msg.0;
     }
 }
 
@@ -1521,30 +1643,8 @@ impl PeerTracker {
     ///
     /// [`endpoint.updateFromNode`]: https://github.com/tailscale/tailscale/blob/49e148c4a30b4f8098f69468fd27a7021d85ea02/wgengine/magicsock/endpoint.go
     fn upsert_from_control(&mut self, node: &Node, now: chrono::DateTime<chrono::Utc>) -> PeerId {
-        // The expiry pass, at the one site every peer install funnels through — Go
-        // `flagExpiredPeers`, which runs over the whole netmap on the way in. A peer whose key
-        // expiry has passed (judged against CONTROL's clock) is rewritten, never dropped: it keeps
-        // its identity so `whois`, `status` and a peerAPI dial can all say *why* it is unreachable,
-        // but it loses its endpoints, its home DERP and its usable node key. `None` is the ordinary
-        // case — no transition — and costs no clone.
-        let flagged = self.expiry.flag_expired_peer(node, now);
-        // Log the transition, not the rewrite: control restates an expired peer unflagged on every
-        // full netmap, so without this the line (and the reader's alarm) would repeat forever.
-        if let Some(flagged) = flagged.as_ref().filter(|f| f.first_transition) {
-            if flagged.peer.expired {
-                tracing::info!(
-                    stable_id = ?flagged.peer.stable_id,
-                    "peer's node key has expired; clearing its endpoints and DERP home and \
-                     breaking its node key"
-                );
-            } else {
-                tracing::info!(
-                    stable_id = ?flagged.peer.stable_id,
-                    "peer's node-key expiry was extended; restoring its node key"
-                );
-            }
-        }
-        let node = flagged.as_ref().map_or(node, |flagged| &flagged.peer);
+        let node = self.project_expiry(node, now);
+        let node = node.as_ref();
 
         let node_key = node.node_key;
         let from_control = disco_key_from_control(node.disco_key);
@@ -1562,6 +1662,40 @@ impl PeerTracker {
         }
 
         self.store_disco(node, disco)
+    }
+
+    /// The expiry pass, which every peer install runs first — Go `flagExpiredPeers`, which runs
+    /// over the whole netmap on the way in, before the Tailnet-Lock filter. A peer whose key
+    /// expiry has passed (judged against CONTROL's clock) is rewritten, never dropped: it keeps
+    /// its identity so `whois`, `status` and a peerAPI dial can all say *why* it is unreachable,
+    /// but it loses its endpoints, its home DERP and its usable node key. Projecting a node twice
+    /// is the same as once.
+    fn project_expiry<'n>(
+        &mut self,
+        node: &'n Node,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> std::borrow::Cow<'n, Node> {
+        // `None` is the ordinary case — no transition — and costs no clone.
+        let flagged = self.expiry.flag_expired_peer(node, now);
+        // Log the transition, not the rewrite: control restates an expired peer unflagged on every
+        // full netmap, so without this the line (and the reader's alarm) would repeat forever.
+        if let Some(flagged) = flagged.as_ref().filter(|f| f.first_transition) {
+            if flagged.peer.expired {
+                tracing::info!(
+                    stable_id = ?flagged.peer.stable_id,
+                    "peer's node key has expired; clearing its endpoints and DERP home and \
+                     breaking its node key"
+                );
+            } else {
+                tracing::info!(
+                    stable_id = ?flagged.peer.stable_id,
+                    "peer's node-key expiry was extended; restoring its node key"
+                );
+            }
+        }
+        flagged.map_or(std::borrow::Cow::Borrowed(node), |flagged| {
+            std::borrow::Cow::Owned(flagged.peer)
+        })
     }
 
     /// The disco key control last gave us for `node_key` — Go `endpointDisco.keyFromControl()`.
@@ -1605,11 +1739,41 @@ impl PeerTracker {
         peer_update: &ts_control::PeerUpdate,
         now: chrono::DateTime<chrono::Utc>,
     ) -> (HashSet<PeerId>, HashSet<PeerId>) {
+        let authority = self.tka_authority_snapshot();
+        self.apply_peer_update_under(peer_update, now, authority)
+    }
+
+    /// [`apply_peer_update`](Self::apply_peer_update), judging a whole peer set under `authority`,
+    /// sampled by the caller, rather than the authority current when the set is judged.
+    fn apply_peer_update_under(
+        &mut self,
+        peer_update: &ts_control::PeerUpdate,
+        now: chrono::DateTime<chrono::Utc>,
+        authority: Option<Arc<ts_tka::Authority>>,
+    ) -> (HashSet<PeerId>, HashSet<PeerId>) {
         let mut upserts = HashSet::default();
         let mut deletions = HashSet::default();
 
-        match peer_update {
-            ts_control::PeerUpdate::Full(new_nodes) => {
+        self.candidate = match peer_update {
+            ts_control::PeerUpdate::Full(rows) => Some(Candidate::Rows(Arc::new(rows.clone()))),
+            ts_control::PeerUpdate::Rebuild { all, .. } => Some(Candidate::Folded(all.clone())),
+            ts_control::PeerUpdate::Delta { upsert, remove } => self
+                .candidate
+                .take()
+                .map(|candidate| candidate.with_delta(upsert, remove)),
+        };
+
+        // Every map's whole peer set gets the full admission: a session's opening `Full`, and a
+        // continuing `Rebuild`'s whole set (design §2d.5), whose diff the other consumers read.
+        let whole: Option<Vec<&Node>> = match peer_update {
+            ts_control::PeerUpdate::Full(rows) => Some(rows.iter().collect()),
+            ts_control::PeerUpdate::Rebuild { all, .. } => {
+                Some(all.values().map(AsRef::as_ref).collect())
+            }
+            ts_control::PeerUpdate::Delta { .. } => None,
+        };
+        match (whole, peer_update) {
+            (Some(new_nodes), _) => {
                 tracing::trace!("full peer update");
 
                 // Borrow the authority ONCE for the whole batch and verify each peer EXACTLY once
@@ -1629,8 +1793,16 @@ impl PeerTracker {
                 // active authority fails its verdict, so it is excluded from `retained_ids` and
                 // `retain` drops the stale (previously-admitted) entry. With no authority the snapshot
                 // is `None`, so every node passes — byte-for-byte the pre-TKA behavior (no regression).
-                let authority = self.tka_authority_snapshot();
-                let node_refs = new_nodes.iter().collect::<Vec<&Node>>();
+                // Expiry first, as Go flags the netmap before `tkaFilterNetmapLocked`: a peer whose
+                // key expired on our clock carries a broken key into the verdict, so it is not
+                // admitted under an active lock and its rotation details obsolete nothing
+                // (`expiry.go:100-135`, `tailnet-lock.go:189-246`; design §5.2, F2a-1).
+                let projected: Vec<std::borrow::Cow<'_, Node>> = new_nodes
+                    .iter()
+                    .map(|node| self.project_expiry(node, now))
+                    .collect();
+                let new_nodes = &projected;
+                let node_refs = new_nodes.iter().map(AsRef::as_ref).collect::<Vec<&Node>>();
                 let keep = Self::tka_keep_verdicts(authority.as_deref(), &node_refs);
 
                 // `retained_ids` is the set of stable_ids that survive (drives `retain` to evict the
@@ -1673,15 +1845,57 @@ impl PeerTracker {
                     if !k {
                         continue; // fail-CLOSED: rejected by tailnet lock or rotation-obsolete (above)
                     }
+                    // Every map is installed whole, so only a peer this update changed is an
+                    // upsert for the dataplane.
+                    let changes = self.peer_db.changes();
+                    let known = self.peer_db.has(&node.stable_id);
                     let peer_id = self.upsert_from_control(node, now);
-                    upserts.insert(peer_id);
+                    if known != Some(peer_id) || self.peer_db.changes() != changes {
+                        upserts.insert(peer_id);
+                    }
                 }
             }
 
-            ts_control::PeerUpdate::Delta { remove, upsert } => {
+            (None, ts_control::PeerUpdate::Delta { remove, upsert }) => {
                 tracing::trace!("delta peer update");
 
+                // DS1's overlap rule, shared with the fold and the cache: every removal before
+                // every upsert, so a peer the update both removes and upserts is kept, with the
+                // upserted row, in place (`ts_control::resolve_peer_overlap`).
+                for peer in ts_control::resolve_peer_overlap(
+                    remove.iter().copied(),
+                    upsert.iter().map(|node| node.id),
+                ) {
+                    let Some((id, _node)) = self.peer_db.remove(&peer) else {
+                        // A benign, expected race: the peer may already be gone (dropped in a prior
+                        // `Full`, or fail-closed by TKA — whose now-"unknown" ids commonly reappear
+                        // in a trailing `peers_removed`). Go treats an unknown removal as a no-op;
+                        // log at debug, not error, to avoid false-alarm noise on a healthy node
+                        // (matches the unknown-node handling in `apply_peer_patches`).
+                        tracing::debug!(
+                            control_node_id = peer,
+                            "removed peer was unknown; ignoring"
+                        );
+                        continue;
+                    };
+
+                    deletions.insert(id);
+                }
+
                 for peer in upsert {
+                    // DS1 keys rows by control id, as the fold and Go's map session do: an upsert
+                    // under an id whose installed row is another stable identity replaces that
+                    // row, so the displaced row leaves before the replacement is judged, whether
+                    // or not it is admitted (review 88 R2-H4). A row of the same identity is
+                    // updated in place and keeps its `PeerId`.
+                    if self
+                        .peer_db
+                        .get(&peer.id)
+                        .is_some_and(|(_, installed)| installed.stable_id != peer.stable_id)
+                        && let Some((id, _)) = self.peer_db.remove(&peer.id)
+                    {
+                        deletions.insert(id);
+                    }
                     if !self.tka_admits(peer) {
                         // fail-CLOSED: do not upsert a peer rejected by tailnet lock. If the peer is
                         // ALREADY in the db (a delta re-upserting an existing peer whose signature is
@@ -1701,29 +1915,58 @@ impl PeerTracker {
 
                     upserts.insert(id);
                 }
-
-                for peer in remove {
-                    let Some((id, _node)) = self.peer_db.remove(peer) else {
-                        // A benign, expected race: the peer may already be gone (dropped in a prior
-                        // `Full`, or fail-closed by TKA — whose now-"unknown" ids commonly reappear in
-                        // a trailing `peers_removed`). Go treats an unknown removal as a no-op; log at
-                        // debug, not error, to avoid false-alarm noise on a healthy node (matches the
-                        // unknown-node handling in `apply_peer_patches`).
-                        tracing::debug!(
-                            control_node_id = peer,
-                            "removed peer was unknown; ignoring"
-                        );
-                        continue;
-                    };
-
-                    deletions.insert(id);
-                }
             }
+            (None, _) => {}
         }
 
         self.prune_endpoint_disco();
 
         (upserts, deletions)
+    }
+
+    /// Run the whole admission again over the last whole peer set control offered (Go installing
+    /// its unfiltered netmap again, review 88 R2-H2), for a change of verdicts no map carried: the
+    /// lock's authority changed, or a peer's key expired. A peer the old verdicts kept out comes
+    /// back when the new ones admit it (a row rejected under H that H' signs; a rotation's
+    /// predecessor once its successor expires), and one they now reject leaves. `None` without a
+    /// retained set (before the first whole set, or after a patch), when the caller falls back to
+    /// re-judging the installed peers alone.
+    ///
+    /// Also `None` once the control runner has left the candidate's epoch (a logout): the old
+    /// session's set is never installed again (review 88 R3-H4). The pass holds the epoch cell's
+    /// read lock from its check until the set is installed, so a logout's move to a new epoch
+    /// (`ControlRunner::enter_epoch`, a synchronous write to that cell) waits for a pass already
+    /// past its check, at most one admission's work, and the pass is ordered wholly before the
+    /// logout or wholly after it. The logout moves the epoch before it publishes any authority,
+    /// so the authority the set is judged under, sampled under that lock, is one of the
+    /// candidate's epoch (review 89 R1-H3). The pass awaits nothing, so the lock is never held
+    /// across a suspension.
+    fn readmit_candidate(
+        &mut self,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Option<(HashSet<PeerId>, HashSet<PeerId>)> {
+        let epoch_cell = self.epoch.clone();
+        let epoch = epoch_cell.borrow();
+        if *epoch != self.candidate_epoch {
+            return None;
+        }
+        #[cfg(test)]
+        if let Some((entered, release)) = self.readmit_pause.take() {
+            entered.send(()).ok();
+            release.recv().ok();
+        }
+        let authority = self.tka_authority_snapshot();
+        let update = match self.candidate.clone()? {
+            Candidate::Rows(rows) => ts_control::PeerUpdate::Full((*rows).clone()),
+            Candidate::Folded(all) => ts_control::PeerUpdate::Rebuild {
+                upsert: Vec::new(),
+                remove: Vec::new(),
+                all,
+            },
+        };
+        let admitted = self.apply_peer_update_under(&update, now, authority);
+        drop(epoch);
+        Some(admitted)
     }
 
     /// Re-run the Tailnet-Lock filter over the peers **already in the peer db**, evicting the ones
@@ -1745,11 +1988,11 @@ impl PeerTracker {
     /// and brings the db back in line.
     ///
     /// No authority (nothing synced yet, or the lock was disabled) ⇒ no eviction: enforcement is
-    /// inactive and every peer is admitted, exactly Go's `b.tka == nil` early return. A peer dropped
-    /// while the lock was active is **not** resurrected by a later disable — the db no longer holds
-    /// it and this fork keeps no shadow copy of filtered nodes (Go's `b.tka.filtered`); it returns on
-    /// the next netmap that re-includes it. That is the safe direction: more restrictive, and
-    /// connectivity-only.
+    /// inactive and every peer is admitted, exactly Go's `b.tka == nil` early return. This pass sees
+    /// only the installed peers, so a peer it or an earlier filter dropped returns on the next whole
+    /// set; it is the fallback for when no whole set is retained
+    /// ([`readmit_candidate`](Self::readmit_candidate) is the ordinary path). That is the safe
+    /// direction: more restrictive, and connectivity-only.
     fn tka_reevaluate_peer_db(&mut self) -> HashSet<PeerId> {
         let Some(authority) = self.tka_authority_snapshot() else {
             return HashSet::default();
@@ -2113,6 +2356,22 @@ impl PeerTracker {
         changed
     }
 
+    /// The stable ids of `peers` this tracker installs from one full map under `authority`: the
+    /// one admission a cold start's replayed peers get (expiry first, then the Tailnet-Lock pass).
+    #[cfg(test)]
+    pub(crate) fn admitted_for_test(
+        authority: Option<ts_tka::Authority>,
+        peers: Vec<Node>,
+    ) -> Vec<String> {
+        let (mut tracker, _tka_tx) = Self::for_test(tka_tests::test_env(), authority);
+        let ids: Vec<_> = peers.iter().map(|p| p.stable_id.clone()).collect();
+        tracker.apply_peer_update(&ts_control::PeerUpdate::Full(peers), local_now());
+        ids.into_iter()
+            .filter(|id| tracker.peer_db.get(id).is_some())
+            .map(|id| id.0)
+            .collect()
+    }
+
     /// Test-only constructor: build a [`PeerTracker`] with a chosen initial TKA authority without
     /// going through the actor `on_start` path. Returns the tracker plus the **`watch::Sender`** for
     /// its enforcement-authority cell, so a test can drive the exact enable/disable transitions the
@@ -2129,7 +2388,12 @@ impl PeerTracker {
         let (tka_tx, tka_rx) = watch::channel(tka_authority.map(Arc::new));
         let tracker = Self {
             peer_db: PeerDb::default(),
+            candidate: None,
+            candidate_epoch: ts_control::Epoch::initial(),
+            epoch: watch::channel(ts_control::Epoch::initial()).1,
             seen_state_update: false,
+            #[cfg(test)]
+            readmit_pause: None,
             pending_requests: Vec::new(),
             peer_watch,
             user_profiles: HashMap::new(),
@@ -2214,6 +2478,11 @@ pub(crate) mod tka_tests {
 
     /// Build a real [`Env`] for the tracker. Only the bus/keys/shutdown plumbing matters here; the
     /// TKA gate reads neither, so the forwarding preferences are all benign defaults.
+    /// An epoch cell that never moves: a tracker with no logout ahead of it.
+    pub(crate) fn no_logout() -> watch::Receiver<ts_control::Epoch> {
+        watch::channel(ts_control::Epoch::initial()).1
+    }
+
     pub(crate) fn test_env() -> Env {
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         Env::new(
@@ -2286,6 +2555,7 @@ pub(crate) mod tka_tests {
             ssh_host_keys: Vec::new(),
             service_vips: Default::default(),
             unsigned_peer_api_only: false,
+            extra: Default::default(),
         }
     }
 
@@ -2799,8 +3069,12 @@ pub(crate) mod tka_tests {
 
         let env = test_env();
         let (_tka_tx, tka_rx) = watch::channel(None);
-        let tracker =
-            PeerTracker::spawn((env.clone(), tka_rx, tokio::sync::watch::channel(None).1));
+        let tracker = PeerTracker::spawn((
+            env.clone(),
+            tka_rx,
+            tokio::sync::watch::channel(None).1,
+            crate::peer_tracker::tka_tests::no_logout(),
+        ));
         let pending = tokio::spawn({
             let tracker = tracker.clone();
             async move { tracker.ask(GetStatus).await }
@@ -2834,8 +3108,12 @@ pub(crate) mod tka_tests {
         let (authority, sig) = authority_and_valid_sig();
         let env = test_env();
         let (tka_tx, tka_rx) = watch::channel(None);
-        let tracker =
-            PeerTracker::spawn((env.clone(), tka_rx, tokio::sync::watch::channel(None).1));
+        let tracker = PeerTracker::spawn((
+            env.clone(),
+            tka_rx,
+            tokio::sync::watch::channel(None).1,
+            crate::peer_tracker::tka_tests::no_logout(),
+        ));
 
         // Await one reply first: the actor's `on_start` (which registers it on the bus) has then
         // completed, so the netmap published below cannot race the subscription.
@@ -2979,8 +3257,12 @@ pub(crate) mod tka_tests {
         let (authority, sig) = authority_and_valid_sig();
         let env = test_env();
         let (_tka_tx, tka_rx) = watch::channel(Some(Arc::new(authority)));
-        let tracker =
-            PeerTracker::spawn((env.clone(), tka_rx, tokio::sync::watch::channel(None).1));
+        let tracker = PeerTracker::spawn((
+            env.clone(),
+            tka_rx,
+            tokio::sync::watch::channel(None).1,
+            crate::peer_tracker::tka_tests::no_logout(),
+        ));
         assert!(
             tracker
                 .ask(AllPeers)
@@ -3072,12 +3354,10 @@ pub(crate) mod tka_tests {
         })
         .await;
 
-        cache.store_tka_chain(b"chain").await;
+        crate::tka_chain::store_chain_fixture(&cache, b"chain");
         install(br#"{"Node": {"ID": 9, "StableID": "self", "CapMap": {}}}"#).await;
-        // Wait for both files: a load returns nothing once the netmap is gone, but the discard
-        // removes the chain beside it after that.
         for _ in 0..2000 {
-            if !cache.path().exists() && !cache.tka_chain_path().exists() {
+            if !cache.path().exists() {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -3086,7 +3366,10 @@ pub(crate) mod tka_tests {
             !cache.path().exists(),
             "a self-only withdrawal discards the netmap"
         );
-        assert!(cache.load_tka_chain().await.is_none(), "and the chain");
+        assert!(
+            cache.load_tka_chain().await.is_some(),
+            "and leaves the chain: only the authority path removes it"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -3114,8 +3397,12 @@ pub(crate) mod tka_tests {
         let (authority, sig) = authority_and_valid_sig();
         let env = test_env();
         let (tka_tx, tka_rx) = watch::channel(None);
-        let tracker =
-            PeerTracker::spawn((env.clone(), tka_rx, tokio::sync::watch::channel(None).1));
+        let tracker = PeerTracker::spawn((
+            env.clone(),
+            tka_rx,
+            tokio::sync::watch::channel(None).1,
+            crate::peer_tracker::tka_tests::no_logout(),
+        ));
         assert!(
             tracker
                 .ask(AllPeers)
@@ -3213,7 +3500,12 @@ pub(crate) mod tka_tests {
 
         let (authority, _) = authority_and_valid_sig();
         let (tka_tx, tka_rx) = watch::channel(None);
-        let tracker = PeerTracker::spawn((test_env(), tka_rx, tokio::sync::watch::channel(None).1));
+        let tracker = PeerTracker::spawn((
+            test_env(),
+            tka_rx,
+            tokio::sync::watch::channel(None).1,
+            crate::peer_tracker::tka_tests::no_logout(),
+        ));
         assert!(
             tracker
                 .ask(AllPeers)
@@ -3256,7 +3548,7 @@ pub(crate) mod tka_tests {
 
         tka_tx.send_replace(Some(Arc::new(authority)));
         await_peer_count(&tracker, 0).await;
-        let replayed: Vec<_> = match crate::control_runner::load_cached_netmap(&cache)
+        let replayed: Vec<_> = match crate::control_runner::replay_from_disk(&cache)
             .await
             .and_then(|update| update.peer_update)
         {
@@ -3276,7 +3568,7 @@ pub(crate) mod tka_tests {
 
     /// The stable ids of the peers the production cold-start load replays from `cache`.
     async fn replayed_peers(cache: &ts_control::NetmapCache) -> Vec<String> {
-        match crate::control_runner::load_cached_netmap(cache)
+        match crate::control_runner::replay_from_disk(cache)
             .await
             .and_then(|update| update.peer_update)
         {
@@ -3326,8 +3618,13 @@ pub(crate) mod tka_tests {
         let writer = ts_control::NetmapCacheWriter::new(cache.clone());
         let (authority, _) = authority_and_valid_sig();
         let (tka_tx, tka_rx) = watch::channel(None);
-        let tracker = PeerTracker::spawn((test_env(), tka_rx, tokio::sync::watch::channel(None).1));
-        let replay = crate::control_runner::load_cached_netmap(&cache)
+        let tracker = PeerTracker::spawn((
+            test_env(),
+            tka_rx,
+            tokio::sync::watch::channel(None).1,
+            crate::peer_tracker::tka_tests::no_logout(),
+        ));
+        let replay = crate::control_runner::replay_from_disk(&cache)
             .await
             .expect("a cached netmap");
         assert!(replay.netmap_cache.is_none());
@@ -3464,8 +3761,12 @@ pub(crate) mod tka_tests {
             let (authority, sig) = authority_and_valid_sig();
             let env = test_env();
             let (tka_tx, tka_rx) = watch::channel(None);
-            let tracker =
-                PeerTracker::spawn((env.clone(), tka_rx, tokio::sync::watch::channel(None).1));
+            let tracker = PeerTracker::spawn((
+                env.clone(),
+                tka_rx,
+                tokio::sync::watch::channel(None).1,
+                crate::peer_tracker::tka_tests::no_logout(),
+            ));
             let seen: Arc<std::sync::Mutex<Vec<bool>>> = Default::default();
             let tap = SilentDiscoTap::spawn(seen.clone());
             env.subscribe::<Arc<PeerState>>(&tap)
@@ -3530,7 +3831,12 @@ pub(crate) mod tka_tests {
         let writer = ts_control::NetmapCacheWriter::new(cache.clone());
         let (authority, _) = authority_and_valid_sig();
         let (tka_tx, tka_rx) = watch::channel(None);
-        let tracker = PeerTracker::spawn((test_env(), tka_rx, tokio::sync::watch::channel(None).1));
+        let tracker = PeerTracker::spawn((
+            test_env(),
+            tka_rx,
+            tokio::sync::watch::channel(None).1,
+            crate::peer_tracker::tka_tests::no_logout(),
+        ));
 
         let frame =
             br#"{"Node": {"ID": 9, "StableID": "self", "CapMap": {"cache-network-maps": null}}}"#;
@@ -3680,6 +3986,861 @@ pub(crate) mod tka_tests {
         );
     }
 
+    /// Design requirement F2a-1: expiry runs before the Tailnet-Lock pass, as Go flags the netmap
+    /// before `tkaFilterNetmapLocked`. Live signed A; a rebuild carries B, expired on the local
+    /// clock but not flagged by control, holding a valid rotation away from A's key. B's key is
+    /// broken before its rotation details are read, so B is not admitted under the lock and A,
+    /// whose key nothing valid obsoletes, stays usable. Without a lock B is installed as expired.
+    /// On the tree before this change the raw B obsoleted A and A was evicted.
+    #[tokio::test]
+    async fn a_locally_expired_successor_keeps_its_live_predecessor() {
+        use ed25519_dalek::SigningKey;
+        use ts_tka::NodeKeySignature;
+
+        let trusted = SigningKey::from_bytes(&[42u8; 32]);
+        let authority = || {
+            Authority::from_state(
+                AumHash([0; 32]),
+                State {
+                    keys: vec![Key {
+                        kind: KeyKind::Ed25519,
+                        votes: 1,
+                        public: trusted.verifying_key().to_bytes().to_vec(),
+                    }],
+                },
+            )
+        };
+        let pivot = SigningKey::from_bytes(&[9u8; 32]);
+        let a_key: [u8; 32] = pivot.verifying_key().to_bytes();
+        let a = peer_node(
+            "a",
+            a_key,
+            NodeKeySignature::sign_direct(&a_key, &trusted).serialize(),
+        );
+        let b_key = [4u8; 32];
+        let mut b = peer_node(
+            "b",
+            b_key,
+            NodeKeySignature::sign_rotation(&b_key, &trusted, &pivot).serialize(),
+        );
+        b.node_key_expiry = Some(local_now() - chrono::TimeDelta::hours(1));
+        assert!(!b.expired, "control did not flag it");
+
+        let (mut tracker, _tka_tx) = PeerTracker::for_test(test_env(), Some(authority()));
+        tracker.apply_peer_update(&ts_control::PeerUpdate::Full(vec![a.clone()]), local_now());
+        tracker.apply_peer_update(
+            &ts_control::PeerUpdate::Full(vec![a.clone(), b.clone()]),
+            local_now(),
+        );
+        let (_, kept) = tracker
+            .peer_db
+            .get(&a.stable_id)
+            .expect("A stays installed");
+        assert_eq!(kept.node_key, a.node_key, "A stays usable");
+        assert!(
+            tracker.peer_db.get(&b.stable_id).is_none(),
+            "B is absent under the lock, under any key"
+        );
+
+        let (mut unlocked, _tka_tx) = PeerTracker::for_test(test_env(), None);
+        unlocked.apply_peer_update(
+            &ts_control::PeerUpdate::Full(vec![a.clone(), b.clone()]),
+            local_now(),
+        );
+        let (_, installed) = unlocked.peer_db.get(&b.stable_id).expect("B is installed");
+        assert!(installed.expired, "as expired");
+        assert_ne!(installed.node_key, b.node_key, "with its key broken");
+        assert!(
+            installed.underlay_addresses.is_empty() && installed.derp_region.is_none(),
+            "with no endpoints and no home DERP (Go expiry.go:128-129)"
+        );
+        assert!(unlocked.peer_db.get(&a.stable_id).is_some(), "and A stays");
+    }
+
+    /// An authority trusting only `signer`'s key.
+    fn authority_trusting(signer: &ed25519_dalek::SigningKey) -> Authority {
+        Authority::from_state(
+            AumHash([0; 32]),
+            State {
+                keys: vec![Key {
+                    kind: KeyKind::Ed25519,
+                    votes: 1,
+                    public: signer.verifying_key().to_bytes().to_vec(),
+                }],
+            },
+        )
+    }
+
+    /// Review 88 R2-H2, expiry: A and its rotation successor B are offered; B obsoletes A. B's key
+    /// then expires and a map arrives that changes only DNS, so the fold keeps the same peer `Arc`.
+    /// The shim still hands the tracker the whole set, and the expiry-first admission over it
+    /// brings A back and keeps B out. The expiry timer alone does the same, as Go's timer installs
+    /// its last status again. Before the fix the unchanged set sent no peer update and A stayed
+    /// out.
+    #[tokio::test]
+    async fn a_peer_free_rebuild_readmits_the_predecessor_after_expiry() {
+        use ed25519_dalek::SigningKey;
+        use ts_tka::NodeKeySignature;
+
+        let trusted = SigningKey::from_bytes(&[42u8; 32]);
+        let pivot = SigningKey::from_bytes(&[9u8; 32]);
+        let a_key = pivot.verifying_key().to_bytes();
+        let mut a = peer_node(
+            "a",
+            a_key,
+            NodeKeySignature::sign_direct(&a_key, &trusted).serialize(),
+        );
+        a.id = 2;
+        let b_key = [4u8; 32];
+        let mut b = peer_node(
+            "b",
+            b_key,
+            NodeKeySignature::sign_rotation(&b_key, &trusted, &pivot).serialize(),
+        );
+        b.id = 3;
+        let before = local_now();
+        let expiry = before + chrono::TimeDelta::hours(1);
+        b.node_key_expiry = Some(expiry);
+        let map = ts_control::FoldedMap {
+            peers: Arc::new(
+                [(a.id, Arc::new(a.clone())), (b.id, Arc::new(b.clone()))]
+                    .into_iter()
+                    .collect(),
+            ),
+            ..Default::default()
+        };
+        let after = expiry + chrono::TimeDelta::seconds(1);
+
+        // Through the shim: a DNS-only map after B expired.
+        let mut shim = crate::compat::LegacyProjection::default();
+        let (mut tracker, _tka_tx) =
+            PeerTracker::for_test(test_env(), Some(authority_trusting(&trusted)));
+        let fresh = shim.project(ts_control::SessionOpen::Fresh, &map);
+        tracker.apply_peer_update(fresh.peer_update.as_ref().unwrap(), before);
+        assert!(tracker.peer_db.get(&a.stable_id).is_none(), "B obsoletes A");
+        assert!(tracker.peer_db.get(&b.stable_id).is_some());
+        let dns_only = map
+            .with_response(br#"{"DNSConfig":{"Domains":["example.com"]}}"#)
+            .unwrap();
+        assert!(Arc::ptr_eq(&map.peers, &dns_only.peers));
+        let continuing = shim.project(ts_control::SessionOpen::Continuing, &dns_only);
+        let update = continuing
+            .peer_update
+            .as_ref()
+            .expect("an unchanged set still reaches the tracker");
+        let (upserts, deletions) = tracker.apply_peer_update(update, after);
+        assert!(tracker.peer_db.get(&a.stable_id).is_some(), "A returns");
+        assert!(
+            tracker.peer_db.get(&b.stable_id).is_none(),
+            "expired B is not admitted under the lock"
+        );
+        assert_eq!((upserts.len(), deletions.len()), (1, 1));
+
+        // Through the expiry timer, with no map at all.
+        let (mut tracker, _tka_tx) =
+            PeerTracker::for_test(test_env(), Some(authority_trusting(&trusted)));
+        tracker.apply_peer_update(fresh.peer_update.as_ref().unwrap(), before);
+        assert!(tracker.peer_db.get(&a.stable_id).is_none());
+        tracker
+            .readmit_candidate(after)
+            .expect("the offered set is retained");
+        assert!(
+            tracker.peer_db.get(&a.stable_id).is_some(),
+            "the timer brings A back"
+        );
+        assert!(tracker.peer_db.get(&b.stable_id).is_none());
+    }
+
+    /// Review 88 M11: an A+B rotation through a continuing session, from the fold's maps through
+    /// the shim's `Rebuild` into the tracker's admission. A session opens with signed A. A
+    /// continuing map adds B, which rotates away from A's key: B is installed and A evicted. A
+    /// later map changes B's endpoint, then its key (a fresh rotation from the same pivot): B is
+    /// updated in place, its old key stops resolving, and A stays out. A new session that restates
+    /// only A installs A again and drops B.
+    #[tokio::test]
+    async fn a_continuing_rotation_through_the_shim_installs_the_successor() {
+        use ed25519_dalek::SigningKey;
+        use ts_tka::NodeKeySignature;
+
+        let trusted = SigningKey::from_bytes(&[42u8; 32]);
+        let pivot = SigningKey::from_bytes(&[9u8; 32]);
+        let a_key = pivot.verifying_key().to_bytes();
+        let mut a = peer_node(
+            "a",
+            a_key,
+            NodeKeySignature::sign_direct(&a_key, &trusted).serialize(),
+        );
+        a.id = 2;
+        let rotated = |key: [u8; 32]| {
+            let mut b = peer_node(
+                "b",
+                key,
+                NodeKeySignature::sign_rotation(&key, &trusted, &pivot).serialize(),
+            );
+            b.id = 3;
+            b
+        };
+        let b = rotated([4u8; 32]);
+        let a_row = Arc::new(a.clone());
+        let folded = |rows: Vec<Arc<Node>>| ts_control::FoldedMap {
+            peers: Arc::new(rows.into_iter().map(|row| (row.id, row)).collect()),
+            ..Default::default()
+        };
+        let mut shim = crate::compat::LegacyProjection::default();
+        let (mut tracker, _tka_tx) =
+            PeerTracker::for_test(test_env(), Some(authority_trusting(&trusted)));
+        let install = |tracker: &mut PeerTracker,
+                       shim: &mut crate::compat::LegacyProjection,
+                       open,
+                       map: &ts_control::FoldedMap| {
+            let update = shim.project(open, map);
+            tracker.apply_peer_update(
+                update.peer_update.as_ref().expect("a peer update"),
+                local_now(),
+            )
+        };
+        use ts_control::SessionOpen::{Continuing, Fresh};
+
+        install(&mut tracker, &mut shim, Fresh, &folded(vec![a_row.clone()]));
+        assert!(
+            tracker.peer_db.get(&a.stable_id).is_some(),
+            "A opens the session"
+        );
+
+        let b_row = Arc::new(b.clone());
+        let (upserts, deletions) = install(
+            &mut tracker,
+            &mut shim,
+            Continuing,
+            &folded(vec![a_row.clone(), b_row]),
+        );
+        let (b_id, _) = tracker.peer_db.get(&b.stable_id).expect("B is installed");
+        assert!(tracker.peer_db.get(&a.stable_id).is_none(), "B obsoletes A");
+        assert_eq!((upserts.len(), deletions.len()), (1, 1));
+
+        let mut moved = b.clone();
+        moved.underlay_addresses = vec!["192.0.2.9:41641".parse().unwrap()];
+        install(
+            &mut tracker,
+            &mut shim,
+            Continuing,
+            &folded(vec![a_row.clone(), Arc::new(moved.clone())]),
+        );
+        let (id, installed) = tracker.peer_db.get(&b.stable_id).unwrap();
+        assert_eq!(
+            (id, &installed.underlay_addresses),
+            (b_id, &moved.underlay_addresses)
+        );
+        assert!(tracker.peer_db.get(&a.stable_id).is_none());
+
+        let rekeyed = rotated([5u8; 32]);
+        install(
+            &mut tracker,
+            &mut shim,
+            Continuing,
+            &folded(vec![a_row.clone(), Arc::new(rekeyed.clone())]),
+        );
+        assert_eq!(
+            tracker.peer_db.get(&rekeyed.node_key).map(|(id, _)| id),
+            Some(b_id)
+        );
+        assert!(
+            tracker.peer_db.get(&b.node_key).is_none(),
+            "B's old key stops resolving"
+        );
+        assert!(tracker.peer_db.get(&a.stable_id).is_none(), "A stays out");
+
+        shim.reset();
+        install(&mut tracker, &mut shim, Fresh, &folded(vec![a_row]));
+        assert!(
+            tracker.peer_db.get(&a.stable_id).is_some(),
+            "a new session restates A"
+        );
+        assert!(tracker.peer_db.get(&b.stable_id).is_none());
+    }
+
+    /// Review 88 R2-H2, authority change: X is signed by a key H does not trust, so H keeps it out.
+    /// The lock advances to H', which trusts that key. A later map that changes only DNS hands the
+    /// tracker the whole set, which H' admits; the authority change alone does the same, as Go
+    /// filters the netmap it holds with the authority it just synced. Before the fix X stayed out
+    /// until a map changed the peer set.
+    #[tokio::test]
+    async fn a_row_rejected_under_h_is_admitted_once_h_prime_signs_it() {
+        use ed25519_dalek::SigningKey;
+        use ts_tka::NodeKeySignature;
+
+        let (k1, k2) = (
+            SigningKey::from_bytes(&[42u8; 32]),
+            SigningKey::from_bytes(&[43u8; 32]),
+        );
+        let x_key = [7u8; 32];
+        let mut x = peer_node(
+            "x",
+            x_key,
+            NodeKeySignature::sign_direct(&x_key, &k2).serialize(),
+        );
+        x.id = 2;
+        let map = ts_control::FoldedMap {
+            peers: Arc::new([(x.id, Arc::new(x.clone()))].into_iter().collect()),
+            ..Default::default()
+        };
+        let dns_only = map
+            .with_response(br#"{"DNSConfig":{"Domains":["example.com"]}}"#)
+            .unwrap();
+
+        // A later map.
+        let mut shim = crate::compat::LegacyProjection::default();
+        let (mut tracker, tka_tx) =
+            PeerTracker::for_test(test_env(), Some(authority_trusting(&k1)));
+        let fresh = shim.project(ts_control::SessionOpen::Fresh, &map);
+        tracker.apply_peer_update(fresh.peer_update.as_ref().unwrap(), local_now());
+        assert!(tracker.peer_db.get(&x.stable_id).is_none(), "H rejects X");
+        tka_tx.send_replace(Some(Arc::new(authority_trusting(&k2))));
+        let continuing = shim.project(ts_control::SessionOpen::Continuing, &dns_only);
+        tracker.apply_peer_update(continuing.peer_update.as_ref().unwrap(), local_now());
+        assert!(tracker.peer_db.get(&x.stable_id).is_some(), "H' admits X");
+
+        // The authority change alone.
+        let (mut tracker, tka_tx) =
+            PeerTracker::for_test(test_env(), Some(authority_trusting(&k1)));
+        tracker.apply_peer_update(fresh.peer_update.as_ref().unwrap(), local_now());
+        assert!(tracker.peer_db.get(&x.stable_id).is_none());
+        tka_tx.send_replace(Some(Arc::new(authority_trusting(&k2))));
+        let (upserts, _) = tracker
+            .readmit_candidate(local_now())
+            .expect("the offered set is retained");
+        assert!(tracker.peer_db.get(&x.stable_id).is_some(), "H' admits X");
+        assert_eq!(upserts.len(), 1);
+    }
+
+    /// Whether the tracker has an expiry timer armed.
+    struct ExpiryArmed;
+
+    impl Message<ExpiryArmed> for PeerTracker {
+        type Reply = bool;
+
+        async fn handle(&mut self, _: ExpiryArmed, _: &mut Context<Self, Self::Reply>) -> bool {
+            self.expiry_timer.is_some()
+        }
+    }
+
+    /// Review 88 R3-H2, through the actor: H rejects X, the only peer with a key expiry, so no
+    /// timer is armed. H' signs X, and the authority change admits it; the timer is armed for
+    /// X's expiry. Before the fix the admission left no timer, and X stayed past its expiry until
+    /// some later map.
+    #[tokio::test]
+    async fn an_authority_that_admits_a_peer_arms_its_expiry() {
+        use ed25519_dalek::SigningKey;
+        use kameo::actor::Spawn as _;
+        use ts_tka::NodeKeySignature;
+
+        let (k1, k2) = (
+            SigningKey::from_bytes(&[42u8; 32]),
+            SigningKey::from_bytes(&[43u8; 32]),
+        );
+        let key = [7u8; 32];
+        let mut x = peer_node(
+            "x",
+            key,
+            NodeKeySignature::sign_direct(&key, &k2).serialize(),
+        );
+        x.node_key_expiry = Some(local_now() + chrono::TimeDelta::hours(1));
+        let (tka_tx, tka_rx) = watch::channel(Some(Arc::new(authority_trusting(&k1))));
+        let actor = PeerTracker::spawn((test_env(), tka_rx, watch::channel(None).1, no_logout()));
+        let map = ts_control::FoldedMap {
+            peers: Arc::new([(x.id, Arc::new(x.clone()))].into_iter().collect()),
+            ..Default::default()
+        };
+        let fresh = crate::compat::LegacyProjection::default()
+            .project(ts_control::SessionOpen::Fresh, &map);
+        actor.ask(Arc::new(fresh)).await.unwrap();
+        assert!(
+            !actor.ask(ExpiryArmed).await.unwrap(),
+            "H rejects the only peer with an expiry"
+        );
+
+        tka_tx.send_replace(Some(Arc::new(authority_trusting(&k2))));
+        actor.ask(TkaAuthorityChanged).await.unwrap();
+        assert!(
+            actor
+                .ask(PeerByStableId {
+                    stable_id: x.stable_id.clone()
+                })
+                .await
+                .unwrap()
+                .is_some(),
+            "H' admits X"
+        );
+        assert!(
+            actor.ask(ExpiryArmed).await.unwrap(),
+            "the admitted peer's expiry is armed"
+        );
+    }
+
+    /// A signed rotation: A, signed by `trusted` with the pivot key as its node key, and B, which
+    /// rotates A away and expires in an hour (ids 2 and 3). The lock keeps B and drops A until B
+    /// expires.
+    fn rotation_with_expiring_successor(
+        trusted: &ed25519_dalek::SigningKey,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> (Node, Node) {
+        use ts_tka::NodeKeySignature;
+        let pivot = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
+        let a_key = pivot.verifying_key().to_bytes();
+        let b_key = [4u8; 32];
+        let mut a = peer_node(
+            "a",
+            a_key,
+            NodeKeySignature::sign_direct(&a_key, trusted).serialize(),
+        );
+        a.id = 2;
+        let mut b = peer_node(
+            "b",
+            b_key,
+            NodeKeySignature::sign_rotation(&b_key, trusted, &pivot).serialize(),
+        );
+        b.id = 3;
+        b.node_key_expiry = Some(now + chrono::TimeDelta::hours(1));
+        (a, b)
+    }
+
+    /// Review 88 R3-M2: B rotates A away, and the cache holds B alone. Control's clock moves two
+    /// hours on, B expires, and the expiry pass re-admits A. The cache follows the installed set
+    /// at once, without another map: it holds A. Before the fix it kept B, and a restart with no
+    /// later map could not recover A, which only the in-memory fold held.
+    #[tokio::test]
+    async fn an_expiry_readmission_rewrites_the_cached_peers() {
+        use base64::Engine as _;
+        use kameo::actor::Spawn as _;
+
+        let trusted = ed25519_dalek::SigningKey::from_bytes(&[42u8; 32]);
+        let now = local_now();
+        let (a, b) = rotation_with_expiring_successor(&trusted, now);
+        let encode = |sig: &[u8]| base64::engine::general_purpose::STANDARD.encode(sig);
+        let opening = serde_json::json!({
+            "Node": {"ID": 1, "StableID": "self", "CapMap": {"cache-network-maps": null}},
+            "Peers": [
+                {"ID": 2, "StableID": "a", "Key": a.node_key.to_string(),
+                    "KeySignature": encode(&a.key_signature)},
+                {"ID": 3, "StableID": "b", "Key": b.node_key.to_string(),
+                    "KeySignature": encode(&b.key_signature), "KeyExpiry": b.node_key_expiry},
+            ],
+        })
+        .to_string();
+
+        let dir = std::env::temp_dir().join(format!(
+            "ts-rs-expiry-readmission-cache-{}",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        let writer = ts_control::NetmapCacheWriter::new(ts_control::NetmapCache::new(&dir));
+        let update = installed_from_frame(&opening, &writer);
+        let (_tka_tx, tka_rx) = watch::channel(Some(Arc::new(authority_trusting(&trusted))));
+        let (time_tx, time_rx) = watch::channel(None);
+        let tracker = PeerTracker::spawn((test_env(), tka_rx, time_rx, no_logout()));
+        tracker.ask(Arc::new(update)).await.unwrap();
+        let cached = cached_peers_at(&dir).await;
+        assert_eq!(
+            cached
+                .iter()
+                .map(|p| p.stable_id.0.as_str())
+                .collect::<Vec<_>>(),
+            ["b"]
+        );
+
+        time_tx.send_replace(Some(ts_control::ControlTimeSample {
+            epoch: ts_control::Epoch::initial(),
+            control: now + chrono::TimeDelta::hours(2),
+            local_at_receive: now,
+        }));
+        tracker.ask(ControlTimeChanged).await.unwrap();
+        assert!(
+            tracker
+                .ask(PeerByStableId {
+                    stable_id: a.stable_id.clone()
+                })
+                .await
+                .unwrap()
+                .is_some(),
+            "B's expiry re-admits A"
+        );
+        let cached = cached_peers_at(&dir).await;
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(
+            cached
+                .iter()
+                .map(|p| p.stable_id.0.as_str())
+                .collect::<Vec<_>>(),
+            ["a"],
+            "the cached peers follow the installed set without another map"
+        );
+    }
+
+    /// Review 88 R3-H4: B rotates A away. A logout moves the runner's epoch; then B expires (the
+    /// expiry pass runs) and the authority changes. Neither installs A from the old session's set,
+    /// although the fence that drops that set has not arrived yet. Once it has, a new session's
+    /// set is retained and re-admitted again. Before the fix the expiry pass installed A after the
+    /// logout.
+    #[tokio::test]
+    async fn a_logout_fences_the_retained_peer_set() {
+        use ed25519_dalek::SigningKey;
+        use kameo::actor::Spawn as _;
+        use ts_tka::NodeKeySignature;
+
+        let trusted = SigningKey::from_bytes(&[42u8; 32]);
+        let now = local_now();
+        let (a, b) = rotation_with_expiring_successor(&trusted, now);
+        let (tka_tx, tka_rx) = watch::channel(Some(Arc::new(authority_trusting(&trusted))));
+        let (time_tx, time_rx) = watch::channel(None);
+        let (epoch_tx, epoch_rx) = watch::channel(ts_control::Epoch::initial());
+        let tracker = PeerTracker::spawn((test_env(), tka_rx, time_rx, epoch_rx));
+        tracker
+            .ask(Arc::new(netmap_with_peers(vec![a.clone(), b.clone()])))
+            .await
+            .unwrap();
+        let has = async |stable_id: &StableNodeId| {
+            tracker
+                .ask(PeerByStableId {
+                    stable_id: stable_id.clone(),
+                })
+                .await
+                .unwrap()
+        };
+        assert!(has(&a.stable_id).await.is_none(), "B rotates A away");
+        assert!(has(&b.stable_id).await.is_some());
+
+        // The logout: the epoch moves, the fence is still on its way.
+        let next = ts_control::Epoch::initial().next();
+        epoch_tx.send_replace(next);
+        time_tx.send_replace(Some(ts_control::ControlTimeSample {
+            epoch: ts_control::Epoch::initial(),
+            control: now + chrono::TimeDelta::hours(2),
+            local_at_receive: now,
+        }));
+        tracker.ask(ControlTimeChanged).await.unwrap();
+        assert!(
+            has(&b.stable_id).await.is_some_and(|b| b.expired),
+            "B expired, and stays flagged"
+        );
+        assert!(
+            has(&a.stable_id).await.is_none(),
+            "the expiry pass installs nothing of the old session"
+        );
+        tracker.ask(TkaAuthorityChanged).await.unwrap();
+        assert!(
+            has(&a.stable_id).await.is_none(),
+            "nor does an authority change"
+        );
+
+        // The fence, then the new session: X, which the new authority signs, is re-admitted.
+        tracker.ask(EpochStarted(next)).await.unwrap();
+        let k2 = SigningKey::from_bytes(&[43u8; 32]);
+        let mut x = peer_node(
+            "x",
+            [7u8; 32],
+            NodeKeySignature::sign_direct(&[7u8; 32], &k2).serialize(),
+        );
+        x.id = 4;
+        tracker
+            .ask(Arc::new(netmap_with_peers(vec![x.clone()])))
+            .await
+            .unwrap();
+        assert!(has(&x.stable_id).await.is_none(), "the lock keeps X out");
+        tka_tx.send_replace(Some(Arc::new(authority_trusting(&k2))));
+        tracker.ask(TkaAuthorityChanged).await.unwrap();
+        assert!(
+            has(&x.stable_id).await.is_some(),
+            "the new session's set is re-admitted"
+        );
+    }
+
+    /// Hold the tracker's next re-admission just after its epoch check (test only).
+    struct PauseNextReadmission(ReadmitPause);
+
+    impl Message<PauseNextReadmission> for PeerTracker {
+        type Reply = ();
+
+        async fn handle(&mut self, msg: PauseNextReadmission, _: &mut Context<Self, ()>) {
+            self.readmit_pause = Some(msg.0);
+        }
+    }
+
+    /// Review 89 R1-H3: the expiry timer re-admits the retained set and passes its epoch check;
+    /// then a logout, on another thread, moves the epoch and publishes H', which signs X. The
+    /// logout's epoch move waits for the pass, which judges the set under H, so X, which only the
+    /// old session offered, is not installed, and nothing of the old set is installed after the
+    /// epoch moved. Before the fix the logout went ahead mid-pass, the pass read H' after its
+    /// check, and it installed X from the old session's set.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_logout_during_a_readmission_does_not_lend_it_the_new_authority() {
+        use ed25519_dalek::SigningKey;
+        use kameo::actor::Spawn as _;
+
+        let (old, new) = (
+            SigningKey::from_bytes(&[42; 32]),
+            SigningKey::from_bytes(&[43; 32]),
+        );
+        let (x, _) = rotation_with_expiring_successor(&new, local_now());
+        let (tka_tx, tka_rx) = watch::channel(Some(Arc::new(authority_trusting(&old))));
+        let (epoch_tx, epoch_rx) = watch::channel(ts_control::Epoch::initial());
+        let tracker = PeerTracker::spawn((test_env(), tka_rx, watch::channel(None).1, epoch_rx));
+        tracker
+            .ask(Arc::new(netmap_with_peers(vec![x.clone()])))
+            .await
+            .unwrap();
+        let has_x = async || {
+            tracker
+                .ask(PeerByStableId {
+                    stable_id: x.stable_id.clone(),
+                })
+                .await
+                .unwrap()
+                .is_some()
+        };
+        assert!(!has_x().await, "H rejects X");
+
+        let (entered, entered_rx) = tokio::sync::oneshot::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        tracker
+            .ask(PauseNextReadmission((entered, paused)))
+            .await
+            .unwrap();
+        tracker.tell(ExpiryTimerFired).await.unwrap();
+        entered_rx.await.unwrap();
+        // The logout, as the runner does it: the epoch first, then the chain its sync committed.
+        let logout = std::thread::spawn(move || {
+            epoch_tx.send_replace(ts_control::Epoch::initial().next());
+            tka_tx.send_replace(Some(Arc::new(authority_trusting(&new))));
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let logged_out_mid_pass = logout.is_finished();
+        resume.send(()).unwrap();
+        logout.join().unwrap();
+        assert!(!logged_out_mid_pass, "the logout waits for the pass");
+        assert!(
+            !has_x().await,
+            "the old session's set is not judged under the authority published after the logout"
+        );
+    }
+
+    /// Review 88 M4 (DS1 through the tracker, design §2d.5): a continuing map that replaces an
+    /// installed peer's row under the same node id with one the lock rejects evicts the installed
+    /// row; a different-id replacement of the same stable identity installs the new id only.
+    #[tokio::test]
+    async fn a_rejected_replacement_evicts_the_installed_row() {
+        use ed25519_dalek::SigningKey;
+        use ts_tka::NodeKeySignature;
+
+        let trusted = SigningKey::from_bytes(&[42u8; 32]);
+        let authority = Authority::from_state(
+            AumHash([0; 32]),
+            State {
+                keys: vec![Key {
+                    kind: KeyKind::Ed25519,
+                    votes: 1,
+                    public: trusted.verifying_key().to_bytes().to_vec(),
+                }],
+            },
+        );
+        let key = [9u8; 32];
+        let signed = peer_node(
+            "p",
+            key,
+            NodeKeySignature::sign_direct(&key, &trusted).serialize(),
+        );
+        let (mut tracker, _tka_tx) = PeerTracker::for_test(test_env(), Some(authority));
+        tracker.apply_peer_update(
+            &ts_control::PeerUpdate::Full(vec![signed.clone()]),
+            local_now(),
+        );
+        assert!(tracker.peer_db.get(&signed.stable_id).is_some());
+
+        let unsigned = peer_node("p", [10u8; 32], Vec::new());
+        let all: ts_control::PeerMap = Arc::new(
+            [(unsigned.id, Arc::new(unsigned.clone()))]
+                .into_iter()
+                .collect(),
+        );
+        tracker.apply_peer_update(
+            &ts_control::PeerUpdate::Rebuild {
+                upsert: vec![unsigned.clone()],
+                remove: Vec::new(),
+                all,
+            },
+            local_now(),
+        );
+        assert!(
+            tracker.peer_db.get(&signed.stable_id).is_none(),
+            "the rejected replacement evicts the installed row"
+        );
+
+        let mut moved = signed.clone();
+        moved.id = 77;
+        let (_, removed) = tracker.apply_peer_update(
+            &ts_control::PeerUpdate::Delta {
+                upsert: vec![moved.clone()],
+                remove: vec![signed.id],
+            },
+            local_now(),
+        );
+        let (peer_id, installed) = tracker.peer_db.get(&moved.stable_id).expect("installed");
+        assert_eq!(installed.id, 77, "the new control id");
+        assert!(
+            removed.is_empty(),
+            "nothing installed was under the old id any more"
+        );
+
+        // A delta that removes and restates the same node keeps it, in place (DS1's rule,
+        // `ts_control::resolve_peer_overlap`): the same peer id, so its tunnel session stays.
+        let mut restated = moved.clone();
+        restated.hostname = "restated".into();
+        let (_, removed) = tracker.apply_peer_update(
+            &ts_control::PeerUpdate::Delta {
+                upsert: vec![restated.clone()],
+                remove: vec![restated.id],
+            },
+            local_now(),
+        );
+        let (kept_id, kept) = tracker.peer_db.get(&restated.stable_id).expect("kept");
+        assert_eq!((kept_id, kept.hostname.as_str()), (peer_id, "restated"));
+        assert!(removed.is_empty(), "the overlap removes nothing");
+    }
+
+    /// Review 88 R2-H4 (DS1 through the tracker, design §2d.5): a legacy delta that removes control
+    /// id 2 and restates it as a different stable identity replaces the installed row, as the fold
+    /// keys rows by control id. Accepted, the new identity is the only row under id 2; rejected by
+    /// the lock, neither is installed. Before the fix the overlap dropped the removal and the old
+    /// identity stayed installed beside (or instead of) the replacement.
+    #[tokio::test]
+    async fn an_overlap_with_a_new_stable_identity_replaces_the_old_row() {
+        use ed25519_dalek::SigningKey;
+        use ts_tka::NodeKeySignature;
+
+        let trusted = SigningKey::from_bytes(&[42u8; 32]);
+        let signed = |stable: &str, key: [u8; 32]| {
+            let mut node = peer_node(
+                stable,
+                key,
+                NodeKeySignature::sign_direct(&key, &trusted).serialize(),
+            );
+            node.id = 2;
+            node
+        };
+        let old = signed("old-stable", [9u8; 32]);
+        let accepted = signed("new-stable", [10u8; 32]);
+        let mut rejected = peer_node("new-stable", [11u8; 32], Vec::new());
+        rejected.id = 2;
+
+        for (replacement, admitted) in [(&accepted, true), (&rejected, false)] {
+            let (mut tracker, _tka_tx) =
+                PeerTracker::for_test(test_env(), Some(authority_trusting(&trusted)));
+            tracker.apply_peer_update(
+                &ts_control::PeerUpdate::Full(vec![old.clone()]),
+                local_now(),
+            );
+            let (old_id, _) = tracker.peer_db.get(&old.stable_id).expect("A installed");
+            let (_, removed) = tracker.apply_peer_update(
+                &ts_control::PeerUpdate::Delta {
+                    upsert: vec![replacement.clone()],
+                    remove: vec![2],
+                },
+                local_now(),
+            );
+            assert!(
+                tracker.peer_db.get(&old.stable_id).is_none() && removed.contains(&old_id),
+                "the displaced identity leaves (admitted: {admitted})"
+            );
+            assert!(tracker.peer_db.get(&old.node_key).is_none());
+            assert_eq!(
+                tracker.peer_db.get(&replacement.stable_id).is_some(),
+                admitted
+            );
+            assert_eq!(
+                tracker.peer_db.get(&2).map(|(_, n)| n.stable_id.clone()),
+                admitted.then(|| replacement.stable_id.clone()),
+                "control id 2 resolves to the replacement only"
+            );
+            assert_eq!(tracker.peer_db.peers().len(), usize::from(admitted));
+        }
+
+        // The same delta without the explicit removal replaces the row too.
+        let (mut tracker, _tka_tx) =
+            PeerTracker::for_test(test_env(), Some(authority_trusting(&trusted)));
+        tracker.apply_peer_update(
+            &ts_control::PeerUpdate::Full(vec![old.clone()]),
+            local_now(),
+        );
+        tracker.apply_peer_update(
+            &ts_control::PeerUpdate::Delta {
+                upsert: vec![accepted.clone()],
+                remove: Vec::new(),
+            },
+            local_now(),
+        );
+        assert!(tracker.peer_db.get(&old.stable_id).is_none());
+        assert_eq!(tracker.peer_db.peers().len(), 1);
+    }
+
+    /// Review 88 M4 and R2-H4: a live peer moves to a new control id under the same stable
+    /// identity. With the old id removed in the same delta, the old row and every index entry it
+    /// held leave and the new id is the only one; without the removal the row is updated in place,
+    /// keeping its `PeerId`, and the old id no longer resolves.
+    #[tokio::test]
+    async fn a_live_peer_moving_to_a_new_control_id_keeps_one_row() {
+        let live = peer_node("p", [9u8; 32], Vec::new());
+        let mut moved = live.clone();
+        moved.id = 77;
+
+        let (mut tracker, _tka_tx) = PeerTracker::for_test(test_env(), None);
+        tracker.apply_peer_update(
+            &ts_control::PeerUpdate::Full(vec![live.clone()]),
+            local_now(),
+        );
+        let (live_id, _) = tracker.peer_db.get(&live.stable_id).unwrap();
+        let (upserts, removed) = tracker.apply_peer_update(
+            &ts_control::PeerUpdate::Delta {
+                upsert: vec![moved.clone()],
+                remove: vec![live.id],
+            },
+            local_now(),
+        );
+        let (moved_id, installed) = tracker.peer_db.get(&moved.stable_id).expect("installed");
+        assert_eq!(installed.id, 77);
+        assert!(removed.contains(&live_id) && upserts.contains(&moved_id));
+        assert!(
+            tracker.peer_db.get(&live.id).is_none(),
+            "id 1 no longer resolves"
+        );
+        assert_eq!(tracker.peer_db.get(&77).map(|(id, _)| id), Some(moved_id));
+        assert_eq!(
+            tracker.peer_db.get(&moved.node_key).map(|(id, _)| id),
+            Some(moved_id)
+        );
+        assert_eq!(tracker.peer_db.peers().len(), 1);
+
+        let (mut tracker, _tka_tx) = PeerTracker::for_test(test_env(), None);
+        tracker.apply_peer_update(
+            &ts_control::PeerUpdate::Full(vec![live.clone()]),
+            local_now(),
+        );
+        let (live_id, _) = tracker.peer_db.get(&live.stable_id).unwrap();
+        let (_, removed) = tracker.apply_peer_update(
+            &ts_control::PeerUpdate::Delta {
+                upsert: vec![moved.clone()],
+                remove: Vec::new(),
+            },
+            local_now(),
+        );
+        assert!(removed.is_empty());
+        assert_eq!(
+            tracker.peer_db.get(&77).map(|(id, _)| id),
+            Some(live_id),
+            "in place"
+        );
+        assert!(tracker.peer_db.get(&live.id).is_none());
+        assert_eq!(tracker.peer_db.peers().len(), 1);
+    }
+
     /// The empty-trusted-key-state brick-guard: an authority with no keys must NOT drop the whole
     /// netmap (a `ts_tka` invariant violation / replayer edge). A verified chain always carries ≥1
     /// key, so this never weakens a genuine lock — it only prevents a black-hole. Uses ≥2 peers
@@ -3765,7 +4926,9 @@ pub(crate) mod tka_tests {
         tka_tx.send_replace(Some(Arc::new(authority)));
 
         let good = peer_node("good", NODE_KEY_BYTES, sig);
-        let unsigned = peer_node("unsigned", [8u8; 32], vec![]);
+        // Its own control id: one delta's rows are keyed by control id (DS1, review 88 R2-H4).
+        let mut unsigned = peer_node("unsigned", [8u8; 32], vec![]);
+        unsigned.id = 2;
         tracker.apply_peer_update(
             &ts_control::PeerUpdate::Delta {
                 remove: vec![],
@@ -4158,8 +5321,12 @@ pub(crate) mod tka_tests {
 
         let env = test_env();
         let (_tka_tx, tka_rx) = watch::channel(None);
-        let tracker =
-            PeerTracker::spawn((env.clone(), tka_rx, tokio::sync::watch::channel(None).1));
+        let tracker = PeerTracker::spawn((
+            env.clone(),
+            tka_rx,
+            tokio::sync::watch::channel(None).1,
+            crate::peer_tracker::tka_tests::no_logout(),
+        ));
 
         // Await one reply first so `on_start` (which subscribes the actor to the bus) has run.
         assert!(
@@ -4239,8 +5406,12 @@ pub(crate) mod tka_tests {
 
         let env = test_env();
         let (_tka_tx, tka_rx) = watch::channel(None);
-        let tracker =
-            PeerTracker::spawn((env.clone(), tka_rx, tokio::sync::watch::channel(None).1));
+        let tracker = PeerTracker::spawn((
+            env.clone(),
+            tka_rx,
+            tokio::sync::watch::channel(None).1,
+            crate::peer_tracker::tka_tests::no_logout(),
+        ));
         let seen: Arc<std::sync::Mutex<Vec<bool>>> = Default::default();
         let tap = SilentDiscoTap::spawn(seen.clone());
         env.subscribe::<Arc<PeerState>>(&tap)
@@ -6194,7 +7365,12 @@ mod expiry_tests {
     async fn a_key_expiring_with_no_netmap_in_between_is_caught_by_the_live_timer() {
         let env = test_env();
         let (_tka_tx, tka_rx) = watch::channel(None);
-        let live = PeerTracker::spawn((env.clone(), tka_rx, tokio::sync::watch::channel(None).1));
+        let live = PeerTracker::spawn((
+            env.clone(),
+            tka_rx,
+            tokio::sync::watch::channel(None).1,
+            crate::peer_tracker::tka_tests::no_logout(),
+        ));
         assert!(live.ask(AllPeers).await.expect("started").is_empty());
 
         // Expires shortly, but strictly in the future: the install-time pass must NOT flag it. The
@@ -6316,7 +7492,12 @@ mod expiry_tests {
     async fn peer_by_stable_id_answers_with_the_current_flagged_record() {
         let env = test_env();
         let (_tka_tx, tka_rx) = watch::channel(None);
-        let live = PeerTracker::spawn((env.clone(), tka_rx, tokio::sync::watch::channel(None).1));
+        let live = PeerTracker::spawn((
+            env.clone(),
+            tka_rx,
+            tokio::sync::watch::channel(None).1,
+            crate::peer_tracker::tka_tests::no_logout(),
+        ));
 
         let peer = expiring_peer("eXpIrEd", 7, Some(local_now() - TimeDelta::hours(1)));
 
@@ -6363,7 +7544,12 @@ mod expiry_tests {
         let env = test_env();
         let (_tka_tx, tka_rx) = watch::channel(None);
         let (time_tx, time_rx) = watch::channel(None);
-        let tracker = PeerTracker::spawn((env.clone(), tka_rx, time_rx));
+        let tracker = PeerTracker::spawn((
+            env.clone(),
+            tka_rx,
+            time_rx,
+            crate::peer_tracker::tka_tests::no_logout(),
+        ));
         assert!(tracker.ask(AllPeers).await.unwrap().is_empty());
 
         let now = local_now();
@@ -6399,7 +7585,12 @@ mod expiry_tests {
         let env = test_env();
         let (_tka_tx, tka_rx) = watch::channel(None);
         let (_time_tx, time_rx) = watch::channel(None);
-        let tracker = PeerTracker::spawn((env.clone(), tka_rx, time_rx));
+        let tracker = PeerTracker::spawn((
+            env.clone(),
+            tka_rx,
+            time_rx,
+            crate::peer_tracker::tka_tests::no_logout(),
+        ));
         assert!(tracker.ask(AllPeers).await.unwrap().is_empty());
 
         let now = local_now();
@@ -6430,7 +7621,12 @@ mod expiry_tests {
             control,
             local_at_receive: arrived,
         }));
-        let tracker = PeerTracker::spawn((env.clone(), tka_rx, time_rx));
+        let tracker = PeerTracker::spawn((
+            env.clone(),
+            tka_rx,
+            time_rx,
+            crate::peer_tracker::tka_tests::no_logout(),
+        ));
         assert!(tracker.ask(AllPeers).await.unwrap().is_empty());
 
         // By control's clock this key went five minutes ago. With the offset taken at install
@@ -6462,7 +7658,12 @@ mod expiry_tests {
             control: now,
             local_at_receive: now,
         }));
-        let tracker = PeerTracker::spawn((env.clone(), tka_rx, time_rx));
+        let tracker = PeerTracker::spawn((
+            env.clone(),
+            tka_rx,
+            time_rx,
+            crate::peer_tracker::tka_tests::no_logout(),
+        ));
         assert!(tracker.ask(AllPeers).await.unwrap().is_empty());
 
         let peer = expiring_peer("sTePpEd", 6, Some(now + TimeDelta::hours(1)));
@@ -6487,8 +7688,12 @@ mod expiry_tests {
         self_only.peer_update = None;
         self_only.node = Some(expiring_peer("sElF", 9, None));
         let mut delta = netmap_with_peers(vec![]);
+        // Its own control id: a delta keys rows by control id (DS1), so a shared one would replace
+        // the kept peer.
+        let mut other = expiring_peer("oThEr", 8, None);
+        other.id = 8;
         delta.peer_update = Some(ts_control::PeerUpdate::Delta {
-            upsert: vec![expiring_peer("oThEr", 8, None)],
+            upsert: vec![other],
             remove: Vec::new(),
         });
 
@@ -6496,7 +7701,12 @@ mod expiry_tests {
             let env = test_env();
             let (_tka_tx, tka_rx) = watch::channel(None);
             let (time_tx, time_rx) = watch::channel(None);
-            let tracker = PeerTracker::spawn((env.clone(), tka_rx, time_rx));
+            let tracker = PeerTracker::spawn((
+                env.clone(),
+                tka_rx,
+                time_rx,
+                crate::peer_tracker::tka_tests::no_logout(),
+            ));
             assert!(tracker.ask(AllPeers).await.unwrap().is_empty());
 
             // An hour left by this host's clock, which control's agrees with so far.

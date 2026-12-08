@@ -19,6 +19,7 @@ use crate::{
 
 /// Pcap stream framer for debug packet capture (`CapturePcap`).
 pub mod capture;
+mod compat;
 /// Control runner.
 pub mod control_runner;
 mod dataplane;
@@ -69,6 +70,8 @@ pub mod status;
 /// Taildrop peer-to-peer file transfer store.
 pub mod taildrop;
 pub mod taildrop_send;
+/// The profile's Tailnet-Lock chain store and the authority task that advances it.
+mod tka_chain;
 /// Tailnet-Lock (TKA) chain-sync orchestration: bootstrap + offer/send driver (the runtime layer
 /// that bridges the `ts_control` sync RPCs and the `ts_tka` chain logic).
 mod tka_sync;
@@ -88,6 +91,16 @@ pub use ts_control::{PortMapFacets, StunFacts};
 pub use ts_dataplane::{CaptureHook, CapturePath};
 
 use crate::peer_tracker::PeerTracker;
+
+/// Fix `config`'s profile directory for the runtime's lifetime ([`tka_chain::freeze_profile_dir`]),
+/// so the chain store, the cache replay and the cache writer all use the one path the lease was
+/// taken on, whatever the working directory later becomes.
+fn freeze_profile_dir(config: &mut ts_control::Config) -> std::io::Result<()> {
+    if let Some(dir) = config.netmap_cache_dir.take() {
+        config.netmap_cache_dir = Some(tka_chain::freeze_profile_dir(&dir)?);
+    }
+    Ok(())
+}
 
 /// The runtime for a tailscale device.
 pub struct Runtime {
@@ -135,6 +148,19 @@ pub struct Runtime {
     /// toggle it; the MagicDNS responder re-reads it via [`Env::accept_dns`] when it rebuilds its
     /// view (the republish that `set_accept_dns` triggers).
     accept_dns_tx: watch::Sender<bool>,
+    /// The runtime's own hold on its profile directory's lease (design F2a-3), so the directory
+    /// stays this runtime's for its whole lifetime, even when the control runner has stopped (a
+    /// registration that failed). `None` without a configured directory.
+    profile_lease: Option<Arc<tka_chain::ProfileLease>>,
+    /// Fails `changed` once the lease is released by every holder: this runtime, the control
+    /// runner's authority and a chain write it admitted.
+    lease_released: Option<watch::Receiver<()>>,
+    /// The runtime's hold on its chain store's owner token, in memory as on disk; `None` once a
+    /// shutdown has dropped it.
+    store_owner: Option<Arc<tka_chain::StoreOwner>>,
+    /// Fails `changed` once the chain store has been dropped by the control runner (its stop
+    /// joined the authority task) and the runtime has dropped its own hold.
+    store_released: Option<watch::Receiver<()>>,
     /// Receiver mirroring the *active* (resolved + fail-closed) exit node's stable id, fed by the
     /// route updater. Read by [`Runtime::status`] / [`Runtime::active_exit_node`] to report which
     /// exit node traffic is actually egressing through (vs. the merely-configured selector).
@@ -221,11 +247,51 @@ async fn close_portmap(pm: Option<&Arc<dyn ts_portmapper::PortMapper>>, timeout:
 
 impl Runtime {
     /// Spawn a new runtime with the given parameters for connecting to a tailnet.
+    ///
+    /// With a [`netmap_cache_dir`](ts_control::Config::netmap_cache_dir) configured, the runtime
+    /// first fixes that directory's path (absolute against the working directory at this call, so
+    /// the chain, the cache replay and the cache writer all use the same directory), then takes
+    /// the exclusive lease on its Tailnet-Lock chain (`tka-chain.lock`) and holds it for its
+    /// lifetime; [`graceful_shutdown`](Self::graceful_shutdown) reports success only once the
+    /// lease is released. A runtime that cannot take it starts nothing:
+    /// [`ErrorKind::ProfileBusy`] when another runtime, or a chain write it admitted before it
+    /// stopped, still holds the directory after a short wait (retry once it has released it),
+    /// [`ErrorKind::ProfileUnavailable`] when the directory or its lock entry cannot be created,
+    /// vetted (private to this user, not a link), opened or locked. The guarantee assumes that
+    /// the directory, the links among its ancestors and the lock entry stay the same from the start
+    /// of this call to the lease's final release, and covers cooperating runtimes on supported
+    /// local filesystems.
     pub async fn spawn(
         config: ts_control::Config,
         auth_key: Option<String>,
         keys: ts_keys::NodeState,
     ) -> Result<Self, Error> {
+        // The Tailnet-Lock chain's lease comes first, before any actor starts, so a start that
+        // cannot own the profile replays no cached netmap and never reaches control (design F2a-3).
+        let lease_error = |kind, e: &dyn core::fmt::Display| {
+            tracing::error!(error = %e, "the runtime cannot own its tailnet-lock chain");
+            Error {
+                kind,
+                message_ty: None,
+                target_actor: None,
+            }
+        };
+        let mut config = config;
+        freeze_profile_dir(&mut config)
+            .map_err(|e| lease_error(ErrorKind::ProfileUnavailable, &e))?;
+        let tka_store = tka_chain::TkaChainStore::open(config.netmap_cache_dir.as_deref())
+            .await
+            .map_err(|e| {
+                let kind = match e {
+                    tka_chain::LeaseError::Busy(_) => ErrorKind::ProfileBusy,
+                    tka_chain::LeaseError::Unavailable { .. } => ErrorKind::ProfileUnavailable,
+                };
+                lease_error(kind, &e)
+            })?;
+        let profile_lease = tka_store.lease();
+        let lease_released = profile_lease.as_ref().map(|lease| lease.released());
+        let store_owner = tka_store.owner();
+        let store_released = store_owner.released();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         // The exit-node selector, accept-routes, and accept-dns preferences are live `watch` cells so
@@ -362,7 +428,15 @@ impl Runtime {
         // The control runner forwards control's clock (Go `onControlTime`) to the peer tracker,
         // which judges peer expiry against it.
         let (control_time_tx, control_time_rx) = watch::channel(None);
-        let peer_tracker = PeerTracker::spawn((env.clone(), tka_authority_rx, control_time_rx));
+        // The control runner's epoch (Go's `b.cc`), which a logout moves: the peer tracker
+        // re-admits a retained peer set only within the epoch that offered it.
+        let (control_epoch_tx, control_epoch_rx) = watch::channel(ts_control::Epoch::initial());
+        let peer_tracker = PeerTracker::spawn((
+            env.clone(),
+            tka_authority_rx,
+            control_time_rx,
+            control_epoch_rx,
+        ));
         security.watch(&peer_tracker);
         security.ready(&peer_tracker).await?;
 
@@ -482,6 +556,8 @@ impl Runtime {
                 tka_authority: tka_authority_tx,
                 home_region: home_region_tx,
                 control_time: control_time_tx,
+                epoch: control_epoch_tx,
+                tka_store,
             },
             kameo::mailbox::unbounded(),
         );
@@ -563,6 +639,10 @@ impl Runtime {
             netmon_supervisor,
             #[cfg(feature = "portmapper")]
             portmap,
+            profile_lease,
+            lease_released,
+            store_owner: Some(store_owner),
+            store_released: Some(store_released),
         })
     }
 
@@ -798,11 +878,19 @@ impl Runtime {
             .collect();
 
         let control_connected = self.control.ask(control_runner::ControlConnected).await?;
+        let status_behind = self
+            .control
+            .ask(control_runner::ControlStatusBehind)
+            .await?;
         Ok(Status::from_parts(
             self_node_domain.as_ref(),
             peers,
             self.active_exit_node(),
-            status::health_warnings(*self.invalid_filter_rx.borrow(), control_connected),
+            status::health_warnings(
+                *self.invalid_filter_rx.borrow(),
+                control_connected,
+                status_behind,
+            ),
         ))
     }
 
@@ -1550,14 +1638,17 @@ impl Runtime {
     /// Attempt to shut down the runtime gracefully.
     ///
     /// Returns false if the shutdown timed out. It is still shut down if it timed out, just
-    /// more violently and with possible resource leaks.
+    /// more violently and with possible resource leaks. `true` also means the control runner has
+    /// stopped and joined its Tailnet-Lock task, and, with a profile directory, that its lease has
+    /// been released, any chain write that task was admitted to finished, so a new runtime can take
+    /// the directory at once. After a timeout the lease is released when the last of those ends.
     pub async fn graceful_shutdown(self, timeout: Option<Duration>) -> bool {
         self.shutdown.send_replace(true);
         // The port mapper's release is the first step of the timed shutdown (`close_portmap`):
         // `close` stops new mapping work before it awaits anything, then deletes its router rules
         // over its own LAN sockets (never the underlay socket). Its budget is at most 1 s and
         // never more than `timeout`, so the whole shutdown stays within `timeout`.
-        async fn _shutdown_all(runtime: Runtime, timeout: Option<Duration>) {
+        async fn _shutdown_all(mut runtime: Runtime, timeout: Option<Duration>) {
             #[cfg(feature = "portmapper")]
             runtime.portmap.close(timeout).await;
             #[cfg(not(feature = "portmapper"))]
@@ -1575,6 +1666,20 @@ impl Runtime {
                 runtime.dataplane.wait_for_shutdown(),
                 runtime.env.bus.wait_for_shutdown(),
             ];
+
+            // An actor's mailbox closes before its `on_stop` has run, so the control runner may
+            // still be joining its Tailnet-Lock task here. It is done when it has dropped the
+            // chain store, in memory as on disk; the profile is handed on when its lease is
+            // released after that, by a chain write the task was admitted to last. This runtime's
+            // own holds go first.
+            drop(runtime.store_owner.take());
+            drop(runtime.profile_lease.take());
+            if let Some(mut released) = runtime.store_released.take() {
+                while released.changed().await.is_ok() {}
+            }
+            if let Some(mut released) = runtime.lease_released.take() {
+                while released.changed().await.is_ok() {}
+            }
         }
 
         let fut = _shutdown_all(self, timeout);
@@ -1820,6 +1925,269 @@ fn flatten_cert_send_err<M>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Design F2a-3: a start whose profile directory another runtime holds fails with
+    /// [`ErrorKind::ProfileBusy`] before any actor starts, so it replays nothing and never dials
+    /// control; and a directory that cannot be used is a start-up error too.
+    #[tokio::test]
+    async fn a_profile_directory_it_cannot_own_stops_the_start_before_control() {
+        let parent =
+            std::env::temp_dir().join(format!("ts-rs-runtime-profile-{}", std::process::id()));
+        std::fs::remove_dir_all(&parent).ok();
+        let dir = parent.join("profile");
+        let held = tka_chain::ProfileLease::acquire(&dir)
+            .await
+            .expect("the first owner's lease");
+        let control = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let start = |dir: std::path::PathBuf| {
+            let config = ts_control::Config {
+                server_url: format!("http://{}", control.local_addr().unwrap())
+                    .parse()
+                    .unwrap(),
+                netmap_cache_dir: Some(dir),
+                ..Default::default()
+            };
+            Runtime::spawn(config, None, ts_keys::NodeState::generate())
+        };
+
+        let busy = start(dir.clone()).await;
+        std::fs::write(parent.join("file"), b"").unwrap();
+        let unusable = start(parent.join("file")).await;
+        let dialled = tokio::time::timeout(Duration::from_millis(200), control.accept())
+            .await
+            .is_ok();
+        drop(held);
+        std::fs::remove_dir_all(&parent).ok();
+        assert!(
+            matches!(&busy, Err(e) if e.kind == ErrorKind::ProfileBusy),
+            "a held directory is busy"
+        );
+        assert!(
+            matches!(&unusable, Err(e) if e.kind == ErrorKind::ProfileUnavailable),
+            "a file is no profile directory"
+        );
+        assert!(!dialled, "control was never dialled");
+    }
+
+    /// Review 93 R1-B4: the configuration the runtime hands to its control runner (the chain
+    /// store, the cache replay, the cache writer) carries the profile path fixed at start-up, so a
+    /// later change of working directory cannot point the cache at another profile.
+    #[test]
+    fn the_configured_profile_directory_is_fixed_at_start_up() {
+        let mut config = ts_control::Config {
+            netmap_cache_dir: Some("profile/./".into()),
+            ..Default::default()
+        };
+        freeze_profile_dir(&mut config).unwrap();
+        assert_eq!(
+            config.netmap_cache_dir,
+            Some(std::env::current_dir().unwrap().join("profile"))
+        );
+        let mut memory = ts_control::Config::default();
+        freeze_profile_dir(&mut memory).unwrap();
+        assert_eq!(memory.netmap_cache_dir, None);
+    }
+
+    /// A runtime for these tests: control at `control` (a loopback port), the profile in `dir`.
+    async fn runtime_at(control: std::net::SocketAddr, dir: &std::path::Path) -> Runtime {
+        let config = ts_control::Config {
+            server_url: format!("http://{control}").parse().unwrap(),
+            netmap_cache_dir: Some(dir.to_path_buf()),
+            disable_port_mapper: true,
+            ..Default::default()
+        };
+        Runtime::spawn(config, None, ts_keys::NodeState::generate())
+            .await
+            .expect("the runtime starts")
+    }
+
+    fn profile_dir(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ts-rs-runtime-lease-{}-{label}",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        dir
+    }
+
+    /// Review 93 R1-B1/B2: the runtime holds its profile's lease for its whole lifetime, even
+    /// after its control runner stopped on a failed registration, and a graceful shutdown reports
+    /// success only once the lease is released, a chain write still holding it included; one that
+    /// times out leaves the lease to its last holder.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_runtime_holds_its_lease_until_shutdown_releases_it() {
+        let refused = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let dir = profile_dir("held");
+
+        let runtime = runtime_at(refused, &dir).await;
+        let mut state = runtime.watch_state();
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            state.wait_for(|state| matches!(state, DeviceState::Failed(_))),
+        )
+        .await
+        .expect("registration fails")
+        .unwrap();
+        let while_failed = tka_chain::ProfileLease::acquire(&dir).await.err();
+        // A chain write the control runner admitted holds the lease past the runner.
+        let write = runtime.profile_lease.clone().expect("a lease");
+        let finishing = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(write);
+        });
+        let started = tokio::time::Instant::now();
+        let shut_down = runtime
+            .graceful_shutdown(Some(Duration::from_secs(10)))
+            .await;
+        let shutdown_took = started.elapsed();
+        finishing.await.unwrap();
+        let after_shutdown = tka_chain::ProfileLease::acquire(&dir).await;
+        drop(after_shutdown);
+
+        let runtime = runtime_at(refused, &dir).await;
+        let write = runtime.profile_lease.clone().expect("a lease");
+        let timed_out = !runtime
+            .graceful_shutdown(Some(Duration::from_millis(200)))
+            .await;
+        let while_writing = tka_chain::ProfileLease::acquire(&dir).await.err();
+        drop(write);
+        let after_write = tka_chain::ProfileLease::acquire(&dir).await;
+        drop(after_write);
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert!(
+            matches!(while_failed, Some(tka_chain::LeaseError::Busy(_))),
+            "a failed registration keeps the lease: {while_failed:?}"
+        );
+        assert!(shut_down, "the shutdown completes");
+        assert!(
+            shutdown_took >= Duration::from_millis(250),
+            "once the write released the lease: {shutdown_took:?}"
+        );
+        assert!(timed_out, "a held write times the shutdown out");
+        assert!(
+            matches!(while_writing, Some(tka_chain::LeaseError::Busy(_))),
+            "and keeps the lease: {while_writing:?}"
+        );
+    }
+
+    /// Review 93 R2-B3: without a profile directory too, a graceful shutdown reports success only
+    /// once the control runner has dropped its chain store (its stop joined the authority task),
+    /// and one that times out leaves the store to its holder.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_in_memory_shutdown_waits_for_the_runner_to_drop_its_store() {
+        let refused = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let start = async || {
+            let config = ts_control::Config {
+                server_url: format!("http://{refused}").parse().unwrap(),
+                disable_port_mapper: true,
+                ..Default::default()
+            };
+            Runtime::spawn(config, None, ts_keys::NodeState::generate())
+                .await
+                .expect("the runtime starts")
+        };
+
+        let runtime = start().await;
+        // The runner still stopping, holding its store.
+        let stopping = runtime.store_owner.clone().expect("the store's owner");
+        let finishing = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(stopping);
+        });
+        let started = tokio::time::Instant::now();
+        let shut_down = runtime
+            .graceful_shutdown(Some(Duration::from_secs(10)))
+            .await;
+        let took = started.elapsed();
+        finishing.await.unwrap();
+
+        let runtime = start().await;
+        let stuck = runtime.store_owner.clone().expect("the store's owner");
+        let timed_out = !runtime
+            .graceful_shutdown(Some(Duration::from_millis(200)))
+            .await;
+        drop(stuck);
+
+        assert!(shut_down, "the shutdown completes");
+        assert!(
+            took >= Duration::from_millis(250),
+            "once the store is dropped: {took:?}"
+        );
+        assert!(
+            timed_out,
+            "a runner that does not stop times the shutdown out"
+        );
+    }
+
+    /// Review 93 R2-B2: FIFOs planted at the chain's and the cached netmap's paths are refused at
+    /// once; a start-up that reads them neither hangs nor keeps the lease from a shutdown.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_shutdown_releases_a_start_up_that_met_fifos() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let control = silent.local_addr().unwrap();
+        let accepting = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = silent.accept().await {
+                held.push(stream);
+            }
+        });
+        let dir = profile_dir("fifos");
+        drop(tka_chain::ProfileLease::acquire(&dir).await.unwrap());
+        for name in [
+            ts_control::TKA_CHAIN_CACHE_FILE,
+            ts_control::NETMAP_CACHE_FILE,
+        ] {
+            let path = std::ffi::CString::new(dir.join(name).to_str().unwrap()).unwrap();
+            // SAFETY: `path` is a valid NUL-terminated string that outlives the call.
+            assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        }
+        let runtime = runtime_at(control, &dir).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let shut_down = runtime
+            .graceful_shutdown(Some(Duration::from_secs(3)))
+            .await;
+        let after = tka_chain::ProfileLease::acquire(&dir).await;
+        accepting.abort();
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(shut_down, "the shutdown completes");
+        assert!(after.is_ok(), "and releases the lease: {after:?}");
+    }
+
+    /// Review 93 R1-B2: a runtime shut down while its registration waits on control (here a
+    /// control that never answers) ends the registration and releases its lease, instead of
+    /// keeping the profile for as long as control waits.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_shutdown_ends_a_registration_that_waits_on_control() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let control = silent.local_addr().unwrap();
+        let accepting = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = silent.accept().await {
+                held.push(stream);
+            }
+        });
+        let dir = profile_dir("silent");
+        let runtime = runtime_at(control, &dir).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let shut_down = runtime
+            .graceful_shutdown(Some(Duration::from_secs(3)))
+            .await;
+        let after = tka_chain::ProfileLease::acquire(&dir).await;
+        accepting.abort();
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(shut_down, "the shutdown completes");
+        assert!(after.is_ok(), "and releases the lease: {after:?}");
+    }
 
     /// `None` must leave the netstack's own default TCP window in place (the 256 KiB throughput
     /// default), and must not silently coerce to some other value.

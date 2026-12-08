@@ -380,6 +380,15 @@ pub struct Config {
     /// endpoints, the DNS configuration and the packet filter — so the directory is created `0700`
     /// and the file `0600` on Unix. Point it somewhere only this node's user can read. The `tsnet`
     /// facade sets it to `<Server::dir>/netmap-cache` when a state directory is configured.
+    ///
+    /// The runtime also keeps the profile's Tailnet-Lock chain here (`tka-chain`, whatever the
+    /// grant says) and owns the directory for its lifetime through an exclusive OS lock on
+    /// `tka-chain.lock`, taken before it starts: a second runtime given the same directory, under
+    /// any spelling, does not start (`ts_runtime::ErrorKind::ProfileBusy`). Give each node its own
+    /// directory, and keep the directory, the links among its ancestors and the lock entry in place
+    /// from the start of a runtime's start-up until its lease is released, which can follow its
+    /// shutdown while a chain write finishes; the guarantee is for cooperating runtimes on a
+    /// supported local filesystem, with the directory private to this user on Unix.
     #[serde(default)]
     pub netmap_cache_dir: Option<std::path::PathBuf>,
 

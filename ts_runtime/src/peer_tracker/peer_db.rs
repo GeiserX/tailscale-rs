@@ -72,6 +72,8 @@ pub struct PeerDb {
     peers: HashMap<PeerId, Node>,
     index_state: IndexState,
     next_id: u32,
+    /// How many upserts changed a stored node.
+    changes: u64,
 }
 
 impl Debug for PeerDb {
@@ -123,6 +125,11 @@ struct IndexState {
 }
 
 impl PeerDb {
+    /// How many upserts have changed a stored node, so a caller can tell whether one did.
+    pub fn changes(&self) -> u64 {
+        self.changes
+    }
+
     /// Upsert a node into the peer db.
     ///
     /// The [`StableNodeId`] is used as the primary key to identify the node.
@@ -145,6 +152,7 @@ impl PeerDb {
         if old.is_some_and(|x| x == new) {
             return id;
         }
+        self.changes += 1;
 
         maybe_update_idx(new, old, |x| &x.node_key, &mut self.index_state.nk_idx, id);
         maybe_update_idx(
@@ -670,6 +678,7 @@ mod test {
             ssh_host_keys: vec![],
             service_vips: Default::default(),
             unsigned_peer_api_only: false,
+            extra: Default::default(),
         }
     }
 
@@ -1367,6 +1376,7 @@ mod test {
                     ssh_host_keys: vec![],
                     service_vips: Default::default(),
                     unsigned_peer_api_only: false,
+                    extra: Default::default(),
                 }
             })
             .collect()

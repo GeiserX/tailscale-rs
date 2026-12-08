@@ -1658,6 +1658,7 @@ mod tests {
             unsigned_peer_api_only: false,
             online: None,
             last_seen: None,
+            extra: Default::default(),
         }
     }
 
@@ -1759,6 +1760,7 @@ mod tests {
             unsigned_peer_api_only: false,
             online: None,
             last_seen: None,
+            extra: Default::default(),
         }
     }
 
@@ -1824,6 +1826,7 @@ mod tests {
             unsigned_peer_api_only: false,
             online: None,
             last_seen: None,
+            extra: Default::default(),
         }
     }
 

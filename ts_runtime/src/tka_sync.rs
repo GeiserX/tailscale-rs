@@ -32,12 +32,13 @@
 //!   **already** in the db (`peer_tracker::tka_reevaluate_peer_db`), because this sync is
 //!   asynchronous: the netmap that announced the lock was applied before the `Authority` existed,
 //!   whereas Go filters that same netmap in the pass that synced it. With no lock synced, every peer
-//!   is admitted (Go's `b.tka == nil` early return); a control-signalled *disable* clears
-//!   enforcement back to admit-all.
+//!   is admitted (Go's `b.tka == nil` early return); a control-signalled *disable* does not clear a
+//!   verified chain: Go clears it only for a disablement secret the chain verifies, which is not
+//!   ported yet, so enforcement continues (`tka_chain`).
 //!
 //! The chain always passes through the **un-bypassable trust boundary** `VerifiedAumChain::verify`
 //! before it can reach enforcement, so a malicious control plane cannot forge a trusted key to admit
-//! an unauthorized peer — it can only toggle the lock's enable/disable state. The authoritative
+//! an unauthorized peer, nor turn a verified lock off. The authoritative
 //! description of the enforcement posture, threat model, and the remaining deferred gaps
 //! (disablement-secret verification, rotation-obsolete/clone-replay dropping) lives in `SECURITY.md`;
 //! keep this doc consistent with it.
@@ -56,6 +57,7 @@ use ts_tka::{Aum, AumHash, Authority, MemAumStore, SyncOffer, VerifiedAumChain};
 /// The synced TKA state a successful [`sync_tka`] produces: the verified [`Authority`] (for the
 /// verify-and-log consumer) plus the [`MemAumStore`] of AUMs gathered so far (so the next sync can
 /// compute offers/missing-sets without re-bootstrapping).
+#[derive(Clone)]
 pub(crate) struct SyncedTka {
     pub authority: Arc<Authority>,
     pub store: MemAumStore,
@@ -146,21 +148,48 @@ pub(crate) fn encode_chain(store: &MemAumStore, oldest: AumHash) -> Option<Vec<u
     Some(out.into_bytes())
 }
 
-/// Rebuild an [`Authority`] from a blob [`encode_chain`] wrote, **through the trust boundary**.
+/// The [`Authority`] of a blob [`encode_chain`] wrote ([`synced_from_encoded_chain`]'s).
+#[cfg(test)]
+pub(crate) fn authority_from_encoded_chain(blob: &[u8]) -> Result<Authority, ts_tka::TkaError> {
+    synced_from_encoded_chain(blob).map(|synced| (*synced.authority).clone())
+}
+
+/// The synced state a blob [`encode_chain`] wrote stands for, rebuilt **through the trust
+/// boundary**, so start-up enforces it and a sync can continue from it.
 ///
-/// The chain is re-verified from genesis on every load ([`VerifiedAumChain::verify`] →
-/// [`Authority::from_verified_chain`]) rather than trusting the file's contents, so a blob whose AUMs
-/// do not form a signed chain yields no authority at all. What the file's integrity is still load
-/// bearing for is *which* signed chain this is: an attacker who can write it can offer a chain of
-/// their own making, whose genesis introduces their own keys. That is the same trust the cached
-/// netmap itself carries, and it is why both entries are written into, and read back out of, a
-/// directory this user owns with no group/other bits (`ts_control`'s `NetmapCache` vets both ends).
-/// Go's on-disk chonk rests on exactly the same assumption.
+/// The serialized chain is verified from genesis as it stands ([`VerifiedAumChain::verify`] →
+/// [`Authority::from_verified_chain`]) before a store is built from it, rather than trusting the
+/// file's contents: a blob whose AUMs do not form one signed linear chain, extra or out-of-order
+/// AUMs included, yields nothing. What the file's integrity is still load bearing for is *which*
+/// signed chain this is: an attacker who can write it can offer a chain of their own making, whose
+/// genesis introduces their own keys. That is the same trust the cached netmap itself carries, and
+/// it is why the chain is written into, and read back out of, a directory this user owns with no
+/// group/other bits (`ts_control`'s `NetmapCache` vets both ends). Go's on-disk chonk rests on
+/// exactly the same assumption.
 ///
 /// # Errors
 /// [`ts_tka::TkaError::Decode`] for a blob that is not this format, and every error
 /// [`VerifiedAumChain::verify`] raises for a chain that does not verify.
-pub(crate) fn authority_from_encoded_chain(blob: &[u8]) -> Result<Authority, ts_tka::TkaError> {
+pub(crate) fn synced_from_encoded_chain(blob: &[u8]) -> Result<SyncedTka, ts_tka::TkaError> {
+    let chain = decode_chain(blob)?;
+    let authority = Authority::from_verified_chain(VerifiedAumChain::verify(&chain)?);
+    let oldest = chain
+        .first()
+        .ok_or(ts_tka::TkaError::Decode("empty chain blob"))?
+        .hash();
+    let mut store = MemAumStore::new();
+    for aum in chain {
+        store.insert(aum);
+    }
+    Ok(SyncedTka {
+        authority: Arc::new(authority),
+        store,
+        oldest,
+    })
+}
+
+/// The AUMs of a blob [`encode_chain`] wrote, genesis first, not yet verified.
+fn decode_chain(blob: &[u8]) -> Result<Vec<Aum>, ts_tka::TkaError> {
     use base64::Engine as _;
 
     let text =
@@ -179,9 +208,7 @@ pub(crate) fn authority_from_encoded_chain(blob: &[u8]) -> Result<Authority, ts_
     }
 
     // `verify` rejects an empty chain (`BadChain`), which is the right answer for an empty blob.
-    Ok(Authority::from_verified_chain(VerifiedAumChain::verify(
-        &chain,
-    )?))
+    Ok(chain)
 }
 
 /// Errors internal to the sync driver. All map to "no Authority obtained" at the caller — the netmap
@@ -195,6 +222,10 @@ pub(crate) enum TkaSyncDriverError {
     /// An AUM from control failed to decode or verify. Fail-closed: we do NOT advance the Authority.
     #[error("TKA chain verification failed: {0}")]
     Chain(#[from] ts_tka::TkaError),
+    /// The verified chain could not be stored, so it is not adopted (Go advances its authority
+    /// through its storage, `tailnet-lock.go:487-533`).
+    #[error("TKA chain not stored: {0}")]
+    Store(#[from] crate::tka_chain::ChainStoreError),
 }
 
 /// Decode a base64-of-CBOR AUM batch (the wire form of `MissingAUMs`) into domain [`Aum`]s.

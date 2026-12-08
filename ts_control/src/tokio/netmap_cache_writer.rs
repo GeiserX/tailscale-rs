@@ -11,8 +11,9 @@
 //! Here the map poll decodes frames in `ts_control`, and the runtime installs them. The writer sits
 //! between the two:
 //!
-//! 1. The map poll folds every frame into the writer's [`NetmapAggregate`] as it decodes it, and
-//!    attaches a [`NetmapCacheAck`] to the [`StateUpdate`](super::StateUpdate) it yields.
+//! 1. The client's run loop folds every frame into the writer's [`NetmapAggregate`] as it decodes
+//!    it, checks it against its own folded map, and attaches a [`NetmapCacheAck`] to the map
+//!    status ([`MapUpdate::cache_ack`](super::MapUpdate::cache_ack)).
 //! 2. The runtime's peer tracker, its node backend, applies the update and then calls
 //!    [`NetmapCacheAck::installed_with_peers`] with the peers it kept after its Tailnet-Lock
 //!    filter.
@@ -31,10 +32,12 @@
 //! The installed peer set can also shrink without a control update: when the runtime's Tailnet-Lock
 //! authority arrives or changes, the peer tracker evicts the peers it no longer admits. Go never
 //! sees this case, because it syncs the authority and filters the netmap before it installs it.
-//! Here the runtime removes the cache before it enforces a new authority
-//! ([`NetmapCacheWriter::invalidate_peers`]), so no cache written under an older authority, or
-//! before the lock was on, survives one that may reject its peers, even before the runtime has
-//! installed a live update. The tracker then reports the peers it kept
+//! Here the runtime tries to remove the cache before it enforces a new authority
+//! ([`NetmapCacheWriter::invalidate_peers`]), even before it has installed a live update, and the
+//! writer writes no peer until the tracker reports the peers it kept. A removal that fails is
+//! logged and does not hold the authority back: the next operation that discards tries it again,
+//! and until then a cold start withholds cached peers the stored Tailnet-Lock chain does not
+//! vouch for (GeiserX #723). The tracker then reports the peers it kept
 //! ([`NetmapCacheAck::installed_peers_changed`]) and the writer writes the cache again with them,
 //! once the netmap it holds is the installed one.
 //!
@@ -45,9 +48,10 @@ use alloc::{collections::BTreeSet, sync::Arc, vec::Vec};
 use std::sync::{Mutex, MutexGuard};
 
 use chrono::{DateTime, Utc};
-use ts_control_serde::NodeId;
+use ts_control_serde::{NodeId, UserId};
 
 use super::{
+    fold::FoldedMap,
     netmap_aggregate::{FoldOutcome, NetmapAggregate, NetmapAggregateError},
     netmap_cache::{NetmapCache, netmap_caching_enabled},
 };
@@ -111,7 +115,8 @@ struct WriterState {
 enum Op {
     /// Write this frame as the cached netmap.
     Write(u64, Vec<u8>),
-    /// Remove the cached netmap and the Tailnet-Lock chain beside it.
+    /// Remove the cached netmap. The Tailnet-Lock chain beside it stays: only the runtime's
+    /// authority path removes it.
     Discard(u64),
 }
 
@@ -143,6 +148,12 @@ impl core::fmt::Debug for NetmapCacheAck {
 }
 
 impl NetmapCacheAck {
+    /// The number of the frame this acknowledges, in the order the writer folded them.
+    #[cfg(test)]
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
     /// The runtime has installed this frame's update and kept exactly the peers `installed` (by
     /// control node id), after its Tailnet-Lock filter. Persist the netmap with those peers if it
     /// is now the installed one. Otherwise discard the cache: the netmap as of this frame does not
@@ -224,8 +235,10 @@ impl NetmapCacheWriter {
     /// cache is discarded, because nothing can say what that frame changed, and nothing is written
     /// until a later map poll opens a session and starts the netmap afresh.
     ///
-    /// The control client's map poll calls this for every frame it decodes, and puts the result on
-    /// [`StateUpdate::netmap_cache`](super::StateUpdate::netmap_cache).
+    /// The control client's run loop calls this for every frame it receives, keep-alives
+    /// included, and attaches the result to the frame's map status
+    /// ([`MapUpdate::cache_ack`](super::MapUpdate::cache_ack)); the runtime hands it on with the
+    /// legacy [`StateUpdate::netmap_cache`](super::StateUpdate::netmap_cache).
     pub fn fold(&self, frame: &[u8], now: DateTime<Utc>) -> Option<NetmapCacheAck> {
         let mut st = self.lock();
         let (new_session, grants) = match st.aggregate.apply(frame, now) {
@@ -268,6 +281,37 @@ impl NetmapCacheWriter {
         })
     }
 
+    /// Check the cache's netmap against the client's fold after the same frame `resp` (design
+    /// §2d.5, discard on disagreement), comparing each value as this client decodes it: the self
+    /// row; the peer ids the frame added or removed (all of them after a full `Peers` list or at a
+    /// session's first map, `opened`); every peer row the frame touched (every row after a full
+    /// list); the user profiles the frame sent, and those of the self node and each touched peer's
+    /// user and sharer; and, when the frame carried any, the replayed non-peer state. A value the
+    /// cache cannot decode counts as a difference. Where they differ the cache could replay a row
+    /// or a field the runtime never installed, so it is discarded once the frame is installed and
+    /// nothing is written until a later map poll opens a session afresh. The two agreed after the
+    /// previous frame (or this check would no longer run), so outside a full list the work is
+    /// O(frame), plus O(non-peer state) for a frame that changed it; a full list costs O(netmap).
+    pub(crate) fn check_agrees(
+        &self,
+        resp: &ts_control_serde::MapResponse<'_>,
+        fold: &FoldedMap,
+        opened: bool,
+    ) {
+        let mut st = self.lock();
+        if !st.in_step {
+            return;
+        }
+        if let Some(what) = disagreement(&st.aggregate, resp, fold, opened) {
+            tracing::warn!(
+                differs = what,
+                "netmap cache: the cached netmap and the folded map differ; discarding the cache \
+                 until a new map session"
+            );
+            st.in_step = false;
+        }
+    }
+
     /// This node's home DERP region as the cache records it, `0` for none.
     #[cfg(test)]
     pub(crate) fn home_derp(&self) -> u32 {
@@ -308,7 +352,7 @@ impl NetmapCacheWriter {
     }
 
     /// The runtime is about to enforce a new Tailnet-Lock authority, which may reject peers the
-    /// cache on disk holds. Remove the cached netmap and the chain beside it now, and write no peer
+    /// cache on disk holds. Try to remove the cached netmap now, and write no peer
     /// until the runtime reports the peers it keeps under the new authority (the next
     /// acknowledgement, or [`NetmapCacheAck::installed_peers_changed`]).
     ///
@@ -319,13 +363,21 @@ impl NetmapCacheWriter {
     /// the cache in one `setControlClientStatusLocked` call (`local.go:2106-2131`, `:7907-7928`), and
     /// its cold start filters the cached netmap with the persisted authority whatever lock state the
     /// cache recorded.
+    ///
+    /// A removal that fails is logged and tried again by the next operation that discards; one
+    /// that a newer write overtakes is not run, as that write already holds no peer. Neither
+    /// touches the Tailnet-Lock chain beside the netmap: that is the profile's own store, which
+    /// only a newer verified chain replaces (GeiserX #725).
     pub async fn invalidate_peers(&self) {
-        let op = {
-            let mut st = self.lock();
-            st.installed_peers = Some(BTreeSet::new());
-            st.clear()
-        };
+        let op = self.invalidation();
         self.perform(op).await;
+    }
+
+    /// The operation [`invalidate_peers`](Self::invalidate_peers) performs.
+    fn invalidation(&self) -> Option<Op> {
+        let mut st = self.lock();
+        st.installed_peers = Some(BTreeSet::new());
+        st.clear()
     }
 
     /// Remove the cached netmap now (Go `ClearNetmapCache`). The netmap the writer holds stays, so
@@ -406,8 +458,8 @@ impl NetmapCacheWriter {
         match op {
             Op::Write(_, frame) => self.cache.store_netmap(&frame).await,
             Op::Discard(_) => {
-                if self.cache.remove_both().await {
-                    // Both files are gone, unless a write was decided since.
+                if self.cache.remove_netmap().await {
+                    // The netmap is gone, unless a write was decided since.
                     let mut st = self.lock();
                     if st.next_op == number {
                         st.maybe_on_disk = false;
@@ -493,6 +545,102 @@ pub(super) fn now() -> DateTime<Utc> {
     .unwrap_or(DateTime::<Utc>::MAX_UTC)
 }
 
+/// The first part of the cache's netmap that differs from the client's fold after `resp`, or
+/// `None` when they agree (see [`NetmapCacheWriter::check_agrees`]).
+fn disagreement(
+    aggregate: &NetmapAggregate,
+    resp: &ts_control_serde::MapResponse<'_>,
+    fold: &FoldedMap,
+    opened: bool,
+) -> Option<&'static str> {
+    if aggregate.self_node().as_ref() != fold.self_node.as_deref() {
+        return Some("self node");
+    }
+    let full = opened || resp.peers.as_ref().is_some_and(|p| !p.is_empty());
+    if full {
+        if !aggregate.peer_ids().eq(fold.peers.keys().copied()) {
+            return Some("peer ids");
+        }
+    } else {
+        // Both held the same ids before this frame, so they hold the same ids after it when they
+        // hold as many and agree on every id the frame added or removed.
+        let added = resp.peers_changed.iter().flatten().map(|node| node.id);
+        let removed = resp.peers_removed.iter().flatten().copied();
+        if aggregate.peer_count() != fold.peers.len()
+            || added
+                .chain(removed)
+                .any(|id| aggregate.has_peer(id) != fold.peers.contains_key(&id))
+        {
+            return Some("peer ids");
+        }
+    }
+    let touched: BTreeSet<NodeId> = if full {
+        fold.peers.keys().copied().collect()
+    } else {
+        resp.peers_changed
+            .iter()
+            .flatten()
+            .map(|node| node.id)
+            .chain(resp.peers_changed_patch.iter().flatten().map(|p| p.node_id))
+            .chain(resp.online_change.keys().copied())
+            .chain(resp.peer_seen_change.keys().copied())
+            .collect()
+    };
+    let mut users: BTreeSet<UserId> = resp
+        .user_profiles
+        .iter()
+        .map(|profile| profile.id)
+        .collect();
+    users.extend(fold.self_node.as_ref().map(|node| node.user_id));
+    for id in touched {
+        let row = fold.peers.get(&id);
+        if aggregate.peer_node(id).as_ref() != row.map(|row| &**row) {
+            return Some("peer row");
+        }
+        users.extend(
+            row.into_iter()
+                .flat_map(|row| [row.user_id, row.extra.sharer]),
+        );
+    }
+    users.remove(&0);
+    for id in users {
+        if aggregate.user_profile(id).as_ref() != fold.user_profiles.get(&id).map(|p| &**p) {
+            return Some("user profile");
+        }
+    }
+    let non_peer = opened
+        || resp.derp_map.is_some()
+        || resp.dns_config.is_some()
+        || resp.ssh_policy.is_some()
+        || resp.tka_info.is_some()
+        || resp.packet_filter.is_some()
+        || !resp.packet_filters.is_empty()
+        || !resp.domain.is_empty()
+        || resp.domain_data_plane_audit_log_id.is_some()
+        || resp.collect_services.is_some()
+        || resp.health.is_some()
+        || !resp.display_messages.is_empty();
+    if non_peer {
+        let Some(cached) = aggregate.non_peer_fold() else {
+            return Some("non-peer state (does not decode)");
+        };
+        let same = cached.derp_map == fold.derp_map
+            && cached.packet_filter == fold.packet_filter
+            && cached.dns == fold.dns
+            && cached.ssh_policy == fold.ssh_policy
+            && cached.tka == fold.tka
+            && cached.domain == fold.domain
+            && cached.domain_audit_log_id == fold.domain_audit_log_id
+            && cached.collect_services == fold.collect_services
+            && cached.health == fold.health
+            && cached.display_messages == fold.display_messages;
+        if !same {
+            return Some("non-peer state");
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -512,6 +660,258 @@ mod tests {
 
     fn epoch() -> DateTime<Utc> {
         DateTime::<Utc>::UNIX_EPOCH
+    }
+
+    /// One frame as the run loop handles it: the cache folds the raw bytes, the client folds
+    /// `live` (the same bytes unless a test injects a divergence), and the cache is checked
+    /// against the fold before the runtime acknowledges the install.
+    async fn step(
+        writer: &NetmapCacheWriter,
+        fold: &mut super::super::fold::MapSessionFold,
+        cached: &str,
+        live: &str,
+        opened: bool,
+    ) {
+        let ack = writer.fold(cached.as_bytes(), epoch());
+        let resp: ts_control_serde::MapResponse<'_> = serde_json::from_str(live).unwrap();
+        fold.fold(&resp, live.as_bytes(), epoch());
+        writer.check_agrees(&resp, fold.map(), opened);
+        if let Some(ack) = ack {
+            ack.installed().await;
+        }
+    }
+
+    const CACHED_SELF: &str = r#"{"Node": {"ID": 1, "CapMap": {"cache-network-maps": null}},
+        "Peers": [{"ID": 2, "StableID": "p2", "Addresses": ["198.51.100.2/32"]}]}"#;
+
+    /// Review 88 H5 (design §2d.5): the cache and the fold agree on the self node and the peer
+    /// ids but not on peer 2's row. The cache is discarded rather than replaying the stale
+    /// address, and nothing is written until a later poll opens a fresh session, which writes the
+    /// agreed map again. Before the fix the guard compared only ids and replayed `198.51.100.2`.
+    #[tokio::test]
+    async fn a_same_id_peer_with_a_different_row_discards_the_cache() {
+        let dir = scratch_dir("row-disagreement");
+        let cache = NetmapCache::new(&dir);
+        let writer = NetmapCacheWriter::new(cache.clone());
+        let mut fold = super::super::fold::MapSessionFold::default();
+        writer.begin_stream("");
+        step(&writer, &mut fold, CACHED_SELF, CACHED_SELF, true).await;
+        assert!(cache.path().exists());
+
+        step(
+            &writer,
+            &mut fold,
+            r#"{"PeersChanged": [{"ID": 2, "StableID": "p2", "Addresses": ["198.51.100.2/32"]}]}"#,
+            r#"{"PeersChanged": [{"ID": 2, "StableID": "p2", "Addresses": ["198.51.100.3/32"]}]}"#,
+            false,
+        )
+        .await;
+        assert!(!cache.path().exists(), "the disagreeing cache is discarded");
+        step(
+            &writer,
+            &mut fold,
+            r#"{"OnlineChange": {"2": true}}"#,
+            r#"{"OnlineChange": {"2": true}}"#,
+            false,
+        )
+        .await;
+        assert!(
+            !cache.path().exists(),
+            "and stays suspended within the session"
+        );
+
+        let mut fresh = super::super::fold::MapSessionFold::default();
+        writer.begin_stream("");
+        step(&writer, &mut fresh, CACHED_SELF, CACHED_SELF, true).await;
+        let replayed = cache.load_state_update().await.expect("written again");
+        let Some(PeerUpdate::Full(peers)) = replayed.peer_update else {
+            panic!("a full peer set");
+        };
+        assert_eq!(peers[0].addresses, ["198.51.100.2/32".parse().unwrap()]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Review 88 H5, non-peer state: a cache whose replayed DNS configuration differs from the
+    /// fold's is discarded too, while a sequence the two fold alike (a full map, a patch, a
+    /// liveness change, a DNS change) keeps writing.
+    #[tokio::test]
+    async fn non_peer_disagreement_discards_and_agreement_keeps_writing() {
+        let dir = scratch_dir("non-peer-disagreement");
+        let cache = NetmapCache::new(&dir);
+        let writer = NetmapCacheWriter::new(cache.clone());
+        let mut fold = super::super::fold::MapSessionFold::default();
+        writer.begin_stream("");
+        for (frame, opened) in [
+            (CACHED_SELF, true),
+            (
+                r#"{"PeersChangedPatch": [{"NodeID": 2, "Endpoints": ["192.0.2.2:41641"]}]}"#,
+                false,
+            ),
+            (
+                r#"{"OnlineChange": {"2": true}, "PeerSeenChange": {"2": true}}"#,
+                false,
+            ),
+            (
+                r#"{"DNSConfig": {"Domains": ["example.com"]}, "Domain": "example.com"}"#,
+                false,
+            ),
+            (r#"{"DomainDataPlaneAuditLogID": "audit-1"}"#, false),
+            (
+                r#"{"PacketFilter": [{"SrcIPs": ["*"], "DstPorts": [{"IP": "*",
+                "Ports": {"First": 0, "Last": 65535}}], "FutureGoField": true}],
+                "PacketFilters": {"n": [{"SrcIPs": ["198.51.100.2"], "CapGrant": []}]}}"#,
+                false,
+            ),
+            (
+                r#"{"DERPMap": {"Regions": {"1": {"RegionID": 1, "RegionCode": "r1",
+                "RegionName": "R1", "Avoid": true, "Latitude": 1.5, "Nodes": []}}}}"#,
+                false,
+            ),
+        ] {
+            step(&writer, &mut fold, frame, frame, opened).await;
+            assert!(cache.path().exists(), "agreement keeps the cache: {frame}");
+        }
+        step(
+            &writer,
+            &mut fold,
+            r#"{"DNSConfig": {"Domains": ["example.com"]}}"#,
+            r#"{"DNSConfig": {"Domains": ["example.net"]}}"#,
+            false,
+        )
+        .await;
+        assert!(
+            !cache.path().exists(),
+            "a differing DNS configuration discards it"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Review 88 R2-M1, profiles: the cache and the fold agree on every row but not on a profile
+    /// the cache would write. A frame that sends only that profile, for a peer's user, and one for
+    /// a peer's sharer, each discard the cache. Before the fix profiles were never compared and a
+    /// profile-only frame was not checked at all.
+    #[tokio::test]
+    async fn a_profile_the_fold_does_not_have_discards_the_cache() {
+        let opening = r#"{"Node": {"ID": 1, "User": 10, "CapMap": {"cache-network-maps": null}},
+            "Peers": [{"ID": 2, "StableID": "p2", "User": 11, "Sharer": 12}],
+            "UserProfiles": [{"ID": 10, "LoginName": "self@example.com"},
+                {"ID": 11, "LoginName": "peer@example.com"},
+                {"ID": 12, "LoginName": "sharer@example.com"}]}"#;
+        for (label, cached, live) in [
+            (
+                "user",
+                r#"{"UserProfiles": [{"ID": 11, "LoginName": "peer@example.com", "DisplayName": "P"}]}"#,
+                r#"{"UserProfiles": [{"ID": 11, "LoginName": "peer@example.com", "DisplayName": "Q"}]}"#,
+            ),
+            (
+                "sharer",
+                r#"{"UserProfiles": [{"ID": 12, "LoginName": "sharer@example.com"}]}"#,
+                r#"{"UserProfiles": [{"ID": 12, "LoginName": "other@example.com"}]}"#,
+            ),
+        ] {
+            let dir = scratch_dir(&format!("profile-{label}"));
+            let cache = NetmapCache::new(&dir);
+            let writer = NetmapCacheWriter::new(cache.clone());
+            let mut fold = super::super::fold::MapSessionFold::default();
+            writer.begin_stream("");
+            step(&writer, &mut fold, opening, opening, true).await;
+            step(&writer, &mut fold, cached, cached, false).await;
+            assert!(cache.path().exists(), "{label}: agreement keeps writing");
+            step(&writer, &mut fold, cached, live, false).await;
+            assert!(
+                !cache.path().exists(),
+                "{label}: a differing profile discards"
+            );
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    /// Review 88 R2-M1, a comparison the cache cannot make: a profile, or the non-peer state, that
+    /// the cache holds but this client cannot decode counts as a difference, not as agreement.
+    #[tokio::test]
+    async fn a_cached_value_that_does_not_decode_discards_the_cache() {
+        let opening = r#"{"Node": {"ID": 1, "User": 10, "CapMap": {"cache-network-maps": null}},
+            "UserProfiles": [{"ID": 10, "LoginName": "self@example.com"}],
+            "DNSConfig": {"Domains": ["example.com"]}}"#;
+        for (label, profile, dns, frame) in [
+            (
+                "profile",
+                Some(10),
+                false,
+                r#"{"OnlineChange": {}, "UserProfiles": []}"#,
+            ),
+            ("non-peer", None, true, r#"{"Domain": "example.com"}"#),
+        ] {
+            let dir = scratch_dir(&format!("undecodable-{label}"));
+            let cache = NetmapCache::new(&dir);
+            let writer = NetmapCacheWriter::new(cache.clone());
+            let mut fold = super::super::fold::MapSessionFold::default();
+            writer.begin_stream("");
+            step(&writer, &mut fold, opening, opening, true).await;
+            assert!(cache.path().exists());
+            writer.lock().aggregate.corrupt_for_test(profile, dns);
+            step(&writer, &mut fold, frame, frame, false).await;
+            assert!(
+                !cache.path().exists(),
+                "{label}: an undecodable value discards"
+            );
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    /// Review 88 M11 (design §2d.5, the full-plus-patch cache test): through the real write and
+    /// replay, a frame whose full `Peers` list comes with a patch caches the listed row (its key
+    /// and address), not the patch (Go `map.go:578`); a later patch frame then caches the patched
+    /// key and endpoints, in agreement with the live fold throughout.
+    #[tokio::test]
+    async fn the_cache_writes_a_full_list_without_its_patch_and_a_later_patch() {
+        let dir = scratch_dir("full-plus-patch");
+        let cache = NetmapCache::new(&dir);
+        let writer = NetmapCacheWriter::new(cache.clone());
+        let mut fold = super::super::fold::MapSessionFold::default();
+        let k = |b: u8| format!("nodekey:{}", format!("{b:02x}").repeat(32));
+        writer.begin_stream("");
+        let full = format!(
+            r#"{{"Node": {{"ID": 1, "CapMap": {{"cache-network-maps": null}}}},
+            "Peers": [{{"ID": 2, "StableID": "p2", "Key": "{}", "Addresses": ["198.51.100.2/32"]}}],
+            "PeersChangedPatch": [{{"NodeID": 2, "Key": "{}", "Endpoints": ["192.0.2.9:1"]}}]}}"#,
+            k(1),
+            k(2)
+        );
+        step(&writer, &mut fold, &full, &full, true).await;
+        let replayed = |update: Option<crate::StateUpdate>| {
+            let Some(PeerUpdate::Full(peers)) = update.and_then(|u| u.peer_update) else {
+                panic!("a cached peer");
+            };
+            (
+                peers[0].node_key.to_string(),
+                peers[0].addresses.clone(),
+                peers[0].underlay_addresses.clone(),
+            )
+        };
+        let addr: Vec<ipnet::IpNet> = vec!["198.51.100.2/32".parse().unwrap()];
+        assert_eq!(
+            replayed(cache.load_state_update().await),
+            (k(1), addr.clone(), Vec::new()),
+            "the full list wins over the frame's patch"
+        );
+
+        let patch = format!(
+            r#"{{"PeersChangedPatch": [{{"NodeID": 2, "Key": "{}", "Endpoints": ["192.0.2.9:1"]}}]}}"#,
+            k(2)
+        );
+        step(&writer, &mut fold, &patch, &patch, false).await;
+        assert_eq!(
+            replayed(cache.load_state_update().await),
+            (k(2), addr, vec!["192.0.2.9:1".parse().unwrap()]),
+            "a later patch is cached"
+        );
+        assert_eq!(
+            fold.map().peers[&2].node_key.to_string(),
+            k(2),
+            "as the live fold has it"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// Fold `body` as the map poll does and acknowledge it as the runtime does once it has
@@ -858,8 +1258,9 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// Go `TestClearNetmapCache` (`diskcache_test.go`): clearing removes the cache, and here the
-    /// Tailnet-Lock chain beside it too. `TestClearNetmapCacheMultiProfile` has no counterpart: this
+    /// Go `TestClearNetmapCache` (`diskcache_test.go`): clearing removes the cache and leaves the
+    /// Tailnet-Lock chain beside it, which only the authority path removes (Go keeps it in its own
+    /// store). `TestClearNetmapCacheMultiProfile` has no counterpart: this
     /// client has one profile and one cache directory.
     #[tokio::test]
     async fn clear_netmap_cache_matches_go() {
@@ -874,7 +1275,7 @@ mod tests {
             cache.load_state_update().await.is_none(),
             "expected the cache to be gone after the clear"
         );
-        assert!(cache.load_tka_chain().await.is_none());
+        assert!(cache.load_tka_chain().await.is_some(), "the chain stays");
 
         // The netmap is still installed, so the next installed update writes the cache again.
         install(&writer, r#"{"DNSConfig": {"Domains": ["example.ts.net"]}}"#).await;
@@ -1383,8 +1784,8 @@ mod tests {
                 "{label}: the installed withdrawal discards"
             );
             assert!(
-                cache.load_tka_chain().await.is_none(),
-                "{label}: with the chain"
+                cache.load_tka_chain().await.is_some(),
+                "{label}: the chain stays"
             );
             std::fs::remove_dir_all(&dir).ok();
         }
@@ -1704,7 +2105,7 @@ mod tests {
             !cache.path().exists(),
             "a newer frame is pending, so the older cache cannot be rewritten and is removed"
         );
-        assert!(cache.load_tka_chain().await.is_none(), "with its chain");
+        assert!(cache.load_tka_chain().await.is_some(), "the chain stays");
         pending.installed_with_peers(BTreeSet::new()).await;
         assert!(cached_peers().await.is_empty(), "written with the new set");
         assert!(cache.load_state_update().await.is_some());
@@ -1853,7 +2254,7 @@ mod tests {
         let writer = NetmapCacheWriter::new(cache.clone());
         writer.invalidate_peers().await;
         assert!(!cache.path().exists());
-        assert!(cache.load_tka_chain().await.is_none());
+        assert!(cache.load_tka_chain().await.is_some(), "the chain stays");
 
         // With a netmap installed: a write before the runtime reports its peers holds none, and the
         // report writes the peers it kept.
@@ -1873,5 +2274,75 @@ mod tests {
         ack.installed_peers_changed(BTreeSet::from([2])).await;
         assert_eq!(peers().await, [2]);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// GeiserX #724: after a frame that does not decode ends the poll, a keep-alive of the same
+    /// poll gets no acknowledgement and leaves the generation as it was, like any keep-alive; the
+    /// next substantive frame is refused and acknowledged with the generation after the refused
+    /// one. Before, the keep-alive took an acknowledgement, and its generation, too.
+    #[tokio::test]
+    async fn a_keep_alive_after_a_refused_frame_gets_no_acknowledgement() {
+        let dir = scratch_dir("keep-alive-after-refusal");
+        let writer = NetmapCacheWriter::new(NetmapCache::new(&dir));
+        install(&writer, &cache_test_netmap(GRANT, None)).await;
+        let refused = writer
+            .fold(b"{not json", epoch())
+            .expect("a refused frame is acknowledged");
+        assert!(
+            writer.fold(br#"{"KeepAlive": true}"#, epoch()).is_none(),
+            "a keep-alive after the refusal is not acknowledged"
+        );
+        let next = writer
+            .fold(
+                br#"{"DNSConfig": {"Domains": ["example.ts.net"]}}"#,
+                epoch(),
+            )
+            .expect("a refused frame is acknowledged");
+        assert_eq!(next.generation(), refused.generation() + 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// GeiserX #725: an invalidation for a new authority and a newer write that holds no peer (a
+    /// home-region change), in both I/O orders. Whichever runs first, the cache ends with no peer,
+    /// and the Tailnet-Lock chain stored beside it is the one the authority committed, untouched:
+    /// the chain is not the netmap cache's to remove. Before, the invalidation removed the chain
+    /// too, and a newer write that took the I/O first skipped that removal.
+    #[tokio::test]
+    async fn an_invalidation_in_either_io_order_leaves_the_chain_and_no_peer() {
+        for invalidation_first in [true, false] {
+            let dir = scratch_dir(&alloc::format!("invalidate-order-{invalidation_first}"));
+            let cache = NetmapCache::new(&dir);
+            let writer = NetmapCacheWriter::new(cache.clone());
+            let netmap = cache_test_netmap(GRANT, None).replacen(
+                '{',
+                r#"{"Peers": [{"ID": 2, "StableID": "peer-2", "User": 1}],"#,
+                1,
+            );
+            install(&writer, &netmap).await;
+            cache.store_tka_chain(b"chain H'").await;
+
+            let invalidation = writer.invalidation();
+            let newer_write = writer.lock().on_home_derp_update(0, 7);
+            assert!(matches!(newer_write, Some(Op::Write(..))));
+            if invalidation_first {
+                writer.perform(invalidation).await;
+                writer.perform(newer_write).await;
+            } else {
+                writer.perform(newer_write).await;
+                writer.perform(invalidation).await;
+            }
+
+            let cached = cache.load_state_update().await.expect("the newer write");
+            assert!(
+                !matches!(cached.peer_update, Some(PeerUpdate::Full(ref peers)) if !peers.is_empty()),
+                "invalidation first: {invalidation_first}: no peer before the runtime reports"
+            );
+            assert_eq!(
+                cache.read_tka_chain().await.unwrap().as_deref(),
+                Some(&b"chain H'"[..]),
+                "invalidation first: {invalidation_first}: the chain stays as committed"
+            );
+            std::fs::remove_dir_all(&dir).ok();
+        }
     }
 }
