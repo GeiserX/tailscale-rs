@@ -34,6 +34,13 @@ Record breaking or significant changes here. All dates are UTC.
 * **control:** zstd map-poll frames decode with zrip instead of ruzstd, 3.7-4.8x faster (1.3-2x with the `MapResponse` parse). The 64 MiB output bound, Go's 512 MiB window limit and checksum verification are unchanged.
 * **exit node:** forwarded TCP flows run without Nagle, the underlay UDP sockets ask for Go's 7 MiB buffers, netstack egress goes out in batches of up to 64 packets, and the netstack tracks 32 receive holes for uploads. Kernel receive batching, splice coalescing, targeted replay and Apple connected UDP sockets are opt-in experiments, off unless their variable is `1`.
 
+## [0.60.1](https://github.com/GeiserX/tailscale-rs/compare/v0.60.0...v0.60.1) (2026-12-08)
+
+
+### Bug Fixes
+
+* **deps:** clear RUSTSEC-2026-0649/0650 by moving serde_json to 1.0.157 ([5b1f5c0](https://github.com/GeiserX/tailscale-rs/commit/5b1f5c07bcf198bb2889f3922575817afb8a9c2f))
+
 ## [0.60.0](https://github.com/GeiserX/tailscale-rs/compare/v0.59.1...v0.60.0) (2026-12-06)
 
 
