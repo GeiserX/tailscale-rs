@@ -28,6 +28,7 @@ nav = [
       { "How it works" = "how-it-works.md" },
       { Status = "status.md" },
     ] },
+  { "Tools & Discounts" = "tools.md" },
 ]
 
 [project.validation]

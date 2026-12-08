@@ -73,6 +73,18 @@ the upstream project this is forked from.
 
 WireGuard is a registered trademark of Jason A. Donenfeld.
 
+## Useful tools & discounts
+
+If you run tailscale-rs on a home box or a VPS, these tools and discounts can help:
+
+- **[Seeed Studio](https://www.seeedstudio.com/?ref=z9chjIn)** — reComputer mini PCs and single-board computers to run tailnet nodes at home.
+- **[Hostinger VPS](https://www.hostinger.com/vps-hosting?REFERRALCODE=ZETQINFOOMAB)** — a Linux VPS to run an always-on node built on tailscale-rs; **up to 20% off** your first 12+ month plan (code `ZETQINFOOMAB`).
+- **[AdGuard DNS](https://adguard-dns.io?aid=138805)** — encrypted DNS filtering for every device and router on your network.
+- **[CashPilot](https://github.com/GeiserX/CashPilot)** — another project by the same author: a self-hosted dashboard that puts idle homelab hardware to work.
+- More tools and discounts across GeiserX projects: **[geiserx.github.io/referrals](https://geiserx.github.io/referrals/)**, and for this project the **[Tools & Discounts](https://geiserx.github.io/tailscale-rs/tools/)** page.
+
+<sub>Some links above may be affiliate links — if you use them, the author may earn a small commission at no extra cost to you, which helps keep this project maintained. Direct support: [GitHub Sponsors](https://github.com/sponsors/geiserx) · [Buy Me a Coffee](https://www.buymeacoffee.com/geiser).</sub>
+
 ## License
 
 [BSD-3-Clause](LICENSE).
