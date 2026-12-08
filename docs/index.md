@@ -109,6 +109,10 @@ The C, Elixir and Python bindings live in this repository and build from it: [C]
 - A security problem: report it privately through a [GitHub security advisory](https://github.com/GeiserX/tailscale-rs/security/advisories/new), as the [security policy](https://github.com/GeiserX/tailscale-rs/blob/main/SECURITY.md) says, never in a public issue.
 - Building, testing and the code layout: [CONTRIBUTING.md](https://github.com/GeiserX/tailscale-rs/blob/main/CONTRIBUTING.md) and [ARCHITECTURE.md](https://github.com/GeiserX/tailscale-rs/blob/main/ARCHITECTURE.md). Release notes: [CHANGELOG.md](https://github.com/GeiserX/tailscale-rs/blob/main/CHANGELOG.md).
 
+## Useful tools & discounts
+
+Looking for a mini PC or a VPS to run an always-on tailnet node, or encrypted DNS filtering for the rest of your network? See [Tools & Discounts](tools.md).
+
 ## License
 
 tailscale-rs is released under the [BSD-3-Clause](https://github.com/GeiserX/tailscale-rs/blob/main/LICENSE) license. It is a fork of [tailscale/tailscale-rs](https://github.com/tailscale/tailscale-rs) and is not associated with Tailscale Inc. "Tailscale" is a trademark of Tailscale Inc., used here only to describe interoperability and the upstream project. WireGuard is a registered trademark of Jason A. Donenfeld.
