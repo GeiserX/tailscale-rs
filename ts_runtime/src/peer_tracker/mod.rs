@@ -7064,6 +7064,33 @@ mod tsmp_disco_key_tests {
             "the inactive key is retracted with the peer, not left dangling"
         );
     }
+
+    /// A continuing map that changes only the peer's inactive disco key (control's key moved from
+    /// K1 to K2 while the peer's TSMP-learned key stays active) still counts as an upsert, so the
+    /// tracker publishes it and the direct path learns K2 (CodeRabbit on #740). The stored row is
+    /// unchanged; only the inactive-key index moved.
+    #[tokio::test]
+    async fn an_inactive_disco_key_change_is_an_upsert() {
+        let (mut tracker, peer) = tracker_with_control_peer(Some(FROM_CONTROL));
+        let advertised = DiscoPublicKey::from(ADVERTISED);
+        assert!(tracker.learn_disco_key(peer, advertised));
+
+        let caught_up = node_from_control(Some(CONTROL_CAUGHT_UP));
+        let rebuild = ts_control::PeerUpdate::Rebuild {
+            upsert: vec![caught_up.clone()],
+            remove: Vec::new(),
+            all: Arc::new([(caught_up.id, Arc::new(caught_up))].into_iter().collect()),
+        };
+        let (upserts, deletions) = tracker.apply_peer_update(&rebuild, local_now());
+        assert_eq!(effective_key(&tracker, peer), Some(advertised), "T stays active");
+        assert_eq!(
+            ingress_match(&tracker, DiscoPublicKey::from(CONTROL_CAUGHT_UP)).map(|(id, _)| id),
+            Some(peer),
+            "K2 resolves to the peer"
+        );
+        assert!(upserts.contains(&peer), "the index change is published");
+        assert!(deletions.is_empty());
+    }
 }
 
 #[cfg(test)]

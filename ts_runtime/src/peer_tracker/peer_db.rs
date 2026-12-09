@@ -72,7 +72,7 @@ pub struct PeerDb {
     peers: HashMap<PeerId, Node>,
     index_state: IndexState,
     next_id: u32,
-    /// How many upserts changed a stored node.
+    /// How many upserts changed a stored node or its inactive disco key.
     changes: u64,
 }
 
@@ -125,7 +125,8 @@ struct IndexState {
 }
 
 impl PeerDb {
-    /// How many upserts have changed a stored node, so a caller can tell whether one did.
+    /// How many upserts have changed a stored node or its inactive disco key, so a caller can tell
+    /// whether one did.
     pub fn changes(&self) -> u64 {
         self.changes
     }
@@ -328,8 +329,14 @@ impl PeerDb {
     /// cannot come in through [`upsert`](Self::upsert); the peer tracker — which owns that state —
     /// writes it here immediately after each upsert. Passing `None` retracts the entry, which is
     /// what a peer that has only ever had one key needs.
+    ///
+    /// A change of the mapping counts in [`changes`](Self::changes), as a changed row does: the
+    /// direct path reads this index from the published peer state, so a change here must be
+    /// published even when the stored row is the same.
     pub fn set_inactive_disco_key(&mut self, id: PeerId, key: Option<DiscoPublicKey>) {
         let idx = &mut self.index_state;
+        let changed = idx.inactive_disco.get(&id).copied() != key
+            || key.is_some_and(|key| idx.inactive_disco_idx.get(&key) != Some(&id));
 
         // Guarded remove, as everywhere else: only retract a mapping that is still ours.
         if let Some(previous) = idx.inactive_disco.remove(&id)
@@ -344,6 +351,9 @@ impl PeerDb {
         if let Some(key) = key {
             idx.inactive_disco.insert(id, key);
             idx.inactive_disco_idx.insert(key, id);
+        }
+        if changed {
+            self.changes += 1;
         }
     }
 
