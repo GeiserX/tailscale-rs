@@ -2119,7 +2119,7 @@ mod tests {
 
     /// A withdrawn grant discards the cache once it is installed, even after an update the runtime
     /// missed (which stops writes): deleting needs no complete history. The Tailnet-Lock chain
-    /// beside the netmap goes too. Before, a missed update kept the old cache on disk for the rest
+    /// beside the netmap stays. Before, a missed update kept the old cache on disk for the rest
     /// of the map session.
     #[tokio::test]
     async fn an_installed_withdrawal_discards_after_a_missed_update() {
@@ -2844,9 +2844,9 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// Review 62, round 3: [`NetmapCacheWriter::invalidate_peers`] removes the cache and the chain
-    /// beside it with no acknowledgement in hand, as on a cold start before the first live update
-    /// is installed, and writes no peer until the runtime reports the peers it kept.
+    /// Review 62, round 3: [`NetmapCacheWriter::invalidate_peers`] removes the cached netmap, not
+    /// the chain beside it, with no acknowledgement in hand, as on a cold start before the first
+    /// live update is installed, and writes no peer until the runtime reports the peers it kept.
     #[tokio::test]
     async fn invalidating_the_peers_removes_the_cache_without_an_acknowledgement() {
         let dir = scratch_dir("invalidate-peers");

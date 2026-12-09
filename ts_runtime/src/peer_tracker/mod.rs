@@ -3498,7 +3498,7 @@ pub(crate) mod tka_tests {
         assert_eq!(cached_peers().await, ["good"]);
 
         // Every later update form reaches the disk once installed: one with no peer change, a
-        // peer patch, and a self-only withdrawal, which removes the netmap and the chain beside it.
+        // peer patch, and a self-only withdrawal, which removes the netmap and leaves the chain.
         let install = async |frame: &[u8]| {
             let mut update = ts_control::NetmapFrameDecoder::default()
                 .state_update(frame)
