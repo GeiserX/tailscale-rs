@@ -618,8 +618,9 @@ impl Peer {
         // Handshake completed: stop the retransmit timer and reset the give-up retransmit counter
         // (Go wireguard-go `timersHandshakeComplete` → `retransmitHandshake.Del()`,
         // `handshakeAttempts.Store(0)`), so a future rekey starts a fresh give-up window. (Only the
-        // initiator role runs the retransmit timer/counter; the responder `confirm` path never
-        // started one.)
+        // initiator role runs the retransmit timer/counter. The responder `confirm` path does not
+        // stop it: after a simultaneous initiation our own initiation and its retransmit timer stay
+        // live there, where Go's `timersHandshakeComplete` would stop them.)
         self.timers.cancel(TimerKind::Retransmit);
         self.handshake_attempts = 0;
 
@@ -831,6 +832,16 @@ impl Peer {
     /// completing the handshake cancels that timer, so no completed or replaced initiation gets
     /// here.
     fn handshake_timeout(&mut self, endpoint: &mut EndpointState, out: &mut EventResult) {
+        // Every path that drops an initiation cancels its retransmit timer, so this should not
+        // happen. If it does, the stray timer must not count an attempt or send a retry.
+        debug_assert!(
+            self.handshake.is_active(),
+            "a retransmit timer outlived its initiation"
+        );
+        if !self.handshake.is_active() {
+            return;
+        }
+
         // The in-flight initiation went unanswered. Free its session id and clear the initiator slot
         // regardless of whether we retry or give up.
         endpoint.ids.remove_handshake_session(&self.handshake);
