@@ -915,9 +915,11 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
     /// acknowledged in that order.
     ///
     /// The acknowledgement carries the installed peer set and the update's generation, and the
-    /// cache's ordered worker serializes and writes the netmap: the tracker does not wait for the
-    /// disk, so a large netmap's write does not hold up the next update (Go writes in
-    /// `setNetMapLocked` itself, one entry per changed peer on a delta, `local.go:2704-2719`).
+    /// cache's ordered worker serializes and writes the netmap: the tracker does not wait for a
+    /// write, so a large netmap's write does not hold up the next update (Go writes in
+    /// `setNetMapLocked` itself, one entry per changed peer on a delta, `local.go:2704-2719`). The
+    /// removal on a withdrawn grant or a missed update is cheap and is performed here, as Go
+    /// performs it there. [`FlushNetmapCache`] waits for the queued writes.
     async fn handle(
         &mut self,
         msg: Arc<ts_control::StateUpdate>,
@@ -926,7 +928,8 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
         let cache_ack = msg.netmap_cache.clone();
         self.install_state_update(msg, ctx).await;
         if let Some(ack) = cache_ack {
-            ack.submit_installed_with_peers(self.installed_peer_ids());
+            ack.submit_installed_with_peers(self.installed_peer_ids())
+                .await;
             self.last_cache_ack = Some(ack);
         }
     }
@@ -1305,6 +1308,24 @@ impl Message<TkaAuthorityChanged> for PeerTracker {
         // start's peers came from the cache) the next installed update writes it.
         if let Some(ack) = &self.last_cache_ack {
             ack.submit_installed_peers_changed(self.installed_peer_ids());
+        }
+    }
+}
+
+/// Wait until the netmap cache's ordered worker has performed every operation the peer tracker
+/// handed it, so the cache on disk matches the netmap installed last. Sent by
+/// [`Runtime::graceful_shutdown`](crate::Runtime::graceful_shutdown) once the actors that feed the
+/// tracker have stopped: a queued write or removal is lost when the Tokio runtime ends, and the next
+/// cold start would replay an older netmap, one that may still hold a removed peer.
+#[derive(Debug, Clone, Copy)]
+pub struct FlushNetmapCache;
+
+impl Message<FlushNetmapCache> for PeerTracker {
+    type Reply = ();
+
+    async fn handle(&mut self, _msg: FlushNetmapCache, _ctx: &mut Context<Self, Self::Reply>) {
+        if let Some(ack) = &self.last_cache_ack {
+            ack.flush().await;
         }
     }
 }
@@ -3142,6 +3163,52 @@ pub(crate) mod tka_tests {
 
         drop(held);
         await_cached_peers(&dir, &["peer-2", "peer-3"]).await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// GeiserX #715, review: [`FlushNetmapCache`], which a graceful shutdown sends, returns only
+    /// once the cache worker has performed what the tracker queued, so the cache on disk matches
+    /// the netmap installed last before the Tokio runtime can end.
+    #[tokio::test]
+    async fn flushing_the_tracker_waits_for_the_netmap_cache() {
+        use kameo::actor::Spawn as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ts-rs-netmap-cache-tracker-flush-{}",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        let cache = ts_control::NetmapCache::new(&dir);
+        let writer = ts_control::NetmapCacheWriter::new(cache.clone());
+        let (_tka_tx, tka_rx) = watch::channel(None);
+        let tracker = PeerTracker::spawn((test_env(), tka_rx, tokio::sync::watch::channel(None).1));
+        let frame = r#"{"Node": {"ID": 9, "StableID": "self", "CapMap": {"cache-network-maps": null}},
+            "Peers": [{"ID": 2, "StableID": "peer-2"}]}"#;
+        let mut update = ts_control::NetmapFrameDecoder::default()
+            .state_update(frame.as_bytes())
+            .expect("an update");
+        update.netmap_cache = writer.fold(frame.as_bytes(), chrono::DateTime::UNIX_EPOCH);
+
+        let held = writer.hold_io().await;
+        tracker
+            .ask(Arc::new(update))
+            .await
+            .expect("peer tracker is alive");
+        let flush = tokio::spawn({
+            let tracker = tracker.clone();
+            async move { tracker.ask(FlushNetmapCache).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            !flush.is_finished(),
+            "the flush returned while the write was still queued"
+        );
+        drop(held);
+        flush
+            .await
+            .expect("the flush task")
+            .expect("peer tracker is alive");
+        assert!(cache.path().exists(), "the queued write is on disk");
         std::fs::remove_dir_all(&dir).ok();
     }
 
