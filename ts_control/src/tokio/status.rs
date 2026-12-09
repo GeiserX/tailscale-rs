@@ -449,7 +449,9 @@ impl Outbox {
     /// Queue `st` behind everything held. A map replaces an adjacent map that Go's
     /// [`can_skip_status`] lets it skip (`auto.go:797-835`), unless
     /// [`keep_maps`](Self::keep_maps): the later map is the newer fold, and it keeps the strongest
-    /// opening of the two, so it owes the consumer the rebuild the skipped one would have been.
+    /// opening of the two, so it owes the consumer the rebuild the skipped one would have been,
+    /// and its netmap-cache acknowledgement stands for the skipped one's frames too
+    /// ([`NetmapCacheAck::absorb`]), or the cache writer would take the merge for a missed update.
     /// Nothing else is replaced: Go's `canSkipStatus` never skips a status with an error or a URL,
     /// or one without a netmap.
     pub(super) fn push(&mut self, mut st: Status) {
@@ -464,6 +466,9 @@ impl Outbox {
                 (&old.change, &mut new.change);
             if was.strength() > open.strength() {
                 *open = *was;
+            }
+            if let (Some(earlier), Some(ack)) = (&old.cache_ack, &mut new.cache_ack) {
+                ack.absorb(earlier);
             }
             *last = st;
             return;

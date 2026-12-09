@@ -129,6 +129,11 @@ enum Op {
 pub struct NetmapCacheAck {
     writer: NetmapCacheWriter,
     generation: u64,
+    /// The oldest generation this acknowledgement stands for: `generation` itself, or an earlier
+    /// one when the client's outbox merged the statuses of several frames into this one
+    /// ([`absorb`](Self::absorb)). Their folded map includes every one of them.
+    first: u64,
+    /// Whether the oldest frame it stands for opened a session.
     new_session: bool,
     /// Whether the netmap as of this frame lets the node cache. `false` for a frame the aggregate
     /// refused: nothing can say what it changed, so the cache is dropped once it is installed.
@@ -141,6 +146,7 @@ impl core::fmt::Debug for NetmapCacheAck {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("NetmapCacheAck")
             .field("generation", &self.generation)
+            .field("first", &self.first)
             .field("new_session", &self.new_session)
             .field("grants", &self.grants)
             .finish_non_exhaustive()
@@ -152,6 +158,18 @@ impl NetmapCacheAck {
     #[cfg(test)]
     pub(crate) fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Stand also for `earlier`, the acknowledgement of a status the client's outbox merged into
+    /// this one (Go `canSkipStatus`): the map this one carries is folded from every frame both
+    /// stand for, so installing it installs them all, and the writer must not take the merge for a
+    /// missed update. An acknowledgement from another writer is ignored.
+    pub(crate) fn absorb(&mut self, earlier: &Self) {
+        if !Arc::ptr_eq(&self.writer.state, &earlier.writer.state) || self.new_session {
+            return;
+        }
+        self.first = earlier.first;
+        self.new_session = earlier.new_session;
     }
 
     /// The runtime has installed this frame's update and kept exactly the peers `installed` (by
@@ -275,6 +293,7 @@ impl NetmapCacheWriter {
         Some(NetmapCacheAck {
             writer: self.clone(),
             generation: st.generation,
+            first: st.generation,
             new_session,
             grants,
             regions: Arc::new(st.aggregate.derp_region_ids()),
@@ -394,7 +413,7 @@ impl NetmapCacheWriter {
         st.installed_regions = ack.regions.clone();
         st.installed_peers = peers;
         st.acknowledged = Some(ack.generation);
-        let follows = ack.new_session || st.installed.is_some_and(|g| g + 1 == ack.generation);
+        let follows = ack.new_session || st.installed.is_some_and(|g| g + 1 == ack.first);
         if follows {
             st.installed = Some(ack.generation);
         }
@@ -1619,6 +1638,44 @@ mod tests {
             "a new session's installed netmap is written again"
         );
         assert!(loaded.peer_update.is_none(), "the new session has no peers");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The client's outbox merges two adjacent map statuses when its consumer lags (Go
+    /// `canSkipStatus`). The surviving status's acknowledgement stands for both frames, so the
+    /// writer takes the install as the next one and writes the cache, instead of seeing a gap,
+    /// discarding the cache and writing nothing more this session.
+    #[tokio::test]
+    async fn merged_map_statuses_still_write_the_cache() {
+        use super::super::status::{Outbox, tests as status};
+
+        let dir = scratch_dir("merged");
+        let cache = NetmapCache::new(&dir);
+        let writer = NetmapCacheWriter::new(cache.clone());
+        install(&writer, &cache_test_netmap(GRANT, None)).await;
+        assert!(cache.path().exists(), "cached");
+
+        let mut outbox = Outbox::default();
+        for (n, id) in [(2, 3), (3, 4)] {
+            let mut st = status::with_map(status::status(), n);
+            let frame = format!(r#"{{"PeersChanged": [{{"ID": {id}, "StableID": "peer-{id}"}}]}}"#);
+            st.map.as_mut().expect("a map").cache_ack = writer.fold(frame.as_bytes(), epoch());
+            outbox.push(st);
+        }
+        assert_eq!(outbox.len(), 1, "the two map statuses merged");
+        let merged = outbox.pop().and_then(|st| st.map).expect("the merged map");
+        merged.cache_ack.expect("an acknowledgement").installed().await;
+
+        let Some(PeerUpdate::Full(peers)) = cache
+            .load_state_update()
+            .await
+            .and_then(|update| update.peer_update)
+        else {
+            panic!("the merged install writes the cache");
+        };
+        let mut ids: Vec<_> = peers.iter().map(|peer| peer.id).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [3, 4], "with both frames' peers");
         std::fs::remove_dir_all(&dir).ok();
     }
 
