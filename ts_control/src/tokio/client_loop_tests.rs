@@ -11,7 +11,7 @@ use std::sync::Mutex;
 use tokio::time::Instant;
 
 use super::{tests::Command, *};
-use crate::tokio::fake_control::{FakeControl, Received, Rejection};
+use crate::tokio::fake_control::{ExpireAllNodes, FakeControl, Received, Rejection};
 
 /// One length-prefixed, uncompressed map response frame per body.
 pub(super) fn frames(bodies: &[&str]) -> bytes::Bytes {
@@ -1399,4 +1399,165 @@ async fn a_logout_during_a_rotation_expires_the_accepted_key_and_drops_the_propo
     assert!(register["Expiry"].is_null(), "{register}");
     assert_eq!(register["NodeKey"], accepted.as_str(), "{register}");
     assert!(register["OldNodeKey"].is_null(), "{register}");
+}
+
+// ---- FX: Go testcontrol's key expiry and node removal, as this client sees them today ----
+
+/// A control that answers under `expire_all`.
+fn expiring(expire_all: &ExpireAllNodes) -> impl Fn(usize) -> FakeControl + Send + Sync + 'static {
+    let expire_all = expire_all.clone();
+    move |_| FakeControl {
+        expire_all: Some(expire_all.clone()),
+        ..FakeControl::with_keep_alives()
+    }
+}
+
+/// The self node of `frame`, after checking it is [`ExpireAllNodes`]'s, with the node key
+/// `node_key` (as a request carries it) and its addresses.
+fn expiring_self<'a>(frame: &'a StateUpdate, node_key: &serde_json::Value) -> &'a crate::Node {
+    let me = frame.node.as_ref().expect("the self node");
+    assert_eq!(serde_json::json!(me.node_key.to_string()), *node_key);
+    let addresses: Vec<ipnet::IpNet> = vec![
+        "192.0.2.1/32".parse().unwrap(),
+        "2001:db8::1/128".parse().unwrap(),
+    ];
+    assert_eq!(me.addresses, addresses);
+    me
+}
+
+/// The registrations among the requests control received so far.
+fn registrations(client: &mut Loop) -> usize {
+    let mut n = 0;
+    while let Ok((path, _, _)) = client.received.try_recv() {
+        n += usize::from(path == "/machine/register");
+    }
+    n
+}
+
+/// Go `TestOneNodeExpiredKey` (`integration_test.go:123-155`), as far as the control client
+/// goes: `SetExpireAllNodes(true)` reaches the open poll as a map whose self node expired a minute
+/// ago, and `SetExpireAllNodes(false)` as one whose self node does not expire. This pins what the
+/// client does today: it hands both maps on and does nothing itself. The same poll stays up and
+/// nothing registers again. `NeedsLogin` and the way back to `Running` are the backend's (P13).
+#[tokio::test(start_paused = true)]
+async fn expire_all_nodes_reaches_the_open_poll() {
+    let expire_all = ExpireAllNodes::default();
+    let mut client = start(expiring(&expire_all));
+    let (register, _) = client.next_request("/machine/register", |_| true).await;
+    let (poll, _) = client
+        .next_request("/machine/map", |json| json["Stream"] == true)
+        .await;
+    assert_eq!(poll["NodeKey"], register["NodeKey"]);
+    let (_, up) = client.next_frame().await;
+    let me = expiring_self(&up, &register["NodeKey"]);
+    assert_eq!(me.key_expiry(), None, "up: the self node does not expire");
+
+    expire_all.set(true);
+    let (_, expired) = client.next_frame().await;
+    let me = expiring_self(&expired, &register["NodeKey"]);
+    let now = crate::tokio::netmap_cache_writer::now();
+    let expiry = me.key_expiry().expect("an expiry");
+    assert!(
+        now - expiry >= chrono::TimeDelta::minutes(1)
+            && now - expiry < chrono::TimeDelta::minutes(2),
+        "{expiry} is a minute before {now}"
+    );
+    assert!(me.key_expired(now));
+
+    expire_all.set(false);
+    let (_, back) = client.next_frame().await;
+    let me = expiring_self(&back, &register["NodeKey"]);
+    assert_eq!(
+        me.key_expiry(),
+        None,
+        "extended: the self node does not expire"
+    );
+
+    assert_eq!(client.attempts.load(Ordering::SeqCst), 1, "one poll");
+    assert_eq!(registrations(&mut client), 0, "no second registration");
+}
+
+/// A register answered with `"NodeKeyExpired": true`, as Go testcontrol answers every register
+/// while `SetExpireAllNodes(true)` is on (`testcontrol.go:1152-1177`; the fake's wire test
+/// `expire_all_nodes_sets_node_key_expired` pins that answer, which this client never reads).
+/// Go's `doLogin` (`direct.go:864-871`) does not log in on it: unless the attempt is already a
+/// regeneration, it registers once more with a new node key, the old one as `OldNodeKey` when one
+/// is persisted (`doLoginOrRegen`, `direct.go:536-547`), and that attempt fails if control still
+/// says expired. This pins what the client does today, the gap S5b closes: it ignores the field,
+/// reports the login as a success and polls with the key control called expired. The poll's self
+/// node has expired, as testcontrol sends it.
+#[tokio::test(start_paused = true)]
+async fn node_key_expired_register_is_taken_as_a_login() {
+    let expire_all = ExpireAllNodes::default();
+    expire_all.set(true);
+    let mut client = start(expiring(&expire_all));
+    client.next_request("/machine/register", |_| true).await;
+    let goal = client.login(LoginFlags::default());
+    let (register, _) = client.next_request("/machine/register", |_| true).await;
+    let st = loop {
+        let st = client.next_status().await;
+        if st.auth.is_some() {
+            break st;
+        }
+    };
+    let auth = st.auth.expect("a login result");
+    assert_eq!(auth.login_gen, goal);
+    assert!(matches!(auth.kind, AuthKind::Succeeded), "{auth:?}");
+    assert!(st.logged_in);
+
+    let (poll, _) = client
+        .next_request("/machine/map", |json| json["Stream"] == true)
+        .await;
+    assert_eq!(
+        poll["NodeKey"], register["NodeKey"],
+        "the expired key polls"
+    );
+    let (_, frame) = client.next_frame().await;
+    let me = expiring_self(&frame, &register["NodeKey"]);
+    assert!(me.key_expired(crate::tokio::netmap_cache_writer::now()));
+
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(
+        registrations(&mut client),
+        0,
+        "no registration with a new key"
+    );
+    assert_eq!(
+        client.attempts.load(Ordering::SeqCst),
+        2,
+        "the login's poll"
+    );
+}
+
+/// Go `TestMapRequestNodeRemoved` (`controlclient_test.go:600-633`): control answers every map
+/// request with 404 or 500 and "node not found" (the fake's wire test
+/// `rejecting_map_requests_rejects_only_map_requests` pins each status, which this client does not
+/// tell apart). Go wraps `ErrNodeRemoved` around the 404 error, and not around the 500. This pins what the client does today, the gap P13b closes: both are the
+/// same plain poll error (`Error::Internal(Http, MapRequest)`), never `StatusError::NodeRemoved`,
+/// and after either the client registers again and polls again.
+#[tokio::test(start_paused = true)]
+async fn map_request_404_and_500_are_plain_poll_errors() {
+    for (name, status, go_node_removed) in [("404", 404, true), ("500", 500, false)] {
+        let mut client = start(move |_| FakeControl::rejecting_map_requests(status));
+        let streaming = |json: &serde_json::Value| json["Stream"] == true;
+        client.next_request("/machine/map", streaming).await;
+        let err = loop {
+            if let Some(err) = client.next_status().await.err {
+                break err;
+            }
+        };
+        assert!(
+            matches!(
+                &err,
+                StatusError::Poll(e) if matches!(
+                    **e,
+                    Error::Internal(crate::InternalErrorKind::Http, crate::Operation::MapRequest)
+                )
+            ),
+            "{name}: Go node removed: {go_node_removed}; got {err:?}"
+        );
+        client.next_request("/machine/register", |_| true).await;
+        client.next_request("/machine/map", streaming).await;
+        assert_eq!(client.attempts.load(Ordering::SeqCst), 2, "{name}");
+    }
 }

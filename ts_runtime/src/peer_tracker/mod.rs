@@ -2257,12 +2257,12 @@ pub(crate) mod tka_tests {
             tailnet: Some("ts.net".to_string()),
             tags: Vec::new(),
             addresses: vec![
-                "100.64.0.1/32".parse().unwrap(),
-                "fd7a:115c:a1e0::1/128".parse().unwrap(),
+                "192.0.2.1/32".parse().unwrap(),
+                "2001:db8::1/128".parse().unwrap(),
             ],
             tailnet_address: TailnetAddress {
-                ipv4: "100.64.0.1/32".parse().unwrap(),
-                ipv6: "fd7a:115c:a1e0::1/128".parse().unwrap(),
+                ipv4: "192.0.2.1/32".parse().unwrap(),
+                ipv6: "2001:db8::1/128".parse().unwrap(),
             },
             node_key: node_key.into(),
             node_key_expiry: None,
@@ -4622,11 +4622,11 @@ pub(crate) mod tka_tests {
     async fn whois_resolves_user_from_accumulated_profiles() {
         let (mut tracker, _tka_tx) = PeerTracker::for_test(test_env(), None);
 
-        // A peer owned by user id 42 at 100.64.0.1 (the peer_node fixture's address).
+        // A peer owned by user id 42 at 192.0.2.1 (the peer_node fixture's address).
         let mut peer = peer_node("p", NODE_KEY_BYTES, Vec::new());
         peer.user_id = 42;
         tracker.apply_peer_update(&ts_control::PeerUpdate::Full(vec![peer]), local_now());
-        let addr = "100.64.0.1:0".parse().unwrap();
+        let addr = "192.0.2.1:0".parse().unwrap();
 
         // No profile yet: the node resolves but its owner is unknown.
         let who = tracker.whois_opt(addr).expect("peer is known");
