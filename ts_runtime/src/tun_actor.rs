@@ -14,14 +14,14 @@
 //! no peer owns it, and nothing outside this host may ever see a packet addressed to it. So the UP
 //! pump consumes every quad-100 packet whatever its IP protocol or port ([`classify_service_ip`]) —
 //! UDP/53 goes to the responder, TCP/53 goes to the service netstack that terminates DNS over TCP
-//! ([`spawn_dns_tcp_service`]), any other TCP port is answered with a RST, everything else is
-//! dropped — and none of them reach the overlay. Mirrors Go `wgengine/netstack`'s
+//! ([`spawn_dns_tcp_service`]), any other TCP port is answered with a RST, an ICMP echo request
+//! gets an echo reply, everything else is dropped — and none of them reach the overlay. Mirrors Go `wgengine/netstack`'s
 //! `handleLocalPackets`, which absorbs the service IP unconditionally "so such traffic never reaches
 //! the conntrack / peer-routing layers", plus `acceptTCP`'s split between the `hittingDNS` handler
 //! for port 53 and the `r.Complete(true)` RST for a quad-100 port the node does not serve.
 //!
 //! The IPv6 service IP `fd7a:115c:a1e0::53` is absorbed too, as Go's `handleLocalPackets` absorbs
-//! both, but it is not served: see [`MAGIC_DNS_IP_V6`].
+//! both, but it is not served beyond an ICMPv6 echo reply: see [`MAGIC_DNS_IP_V6`].
 
 use core::num::NonZeroU16;
 use std::{
@@ -54,7 +54,7 @@ use crate::{
     env::Env,
     magic_dns::{
         ClientTransport, Decision, DnsView, RecursivePlan, TcpRetry,
-        check_response_size_and_set_tc, decide, forward_plan, forward_query,
+        check_response_size_and_set_tc, decide, forward_plan, forward_query, truncated_response,
     },
     peer_tracker::PeerState,
 };
@@ -66,8 +66,8 @@ const MAGIC_DNS_IP: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 100);
 
 /// The IPv6 MagicDNS service IP, Go `tsaddr.TailscaleServiceIPv6` (`fd7a:115c:a1e0::53`).
 ///
-/// The UP pump absorbs every packet to it and answers none of them: no DNS reply, no TCP stream,
-/// no RST. Nothing in this tree reaches it. The TUN carries an IPv4 prefix only, no IPv6 route is
+/// The UP pump absorbs every packet to it and answers only an ICMPv6 echo request, as Go's TUN
+/// wrapper does: no DNS reply, no TCP stream, no RST. Nothing in this tree routes DNS to it. The TUN carries an IPv4 prefix only, no IPv6 route is
 /// installed into it ([`host_routes_from_node`]), and the host resolver is given `100.100.100.100`
 /// alone ([`host_dns_from_dns_config`]). Go serves this address because it also registers it with
 /// the host (capability version 133); that registration is not ported. The absorb exists so a
@@ -564,6 +564,10 @@ enum ServiceIpPacket<'a> {
     /// query to [`dns_over_tcp`](crate::dns_over_tcp). Mirrors upstream's
     /// `hittingDNS := hittingServiceIP && reqDetails.LocalPort == 53`.
     DnsStream,
+    /// An ICMP or ICMPv6 echo request to either service IP. Answered here with the echo reply this
+    /// carries, ready to write back into the TUN, and never forwarded. Go answers both service IPs
+    /// the same way (`filterPacketOutboundToWireGuard`, net/tstun/wrap.go).
+    EchoReply(Vec<u8>),
     /// Addressed to the service IP but NOT a MagicDNS query — some other port, some other IP
     /// protocol. Absorbed here and never forwarded: the service IP is this node's own, no peer owns
     /// it, and handing it to the overlay would encrypt it to a selected exit node.
@@ -590,8 +594,10 @@ enum ServiceIpPacket<'a> {
 /// selected exit node's `0.0.0.0/0` as `RouteAction::Wireguard(peer)`, which matches quad-100, so a
 /// forwarded service-IP packet would be encrypted and sent to that peer.
 ///
-/// Only quad-100 is served. The IPv6 service IP `fd7a:115c:a1e0::53` is absorbed silently whatever
-/// it carries ([`MAGIC_DNS_IP_V6`]).
+/// An ICMP echo request to either service IP is answered first, as Go's TUN wrapper answers it
+/// before anything else sees the packet ([`ServiceIpPacket::EchoReply`]). Apart from that, only
+/// quad-100 is served. The IPv6 service IP `fd7a:115c:a1e0::53` absorbs everything else silently
+/// ([`MAGIC_DNS_IP_V6`]).
 ///
 /// The destination is read at the fixed offsets of the base IP header, the same read the overlay
 /// router makes ([`base_header_addrs`]). So a packet to a service IP is absorbed even when what
@@ -603,11 +609,10 @@ fn classify_service_ip(pkt: &[u8]) -> ServiceIpPacket<'_> {
     let Some((src_ip, dst_ip)) = base_header_addrs(pkt) else {
         return ServiceIpPacket::Foreign;
     };
-    let src_ip = match (src_ip, dst_ip) {
-        (IpAddr::V4(src), IpAddr::V4(dst)) if dst == MAGIC_DNS_IP => src,
-        (_, IpAddr::V6(dst)) if dst == MAGIC_DNS_IP_V6 => {
-            return ServiceIpPacket::Absorbed { reset: None };
-        }
+    // `Some` for quad-100, `None` for the IPv6 service IP.
+    let src_v4 = match (src_ip, dst_ip) {
+        (IpAddr::V4(src), IpAddr::V4(dst)) if dst == MAGIC_DNS_IP => Some(src),
+        (_, IpAddr::V6(dst)) if dst == MAGIC_DNS_IP_V6 => None,
         _ => return ServiceIpPacket::Foreign,
     };
     // Malformed past the base header (an IHL, TCP data offset or UDP length that does not fit):
@@ -615,6 +620,37 @@ fn classify_service_ip(pkt: &[u8]) -> ServiceIpPacket<'_> {
     let Ok(sliced) = etherparse::SlicedPacket::from_ip(pkt) else {
         return ServiceIpPacket::Absorbed { reset: None };
     };
+    // The echo arm comes first, as in Go: `filterPacketOutboundToWireGuard` answers an echo request
+    // from the decoded packet before netstack sees it, and its decoder checks no checksum.
+    if let Some(reply) = build_echo_reply(&sliced) {
+        return ServiceIpPacket::EchoReply(reply);
+    }
+    // A bad IPv4 header checksum: still ours, absorbed silently. Go checks it before a packet
+    // enters its netstack (`RXChecksumOffload`, wgengine/netstack/gro/gro.go), and drops the packet
+    // when it fails.
+    if let Some(etherparse::NetSlice::Ipv4(ip)) = &sliced.net
+        && !ipv4_header_checksum_ok(ip.header().slice())
+    {
+        return ServiceIpPacket::Absorbed { reset: None };
+    }
+    // The IPv6 service IP answers nothing else.
+    let Some(src_ip) = src_v4 else {
+        return ServiceIpPacket::Absorbed { reset: None };
+    };
+    // A bad TCP or UDP checksum: absorbed silently too. `RXChecksumOffload` checks it, with the
+    // header checksum, for every TCP or UDP packet that is not a fragment (etherparse reads no
+    // transport header from a fragment). This TUN runs without offload, so the host hands over
+    // complete checksums. As in Go, a UDP checksum of zero, which RFC 768 reads as "none", fails
+    // the sum (unless the datagram's own sum happens to be zero) and is dropped too.
+    if let Some(etherparse::NetSlice::Ipv4(ip)) = &sliced.net
+        && matches!(
+            sliced.transport,
+            Some(etherparse::TransportSlice::Tcp(_) | etherparse::TransportSlice::Udp(_))
+        )
+        && !ipv4_transport_checksum_ok(ip)
+    {
+        return ServiceIpPacket::Absorbed { reset: None };
+    }
     // A UDP length of zero is absorbed too: etherparse reads it as "the rest of the slice" (the
     // IPv6 jumbogram rule), while Go's netstack drops a UDP length under 8 (gVisor
     // `header/parse.UDP`).
@@ -674,6 +710,122 @@ fn base_header_addrs(pkt: &[u8]) -> Option<(IpAddr, IpAddr)> {
     }
 }
 
+/// The RFC 1071 sum of `bytes` on top of `initial`, folded to 16 bits: Go's `tun.Checksum` before
+/// its final complement. Over bytes that carry their own checksum it is `0xFFFF` exactly when that
+/// checksum is right, whichever of the two encodings of zero the sender used.
+fn rfc1071_sum(bytes: &[u8], initial: u64) -> u16 {
+    let mut chunks = bytes.chunks_exact(2);
+    let mut sum = initial
+        + (&mut chunks)
+            .map(|w| u64::from(u16::from_be_bytes([w[0], w[1]])))
+            .sum::<u64>();
+    if let [last] = chunks.remainder() {
+        sum += u64::from(*last) << 8;
+    }
+    while sum > 0xFFFF {
+        sum = (sum >> 16) + (sum & 0xFFFF);
+    }
+    sum as u16
+}
+
+/// Whether an IPv4 header, options included, carries a right checksum. The sum runs over the raw
+/// bytes, as Go's `RXChecksumOffload` does (`^tun.Checksum(buf[:csumStart], 0) != 0`), so every bit
+/// counts, the reserved flag bit included.
+fn ipv4_header_checksum_ok(header: &[u8]) -> bool {
+    rfc1071_sum(header, 0) == 0xFFFF
+}
+
+/// Whether the TCP or UDP segment an IPv4 packet carries has a right checksum over its
+/// pseudo-header and bytes, as Go's `RXChecksumOffload` checks it (`tun.PseudoHeaderChecksum`, then
+/// `tun.Checksum` over the rest of the packet).
+fn ipv4_transport_checksum_ok(ip: &etherparse::Ipv4Slice<'_>) -> bool {
+    let header = ip.header();
+    let segment = ip.payload().payload;
+    let Ok(len) = u16::try_from(segment.len()) else {
+        return false;
+    };
+    let [s0, s1, s2, s3] = header.source();
+    let [d0, d1, d2, d3] = header.destination();
+    let pseudo = [
+        u16::from_be_bytes([s0, s1]),
+        u16::from_be_bytes([s2, s3]),
+        u16::from_be_bytes([d0, d1]),
+        u16::from_be_bytes([d2, d3]),
+        u16::from(header.protocol().0),
+        len,
+    ]
+    .into_iter()
+    .map(u64::from)
+    .sum();
+    rfc1071_sum(segment, pseudo) == 0xFFFF
+}
+
+/// Build the echo reply to an ICMP echo request (IPv4) or ICMPv6 echo request, or `None` when the
+/// packet is not one. The reply goes from the address the request was sent to back to its sender,
+/// and keeps the request's identifier, sequence number and payload. Both checksums are computed.
+///
+/// This is Go's `filterPacketOutboundToWireGuard` echo arm (net/tstun/wrap.go): `IsEchoRequest`
+/// (type echo request, code 0), then `ToResponse` and `packet.Generate`. So, as in Go, the reply
+/// has a fixed IP header with no options, TTL or hop limit 64, and the request's IPv4
+/// identification or IPv6 flow label with every bit flipped. An IPv6 request behind an extension
+/// header other than a Fragment header is not answered, because Go's decoder does not read past
+/// one to find the ICMPv6 header. A fragment is never answered here. Go does answer the first
+/// fragment of an echo request (IPv4, or IPv6 behind a Fragment header): its decoder reads the
+/// ICMP header of a fragment at offset 0, and the reply echoes only that fragment's payload. This
+/// port deliberately does not answer one.
+fn build_echo_reply(sliced: &etherparse::SlicedPacket<'_>) -> Option<Vec<u8>> {
+    use etherparse::{
+        IpHeaders, IpNumber, Ipv4Header, Ipv6FlowLabel, Ipv6Header, NetSlice, PacketBuilder,
+        TransportSlice,
+    };
+
+    let mut out = Vec::new();
+    match (sliced.net.as_ref()?, sliced.transport.as_ref()?) {
+        (NetSlice::Ipv4(ip), TransportSlice::Icmpv4(icmp)) => {
+            let etherparse::Icmpv4Type::EchoRequest(echo) = icmp.icmp_type() else {
+                return None;
+            };
+            let request = ip.header();
+            let mut header = Ipv4Header::new(
+                0,
+                SERVICE_IP_REPLY_TTL,
+                IpNumber::ICMP,
+                request.destination(),
+                request.source(),
+            )
+            .ok()?;
+            header.identification = !request.identification();
+            header.dont_fragment = false;
+            PacketBuilder::ip(IpHeaders::Ipv4(header, Default::default()))
+                .icmpv4_echo_reply(echo.id, echo.seq)
+                .write(&mut out, icmp.payload())
+                .ok()?;
+        }
+        (NetSlice::Ipv6(ip), TransportSlice::Icmpv6(icmp)) if ip.extensions().is_empty() => {
+            let etherparse::Icmpv6Type::EchoRequest(echo) = icmp.icmp_type() else {
+                return None;
+            };
+            let request = ip.header();
+            let header = Ipv6Header {
+                traffic_class: 0,
+                flow_label: Ipv6FlowLabel::try_new(!request.flow_label().value() & 0x000F_FFFF)
+                    .ok()?,
+                payload_length: 0,
+                next_header: IpNumber::IPV6_ICMP,
+                hop_limit: SERVICE_IP_REPLY_TTL,
+                source: request.destination(),
+                destination: request.source(),
+            };
+            PacketBuilder::ip(IpHeaders::Ipv6(header, Default::default()))
+                .icmpv6_echo_reply(echo.id, echo.seq)
+                .write(&mut out, icmp.payload())
+                .ok()?;
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
 /// Build the TCP RST answering an inbound segment to an unserved quad-100 port, addressed back to
 /// `dst_ip` (the segment's source). Returns the IP packet bytes ready to write into the TUN, or
 /// `None` when no RST may be sent.
@@ -730,7 +882,11 @@ fn build_tcp_reset(dst_ip: Ipv4Addr, tcp: &etherparse::TcpSlice<'_>) -> Option<V
 /// original query's source `dst` (the host stub resolver), recomputing IPv4 + UDP checksums.
 /// Pure: the src/dst are swapped relative to the query (we answer FROM the service IP TO the
 /// querier). The returned bytes are an IP packet ready to write into the TUN.
-fn build_dns_response(dst: SocketAddrV4, dns_response: &[u8]) -> Vec<u8> {
+///
+/// `None` when `dns_response` does not fit: an IPv4 packet with a 20-byte header has room for at
+/// most 65,507 bytes of UDP payload, and a DNS message can be up to 65,535 bytes long (a DoH body,
+/// or an answer fetched over TCP). [`dns_reply_packet`] turns that case into a truncated reply.
+fn build_dns_response(dst: SocketAddrV4, dns_response: &[u8]) -> Option<Vec<u8>> {
     let builder = etherparse::PacketBuilder::ipv4(
         MAGIC_DNS_IP.octets(),
         dst.ip().octets(),
@@ -739,12 +895,33 @@ fn build_dns_response(dst: SocketAddrV4, dns_response: &[u8]) -> Vec<u8> {
     .udp(MAGIC_DNS_PORT, dst.port());
 
     let mut out = Vec::with_capacity(builder.size(dns_response.len()));
-    // Writing into a `Vec<u8>` is infallible; `PacketBuilder::write` only errors on I/O write
-    // failures, which a `Vec` never produces.
-    builder
-        .write(&mut out, dns_response)
-        .expect("writing an IPv4+UDP packet into a Vec is infallible");
-    out
+    // Writing into a `Vec<u8>` cannot fail on I/O, so the only error left is a payload too large
+    // for the IPv4 and UDP length fields.
+    builder.write(&mut out, dns_response).ok()?;
+    Some(out)
+}
+
+/// The packet answering a UDP query to `100.100.100.100:53` from `dst` with `dns_response`.
+///
+/// A response that fits goes out as it is. One too large for an IPv4 UDP packet is replaced by a
+/// short response with the `TC` bit set ([`truncated_response`]): the header and question of
+/// `dns_response` and no records, so the stub resolver retries over TCP, where
+/// [`spawn_dns_tcp_service`] serves the full answer. Setting `TC` on the full response would leave
+/// it as large as before. `None` only when not even the short response can be built, which a
+/// DNS message never causes.
+///
+/// The TCP retry works only for a query of at most 4,096 bytes: the TCP service closes the
+/// connection on a longer one, as Go's `maxReqSizeTCP` does, while UDP takes queries up to a full
+/// packet in both. A query that large is a question padded with EDNS options, not one a stub
+/// resolver sends.
+fn dns_reply_packet(dst: SocketAddrV4, dns_response: &[u8]) -> Option<Vec<u8>> {
+    build_dns_response(dst, dns_response).or_else(|| {
+        tracing::debug!(
+            len = dns_response.len(),
+            "magic dns reply does not fit an ipv4 udp packet; sending a truncated reply"
+        );
+        build_dns_response(dst, &truncated_response(dns_response))
+    })
 }
 
 /// Build a fresh [`DnsView`] from the latest control `StateUpdate` and (optional) peer database,
@@ -834,6 +1011,9 @@ enum Intercept {
         /// The RST reply packet, if one is owed.
         reset: Option<Vec<u8>>,
     },
+    /// An ICMP or ICMPv6 echo request to either service IP. The pump writes the reply this carries
+    /// back into the TUN. Never forwarded to the overlay.
+    EchoReply(Vec<u8>),
     /// A segment of a DNS-over-TCP connection to `100.100.100.100:53`. The pump injects the packet
     /// into the service netstack, which terminates the connection and answers through
     /// [`dns_over_tcp`](crate::dns_over_tcp); the reply segments come back out of that netstack and
@@ -904,6 +1084,7 @@ fn plan_intercept(view: &DnsView, pkt: &[u8]) -> Intercept {
         ServiceIpPacket::Foreign => return Intercept::NotIntercepted,
         // Addressed to the service IP but not DNS: absorbed without ever consulting the responder.
         ServiceIpPacket::Absorbed { reset } => return Intercept::Absorbed { reset },
+        ServiceIpPacket::EchoReply(reply) => return Intercept::EchoReply(reply),
         // DNS over TCP: the connection is terminated by the service netstack, which owns the TCP
         // state machine; the responder is consulted per framed query from there, not here.
         ServiceIpPacket::DnsStream => return Intercept::DnsStream,
@@ -955,12 +1136,9 @@ fn plan_intercept(view: &DnsView, pkt: &[u8]) -> Intercept {
 /// IPv4+UDP packet goes straight back to the querier via `device` — no host loopback socket and no
 /// overlay egress for the DNS itself (anti-leak).
 async fn send_dns_reply(device: &Arc<AsyncTunTransport>, src: SocketAddrV4, response: &[u8]) {
-    send_local_reply(
-        device,
-        build_dns_response(src, response),
-        "magic dns tun reply",
-    )
-    .await;
+    if let Some(pkt) = dns_reply_packet(src, response) {
+        send_local_reply(device, pkt, "magic dns tun reply").await;
+    }
 }
 
 /// Write one locally-synthesized IP packet — a MagicDNS reply, or the RST answering an unserved
@@ -992,6 +1170,8 @@ async fn send_local_reply(device: &Arc<AsyncTunTransport>, pkt: Vec<u8>, what: &
 ///   - [`Intercept::Absorbed`] — a quad-100 packet that is not a DNS query, or any packet to the
 ///     IPv6 service IP: consumed whatever its port or protocol, never forwarded; a TCP segment to
 ///     quad-100 gets a RST written back.
+///   - [`Intercept::EchoReply`] — an ICMP or ICMPv6 echo request to either service IP: the echo
+///     reply is written straight back into the TUN, never forwarded.
 ///   - [`Intercept::DnsStream`] — a quad-100 TCP/53 segment: injected into the service netstack
 ///     (`dns_tcp_tx`), which terminates the connection and answers it over DNS-over-TCP.
 ///   - [`Intercept::Dropped`] — a malformed quad-100 query: consumed, never forwarded.
@@ -1062,6 +1242,11 @@ async fn up_pump(
                             if let Some(reset) = reset {
                                 send_local_reply(&dev_up, reset, "service ip tcp reset").await;
                             }
+                        }
+                        // An echo request to a service IP: answer it inline, as Go's TUN
+                        // wrapper does.
+                        Intercept::EchoReply(reply) => {
+                            send_local_reply(&dev_up, reply, "service ip echo reply").await;
                         }
                         // DNS over TCP: hand the segment to the service netstack, which owns the
                         // TCP state machine for `100.100.100.100:53`. Its replies come back out of
@@ -1139,12 +1324,9 @@ async fn run_forward(
                 .await
         }
     };
-    send_local_reply(
-        &device,
-        build_dns_response(src, &response),
-        "magic dns tun forwarded reply",
-    )
-    .await;
+    if let Some(pkt) = dns_reply_packet(src, &response) {
+        send_local_reply(&device, pkt, "magic dns tun forwarded reply").await;
+    }
 }
 
 /// Per-direction TCP buffer for the service netstack's sockets.
@@ -2876,7 +3058,7 @@ mod tests {
 
         // Build a response carrying a (different) payload and confirm src/dst swap + payload.
         let resp_payload = b"a-dns-answer";
-        let reply_pkt = build_dns_response(client, resp_payload);
+        let reply_pkt = build_dns_response(client, resp_payload).expect("a small reply fits");
         let sliced = etherparse::SlicedPacket::from_ip(&reply_pkt).expect("reply parses");
         match sliced.net {
             Some(etherparse::NetSlice::Ipv4(ip)) => {
@@ -2986,9 +3168,18 @@ mod tests {
             assert!(reset.is_some(), "{what} must be answered with a RST");
         }
 
+        // An ICMP echo request is answered (`service_ips_answer_icmp_echo`); any other ICMP message
+        // is dropped like any other protocol.
+        let icmp_echo_reply = {
+            let b = etherparse::PacketBuilder::ipv4(client.ip().octets(), QUAD_100, 64)
+                .icmpv4_echo_reply(1, 1);
+            let mut out = Vec::new();
+            b.write(&mut out, b"pong").unwrap();
+            out
+        };
         for (pkt, what) in [
             (udp_packet(client, QUAD_100, 443), "UDP to a non-53 port"),
-            (icmp_packet(client, QUAD_100), "an ICMP echo request"),
+            (icmp_echo_reply, "an ICMP echo reply"),
         ] {
             let ServiceIpPacket::Absorbed { reset } = classify_service_ip(&pkt) else {
                 panic!("{what} to quad-100 must be absorbed, never forwarded to the overlay");
@@ -3095,9 +3286,35 @@ mod tests {
             .await
             .expect("client netstack takes its address");
 
+        // The service-to-client pump stands in for the TUN and the host behind it. The production
+        // downlink writes the service stack's packets into the TUN unchanged, so their IPv4 header
+        // and TCP checksums must be right. The stack fills both in itself: its smoltcp interface
+        // takes its checksum capabilities when it is built (`NoopCapDev`, smoltcp's defaults), not
+        // from the pipe. The pump checks every packet with an independent checksum reader and drops
+        // a bad one, so a bad SYN-ACK or a bad answer segment never reaches the client and the
+        // exchange below would stall. The pump therefore also signals `bad_checksum`, and the
+        // exchange races that signal, so the test fails at once naming the checksum, not on a
+        // timeout.
+        let replies_checked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let replies_bad = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bad_checksum = Arc::new(tokio::sync::Notify::new());
+        let (checked, bad, bad_seen) = (
+            replies_checked.clone(),
+            replies_bad.clone(),
+            bad_checksum.clone(),
+        );
         let client_out = client_pipe.tx.clone();
         joinset.spawn(async move {
-            while let Some(pkt) = service_rx.recv_async().await {
+            while let Some(buf) = service_rx.recv_async().await {
+                let pkt = buf.to_vec();
+                checked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if !ipv4_tcp_checksums_ok(&pkt) {
+                    bad.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    // `notify_one` keeps a permit when nobody waits yet, so a bad packet sent
+                    // before the race below starts is still reported.
+                    bad_seen.notify_one();
+                    continue;
+                }
                 client_out.send_async(&pkt).await;
             }
         });
@@ -3107,33 +3324,44 @@ mod tests {
             }
         });
 
-        let mut stream = client_channel
-            .tcp_connect(
-                SocketAddr::V4(CLIENT),
-                SocketAddr::V4(SocketAddrV4::new(MAGIC_DNS_IP, MAGIC_DNS_PORT)),
-            )
-            .await
-            .expect("the service netstack completes the handshake instead of resetting it");
-
-        // RFC 1035 §4.2.2 framing: two-byte big-endian length, then the message.
         let query = build_query(0x7777, &["peer", "user", "ts", "net"]);
-        let len = u16::try_from(query.len()).expect("a query fits a length prefix");
-        stream
-            .write_all(&len.to_be_bytes())
-            .await
-            .expect("write the length prefix");
-        stream.write_all(&query).await.expect("write the query");
+        let exchange = async {
+            let mut stream = client_channel
+                .tcp_connect(
+                    SocketAddr::V4(CLIENT),
+                    SocketAddr::V4(SocketAddrV4::new(MAGIC_DNS_IP, MAGIC_DNS_PORT)),
+                )
+                .await
+                .expect("the service netstack completes the handshake instead of resetting it");
 
-        let mut len_buf = [0u8; 2];
-        stream
-            .read_exact(&mut len_buf)
-            .await
-            .expect("the answer carries its own length prefix");
-        let mut answer = vec![0u8; usize::from(u16::from_be_bytes(len_buf))];
-        stream
-            .read_exact(&mut answer)
-            .await
-            .expect("read the answer");
+            // RFC 1035 §4.2.2 framing: two-byte big-endian length, then the message.
+            let len = u16::try_from(query.len()).expect("a query fits a length prefix");
+            stream
+                .write_all(&len.to_be_bytes())
+                .await
+                .expect("write the length prefix");
+            stream.write_all(&query).await.expect("write the query");
+
+            let mut len_buf = [0u8; 2];
+            stream
+                .read_exact(&mut len_buf)
+                .await
+                .expect("the answer carries its own length prefix");
+            let mut answer = vec![0u8; usize::from(u16::from_be_bytes(len_buf))];
+            stream
+                .read_exact(&mut answer)
+                .await
+                .expect("read the answer");
+            answer
+        };
+        let answer = tokio::select! {
+            () = bad_checksum.notified() => panic!(
+                "the service netstack sent the host a packet with a bad IPv4 or TCP checksum"
+            ),
+            answer = tokio::time::timeout(std::time::Duration::from_secs(10), exchange) => {
+                answer.expect("the handshake and the DNS exchange complete within 10 s")
+            }
+        };
 
         assert_eq!(
             answer[0..2],
@@ -3151,6 +3379,200 @@ mod tests {
             &[100, 64, 0, 9],
             "and it is the peer's tailnet address"
         );
+        assert!(
+            replies_checked.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+            "the SYN-ACK and the answer both came back through the checked pump"
+        );
+        assert_eq!(
+            replies_bad.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "every packet the service netstack sends to the host has valid IPv4 and TCP checksums"
+        );
+    }
+
+    /// The RFC 1071 sum of `bytes`, folded to 16 bits. Over a field range that carries its own
+    /// checksum it is `0xFFFF` exactly when the checksum is right. Written here independently of
+    /// the production code's `rfc1071_sum`.
+    fn ones_complement_sum(bytes: &[u8]) -> u16 {
+        let mut sum: u32 = bytes
+            .chunks(2)
+            .map(|w| u32::from(u16::from_be_bytes([w[0], *w.get(1).unwrap_or(&0)])))
+            .sum();
+        while sum > 0xFFFF {
+            sum = (sum >> 16) + (sum & 0xFFFF);
+        }
+        sum as u16
+    }
+
+    /// Whether an IPv4 packet's header checksum, and its TCP checksum when it carries TCP, are
+    /// right, as the host's IP stack checks them.
+    fn ipv4_tcp_checksums_ok(pkt: &[u8]) -> bool {
+        let header_len = usize::from(pkt[0] & 0x0F) * 4;
+        let total_len = usize::from(u16::from_be_bytes([pkt[2], pkt[3]]));
+        if ones_complement_sum(&pkt[..header_len]) != 0xFFFF {
+            return false;
+        }
+        if pkt[9] != 6 {
+            return true;
+        }
+        let segment = &pkt[header_len..total_len];
+        let mut pseudo = Vec::with_capacity(12 + segment.len());
+        pseudo.extend_from_slice(&pkt[12..20]);
+        pseudo.extend_from_slice(&[0, 6]);
+        pseudo.extend_from_slice(&u16::try_from(segment.len()).unwrap().to_be_bytes());
+        pseudo.extend_from_slice(segment);
+        ones_complement_sum(&pseudo) == 0xFFFF
+    }
+
+    /// A quad-100 packet whose IPv4 header checksum is wrong is absorbed silently: no DNS answer,
+    /// no hand-off to the DNS-over-TCP netstack, no RST, and never the overlay. Go checks the header
+    /// checksum before a packet enters its netstack (`RXChecksumOffload`,
+    /// wgengine/netstack/gro/gro.go) and drops the packet when it fails. The same packets with the
+    /// checksum intact are served as before.
+    #[tokio::test]
+    async fn quad100_bad_ipv4_header_checksum_is_absorbed_unanswered() {
+        use super::{ServiceIpPacket, classify_service_ip};
+
+        let view = build_dns_view(&test_env(None), &dns_update(vec![]), None, false);
+        let client: SocketAddrV4 = "100.64.0.7:34567".parse().unwrap();
+        let query =
+            quad100_query_packet(client, &build_query(0x600b, &["nope", "user", "ts", "net"]));
+        let syn53 = syn_packet(client, MAGIC_DNS_IP.octets(), 53, 7);
+        let syn853 = syn_packet(client, MAGIC_DNS_IP.octets(), 853, 7);
+        assert!(matches!(
+            plan_intercept(&view, &query),
+            Intercept::Reply { .. }
+        ));
+        assert!(matches!(
+            plan_intercept(&view, &syn53),
+            Intercept::DnsStream
+        ));
+        assert!(matches!(
+            plan_intercept(&view, &syn853),
+            Intercept::Absorbed { reset: Some(_) }
+        ));
+
+        for (mut pkt, what) in [
+            (query, "a UDP/53 query"),
+            (syn53, "a TCP/53 SYN"),
+            (syn853, "a TCP/853 SYN"),
+        ] {
+            assert_eq!(
+                ones_complement_sum(&pkt[..20]),
+                0xFFFF,
+                "{what}: fixture is valid"
+            );
+            pkt[10] ^= 0x01;
+            assert!(
+                matches!(
+                    classify_service_ip(&pkt),
+                    ServiceIpPacket::Absorbed { reset: None }
+                ),
+                "{what} with a bad header checksum is absorbed silently"
+            );
+            assert!(matches!(
+                plan_intercept(&view, &pkt),
+                Intercept::Absorbed { reset: None }
+            ));
+        }
+    }
+
+    /// The IPv4 header checksum is checked over the raw header bytes, as Go's `RXChecksumOffload`
+    /// sums them. So a header that is valid on the wire is served even when it sets the reserved
+    /// flag bit, which etherparse's header model drops, or carries `0xFFFF` where a sender would
+    /// usually write `0x0000` (both are zero under RFC 1071).
+    #[tokio::test]
+    async fn quad100_header_checksum_is_summed_over_the_raw_header() {
+        let view = build_dns_view(&test_env(None), &dns_update(vec![]), None, false);
+        let client: SocketAddrV4 = "100.64.0.7:34567".parse().unwrap();
+        let query =
+            quad100_query_packet(client, &build_query(0x600c, &["nope", "user", "ts", "net"]));
+
+        // The reserved flag bit set, and the checksum recomputed over the real bytes.
+        let mut reserved = query.clone();
+        reserved[6] |= 0x80;
+        reserved[10..12].copy_from_slice(&[0, 0]);
+        let checksum = !ones_complement_sum(&reserved[..20]);
+        reserved[10..12].copy_from_slice(&checksum.to_be_bytes());
+        assert_eq!(ones_complement_sum(&reserved[..20]), 0xFFFF);
+
+        // An identification that makes the other header words sum to 0xFFFF, so the checksum is
+        // zero, sent as 0xFFFF.
+        let mut negative_zero = query.clone();
+        negative_zero[10..12].copy_from_slice(&[0, 0]);
+        let id = (0..=u16::MAX)
+            .find(|id| {
+                negative_zero[4..6].copy_from_slice(&id.to_be_bytes());
+                ones_complement_sum(&negative_zero[..20]) == 0xFFFF
+            })
+            .expect("some identification sums to 0xFFFF");
+        negative_zero[4..6].copy_from_slice(&id.to_be_bytes());
+        negative_zero[10..12].copy_from_slice(&[0xFF, 0xFF]);
+        assert_eq!(ones_complement_sum(&negative_zero[..20]), 0xFFFF);
+
+        for (pkt, what) in [
+            (reserved, "the reserved flag bit"),
+            (negative_zero, "a checksum of 0xFFFF"),
+        ] {
+            assert!(
+                matches!(plan_intercept(&view, &pkt), Intercept::Reply { .. }),
+                "a query whose header is valid on the wire with {what} is answered"
+            );
+        }
+    }
+
+    /// A quad-100 TCP or UDP packet whose transport checksum is wrong is absorbed silently: no DNS
+    /// answer, no hand-off to the DNS-over-TCP netstack, and no RST. Go's `RXChecksumOffload` checks
+    /// the TCP and UDP checksums of every packet that is not a fragment before netstack sees it, and
+    /// drops the packet when one fails. A UDP checksum of zero fails it the same way.
+    #[tokio::test]
+    async fn quad100_bad_transport_checksum_is_absorbed_unanswered() {
+        use super::{ServiceIpPacket, classify_service_ip};
+
+        let view = build_dns_view(&test_env(None), &dns_update(vec![]), None, false);
+        let client: SocketAddrV4 = "100.64.0.7:34567".parse().unwrap();
+        let query =
+            quad100_query_packet(client, &build_query(0x600d, &["nope", "user", "ts", "net"]));
+        let syn53 = syn_packet(client, MAGIC_DNS_IP.octets(), 53, 7);
+        let syn853 = syn_packet(client, MAGIC_DNS_IP.octets(), 853, 7);
+        assert!(matches!(
+            plan_intercept(&view, &query),
+            Intercept::Reply { .. }
+        ));
+
+        // UDP checksum at bytes 26..28, TCP checksum at bytes 36..38 (20-byte IPv4 header).
+        let mut bad_udp = query.clone();
+        bad_udp[26] ^= 0x01;
+        let mut zero_udp = query;
+        zero_udp[26..28].copy_from_slice(&[0, 0]);
+        let mut bad_syn53 = syn53;
+        bad_syn53[36] ^= 0x01;
+        let mut bad_syn853 = syn853;
+        bad_syn853[36] ^= 0x01;
+
+        for (pkt, what) in [
+            (bad_udp, "a UDP/53 query with a bad UDP checksum"),
+            (zero_udp, "a UDP/53 query with a UDP checksum of zero"),
+            (bad_syn53, "a TCP/53 SYN with a bad TCP checksum"),
+            (bad_syn853, "a TCP/853 SYN with a bad TCP checksum"),
+        ] {
+            assert_eq!(
+                ones_complement_sum(&pkt[..20]),
+                0xFFFF,
+                "{what}: the IPv4 header checksum is valid"
+            );
+            assert!(
+                matches!(
+                    classify_service_ip(&pkt),
+                    ServiceIpPacket::Absorbed { reset: None }
+                ),
+                "{what} is absorbed silently"
+            );
+            assert!(matches!(
+                plan_intercept(&view, &pkt),
+                Intercept::Absorbed { reset: None }
+            ));
+        }
     }
 
     /// `build_tcp_reset` answers an unserved quad-100 TCP port per the reset generation in RFC 9293
@@ -3566,10 +3988,10 @@ mod tests {
 
     /// Anti-leak, the whole point of the absorb. A selected exit node puts `0.0.0.0/0` into the
     /// overlay's outbound table as `RouteAction::Wireguard(peer)`, and `0.0.0.0/0` matches
-    /// `100.100.100.100` — so ANY quad-100 packet the pump forwards is encrypted and sent to that
-    /// peer. This test proves both halves against the real router: routed unfiltered, the node's own
-    /// service-IP probes land on the exit peer; routed through what the pump actually forwards
-    /// (`Intercept::NotIntercepted` only), nothing does.
+    /// `100.100.100.100`. Two layers keep quad-100 off that peer, and this test proves both against
+    /// the real router: the pump forwards none of the node's own service-IP probes
+    /// (`Intercept::NotIntercepted` only), and the router drops a service-IP packet that reaches it
+    /// anyway, before the default route can match.
     #[tokio::test]
     async fn exit_node_default_route_never_sees_service_ip_traffic() {
         use ts_bart::{RoutingTable, Table};
@@ -3595,12 +4017,19 @@ mod tests {
             icmp_packet(client, QUAD_100),
         ];
 
-        // The premise: with the exit node's `/0` installed, these DO route to the peer.
-        let leaked = router.route(probes.iter().cloned().map(PacketMut::from));
+        // The router's own guard: handed these directly, it drops every one before the exit
+        // node's `/0` can match, while ordinary traffic still takes that route.
+        let routed = router.route(
+            probes
+                .iter()
+                .cloned()
+                .chain([syn_packet(client, [192, 0, 2, 10], 443, 7)])
+                .map(PacketMut::from),
+        );
         assert_eq!(
-            leaked.to_wireguard.get(&exit).map(Vec::len),
-            Some(probes.len()),
-            "0.0.0.0/0 matches 100.100.100.100 — every probe would be encrypted to the exit peer"
+            routed.to_wireguard.get(&exit).map(Vec::len),
+            Some(1),
+            "only the packet to 192.0.2.10 reaches the exit peer; no quad-100 probe does"
         );
 
         // The fix: none of them survive the pump's classification, so the router never sees them.
@@ -3971,5 +4400,206 @@ mod tests {
             plan_intercept(&view, &zero),
             Intercept::Absorbed { reset: None }
         ));
+    }
+
+    /// An ICMP echo request to `100.100.100.100`, or an ICMPv6 echo request to
+    /// `fd7a:115c:a1e0::53`, is answered in the pump with an echo reply and never forwarded, as
+    /// Go's TUN wrapper answers both (`filterPacketOutboundToWireGuard`, net/tstun/wrap.go). The
+    /// reply goes from the service IP back to the sender, keeps the identifier, sequence number and
+    /// payload, carries valid checksums, and flips the request's IPv4 identification or IPv6 flow
+    /// label as Go's `ToResponse` does. A request with a nonzero code is not an echo request in Go
+    /// (`IsEchoRequest`) and is absorbed silently. A request with a bad IPv4 header checksum is
+    /// still answered, because Go answers before netstack's checksum check.
+    #[tokio::test]
+    async fn service_ips_answer_icmp_echo() {
+        use etherparse::{Icmpv4Type, Icmpv6Type, NetSlice, SlicedPacket, TransportSlice};
+
+        let view = build_dns_view(&test_env(None), &dns_update(vec![]), None, false);
+        let payload = b"abcdefghijklmnopqrstuvwxyz0123456789";
+        let v4_client = [100, 64, 0, 7];
+        let v6_client: Ipv6Addr = "fd7a:115c:a1e0::1".parse().unwrap();
+
+        // IPv4: identification 0x1234, ID 0xbeef, sequence 7.
+        let mut req4 = Vec::new();
+        let mut ip4 = etherparse::Ipv4Header::new(
+            0,
+            64,
+            etherparse::IpNumber::ICMP,
+            v4_client,
+            MAGIC_DNS_IP.octets(),
+        )
+        .unwrap();
+        ip4.identification = 0x1234;
+        etherparse::PacketBuilder::ip(etherparse::IpHeaders::Ipv4(ip4, Default::default()))
+            .icmpv4_echo_request(0xbeef, 7)
+            .write(&mut req4, payload)
+            .unwrap();
+        let Intercept::EchoReply(reply4) = plan_intercept(&view, &req4) else {
+            panic!("an echo request to quad-100 is answered");
+        };
+        let sliced = SlicedPacket::from_ip(&reply4).expect("the reply parses");
+        let (Some(NetSlice::Ipv4(ip)), Some(TransportSlice::Icmpv4(icmp))) =
+            (&sliced.net, &sliced.transport)
+        else {
+            panic!("the reply is ICMP over IPv4");
+        };
+        assert_eq!(ip.header().source(), MAGIC_DNS_IP.octets());
+        assert_eq!(ip.header().destination(), v4_client);
+        assert_eq!(ip.header().identification(), !0x1234);
+        assert_eq!(ip.header().ttl(), 64);
+        assert_eq!(
+            ones_complement_sum(&reply4[..20]),
+            0xFFFF,
+            "IPv4 header checksum"
+        );
+        assert_eq!(
+            ones_complement_sum(&reply4[20..]),
+            0xFFFF,
+            "ICMP checksum over the whole message"
+        );
+        match icmp.icmp_type() {
+            Icmpv4Type::EchoReply(echo) => {
+                assert_eq!((echo.id, echo.seq), (0xbeef, 7));
+            }
+            other => panic!("expected an echo reply, got {other:?}"),
+        }
+        assert_eq!(icmp.payload(), payload);
+
+        // Go answers in its TUN wrapper, before netstack, and checks no checksum on the way. So a
+        // request whose IPv4 header checksum is wrong is still answered.
+        let mut bad_header = req4.clone();
+        bad_header[10] ^= 0x01;
+        assert_ne!(ones_complement_sum(&bad_header[..20]), 0xFFFF);
+        assert!(
+            matches!(plan_intercept(&view, &bad_header), Intercept::EchoReply(_)),
+            "an echo request with a bad IPv4 header checksum is answered, as in Go"
+        );
+
+        // IPv6: flow label 0x12345, ID 0xcafe, sequence 9.
+        let mut req6 = Vec::new();
+        let ip6 = etherparse::Ipv6Header {
+            traffic_class: 0,
+            flow_label: etherparse::Ipv6FlowLabel::try_new(0x12345).unwrap(),
+            payload_length: 0,
+            next_header: etherparse::IpNumber::IPV6_ICMP,
+            hop_limit: 64,
+            source: v6_client.octets(),
+            destination: MAGIC_DNS_IP_V6.octets(),
+        };
+        etherparse::PacketBuilder::ip(etherparse::IpHeaders::Ipv6(ip6, Default::default()))
+            .icmpv6_echo_request(0xcafe, 9)
+            .write(&mut req6, payload)
+            .unwrap();
+        for enable_ipv6 in [false, true] {
+            let view = build_dns_view(&test_env(None), &dns_update(vec![]), None, enable_ipv6);
+            let Intercept::EchoReply(reply6) = plan_intercept(&view, &req6) else {
+                panic!("an echo request to fd7a:115c:a1e0::53 is answered (ipv6 {enable_ipv6})");
+            };
+            let sliced = SlicedPacket::from_ip(&reply6).expect("the reply parses");
+            let (Some(NetSlice::Ipv6(ip)), Some(TransportSlice::Icmpv6(icmp))) =
+                (&sliced.net, &sliced.transport)
+            else {
+                panic!("the reply is ICMPv6 over IPv6");
+            };
+            assert_eq!(ip.header().source(), MAGIC_DNS_IP_V6.octets());
+            assert_eq!(ip.header().destination(), v6_client.octets());
+            assert_eq!(ip.header().flow_label().value(), !0x12345 & 0x000F_FFFF);
+            assert_eq!(ip.header().hop_limit(), 64);
+            assert!(
+                icmp.is_checksum_valid(ip.header().source(), ip.header().destination()),
+                "ICMPv6 checksum"
+            );
+            match icmp.icmp_type() {
+                Icmpv6Type::EchoReply(echo) => {
+                    assert_eq!((echo.id, echo.seq), (0xcafe, 9));
+                }
+                other => panic!("expected an echo reply, got {other:?}"),
+            }
+            assert_eq!(icmp.payload(), payload);
+        }
+
+        // A nonzero code is not an echo request. The ICMP checksum covers the code, so this
+        // request carries a stale one; Go does not check it on this path, and neither do we.
+        for (mut req, code_at, what) in [(req4, 21, "IPv4"), (req6, 41, "IPv6")] {
+            req[code_at] = 1;
+            assert!(
+                matches!(
+                    plan_intercept(&view, &req),
+                    Intercept::Absorbed { reset: None }
+                ),
+                "{what}: an echo request with code 1 is absorbed silently"
+            );
+        }
+
+        // An echo request to any other address is not the pump's business.
+        let elsewhere = {
+            let b = etherparse::PacketBuilder::ipv4(v4_client, [192, 0, 2, 10], 64)
+                .icmpv4_echo_request(1, 1);
+            let mut out = Vec::new();
+            b.write(&mut out, payload).unwrap();
+            out
+        };
+        assert!(matches!(
+            plan_intercept(&view, &elsewhere),
+            Intercept::NotIntercepted
+        ));
+    }
+
+    /// A DNS response too large for an IPv4 UDP packet (more than 65,507 bytes) is answered with a
+    /// short response instead: the same ID and question, `TC` set and no records, in a valid
+    /// IPv4+UDP packet, so the stub resolver retries over TCP. Setting `TC` alone would leave the
+    /// response as large as before, and building the packet used to panic. A response at the
+    /// limit still goes out whole.
+    #[test]
+    fn a_dns_reply_too_large_for_udp_is_sent_truncated() {
+        let client: SocketAddrV4 = "100.64.0.7:34567".parse().unwrap();
+        let query = build_query(0x5151, &["big", "example", "com"]);
+        let question = &query[12..];
+        // A response with this question and one answer record, padded to `len` bytes.
+        let response_of_len = |len: usize| {
+            let mut resp = query.clone();
+            resp[2] |= 0x80; // QR
+            resp[6..8].copy_from_slice(&1u16.to_be_bytes()); // ANCOUNT
+            resp.resize(len, 0xAB);
+            resp
+        };
+        let udp_payload = |pkt: &[u8]| {
+            let sliced = etherparse::SlicedPacket::from_ip(pkt).expect("the reply parses");
+            let Some(etherparse::TransportSlice::Udp(udp)) = sliced.transport else {
+                panic!("the reply is UDP");
+            };
+            assert_eq!(udp.source_port(), MAGIC_DNS_PORT);
+            assert_eq!(udp.destination_port(), client.port());
+            udp.payload().to_vec()
+        };
+
+        let fits = response_of_len(65_507);
+        let pkt = super::dns_reply_packet(client, &fits).expect("a reply at the limit fits");
+        assert_eq!(udp_payload(&pkt), fits, "a reply that fits goes out whole");
+
+        let too_big = response_of_len(65_508);
+        let pkt = super::dns_reply_packet(client, &too_big)
+            .expect("a reply too large for UDP still gets an answer");
+        assert!(
+            ipv4_tcp_checksums_ok(&pkt),
+            "the IPv4 header checksum is valid"
+        );
+        let short = udp_payload(&pkt);
+        assert_eq!(short[0..2], query[0..2], "same transaction id");
+        assert_ne!(short[2] & 0x80, 0, "QR: still a response");
+        assert_ne!(short[2] & 0x02, 0, "TC: the client should retry over TCP");
+        assert_eq!(short[3], too_big[3], "the response's RA and RCODE are kept");
+        assert_eq!(&short[4..6], &[0, 1], "one question");
+        assert_eq!(
+            &short[6..12],
+            &[0; 6],
+            "no answer, authority or additional records"
+        );
+        assert_eq!(&short[12..], question, "the question is echoed");
+
+        // The largest DNS message there is fits too, as a truncated reply.
+        let max = response_of_len(usize::from(u16::MAX));
+        let pkt = super::dns_reply_packet(client, &max).expect("a 65,535-byte reply");
+        assert_eq!(udp_payload(&pkt).len(), 12 + question.len());
     }
 }
