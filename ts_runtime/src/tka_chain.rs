@@ -204,10 +204,16 @@ impl ProfileLease {
     /// Replace the chain with `blob`, synchronously: a private staging file this call creates (a
     /// name already taken, a stale stage left by a crash, is skipped, never removed), renamed onto
     /// `tka-chain`, and removed again if anything after its creation fails, so the chain on disk is
-    /// the old one or the new one. Runs with the lease held by its caller.
+    /// the old one or the new one. An error means the old one. Runs with the lease held by its
+    /// caller.
     fn write_chain(&self, blob: &[u8]) -> std::io::Result<()> {
         use std::io::Write as _;
         static STAGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+        // Opened before anything changes: a directory this process cannot open fails the write
+        // with the old chain in place, not after the rename.
+        #[cfg(unix)]
+        let dir = File::open(&self.dir)?;
 
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
@@ -243,21 +249,42 @@ impl ProfileLease {
         // The rename is durable only once the directory entry is: without this a power cut can
         // bring back the older chain, an authority this node has already moved past.
         #[cfg(unix)]
-        File::open(&self.dir)?.sync_all()?;
+        sync_dir(&dir, &self.dir);
         Ok(())
     }
 
     /// Remove the chain, synchronously (Go `tkaApplyDisablementLocked`'s `storage.RemoveAll`): a
-    /// chain already gone counts as removed. Runs with the lease held by its caller.
+    /// chain already gone counts as removed, and its removal is synced again, as an earlier one
+    /// may not have been. An error means the chain is still there. Runs with the lease held by its
+    /// caller.
     fn remove_chain(&self) -> std::io::Result<()> {
+        #[cfg(unix)]
+        let dir = File::open(&self.dir)?;
         match std::fs::remove_file(self.dir.join(ts_control::TKA_CHAIN_CACHE_FILE)) {
             Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
         #[cfg(unix)]
-        File::open(&self.dir)?.sync_all()?;
+        sync_dir(&dir, &self.dir);
         Ok(())
+    }
+}
+
+/// Sync the directory `dir` opened at `path`, so the entries changed in it survive a power loss. A
+/// failure is logged, not returned: the change has been made, so the chain on disk is the new
+/// one, and a failed write would leave this runtime enforcing a chain other than the one a
+/// restart reads. (Go's filesystem chonk does not sync directories at all: `atomicfile.WriteFile`,
+/// `tka/tailchonk.go:742`.)
+#[cfg(unix)]
+fn sync_dir(dir: &File, path: &Path) {
+    if let Err(e) = dir.sync_all() {
+        tracing::warn!(
+            dir = %path.display(),
+            error = %e,
+            "cannot sync the profile directory; the last tailnet-lock chain change may not \
+             survive a power loss"
+        );
     }
 }
 
@@ -274,8 +301,17 @@ fn lock_failure(dir: &Path, e: std::fs::TryLockError) -> Option<LeaseError> {
 }
 
 /// Create `dir` (and its parents) private to this user, `0700` on Unix, and require that it is a
-/// directory, not a link, and on Unix owned by this user with no group or other permission.
+/// directory, not a link, and on Unix owned by this user with no group or other permission. On
+/// Unix the parent of each directory this call created is synced, so a chain committed below a
+/// new directory survives a power loss with the directory that holds it.
 fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    let created: Vec<&Path> = dir
+        .ancestors()
+        .take_while(|path| {
+            matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        })
+        .collect();
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -288,7 +324,19 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     if !meta.is_dir() {
         return Err(refused(dir, "not a directory"));
     }
-    ensure_private(dir, &meta)
+    ensure_private(dir, &meta)?;
+    #[cfg(unix)]
+    for parent in created.iter().rev().filter_map(|path| path.parent()) {
+        match File::open(parent) {
+            Ok(opened) => sync_dir(&opened, parent),
+            Err(e) => tracing::warn!(
+                dir = %parent.display(),
+                error = %e,
+                "cannot sync the directory that holds the new profile directory"
+            ),
+        }
+    }
+    Ok(())
 }
 
 /// Open the lock entry at `path` for writing, created `0600` if missing and never truncated or
@@ -1184,6 +1232,60 @@ mod tests {
             !entries.iter().any(|name| name.ends_with(".tmp")),
             "no staging file is left: {entries:?}"
         );
+    }
+
+    /// CodeRabbit on #740: a commit's result says what the disk holds. In a profile directory this
+    /// process can write but not open (`0300`), a write or a removal fails before it changes the
+    /// chain, so the owner and a restart agree. Before, the rename or the unlink ran and the
+    /// directory sync then failed, so the owner kept the old chain while the disk held the new
+    /// state. A process that ignores modes (`CAP_DAC_OVERRIDE`) succeeds, and then the disk has
+    /// the new state.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_chain_change_reports_what_the_disk_holds() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let mode = |dir: &Path, mode| {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let dir = scratch_dir("write-only-dir");
+        let (h, h2) = (chain_of(1), chain_of(2));
+        let store = store_at(&dir).await;
+        store.commit(&h).await.expect("the first chain commits");
+        mode(&dir, 0o300);
+        let committed = store.commit(&h2).await.is_ok();
+        mode(&dir, 0o700);
+        let on_disk = stored_head(&dir).await;
+        assert_eq!(
+            on_disk,
+            Some(head(if committed { &h2 } else { &h })),
+            "a write reported {committed} leaves {on_disk:?}"
+        );
+        drop(store);
+
+        let dir2 = scratch_dir("write-only-dir-removal");
+        let mut owner = owner_holding(&dir2, &h).await;
+        let (open, gate) = oneshot::channel();
+        let mut reports = start_kind(
+            &mut owner,
+            SyncKind::Disable,
+            gate,
+            Ok(SyncOutcome::Disabled),
+        );
+        mode(&dir2, 0o300);
+        open.send(()).unwrap();
+        let (result, generation) = reports.recv().await.unwrap();
+        mode(&dir2, 0o700);
+        let removed = owner.accept(result, generation).is_some();
+        let on_disk = stored_head(&dir2).await;
+        assert_eq!(
+            on_disk,
+            (!removed).then(|| head(&h)),
+            "a removal reported {removed} leaves {on_disk:?}"
+        );
+        assert_eq!(held_head(&owner), on_disk, "the owner holds what the disk holds");
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&dir2).ok();
     }
 
     /// A stop that lands after the sync's round trips but before the write is admitted (the
