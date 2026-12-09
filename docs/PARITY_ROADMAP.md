@@ -76,7 +76,7 @@ plane, R for the runtime facade), so a bead or a commit can cite one.
 | C1 | Decodes a wrapped pre-signed auth key (`tskey-…--TL<sig>-<priv>`), strips the suffix and signs the new node key with it (`control/controlclient/direct.go:672`, `:768-772`; `tka/sig.go:442`, `:467`) | Not found: `grep -rn -i 'wrapped\|--TL\|sign_by_credential' ts_control ts_runtime ts_tka ts_keys src` has no hit in the auth path. The whole string is sent as `AuthKey` (`ts_control/src/tokio/register.rs:221`) | blocks-parity | Locked tailnets only. The suffix reaches control as part of the key. No bead. |
 | C2 | On re-register after rotation, re-signs the new node key with the network-lock key and sends it as `NodeKeySignature` (`direct.go:764-767`, `:797`; `tka/sig.go:360`) | Not found: `node_key_signature` is never set in the request builder (`register.rs:176-226`). `ts_tka` only verifies rotation chains (`ts_tka/src/lib.rs:309`) | blocks-parity | Locked tailnets only. After a reauth rotation (`ts_control/src/tokio/client.rs:621-622`) the node stays unsigned until a signer re-signs it. No bead. |
 | C3 | A `NodeKeySignature` in the register response triggers a retry carrying it as `OldNodeKeySignature` (`direct.go:576-582`, `:886-888`) | Not found: `grep -rn '\.node_key_signature' ts_control ts_runtime src`, excluding `ts_control_serde`, is empty. `classify_register_response` reads only `machine_authorized`, `auth_url` and `error` (`register.rs:131-145`) | blocks-parity | Same lock-only scope as C1 and C2. No bead. |
-| C6 | Lock disable fetches the bootstrap, checks `ValidDisablement(secret)` and stays locked when the secret is wrong (`ipn/ipnlocal/tailnet-lock.go:380-405`, `:509-519`) | No disable is accepted: a verified chain stays in force when control reports the lock off, with no bootstrap fetch (`ts_runtime/src/tka_chain.rs`, `TkaAuthority::needs_sync`). `ts_tka` has the KDF (`ts_tka/src/lib.rs:107`) but no check: `grep -n 'fn [a-z_]*disablement' ts_tka/src/lib.rs` finds only `disablement_value` | blocks-parity | Already listed as deferred below. Fail-closed since F2a: a tailnet that really turns the lock off keeps this node enforcing until TKA1 ports the check. |
+| C6 | Lock disable fetches the bootstrap, checks `ValidDisablement(secret)` and stays locked when the secret is wrong (`ipn/ipnlocal/tailnet-lock.go:380-405`, `:509-519`) | Done in F2a: with control reporting the lock off and a verified chain held, the runtime fetches the bootstrap with its head and checks the secret against the chain (`check_disablement` in `ts_runtime/src/tka_sync.rs`, `Authority::valid_disablement` in `ts_tka/src/lib.rs`). A secret that verifies removes the stored chain; a wrong one keeps the lock, and the check is asked again at most once a minute | done | Kept for the record. |
 | C4 | `NodeKeyExpired` in the register response regenerates the key and retries (`direct.go:890-897`) | Not found: the same grep for `node_key_expired` is empty | minor | Rotation happens only from the netmap self-expiry path (`client.rs:621-622`). A register-time expiry falls through to `MachineNotAuthorized(None)` (`register.rs:144`). |
 | C5 | Sends the current lock head in every MapRequest (`TKAHead`, `direct.go:1139`; set from `local.go:1990`) | Not found: `tka_head` appears only in the serde struct (`ts_control_serde/src/netmap.rs:114`) | minor | Control cannot see which lock head the node holds. |
 | C7 | `UnsignedPeerAPIOnly` peers are admitted unsigned under a lock (`tailnet-lock.go:194`) and limited to peerAPI in the filter (`local.go:3495-3504`) | The field is ingested and routes are clamped (`ts_control/src/node.rs:253`, `:1134-1146`). The lock check still drops every unsigned peer (`ts_runtime/src/peer_tracker/mod.rs:389-394`) | minor | Documented. Now a live gap, because the node model carries the field. |
@@ -278,7 +278,7 @@ Some open beads are already closed by the tree. Close them when the tracker is n
 - `tsr-a9x4`'s title says peer relays are absent. The receiving side is there; only the client side that
   allocates a relay is missing (row M18).
 
-Most blocks-parity rows have no bead: C1, C2, C3, C6, M2, M3, N1, N3, N4, R2, R3, R4 and R5. File one
+Most blocks-parity rows have no bead: C1, C2, C3, M2, M3, N1, N3, N4, R2, R3, R4 and R5. File one
 for each before picking them up.
 
 Pull requests #597 to #606 carried real fixes for rows in the tables above: exit-node support, the
@@ -376,7 +376,7 @@ verification is now **active and fail-closed** at the peer-trust chokepoint, mat
 watch channel, only after `VerifiedAumChain::verify`), peers with a missing or unauthorized signature
 are dropped; with no lock synced every peer is admitted, and a disabled lock clears enforcement. The
 cross-peer rotation filter (Go's `rotationTracker`) also drops peers presenting a rotated-away key.
-The remaining TKA parity items are narrower: disablement-secret verification, the `UnsignedPeerAPIOnly`
+The remaining TKA parity items are narrower: the `UnsignedPeerAPIOnly`
 under-enforcement gap, and surfacing a self-locked-out health warning — see the deferred list below
 and issue #7.
 
@@ -432,15 +432,10 @@ Most recent wave:
   lock synced, behavior is unchanged (admit-all); a disabled lock clears enforcement. A whole-netmap
   rotation filter (Go's `rotationTracker`) additionally drops a peer presenting a node key that a
   newer rotation chain has superseded (clone/replay defense). The narrower remaining items
-  (disablement-secret verification, the `UnsignedPeerAPIOnly` under-enforcement gap, self-locked-out
+  (the `UnsignedPeerAPIOnly` under-enforcement gap, self-locked-out
   health warning) are in the deferred list below and [SECURITY.md](../SECURITY.md).
 
 ### Deferred (in-scope eventually, not blocked externally — with reasons)
-- **TKA disablement-secret verification** — the cryptographic proof that a given lock *disable* is
-  authorized is not yet checked, so a disable is currently taken at face value. Control is already
-  trusted for the enable/disable toggle (it cannot forge-admit a peer either way — admission still
-  requires a key in the verified chain), so this is a hardening item, not an open admit-all hole (see
-  [SECURITY.md](../SECURITY.md)).
 - **Self-locked-out health warning** — Go surfaces a health warning when the node's own key is not
   authorized under an active lock. Self is structurally never filtered here (the self node never
   enters the peer db), so there is no lockout risk. The lockout is now logged at warn on every sync
@@ -526,7 +521,7 @@ sense, while keeping the anti-leak/egress posture (see `AGENTS.md`).
   reaches the `peer_tracker` over an internal watch channel (only after `VerifiedAumChain::verify`)
   and drops peers with a missing/unauthorized signature, and a whole-netmap rotation filter (Go's
   `rotationTracker`) drops peers presenting a rotated-away key. What remains is narrower:
-  disablement-secret verification, the `UnsignedPeerAPIOnly` carve-out, and a self-locked-out health
+  the `UnsignedPeerAPIOnly` carve-out, and a self-locked-out health
   warning (see the deferred list and "Invariants").
 - **Own/private DERP server** (part of old #20) — `ts_derp` is client + mesh-frame types only (no
   server accept loop). Consuming public relays as fallback already works; running our own mesh is the

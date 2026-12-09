@@ -42,9 +42,8 @@ flowchart LR
 The control plane is trusted today to *enable* Tailnet Lock. Once a verified lock has been synced, the
 client rejects peer node-keys that lack a signature from a key in the cryptographically verified chain —
 so a malicious or compromised control plane **cannot** forge a trusted key to admit an unauthorized
-peer, and it cannot turn a verified lock off either: Go turns the lock off only for a disablement
-secret the chain verifies, that check is not ported yet, so a verified chain stays in force (see
-below).
+peer, and it cannot turn a verified lock off either: as in Go, the lock goes off only for a
+disablement secret the chain verifies (see below).
 
 ## Unaudited cryptography
 
@@ -72,11 +71,20 @@ peer-trust chokepoint (`ts_runtime`'s `peer_tracker`), matching Go's `tkaFilterN
 verified lock `Authority` has been synced from control, the chokepoint fails **closed**: a peer
 presenting a missing or unauthorized `key_signature` is **dropped** at the peer-db upsert path —
 neither is admitted into the peer database. With no lock synced, every peer is admitted (identical to
-Go's `b.tka == nil` early return / pre-TKA behavior). A verified chain is the profile's own store: it is
-re-opened and enforced at start-up, before any cached or live netmap, and it changes only when a sync
-verifies a newer chain and the store commits it. Control reporting the lock disabled, an absent genesis
-or a failed sync leave it in force; only a disablement the chain verifies may clear it, which is not
-ported yet (Go `tailnet-lock.go:400-425`).
+Go's `b.tka == nil` early return / pre-TKA behavior). A verified chain is the profile's own store. With
+a configured profile directory (`netmap_cache_dir`), a stored chain that verifies is re-opened and
+enforced at start-up, before any cached or live netmap. Without one, the chain lives in memory only,
+and a new runtime enforces nothing until a sync verifies a chain again. The chain changes only when a
+sync verifies a newer chain and the store commits it. An absent genesis or a failed sync leaves it in
+force. Control reporting the lock off clears it only for a disablement the chain verifies: the runtime
+fetches control's disablement secret and checks it against the chain's disablement values (Go
+`tailnet-lock.go:384-414`, `ValidDisablement`), and then removes the stored chain. A secret that does
+not verify leaves the chain in force, and the check is asked again at most once a minute.
+
+A stored chain that does not read or verify at start-up is not enforced, and it is not removed.
+Cached peers are withheld until a sync verifies a chain, but live peers are admitted without a
+signature check until then, as with no lock synced. With the lock on, the first netmap starts that
+sync.
 
 Installing a freshly-synced authority also **re-filters the peers already in the peer database**,
 not just the ones a later netmap brings. Go filters the very netmap it synced from
@@ -96,9 +104,8 @@ signature from a key in the cryptographically verified chain; and it cannot down
 to admit-all. Two caveats remain, tracked as deferred work in
 [`docs/PARITY_ROADMAP.md`](docs/PARITY_ROADMAP.md):
 
-- **Disablement-secret verification is deferred.** Without it no disable is accepted, so a node whose
-  tailnet really turned the lock off keeps enforcing its last verified chain (newly added, unsigned
-  peers are not admitted) until the check is ported or its chain file is removed. That is the
+- **A disablement needs control's secret.** A node whose tailnet turned the lock off keeps enforcing
+  its last verified chain until control sends a disablement secret that chain verifies. That is the
   fail-closed direction: a connectivity cost, not a trust gap.
 - **Known under-enforcement gaps versus Go** — both make us *more permissive* or are
   connectivity-only; neither opens a new attack surface, but document them honestly:
