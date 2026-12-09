@@ -94,10 +94,12 @@ use crate::peer_tracker::PeerTracker;
 
 /// Fix `config`'s profile directory for the runtime's lifetime ([`tka_chain::freeze_profile_dir`]),
 /// so the chain store, the cache replay and the cache writer all use the one path the lease was
-/// taken on, whatever the working directory later becomes.
+/// taken on, whatever the working directory later becomes. On an error the configured path stays,
+/// so the start-up warning can name it.
 fn freeze_profile_dir(config: &mut ts_control::Config) -> std::io::Result<()> {
-    if let Some(dir) = config.netmap_cache_dir.take() {
-        config.netmap_cache_dir = Some(tka_chain::freeze_profile_dir(&dir)?);
+    if let Some(dir) = &config.netmap_cache_dir {
+        let frozen = tka_chain::freeze_profile_dir(dir)?;
+        config.netmap_cache_dir = Some(frozen);
     }
     Ok(())
 }
@@ -1976,6 +1978,18 @@ mod tests {
             "a held directory is busy"
         );
         assert!(!dialled, "control was never dialled");
+    }
+
+    /// CodeRabbit on #740: a profile path that cannot be made absolute (here an empty one) stays
+    /// in the config, so the start-up warning names the directory it gave up on.
+    #[test]
+    fn a_path_that_cannot_be_frozen_stays_configured() {
+        let mut config = ts_control::Config {
+            netmap_cache_dir: Some(std::path::PathBuf::new()),
+            ..Default::default()
+        };
+        assert!(super::freeze_profile_dir(&mut config).is_err());
+        assert_eq!(config.netmap_cache_dir, Some(std::path::PathBuf::new()));
     }
 
     /// A profile directory the runtime cannot use (here a file, or a directory other users can
