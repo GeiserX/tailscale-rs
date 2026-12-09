@@ -2249,14 +2249,12 @@ Re-checked against this pin and against this tree; none moved.
   unreachable when it has no IP mapping for a client (`da51072b9`). This tree has no app connector of
   either generation, so nothing would call it; `ts_packet` has no ICMP *generation* surface at all,
   only decode.
-- **`tka`: constant-time comparison of the disablement secret** (`34477cf3e`) — **not applicable
-  today, but it names a constraint on work that is already planned.** Upstream's
-  `State.checkDisablement` moved from `bytes.Equal` to `subtle.ConstantTimeCompare`. There is nothing
-  here to convert: `ts_tka` implements `disablement_value` (the Argon2i KDF, pinned byte-for-byte
-  against Go's golden vectors) but no `checkDisablement`, because disablement-secret *verification*
-  is not implemented — [`docs/PARITY_ROADMAP.md`](docs/PARITY_ROADMAP.md) carries it as a deferred
-  item. Recorded here so that when it is implemented it is implemented constant-time, rather than
-  ported from a pre-`34477cf3e` reading of upstream.
+- **`tka`: constant-time comparison of the disablement secret** (`34477cf3e`) — **ported.**
+  Upstream's `State.checkDisablement` moved from `bytes.Equal` to `subtle.ConstantTimeCompare`.
+  `ts_tka`'s `Authority::valid_disablement` derives the value with `disablement_value` (the Argon2i
+  KDF, pinned byte-for-byte against Go's golden vectors) and compares it with each recorded value
+  without an early exit; the runtime's disablement check calls it (row C6 of
+  [`docs/PARITY_ROADMAP.md`](docs/PARITY_ROADMAP.md)).
 - **`net/dns/resolver`: reach netstack-only upstreams over UDP** (`e1e5325c2`, `8bebdca90`) —
   **already covered, by a stronger rule.** Upstream's `sendUDP` opened a host-stack socket and
   ignored `UseNetstackForIP`, so in userspace-networking mode a split-DNS query aimed at a *tailnet*
