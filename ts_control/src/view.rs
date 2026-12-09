@@ -170,9 +170,9 @@ impl NetmapView {
     /// `tailcfg.go:685-714`). Go computes them as each row arrives, with the self node of that
     /// moment; here they are computed with the current one.
     pub fn display_names(&self, node: &Node) -> DisplayNames {
-        let suffix =
-            magic_dns_suffix_of_node_name(self.self_node().map_or("", |n| n.extra.name.as_str()));
-        let mut name = trim_suffix(&node.extra.name, suffix).to_owned();
+        let self_name = self.self_node().map(full_name);
+        let suffix = magic_dns_suffix_of_node_name(self_name.as_deref().unwrap_or(""));
+        let mut name = trim_suffix(&full_name(node), suffix).to_owned();
         let mut host_if_different = node
             .extra
             .hostinfo
@@ -223,6 +223,17 @@ pub struct DisplayNames {
     pub host_if_different: alloc::string::String,
     /// Go `ComputedNameWithHost`: `name`, or `name (host)`.
     pub name_with_host: alloc::string::String,
+}
+
+/// `node`'s full name (Go `Node.Name`). A node built in code with `NodeExtra::default()` has none
+/// there, but still has the `hostname` and `tailnet` a decoded node takes from that name; a decoded
+/// node without a name has neither.
+fn full_name(node: &Node) -> alloc::borrow::Cow<'_, str> {
+    if node.extra.name.is_empty() && !node.hostname.is_empty() {
+        alloc::borrow::Cow::Owned(node.fqdn(true))
+    } else {
+        alloc::borrow::Cow::Borrowed(node.extra.name.as_str())
+    }
 }
 
 /// Go `netmap.MagicDNSSuffixOfNodeName`.
@@ -410,5 +421,17 @@ mod tests {
         assert_eq!(names(6), s(&key, "", &key));
         let self_names = view.display_names(view.self_node().unwrap());
         assert_eq!(self_names.name, "self");
+
+        // CodeRabbit on #740: a node built in code with `NodeExtra::default()` is named by its
+        // `hostname` and `tailnet`, not by its key.
+        let mut built = view.peer(2).unwrap().clone();
+        built.extra = Default::default();
+        assert_eq!(
+            view.display_names(&built).name_with_host,
+            "peer",
+            "the hostname, not the key"
+        );
+        built.tailnet = Some("elsewhere.ts.net".into());
+        assert_eq!(view.display_names(&built).name, "peer.elsewhere.ts.net");
     }
 }
