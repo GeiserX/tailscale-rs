@@ -14,14 +14,14 @@
 //! no peer owns it, and nothing outside this host may ever see a packet addressed to it. So the UP
 //! pump consumes every quad-100 packet whatever its IP protocol or port ([`classify_service_ip`]) —
 //! UDP/53 goes to the responder, TCP/53 goes to the service netstack that terminates DNS over TCP
-//! ([`spawn_dns_tcp_service`]), any other TCP port is answered with a RST, everything else is
-//! dropped — and none of them reach the overlay. Mirrors Go `wgengine/netstack`'s
+//! ([`spawn_dns_tcp_service`]), any other TCP port is answered with a RST, an ICMP echo request
+//! gets an echo reply, everything else is dropped — and none of them reach the overlay. Mirrors Go `wgengine/netstack`'s
 //! `handleLocalPackets`, which absorbs the service IP unconditionally "so such traffic never reaches
 //! the conntrack / peer-routing layers", plus `acceptTCP`'s split between the `hittingDNS` handler
 //! for port 53 and the `r.Complete(true)` RST for a quad-100 port the node does not serve.
 //!
 //! The IPv6 service IP `fd7a:115c:a1e0::53` is absorbed too, as Go's `handleLocalPackets` absorbs
-//! both, but it is not served: see [`MAGIC_DNS_IP_V6`].
+//! both, but it is not served beyond an ICMPv6 echo reply: see [`MAGIC_DNS_IP_V6`].
 
 use core::num::NonZeroU16;
 use std::{
@@ -66,8 +66,8 @@ const MAGIC_DNS_IP: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 100);
 
 /// The IPv6 MagicDNS service IP, Go `tsaddr.TailscaleServiceIPv6` (`fd7a:115c:a1e0::53`).
 ///
-/// The UP pump absorbs every packet to it and answers none of them: no DNS reply, no TCP stream,
-/// no RST. Nothing in this tree reaches it. The TUN carries an IPv4 prefix only, no IPv6 route is
+/// The UP pump absorbs every packet to it and answers only an ICMPv6 echo request, as Go's TUN
+/// wrapper does: no DNS reply, no TCP stream, no RST. Nothing in this tree routes DNS to it. The TUN carries an IPv4 prefix only, no IPv6 route is
 /// installed into it ([`host_routes_from_node`]), and the host resolver is given `100.100.100.100`
 /// alone ([`host_dns_from_dns_config`]). Go serves this address because it also registers it with
 /// the host (capability version 133); that registration is not ported. The absorb exists so a
@@ -564,6 +564,10 @@ enum ServiceIpPacket<'a> {
     /// query to [`dns_over_tcp`](crate::dns_over_tcp). Mirrors upstream's
     /// `hittingDNS := hittingServiceIP && reqDetails.LocalPort == 53`.
     DnsStream,
+    /// An ICMP or ICMPv6 echo request to either service IP. Answered here with the echo reply this
+    /// carries, ready to write back into the TUN, and never forwarded. Go answers both service IPs
+    /// the same way (`filterPacketOutboundToWireGuard`, net/tstun/wrap.go).
+    EchoReply(Vec<u8>),
     /// Addressed to the service IP but NOT a MagicDNS query — some other port, some other IP
     /// protocol. Absorbed here and never forwarded: the service IP is this node's own, no peer owns
     /// it, and handing it to the overlay would encrypt it to a selected exit node.
@@ -590,8 +594,10 @@ enum ServiceIpPacket<'a> {
 /// selected exit node's `0.0.0.0/0` as `RouteAction::Wireguard(peer)`, which matches quad-100, so a
 /// forwarded service-IP packet would be encrypted and sent to that peer.
 ///
-/// Only quad-100 is served. The IPv6 service IP `fd7a:115c:a1e0::53` is absorbed silently whatever
-/// it carries ([`MAGIC_DNS_IP_V6`]).
+/// An ICMP echo request to either service IP is answered first, as Go's TUN wrapper answers it
+/// before anything else sees the packet ([`ServiceIpPacket::EchoReply`]). Apart from that, only
+/// quad-100 is served. The IPv6 service IP `fd7a:115c:a1e0::53` absorbs everything else silently
+/// ([`MAGIC_DNS_IP_V6`]).
 ///
 /// The destination is read at the fixed offsets of the base IP header, the same read the overlay
 /// router makes ([`base_header_addrs`]). So a packet to a service IP is absorbed even when what
@@ -603,11 +609,10 @@ fn classify_service_ip(pkt: &[u8]) -> ServiceIpPacket<'_> {
     let Some((src_ip, dst_ip)) = base_header_addrs(pkt) else {
         return ServiceIpPacket::Foreign;
     };
-    let src_ip = match (src_ip, dst_ip) {
-        (IpAddr::V4(src), IpAddr::V4(dst)) if dst == MAGIC_DNS_IP => src,
-        (_, IpAddr::V6(dst)) if dst == MAGIC_DNS_IP_V6 => {
-            return ServiceIpPacket::Absorbed { reset: None };
-        }
+    // `Some` for quad-100, `None` for the IPv6 service IP.
+    let src_v4 = match (src_ip, dst_ip) {
+        (IpAddr::V4(src), IpAddr::V4(dst)) if dst == MAGIC_DNS_IP => Some(src),
+        (_, IpAddr::V6(dst)) if dst == MAGIC_DNS_IP_V6 => None,
         _ => return ServiceIpPacket::Foreign,
     };
     // Malformed past the base header (an IHL, TCP data offset or UDP length that does not fit):
@@ -623,6 +628,13 @@ fn classify_service_ip(pkt: &[u8]) -> ServiceIpPacket<'_> {
     {
         return ServiceIpPacket::Absorbed { reset: None };
     }
+    if let Some(reply) = build_echo_reply(&sliced) {
+        return ServiceIpPacket::EchoReply(reply);
+    }
+    // The IPv6 service IP answers nothing else.
+    let Some(src_ip) = src_v4 else {
+        return ServiceIpPacket::Absorbed { reset: None };
+    };
     // A UDP length of zero is absorbed too: etherparse reads it as "the rest of the slice" (the
     // IPv6 jumbogram rule), while Go's netstack drops a UDP length under 8 (gVisor
     // `header/parse.UDP`).
@@ -685,6 +697,69 @@ fn base_header_addrs(pkt: &[u8]) -> Option<(IpAddr, IpAddr)> {
 /// Whether an IPv4 header carries the checksum its other fields (options included) add up to.
 fn ipv4_header_checksum_ok(header: &etherparse::Ipv4HeaderSlice<'_>) -> bool {
     header.header_checksum() == header.to_header().calc_header_checksum()
+}
+
+/// Build the echo reply to an ICMP echo request (IPv4) or ICMPv6 echo request, or `None` when the
+/// packet is not one. The reply goes from the address the request was sent to back to its sender,
+/// and keeps the request's identifier, sequence number and payload. Both checksums are computed.
+///
+/// This is Go's `filterPacketOutboundToWireGuard` echo arm (net/tstun/wrap.go): `IsEchoRequest`
+/// (type echo request, code 0), then `ToResponse` and `packet.Generate`. So, as in Go, the reply
+/// has a fixed IP header with no options, TTL or hop limit 64, and the request's IPv4
+/// identification or IPv6 flow label with every bit flipped. An IPv6 request behind an extension
+/// header is not answered, because Go's decoder never reads past one to find the ICMPv6 header.
+/// A fragment carries no readable ICMP header here, so it is not answered either.
+fn build_echo_reply(sliced: &etherparse::SlicedPacket<'_>) -> Option<Vec<u8>> {
+    use etherparse::{
+        IpHeaders, IpNumber, Ipv4Header, Ipv6FlowLabel, Ipv6Header, NetSlice, PacketBuilder,
+        TransportSlice,
+    };
+
+    let mut out = Vec::new();
+    match (sliced.net.as_ref()?, sliced.transport.as_ref()?) {
+        (NetSlice::Ipv4(ip), TransportSlice::Icmpv4(icmp)) => {
+            let etherparse::Icmpv4Type::EchoRequest(echo) = icmp.icmp_type() else {
+                return None;
+            };
+            let request = ip.header();
+            let mut header = Ipv4Header::new(
+                0,
+                SERVICE_IP_REPLY_TTL,
+                IpNumber::ICMP,
+                request.destination(),
+                request.source(),
+            )
+            .ok()?;
+            header.identification = !request.identification();
+            header.dont_fragment = false;
+            PacketBuilder::ip(IpHeaders::Ipv4(header, Default::default()))
+                .icmpv4_echo_reply(echo.id, echo.seq)
+                .write(&mut out, icmp.payload())
+                .ok()?;
+        }
+        (NetSlice::Ipv6(ip), TransportSlice::Icmpv6(icmp)) if ip.extensions().is_empty() => {
+            let etherparse::Icmpv6Type::EchoRequest(echo) = icmp.icmp_type() else {
+                return None;
+            };
+            let request = ip.header();
+            let header = Ipv6Header {
+                traffic_class: 0,
+                flow_label: Ipv6FlowLabel::try_new(!request.flow_label().value() & 0x000F_FFFF)
+                    .ok()?,
+                payload_length: 0,
+                next_header: IpNumber::IPV6_ICMP,
+                hop_limit: SERVICE_IP_REPLY_TTL,
+                source: request.destination(),
+                destination: request.source(),
+            };
+            PacketBuilder::ip(IpHeaders::Ipv6(header, Default::default()))
+                .icmpv6_echo_reply(echo.id, echo.seq)
+                .write(&mut out, icmp.payload())
+                .ok()?;
+        }
+        _ => return None,
+    }
+    Some(out)
 }
 
 /// Build the TCP RST answering an inbound segment to an unserved quad-100 port, addressed back to
@@ -847,6 +922,9 @@ enum Intercept {
         /// The RST reply packet, if one is owed.
         reset: Option<Vec<u8>>,
     },
+    /// An ICMP or ICMPv6 echo request to either service IP. The pump writes the reply this carries
+    /// back into the TUN. Never forwarded to the overlay.
+    EchoReply(Vec<u8>),
     /// A segment of a DNS-over-TCP connection to `100.100.100.100:53`. The pump injects the packet
     /// into the service netstack, which terminates the connection and answers through
     /// [`dns_over_tcp`](crate::dns_over_tcp); the reply segments come back out of that netstack and
@@ -917,6 +995,7 @@ fn plan_intercept(view: &DnsView, pkt: &[u8]) -> Intercept {
         ServiceIpPacket::Foreign => return Intercept::NotIntercepted,
         // Addressed to the service IP but not DNS: absorbed without ever consulting the responder.
         ServiceIpPacket::Absorbed { reset } => return Intercept::Absorbed { reset },
+        ServiceIpPacket::EchoReply(reply) => return Intercept::EchoReply(reply),
         // DNS over TCP: the connection is terminated by the service netstack, which owns the TCP
         // state machine; the responder is consulted per framed query from there, not here.
         ServiceIpPacket::DnsStream => return Intercept::DnsStream,
@@ -1005,6 +1084,8 @@ async fn send_local_reply(device: &Arc<AsyncTunTransport>, pkt: Vec<u8>, what: &
 ///   - [`Intercept::Absorbed`] — a quad-100 packet that is not a DNS query, or any packet to the
 ///     IPv6 service IP: consumed whatever its port or protocol, never forwarded; a TCP segment to
 ///     quad-100 gets a RST written back.
+///   - [`Intercept::EchoReply`] — an ICMP or ICMPv6 echo request to either service IP: the echo
+///     reply is written straight back into the TUN, never forwarded.
 ///   - [`Intercept::DnsStream`] — a quad-100 TCP/53 segment: injected into the service netstack
 ///     (`dns_tcp_tx`), which terminates the connection and answers it over DNS-over-TCP.
 ///   - [`Intercept::Dropped`] — a malformed quad-100 query: consumed, never forwarded.
@@ -1075,6 +1156,11 @@ async fn up_pump(
                             if let Some(reset) = reset {
                                 send_local_reply(&dev_up, reset, "service ip tcp reset").await;
                             }
+                        }
+                        // An echo request to a service IP: answer it inline, as Go's TUN
+                        // wrapper does.
+                        Intercept::EchoReply(reply) => {
+                            send_local_reply(&dev_up, reply, "service ip echo reply").await;
                         }
                         // DNS over TCP: hand the segment to the service netstack, which owns the
                         // TCP state machine for `100.100.100.100:53`. Its replies come back out of
@@ -2999,9 +3085,18 @@ mod tests {
             assert!(reset.is_some(), "{what} must be answered with a RST");
         }
 
+        // An ICMP echo request is answered (`service_ips_answer_icmp_echo`); any other ICMP message
+        // is dropped like any other protocol.
+        let icmp_echo_reply = {
+            let b = etherparse::PacketBuilder::ipv4(client.ip().octets(), QUAD_100, 64)
+                .icmpv4_echo_reply(1, 1);
+            let mut out = Vec::new();
+            b.write(&mut out, b"pong").unwrap();
+            out
+        };
         for (pkt, what) in [
             (udp_packet(client, QUAD_100, 443), "UDP to a non-53 port"),
-            (icmp_packet(client, QUAD_100), "an ICMP echo request"),
+            (icmp_echo_reply, "an ICMP echo reply"),
         ] {
             let ServiceIpPacket::Absorbed { reset } = classify_service_ip(&pkt) else {
                 panic!("{what} to quad-100 must be absorbed, never forwarded to the overlay");
@@ -4103,6 +4198,138 @@ mod tests {
         assert!(matches!(
             plan_intercept(&view, &zero),
             Intercept::Absorbed { reset: None }
+        ));
+    }
+
+    /// An ICMP echo request to `100.100.100.100`, or an ICMPv6 echo request to
+    /// `fd7a:115c:a1e0::53`, is answered in the pump with an echo reply and never forwarded, as
+    /// Go's TUN wrapper answers both (`filterPacketOutboundToWireGuard`, net/tstun/wrap.go). The
+    /// reply goes from the service IP back to the sender, keeps the identifier, sequence number and
+    /// payload, carries valid checksums, and flips the request's IPv4 identification or IPv6 flow
+    /// label as Go's `ToResponse` does. A request with a nonzero code is not an echo request in Go
+    /// (`IsEchoRequest`) and is absorbed silently.
+    #[tokio::test]
+    async fn service_ips_answer_icmp_echo() {
+        use etherparse::{Icmpv4Type, Icmpv6Type, NetSlice, SlicedPacket, TransportSlice};
+
+        let view = build_dns_view(&test_env(None), &dns_update(vec![]), None, false);
+        let payload = b"abcdefghijklmnopqrstuvwxyz0123456789";
+        let v4_client = [100, 64, 0, 7];
+        let v6_client: Ipv6Addr = "fd7a:115c:a1e0::1".parse().unwrap();
+
+        // IPv4: identification 0x1234, ID 0xbeef, sequence 7.
+        let mut req4 = Vec::new();
+        let mut ip4 = etherparse::Ipv4Header::new(
+            0,
+            64,
+            etherparse::IpNumber::ICMP,
+            v4_client,
+            MAGIC_DNS_IP.octets(),
+        )
+        .unwrap();
+        ip4.identification = 0x1234;
+        etherparse::PacketBuilder::ip(etherparse::IpHeaders::Ipv4(ip4, Default::default()))
+            .icmpv4_echo_request(0xbeef, 7)
+            .write(&mut req4, payload)
+            .unwrap();
+        let Intercept::EchoReply(reply4) = plan_intercept(&view, &req4) else {
+            panic!("an echo request to quad-100 is answered");
+        };
+        let sliced = SlicedPacket::from_ip(&reply4).expect("the reply parses");
+        let (Some(NetSlice::Ipv4(ip)), Some(TransportSlice::Icmpv4(icmp))) =
+            (&sliced.net, &sliced.transport)
+        else {
+            panic!("the reply is ICMP over IPv4");
+        };
+        assert_eq!(ip.header().source(), MAGIC_DNS_IP.octets());
+        assert_eq!(ip.header().destination(), v4_client);
+        assert_eq!(ip.header().identification(), !0x1234);
+        assert_eq!(ip.header().ttl(), 64);
+        assert_eq!(
+            ones_complement_sum(&reply4[..20]),
+            0xFFFF,
+            "IPv4 header checksum"
+        );
+        assert_eq!(
+            ones_complement_sum(&reply4[20..]),
+            0xFFFF,
+            "ICMP checksum over the whole message"
+        );
+        match icmp.icmp_type() {
+            Icmpv4Type::EchoReply(echo) => {
+                assert_eq!((echo.id, echo.seq), (0xbeef, 7));
+            }
+            other => panic!("expected an echo reply, got {other:?}"),
+        }
+        assert_eq!(icmp.payload(), payload);
+
+        // IPv6: flow label 0x12345, ID 0xcafe, sequence 9.
+        let mut req6 = Vec::new();
+        let ip6 = etherparse::Ipv6Header {
+            traffic_class: 0,
+            flow_label: etherparse::Ipv6FlowLabel::try_new(0x12345).unwrap(),
+            payload_length: 0,
+            next_header: etherparse::IpNumber::IPV6_ICMP,
+            hop_limit: 64,
+            source: v6_client.octets(),
+            destination: MAGIC_DNS_IP_V6.octets(),
+        };
+        etherparse::PacketBuilder::ip(etherparse::IpHeaders::Ipv6(ip6, Default::default()))
+            .icmpv6_echo_request(0xcafe, 9)
+            .write(&mut req6, payload)
+            .unwrap();
+        for enable_ipv6 in [false, true] {
+            let view = build_dns_view(&test_env(None), &dns_update(vec![]), None, enable_ipv6);
+            let Intercept::EchoReply(reply6) = plan_intercept(&view, &req6) else {
+                panic!("an echo request to fd7a:115c:a1e0::53 is answered (ipv6 {enable_ipv6})");
+            };
+            let sliced = SlicedPacket::from_ip(&reply6).expect("the reply parses");
+            let (Some(NetSlice::Ipv6(ip)), Some(TransportSlice::Icmpv6(icmp))) =
+                (&sliced.net, &sliced.transport)
+            else {
+                panic!("the reply is ICMPv6 over IPv6");
+            };
+            assert_eq!(ip.header().source(), MAGIC_DNS_IP_V6.octets());
+            assert_eq!(ip.header().destination(), v6_client.octets());
+            assert_eq!(ip.header().flow_label().value(), !0x12345 & 0x000F_FFFF);
+            assert_eq!(ip.header().hop_limit(), 64);
+            assert!(
+                icmp.is_checksum_valid(ip.header().source(), ip.header().destination()),
+                "ICMPv6 checksum"
+            );
+            match icmp.icmp_type() {
+                Icmpv6Type::EchoReply(echo) => {
+                    assert_eq!((echo.id, echo.seq), (0xcafe, 9));
+                }
+                other => panic!("expected an echo reply, got {other:?}"),
+            }
+            assert_eq!(icmp.payload(), payload);
+        }
+
+        // A nonzero code is not an echo request. The ICMP checksum covers the code, so this
+        // request carries a stale one; Go does not check it on this path, and neither do we.
+        for (mut req, code_at, what) in [(req4, 21, "IPv4"), (req6, 41, "IPv6")] {
+            req[code_at] = 1;
+            assert!(
+                matches!(
+                    plan_intercept(&view, &req),
+                    Intercept::Absorbed { reset: None }
+                ),
+                "{what}: an echo request with code 1 is absorbed silently"
+            );
+        }
+
+        // An echo request to any other address is not the pump's business.
+        let elsewhere = {
+            let b = etherparse::PacketBuilder::ipv4(v4_client, [192, 0, 2, 10], 64)
+                .icmpv4_echo_request(1, 1);
+            let mut out = Vec::new();
+            b.write(&mut out, payload).unwrap();
+            out
+        };
+        assert!(matches!(
+            plan_intercept(&view, &elsewhere),
+            Intercept::NotIntercepted
         ));
     }
 }
