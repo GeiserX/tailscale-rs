@@ -615,6 +615,14 @@ fn classify_service_ip(pkt: &[u8]) -> ServiceIpPacket<'_> {
     let Ok(sliced) = etherparse::SlicedPacket::from_ip(pkt) else {
         return ServiceIpPacket::Absorbed { reset: None };
     };
+    // A bad IPv4 header checksum: still ours, absorbed silently. Go checks it before a packet
+    // enters its netstack (`RXChecksumOffload`, wgengine/netstack/gro/gro.go), and drops the packet
+    // when it fails.
+    if let Some(etherparse::NetSlice::Ipv4(ip)) = &sliced.net
+        && !ipv4_header_checksum_ok(&ip.header())
+    {
+        return ServiceIpPacket::Absorbed { reset: None };
+    }
     // A UDP length of zero is absorbed too: etherparse reads it as "the rest of the slice" (the
     // IPv6 jumbogram rule), while Go's netstack drops a UDP length under 8 (gVisor
     // `header/parse.UDP`).
@@ -672,6 +680,11 @@ fn base_header_addrs(pkt: &[u8]) -> Option<(IpAddr, IpAddr)> {
         }
         _ => None,
     }
+}
+
+/// Whether an IPv4 header carries the checksum its other fields (options included) add up to.
+fn ipv4_header_checksum_ok(header: &etherparse::Ipv4HeaderSlice<'_>) -> bool {
+    header.header_checksum() == header.to_header().calc_header_checksum()
 }
 
 /// Build the TCP RST answering an inbound segment to an unserved quad-100 port, addressed back to
@@ -3095,9 +3108,23 @@ mod tests {
             .await
             .expect("client netstack takes its address");
 
+        // The service-to-client pump stands in for the TUN and the host behind it. The production
+        // downlink writes the service stack's packets into the TUN unchanged, so the pump checks
+        // their IPv4 header and TCP checksums as the host's IP stack would, and drops a packet that
+        // fails. The stack fills both in itself: its smoltcp interface takes its checksum
+        // capabilities when it is built (`NoopCapDev`, smoltcp's defaults), not from the pipe.
+        let replies_checked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let replies_bad = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (checked, bad) = (replies_checked.clone(), replies_bad.clone());
         let client_out = client_pipe.tx.clone();
         joinset.spawn(async move {
-            while let Some(pkt) = service_rx.recv_async().await {
+            while let Some(buf) = service_rx.recv_async().await {
+                let pkt = buf.to_vec();
+                checked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if !ipv4_tcp_checksums_ok(&pkt) {
+                    bad.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    continue;
+                }
                 client_out.send_async(&pkt).await;
             }
         });
@@ -3107,13 +3134,16 @@ mod tests {
             }
         });
 
-        let mut stream = client_channel
-            .tcp_connect(
+        let mut stream = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            client_channel.tcp_connect(
                 SocketAddr::V4(CLIENT),
                 SocketAddr::V4(SocketAddrV4::new(MAGIC_DNS_IP, MAGIC_DNS_PORT)),
-            )
-            .await
-            .expect("the service netstack completes the handshake instead of resetting it");
+            ),
+        )
+        .await
+        .expect("the handshake completes: the SYN-ACK carries valid checksums")
+        .expect("the service netstack completes the handshake instead of resetting it");
 
         // RFC 1035 §4.2.2 framing: two-byte big-endian length, then the message.
         let query = build_query(0x7777, &["peer", "user", "ts", "net"]);
@@ -3151,6 +3181,102 @@ mod tests {
             &[100, 64, 0, 9],
             "and it is the peer's tailnet address"
         );
+        assert!(
+            replies_checked.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+            "the SYN-ACK and the answer both came back through the checked pump"
+        );
+        assert_eq!(
+            replies_bad.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "every packet the service netstack sends to the host has valid IPv4 and TCP checksums"
+        );
+    }
+
+    /// The RFC 1071 sum of `bytes`, folded to 16 bits. Over a field range that carries its own
+    /// checksum it is `0xFFFF` exactly when the checksum is right. Written here independently of
+    /// the production code, which uses etherparse.
+    fn ones_complement_sum(bytes: &[u8]) -> u16 {
+        let mut sum: u32 = bytes
+            .chunks(2)
+            .map(|w| u32::from(u16::from_be_bytes([w[0], *w.get(1).unwrap_or(&0)])))
+            .sum();
+        while sum > 0xFFFF {
+            sum = (sum >> 16) + (sum & 0xFFFF);
+        }
+        sum as u16
+    }
+
+    /// Whether an IPv4 packet's header checksum, and its TCP checksum when it carries TCP, are
+    /// right, as the host's IP stack checks them.
+    fn ipv4_tcp_checksums_ok(pkt: &[u8]) -> bool {
+        let header_len = usize::from(pkt[0] & 0x0F) * 4;
+        let total_len = usize::from(u16::from_be_bytes([pkt[2], pkt[3]]));
+        if ones_complement_sum(&pkt[..header_len]) != 0xFFFF {
+            return false;
+        }
+        if pkt[9] != 6 {
+            return true;
+        }
+        let segment = &pkt[header_len..total_len];
+        let mut pseudo = Vec::with_capacity(12 + segment.len());
+        pseudo.extend_from_slice(&pkt[12..20]);
+        pseudo.extend_from_slice(&[0, 6]);
+        pseudo.extend_from_slice(&u16::try_from(segment.len()).unwrap().to_be_bytes());
+        pseudo.extend_from_slice(segment);
+        ones_complement_sum(&pseudo) == 0xFFFF
+    }
+
+    /// A quad-100 packet whose IPv4 header checksum is wrong is absorbed silently: no DNS answer,
+    /// no hand-off to the DNS-over-TCP netstack, no RST, and never the overlay. Go checks the header
+    /// checksum before a packet enters its netstack (`RXChecksumOffload`,
+    /// wgengine/netstack/gro/gro.go) and drops the packet when it fails. The same packets with the
+    /// checksum intact are served as before.
+    #[tokio::test]
+    async fn quad100_bad_ipv4_header_checksum_is_absorbed_unanswered() {
+        use super::{ServiceIpPacket, classify_service_ip};
+
+        let view = build_dns_view(&test_env(None), &dns_update(vec![]), None, false);
+        let client: SocketAddrV4 = "100.64.0.7:34567".parse().unwrap();
+        let query =
+            quad100_query_packet(client, &build_query(0x600b, &["nope", "user", "ts", "net"]));
+        let syn53 = syn_packet(client, MAGIC_DNS_IP.octets(), 53, 7);
+        let syn853 = syn_packet(client, MAGIC_DNS_IP.octets(), 853, 7);
+        assert!(matches!(
+            plan_intercept(&view, &query),
+            Intercept::Reply { .. }
+        ));
+        assert!(matches!(
+            plan_intercept(&view, &syn53),
+            Intercept::DnsStream
+        ));
+        assert!(matches!(
+            plan_intercept(&view, &syn853),
+            Intercept::Absorbed { reset: Some(_) }
+        ));
+
+        for (mut pkt, what) in [
+            (query, "a UDP/53 query"),
+            (syn53, "a TCP/53 SYN"),
+            (syn853, "a TCP/853 SYN"),
+        ] {
+            assert_eq!(
+                ones_complement_sum(&pkt[..20]),
+                0xFFFF,
+                "{what}: fixture is valid"
+            );
+            pkt[10] ^= 0x01;
+            assert!(
+                matches!(
+                    classify_service_ip(&pkt),
+                    ServiceIpPacket::Absorbed { reset: None }
+                ),
+                "{what} with a bad header checksum is absorbed silently"
+            );
+            assert!(matches!(
+                plan_intercept(&view, &pkt),
+                Intercept::Absorbed { reset: None }
+            ));
+        }
     }
 
     /// `build_tcp_reset` answers an unserved quad-100 TCP port per the reset generation in RFC 9293
