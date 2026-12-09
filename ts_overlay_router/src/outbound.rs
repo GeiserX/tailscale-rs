@@ -1,11 +1,32 @@
 //! Outbound overlay routing, for originating from the local device.
 
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+};
 
 use itertools::Itertools;
 use ts_bart::{RoutingTable, Table};
 use ts_packet::PacketMut;
 use ts_transport::{OverlayTransportId, PeerId};
+
+/// The Tailscale service IPv4 address, Go `tsaddr.TailscaleServiceIP` (`100.100.100.100`).
+const SERVICE_IPV4: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 100);
+
+/// The Tailscale service IPv6 address, Go `tsaddr.TailscaleServiceIPv6` (`fd7a:115c:a1e0::53`).
+const SERVICE_IPV6: Ipv6Addr = Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0x53);
+
+/// Whether `addr` is one of the two Tailscale service addresses.
+///
+/// Both are this node's own. No peer owns them, so a packet to either one must never be sent over
+/// WireGuard, whatever the route table says. Go handles both before peer routing: its
+/// `handleLocalPackets` (`wgengine/netstack/netstack.go`) absorbs every packet to either address.
+fn is_service_addr(addr: IpAddr) -> bool {
+    match addr {
+        IpAddr::V4(v4) => v4 == SERVICE_IPV4,
+        IpAddr::V6(v6) => v6 == SERVICE_IPV6,
+    }
+}
 
 /// An outbound routing action.
 #[derive(Debug, Clone)]
@@ -43,7 +64,10 @@ pub struct Result {
 impl Router {
     /// Assigns a batch of packets to their next hop.
     ///
-    /// Packets that don't match any routes are dropped.
+    /// Packets that don't match any routes are dropped. So is every packet to a Tailscale service
+    /// address (`100.100.100.100` or `fd7a:115c:a1e0::53`), before the route lookup: those are
+    /// handled on this node, and a selected exit node's default route would otherwise match them
+    /// and send them to that peer.
     pub fn route(&self, packets: impl IntoIterator<Item = PacketMut>) -> Result {
         let mut ret = Result::default();
         let by_dest = packets
@@ -54,6 +78,11 @@ impl Router {
         for (addr, packets) in by_dest {
             let _span =
                 tracing::trace_span!("route_by_addr", %addr, n_packets = packets.len()).entered();
+
+            if is_service_addr(addr) {
+                tracing::trace!("tailscale service address; never routed");
+                continue;
+            }
 
             match self.table.lookup(addr) {
                 Some(RouteAction::Wireguard(peer)) => {
@@ -115,7 +144,7 @@ mod tests {
             RouteAction::Wireguard(peer_b),
         );
         routes.insert(
-            "100.100.100.100/32".parse().unwrap(),
+            "100.100.100.101/32".parse().unwrap(),
             RouteAction::Loopback(magicdns),
         );
 
@@ -126,7 +155,7 @@ mod tests {
 
         let pkt_a = v4_packet("1.2.3.4".parse().unwrap(), b"for peer A");
         let pkt_b = v4_packet("2.3.4.15".parse().unwrap(), b"for peer B");
-        let pkt_magicdns = v4_packet("100.100.100.100".parse().unwrap(), b"for magicdns");
+        let pkt_magicdns = v4_packet("100.100.100.101".parse().unwrap(), b"for magicdns");
         let pkt_drop = v4_packet("8.8.8.8".parse().unwrap(), b"dropped");
         let packets = vec![pkt_a.clone(), pkt_b.clone(), pkt_magicdns.clone(), pkt_drop];
         let got = router.route(packets);
@@ -135,5 +164,61 @@ mod tests {
             loopback: HashMap::from([(magicdns, vec![pkt_magicdns])]),
         };
         assert_eq!(got, want);
+    }
+
+    /// Build a minimal IPv6 packet with the given destination.
+    fn v6_packet(dst: Ipv6Addr, payload: &[u8]) -> PacketMut {
+        let mut packet = PacketMut::new(40);
+        packet[0] = 0x60;
+        packet[24..40].copy_from_slice(dst.octets().as_ref());
+        packet.extend_from_slice(payload);
+        packet
+    }
+
+    /// A packet to either Tailscale service address is dropped even when a selected exit node's
+    /// default routes (`0.0.0.0/0` and `::/0`) match it, and even when a more specific route names
+    /// the address itself. Go handles both addresses on the node, before peer routing. Ordinary
+    /// traffic on the same default routes still goes to the exit peer.
+    #[test]
+    fn service_addresses_never_route_to_a_peer() {
+        let exit = PeerId(7);
+        let other = PeerId(8);
+        let mut routes = Table::default();
+        routes.insert("0.0.0.0/0".parse().unwrap(), RouteAction::Wireguard(exit));
+        routes.insert("::/0".parse().unwrap(), RouteAction::Wireguard(exit));
+        routes.insert(
+            "100.100.100.100/32".parse().unwrap(),
+            RouteAction::Wireguard(other),
+        );
+        routes.insert(
+            "fd7a:115c:a1e0::53/128".parse().unwrap(),
+            RouteAction::Wireguard(other),
+        );
+        let mut router = Router::default();
+        router.swap(routes);
+
+        let pkt_v4 = v4_packet("8.8.8.8".parse().unwrap(), b"to the internet");
+        let pkt_v6 = v6_packet("2001:db8::1".parse().unwrap(), b"to the internet");
+        let packets = vec![
+            v4_packet(SERVICE_IPV4, b"quad-100"),
+            v6_packet(SERVICE_IPV6, b"ipv6 service ip"),
+            pkt_v4.clone(),
+            pkt_v6.clone(),
+        ];
+        let got = router.route(packets);
+        assert!(got.loopback.is_empty());
+        assert_eq!(
+            got.to_wireguard.keys().collect::<Vec<_>>(),
+            vec![&exit],
+            "no service-address packet reaches any peer"
+        );
+        let mut to_exit = got.to_wireguard[&exit].clone();
+        to_exit.sort_by_key(|p| p.as_ref().to_vec());
+        let mut want = vec![pkt_v4, pkt_v6];
+        want.sort_by_key(|p| p.as_ref().to_vec());
+        assert_eq!(
+            to_exit, want,
+            "only the ordinary traffic reaches the exit peer"
+        );
     }
 }
