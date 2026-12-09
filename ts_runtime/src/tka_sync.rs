@@ -32,16 +32,18 @@
 //!   **already** in the db (`peer_tracker::tka_reevaluate_peer_db`), because this sync is
 //!   asynchronous: the netmap that announced the lock was applied before the `Authority` existed,
 //!   whereas Go filters that same netmap in the pass that synced it. With no lock synced, every peer
-//!   is admitted (Go's `b.tka == nil` early return); a control-signalled *disable* does not clear a
-//!   verified chain: Go clears it only for a disablement secret the chain verifies, which is not
-//!   ported yet, so enforcement continues (`tka_chain`).
+//!   is admitted (Go's `b.tka == nil` early return). Control reporting the lock off does not by
+//!   itself clear a verified chain: as in Go, [`check_disablement`] fetches control's disablement
+//!   secret, and only a secret the chain verifies (Go `ValidDisablement`) removes the chain and
+//!   clears enforcement. A bare lock-off report, a failed fetch or a refused secret leaves
+//!   enforcement as it was (`tka_chain`).
 //!
 //! The chain always passes through the **un-bypassable trust boundary** `VerifiedAumChain::verify`
 //! before it can reach enforcement, so a malicious control plane cannot forge a trusted key to admit
-//! an unauthorized peer, nor turn a verified lock off. The authoritative
-//! description of the enforcement posture, threat model, and the remaining deferred gaps
-//! (disablement-secret verification, rotation-obsolete/clone-replay dropping) lives in `SECURITY.md`;
-//! keep this doc consistent with it.
+//! an unauthorized peer, nor turn a verified lock off without a disablement secret the chain
+//! verifies. The authoritative description of the enforcement posture, threat model, and the
+//! remaining deferred gaps (rotation-obsolete/clone-replay dropping) lives in `SECURITY.md`; keep
+//! this doc consistent with it.
 //!
 //! **Do not "simplify" by removing enforcement to match an outdated "observe-only" reading** — that
 //! would silently downgrade a working, fail-closed security control to verify-only.
@@ -355,10 +357,15 @@ pub(crate) async fn check_disablement(
         config.allow_http_key_fetch,
     )
     .await?;
-    if current
-        .authority
-        .valid_disablement(&resp.disablement_secret)
-    {
+    verify_disablement(current, &resp.disablement_secret)
+}
+
+/// Go `tkaApplyDisablementLocked`'s check (`tailnet-lock.go:517-525`): `Ok` only for a `secret`
+/// whose disablement value the held chain recorded (`ValidDisablement`). Like Go, an empty secret is
+/// checked as any other (`tka/state.go:133-141` has no length check), so it is refused unless the
+/// lock was created with the value of an empty secret.
+fn verify_disablement(current: &SyncedTka, secret: &[u8]) -> Result<(), TkaSyncDriverError> {
+    if current.authority.valid_disablement(secret) {
         Ok(())
     } else {
         Err(TkaSyncDriverError::DisablementRefused)
@@ -420,6 +427,38 @@ mod tests {
         assert_eq!(decoded[0].hash(), aum.hash());
         // One garbage blob alongside a good one → the whole batch errors.
         assert!(decode_aums(&[good, vec![0xff, 0x00, 0x13]]).is_err());
+    }
+
+    /// The disablement check (Go `tkaApplyDisablementLocked`): only a secret whose disablement
+    /// value the chain recorded turns the lock off. A wrong secret, an empty one, and the value in
+    /// place of the secret are refused, so control cannot turn a verified lock off without it.
+    #[test]
+    fn only_a_secret_the_chain_recorded_disables_it() {
+        let secret = b"the disablement secret";
+        let mut genesis = Aum::new_genesis_checkpoint(
+            vec![test_aum_key(7, 1)],
+            vec![ts_tka::disablement_value(secret).to_vec()],
+        )
+        .expect("a genesis checkpoint");
+        genesis.sign(&ed25519_dalek::SigningKey::from_bytes(&[7; 32]));
+        let oldest = genesis.hash();
+        let blob = encode_chain(&MemAumStore::from_aums([genesis]), oldest).expect("encode");
+        let chain = synced_from_encoded_chain(&blob).expect("the chain verifies");
+
+        assert!(verify_disablement(&chain, secret).is_ok(), "the secret disables");
+        for refused in [
+            &b"another secret"[..],
+            &b""[..],
+            &ts_tka::disablement_value(secret)[..],
+        ] {
+            assert!(
+                matches!(
+                    verify_disablement(&chain, refused),
+                    Err(TkaSyncDriverError::DisablementRefused)
+                ),
+                "{refused:?} is refused"
+            );
+        }
     }
 
     // ---- tka_log_entries (PR-A) ----------------------------------------------------------------
