@@ -36,6 +36,14 @@ Record breaking or significant changes here. All dates are UTC.
 * **control:** zstd map-poll frames decode with zrip instead of ruzstd, 3.7-4.8x faster (1.3-2x with the `MapResponse` parse). The 64 MiB output bound, Go's 512 MiB window limit and checksum verification are unchanged.
 * **exit node:** forwarded TCP flows run without Nagle, the underlay UDP sockets ask for Go's 7 MiB buffers, netstack egress goes out in batches of up to 64 packets, and the netstack tracks 32 receive holes for uploads. Kernel receive batching, splice coalescing, targeted replay and Apple connected UDP sockets are opt-in experiments, off unless their variable is `1`.
 
+## [0.60.2](https://github.com/GeiserX/tailscale-rs/compare/v0.60.1...v0.60.2) (2026-12-09)
+
+
+### Bug Fixes
+
+* **tunnel:** drop a peer's handshake initiations sent within 20 ms of the last one accepted ([2651dfd](https://github.com/GeiserX/tailscale-rs/commit/2651dfd3ed113b8e0a8e6a014715e2e6c365367c)), closes [#718](https://github.com/GeiserX/tailscale-rs/issues/718)
+* **tunnel:** keep rejected WireGuard datagrams out of warning and error logs ([9aebcab](https://github.com/GeiserX/tailscale-rs/commit/9aebcab08859c81c983a934410785ee767182604)), closes [#717](https://github.com/GeiserX/tailscale-rs/issues/717)
+
 ## [0.60.1](https://github.com/GeiserX/tailscale-rs/compare/v0.60.0...v0.60.1) (2026-12-08)
 
 
