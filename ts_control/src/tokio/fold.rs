@@ -805,8 +805,16 @@ pub(super) mod tests {
             update.derp.as_ref().is_some_and(BTreeMap::is_empty),
             "an empty DERP map"
         );
-        assert_eq!(update.dns_config, Some(DnsConfig::default()), "an empty DNS config");
-        assert_eq!(update.ssh_policy, Some(SshPolicy::default()), "an empty SSH policy");
+        assert_eq!(
+            update.dns_config,
+            Some(DnsConfig::default()),
+            "an empty DNS config"
+        );
+        assert_eq!(
+            update.ssh_policy,
+            Some(SshPolicy::default()),
+            "an empty SSH policy"
+        );
 
         let held = folded(
             &[

@@ -834,7 +834,11 @@ impl TkaAuthority {
     /// Adopt a task's result: the change to make when it is a newer verified chain the store
     /// committed or a verified disablement that removed the chain, `None` otherwise (a stale
     /// result, no genesis, a failure: nothing changes).
-    pub(crate) fn accept(&mut self, result: SyncResult, generation: u64) -> Option<AuthorityChange> {
+    pub(crate) fn accept(
+        &mut self,
+        result: SyncResult,
+        generation: u64,
+    ) -> Option<AuthorityChange> {
         if generation != self.generation {
             tracing::info!("TKA sync result from a finished authority task; discarding");
             return None;
@@ -1268,7 +1272,11 @@ mod tests {
         open.send(()).unwrap();
         let (result, generation) = reports.recv().await.unwrap();
         assert!(owner.accept(result, generation).is_none());
-        assert_eq!(held_head(&owner), Some(head(&h)), "a refused secret clears nothing");
+        assert_eq!(
+            held_head(&owner),
+            Some(head(&h)),
+            "a refused secret clears nothing"
+        );
         assert_eq!(stored_head(&dir).await, Some(head(&h)), "the file stays");
         assert!(
             !owner.needs_sync(&LOCK_OFF),
@@ -1288,19 +1296,33 @@ mod tests {
         let mut owner = owner_holding(&dir, &h).await;
         assert_eq!(owner.sync_kind(&LOCK_OFF), Some(SyncKind::Disable));
         let (open, gate) = oneshot::channel();
-        let mut reports = start_kind(&mut owner, SyncKind::Disable, gate, Ok(SyncOutcome::Disabled));
+        let mut reports = start_kind(
+            &mut owner,
+            SyncKind::Disable,
+            gate,
+            Ok(SyncOutcome::Disabled),
+        );
         open.send(()).unwrap();
         let (result, generation) = reports.recv().await.unwrap();
         assert!(
-            matches!(owner.accept(result, generation), Some(AuthorityChange::Disable)),
+            matches!(
+                owner.accept(result, generation),
+                Some(AuthorityChange::Disable)
+            ),
             "the lock turns off"
         );
-        assert!(matches!(owner.chain(), ChainState::None), "no chain is held");
+        assert!(
+            matches!(owner.chain(), ChainState::None),
+            "no chain is held"
+        );
         assert_eq!(stored_head(&dir).await, None, "and none is stored");
         assert!(!owner.needs_sync(&LOCK_OFF), "nothing more to ask");
         drop(owner);
         let restarted = TkaAuthority::open(store_at(&dir).await).await;
-        assert!(matches!(restarted.chain(), ChainState::None), "a restart opens none");
+        assert!(
+            matches!(restarted.chain(), ChainState::None),
+            "a restart opens none"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1321,7 +1343,10 @@ mod tests {
         };
         assert!(enforced.head_matches(&head(&h)));
         assert_eq!(held_head(&owner), Some(head(&h)));
-        assert!(owner.accept(stale, generation).is_none(), "the fenced report adds nothing");
+        assert!(
+            owner.accept(stale, generation).is_none(),
+            "the fenced report adds nothing"
+        );
     }
 
     /// Review 88 M9 (design F2a-2): an absent chain, a chain the directory vetting refuses and a

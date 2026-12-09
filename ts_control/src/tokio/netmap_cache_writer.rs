@@ -1563,12 +1563,19 @@ mod tests {
         std::fs::create_dir(&staging).unwrap();
         std::fs::write(staging.join("entry"), b"x").unwrap();
         ack.installed_peers_changed(BTreeSet::new()).await;
-        assert_eq!(cached_peer_ids(&cache).await, ["unsigned"], "the write failed");
+        assert_eq!(
+            cached_peer_ids(&cache).await,
+            ["unsigned"],
+            "the write failed"
+        );
         writer.perform(removal).await;
 
         let gone = !cache.path().exists();
         std::fs::remove_dir_all(&dir).ok();
-        assert!(gone, "the netmap from before the new authority stayed on disk");
+        assert!(
+            gone,
+            "the netmap from before the new authority stayed on disk"
+        );
     }
 
     /// A removal whose acknowledgement is dropped while it waits for the cache I/O never runs, and
@@ -1722,7 +1729,11 @@ mod tests {
         }
         assert_eq!(outbox.len(), 1, "the two map statuses merged");
         let merged = outbox.pop().and_then(|st| st.map).expect("the merged map");
-        merged.cache_ack.expect("an acknowledgement").installed().await;
+        merged
+            .cache_ack
+            .expect("an acknowledgement")
+            .installed()
+            .await;
 
         let Some(PeerUpdate::Full(peers)) = cache
             .load_state_update()

@@ -2101,9 +2101,7 @@ mod tests {
         let shutdown_took = started.elapsed();
         finishing.await.unwrap();
         // One attempt: a lease released late would be missed by the retrying acquire.
-        let after_shutdown = tka_chain::ProfileLease::try_acquire(&dir)
-            .await
-            .map(drop);
+        let after_shutdown = tka_chain::ProfileLease::try_acquire(&dir).await.map(drop);
 
         let runtime = runtime_at(refused, &dir).await;
         let write = runtime.profile_lease.clone().expect("a lease");

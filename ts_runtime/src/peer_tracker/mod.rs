@@ -577,7 +577,7 @@ impl TkaVerdictMemo {
             self.verdicts.clear();
         }
         let mut held = core::mem::take(&mut self.verdicts);
-        let verdicts = nodes
+        nodes
             .iter()
             .map(|node| {
                 let key = node.node_key.to_bytes();
@@ -598,8 +598,7 @@ impl TkaVerdictMemo {
                 self.verdicts.insert(key, entry);
                 verdict
             })
-            .collect();
-        verdicts
+            .collect()
     }
 }
 
@@ -2203,7 +2202,9 @@ impl PeerTracker {
         }
 
         let candidate: Box<dyn Iterator<Item = &Node>> = match &self.candidate {
-            Some(_) if *self.epoch.borrow() != self.candidate_epoch => Box::new(core::iter::empty()),
+            Some(_) if *self.epoch.borrow() != self.candidate_epoch => {
+                Box::new(core::iter::empty())
+            }
             Some(Candidate::Rows(rows)) => Box::new(rows.iter()),
             Some(Candidate::Folded(all)) => Box::new(all.values().map(|row| &**row)),
             None => Box::new(core::iter::empty()),
@@ -2931,7 +2932,11 @@ pub(crate) mod tka_tests {
 
         tracker.apply_peer_update(&rebuild(&[&good, &unsigned]), local_now());
         assert_eq!(tracker.tka_verdicts.computed, 2, "each row verified once");
-        assert_eq!(tracker.peer_db.peers().len(), 1, "the unsigned row is kept out");
+        assert_eq!(
+            tracker.peer_db.peers().len(),
+            1,
+            "the unsigned row is kept out"
+        );
 
         let moved = Node {
             online: Some(true),
@@ -2949,13 +2954,23 @@ pub(crate) mod tka_tests {
             ..peer_node("newcomer", [7u8; 32], vec![1, 2, 3])
         };
         tracker.apply_peer_update(&rebuild(&[&moved, &unsigned, &newcomer]), local_now());
-        assert_eq!(tracker.tka_verdicts.computed, 3, "only the new row is verified");
-        assert_eq!(tracker.peer_db.peers().len(), 1, "a bad signature is still refused");
+        assert_eq!(
+            tracker.tka_verdicts.computed, 3,
+            "only the new row is verified"
+        );
+        assert_eq!(
+            tracker.peer_db.peers().len(),
+            1,
+            "a bad signature is still refused"
+        );
 
         let (authority, _) = authority_and_valid_sig();
         tka_tx.send_replace(Some(Arc::new(authority)));
         tracker.apply_peer_update(&rebuild(&[&moved, &unsigned, &newcomer]), local_now());
-        assert_eq!(tracker.tka_verdicts.computed, 6, "a new authority judges every row");
+        assert_eq!(
+            tracker.tka_verdicts.computed, 6,
+            "a new authority judges every row"
+        );
     }
 
     /// End-to-end through the REAL enforcement-authority transport (the `watch` cell the control
@@ -6141,13 +6156,24 @@ pub(crate) mod tka_tests {
 
         let opening = projection.project(ts_control::SessionOpen::Fresh, &session_a);
         tracker.ask(Arc::new(opening)).await.unwrap();
-        let who = tracker.ask(Whois { addr }).await.unwrap().expect("the peer");
+        let who = tracker
+            .ask(Whois { addr })
+            .await
+            .unwrap()
+            .expect("the peer");
         assert_eq!(who.user_groups(), ["group:eng"], "session A's profile");
 
         let opening = projection.project(ts_control::SessionOpen::Fresh, &session_b);
         tracker.ask(Arc::new(opening)).await.unwrap();
-        let who = tracker.ask(Whois { addr }).await.unwrap().expect("the peer");
-        assert_eq!(who.user_profile, None, "session B sent no profile for user 42");
+        let who = tracker
+            .ask(Whois { addr })
+            .await
+            .unwrap()
+            .expect("the peer");
+        assert_eq!(
+            who.user_profile, None,
+            "session B sent no profile for user 42"
+        );
     }
 
     /// `UserProfile::best_label` prefers the login name, falling back to display name, else `None`.
@@ -7231,7 +7257,11 @@ mod tsmp_disco_key_tests {
             all: Arc::new([(caught_up.id, Arc::new(caught_up))].into_iter().collect()),
         };
         let (upserts, deletions) = tracker.apply_peer_update(&rebuild, local_now());
-        assert_eq!(effective_key(&tracker, peer), Some(advertised), "T stays active");
+        assert_eq!(
+            effective_key(&tracker, peer),
+            Some(advertised),
+            "T stays active"
+        );
         assert_eq!(
             ingress_match(&tracker, DiscoPublicKey::from(CONTROL_CAUGHT_UP)).map(|(id, _)| id),
             Some(peer),

@@ -4911,7 +4911,10 @@ mod tests {
         assert!(auth.key_trusted(&pubk), "the seeded key is trusted");
         // Go `ValidDisablement`: the secret whose value the genesis stores disables the lock; any
         // other secret, the stored value itself and an empty one do not.
-        assert!(auth.valid_disablement(secret), "the operator's secret disables");
+        assert!(
+            auth.valid_disablement(secret),
+            "the operator's secret disables"
+        );
         assert!(!auth.valid_disablement(b"another secret"));
         assert!(
             !auth.valid_disablement(&disablement_value(secret)),

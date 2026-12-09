@@ -355,7 +355,10 @@ pub(crate) async fn check_disablement(
         config.allow_http_key_fetch,
     )
     .await?;
-    if current.authority.valid_disablement(&resp.disablement_secret) {
+    if current
+        .authority
+        .valid_disablement(&resp.disablement_secret)
+    {
         Ok(())
     } else {
         Err(TkaSyncDriverError::DisablementRefused)

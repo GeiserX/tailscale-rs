@@ -531,7 +531,10 @@ mod tests {
             "a withdrawn home region falls back"
         );
         assert_eq!(
-            relay_transport(Some(rid(8)), transport_of, || core::future::ready(Some(rid(9)))).await,
+            relay_transport(Some(rid(8)), transport_of, || core::future::ready(Some(
+                rid(9)
+            )))
+            .await,
             Some(UnderlayTransportId(80)),
             "a live home region is preferred"
         );
@@ -541,7 +544,10 @@ mod tests {
             "no home region uses the inferred one"
         );
         assert_eq!(
-            relay_transport(Some(rid(7)), transport_of, || core::future::ready(Some(rid(7)))).await,
+            relay_transport(Some(rid(7)), transport_of, || core::future::ready(Some(
+                rid(7)
+            )))
+            .await,
             None,
             "nothing live, no route"
         );

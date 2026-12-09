@@ -1238,7 +1238,11 @@ mod tests {
         assert!(!configure_region(&config, &renamed), "no reconnect");
         assert!(!task.has_changed().unwrap(), "the task is not woken");
         assert_eq!(
-            config.borrow().region.as_ref().map(|r| r.info.name.as_str()),
+            config
+                .borrow()
+                .region
+                .as_ref()
+                .map(|r| r.info.name.as_str()),
             Some("Renamed"),
             "the new name is stored"
         );
