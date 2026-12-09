@@ -913,6 +913,11 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
     /// deltas), so a frame is written only once it is applied here, and a peer this tracker
     /// rejected is not written at all. Updates arrive in the order control sent them, so they are
     /// acknowledged in that order.
+    ///
+    /// The acknowledgement carries the installed peer set and the update's generation, and the
+    /// cache's ordered worker serializes and writes the netmap: the tracker does not wait for the
+    /// disk, so a large netmap's write does not hold up the next update (Go writes in
+    /// `setNetMapLocked` itself, one entry per changed peer on a delta, `local.go:2704-2719`).
     async fn handle(
         &mut self,
         msg: Arc<ts_control::StateUpdate>,
@@ -921,7 +926,7 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
         let cache_ack = msg.netmap_cache.clone();
         self.install_state_update(msg, ctx).await;
         if let Some(ack) = cache_ack {
-            ack.installed_with_peers(self.installed_peer_ids()).await;
+            ack.submit_installed_with_peers(self.installed_peer_ids());
             self.last_cache_ack = Some(ack);
         }
     }
@@ -1299,7 +1304,7 @@ impl Message<TkaAuthorityChanged> for PeerTracker {
         // was evicted: that writes the cache again. Without a live acknowledgement yet (a cold
         // start's peers came from the cache) the next installed update writes it.
         if let Some(ack) = &self.last_cache_ack {
-            ack.installed_peers_changed(self.installed_peer_ids()).await;
+            ack.submit_installed_peers_changed(self.installed_peer_ids());
         }
     }
 }
@@ -3090,6 +3095,56 @@ pub(crate) mod tka_tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// GeiserX #715: the tracker hands each acknowledgement, with the peers it installed, to the
+    /// netmap cache's ordered worker, and does not wait for the serialization or the disk. While the
+    /// cache I/O is held, as on a slow disk or with a large netmap, the tracker still installs the
+    /// next update and answers queries; once the I/O is released, the cache holds the newest
+    /// installed netmap.
+    #[tokio::test]
+    async fn the_tracker_does_not_wait_for_the_netmap_cache() {
+        use kameo::actor::Spawn as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ts-rs-netmap-cache-tracker-no-wait-{}",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        let cache = ts_control::NetmapCache::new(&dir);
+        let writer = ts_control::NetmapCacheWriter::new(cache.clone());
+        let (_tka_tx, tka_rx) = watch::channel(None);
+        let tracker = PeerTracker::spawn((test_env(), tka_rx, tokio::sync::watch::channel(None).1));
+        let install = async |frame: &str| {
+            let mut update = ts_control::NetmapFrameDecoder::default()
+                .state_update(frame.as_bytes())
+                .expect("an update");
+            update.netmap_cache = writer.fold(frame.as_bytes(), chrono::DateTime::UNIX_EPOCH);
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                tracker.ask(Arc::new(update)),
+            )
+            .await
+            .expect("the tracker installs the update without waiting for the cache")
+            .expect("peer tracker is alive");
+        };
+
+        let held = writer.hold_io().await;
+        install(
+            r#"{"Node": {"ID": 9, "StableID": "self", "CapMap": {"cache-network-maps": null}},
+                "Peers": [{"ID": 2, "StableID": "peer-2"}]}"#,
+        )
+        .await;
+        install(r#"{"PeersChanged": [{"ID": 3, "StableID": "peer-3"}]}"#).await;
+        assert_eq!(await_peer_count(&tracker, 2).await.len(), 2);
+        assert!(
+            !cache.path().exists(),
+            "nothing is written while the I/O is held"
+        );
+
+        drop(held);
+        await_cached_peers(&dir, &["peer-2", "peer-3"]).await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// Review 62: a Tailnet-Lock authority that arrives, or is replaced, after a netmap is installed
     /// evicts peers without a control update, and the netmap cache follows: it is rewritten with
     /// the peers the tracker kept, and a later home-only rewrite keeps that set. Before, the cache
@@ -3230,6 +3285,7 @@ pub(crate) mod tka_tests {
                 .ask(Arc::new(update))
                 .await
                 .expect("peer tracker is alive");
+            writer.flush().await;
         };
 
         install(
@@ -3256,6 +3312,7 @@ pub(crate) mod tka_tests {
 
         tka_tx.send_replace(Some(Arc::new(authority)));
         await_peer_count(&tracker, 0).await;
+        writer.flush().await;
         let replayed: Vec<_> = match crate::control_runner::load_cached_netmap(&cache)
             .await
             .and_then(|update| update.peer_update)
@@ -3363,6 +3420,7 @@ pub(crate) mod tka_tests {
             .ask(Arc::new(delayed))
             .await
             .expect("peer tracker is alive");
+        writer.flush().await;
         let rewritten = cache.path().exists();
         let raw = cached_peers_at(&dir).await.len();
         std::fs::remove_dir_all(&dir).ok();
@@ -3542,6 +3600,7 @@ pub(crate) mod tka_tests {
             .ask(Arc::new(update))
             .await
             .expect("peer tracker is alive");
+        writer.flush().await;
         assert!(cache.path().exists());
 
         crate::control_runner::enforce_tka_authority(Some(&writer), &tka_tx, Arc::new(authority))

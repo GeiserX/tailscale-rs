@@ -20,7 +20,10 @@
 //!    aggregate is exactly the netmap the runtime has installed: every frame up to and including
 //!    this one has been acknowledged, and no later frame has been folded yet. A later frame's
 //!    acknowledgement writes the newer netmap instead, and until then the older cache on disk is
-//!    removed: it may still hold a peer the installed netmap no longer has.
+//!    removed: it may still hold a peer the installed netmap no longer has. The peer tracker
+//!    submits its acknowledgements ([`NetmapCacheAck::submit_installed_with_peers`]): the decision
+//!    is taken at once, with the installed peers and the frame's generation, and an ordered cache
+//!    worker serializes and writes the netmap, so the tracker never waits for the disk.
 //!
 //! The decision to cache or discard is taken from the self node as of each frame, so a self-only
 //! `CapMap` update that grants or withdraws `cache-network-maps` takes effect when it is installed
@@ -41,10 +44,11 @@
 //! The writer also keeps this node's home DERP region (Go `nodeBackend.homeDERP`) and writes it on
 //! the cached self node, so a cold start can rejoin its old home region before control answers.
 
-use alloc::{collections::BTreeSet, sync::Arc, vec::Vec};
-use std::sync::{Mutex, MutexGuard};
+use alloc::{collections::BTreeSet, sync::Arc};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use chrono::{DateTime, Utc};
+use tokio::sync::mpsc;
 use ts_control_serde::NodeId;
 
 use super::{
@@ -65,6 +69,18 @@ pub struct NetmapCacheWriter {
     /// Serialises the cache I/O, and holds the number of the newest operation performed, so an
     /// older operation that lost the race to the lock is dropped rather than undoing a newer one.
     io: Arc<tokio::sync::Mutex<u64>>,
+    /// The ordered cache worker: performs, in the order they were decided, the operations of the
+    /// acknowledgements a consumer submits without waiting
+    /// ([`NetmapCacheAck::submit_installed_with_peers`]). Started by the first one.
+    worker: Arc<OnceLock<mpsc::UnboundedSender<Job>>>,
+}
+
+/// What the ordered cache worker is handed.
+enum Job {
+    /// Perform this operation.
+    Perform(Op),
+    /// Report that every job before this one is done.
+    Flush(tokio::sync::oneshot::Sender<()>),
 }
 
 impl core::fmt::Debug for NetmapCacheWriter {
@@ -113,8 +129,10 @@ struct WriterState {
 
 /// What to do to the cache, numbered in the order it was decided.
 enum Op {
-    /// Write this frame as the cached netmap.
-    Write(u64, Vec<u8>),
+    /// Write the installed netmap. It is serialized when the write is performed, from the netmap
+    /// the writer holds then, and only if that is still the installed one; otherwise the cache is
+    /// removed, as a newer frame is on its way and its acknowledgement writes.
+    Write(u64),
     /// Remove the cached netmap and the Tailnet-Lock chain beside it.
     Discard(u64),
 }
@@ -163,6 +181,19 @@ impl NetmapCacheAck {
         self.writer.perform(op).await;
     }
 
+    /// [`installed_with_peers`](Self::installed_with_peers), without waiting for the cache: the
+    /// decision is taken now, with `installed` and this acknowledgement's generation, and the
+    /// serialization and the disk I/O are left to the writer's ordered cache worker, which performs
+    /// the operations in the order they were decided. For the consumer that installs the netmap, so
+    /// a large netmap's write does not hold up its next update.
+    ///
+    /// Call it from within a Tokio runtime. An operation still queued when the runtime shuts down is
+    /// not performed.
+    pub fn submit_installed_with_peers(&self, installed: BTreeSet<NodeId>) {
+        let op = self.writer.on_installed(self, Some(installed));
+        self.writer.submit(op);
+    }
+
     /// [`installed_with_peers`](Self::installed_with_peers) for a consumer that keeps every peer
     /// control sent.
     pub async fn installed(&self) {
@@ -188,6 +219,13 @@ impl NetmapCacheAck {
         let op = self.writer.on_peers_changed(self, installed);
         self.writer.perform(op).await;
     }
+
+    /// [`installed_peers_changed`](Self::installed_peers_changed), without waiting for the cache,
+    /// as [`submit_installed_with_peers`](Self::submit_installed_with_peers) is.
+    pub fn submit_installed_peers_changed(&self, installed: BTreeSet<NodeId>) {
+        let op = self.writer.on_peers_changed(self, installed);
+        self.writer.submit(op);
+    }
 }
 
 impl NetmapCacheWriter {
@@ -209,7 +247,60 @@ impl NetmapCacheWriter {
                 next_op: 0,
             })),
             io: Arc::new(tokio::sync::Mutex::new(0)),
+            worker: Arc::default(),
         }
+    }
+
+    /// Hand `op` to the ordered cache worker, starting it if this is the first. The worker holds a
+    /// copy of this writer without the queue, so it ends once every writer is dropped and the
+    /// queue is drained.
+    fn submit(&self, op: Option<Op>) {
+        let Some(op) = op else {
+            return;
+        };
+        let queue = self.worker.get_or_init(|| {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let worker = Self {
+                worker: Arc::default(),
+                ..self.clone()
+            };
+            tokio::spawn(async move {
+                while let Some(job) = rx.recv().await {
+                    match job {
+                        Job::Perform(op) => worker.perform(Some(op)).await,
+                        Job::Flush(done) => drop(done.send(())),
+                    }
+                }
+            });
+            tx
+        });
+        if queue.send(Job::Perform(op)).is_err() {
+            tracing::warn!("netmap cache: the cache worker has stopped; dropping an operation");
+        }
+    }
+
+    /// Wait until the ordered cache worker has performed every operation submitted before this.
+    ///
+    /// **Unstable test seam**: `#[doc(hidden)]`, no semver guarantee.
+    #[doc(hidden)]
+    pub async fn flush(&self) {
+        let Some(queue) = self.worker.get() else {
+            return;
+        };
+        let (done, flushed) = tokio::sync::oneshot::channel();
+        if queue.send(Job::Flush(done)).is_ok() {
+            drop(flushed.await);
+        }
+    }
+
+    /// Hold the cache I/O until the returned guard is dropped, as a slow disk would: no operation
+    /// is performed meanwhile.
+    ///
+    /// **Unstable test seam**: `#[doc(hidden)]`, no semver guarantee. It is `pub` only so the
+    /// runtime's tests can show that its peer tracker does not wait for the cache.
+    #[doc(hidden)]
+    pub async fn hold_io(&self) -> tokio::sync::OwnedMutexGuard<u64> {
+        self.io.clone().lock_owned().await
     }
 
     fn lock(&self) -> MutexGuard<'_, WriterState> {
@@ -449,22 +540,41 @@ impl NetmapCacheWriter {
         };
         let mut newest = self.io.lock().await;
         let number = match &op {
-            Op::Write(n, _) | Op::Discard(n) => *n,
+            Op::Write(n) | Op::Discard(n) => *n,
         };
         if number <= *newest {
             return;
         }
         *newest = number;
-        match op {
-            Op::Write(_, frame) => self.cache.store_netmap(&frame).await,
-            Op::Discard(_) => {
-                if self.cache.remove_both().await {
-                    // Both files are gone, unless a write was decided since.
-                    let mut st = self.lock();
-                    if st.next_op == number {
-                        st.maybe_on_disk = false;
-                    }
+        if let Op::Write(_) = op {
+            // Serialized now, off the consumer that installed the netmap, from the netmap held now.
+            // A newer frame may have been folded since the write was decided: then this netmap is
+            // no longer the installed one, and the cache is removed until that frame's
+            // acknowledgement writes it, as it would have been had the frame come first.
+            let frame = {
+                let st = self.lock();
+                st.writable().then(|| {
+                    st.aggregate
+                        .to_frame_for_cache(st.home_derp, st.installed_peers.as_ref())
+                })
+            };
+            match frame {
+                Some(Ok(frame)) => {
+                    self.cache.store_netmap(&frame).await;
+                    return;
                 }
+                Some(Err(e)) => {
+                    tracing::warn!(error = %e, "netmap cache: no netmap to write");
+                    return;
+                }
+                None => {}
+            }
+        }
+        if self.cache.remove_both().await {
+            // Both files are gone, unless a write was decided since.
+            let mut st = self.lock();
+            if st.next_op == number {
+                st.maybe_on_disk = false;
             }
         }
     }
@@ -495,10 +605,15 @@ impl WriterState {
         Some(Op::Discard(self.next_op))
     }
 
+    /// Whether the node may cache and the netmap is exactly the installed one.
+    fn writable(&self) -> bool {
+        self.caching_enabled() && self.in_step && self.installed == Some(self.generation)
+    }
+
     /// Write the netmap if the node may cache and it is exactly the installed one; otherwise the
     /// pending acknowledgement decides.
     fn write_if_installed(&mut self) -> Option<Op> {
-        if !self.caching_enabled() || !self.in_step || self.installed != Some(self.generation) {
+        if !self.writable() {
             return None;
         }
         self.write()
@@ -513,23 +628,12 @@ impl WriterState {
         Some(Op::Discard(self.next_op))
     }
 
-    /// Write the installed netmap, with the installed peers and the recorded home region. The
-    /// callers have checked that the netmap grants the cache.
+    /// Write the installed netmap, with the installed peers and the recorded home region, when the
+    /// write is performed. The callers have checked that the netmap grants the cache.
     fn write(&mut self) -> Option<Op> {
-        match self
-            .aggregate
-            .to_frame_for_cache(self.home_derp, self.installed_peers.as_ref())
-        {
-            Ok(frame) => {
-                self.maybe_on_disk = true;
-                self.next_op += 1;
-                Some(Op::Write(self.next_op, frame))
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "netmap cache: no netmap to write");
-                None
-            }
-        }
+        self.maybe_on_disk = true;
+        self.next_op += 1;
+        Some(Op::Write(self.next_op))
     }
 }
 
@@ -1872,6 +1976,55 @@ mod tests {
             assert_eq!(cached_home_derp(&cache), Some(want), "{label}");
             std::fs::remove_dir_all(&dir).ok();
         }
+    }
+
+    /// GeiserX #715: a submitted acknowledgement is performed by the ordered cache worker, which
+    /// serializes the netmap when it writes. Until then nothing is written; and if a newer frame was
+    /// folded in between, the netmap the writer holds is not the installed one, so it is not
+    /// written: the cache is removed until that frame's acknowledgement writes it.
+    #[tokio::test]
+    async fn the_cache_worker_writes_only_the_installed_netmap() {
+        let dir = scratch_dir("worker");
+        let cache = NetmapCache::new(&dir);
+        let writer = NetmapCacheWriter::new(cache.clone());
+        install(&writer, &cache_test_netmap(GRANT, None)).await;
+        assert!(cache.path().exists());
+        let dns = br#"{"DNSConfig": {"Domains": ["example.ts.net"]}}"#;
+        let has_dns = async || {
+            cache
+                .load_state_update()
+                .await
+                .is_some_and(|update| update.dns_config.is_some())
+        };
+
+        // Installed while the I/O is held: written once it is released.
+        let held = writer.hold_io().await;
+        let ack = writer.fold(dns, epoch()).expect("an acknowledgement");
+        ack.submit_installed_with_peers(BTreeSet::new());
+        tokio::task::yield_now().await;
+        assert!(!has_dns().await, "nothing is written while the I/O is held");
+        drop(held);
+        writer.flush().await;
+        assert!(has_dns().await, "the worker wrote the installed netmap");
+
+        // Installed, then a newer frame folded before the worker writes: the uninstalled netmap is
+        // never written, and the cache goes until its acknowledgement writes it.
+        let held = writer.hold_io().await;
+        let ack = writer
+            .fold(br#"{"DNSConfig": null}"#, epoch())
+            .expect("an acknowledgement");
+        ack.submit_installed_with_peers(BTreeSet::new());
+        let pending = writer.fold(dns, epoch()).expect("an acknowledgement");
+        drop(held);
+        writer.flush().await;
+        assert!(
+            !cache.path().exists(),
+            "the folded, uninstalled netmap was written"
+        );
+        pending.submit_installed_with_peers(BTreeSet::new());
+        writer.flush().await;
+        assert!(has_dns().await, "its acknowledgement writes it");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// GeiserX #726: a change to a region the DERP map lacks is ignored, but the node has moved
