@@ -954,3 +954,70 @@ async fn an_expired_peer_is_judged_on_its_broken_key() {
         "its own key is admitted again"
     );
 }
+
+/// [`a_later_expired_row_cannot_change_a_verified_key`] when the authority the set is judged under
+/// is not the one in the live cell, as when verified disablement clears the cell while a pass is
+/// running (`readmit_candidate` samples the authority, and a disablement can land between that
+/// sample, the expiry projection and the upsert). The pass's expiry policy follows the authority
+/// it judges under, so the key installed is still the key its verdict covered.
+#[tokio::test]
+async fn a_lock_cleared_during_a_pass_restores_no_unjudged_key() {
+    let go = go_signed_netmap();
+    let key = [0x36; 32];
+    let (mut tracker, tka_tx) = PeerTracker::for_test(test_env(), Some(go.authority()));
+    let authority = tracker.tka_authority_snapshot();
+    tka_tx.send(None).expect("the tracker holds the receiver");
+    let kept = trusted_row(&go, "s", 1, marked(key));
+    let mut later = trusted_row(&go, "s", 2, key);
+    later.node_key_expiry = Some(long_ago());
+    tracker.apply_peer_update_under(
+        &ts_control::PeerUpdate::Full(vec![kept, later]),
+        local_now(),
+        authority,
+    );
+    assert_eq!(
+        tracker
+            .peer_db
+            .get(&StableNodeId("s".into()))
+            .map(|(_, node)| (node.id, node.node_key.to_bytes())),
+        Some((1, marked(key))),
+        "the kept row is installed with the key the lock judged"
+    );
+}
+
+/// [`a_lock_cleared_during_a_pass_restores_no_unjudged_key`] for the first expiry pass, the one the
+/// verdict judges: an earlier map's pass left a memo of a key it broke, and the live cell is
+/// cleared before a set judged under the lock arrives. Its row carries the marked bytes of that
+/// key, signed as sent. A restoring projection would hand the verdict the memo's key, which the
+/// row's signature does not cover, and drop the peer. The pass follows its own authority, so the
+/// key judged and installed is the one control sent.
+#[tokio::test]
+async fn the_first_expiry_pass_follows_the_authority_the_set_is_judged_under() {
+    let go = go_signed_netmap();
+    let key = [0x37; 32];
+    let (mut tracker, tka_tx) = PeerTracker::for_test(test_env(), Some(go.authority()));
+    let mut expired = trusted_row(&go, "s", 1, key);
+    expired.node_key_expiry = Some(long_ago());
+    tracker.apply_peer_update(&ts_control::PeerUpdate::Full(vec![expired]), local_now());
+    assert_eq!(
+        tracker.peer_db.peers().len(),
+        0,
+        "the expired row's broken key does not verify"
+    );
+
+    let authority = tracker.tka_authority_snapshot();
+    tka_tx.send(None).expect("the tracker holds the receiver");
+    tracker.apply_peer_update_under(
+        &ts_control::PeerUpdate::Full(vec![trusted_row(&go, "s", 1, marked(key))]),
+        local_now(),
+        authority,
+    );
+    assert_eq!(
+        tracker
+            .peer_db
+            .get(&StableNodeId("s".into()))
+            .map(|(_, node)| node.node_key.to_bytes()),
+        Some(marked(key)),
+        "the row is judged and installed with the key control sent"
+    );
+}

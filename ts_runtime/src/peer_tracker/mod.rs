@@ -408,6 +408,13 @@ impl PeerTracker {
         self.tka_authority.borrow().clone()
     }
 
+    /// Whether a Tailnet Lock is in force now, by the live authority cell: the expiry policy
+    /// ([`flag_expiry`](Self::flag_expiry)) for an install that is not judged under a sampled
+    /// authority.
+    fn lock_in_force(&self) -> bool {
+        self.tka_authority.borrow().is_some()
+    }
+
     /// The per-peer Tailnet-Lock verdict against an already-borrowed `authority` snapshot. Factored
     /// out so both the single-peer [`tka_admits`](Self::tka_admits) and the `Full` batch path share
     /// one verdict implementation (no divergence) while the batch path verifies each peer exactly
@@ -1752,8 +1759,17 @@ impl PeerTracker {
     /// key is registered for ingress attribution ([`store_disco`](Self::store_disco)).
     ///
     /// [`endpoint.updateFromNode`]: https://github.com/tailscale/tailscale/blob/49e148c4a30b4f8098f69468fd27a7021d85ea02/wgengine/magicsock/endpoint.go
-    fn upsert_from_control(&mut self, node: &Node, now: chrono::DateTime<chrono::Utc>) -> PeerId {
-        let node = self.project_expiry(node, now);
+    ///
+    /// `locked` is whether a Tailnet Lock is in force for this install's expiry pass
+    /// ([`flag_expiry`](Self::flag_expiry)): the lock the caller judged `node` under, so the key
+    /// installed is the key its verdict covered even if the authority cell changed since.
+    fn upsert_from_control(
+        &mut self,
+        node: &Node,
+        now: chrono::DateTime<chrono::Utc>,
+        locked: bool,
+    ) -> PeerId {
+        let node = self.project_expiry(node, now, locked);
         let node = node.as_ref();
 
         let node_key = node.node_key;
@@ -1778,20 +1794,20 @@ impl PeerTracker {
     /// over the whole netmap on the way in, before the Tailnet-Lock filter. A peer whose key
     /// expiry has passed (judged against CONTROL's clock) is rewritten, never dropped: it keeps
     /// its identity so `whois`, `status` and a peerAPI dial can all say *why* it is unreachable,
-    /// but it loses its endpoints, its home DERP and its usable node key. Projecting a node twice
-    /// is the same as once.
+    /// but it loses its endpoints, its home DERP and its usable node key. Projecting a node twice,
+    /// at the same `now` and under the same `locked`, is the same as once, unless a projection of
+    /// another row with the same stable id came in between with no lock in force: that one can
+    /// leave a memo which the second, restoring, projection then puts back (base behaviour; no
+    /// verdict judges keys without a lock). Under a lock no projection restores, so the second
+    /// projection never changes the key the first one produced.
     fn project_expiry<'n>(
         &mut self,
         node: &'n Node,
         now: chrono::DateTime<chrono::Utc>,
+        locked: bool,
     ) -> std::borrow::Cow<'n, Node> {
         // `None` is the ordinary case — no transition — and costs no clone.
-        let flagged = Self::flag_expiry(
-            &mut self.expiry,
-            self.tka_authority.borrow().is_some(),
-            node,
-            now,
-        );
+        let flagged = Self::flag_expiry(&mut self.expiry, locked, node, now);
         // Log the transition, not the rewrite: control restates an expired peer unflagged on every
         // full netmap, so without this the line (and the reader's alarm) would repeat forever.
         if let Some(flagged) = flagged.as_ref().filter(|f| f.first_transition) {
@@ -1931,9 +1947,13 @@ impl PeerTracker {
                 // key expired on our clock carries a broken key into the verdict, so it is not
                 // admitted under an active lock and its rotation details obsolete nothing
                 // (`expiry.go:100-135`, `tailnet-lock.go:189-246`; design §5.2, F2a-1).
+                // Both expiry passes, this one and the upsert's, follow the authority the set is
+                // judged under, not the live cell: a verified disablement can clear the cell during
+                // the pass, and the upsert's pass must then restore no key the verdict did not judge.
+                let locked = authority.is_some();
                 let projected: Vec<std::borrow::Cow<'_, Node>> = new_nodes
                     .iter()
-                    .map(|node| self.project_expiry(node, now))
+                    .map(|node| self.project_expiry(node, now, locked))
                     .collect();
                 let new_nodes = &projected;
                 let node_refs = new_nodes.iter().map(AsRef::as_ref).collect::<Vec<&Node>>();
@@ -1984,7 +2004,7 @@ impl PeerTracker {
                     // upsert for the dataplane.
                     let changes = self.peer_db.changes();
                     let known = self.peer_db.has(&node.stable_id);
-                    let peer_id = self.upsert_from_control(node, now);
+                    let peer_id = self.upsert_from_control(node, now, locked);
                     if known != Some(peer_id) || self.peer_db.changes() != changes {
                         upserts.insert(peer_id);
                     }
@@ -2046,7 +2066,8 @@ impl PeerTracker {
                         }
                         continue;
                     }
-                    let id = self.upsert_from_control(peer, now);
+                    let locked = self.lock_in_force();
+                    let id = self.upsert_from_control(peer, now, locked);
 
                     upserts.insert(id);
                 }
@@ -2188,7 +2209,7 @@ impl PeerTracker {
     /// upserts. Re-installing goes through the ordinary upsert path so the node-key index follows
     /// the peer's now-broken key; the pass there is a no-op on an already-flagged peer.
     fn reevaluate_expiry(&mut self, now: chrono::DateTime<chrono::Utc>) -> HashSet<PeerId> {
-        let locked = self.tka_authority.borrow().is_some();
+        let locked = self.lock_in_force();
         let flagged = self
             .peer_db
             .peers()
@@ -2216,7 +2237,7 @@ impl PeerTracker {
                      breaking its node key"
                 );
             }
-            upserts.insert(self.upsert_from_control(&flagged.peer, now));
+            upserts.insert(self.upsert_from_control(&flagged.peer, now, locked));
         }
         self.prune_endpoint_disco();
 
@@ -2370,7 +2391,8 @@ impl PeerTracker {
             // losing the key control actually gave us. Same reasoning as the patch fold's own
             // restatement, applied to every peer because every peer is re-installed here.
             node.disco_key = self.control_disco_key(&node.node_key);
-            upserts.insert(self.upsert_from_control(&node, now));
+            let locked = self.lock_in_force();
+            upserts.insert(self.upsert_from_control(&node, now, locked));
         }
 
         (upserts, deletions)
@@ -2443,7 +2465,8 @@ impl PeerTracker {
                 continue;
             }
 
-            let id = self.upsert_from_control(&node, now);
+            let locked = self.lock_in_force();
+            let id = self.upsert_from_control(&node, now, locked);
             upserts.insert(id);
         }
 

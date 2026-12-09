@@ -43,14 +43,16 @@ pub struct ControlRunner {
     /// the sync and the result returns via the [`TkaSynced`] self-message).
     authority: TkaAuthority,
     /// The verified TKA [`Authority`](ts_tka::Authority) the peer tracker **enforces** (Go
-    /// `tkaFilterNetmapLocked`). `None` until the first successful sync, and reset to `None` when the
-    /// lock is disabled. This is the SOLE delivery channel to the peer tracker (which holds the
-    /// matching `Receiver` and reads it on every peer upsert): a `watch` cell, not a bus message, so
-    /// the latest value is always readable, never dropped under load, and writes are strictly ordered
-    /// by this actor — a disable (`None`) can never be reordered behind or dropped before a stale
-    /// `Some`. Written only on the actor thread, from start-up and from a committed sync. The
-    /// published `Authority` has always passed `VerifiedAumChain::verify`, and only a verified
-    /// disablement clears it ([`publish_authority_change`]).
+    /// `tkaFilterNetmapLocked`). `None` until start-up publishes a verified stored chain or the
+    /// first sync succeeds, and reset to `None` when the lock is disabled. This is the SOLE
+    /// delivery channel to the peer tracker (which holds the matching `Receiver` and samples it
+    /// once for each whole peer set it admits and each expiry sweep, and on each install of the
+    /// per-peer delta and patch paths): a `watch` cell, not a bus message, so the latest value is
+    /// always readable, never dropped under load, and writes are strictly ordered by this actor — a
+    /// disable (`None`) can never be reordered behind or dropped before a stale `Some`. Written
+    /// only on the actor thread, from start-up and from a committed sync. The published `Authority`
+    /// has always passed `VerifiedAumChain::verify`, and only a verified disablement clears it
+    /// ([`publish_authority_change`]).
     tka_authority: watch::Sender<Option<Arc<ts_tka::Authority>>>,
 
     /// Latest cert-domain list from control's netmap DNS config (Go `nm.DNS.CertDomains`), or empty
@@ -271,7 +273,7 @@ impl kameo::Actor for ControlRunner {
                 }
                 // Go's failed bootstrap: `b.tka` stays nil and the lock admits as off until a sync
                 // verifies a chain; the design's stronger `Unknown` admission is optional and not
-                // applied before S2b. The chain vouches for no cached peer and stays stored.
+                // applied. The chain vouches for no cached peer and stays stored.
                 ChainState::Unverifiable => tracing::warn!(
                     "the stored tailnet-lock chain cannot be verified; enforcing nothing until a sync \
                      verifies one"
