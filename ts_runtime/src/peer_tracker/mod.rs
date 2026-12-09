@@ -2182,7 +2182,11 @@ impl PeerTracker {
     }
 
     /// Stop the armed expiry timer and arm a new one for the soonest future key expiry across the
-    /// peer db and the self node — Go `setControlClientStatusLocked`'s `nmExpiryTimer` block.
+    /// peer db, the self node and the current epoch's retained candidate — Go
+    /// `setControlClientStatusLocked`'s `nmExpiryTimer` block. Go reads the expiries from the netmap
+    /// before its Tailnet-Lock filter (`local.go:1983`, the filter at `:2131`), so a peer the lock
+    /// keeps out can still wake the timer: its expiry can make another peer admissible (a rotation
+    /// successor that expires gives its predecessor back).
     ///
     /// No future expiry (every peer tagged or already flagged, and no self expiry) leaves no timer
     /// armed; the next netmap re-decides. The delay carries upstream's
@@ -2198,8 +2202,14 @@ impl PeerTracker {
             timer.abort();
         }
 
+        let candidate: Box<dyn Iterator<Item = &Node>> = match &self.candidate {
+            Some(_) if *self.epoch.borrow() != self.candidate_epoch => Box::new(core::iter::empty()),
+            Some(Candidate::Rows(rows)) => Box::new(rows.iter()),
+            Some(Candidate::Folded(all)) => Box::new(all.values().map(|row| &**row)),
+            None => Box::new(core::iter::empty()),
+        };
         let Some(next) = self.expiry.next_peer_expiry(
-            self.peer_db.peers().values(),
+            self.peer_db.peers().values().chain(candidate),
             self.self_node.as_ref(),
             now,
         ) else {
@@ -4462,10 +4472,13 @@ pub(crate) mod tka_tests {
         }
     }
 
-    /// Review 88 R3-H2, through the actor: H rejects X, the only peer with a key expiry, so no
-    /// timer is armed. H' signs X, and the authority change admits it; the timer is armed for
-    /// X's expiry. Before the fix the admission left no timer, and X stayed past its expiry until
-    /// some later map.
+    /// Review 88 R3-H2, through the actor: H rejects X, the only peer with a key expiry. H' signs
+    /// X, and the authority change admits it; the timer is armed for X's expiry. Before the fix the
+    /// admission left no timer, and X stayed past its expiry until some later map.
+    ///
+    /// CodeRabbit on #740: the timer is armed while H still rejects X, as Go arms it from the
+    /// netmap before its lock filter. Before, only installed peers armed it, so an expiry that
+    /// would make a rejected peer's rival admissible woke nothing.
     #[tokio::test]
     async fn an_authority_that_admits_a_peer_arms_its_expiry() {
         use ed25519_dalek::SigningKey;
@@ -4493,8 +4506,8 @@ pub(crate) mod tka_tests {
             .project(ts_control::SessionOpen::Fresh, &map);
         actor.ask(Arc::new(fresh)).await.unwrap();
         assert!(
-            !actor.ask(ExpiryArmed).await.unwrap(),
-            "H rejects the only peer with an expiry"
+            actor.ask(ExpiryArmed).await.unwrap(),
+            "the expiry of a peer H rejects is armed too"
         );
 
         tka_tx.send_replace(Some(Arc::new(authority_trusting(&k2))));
@@ -4746,10 +4759,15 @@ pub(crate) mod tka_tests {
         tracker.tell(ExpiryTimerFired).await.unwrap();
         entered_rx.await.unwrap();
         // The logout, as the runner does it: the epoch first, then the chain its sync committed.
+        // It says when it reaches the epoch write, so the wait below starts with the write under
+        // way rather than with a thread that may not have run yet.
+        let (reached, reached_rx) = std::sync::mpsc::channel();
         let logout = std::thread::spawn(move || {
+            reached.send(()).unwrap();
             epoch_tx.send_replace(ts_control::Epoch::initial().next());
             tka_tx.send_replace(Some(Arc::new(authority_trusting(&new))));
         });
+        reached_rx.recv().unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         let logged_out_mid_pass = logout.is_finished();
         resume.send(()).unwrap();
