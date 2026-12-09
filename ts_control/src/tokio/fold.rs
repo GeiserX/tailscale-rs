@@ -396,7 +396,9 @@ impl FoldedMap {
     }
 
     /// The whole map as one legacy [`StateUpdate`](super::StateUpdate): every peer as a full set,
-    /// every other field present, the filter replacing whatever was installed. The four-argument
+    /// every other field present, the filter replacing whatever was installed. A DERP map, DNS
+    /// configuration or SSH policy the fold does not hold goes out as an explicit empty value, as
+    /// the runtime's projection sends it, so a consumer never keeps an earlier session's. The four-argument
     /// `connect` builds on it until `StateUpdate` is retired; it carries no per-frame metadata
     /// (`session_handle`, `seq`, `ping`, `pop_browser_url`, `dial_plan`, `control_time` are
     /// empty): the client acts on those itself and reports them through the sideband.
@@ -410,7 +412,11 @@ impl FoldedMap {
             session_handle: None,
             seq: 0,
             keep_alive: false,
-            derp: self.derp_regions().map(|regions| (**regions).clone()),
+            derp: Some(
+                self.derp_regions()
+                    .map(|regions| (**regions).clone())
+                    .unwrap_or_default(),
+            ),
             node: self.self_node.as_deref().cloned(),
             peer_update: Some(super::PeerUpdate::Full(
                 self.peers.values().map(|n| (**n).clone()).collect(),
@@ -422,8 +428,8 @@ impl FoldedMap {
             cap_grants: Some(self.packet_filter.cap_grants()),
             pop_browser_url: None,
             dial_plan: None,
-            dns_config: self.dns.as_deref().cloned(),
-            ssh_policy: self.ssh_policy.as_deref().cloned(),
+            dns_config: Some(self.dns.as_deref().cloned().unwrap_or_default()),
+            ssh_policy: Some(self.ssh_policy.as_deref().cloned().unwrap_or_default()),
             tka: self.tka.clone(),
             online_change: BTreeMap::new(),
             peer_seen_change: BTreeMap::new(),
@@ -786,6 +792,35 @@ pub(super) mod tests {
             }
         }
         fold.map
+    }
+
+    /// The whole legacy update clears what the fold does not hold. A fresh session that sends only
+    /// a self node must not leave a `connect` consumer with the previous session's DERP map, DNS
+    /// configuration or SSH policy: `None` in a `StateUpdate` means "no change".
+    #[test]
+    fn the_whole_legacy_update_clears_what_the_fold_lacks() {
+        let fresh = folded(&[r#"{"Node": {"ID": 1}}"#], DateTime::<Utc>::UNIX_EPOCH);
+        let update = fresh.state_update();
+        assert!(
+            update.derp.as_ref().is_some_and(BTreeMap::is_empty),
+            "an empty DERP map"
+        );
+        assert_eq!(update.dns_config, Some(DnsConfig::default()), "an empty DNS config");
+        assert_eq!(update.ssh_policy, Some(SshPolicy::default()), "an empty SSH policy");
+
+        let held = folded(
+            &[
+                r#"{"Node": {"ID": 1}, "DNSConfig": {"Domains": ["example.ts.net"]}}"#,
+                r#"{"PeersChanged": []}"#,
+            ],
+            DateTime::<Utc>::UNIX_EPOCH,
+        );
+        assert!(
+            held.state_update()
+                .dns_config
+                .is_some_and(|dns| dns != DnsConfig::default()),
+            "a value the fold kept from an earlier response is still sent"
+        );
     }
 
     /// Go `TestUpgradeNode`, every case, through the node decode the fold runs (Go upgrades the
