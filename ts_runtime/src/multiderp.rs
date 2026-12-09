@@ -246,15 +246,19 @@ struct RegionConfig {
     withdrawals: u64,
 }
 
-/// Give the region `region`'s servers, restoring it if it was withdrawn. Returns whether the
-/// configuration changed.
+/// Give the region `region`'s servers, restoring it if it was withdrawn. Returns whether the task
+/// must reconnect: the region was withdrawn, or its servers changed. A change of the region's
+/// metadata alone (its name, say) is stored without waking the task, so it keeps its connection.
 fn configure_region(config: &watch::Sender<RegionConfig>, region: &DerpRegion) -> bool {
     config.send_if_modified(|current| {
-        let changed = current.region.as_ref() != Some(region);
-        if changed {
+        let reconnect = current
+            .region
+            .as_ref()
+            .is_none_or(|held| held.servers != region.servers);
+        if current.region.as_ref() != Some(region) {
             current.region = Some(region.clone());
         }
-        changed
+        reconnect
     })
 }
 
@@ -1215,6 +1219,37 @@ mod tests {
             Some(seven),
             "a restored region comes back"
         );
+    }
+
+    /// CodeRabbit on #740: a map that renames a live region, with the same servers, must not wake
+    /// its task, which would drop a working connection to dial the same servers again. The new
+    /// name is still stored. A change of servers, and a restore, do wake it.
+    #[test]
+    fn a_renamed_region_keeps_its_connection() {
+        let region = region_on(7, "derp.example.com");
+        let (config, mut task) = watch::channel(RegionConfig {
+            region: Some(region.clone()),
+            withdrawals: 0,
+        });
+        task.mark_unchanged();
+
+        let mut renamed = region.clone();
+        renamed.info.name = "Renamed".into();
+        assert!(!configure_region(&config, &renamed), "no reconnect");
+        assert!(!task.has_changed().unwrap(), "the task is not woken");
+        assert_eq!(
+            config.borrow().region.as_ref().map(|r| r.info.name.as_str()),
+            Some("Renamed"),
+            "the new name is stored"
+        );
+
+        assert!(configure_region(&config, &region_on(7, "new.example.com")));
+        assert!(task.has_changed().unwrap(), "new servers wake the task");
+        task.mark_unchanged();
+        withdraw_region(&config);
+        task.mark_unchanged();
+        assert!(configure_region(&config, &renamed), "a restore wakes it");
+        assert!(task.has_changed().unwrap());
     }
 
     /// A region `id` whose one server is `host`.
