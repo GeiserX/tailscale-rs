@@ -2260,8 +2260,10 @@ Re-checked against this pin and against this tree; none moved.
 - **`tka`: constant-time comparison of the disablement secret** (`34477cf3e`) — **ported.**
   Upstream's `State.checkDisablement` moved from `bytes.Equal` to `subtle.ConstantTimeCompare`.
   `ts_tka`'s `Authority::valid_disablement` derives the value with `disablement_value` (the Argon2i
-  KDF, pinned byte-for-byte against Go's golden vectors) and compares it with each recorded value
-  without an early exit; the runtime's disablement check calls it (row C6 of
+  KDF, pinned byte-for-byte against Go's golden vectors) and compares it with the recorded values
+  in turn: each comparison reads every byte, with no early exit inside it, and the first value that
+  matches ends the search, as Go's loop returns at the first match (`tka/state.go:133-141`); the
+  runtime's disablement check calls it (row C6 of
   [`docs/PARITY_ROADMAP.md`](docs/PARITY_ROADMAP.md)).
 - **`net/dns/resolver`: reach netstack-only upstreams over UDP** (`e1e5325c2`, `8bebdca90`) —
   **already covered, by a stronger rule.** Upstream's `sendUDP` opened a host-stack socket and
