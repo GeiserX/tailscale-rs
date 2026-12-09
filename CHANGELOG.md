@@ -45,6 +45,13 @@ Record breaking or significant changes here. All dates are UTC.
 * **exit node:** forwarded TCP flows run without Nagle, the underlay UDP sockets ask for Go's 7 MiB buffers, netstack egress goes out in batches of up to 64 packets, and the netstack tracks 32 receive holes for uploads. Kernel receive batching, splice coalescing, targeted replay and Apple connected UDP sockets are opt-in experiments, off unless their variable is `1`.
 * **runtime:** the peer tracker no longer waits for netmap cache writes (#715). It hands each acknowledgement, with the peers it installed, to an ordered worker in the cache writer, which serializes the netmap outside the writer's state lock and writes it; with 20,000 peers that took about 32 ms per update on the tracker. A burst of queued writes serializes the netmap once. The removals on a withdrawn grant and a missed update are still performed before the tracker moves on, as Go performs them, and `Runtime::graceful_shutdown` waits for the queued writes within its timeout: a shutdown that times out can leave the older cache on disk. A write the worker reaches after a newer frame was folded removes the cache instead, until that frame's acknowledgement writes it. **API note:** `NetmapCacheAck` gains `submit_installed_with_peers` (async; it waits only for those removals), `submit_installed_peers_changed` and `flush`; they need a Tokio runtime. `ts_runtime::peer_tracker::FlushNetmapCache` is new.
 
+## [0.60.4](https://github.com/GeiserX/tailscale-rs/compare/v0.60.3...v0.60.4) (2026-12-09)
+
+
+### Bug Fixes
+
+* **tunnel:** stop a cancelled peer timer from firing in the same dispatch batch ([#739](https://github.com/GeiserX/tailscale-rs/issues/739)) ([bbcd4cd](https://github.com/GeiserX/tailscale-rs/commit/bbcd4cd7871d2525f8e2dcfc06ba6e5a74ccf5cd))
+
 ## [0.60.3](https://github.com/GeiserX/tailscale-rs/compare/v0.60.2...v0.60.3) (2026-12-09)
 
 
