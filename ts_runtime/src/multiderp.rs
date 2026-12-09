@@ -1495,6 +1495,18 @@ mod tests {
         }
     }
 
+    /// A delivery barrier: the bus delivers to each subscriber in order, so once the tap has
+    /// seen this, it has seen everything published before it.
+    #[derive(Clone)]
+    struct TapBarrier(Arc<tokio::sync::Notify>);
+
+    impl Message<TapBarrier> for RoutesTap {
+        type Reply = ();
+        async fn handle(&mut self, m: TapBarrier, _c: &mut Context<Self, Self::Reply>) {
+            m.0.notify_one();
+        }
+    }
+
     /// Review 88 R2-H3, the actor: withdrawing the home region clears its home flag and parks its
     /// task, and tells the route updater to resolve routes again; restoring it with different
     /// servers hands the task the new servers and tells the route updater again. A map that only
@@ -1505,11 +1517,12 @@ mod tests {
 
         let env = crate::peer_tracker::tka_tests::test_env();
         let dataplane = crate::dataplane::DataplaneActor::spawn(env.clone());
-        let (home_tx, home_rx) = watch::channel(None);
+        let (_home_tx, home_rx) = watch::channel(None);
         let multiderp = Multiderp::spawn((env.clone(), dataplane, home_rx));
         let refreshes: Arc<std::sync::atomic::AtomicUsize> = Default::default();
         let tap = RoutesTap::spawn(refreshes.clone());
         env.subscribe::<DerpRoutesChanged>(&tap).await.unwrap();
+        env.subscribe::<TapBarrier>(&tap).await.unwrap();
         let with = |regions: Vec<DerpRegion>| {
             let mut update = ts_control::FoldedMap::default().state_update();
             update.derp = Some(
@@ -1522,9 +1535,14 @@ mod tests {
         };
         let status = async || multiderp.ask(RegionStatus(region_id(7))).await.unwrap();
         let refreshed = async || {
-            // The tap sees the bus in order: one ask round trip settles the actor first.
+            // One ask round trip settles the actor, so what it published is on the bus; the
+            // barrier then reaches the tap after it.
             multiderp.ask(RegionStatus(region_id(7))).await.unwrap();
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            let delivered = Arc::new(tokio::sync::Notify::new());
+            env.publish(TapBarrier(delivered.clone())).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), delivered.notified())
+                .await
+                .expect("the tap sees the barrier");
             refreshes.load(std::sync::atomic::Ordering::SeqCst)
         };
 
@@ -1532,8 +1550,12 @@ mod tests {
             .tell(with(vec![region_on(7, "old.example.com")]))
             .await
             .unwrap();
-        home_tx.send_replace(Some(region_id(7)));
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        // Acknowledged, unlike the watch bridge. The bridge's own first value, `None`, changes
+        // nothing.
+        multiderp
+            .ask(SetHomeRegion(Some(region_id(7))))
+            .await
+            .unwrap();
         assert_eq!(
             status().await,
             Some((Some("old.example.com".into()), true, false)),
