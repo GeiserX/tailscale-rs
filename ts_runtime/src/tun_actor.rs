@@ -3290,14 +3290,19 @@ mod tests {
         // downlink writes the service stack's packets into the TUN unchanged, so their IPv4 header
         // and TCP checksums must be right. The stack fills both in itself: its smoltcp interface
         // takes its checksum capabilities when it is built (`NoopCapDev`, smoltcp's defaults), not
-        // from the pipe. What fails this test on a bad checksum is mostly the client netstack: it is
-        // a smoltcp interface with the same defaults, so it drops a bad SYN-ACK and the handshake
-        // times out before any assertion below runs. The pump's own check counts every packet with
-        // an independent checksum reader, which adds evidence only for the packets after the
-        // handshake.
+        // from the pipe. The pump checks every packet with an independent checksum reader and drops
+        // a bad one, so a bad SYN-ACK or a bad answer segment never reaches the client and the
+        // exchange below would stall. The pump therefore also signals `bad_checksum`, and the
+        // exchange races that signal, so the test fails at once naming the checksum, not on a
+        // timeout.
         let replies_checked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let replies_bad = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let (checked, bad) = (replies_checked.clone(), replies_bad.clone());
+        let bad_checksum = Arc::new(tokio::sync::Notify::new());
+        let (checked, bad, bad_seen) = (
+            replies_checked.clone(),
+            replies_bad.clone(),
+            bad_checksum.clone(),
+        );
         let client_out = client_pipe.tx.clone();
         joinset.spawn(async move {
             while let Some(buf) = service_rx.recv_async().await {
@@ -3305,6 +3310,9 @@ mod tests {
                 checked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 if !ipv4_tcp_checksums_ok(&pkt) {
                     bad.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    // `notify_one` keeps a permit when nobody waits yet, so a bad packet sent
+                    // before the race below starts is still reported.
+                    bad_seen.notify_one();
                     continue;
                 }
                 client_out.send_async(&pkt).await;
@@ -3316,36 +3324,44 @@ mod tests {
             }
         });
 
-        let mut stream = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            client_channel.tcp_connect(
-                SocketAddr::V4(CLIENT),
-                SocketAddr::V4(SocketAddrV4::new(MAGIC_DNS_IP, MAGIC_DNS_PORT)),
-            ),
-        )
-        .await
-        .expect("the handshake completes: the SYN-ACK carries valid checksums")
-        .expect("the service netstack completes the handshake instead of resetting it");
-
-        // RFC 1035 §4.2.2 framing: two-byte big-endian length, then the message.
         let query = build_query(0x7777, &["peer", "user", "ts", "net"]);
-        let len = u16::try_from(query.len()).expect("a query fits a length prefix");
-        stream
-            .write_all(&len.to_be_bytes())
-            .await
-            .expect("write the length prefix");
-        stream.write_all(&query).await.expect("write the query");
+        let exchange = async {
+            let mut stream = client_channel
+                .tcp_connect(
+                    SocketAddr::V4(CLIENT),
+                    SocketAddr::V4(SocketAddrV4::new(MAGIC_DNS_IP, MAGIC_DNS_PORT)),
+                )
+                .await
+                .expect("the service netstack completes the handshake instead of resetting it");
 
-        let mut len_buf = [0u8; 2];
-        stream
-            .read_exact(&mut len_buf)
-            .await
-            .expect("the answer carries its own length prefix");
-        let mut answer = vec![0u8; usize::from(u16::from_be_bytes(len_buf))];
-        stream
-            .read_exact(&mut answer)
-            .await
-            .expect("read the answer");
+            // RFC 1035 §4.2.2 framing: two-byte big-endian length, then the message.
+            let len = u16::try_from(query.len()).expect("a query fits a length prefix");
+            stream
+                .write_all(&len.to_be_bytes())
+                .await
+                .expect("write the length prefix");
+            stream.write_all(&query).await.expect("write the query");
+
+            let mut len_buf = [0u8; 2];
+            stream
+                .read_exact(&mut len_buf)
+                .await
+                .expect("the answer carries its own length prefix");
+            let mut answer = vec![0u8; usize::from(u16::from_be_bytes(len_buf))];
+            stream
+                .read_exact(&mut answer)
+                .await
+                .expect("read the answer");
+            answer
+        };
+        let answer = tokio::select! {
+            () = bad_checksum.notified() => panic!(
+                "the service netstack sent the host a packet with a bad IPv4 or TCP checksum"
+            ),
+            answer = tokio::time::timeout(std::time::Duration::from_secs(10), exchange) => {
+                answer.expect("the handshake and the DNS exchange complete within 10 s")
+            }
+        };
 
         assert_eq!(
             answer[0..2],
