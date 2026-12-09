@@ -240,7 +240,8 @@ impl HandshakeState {
                 ciphertext[dst.len()..].into(),
             )
             .inspect_err(|e| {
-                tracing::warn!(error = %e, "decryption failed");
+                // Remote input: the caller drops the message and logs at debug.
+                tracing::trace!(error = %e, "handshake decryption failed");
             })
             .ok()?;
         Some(self.mix_hash(ciphertext))
