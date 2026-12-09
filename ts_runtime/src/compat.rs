@@ -74,6 +74,12 @@ impl LegacyProjection {
             None => Some(PeerUpdate::Full(
                 map.peers.values().map(|row| (**row).clone()).collect(),
             )),
+            // The same set: an empty diff without walking it.
+            Some(last) if Arc::ptr_eq(&last.peers, &map.peers) => Some(PeerUpdate::Rebuild {
+                upsert: Vec::new(),
+                remove: Vec::new(),
+                all: map.peers.clone(),
+            }),
             Some(last) => Some(PeerUpdate::Rebuild {
                 upsert: map
                     .peers
