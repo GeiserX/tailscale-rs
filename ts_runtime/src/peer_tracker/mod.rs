@@ -998,7 +998,14 @@ impl PeerTracker {
     ) {
         // Accumulate user profiles first — control sends them incrementally and a response may
         // carry profiles with no peer delta (or peers that reference a profile from an earlier
-        // response), so this must happen before the no-peer-update early return below.
+        // response), so this must happen before the no-peer-update early return below. A whole
+        // peer set (a map session's first map, or the cache replay) carries the session's whole
+        // table, so it replaces the one held: an earlier session's profile, groups included, must
+        // not answer `WhoIs` for this one (Go builds each netmap's profiles from its own map
+        // session, `map.go:674-685`).
+        if matches!(msg.peer_update, Some(ts_control::PeerUpdate::Full(_))) {
+            self.user_profiles.clear();
+        }
         self.accumulate_user_profiles(&msg.user_profiles);
 
         // Wall clock for everything below, sampled once so one response is evaluated at one
@@ -5954,6 +5961,44 @@ pub(crate) mod tka_tests {
             .whois_opt("100.64.0.1:0".parse().unwrap())
             .expect("the peer owns that address");
         assert_eq!(who.user_groups(), ["group:eng"]);
+    }
+
+    /// A new map session replaces the profile table. Session A sends user 42's profile with a group;
+    /// session B opens with a peer of user 42 and no profile for it. `WhoIs` must not answer with
+    /// session A's groups (CodeRabbit on #740).
+    #[tokio::test]
+    async fn a_fresh_session_replaces_the_profile_table() {
+        use kameo::actor::Spawn as _;
+
+        let (_tka_tx, tka_rx) = watch::channel(None);
+        let tracker = PeerTracker::spawn((test_env(), tka_rx, watch::channel(None).1, no_logout()));
+        let mut peer = peer_node("p", NODE_KEY_BYTES, Vec::new());
+        peer.user_id = 42;
+        let mut projection = crate::compat::LegacyProjection::default();
+        let with_groups = ts_control::UserProfile {
+            groups: vec!["group:eng".into()],
+            ..profile(42, "alice@example.com")
+        };
+        let session_a = ts_control::FoldedMap {
+            peers: Arc::new([(peer.id, Arc::new(peer.clone()))].into_iter().collect()),
+            user_profiles: Arc::new([(42, Arc::new(with_groups))].into_iter().collect()),
+            ..Default::default()
+        };
+        let session_b = ts_control::FoldedMap {
+            peers: session_a.peers.clone(),
+            ..Default::default()
+        };
+        let addr: std::net::SocketAddr = "100.64.0.1:0".parse().unwrap();
+
+        let opening = projection.project(ts_control::SessionOpen::Fresh, &session_a);
+        tracker.ask(Arc::new(opening)).await.unwrap();
+        let who = tracker.ask(Whois { addr }).await.unwrap().expect("the peer");
+        assert_eq!(who.user_groups(), ["group:eng"], "session A's profile");
+
+        let opening = projection.project(ts_control::SessionOpen::Fresh, &session_b);
+        tracker.ask(Arc::new(opening)).await.unwrap();
+        let who = tracker.ask(Whois { addr }).await.unwrap().expect("the peer");
+        assert_eq!(who.user_profile, None, "session B sent no profile for user 42");
     }
 
     /// `UserProfile::best_label` prefers the login name, falling back to display name, else `None`.
