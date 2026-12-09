@@ -98,6 +98,10 @@ struct WriterState {
     installed_peers: Option<BTreeSet<NodeId>>,
     /// This node's home DERP region, `0` for none (Go `nodeBackend.homeDERP`).
     home_derp: u32,
+    /// The node's live home DERP region, `0` for none: the `new` of the last change reported, even
+    /// one whose region was not recorded, or the region a cold start restored. A change is stale
+    /// unless it starts from this region.
+    live_home: u32,
     /// Whether a cache may be on disk. Starts `true`: an earlier process may have left one. Keeps a
     /// node that does not cache from removing two absent files on every netmap. Cleared only once a
     /// removal has run and found both files gone, so a removal that failed, or was cancelled before
@@ -200,6 +204,7 @@ impl NetmapCacheWriter {
                 installed_regions: Arc::default(),
                 installed_peers: None,
                 home_derp: 0,
+                live_home: 0,
                 maybe_on_disk: true,
                 next_op: 0,
             })),
@@ -323,17 +328,23 @@ impl NetmapCacheWriter {
         let mut st = self.lock();
         if st.home_derp == 0 {
             st.home_derp = region;
+            st.live_home = region;
         }
     }
 
     /// This node changed its home DERP region from `old` to `new` (Go `onHomeDERPUpdateLocked`,
     /// `local.go:832`).
     ///
-    /// In Go's order: ignored unless the DERP map has region `new`; ignored unless the recorded
-    /// region is still `old` (a stale event); then recorded; then written to the cache, without
-    /// touching anything else, if the node may cache. Here the write is the installed netmap with
-    /// the new home region, and it is left to the pending acknowledgement when a newer frame is
-    /// still being installed.
+    /// Ignored unless the node's live home region is `old` (a stale event); ignored unless the DERP
+    /// map has region `new`; then recorded; then written to the cache, without touching anything
+    /// else, if the node may cache. Here the write is the installed netmap with the new home region,
+    /// and it is left to the pending acknowledgement when a newer frame is still being installed.
+    ///
+    /// The stale check compares `old` with the live home region, which every change moves, rather
+    /// than with the recorded one as Go does (`homeDERP.CompareAndSwap`): the runtime has already
+    /// moved to `new` when it reports a change, so after a change to a region the DERP map lacks,
+    /// the recorded region is behind the live one. Compared with the recorded region, every later
+    /// change would be stale, and the cached home region would never follow the node again.
     ///
     /// Go checks the DERP map its node backend holds when it handles the event, which can be newer
     /// than the map the change was measured from: its event bus does not order one subscriber
@@ -468,10 +479,11 @@ impl WriterState {
 
     /// See [`NetmapCacheWriter::on_home_derp_update`].
     fn on_home_derp_update(&mut self, old: u32, new: u32) -> Option<Op> {
-        if !self.installed_regions.contains(&new) && !self.aggregate.has_derp_region(new) {
+        if self.live_home != old {
             return None;
         }
-        if self.home_derp != old {
+        self.live_home = new;
+        if !self.installed_regions.contains(&new) && !self.aggregate.has_derp_region(new) {
             return None;
         }
         self.home_derp = new;
@@ -1806,16 +1818,11 @@ mod tests {
     /// all folded before the changes came are each checked against the DERP maps the writer holds
     /// then, the installed one (regions 1 to 11) and the newest folded one, as Go checks each
     /// `HomeDERPChanged` against the map its node backend holds when it handles the event
-    /// (`onHomeDERPUpdateLocked`, `local.go:832-846`). Go's event bus delivers that event without
-    /// ordering it against the netmap installs (`util/eventbus/doc.go`), so Go, handling these
-    /// changes after the newest map, ends where this does; it accepts the less optimal home region
-    /// until the next change (`local.go:822-831`).
-    ///
-    /// The second and third sequences are the round-3 review's reproductions, which expected a
-    /// held queue to replay each change against the map it was measured from (13 and 14). The
-    /// queue was removed in favour of Go's rule, so they now pin Go's result.
+    /// (`onHomeDERPUpdateLocked`, `local.go:832-846`). A change to a region neither map has is
+    /// ignored, and the next change, which starts from that region, is not stale: it is checked
+    /// against the live home region (GeiserX #726).
     #[tokio::test]
-    async fn home_region_changes_after_several_folded_maps_follow_go() {
+    async fn home_region_changes_after_several_folded_maps() {
         for (label, maps, changes, want) in [
             // Maps {12}, {13}, {12}; 0 to 12, 12 to 13, 13 to 12. The newest map has 12, not 13,
             // so the second change is ignored and the third is stale.
@@ -1826,20 +1833,20 @@ mod tests {
                 12,
             ),
             // review62_held_queue_does_not_skip_an_intervening_map: maps {12}, {13}, {12, 14};
-            // 0 to 12, 12 to 13, 13 to 14. 13 is in neither map, so 12 stays.
+            // 0 to 12, 12 to 13, 13 to 14. 13 is in neither map, so 12 stays until 13 to 14.
             (
                 "intervening-map",
                 &[&[12][..], &[13], &[12, 14]][..],
                 &[(0, 12), (12, 13), (13, 14)][..],
-                12,
+                14,
             ),
             // review62_home_measurements_after_two_maps_were_folded: maps {12}, {13}; 0 to 12,
-            // 12 to 13. 12 is in neither map, so the node keeps 0, and 12 to 13 is stale.
+            // 12 to 13. 12 is in neither map, so the node keeps 0 until 12 to 13.
             (
                 "two-folded-maps",
                 &[&[12][..], &[13]][..],
                 &[(0, 12), (12, 13)][..],
-                0,
+                13,
             ),
         ] {
             let dir = scratch_dir(&format!("home-derp-order-{label}"));
@@ -1865,6 +1872,40 @@ mod tests {
             assert_eq!(cached_home_derp(&cache), Some(want), "{label}");
             std::fs::remove_dir_all(&dir).ok();
         }
+    }
+
+    /// GeiserX #726: a change to a region the DERP map lacks is ignored, but the node has moved
+    /// there, so the next change starts from it. That change is not stale, and the cached home
+    /// region follows the node again. A change that does not start from the live home region is
+    /// still stale, and one to a region the map lacks is still ignored.
+    #[tokio::test]
+    async fn the_home_derp_recovers_after_an_ignored_region() {
+        let dir = scratch_dir("home-derp-recovers");
+        let cache = NetmapCache::new(&dir);
+        let writer = NetmapCacheWriter::new(cache.clone());
+        install(&writer, &cache_test_netmap(GRANT, None)).await;
+
+        writer.on_home_derp_update(0, 11).await;
+        assert_eq!(cached_home_derp(&cache), Some(11));
+        writer.on_home_derp_update(11, 99).await;
+        assert_eq!(writer.home_derp(), 11, "99 is not in the DERP map");
+        assert_eq!(cached_home_derp(&cache), Some(11));
+
+        writer.on_home_derp_update(11, 5).await;
+        assert_eq!(
+            writer.home_derp(),
+            11,
+            "the node is not at 11 any more: stale"
+        );
+        writer.on_home_derp_update(99, 5).await;
+        assert_eq!(
+            writer.home_derp(),
+            5,
+            "the change from the live region is recorded"
+        );
+        assert_eq!(cached_home_derp(&cache), Some(5));
+        assert_eq!(cache.load_home_derp().await, Some(region(5)));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// Review 62, round 3: [`NetmapCacheWriter::invalidate_peers`] removes the cache and the chain
