@@ -309,17 +309,22 @@ impl NetmapCacheWriter {
                         // A write serializes the netmap held when it is performed, so with a newer
                         // operation queued behind it, it is redundant: that one writes the same
                         // netmap or a newer one, or removes the cache. Skipping it spares a burst of
-                        // updates one serialization each. Concurrent submitters can queue an older
-                        // operation behind it; the write goes first, and the older one is dropped.
-                        Job::Perform(Op::Write(n)) => match rx.try_recv() {
-                            Ok(Job::Perform(later)) if later.number() > n => {
-                                next = Some(Job::Perform(later));
+                        // updates one serialization each. The queue is checked once the I/O is
+                        // held, so an operation queued while the write waited for it counts too.
+                        // Concurrent submitters can queue an older operation behind it; the write
+                        // goes first, and the older one is dropped.
+                        Job::Perform(Op::Write(n)) => {
+                            let io = worker.io.lock().await;
+                            match rx.try_recv() {
+                                Ok(Job::Perform(later)) if later.number() > n => {
+                                    next = Some(Job::Perform(later));
+                                }
+                                later => {
+                                    worker.perform_locked(io, Op::Write(n)).await;
+                                    next = later.ok();
+                                }
                             }
-                            later => {
-                                worker.perform(Some(Op::Write(n))).await;
-                                next = later.ok();
-                            }
-                        },
+                        }
                         Job::Perform(op) => worker.perform(Some(op)).await,
                         Job::Flush(done) => drop(done.send(())),
                     }
@@ -570,7 +575,11 @@ impl NetmapCacheWriter {
         let Some(op) = op else {
             return;
         };
-        let mut newest = self.io.lock().await;
+        self.perform_locked(self.io.lock().await, op).await;
+    }
+
+    /// [`perform`](Self::perform), with the cache I/O already held.
+    async fn perform_locked(&self, mut newest: tokio::sync::MutexGuard<'_, u64>, op: Op) {
         let number = op.number();
         if number <= *newest {
             return;
@@ -2124,6 +2133,47 @@ mod tests {
             _ => Vec::new(),
         };
         assert_eq!(cached, [2, 3], "the newest installed netmap is written");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// GeiserX #743, review: a write the worker took from an empty queue, and that then waited for
+    /// the I/O, is skipped for a newer operation queued while it waited: it would serialize the
+    /// same netmap as that one.
+    #[tokio::test]
+    async fn a_write_waiting_for_the_io_is_skipped_for_a_newer_one() {
+        let dir = scratch_dir("worker-waiting-write");
+        let cache = NetmapCache::new(&dir);
+        let writer = NetmapCacheWriter::new(cache.clone());
+        let held = writer.hold_io().await;
+        let first = writer
+            .fold(cache_test_netmap(GRANT, None).as_bytes(), epoch())
+            .expect("an acknowledgement");
+        first.submit_installed_with_peers(BTreeSet::new()).await;
+        // The worker takes the write from the queue, finds nothing behind it, and waits for the I/O.
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        let second = writer
+            .fold(
+                br#"{"DNSConfig": {"Domains": ["example.ts.net"]}}"#,
+                epoch(),
+            )
+            .expect("an acknowledgement");
+        second.submit_installed_with_peers(BTreeSet::new()).await;
+        drop(held);
+        writer.flush().await;
+        assert_eq!(
+            writer.serializations.lock().unwrap().len(),
+            1,
+            "the installed netmap was serialized once per queued write"
+        );
+        assert!(
+            cache
+                .load_state_update()
+                .await
+                .is_some_and(|update| update.dns_config.is_some()),
+            "the newest installed netmap is written"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
