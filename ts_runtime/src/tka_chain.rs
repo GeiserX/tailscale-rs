@@ -1631,6 +1631,95 @@ mod tests {
         assert_eq!(owner.after_task(), None, "asked once");
     }
 
+    /// A `start` for the control runner's authority steps: it records the kind and runs a task
+    /// that returns `result` once `gate` opens, reporting into `reports`.
+    fn starter<'a>(
+        started: &'a mut Vec<SyncKind>,
+        reports: &mpsc::UnboundedSender<(SyncResult, u64)>,
+        gate: oneshot::Receiver<()>,
+        result: SyncResult,
+    ) -> impl FnOnce(&mut TkaAuthority, SyncKind) + 'a {
+        async fn after(gate: oneshot::Receiver<()>, result: SyncResult) -> SyncResult {
+            gate.await.ok();
+            result
+        }
+        async fn send(tx: mpsc::UnboundedSender<(SyncResult, u64)>, report: (SyncResult, u64)) {
+            tx.send(report).ok();
+        }
+        let reports = reports.clone();
+        move |owner, kind| {
+            started.push(kind);
+            owner.start(
+                kind,
+                move |_current| after(gate, result),
+                move |result, generation| send(reports, (result, generation)),
+            );
+        }
+    }
+
+    /// A `start` for a step that must start no task.
+    fn no_task(_: &mut TkaAuthority, kind: SyncKind) {
+        panic!("no task starts here, but a {kind:?} task did");
+    }
+
+    /// The verifier on #740: the control runner publishes what the authority returns and starts
+    /// the task it asks for, through `take_lock_status` (`maybe_sync_tka`) and `take_task_result`
+    /// (`apply_tka_synced`). A map turns the lock on again while a disablement check runs: once
+    /// the check verifies, the peer tracker keeps enforcing the old chain and the sync for the new
+    /// head starts at once. A map that then reports the lock off publishes the held disablement,
+    /// while that sync still runs. Each step was covered only on `TkaAuthority` itself, so
+    /// dropping the runner's publish or start call left every test green.
+    #[tokio::test]
+    async fn the_runner_publishes_and_starts_what_the_authority_returns() {
+        use crate::control_runner::{take_lock_status, take_task_result};
+
+        let mut owner = TkaAuthority::open(TkaChainStore::memory()).await;
+        let (cell, enforced) = watch::channel(None::<Arc<ts_tka::Authority>>);
+        let enforces = |at: &SyncedTka| {
+            enforced
+                .borrow()
+                .as_ref()
+                .is_some_and(|authority| authority.head_matches(&head(at)))
+        };
+        let (tx, mut reports) = mpsc::unbounded_channel();
+        let mut started = Vec::new();
+        let (h, h2) = (chain_of(1), chain_of(2));
+
+        let (open, gate) = oneshot::channel();
+        let bootstrap = starter(&mut started, &tx, gate, Ok(SyncOutcome::Chain(h.clone())));
+        take_lock_status(&mut owner, None, &cell, Some(&lock_on(&h)), bootstrap).await;
+        assert_eq!(started, [SyncKind::Sync], "the lock on starts a sync");
+        open.send(()).unwrap();
+        let (result, generation) = reports.recv().await.unwrap();
+        let newly = take_task_result(&mut owner, None, &cell, result, generation, no_task).await;
+        assert!(newly.is_some_and(|authority| authority.head_matches(&head(&h))));
+        assert!(enforces(&h), "the synced chain is enforced");
+
+        let (open, gate) = oneshot::channel();
+        let check = starter(&mut started, &tx, gate, Ok(SyncOutcome::Disabled));
+        take_lock_status(&mut owner, None, &cell, Some(&LOCK_OFF), check).await;
+        assert_eq!(started, [SyncKind::Sync, SyncKind::Disable]);
+        take_lock_status(&mut owner, None, &cell, Some(&lock_on(&h2)), no_task).await;
+        open.send(()).unwrap();
+        let (result, generation) = reports.recv().await.unwrap();
+        let (_open_h2, gate) = oneshot::channel();
+        let sync_h2 = starter(&mut started, &tx, gate, Ok(SyncOutcome::Chain(h2.clone())));
+        let newly = take_task_result(&mut owner, None, &cell, result, generation, sync_h2).await;
+        assert!(newly.is_none());
+        assert!(enforces(&h), "the old chain is held");
+        assert_eq!(
+            started,
+            [SyncKind::Sync, SyncKind::Disable, SyncKind::Sync],
+            "the new head syncs at once"
+        );
+
+        take_lock_status(&mut owner, None, &cell, Some(&LOCK_OFF), no_task).await;
+        assert!(
+            enforced.borrow().is_none(),
+            "the held disablement is published"
+        );
+    }
+
     /// A held disablement also ends when a logout stops the new head's sync after it stored the
     /// chain: `finish` enforces that chain, and control reporting the lock off then asks for the
     /// new chain's disablement secret instead of clearing the authority at once.

@@ -585,24 +585,15 @@ impl ControlRunner {
     /// `TKAEnabled` does ([`TkaAuthority::on_lock`]). A status that arrives while a task runs is
     /// judged when the task ends ([`apply_tka_synced`](Self::apply_tka_synced)).
     async fn maybe_sync_tka(&mut self, lock: Option<&TkaStatus>, self_ref: ActorRef<Self>) {
-        let (change, kind) = self.authority.on_lock(lock);
-        if let Some(change) = change {
-            publish_authority_change(self.client.netmap_cache(), &self.tka_authority, change).await;
-        }
-        if let Some(kind) = kind {
-            self.start_tka_task(kind, self_ref);
-        }
-    }
-
-    /// Spawn the authority task for `kind`; its result returns via the [`TkaSynced`] self-message.
-    fn start_tka_task(&mut self, kind: SyncKind, self_ref: ActorRef<Self>) {
-        let config = self.params.config.clone();
-        let keys = self.params.env.keys.clone();
-        self.authority.start(
-            kind,
-            move |current| run_tka_sync(config, keys, current, kind),
-            move |result, generation| report_tka_synced(self_ref, TkaSynced { result, generation }),
-        );
+        let params = &self.params;
+        take_lock_status(
+            &mut self.authority,
+            self.client.netmap_cache(),
+            &self.tka_authority,
+            lock,
+            |authority, kind| start_tka_task(authority, params, kind, self_ref),
+        )
+        .await;
     }
 
     /// Stop the running authority task and join it before this runner hands the profile on (a
@@ -626,17 +617,16 @@ impl ControlRunner {
         generation: u64,
         self_ref: ActorRef<Self>,
     ) {
-        let change = self.authority.accept(result, generation);
-        let enforced = match &change {
-            Some(AuthorityChange::Enforce(authority)) => Some(authority.clone()),
-            _ => None,
-        };
-        if let Some(change) = change {
-            publish_authority_change(self.client.netmap_cache(), &self.tka_authority, change).await;
-        }
-        if let Some(kind) = self.authority.after_task() {
-            self.start_tka_task(kind, self_ref);
-        }
+        let params = &self.params;
+        let enforced = take_task_result(
+            &mut self.authority,
+            self.client.netmap_cache(),
+            &self.tka_authority,
+            result,
+            generation,
+            |authority, kind| start_tka_task(authority, params, kind, self_ref),
+        )
+        .await;
         let Some(authority) = enforced else {
             return;
         };
@@ -1769,6 +1759,68 @@ pub(crate) async fn publish_authority_change(
             cell.send_replace(None);
         }
     }
+}
+
+/// Spawn the authority task for `kind` on `authority`; its result returns to `runner` via the
+/// [`TkaSynced`] self-message.
+fn start_tka_task(
+    authority: &mut TkaAuthority,
+    params: &Params,
+    kind: SyncKind,
+    runner: ActorRef<ControlRunner>,
+) {
+    let config = params.config.clone();
+    let keys = params.env.keys.clone();
+    authority.start(
+        kind,
+        move |current| run_tka_sync(config, keys, current, kind),
+        move |result, generation| report_tka_synced(runner, TkaSynced { result, generation }),
+    );
+}
+
+/// Take control's lock status from one map ([`TkaAuthority::on_lock`]): publish the change it
+/// returns (a held disablement, once control reports the lock off), then `start` the task it asks
+/// for. This is all of [`ControlRunner::maybe_sync_tka`] but the actor, so a test can drive it.
+pub(crate) async fn take_lock_status(
+    authority: &mut TkaAuthority,
+    cache: Option<&ts_control::NetmapCacheWriter>,
+    cell: &watch::Sender<Option<Arc<ts_tka::Authority>>>,
+    lock: Option<&TkaStatus>,
+    start: impl FnOnce(&mut TkaAuthority, SyncKind),
+) {
+    let (change, kind) = authority.on_lock(lock);
+    if let Some(change) = change {
+        publish_authority_change(cache, cell, change).await;
+    }
+    if let Some(kind) = kind {
+        start(authority, kind);
+    }
+}
+
+/// Adopt an authority task's result ([`TkaAuthority::accept`]): publish the change it returns,
+/// then `start` the task that the lock status of a map that arrived while it ran needs
+/// ([`TkaAuthority::after_task`]). Returns the authority it newly enforces, if any. This is all of
+/// [`ControlRunner::apply_tka_synced`] but the actor and the self check, so a test can drive it.
+pub(crate) async fn take_task_result(
+    authority: &mut TkaAuthority,
+    cache: Option<&ts_control::NetmapCacheWriter>,
+    cell: &watch::Sender<Option<Arc<ts_tka::Authority>>>,
+    result: crate::tka_chain::SyncResult,
+    generation: u64,
+    start: impl FnOnce(&mut TkaAuthority, SyncKind),
+) -> Option<Arc<ts_tka::Authority>> {
+    let change = authority.accept(result, generation);
+    let enforced = match &change {
+        Some(AuthorityChange::Enforce(enforced)) => Some(enforced.clone()),
+        _ => None,
+    };
+    if let Some(change) = change {
+        publish_authority_change(cache, cell, change).await;
+    }
+    if let Some(kind) = authority.after_task() {
+        start(authority, kind);
+    }
+    enforced
 }
 
 /// Read the cached netmap and decide whether its peers may be replayed, with the chain this run
