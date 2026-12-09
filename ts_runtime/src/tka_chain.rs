@@ -230,8 +230,13 @@ impl ProfileLease {
             .and_then(|()| std::fs::rename(&tmp, self.dir.join(ts_control::TKA_CHAIN_CACHE_FILE)));
         if written.is_err() {
             std::fs::remove_file(&tmp).ok();
+            return written;
         }
-        written
+        // The rename is durable only once the directory entry is: without this a power cut can
+        // bring back the older chain, an authority this node has already moved past.
+        #[cfg(unix)]
+        File::open(&self.dir)?.sync_all()?;
+        Ok(())
     }
 }
 
