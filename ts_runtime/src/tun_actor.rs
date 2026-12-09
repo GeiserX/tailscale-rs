@@ -3566,10 +3566,10 @@ mod tests {
 
     /// Anti-leak, the whole point of the absorb. A selected exit node puts `0.0.0.0/0` into the
     /// overlay's outbound table as `RouteAction::Wireguard(peer)`, and `0.0.0.0/0` matches
-    /// `100.100.100.100` — so ANY quad-100 packet the pump forwards is encrypted and sent to that
-    /// peer. This test proves both halves against the real router: routed unfiltered, the node's own
-    /// service-IP probes land on the exit peer; routed through what the pump actually forwards
-    /// (`Intercept::NotIntercepted` only), nothing does.
+    /// `100.100.100.100`. Two layers keep quad-100 off that peer, and this test proves both against
+    /// the real router: the pump forwards none of the node's own service-IP probes
+    /// (`Intercept::NotIntercepted` only), and the router drops a service-IP packet that reaches it
+    /// anyway, before the default route can match.
     #[tokio::test]
     async fn exit_node_default_route_never_sees_service_ip_traffic() {
         use ts_bart::{RoutingTable, Table};
@@ -3595,12 +3595,19 @@ mod tests {
             icmp_packet(client, QUAD_100),
         ];
 
-        // The premise: with the exit node's `/0` installed, these DO route to the peer.
-        let leaked = router.route(probes.iter().cloned().map(PacketMut::from));
+        // The router's own guard: handed these directly, it drops every one before the exit
+        // node's `/0` can match, while ordinary traffic still takes that route.
+        let routed = router.route(
+            probes
+                .iter()
+                .cloned()
+                .chain([syn_packet(client, [192, 0, 2, 10], 443, 7)])
+                .map(PacketMut::from),
+        );
         assert_eq!(
-            leaked.to_wireguard.get(&exit).map(Vec::len),
-            Some(probes.len()),
-            "0.0.0.0/0 matches 100.100.100.100 — every probe would be encrypted to the exit peer"
+            routed.to_wireguard.get(&exit).map(Vec::len),
+            Some(1),
+            "only the packet to 192.0.2.10 reaches the exit peer; no quad-100 probe does"
         );
 
         // The fix: none of them survive the pump's classification, so the router never sees them.
