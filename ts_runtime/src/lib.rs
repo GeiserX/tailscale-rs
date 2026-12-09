@@ -2100,8 +2100,10 @@ mod tests {
             .await;
         let shutdown_took = started.elapsed();
         finishing.await.unwrap();
-        let after_shutdown = tka_chain::ProfileLease::acquire(&dir).await;
-        drop(after_shutdown);
+        // One attempt: a lease released late would be missed by the retrying acquire.
+        let after_shutdown = tka_chain::ProfileLease::try_acquire(&dir)
+            .await
+            .map(drop);
 
         let runtime = runtime_at(refused, &dir).await;
         let write = runtime.profile_lease.clone().expect("a lease");
@@ -2110,8 +2112,7 @@ mod tests {
             .await;
         let while_writing = tka_chain::ProfileLease::acquire(&dir).await.err();
         drop(write);
-        let after_write = tka_chain::ProfileLease::acquire(&dir).await;
-        drop(after_write);
+        let after_write = tka_chain::ProfileLease::acquire(&dir).await.map(drop);
         std::fs::remove_dir_all(&dir).ok();
 
         assert!(
@@ -2123,10 +2124,18 @@ mod tests {
             shutdown_took >= Duration::from_millis(250),
             "once the write released the lease: {shutdown_took:?}"
         );
+        assert!(
+            after_shutdown.is_ok(),
+            "the next owner takes the lease at once: {after_shutdown:?}"
+        );
         assert!(timed_out, "a held write times the shutdown out");
         assert!(
             matches!(while_writing, Some(tka_chain::LeaseError::Busy(_))),
             "and keeps the lease: {while_writing:?}"
+        );
+        assert!(
+            after_write.is_ok(),
+            "and hands it on once the write ends: {after_write:?}"
         );
     }
 

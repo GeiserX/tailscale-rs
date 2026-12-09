@@ -148,6 +148,12 @@ impl ProfileLease {
         Self::acquire_within(dir, LEASE_WAIT).await
     }
 
+    /// Take the lease on `dir` with one lock attempt: `Busy` if anyone holds it now.
+    #[cfg(test)]
+    pub(crate) async fn try_acquire(dir: &Path) -> Result<Arc<Self>, LeaseError> {
+        Self::acquire_within(dir, Duration::ZERO).await
+    }
+
     async fn acquire_within(dir: &Path, wait: Duration) -> Result<Arc<Self>, LeaseError> {
         let deadline = tokio::time::Instant::now() + wait;
         let unavailable = |path: &Path, source| LeaseError::Unavailable {
@@ -373,6 +379,9 @@ pub(crate) struct TkaChainStore {
     /// A test hook that pauses admission between the stop check and the upgrade.
     #[cfg(test)]
     admission: Arc<std::sync::Mutex<Option<AdmissionPause>>>,
+    /// A test hook that fails the next admitted write before it touches the directory.
+    #[cfg(test)]
+    fail: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// The token of a store's owners, in memory as on disk: the store (the control runner, until its
@@ -445,6 +454,8 @@ impl TkaChainStore {
             hold: Default::default(),
             #[cfg(test)]
             admission: Default::default(),
+            #[cfg(test)]
+            fail: Default::default(),
         }
     }
 
@@ -458,6 +469,12 @@ impl TkaChainStore {
     #[cfg(test)]
     pub(crate) fn pause_next_admission(&self, pause: AdmissionPause) {
         *self.admission.lock().unwrap() = Some(pause);
+    }
+
+    /// Fail this store's next admitted write with an I/O error, the directory left as it was.
+    #[cfg(test)]
+    pub(crate) fn fail_next_write(&self) {
+        self.fail.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Open and verify the stored chain (design F2a-2).
@@ -477,6 +494,8 @@ impl TkaChainStore {
             hold: self.hold.clone(),
             #[cfg(test)]
             admission: self.admission.clone(),
+            #[cfg(test)]
+            fail: self.fail.clone(),
         }
     }
 
@@ -522,6 +541,8 @@ struct ChainWriter {
     hold: Arc<std::sync::Mutex<Option<WriteHold>>>,
     #[cfg(test)]
     admission: Arc<std::sync::Mutex<Option<AdmissionPause>>>,
+    #[cfg(test)]
+    fail: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ChainWriter {
@@ -580,11 +601,17 @@ impl ChainWriter {
     ) -> Result<(), ChainStoreError> {
         #[cfg(test)]
         let hold = self.hold.lock().unwrap().take();
+        #[cfg(test)]
+        let fail = self.fail.swap(false, std::sync::atomic::Ordering::Relaxed);
         let write = tokio::task::spawn_blocking(move || {
             #[cfg(test)]
             if let Some(hold) = hold {
                 hold.entered.send(()).ok();
                 hold.release.blocking_recv().ok();
+            }
+            #[cfg(test)]
+            if fail {
+                return Err(std::io::Error::other("an injected write failure"));
             }
             write()
         });
@@ -1018,22 +1045,24 @@ mod tests {
     /// Review 88 H1: with H stored, a sync to H' whose write fails reports a failure, so the owner
     /// keeps H in memory and on disk, and a restart opens H. Before the fix the sync reported
     /// success with no file written, and the runner enforced H' while a restart enforced H.
-    #[cfg(unix)]
+    ///
+    /// The write fails through a test hook, not through the directory's mode, which a process with
+    /// `CAP_DAC_OVERRIDE` ignores.
     #[tokio::test]
     async fn a_failed_chain_write_keeps_the_stored_chain() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = scratch_dir("failed-write");
         let (h, h2) = (chain_of(1), chain_of(2));
-        let mut owner = owner_holding(&dir, &h).await;
+        let store = store_at(&dir).await;
+        store.commit(&h).await.expect("the first chain commits");
+        store.fail_next_write();
+        let mut owner = TkaAuthority::open(store).await;
+        assert_eq!(held_head(&owner), Some(head(&h)));
         assert!(owner.needs_sync(&lock_on(&h2)));
 
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
         let (open, gate) = oneshot::channel();
         let mut reports = start(&mut owner, gate, Ok(SyncOutcome::Chain(h2.clone())));
         open.send(()).unwrap();
         let (result, generation) = reports.recv().await.expect("the task reports");
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
 
         assert!(
             matches!(result, Err(TkaSyncDriverError::Store(_))),
@@ -1554,11 +1583,10 @@ mod tests {
             matches!(result, Err(LeaseError::Unavailable { .. }))
         };
 
+        // A file as the parent: no process can create a directory under it, privileged or not.
         let shut = parent.join("shut");
-        std::fs::create_dir(&shut).unwrap();
-        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o500)).unwrap();
+        std::fs::write(&shut, b"").unwrap();
         let cannot_create = unavailable(ProfileLease::acquire(&shut.join("profile")).await);
-        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o700)).unwrap();
 
         let shared = parent.join("shared");
         std::fs::create_dir(&shared).unwrap();
