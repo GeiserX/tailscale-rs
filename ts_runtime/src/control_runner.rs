@@ -2844,7 +2844,11 @@ mod retain_tka_status_tests {
         retain_tka_status(&cell, Some(&on));
         assert!(!watcher.has_changed().unwrap(), "unchanged");
         retain_tka_status(&cell, None);
-        assert_eq!(*watcher.borrow_and_update(), None, "a session without TKAInfo");
+        assert_eq!(
+            *watcher.borrow_and_update(),
+            None,
+            "a session without TKAInfo"
+        );
     }
 }
 

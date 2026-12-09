@@ -1283,7 +1283,11 @@ mod tests {
             (!removed).then(|| head(&h)),
             "a removal reported {removed} leaves {on_disk:?}"
         );
-        assert_eq!(held_head(&owner), on_disk, "the owner holds what the disk holds");
+        assert_eq!(
+            held_head(&owner),
+            on_disk,
+            "the owner holds what the disk holds"
+        );
         std::fs::remove_dir_all(&dir).ok();
         std::fs::remove_dir_all(&dir2).ok();
     }
@@ -1506,10 +1510,7 @@ mod tests {
         let (result, generation) = reports.recv().await.unwrap();
         assert!(owner.accept(result, generation).is_some());
 
-        assert!(matches!(
-            owner.on_lock(Some(&lock_on(&h))),
-            (None, None)
-        ));
+        assert!(matches!(owner.on_lock(Some(&lock_on(&h))), (None, None)));
         assert!(
             matches!(owner.on_lock(None), (None, Some(SyncKind::Disable))),
             "no TKAInfo asks for the disablement secret"

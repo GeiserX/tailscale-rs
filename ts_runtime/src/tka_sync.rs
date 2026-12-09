@@ -445,7 +445,10 @@ mod tests {
         let blob = encode_chain(&MemAumStore::from_aums([genesis]), oldest).expect("encode");
         let chain = synced_from_encoded_chain(&blob).expect("the chain verifies");
 
-        assert!(verify_disablement(&chain, secret).is_ok(), "the secret disables");
+        assert!(
+            verify_disablement(&chain, secret).is_ok(),
+            "the secret disables"
+        );
         for refused in [
             &b"another secret"[..],
             &b""[..],
