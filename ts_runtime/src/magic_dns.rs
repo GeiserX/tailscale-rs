@@ -1036,6 +1036,28 @@ pub(crate) fn check_response_size_and_set_tc(
     resp
 }
 
+/// A short form of `resp` for a UDP client it cannot reach whole: `resp`'s 12-byte header with the
+/// `TC` bit set and the answer, authority and additional counts zeroed, then `resp`'s first
+/// question. A stub resolver matches a reply to its query by ID and question, so it accepts this
+/// one and retries over TCP (RFC 1035 §4.2.1). Without a readable question, only the header is
+/// kept, with a question count of zero.
+///
+/// Used where a response is too large for the UDP packet that has to carry it, which
+/// [`check_response_size_and_set_tc`] cannot fix: it sets `TC` and leaves the body intact.
+#[cfg(feature = "tun")]
+pub(crate) fn truncated_response(resp: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; DNS_HEADER_LEN];
+    let header_len = resp.len().min(DNS_HEADER_LEN);
+    out[..header_len].copy_from_slice(&resp[..header_len]);
+    out[2] |= 0x02;
+    out[4..12].fill(0);
+    if let Some(question) = question_range(resp) {
+        out[4..6].copy_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&resp[question]);
+    }
+    out
+}
+
 /// The largest UDP DNS response `query`'s sender is willing to receive: the EDNS(0) advertised size
 /// verbatim, or [`NO_EDNS_UDP_LIMIT`] when the query carries no valid OPT record. Go's
 /// `getEDNSBufferSize` plus the `hasEDNS` branch of `checkResponseSizeAndSetTC`.

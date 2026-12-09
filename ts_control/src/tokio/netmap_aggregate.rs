@@ -382,6 +382,13 @@ impl NetmapAggregate {
         self.opened_session
     }
 
+    /// Whether a frame of the session held did not decode, so a poll that resumes the session
+    /// would be refused whole ([`NetmapAggregateError::ResumedAfterRefusal`]). Cleared by the
+    /// first frame of a poll that opens a new session.
+    pub fn needs_fresh_session(&self) -> bool {
+        self.needs_fresh_session
+    }
+
     /// [`apply`](Self::apply), without ending the poll after an undecodable frame.
     fn fold_frame(
         &mut self,
