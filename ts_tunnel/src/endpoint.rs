@@ -8,7 +8,7 @@ use std::{
 use itertools::Itertools;
 use ts_keys::{NodeKeyPair, NodePublicKey};
 use ts_packet::PacketMut;
-use ts_time::{Handle, Scheduler, TimeRange};
+use ts_time::{EventId, Handle, Scheduler, TimeRange};
 use zerocopy::IntoBytes;
 
 use crate::{
@@ -361,23 +361,10 @@ struct Peer {
     /// (wireguard-go `Handshake.lastInitiationConsumption`). See [`HANDSHAKE_INITIATION_RATE`].
     last_initiation_consumption: Option<Instant>,
     cookie_sender: MACSender,
-    keepalive: Option<Handle<Event>>,
+    /// The peer's armed timers, one slot per [`TimerKind`]. A timer event runs only through
+    /// [`PeerTimers::claim`].
+    timers: PeerTimers,
     send_another_keepalive: bool,
-    /// Pending persistent-keepalive timer, if a persistent keepalive is configured and a session is
-    /// (or was) active. Distinct from `keepalive` (the reactive WireGuard §6.5 keepalive): this one
-    /// re-arms unconditionally and fires on a totally idle tunnel. See
-    /// [`PeerConfig::persistent_keepalive_interval`].
-    persistent_keepalive: Option<Handle<Event>>,
-    /// Pending "stopped hearing back" handshake timer (wireguard-go `peer.timers.newHandshake`, armed
-    /// by `timersDataSent`). After we send an authenticated data packet we expect to hear *something*
-    /// authenticated back within `KEEPALIVE_TIMEOUT + REKEY_TIMEOUT` (~15s); if not, the path has
-    /// silently broken (peer reboot / NAT remap / route flap) and we re-initiate a handshake rather
-    /// than waiting out `REJECT_AFTER_TIME` (180s). Cancelled on ANY authenticated packet received
-    /// (the Go `timersAnyAuthenticatedPacketReceived` `Del()`). Distinct from `keepalive` (reactive,
-    /// inbound-armed) and the handshake-retransmit timer (`HandshakeTimeout`, retransmits an
-    /// *in-flight* initiation): this one covers a send-active / receive-silent session that neither
-    /// of those recovers promptly. See [`new_handshake_delay`].
-    new_handshake: Option<Handle<Event>>,
     /// Consecutive failed handshake-initiation retransmits for the current attempt (Go wireguard-go
     /// `peer.timers.handshakeAttempts`). Incremented each time `REKEY_TIMEOUT` fires with no
     /// response; reset to 0 when a *fresh* (non-retry) handshake is started or a handshake completes.
@@ -397,10 +384,8 @@ impl Peer {
             last_seen_timestamp: None,
             last_initiation_consumption: None,
             cookie_sender: macs,
-            keepalive: None,
+            timers: PeerTimers::default(),
             send_another_keepalive: false,
-            persistent_keepalive: None,
-            new_handshake: None,
             handshake_attempts: 0,
         }
     }
@@ -412,13 +397,14 @@ impl Peer {
     /// pushing the deadline out. Cancelled by [`Self::cancel_new_handshake`] on any authenticated
     /// receive.
     fn arm_new_handshake(&mut self, scheduler: &mut Scheduler<Event>) {
-        if self.new_handshake.is_some() {
+        if self.timers.is_pending(TimerKind::NewHandshake) {
             return; // already pending — don't re-arm (Go !IsPending guard)
         }
         // Forward-only window like the retransmit timer: never fire before the jittered target.
         let target = Instant::now() + new_handshake_delay();
         let tr = TimeRange::new(target, target + HANDSHAKE_RETRANSMIT_COALESCE);
-        self.new_handshake = Some(scheduler.add(tr, Event::NewHandshakeTimeout(self.id)));
+        self.timers
+            .arm(scheduler, self.id, TimerKind::NewHandshake, tr);
     }
 
     /// Cancel the pending "stopped hearing back" timer (wireguard-go
@@ -426,18 +412,17 @@ impl Peer {
     /// received — data, keepalive, or a completed handshake — proves the peer is still reachable on
     /// this path, so the re-initiate is no longer needed.
     fn cancel_new_handshake(&mut self) {
-        if let Some(handle) = self.new_handshake.take() {
-            handle.cancel();
-        }
+        self.timers.cancel(TimerKind::NewHandshake);
     }
 
     fn schedule_keepalive(&mut self, scheduler: &mut Scheduler<Event>) {
-        if self.keepalive.is_some() {
+        if self.timers.is_pending(TimerKind::Keepalive) {
             self.send_another_keepalive = true;
             return;
         }
         let tr = TimeRange::new_around(Instant::now() + KEEPALIVE_TIMEOUT, Duration::from_secs(1));
-        self.keepalive = Some(scheduler.add(tr, Event::MaybeSendKeepalive(self.id)));
+        self.timers
+            .arm(scheduler, self.id, TimerKind::Keepalive, tr);
     }
 
     /// (Re)arm the persistent-keepalive timer for this peer's configured interval, cancelling any
@@ -469,10 +454,8 @@ impl Peer {
         // Lead = min(1s, interval/4), clamped so the window start never precedes `now`.
         let lead = Duration::from_secs(1).min(interval / 4);
         let tr = TimeRange::new(deadline.checked_sub(lead).unwrap_or(now).max(now), deadline);
-        let handle = scheduler.add(tr, Event::PersistentKeepalive(self.id));
-        if let Some(prev) = self.persistent_keepalive.replace(handle) {
-            prev.cancel();
-        }
+        self.timers
+            .arm(scheduler, self.id, TimerKind::PersistentKeepalive, tr);
     }
 
     // TODO: consider replacing outparam with plain SendResult that supports merging.
@@ -632,10 +615,13 @@ impl Peer {
             return;
         };
 
-        // Handshake completed: reset the give-up retransmit counter (Go wireguard-go
-        // `timersHandshakeComplete` → `handshakeAttempts.Store(0)`), so a future rekey starts a fresh
-        // give-up window. (Only the initiator role runs the retransmit timer/counter; the responder
-        // `confirm` path never started one.)
+        // Handshake completed: stop the retransmit timer and reset the give-up retransmit counter
+        // (Go wireguard-go `timersHandshakeComplete` → `retransmitHandshake.Del()`,
+        // `handshakeAttempts.Store(0)`), so a future rekey starts a fresh give-up window. (Only the
+        // initiator role runs the retransmit timer/counter. The responder `confirm` path does not
+        // stop it: after a simultaneous initiation our own initiation and its retransmit timer stay
+        // live there, where Go's `timersHandshakeComplete` would stop them.)
+        self.timers.cancel(TimerKind::Retransmit);
         self.handshake_attempts = 0;
 
         // A completed handshake is an authenticated packet from the peer — cancel any pending
@@ -828,11 +814,10 @@ impl Peer {
     /// Expiry of the "stopped hearing back" timer (wireguard-go `expiredNewHandshake`): we sent data
     /// and heard nothing authenticated back within `KEEPALIVE_TIMEOUT + REKEY_TIMEOUT`, so the path
     /// has likely broken silently. Re-initiate a *fresh* handshake (resets the give-up counter, Go's
-    /// `SendHandshakeInitiation(false)`). The handle has already fired, so clear it. Skip if a
-    /// handshake is already in flight (a retransmit is already driving recovery) — mirrors Go, where
-    /// `SendHandshakeInitiation` early-returns while one is pending.
+    /// `SendHandshakeInitiation(false)`). Skip if a handshake is already in flight (a retransmit is
+    /// already driving recovery). Go has no such check: `SendHandshakeInitiation` instead returns if
+    /// it sent an initiation less than `REKEY_TIMEOUT` ago (`send.go:168-192`).
     fn new_handshake_timeout(&mut self, endpoint: &mut EndpointState, out: &mut EventResult) {
-        self.new_handshake = None; // the timer fired; the handle is spent
         if self.handshake.is_active() {
             // A handshake is already in flight (its retransmit timer is recovering the path); don't
             // start a second one.
@@ -841,9 +826,19 @@ impl Peer {
         self.start_handshake(endpoint, out, false);
     }
 
+    /// Expiry of the handshake-retransmit timer (wireguard-go `expiredRetransmitHandshake`).
+    ///
+    /// The dispatch gate only runs this for the retransmit timer the peer currently owns, and
+    /// completing the handshake cancels that timer, so no completed or replaced initiation gets
+    /// here.
     fn handshake_timeout(&mut self, endpoint: &mut EndpointState, out: &mut EventResult) {
+        // Every path that drops an initiation cancels its retransmit timer, so this should not
+        // happen. If it does, the stray timer must not count an attempt or send a retry.
+        debug_assert!(
+            self.handshake.is_active(),
+            "a retransmit timer outlived its initiation"
+        );
         if !self.handshake.is_active() {
-            // Handshake completed prior to timeout firing.
             return;
         }
 
@@ -890,11 +885,13 @@ impl Peer {
     fn send_keepalive(&mut self, scheduler: &mut Scheduler<Event>, out: &mut EventResult) {
         let Some(packet) = self.session.encrypt_keepalive() else {
             tracing::trace!("send keepalive: session expired, skipping");
+            // The repeat this keepalive owed was for the session that is gone, so it goes with the
+            // timer. wireguard-go's `expiredSendKeepalive` also consumes `needAnotherKeepalive` on
+            // every expiry, but re-arms the timer with it; giving both up here is our rule.
+            self.send_another_keepalive = false;
             return;
         };
         out.queue_to_peer(self.id).push(packet);
-
-        self.keepalive = None;
 
         if self.send_another_keepalive {
             self.schedule_keepalive(scheduler);
@@ -920,9 +917,6 @@ impl Peer {
         scheduler: &mut Scheduler<Event>,
         out: &mut EventResult,
     ) {
-        // This timer has fired; drop the stale handle before deciding whether to re-arm.
-        self.persistent_keepalive = None;
-
         let Some(packet) = self.session.encrypt_keepalive() else {
             tracing::trace!("persistent keepalive: no usable session, not re-arming");
             return;
@@ -933,31 +927,16 @@ impl Peer {
         self.arm_persistent_keepalive(scheduler);
     }
 
-    /// Cancel every per-peer scheduled timer (reactive keepalive, persistent keepalive, and the
-    /// "stopped hearing back" re-initiate). A [`Handle`] holds only a `Weak`, so dropping a `Peer`
-    /// does NOT remove its scheduled events from the endpoint's `Scheduler` — a stale timer would
-    /// otherwise survive and later dispatch to this peer id (a no-op if the peer is gone, but a
-    /// SPURIOUS keepalive/handshake if the id is reused, or a wasted re-init right after a give-up
-    /// teardown). Mirrors wireguard-go `timersStop` clearing all of a peer's timers. Idempotent.
-    fn cancel_all_timers(&mut self) {
-        if let Some(handle) = self.keepalive.take() {
-            handle.cancel();
-        }
-        if let Some(handle) = self.persistent_keepalive.take() {
-            handle.cancel();
-        }
-        self.cancel_new_handshake();
-    }
-
     fn shutdown(&mut self, endpoint: &mut EndpointState) {
         self.session.deactivate(endpoint);
 
         endpoint.ids.remove_handshake_session(&self.handshake);
-        core::mem::replace(&mut self.handshake, Handshake::none()).cancel();
+        self.handshake = Handshake::none();
 
-        // Stop every timer for a removed peer: a stale event would otherwise fire on this peer id
-        // later (spurious if the id is reused). Mirrors Go `timersStop` on peer removal.
-        self.cancel_all_timers();
+        // Stop every timer for a removed peer, so its events leave the scheduler. Mirrors Go
+        // `timersStop` on peer removal. An event already taken out for dispatch is refused by the
+        // gate in any case: no other peer, including one that reuses this id, owns it.
+        self.timers.cancel_all();
     }
 
     /// (Soft) precondition: `self.handshake == HandshakeState::None` (previous handshake is lost, but
@@ -1008,10 +987,11 @@ impl Peer {
         let target = Instant::now() + rekey_retransmit_delay();
         let tr = TimeRange::new(target, target + HANDSHAKE_RETRANSMIT_COALESCE);
 
-        let timeout = endpoint.scheduler.add(tr, Event::HandshakeTimeout(self.id));
+        self.timers
+            .arm(&mut endpoint.scheduler, self.id, TimerKind::Retransmit, tr);
         // Set (not replace) the initiator slot: a tentative responder session from a simultaneous
         // initiation may coexist and must be preserved (it owns an allocated id).
-        self.handshake.set_initiated(handshake, timeout, mac);
+        self.handshake.set_initiated(handshake, mac);
     }
 }
 
@@ -1103,11 +1083,7 @@ impl Endpoint {
                         Some(_) if !matches!(peer.session, SessionState::None(_)) => {
                             peer.arm_persistent_keepalive(&mut self.state.scheduler);
                         }
-                        _ => {
-                            if let Some(handle) = peer.persistent_keepalive.take() {
-                                handle.cancel();
-                            }
-                        }
+                        _ => peer.timers.cancel(TimerKind::PersistentKeepalive),
                     }
                 }
 
@@ -1388,35 +1364,40 @@ impl Endpoint {
     /// harmless to call it more frequently than specified by [`Endpoint::next_event`].
     pub fn dispatch_events(&mut self, now: Instant) -> EventResult {
         let mut out = EventResult::default();
-        for event in self.state.scheduler.dispatch(now) {
-            match event {
-                Event::HandshakeTimeout(peer_id) => {
-                    let Some(peer) = self.peers.get_mut(&peer_id) else {
-                        continue;
-                    };
-                    peer.handshake_timeout(&mut self.state, &mut out);
-                }
-                Event::MaybeSendKeepalive(peer_id) => {
-                    let Some(peer) = self.peers.get_mut(&peer_id) else {
-                        continue;
-                    };
-                    peer.send_keepalive(&mut self.state.scheduler, &mut out);
-                }
-                Event::PersistentKeepalive(peer_id) => {
-                    let Some(peer) = self.peers.get_mut(&peer_id) else {
-                        continue;
-                    };
-                    peer.send_persistent_keepalive(&mut self.state.scheduler, &mut out);
-                }
-                Event::NewHandshakeTimeout(peer_id) => {
-                    let Some(peer) = self.peers.get_mut(&peer_id) else {
-                        continue;
-                    };
-                    peer.new_handshake_timeout(&mut self.state, &mut out);
-                }
-            }
+        for (id, event) in self.state.scheduler.dispatch_with_ids(now) {
+            self.fire(&id, event, &mut out);
         }
         out
+    }
+
+    /// The dispatch gate: run `event`'s callback only if `id` is the arm its peer currently owns
+    /// for that timer kind, and give up that ownership before the callback runs.
+    ///
+    /// The scheduler takes a whole due batch out before any callback runs, so an earlier
+    /// callback in the batch can cancel or replace a timer whose event is already out. Checking
+    /// each event here, immediately before its callback, refuses such an event, and so does an
+    /// event of a removed peer whose id has been reused.
+    fn fire(&mut self, id: &EventId<Event>, event: Event, out: &mut EventResult) {
+        let (peer_id, kind) = event.target();
+        let Some(peer) = self.peers.get_mut(&peer_id) else {
+            return;
+        };
+        if !peer.timers.claim(kind, id) {
+            tracing::trace!(
+                ?peer_id,
+                ?kind,
+                "dropping a timer event the peer no longer owns"
+            );
+            return;
+        }
+        match kind {
+            TimerKind::Retransmit => peer.handshake_timeout(&mut self.state, out),
+            TimerKind::Keepalive => peer.send_keepalive(&mut self.state.scheduler, out),
+            TimerKind::PersistentKeepalive => {
+                peer.send_persistent_keepalive(&mut self.state.scheduler, out)
+            }
+            TimerKind::NewHandshake => peer.new_handshake_timeout(&mut self.state, out),
+        }
     }
 
     /// Returns the next time range in which [`Endpoint::dispatch_events`] should next be called to
@@ -1529,6 +1510,118 @@ pub enum Event {
     /// We sent data but heard nothing authenticated back within `KEEPALIVE_TIMEOUT + REKEY_TIMEOUT`;
     /// re-initiate the handshake (wireguard-go `newHandshake` / `expiredNewHandshake`).
     NewHandshakeTimeout(PeerId),
+}
+
+impl Event {
+    fn new(peer: PeerId, kind: TimerKind) -> Self {
+        match kind {
+            TimerKind::Retransmit => Event::HandshakeTimeout(peer),
+            TimerKind::Keepalive => Event::MaybeSendKeepalive(peer),
+            TimerKind::PersistentKeepalive => Event::PersistentKeepalive(peer),
+            TimerKind::NewHandshake => Event::NewHandshakeTimeout(peer),
+        }
+    }
+
+    /// The peer and timer kind this event is for.
+    fn target(self) -> (PeerId, TimerKind) {
+        match self {
+            Event::HandshakeTimeout(peer) => (peer, TimerKind::Retransmit),
+            Event::MaybeSendKeepalive(peer) => (peer, TimerKind::Keepalive),
+            Event::PersistentKeepalive(peer) => (peer, TimerKind::PersistentKeepalive),
+            Event::NewHandshakeTimeout(peer) => (peer, TimerKind::NewHandshake),
+        }
+    }
+}
+
+/// One of a peer's timers (wireguard-go `peer.timers`, `device/timers.go`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TimerKind {
+    /// Handshake-initiation retransmit (`retransmitHandshake`).
+    Retransmit,
+    /// Reactive keepalive, WireGuard §6.5 (`sendKeepalive`).
+    Keepalive,
+    /// Persistent keepalive (`persistentKeepalive`); see
+    /// [`PeerConfig::persistent_keepalive_interval`].
+    PersistentKeepalive,
+    /// "Stopped hearing back" re-initiation (`newHandshake`); see [`new_handshake_delay`].
+    NewHandshake,
+}
+
+impl TimerKind {
+    const ALL: [TimerKind; 4] = [
+        TimerKind::Retransmit,
+        TimerKind::Keepalive,
+        TimerKind::PersistentKeepalive,
+        TimerKind::NewHandshake,
+    ];
+}
+
+/// A peer's timers: at most one armed event per [`TimerKind`], owned by that kind's slot.
+///
+/// Invariant: a timer callback runs only if its event is the arm its peer currently owns for
+/// that kind, and running it gives up that ownership. The slot holds the [`Handle`] of the owned
+/// arm, and a dispatched event carries its [`EventId`]; [`Self::claim`] compares the two. Arming
+/// replaces the slot with a new event, so the old one (even if already taken out of the
+/// scheduler) no longer matches; cancelling empties it. Event identities are never shared, so an
+/// event of a removed peer matches nothing its id's next owner arms.
+///
+/// This mirrors wireguard-go's `Timer` (`device/timers.go`): `Mod`/`Del` set or clear the pending
+/// state that `NewTimer`'s wrapper tests and clears before running the expiry function. Go's
+/// pending flag is per timer; the identity here is per arm, so an expiry that was already on its
+/// way when the timer was re-armed is refused instead of standing in for the new arm.
+#[derive(Default)]
+struct PeerTimers([Option<Handle<Event>>; 4]);
+
+impl PeerTimers {
+    fn slot(&mut self, kind: TimerKind) -> &mut Option<Handle<Event>> {
+        &mut self.0[kind as usize]
+    }
+
+    /// Whether an arm of `kind` is owned (Go `IsPending`).
+    fn is_pending(&self, kind: TimerKind) -> bool {
+        self.0[kind as usize].is_some()
+    }
+
+    /// Arm `kind` for `when`, cancelling and disowning any previous arm (Go `Mod`).
+    fn arm(
+        &mut self,
+        scheduler: &mut Scheduler<Event>,
+        peer: PeerId,
+        kind: TimerKind,
+        when: TimeRange,
+    ) {
+        let handle = scheduler.add(when, Event::new(peer, kind));
+        if let Some(previous) = self.slot(kind).replace(handle) {
+            previous.cancel();
+        }
+    }
+
+    /// Cancel and disown the arm of `kind`, if any (Go `Del`).
+    fn cancel(&mut self, kind: TimerKind) {
+        if let Some(handle) = self.slot(kind).take() {
+            handle.cancel();
+        }
+    }
+
+    /// Cancel and disown every arm (Go `timersStop`).
+    fn cancel_all(&mut self) {
+        for kind in TimerKind::ALL {
+            self.cancel(kind);
+        }
+    }
+
+    /// The dispatch gate: whether the event identified by `id` is the owned arm of `kind`. If it
+    /// is, the slot is emptied before this returns, so the callback the caller then runs may
+    /// re-arm it, and the same event is never accepted twice.
+    fn claim(&mut self, kind: TimerKind, id: &EventId<Event>) -> bool {
+        let slot = self.slot(kind);
+        if slot.as_ref().is_some_and(|handle| handle.refers_to(id)) {
+            *slot = None;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// The largest plaintext a peer will carry as a *priority message* around session establishment
@@ -1670,6 +1763,9 @@ fn cookie_binding(peer: PeerId) -> [u8; 4] {
 /// — both are within `REKEY_ATTEMPT_TIME`'s intent and the give-up→retry-on-next-packet behavior is
 /// identical — but noting it so the count isn't mistaken for byte-exact Go parity.
 const MAX_TIMER_HANDSHAKES: u32 = 18;
+
+#[cfg(test)]
+mod timer_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3450,14 +3546,12 @@ mod tests {
     /// Returns a synthetic-peer [`Handshake`] in the initiator role (so it can later `finish()` the
     /// responder's reply and converge) alongside the wire packet to feed into the responder's
     /// `recv`. Each call uses a *fresh random ephemeral* (it's a distinct handshake), so two calls
-    /// produce two genuinely different initiations. `scheduler` owns the (unused-in-this-path)
-    /// `REKEY_TIMEOUT` handle, mirroring the existing handshake-module unit tests.
+    /// produce two genuinely different initiations.
     fn build_initiation(
         from: &NodeKeyPair,
         to: &NodeKeyPair,
         session_id: SessionId,
         timestamp: TAI64N,
-        scheduler: &mut Scheduler<Event>,
     ) -> (Handshake, PacketMut) {
         let (sent, mut pkt) = initiate_handshake(
             from.private.clone(),
@@ -3469,13 +3563,8 @@ mod tests {
         // The initiation's mac1 must verify against the *recipient's* key (responder); the returned
         // mac1 is what an initiator keeps to authenticate a cookie reply.
         let mac1 = MACSender::new(&to.public).write_macs(pkt.as_mut());
-        let target = Instant::now() + rekey_retransmit_delay();
-        let timeout = scheduler.add(
-            TimeRange::new(target, target + HANDSHAKE_RETRANSMIT_COALESCE),
-            Event::HandshakeTimeout(PeerId(0)),
-        );
         let mut handshake = Handshake::none();
-        handshake.set_initiated(sent, timeout, mac1);
+        handshake.set_initiated(sent, mac1);
         (handshake, pkt)
     }
 
@@ -3529,17 +3618,11 @@ mod tests {
         assert_eq!(a_ep.session_id_count(), 0, "no ids before any handshake");
 
         let (t_first, t_second) = ordered_timestamps();
-        let mut c_scheduler = Scheduler::<Event>::default();
 
         // (1) C's FIRST initiation. A responds and stores a tentative responder session, allocating
         // exactly one receive id. Nothing is displaced on the first respond().
-        let (_c_first, init_first) = build_initiation(
-            &c_static,
-            &a_static,
-            SessionId::from(0x1111),
-            t_first,
-            &mut c_scheduler,
-        );
+        let (_c_first, init_first) =
+            build_initiation(&c_static, &a_static, SessionId::from(0x1111), t_first);
         let resp_first = a_ep.recv([init_first]);
         assert!(
             resp_first.to_local.is_empty(),
@@ -3561,13 +3644,8 @@ mod tests {
         // and respond_to_handshake frees it. If this path were buggy (freed the wrong id, or the
         // id was already gone) the IdMap unwrap would PANIC here — reaching the assert proves it did
         // not (assertion b).
-        let (mut c_second, init_second) = build_initiation(
-            &c_static,
-            &a_static,
-            SessionId::from(0x2222),
-            t_second,
-            &mut c_scheduler,
-        );
+        let (mut c_second, init_second) =
+            build_initiation(&c_static, &a_static, SessionId::from(0x2222), t_second);
         // It reaches A a `REKEY_TIMEOUT` later, clear of A's per-peer initiation rate.
         let resp_second = a_ep.recv_from_at(None, [init_second], Instant::now() + REKEY_TIMEOUT);
         let resp_second = only_to_peer(
@@ -3779,16 +3857,10 @@ mod tests {
 
         // Both initiations carry the SAME timestamp — only the first may be accepted.
         let (t_replay, _t_unused) = ordered_timestamps();
-        let mut c_scheduler = Scheduler::<Event>::default();
 
         // (1) C's first initiation. A accepts it, allocates one responder receive id, and responds.
-        let (_c_first, init_first) = build_initiation(
-            &c_static,
-            &a_static,
-            SessionId::from(0x1111),
-            t_replay,
-            &mut c_scheduler,
-        );
+        let (_c_first, init_first) =
+            build_initiation(&c_static, &a_static, SessionId::from(0x1111), t_replay);
         let resp_first = a_ep.recv([init_first]);
         only_to_peer(
             &resp_first.to_peers,
@@ -3805,13 +3877,8 @@ mod tests {
         // BEFORE `respond()`: no response packet, and the id count is unchanged (no fresh id). Under
         // the old `<` guard this re-processed the initiation — emitting a second response and
         // allocating/displacing an id.
-        let (_c_second, init_second) = build_initiation(
-            &c_static,
-            &a_static,
-            SessionId::from(0x2222),
-            t_replay,
-            &mut c_scheduler,
-        );
+        let (_c_second, init_second) =
+            build_initiation(&c_static, &a_static, SessionId::from(0x2222), t_replay);
         let resp_second = a_ep.recv([init_second]);
         assert!(
             resp_second.to_peers.is_empty(),

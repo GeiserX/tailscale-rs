@@ -8,7 +8,6 @@
 
 use ts_keys::{NodeKeyPair, NodePrivateKey, NodePublicKey};
 use ts_packet::PacketMut;
-use ts_time::Scheduler;
 use zerocopy::{FromBytes, IntoBytes};
 
 use super::{
@@ -204,16 +203,8 @@ fn initiator_matches_go() {
         );
 
         // The same through `Handshake::finish`, MAC check and mode check included.
-        let mut scheduler = Scheduler::default();
-        let timeout = scheduler.add(
-            ts_time::TimeRange::new_around(
-                std::time::Instant::now(),
-                std::time::Duration::from_secs(1),
-            ),
-            crate::Event::HandshakeTimeout(crate::config::PeerId(0)),
-        );
         let mut hs = Handshake {
-            initiated: Some((sent, timeout, [0; 16])),
+            initiated: Some((sent, [0; 16])),
             responded: None,
         };
         let mut sessions = hs
@@ -410,16 +401,8 @@ fn response_of_the_other_kind_is_rejected() {
 
     // A matching hybrid response is still dropped once the peer has been switched to classic.
     let (sent, _) = rust_initiation(hybrid);
-    let mut scheduler = Scheduler::default();
-    let timeout = scheduler.add(
-        ts_time::TimeRange::new_around(
-            std::time::Instant::now(),
-            std::time::Duration::from_secs(1),
-        ),
-        crate::Event::HandshakeTimeout(crate::config::PeerId(0)),
-    );
     let mut hs = Handshake {
-        initiated: Some((sent, timeout, [0; 16])),
+        initiated: Some((sent, [0; 16])),
         responded: None,
     };
     let finish = |hs: &mut Handshake, mode| {
