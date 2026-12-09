@@ -852,3 +852,105 @@ async fn a_clock_correction_restores_no_key_the_lock_did_not_judge() {
         }
     }
 }
+
+// ----- The verdict memo (#740's `TkaVerdictMemo`) over signatures that decode -----
+
+/// A map that restates Go's signed peers verifies nothing again, and the peers the lock rejected
+/// stay rejected on the memoized verdict. A signature that changes for the same node key is judged
+/// afresh, both ways, and the memo holds no more than the set's rows.
+#[tokio::test]
+async fn a_restated_go_signed_map_reuses_its_verdicts() {
+    let go = go_signed_netmap();
+    let signature = |frame: &str, peer: usize| {
+        let json: serde_json::Value = serde_json::from_str(frame).unwrap();
+        json["Peers"][peer]["KeySignature"].clone()
+    };
+    let patch =
+        |patch: serde_json::Value| serde_json::json!({ "PeersChangedPatch": [patch] }).to_string();
+    let mut wire = Wire::locked(&go);
+    wire.feed(&go.full_map);
+    assert_eq!(
+        wire_computed(&wire),
+        4,
+        "each row of the first map verified once"
+    );
+    assert_eq!(wire.installed(), ["signed", "credential"]);
+
+    wire.feed(&patch(serde_json::json!({"NodeID": 2, "Online": true})));
+    assert_eq!(
+        wire_computed(&wire),
+        4,
+        "a restated map verifies nothing again"
+    );
+    assert_eq!(
+        wire.installed(),
+        ["signed", "credential"],
+        "the rejected rows stay rejected"
+    );
+
+    wire.feed(&patch(
+        serde_json::json!({"NodeID": 2, "KeySignature": signature(&go.renewal_full_map, 1)}),
+    ));
+    assert_eq!(
+        wire_computed(&wire),
+        5,
+        "a new signature for the key is judged"
+    );
+    assert_eq!(wire.installed(), ["credential"]);
+
+    wire.feed(&patch(
+        serde_json::json!({"NodeID": 2, "KeySignature": signature(&go.full_map, 0)}),
+    ));
+    assert_eq!(wire_computed(&wire), 6, "and so is the old one again");
+    assert_eq!(wire.installed(), ["signed", "credential"]);
+
+    // A new key for the peer: judged, and the old key's verdict is not kept.
+    wire.feed(&go.stale_patch);
+    assert_eq!(wire_computed(&wire), 7);
+    assert_eq!(wire.installed(), ["credential"]);
+    assert_eq!(
+        wire.tracker.tka_verdicts.verdicts.len(),
+        4,
+        "one verdict per row of the set"
+    );
+}
+
+fn wire_computed(wire: &Wire) -> usize {
+    wire.tracker.tka_verdicts.computed
+}
+
+/// A memoized verdict is for the key the lock judged, after the expiry projection. A peer admitted
+/// under its key is judged again once it expires (its broken key is another key, which its
+/// signature does not cover, so it is dropped), and admitted again under its own key once the
+/// clock is back before its expiry; under the lock the expiry pass restores no key.
+#[tokio::test]
+async fn an_expired_peer_is_judged_on_its_broken_key() {
+    let go = go_signed_netmap();
+    let key = [0x35; 32];
+    let now = local_now();
+    let (mut tracker, _tka_tx) = PeerTracker::for_test(test_env(), Some(go.authority()));
+    let mut row = trusted_row(&go, "s", 1, key);
+    row.node_key_expiry = Some(now + chrono::TimeDelta::hours(1));
+    let update = ts_control::PeerUpdate::Full(vec![row]);
+    let installed = |tracker: &PeerTracker| {
+        tracker
+            .peer_db
+            .get(&StableNodeId("s".into()))
+            .map(|(_, node)| node.node_key.to_bytes())
+    };
+
+    tracker.apply_peer_update(&update, now);
+    assert_eq!(installed(&tracker), Some(key));
+    tracker.apply_peer_update(&update, now + chrono::TimeDelta::hours(2));
+    assert_eq!(
+        installed(&tracker),
+        None,
+        "the expired row's broken key is judged, and refused"
+    );
+    tracker.apply_peer_update(&update, now);
+    assert_eq!(
+        installed(&tracker),
+        Some(key),
+        "its own key is admitted again"
+    );
+}
