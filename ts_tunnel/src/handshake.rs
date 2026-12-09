@@ -6,12 +6,10 @@ use chacha20poly1305::{ChaCha20Poly1305, KeyInit};
 use hkdf::SimpleHkdf;
 use ts_keys::{NodeKeyPair, NodePrivateKey, NodePublicKey};
 use ts_packet::PacketMut;
-use ts_time::Handle;
 use zerocopy::{FromZeros, IntoBytes};
 
 use crate::{
     config::Psk,
-    endpoint::Event,
     kem::{self, DecapKey, EncapKey},
     macs::{MACReceiver, MACSender, Mac},
     messages::*,
@@ -566,10 +564,10 @@ pub struct SessionPair {
 /// used by boringtun, wireguard-go, and the Linux kernel.
 pub(crate) struct Handshake {
     /// Initiator role: we sent a [`HandshakeInitiation`] and are awaiting a [`HandshakeResponse`]
-    /// (msg2). Holds the in-progress [`SentHandshake`], the `REKEY_TIMEOUT` handle (on expiry the
-    /// stale initiation is abandoned and a *fresh* handshake is started — not a retransmit of this
-    /// one), and our mac1 (needed to authenticate a cookie reply).
-    initiated: Option<(SentHandshake, Handle<Event>, Mac)>,
+    /// (msg2). Holds the in-progress [`SentHandshake`] and our mac1 (needed to authenticate a
+    /// cookie reply). Its `REKEY_TIMEOUT` retransmit timer is one of the peer's timers, not part
+    /// of this slot.
+    initiated: Option<(SentHandshake, Mac)>,
     /// Responder role: we responded to the peer's [`HandshakeInitiation`] and are awaiting an
     /// initial transport message to confirm the new session.
     responded: Option<Box<SessionPair>>,
@@ -584,13 +582,6 @@ impl Handshake {
         }
     }
 
-    /// Discard pending roles and cancel the initiation timer. The caller must free their IDs.
-    pub(crate) fn cancel(self) {
-        if let Some((_, timeout, _)) = self.initiated {
-            timeout.cancel();
-        }
-    }
-
     /// Record a freshly-sent initiation as the initiator role, leaving the responder role
     /// untouched.
     ///
@@ -598,13 +589,13 @@ impl Handshake {
     /// (`responded`) may already exist (simultaneous initiation), and it owns an allocated receive
     /// id — clobbering it here would both drop a convergeable session and leak that id. The
     /// caller (`start_handshake`) guarantees no initiator is already in flight, so this never
-    /// overwrites a live initiation (which would orphan its timeout handle).
-    pub(crate) fn set_initiated(&mut self, sent: SentHandshake, timeout: Handle<Event>, mac1: Mac) {
+    /// overwrites a live initiation (which would orphan its allocated id).
+    pub(crate) fn set_initiated(&mut self, sent: SentHandshake, mac1: Mac) {
         debug_assert!(
             self.initiated.is_none(),
             "start_handshake should only run with no initiation already in flight"
         );
-        self.initiated = Some((sent, timeout, mac1));
+        self.initiated = Some((sent, mac1));
     }
 
     /// Whether an *initiation* of ours is in flight (awaiting a response).
@@ -630,7 +621,7 @@ impl Handshake {
 
     /// Our mac1 from the in-flight initiation, needed to authenticate a cookie reply.
     pub(crate) fn mac1(&self) -> Option<&Mac> {
-        self.initiated.as_ref().map(|(_, _, mac1)| mac1)
+        self.initiated.as_ref().map(|(_, mac1)| mac1)
     }
 
     /// Respond to a peer's handshake initiation, storing the tentative responder session to await
@@ -691,11 +682,9 @@ impl Handshake {
             TransmitSession::new(session_keys.initiator_to_responder, packet.sender_id(), now);
         let recv = ReceiveSession::new(session_keys.responder_to_initiator, sent_handshake.id, now);
 
-        // Crypto succeeded: consume the initiator role and cancel its handshake-timeout handle (it
-        // would otherwise fire and start a fresh handshake). The responder role (if any) is
-        // intentionally left untouched.
-        let (_, timeout, _) = self.initiated.take().unwrap();
-        timeout.cancel();
+        // Crypto succeeded: consume the initiator role. The responder role (if any) is
+        // intentionally left untouched. The caller cancels the retransmit timer.
+        self.initiated = None;
 
         Some(SessionPair { send, recv })
     }
@@ -752,7 +741,6 @@ impl Handshake {
 #[cfg(test)]
 pub(crate) mod tests {
     use ts_keys::{NodeKeyPair, NodePrivateKey};
-    use ts_time::Scheduler;
 
     use super::*;
     use crate::session::REJECT_AFTER_TIME_RECV;
@@ -999,13 +987,8 @@ pub(crate) mod tests {
         let mut init_pkt = init_pkt;
         let handshake_mac = a_mac_send.write_macs(init_pkt.as_mut());
 
-        let mut scheduler = Scheduler::default();
-        let timeout = scheduler.add(
-            ts_time::TimeRange::new_around(Instant::now(), std::time::Duration::from_secs(1000)),
-            crate::Event::HandshakeTimeout(crate::config::PeerId(0)),
-        );
         let mut a_handshake = Handshake {
-            initiated: Some((a_handshake, timeout, handshake_mac)),
+            initiated: Some((a_handshake, handshake_mac)),
             responded: None,
         };
 
@@ -1089,7 +1072,6 @@ pub(crate) mod tests {
         b_static: &NodeKeyPair,
         psk: &Psk,
         responder_now: Instant,
-        scheduler: &mut Scheduler<crate::Event>,
     ) -> (Handshake, SessionId, SessionPair) {
         let a_mac_send = MACSender::new(&b_static.public);
         let a_session = SessionId::random();
@@ -1102,12 +1084,8 @@ pub(crate) mod tests {
         );
         let mut init_pkt = init_pkt;
         let handshake_mac = a_mac_send.write_macs(init_pkt.as_mut());
-        let timeout = scheduler.add(
-            ts_time::TimeRange::new_around(Instant::now(), std::time::Duration::from_secs(1000)),
-            crate::Event::HandshakeTimeout(crate::config::PeerId(0)),
-        );
         let mut a_handshake = Handshake {
-            initiated: Some((a_handshake, timeout, handshake_mac)),
+            initiated: Some((a_handshake, handshake_mac)),
             responded: None,
         };
 
@@ -1145,8 +1123,6 @@ pub(crate) mod tests {
     fn confirm_rejects_expired_tentative_responder() {
         let (a_static, b_static) = (NodeKeyPair::new(), NodeKeyPair::new());
         let psk: Psk = rand::random();
-        let mut scheduler = Scheduler::default();
-
         let now = Instant::now();
         // Safely past the RECEIVE expiry bound (REJECT_AFTER_TIME_RECV = 240s — confirm() gates on
         // the tentative recv session's expiry, which is the lenient receive bound, not the 180s
@@ -1159,7 +1135,7 @@ pub(crate) mod tests {
         // (1) FRESH tentative responder (recv.created == now): a valid first packet confirms it,
         // and confirmation consumes the slot.
         let (mut fresh, fresh_id, fresh_a) =
-            tentative_responder_with_recv_age(&a_static, &b_static, &psk, now, &mut scheduler);
+            tentative_responder_with_recv_age(&a_static, &b_static, &psk, now);
         let plaintext = vec![PacketMut::from("confirm-me".as_bytes())];
         let mut first = plaintext.clone();
         fresh_a.send.encrypt(first.iter_mut());
@@ -1175,7 +1151,7 @@ pub(crate) mod tests {
         // (2) EXPIRED tentative responder (recv.created == long_ago): the SAME kind of valid packet
         // must NOT confirm, and the slot is left intact (no id leak).
         let (mut expired, expired_id, expired_a) =
-            tentative_responder_with_recv_age(&a_static, &b_static, &psk, long_ago, &mut scheduler);
+            tentative_responder_with_recv_age(&a_static, &b_static, &psk, long_ago);
         let mut late = vec![PacketMut::from("too-late".as_bytes())];
         expired_a.send.encrypt(late.iter_mut());
         assert!(
@@ -1273,13 +1249,8 @@ pub(crate) mod tests {
         assert_eq!(init_pkt.as_ref().len(), if hybrid { 1348 } else { 148 });
         let handshake_mac = a_mac_send.write_macs(init_pkt.as_mut());
 
-        let mut scheduler = Scheduler::default();
-        let timeout = scheduler.add(
-            ts_time::TimeRange::new_around(Instant::now(), std::time::Duration::from_secs(1000)),
-            crate::Event::HandshakeTimeout(crate::config::PeerId(0)),
-        );
         let mut a_handshake = Handshake {
-            initiated: Some((a_handshake, timeout, handshake_mac)),
+            initiated: Some((a_handshake, handshake_mac)),
             responded: None,
         };
 
