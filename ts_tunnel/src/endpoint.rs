@@ -357,6 +357,9 @@ struct Peer {
     session: SessionState,
     handshake: Handshake,
     last_seen_timestamp: Option<TAI64N>,
+    /// When the last handshake initiation from this peer was accepted, on the monotonic clock
+    /// (wireguard-go `Handshake.lastInitiationConsumption`). See [`HANDSHAKE_INITIATION_RATE`].
+    last_initiation_consumption: Option<Instant>,
     cookie_sender: MACSender,
     keepalive: Option<Handle<Event>>,
     send_another_keepalive: bool,
@@ -392,6 +395,7 @@ impl Peer {
             session: SessionState::None(Queue::default()),
             handshake: Handshake::none(),
             last_seen_timestamp: None,
+            last_initiation_consumption: None,
             cookie_sender: macs,
             keepalive: None,
             send_another_keepalive: false,
@@ -618,7 +622,13 @@ impl Peer {
             self.config.hybrid,
             Instant::now(),
         ) else {
-            tracing::error!("handshake failed to complete");
+            // Remote input that does not complete our handshake: a forged or stale response, or
+            // one of the other kind. wireguard-go drops it with a verbose-only log line
+            // (`device/receive.go`, "Received invalid response message").
+            tracing::debug!(
+                peer_id = ?self.id,
+                "dropping a handshake response that does not complete the handshake"
+            );
             return;
         };
 
@@ -746,6 +756,7 @@ impl Peer {
         &mut self,
         endpoint: &mut EndpointState,
         handshake: ReceivedHandshake,
+        now: Instant,
         out: &mut RecvResult,
     ) {
         // The initiation must be of the kind this peer is configured for. There is no fallback
@@ -771,10 +782,24 @@ impl Peer {
             // its initiation on every retransmit (the local TAI64N clock is strictly increasing), so
             // a legitimate retransmit always carries a strictly-greater timestamp and is accepted;
             // only a byte-replayed initiation collides at `==` and is now correctly rejected.
-            tracing::warn!("handshake replay detected, bailing out");
+            // Remote input: wireguard-go logs it verbose-only (`ConsumeMessageInitiation`).
+            tracing::debug!(peer_id = ?self.id, "dropping a replayed handshake initiation");
+            return;
+        }
+        // Flood guard (wireguard-go `ConsumeMessageInitiation`): an initiation that arrives within
+        // `HANDSHAKE_INITIATION_RATE` of the last one accepted from this peer is dropped, after the
+        // replay check and before it can touch any state or allocate a session. `now` is monotonic;
+        // a `last` ahead of it saturates to zero and counts as a flood, as Go's negative
+        // `time.Since` does.
+        if let Some(last) = self.last_initiation_consumption
+            && now.saturating_duration_since(last) <= HANDSHAKE_INITIATION_RATE
+        {
+            tracing::debug!(peer_id = ?self.id, "dropping a handshake initiation flood");
             return;
         }
         self.last_seen_timestamp = Some(handshake.timestamp);
+        // Past the guard `now` is later than `last`, so the time only moves forward.
+        self.last_initiation_consumption = Some(now);
 
         // An authenticated handshake INITIATION from the peer is "hearing back" too (Go
         // `timersAnyAuthenticatedPacketReceived` fires on a verified initiation, not only data /
@@ -790,7 +815,7 @@ impl Peer {
             handshake,
             &self.config.psk,
             &self.cookie_sender,
-            Instant::now(),
+            now,
         );
         // A previous tentative responder session was replaced (e.g. the peer retransmitted its
         // initiation, or rekeyed): free its now-orphaned receive id so it doesn't leak.
@@ -1192,6 +1217,18 @@ impl Endpoint {
         from: Option<PeerId>,
         packets: impl IntoIterator<Item = PacketMut>,
     ) -> RecvResult {
+        self.recv_from_at(from, packets, Instant::now())
+    }
+
+    /// [`Endpoint::recv_from`] with the batch's arrival time on the monotonic clock, which the
+    /// handshake initiations in it are judged by: the load signal, the cookie check and the
+    /// per-peer initiation rate. Tests pass a controlled time.
+    fn recv_from_at(
+        &mut self,
+        from: Option<PeerId>,
+        packets: impl IntoIterator<Item = PacketMut>,
+        now: Instant,
+    ) -> RecvResult {
         let mut ret = RecvResult::default();
 
         // Anything shorter than a keepalive cannot be a WireGuard message. wireguard-go skips it
@@ -1220,7 +1257,7 @@ impl Endpoint {
         }
 
         for packet in handshakes {
-            self.process_one_handshake(from, packet, &mut ret);
+            self.process_one_handshake(from, packet, now, &mut ret);
         }
 
         tracing::trace!(n = packets.len(), "processing packets");
@@ -1228,8 +1265,10 @@ impl Endpoint {
         for (session_id, packets) in packets {
             let session_id = session_id.into();
 
+            // An unknown receiver id is remote input: wireguard-go drops the packet without a log
+            // line (`device/receive.go`, the `indexTable.Lookup` miss).
             let Some(peer_id) = self.state.ids.get_by_session_id(&session_id) else {
-                tracing::warn!(?session_id, "session not found");
+                tracing::trace!(?session_id, "dropping packets for an unknown session");
                 continue;
             };
             let Some(peer) = self.peers.get_mut(peer_id) else {
@@ -1247,17 +1286,21 @@ impl Endpoint {
         &mut self,
         from: Option<PeerId>,
         packet: PacketMut,
+        now: Instant,
         out: &mut RecvResult,
     ) {
+        // Everything below until the peer lookup rejects remote input, so it logs at debug at
+        // most, as wireguard-go's verbose log does (`device/receive.go`): a datagram here that
+        // is not a well-formed initiation (an unknown type, a wrong size, or another message with
+        // receiver id 0), an initiation that does not decrypt, or one from a key we do not know.
         let Ok(Message::HandshakeInitiation(init)) = Message::try_from(packet.as_ref()) else {
-            tracing::error!("message parsing failed");
+            tracing::debug!("dropping a datagram that is not a valid handshake initiation");
             return;
         };
 
         // Every arriving initiation counts toward the load signal, authenticated or not — the
         // sans-io stand-in for wireguard-go's handshake *queue depth*, which likewise counts
         // packets it has not yet looked at (`device.IsUnderLoad`).
-        let now = Instant::now();
         let under_load = self.state.load.record_initiation(now);
 
         // mac1 is the cheap authenticator and is checked first, in Go's order
@@ -1290,12 +1333,15 @@ impl Endpoint {
         let Some(handshake) =
             ReceivedHandshake::new(init, &self.state.my_key, &self.state.my_cookie)
         else {
-            tracing::error!("parsing received handshake failed");
+            tracing::debug!("dropping a handshake initiation that does not decrypt");
             return;
         };
 
         let Some(peer_id) = self.state.ids.get_by_nodekey(&handshake.peer_static()) else {
-            tracing::error!(peer_key = %handshake.peer_static(), "no peer id stored for peer's key");
+            tracing::debug!(
+                peer_key = %handshake.peer_static(),
+                "dropping a handshake initiation from an unknown key"
+            );
             return;
         };
         let Some(peer) = self.peers.get_mut(&peer_id) else {
@@ -1303,7 +1349,7 @@ impl Endpoint {
             return;
         };
 
-        peer.respond_to_handshake(&mut self.state, handshake, out)
+        peer.respond_to_handshake(&mut self.state, handshake, now, out)
     }
 
     /// Queue a cookie reply to `from` in answer to `init` (wireguard-go
@@ -1558,6 +1604,12 @@ const UNDER_LOAD_INITIATIONS: u32 = 128;
 /// device "under load" for one second after the last time its queue was full, so a bursty flood
 /// does not flip the mitigation on and off between packets.
 const UNDER_LOAD_WINDOW: Duration = Duration::from_secs(1);
+
+/// The minimum time between two accepted handshake initiations from one peer, wireguard-go
+/// `HandshakeInitationRate` (`device/constants.go`, `time.Second / 50`). `ConsumeMessageInitiation`
+/// drops an initiation that arrives this soon or sooner after the last one it accepted from the
+/// same peer, so a flood of fresh initiations costs at most one session per 20 ms per peer.
+const HANDSHAKE_INITIATION_RATE: Duration = Duration::from_millis(20);
 
 /// The arrival counter behind [`Endpoint::recv_from`]'s under-load decision.
 ///
@@ -2160,8 +2212,14 @@ mod tests {
             .get_mut(&id)
             .unwrap()
             .start_handshake(&mut a.state, &mut out, false);
+        // The rekey reaches B a `REKEY_TIMEOUT` after the first initiation, clear of its
+        // per-peer initiation rate.
         let delayed_response = b
-            .recv(out.to_peers.remove(&id).unwrap())
+            .recv_from_at(
+                None,
+                out.to_peers.remove(&id).unwrap(),
+                Instant::now() + REKEY_TIMEOUT,
+            )
             .to_peers
             .remove(&id)
             .unwrap();
@@ -2567,7 +2625,8 @@ mod tests {
 
         // Past ~15s with no authenticated receive: A re-initiates a handshake.
         let now = Instant::now();
-        let fired = a_ep.dispatch_events(now + Duration::from_secs(16));
+        let at = now + Duration::from_secs(16);
+        let fired = a_ep.dispatch_events(at);
         let reinit = fired
             .to_peers
             .get(&a_peer)
@@ -2576,7 +2635,8 @@ mod tests {
             .clone();
 
         // Prove it is a genuine handshake initiation: B accepts it and emits a handshake response.
-        let resp = b_ep.recv(reinit);
+        // It reaches B when it was sent, past B's per-peer initiation rate.
+        let resp = b_ep.recv_from_at(None, reinit, at);
         assert!(
             resp.to_peers.get(&b_peer).is_some_and(|p| !p.is_empty()),
             "B must answer the re-initiated handshake with a response — proving it was a valid init"
@@ -3508,7 +3568,8 @@ mod tests {
             t_second,
             &mut c_scheduler,
         );
-        let resp_second = a_ep.recv([init_second]);
+        // It reaches A a `REKEY_TIMEOUT` later, clear of A's per-peer initiation rate.
+        let resp_second = a_ep.recv_from_at(None, [init_second], Instant::now() + REKEY_TIMEOUT);
         let resp_second = only_to_peer(
             &resp_second.to_peers,
             a_peer,
@@ -4061,7 +4122,14 @@ mod tests {
             .start_handshake(state, &mut out, false);
         let init = to(&mut out.to_peers, a_peer);
         assert_eq!(wire(&init), [(1348, false)]);
-        let resp = to(&mut b_ep.recv(init).to_peers, b_peer);
+        // The rekey reaches B a `REKEY_TIMEOUT` after the first initiation, clear of its
+        // per-peer initiation rate.
+        let resp = to(
+            &mut b_ep
+                .recv_from_at(None, init, Instant::now() + REKEY_TIMEOUT)
+                .to_peers,
+            b_peer,
+        );
         assert_eq!(wire(&resp), [(1196, false)]);
 
         // Both sides switch to classic before the response arrives: A drops it.
@@ -4077,14 +4145,13 @@ mod tests {
         );
 
         // A's next attempt is classic, and completes.
-        let retry = to(
-            &mut a_ep
-                .dispatch_events(Instant::now() + REKEY_TIMEOUT * 2)
-                .to_peers,
-            a_peer,
-        );
+        let retry_at = Instant::now() + REKEY_TIMEOUT * 2;
+        let retry = to(&mut a_ep.dispatch_events(retry_at).to_peers, a_peer);
         assert_eq!(wire(&retry), [(148, false)]);
-        let resp = to(&mut b_ep.recv(retry).to_peers, b_peer);
+        let resp = to(
+            &mut b_ep.recv_from_at(None, retry, retry_at).to_peers,
+            b_peer,
+        );
         assert_eq!(wire(&resp), [(92, false)]);
         assert_eq!(a_ep.recv(resp).sessions_established, [a_peer]);
     }
@@ -4123,15 +4190,16 @@ mod tests {
     /// delivered), which must still be answered once: the duplicates of the previous one must not
     /// block it. Go repeats 100 times to catch a data race; `recv` takes `&mut self`, so a few
     /// rounds cover the same sequence. Go also sleeps between rounds to clear its 20 ms
-    /// per-peer initiation flood gate (`HandshakeInitationRate`); ts_tunnel has no such gate
-    /// yet, so the rounds here run back to back. A port of that gate must space the rounds out
-    /// here too, since B reads the real clock when it responds.
+    /// per-peer initiation flood gate (`HandshakeInitationRate`); here each round reaches B a
+    /// `REKEY_TIMEOUT` after the last on a controlled clock.
     #[test]
     fn duplicate_initiation_is_answered_once() {
         for hybrid in [false, true] {
             let (mut a_ep, mut b_ep, a_peer, b_peer) = hybrid_endpoints(hybrid, hybrid);
             let mut resp = Vec::new();
+            let start = Instant::now();
             for round in 0..5 {
+                let arrive = start + REKEY_TIMEOUT * round;
                 let init = if round == 0 {
                     send_test_data(&mut a_ep, a_peer, b"x")
                 } else {
@@ -4144,7 +4212,12 @@ mod tests {
                     to(&mut a_ep.dispatch_events(at).to_peers, a_peer)
                 };
                 assert_eq!(init.len(), 1, "hybrid {hybrid} round {round}");
-                resp = to(&mut b_ep.recv(vec![init[0].clone(); 64]).to_peers, b_peer);
+                resp = to(
+                    &mut b_ep
+                        .recv_from_at(None, vec![init[0].clone(); 64], arrive)
+                        .to_peers,
+                    b_peer,
+                );
                 assert_eq!(
                     resp.len(),
                     1,
@@ -4155,13 +4228,104 @@ mod tests {
                     1,
                     "hybrid {hybrid} round {round}: one responder id"
                 );
-                let late = b_ep.recv(init);
+                let late = b_ep.recv_from_at(None, init, arrive);
                 assert!(late.to_peers.is_empty() && late.to_local.is_empty());
                 assert_eq!(b_ep.session_id_count(), 1);
             }
             // The answer to the last initiation completes the handshake.
             assert_eq!(a_ep.recv(resp).sessions_established, [a_peer]);
         }
+    }
+
+    /// Issue #718: wireguard-go's `ConsumeMessageInitiation` drops an initiation that arrives 20 ms
+    /// (`HandshakeInitationRate`) or sooner after the last one it accepted from the same peer,
+    /// even a fresh one that passes the replay check, before it allocates a session. A dropped one
+    /// does not move the window, and the limit is per peer. Classic and hybrid alike, on a
+    /// controlled clock.
+    #[test]
+    fn initiation_within_20ms_of_the_last_accepted_is_dropped() {
+        // wireguard-go's `HandshakeInitationRate`, written out so that the test does not follow
+        // the constant under test.
+        const GO_RATE: Duration = Duration::from_millis(20);
+        for hybrid in [false, true] {
+            let (mut a_ep, mut b_ep, a_peer, b_peer) = hybrid_endpoints(hybrid, hybrid);
+            let t0 = Instant::now();
+
+            let first = send_test_data(&mut a_ep, a_peer, b"x");
+            let resp = to(&mut b_ep.recv_from_at(None, first, t0).to_peers, b_peer);
+            assert_eq!(
+                resp.len(),
+                1,
+                "hybrid {hybrid}: the first initiation is answered"
+            );
+            let responded = b_ep.peers[&b_peer].handshake.responded_session_id();
+            let timestamp = b_ep.peers[&b_peer].last_seen_timestamp;
+
+            // A fresh initiation: A's retransmit, with a newer timestamp.
+            let at = a_ep
+                .next_event()
+                .expect("A's retransmit timer is armed")
+                .end();
+            let retry = to(&mut a_ep.dispatch_events(at).to_peers, a_peer);
+            assert_eq!(retry.len(), 1);
+
+            for after in [Duration::ZERO, GO_RATE / 2, GO_RATE] {
+                let out = b_ep.recv_from_at(None, retry.clone(), t0 + after);
+                assert!(
+                    out.to_peers.is_empty()
+                        && out.to_local.is_empty()
+                        && out.sessions_established.is_empty(),
+                    "hybrid {hybrid}: an initiation {after:?} after the last accepted one was \
+                     answered"
+                );
+                assert_eq!(b_ep.session_id_count(), 1, "hybrid {hybrid}: ids changed");
+                let peer = &b_ep.peers[&b_peer];
+                assert_eq!(peer.handshake.responded_session_id(), responded);
+                assert!(
+                    peer.last_seen_timestamp == timestamp,
+                    "hybrid {hybrid}: a dropped initiation moved the replay state"
+                );
+                assert_eq!(peer.last_initiation_consumption, Some(t0));
+            }
+
+            // Just past the window, measured from the last accepted initiation and not from the
+            // dropped ones, the same initiation is answered, and its answer completes A's
+            // handshake.
+            let accepted_at = t0 + GO_RATE + Duration::from_nanos(1);
+            let resp = to(
+                &mut b_ep.recv_from_at(None, retry, accepted_at).to_peers,
+                b_peer,
+            );
+            assert_eq!(resp.len(), 1, "hybrid {hybrid}: answered past the window");
+            assert_eq!(b_ep.session_id_count(), 1, "the displaced id is freed");
+            assert_eq!(
+                b_ep.peers[&b_peer].last_initiation_consumption,
+                Some(accepted_at)
+            );
+            assert_eq!(a_ep.recv(resp).sessions_established, [a_peer]);
+        }
+
+        // The limit is per peer: two peers' initiations at the same instant are both answered.
+        let (b_static, a_static, c_static) =
+            (NodeKeyPair::new(), NodeKeyPair::new(), NodeKeyPair::new());
+        let mut b_ep = Endpoint::new(b_static.clone());
+        for (id, key) in [(PeerId(1), &a_static), (PeerId(2), &c_static)] {
+            b_ep.upsert_peer(
+                id,
+                PeerConfig {
+                    key: key.public,
+                    psk: rand::random::<crate::config::Psk>(),
+                    persistent_keepalive_interval: None,
+                    hybrid: false,
+                },
+            );
+        }
+        let (timestamp, _) = ordered_timestamps();
+        let from_a = signed_initiation(&a_static, &b_static, 1.into(), timestamp);
+        let from_c = signed_initiation(&c_static, &b_static, 2.into(), timestamp);
+        let mut out = b_ep.recv_from_at(None, [from_a, from_c], Instant::now());
+        assert_eq!(to(&mut out.to_peers, PeerId(1)).len(), 1);
+        assert_eq!(to(&mut out.to_peers, PeerId(2)).len(), 1);
     }
 
     /// Port of wireguard-go `TestDuplicateHandshakeResponse` (tailscale/tailscale#21884): a
@@ -4172,6 +4336,9 @@ mod tests {
     fn duplicate_response_is_accepted_once_and_keeps_the_retiring_session() {
         for hybrid in [false, true] {
             let (mut a_ep, mut b_ep, a_peer, b_peer) = hybrid_endpoints(hybrid, hybrid);
+            // Each round's initiation reaches B a `REKEY_TIMEOUT` after the last, clear of its
+            // per-peer initiation rate.
+            let start = Instant::now();
             for round in 0..5 {
                 let mut out = EventResult::default();
                 let Endpoint { state, peers } = &mut a_ep;
@@ -4180,7 +4347,12 @@ mod tests {
                     .unwrap()
                     .start_handshake(state, &mut out, false);
                 let init = to(&mut out.to_peers, a_peer);
-                let resp = to(&mut b_ep.recv(init).to_peers, b_peer);
+                let resp = to(
+                    &mut b_ep
+                        .recv_from_at(None, init, start + REKEY_TIMEOUT * round)
+                        .to_peers,
+                    b_peer,
+                );
                 assert_eq!(resp.len(), 1);
                 // B has not seen traffic on the new keypair yet, so it still sends on the old one.
                 let on_retiring =
@@ -4474,5 +4646,182 @@ mod tests {
             b.recv(more).to_local.remove(&b_peer),
             Some(vec![pad16(b"after")])
         );
+    }
+
+    /// A classic initiation from `from` with a mac1 valid for `to`: the wire packet alone, without
+    /// the initiator state `build_initiation` keeps.
+    fn signed_initiation(
+        from: &NodeKeyPair,
+        to: &NodeKeyPair,
+        session_id: SessionId,
+        timestamp: TAI64N,
+    ) -> PacketMut {
+        let (_, mut pkt) = initiate_handshake(
+            from.private.clone(),
+            to.public,
+            session_id,
+            timestamp,
+            false,
+        );
+        MACSender::new(&to.public).write_macs(pkt.as_mut());
+        pkt
+    }
+
+    /// Issue #717: what a remote sends is no reason for a warning or an error. wireguard-go drops
+    /// each of these without a log line or with a verbose-only one (`device/receive.go`,
+    /// `ConsumeMessageInitiation`, `ConsumeMessageResponse`), so here each is dropped at debug
+    /// level or below, and the tunnel state it reaches is unchanged: no output, no receive id
+    /// allocated or freed, no replay state or handshake consumed, and the real traffic that
+    /// follows still completes the handshake and is delivered.
+    #[test]
+    fn rejected_remote_datagrams_stay_below_warn_and_leave_state_unchanged() {
+        let (a_static, b_static, c_static) =
+            (NodeKeyPair::new(), NodeKeyPair::new(), NodeKeyPair::new());
+        let (a_peer, b_peer) = (PeerId(1), PeerId(2));
+        let (mut a, mut b) = peered_endpoints(&a_static, &b_static, a_peer, b_peer);
+
+        let trace = CaptureTrace::default();
+        // See `sub_min_message_size_datagrams_are_dropped_silently` for why a second, inert
+        // dispatcher stays registered and the interest cache is rebuilt.
+        let _inert = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        tracing::subscriber::with_default(trace.clone(), || {
+            tracing::callsite::rebuild_interest_cache();
+            let assert_quiet = |what: &str| {
+                let lines = trace.take();
+                assert!(
+                    !lines
+                        .iter()
+                        .any(|l| l.starts_with("WARN") || l.starts_with("ERROR")),
+                    "{what} was logged as a warning or error: {lines:?}"
+                );
+            };
+            let assert_no_output = |out: &RecvResult, what: &str| {
+                assert!(
+                    out.to_local.is_empty()
+                        && out.to_peers.is_empty()
+                        && out.sessions_established.is_empty(),
+                    "{what} produced output"
+                );
+            };
+
+            // A's initiation, and B's response, which A has not seen yet.
+            let init = first_initiation(&mut a, a_peer);
+            let resp = to(&mut b.recv(init.clone()).to_peers, b_peer);
+            assert_eq!(resp.len(), 1);
+            trace.take();
+
+            // A forged response to A's in-flight initiation: right receiver id and a valid mac1,
+            // but a broken AEAD tag (classic response: the tag starts at byte 44).
+            let mut forged_resp = resp[0].as_ref().to_vec();
+            forged_resp[44] ^= 1;
+            MACSender::new(&a_static.public).write_macs(&mut forged_resp);
+            let a_ids = a.session_id_count();
+            let out = a.recv([PacketMut::from(forged_resp.as_slice())]);
+            assert_no_output(&out, "a forged handshake response");
+            assert_quiet("a forged handshake response");
+            assert_eq!(a.session_id_count(), a_ids);
+            assert!(
+                a.peers[&a_peer].handshake.is_active(),
+                "a forged response must not consume the initiation in flight"
+            );
+
+            // The real response still completes the handshake, and the data confirms it at B.
+            let mut out = a.recv(resp.clone());
+            assert_eq!(out.sessions_established, [a_peer]);
+            let data = to(&mut out.to_peers, a_peer);
+            assert_eq!(
+                b.recv(data).to_local.remove(&b_peer),
+                Some(vec![pad16(b"hello")])
+            );
+            trace.take();
+
+            let b_ids = b.session_id_count();
+            let b_timestamp = b.peers[&b_peer].last_seen_timestamp;
+
+            // A replayed initiation.
+            let out = b.recv(init.clone());
+            assert_no_output(&out, "a replayed initiation");
+            assert_quiet("a replayed initiation");
+
+            // An initiation with a valid mac1 whose sealed static key does not open (the sealed
+            // static starts at byte 40).
+            let (earlier, _) = ordered_timestamps();
+            let undecryptable =
+                signed_initiation(&a_static, &b_static, SessionId::from(0x5151), earlier);
+            let mut undecryptable = undecryptable.as_ref().to_vec();
+            undecryptable[40] ^= 1;
+            MACSender::new(&b_static.public).write_macs(&mut undecryptable);
+            let out = b.recv([PacketMut::from(undecryptable.as_slice())]);
+            assert_no_output(&out, "an initiation that does not decrypt");
+            assert_quiet("an initiation that does not decrypt");
+
+            // A valid initiation from a key B does not know.
+            let stranger =
+                signed_initiation(&c_static, &b_static, SessionId::from(0x5252), earlier);
+            let out = b.recv([stranger]);
+            assert_no_output(&out, "an initiation from an unknown key");
+            assert_quiet("an initiation from an unknown key");
+
+            // Datagrams that land in the receiver-id-0 bucket without being an initiation: a
+            // response and a transport header addressed to id 0, and a message of unknown type.
+            let mut resp_to_zero = resp[0].as_ref().to_vec();
+            resp_to_zero[8..12].fill(0);
+            let mut transport_to_zero = vec![0u8; 32];
+            transport_to_zero[0] = 4;
+            let mut unknown_type = vec![0u8; 148];
+            unknown_type[0] = 9;
+            for (what, junk) in [
+                ("a response to receiver id 0", resp_to_zero),
+                ("a transport packet to receiver id 0", transport_to_zero),
+                ("a message of unknown type", unknown_type),
+            ] {
+                let out = b.recv([PacketMut::from(junk.as_slice())]);
+                assert_no_output(&out, what);
+                assert_quiet(what);
+            }
+
+            // A real transport packet from A, sent to an id B never allocated, and with its tag
+            // broken. The forged copy carries the real packet's counter.
+            let real = send_test_data(&mut a, a_peer, b"0123456789abcdef");
+            assert_eq!(real.len(), 1);
+            let real = real[0].as_ref().to_vec();
+            let mut unknown_id = real.clone();
+            let mut id = u32::from_le_bytes(real[4..8].try_into().unwrap());
+            while b
+                .state
+                .ids
+                .get_by_session_id(&SessionId::from(id))
+                .is_some()
+                || id == 0
+            {
+                id = id.wrapping_add(1);
+            }
+            unknown_id[4..8].copy_from_slice(&id.to_le_bytes());
+            let mut forged = real.clone();
+            *forged.last_mut().unwrap() ^= 1;
+            for (what, junk) in [
+                ("a transport packet for an unknown session", unknown_id),
+                ("a transport packet that does not decrypt", forged),
+            ] {
+                let out = b.recv([PacketMut::from(junk.as_slice())]);
+                assert_no_output(&out, what);
+                assert_quiet(what);
+            }
+
+            assert_eq!(b.session_id_count(), b_ids, "a rejection changed B's ids");
+            assert!(
+                b.peers[&b_peer].last_seen_timestamp == b_timestamp,
+                "a rejection changed B's replay state"
+            );
+            // The forged copy did not advance B's replay window: the real packet with the same
+            // counter is still delivered.
+            assert_eq!(
+                b.recv([PacketMut::from(real.as_slice())])
+                    .to_local
+                    .remove(&b_peer),
+                Some(vec![pad16(b"0123456789abcdef")])
+            );
+            trace.take();
+        });
     }
 }
