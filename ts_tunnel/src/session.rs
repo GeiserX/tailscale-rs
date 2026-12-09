@@ -368,7 +368,9 @@ impl ReceiveSession {
                 true
             }
             Err(e) => {
-                tracing::error!(err = %e, "decryption failed");
+                // A forged or corrupted frame for a live receiver id is remote input: wireguard-go
+                // drops it without a log line (`device/receive.go`, `RoutineDecryption`).
+                tracing::trace!(err = %e, "dropping a transport packet that does not decrypt");
                 false
             }
         }
