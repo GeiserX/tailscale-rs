@@ -6031,6 +6031,43 @@ mod index_eviction_tests {
             "a departed peer must not stay attributable by its old address"
         );
     }
+
+    /// A device re-registered as a new node keeps its node key, and this node, reconnecting,
+    /// sees the new node in a fresh full map that no longer has the old one. The tracker deletes
+    /// the old row and upserts the new one in one snapshot; the tunnel ends with the new row on
+    /// the key.
+    #[tokio::test]
+    async fn a_node_key_reregistered_under_a_new_node_reaches_the_tunnel() {
+        let (mut tracker, _tka_tx) = PeerTracker::for_test(test_env(), None);
+        let mut wg = ts_tunnel::Endpoint::new(ts_tunnel::NodeKeyPair::new());
+        let mut withheld = HashSet::new();
+        let key = NodePublicKey::from([7u8; 32]);
+        let row = |stable_id: &str, control_id: i64| {
+            let mut node = peer_at(stable_id, control_id, 7, 9);
+            let ipv4: ipnet::Ipv4Net = "192.0.2.9/32".parse().unwrap();
+            let ipv6: ipnet::Ipv6Net = "2001:db8::9/128".parse().unwrap();
+            node.addresses = vec![ipv4.into(), ipv6.into()];
+            node.tailnet_address = ts_control::TailnetAddress { ipv4, ipv6 };
+            node
+        };
+        for row in [row("old", 1), row("new", 2)] {
+            let (upserts, deletions) = tracker.apply_peer_update(
+                &ts_control::PeerUpdate::Full(vec![row.clone()]),
+                local_now(),
+            );
+            let state = PeerState {
+                upserts,
+                deletions,
+                peers: Arc::new(tracker.peer_db.clone()),
+                silent_disco: false,
+            };
+            let contested = crate::dataplane::contested_rows(&state.peers);
+            crate::dataplane::apply_peer_state(&mut wg, &state, contested, None, &mut withheld);
+            let (id, holder) = tracker.peer_db.get(&key).unwrap();
+            assert_eq!(holder.stable_id, row.stable_id);
+            assert_eq!(wg.peer_key(ts_tunnel::PeerId(id.0)), Some(key));
+        }
+    }
 }
 
 #[cfg(test)]
