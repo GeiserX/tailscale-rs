@@ -2428,6 +2428,43 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// CodeRabbit on #740, the case of #724 at a poll's start: after a refused frame, the next
+    /// poll asks to resume the session and control confirms it with a keep-alive. The keep-alive
+    /// gets no acknowledgement; the poll's next frame is refused and acknowledged with the
+    /// generation after the refused one.
+    #[tokio::test]
+    async fn a_keep_alive_resuming_a_refused_session_gets_no_acknowledgement() {
+        let dir = scratch_dir("keep-alive-resuming-refusal");
+        let writer = NetmapCacheWriter::new(NetmapCache::new(&dir));
+        writer.begin_stream("");
+        install(
+            &writer,
+            &cache_test_netmap(GRANT, None).replacen('{', r#"{"MapSessionHandle": "sess-1","#, 1),
+        )
+        .await;
+        let refused = writer
+            .fold(b"{not json", epoch())
+            .expect("a refused frame is acknowledged");
+        writer.begin_stream("sess-1");
+        assert!(
+            writer
+                .fold(
+                    br#"{"MapSessionHandle": "sess-1", "KeepAlive": true}"#,
+                    epoch()
+                )
+                .is_none(),
+            "the keep-alive that resumes is not acknowledged"
+        );
+        let next = writer
+            .fold(
+                br#"{"DNSConfig": {"Domains": ["example.ts.net"]}}"#,
+                epoch(),
+            )
+            .expect("a refused frame is acknowledged");
+        assert_eq!(next.generation(), refused.generation() + 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// GeiserX #725: an invalidation for a new authority and a newer write that holds no peer (a
     /// home-region change), in both I/O orders. Whichever runs first, the cache ends with no peer,
     /// and the Tailnet-Lock chain stored beside it is the one the authority committed, untouched:

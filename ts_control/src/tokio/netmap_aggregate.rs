@@ -376,7 +376,17 @@ impl NetmapAggregate {
                 self.poll_ended = true;
                 self.needs_fresh_session = true;
             }
-            Err(NetmapAggregateError::ResumedAfterRefusal) => self.poll_ended = true,
+            Err(NetmapAggregateError::ResumedAfterRefusal) => {
+                self.poll_ended = true;
+                // A keep-alive that confirms the refused resume folds nothing: like every
+                // keep-alive it gets no cache acknowledgement (GeiserX #724). The poll's later
+                // frames are refused.
+                if serde_json::from_slice::<MapResponse>(frame)
+                    .is_ok_and(|r| r.keep_alive == Some(true))
+                {
+                    return Ok(FoldOutcome::KeepAlive);
+                }
+            }
             _ => {}
         }
         outcome
@@ -2076,10 +2086,14 @@ pub(super) mod tests {
             test_map(),
         ] {
             aggregate.begin_stream("sess-1");
-            assert!(
-                aggregate.apply(opening.as_bytes(), t0()).is_err(),
-                "{opening}"
-            );
+            let opened = aggregate.apply(opening.as_bytes(), t0());
+            if opening.contains("KeepAlive") {
+                // A keep-alive folds nothing, so it is not refused: it takes no cache
+                // acknowledgement (GeiserX #724), and the poll still ends.
+                assert_eq!(opened, Ok(FoldOutcome::KeepAlive));
+            } else {
+                assert!(opened.is_err(), "{opening}");
+            }
             // The rest of the poll carries no handle, and is refused too.
             for later in [
                 &br#"{"PeersRemoved": [99002]}"#[..],
