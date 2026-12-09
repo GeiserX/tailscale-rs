@@ -726,6 +726,19 @@ fn retain_dns_config(
     }
 }
 
+/// Set the cell `Device::tka_status` reads to control's lock status as the folded map holds it:
+/// the last `TKAInfo` of this map session, or `None` once a new session sends none (Go's map
+/// session keeps `lastTKAInfo` per session). Unchanged, the cell's watchers are not woken.
+fn retain_tka_status(cell: &watch::Sender<Option<TkaStatus>>, folded: Option<&TkaStatus>) {
+    cell.send_if_modified(|held| {
+        if held.as_ref() == folded {
+            return false;
+        }
+        *held = folded.cloned();
+        true
+    });
+}
+
 /// Keep the self node across map responses that do not carry one.
 ///
 /// Control sends `MapResponse.Node` only when the self node changed; absent means "no change". Go's
@@ -2140,9 +2153,9 @@ impl ControlRunner {
             self.ssh_policy.send_replace(Some(policy.clone()));
         }
 
-        if let Some(tka) = msg.tka.as_ref() {
-            self.tka.send_replace(Some(tka.clone()));
-        }
+        // Control's lock status as this map session has it, for `Device::tka_status`: `None` once
+        // a new session sends no `TKAInfo`, rather than the last session's.
+        retain_tka_status(&self.tka, lock);
         // A map with no `TKAInfo` this session reads as the lock off, as Go's `TKAEnabled` does
         // (`map.go`, `lastTKAInfo != nil && !Disabled`): with a chain held, that asks control for
         // its disablement secret, and only a secret the chain verifies turns the lock off.
@@ -2806,6 +2819,32 @@ mod retain_dns_config_tests {
         retain_dns_config(&dns_tx, &cert_tx, Some(&emptied));
         assert_eq!(*dns_rx.borrow(), Some(emptied));
         assert!(cert_rx.borrow().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod retain_tka_status_tests {
+    use tokio::sync::watch;
+    use ts_control::TkaStatus;
+
+    use super::retain_tka_status;
+
+    /// CodeRabbit on #740: `Device::tka_status` reads the folded map's lock status, so a new map
+    /// session that sends no `TKAInfo` reports `None`, not the last session's head; an unchanged
+    /// status wakes no watcher.
+    #[test]
+    fn the_reported_status_follows_the_folded_map() {
+        let (cell, mut watcher) = watch::channel(None);
+        let on = TkaStatus {
+            head: "HEAD".into(),
+            disabled: false,
+        };
+        retain_tka_status(&cell, Some(&on));
+        assert_eq!(*watcher.borrow_and_update(), Some(on.clone()));
+        retain_tka_status(&cell, Some(&on));
+        assert!(!watcher.has_changed().unwrap(), "unchanged");
+        retain_tka_status(&cell, None);
+        assert_eq!(*watcher.borrow_and_update(), None, "a session without TKAInfo");
     }
 }
 
