@@ -620,6 +620,15 @@ fn classify_service_ip(pkt: &[u8]) -> ServiceIpPacket<'_> {
     let Ok(sliced) = etherparse::SlicedPacket::from_ip(pkt) else {
         return ServiceIpPacket::Absorbed { reset: None };
     };
+    // An IPv4 Authentication Header: still ours, absorbed silently. etherparse reads past it to
+    // the transport header; Go's decoder does not (`decode4` takes the protocol byte as is), so Go
+    // neither answers an echo request behind one nor treats the packet as TCP or UDP, and its
+    // netstack has no handler for protocol 51.
+    if let Some(etherparse::NetSlice::Ipv4(ip)) = &sliced.net
+        && ip.extensions().auth.is_some()
+    {
+        return ServiceIpPacket::Absorbed { reset: None };
+    }
     // The echo arm comes first, as in Go: `filterPacketOutboundToWireGuard` answers an echo request
     // from the decoded packet before netstack sees it, and its decoder checks no checksum.
     if let Some(reply) = build_echo_reply(&sliced) {
@@ -751,7 +760,7 @@ fn ipv4_transport_checksum_ok(ip: &etherparse::Ipv4Slice<'_>) -> bool {
         u16::from_be_bytes([s2, s3]),
         u16::from_be_bytes([d0, d1]),
         u16::from_be_bytes([d2, d3]),
-        u16::from(header.protocol().0),
+        u16::from(ip.payload().ip_number.0),
         len,
     ]
     .into_iter()
@@ -3572,6 +3581,83 @@ mod tests {
                 plan_intercept(&view, &pkt),
                 Intercept::Absorbed { reset: None }
             ));
+        }
+    }
+
+    /// A quad-100 packet behind an IPv4 Authentication Header is absorbed silently, whatever it
+    /// carries and whichever protocol its transport checksum was summed with: no echo reply, no DNS
+    /// answer, no hand-off to the DNS-over-TCP netstack, no RST. Go's `decode4` takes protocol 51 as
+    /// the packet's protocol and never reads past the AH, and its netstack has no handler for it.
+    #[test]
+    fn quad100_behind_ipv4_auth_header_is_absorbed_unanswered() {
+        use super::{ServiceIpPacket, classify_service_ip};
+
+        /// Insert a 12-byte AH (no ICV) after the 20-byte IPv4 header, and fix the IPv4 header.
+        fn with_ah(pkt: &[u8]) -> Vec<u8> {
+            let mut out = pkt[..20].to_vec();
+            out.extend_from_slice(&[pkt[9], 1, 0, 0, 0, 0, 0x10, 0x01, 0, 0, 0, 1]);
+            out.extend_from_slice(&pkt[20..]);
+            out[9] = 51;
+            let total = u16::try_from(out.len()).unwrap();
+            out[2..4].copy_from_slice(&total.to_be_bytes());
+            out[10..12].copy_from_slice(&[0, 0]);
+            let csum = !ones_complement_sum(&out[..20]);
+            out[10..12].copy_from_slice(&csum.to_be_bytes());
+            out
+        }
+        /// Re-sum the transport checksum at `csum_at` (offset in the segment after the AH) with
+        /// `proto` in the pseudo-header.
+        fn resum(mut pkt: Vec<u8>, proto: u8, csum_at: usize) -> Vec<u8> {
+            let seg = 32;
+            pkt[seg + csum_at..seg + csum_at + 2].copy_from_slice(&[0, 0]);
+            let mut pseudo = pkt[12..20].to_vec();
+            pseudo.extend_from_slice(&[0, proto]);
+            pseudo.extend_from_slice(&u16::try_from(pkt.len() - seg).unwrap().to_be_bytes());
+            pseudo.extend_from_slice(&pkt[seg..]);
+            let csum = !ones_complement_sum(&pseudo);
+            pkt[seg + csum_at..seg + csum_at + 2].copy_from_slice(&csum.to_be_bytes());
+            pkt
+        }
+
+        let client: SocketAddrV4 = "100.64.0.7:34567".parse().unwrap();
+        let query = with_ah(&quad100_query_packet(
+            client,
+            &build_query(0x600d, &["nope", "user", "ts", "net"]),
+        ));
+        let syn853 = with_ah(&syn_packet(client, MAGIC_DNS_IP.octets(), 853, 7));
+        let syn53 = with_ah(&syn_packet(client, MAGIC_DNS_IP.octets(), 53, 7));
+        let echo = with_ah(&icmp_packet(client, MAGIC_DNS_IP.octets()));
+
+        for (pkt, what) in [
+            (query.clone(), "a UDP/53 query summed with protocol 17"),
+            (
+                resum(query, 51, 6),
+                "a UDP/53 query summed with protocol 51",
+            ),
+            (syn853.clone(), "a TCP/853 SYN summed with protocol 6"),
+            (
+                resum(syn853, 51, 16),
+                "a TCP/853 SYN summed with protocol 51",
+            ),
+            (resum(syn53, 51, 16), "a TCP/53 SYN summed with protocol 51"),
+            (echo, "an ICMP echo request"),
+        ] {
+            let sliced = etherparse::SlicedPacket::from_ip(&pkt).expect("the AH packet parses");
+            assert!(
+                matches!(&sliced.net, Some(etherparse::NetSlice::Ipv4(ip)) if ip.extensions().auth.is_some()),
+                "{what}: etherparse reads the AH"
+            );
+            assert!(
+                sliced.transport.is_some(),
+                "{what}: and the transport past it"
+            );
+            assert!(
+                matches!(
+                    classify_service_ip(&pkt),
+                    ServiceIpPacket::Absorbed { reset: None }
+                ),
+                "{what} behind an AH is absorbed silently"
+            );
         }
     }
 
