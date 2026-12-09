@@ -3708,6 +3708,27 @@ mod self_lockout_tests {
         );
     }
 
+    /// The self node of a Go-signed netmap, decoded from the wire as the map poll decodes it, is
+    /// `Authorized` by the lock Go created (Go `tkaFilterNetmapLocked`'s self check passes); the
+    /// same signature for another key is `LockedOut`.
+    #[test]
+    fn a_go_signed_self_node_is_authorized() {
+        let go = crate::peer_tracker::tka_wire_tests::go_signed_netmap();
+        let frame: ts_control_serde::MapResponse =
+            serde_json::from_str(&go.full_map).expect("Go's frame decodes");
+        let wire = frame.node.expect("the self node");
+        let self_node = ts_control::Node::from(&wire);
+        let authority = go.authority();
+        assert_eq!(
+            self_lock_verdict(&self_node.node_key, &self_node.key_signature, &authority),
+            SelfLockVerdict::Authorized
+        );
+        assert!(matches!(
+            self_lock_verdict(&node_key(), &self_node.key_signature, &authority),
+            SelfLockVerdict::LockedOut(_)
+        ));
+    }
+
     /// A non-empty key-signature that does not authorize self classifies as `LockedOut` — the
     /// operator-facing condition — and the verdict carries the verify error string for the log. Here
     /// the blob is non-empty (so we attempt verification rather than short-circuiting to `Unsigned`)
@@ -4077,12 +4098,9 @@ mod cached_replay_tests {
 
     /// End to end over the files a cold start actually finds: the chain start-up opens from the
     /// cache directory is at the cached frame's head, so the cached peers go to the tracker's
-    /// admission under it, which drops the unsigned one while the rest of the netmap replays.
-    ///
-    /// The *admit* side is proven with [`PeerTracker::admitted_for_test`] over typed rows rather
-    /// than here: a cached frame's `KeySignature` decodes to the raw bytes of its JSON string (the
-    /// wire decode is TKA1's), so a real signature (64 arbitrary bytes inside a CBOR structure)
-    /// cannot be written into a JSON fixture at all.
+    /// admission under it, which drops the unsigned one while the rest of the netmap replays. The
+    /// admit side, over a cache holding Go's signatures, is
+    /// [`a_cold_start_admits_the_go_signed_peers_of_the_cache`].
     #[cfg(unix)]
     #[tokio::test]
     async fn a_cold_start_judges_the_cached_peers_against_the_persisted_chain() {
@@ -4122,6 +4140,107 @@ mod cached_replay_tests {
         );
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The cold start over a netmap Go's control encoded, with Go's node-key signatures, cached
+    /// beside the chain of the lock Go created (`tests/vectors/gen/tka_wire`): at the head the
+    /// frame recorded, the tracker's admission installs exactly the peers Go admits; at any other
+    /// head none of them is replayed. A cached `KeySignature` that is not base64 refuses the frame,
+    /// and one whose CBOR the decoder refuses drops only its peer, as on the live path. Before TKA1
+    /// a cached `KeySignature` decoded to the bytes of its base64 text, so no signed peer survived a
+    /// cold start.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cold_start_admits_the_go_signed_peers_of_the_cache() {
+        let go = crate::peer_tracker::tka_wire_tests::go_signed_netmap();
+        let authority = go.authority();
+        let store = MemAumStore::from_aums([go.genesis.clone()]);
+        let oldest = go.genesis.hash();
+        let frame: serde_json::Value = serde_json::from_str(&go.full_map).expect("Go's frame");
+        // Go's peers, with the first (`signed`) peer's `KeySignature` replaced by `signature`.
+        let peers = |signature: Option<serde_json::Value>| {
+            let mut peers = frame["Peers"].as_array().expect("Go's peers").clone();
+            if let Some(signature) = signature {
+                peers[0]["KeySignature"] = signature;
+            }
+            peers
+                .iter()
+                .map(serde_json::Value::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let with_trailing_byte = {
+            use base64::Engine as _;
+            let b64 = base64::engine::general_purpose::STANDARD;
+            let mut cbor = b64
+                .decode(
+                    frame["Peers"][0]["KeySignature"]
+                        .as_str()
+                        .expect("a signature"),
+                )
+                .expect("base64");
+            cbor.push(0);
+            serde_json::Value::from(b64.encode(cbor))
+        };
+        let head = authority.head().to_base32();
+
+        for (label, head, peers, want) in [
+            (
+                "go-signed",
+                head.clone(),
+                peers(None),
+                Some(&["signed", "credential"][..]),
+            ),
+            (
+                "go-signed-other-head",
+                AumHash([7; 32]).to_base32(),
+                peers(None),
+                Some(&[][..]),
+            ),
+            // A signature that is not base64 refuses the cached frame, as it refuses a live one.
+            (
+                "go-signed-bad-base64",
+                head.clone(),
+                peers(Some("!!".into())),
+                None,
+            ),
+            // CBOR the decoder refuses drops only that peer.
+            (
+                "go-signed-bad-cbor",
+                head.clone(),
+                peers(Some(with_trailing_byte.clone())),
+                Some(&["credential"][..]),
+            ),
+        ] {
+            let dir = cache_dir_with(
+                label,
+                &format!(r#""TKAInfo": {{ "Head": "{head}", "Disabled": false }},"#),
+                &peers,
+            );
+            let cache = ts_control::NetmapCache::new(&dir);
+            crate::tka_chain::store_chain_fixture(
+                &cache,
+                &crate::tka_sync::encode_chain(&store, oldest).expect("encode"),
+            );
+            let replayed = super::replay_from_disk(&cache).await;
+            std::fs::remove_dir_all(&dir).ok();
+            let Some(want) = want else {
+                assert!(replayed.is_none(), "{label}: the frame is refused");
+                continue;
+            };
+            let replayed = replayed.expect("the cached netmap replays");
+
+            let peers = match replayed.peer_update {
+                Some(ts_control::PeerUpdate::Full(peers)) => peers,
+                None => Vec::new(),
+                other => panic!("{label}: {other:?}"),
+            };
+            assert_eq!(
+                PeerTracker::admitted_for_test(Some(authority.clone()), peers),
+                want,
+                "{label}"
+            );
+        }
     }
 
     /// A peer set written under the authority being replaced stays fail-closed on a cold start. The

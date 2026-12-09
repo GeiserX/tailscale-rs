@@ -22,6 +22,7 @@ set. These vectors are the guard against that silent wire-incompatibility. They 
 | `ed25519_zip215_go_verdicts.json` | The two Ed25519 verifiers TKA dispatches between, over the 12 `ed25519-speccheck` vectors | Go `crypto/ed25519` (standard) + `github.com/hdevalence/ed25519consensus` v0.2.0 (ZIP-215) | `ed25519-dalek` reproduces the `std_accept` column and `ed25519-zebra` reproduces the `zip215_accept` column for all 12 indices — the discriminating accept/reject split TKA relies on. |
 | `tka_cbor_sighash_golden.json` | Tailnet Lock (TKA) `NodeKeySignature` CTAP2-CBOR encoding + SigHash | `tailscale.com/tka` v1.100.0 | `ts_tka`'s CTAP2-canonical CBOR encoder produces the identical `cbor_full_hex` bytes, and `BLAKE2s-256` over them yields the recorded `sig_hash_hex`, for the Direct / Credential / Rotation signature kinds. |
 | `ts_tka/tests/data/tka_resign_nks_golden.json` (kept inside the crate so the published `geiserx_ts_tka` package carries it) | Tailnet Lock `ResignNKS`: wrapping a node-key signature for a rotated node key, including the trim of a chain past 15 keys | `tailscale.com/tka` v1.100.0 (`ResignNKS` is unchanged in v1.106.0 apart from the `NLPrivate` to `TLPrivate` rename) | `ts_tka::resign_nks`, fed the same fixed keys, rebuilds the same old signatures (by BLAKE2s-256 digest), returns the same re-signed bytes (`out_hex`), and its decoder accepts them exactly when Go's does (`out_go_decodes`). |
+| `ts_runtime/testdata/tka_signed_netmap.json` (beside the runtime tests that read it) | Tailnet Lock over the wire: `MapResponse` frames as Go's control encodes them (`encoding/json` of `tailcfg.MapResponse`, `KeySignature` as base64), with node-key signatures made by Go's `tka` (a `Direct` signature, a `ResignNKS` rotation, a `SignByCredential` signature, another node's signature, none), rotation and split key/signature patches, the genesis AUM, and Go's `NodeKeyAuthorized` verdict for every key and signature the frames and their folds pair, and for the pairs the runtime tests make by editing them | `tailscale.com` v1.106.0, run inside the module (generated with go1.27.5; its `go.mod` needs 1.27.4 or later) | The runtime folds the frames as its run loop does and the peer tracker admits exactly the peers Go admits, live and after a cold start from the cache (`ts_runtime/src/peer_tracker/tka_wire_tests.rs`, `control_runner`'s `cached_replay_tests`); `ts_tka::NodeKeySignature::sign_direct` reproduces Go's signature for the self node byte for byte. |
 
 ## Provenance
 
@@ -58,6 +59,16 @@ so the bytes come from wireguard-go's own handshake code. `cryptotest.SetGlobalR
 
 ```sh
 ./wg_hybrid/gen.sh            # writes ../wireguard_hybrid_handshake.json
+```
+
+`tka_signed_netmap.json` is made the same way: `gen/tka_wire/gen.sh` copies `main.go` into a scratch
+copy of `tailscale.com` v1.106.0 (`go mod download`, or `TS_GO_DIR=<clone>`, from which only the
+tagged tree is taken) and runs it there with `GOWORK=off`, so the signatures come from Go's `tka`
+package. Keys come from fixed seeds and addresses from RFC 5737, so a second run, by either path,
+gives an identical file.
+
+```sh
+./tka_wire/gen.sh             # writes ../../../ts_runtime/testdata/tka_signed_netmap.json
 ```
 
 > **These vectors are committed, not git-ignored.** After any Go-Tailscale rebase that could touch
