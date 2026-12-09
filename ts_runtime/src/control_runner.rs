@@ -49,8 +49,8 @@ pub struct ControlRunner {
     /// the latest value is always readable, never dropped under load, and writes are strictly ordered
     /// by this actor — a disable (`None`) can never be reordered behind or dropped before a stale
     /// `Some`. Written only on the actor thread, from start-up and from a committed sync. The
-    /// published `Authority` has always passed `VerifiedAumChain::verify`, and it is never cleared:
-    /// only a verified disablement may clear it, and that check is not ported (TKA1).
+    /// published `Authority` has always passed `VerifiedAumChain::verify`, and only a verified
+    /// disablement clears it ([`publish_authority_change`]).
     tka_authority: watch::Sender<Option<Arc<ts_tka::Authority>>>,
 
     /// Latest cert-domain list from control's netmap DNS config (Go `nm.DNS.CertDomains`), or empty
@@ -580,10 +580,22 @@ impl ControlRunner {
     /// secret and the lock turns off only if the chain verifies it (Go
     /// `tkaApplyDisablementLocked`); a bare disabled bit changes nothing, and an unverifiable chain
     /// stays stored (design §2d.5, the authority bridge).
-    async fn maybe_sync_tka(&mut self, tka: &TkaStatus, self_ref: ActorRef<Self>) {
-        let Some(kind) = self.authority.sync_kind(tka) else {
-            return;
-        };
+    ///
+    /// `lock` is `None` for a map session with no `TKAInfo`, which reads as the lock off, as Go's
+    /// `TKAEnabled` does ([`TkaAuthority::on_lock`]). A status that arrives while a task runs is
+    /// judged when the task ends ([`apply_tka_synced`](Self::apply_tka_synced)).
+    async fn maybe_sync_tka(&mut self, lock: Option<&TkaStatus>, self_ref: ActorRef<Self>) {
+        let (change, kind) = self.authority.on_lock(lock);
+        if let Some(change) = change {
+            publish_authority_change(self.client.netmap_cache(), &self.tka_authority, change).await;
+        }
+        if let Some(kind) = kind {
+            self.start_tka_task(kind, self_ref);
+        }
+    }
+
+    /// Spawn the authority task for `kind`; its result returns via the [`TkaSynced`] self-message.
+    fn start_tka_task(&mut self, kind: SyncKind, self_ref: ActorRef<Self>) {
         let config = self.params.config.clone();
         let keys = self.params.env.keys.clone();
         self.authority.start(
@@ -597,39 +609,37 @@ impl ControlRunner {
     /// logout): nothing of it writes the chain afterwards, and a chain it committed before it
     /// stopped is enforced ([`TkaAuthority::finish`], design F2a-3).
     async fn finish_tka_task(&mut self) {
-        match self.authority.finish().await {
-            Some(AuthorityChange::Enforce(authority)) => {
-                enforce_tka_authority(self.client.netmap_cache(), &self.tka_authority, authority)
-                    .await;
-            }
-            Some(AuthorityChange::Disable) => {
-                self.tka_authority.send_replace(None);
-            }
-            None => {}
+        if let Some(change) = self.authority.finish().await {
+            publish_authority_change(self.client.netmap_cache(), &self.tka_authority, change).await;
         }
     }
 
     /// Apply the outcome of a spawned [`maybe_sync_tka`] task on the actor thread: a newer verified
     /// chain the store committed is enforced (the netmap cache invalidated first, see
-    /// [`enforce_tka_authority`]); anything else, or a result from a task finished before it
-    /// reported, leaves the chain and the authority as they were.
-    async fn apply_tka_synced(&mut self, result: crate::tka_chain::SyncResult, generation: u64) {
-        let authority = match self.authority.accept(result, generation) {
-            Some(AuthorityChange::Enforce(authority)) => authority,
-            Some(AuthorityChange::Disable) => {
-                // A verified disablement (Go `tkaApplyDisablementLocked` sets `b.tka = nil`): the
-                // tracker admits its last whole peer set again with no authority.
-                self.tka_authority.send_replace(None);
-                return;
-            }
-            None => return,
+    /// [`enforce_tka_authority`]), and a verified disablement clears the authority; anything else,
+    /// or a result from a task finished before it reported, leaves the chain and the authority as
+    /// they were. Then the lock status of a map that arrived while the task ran is judged
+    /// ([`TkaAuthority::after_task`]).
+    async fn apply_tka_synced(
+        &mut self,
+        result: crate::tka_chain::SyncResult,
+        generation: u64,
+        self_ref: ActorRef<Self>,
+    ) {
+        let change = self.authority.accept(result, generation);
+        let enforced = match &change {
+            Some(AuthorityChange::Enforce(authority)) => Some(authority.clone()),
+            _ => None,
         };
-        enforce_tka_authority(
-            self.client.netmap_cache(),
-            &self.tka_authority,
-            authority.clone(),
-        )
-        .await;
+        if let Some(change) = change {
+            publish_authority_change(self.client.netmap_cache(), &self.tka_authority, change).await;
+        }
+        if let Some(kind) = self.authority.after_task() {
+            self.start_tka_task(kind, self_ref);
+        }
+        let Some(authority) = enforced else {
+            return;
+        };
         // Observability (Go `tkaFilterNetmapLocked`'s self check → `LockedOut` health warning):
         // verify SELF's own node-key signature against the freshly-synced Authority and warn if self
         // is NOT authorized. Self never enters the peer db, so enforcement cannot lock us out of our
@@ -1731,6 +1741,23 @@ pub(crate) async fn enforce_tka_authority(
     cell.send_replace(Some(authority));
 }
 
+/// Make the change the authority asks for in the peer tracker's enforcement cell: a verified chain
+/// is enforced ([`enforce_tka_authority`]), and a verified disablement clears the cell (Go
+/// `tkaApplyDisablementLocked` sets `b.tka = nil`), so the tracker admits its last whole peer set
+/// again with no authority.
+pub(crate) async fn publish_authority_change(
+    cache: Option<&ts_control::NetmapCacheWriter>,
+    cell: &watch::Sender<Option<Arc<ts_tka::Authority>>>,
+    change: AuthorityChange,
+) {
+    match change {
+        AuthorityChange::Enforce(authority) => enforce_tka_authority(cache, cell, authority).await,
+        AuthorityChange::Disable => {
+            cell.send_replace(None);
+        }
+    }
+}
+
 /// Read the cached netmap and decide whether its peers may be replayed, with the chain this run
 /// opened at start-up — the whole of the cold-start decision, with no actor state in it so it can be
 /// tested directly.
@@ -2119,8 +2146,7 @@ impl ControlRunner {
         // A map with no `TKAInfo` this session reads as the lock off, as Go's `TKAEnabled` does
         // (`map.go`, `lastTKAInfo != nil && !Disabled`): with a chain held, that asks control for
         // its disablement secret, and only a secret the chain verifies turns the lock off.
-        let lock = lock.cloned().unwrap_or_default();
-        self.maybe_sync_tka(&lock, ctx.actor_ref().clone()).await;
+        self.maybe_sync_tka(lock, ctx.actor_ref().clone()).await;
 
         // Track the DNS config for `Device::dns_config` (the daemon's `tnet dns status`) and
         // its cert-domain list for `Device::cert_domains`. See `retain_dns_config`: a delta
@@ -2188,8 +2214,9 @@ pub struct TkaSynced {
 impl Message<TkaSynced> for ControlRunner {
     type Reply = ();
 
-    async fn handle(&mut self, msg: TkaSynced, _ctx: &mut Context<Self, Self::Reply>) {
-        self.apply_tka_synced(msg.result, msg.generation).await;
+    async fn handle(&mut self, msg: TkaSynced, ctx: &mut Context<Self, Self::Reply>) {
+        self.apply_tka_synced(msg.result, msg.generation, ctx.actor_ref().clone())
+            .await;
     }
 }
 
@@ -2779,6 +2806,30 @@ mod retain_dns_config_tests {
         retain_dns_config(&dns_tx, &cert_tx, Some(&emptied));
         assert_eq!(*dns_rx.borrow(), Some(emptied));
         assert!(cert_rx.borrow().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod publish_authority_change_tests {
+    use std::sync::Arc;
+
+    use tokio::sync::watch;
+    use ts_tka::{AumHash, Authority, State};
+
+    use super::publish_authority_change;
+    use crate::tka_chain::AuthorityChange;
+
+    /// The peer tracker's enforcement cell follows what the authority asks for, from a finished
+    /// task as from one a logout stopped: a verified chain is enforced, and a verified
+    /// disablement clears the cell, so the tracker admits its peers with no lock.
+    #[tokio::test]
+    async fn a_verified_disablement_clears_the_enforced_authority() {
+        let (cell, enforced) = watch::channel(None);
+        let authority = Arc::new(Authority::from_state(AumHash([1; 32]), State::default()));
+        publish_authority_change(None, &cell, AuthorityChange::Enforce(authority)).await;
+        assert!(enforced.borrow().is_some(), "the chain is enforced");
+        publish_authority_change(None, &cell, AuthorityChange::Disable).await;
+        assert!(enforced.borrow().is_none(), "the lock is off");
     }
 }
 

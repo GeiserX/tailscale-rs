@@ -758,6 +758,14 @@ pub(crate) struct TkaAuthority {
     generation: u64,
     /// When a disablement check may run again after one failed ([`DISABLE_RETRY`]).
     disable_retry_at: Option<tokio::time::Instant>,
+    /// Control's lock status from the last map that arrived while a task ran, which that task did
+    /// not see: judged once the task ends ([`after_task`](Self::after_task)), as Go's
+    /// `tkaSyncIfNeeded` runs for each netmap in turn under its sync lock.
+    pending: Option<TkaStatus>,
+    /// A verified disablement removed the chain while control already reported the lock on again:
+    /// the authority in force stays until a sync for that lock commits or control reports the lock
+    /// off, so the newer map's peers are never admitted without a lock in between.
+    held_disable: bool,
 }
 
 impl TkaAuthority {
@@ -771,6 +779,8 @@ impl TkaAuthority {
             task: None,
             generation: 0,
             disable_retry_at: None,
+            pending: None,
+            held_disable: false,
         }
     }
 
@@ -802,6 +812,41 @@ impl TkaAuthority {
                 .is_some_and(|head| synced.authority.head_matches(&head))
         });
         (!current).then_some(SyncKind::Sync)
+    }
+
+    /// Take control's lock status from one map: `None`, a map session with no `TKAInfo`, reads as
+    /// the lock off, as Go's `TKAEnabled` does (`lastTKAInfo != nil && !Disabled`). Returns a change
+    /// to publish now (a held disablement, once control reports the lock off) and the task to
+    /// start, if any ([`sync_kind`](Self::sync_kind)). While a task runs, the status is kept for
+    /// [`after_task`](Self::after_task) instead.
+    pub(crate) fn on_lock(
+        &mut self,
+        lock: Option<&TkaStatus>,
+    ) -> (Option<AuthorityChange>, Option<SyncKind>) {
+        let lock = lock.cloned().unwrap_or_default();
+        let change = (self.held_disable && !lock.is_enabled()).then(|| {
+            self.held_disable = false;
+            AuthorityChange::Disable
+        });
+        if self.task.is_some() {
+            self.pending = Some(lock);
+            return (change, None);
+        }
+        let kind = self.sync_kind(&lock);
+        (change, kind)
+    }
+
+    /// The task the status of a map that arrived while the last task ran needs, now that it has
+    /// ended: a lock turned on again during a disablement check syncs at once, and one reported off
+    /// during a sync is checked at once, rather than at the next map.
+    /// A late result of a stopped task, which arrives while a newer task runs, keeps the status
+    /// for that task's end.
+    pub(crate) fn after_task(&mut self) -> Option<SyncKind> {
+        if self.task.is_some() {
+            return None;
+        }
+        let lock = self.pending.take()?;
+        self.sync_kind(&lock)
     }
 
     /// Whether control's lock status needs a task now ([`sync_kind`](Self::sync_kind)).
@@ -853,6 +898,7 @@ impl TkaAuthority {
                 );
                 let authority = synced.authority.clone();
                 self.chain = ChainState::Verified(synced);
+                self.held_disable = false;
                 Some(AuthorityChange::Enforce(authority))
             }
             Ok(SyncOutcome::Disabled) => self.disable(),
@@ -874,14 +920,26 @@ impl TkaAuthority {
         }
     }
 
-    /// Adopt a disablement whose removal the store committed: no chain, nothing to enforce.
+    /// Adopt a disablement whose removal the store committed: no chain, nothing to enforce. If a
+    /// map that arrived during the check reports the lock on again, the authority in force is held
+    /// until a sync for that lock commits ([`after_task`](Self::after_task) starts it) or control
+    /// reports the lock off ([`on_lock`](Self::on_lock)). Go runs that map's sync before it filters
+    /// the map, so its peers never pass without a lock.
     fn disable(&mut self) -> Option<AuthorityChange> {
         self.disable_retry_at = None;
         if matches!(self.chain, ChainState::None) {
             return None;
         }
-        tracing::info!("control's disablement secret verifies; the tailnet lock is off");
         self.chain = ChainState::None;
+        if self.pending.as_ref().is_some_and(TkaStatus::is_enabled) {
+            tracing::info!(
+                "control's disablement secret verifies, but control reports the lock on again; \
+                 enforcing the old chain until the new one syncs"
+            );
+            self.held_disable = true;
+            return None;
+        }
+        tracing::info!("control's disablement secret verifies; the tailnet lock is off");
         Some(AuthorityChange::Disable)
     }
 
@@ -891,29 +949,36 @@ impl TkaAuthority {
     /// chain, or none after a disablement), so the task hands it back through its join and it is
     /// returned to enforce: the store, not the dropped result, says what the lock is, in memory as
     /// on disk.
+    ///
+    /// A status kept for [`after_task`](Self::after_task) is dropped: it came from the session the
+    /// stop ends.
     pub(crate) async fn finish(&mut self) -> Option<AuthorityChange> {
         let (task, _) = self.task.take()?;
         self.generation = self.generation.wrapping_add(1);
-        match task.finish().await? {
-            SyncOutcome::Chain(stored) => {
+        let change = match task.finish().await {
+            Some(SyncOutcome::Chain(stored)) => {
                 if self
                     .chain
                     .verified()
                     .is_some_and(|held| held.authority.head() == stored.authority.head())
                 {
-                    return None;
+                    None
+                } else {
+                    tracing::info!(
+                        head = %stored.authority.head().to_base32(),
+                        "enforcing the tailnet-lock chain a stopped sync stored"
+                    );
+                    let authority = stored.authority.clone();
+                    self.chain = ChainState::Verified(stored);
+                    self.held_disable = false;
+                    Some(AuthorityChange::Enforce(authority))
                 }
-                tracing::info!(
-                    head = %stored.authority.head().to_base32(),
-                    "enforcing the tailnet-lock chain a stopped sync stored"
-                );
-                let authority = stored.authority.clone();
-                self.chain = ChainState::Verified(stored);
-                Some(AuthorityChange::Enforce(authority))
             }
-            SyncOutcome::Disabled => self.disable(),
-            SyncOutcome::NoGenesis => None,
-        }
+            Some(SyncOutcome::Disabled) => self.disable(),
+            Some(SyncOutcome::NoGenesis) | None => None,
+        };
+        self.pending = None;
+        change
     }
 
     /// Stop the running task without waiting (its owner is being dropped without a stop).
@@ -1323,6 +1388,161 @@ mod tests {
             matches!(restarted.chain(), ChainState::None),
             "a restart opens none"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Go's `TKAEnabled` is `lastTKAInfo != nil && !Disabled`: a map session with no `TKAInfo`
+    /// reads as the lock off, so with a chain held it asks for the disablement secret, while a
+    /// status at the held head asks for nothing.
+    #[tokio::test]
+    async fn no_tka_info_reads_as_the_lock_off() {
+        let mut owner = TkaAuthority::open(TkaChainStore::memory()).await;
+        let h = chain_of(1);
+        let (open, gate) = oneshot::channel();
+        let mut reports = start(&mut owner, gate, Ok(SyncOutcome::Chain(h.clone())));
+        open.send(()).unwrap();
+        let (result, generation) = reports.recv().await.unwrap();
+        assert!(owner.accept(result, generation).is_some());
+
+        assert!(matches!(
+            owner.on_lock(Some(&lock_on(&h))),
+            (None, None)
+        ));
+        assert!(
+            matches!(owner.on_lock(None), (None, Some(SyncKind::Disable))),
+            "no TKAInfo asks for the disablement secret"
+        );
+    }
+
+    /// CodeRabbit on #740: a map that turns the lock on again (a new head) arrives while a
+    /// disablement check runs. The check verifies and removes the chain, but the authority in
+    /// force is held, not cleared, so the newer map's peers never pass without a lock; the sync
+    /// for the new head starts at once and its chain replaces the held one. Before, the old check
+    /// cleared the authority and nothing synced the new head until the next map.
+    #[tokio::test]
+    async fn a_lock_turned_on_during_a_disablement_holds_the_authority() {
+        let dir = scratch_dir("relocked");
+        let (h, h2) = (chain_of(1), chain_of(2));
+        let mut owner = owner_holding(&dir, &h).await;
+        assert!(matches!(
+            owner.on_lock(Some(&LOCK_OFF)),
+            (None, Some(SyncKind::Disable))
+        ));
+        let (open, gate) = oneshot::channel();
+        let mut reports = start_kind(
+            &mut owner,
+            SyncKind::Disable,
+            gate,
+            Ok(SyncOutcome::Disabled),
+        );
+        assert!(
+            matches!(owner.on_lock(Some(&lock_on(&h2))), (None, None)),
+            "nothing starts while the check runs"
+        );
+        open.send(()).unwrap();
+        let (result, generation) = reports.recv().await.unwrap();
+        assert!(
+            owner.accept(result, generation).is_none(),
+            "the authority in force is held"
+        );
+        assert!(matches!(owner.chain(), ChainState::None));
+        assert_eq!(stored_head(&dir).await, None, "the verified removal stands");
+        assert_eq!(
+            owner.after_task(),
+            Some(SyncKind::Sync),
+            "the new head syncs at once"
+        );
+
+        let (open, gate) = oneshot::channel();
+        let mut reports = start(&mut owner, gate, Ok(SyncOutcome::Chain(h2.clone())));
+        open.send(()).unwrap();
+        let (result, generation) = reports.recv().await.unwrap();
+        let Some(AuthorityChange::Enforce(enforced)) = owner.accept(result, generation) else {
+            panic!("the new chain replaces the held authority");
+        };
+        assert!(enforced.head_matches(&head(&h2)));
+        assert!(
+            matches!(owner.on_lock(Some(&lock_on(&h2))), (None, None)),
+            "nothing is held any more"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A held disablement is published once control reports the lock off again: with no chain
+    /// left, nothing else is asked.
+    #[tokio::test]
+    async fn a_held_disablement_clears_when_the_lock_is_reported_off() {
+        let mut owner = TkaAuthority::open(TkaChainStore::memory()).await;
+        let (h, h2) = (chain_of(1), chain_of(2));
+        let (open, gate) = oneshot::channel();
+        let mut reports = start(&mut owner, gate, Ok(SyncOutcome::Chain(h.clone())));
+        open.send(()).unwrap();
+        let (result, generation) = reports.recv().await.unwrap();
+        assert!(owner.accept(result, generation).is_some());
+
+        let (open, gate) = oneshot::channel();
+        let mut reports = start_kind(
+            &mut owner,
+            SyncKind::Disable,
+            gate,
+            Ok(SyncOutcome::Disabled),
+        );
+        owner.on_lock(Some(&lock_on(&h2)));
+        open.send(()).unwrap();
+        let (result, generation) = reports.recv().await.unwrap();
+        assert!(owner.accept(result, generation).is_none(), "held");
+
+        assert!(
+            matches!(
+                owner.on_lock(Some(&LOCK_OFF)),
+                (Some(AuthorityChange::Disable), None)
+            ),
+            "the lock off clears the held authority"
+        );
+        assert!(matches!(owner.on_lock(Some(&LOCK_OFF)), (None, None)));
+    }
+
+    /// The reverse: control reports the lock off while a sync runs. Once the sync's chain is
+    /// enforced, the disablement check starts at once, not at the next map.
+    #[tokio::test]
+    async fn a_lock_reported_off_during_a_sync_is_checked_when_it_ends() {
+        let mut owner = TkaAuthority::open(TkaChainStore::memory()).await;
+        let h = chain_of(1);
+        let (open, gate) = oneshot::channel();
+        let mut reports = start(&mut owner, gate, Ok(SyncOutcome::Chain(h.clone())));
+        owner.on_lock(Some(&LOCK_OFF));
+        open.send(()).unwrap();
+        let (result, generation) = reports.recv().await.unwrap();
+        assert!(matches!(
+            owner.accept(result, generation),
+            Some(AuthorityChange::Enforce(_))
+        ));
+        assert_eq!(owner.after_task(), Some(SyncKind::Disable));
+        assert_eq!(owner.after_task(), None, "asked once");
+    }
+
+    /// A logout stops a disablement check whose removal had committed: the stored outcome, not
+    /// the dropped report, says the lock is off, so `finish` hands back the disablement.
+    #[tokio::test]
+    async fn a_stopped_disablement_hands_back_the_lock_off() {
+        let dir = scratch_dir("stopped-disable");
+        let h = chain_of(1);
+        let mut owner = owner_holding(&dir, &h).await;
+        let (open, gate) = oneshot::channel();
+        let mut reports = start_kind(
+            &mut owner,
+            SyncKind::Disable,
+            gate,
+            Ok(SyncOutcome::Disabled),
+        );
+        open.send(()).unwrap();
+        let (stale, generation) = reports.recv().await.expect("the task reports");
+        assert!(
+            matches!(owner.finish().await, Some(AuthorityChange::Disable)),
+            "the lock turns off"
+        );
+        assert!(matches!(owner.chain(), ChainState::None));
+        assert!(owner.accept(stale, generation).is_none());
         std::fs::remove_dir_all(&dir).ok();
     }
 

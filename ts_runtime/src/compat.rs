@@ -27,8 +27,9 @@ use ts_control::{
 /// the map no longer has goes out as an explicit clear: an empty DERP map, an empty DNS
 /// configuration, an empty SSH policy, a filter that removes every named chunk with no grants. So
 /// a new map session cannot leave an old session's state installed. A missing `TKAInfo` sends
-/// nothing; it is not a disablement. The tailnet domain has no `StateUpdate` field: it is read from
-/// the fold ([`ts_control::NetmapView`]), which a new session clears.
+/// nothing here: the runner reads the lock status from the folded map itself, where a session
+/// without one reads as the lock off, as in Go. The tailnet domain has no `StateUpdate` field: it
+/// is read from the fold ([`ts_control::NetmapView`]), which a new session clears.
 #[derive(Default)]
 pub(crate) struct LegacyProjection {
     /// What was published last; `None` before the first map of an epoch, when nothing is known
