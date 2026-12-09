@@ -182,8 +182,6 @@ impl From<ts_runtime::Error> for Error {
                 Error::Internal(InternalErrorKind::NetworkMonitorUnavailable)
             }
             ts_runtime::ErrorKind::ProfileBusy => Error::ProfileBusy,
-            // The state directory or its lock entry cannot be used; the runtime logs why.
-            ts_runtime::ErrorKind::ProfileUnavailable => Error::Internal(InternalErrorKind::Io),
         }
     }
 }

@@ -183,11 +183,6 @@ pub enum ErrorKind {
     /// ([`netmap_cache_dir`](ts_control::Config::netmap_cache_dir)) for the whole start-up wait:
     /// one runtime owns a directory at a time. Retry once the other runtime has stopped.
     ProfileBusy,
-
-    /// The configured profile directory, or its Tailnet-Lock lock entry (`tka-chain.lock`), could
-    /// not be created, vetted (private to this user, no link), opened or locked. The cause is
-    /// logged.
-    ProfileUnavailable,
 }
 
 impl core::fmt::Display for ErrorKind {
@@ -206,12 +201,6 @@ impl core::fmt::Display for ErrorKind {
                 "network monitor requested but the `network-monitor` feature is not enabled"
             ),
             Self::ProfileBusy => write!(f, "the profile directory is held by another runtime"),
-            Self::ProfileUnavailable => {
-                write!(
-                    f,
-                    "the profile directory's tailnet-lock chain cannot be opened"
-                )
-            }
         }
     }
 }

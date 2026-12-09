@@ -253,11 +253,12 @@ impl Runtime {
     /// the chain, the cache replay and the cache writer all use the same directory), then takes
     /// the exclusive lease on its Tailnet-Lock chain (`tka-chain.lock`) and holds it for its
     /// lifetime; [`graceful_shutdown`](Self::graceful_shutdown) reports success only once the
-    /// lease is released. A runtime that cannot take it starts nothing:
-    /// [`ErrorKind::ProfileBusy`] when another runtime, or a chain write it admitted before it
-    /// stopped, still holds the directory after a short wait (retry once it has released it),
-    /// [`ErrorKind::ProfileUnavailable`] when the directory or its lock entry cannot be created,
-    /// vetted (private to this user, not a link), opened or locked. The guarantee assumes that
+    /// lease is released. A runtime that another runtime, or a chain write it admitted before it
+    /// stopped, still holds the directory from after a short wait starts nothing and returns
+    /// [`ErrorKind::ProfileBusy`] (retry once it has released it). A directory or lock entry that
+    /// cannot be created, vetted (private to this user, not a link), opened or locked is logged,
+    /// and the runtime starts without a netmap cache and keeps the Tailnet-Lock chain in memory
+    /// only, as it does with no directory configured. The guarantee assumes that
     /// the directory, the links among its ancestors and the lock entry stay the same from the start
     /// of this call to the lease's final release, and covers cooperating runtimes on supported
     /// local filesystems.
@@ -277,17 +278,31 @@ impl Runtime {
             }
         };
         let mut config = config;
-        freeze_profile_dir(&mut config)
-            .map_err(|e| lease_error(ErrorKind::ProfileUnavailable, &e))?;
-        let tka_store = tka_chain::TkaChainStore::open(config.netmap_cache_dir.as_deref())
-            .await
-            .map_err(|e| {
-                let kind = match e {
-                    tka_chain::LeaseError::Busy(_) => ErrorKind::ProfileBusy,
-                    tka_chain::LeaseError::Unavailable { .. } => ErrorKind::ProfileUnavailable,
-                };
-                lease_error(kind, &e)
-            })?;
+        let opened = match freeze_profile_dir(&mut config) {
+            Ok(()) => tka_chain::TkaChainStore::open(config.netmap_cache_dir.as_deref()).await,
+            Err(source) => Err(tka_chain::LeaseError::Unavailable {
+                path: config.netmap_cache_dir.clone().unwrap_or_default(),
+                source,
+            }),
+        };
+        let tka_store = match opened {
+            Ok(store) => store,
+            Err(e @ tka_chain::LeaseError::Busy(_)) => {
+                return Err(lease_error(ErrorKind::ProfileBusy, &e));
+            }
+            // Before the chain store, a directory the cache could not use was refused and the node
+            // ran without a cache. It still does: a node must not stop starting because a state
+            // directory was copied with the wrong mode or lives on a filesystem without locks.
+            Err(e @ tka_chain::LeaseError::Unavailable { .. }) => {
+                tracing::warn!(
+                    error = %e,
+                    "the profile directory cannot be used; running without a netmap cache, \
+                     with the tailnet-lock chain in memory only"
+                );
+                config.netmap_cache_dir = None;
+                tka_chain::TkaChainStore::memory()
+            }
+        };
         let profile_lease = tka_store.lease();
         let lease_released = profile_lease.as_ref().map(|lease| lease.released());
         let store_owner = tka_store.owner();
@@ -1928,7 +1943,7 @@ mod tests {
 
     /// Design F2a-3: a start whose profile directory another runtime holds fails with
     /// [`ErrorKind::ProfileBusy`] before any actor starts, so it replays nothing and never dials
-    /// control; and a directory that cannot be used is a start-up error too.
+    /// control.
     #[tokio::test]
     async fn a_profile_directory_it_cannot_own_stops_the_start_before_control() {
         let parent =
@@ -1951,8 +1966,6 @@ mod tests {
         };
 
         let busy = start(dir.clone()).await;
-        std::fs::write(parent.join("file"), b"").unwrap();
-        let unusable = start(parent.join("file")).await;
         let dialled = tokio::time::timeout(Duration::from_millis(200), control.accept())
             .await
             .is_ok();
@@ -1962,11 +1975,53 @@ mod tests {
             matches!(&busy, Err(e) if e.kind == ErrorKind::ProfileBusy),
             "a held directory is busy"
         );
-        assert!(
-            matches!(&unusable, Err(e) if e.kind == ErrorKind::ProfileUnavailable),
-            "a file is no profile directory"
-        );
         assert!(!dialled, "control was never dialled");
+    }
+
+    /// A profile directory the runtime cannot use (here a file, or a directory other users can
+    /// read) does not stop the start, as an unusable cache directory did not before the chain
+    /// store: the runtime runs without a netmap cache, with the chain in memory, and writes
+    /// nothing there.
+    #[tokio::test]
+    async fn an_unusable_profile_directory_runs_without_a_cache() {
+        let parent =
+            std::env::temp_dir().join(format!("ts-rs-runtime-unusable-{}", std::process::id()));
+        std::fs::remove_dir_all(&parent).ok();
+        std::fs::create_dir_all(&parent).unwrap();
+        let file = parent.join("file");
+        std::fs::write(&file, b"").unwrap();
+        let mut unusable = vec![file];
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let shared = parent.join("shared");
+            std::fs::create_dir(&shared).unwrap();
+            std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
+            unusable.push(shared);
+        }
+        let refused = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        for dir in unusable {
+            let runtime = runtime_at(refused, &dir).await;
+            assert!(runtime.profile_lease.is_none(), "no lease on {dir:?}");
+            assert!(
+                runtime
+                    .graceful_shutdown(Some(Duration::from_secs(10)))
+                    .await,
+                "the runtime shuts down"
+            );
+            if dir.is_dir() {
+                assert_eq!(
+                    std::fs::read_dir(&dir).unwrap().count(),
+                    0,
+                    "nothing is written in {dir:?}"
+                );
+            }
+        }
+        std::fs::remove_dir_all(&parent).ok();
     }
 
     /// Review 93 R1-B4: the configuration the runtime hands to its control runner (the chain
