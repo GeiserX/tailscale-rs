@@ -909,6 +909,11 @@ fn build_dns_response(dst: SocketAddrV4, dns_response: &[u8]) -> Option<Vec<u8>>
 /// [`spawn_dns_tcp_service`] serves the full answer. Setting `TC` on the full response would leave
 /// it as large as before. `None` only when not even the short response can be built, which a
 /// DNS message never causes.
+///
+/// The TCP retry works only for a query of at most 4,096 bytes: the TCP service closes the
+/// connection on a longer one, as Go's `maxReqSizeTCP` does, while UDP takes queries up to a full
+/// packet in both. A query that large is a question padded with EDNS options, not one a stub
+/// resolver sends.
 fn dns_reply_packet(dst: SocketAddrV4, dns_response: &[u8]) -> Option<Vec<u8>> {
     build_dns_response(dst, dns_response).or_else(|| {
         tracing::debug!(
