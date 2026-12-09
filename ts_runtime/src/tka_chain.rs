@@ -1568,6 +1568,13 @@ mod tests {
             matches!(owner.on_lock(Some(&lock_on(&h2))), (None, None)),
             "nothing is held any more"
         );
+        assert!(
+            matches!(
+                owner.on_lock(Some(&LOCK_OFF)),
+                (None, Some(SyncKind::Disable))
+            ),
+            "the new chain turns off only with its own disablement secret"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1622,6 +1629,105 @@ mod tests {
         ));
         assert_eq!(owner.after_task(), Some(SyncKind::Disable));
         assert_eq!(owner.after_task(), None, "asked once");
+    }
+
+    /// A held disablement also ends when a logout stops the new head's sync after it stored the
+    /// chain: `finish` enforces that chain, and control reporting the lock off then asks for the
+    /// new chain's disablement secret instead of clearing the authority at once.
+    #[tokio::test]
+    async fn a_stopped_sync_ends_a_held_disablement() {
+        let mut owner = TkaAuthority::open(TkaChainStore::memory()).await;
+        let (h, h2) = (chain_of(1), chain_of(2));
+        let (open, gate) = oneshot::channel();
+        let mut reports = start(&mut owner, gate, Ok(SyncOutcome::Chain(h.clone())));
+        open.send(()).unwrap();
+        let (result, generation) = reports.recv().await.unwrap();
+        assert!(owner.accept(result, generation).is_some());
+
+        let (open, gate) = oneshot::channel();
+        let mut reports = start_kind(
+            &mut owner,
+            SyncKind::Disable,
+            gate,
+            Ok(SyncOutcome::Disabled),
+        );
+        owner.on_lock(Some(&lock_on(&h2)));
+        open.send(()).unwrap();
+        let (result, generation) = reports.recv().await.unwrap();
+        assert!(owner.accept(result, generation).is_none(), "held");
+        assert_eq!(owner.after_task(), Some(SyncKind::Sync));
+
+        let (open, gate) = oneshot::channel();
+        let mut reports = start(&mut owner, gate, Ok(SyncOutcome::Chain(h2.clone())));
+        open.send(()).unwrap();
+        let (stale, generation) = reports.recv().await.expect("the task reports");
+        let Some(AuthorityChange::Enforce(enforced)) = owner.finish().await else {
+            panic!("the stored chain is enforced");
+        };
+        assert!(enforced.head_matches(&head(&h2)));
+        assert!(owner.accept(stale, generation).is_none());
+        assert!(
+            matches!(
+                owner.on_lock(Some(&LOCK_OFF)),
+                (None, Some(SyncKind::Disable))
+            ),
+            "the new chain turns off only with its own disablement secret"
+        );
+    }
+
+    /// A status kept while a task ran comes from the session a logout ends: `finish` drops it,
+    /// so no task follows for the old session's lock.
+    #[tokio::test]
+    async fn a_stop_drops_the_status_kept_for_the_task_end() {
+        let mut owner = TkaAuthority::open(TkaChainStore::memory()).await;
+        let (h, h2) = (chain_of(1), chain_of(2));
+        let (open, gate) = oneshot::channel();
+        let mut reports = start(&mut owner, gate, Ok(SyncOutcome::Chain(h.clone())));
+        assert!(
+            matches!(owner.on_lock(Some(&lock_on(&h2))), (None, None)),
+            "kept"
+        );
+        open.send(()).unwrap();
+        let (_stale, _) = reports.recv().await.expect("the task reports");
+        assert!(matches!(
+            owner.finish().await,
+            Some(AuthorityChange::Enforce(_))
+        ));
+        assert_eq!(
+            owner.after_task(),
+            None,
+            "the old session's status is dropped"
+        );
+    }
+
+    /// The late report of a task a logout stopped arrives while a newer task runs: the status
+    /// kept for the newer task stays kept until that task ends.
+    #[tokio::test]
+    async fn a_late_report_keeps_the_status_for_the_running_task() {
+        let mut owner = TkaAuthority::open(TkaChainStore::memory()).await;
+        let (h, h2) = (chain_of(1), chain_of(2));
+        let (open, gate) = oneshot::channel();
+        let mut stopped = start(&mut owner, gate, Ok(SyncOutcome::Chain(h.clone())));
+        open.send(()).unwrap();
+        let (late, late_generation) = stopped.recv().await.expect("the task reports");
+        assert!(owner.finish().await.is_some());
+
+        let (open, gate) = oneshot::channel();
+        let mut reports = start(&mut owner, gate, Ok(SyncOutcome::Chain(h.clone())));
+        assert!(
+            matches!(owner.on_lock(Some(&lock_on(&h2))), (None, None)),
+            "kept"
+        );
+        assert!(owner.accept(late, late_generation).is_none(), "dropped");
+        assert_eq!(owner.after_task(), None, "the newer task still runs");
+        open.send(()).unwrap();
+        let (result, generation) = reports.recv().await.unwrap();
+        assert!(owner.accept(result, generation).is_some());
+        assert_eq!(
+            owner.after_task(),
+            Some(SyncKind::Sync),
+            "judged when it ends"
+        );
     }
 
     /// A logout stops a disablement check whose removal had committed: the stored outcome, not
