@@ -148,14 +148,17 @@ impl NetmapCache {
     }
 
     /// Persist `frame`, a self-contained `MapResponse` such as
-    /// `NetmapAggregate::to_frame` emits, as the cached netmap.
-    /// Errors are logged and swallowed. The netmap cache writer calls this once the runtime has
+    /// `NetmapAggregate::to_frame` emits, as the cached netmap, saying whether it was written.
+    /// Errors are logged. The netmap cache writer calls this once the runtime has
     /// installed the netmap and the self node grants the cache; see
     /// [`NetmapCacheWriter`](super::NetmapCacheWriter).
-    pub(crate) async fn store_netmap(&self, frame: &[u8]) {
-        if let Err(e) = self.store(frame).await {
-            tracing::warn!(error = %e, path = %self.path().display(), "writing netmap cache");
-        }
+    pub(crate) async fn store_netmap(&self, frame: &[u8]) -> bool {
+        self.store(frame)
+            .await
+            .inspect_err(|e| {
+                tracing::warn!(error = %e, path = %self.path().display(), "writing netmap cache");
+            })
+            .is_ok()
     }
 
     /// Persist `frame` (the raw decompressed `MapResponse` JSON) as the cached netmap.

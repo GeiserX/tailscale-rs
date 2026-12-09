@@ -66,9 +66,10 @@ use super::{
 pub struct NetmapCacheWriter {
     cache: NetmapCache,
     state: Arc<Mutex<WriterState>>,
-    /// Serialises the cache I/O, and holds the number of the newest operation performed, so an
-    /// older operation that lost the race to the lock is dropped rather than undoing a newer one.
-    io: Arc<tokio::sync::Mutex<u64>>,
+    /// Serialises the cache I/O, and holds the numbers of the newest operation run and of the
+    /// newest one that succeeded, so an older operation that lost the race to the lock is dropped
+    /// rather than undoing a newer one. See [`perform`](Self::perform).
+    io: Arc<tokio::sync::Mutex<Performed>>,
 }
 
 impl core::fmt::Debug for NetmapCacheWriter {
@@ -232,7 +233,7 @@ impl NetmapCacheWriter {
                 maybe_on_disk: true,
                 next_op: 0,
             })),
-            io: Arc::new(tokio::sync::Mutex::new(0)),
+            io: Default::default(),
         }
     }
 
@@ -383,8 +384,9 @@ impl NetmapCacheWriter {
     /// its cold start filters the cached netmap with the persisted authority whatever lock state the
     /// cache recorded.
     ///
-    /// A removal that fails is logged and tried again by the next operation that discards; one
-    /// that a newer write overtakes is not run, as that write already holds no peer. Neither
+    /// A removal that fails is logged and tried again by the next operation that discards. One
+    /// that a newer successful write overtakes is not run, as that write already holds no peer;
+    /// one that a newer write overtook and that write failed still runs. Neither
     /// touches the Tailnet-Lock chain beside the netmap: that is the profile's own store, which
     /// only a newer verified chain replaces (GeiserX #725).
     pub async fn invalidate_peers(&self) {
@@ -466,27 +468,49 @@ impl NetmapCacheWriter {
         let Some(op) = op else {
             return;
         };
-        let mut newest = self.io.lock().await;
+        let mut performed = self.io.lock().await;
         let number = match &op {
             Op::Write(n, _) | Op::Discard(n) => *n,
         };
-        if number <= *newest {
+        // A write older than any operation run would put back what that one replaced. A removal
+        // only removes, so it is dropped only behind a newer operation that succeeded: one behind
+        // a failed write (a peer-free write after a new authority, say) still has an older netmap
+        // to remove.
+        let newest = match op {
+            Op::Write(..) => performed.run,
+            Op::Discard(_) => performed.succeeded,
+        };
+        if number <= newest {
             return;
         }
-        *newest = number;
-        match op {
+        performed.run = performed.run.max(number);
+        let succeeded = match op {
             Op::Write(_, frame) => self.cache.store_netmap(&frame).await,
             Op::Discard(_) => {
-                if self.cache.remove_netmap().await {
+                let removed = self.cache.remove_netmap().await;
+                if removed {
                     // The netmap is gone, unless a write was decided since.
                     let mut st = self.lock();
                     if st.next_op == number {
                         st.maybe_on_disk = false;
                     }
                 }
+                removed
             }
+        };
+        if succeeded {
+            performed.succeeded = performed.succeeded.max(number);
         }
     }
+}
+
+/// The cache I/O done so far, by operation number.
+#[derive(Debug, Default)]
+struct Performed {
+    /// The newest operation run, successful or not.
+    run: u64,
+    /// The newest operation that succeeded.
+    succeeded: u64,
 }
 
 impl WriterState {
@@ -1511,6 +1535,40 @@ mod tests {
             "the cache written before the lock outlived the eviction"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// CodeRabbit on #740: an invalidation that a newer peer-free write overtook still runs when
+    /// that write failed. Before, the failed write had already taken the newer operation number,
+    /// so the removal was dropped and the netmap from before the authority change stayed on disk.
+    #[tokio::test]
+    async fn an_invalidation_behind_a_failed_write_still_runs() {
+        let dir = scratch_dir("invalidation-behind-failed-write");
+        let cache = NetmapCache::new(&dir);
+        let writer = NetmapCacheWriter::new(cache.clone());
+        let netmap = cache_test_netmap(GRANT, None).replacen(
+            '{',
+            r#"{"Peers": [{"ID": 2, "StableID": "unsigned", "User": 1}],"#,
+            1,
+        );
+        let ack = writer
+            .fold(netmap.as_bytes(), epoch())
+            .expect("an acknowledgement");
+        ack.installed_with_peers(BTreeSet::from([2])).await;
+        assert_eq!(cached_peer_ids(&cache).await, ["unsigned"]);
+
+        // The removal is decided, then a newer peer-free write runs first and fails: a directory
+        // stands where it stages its file.
+        let removal = writer.invalidation();
+        let staging = dir.join("netmap.json.tmp");
+        std::fs::create_dir(&staging).unwrap();
+        std::fs::write(staging.join("entry"), b"x").unwrap();
+        ack.installed_peers_changed(BTreeSet::new()).await;
+        assert_eq!(cached_peer_ids(&cache).await, ["unsigned"], "the write failed");
+        writer.perform(removal).await;
+
+        let gone = !cache.path().exists();
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(gone, "the netmap from before the new authority stayed on disk");
     }
 
     /// A removal whose acknowledgement is dropped while it waits for the cache I/O never runs, and
