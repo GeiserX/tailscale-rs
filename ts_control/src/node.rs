@@ -364,7 +364,7 @@ pub struct NodeExtra {
     /// [`Node::tailnet`] are its parts).
     pub name: String,
     /// Go `Node.Sharer`: the user who shared this node, `0` for none. Go's netmap carries the
-    /// sharer's profile ([`crate::NetmapView::user_profiles`]).
+    /// sharer's profile (`NetmapView::user_profiles` with the `async_tokio` feature).
     pub sharer: ts_control_serde::UserId,
     /// Go `Node.Created`.
     pub created: DateTime<Utc>,
@@ -2227,6 +2227,7 @@ pub(crate) mod tests {
             node.cap_map.get("debug"),
             Some(&vec![r#""keep-me""#.to_string()])
         );
+        #[cfg(feature = "async_tokio")]
         assert!(
             crate::ControlKnobs::from_cap_map(&node.cap_map).disable_skip_status_queue,
             "the knob reads the legacy encoding"
