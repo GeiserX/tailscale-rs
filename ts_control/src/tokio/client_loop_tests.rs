@@ -1112,12 +1112,15 @@ async fn an_undecodable_frame_is_a_poll_error() {
     );
 }
 
-/// GeiserX #716: a frame that does not decode, here or as the netmap cache reads it, ends the poll,
-/// and the next poll opens a new map session: it offers no handle and no sequence number. Before,
-/// it offered the old cursor, and control resumed a session the cache's netmap had refused, so
-/// the cache refused that whole poll too. The refused frame is never installed, so the netmap
-/// installed last, and the cache written from it, stay until the new session's netmap writes the
-/// cache again.
+/// GeiserX #716: after a frame that does not decode, the next poll opens a new map session: it
+/// offers no handle and no sequence number. Before, it offered the old cursor, and control resumed
+/// a session the netmap cache had refused a frame of, so the cache refused that whole poll too and
+/// stopped following the netmap.
+///
+/// A frame the client cannot decode ends the poll and is never installed, as Go ends its poll
+/// (`direct.go:1293-1297`): the netmap installed last, and the cache written from it, stay. A frame
+/// the client decodes but the cache's netmap does not is installed, as Go installs it; only the
+/// cache goes, until the new session's netmap writes it again.
 #[tokio::test(start_paused = true)]
 async fn a_refused_frame_drops_the_session_cursor() {
     use crate::tokio::netmap_cache::NetmapCache;
@@ -1136,13 +1139,16 @@ async fn a_refused_frame_drops_the_session_cursor() {
         Some(crate::PeerUpdate::Full(peers)) => peers.into_iter().map(|p| p.id).collect::<Vec<_>>(),
         _ => Vec::new(),
     };
-    for (name, refused) in [
-        ("undecodable", "{not json"),
-        // The client's decoder ignores the lowercase `node` member; the cache reads it as the self
-        // node, as Go's `encoding/json` would, and cannot decode its key.
+    // (name, the refused frame, whether the client installs it)
+    for (name, refused, installed) in [
+        ("undecodable", "{not json", false),
+        // The client's decoder ignores the lowercase `node` member. The cache reads it as the self
+        // node, as Go's `encoding/json` would, and cannot decode its key; Go reads that key as
+        // U+FFFD and applies the frame.
         (
             "undecodable by the cache",
             r#"{"Seq": 2, "PeersRemoved": [2], "node": {"\ud800": null}}"#,
+            true,
         ),
     ] {
         let dir = std::env::temp_dir().join(format!(
@@ -1161,6 +1167,7 @@ async fn a_refused_frame_drops_the_session_cursor() {
             } else {
                 frames(&[FRESH])
             },
+            stream_ends_after: (attempt == 0).then_some(Duration::from_secs(1)),
             ..FakeControl::with_keep_alives()
         });
         let streaming = |json: &serde_json::Value| json["Stream"] == true;
@@ -1169,21 +1176,42 @@ async fn a_refused_frame_drops_the_session_cursor() {
 
         let (opening, _) = client.next_frame().await;
         opening.cache_ack().expect("an ack").installed().await;
-        assert_eq!(cached_peers(&dir).await, [2], "{name}");
 
-        // The refused frame ends the poll; it reaches the consumer as nothing but the poll error.
-        loop {
-            let st = client.next_status().await;
-            assert!(st.map.is_none(), "{name}: the refused frame was delivered");
-            if st.err.is_some() {
-                break;
+        if installed {
+            // The refused frame was folded before the opening's acknowledgement, so nothing was
+            // written for the opening: its netmap was no longer the newest.
+            let (frame, update) = client.next_frame().await;
+            assert!(
+                matches!(
+                    &update.peer_update,
+                    Some(crate::PeerUpdate::Delta { upsert, remove })
+                        if upsert.is_empty() && remove == &[2]
+                ),
+                "{name}: the frame is delivered whole: {:?}",
+                update.peer_update
+            );
+            frame.cache_ack().expect("an ack").installed().await;
+            assert_eq!(
+                cached_peers(&dir).await,
+                Vec::<i64>::new(),
+                "{name}: the cache goes"
+            );
+        } else {
+            assert_eq!(cached_peers(&dir).await, [2], "{name}");
+            // The refused frame ends the poll; it reaches the consumer as nothing but the error.
+            loop {
+                let st = client.next_status().await;
+                assert!(st.map.is_none(), "{name}: the refused frame was delivered");
+                if st.err.is_some() {
+                    break;
+                }
             }
+            assert_eq!(
+                cached_peers(&dir).await,
+                [2],
+                "{name}: the installed netmap stays cached"
+            );
         }
-        assert_eq!(
-            cached_peers(&dir).await,
-            [2],
-            "{name}: the installed netmap stays cached"
-        );
 
         let (next, _) = client.next_request("/machine/map", streaming).await;
         assert!(next["MapSessionHandle"].is_null(), "{name}: {next}");

@@ -494,15 +494,9 @@ async fn next_frame(
     // Fold the frame into the netmap cache's netmap. Nothing is written here: the update
     // carries an acknowledgement, and the cache is written once the runtime has installed
     // the update (Go writes after `setNetMapLocked`, `ipn/ipnlocal/local.go`). The fold
-    // removes the log-upload bearer token before the netmap holds it. A frame the cache's netmap
-    // cannot decode ends the poll before it is installed, as Go stops a poll at a frame it cannot
-    // decode (`direct.go:1293-1297`); the client then opens a new map session, and the runtime
-    // keeps the netmap it installed last.
+    // removes the log-upload bearer token before the netmap holds it.
     if let Some(cache) = cache {
-        match cache.fold_in_poll(&decoded, super::netmap_cache_writer::now()) {
-            Ok(ack) => update.netmap_cache = ack,
-            Err(_refused) => return Err(format()),
-        }
+        update.netmap_cache = cache.fold(&decoded, super::netmap_cache_writer::now());
     }
 
     Ok(Some(update))
