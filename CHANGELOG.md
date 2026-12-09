@@ -44,6 +44,14 @@ Record breaking or significant changes here. All dates are UTC.
 * **exit node:** forwarded TCP flows run without Nagle, the underlay UDP sockets ask for Go's 7 MiB buffers, netstack egress goes out in batches of up to 64 packets, and the netstack tracks 32 receive holes for uploads. Kernel receive batching, splice coalescing, targeted replay and Apple connected UDP sockets are opt-in experiments, off unless their variable is `1`.
 * **runtime:** the peer tracker no longer waits for netmap cache writes (#715). It hands each acknowledgement, with the peers it installed, to an ordered worker in the cache writer, which serializes the netmap outside the writer's state lock and writes it; with 20,000 peers that took about 32 ms per update on the tracker. A burst of queued writes serializes the netmap once. The removals on a withdrawn grant and a missed update are still performed before the tracker moves on, as Go performs them, and `Runtime::graceful_shutdown` waits for the queued writes within its timeout: a shutdown that times out can leave the older cache on disk. A write the worker reaches after a newer frame was folded removes the cache instead, until that frame's acknowledgement writes it. **API note:** `NetmapCacheAck` gains `submit_installed_with_peers` (async; it waits only for those removals), `submit_installed_peers_changed` and `flush`; they need a Tokio runtime. `ts_runtime::peer_tracker::FlushNetmapCache` is new.
 
+## [0.60.3](https://github.com/GeiserX/tailscale-rs/compare/v0.60.2...v0.60.3) (2026-12-09)
+
+
+### Bug Fixes
+
+* **control:** start a fresh map session after a refused frame and keep cache I/O off the tracker ([#743](https://github.com/GeiserX/tailscale-rs/issues/743)) ([6a67644](https://github.com/GeiserX/tailscale-rs/commit/6a676449f765d60b3495d104bcb2261c5d73d4e5)), closes [#715](https://github.com/GeiserX/tailscale-rs/issues/715) [#716](https://github.com/GeiserX/tailscale-rs/issues/716) [#726](https://github.com/GeiserX/tailscale-rs/issues/726)
+* **runtime:** make the Tailscale service IPs behave as in Go in TUN mode ([#742](https://github.com/GeiserX/tailscale-rs/issues/742)) ([bc5a324](https://github.com/GeiserX/tailscale-rs/commit/bc5a3245ffe09e93a71d2172fdfcbe3426e2c396)), closes [#719](https://github.com/GeiserX/tailscale-rs/issues/719) [#720](https://github.com/GeiserX/tailscale-rs/issues/720) [#721](https://github.com/GeiserX/tailscale-rs/issues/721) [#722](https://github.com/GeiserX/tailscale-rs/issues/722)
+
 ## [0.60.2](https://github.com/GeiserX/tailscale-rs/compare/v0.60.1...v0.60.2) (2026-12-09)
 
 
