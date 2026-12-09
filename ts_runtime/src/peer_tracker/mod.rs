@@ -275,6 +275,9 @@ pub struct PeerTracker {
     /// it is routed to the control runner's `self_node` cell), so a node cannot lock itself out of
     /// its own netmap.
     tka_authority: watch::Receiver<Option<Arc<ts_tka::Authority>>>,
+    /// The per-peer signature verdicts of the last whole-set admission, so a map that left a row's
+    /// node key and signature as they were does not verify it again under the same authority.
+    tka_verdicts: TkaVerdictMemo,
     /// Node-key expiry enforcement — Go `ipnlocal.expiryManager` (`ipn/ipnlocal/expiry.go`).
     ///
     /// Holds the local-to-control clock delta (fed from `MapResponse.ControlTime`) and the set of
@@ -501,9 +504,14 @@ impl PeerTracker {
             .iter()
             .map(|node| Self::tka_snapshot_admits(authority, node))
             .collect::<Vec<_>>();
+        Self::keep_after_rotation(nodes, &verdicts)
+    }
 
+    /// Step 2 of [`tka_keep_verdicts`](Self::tka_keep_verdicts): the cross-peer rotation filter
+    /// over the per-peer `verdicts`, one per node in `nodes`.
+    fn keep_after_rotation(nodes: &[&Node], verdicts: &[TkaVerdict]) -> Vec<bool> {
         let mut rotation = RotationTracker::default();
-        for (node, verdict) in nodes.iter().zip(&verdicts) {
+        for (node, verdict) in nodes.iter().zip(verdicts) {
             if verdict.admitted
                 && let Some(details) = &verdict.rotation
             {
@@ -514,7 +522,7 @@ impl PeerTracker {
 
         nodes
             .iter()
-            .zip(&verdicts)
+            .zip(verdicts)
             .map(|(node, v)| {
                 // `contains` takes `&[u8]` (HashSet<Vec<u8>> borrows as a slice) — no alloc.
                 v.admitted && !obsolete.contains(&node.node_key.to_bytes()[..])
@@ -526,9 +534,73 @@ impl PeerTracker {
 /// The outcome of a per-peer Tailnet-Lock check: whether the peer is admitted, plus (for an admitted
 /// peer signed by a rotation chain) the chain's [`RotationDetails`](ts_tka::RotationDetails) so the
 /// `Full` path can run the cross-peer rotation filter from the SAME verify pass (no second verify).
+#[derive(Clone)]
 struct TkaVerdict {
     admitted: bool,
     rotation: Option<ts_tka::RotationDetails>,
+}
+
+/// The per-peer Tailnet-Lock verdicts ([`PeerTracker::tka_snapshot_admits`]) of the last whole-set
+/// admission, by node key, with the signature each was judged on, under the authority they were
+/// judged by. Every map installs the whole folded set, so without it a frame that only flips a
+/// peer online would verify every peer's signature again. A verdict depends only on the authority,
+/// the node key and the signature, so one whose three are unchanged is reused; the cross-peer
+/// rotation filter still runs over the whole set each time. Holds the last set's entries only.
+#[derive(Default)]
+struct TkaVerdictMemo {
+    authority: Option<Arc<ts_tka::Authority>>,
+    verdicts: HashMap<[u8; 32], (Vec<u8>, TkaVerdict)>,
+    /// How many verdicts were computed rather than reused.
+    #[cfg(test)]
+    computed: usize,
+}
+
+impl TkaVerdictMemo {
+    /// The verdict of each of `nodes` under `authority`, reused where the memo holds one for the
+    /// same node key and signature under the same authority.
+    fn verdicts(
+        &mut self,
+        authority: Option<&Arc<ts_tka::Authority>>,
+        nodes: &[&Node],
+    ) -> Vec<TkaVerdict> {
+        let Some(authority) = authority else {
+            self.authority = None;
+            self.verdicts.clear();
+            return nodes.iter().map(|_| TkaVerdict::admit()).collect();
+        };
+        if !self
+            .authority
+            .as_ref()
+            .is_some_and(|held| Arc::ptr_eq(held, authority))
+        {
+            self.authority = Some(authority.clone());
+            self.verdicts.clear();
+        }
+        let mut held = core::mem::take(&mut self.verdicts);
+        let verdicts = nodes
+            .iter()
+            .map(|node| {
+                let key = node.node_key.to_bytes();
+                let entry = match held.remove(&key) {
+                    Some(entry) if entry.0 == node.key_signature => entry,
+                    _ => {
+                        #[cfg(test)]
+                        {
+                            self.computed += 1;
+                        }
+                        (
+                            node.key_signature.clone(),
+                            PeerTracker::tka_snapshot_admits(Some(authority), node),
+                        )
+                    }
+                };
+                let verdict = entry.1.clone();
+                self.verdicts.insert(key, entry);
+                verdict
+            })
+            .collect();
+        verdicts
+    }
 }
 
 impl TkaVerdict {
@@ -712,6 +784,7 @@ impl kameo::Actor for PeerTracker {
             // The cell starts `None` (no lock synced ⇒ enforcement inactive, admit all, matching
             // Go's `b.tka == nil`); the control runner flips it to `Some` on the first sync.
             tka_authority,
+            tka_verdicts: TkaVerdictMemo::default(),
             expiry: ExpiryManager::new(),
             control_time,
             self_node: None,
@@ -1810,7 +1883,8 @@ impl PeerTracker {
                     .collect();
                 let new_nodes = &projected;
                 let node_refs = new_nodes.iter().map(AsRef::as_ref).collect::<Vec<&Node>>();
-                let keep = Self::tka_keep_verdicts(authority.as_deref(), &node_refs);
+                let verdicts = self.tka_verdicts.verdicts(authority.as_ref(), &node_refs);
+                let keep = Self::keep_after_rotation(&node_refs, &verdicts);
 
                 // `retained_ids` is the set of stable_ids that survive (drives `retain` to evict the
                 // rest). It must agree with what the upsert loop below will leave in the db. Control
@@ -2406,6 +2480,7 @@ impl PeerTracker {
             user_profiles: HashMap::new(),
             endpoint_disco: HashMap::new(),
             tka_authority: tka_rx,
+            tka_verdicts: TkaVerdictMemo::default(),
             expiry: ExpiryManager::new(),
             control_time: watch::channel(None).1,
             self_node: None,
@@ -2815,6 +2890,62 @@ pub(crate) mod tka_tests {
         assert!(tracker.peer_db.get(&good.node_key).is_some());
         assert!(tracker.peer_db.get(&unsigned.node_key).is_none());
         assert!(tracker.peer_db.get(&bad.node_key).is_none());
+    }
+
+    /// Every map installs the whole folded set, so a continuing map that leaves every node key and
+    /// signature as it was reuses their verdicts: on main a patch-only frame verified only the rows
+    /// it changed, and verifying every peer on every frame costs about half a second per frame at
+    /// 20,000 peers. A new row is verified, and a new authority verifies every row again.
+    #[tokio::test]
+    async fn a_continuing_map_reuses_unchanged_verdicts() {
+        let (authority, sig) = authority_and_valid_sig();
+        let (mut tracker, tka_tx) = PeerTracker::for_test(test_env(), Some(authority));
+        let good = peer_node("good", NODE_KEY_BYTES, sig);
+        let unsigned = Node {
+            id: 2,
+            ..peer_node("unsigned", [8u8; 32], vec![])
+        };
+        let all = |nodes: &[&Node]| -> ts_control::PeerMap {
+            Arc::new(
+                nodes
+                    .iter()
+                    .map(|node| (node.id, Arc::new((*node).clone())))
+                    .collect(),
+            )
+        };
+        let rebuild = |nodes: &[&Node]| ts_control::PeerUpdate::Rebuild {
+            upsert: Vec::new(),
+            remove: Vec::new(),
+            all: all(nodes),
+        };
+
+        tracker.apply_peer_update(&rebuild(&[&good, &unsigned]), local_now());
+        assert_eq!(tracker.tka_verdicts.computed, 2, "each row verified once");
+        assert_eq!(tracker.peer_db.peers().len(), 1, "the unsigned row is kept out");
+
+        let moved = Node {
+            online: Some(true),
+            ..good.clone()
+        };
+        tracker.apply_peer_update(&rebuild(&[&moved, &unsigned]), local_now());
+        assert_eq!(
+            tracker.tka_verdicts.computed, 2,
+            "same keys and signatures: nothing verified again"
+        );
+        assert_eq!(tracker.peer_db.peers().len(), 1, "and the verdicts hold");
+
+        let newcomer = Node {
+            id: 3,
+            ..peer_node("newcomer", [7u8; 32], vec![1, 2, 3])
+        };
+        tracker.apply_peer_update(&rebuild(&[&moved, &unsigned, &newcomer]), local_now());
+        assert_eq!(tracker.tka_verdicts.computed, 3, "only the new row is verified");
+        assert_eq!(tracker.peer_db.peers().len(), 1, "a bad signature is still refused");
+
+        let (authority, _) = authority_and_valid_sig();
+        tka_tx.send_replace(Some(Arc::new(authority)));
+        tracker.apply_peer_update(&rebuild(&[&moved, &unsigned, &newcomer]), local_now());
+        assert_eq!(tracker.tka_verdicts.computed, 6, "a new authority judges every row");
     }
 
     /// End-to-end through the REAL enforcement-authority transport (the `watch` cell the control
