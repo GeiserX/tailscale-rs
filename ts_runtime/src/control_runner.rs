@@ -1798,9 +1798,10 @@ pub(crate) async fn take_lock_status(
 }
 
 /// Adopt an authority task's result ([`TkaAuthority::accept`]): publish the change it returns,
-/// then `start` the task that the lock status of a map that arrived while it ran needs
-/// ([`TkaAuthority::after_task`]). Returns the authority it newly enforces, if any. This is all of
-/// [`ControlRunner::apply_tka_synced`] but the actor and the self check, so a test can drive it.
+/// then publish the change and `start` the task that the lock status of a map that arrived while
+/// it ran needs ([`TkaAuthority::after_task`]). Returns the authority it newly enforces, if any.
+/// This is all of [`ControlRunner::apply_tka_synced`] but the actor and the self check, so a test
+/// can drive it.
 pub(crate) async fn take_task_result(
     authority: &mut TkaAuthority,
     cache: Option<&ts_control::NetmapCacheWriter>,
@@ -1817,7 +1818,11 @@ pub(crate) async fn take_task_result(
     if let Some(change) = change {
         publish_authority_change(cache, cell, change).await;
     }
-    if let Some(kind) = authority.after_task() {
+    let (change, kind) = authority.after_task();
+    if let Some(change) = change {
+        publish_authority_change(cache, cell, change).await;
+    }
+    if let Some(kind) = kind {
         start(authority, kind);
     }
     enforced
