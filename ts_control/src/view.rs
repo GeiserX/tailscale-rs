@@ -118,13 +118,30 @@ impl NetmapView {
 
     /// The Tailnet-Lock head control reported (Go `NetworkMap.TKAHead`, base32 as Go prints it):
     /// empty for none, and for a head that is not a well-formed `AUMHash`, which Go does not take.
-    pub fn tka_head(&self) -> &str {
-        self.map
+    ///
+    /// Go parses the head and prints the parsed hash (`tka/aum.go:24-40`). The last of the 52
+    /// characters carries one bit of the hash and four bits the decoder ignores, so two spellings
+    /// can name one hash; this returns the one Go prints, with those four bits clear.
+    pub fn tka_head(&self) -> String {
+        const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+        let Some(head) = self
+            .map
             .tka
             .as_ref()
             .map(|tka| tka.head.as_str())
             .filter(|head| is_aum_hash(head))
-            .unwrap_or_default()
+        else {
+            return String::new();
+        };
+        let (data, last) = head.split_at(head.len() - 1);
+        let value = ALPHABET
+            .iter()
+            .position(|&c| c == last.as_bytes()[0])
+            .unwrap_or_default();
+        let mut canonical = String::with_capacity(head.len());
+        canonical.push_str(data);
+        canonical.push(char::from(ALPHABET[value & 0b1_0000]));
+        canonical
     }
 
     /// Control's last `TKAInfo` as it sent it, unvalidated; `None` before it sent one.
@@ -327,6 +344,17 @@ mod tests {
         let well_formed = view(&format!(r#"{{"Head": "{head}"}}"#));
         assert!(well_formed.tka_enabled());
         assert_eq!(well_formed.tka_head(), head);
+        // CodeRabbit on #740: Go decodes `A…AB` and `A…AA` to one hash and prints the second, and
+        // `A…AR` and `A…AQ` likewise.
+        for (sent, printed) in [("B", "A"), ("R", "Q"), ("7", "Q")] {
+            let view = view(&format!(r#"{{"Head": "{}{sent}"}}"#, "A".repeat(51)));
+            assert_eq!(view.tka_head(), "A".repeat(51) + printed, "{sent}");
+            assert_eq!(
+                view.tka_info().map(|tka| tka.head.as_str()),
+                Some((("A".repeat(51)) + sent).as_str()),
+                "control's spelling stays readable"
+            );
+        }
 
         for malformed in [
             "h",
