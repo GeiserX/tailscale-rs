@@ -144,6 +144,15 @@ enum Op {
     Discard(u64),
 }
 
+impl Op {
+    /// The number this operation was decided with.
+    fn number(&self) -> u64 {
+        match self {
+            Op::Write(n) | Op::Discard(n) => *n,
+        }
+    }
+}
+
 /// A frame the map poll folded into the cache's netmap, to be acknowledged once the runtime has
 /// installed it ([`installed_with_peers`](Self::installed_with_peers)).
 ///
@@ -297,12 +306,15 @@ impl NetmapCacheWriter {
                         },
                     };
                     match job {
-                        // A write serializes the netmap held when it is performed, so with another
+                        // A write serializes the netmap held when it is performed, so with a newer
                         // operation queued behind it, it is redundant: that one writes the same
                         // netmap or a newer one, or removes the cache. Skipping it spares a burst of
-                        // updates one serialization each.
+                        // updates one serialization each. Concurrent submitters can queue an older
+                        // operation behind it; the write goes first, and the older one is dropped.
                         Job::Perform(Op::Write(n)) => match rx.try_recv() {
-                            Ok(later @ Job::Perform(_)) => next = Some(later),
+                            Ok(Job::Perform(later)) if later.number() > n => {
+                                next = Some(Job::Perform(later));
+                            }
                             later => {
                                 worker.perform(Some(Op::Write(n))).await;
                                 next = later.ok();
@@ -559,9 +571,7 @@ impl NetmapCacheWriter {
             return;
         };
         let mut newest = self.io.lock().await;
-        let number = match &op {
-            Op::Write(n) | Op::Discard(n) => *n,
-        };
+        let number = op.number();
         if number <= *newest {
             return;
         }
@@ -2114,6 +2124,31 @@ mod tests {
             _ => Vec::new(),
         };
         assert_eq!(cached, [2, 3], "the newest installed netmap is written");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// GeiserX #743, review: two concurrent submitters can queue their operations out of order: a
+    /// newer write, then an older removal decided before it. The worker performs the write, and the
+    /// older removal is dropped by its number, so the installed netmap stays cached.
+    #[tokio::test]
+    async fn an_older_operation_queued_behind_a_write_does_not_skip_it() {
+        let dir = scratch_dir("worker-out-of-order");
+        let cache = NetmapCache::new(&dir);
+        let writer = NetmapCacheWriter::new(cache.clone());
+        install(&writer, &cache_test_netmap(GRANT, None)).await;
+        assert!(cache.path().exists());
+
+        let held = writer.hold_io().await;
+        let older_discard = writer.lock().clear();
+        let newer_write = writer.lock().write();
+        writer.submit(newer_write);
+        writer.submit(older_discard);
+        drop(held);
+        writer.flush().await;
+        assert!(
+            cache.path().exists(),
+            "an older removal queued behind a newer write skipped the write and removed the cache"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
