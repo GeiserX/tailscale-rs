@@ -618,7 +618,13 @@ impl Peer {
             self.config.hybrid,
             Instant::now(),
         ) else {
-            tracing::error!("handshake failed to complete");
+            // Remote input that does not complete our handshake: a forged or stale response, or
+            // one of the other kind. wireguard-go drops it with a verbose-only log line
+            // (`device/receive.go`, "Received invalid response message").
+            tracing::debug!(
+                peer_id = ?self.id,
+                "dropping a handshake response that does not complete the handshake"
+            );
             return;
         };
 
@@ -771,7 +777,8 @@ impl Peer {
             // its initiation on every retransmit (the local TAI64N clock is strictly increasing), so
             // a legitimate retransmit always carries a strictly-greater timestamp and is accepted;
             // only a byte-replayed initiation collides at `==` and is now correctly rejected.
-            tracing::warn!("handshake replay detected, bailing out");
+            // Remote input: wireguard-go logs it verbose-only (`ConsumeMessageInitiation`).
+            tracing::debug!(peer_id = ?self.id, "dropping a replayed handshake initiation");
             return;
         }
         self.last_seen_timestamp = Some(handshake.timestamp);
@@ -1228,8 +1235,10 @@ impl Endpoint {
         for (session_id, packets) in packets {
             let session_id = session_id.into();
 
+            // An unknown receiver id is remote input: wireguard-go drops the packet without a log
+            // line (`device/receive.go`, the `indexTable.Lookup` miss).
             let Some(peer_id) = self.state.ids.get_by_session_id(&session_id) else {
-                tracing::warn!(?session_id, "session not found");
+                tracing::trace!(?session_id, "dropping packets for an unknown session");
                 continue;
             };
             let Some(peer) = self.peers.get_mut(peer_id) else {
@@ -1249,8 +1258,12 @@ impl Endpoint {
         packet: PacketMut,
         out: &mut RecvResult,
     ) {
+        // Everything below until the peer lookup rejects remote input, so it logs at debug at
+        // most, as wireguard-go's verbose log does (`device/receive.go`): a datagram here that
+        // is not a well-formed initiation (an unknown type, a wrong size, or another message with
+        // receiver id 0), an initiation that does not decrypt, or one from a key we do not know.
         let Ok(Message::HandshakeInitiation(init)) = Message::try_from(packet.as_ref()) else {
-            tracing::error!("message parsing failed");
+            tracing::debug!("dropping a datagram that is not a valid handshake initiation");
             return;
         };
 
@@ -1290,12 +1303,15 @@ impl Endpoint {
         let Some(handshake) =
             ReceivedHandshake::new(init, &self.state.my_key, &self.state.my_cookie)
         else {
-            tracing::error!("parsing received handshake failed");
+            tracing::debug!("dropping a handshake initiation that does not decrypt");
             return;
         };
 
         let Some(peer_id) = self.state.ids.get_by_nodekey(&handshake.peer_static()) else {
-            tracing::error!(peer_key = %handshake.peer_static(), "no peer id stored for peer's key");
+            tracing::debug!(
+                peer_key = %handshake.peer_static(),
+                "dropping a handshake initiation from an unknown key"
+            );
             return;
         };
         let Some(peer) = self.peers.get_mut(&peer_id) else {
@@ -4474,5 +4490,182 @@ mod tests {
             b.recv(more).to_local.remove(&b_peer),
             Some(vec![pad16(b"after")])
         );
+    }
+
+    /// A classic initiation from `from` with a mac1 valid for `to`: the wire packet alone, without
+    /// the initiator state `build_initiation` keeps.
+    fn signed_initiation(
+        from: &NodeKeyPair,
+        to: &NodeKeyPair,
+        session_id: SessionId,
+        timestamp: TAI64N,
+    ) -> PacketMut {
+        let (_, mut pkt) = initiate_handshake(
+            from.private.clone(),
+            to.public,
+            session_id,
+            timestamp,
+            false,
+        );
+        MACSender::new(&to.public).write_macs(pkt.as_mut());
+        pkt
+    }
+
+    /// Issue #717: what a remote sends is no reason for a warning or an error. wireguard-go drops
+    /// each of these without a log line or with a verbose-only one (`device/receive.go`,
+    /// `ConsumeMessageInitiation`, `ConsumeMessageResponse`), so here each is dropped at debug
+    /// level or below, and the tunnel state it reaches is unchanged: no output, no receive id
+    /// allocated or freed, no replay state or handshake consumed, and the real traffic that
+    /// follows still completes the handshake and is delivered.
+    #[test]
+    fn rejected_remote_datagrams_stay_below_warn_and_leave_state_unchanged() {
+        let (a_static, b_static, c_static) =
+            (NodeKeyPair::new(), NodeKeyPair::new(), NodeKeyPair::new());
+        let (a_peer, b_peer) = (PeerId(1), PeerId(2));
+        let (mut a, mut b) = peered_endpoints(&a_static, &b_static, a_peer, b_peer);
+
+        let trace = CaptureTrace::default();
+        // See `sub_min_message_size_datagrams_are_dropped_silently` for why a second, inert
+        // dispatcher stays registered and the interest cache is rebuilt.
+        let _inert = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        tracing::subscriber::with_default(trace.clone(), || {
+            tracing::callsite::rebuild_interest_cache();
+            let assert_quiet = |what: &str| {
+                let lines = trace.take();
+                assert!(
+                    !lines
+                        .iter()
+                        .any(|l| l.starts_with("WARN") || l.starts_with("ERROR")),
+                    "{what} was logged as a warning or error: {lines:?}"
+                );
+            };
+            let assert_no_output = |out: &RecvResult, what: &str| {
+                assert!(
+                    out.to_local.is_empty()
+                        && out.to_peers.is_empty()
+                        && out.sessions_established.is_empty(),
+                    "{what} produced output"
+                );
+            };
+
+            // A's initiation, and B's response, which A has not seen yet.
+            let init = first_initiation(&mut a, a_peer);
+            let resp = to(&mut b.recv(init.clone()).to_peers, b_peer);
+            assert_eq!(resp.len(), 1);
+            trace.take();
+
+            // A forged response to A's in-flight initiation: right receiver id and a valid mac1,
+            // but a broken AEAD tag (classic response: the tag starts at byte 44).
+            let mut forged_resp = resp[0].as_ref().to_vec();
+            forged_resp[44] ^= 1;
+            MACSender::new(&a_static.public).write_macs(&mut forged_resp);
+            let a_ids = a.session_id_count();
+            let out = a.recv([PacketMut::from(forged_resp.as_slice())]);
+            assert_no_output(&out, "a forged handshake response");
+            assert_quiet("a forged handshake response");
+            assert_eq!(a.session_id_count(), a_ids);
+            assert!(
+                a.peers[&a_peer].handshake.is_active(),
+                "a forged response must not consume the initiation in flight"
+            );
+
+            // The real response still completes the handshake, and the data confirms it at B.
+            let mut out = a.recv(resp.clone());
+            assert_eq!(out.sessions_established, [a_peer]);
+            let data = to(&mut out.to_peers, a_peer);
+            assert_eq!(
+                b.recv(data).to_local.remove(&b_peer),
+                Some(vec![pad16(b"hello")])
+            );
+            trace.take();
+
+            let b_ids = b.session_id_count();
+            let b_timestamp = b.peers[&b_peer].last_seen_timestamp;
+
+            // A replayed initiation.
+            let out = b.recv(init.clone());
+            assert_no_output(&out, "a replayed initiation");
+            assert_quiet("a replayed initiation");
+
+            // An initiation with a valid mac1 whose sealed static key does not open (the sealed
+            // static starts at byte 40).
+            let (earlier, _) = ordered_timestamps();
+            let undecryptable =
+                signed_initiation(&a_static, &b_static, SessionId::from(0x5151), earlier);
+            let mut undecryptable = undecryptable.as_ref().to_vec();
+            undecryptable[40] ^= 1;
+            MACSender::new(&b_static.public).write_macs(&mut undecryptable);
+            let out = b.recv([PacketMut::from(undecryptable.as_slice())]);
+            assert_no_output(&out, "an initiation that does not decrypt");
+            assert_quiet("an initiation that does not decrypt");
+
+            // A valid initiation from a key B does not know.
+            let stranger =
+                signed_initiation(&c_static, &b_static, SessionId::from(0x5252), earlier);
+            let out = b.recv([stranger]);
+            assert_no_output(&out, "an initiation from an unknown key");
+            assert_quiet("an initiation from an unknown key");
+
+            // Datagrams that land in the receiver-id-0 bucket without being an initiation: a
+            // response and a transport header addressed to id 0, and a message of unknown type.
+            let mut resp_to_zero = resp[0].as_ref().to_vec();
+            resp_to_zero[8..12].fill(0);
+            let mut transport_to_zero = vec![0u8; 32];
+            transport_to_zero[0] = 4;
+            let mut unknown_type = vec![0u8; 148];
+            unknown_type[0] = 9;
+            for (what, junk) in [
+                ("a response to receiver id 0", resp_to_zero),
+                ("a transport packet to receiver id 0", transport_to_zero),
+                ("a message of unknown type", unknown_type),
+            ] {
+                let out = b.recv([PacketMut::from(junk.as_slice())]);
+                assert_no_output(&out, what);
+                assert_quiet(what);
+            }
+
+            // A real transport packet from A, sent to an id B never allocated, and with its tag
+            // broken. The forged copy carries the real packet's counter.
+            let real = send_test_data(&mut a, a_peer, b"0123456789abcdef");
+            assert_eq!(real.len(), 1);
+            let real = real[0].as_ref().to_vec();
+            let mut unknown_id = real.clone();
+            let mut id = u32::from_le_bytes(real[4..8].try_into().unwrap());
+            while b
+                .state
+                .ids
+                .get_by_session_id(&SessionId::from(id))
+                .is_some()
+                || id == 0
+            {
+                id = id.wrapping_add(1);
+            }
+            unknown_id[4..8].copy_from_slice(&id.to_le_bytes());
+            let mut forged = real.clone();
+            *forged.last_mut().unwrap() ^= 1;
+            for (what, junk) in [
+                ("a transport packet for an unknown session", unknown_id),
+                ("a transport packet that does not decrypt", forged),
+            ] {
+                let out = b.recv([PacketMut::from(junk.as_slice())]);
+                assert_no_output(&out, what);
+                assert_quiet(what);
+            }
+
+            assert_eq!(b.session_id_count(), b_ids, "a rejection changed B's ids");
+            assert!(
+                b.peers[&b_peer].last_seen_timestamp == b_timestamp,
+                "a rejection changed B's replay state"
+            );
+            // The forged copy did not advance B's replay window: the real packet with the same
+            // counter is still delivered.
+            assert_eq!(
+                b.recv([PacketMut::from(real.as_slice())])
+                    .to_local
+                    .remove(&b_peer),
+                Some(vec![pad16(b"0123456789abcdef")])
+            );
+            trace.take();
+        });
     }
 }
