@@ -54,7 +54,7 @@ use crate::{
     env::Env,
     magic_dns::{
         ClientTransport, Decision, DnsView, RecursivePlan, TcpRetry,
-        check_response_size_and_set_tc, decide, forward_plan, forward_query,
+        check_response_size_and_set_tc, decide, forward_plan, forward_query, truncated_response,
     },
     peer_tracker::PeerState,
 };
@@ -818,7 +818,11 @@ fn build_tcp_reset(dst_ip: Ipv4Addr, tcp: &etherparse::TcpSlice<'_>) -> Option<V
 /// original query's source `dst` (the host stub resolver), recomputing IPv4 + UDP checksums.
 /// Pure: the src/dst are swapped relative to the query (we answer FROM the service IP TO the
 /// querier). The returned bytes are an IP packet ready to write into the TUN.
-fn build_dns_response(dst: SocketAddrV4, dns_response: &[u8]) -> Vec<u8> {
+///
+/// `None` when `dns_response` does not fit: an IPv4 packet with a 20-byte header has room for at
+/// most 65,507 bytes of UDP payload, and a DNS message can be up to 65,535 bytes long (a DoH body,
+/// or an answer fetched over TCP). [`dns_reply_packet`] turns that case into a truncated reply.
+fn build_dns_response(dst: SocketAddrV4, dns_response: &[u8]) -> Option<Vec<u8>> {
     let builder = etherparse::PacketBuilder::ipv4(
         MAGIC_DNS_IP.octets(),
         dst.ip().octets(),
@@ -827,12 +831,28 @@ fn build_dns_response(dst: SocketAddrV4, dns_response: &[u8]) -> Vec<u8> {
     .udp(MAGIC_DNS_PORT, dst.port());
 
     let mut out = Vec::with_capacity(builder.size(dns_response.len()));
-    // Writing into a `Vec<u8>` is infallible; `PacketBuilder::write` only errors on I/O write
-    // failures, which a `Vec` never produces.
-    builder
-        .write(&mut out, dns_response)
-        .expect("writing an IPv4+UDP packet into a Vec is infallible");
-    out
+    // Writing into a `Vec<u8>` cannot fail on I/O, so the only error left is a payload too large
+    // for the IPv4 and UDP length fields.
+    builder.write(&mut out, dns_response).ok()?;
+    Some(out)
+}
+
+/// The packet answering a UDP query to `100.100.100.100:53` from `dst` with `dns_response`.
+///
+/// A response that fits goes out as it is. One too large for an IPv4 UDP packet is replaced by a
+/// short response with the `TC` bit set ([`truncated_response`]): the header and question of
+/// `dns_response` and no records, so the stub resolver retries over TCP, where
+/// [`spawn_dns_tcp_service`] serves the full answer. Setting `TC` on the full response would leave
+/// it as large as before. `None` only when not even the short response can be built, which a
+/// DNS message never causes.
+fn dns_reply_packet(dst: SocketAddrV4, dns_response: &[u8]) -> Option<Vec<u8>> {
+    build_dns_response(dst, dns_response).or_else(|| {
+        tracing::debug!(
+            len = dns_response.len(),
+            "magic dns reply does not fit an ipv4 udp packet; sending a truncated reply"
+        );
+        build_dns_response(dst, &truncated_response(dns_response))
+    })
 }
 
 /// Build a fresh [`DnsView`] from the latest control `StateUpdate` and (optional) peer database,
@@ -1047,12 +1067,9 @@ fn plan_intercept(view: &DnsView, pkt: &[u8]) -> Intercept {
 /// IPv4+UDP packet goes straight back to the querier via `device` — no host loopback socket and no
 /// overlay egress for the DNS itself (anti-leak).
 async fn send_dns_reply(device: &Arc<AsyncTunTransport>, src: SocketAddrV4, response: &[u8]) {
-    send_local_reply(
-        device,
-        build_dns_response(src, response),
-        "magic dns tun reply",
-    )
-    .await;
+    if let Some(pkt) = dns_reply_packet(src, response) {
+        send_local_reply(device, pkt, "magic dns tun reply").await;
+    }
 }
 
 /// Write one locally-synthesized IP packet — a MagicDNS reply, or the RST answering an unserved
@@ -1238,12 +1255,9 @@ async fn run_forward(
                 .await
         }
     };
-    send_local_reply(
-        &device,
-        build_dns_response(src, &response),
-        "magic dns tun forwarded reply",
-    )
-    .await;
+    if let Some(pkt) = dns_reply_packet(src, &response) {
+        send_local_reply(&device, pkt, "magic dns tun forwarded reply").await;
+    }
 }
 
 /// Per-direction TCP buffer for the service netstack's sockets.
@@ -2975,7 +2989,7 @@ mod tests {
 
         // Build a response carrying a (different) payload and confirm src/dst swap + payload.
         let resp_payload = b"a-dns-answer";
-        let reply_pkt = build_dns_response(client, resp_payload);
+        let reply_pkt = build_dns_response(client, resp_payload).expect("a small reply fits");
         let sliced = etherparse::SlicedPacket::from_ip(&reply_pkt).expect("reply parses");
         match sliced.net {
             Some(etherparse::NetSlice::Ipv4(ip)) => {
@@ -4331,5 +4345,63 @@ mod tests {
             plan_intercept(&view, &elsewhere),
             Intercept::NotIntercepted
         ));
+    }
+
+    /// A DNS response too large for an IPv4 UDP packet (more than 65,507 bytes) is answered with a
+    /// short response instead: the same ID and question, `TC` set and no records, in a valid
+    /// IPv4+UDP packet, so the stub resolver retries over TCP. Setting `TC` alone would leave the
+    /// response as large as before, and building the packet used to panic. A response at the
+    /// limit still goes out whole.
+    #[test]
+    fn a_dns_reply_too_large_for_udp_is_sent_truncated() {
+        let client: SocketAddrV4 = "100.64.0.7:34567".parse().unwrap();
+        let query = build_query(0x5151, &["big", "example", "com"]);
+        let question = &query[12..];
+        // A response with this question and one answer record, padded to `len` bytes.
+        let response_of_len = |len: usize| {
+            let mut resp = query.clone();
+            resp[2] |= 0x80; // QR
+            resp[6..8].copy_from_slice(&1u16.to_be_bytes()); // ANCOUNT
+            resp.resize(len, 0xAB);
+            resp
+        };
+        let udp_payload = |pkt: &[u8]| {
+            let sliced = etherparse::SlicedPacket::from_ip(pkt).expect("the reply parses");
+            let Some(etherparse::TransportSlice::Udp(udp)) = sliced.transport else {
+                panic!("the reply is UDP");
+            };
+            assert_eq!(udp.source_port(), MAGIC_DNS_PORT);
+            assert_eq!(udp.destination_port(), client.port());
+            udp.payload().to_vec()
+        };
+
+        let fits = response_of_len(65_507);
+        let pkt = super::dns_reply_packet(client, &fits).expect("a reply at the limit fits");
+        assert_eq!(udp_payload(&pkt), fits, "a reply that fits goes out whole");
+
+        let too_big = response_of_len(65_508);
+        let pkt = super::dns_reply_packet(client, &too_big)
+            .expect("a reply too large for UDP still gets an answer");
+        assert!(
+            ipv4_tcp_checksums_ok(&pkt),
+            "the IPv4 header checksum is valid"
+        );
+        let short = udp_payload(&pkt);
+        assert_eq!(short[0..2], query[0..2], "same transaction id");
+        assert_ne!(short[2] & 0x80, 0, "QR: still a response");
+        assert_ne!(short[2] & 0x02, 0, "TC: the client should retry over TCP");
+        assert_eq!(short[3], too_big[3], "the response's RA and RCODE are kept");
+        assert_eq!(&short[4..6], &[0, 1], "one question");
+        assert_eq!(
+            &short[6..12],
+            &[0; 6],
+            "no answer, authority or additional records"
+        );
+        assert_eq!(&short[12..], question, "the question is echoed");
+
+        // The largest DNS message there is fits too, as a truncated reply.
+        let max = response_of_len(usize::from(u16::MAX));
+        let pkt = super::dns_reply_packet(client, &max).expect("a 65,535-byte reply");
+        assert_eq!(udp_payload(&pkt).len(), 12 + question.len());
     }
 }
