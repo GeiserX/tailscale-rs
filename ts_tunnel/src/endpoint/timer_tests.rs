@@ -197,6 +197,35 @@ fn a_keepalive_that_cannot_send_still_gives_up_its_slot() {
     assert_eq!(lens(&out), vec![KEEPALIVE_LEN], "{out:?}");
 }
 
+/// A reactive keepalive that finds no session to send on drops the repeat it owed that session
+/// (wireguard-go `expiredSendKeepalive` consumes `needAnotherKeepalive` on every expiry). Otherwise
+/// the next session's first keepalive arms one more that nothing asked for.
+#[test]
+fn a_keepalive_that_cannot_send_drops_its_pending_repeat() {
+    let mut p = Pair::new(None);
+    p.handshake();
+    // B's data arms A's reactive keepalive, and more data while it is armed asks for a repeat.
+    p.arm(TimerKind::Keepalive);
+    p.arm(TimerKind::Keepalive);
+    // A rekey that gives up at its next retransmit, tearing the session down first.
+    p.arm(TimerKind::Retransmit);
+    p.a.peers.get_mut(&ID).unwrap().handshake_attempts = MAX_TIMER_HANDSHAKES;
+    let out =
+        p.a.dispatch_events(Instant::now() + Duration::from_secs(12));
+    assert!(out.to_peers.is_empty(), "{out:?}");
+
+    // A new session: one data packet from B earns one keepalive, and nothing is armed after it.
+    p.handshake();
+    p.arm(TimerKind::Keepalive);
+    let out =
+        p.a.dispatch_events(Instant::now() + Duration::from_secs(12));
+    assert_eq!(lens(&out), vec![KEEPALIVE_LEN], "{out:?}");
+    assert!(
+        !pending(&p.a, TimerKind::Keepalive),
+        "a stale repeat re-armed it"
+    );
+}
+
 /// A new-handshake timer that runs while an initiation is in flight declines to start another,
 /// and still gives up its slot, so the next unanswered send arms it again.
 #[test]

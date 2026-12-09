@@ -874,6 +874,9 @@ impl Peer {
     fn send_keepalive(&mut self, scheduler: &mut Scheduler<Event>, out: &mut EventResult) {
         let Some(packet) = self.session.encrypt_keepalive() else {
             tracing::trace!("send keepalive: session expired, skipping");
+            // The repeat this keepalive owed was for the session that is gone. wireguard-go's
+            // `expiredSendKeepalive` consumes `needAnotherKeepalive` on every expiry, sent or not.
+            self.send_another_keepalive = false;
             return;
         };
         out.queue_to_peer(self.id).push(packet);
