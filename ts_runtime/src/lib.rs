@@ -1575,6 +1575,12 @@ impl Runtime {
                 runtime.dataplane.wait_for_shutdown(),
                 runtime.env.bus.wait_for_shutdown(),
             ];
+
+            // Nothing feeds the peer tracker now, and every update the bus handed it is ahead of
+            // this message: wait for the netmap cache writes and removals it queued.
+            if let Some(tracker) = runtime.peer_tracker.upgrade() {
+                let _ignore = tracker.ask(peer_tracker::FlushNetmapCache).await;
+            }
         }
 
         let fut = _shutdown_all(self, timeout);

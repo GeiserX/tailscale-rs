@@ -1402,6 +1402,21 @@ impl ClientLoop {
         {
             return;
         }
+        // The netmap cache refused a frame of the session: resuming it would bring frames that
+        // build on that one, and the cache would refuse the whole poll. Open a new session, as Go
+        // does for every poll (`direct.go:1236`).
+        if map.session.baseline
+            && self
+                .shared
+                .netmap_cache
+                .as_ref()
+                .is_some_and(NetmapCacheWriter::needs_fresh_session)
+        {
+            tracing::info!(
+                "the netmap cache refused a map frame; the next poll opens a new session"
+            );
+            map.session = MapSession::default();
+        }
         let requested = if map.session.baseline {
             map.session.handle.clone()
         } else {
@@ -1530,7 +1545,23 @@ impl ClientLoop {
                 self.m.lite.pending = true;
             }
             AttemptEvent::Frame(update) => self.on_frame(*update),
-            AttemptEvent::Ended(outcome) => self.on_attempt_end(outcome),
+            AttemptEvent::Ended(outcome) => {
+                // A frame that could not be decoded ends the poll (`map_stream`). Go then opens a
+                // new map session (`direct.go:1293-1297`): the session the frame belonged to cannot
+                // be resumed, since the frame was never installed. So the next poll offers no
+                // handle and no sequence number.
+                if matches!(
+                    outcome,
+                    Err(Error::Internal(
+                        crate::InternalErrorKind::MessageFormat,
+                        crate::Operation::MapRequest,
+                    ))
+                ) {
+                    tracing::warn!("rejected a map frame; the next poll opens a new session");
+                    self.m.map.session = MapSession::default();
+                }
+                self.on_attempt_end(outcome);
+            }
         }
     }
 
