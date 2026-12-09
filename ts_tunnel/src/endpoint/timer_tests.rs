@@ -314,6 +314,26 @@ fn a_retransmit_cancelled_by_a_completed_handshake_does_not_run() {
     assert!(out.to_peers.is_empty(), "{out:?}");
 }
 
+/// A retransmit timer that outlives its initiation breaks an invariant: a debug build panics, and a
+/// release build neither counts an attempt nor sends a retry.
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    should_panic(expected = "a retransmit timer outlived its initiation")
+)]
+fn a_retransmit_that_outlives_its_initiation_does_nothing() {
+    let mut p = Pair::new(None);
+    p.a_sends();
+    // Drop the initiation without cancelling its retransmit timer, which no code path does.
+    let peer = p.a.peers.get_mut(&ID).unwrap();
+    p.a.state.ids.remove_handshake_session(&peer.handshake);
+    peer.handshake = Handshake::none();
+    // The retransmit is due ~5 s out; the new-handshake timer is not due yet.
+    let out = p.a.dispatch_events(Instant::now() + Duration::from_secs(6));
+    assert!(out.to_peers.is_empty(), "{out:?}");
+    assert_eq!(p.a.peers[&ID].handshake_attempts, 0);
+}
+
 /// A persistent keepalive turned off after its event was taken out does not run or re-arm.
 #[test]
 fn a_persistent_keepalive_turned_off_does_not_run() {
