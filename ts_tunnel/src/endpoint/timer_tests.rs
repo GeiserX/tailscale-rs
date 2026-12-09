@@ -1,0 +1,514 @@
+//! Timer ownership: a timer callback runs only if its event is the arm its peer currently owns for
+//! that timer kind, and running it gives up that ownership.
+//!
+//! `Scheduler::dispatch_with_ids` takes a whole due batch out before any callback runs, so these
+//! tests take due events out the same way and run them one at a time through the dispatch gate,
+//! with other endpoint operations in between, as an earlier callback in the batch could.
+
+use super::*;
+
+const ID: PeerId = PeerId(7);
+/// Far enough ahead that every timer armed so far is due.
+const ALL_DUE: Duration = Duration::from_secs(60);
+const INITIATION_LEN: usize = 148;
+const KEEPALIVE_LEN: usize = 32;
+
+// Test seams: take due events out as `dispatch_events` does, and run one through its gate.
+type Due = (EventId<Event>, Event);
+
+fn detach(ep: &mut Endpoint, now: Instant) -> Vec<Due> {
+    ep.state.scheduler.dispatch_with_ids(now).collect()
+}
+
+fn fire(ep: &mut Endpoint, due: &Due) -> EventResult {
+    let mut out = EventResult::default();
+    ep.fire(&due.0, due.1, &mut out);
+    out
+}
+
+fn target(due: &Due) -> (PeerId, TimerKind) {
+    due.1.target()
+}
+
+fn pending(ep: &Endpoint, kind: TimerKind) -> bool {
+    ep.peers[&ID].timers.is_pending(kind)
+}
+
+fn packets(mut to_peers: HashMap<PeerId, Vec<PacketMut>>) -> Vec<PacketMut> {
+    to_peers.remove(&ID).unwrap_or_default()
+}
+
+fn lens(out: &EventResult) -> Vec<usize> {
+    out.to_peers
+        .get(&ID)
+        .map(|p| p.iter().map(|p| p.len()).collect())
+        .unwrap_or_default()
+}
+
+/// Two endpoints that know each other as [`ID`]; A may have a persistent keepalive.
+struct Pair {
+    a: Endpoint,
+    b: Endpoint,
+    keys: [NodePublicKey; 2],
+    psk: crate::config::Psk,
+    a_keepalive: Option<Duration>,
+    /// Handshakes delivered to B so far; each initiation reaches B a `REKEY_TIMEOUT` after the
+    /// last, clear of its per-peer initiation rate.
+    handshakes: u32,
+}
+
+impl Pair {
+    fn new(a_keepalive: Option<Duration>) -> Self {
+        let (a_key, b_key) = (NodeKeyPair::new(), NodeKeyPair::new());
+        let mut pair = Self {
+            keys: [a_key.public, b_key.public],
+            a: Endpoint::new(a_key),
+            b: Endpoint::new(b_key),
+            psk: rand::random(),
+            a_keepalive,
+            handshakes: 0,
+        };
+        pair.add_peers();
+        pair
+    }
+
+    fn add_peers(&mut self) {
+        let config = |key, persistent_keepalive_interval| PeerConfig {
+            key,
+            psk: self.psk.clone(),
+            persistent_keepalive_interval,
+            hybrid: false,
+        };
+        self.a
+            .upsert_peer(ID, config(self.keys[1], self.a_keepalive));
+        self.b.upsert_peer(ID, config(self.keys[0], None));
+    }
+
+    fn a_sends(&mut self) -> Vec<PacketMut> {
+        packets(
+            self.a
+                .send([(ID, vec![PacketMut::from(&b"from a"[..])])])
+                .to_peers,
+        )
+    }
+
+    fn b_sends(&mut self) -> Vec<PacketMut> {
+        packets(
+            self.b
+                .send([(ID, vec![PacketMut::from(&b"from b"[..])])])
+                .to_peers,
+        )
+    }
+
+    /// A initiates, B responds and A's first transport packet confirms the session at B.
+    fn handshake(&mut self) {
+        let init = self.a_sends();
+        let at = Instant::now() + REKEY_TIMEOUT * self.handshakes;
+        self.handshakes += 1;
+        let response = packets(self.b.recv_from_at(None, init, at).to_peers);
+        let data = packets(self.a.recv(response).to_peers);
+        assert!(!self.b.recv(data).to_local.is_empty());
+    }
+
+    /// Remove the peer on both sides and add it back under the same id.
+    fn replace_peers(&mut self) {
+        assert!(self.a.remove_peer(ID) && self.b.remove_peer(ID));
+        self.add_peers();
+    }
+
+    /// Make A own an arm of `kind` that sends something when it runs. Needs an active session.
+    fn arm(&mut self, kind: TimerKind) {
+        match kind {
+            TimerKind::Retransmit => {
+                let a = &mut self.a;
+                let peer = a.peers.get_mut(&ID).unwrap();
+                peer.start_handshake(&mut a.state, &mut SendResult::default(), false);
+            }
+            TimerKind::Keepalive => {
+                let data = self.b_sends();
+                assert!(!self.a.recv(data).to_local.is_empty());
+            }
+            // Armed when the session became active.
+            TimerKind::PersistentKeepalive => {}
+            TimerKind::NewHandshake => {
+                assert!(!self.a_sends().is_empty());
+            }
+        }
+        assert!(pending(&self.a, kind), "{kind:?} is not armed");
+    }
+
+    /// Take A's due events out and return the one for `kind`.
+    fn detach_one(&mut self, kind: TimerKind) -> Due {
+        detach(&mut self.a, Instant::now() + ALL_DUE)
+            .into_iter()
+            .find(|due| target(due) == (ID, kind))
+            .unwrap_or_else(|| panic!("no {kind:?} event is due"))
+    }
+}
+
+fn keepalive_for(kind: TimerKind) -> Option<Duration> {
+    (kind == TimerKind::PersistentKeepalive).then_some(Duration::from_secs(20))
+}
+
+/// Give-up cancels the new-handshake timer (`Peer::handshake_timeout`). When that timer is due in
+/// the same batch, after the retransmit that gives up, it must not start a handshake anyway.
+#[test]
+fn give_up_disowns_a_new_handshake_due_in_the_same_batch() {
+    let mut p = Pair::new(None);
+    p.handshake();
+    // Unanswered data arms the new-handshake timer, ~15 s out.
+    p.arm(TimerKind::NewHandshake);
+    // A rekey that has already used its retries; its retransmit is due ~5 s out.
+    p.arm(TimerKind::Retransmit);
+    p.a.peers.get_mut(&ID).unwrap().handshake_attempts = MAX_TIMER_HANDSHAKES;
+
+    let out =
+        p.a.dispatch_events(Instant::now() + Duration::from_secs(20));
+    assert!(
+        out.to_peers.is_empty(),
+        "give-up must not be followed by an initiation: {out:?}"
+    );
+    assert!(!p.a.peers[&ID].handshake.is_active());
+    assert!(p.a.next_event().is_none(), "no timer may be left armed");
+}
+
+/// A reactive keepalive that finds no session to send on still gives up its slot, so the next
+/// session's received data arms a new one. Here give-up tears the session down earlier in the same
+/// batch.
+#[test]
+fn a_keepalive_that_cannot_send_still_gives_up_its_slot() {
+    let mut p = Pair::new(None);
+    p.handshake();
+    // B's data arms A's reactive keepalive, ~10 s out.
+    p.arm(TimerKind::Keepalive);
+    // A rekey that gives up at its next retransmit, ~5 s out, tearing the session down.
+    p.arm(TimerKind::Retransmit);
+    p.a.peers.get_mut(&ID).unwrap().handshake_attempts = MAX_TIMER_HANDSHAKES;
+    let out =
+        p.a.dispatch_events(Instant::now() + Duration::from_secs(12));
+    assert!(out.to_peers.is_empty(), "{out:?}");
+    assert!(!pending(&p.a, TimerKind::Keepalive));
+
+    // A new session; B's data must arm a reactive keepalive again, and it must fire.
+    p.handshake();
+    p.arm(TimerKind::Keepalive);
+    let out =
+        p.a.dispatch_events(Instant::now() + Duration::from_secs(12));
+    assert_eq!(lens(&out), vec![KEEPALIVE_LEN], "{out:?}");
+}
+
+/// A new-handshake timer that runs while an initiation is in flight declines to start another,
+/// and still gives up its slot, so the next unanswered send arms it again.
+#[test]
+fn a_new_handshake_that_declines_still_gives_up_its_slot() {
+    let mut p = Pair::new(None);
+    p.handshake();
+    // Unanswered data arms the new-handshake timer, ~15 s out.
+    p.arm(TimerKind::NewHandshake);
+    // A rekey is in flight; its retransmit (~5 s out) retries and keeps it in flight.
+    p.arm(TimerKind::Retransmit);
+
+    let out =
+        p.a.dispatch_events(Instant::now() + Duration::from_secs(20));
+    assert_eq!(lens(&out), vec![INITIATION_LEN], "only the retry: {out:?}");
+    assert!(p.a.peers[&ID].handshake.is_active());
+    assert!(pending(&p.a, TimerKind::Retransmit));
+    assert!(!pending(&p.a, TimerKind::NewHandshake));
+}
+
+/// Removing a peer removes its queued timer events of every kind, not only their ownership.
+#[test]
+fn removing_a_peer_unqueues_its_timers() {
+    let mut p = Pair::new(keepalive_for(TimerKind::PersistentKeepalive));
+    p.handshake();
+    // In this order, as an authenticated receive cancels the new-handshake timer.
+    for kind in [
+        TimerKind::PersistentKeepalive,
+        TimerKind::Keepalive,
+        TimerKind::NewHandshake,
+        TimerKind::Retransmit,
+    ] {
+        p.arm(kind);
+    }
+    assert!(TimerKind::ALL.into_iter().all(|k| pending(&p.a, k)));
+    assert!(p.a.remove_peer(ID));
+    assert_eq!(p.a.next_event(), None);
+}
+
+/// A retransmit whose initiation completed, and was then replaced by a new initiation while the
+/// old retransmit was already out, must leave the new initiation, its id and its retry budget
+/// alone. The new initiation's own retransmit still runs.
+#[test]
+fn a_superseded_retransmit_leaves_the_new_initiation_alone() {
+    let mut p = Pair::new(None);
+    let init = p.a_sends();
+    let old_retransmit = p.detach_one(TimerKind::Retransmit);
+
+    // The handshake completes, which cancels the retransmit (already out) ...
+    let response = packets(p.b.recv(init).to_peers);
+    let data = packets(p.a.recv(response).to_peers);
+    assert!(!p.b.recv(data).to_local.is_empty());
+    assert!(!pending(&p.a, TimerKind::Retransmit));
+    // ... and unanswered data makes the new-handshake timer start a new initiation.
+    p.arm(TimerKind::NewHandshake);
+    let reinit = p.detach_one(TimerKind::NewHandshake);
+    assert_eq!(lens(&fire(&mut p.a, &reinit)), vec![INITIATION_LEN]);
+    assert!(pending(&p.a, TimerKind::Retransmit));
+    let ids = p.a.session_id_count();
+
+    let out = fire(&mut p.a, &old_retransmit);
+    assert!(
+        out.to_peers.is_empty(),
+        "a superseded retransmit acted: {out:?}"
+    );
+    let peer = &p.a.peers[&ID];
+    assert!(peer.handshake.is_active());
+    assert_eq!(peer.handshake_attempts, 0);
+    assert_eq!(p.a.session_id_count(), ids);
+    assert!(pending(&p.a, TimerKind::Retransmit));
+
+    let retransmit = p.detach_one(TimerKind::Retransmit);
+    assert_eq!(lens(&fire(&mut p.a, &retransmit)), vec![INITIATION_LEN]);
+    assert_eq!(p.a.peers[&ID].handshake_attempts, 1);
+}
+
+/// A retransmit whose handshake completed after its event was taken out does not run.
+#[test]
+fn a_retransmit_cancelled_by_a_completed_handshake_does_not_run() {
+    let mut p = Pair::new(None);
+    let init = p.a_sends();
+    let due = p.detach_one(TimerKind::Retransmit);
+    let response = packets(p.b.recv(init).to_peers);
+    p.a.recv(response);
+    assert!(!pending(&p.a, TimerKind::Retransmit));
+    let out = fire(&mut p.a, &due);
+    assert!(out.to_peers.is_empty(), "{out:?}");
+}
+
+/// A persistent keepalive turned off after its event was taken out does not run or re-arm.
+#[test]
+fn a_persistent_keepalive_turned_off_does_not_run() {
+    let mut p = Pair::new(keepalive_for(TimerKind::PersistentKeepalive));
+    p.handshake();
+    let due = p.detach_one(TimerKind::PersistentKeepalive);
+    p.a_keepalive = None;
+    p.add_peers();
+    assert!(!pending(&p.a, TimerKind::PersistentKeepalive));
+    let out = fire(&mut p.a, &due);
+    assert!(out.to_peers.is_empty(), "{out:?}");
+    assert!(p.a.next_event().is_none());
+}
+
+/// A new-handshake timer cancelled by an authenticated packet after its event was taken out
+/// does not start a handshake.
+#[test]
+fn a_new_handshake_cancelled_by_an_authenticated_packet_does_not_run() {
+    let mut p = Pair::new(None);
+    p.handshake();
+    p.arm(TimerKind::NewHandshake);
+    let due = p.detach_one(TimerKind::NewHandshake);
+    let data = p.b_sends();
+    p.a.recv(data);
+    assert!(!pending(&p.a, TimerKind::NewHandshake));
+    let out = fire(&mut p.a, &due);
+    assert!(out.to_peers.is_empty(), "{out:?}");
+    assert!(!p.a.peers[&ID].handshake.is_active());
+}
+
+/// Run the older and the owned event of a kind in the given order, check that only the owned one
+/// sent anything, and return what it sent.
+fn fire_both(p: &mut Pair, older: &Due, owned: &Due, old_first: bool) -> Vec<usize> {
+    let older_sent = |p: &mut Pair| lens(&fire(&mut p.a, older));
+    let (older_sent, owned_sent) = if old_first {
+        let o = older_sent(p);
+        (o, lens(&fire(&mut p.a, owned)))
+    } else {
+        let n = lens(&fire(&mut p.a, owned));
+        (older_sent(p), n)
+    };
+    assert_eq!(older_sent, Vec::<usize>::new(), "the older event ran");
+    owned_sent
+}
+
+/// Two persistent-keepalive arms whose events are both out (A's outbound data re-armed the
+/// timer, which cannot cancel an event already out): only the owned one runs, once, and when it
+/// runs first its re-arm does not make the older event current.
+fn two_persistent_keepalive_arms(old_first: bool) {
+    let mut p = Pair::new(keepalive_for(TimerKind::PersistentKeepalive));
+    p.handshake();
+    let first = p.detach_one(TimerKind::PersistentKeepalive);
+    assert!(!p.a_sends().is_empty());
+    let second = p.detach_one(TimerKind::PersistentKeepalive);
+    let sent = fire_both(&mut p, &first, &second, old_first);
+    assert_eq!(sent, vec![KEEPALIVE_LEN]);
+    // The callback re-armed the timer for the next interval.
+    assert!(pending(&p.a, TimerKind::PersistentKeepalive));
+}
+
+#[test]
+fn of_two_persistent_keepalive_arms_out_the_older_runs_first_and_is_refused() {
+    two_persistent_keepalive_arms(true);
+}
+
+#[test]
+fn of_two_persistent_keepalive_arms_out_the_owned_runs_first_and_rearms() {
+    two_persistent_keepalive_arms(false);
+}
+
+/// Two new-handshake arms whose events are both out (cancelled by B's packet, re-armed by A's
+/// next send): exactly one initiation.
+fn two_new_handshake_arms(old_first: bool) {
+    let mut p = Pair::new(None);
+    p.handshake();
+    p.arm(TimerKind::NewHandshake);
+    let first = p.detach_one(TimerKind::NewHandshake);
+    let data = p.b_sends();
+    p.a.recv(data);
+    p.arm(TimerKind::NewHandshake);
+    let second = p.detach_one(TimerKind::NewHandshake);
+    let sent = fire_both(&mut p, &first, &second, old_first);
+    assert_eq!(sent, vec![INITIATION_LEN]);
+}
+
+#[test]
+fn of_two_new_handshake_arms_out_the_older_runs_first_and_is_refused() {
+    two_new_handshake_arms(true);
+}
+
+#[test]
+fn of_two_new_handshake_arms_out_the_owned_runs_first() {
+    two_new_handshake_arms(false);
+}
+
+/// An event of a removed peer that was already out does nothing to the peer that reuses its id,
+/// and the new peer's own arm of that kind still runs.
+fn removed_peer_event_does_not_reach_its_successor(kind: TimerKind) {
+    let mut p = Pair::new(keepalive_for(kind));
+    p.handshake();
+    p.arm(kind);
+    let old = p.detach_one(kind);
+
+    p.replace_peers();
+    p.handshake();
+    p.arm(kind);
+    let attempts = p.a.peers[&ID].handshake_attempts;
+    let out = fire(&mut p.a, &old);
+    assert!(
+        out.to_peers.is_empty(),
+        "an event of the removed peer acted on its successor: {out:?}"
+    );
+    assert!(pending(&p.a, kind), "the successor lost its arm");
+    assert_eq!(p.a.peers[&ID].handshake_attempts, attempts);
+
+    let own = p.detach_one(kind);
+    assert!(
+        !fire(&mut p.a, &own).to_peers.is_empty(),
+        "the successor's own arm must run"
+    );
+}
+
+#[test]
+fn a_removed_peers_retransmit_does_not_reach_its_successor() {
+    removed_peer_event_does_not_reach_its_successor(TimerKind::Retransmit);
+}
+
+#[test]
+fn a_removed_peers_keepalive_does_not_reach_its_successor() {
+    removed_peer_event_does_not_reach_its_successor(TimerKind::Keepalive);
+}
+
+#[test]
+fn a_removed_peers_persistent_keepalive_does_not_reach_its_successor() {
+    removed_peer_event_does_not_reach_its_successor(TimerKind::PersistentKeepalive);
+}
+
+#[test]
+fn a_removed_peers_new_handshake_does_not_reach_its_successor() {
+    removed_peer_event_does_not_reach_its_successor(TimerKind::NewHandshake);
+}
+
+mod peer_timers {
+    use super::*;
+
+    fn armed(kinds: &[TimerKind]) -> (Scheduler<Event>, PeerTimers, Vec<Due>) {
+        let mut scheduler = Scheduler::default();
+        let mut timers = PeerTimers::default();
+        let now = Instant::now();
+        for &kind in kinds {
+            timers.arm(&mut scheduler, ID, kind, TimeRange::new(now, now));
+        }
+        let due = scheduler.dispatch_with_ids(now).collect();
+        (scheduler, timers, due)
+    }
+
+    #[test]
+    fn claim_accepts_the_owned_arm_once() {
+        for kind in TimerKind::ALL {
+            let (_scheduler, mut timers, due) = armed(&[kind]);
+            assert_eq!(due.len(), 1);
+            assert!(timers.claim(kind, &due[0].0));
+            assert!(!timers.is_pending(kind));
+            assert!(!timers.claim(kind, &due[0].0), "{kind:?} claimed twice");
+        }
+    }
+
+    #[test]
+    fn claims_are_per_kind() {
+        let (_scheduler, mut timers, due) = armed(&TimerKind::ALL);
+        for (id, event) in &due {
+            let (_, kind) = event.target();
+            for other in TimerKind::ALL.into_iter().filter(|&k| k != kind) {
+                assert!(
+                    !timers.claim(other, id),
+                    "{other:?} claimed {kind:?}'s event"
+                );
+            }
+        }
+        for (id, event) in &due {
+            assert!(timers.claim(event.target().1, id));
+        }
+    }
+
+    #[test]
+    fn rearming_disowns_an_event_already_taken_out() {
+        for kind in TimerKind::ALL {
+            let (mut scheduler, mut timers, old) = armed(&[kind]);
+            let now = Instant::now();
+            timers.arm(&mut scheduler, ID, kind, TimeRange::new(now, now));
+            assert!(!timers.claim(kind, &old[0].0));
+            assert!(timers.is_pending(kind));
+            let new: Vec<_> = scheduler.dispatch_with_ids(now).collect();
+            assert!(timers.claim(kind, &new[0].0));
+        }
+    }
+
+    #[test]
+    fn cancel_disowns_an_event_already_taken_out() {
+        for kind in TimerKind::ALL {
+            let (_scheduler, mut timers, old) = armed(&[kind]);
+            timers.cancel(kind);
+            assert!(!timers.claim(kind, &old[0].0));
+        }
+        let (_scheduler, mut timers, old) = armed(&TimerKind::ALL);
+        timers.cancel_all();
+        for (id, event) in &old {
+            assert!(!timers.claim(event.target().1, id));
+        }
+    }
+
+    #[test]
+    fn a_new_owner_owns_none_of_its_predecessors_events() {
+        let (mut scheduler, mut old_timers, old) = armed(&TimerKind::ALL);
+        old_timers.cancel_all();
+        drop(old_timers);
+        let mut timers = PeerTimers::default();
+        let now = Instant::now();
+        for kind in TimerKind::ALL {
+            timers.arm(&mut scheduler, ID, kind, TimeRange::new(now, now));
+        }
+        for (id, event) in &old {
+            assert!(!timers.claim(event.target().1, id));
+        }
+        assert!(TimerKind::ALL.into_iter().all(|k| timers.is_pending(k)));
+    }
+}
