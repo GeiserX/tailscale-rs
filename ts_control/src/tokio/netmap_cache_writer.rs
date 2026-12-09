@@ -2033,6 +2033,27 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// GeiserX #726, on a cold start: the runtime starts from the home region it restored from the
+    /// cache, so its first change starts from that region and is not stale.
+    #[tokio::test]
+    async fn the_first_home_derp_change_after_a_cold_start_is_recorded() {
+        let dir = scratch_dir("home-derp-after-restore");
+        let cache = NetmapCache::new(&dir);
+        let writer = NetmapCacheWriter::new(cache.clone());
+        writer.restore_home_derp(4);
+        install(&writer, &cache_test_netmap(GRANT, None)).await;
+        assert_eq!(cached_home_derp(&cache), Some(4));
+
+        writer.on_home_derp_update(4, 11).await;
+        assert_eq!(
+            writer.home_derp(),
+            11,
+            "the change from the restored region"
+        );
+        assert_eq!(cached_home_derp(&cache), Some(11));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// Review 62, round 3: [`NetmapCacheWriter::invalidate_peers`] removes the cache and the chain
     /// beside it with no acknowledgement in hand, as on a cold start before the first live update
     /// is installed, and writes no peer until the runtime reports the peers it kept.
