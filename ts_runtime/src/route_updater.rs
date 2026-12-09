@@ -182,6 +182,28 @@ pub struct PeerRoutesInner {
 /// `direct_ready` keep whatever DERP route `derp_underlay` already gave them. This is the
 /// fail-closed upgrade/downgrade: a peer is routed direct *only* while it has a live confirmed
 /// path, and falls back to DERP the instant it drops out of `direct_ready`.
+/// The DERP transport to relay to a peer through: its advertised home region's while that region
+/// has a live task, else the region `inferred` names ([`multiderp::RegionForPeer`]: where we saw the
+/// peer, else our own home). Go's `derpWriteChanOfAddr` likewise tries the peer's `derpRoute` when
+/// it has no connection to the peer's home region, a region withdrawn from the map included.
+async fn relay_transport<T, I>(
+    advertised: Option<ts_derp::RegionId>,
+    transport_of: impl Fn(ts_derp::RegionId) -> T,
+    inferred: impl FnOnce() -> I,
+) -> Option<UnderlayTransportId>
+where
+    T: Future<Output = Option<UnderlayTransportId>>,
+    I: Future<Output = Option<ts_derp::RegionId>>,
+{
+    if let Some(region) = advertised
+        && let Some(transport) = transport_of(region).await
+    {
+        return Some(transport);
+    }
+    let region = inferred().await.filter(|r| Some(*r) != advertised)?;
+    transport_of(region).await
+}
+
 fn overlay_direct(
     mut derp_underlay: HashMap<PeerId, UnderlayTransportId>,
     direct_ready: &HashSet<PeerId>,
@@ -259,39 +281,37 @@ impl RouteUpdater {
             // a DERP underlay route instead of being silently dropped (issue #24: a peer with no
             // region got no route at all, so every WireGuard packet to it — handshake included —
             // was discarded, symmetric, and the dial timed out). This is the connectivity floor; the
-            // disco machinery still upgrades to a direct path on top whenever one opens.
-            let region = match peer.derp_region {
-                Some(region) => Some(region),
-                None => match self
-                    .multiderp
-                    .ask(multiderp::RegionForPeer { peer: *id })
-                    .await
-                {
-                    Ok(region) => region,
-                    Err(e) => {
-                        tracing::error!(error = %e, "multiderp unavailable");
-                        None
-                    }
-                },
+            // disco machinery still upgrades to a direct path on top whenever one opens. A home
+            // region with no live task (withdrawn from the DERP map) falls back the same way.
+            let transport_of = |region| {
+                let multiderp = self.multiderp.clone();
+                async move {
+                    multiderp
+                        .ask(multiderp::TransportIdForRegion { id: region })
+                        .await
+                        .inspect_err(|e| tracing::error!(error = %e, "multiderp unavailable"))
+                        .ok()
+                        .flatten()
+                }
             };
-            let Some(region) = region else {
-                tracing::trace!(parent: &span, "peer has no derp region and none could be inferred");
-                continue;
+            let inferred = || {
+                let (multiderp, peer) = (self.multiderp.clone(), *id);
+                async move {
+                    multiderp
+                        .ask(multiderp::RegionForPeer { peer })
+                        .await
+                        .inspect_err(|e| tracing::error!(error = %e, "multiderp unavailable"))
+                        .ok()
+                        .flatten()
+                }
             };
-
-            match self
-                .multiderp
-                .ask(multiderp::TransportIdForRegion { id: region })
-                .await
-            {
-                Ok(Some(transport_id)) => {
+            let transport = relay_transport(peer.derp_region, transport_of, inferred).await;
+            match transport {
+                Some(transport_id) => {
                     derp_underlay.insert(*id, transport_id);
                 }
-                Ok(None) => {
-                    tracing::error!(parent: &span, "no region stored in multiderp, no underlay route");
-                }
-                Err(e) => {
-                    tracing::error!(error = %e, "multiderp unavailable");
+                None => {
+                    tracing::trace!(parent: &span, "no live derp region for the peer, no underlay route");
                 }
             }
         }
@@ -492,6 +512,40 @@ impl Message<Arc<ts_control::StateUpdate>> for RouteUpdater {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CodeRabbit on #740: a peer whose advertised home region was withdrawn from the DERP map
+    /// (no live task) is relayed through the region we saw it on, as Go's `derpRoute` does, rather
+    /// than losing its underlay route. A live home region is still preferred, and a peer with no
+    /// home region uses the inferred one.
+    #[tokio::test]
+    async fn a_withdrawn_home_region_falls_back_to_the_observed_one() {
+        let rid = |n| ts_derp::RegionId(core::num::NonZeroU32::new(n).unwrap());
+        // Region 8 is live; region 7 was withdrawn.
+        let transport_of =
+            |region| core::future::ready((region == rid(8)).then_some(UnderlayTransportId(80)));
+        let observed = || core::future::ready(Some(rid(8)));
+
+        assert_eq!(
+            relay_transport(Some(rid(7)), transport_of, observed).await,
+            Some(UnderlayTransportId(80)),
+            "a withdrawn home region falls back"
+        );
+        assert_eq!(
+            relay_transport(Some(rid(8)), transport_of, || core::future::ready(Some(rid(9)))).await,
+            Some(UnderlayTransportId(80)),
+            "a live home region is preferred"
+        );
+        assert_eq!(
+            relay_transport(None, transport_of, observed).await,
+            Some(UnderlayTransportId(80)),
+            "no home region uses the inferred one"
+        );
+        assert_eq!(
+            relay_transport(Some(rid(7)), transport_of, || core::future::ready(Some(rid(7)))).await,
+            None,
+            "nothing live, no route"
+        );
+    }
 
     #[test]
     fn direct_ready_peers_are_upgraded_others_keep_derp() {
