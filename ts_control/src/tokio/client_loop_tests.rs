@@ -1350,6 +1350,198 @@ async fn an_undecodable_frame_is_a_poll_error() {
     );
 }
 
+/// GeiserX #716: after a frame that does not decode, the next poll opens a new map session: it
+/// offers no handle and no sequence number. Before, it offered the old cursor, and control resumed
+/// a session the netmap cache had refused a frame of, so the cache refused that whole poll too and
+/// stopped following the netmap.
+///
+/// A frame the client cannot decode ends the poll and is never installed, as Go ends its poll
+/// (`direct.go:1293-1297`): the netmap installed last, and the cache written from it, stay. A frame
+/// the client decodes but the cache's netmap does not is installed, as Go installs it; only the
+/// cache goes, until the new session's netmap writes it again.
+#[tokio::test(start_paused = true)]
+async fn a_refused_frame_drops_the_session_cursor() {
+    use crate::tokio::netmap_cache::NetmapCache;
+
+    const OPENING: &str = r#"{"MapSessionHandle": "sess-1", "Seq": 1,
+        "Node": {"ID": 1, "StableID": "self-1", "CapMap": {"cache-network-maps": null}},
+        "Peers": [{"ID": 2, "StableID": "peer-2"}]}"#;
+    const FRESH: &str = r#"{"MapSessionHandle": "sess-2", "Seq": 1,
+        "Node": {"ID": 1, "StableID": "self-1", "CapMap": {"cache-network-maps": null}},
+        "Peers": [{"ID": 3, "StableID": "peer-3"}]}"#;
+    let cached_peers = async |dir: &std::path::Path| match NetmapCache::new(dir)
+        .load_state_update()
+        .await
+        .and_then(|update| update.peer_update)
+    {
+        Some(crate::PeerUpdate::Full(peers)) => peers.into_iter().map(|p| p.id).collect::<Vec<_>>(),
+        _ => Vec::new(),
+    };
+    // (name, the refused frame, whether the client installs it)
+    for (name, refused, installed) in [
+        ("undecodable", "{not json", false),
+        // The client's decoder ignores the lowercase `node` member. The cache reads it as the self
+        // node, as Go's `encoding/json` would, and cannot decode its key; Go reads that key as
+        // U+FFFD and applies the frame.
+        (
+            "undecodable by the cache",
+            r#"{"Seq": 2, "PeersRemoved": [2], "node": {"\ud800": null}}"#,
+            true,
+        ),
+    ] {
+        let dir = std::env::temp_dir().join(format!(
+            "ts-rs-netmap-cache-refused-{}-{}",
+            std::process::id(),
+            name.replace(' ', "-")
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        let setup = Setup {
+            cache: Some(NetmapCacheWriter::new(NetmapCache::new(&dir))),
+            ..Default::default()
+        };
+        let mut client = start_with(setup, move |attempt| FakeControl {
+            stream_prefix: if attempt == 0 {
+                frames(&[OPENING, refused])
+            } else {
+                frames(&[FRESH])
+            },
+            stream_ends_after: (attempt == 0).then_some(Duration::from_secs(1)),
+            ..FakeControl::with_keep_alives()
+        });
+        let streaming = |json: &serde_json::Value| json["Stream"] == true;
+        let (first, _) = client.next_request("/machine/map", streaming).await;
+        assert!(first["MapSessionHandle"].is_null(), "{name}: {first}");
+
+        let (opening, _) = client.next_frame().await;
+        opening.cache_ack().expect("an ack").installed().await;
+
+        if installed {
+            // The refused frame was folded before the opening's acknowledgement, so nothing was
+            // written for the opening: its netmap was no longer the newest.
+            let (frame, folded) = client.next_frame().await;
+            assert!(
+                folded.peers.is_empty(),
+                "{name}: the frame is delivered whole: {:?}",
+                folded.peers
+            );
+            frame.cache_ack().expect("an ack").installed().await;
+            assert_eq!(
+                cached_peers(&dir).await,
+                Vec::<i64>::new(),
+                "{name}: the cache goes"
+            );
+        } else {
+            assert_eq!(cached_peers(&dir).await, [2], "{name}");
+            // The refused frame ends the poll; it reaches the consumer as nothing but the error.
+            loop {
+                let st = client.next_status().await;
+                assert!(st.map.is_none(), "{name}: the refused frame was delivered");
+                if st.err.is_some() {
+                    break;
+                }
+            }
+            assert_eq!(
+                cached_peers(&dir).await,
+                [2],
+                "{name}: the installed netmap stays cached"
+            );
+        }
+
+        let (next, _) = client.next_request("/machine/map", streaming).await;
+        assert!(next["MapSessionHandle"].is_null(), "{name}: {next}");
+        assert!(next["MapSessionSeq"].is_null(), "{name}: {next}");
+        let (fresh, _) = client.next_frame().await;
+        assert_eq!(fresh.open(), SessionOpen::Fresh, "{name}");
+        fresh.cache_ack().expect("an ack").installed().await;
+        assert_eq!(
+            cached_peers(&dir).await,
+            [3],
+            "{name}: the new session writes"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+/// After a frame that leaves the netmap cache's netmap different from the client's folded map
+/// (design §2d.5), the cache is discarded and writes nothing until a poll opens a new session, as
+/// after a frame the cache refuses. So the next poll opens one too: it offers no handle and no
+/// sequence number. Before, it asked to resume the session; control resumes it, and the cache
+/// would stay out of step, and unwritten, for as long as control kept resuming.
+///
+/// The two folds read the same frames the same way, so the test makes them differ: once the
+/// opening is installed, the cache's stored DNS configuration is replaced with a value this client
+/// cannot decode, and the next frame makes the check compare the non-peer state.
+#[tokio::test(start_paused = true)]
+async fn a_disagreement_with_the_fold_opens_a_fresh_session() {
+    use crate::tokio::netmap_cache::NetmapCache;
+
+    const OPENING: &str = r#"{"MapSessionHandle": "sess-1", "Seq": 1,
+        "Node": {"ID": 1, "StableID": "self-1", "CapMap": {"cache-network-maps": null}},
+        "Peers": [{"ID": 2, "StableID": "peer-2"}]}"#;
+    const DIVERGING: &str = r#"{"Seq": 2, "Domain": "example.com"}"#;
+    const FRESH: &str = r#"{"MapSessionHandle": "sess-2", "Seq": 1,
+        "Node": {"ID": 1, "StableID": "self-1", "CapMap": {"cache-network-maps": null}},
+        "Peers": [{"ID": 3, "StableID": "peer-3"}]}"#;
+    const RESUMED: &str = r#"{"MapSessionHandle": "sess-2", "Seq": 2,
+        "PeersChanged": [{"ID": 4, "StableID": "peer-4"}]}"#;
+    let dir = std::env::temp_dir().join(format!(
+        "ts-rs-netmap-cache-disagreement-{}",
+        std::process::id()
+    ));
+    std::fs::remove_dir_all(&dir).ok();
+    let cache = NetmapCache::new(&dir);
+    let writer = NetmapCacheWriter::new(cache.clone());
+    let (chunks_tx, chunks_rx) = mpsc::unbounded_channel();
+    let chunks = Arc::new(Mutex::new(Some(chunks_rx)));
+    let setup = Setup {
+        cache: Some(writer.clone()),
+        ..Default::default()
+    };
+    let mut client = start_with(setup, move |attempt| FakeControl {
+        stream_prefix: frames(&[[OPENING, FRESH, RESUMED][attempt.min(2)]]),
+        stream_chunks: (attempt == 0).then(|| chunks.clone()),
+        stream_ends_after: (attempt < 2).then_some(Duration::from_secs(10)),
+        ..Default::default()
+    });
+    let streaming = |json: &serde_json::Value| json["Stream"] == true;
+    let (first, _) = client.next_request("/machine/map", streaming).await;
+    assert!(first["MapSessionHandle"].is_null(), "{first}");
+
+    let (opening, _) = client.next_frame().await;
+    opening.cache_ack().expect("an ack").installed().await;
+    assert!(cache.path().exists(), "the opening is written");
+    writer.corrupt_for_test(None, true);
+    chunks_tx.send(frames(&[DIVERGING])).unwrap();
+    let (diverging, folded) = client.next_frame().await;
+    assert_eq!(folded.domain.as_deref(), Some("example.com"), "installed");
+    diverging.cache_ack().expect("an ack").installed().await;
+    assert!(!cache.path().exists(), "the cache goes");
+
+    let (next, _) = client.next_request("/machine/map", streaming).await;
+    assert!(
+        next["MapSessionHandle"].is_null(),
+        "the poll after a disagreement resumed the session: {next}"
+    );
+    assert!(next["MapSessionSeq"].is_null(), "{next}");
+    let (fresh, _) = client.next_frame().await;
+    assert_eq!(fresh.open(), SessionOpen::Fresh);
+    fresh.cache_ack().expect("an ack").installed().await;
+    let cached = match cache
+        .load_state_update()
+        .await
+        .and_then(|update| update.peer_update)
+    {
+        Some(crate::PeerUpdate::Full(peers)) => peers.into_iter().map(|p| p.id).collect(),
+        _ => Vec::new(),
+    };
+    assert_eq!(cached, [3], "the new session writes");
+
+    // The new session agrees with the fold, so the poll after it resumes it again.
+    let (resume, _) = client.next_request("/machine/map", streaming).await;
+    std::fs::remove_dir_all(&dir).ok();
+    assert_eq!(resume["MapSessionHandle"], "sess-2", "{resume}");
+}
+
 /// A fresh opening drops the old session: after control answers a resume request with a new,
 /// handle-less session (an opening map or an opening keep-alive), the next poll asks to resume
 /// nothing, rather than the old session's handle and cursor.

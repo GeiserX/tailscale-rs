@@ -1471,6 +1471,22 @@ impl ClientLoop {
         {
             return;
         }
+        // The netmap cache refused a frame of the session, or its netmap differed from the fold
+        // after one: resuming it would bring frames that build on that one, and the cache would
+        // refuse the whole poll or never write again. Open a new session, as Go does for every
+        // poll (`direct.go:1236`).
+        if map.session.baseline
+            && self
+                .shared
+                .netmap_cache
+                .as_ref()
+                .is_some_and(NetmapCacheWriter::needs_fresh_session)
+        {
+            tracing::info!(
+                "the netmap cache fell behind the map session; the next poll opens a new session"
+            );
+            map.session = MapSession::default();
+        }
         let requested = if map.session.baseline {
             map.session.handle.clone()
         } else {
@@ -1602,7 +1618,9 @@ impl ClientLoop {
             AttemptEvent::Frame(frame) => self.on_frame(&frame),
             // A frame control sent that is not a frame this client accepts (an oversized length,
             // a corrupt zstd frame): rejected like an undecodable one, so the next poll resumes
-            // nothing (design §2b.2).
+            // nothing (design §2b.2). Go then opens a new map session (`direct.go:1293-1297`):
+            // the session the frame belonged to cannot be resumed, since the frame was never
+            // installed.
             AttemptEvent::Ended(Err(Error::Internal(
                 crate::InternalErrorKind::MessageFormat,
                 crate::Operation::MapRequest,

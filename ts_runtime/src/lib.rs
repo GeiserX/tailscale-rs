@@ -1684,6 +1684,14 @@ impl Runtime {
                 runtime.env.bus.wait_for_shutdown(),
             ];
 
+            // Nothing feeds the peer tracker now, and every update the bus handed it is ahead of
+            // this message: wait for the netmap cache writes and removals it queued. The cache
+            // lives in the profile directory, so this comes before the lease below is released and
+            // a new runtime can take the directory.
+            if let Some(tracker) = runtime.peer_tracker.upgrade() {
+                let _ignore = tracker.ask(peer_tracker::FlushNetmapCache).await;
+            }
+
             // An actor's mailbox closes before its `on_stop` has run, so the control runner may
             // still be joining its Tailnet-Lock task here. It is done when it has dropped the
             // chain store, in memory as on disk; the profile is handed on when its lease is
@@ -2150,6 +2158,67 @@ mod tests {
             after_write.is_ok(),
             "and hands it on once the write ends: {after_write:?}"
         );
+    }
+
+    /// GeiserX #715 with the profile lease: the netmap cache lives in the profile directory, so a
+    /// graceful shutdown waits for the cache writes the peer tracker queued before it releases the
+    /// lease. A new runtime that takes the directory at once then finds the netmap installed last,
+    /// and no write of this runtime can land after it has taken the directory over.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_shutdown_writes_the_queued_netmap_before_it_releases_the_lease() {
+        // Control accepts the connection and never answers, so the registration neither succeeds
+        // nor fails: a failed one stops the runtime's actors, the peer tracker among them.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dir = profile_dir("flush");
+        let runtime = runtime_at(silent.local_addr().unwrap(), &dir).await;
+        let tracker = runtime
+            .peer_tracker
+            .upgrade()
+            .expect("the peer tracker runs");
+
+        // An installed update whose cache write is queued behind held cache I/O, as on a slow disk.
+        let cache = ts_control::NetmapCache::new(&dir);
+        let writer = ts_control::NetmapCacheWriter::new(cache.clone());
+        let held = writer.hold_io().await;
+        let frame =
+            br#"{"Node": {"ID": 9, "StableID": "self", "CapMap": {"cache-network-maps": null}},
+            "Peers": [{"ID": 2, "StableID": "peer-2"}]}"#;
+        let mut update = ts_control::NetmapFrameDecoder::default()
+            .state_update(frame)
+            .expect("an update");
+        update.netmap_cache = writer.fold(frame, chrono::DateTime::UNIX_EPOCH);
+        tracker
+            .ask(Arc::new(update))
+            .await
+            .expect("the peer tracker is alive");
+        drop(tracker);
+
+        let shutdown = tokio::spawn(runtime.graceful_shutdown(Some(Duration::from_secs(20))));
+        let mut taken_early = None;
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if let Ok(lease) = tka_chain::ProfileLease::try_acquire(&dir).await {
+                drop(lease);
+                taken_early = Some(cache.path().exists());
+                break;
+            }
+        }
+        let pending = !shutdown.is_finished();
+        drop(held);
+        let shut_down = shutdown.await.unwrap();
+        let written = cache.path().exists();
+        let after = tka_chain::ProfileLease::try_acquire(&dir).await.map(drop);
+        drop(silent);
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert_eq!(
+            taken_early, None,
+            "the lease was released with the netmap write still queued (written: {taken_early:?})"
+        );
+        assert!(pending, "the shutdown waits for the queued write");
+        assert!(shut_down, "the shutdown completes once the write can run");
+        assert!(written, "the queued netmap is on disk");
+        assert!(after.is_ok(), "and the lease is handed on: {after:?}");
     }
 
     /// Review 93 R2-B3: without a profile directory too, a graceful shutdown reports success only
