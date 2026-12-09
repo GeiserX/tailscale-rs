@@ -1850,7 +1850,10 @@ revision does not re-derive them.
   `build_tcp_reset` (RFC 9293 §3.10.7 CLOSED-state rules) rather than dropped into a retransmit
   loop — upstream's `hittingServiceIP` case in `acceptTCP`. An ICMP echo request to quad-100, or
   an ICMPv6 echo request to `fd7a:115c:a1e0::53`, gets an echo reply built by `build_echo_reply`,
-  as Go's TUN wrapper sends one (`filterPacketOutboundToWireGuard`, `net/tstun/wrap.go`).
+  as Go's TUN wrapper sends one (`filterPacketOutboundToWireGuard`, `net/tstun/wrap.go`). As in
+  Go, the echo is answered before the netstack's checksum checks, so a request with a bad IPv4
+  header checksum is still answered. Deliberate deviation: Go also answers the first fragment of
+  an echo request, with that fragment's payload alone; this port answers no fragment.
 
 - **The DNS forwarder sets TC against the *client's* size limit** (`net/dns/resolver`:
   `8cac8b117`) — **already covered**, and refined four times more at an earlier revision. #339 added

@@ -620,6 +620,11 @@ fn classify_service_ip(pkt: &[u8]) -> ServiceIpPacket<'_> {
     let Ok(sliced) = etherparse::SlicedPacket::from_ip(pkt) else {
         return ServiceIpPacket::Absorbed { reset: None };
     };
+    // The echo arm comes first, as in Go: `filterPacketOutboundToWireGuard` answers an echo request
+    // from the decoded packet before netstack sees it, and its decoder checks no checksum.
+    if let Some(reply) = build_echo_reply(&sliced) {
+        return ServiceIpPacket::EchoReply(reply);
+    }
     // A bad IPv4 header checksum: still ours, absorbed silently. Go checks it before a packet
     // enters its netstack (`RXChecksumOffload`, wgengine/netstack/gro/gro.go), and drops the packet
     // when it fails.
@@ -627,9 +632,6 @@ fn classify_service_ip(pkt: &[u8]) -> ServiceIpPacket<'_> {
         && !ipv4_header_checksum_ok(&ip.header())
     {
         return ServiceIpPacket::Absorbed { reset: None };
-    }
-    if let Some(reply) = build_echo_reply(&sliced) {
-        return ServiceIpPacket::EchoReply(reply);
     }
     // The IPv6 service IP answers nothing else.
     let Some(src_ip) = src_v4 else {
@@ -707,8 +709,11 @@ fn ipv4_header_checksum_ok(header: &etherparse::Ipv4HeaderSlice<'_>) -> bool {
 /// (type echo request, code 0), then `ToResponse` and `packet.Generate`. So, as in Go, the reply
 /// has a fixed IP header with no options, TTL or hop limit 64, and the request's IPv4
 /// identification or IPv6 flow label with every bit flipped. An IPv6 request behind an extension
-/// header is not answered, because Go's decoder never reads past one to find the ICMPv6 header.
-/// A fragment carries no readable ICMP header here, so it is not answered either.
+/// header other than a Fragment header is not answered, because Go's decoder does not read past
+/// one to find the ICMPv6 header. A fragment is never answered here. Go does answer the first
+/// fragment of an echo request (IPv4, or IPv6 behind a Fragment header): its decoder reads the
+/// ICMP header of a fragment at offset 0, and the reply echoes only that fragment's payload. This
+/// port deliberately does not answer one.
 fn build_echo_reply(sliced: &etherparse::SlicedPacket<'_>) -> Option<Vec<u8>> {
     use etherparse::{
         IpHeaders, IpNumber, Ipv4Header, Ipv6FlowLabel, Ipv6Header, NetSlice, PacketBuilder,
@@ -4221,7 +4226,8 @@ mod tests {
     /// reply goes from the service IP back to the sender, keeps the identifier, sequence number and
     /// payload, carries valid checksums, and flips the request's IPv4 identification or IPv6 flow
     /// label as Go's `ToResponse` does. A request with a nonzero code is not an echo request in Go
-    /// (`IsEchoRequest`) and is absorbed silently.
+    /// (`IsEchoRequest`) and is absorbed silently. A request with a bad IPv4 header checksum is
+    /// still answered, because Go answers before netstack's checksum check.
     #[tokio::test]
     async fn service_ips_answer_icmp_echo() {
         use etherparse::{Icmpv4Type, Icmpv6Type, NetSlice, SlicedPacket, TransportSlice};
@@ -4276,6 +4282,16 @@ mod tests {
             other => panic!("expected an echo reply, got {other:?}"),
         }
         assert_eq!(icmp.payload(), payload);
+
+        // Go answers in its TUN wrapper, before netstack, and checks no checksum on the way. So a
+        // request whose IPv4 header checksum is wrong is still answered.
+        let mut bad_header = req4.clone();
+        bad_header[10] ^= 0x01;
+        assert_ne!(ones_complement_sum(&bad_header[..20]), 0xFFFF);
+        assert!(
+            matches!(plan_intercept(&view, &bad_header), Intercept::EchoReply(_)),
+            "an echo request with a bad IPv4 header checksum is answered, as in Go"
+        );
 
         // IPv6: flow label 0x12345, ID 0xcafe, sequence 9.
         let mut req6 = Vec::new();
