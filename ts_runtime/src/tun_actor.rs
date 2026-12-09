@@ -629,7 +629,7 @@ fn classify_service_ip(pkt: &[u8]) -> ServiceIpPacket<'_> {
     // enters its netstack (`RXChecksumOffload`, wgengine/netstack/gro/gro.go), and drops the packet
     // when it fails.
     if let Some(etherparse::NetSlice::Ipv4(ip)) = &sliced.net
-        && !ipv4_header_checksum_ok(&ip.header())
+        && !ipv4_header_checksum_ok(ip.header().slice())
     {
         return ServiceIpPacket::Absorbed { reset: None };
     }
@@ -637,6 +637,20 @@ fn classify_service_ip(pkt: &[u8]) -> ServiceIpPacket<'_> {
     let Some(src_ip) = src_v4 else {
         return ServiceIpPacket::Absorbed { reset: None };
     };
+    // A bad TCP or UDP checksum: absorbed silently too. `RXChecksumOffload` checks it, with the
+    // header checksum, for every TCP or UDP packet that is not a fragment (etherparse reads no
+    // transport header from a fragment). This TUN runs without offload, so the host hands over
+    // complete checksums. As in Go, a UDP checksum of zero, which RFC 768 reads as "none", fails
+    // the sum (unless the datagram's own sum happens to be zero) and is dropped too.
+    if let Some(etherparse::NetSlice::Ipv4(ip)) = &sliced.net
+        && matches!(
+            sliced.transport,
+            Some(etherparse::TransportSlice::Tcp(_) | etherparse::TransportSlice::Udp(_))
+        )
+        && !ipv4_transport_checksum_ok(ip)
+    {
+        return ServiceIpPacket::Absorbed { reset: None };
+    }
     // A UDP length of zero is absorbed too: etherparse reads it as "the rest of the slice" (the
     // IPv6 jumbogram rule), while Go's netstack drops a UDP length under 8 (gVisor
     // `header/parse.UDP`).
@@ -696,9 +710,54 @@ fn base_header_addrs(pkt: &[u8]) -> Option<(IpAddr, IpAddr)> {
     }
 }
 
-/// Whether an IPv4 header carries the checksum its other fields (options included) add up to.
-fn ipv4_header_checksum_ok(header: &etherparse::Ipv4HeaderSlice<'_>) -> bool {
-    header.header_checksum() == header.to_header().calc_header_checksum()
+/// The RFC 1071 sum of `bytes` on top of `initial`, folded to 16 bits: Go's `tun.Checksum` before
+/// its final complement. Over bytes that carry their own checksum it is `0xFFFF` exactly when that
+/// checksum is right, whichever of the two encodings of zero the sender used.
+fn rfc1071_sum(bytes: &[u8], initial: u64) -> u16 {
+    let mut chunks = bytes.chunks_exact(2);
+    let mut sum = initial
+        + (&mut chunks)
+            .map(|w| u64::from(u16::from_be_bytes([w[0], w[1]])))
+            .sum::<u64>();
+    if let [last] = chunks.remainder() {
+        sum += u64::from(*last) << 8;
+    }
+    while sum > 0xFFFF {
+        sum = (sum >> 16) + (sum & 0xFFFF);
+    }
+    sum as u16
+}
+
+/// Whether an IPv4 header, options included, carries a right checksum. The sum runs over the raw
+/// bytes, as Go's `RXChecksumOffload` does (`^tun.Checksum(buf[:csumStart], 0) != 0`), so every bit
+/// counts, the reserved flag bit included.
+fn ipv4_header_checksum_ok(header: &[u8]) -> bool {
+    rfc1071_sum(header, 0) == 0xFFFF
+}
+
+/// Whether the TCP or UDP segment an IPv4 packet carries has a right checksum over its
+/// pseudo-header and bytes, as Go's `RXChecksumOffload` checks it (`tun.PseudoHeaderChecksum`, then
+/// `tun.Checksum` over the rest of the packet).
+fn ipv4_transport_checksum_ok(ip: &etherparse::Ipv4Slice<'_>) -> bool {
+    let header = ip.header();
+    let segment = ip.payload().payload;
+    let Ok(len) = u16::try_from(segment.len()) else {
+        return false;
+    };
+    let [s0, s1, s2, s3] = header.source();
+    let [d0, d1, d2, d3] = header.destination();
+    let pseudo = [
+        u16::from_be_bytes([s0, s1]),
+        u16::from_be_bytes([s2, s3]),
+        u16::from_be_bytes([d0, d1]),
+        u16::from_be_bytes([d2, d3]),
+        u16::from(header.protocol().0),
+        len,
+    ]
+    .into_iter()
+    .map(u64::from)
+    .sum();
+    rfc1071_sum(segment, pseudo) == 0xFFFF
 }
 
 /// Build the echo reply to an ICMP echo request (IPv4) or ICMPv6 echo request, or `None` when the
@@ -3223,10 +3282,14 @@ mod tests {
             .expect("client netstack takes its address");
 
         // The service-to-client pump stands in for the TUN and the host behind it. The production
-        // downlink writes the service stack's packets into the TUN unchanged, so the pump checks
-        // their IPv4 header and TCP checksums as the host's IP stack would, and drops a packet that
-        // fails. The stack fills both in itself: its smoltcp interface takes its checksum
-        // capabilities when it is built (`NoopCapDev`, smoltcp's defaults), not from the pipe.
+        // downlink writes the service stack's packets into the TUN unchanged, so their IPv4 header
+        // and TCP checksums must be right. The stack fills both in itself: its smoltcp interface
+        // takes its checksum capabilities when it is built (`NoopCapDev`, smoltcp's defaults), not
+        // from the pipe. What fails this test on a bad checksum is mostly the client netstack: it is
+        // a smoltcp interface with the same defaults, so it drops a bad SYN-ACK and the handshake
+        // times out before any assertion below runs. The pump's own check counts every packet with
+        // an independent checksum reader, which adds evidence only for the packets after the
+        // handshake.
         let replies_checked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let replies_bad = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (checked, bad) = (replies_checked.clone(), replies_bad.clone());
@@ -3308,7 +3371,7 @@ mod tests {
 
     /// The RFC 1071 sum of `bytes`, folded to 16 bits. Over a field range that carries its own
     /// checksum it is `0xFFFF` exactly when the checksum is right. Written here independently of
-    /// the production code, which uses etherparse.
+    /// the production code's `rfc1071_sum`.
     fn ones_complement_sum(bytes: &[u8]) -> u16 {
         let mut sum: u32 = bytes
             .chunks(2)
@@ -3385,6 +3448,104 @@ mod tests {
                     ServiceIpPacket::Absorbed { reset: None }
                 ),
                 "{what} with a bad header checksum is absorbed silently"
+            );
+            assert!(matches!(
+                plan_intercept(&view, &pkt),
+                Intercept::Absorbed { reset: None }
+            ));
+        }
+    }
+
+    /// The IPv4 header checksum is checked over the raw header bytes, as Go's `RXChecksumOffload`
+    /// sums them. So a header that is valid on the wire is served even when it sets the reserved
+    /// flag bit, which etherparse's header model drops, or carries `0xFFFF` where a sender would
+    /// usually write `0x0000` (both are zero under RFC 1071).
+    #[tokio::test]
+    async fn quad100_header_checksum_is_summed_over_the_raw_header() {
+        let view = build_dns_view(&test_env(None), &dns_update(vec![]), None, false);
+        let client: SocketAddrV4 = "100.64.0.7:34567".parse().unwrap();
+        let query =
+            quad100_query_packet(client, &build_query(0x600c, &["nope", "user", "ts", "net"]));
+
+        // The reserved flag bit set, and the checksum recomputed over the real bytes.
+        let mut reserved = query.clone();
+        reserved[6] |= 0x80;
+        reserved[10..12].copy_from_slice(&[0, 0]);
+        let checksum = !ones_complement_sum(&reserved[..20]);
+        reserved[10..12].copy_from_slice(&checksum.to_be_bytes());
+        assert_eq!(ones_complement_sum(&reserved[..20]), 0xFFFF);
+
+        // An identification that makes the other header words sum to 0xFFFF, so the checksum is
+        // zero, sent as 0xFFFF.
+        let mut negative_zero = query.clone();
+        negative_zero[10..12].copy_from_slice(&[0, 0]);
+        let id = (0..=u16::MAX)
+            .find(|id| {
+                negative_zero[4..6].copy_from_slice(&id.to_be_bytes());
+                ones_complement_sum(&negative_zero[..20]) == 0xFFFF
+            })
+            .expect("some identification sums to 0xFFFF");
+        negative_zero[4..6].copy_from_slice(&id.to_be_bytes());
+        negative_zero[10..12].copy_from_slice(&[0xFF, 0xFF]);
+        assert_eq!(ones_complement_sum(&negative_zero[..20]), 0xFFFF);
+
+        for (pkt, what) in [
+            (reserved, "the reserved flag bit"),
+            (negative_zero, "a checksum of 0xFFFF"),
+        ] {
+            assert!(
+                matches!(plan_intercept(&view, &pkt), Intercept::Reply { .. }),
+                "a query whose header is valid on the wire with {what} is answered"
+            );
+        }
+    }
+
+    /// A quad-100 TCP or UDP packet whose transport checksum is wrong is absorbed silently: no DNS
+    /// answer, no hand-off to the DNS-over-TCP netstack, and no RST. Go's `RXChecksumOffload` checks
+    /// the TCP and UDP checksums of every packet that is not a fragment before netstack sees it, and
+    /// drops the packet when one fails. A UDP checksum of zero fails it the same way.
+    #[tokio::test]
+    async fn quad100_bad_transport_checksum_is_absorbed_unanswered() {
+        use super::{ServiceIpPacket, classify_service_ip};
+
+        let view = build_dns_view(&test_env(None), &dns_update(vec![]), None, false);
+        let client: SocketAddrV4 = "100.64.0.7:34567".parse().unwrap();
+        let query =
+            quad100_query_packet(client, &build_query(0x600d, &["nope", "user", "ts", "net"]));
+        let syn53 = syn_packet(client, MAGIC_DNS_IP.octets(), 53, 7);
+        let syn853 = syn_packet(client, MAGIC_DNS_IP.octets(), 853, 7);
+        assert!(matches!(
+            plan_intercept(&view, &query),
+            Intercept::Reply { .. }
+        ));
+
+        // UDP checksum at bytes 26..28, TCP checksum at bytes 36..38 (20-byte IPv4 header).
+        let mut bad_udp = query.clone();
+        bad_udp[26] ^= 0x01;
+        let mut zero_udp = query;
+        zero_udp[26..28].copy_from_slice(&[0, 0]);
+        let mut bad_syn53 = syn53;
+        bad_syn53[36] ^= 0x01;
+        let mut bad_syn853 = syn853;
+        bad_syn853[36] ^= 0x01;
+
+        for (pkt, what) in [
+            (bad_udp, "a UDP/53 query with a bad UDP checksum"),
+            (zero_udp, "a UDP/53 query with a UDP checksum of zero"),
+            (bad_syn53, "a TCP/53 SYN with a bad TCP checksum"),
+            (bad_syn853, "a TCP/853 SYN with a bad TCP checksum"),
+        ] {
+            assert_eq!(
+                ones_complement_sum(&pkt[..20]),
+                0xFFFF,
+                "{what}: the IPv4 header checksum is valid"
+            );
+            assert!(
+                matches!(
+                    classify_service_ip(&pkt),
+                    ServiceIpPacket::Absorbed { reset: None }
+                ),
+                "{what} is absorbed silently"
             );
             assert!(matches!(
                 plan_intercept(&view, &pkt),

@@ -1853,7 +1853,10 @@ revision does not re-derive them.
   as Go's TUN wrapper sends one (`filterPacketOutboundToWireGuard`, `net/tstun/wrap.go`). As in
   Go, the echo is answered before the netstack's checksum checks, so a request with a bad IPv4
   header checksum is still answered. Deliberate deviation: Go also answers the first fragment of
-  an echo request, with that fragment's payload alone; this port answers no fragment.
+  an echo request, with that fragment's payload alone; this port answers no fragment. Any other
+  quad-100 packet with a wrong IPv4 header checksum, or a wrong TCP or UDP checksum when it is not
+  a fragment, is absorbed with no answer, as Go's `RXChecksumOffload`
+  (`wgengine/netstack/gro/gro.go`) drops it before netstack. Both sums run over the raw bytes.
 
 - **The DNS forwarder sets TC against the *client's* size limit** (`net/dns/resolver`:
   `8cac8b117`) — **already covered**, and refined four times more at an earlier revision. #339 added
