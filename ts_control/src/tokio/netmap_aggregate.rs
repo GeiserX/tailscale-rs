@@ -1148,14 +1148,20 @@ pub(super) mod tests {
 
     /// Design §5.2 F2a: the client's fold of `frames` (the live map) equals the fold of the one
     /// frame the cache writes for them (the replay), so a cold start installs what the live session
-    /// had. User profiles are compared by the netmap's users: Go's netmap, and so the cache, keeps
-    /// only those, while the session keeps every profile control sent.
+    /// had. User profiles are compared by the netmap's users (self, and each peer's user and
+    /// sharer): Go's netmap, and so the cache, keeps only those, while the session keeps every
+    /// profile control sent. [`upsert_replays_user_profiles_matches_go`] has a sharer that owns no
+    /// node.
     fn live_fold_matches_replay(frames: &[&str], aggregate: &NetmapAggregate, now: DateTime<Utc>) {
         let live = super::super::fold::tests::folded(frames, now);
         let frame = String::from_utf8(frame_of(aggregate)).unwrap();
         let replay = super::super::fold::tests::folded(&[&frame], now);
         let users = |m: &super::super::FoldedMap| {
-            let mut users: BTreeSet<_> = m.peers.values().map(|p| p.user_id).collect();
+            let mut users: BTreeSet<_> = m
+                .peers
+                .values()
+                .flat_map(|p| [p.user_id, p.extra.sharer])
+                .collect();
             users.extend(m.self_node.iter().map(|n| n.user_id));
             users.remove(&0);
             m.user_profiles
