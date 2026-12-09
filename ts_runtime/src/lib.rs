@@ -1990,6 +1990,7 @@ mod tests {
         std::fs::create_dir_all(&parent).unwrap();
         let file = parent.join("file");
         std::fs::write(&file, b"").unwrap();
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut unusable = vec![file];
         #[cfg(unix)]
         {
