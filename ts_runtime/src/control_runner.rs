@@ -504,6 +504,14 @@ impl kameo::Actor for ControlRunner {
             cache.restore_home_derp(home.0.get());
         }
 
+        // The netmap cache lives in the profile directory: its writer touches it only while the
+        // lease is held, so a write still queued when a shutdown times out and lets the lease go
+        // cannot land in a directory that a new runtime holds.
+        if let (Some(lease), Some(cache)) = (authority.lease(), client.netmap_cache()) {
+            let owner: Arc<dyn std::any::Any + Send + Sync> = lease;
+            cache.bind_owner(Arc::downgrade(&owner));
+        }
+
         // The netmap stream is attached: the node is up. The stream `Next` handler keeps this
         // current (and flips to `Expired` if the self-node's key lapses).
         params.state_tx.send_replace(crate::DeviceState::Running);

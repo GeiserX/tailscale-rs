@@ -25,9 +25,11 @@
 //!    submits its acknowledgements ([`NetmapCacheAck::submit_installed_with_peers`]): the decision
 //!    is taken at once, with the installed peers and the frame's generation, and an ordered cache
 //!    worker serializes and writes the netmap, outside the state lock, so the tracker never waits
-//!    for a write. Only the removal on a withdrawn grant or a missed update is performed before the
-//!    tracker moves on, as Go performs it in `setNetMapLocked`; a graceful shutdown waits for the
-//!    queued writes ([`NetmapCacheAck::flush`]).
+//!    for a write. Only the removal on a withdrawn grant, a refused frame, a missed update or a
+//!    disagreement with the client's fold is performed before the tracker moves on, as Go performs
+//!    it in `setNetMapLocked`; a graceful shutdown waits for the queued writes
+//!    ([`NetmapCacheAck::flush`]), and a runtime binds the writer to its profile lease
+//!    ([`NetmapCacheWriter::bind_owner`]), so nothing is written once it has let the directory go.
 //!
 //! The decision to cache or discard is taken from the self node as of each frame, so a self-only
 //! `CapMap` update that grants or withdraws `cache-network-maps` takes effect when it is installed
@@ -50,7 +52,10 @@
 //! The writer also keeps this node's home DERP region (Go `nodeBackend.homeDERP`) and writes it on
 //! the cached self node, so a cold start can rejoin its old home region before control answers.
 
-use alloc::{collections::BTreeSet, sync::Arc};
+use alloc::{
+    collections::BTreeSet,
+    sync::{Arc, Weak},
+};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use chrono::{DateTime, Utc};
@@ -81,6 +86,9 @@ pub struct NetmapCacheWriter {
     /// acknowledgements a consumer submits without waiting
     /// ([`NetmapCacheAck::submit_installed_with_peers`]). Started by the first one.
     worker: Arc<OnceLock<mpsc::UnboundedSender<Job>>>,
+    /// The owner of the profile directory the cache lives in, once bound
+    /// ([`bind_owner`](Self::bind_owner)): no cache I/O runs once it is gone.
+    owner: Arc<OnceLock<Weak<dyn core::any::Any + Send + Sync>>>,
     /// One entry per netmap a write serialized: whether the state lock was free meanwhile.
     #[cfg(test)]
     serializations: Arc<Mutex<Vec<bool>>>,
@@ -237,8 +245,9 @@ impl NetmapCacheAck {
     /// the operations in the order they were decided. For the consumer that installs the netmap, so
     /// a large netmap's write does not hold up its next update.
     ///
-    /// The removal on a withdrawn grant or a missed update is performed before this returns, as
-    /// Go removes the cache in `setNetMapLocked` itself: it is cheap, and a cache control said not
+    /// The removal on a withdrawn grant, a refused frame, a missed update or a cache that disagreed
+    /// with the client's fold is performed before this returns, as Go removes the cache in
+    /// `setNetMapLocked` itself: it is cheap, and a cache control said not
     /// to keep must not survive the process. It waits only for a write the worker is performing.
     ///
     /// Call it from within a Tokio runtime. An operation still queued when the runtime shuts down is
@@ -312,8 +321,21 @@ impl NetmapCacheWriter {
             })),
             io: Default::default(),
             worker: Arc::default(),
+            owner: Arc::default(),
             #[cfg(test)]
             serializations: Arc::default(),
+        }
+    }
+
+    /// Tie the cache I/O to the owner of the profile directory, which `owner` points to. Once
+    /// `owner` can no longer be upgraded (the owner released the directory, as a runtime whose
+    /// graceful shutdown timed out does), the writer touches the cache no more, so an operation
+    /// still queued cannot land in a directory that a new owner holds. An operation the writer
+    /// performs holds the owner until its I/O is done. Only the first call binds. An unbound writer
+    /// performs every operation.
+    pub fn bind_owner(&self, owner: Weak<dyn core::any::Any + Send + Sync>) {
+        if self.owner.set(owner).is_err() {
+            tracing::debug!("netmap cache: the writer already has an owner");
         }
     }
 
@@ -605,8 +627,9 @@ impl NetmapCacheWriter {
     }
 
     /// The operation an installed update calls for, and whether a consumer that does not wait for
-    /// writes must still wait for it: the removal on a withdrawn grant or a missed update, which
-    /// Go performs in `setNetMapLocked` itself. It is cheap, and the cache must not outlive it.
+    /// writes must still wait for it: the removal on a withdrawn grant, a refused frame, a missed
+    /// update or a cache that disagreed with the client's fold, which Go performs in
+    /// `setNetMapLocked` itself. It is cheap, and the cache must not outlive it.
     fn on_installed(
         &self,
         ack: &NetmapCacheAck,
@@ -631,6 +654,12 @@ impl NetmapCacheWriter {
             // since, so it goes. Go writes after every install, so its cache never lags. Nothing
             // is written again until a map poll opens a new session.
             tracing::debug!("netmap cache: an update was missed; discarding the cache");
+            return (st.discard(), true);
+        }
+        if st.disagreed {
+            // The cache's netmap differed from the client's fold after a frame of this session
+            // (`check_agrees`): it may hold a row the runtime never installed, so it goes now, as
+            // after a refused frame. Nothing is written again until a map poll opens a session.
             return (st.discard(), true);
         }
         if !st.in_step || st.installed != Some(ack.generation) || st.generation != ack.generation {
@@ -672,13 +701,25 @@ impl NetmapCacheWriter {
         self.perform_locked(self.io.lock().await, op).await;
     }
 
-    /// [`perform`](Self::perform), with the cache I/O already held.
+    /// [`perform`](Self::perform), with the cache I/O already held. Nothing is performed once the
+    /// bound owner is gone ([`bind_owner`](Self::bind_owner)).
     ///
     /// A write older than any operation run would put back what that one replaced. A removal
     /// only removes, so it is dropped only behind a newer operation that succeeded: one behind a
     /// failed write (a peer-free write after a new authority, say) still has an older netmap to
     /// remove.
     async fn perform_locked(&self, mut performed: tokio::sync::MutexGuard<'_, Performed>, op: Op) {
+        // Held until the I/O is done, so the owner cannot release the directory meanwhile.
+        let _owner = match self.owner.get().map(Weak::upgrade) {
+            Some(None) => {
+                tracing::debug!(
+                    "netmap cache: the profile directory's owner has released it; dropping an \
+                     operation"
+                );
+                return;
+            }
+            owner => owner.flatten(),
+        };
         let number = op.number();
         let newest = match op {
             Op::Write(_) => performed.run,
@@ -2787,6 +2828,79 @@ mod tests {
             );
             std::fs::remove_dir_all(&dir).ok();
         }
+    }
+
+    /// CodeRabbit on #740: a frame after which the cache's netmap disagrees with the client's fold
+    /// removes the cache before the submission returns, as a refused frame does, so a process that
+    /// ends at once does not leave the disagreeing netmap for the next cold start to replay. Before,
+    /// the removal was queued behind the worker.
+    #[tokio::test]
+    async fn a_disagreement_removes_the_cache_at_once() {
+        let dir = scratch_dir("worker-removal-disagreement");
+        let cache = NetmapCache::new(&dir);
+        let writer = NetmapCacheWriter::new(cache.clone());
+        let mut fold = super::super::fold::MapSessionFold::default();
+        writer.begin_stream("");
+        step(&writer, &mut fold, CACHED_SELF, CACHED_SELF, true).await;
+        assert!(cache.path().exists());
+
+        let cached =
+            r#"{"PeersChanged": [{"ID": 2, "StableID": "p2", "Addresses": ["198.51.100.2/32"]}]}"#;
+        let live =
+            r#"{"PeersChanged": [{"ID": 2, "StableID": "p2", "Addresses": ["198.51.100.3/32"]}]}"#;
+        let ack = writer
+            .fold(cached.as_bytes(), epoch())
+            .expect("an acknowledgement");
+        let resp: ts_control_serde::MapResponse<'_> = serde_json::from_str(live).unwrap();
+        fold.fold(&resp, live.as_bytes(), epoch());
+        writer.check_agrees(&resp, fold.map(), false);
+        // No await between the submission and the check: a queued removal has not run yet.
+        ack.submit_installed_with_peers([2].into_iter().collect())
+            .await;
+        assert!(
+            !cache.path().exists(),
+            "the disagreeing cache outlived the submission"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// CodeRabbit on #740: a writer bound to the owner of its profile directory touches the cache
+    /// only while that owner holds the directory. A write queued behind slow I/O whose owner then
+    /// lets the directory go (a runtime whose graceful shutdown timed out) is never made, so it
+    /// cannot replace the cache of a runtime that took the directory over. Before, the worker
+    /// wrote it whenever the I/O came free.
+    #[tokio::test]
+    async fn a_released_owner_stops_the_cache_io() {
+        let dir = scratch_dir("owner-released");
+        let cache = NetmapCache::new(&dir);
+        let writer = NetmapCacheWriter::new(cache.clone());
+        let owner: Arc<dyn core::any::Any + Send + Sync> = Arc::new(());
+        writer.bind_owner(Arc::downgrade(&owner));
+        install(&writer, &cache_test_netmap(GRANT, None)).await;
+        assert!(cache.path().exists(), "a live owner's writer writes");
+        let has_dns = async || {
+            cache
+                .load_state_update()
+                .await
+                .is_some_and(|update| update.dns_config.is_some())
+        };
+
+        let held = writer.hold_io().await;
+        let ack = writer
+            .fold(
+                br#"{"DNSConfig": {"Domains": ["example.ts.net"]}}"#,
+                epoch(),
+            )
+            .expect("an acknowledgement");
+        ack.submit_installed_with_peers(BTreeSet::new()).await;
+        drop(owner);
+        drop(held);
+        writer.flush().await;
+        assert!(
+            cache.path().exists() && !has_dns().await,
+            "a write queued before the owner let the directory go was made"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// GeiserX #726: a change to a region the DERP map lacks is ignored, but the node has moved
