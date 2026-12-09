@@ -336,12 +336,15 @@ impl NetmapFrameDecoder {
     }
 }
 
+/// The test view of the poll: each frame decoded into a [`StateUpdate`]. It ends at the first
+/// framing or JSON error, as the live poll does.
 #[cfg(test)]
 pub fn map_stream(reader: impl AsyncRead + Unpin) -> impl Stream<Item = StateUpdate> {
     use futures_util::StreamExt as _;
-    map_stream_inner(reader, None).filter_map(|frame| {
-        core::future::ready(frame.ok().and_then(|f| state_update_from_frame(&f)))
-    })
+    map_stream_inner(reader, None)
+        .map(|frame| frame.ok().and_then(|f| state_update_from_frame(&f)))
+        .take_while(|update| core::future::ready(update.is_some()))
+        .filter_map(core::future::ready)
 }
 
 /// The live netmap poll: read each length-prefixed frame off `reader` and decompress it into the
@@ -1738,6 +1741,24 @@ mod tests {
         assert!(
             stream.next().await.is_none(),
             "the malformed second frame must end the stream after the first was delivered"
+        );
+    }
+
+    /// A frame that decompresses but is not a `MapResponse` ends the stream too, as the live poll
+    /// does: a later good frame is not delivered.
+    #[tokio::test]
+    async fn good_frame_then_invalid_json_ends_stream_after_first() {
+        let buf = frame(&[
+            r#"{"MapSessionHandle":"sess-1","Seq":1}"#,
+            "not json",
+            r#"{"Seq":2}"#,
+        ]);
+
+        let mut stream = core::pin::pin!(map_stream(&buf[..]));
+        assert_eq!(stream.next().await.map(|u| u.seq), Some(1));
+        assert!(
+            stream.next().await.is_none(),
+            "the invalid frame ends the stream before the third frame"
         );
     }
 
