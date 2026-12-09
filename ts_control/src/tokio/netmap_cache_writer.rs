@@ -224,12 +224,38 @@ impl NetmapCacheWriter {
     /// cache is discarded, because nothing can say what that frame changed, and nothing is written
     /// until a later map poll opens a session and starts the netmap afresh.
     ///
-    /// The control client's map poll calls this for every frame it decodes, and puts the result on
-    /// [`StateUpdate::netmap_cache`](super::StateUpdate::netmap_cache).
+    /// The control client's map poll folds through [`fold_in_poll`](Self::fold_in_poll) instead,
+    /// which ends the poll at a frame the aggregate cannot decode.
     pub fn fold(&self, frame: &[u8], now: DateTime<Utc>) -> Option<NetmapCacheAck> {
+        self.fold_frame(frame, now, false).unwrap_or_default()
+    }
+
+    /// [`fold`](Self::fold), for the live map poll, which puts the result on
+    /// [`StateUpdate::netmap_cache`](super::StateUpdate::netmap_cache).
+    ///
+    /// `Err` when the frame ends the poll: it does not decode as the aggregate reads it (or the
+    /// poll resumes a session whose frame did not). The poll treats it as Go treats a frame it
+    /// cannot decode: it stops the poll without installing the frame, and opens a new map session
+    /// (`direct.go:1293-1297`). The aggregate refused the frame whole, so it still holds the netmap
+    /// as of the frame before, and nothing here changes: the acknowledgement of that frame still
+    /// writes it, and the new session starts the netmap afresh.
+    pub(crate) fn fold_in_poll(
+        &self,
+        frame: &[u8],
+        now: DateTime<Utc>,
+    ) -> Result<Option<NetmapCacheAck>, NetmapAggregateError> {
+        self.fold_frame(frame, now, true)
+    }
+
+    fn fold_frame(
+        &self,
+        frame: &[u8],
+        now: DateTime<Utc>,
+        ends_poll: bool,
+    ) -> Result<Option<NetmapCacheAck>, NetmapAggregateError> {
         let mut st = self.lock();
         let (new_session, grants) = match st.aggregate.apply(frame, now) {
-            Ok(FoldOutcome::KeepAlive) => return None,
+            Ok(FoldOutcome::KeepAlive) => return Ok(None),
             Ok(outcome) => {
                 // Only a session a poll opens restores writing. After a refused frame the aggregate
                 // can still restart from a frame that is not a whole netmap: a later frame of a poll
@@ -242,6 +268,21 @@ impl NetmapCacheWriter {
                     st.in_step = true;
                 }
                 (new_session, st.caching_enabled())
+            }
+            Err(e)
+                if ends_poll
+                    && matches!(
+                        e,
+                        NetmapAggregateError::NotAMapResponse { .. }
+                            | NetmapAggregateError::ResumedAfterRefusal
+                            | NetmapAggregateError::PollEnded
+                    ) =>
+            {
+                tracing::warn!(
+                    error = %e,
+                    "netmap cache: could not fold a map-poll frame; ending the map poll"
+                );
+                return Err(e);
             }
             Err(e) => {
                 st.in_step = false;
@@ -259,13 +300,13 @@ impl NetmapCacheWriter {
             }
         };
         st.generation += 1;
-        Some(NetmapCacheAck {
+        Ok(Some(NetmapCacheAck {
             writer: self.clone(),
             generation: st.generation,
             new_session,
             grants,
             regions: Arc::new(st.aggregate.derp_region_ids()),
-        })
+        }))
     }
 
     /// This node's home DERP region as the cache records it, `0` for none.

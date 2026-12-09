@@ -1530,7 +1530,23 @@ impl ClientLoop {
                 self.m.lite.pending = true;
             }
             AttemptEvent::Frame(update) => self.on_frame(*update),
-            AttemptEvent::Ended(outcome) => self.on_attempt_end(outcome),
+            AttemptEvent::Ended(outcome) => {
+                // A frame that could not be decoded, here or by the netmap cache, ends the poll
+                // (`map_stream`). Go then opens a new map session (`direct.go:1293-1297`): the
+                // session the frame belonged to cannot be resumed, since nothing of it after the
+                // frame was folded. So the next poll offers no handle and no sequence number.
+                if matches!(
+                    outcome,
+                    Err(Error::Internal(
+                        crate::InternalErrorKind::MessageFormat,
+                        crate::Operation::MapRequest,
+                    ))
+                ) {
+                    tracing::warn!("rejected a map frame; the next poll opens a new session");
+                    self.m.map.session = MapSession::default();
+                }
+                self.on_attempt_end(outcome);
+            }
         }
     }
 

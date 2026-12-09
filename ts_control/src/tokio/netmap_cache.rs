@@ -1392,12 +1392,12 @@ mod tests {
     ];
 
     /// A frame with such a member is never written by the live poll, so the token cannot reach the
-    /// disk unchecked.
+    /// disk unchecked: the poll ends at it, as at any frame the cache cannot decode (GeiserX #716).
     #[tokio::test]
     async fn unreadable_self_members_are_never_cached() {
         let peers = r#", "Peers": [{"ID": 2, "StableID": "peer-2"}]}"#;
-        for (i, frame) in UNREADABLE_SELF_MEMBERS.iter().enumerate() {
-            let body = format!("{}{peers}", frame.trim_end().strip_suffix('}').unwrap());
+        for (i, member) in UNREADABLE_SELF_MEMBERS.iter().enumerate() {
+            let body = format!("{}{peers}", member.trim_end().strip_suffix('}').unwrap());
             assert!(
                 state_update_from_frame(body.as_bytes()).is_some(),
                 "{i}: the live decode accepts it"
@@ -1405,7 +1405,10 @@ mod tests {
             let dir = scratch_dir(&format!("log-upload-auth-unreadable-{i}"));
             let cache = NetmapCache::new(&dir);
 
-            poll_one(&body, &cache).await;
+            let writer = super::super::NetmapCacheWriter::new(cache.clone());
+            let buf = frame(&body);
+            let updates: Vec<_> = map_stream(&buf[..], Some(writer)).collect().await;
+            assert!(updates.is_empty(), "{i}: the frame ends the poll");
             assert!(!cache.path().exists(), "{i}: written");
 
             std::fs::remove_dir_all(&dir).ok();

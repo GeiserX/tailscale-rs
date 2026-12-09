@@ -1112,6 +1112,94 @@ async fn an_undecodable_frame_is_a_poll_error() {
     );
 }
 
+/// GeiserX #716: a frame that does not decode, here or as the netmap cache reads it, ends the poll,
+/// and the next poll opens a new map session: it offers no handle and no sequence number. Before,
+/// it offered the old cursor, and control resumed a session the cache's netmap had refused, so
+/// the cache refused that whole poll too. The refused frame is never installed, so the netmap
+/// installed last, and the cache written from it, stay until the new session's netmap writes the
+/// cache again.
+#[tokio::test(start_paused = true)]
+async fn a_refused_frame_drops_the_session_cursor() {
+    use crate::tokio::netmap_cache::NetmapCache;
+
+    const OPENING: &str = r#"{"MapSessionHandle": "sess-1", "Seq": 1,
+        "Node": {"ID": 1, "StableID": "self-1", "CapMap": {"cache-network-maps": null}},
+        "Peers": [{"ID": 2, "StableID": "peer-2"}]}"#;
+    const FRESH: &str = r#"{"MapSessionHandle": "sess-2", "Seq": 1,
+        "Node": {"ID": 1, "StableID": "self-1", "CapMap": {"cache-network-maps": null}},
+        "Peers": [{"ID": 3, "StableID": "peer-3"}]}"#;
+    let cached_peers = async |dir: &std::path::Path| match NetmapCache::new(dir)
+        .load_state_update()
+        .await
+        .and_then(|update| update.peer_update)
+    {
+        Some(crate::PeerUpdate::Full(peers)) => peers.into_iter().map(|p| p.id).collect::<Vec<_>>(),
+        _ => Vec::new(),
+    };
+    for (name, refused) in [
+        ("undecodable", "{not json"),
+        // The client's decoder ignores the lowercase `node` member; the cache reads it as the self
+        // node, as Go's `encoding/json` would, and cannot decode its key.
+        (
+            "undecodable by the cache",
+            r#"{"Seq": 2, "PeersRemoved": [2], "node": {"\ud800": null}}"#,
+        ),
+    ] {
+        let dir = std::env::temp_dir().join(format!(
+            "ts-rs-netmap-cache-refused-{}-{}",
+            std::process::id(),
+            name.replace(' ', "-")
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        let setup = Setup {
+            cache: Some(NetmapCacheWriter::new(NetmapCache::new(&dir))),
+            ..Default::default()
+        };
+        let mut client = start_with(setup, move |attempt| FakeControl {
+            stream_prefix: if attempt == 0 {
+                frames(&[OPENING, refused])
+            } else {
+                frames(&[FRESH])
+            },
+            ..FakeControl::with_keep_alives()
+        });
+        let streaming = |json: &serde_json::Value| json["Stream"] == true;
+        let (first, _) = client.next_request("/machine/map", streaming).await;
+        assert!(first["MapSessionHandle"].is_null(), "{name}: {first}");
+
+        let (opening, _) = client.next_frame().await;
+        opening.cache_ack().expect("an ack").installed().await;
+        assert_eq!(cached_peers(&dir).await, [2], "{name}");
+
+        // The refused frame ends the poll; it reaches the consumer as nothing but the poll error.
+        loop {
+            let st = client.next_status().await;
+            assert!(st.map.is_none(), "{name}: the refused frame was delivered");
+            if st.err.is_some() {
+                break;
+            }
+        }
+        assert_eq!(
+            cached_peers(&dir).await,
+            [2],
+            "{name}: the installed netmap stays cached"
+        );
+
+        let (next, _) = client.next_request("/machine/map", streaming).await;
+        assert!(next["MapSessionHandle"].is_null(), "{name}: {next}");
+        assert!(next["MapSessionSeq"].is_null(), "{name}: {next}");
+        let (fresh, _) = client.next_frame().await;
+        assert_eq!(fresh.open, SessionOpen::Fresh, "{name}");
+        fresh.cache_ack().expect("an ack").installed().await;
+        assert_eq!(
+            cached_peers(&dir).await,
+            [3],
+            "{name}: the new session writes"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
 /// A fresh opening drops the old session: after control answers a resume request with a new,
 /// handle-less session (an opening map or an opening keep-alive), the next poll asks to resume
 /// nothing, rather than the old session's handle and cursor.
