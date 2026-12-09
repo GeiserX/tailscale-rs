@@ -461,7 +461,11 @@ pub(crate) fn hostinfo_text(raw: &serde_json::value::RawValue) -> Option<String>
         _ => false,
     };
 
-    let mut value: Value = serde_json::from_str(raw.get()).ok()?;
+    // A text `Value` cannot hold (a number past `f64`, which Go's typed decoder skips in a member
+    // it does not name) is kept as sent rather than dropped.
+    let Ok(mut value) = serde_json::from_str::<Value>(raw.get()) else {
+        return Some(raw.get().to_owned());
+    };
     if let Value::Object(members) = &mut value {
         members.retain(|key, member| !reads_as_absent(key, member));
     }
@@ -2357,6 +2361,15 @@ pub(crate) mod tests {
             row(r#""Container": false"#),
             row(""),
             "a decoded row keeps the difference"
+        );
+        // CodeRabbit on #740: a number `Value` cannot hold does not drop the whole Hostinfo.
+        assert_eq!(
+            row(r#""Hostname": "laptop", "FutureGoField": 1e400"#)
+                .extra
+                .hostinfo
+                .as_deref(),
+            Some(r#"{"Hostname": "laptop", "FutureGoField": 1e400}"#),
+            "kept as sent"
         );
         assert_eq!(row(r#""ShieldsUp": false"#), row(""));
         assert_ne!(
