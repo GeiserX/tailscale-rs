@@ -15,16 +15,16 @@ use crate::{
     session::TransmitSession,
 };
 
-const ID: PeerId = PeerId(1);
+pub(super) const ID: PeerId = PeerId(1);
 
-fn pad16(payload: &[u8]) -> PacketMut {
+pub(super) fn pad16(payload: &[u8]) -> PacketMut {
     let mut v = payload.to_vec();
     v.resize(payload.len().next_multiple_of(16), 0);
     PacketMut::from(v.as_slice())
 }
 
 /// Two endpoints that know each other as [`ID`], with no session.
-fn pair() -> (Endpoint, Endpoint) {
+pub(super) fn pair() -> (Endpoint, Endpoint) {
     let (a_key, b_key) = (NodeKeyPair::new(), NodeKeyPair::new());
     let psk = rand::random::<crate::config::Psk>();
     let (a_pub, b_pub) = (a_key.public, b_key.public);
@@ -48,7 +48,7 @@ fn pair() -> (Endpoint, Endpoint) {
 /// B takes A's initiation as if it had arrived a little earlier, so that a later initiation from
 /// A, delivered now, is clear of B's per-peer initiation rate (wireguard-go
 /// `HandshakeInitationRate`).
-fn established(payload: &[u8]) -> (Endpoint, Endpoint) {
+pub(super) fn established(payload: &[u8]) -> (Endpoint, Endpoint) {
     let (mut a, mut b) = pair();
     let init = send(&mut a, payload);
     let earlier = Instant::now() - 2 * HANDSHAKE_INITIATION_RATE;
@@ -60,44 +60,44 @@ fn established(payload: &[u8]) -> (Endpoint, Endpoint) {
     (a, b)
 }
 
-fn send(ep: &mut Endpoint, payload: &[u8]) -> Vec<PacketMut> {
+pub(super) fn send(ep: &mut Endpoint, payload: &[u8]) -> Vec<PacketMut> {
     ep.send([(ID, vec![PacketMut::from(payload)])])
         .to_peers
         .remove(&ID)
         .unwrap_or_default()
 }
 
-fn peer_out(mut result: RecvResult) -> Vec<PacketMut> {
+pub(super) fn peer_out(mut result: RecvResult) -> Vec<PacketMut> {
     result.to_peers.remove(&ID).unwrap_or_default()
 }
 
-fn local(result: &RecvResult) -> Vec<PacketMut> {
+pub(super) fn local(result: &RecvResult) -> Vec<PacketMut> {
     result.to_local.get(&ID).cloned().unwrap_or_default()
 }
 
 /// The packets `ep` emits when its timers run `secs` seconds from now.
-fn fire(ep: &mut Endpoint, secs: u64) -> Vec<PacketMut> {
+pub(super) fn fire(ep: &mut Endpoint, secs: u64) -> Vec<PacketMut> {
     ep.dispatch_events(Instant::now() + Duration::from_secs(secs))
         .to_peers
         .remove(&ID)
         .unwrap_or_default()
 }
 
-fn is_initiation(packet: &PacketMut) -> bool {
+pub(super) fn is_initiation(packet: &PacketMut) -> bool {
     matches!(
         Message::try_from(packet.as_ref()),
         Ok(Message::HandshakeInitiation(_))
     )
 }
 
-fn is_transport(packet: &PacketMut) -> bool {
+pub(super) fn is_transport(packet: &PacketMut) -> bool {
     matches!(
         Message::try_from(packet.as_ref()),
         Ok(Message::TransportDataHeader(_))
     )
 }
 
-fn initiations(packets: &[PacketMut]) -> Vec<PacketMut> {
+pub(super) fn initiations(packets: &[PacketMut]) -> Vec<PacketMut> {
     packets
         .iter()
         .filter(|p| is_initiation(p))
@@ -105,7 +105,7 @@ fn initiations(packets: &[PacketMut]) -> Vec<PacketMut> {
         .collect()
 }
 
-fn transports(packets: &[PacketMut]) -> Vec<PacketMut> {
+pub(super) fn transports(packets: &[PacketMut]) -> Vec<PacketMut> {
     packets
         .iter()
         .filter(|p| is_transport(p))
@@ -113,13 +113,13 @@ fn transports(packets: &[PacketMut]) -> Vec<PacketMut> {
         .collect()
 }
 
-fn only(mut packets: Vec<PacketMut>) -> PacketMut {
+pub(super) fn only(mut packets: Vec<PacketMut>) -> PacketMut {
     assert_eq!(packets.len(), 1, "exactly one packet");
     packets.remove(0)
 }
 
 /// The index a message is addressed to.
-fn receiver(packet: &PacketMut) -> u32 {
+pub(super) fn receiver(packet: &PacketMut) -> u32 {
     Message::try_from(packet.as_ref())
         .ok()
         .and_then(|m| m.receiver_id())
@@ -128,7 +128,7 @@ fn receiver(packet: &PacketMut) -> u32 {
 }
 
 /// The index a handshake response's sender receives on.
-fn response_sender(packet: &PacketMut) -> SessionId {
+pub(super) fn response_sender(packet: &PacketMut) -> SessionId {
     as_resp(packet).sender_id()
 }
 
@@ -712,7 +712,7 @@ fn a_response_must_name_the_initiations_index() {
     let mut readdressed = response.clone();
     let current = seam::current_recv_id(&a);
     readdressed.as_mut()[8..12].copy_from_slice(&u32::from(current).to_le_bytes());
-    MACSender::new(&a.state.my_key.public).write_macs(readdressed.as_mut());
+    MACSender::new(&a.my_key().public).write_macs(readdressed.as_mut());
     let ids = a.session_id_count();
     let refused = a.recv(vec![readdressed]);
     assert!(refused.sessions_established.is_empty() && refused.to_peers.is_empty());
@@ -1166,44 +1166,44 @@ fn removing_a_peer_retires_every_slot_and_the_initiation() {
 
 /// Test seams: reach into a peer's keypairs to age them or spend their nonces, and check the
 /// slot/index invariant.
-mod seam {
+pub(super) mod seam {
     use super::*;
     use crate::session::ReceiveSession;
 
     /// The slot/index invariant (see [`Keypairs`](super::super::keypairs::Keypairs)).
-    pub(super) fn check(ep: &Endpoint) {
+    pub(in crate::endpoint) fn check(ep: &Endpoint) {
         ep.assert_slot_index_invariant();
     }
 
-    pub(super) fn backdate_current(ep: &mut Endpoint, by: Duration) {
+    pub(in crate::endpoint) fn backdate_current(ep: &mut Endpoint, by: Duration) {
         let keypair = ep.peers.get_mut(&ID).unwrap().keypairs.current_mut();
         let keypair = keypair.expect("a current keypair");
         keypair.send.backdate(by);
         keypair.recv.backdate(by);
     }
 
-    pub(super) fn backdate_next(ep: &mut Endpoint, by: Duration) {
+    pub(in crate::endpoint) fn backdate_next(ep: &mut Endpoint, by: Duration) {
         let keypair = ep.peers.get_mut(&ID).unwrap().keypairs.next_mut();
         let keypair = keypair.expect("a next keypair");
         keypair.send.backdate(by);
         keypair.recv.backdate(by);
     }
 
-    pub(super) fn backdate_all(ep: &mut Endpoint, by: Duration) {
+    pub(in crate::endpoint) fn backdate_all(ep: &mut Endpoint, by: Duration) {
         for keypair in ep.peers.get_mut(&ID).unwrap().keypairs.all_mut() {
             keypair.send.backdate(by);
             keypair.recv.backdate(by);
         }
     }
 
-    pub(super) fn exhaust_current_send(ep: &mut Endpoint) {
+    pub(in crate::endpoint) fn exhaust_current_send(ep: &mut Endpoint) {
         let keypair = ep.peers.get_mut(&ID).unwrap().keypairs.current_mut();
-        keypair.expect("a current keypair").send.exhaust();
+        keypair.expect("a current keypair").send.expire();
     }
 
-    pub(super) fn exhaust_next_send(ep: &mut Endpoint) {
+    pub(in crate::endpoint) fn exhaust_next_send(ep: &mut Endpoint) {
         let keypair = ep.peers.get_mut(&ID).unwrap().keypairs.next_mut();
-        keypair.expect("a next keypair").send.exhaust();
+        keypair.expect("a next keypair").send.expire();
     }
 
     /// A transport packet sealed on `next`'s send half. A responder does not send on `next`
@@ -1216,19 +1216,22 @@ mod seam {
         packet
     }
 
-    pub(super) fn current_recv_id(ep: &Endpoint) -> SessionId {
+    pub(in crate::endpoint) fn current_recv_id(ep: &Endpoint) -> SessionId {
         ep.peers[&ID].keypairs.recv_ids()[0].expect("a current keypair")
     }
 
     /// Where the receive session for `id` is stored, in whichever slot holds it.
-    pub(super) fn recv_addr(ep: &Endpoint, id: SessionId) -> Option<*const ReceiveSession> {
+    pub(in crate::endpoint) fn recv_addr(
+        ep: &Endpoint,
+        id: SessionId,
+    ) -> Option<*const ReceiveSession> {
         ep.peers[&ID]
             .keypairs
             .find(id)
             .map(|keypair| &keypair.recv as *const ReceiveSession)
     }
 
-    pub(super) fn staged(ep: &Endpoint) -> usize {
+    pub(in crate::endpoint) fn staged(ep: &Endpoint) -> usize {
         ep.peers[&ID].staged.0.len()
     }
 }

@@ -564,10 +564,15 @@ impl SentHandshake {
 /// then (`Peer::initiation_superseded`), where Go's handshake state and ours agree again.
 pub(crate) struct Handshake {
     /// Initiator role: we sent a [`HandshakeInitiation`] and are awaiting a [`HandshakeResponse`]
-    /// (msg2). Holds the in-progress [`SentHandshake`] and our mac1 (needed to authenticate a
-    /// cookie reply). Its `REKEY_TIMEOUT` retransmit timer is one of the peer's timers, not part
-    /// of this slot.
-    initiated: Option<(SentHandshake, Mac)>,
+    /// (msg2). Holds the initiation's session id, the in-progress [`SentHandshake`] and our mac1
+    /// (needed to authenticate a cookie reply). Its `REKEY_TIMEOUT` retransmit timer is one of
+    /// the peer's timers, not part of this slot.
+    ///
+    /// The [`SentHandshake`] is boxed so that a key change can retire it by moving a pointer and
+    /// leave the wipe of its secrets (and, for a hybrid initiation, its ML-KEM key) to the caller,
+    /// where they are stored ([`Self::take_initiated`]). The id sits beside the box so that
+    /// retiring it does not read the box.
+    initiated: Option<(SessionId, Box<SentHandshake>, Mac)>,
     /// Responder role: the TAI64N timestamp of the newest initiation we answered (wireguard-go
     /// `Handshake.lastTimestamp`). An initiation that is not strictly newer is a replay.
     last_timestamp: Option<TAI64N>,
@@ -591,7 +596,7 @@ impl Handshake {
             self.initiated.is_none(),
             "an initiation is sent only with none in flight"
         );
-        self.initiated = Some((sent, mac1));
+        self.initiated = Some((sent.id, Box::new(sent), mac1));
     }
 
     /// Whether an *initiation* of ours is in flight (awaiting a response).
@@ -603,18 +608,26 @@ impl Handshake {
     /// id of the keypair that completing it will produce.
     #[cfg(test)]
     pub(crate) fn initiated_session_id(&self) -> Option<SessionId> {
-        self.initiated.as_ref().map(|(handshake, ..)| handshake.id)
+        self.initiated.as_ref().map(|(id, ..)| *id)
     }
 
-    /// Drop the in-flight initiation, if any, wiping its secrets, and return its session id for
-    /// the caller to free.
-    pub(crate) fn abandon(&mut self) -> Option<SessionId> {
-        self.initiated.take().map(|(handshake, ..)| handshake.id)
+    /// Test seam: where the in-flight initiation is stored.
+    #[cfg(test)]
+    pub(crate) fn initiated_addr(&self) -> Option<*const SentHandshake> {
+        self.initiated
+            .as_ref()
+            .map(|(_, sent, _)| &**sent as *const SentHandshake)
+    }
+
+    /// Take the in-flight initiation out, if any, with its session id for the caller to free.
+    /// Its secrets are wiped where they are stored when the box is dropped.
+    pub(crate) fn take_initiated(&mut self) -> Option<(SessionId, Box<SentHandshake>)> {
+        self.initiated.take().map(|(id, sent, _)| (id, sent))
     }
 
     /// Our mac1 from the in-flight initiation, needed to authenticate a cookie reply.
     pub(crate) fn mac1(&self) -> Option<&Mac> {
-        self.initiated.as_ref().map(|(_, mac1)| mac1)
+        self.initiated.as_ref().map(|(.., mac1)| mac1)
     }
 
     /// Whether an initiation carrying `timestamp` is a replay.
@@ -660,9 +673,9 @@ impl Handshake {
         hybrid: bool,
         now: Instant,
     ) -> Option<Box<Keypair>> {
-        let (sent_handshake, ..) = self.initiated.as_ref()?;
+        let (id, sent_handshake, _) = self.initiated.as_ref()?;
 
-        if packet.receiver_id() != sent_handshake.id {
+        if packet.receiver_id() != *id {
             return None;
         }
         if packet.is_hybrid() != hybrid {
@@ -676,7 +689,7 @@ impl Handshake {
 
         let keypair = Keypair::new(
             TransmitSession::new(session_keys.initiator_to_responder, packet.sender_id(), now),
-            ReceiveSession::new(session_keys.responder_to_initiator, sent_handshake.id, now),
+            ReceiveSession::new(session_keys.responder_to_initiator, *id, now),
             true,
         );
 
@@ -705,6 +718,33 @@ pub(crate) mod tests {
         assert!(keys.responder_to_initiator.iter().all(|&b| b == 0));
         fn assert_drop_wipe<T: zeroize::ZeroizeOnDrop>() {}
         assert_drop_wipe::<SessionKeys>();
+    }
+
+    /// What a key change retires into `KeyChanged`: every secret of a pending initiation, hybrid
+    /// included, wipes itself where it is stored when the box is dropped. None of them is a
+    /// transport key, so this holds with either transport backend. The exhaustive pattern fails to
+    /// compile if a field is added.
+    #[test]
+    fn a_pending_initiation_wipes_its_secrets_on_drop() {
+        fn wipes<T: zeroize::ZeroizeOnDrop>(_: &T) {}
+        let (sent, _) = initiate_handshake(
+            NodePrivateKey::random(),
+            NodeKeyPair::new().public,
+            SessionId::from(1),
+            TAI64N::from(std::time::SystemTime::now()),
+            true,
+        );
+        let SentHandshake {
+            id: _,
+            my_ephemeral,
+            my_static,
+            kem,
+            handshake,
+        } = sent;
+        wipes(&my_ephemeral);
+        wipes(&my_static);
+        wipes(&kem.expect("a hybrid initiation"));
+        wipes(&handshake);
     }
 
     /// The transport send path zero-pads each payload up to a 16-byte boundary before sealing
@@ -989,7 +1029,7 @@ pub(crate) mod tests {
         let handshake_mac = a_mac_send.write_macs(init_pkt.as_mut());
 
         let mut a_handshake = Handshake {
-            initiated: Some((a_handshake, handshake_mac)),
+            initiated: Some((a_handshake.id, Box::new(a_handshake), handshake_mac)),
             last_timestamp: None,
         };
 
@@ -1009,7 +1049,7 @@ pub(crate) mod tests {
         assert_eq!(b_handshake.is_hybrid(), hybrid);
         // Go `TestNoiseHandshake`: after the initiation both sides hold the same chaining key and
         // transcript hash.
-        let a_state = &a_handshake.initiated.as_ref().unwrap().0.handshake;
+        let a_state = &a_handshake.initiated.as_ref().unwrap().1.handshake;
         assert_eq!(a_state.chaining_key, b_handshake.handshake.chaining_key);
         assert_eq!(a_state.hash, b_handshake.handshake.hash);
         let b_session = SessionId::random(); // B wants to receive at this ID

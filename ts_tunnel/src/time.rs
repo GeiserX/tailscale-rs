@@ -150,7 +150,7 @@ impl TAI64NClock {
     }
 
     #[cfg(test)]
-    fn now_from_systemtime(&mut self, t: SystemTime) -> TAI64N {
+    pub(crate) fn now_from_systemtime(&mut self, t: SystemTime) -> TAI64N {
         self.last = TAI64N::from(t).clamp_after(self.last);
         self.last
     }

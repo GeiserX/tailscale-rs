@@ -32,6 +32,9 @@ rand.workspace = true
 # Already used by the workspace TLS stack. Accelerates transport AEAD with ring's
 # existing assembly backends; no additional crypto provider or production version.
 ring = { workspace = true, optional = true }
+# Constant-time comparison of private keys at a key change (wireguard-go
+# `NoisePrivateKey.Equals`). Already in the tree (`ts_tls_util`, RustCrypto).
+subtle = "2"
 tracing.workspace = true
 x25519-dalek.workspace = true
 zerocopy.workspace = true
@@ -75,6 +78,13 @@ harness = false
 
 [[bench]]
 name = "transport_data"
+harness = false
+
+# Guard-hold proxy for the key-change primitives (`set_private_key`, `take_peers`) at 100, 1k and
+# 5k peers, including the 5k pending-hybrid worst case:
+#   cargo bench -p geiserx_ts_tunnel --bench key_change
+[[bench]]
+name = "key_change"
 harness = false
 
 [lints]

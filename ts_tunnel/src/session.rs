@@ -143,6 +143,17 @@ impl NonceGenerator {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Use the counter up: no nonce below [`REJECT_AFTER_MESSAGES`] is issued afterwards. Never
+    /// moves it backwards.
+    fn exhaust(&mut self) {
+        // `&mut`: no other reference, so no lock to take.
+        let nonce = self
+            .nonce
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *nonce = (*nonce).max(REJECT_AFTER_MESSAGES);
+    }
+
     /// Test-only: seed the counter directly so volume-threshold logic (which is otherwise reachable
     /// only after ~2^64 packets) can be exercised without exhausting the generator.
     #[cfg(test)]
@@ -310,11 +321,11 @@ impl TransmitSession {
         self.backdated += by;
     }
 
-    /// Test seam: spend the nonces up to the [`REJECT_AFTER_MESSAGES`] ceiling, so the session
-    /// may no longer send while its age is unchanged.
-    #[cfg(test)]
-    pub(crate) fn exhaust(&self) {
-        self.nonce.set_count(REJECT_AFTER_MESSAGES);
+    /// Stop this session from sending while its age is unchanged: wireguard-go
+    /// `ExpireCurrentKeypairs` stores `RejectAfterMessages` in the send nonce
+    /// (`device/peer.go:403-411`). Afterwards [`Self::expired`] holds.
+    pub(crate) fn expire(&mut self) {
+        self.nonce.exhaust();
     }
 }
 

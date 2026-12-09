@@ -18,6 +18,9 @@ pub type Encapsulated = (Box<[u8; CT_LEN]>, Zeroizing<[u8; 32]>);
 /// The initiator's ephemeral ML-KEM-768 decapsulation key. Wiped on drop by `ml-kem`.
 pub struct DecapKey(DecapsulationKey<MlKem768>);
 
+// The only field wipes itself on drop (`ml-kem`'s `ZeroizeOnDrop`).
+impl zeroize::ZeroizeOnDrop for DecapKey {}
+
 impl DecapKey {
     /// A fresh key from the OS CSPRNG.
     pub fn generate() -> Self {
