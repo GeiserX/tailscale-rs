@@ -226,6 +226,10 @@ pub(crate) enum TkaSyncDriverError {
     /// through its storage, `tailnet-lock.go:487-533`).
     #[error("TKA chain not stored: {0}")]
     Store(#[from] crate::tka_chain::ChainStoreError),
+    /// Control reported the lock off, but its disablement secret is not one the held chain
+    /// verifies, so the lock stays on (Go "Disablement failed, leaving TKA enabled").
+    #[error("control's disablement secret does not verify against the tailnet-lock chain")]
+    DisablementRefused,
 }
 
 /// Decode a base64-of-CBOR AUM batch (the wire form of `MissingAUMs`) into domain [`Aum`]s.
@@ -333,6 +337,29 @@ pub(crate) async fn sync_tka(
         store,
         oldest,
     }))
+}
+
+/// Go `tkaSyncIfNeeded`'s disable branch (`tailnet-lock.go:384-414`): with control reporting the
+/// lock off while `current` is held, fetch the bootstrap and check its disablement secret against
+/// the chain (Go `tkaApplyDisablementLocked`, `Authority.ValidDisablement`). `Ok` only for a secret
+/// the chain verifies; the caller then removes the chain.
+pub(crate) async fn check_disablement(
+    config: &ts_control::Config,
+    keys: &ts_keys::NodeState,
+    current: &SyncedTka,
+) -> Result<(), TkaSyncDriverError> {
+    let resp = tka_bootstrap(
+        &config.server_url,
+        keys,
+        current.authority.head().to_base32(),
+        config.allow_http_key_fetch,
+    )
+    .await?;
+    if current.authority.valid_disablement(&resp.disablement_secret) {
+        Ok(())
+    } else {
+        Err(TkaSyncDriverError::DisablementRefused)
+    }
 }
 
 /// Parse a wire offer (base32 head + ancestors) into a domain [`SyncOffer`]. A malformed base32 hash

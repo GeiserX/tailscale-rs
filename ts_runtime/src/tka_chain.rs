@@ -21,8 +21,10 @@
 //! no longer begin. A start that the old owner or its write outlasts fails busy instead.
 //!
 //! The chain changes only through verified outcomes. A bare disabled bit, an absent genesis, a
-//! failed sync and a failed write leave it as it was; only a verified disablement may remove it,
-//! and that check (TKA1) is not ported, so nothing here removes a chain.
+//! failed sync and a failed write leave it as it was; only a verified disablement removes it: with
+//! the lock reported off, the task fetches control's disablement secret and the chain is removed
+//! only when the secret matches one of its disablement values (Go `tkaApplyDisablementLocked`,
+//! `tailnet-lock.go:405-414,517-526`).
 
 use std::{
     fs::File,
@@ -234,6 +236,19 @@ impl ProfileLease {
         }
         // The rename is durable only once the directory entry is: without this a power cut can
         // bring back the older chain, an authority this node has already moved past.
+        #[cfg(unix)]
+        File::open(&self.dir)?.sync_all()?;
+        Ok(())
+    }
+
+    /// Remove the chain, synchronously (Go `tkaApplyDisablementLocked`'s `storage.RemoveAll`): a
+    /// chain already gone counts as removed. Runs with the lease held by its caller.
+    fn remove_chain(&self) -> std::io::Result<()> {
+        match std::fs::remove_file(self.dir.join(ts_control::TKA_CHAIN_CACHE_FILE)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        }
         #[cfg(unix)]
         File::open(&self.dir)?.sync_all()?;
         Ok(())
@@ -522,20 +537,47 @@ impl ChainWriter {
         synced: &SyncedTka,
         stopped: &watch::Receiver<bool>,
     ) -> Result<(), ChainStoreError> {
-        let lease = {
-            let stopped = stopped.borrow();
-            if *stopped {
-                return Err(ChainStoreError::Stopped);
-            }
-            let Some(lease) = &self.lease else {
-                return Ok(());
-            };
-            #[cfg(test)]
-            admission_pause(&self.admission);
-            lease.upgrade().ok_or(ChainStoreError::Stopped)?
+        let Some(lease) = self.admit(stopped)? else {
+            return Ok(());
         };
         let blob = crate::tka_sync::encode_chain(&synced.store, synced.oldest)
             .ok_or(ChainStoreError::Unwalkable)?;
+        self.run_held(move || lease.write_chain(&blob)).await
+    }
+
+    /// Remove the chain after a verified disablement, unless `stopped` reads `true` or the owner
+    /// has released the lease, under the same one-step admission as
+    /// [`commit_unless`](Self::commit_unless).
+    async fn remove_unless(&self, stopped: &watch::Receiver<bool>) -> Result<(), ChainStoreError> {
+        let Some(lease) = self.admit(stopped)? else {
+            return Ok(());
+        };
+        self.run_held(move || lease.remove_chain()).await
+    }
+
+    /// Admit a write: `Ok(None)` in memory, the lease made strong otherwise. The stop cell's read
+    /// guard is held while the weak reference is upgraded.
+    fn admit(
+        &self,
+        stopped: &watch::Receiver<bool>,
+    ) -> Result<Option<Arc<ProfileLease>>, ChainStoreError> {
+        let stopped = stopped.borrow();
+        if *stopped {
+            return Err(ChainStoreError::Stopped);
+        }
+        let Some(lease) = &self.lease else {
+            return Ok(None);
+        };
+        #[cfg(test)]
+        admission_pause(&self.admission);
+        lease.upgrade().map(Some).ok_or(ChainStoreError::Stopped)
+    }
+
+    /// Run an admitted write on its own blocking thread, which owns the lease until it is done.
+    async fn run_held(
+        &self,
+        write: impl FnOnce() -> std::io::Result<()> + Send + 'static,
+    ) -> Result<(), ChainStoreError> {
         #[cfg(test)]
         let hold = self.hold.lock().unwrap().take();
         let write = tokio::task::spawn_blocking(move || {
@@ -544,30 +586,65 @@ impl ChainWriter {
                 hold.entered.send(()).ok();
                 hold.release.blocking_recv().ok();
             }
-            lease.write_chain(&blob)
+            write()
         });
         write.await.map_err(std::io::Error::other)??;
         Ok(())
     }
 }
 
-/// What a sync produced, once its chain is stored: `Ok(Some)` a verified chain that has committed,
-/// `Ok(None)` no genesis from control (no change), `Err` a failed round trip, verification or write
-/// (no change).
-pub(crate) type SyncResult = Result<Option<SyncedTka>, TkaSyncDriverError>;
+/// What an authority task produced.
+#[derive(Clone)]
+pub(crate) enum SyncOutcome {
+    /// A verified chain; once reported, it has committed.
+    Chain(SyncedTka),
+    /// Control returned no genesis: nothing changes.
+    NoGenesis,
+    /// Control reported the lock off and sent a disablement secret the held chain verifies; once
+    /// reported, the chain is removed.
+    Disabled,
+}
+
+/// What an authority task produced, once it is stored: `Err` is a failed round trip, verification,
+/// disablement check or write, and changes nothing.
+pub(crate) type SyncResult = Result<SyncOutcome, TkaSyncDriverError>;
+
+/// What an authority task asks control for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SyncKind {
+    /// Bootstrap or advance the chain (the lock is on).
+    Sync,
+    /// Check control's disablement secret against the held chain (the lock is reported off).
+    Disable,
+}
+
+/// What the owner of the enforcement cell must do after an authority task.
+pub(crate) enum AuthorityChange {
+    /// Enforce this verified chain's authority.
+    Enforce(Arc<ts_tka::Authority>),
+    /// A verified disablement removed the chain: enforce nothing.
+    Disable,
+}
+
+/// How long after a failed disablement check the next one waits. Go checks on every full netmap
+/// (`tailnet-lock.go:384-414`); here every map status would ask, so a secret that keeps failing
+/// is asked for again at most this often.
+const DISABLE_RETRY: Duration = Duration::from_secs(60);
 
 /// The running authority task: a sync whose verified chain is stored before it reports.
 pub(crate) struct AuthorityTask {
     cancel: watch::Sender<bool>,
-    handle: tokio::task::JoinHandle<()>,
+    /// Ends with what the task stored, reported or not.
+    handle: tokio::task::JoinHandle<Option<SyncOutcome>>,
 }
 
 impl AuthorityTask {
     /// Spawn `sync`, commit what it verified to `store`, then hand the result to `report`, unless
     /// the task was stopped first. A stop during the round trips abandons them, a stop before the
     /// write began means it never does, and a stop after the write began lets the write finish and
-    /// drops the result. An admitted write holds the profile's lease, not the owner, so it finishes
-    /// before a later owner starts even when this one is dropped without joining the task.
+    /// drops the report; the task still ends with what it stored, for [`finish`](Self::finish). An
+    /// admitted write holds the profile's lease, not the owner, so it finishes before a later owner
+    /// starts even when this one is dropped without joining the task.
     fn spawn<S, R>(
         sync: S,
         store: ChainWriter,
@@ -581,28 +658,40 @@ impl AuthorityTask {
         let handle = tokio::spawn(async move {
             let result = tokio::select! {
                 biased;
-                _ = cancelled.wait_for(|stop| *stop) => return,
+                _ = cancelled.wait_for(|stop| *stop) => return None,
                 result = sync => result,
             };
             let result = store_verified(result, &store, &cancelled).await;
-            // A stop seen here drops the result; one that lands after this check is the
+            let stored = match &result {
+                Ok(outcome @ (SyncOutcome::Chain(_) | SyncOutcome::Disabled)) => {
+                    Some(outcome.clone())
+                }
+                Ok(SyncOutcome::NoGenesis) | Err(_) => None,
+            };
+            // A stop seen here drops the report; one that lands after this check is the
             // generation fence's: `TkaAuthority::finish` moves the generation before it stops the
-            // task, so a result queued now is never adopted.
+            // task, so a result queued now is never adopted. Either way `finish` adopts what was
+            // stored from the join.
             if *cancelled.borrow() {
-                return;
+                return stored;
             }
             report(result).await;
+            stored
         });
         Self { cancel, handle }
     }
 
     /// Stop the task and wait for it: a write it was admitted to has finished, and a result it had
     /// not reported is either never reported or reported under a generation its owner has already
-    /// moved past.
-    pub(crate) async fn finish(self) {
+    /// moved past. Returns what the task stored, if anything.
+    pub(crate) async fn finish(self) -> Option<SyncOutcome> {
         self.cancel.send_replace(true);
-        if let Err(e) = self.handle.await {
-            tracing::warn!(error = %e, "the tailnet-lock authority task failed");
+        match self.handle.await {
+            Ok(stored) => stored,
+            Err(e) => {
+                tracing::warn!(error = %e, "the tailnet-lock authority task failed");
+                None
+            }
         }
     }
 
@@ -612,22 +701,20 @@ impl AuthorityTask {
     }
 }
 
-/// Commit a verified chain before it is reported: a write that fails turns the outcome into a
-/// failure, so the runner keeps the chain it had. Nothing is written when `stopped` reads `true` at
-/// admission.
+/// Commit a verified chain, or remove the chain after a verified disablement, before it is
+/// reported: a write that fails turns the outcome into a failure, so the runner keeps the chain it
+/// had. Nothing is written when `stopped` reads `true` at admission.
 async fn store_verified(
     result: SyncResult,
     store: &ChainWriter,
     stopped: &watch::Receiver<bool>,
 ) -> SyncResult {
-    let synced = match result {
-        Ok(Some(synced)) => synced,
-        other => return other,
+    let stored = match &result {
+        Ok(SyncOutcome::Chain(synced)) => store.commit_unless(synced, stopped).await,
+        Ok(SyncOutcome::Disabled) => store.remove_unless(stopped).await,
+        Ok(SyncOutcome::NoGenesis) | Err(_) => return result,
     };
-    match store.commit_unless(&synced, stopped).await {
-        Ok(()) => Ok(Some(synced)),
-        Err(e) => Err(TkaSyncDriverError::Store(e)),
-    }
+    stored.map_err(TkaSyncDriverError::Store).and(result)
 }
 
 /// The profile's Tailnet-Lock authority as the control runner owns it: the chain it holds, the store
@@ -637,10 +724,13 @@ async fn store_verified(
 pub(crate) struct TkaAuthority {
     chain: ChainState,
     store: TkaChainStore,
-    task: Option<AuthorityTask>,
+    /// The running task and what it asks control for.
+    task: Option<(AuthorityTask, SyncKind)>,
     /// The generation a task's result must carry to be adopted; bumped when a task is finished
     /// before it reported, so a result it queued is dropped.
     generation: u64,
+    /// When a disablement check may run again after one failed ([`DISABLE_RETRY`]).
+    disable_retry_at: Option<tokio::time::Instant>,
 }
 
 impl TkaAuthority {
@@ -653,6 +743,7 @@ impl TkaAuthority {
             store,
             task: None,
             generation: 0,
+            disable_retry_at: None,
         }
     }
 
@@ -661,30 +752,35 @@ impl TkaAuthority {
         &self.chain
     }
 
-    /// Whether control's lock status needs a sync now (Go `tkaSyncIfNeeded`,
-    /// `tailnet-lock.go:367-425`): the lock is on and no chain is verified yet (bootstrap) or its
-    /// head differs from control's, and no task is running. With the lock reported off Go asks for
-    /// the disablement secret and turns the lock off only if the authority verifies it; that check
-    /// is not ported (TKA1), so a bare disabled bit needs nothing: a verified chain stays in force
-    /// and an unverifiable one stays stored (design §2d.5, the authority bridge).
-    pub(crate) fn needs_sync(&self, tka: &TkaStatus) -> bool {
-        if !tka.is_enabled() {
-            if self.chain.verified().is_some() {
-                tracing::debug!(
-                    "control reports the tailnet lock disabled with no verified disablement; the \
-                     verified chain stays in force"
-                );
-            }
-            return false;
-        }
+    /// What control's lock status needs now, if anything (Go `tkaSyncIfNeeded`,
+    /// `tailnet-lock.go:357-437`), while no task is running. With the lock on: a sync when no chain
+    /// is verified yet (bootstrap) or its head differs from control's. With the lock reported off
+    /// (no `TKAInfo` included, as Go's `TKAEnabled` reads it) and a verified chain held: a
+    /// disablement check, which removes the chain only if control's disablement secret verifies
+    /// against it; after a failed one the next waits [`DISABLE_RETRY`]. An unverifiable chain stays
+    /// stored with the lock off (design §2d.5, the authority bridge).
+    pub(crate) fn sync_kind(&self, tka: &TkaStatus) -> Option<SyncKind> {
         if self.task.is_some() {
-            return false;
+            return None;
+        }
+        if !tka.is_enabled() {
+            let retry_due = self
+                .disable_retry_at
+                .is_none_or(|at| tokio::time::Instant::now() >= at);
+            return (self.chain.verified().is_some() && retry_due).then_some(SyncKind::Disable);
         }
         // A malformed control head is "different": the sync fail-closes harmlessly.
-        !self.chain.verified().is_some_and(|synced| {
+        let current = self.chain.verified().is_some_and(|synced| {
             ts_tka::AumHash::from_base32(&tka.head)
                 .is_some_and(|head| synced.authority.head_matches(&head))
-        })
+        });
+        (!current).then_some(SyncKind::Sync)
+    }
+
+    /// Whether control's lock status needs a task now ([`sync_kind`](Self::sync_kind)).
+    #[cfg(test)]
+    pub(crate) fn needs_sync(&self, tka: &TkaStatus) -> bool {
+        self.sync_kind(tka).is_some()
     }
 
     /// Start the authority task: `sync` runs from a copy of the verified chain, which stays this
@@ -692,6 +788,7 @@ impl TkaAuthority {
     /// to hand back to [`accept`](Self::accept).
     pub(crate) fn start<S, R>(
         &mut self,
+        kind: SyncKind,
         sync: impl FnOnce(Option<SyncedTka>) -> S,
         report: impl FnOnce(SyncResult, u64) -> R + Send + 'static,
     ) where
@@ -699,81 +796,98 @@ impl TkaAuthority {
         R: Future<Output = ()> + Send + 'static,
     {
         let generation = self.generation;
-        self.task = Some(AuthorityTask::spawn(
+        let task = AuthorityTask::spawn(
             sync(self.chain.verified().cloned()),
             self.store.writer(),
             move |result| report(result, generation),
-        ));
+        );
+        self.task = Some((task, kind));
     }
 
-    /// Adopt a task's result: the authority to enforce when it is a newer verified chain the store
-    /// committed, `None` otherwise (a stale result, no genesis, a failure: nothing changes).
-    pub(crate) fn accept(
-        &mut self,
-        result: SyncResult,
-        generation: u64,
-    ) -> Option<Arc<ts_tka::Authority>> {
+    /// Adopt a task's result: the change to make when it is a newer verified chain the store
+    /// committed or a verified disablement that removed the chain, `None` otherwise (a stale
+    /// result, no genesis, a failure: nothing changes).
+    pub(crate) fn accept(&mut self, result: SyncResult, generation: u64) -> Option<AuthorityChange> {
         if generation != self.generation {
             tracing::info!("TKA sync result from a finished authority task; discarding");
             return None;
         }
         // The task reported, so it is ending; the in-flight guard clears.
-        self.task = None;
+        let kind = self.task.take().map(|(_, kind)| kind);
         match result {
-            Ok(Some(synced)) => {
+            Ok(SyncOutcome::Chain(synced)) => {
                 tracing::info!(
                     head = %synced.authority.head().to_base32(),
                     "TKA sync succeeded; enforcing verified Authority (Go tkaFilterNetmapLocked)"
                 );
                 let authority = synced.authority.clone();
                 self.chain = ChainState::Verified(synced);
-                Some(authority)
+                Some(AuthorityChange::Enforce(authority))
             }
-            Ok(None) => {
+            Ok(SyncOutcome::Disabled) => self.disable(),
+            Ok(SyncOutcome::NoGenesis) => {
                 // Not a disablement: whatever chain this node holds stays (design §2a.8).
                 tracing::info!("TKA sync: control returned no genesis; the chain stays as it was");
                 None
             }
             Err(e) => {
-                // Transport, verify or store failure: the prior chain and authority stay (a failed
-                // sync must not drop enforcement — that would fail OPEN).
+                // Transport, verify, disablement or store failure: the prior chain and authority
+                // stay (a failed sync must not drop enforcement — that would fail OPEN). Go logs a
+                // refused disablement and leaves the lock on (`tailnet-lock.go:406-410`).
+                if kind == Some(SyncKind::Disable) {
+                    self.disable_retry_at = Some(tokio::time::Instant::now() + DISABLE_RETRY);
+                }
                 tracing::warn!(error = %e, "TKA sync failed; keeping prior enforcement state");
                 None
             }
         }
     }
 
-    /// Stop the running task and join it before the profile is handed on (a logout, a shutdown):
-    /// its round trips are abandoned, a write it started has finished, and a result it queued is
-    /// dropped (design F2a-3). A chain it committed before it stopped is the profile's chain now, so
-    /// it is read back and returned to enforce: the store, not the dropped result, says what the
-    /// lock is.
-    pub(crate) async fn finish(&mut self) -> Option<Arc<ts_tka::Authority>> {
-        let task = self.task.take()?;
-        self.generation = self.generation.wrapping_add(1);
-        task.finish().await;
-        let ChainState::Verified(stored) = self.store.load().await else {
-            return None;
-        };
-        if self
-            .chain
-            .verified()
-            .is_some_and(|held| held.authority.head() == stored.authority.head())
-        {
+    /// Adopt a disablement whose removal the store committed: no chain, nothing to enforce.
+    fn disable(&mut self) -> Option<AuthorityChange> {
+        self.disable_retry_at = None;
+        if matches!(self.chain, ChainState::None) {
             return None;
         }
-        tracing::info!(
-            head = %stored.authority.head().to_base32(),
-            "enforcing the tailnet-lock chain a stopped sync stored"
-        );
-        let authority = stored.authority.clone();
-        self.chain = ChainState::Verified(stored);
-        Some(authority)
+        tracing::info!("control's disablement secret verifies; the tailnet lock is off");
+        self.chain = ChainState::None;
+        Some(AuthorityChange::Disable)
+    }
+
+    /// Stop the running task and join it before the profile is handed on (a logout, a shutdown):
+    /// its round trips are abandoned, a write it started has finished, and a result it queued is
+    /// dropped (design F2a-3). What it stored before it stopped is the profile's chain now (a newer
+    /// chain, or none after a disablement), so the task hands it back through its join and it is
+    /// returned to enforce: the store, not the dropped result, says what the lock is, in memory as
+    /// on disk.
+    pub(crate) async fn finish(&mut self) -> Option<AuthorityChange> {
+        let (task, _) = self.task.take()?;
+        self.generation = self.generation.wrapping_add(1);
+        match task.finish().await? {
+            SyncOutcome::Chain(stored) => {
+                if self
+                    .chain
+                    .verified()
+                    .is_some_and(|held| held.authority.head() == stored.authority.head())
+                {
+                    return None;
+                }
+                tracing::info!(
+                    head = %stored.authority.head().to_base32(),
+                    "enforcing the tailnet-lock chain a stopped sync stored"
+                );
+                let authority = stored.authority.clone();
+                self.chain = ChainState::Verified(stored);
+                Some(AuthorityChange::Enforce(authority))
+            }
+            SyncOutcome::Disabled => self.disable(),
+            SyncOutcome::NoGenesis => None,
+        }
     }
 
     /// Stop the running task without waiting (its owner is being dropped without a stop).
     pub(crate) fn abort(&self) {
-        if let Some(task) = &self.task {
+        if let Some((task, _)) = &self.task {
             task.abort();
         }
     }
@@ -875,6 +989,16 @@ mod tests {
         gate: oneshot::Receiver<()>,
         result: SyncResult,
     ) -> mpsc::UnboundedReceiver<(SyncResult, u64)> {
+        start_kind(owner, SyncKind::Sync, gate, result)
+    }
+
+    /// [`start`] for a task of `kind`.
+    fn start_kind(
+        owner: &mut TkaAuthority,
+        kind: SyncKind,
+        gate: oneshot::Receiver<()>,
+        result: SyncResult,
+    ) -> mpsc::UnboundedReceiver<(SyncResult, u64)> {
         async fn after(gate: oneshot::Receiver<()>, result: SyncResult) -> SyncResult {
             gate.await.ok();
             result
@@ -884,6 +1008,7 @@ mod tests {
         }
         let (tx, rx) = mpsc::unbounded_channel();
         owner.start(
+            kind,
             move |_current| after(gate, result),
             move |result, generation| send(tx, (result, generation)),
         );
@@ -905,7 +1030,7 @@ mod tests {
 
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
         let (open, gate) = oneshot::channel();
-        let mut reports = start(&mut owner, gate, Ok(Some(h2.clone())));
+        let mut reports = start(&mut owner, gate, Ok(SyncOutcome::Chain(h2.clone())));
         open.send(()).unwrap();
         let (result, generation) = reports.recv().await.expect("the task reports");
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -1028,7 +1153,7 @@ mod tests {
         let (h, h2) = (chain_of(1), chain_of(2));
         let mut owner = owner_holding(&dir, &h).await;
         let (_never, gate) = oneshot::channel();
-        let mut reports = start(&mut owner, gate, Ok(Some(h2.clone())));
+        let mut reports = start(&mut owner, gate, Ok(SyncOutcome::Chain(h2.clone())));
         assert!(!owner.needs_sync(&lock_on(&h2)), "one task at a time");
 
         assert!(owner.finish().await.is_none());
@@ -1058,14 +1183,13 @@ mod tests {
         let (h, h2) = (chain_of(1), chain_of(2));
         let mut owner = owner_holding(&dir, &h).await;
         let (open, gate) = oneshot::channel();
-        let mut reports = start(&mut owner, gate, Ok(Some(h2.clone())));
+        let mut reports = start(&mut owner, gate, Ok(SyncOutcome::Chain(h2.clone())));
         open.send(()).unwrap();
         let (stale, generation) = reports.recv().await.expect("the write committed first");
 
-        let enforced = owner
-            .finish()
-            .await
-            .expect("the committed chain is enforced");
+        let Some(AuthorityChange::Enforce(enforced)) = owner.finish().await else {
+            panic!("the committed chain is enforced");
+        };
         assert!(enforced.head_matches(&head(&h2)));
         assert_eq!(held_head(&owner), Some(head(&h2)));
         assert!(
@@ -1086,26 +1210,89 @@ mod tests {
     }
 
     /// Review 88 H3: neither an absent genesis nor a bare disabled bit changes a verified chain:
-    /// the authority stays and the file stays.
+    /// the authority stays and the file stays. A disabled bit asks for control's disablement
+    /// secret, and one the chain does not verify changes nothing; the next check waits.
     #[tokio::test]
     async fn no_genesis_and_a_disabled_bit_keep_the_chain() {
         let dir = scratch_dir("no-genesis");
         let h = chain_of(1);
         let mut owner = owner_holding(&dir, &h).await;
         let (open, gate) = oneshot::channel();
-        let mut reports = start(&mut owner, gate, Ok(None));
+        let mut reports = start(&mut owner, gate, Ok(SyncOutcome::NoGenesis));
         open.send(()).unwrap();
         let (result, generation) = reports.recv().await.unwrap();
         assert!(owner.accept(result, generation).is_none());
         assert_eq!(held_head(&owner), Some(head(&h)), "no genesis is no change");
 
+        assert_eq!(
+            owner.sync_kind(&LOCK_OFF),
+            Some(SyncKind::Disable),
+            "a disabled bit asks for the disablement secret"
+        );
+        let (open, gate) = oneshot::channel();
+        let mut reports = start_kind(
+            &mut owner,
+            SyncKind::Disable,
+            gate,
+            Err(TkaSyncDriverError::DisablementRefused),
+        );
+        open.send(()).unwrap();
+        let (result, generation) = reports.recv().await.unwrap();
+        assert!(owner.accept(result, generation).is_none());
+        assert_eq!(held_head(&owner), Some(head(&h)), "a refused secret clears nothing");
+        assert_eq!(stored_head(&dir).await, Some(head(&h)), "the file stays");
         assert!(
             !owner.needs_sync(&LOCK_OFF),
-            "a disabled bit starts nothing"
+            "and the next check waits for its retry time"
         );
-        assert_eq!(held_head(&owner), Some(head(&h)), "and clears nothing");
-        assert_eq!(stored_head(&dir).await, Some(head(&h)), "the file stays");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Go `tkaApplyDisablementLocked`: control reports the lock off and sends a disablement secret
+    /// the chain verifies. The chain is removed from the store before the result is reported, the
+    /// owner holds none and enforces nothing, and a restart opens no chain. Before, nothing removed
+    /// a verified chain, so a node with a profile directory enforced a disabled lock forever.
+    #[tokio::test]
+    async fn a_verified_disablement_removes_the_chain() {
+        let dir = scratch_dir("disabled");
+        let h = chain_of(1);
+        let mut owner = owner_holding(&dir, &h).await;
+        assert_eq!(owner.sync_kind(&LOCK_OFF), Some(SyncKind::Disable));
+        let (open, gate) = oneshot::channel();
+        let mut reports = start_kind(&mut owner, SyncKind::Disable, gate, Ok(SyncOutcome::Disabled));
+        open.send(()).unwrap();
+        let (result, generation) = reports.recv().await.unwrap();
+        assert!(
+            matches!(owner.accept(result, generation), Some(AuthorityChange::Disable)),
+            "the lock turns off"
+        );
+        assert!(matches!(owner.chain(), ChainState::None), "no chain is held");
+        assert_eq!(stored_head(&dir).await, None, "and none is stored");
+        assert!(!owner.needs_sync(&LOCK_OFF), "nothing more to ask");
+        drop(owner);
+        let restarted = TkaAuthority::open(store_at(&dir).await).await;
+        assert!(matches!(restarted.chain(), ChainState::None), "a restart opens none");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// CodeRabbit on #740: with the chain in memory (no profile directory), a sync that committed
+    /// H' and whose report a logout fenced off must still hand H' to `finish`. Before, `finish`
+    /// read the store back, which in memory holds nothing, so the verified chain was dropped.
+    #[tokio::test]
+    async fn a_stopped_sync_hands_its_chain_back_in_memory() {
+        let mut owner = TkaAuthority::open(TkaChainStore::memory()).await;
+        let h = chain_of(1);
+        let (open, gate) = oneshot::channel();
+        let mut reports = start(&mut owner, gate, Ok(SyncOutcome::Chain(h.clone())));
+        open.send(()).unwrap();
+        let (stale, generation) = reports.recv().await.expect("the task reports");
+
+        let Some(AuthorityChange::Enforce(enforced)) = owner.finish().await else {
+            panic!("the committed chain is enforced");
+        };
+        assert!(enforced.head_matches(&head(&h)));
+        assert_eq!(held_head(&owner), Some(head(&h)));
+        assert!(owner.accept(stale, generation).is_none(), "the fenced report adds nothing");
     }
 
     /// Review 88 M9 (design F2a-2): an absent chain, a chain the directory vetting refuses and a
@@ -1150,7 +1337,7 @@ mod tests {
         let h = chain_of(1);
         assert!(owner.needs_sync(&lock_on(&h)), "a sync bootstraps over it");
         let (open, gate) = oneshot::channel();
-        let mut reports = start(&mut owner, gate, Ok(Some(h.clone())));
+        let mut reports = start(&mut owner, gate, Ok(SyncOutcome::Chain(h.clone())));
         open.send(()).unwrap();
         let (result, generation) = reports.recv().await.unwrap();
         assert!(owner.accept(result, generation).is_some());
@@ -1209,7 +1396,7 @@ mod tests {
         });
         let mut owner = TkaAuthority::open(store).await;
         let (open, gate) = oneshot::channel();
-        let mut reports = start(&mut owner, gate, Ok(Some(h2.clone())));
+        let mut reports = start(&mut owner, gate, Ok(SyncOutcome::Chain(h2.clone())));
         open.send(()).unwrap();
         write_entered(in_progress).await;
 
@@ -1260,7 +1447,7 @@ mod tests {
         });
         let mut owner = TkaAuthority::open(store).await;
         let (open, gate) = oneshot::channel();
-        let _reports = start(&mut owner, gate, Ok(Some(chain_of(1))));
+        let _reports = start(&mut owner, gate, Ok(SyncOutcome::Chain(chain_of(1))));
         open.send(()).unwrap();
         write_entered(in_progress).await;
         let mut next =

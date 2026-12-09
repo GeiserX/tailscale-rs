@@ -21,7 +21,7 @@ use ts_magicsock::SelfEndpointType;
 use crate::{
     derp_latency::DerpLatencyMeasurement,
     direct::EndpointAdvertisement,
-    tka_chain::{ChainState, TkaAuthority, TkaChainStore},
+    tka_chain::{AuthorityChange, ChainState, SyncKind, SyncOutcome, TkaAuthority, TkaChainStore},
 };
 
 /// Actor responsible for maintaining the connection to control.
@@ -574,20 +574,21 @@ impl ControlRunner {
     /// round-trip). The result returns via the [`TkaSynced`] self-message, after the task stored
     /// the chain it verified.
     ///
-    /// Go `tkaSyncIfNeeded` (`tailnet-lock.go:367-425`): with the lock on, a sync when no chain is
+    /// Go `tkaSyncIfNeeded` (`tailnet-lock.go:357-437`): with the lock on, a sync when no chain is
     /// verified yet (bootstrap) or control's head differs from ours, and at most one at a time.
-    /// With the lock reported off, Go fetches the disablement secret and turns the lock off only if
-    /// the authority verifies it; that check is not ported (TKA1), so a bare disabled bit changes
-    /// nothing here: a verified chain stays in force and an unverifiable one stays stored (design
-    /// §2d.5, the authority bridge).
+    /// With the lock reported off and a verified chain held, the task fetches the disablement
+    /// secret and the lock turns off only if the chain verifies it (Go
+    /// `tkaApplyDisablementLocked`); a bare disabled bit changes nothing, and an unverifiable chain
+    /// stays stored (design §2d.5, the authority bridge).
     async fn maybe_sync_tka(&mut self, tka: &TkaStatus, self_ref: ActorRef<Self>) {
-        if !self.authority.needs_sync(tka) {
+        let Some(kind) = self.authority.sync_kind(tka) else {
             return;
-        }
+        };
         let config = self.params.config.clone();
         let keys = self.params.env.keys.clone();
         self.authority.start(
-            |current| run_tka_sync(config, keys, current),
+            kind,
+            move |current| run_tka_sync(config, keys, current, kind),
             move |result, generation| report_tka_synced(self_ref, TkaSynced { result, generation }),
         );
     }
@@ -596,8 +597,15 @@ impl ControlRunner {
     /// logout): nothing of it writes the chain afterwards, and a chain it committed before it
     /// stopped is enforced ([`TkaAuthority::finish`], design F2a-3).
     async fn finish_tka_task(&mut self) {
-        if let Some(authority) = self.authority.finish().await {
-            enforce_tka_authority(self.client.netmap_cache(), &self.tka_authority, authority).await;
+        match self.authority.finish().await {
+            Some(AuthorityChange::Enforce(authority)) => {
+                enforce_tka_authority(self.client.netmap_cache(), &self.tka_authority, authority)
+                    .await;
+            }
+            Some(AuthorityChange::Disable) => {
+                self.tka_authority.send_replace(None);
+            }
+            None => {}
         }
     }
 
@@ -606,8 +614,15 @@ impl ControlRunner {
     /// [`enforce_tka_authority`]); anything else, or a result from a task finished before it
     /// reported, leaves the chain and the authority as they were.
     async fn apply_tka_synced(&mut self, result: crate::tka_chain::SyncResult, generation: u64) {
-        let Some(authority) = self.authority.accept(result, generation) else {
-            return;
+        let authority = match self.authority.accept(result, generation) {
+            Some(AuthorityChange::Enforce(authority)) => authority,
+            Some(AuthorityChange::Disable) => {
+                // A verified disablement (Go `tkaApplyDisablementLocked` sets `b.tka = nil`): the
+                // tracker admits its last whole peer set again with no authority.
+                self.tka_authority.send_replace(None);
+                return;
+            }
+            None => return,
         };
         enforce_tka_authority(
             self.client.netmap_cache(),
@@ -1816,8 +1831,20 @@ async fn run_tka_sync(
     config: ts_control::Config,
     keys: Arc<ts_keys::NodeState>,
     current: Option<crate::tka_sync::SyncedTka>,
+    kind: SyncKind,
 ) -> crate::tka_chain::SyncResult {
-    crate::tka_sync::sync_tka(&config, &keys, current).await
+    match (kind, current) {
+        (SyncKind::Disable, Some(current)) => {
+            crate::tka_sync::check_disablement(&config, &keys, &current)
+                .await
+                .map(|()| SyncOutcome::Disabled)
+        }
+        // No chain to disable: nothing to ask.
+        (SyncKind::Disable, None) => Ok(SyncOutcome::NoGenesis),
+        (SyncKind::Sync, current) => crate::tka_sync::sync_tka(&config, &keys, current)
+            .await
+            .map(|synced| synced.map_or(SyncOutcome::NoGenesis, SyncOutcome::Chain)),
+    }
 }
 
 /// Hand a sync's outcome back to the actor thread to apply. A send failure just means the actor is
@@ -2089,9 +2116,11 @@ impl ControlRunner {
         if let Some(tka) = msg.tka.as_ref() {
             self.tka.send_replace(Some(tka.clone()));
         }
-        if let Some(tka) = lock {
-            self.maybe_sync_tka(tka, ctx.actor_ref().clone()).await;
-        }
+        // A map with no `TKAInfo` this session reads as the lock off, as Go's `TKAEnabled` does
+        // (`map.go`, `lastTKAInfo != nil && !Disabled`): with a chain held, that asks control for
+        // its disablement secret, and only a secret the chain verifies turns the lock off.
+        let lock = lock.cloned().unwrap_or_default();
+        self.maybe_sync_tka(&lock, ctx.actor_ref().clone()).await;
 
         // Track the DNS config for `Device::dns_config` (the daemon's `tnet dns status`) and
         // its cert-domain list for `Device::cert_domains`. See `retain_dns_config`: a delta
@@ -4205,9 +4234,11 @@ mod locked_restart_tests {
             head: String::new(),
             disabled: true,
         };
-        assert!(
-            !authority.needs_sync(&disabled),
-            "a bare disabled bit changes nothing"
+        assert_eq!(
+            authority.sync_kind(&disabled),
+            Some(crate::tka_chain::SyncKind::Disable),
+            "a disabled bit asks for the disablement secret, and changes nothing until the chain \
+             verifies it"
         );
         let signed_key = [9u8; 32];
         let signed = crate::peer_tracker::tka_tests::peer_node(
