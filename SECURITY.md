@@ -74,7 +74,13 @@ neither is admitted into the peer database. With no lock synced, every peer is a
 Go's `b.tka == nil` early return / pre-TKA behavior). A verified chain is the profile's own store. With
 a configured profile directory (`netmap_cache_dir`), a stored chain that verifies is re-opened and
 enforced at start-up, before any cached or live netmap. Without one, the chain lives in memory only,
-and a new runtime enforces nothing until a sync verifies a chain again. The chain changes only when a
+and a new runtime enforces nothing until a sync verifies a chain again. A configured directory that
+the runtime cannot create, vet as private to this user (not a link, no group or other permission
+bits) or lock is treated the same way: the runtime starts with a warning, an empty in-memory chain
+and no netmap cache, and does not read the chain stored there. Live peers are then admitted without
+a signature check until the first netmap's sync verifies a chain, as with no lock synced. So a
+configured directory alone does not guarantee enforcement from start-up; the directory must also be
+usable. The chain changes only when a
 sync verifies a newer chain and the store commits it. An absent genesis or a failed sync leaves it in
 force. Control reporting the lock off clears it only for a disablement the chain verifies: the runtime
 fetches control's disablement secret and checks it against the chain's disablement values (Go
