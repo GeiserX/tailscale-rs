@@ -1225,29 +1225,31 @@ impl PeerTracker {
             "new peer state"
         );
 
-        // The runner installs every map whole; one that changed no peer and carried no new self
-        // node (whose attributes ride the snapshot) has nothing to publish.
-        if upserts.is_empty()
-            && deletions.is_empty()
-            && !liveness_changed
-            && msg.node.is_none()
-            && self.seen_state_update
-        {
-            self.rearm_expiry_timer(now, ctx.actor_ref());
-            return;
-        }
-
         // Aim the timer at the soonest expiry in the peer set this response just installed — Go
         // `setControlClientStatusLocked`, which stops the old timer and starts a new one on every
         // netmap. Peers already past their expiry were flagged on the way in, so what is left is
         // strictly in the future.
         self.rearm_expiry_timer(now, ctx.actor_ref());
 
+        let first_map = !self.seen_state_update;
         self.service_pending_requests();
 
-        // Publish the latest peer snapshot to netmap watchers. `send_replace` keeps the receiver's
-        // value current even when there are no subscribers, so a late subscriber sees fresh state.
+        // Publish the latest peer snapshot to netmap watchers, for every installed map, as Go
+        // notifies its watchers of every full netmap (`local.go:2198-2224`). `send_replace` keeps
+        // the receiver's value current even when there are no subscribers, so a late subscriber
+        // sees fresh state.
         self.peer_watch.send_replace(self.status_peers());
+
+        // The runner installs every map whole; one that changed no peer and carried no new self
+        // node (whose attributes ride the snapshot) has no peer change for the bus.
+        if upserts.is_empty()
+            && deletions.is_empty()
+            && !liveness_changed
+            && msg.node.is_none()
+            && !first_map
+        {
+            return;
+        }
 
         if let Err(e) = self
             .env
@@ -2998,6 +3000,36 @@ pub(crate) mod tka_tests {
             tracker.tka_verdicts.computed, 6,
             "a new authority judges every row"
         );
+    }
+
+    /// CodeRabbit on #740: every installed map wakes the netmap watchers, as Go notifies its
+    /// watchers of every full netmap (`local.go:2198-2224`), also one that restates the installed
+    /// peers and carries no self node. Before, the tracker returned before it told the watch.
+    #[tokio::test]
+    async fn every_installed_map_wakes_the_netmap_watchers() {
+        use kameo::actor::Spawn as _;
+
+        let (_tka_tx, tka_rx) = watch::channel(None);
+        let (_time_tx, time_rx) = watch::channel(None);
+        let (_epoch_tx, epoch_rx) = watch::channel(ts_control::Epoch::initial());
+        let tracker = PeerTracker::spawn((test_env(), tka_rx, time_rx, epoch_rx));
+        let peer = peer_node("peer", NODE_KEY_BYTES, Vec::new());
+        tracker
+            .ask(Arc::new(netmap_with_peers(vec![peer.clone()])))
+            .await
+            .unwrap();
+        let mut netmap = tracker.ask(WatchNetmap).await.unwrap();
+        assert_eq!(netmap.borrow_and_update().len(), 1);
+
+        tracker
+            .ask(Arc::new(netmap_with_peers(vec![peer])))
+            .await
+            .unwrap();
+        assert!(
+            netmap.has_changed().unwrap(),
+            "a map that restates the peers woke no watcher"
+        );
+        assert_eq!(netmap.borrow_and_update().len(), 1);
     }
 
     /// End-to-end through the REAL enforcement-authority transport (the `watch` cell the control
