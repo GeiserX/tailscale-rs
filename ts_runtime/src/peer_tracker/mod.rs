@@ -7671,6 +7671,51 @@ mod index_eviction_tests {
             assert_eq!(wg.peer_key(ts_tunnel::PeerId(id.0)), Some(key));
         }
     }
+
+    /// The same device seen through continuing maps, which the runtime feeds the tracker as
+    /// `PeerUpdate::Rebuild`: the new node appears before the old one leaves. While both rows hold
+    /// the key, the higher control node ID (the new node) holds it in the tunnel, as in Go.
+    #[tokio::test]
+    async fn a_node_key_reregistered_in_a_continuing_map_reaches_the_tunnel() {
+        let (mut tracker, _tka_tx) = PeerTracker::for_test(test_env(), None);
+        let mut wg = ts_tunnel::Endpoint::new(ts_tunnel::NodeKeyPair::new());
+        let mut withheld = HashSet::new();
+        let key = NodePublicKey::from([7u8; 32]);
+        let old = peer_at("old", 1, 7, 9);
+        let new = peer_at("new", 2, 7, 10);
+        let rebuild = |nodes: &[&Node]| ts_control::PeerUpdate::Rebuild {
+            upsert: Vec::new(),
+            remove: Vec::new(),
+            all: Arc::new(
+                nodes
+                    .iter()
+                    .map(|node| (node.id, Arc::new((*node).clone())))
+                    .collect(),
+            ),
+        };
+        for (step, holder) in [
+            (vec![&old], &old),
+            (vec![&old, &new], &new),
+            (vec![&new], &new),
+        ] {
+            let (upserts, deletions) = tracker.apply_peer_update(&rebuild(&step), local_now());
+            let state = PeerState {
+                upserts,
+                deletions,
+                peers: Arc::new(tracker.peer_db.clone()),
+                silent_disco: false,
+            };
+            let contested = crate::dataplane::contested_rows(&state.peers);
+            crate::dataplane::apply_peer_state(&mut wg, &state, contested, None, &mut withheld);
+            let (id, _) = tracker.peer_db.get(&holder.stable_id).unwrap();
+            assert_eq!(
+                wg.peer_id(key),
+                Some(ts_tunnel::PeerId(id.0)),
+                "rows {:?}",
+                step.iter().map(|n| &n.stable_id).collect::<Vec<_>>()
+            );
+        }
+    }
 }
 
 #[cfg(test)]
