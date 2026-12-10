@@ -16,7 +16,7 @@ pub use ts_keys::{NodeKeyPair, NodePrivateKey, NodePublicKey};
 pub use crate::{
     config::{PeerConfig, PeerId, Psk},
     endpoint::{
-        Endpoint, Event, EventResult, KeyChanged, MAX_PRIORITY_MESSAGE_CONTENT_SIZE,
-        PeerSetVersion, PreparedKeyChange, RecvResult, RetiredPeers, SendResult, StalePrepared,
+        Endpoint, Event, EventResult, KeyChanged, MAX_PRIORITY_MESSAGE_CONTENT_SIZE, RecvResult,
+        SendResult,
     },
 };

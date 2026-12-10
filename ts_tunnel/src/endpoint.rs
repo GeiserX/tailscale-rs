@@ -25,7 +25,7 @@ mod key_change;
 mod keypairs;
 
 use key_change::Identity;
-pub use key_change::{KeyChanged, PeerSetVersion, PreparedKeyChange, RetiredPeers, StalePrepared};
+pub use key_change::KeyChanged;
 use keypairs::Keypairs;
 
 const MAX_QUEUED_PER_PEER: usize = 32;
@@ -174,9 +174,10 @@ struct Peer {
     timers: PeerTimers,
     send_another_keepalive: bool,
     /// A key change retired this peer's initiation in flight and no initiation has been sent
-    /// since: the endpoint's key-change recovery starts one (D-K2). Cleared by
-    /// [`Peer::send_initiation`] once an initiation goes out, so the intent survives an interval
-    /// without a key.
+    /// since. The retired initiation's retransmit timer stays armed, as in Go, and when it fires
+    /// [`Peer::handshake_timeout`] sends a retry under the new key. Cleared when an initiation
+    /// goes out ([`Peer::send_initiation`]), when that timer gives up, and when a keypair that may
+    /// send is confirmed.
     retry_owed: bool,
     /// Consecutive failed handshake-initiation retransmits for the current attempt (Go wireguard-go
     /// `peer.timers.handshakeAttempts`). Incremented each time `REKEY_TIMEOUT` fires with no
@@ -472,16 +473,10 @@ impl Peer {
         out: &mut RecvResult,
     ) {
         let now = Instant::now();
-        // Without a key no initiation is in flight (a key change takes them out and none is sent
-        // without one), so there is nothing to complete.
-        let Some(identity) = endpoint.identity.as_deref() else {
-            tracing::trace!(peer_id = ?self.id, "no private key; dropping handshake response");
-            return;
-        };
         let Some(keypair) = self.handshake.finish(
             packet,
             &self.config.psk,
-            &identity.my_cookie,
+            &endpoint.identity.my_cookie,
             self.config.hybrid,
             now,
         ) else {
@@ -595,10 +590,14 @@ impl Peer {
                 self.timers.cancel(TimerKind::Retransmit);
                 self.handshake_attempts = 0;
             }
-            // A keypair that may send settles a handshake a key change left owed (Go's
-            // `timersHandshakeComplete` cancels the kept retransmit here). A `next` the key
-            // change expired cannot send once promoted, so its confirmation leaves the intent.
-            if self.keypairs.sendable(now).is_some() {
+            // A keypair that may send settles the retry a key change left armed: Go's
+            // `timersHandshakeComplete` cancels the kept retransmit here (`device/timers.go:
+            // 205-211`). A `next` the key change expired cannot send once promoted, so its
+            // confirmation leaves the retry armed, where Go would cancel it and wait for the next
+            // send or keepalive.
+            if self.retry_owed && self.keypairs.sendable(now).is_some() {
+                self.timers.cancel(TimerKind::Retransmit);
+                self.handshake_attempts = 0;
                 self.retry_owed = false;
             }
             // A fresh send session is live: start the persistent-keepalive clock, report the
@@ -621,11 +620,7 @@ impl Peer {
         // send-idle session alive. One-shot per keypair and initiator-only. While an initiation
         // is in flight the check is skipped, not spent (D1): if that initiation gives up while
         // this keypair can still receive, a later packet starts the rekey.
-        // Without a key no initiation can go out, so the one-shot is kept for a later packet.
-        if endpoint.identity.is_some()
-            && !self.handshake.is_active()
-            && self.keypairs.keep_key_fresh_receiving(now)
-        {
+        if !self.handshake.is_active() && self.keypairs.keep_key_fresh_receiving(now) {
             self.start_handshake(endpoint, out);
         }
         data_sent
@@ -709,14 +704,18 @@ impl Peer {
     /// completing the handshake cancels that timer, so no completed or replaced initiation gets
     /// here. Only the unanswered initiation is dropped: the keypairs, including a `next` derived
     /// while it was in flight, stay (Go's retry and give-up leave `keypairs` alone).
+    ///
+    /// The one timer that runs with no initiation in flight is the one a key change kept
+    /// ([`Peer::retry_owed`]): Go's `expiredRetransmitHandshake` does not look for an initiation
+    /// either, so it counts the attempt and sends the retry under the new key.
     fn handshake_timeout(&mut self, endpoint: &mut EndpointState, out: &mut EventResult) {
-        // Every path that drops an initiation cancels its retransmit timer, so this should not
-        // happen. If it does, the stray timer must not count an attempt or send a retry.
+        // Every other path that drops an initiation cancels its retransmit timer, so this should
+        // not happen. If it does, the stray timer must not count an attempt or send a retry.
         debug_assert!(
-            self.handshake.is_active(),
+            self.handshake.is_active() || self.retry_owed,
             "a retransmit timer outlived its initiation"
         );
-        if !self.handshake.is_active() {
+        if !self.handshake.is_active() && !self.retry_owed {
             return;
         }
 
@@ -751,6 +750,7 @@ impl Peer {
             self.keypairs
                 .retire_expired(&mut endpoint.ids, Instant::now());
             self.handshake_attempts = 0;
+            self.retry_owed = false;
             // Clear the "stopped hearing back" timer too: having just decided to STOP retrying this
             // unreachable peer, we must not let a still-pending re-initiate fire and start another
             // handshake to it (which would partially defeat the give-up bound). The next outbound
@@ -852,18 +852,11 @@ impl Peer {
     /// The handshake half of a key change (wireguard-go `ExpireCurrentKeypairs`,
     /// `device/peer.go:398-400`): take the initiation in flight out, if any, and free its id.
     ///
-    /// The peer gives up its retransmit arm with it, as on every other path that drops an
-    /// initiation (a retransmit timer is owned only while an initiation is active). The arm is
-    /// disowned, not cancelled: the dispatch gate refuses its event when it comes due, and the
-    /// call does no scheduler work per peer. Go keeps the timer and retries under the new key at
-    /// its deadline (`device/timers.go:87-116`); here [`Self::retry_owed`] records the intent and
-    /// the endpoint's key-change recovery starts the handshake ([`Self::recover`]).
+    /// As in Go, the retransmit timer and the attempt count stay: when the timer fires,
+    /// [`Self::handshake_timeout`] sends a retry under the new key (`device/timers.go:87-116`).
+    /// [`Self::retry_owed`] marks that timer as kept.
     fn retire_initiation(&mut self, ids: &mut IdMap) -> Option<Box<SentHandshake>> {
         let sent = self.take_initiation(ids)?;
-        self.timers.disown(TimerKind::Retransmit);
-        // The give-up count belonged to that initiation; with none in flight it is zero, as
-        // after a completion or a give-up. The handshake owed instead starts fresh.
-        self.handshake_attempts = 0;
         self.retry_owed = true;
         Some(sent)
     }
@@ -873,36 +866,6 @@ impl Peer {
     fn flush_staged(&mut self, endpoint: &mut EndpointState, out: &mut impl QueueToPeer) {
         if self.send_staged(endpoint, Instant::now(), out) {
             self.arm_new_handshake(&mut endpoint.scheduler);
-        }
-    }
-
-    /// Whether a key change left this peer wanting a handshake: an initiation was retired, or
-    /// packets wait for a keypair that may send.
-    fn owes_handshake(&self) -> bool {
-        self.retry_owed || !self.staged.0.is_empty()
-    }
-
-    /// Whether the key-change recovery still has to start this peer's handshake: it owes one
-    /// and none is in flight. [`Self::recover`] ends it with a key: it starts an initiation, or
-    /// (staged packets and a keypair that may send) sends them, and a sendable keypair has
-    /// already settled [`Self::retry_owed`].
-    fn awaits_recovery(&self) -> bool {
-        !self.handshake.is_active() && self.owes_handshake()
-    }
-
-    /// The key-change recovery (D-K2): unless an initiation is in flight, send what is staged
-    /// (which starts a handshake if no keypair may send, [`Self::send_staged`]), or start the
-    /// handshake a retired initiation was owed. Whatever makes a keypair sendable after a key
-    /// change settles the owed one first: our own initiation ([`Self::send_initiation`]) or the
-    /// confirmation of the peer's (the promotion in [`Self::recv_transport_data`]).
-    fn recover(&mut self, endpoint: &mut EndpointState, out: &mut impl QueueToPeer) {
-        if self.handshake.is_active() {
-            return;
-        }
-        if !self.staged.0.is_empty() {
-            self.flush_staged(endpoint, out);
-        } else if self.retry_owed {
-            self.start_handshake(endpoint, out);
         }
     }
 
@@ -936,12 +899,6 @@ impl Peer {
         out: &mut impl QueueToPeer,
         is_retry: bool,
     ) {
-        // Without a private key (the inert key) nothing is initiated. Staged packets wait for a
-        // key and a later trigger.
-        let Some(identity) = endpoint.identity.as_deref() else {
-            tracing::trace!(peer_id = ?self.id, "no private key; not initiating a handshake");
-            return;
-        };
         self.retry_owed = false;
         // TODO most of this logic might be better in the `handshake` module.
         let session_id = endpoint.ids.allocate_session(self.id);
@@ -949,7 +906,7 @@ impl Peer {
             // `.clone()`: `initiate_handshake` takes the private key by value (it stores it in the
             // returned `SentHandshake`), and the key is no longer `Copy`. The endpoint keeps its
             // own long-lived copy in `endpoint.identity`; this clones it for the new session.
-            identity.key.private.clone(),
+            endpoint.identity.key.private.clone(),
             self.config.key,
             session_id,
             endpoint.timestamps.now(),
@@ -986,23 +943,12 @@ impl Peer {
 pub struct Endpoint {
     state: EndpointState,
     peers: HashMap<PeerId, Peer>,
-    /// Moves with every change to the node-key index or the private key; see
-    /// [`PeerSetVersion`]. Read only by [`Endpoint::set_private_key`].
-    version: PeerSetVersion,
-    /// When the next pass of the key-change recovery is due ([`Peer::recover`]; D-K2): a
-    /// retransmit period after a change to a key, with the coalescing tail (an earlier pending
-    /// range is kept), or, after a pass that left peers waiting, that pass's `now` with no tail;
-    /// `None` when no pass is scheduled. One wakeup for all the peers, outside the scheduler, so
-    /// the key change does no scheduler work per peer. Run by [`Endpoint::dispatch_events`] (at most [`RECOVERY_BATCH`] peers a pass)
-    /// and reported by [`Endpoint::next_event`].
-    recovery: Option<TimeRange>,
 }
 
 struct EndpointState {
     /// Our private key, with its `mac1` receiver and responder-side cookie issuance (consulted
-    /// only while [`HandshakeLoad`] says we are under load). `None` is the inert key: no
-    /// handshake is created or answered.
-    identity: Option<Box<Identity>>,
+    /// only while [`HandshakeLoad`] says we are under load).
+    identity: Identity,
     /// Arrival counter for inbound handshake initiations: the under-load signal that decides
     /// whether an initiation has to carry a valid `mac2`.
     load: HandshakeLoad,
@@ -1016,15 +962,13 @@ impl Endpoint {
     pub fn new(my_key: NodeKeyPair) -> Self {
         Self {
             state: EndpointState {
-                identity: Some(Box::new(Identity::new(my_key))),
+                identity: Identity::new(my_key),
                 load: Default::default(),
                 ids: Default::default(),
                 timestamps: Default::default(),
                 scheduler: Default::default(),
             },
             peers: HashMap::new(),
-            version: PeerSetVersion::next(),
-            recovery: None,
         }
     }
 
@@ -1055,7 +999,6 @@ impl Endpoint {
                     old.shutdown(&mut self.state);
                     self.state.ids.remove_peer(&old.config.key);
                     assert!(self.state.ids.add_peer(id, &peer.config.key));
-                    self.version = PeerSetVersion::next();
                     #[cfg(test)]
                     self.assert_slot_index_invariant();
                     return Some(old.config);
@@ -1087,7 +1030,6 @@ impl Endpoint {
                 }
 
                 self.peers.insert(id, Peer::new(id, cfg));
-                self.version = PeerSetVersion::next();
                 None
             }
         }
@@ -1102,7 +1044,6 @@ impl Endpoint {
             Some(mut peer) => {
                 peer.shutdown(&mut self.state);
                 self.state.ids.remove_peer(&peer.config.key);
-                self.version = PeerSetVersion::next();
                 #[cfg(test)]
                 self.assert_slot_index_invariant();
                 true
@@ -1336,11 +1277,7 @@ impl Endpoint {
         // sans-io stand-in for wireguard-go's handshake *queue depth*, which likewise counts
         // packets it has not yet looked at (`device.IsUnderLoad`).
         let under_load = self.state.load.record_initiation(now);
-        // Without a private key (the inert key) no initiation is answered.
-        let Some(identity) = self.state.identity.as_deref_mut() else {
-            tracing::trace!("no private key; dropping handshake initiation");
-            return;
-        };
+        let identity = &mut self.state.identity;
 
         // mac1 is the cheap authenticator and is checked first, in Go's order
         // (`device/receive.go`: `CheckMAC1`, then `IsUnderLoad`, then `CheckMAC2`, then the
@@ -1419,39 +1356,12 @@ impl Endpoint {
     /// harmless to call it more frequently than specified by [`Endpoint::next_event`].
     pub fn dispatch_events(&mut self, now: Instant) -> EventResult {
         let mut out = EventResult::default();
-        // The due batch is taken out first, so a retransmit the recovery arms is not in it.
-        let due = self.state.scheduler.dispatch_with_ids(now);
-        if self.recovery.is_some_and(|at| at.start() <= now) {
-            self.recovery = self.recover_batch(now, &mut out);
-        }
-        for (id, event) in due {
+        for (id, event) in self.state.scheduler.dispatch_with_ids(now) {
             self.fire(&id, event, &mut out);
         }
         #[cfg(test)]
         self.assert_slot_index_invariant();
         out
-    }
-
-    /// One pass of the key-change recovery (D-K2): start the owed handshakes of at most
-    /// [`RECOVERY_BATCH`] peers waiting for it ([`Peer::awaits_recovery`]), and return when the
-    /// next pass is due: at `now`, with no coalescing tail, if another peer was seen waiting,
-    /// else never. A started peer has an initiation in flight and no longer waits, so the peers'
-    /// own state is the cursor. Without a key nothing can start: the intent stays on the peers
-    /// and the next key change to a key schedules the recovery again.
-    fn recover_batch(&mut self, now: Instant, out: &mut EventResult) -> Option<TimeRange> {
-        self.state.identity.as_ref()?;
-        let mut started = 0;
-        for peer in self.peers.values_mut() {
-            if !peer.awaits_recovery() {
-                continue;
-            }
-            if started == RECOVERY_BATCH {
-                return Some(TimeRange::new(now, now));
-            }
-            peer.recover(&mut self.state, out);
-            started += 1;
-        }
-        None
     }
 
     /// The dispatch gate: run `event`'s callback only if `id` is the arm its peer currently owns
@@ -1488,30 +1398,9 @@ impl Endpoint {
     /// [`Endpoint::dispatch_events`] should be called at some point in the returned [`TimeRange`]
     /// to keep the wireguard state machine functioning correctly.
     ///
-    /// See [`Scheduler::next_dispatch_range`] for additional details. A scheduled key-change
-    /// recovery is merged in: a change to a key schedules it a retransmit period later with the
-    /// usual coalescing tail (an earlier pending range is kept); a pass that left peers waiting
-    /// schedules the next at its own `now` with no tail, so the range returned after it ends at
-    /// or before that `now`, and a host that waits for the range's end calls again at once.
+    /// See [`Scheduler::next_dispatch_range`] for additional details.
     pub fn next_event(&self) -> Option<TimeRange> {
-        let timers = self.state.scheduler.next_dispatch_range();
-        let Some(recovery) = self.recovery else {
-            return timers;
-        };
-        let Some(timers) = timers else {
-            return Some(recovery);
-        };
-        // As `Scheduler::next_dispatch_range`: the earlier start, narrowed by the other range if
-        // that one starts before it ends.
-        let (first, second) = if recovery.start() <= timers.start() {
-            (recovery, timers)
-        } else {
-            (timers, recovery)
-        };
-        if second.start() > first.end() {
-            return Some(first);
-        }
-        Some(TimeRange::new(first.start(), first.end().min(second.end())))
+        self.state.scheduler.next_dispatch_range()
     }
 
     /// Return the node key for the selected peer.
@@ -1528,7 +1417,7 @@ impl Endpoint {
     /// Test seam: the endpoint's key pair.
     #[cfg(test)]
     fn my_key(&self) -> &NodeKeyPair {
-        &self.state.identity.as_ref().expect("a private key").key
+        &self.state.identity.key
     }
 
     /// Number of session ids currently allocated in the id map. Used by tests to assert there are
@@ -1734,13 +1623,6 @@ impl PeerTimers {
         }
     }
 
-    /// Disown the arm of `kind`, if any, without taking its event out of the scheduler: the
-    /// dispatch gate refuses that event when it comes due. Constant time, where a cancel shifts
-    /// the scheduler's queue.
-    fn disown(&mut self, kind: TimerKind) {
-        drop(self.slot(kind).take());
-    }
-
     /// Cancel and disown every arm (Go `timersStop`).
     fn cancel_all(&mut self) {
         for kind in TimerKind::ALL {
@@ -1818,24 +1700,6 @@ fn new_handshake_delay() -> Duration {
 /// `target` (which already carries Go's upward jitter). Kept small so the effective retransmit
 /// window stays within a few tens of ms of Go's `[5.000s, 5.334s)`.
 const HANDSHAKE_RETRANSMIT_COALESCE: Duration = Duration::from_millis(50);
-
-/// The most peers one [`Endpoint::dispatch_events`] call's key-change recovery pass starts a
-/// handshake for (D-K2); if more wait, the pass schedules the next at its own `now`.
-///
-/// wireguard-go has no shared pass: each retired initiation keeps its own retransmit timer, a
-/// `time.AfterFunc` (`device/timers.go:31-49`) whose deadline carries up to 334 ms of jitter
-/// (`:197-200`); each callback handles one peer, building its initiation
-/// (`expiredRetransmitHandshake`, `:87-116` → `SendHandshakeInitiation`, `device/send.go:168-192`)
-/// under that peer's handshake lock and a read lock on the static identity
-/// (`device/noise-protocol.go:351-357`), and callbacks may run concurrently. This endpoint is
-/// single-threaded and runs under its caller's lock. Measured on an Apple M4 under load,
-/// starting every owed handshake in one call took 1.9 s (classic) and 2.8 s (hybrid) at 5,000
-/// peers, about 385 µs and 565 µs per initiation; from that, eight initiations are an estimated
-/// 4.5 ms (hybrid) or 3.1 ms (classic) of initiation building.
-/// The cap limits the recovery pass only: the same call also walks the peers that no longer
-/// wait (measured at about 40 µs for 5,000) and runs every ordinary timer that is due, which may
-/// start handshakes of its own.
-const RECOVERY_BATCH: usize = 8;
 
 /// How many handshake initiations must arrive inside [`UNDER_LOAD_WINDOW`] before the endpoint
 /// treats itself as under load and starts demanding cookies.
@@ -4155,7 +4019,7 @@ mod tests {
 
         // A starts a hybrid rekey, and B answers it.
         let mut out = EventResult::default();
-        let Endpoint { state, peers, .. } = &mut a_ep;
+        let Endpoint { state, peers } = &mut a_ep;
         peers
             .get_mut(&a_peer)
             .unwrap()
@@ -4381,7 +4245,7 @@ mod tests {
             let start = Instant::now();
             for round in 0..5 {
                 let mut out = EventResult::default();
-                let Endpoint { state, peers, .. } = &mut a_ep;
+                let Endpoint { state, peers } = &mut a_ep;
                 peers
                     .get_mut(&a_peer)
                     .unwrap()
