@@ -647,6 +647,36 @@ mod tests {
         assert_eq!(routed_transport(&table, "8.8.8.8"), Some(fwd));
     }
 
+    /// A row whose node key changes is a new peer: its routes and source-filter entries move to
+    /// the fresh `PeerId`, and none stays with the retired one.
+    #[test]
+    fn a_rotated_node_key_moves_its_routes_to_the_fresh_peer_id() {
+        let mut node = split_router_node();
+        let addr: ipnet::IpNet = "192.0.2.7/32".parse().unwrap();
+        node.addresses = vec![addr];
+        node.tailnet_address.ipv4 = "192.0.2.7/32".parse().unwrap();
+        node.tailnet_address.ipv6 = "2001:db8::7/128".parse().unwrap();
+        node.accepted_routes = vec![addr, "198.51.100.0/24".parse().unwrap()];
+        node.node_key = [7u8; 32].into();
+        let mut db = crate::peer_tracker::PeerDb::default();
+        let old = db.upsert(&node);
+        node.node_key = [8u8; 32].into();
+        let new = db.upsert(&node);
+        assert_ne!(old, new);
+
+        let (table, _) = overlay_routes(&db, true, None);
+        for ip in ["198.51.100.5", "192.0.2.7"] {
+            match table.lookup(ip.parse().unwrap()) {
+                Some(OutboundRouteAction::Wireguard(id)) => assert_eq!(*id, new),
+                other => panic!("{ip} routed to {other:?}"),
+            }
+        }
+        let owners = crate::src_filter::peer_routes(&db, true, None)
+            .map(|(id, _)| id)
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(owners, [new].into());
+    }
+
     /// Two live rows share a node key and a subnet route. Only the row with the higher node ID
     /// holds the key in the tunnel, so the shared subnet and the winner's own address route to it,
     /// and the losing row gets no route. Once the winner leaves, the other row gets its routes

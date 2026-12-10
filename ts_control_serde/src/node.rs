@@ -12,8 +12,12 @@ use crate::{DnsResolver, derp_map::RegionId, host_info::HostInfo, user::UserId};
 /// join a Tailnet protected with Tailnet Lock. The Tailnet Key Authority (TKA) for a Tailnet can
 /// verify if a signature is valid.
 ///
+/// These are the signature's CBOR bytes (Go `tkatype.MarshaledSignature`, a `[]byte`). On the wire
+/// they are what Go's `encoding/json` makes of a `[]byte`: a standard base64 string, decoded here
+/// once, when the JSON is parsed.
+///
 /// For more info, see `tka.NodeKeySignature` in the Golang codebase.
-pub type MarshaledSignature<'a> = &'a [u8];
+pub type MarshaledSignature = Vec<u8>;
 
 /// A unique integer ID for a Tailscale node.
 ///
@@ -82,9 +86,14 @@ pub struct Node<'a> {
     /// The date and time that the Tailscale node's [`NodeKeyPair`][ts_keys::NodeKeyPair] will expire.
     pub key_expiry: Option<DateTime<Utc>>,
     /// If populated, a signature of the Tailnet Key Authority (TKA) key authorizing the Tailscale
-    /// node to join the Tailnet.
-    #[serde(borrow)]
-    pub key_signature: MarshaledSignature<'a>,
+    /// node to join the Tailnet. Base64 on the wire, decoded here as Go's `encoding/json` decodes a
+    /// `[]byte`; a value Go refuses fails the whole decode, as it fails Go's `json.Unmarshal`.
+    /// Omitted when empty, as Go's `omitempty` omits a nil or empty `[]byte` (`tailcfg.go:405`).
+    #[serde(
+        with = "crate::hwattest::go_bytes",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub key_signature: MarshaledSignature,
     /// If populated, the public key of the Tailscale node's [`MachineKeyPair`][ts_keys::MachineKeyPair].
     pub machine: Option<MachinePublicKey>,
     /// If populated, the public key of the Tailscale node's [`DiscoKeyPair`][ts_keys::DiscoKeyPair].
@@ -463,5 +472,26 @@ mod tests {
             serde_json::to_value(&node).unwrap()["StableTailnetID"],
             "tailnet-abcd"
         );
+    }
+
+    /// `KeySignature` is a Go `[]byte` with `omitempty` (`tailcfg.go:405`): an unsigned node has
+    /// no `KeySignature` key, and a signed one writes it as Go does, padded standard base64, which
+    /// decodes back.
+    #[test]
+    fn key_signature_serializes_like_go_omitempty() {
+        let absent = serde_json::to_value(Node::default()).unwrap();
+        assert!(
+            absent.get("KeySignature").is_none(),
+            "an empty KeySignature must be omitted: {absent}"
+        );
+
+        // Go: json.Marshal(struct{ KeySignature []byte }{[]byte{1, 2, 3, 251}}).
+        let node = Node {
+            key_signature: alloc::vec![1, 2, 3, 251],
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&node).unwrap();
+        assert!(json.contains(r#""KeySignature":"AQID+w==""#), "{json}");
+        assert_eq!(decode(&json).key_signature, [1, 2, 3, 251]);
     }
 }
