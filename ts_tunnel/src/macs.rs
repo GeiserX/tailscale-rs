@@ -230,15 +230,15 @@ impl CookieGenerator {
         })
     }
 
-    /// Verify the `mac2` in the final 16 bytes of `msg` against the cookie we would have issued for
-    /// `binding` (Go `CheckMAC2`).
-    ///
     /// Test seam: whether a cookie secret has been drawn.
     #[cfg(test)]
     pub(crate) fn has_secret(&self) -> bool {
         self.secret.is_some()
     }
 
+    /// Verify the `mac2` in the final 16 bytes of `msg` against the cookie we would have issued for
+    /// `binding` (Go `CheckMAC2`).
+    ///
     /// Refuses while no cookie secret is set or the secret has aged past
     /// [`COOKIE_ROTATION_TIME`]: a responder that has issued nothing recently has nothing to check
     /// against, so this is only ever consulted while under load — see [`crate::Endpoint::recv_from`].
