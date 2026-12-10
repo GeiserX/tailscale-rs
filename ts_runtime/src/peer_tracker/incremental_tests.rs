@@ -564,12 +564,13 @@ async fn the_incremental_path_declines_when_untouched_verdicts_could_change() {
     assert_eq!((upserts.len(), deletions.len()), (1, 0));
 }
 
-/// The tracker's own state after a no-lock session's first two maps, a projection that has
-/// published the second, and a map that only moves 2's endpoint, for the tests that call
+/// A tracker that admitted a session's first two maps at `now`, its lock cell, the second map,
+/// and a map that only moves 2's endpoint, for the tests that call
 /// [`PeerTracker::patch_in_place`] directly.
 fn admitted_twice(
     peers: &[String],
     authority: Option<Authority>,
+    now: chrono::DateTime<chrono::Utc>,
 ) -> (
     PeerTracker,
     watch::Sender<Option<Arc<Authority>>>,
@@ -577,7 +578,6 @@ fn admitted_twice(
     FoldedMap,
 ) {
     let (mut tracker, tka) = PeerTracker::for_test(test_env(), authority);
-    let now = local_now();
     let first = opening(peers, "");
     let mut shim = LegacyProjection::default();
     let update = shim.project(SessionOpen::Fresh, &first);
@@ -607,7 +607,7 @@ async fn the_incremental_path_declines_when_the_lock_turns_on_or_off() {
     let now = local_now();
 
     let (mut tracker, tka, map, moved) =
-        admitted_twice(&[peer(2, 2, None, ""), peer(3, 3, None, "")], None);
+        admitted_twice(&[peer(2, 2, None, ""), peer(3, 3, None, "")], None, now);
     tka.send_replace(Some(Arc::new(authority_trusting(&trusted))));
     assert!(
         tracker
@@ -621,7 +621,7 @@ async fn the_incremental_path_declines_when_the_lock_turns_on_or_off() {
         peer(3, 3, Some(&trusted), ""),
     ];
     let (mut tracker, tka, map, moved) =
-        admitted_twice(&signed, Some(authority_trusting(&trusted)));
+        admitted_twice(&signed, Some(authority_trusting(&trusted)), now);
     tka.send_replace(None);
     assert!(
         tracker
@@ -638,7 +638,7 @@ async fn the_incremental_path_declines_when_the_lock_turns_on_or_off() {
 async fn the_incremental_path_declines_what_it_does_not_patch() {
     let peers = [peer(2, 2, None, ""), peer(3, 3, None, "")];
     let now = local_now();
-    let (mut tracker, _tka, map, moved) = admitted_twice(&peers, None);
+    let (mut tracker, _tka, map, moved) = admitted_twice(&peers, None, now);
 
     let mut update = continuing(&map, &moved);
     update.peer_patches.push(ts_control::PeerChange {
@@ -719,9 +719,36 @@ async fn a_patch_that_changes_no_installed_row_is_no_upsert() {
         peer(2, 2, None, r#", "KeyExpiry": "2020-01-02T00:00:00Z""#),
         peer(3, 3, None, ""),
     ];
-    let (mut tracker, _tka, map, moved) = admitted_twice(&peers, None);
+    let now = local_now();
+    let (mut tracker, _tka, map, moved) = admitted_twice(&peers, None, now);
     let (upserts, deletions) = tracker
-        .patch_in_place(&continuing(&map, &moved), false, local_now())
+        .patch_in_place(&continuing(&map, &moved), false, now)
         .expect("in place");
     assert_eq!((upserts.len(), deletions.len()), (0, 0));
+}
+
+/// Our clock stepped back before the last whole admission: a key that admission found expired is
+/// not expired any more, and the whole admission would restore it, so the map is admitted whole.
+#[tokio::test]
+async fn the_incremental_path_declines_when_the_clock_steps_back() {
+    let peers = [
+        peer(2, 2, None, ""),
+        peer(3, 3, None, r#", "KeyExpiry": "2020-01-02T00:00:00Z""#),
+    ];
+    let now = local_now();
+    let (mut tracker, _tka, map, moved) = admitted_twice(&peers, None, now);
+    // 2020-01-01T00:00:00Z, before 3's key expiry.
+    let before = chrono::DateTime::from_timestamp(1_577_836_800, 0).expect("a time");
+    assert!(
+        tracker
+            .patch_in_place(&continuing(&map, &moved), false, before)
+            .is_none(),
+        "the clock stepped back"
+    );
+    assert!(
+        tracker
+            .patch_in_place(&continuing(&map, &moved), false, now)
+            .is_some(),
+        "the same map goes in place at the time it was judged"
+    );
 }

@@ -283,6 +283,10 @@ pub struct PeerTracker {
     /// that set has expired, and only a whole admission flags it and judges what that changes (a
     /// rotation's predecessor coming back), so [`patch_in_place`](Self::patch_in_place) declines.
     admitted_until: Option<chrono::DateTime<chrono::Utc>>,
+    /// Control's time when the last whole admission ran its expiry pass. Before it (our clock
+    /// stepped back), a key that pass found expired is not expired any more, and only a whole
+    /// admission restores it, so [`patch_in_place`](Self::patch_in_place) declines.
+    admitted_at: Option<chrono::DateTime<chrono::Utc>>,
     /// The control runner's current epoch (Go's `b.cc`), bumped by a logout before anything else.
     epoch: watch::Receiver<ts_control::Epoch>,
     seen_state_update: bool,
@@ -856,6 +860,7 @@ impl kameo::Actor for PeerTracker {
             candidate: None,
             candidate_epoch,
             admitted_until: None,
+            admitted_at: None,
             epoch,
             pending_requests: Default::default(),
             seen_state_update: false,
@@ -2067,6 +2072,7 @@ impl PeerTracker {
                 // the pass, and the upsert's pass must then restore no key the verdict did not judge.
                 let locked = authority.is_some();
                 let control_now = self.expiry.control_now(now);
+                self.admitted_at = Some(control_now);
                 self.admitted_until = rows
                     .iter()
                     .filter_map(|node| node.node_key_expiry)
@@ -2201,9 +2207,9 @@ impl PeerTracker {
     ///   (`map.go:284-347`), and here other subscribers and the profile table take them;
     /// - control has not set `disable-delta-updates` (`map.go:278-280`);
     /// - the lock authority is the one the installed set was judged under, control's clock offset
-    ///   did not move, and no key in the set has expired since it was judged
-    ///   ([`admitted_until`](Self::admitted_until)), since each changes verdicts on rows the map
-    ///   did not touch.
+    ///   did not move, the time is not before the set was judged ([`admitted_at`](Self::admitted_at))
+    ///   and no key in the set has expired since then ([`admitted_until`](Self::admitted_until)),
+    ///   since each changes verdicts on rows the map did not touch.
     ///
     /// None of those fields enters a verdict: the node key, its signature and its expiry are as
     /// they were, so the whole admission would keep exactly the rows it kept. Each changed row this
@@ -2250,10 +2256,12 @@ impl PeerTracker {
             return None;
         };
         let authority = self.tka_authority_snapshot();
+        let control_now = self.expiry.control_now(now);
         if !self.tka_verdicts.judged_under(authority.as_ref())
+            || self.admitted_at.is_none_or(|at| control_now < at)
             || self
                 .admitted_until
-                .is_some_and(|until| self.expiry.control_now(now) >= until)
+                .is_some_and(|until| control_now >= until)
         {
             return None;
         }
@@ -2782,6 +2790,7 @@ impl PeerTracker {
             candidate: None,
             candidate_epoch: ts_control::Epoch::initial(),
             admitted_until: None,
+            admitted_at: None,
             epoch: watch::channel(ts_control::Epoch::initial()).1,
             seen_state_update: false,
             #[cfg(test)]
