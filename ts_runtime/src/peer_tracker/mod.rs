@@ -2648,12 +2648,12 @@ pub(crate) mod tka_tests {
             tailnet: Some("ts.net".to_string()),
             tags: Vec::new(),
             addresses: vec![
-                "100.64.0.1/32".parse().unwrap(),
-                "fd7a:115c:a1e0::1/128".parse().unwrap(),
+                "192.0.2.1/32".parse().unwrap(),
+                "2001:db8::1/128".parse().unwrap(),
             ],
             tailnet_address: TailnetAddress {
-                ipv4: "100.64.0.1/32".parse().unwrap(),
-                ipv6: "fd7a:115c:a1e0::1/128".parse().unwrap(),
+                ipv4: "192.0.2.1/32".parse().unwrap(),
+                ipv6: "2001:db8::1/128".parse().unwrap(),
             },
             node_key: node_key.into(),
             node_key_expiry: None,
@@ -6145,11 +6145,11 @@ pub(crate) mod tka_tests {
     async fn whois_resolves_user_from_accumulated_profiles() {
         let (mut tracker, _tka_tx) = PeerTracker::for_test(test_env(), None);
 
-        // A peer owned by user id 42 at 100.64.0.1 (the peer_node fixture's address).
+        // A peer owned by user id 42 at 192.0.2.1 (the peer_node fixture's address).
         let mut peer = peer_node("p", NODE_KEY_BYTES, Vec::new());
         peer.user_id = 42;
         tracker.apply_peer_update(&ts_control::PeerUpdate::Full(vec![peer]), local_now());
-        let addr = "100.64.0.1:0".parse().unwrap();
+        let addr = "192.0.2.1:0".parse().unwrap();
 
         // No profile yet: the node resolves but its owner is unknown.
         let who = tracker.whois_opt(addr).expect("peer is known");
@@ -6333,7 +6333,7 @@ pub(crate) mod tka_tests {
             peers: session_a.peers.clone(),
             ..Default::default()
         };
-        let addr: std::net::SocketAddr = "100.64.0.1:0".parse().unwrap();
+        let addr: std::net::SocketAddr = "192.0.2.1:0".parse().unwrap();
 
         let opening = projection.project(ts_control::SessionOpen::Fresh, &session_a);
         tracker.ask(Arc::new(opening)).await.unwrap();
@@ -7633,6 +7633,88 @@ mod index_eviction_tests {
                 .is_none(),
             "a departed peer must not stay attributable by its old address"
         );
+    }
+
+    /// A device re-registered as a new node keeps its node key, and this node, reconnecting,
+    /// sees the new node in a fresh full map that no longer has the old one. The tracker deletes
+    /// the old row and upserts the new one in one snapshot; the tunnel ends with the new row on
+    /// the key.
+    #[tokio::test]
+    async fn a_node_key_reregistered_under_a_new_node_reaches_the_tunnel() {
+        let (mut tracker, _tka_tx) = PeerTracker::for_test(test_env(), None);
+        let mut wg = ts_tunnel::Endpoint::new(ts_tunnel::NodeKeyPair::new());
+        let mut withheld = HashSet::new();
+        let key = NodePublicKey::from([7u8; 32]);
+        let row = |stable_id: &str, control_id: i64| {
+            let mut node = peer_at(stable_id, control_id, 7, 9);
+            let ipv4: ipnet::Ipv4Net = "192.0.2.9/32".parse().unwrap();
+            let ipv6: ipnet::Ipv6Net = "2001:db8::9/128".parse().unwrap();
+            node.addresses = vec![ipv4.into(), ipv6.into()];
+            node.tailnet_address = ts_control::TailnetAddress { ipv4, ipv6 };
+            node
+        };
+        for row in [row("old", 1), row("new", 2)] {
+            let (upserts, deletions) = tracker.apply_peer_update(
+                &ts_control::PeerUpdate::Full(vec![row.clone()]),
+                local_now(),
+            );
+            let state = PeerState {
+                upserts,
+                deletions,
+                peers: Arc::new(tracker.peer_db.clone()),
+                silent_disco: false,
+            };
+            let contested = crate::dataplane::contested_rows(&state.peers);
+            crate::dataplane::apply_peer_state(&mut wg, &state, contested, None, &mut withheld);
+            let (id, holder) = tracker.peer_db.get(&key).unwrap();
+            assert_eq!(holder.stable_id, row.stable_id);
+            assert_eq!(wg.peer_key(ts_tunnel::PeerId(id.0)), Some(key));
+        }
+    }
+
+    /// The same device seen through continuing maps, which the runtime feeds the tracker as
+    /// `PeerUpdate::Rebuild`: the new node appears before the old one leaves. While both rows hold
+    /// the key, the higher control node ID (the new node) holds it in the tunnel, as in Go.
+    #[tokio::test]
+    async fn a_node_key_reregistered_in_a_continuing_map_reaches_the_tunnel() {
+        let (mut tracker, _tka_tx) = PeerTracker::for_test(test_env(), None);
+        let mut wg = ts_tunnel::Endpoint::new(ts_tunnel::NodeKeyPair::new());
+        let mut withheld = HashSet::new();
+        let key = NodePublicKey::from([7u8; 32]);
+        let old = peer_at("old", 1, 7, 9);
+        let new = peer_at("new", 2, 7, 10);
+        let rebuild = |nodes: &[&Node]| ts_control::PeerUpdate::Rebuild {
+            upsert: Vec::new(),
+            remove: Vec::new(),
+            all: Arc::new(
+                nodes
+                    .iter()
+                    .map(|node| (node.id, Arc::new((*node).clone())))
+                    .collect(),
+            ),
+        };
+        for (step, holder) in [
+            (vec![&old], &old),
+            (vec![&old, &new], &new),
+            (vec![&new], &new),
+        ] {
+            let (upserts, deletions) = tracker.apply_peer_update(&rebuild(&step), local_now());
+            let state = PeerState {
+                upserts,
+                deletions,
+                peers: Arc::new(tracker.peer_db.clone()),
+                silent_disco: false,
+            };
+            let contested = crate::dataplane::contested_rows(&state.peers);
+            crate::dataplane::apply_peer_state(&mut wg, &state, contested, None, &mut withheld);
+            let (id, _) = tracker.peer_db.get(&holder.stable_id).unwrap();
+            assert_eq!(
+                wg.peer_id(key),
+                Some(ts_tunnel::PeerId(id.0)),
+                "rows {:?}",
+                step.iter().map(|n| &n.stable_id).collect::<Vec<_>>()
+            );
+        }
     }
 }
 

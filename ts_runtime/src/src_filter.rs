@@ -7,7 +7,11 @@ use kameo::{
 use ts_bart::{RoutingTable, Table};
 use ts_transport::PeerId;
 
-use crate::{Error, env::Env, peer_tracker::PeerState};
+use crate::{
+    Error,
+    env::Env,
+    peer_tracker::{PeerDb, PeerState},
+};
 
 pub struct SourceFilterUpdater {
     env: Env,
@@ -35,8 +39,6 @@ impl Message<Arc<PeerState>> for SourceFilterUpdater {
         state_update: Arc<PeerState>,
         _ctx: &mut Context<Self, Self::Reply>,
     ) {
-        let mut src_filter = Table::default();
-
         // Resolve the exit-node selector against the live peer set once. The route updater resolves
         // the same selector the same (deterministic) way, so both agree on the chosen peer — the
         // cryptokey-routing coupling the comment below depends on.
@@ -46,18 +48,18 @@ impl Message<Arc<PeerState>> for SourceFilterUpdater {
             .as_ref()
             .and_then(|sel| sel.resolve(state_update.peers.peers().values()));
 
-        for (id, node) in state_update.peers.peers() {
-            // Inbound source validation. This MUST use the same filtered set as the outbound
-            // route table in `route_updater.rs` (both call `Node::routes_to_install` with the same
-            // `env.accept_routes()` and the exit node resolved from `env.exit_node`), so a peer can
-            // only source traffic from the exact subnets we route to it. Don't change the filter
-            // here without changing it there. Reading the live `accept_routes` cell means a runtime
-            // toggle tightens this source filter in lock-step with the route table (a flip OFF
-            // removes a now-unrouted subnet from BOTH — never accept a source for a route we dropped).
-            for route in node.routes_to_install(self.env.accept_routes(), exit_node_id.as_ref()) {
-                src_filter.insert(route.to_owned(), *id);
-            }
-        }
+        // Inbound source validation. This MUST use the same filtered set as the outbound route
+        // table in `route_updater.rs` (both come from [`peer_routes`] with the same
+        // `env.accept_routes()` and the exit node resolved from `env.exit_node`), so a peer can only
+        // source traffic from the exact subnets we route to it. Reading the live `accept_routes`
+        // cell means a runtime toggle tightens this source filter in lock-step with the route table
+        // (a flip OFF removes a now-unrouted subnet from BOTH — never accept a source for a route
+        // we dropped).
+        let src_filter = source_filter(
+            &state_update.peers,
+            self.env.accept_routes(),
+            exit_node_id.as_ref(),
+        );
 
         tracing::trace!(updated_source_filter = ?src_filter);
 
@@ -69,6 +71,47 @@ impl Message<Arc<PeerState>> for SourceFilterUpdater {
             tracing::error!(error = %e, "publishing source filter state");
         }
     }
+}
+
+/// The inbound source filter for `peers`: which peer may send from each prefix.
+fn source_filter(
+    peers: &PeerDb,
+    accept_routes: bool,
+    exit_node: Option<&ts_control::StableNodeId>,
+) -> Table<PeerId> {
+    let mut table = Table::default();
+    for (id, route) in peer_routes(peers, accept_routes, exit_node) {
+        table.insert(route.to_owned(), id);
+    }
+    table
+}
+
+/// The routes each peer row owns: [`Node::routes_to_install`](ts_control::Node::routes_to_install)
+/// of every row, except the rows that lose a shared node key to a live row with a higher node ID
+/// ([`contested_rows`](crate::dataplane::contested_rows)).
+///
+/// The outbound route table and the inbound source filter are both built from this, so they give
+/// a shared key's prefixes to the row that holds the key in the tunnel. A losing row has no tunnel
+/// peer: a route to it drops the packet, and a source filter entry for it rejects packets from the
+/// winner. Both tables are rebuilt from each snapshot, so a losing row gets its routes back on the
+/// first snapshot where it is the only live holder of its key.
+///
+/// Go has one WireGuard peer per key, whose allowed IPs come from the node `nodeByKey` gives the
+/// key, the highest node ID (`ipn/ipnlocal/node_backend.go:278-297`, `node_backend.go:781-787`).
+pub(crate) fn peer_routes<'a>(
+    peers: &'a PeerDb,
+    accept_routes: bool,
+    exit_node: Option<&'a ts_control::StableNodeId>,
+) -> impl Iterator<Item = (PeerId, &'a ipnet::IpNet)> + 'a {
+    let contested = crate::dataplane::contested_rows(peers);
+    peers
+        .peers()
+        .iter()
+        .filter(move |(id, _)| !contested.contains(id))
+        .flat_map(move |(&id, node)| {
+            node.routes_to_install(accept_routes, exit_node)
+                .map(move |route| (id, route))
+        })
 }
 
 #[cfg(test)]
@@ -153,6 +196,52 @@ mod tests {
         // accept_routes on: the peer may now source the advertised subnet too.
         let on = build_table(&node, true, None);
         assert_eq!(on.lookup("192.168.1.5".parse().unwrap()), Some(&peer));
+    }
+
+    /// Two live rows share a node key and a subnet route. Only the row with the higher node ID
+    /// holds the key in the tunnel, so only it may source the shared subnet and its own address,
+    /// and the losing row may source nothing. Once the winner leaves, the other row gets its
+    /// sources back.
+    #[test]
+    fn a_row_that_loses_a_shared_key_sources_nothing() {
+        let row = |stable: &str, id: u8| {
+            let mut n = subnet_router_node();
+            n.id = id.into();
+            n.stable_id = StableNodeId(stable.to_string());
+            n.hostname = stable.to_string();
+            let addr: ipnet::IpNet = format!("100.64.0.{id}/32").parse().unwrap();
+            n.addresses = vec![addr];
+            n.tailnet_address.ipv4 = format!("100.64.0.{id}/32").parse().unwrap();
+            n.tailnet_address.ipv6 = format!("fd7a::{id}/128").parse().unwrap();
+            n.accepted_routes = vec![addr, "192.168.1.0/24".parse().unwrap()];
+            n.node_key = [7u8; 32].into();
+            n
+        };
+        let subnet_host = "192.168.1.5".parse().unwrap();
+
+        // Fresh dbs iterate in their own order, so an order-dependent result shows up.
+        for loser_first in [true, false] {
+            for _ in 0..16 {
+                let mut db = PeerDb::default();
+                let (loser, winner) = if loser_first {
+                    let loser = db.upsert(&row("loser", 1));
+                    (loser, db.upsert(&row("winner", 2)))
+                } else {
+                    let winner = db.upsert(&row("winner", 2));
+                    (db.upsert(&row("loser", 1)), winner)
+                };
+
+                let table = source_filter(&db, true, None);
+                assert_eq!(table.lookup(subnet_host), Some(&winner));
+                assert_eq!(table.lookup("100.64.0.2".parse().unwrap()), Some(&winner));
+                assert_eq!(table.lookup("100.64.0.1".parse().unwrap()), None);
+
+                db.remove(&StableNodeId("winner".into()));
+                let table = source_filter(&db, true, None);
+                assert_eq!(table.lookup(subnet_host), Some(&loser));
+                assert_eq!(table.lookup("100.64.0.1".parse().unwrap()), Some(&loser));
+            }
+        }
     }
 
     /// Guards the runtime accept-routes toggle (`Device::set_accept_routes` → the `Env::accept_routes`
