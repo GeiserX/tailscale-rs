@@ -205,7 +205,7 @@ fn initiator_matches_go() {
         // The same through `Handshake::finish`, MAC check and mode check included.
         let mut hs = Handshake {
             initiated: Some((sent, [0; 16])),
-            responded: None,
+            last_timestamp: None,
         };
         let mut sessions = hs
             .finish(
@@ -403,7 +403,7 @@ fn response_of_the_other_kind_is_rejected() {
     let (sent, _) = rust_initiation(hybrid);
     let mut hs = Handshake {
         initiated: Some((sent, [0; 16])),
-        responded: None,
+        last_timestamp: None,
     };
     let finish = |hs: &mut Handshake, mode| {
         hs.finish(
