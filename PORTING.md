@@ -1796,7 +1796,11 @@ revision does not re-derive them.
   now keeps the endpoints and DERP region alongside it, and the restore is non-clobbering, so an update
   that extends the expiry *and* restates endpoints keeps control's word. Separately, `Device::send_file`
   read `expired` and `peerapi_addr` off a caller-supplied `NodeInfo` snapshot that could be arbitrarily
-  old; it now re-reads the live record at the decision point.
+  old; it now re-reads the live record at the decision point. When the peer tracker has no row for the
+  peer after a netmap (live or cached) arrived, the send is refused with `NotFound` rather than dialing
+  the snapshot's address, as Go's `serveFilePut` answers "node not found"
+  (`feature/taildrop/localapi.go:108-117`). Go also refuses every send before it is `Running`
+  (`feature/taildrop/ext.go:354-356`); here a send before the first netmap still uses the snapshot.
 
 - **A REFUSED or SERVFAIL from the first upstream ends the forward**
   (`net/dns/resolver/forwarder.go`: `0b4c0f208`) — **already covered**, *changed from "needs port"*:
