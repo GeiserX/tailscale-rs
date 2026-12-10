@@ -1088,7 +1088,24 @@ impl Endpoint {
 
         tracing::trace!(n = packets.len(), "processing packets");
 
-        for (session_id, packets) in packets {
+        // A handshake response goes after the transport packets on our other receive ids, for the
+        // same reason: it can retire the old `current` (row 2), and a packet sealed on it that
+        // shares the batch must find it first. wireguard-go takes each transport packet's keypair
+        // as it reads the batch (`device/receive.go:136-179`) and completes the handshake later,
+        // in its handshake routine (`device/receive.go:187-213`). Transport on the keypair the
+        // response establishes has the response's receiver id, so it is in the same group and
+        // `Peer::recv` handles the response before it.
+        let (responses, transport): (Vec<_>, Vec<_>) =
+            packets.into_iter().partition(|(_, packets)| {
+                packets.iter().any(|packet| {
+                    matches!(
+                        Message::try_from(packet.as_ref()),
+                        Ok(Message::HandshakeResponse(_))
+                    )
+                })
+            });
+
+        for (session_id, packets) in transport.into_iter().chain(responses) {
             let session_id = session_id.into();
 
             // An unknown receiver id is remote input: wireguard-go drops the packet without a log
