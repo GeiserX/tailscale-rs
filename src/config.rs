@@ -223,7 +223,8 @@ pub struct Config {
     ///
     /// Set to `None` to opt out (e.g. an embedder that has its own keepalive strategy or only ever
     /// runs over a direct, always-warm path). The default is on because this fork's primary
-    /// deployment is the relayed case the wedge bites.
+    /// deployment is the relayed case the wedge bites. An interval above 65535 seconds, the most
+    /// WireGuard accepts, is capped at 65535 seconds.
     pub persistent_keepalive_interval: Option<std::time::Duration>,
 
     /// Whether to enable IPv6 **on the tailnet overlay** (peer-to-peer reachability over the node's
