@@ -11,7 +11,7 @@
 //!
 //! Transport only: these speak the [`ts_control_serde`] wire types. Building the request bodies
 //! (signing AUMs/NKS, computing heads) and applying the results to the live `ts_tka::Authority` is the
-//! runtime layer's job — keeping `ts_control` free of a `ts_tka` dependency.
+//! runtime layer's job, which owns the authority.
 
 use bytes::Bytes;
 use ts_capabilityversion::CapabilityVersion;

@@ -3,10 +3,10 @@
 //! (`ts_tka::{Aum, Authority, MemAumStore, VerifiedAumChain}`), mirroring Go's `tkaSyncIfNeeded`
 //! (`ipn/ipnlocal/tailnet-lock.go`, v1.100.0).
 //!
-//! This lives in `ts_runtime` because it is the only layer that depends on **both** the wire crate
-//! (`ts_control`, which deliberately knows nothing of `ts_tka`) and the chain crate (`ts_tka`). It
-//! converts between the wire forms (base32 head strings, base64'd raw-CBOR AUM bytes) and the domain
-//! types, and drives the two-phase flow:
+//! This lives in `ts_runtime` because the runtime owns the chain. It is the layer that uses both
+//! the wire crate (`ts_control`, which uses `ts_tka` only to re-sign its own node-key signature at
+//! register) and the chain crate (`ts_tka`). It converts between the wire forms (base32 head
+//! strings, base64'd raw-CBOR AUM bytes) and the domain types, and drives the two-phase flow:
 //!
 //! 1. **Bootstrap** (only when we hold no chain yet): `tka_bootstrap` fetches the genesis AUM; we
 //!    `Aum::from_cbor` it, build the initial [`Authority`] via the **un-bypassable trust boundary**
