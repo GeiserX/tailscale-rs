@@ -1152,7 +1152,18 @@ revision does not re-derive them.
   `tka.ResignNKS(persist.NetworkLockKey, tryingNewKey.Public(), opt.OldNodeKeySignature)` call) —
   **needs port**, and it is the row most likely to present as a node that simply stops working one
   day rather than as a node that never worked. The crypto it calls (`tka/sig.go`: `ResignNKS`,
-  `maybeTrimRotationSignatureChain`) is ported as `ts_tka::resign_nks`, with no caller yet.
+  `maybeTrimRotationSignatureChain`) is ported as `ts_tka::resign_nks`. The outbound wire half is
+  ported too, with no caller yet: `register` ([`ts_control/src/tokio/register.rs`](ts_control/src/tokio/register.rs))
+  can send a signature as `RegisterRequest.NodeKeySignature` in Go's `[]byte` form (padded standard
+  base64; every caller sends none, so the field is omitted as before), and `resign` is `doLogin`'s
+  call (`direct.go:742-746`): `resign_nks` with the node's tailnet-lock key for its node key, a
+  failure logged and the register sent unsigned. Both match Go's bytes on a Go-generated fixture
+  (`ts_control/testdata/register_resign.json`). `resign` carries Go's gate too: no old node key, or
+  no signature from control, sends none. What stays open is reading the response's signature and the
+  retry. The read decodes `RegisterResponse.NodeKeySignature` with Go's `[]byte` rules when the
+  response is decoded, before `Error` is checked (today the field is the raw base64 text). The retry
+  must wait until the engine can take a rotated private node key. A node that rotated on control's
+  request before then would have control advertise a key it cannot use.
   Upstream's registration is a two-shot loop, and the shape is `doLoginOrRegen`: call `doLogin`; if it
   comes back with `mustRegen`, set `opt.Regen` and `opt.OldNodeKeySignature` from what the first call
   returned and call it exactly once more. Two things in the response set `mustRegen`. **`NodeKeySignature`
@@ -1170,14 +1181,15 @@ revision does not re-derive them.
   Here, `classify_register_response` ([`ts_control/src/tokio/register.rs`](ts_control/src/tokio/register.rs))
   reads exactly three things: `machine_authorized`, `auth_url` and `error`. `node_key_signature` and
   `node_key_expired` are both modelled on `RegisterResponse` and are read by nothing in the tree, so
-  each of control's two instructions lands as an unauthorized registration with no auth URL —
-  `MachineNotAuthorized(None)` — and the caller retries the same key with the same missing signature.
+  a response carrying either instruction is classified by authorization, auth URL and error alone:
+  authorized, it is a success; otherwise, with no URL and no error, it is `MachineNotAuthorized(None)`
+  and the caller retries the same key with the same missing signature.
   The node-key rotation machinery it would need is already here: `ts_keys::NodeState` carries
   `old_node_key` and the register path already logs `re-registering with OldNodeKey set`, and
   `network_lock_keys` is persisted and its public half already goes out as `RegisterRequest.nl_key` —
   which is precisely the declaration on the strength of which control sends the signature back.
   `ResignNKS` and its trim are ported as `ts_tka::resign_nks`, matching Go byte for byte on the
-  Go-generated golden cases; nothing calls it yet. As in Go, a signature that names no node key (a
+  Go-generated golden cases; only the `resign` helper above calls it, and nothing calls that yet. As in Go, a signature that names no node key (a
   credential, or a rotation with an empty pubkey) is not counted, so a chain of 15 keys that holds
   one is not trimmed and its re-signed form is too deep for either decoder. Go returns those bytes
   without an error, and its register path sends them unchanged.

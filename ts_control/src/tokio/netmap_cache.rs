@@ -94,9 +94,10 @@ const NETMAP_CACHE_TMP_FILE: &str = "netmap.json.tmp";
 
 /// File name, under [`NetmapCache`]'s directory, of the profile's Tailnet-Lock chain.
 ///
-/// Written only by the runtime (`ts_runtime`), which owns every TKA type, under the exclusive lease
-/// it holds on the directory; this crate deliberately knows nothing of `ts_tka`, treats the entry
-/// as **opaque bytes** and only reads it, with the netmap cache's directory vetting. It does not
+/// Written only by the runtime (`ts_runtime`), which owns the persisted chain and the authority,
+/// under the exclusive lease it holds on the directory; this crate does not interpret the chain,
+/// treats the entry as **opaque bytes** and only reads it, with the netmap cache's directory
+/// vetting. It does not
 /// share the cache's lifetime: as Go keeps a profile's authority apart from its netmap cache
 /// (`tka-profiles/<id>`, `tailnet-lock.go:532`), the chain is written whatever the netmap grant
 /// says, and [`NetmapCache::discard`] leaves it.
@@ -320,8 +321,8 @@ impl NetmapCache {
     /// answers, which is the entire point of the cache. Go can run that filter at cold start because
     /// its TKA authority is persisted on disk and already loaded by then.
     ///
-    /// This crate cannot run it: it deliberately depends on nothing TKA (`ts_tka` lives above it), so
-    /// it can decode `MapResponse.TKAInfo` but cannot verify a `key_signature`. So it asks. `vouch`
+    /// This crate cannot run it: the authority lives in the runtime, above it, so it can decode
+    /// `MapResponse.TKAInfo` but cannot verify a `key_signature`. So it asks. `vouch`
     /// receives the lock the peers were cached under and the cached peers, and returns the ones to
     /// replay — the runtime answers it with the authority it persisted next to this netmap
     /// ([`TKA_CHAIN_CACHE_FILE`]), running the same filter the live netmap path runs. A caller with

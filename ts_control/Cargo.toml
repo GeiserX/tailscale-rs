@@ -28,6 +28,10 @@ ts_packet.workspace = true
 ts_packetfilter.workspace = true
 ts_packetfilter_serde.workspace = true
 ts_packetfilter_state.workspace = true
+# Re-signs this node's node-key signature when control asks at register (Go's `controlclient`
+# calls `tka.ResignNKS`); `async_tokio` only, with the register path. No cycle: `ts_tka` depends on
+# no crate of this workspace.
+ts_tka = { workspace = true, optional = true }
 ts_tls_util.workspace = true
 ts_derp.workspace = true
 
@@ -113,7 +117,13 @@ required-features = ["async_tokio"]
 
 [features]
 default = ["async_tokio"]
-async_tokio = ["dep:futures-util", "dep:tokio", "dep:tokio-stream", "dep:rand"]
+async_tokio = [
+    "dep:futures-util",
+    "dep:tokio",
+    "dep:tokio-stream",
+    "dep:rand",
+    "dep:ts_tka",
+]
 
 # Allow derp connections to be made without verifying TLS certs. Only for use in tests.
 insecure-derp = ["ts_derp/insecure-for-tests"]

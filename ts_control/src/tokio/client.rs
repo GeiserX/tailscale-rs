@@ -241,6 +241,7 @@ impl AsyncControlClient {
             auth_key,
             followup,
             node_keys,
+            &[],
             &h2_client,
         )
         .await?;
@@ -281,6 +282,7 @@ impl AsyncControlClient {
             auth_key,
             None,
             node_keys,
+            &[],
             &h2_client,
         )
         .await?;
@@ -1911,6 +1913,7 @@ fn attempt_events(
                         shared.auth_key.as_deref(),
                         None,
                         &keys,
+                        &[],
                         &conn,
                     )
                     .await;
@@ -2916,6 +2919,7 @@ mod tests {
             None,
             None,
             &node_keys,
+            &[],
             &h2_client,
         )
         .await

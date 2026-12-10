@@ -23,10 +23,11 @@ set. These vectors are the guard against that silent wire-incompatibility. They 
 | `tka_cbor_sighash_golden.json` | Tailnet Lock (TKA) `NodeKeySignature` CTAP2-CBOR encoding + SigHash | `tailscale.com/tka` v1.100.0 | `ts_tka`'s CTAP2-canonical CBOR encoder produces the identical `cbor_full_hex` bytes, and `BLAKE2s-256` over them yields the recorded `sig_hash_hex`, for the Direct / Credential / Rotation signature kinds. |
 | `ts_tka/tests/data/tka_resign_nks_golden.json` (kept inside the crate so the published `geiserx_ts_tka` package carries it) | Tailnet Lock `ResignNKS`: wrapping a node-key signature for a rotated node key, including the trim of a chain past 15 keys | `tailscale.com/tka` v1.100.0 (`ResignNKS` is unchanged in v1.106.0 apart from the `NLPrivate` to `TLPrivate` rename) | `ts_tka::resign_nks`, fed the same fixed keys, rebuilds the same old signatures (by BLAKE2s-256 digest), returns the same re-signed bytes (`out_hex`), and its decoder accepts them exactly when Go's does (`out_go_decodes`). |
 | `ts_runtime/testdata/tka_signed_netmap.json` (beside the runtime tests that read it) | Tailnet Lock over the wire: `MapResponse` frames as Go's control encodes them (`encoding/json` of `tailcfg.MapResponse`, `KeySignature` as base64), with node-key signatures made by Go's `tka` (a `Direct` signature, a `ResignNKS` rotation, a `SignByCredential` signature, another node's signature, none), rotation and split key/signature patches, the genesis AUM, and Go's `NodeKeyAuthorized` verdict for 12 named key and signature pairs: those the frames and their folds pair, and the well-formed pairs the runtime tests make by moving a key or a signature. Malformed signatures the runtime tests build themselves (a trailing byte after the CBOR, truncated or hostile CBOR, text that is not base64) have no Go verdict in the fixture; those cases are Rust-only checks | `tailscale.com` v1.106.0, run inside the module (generated with go1.27.5; its `go.mod` needs 1.27.4 or later) | The runtime folds the frames as its run loop does and the peer tracker admits exactly the peers Go admits, live and after a cold start from the cache (`ts_runtime/src/peer_tracker/tka_wire_tests.rs`, `control_runner`'s `cached_replay_tests`); `ts_tka::NodeKeySignature::sign_direct` reproduces Go's signature for the self node byte for byte. |
+| `ts_control/testdata/register_resign.json` (beside the register tests that read it) | The register exchange of Go's `doLoginOrRegen` when control asks a node to re-sign: the old node-key signature (Go `signNodeKey`, the node's tailnet-lock key as rotation key), the `RegisterResponse` carrying it and a plain one (`null`), `tka.ResignNKS` of it for a fixed new node key, the `RegisterRequest` carrying that, and two carrying the old signature cut by one and two bytes, so their base64 is padded (`encoding/json` of `tailcfg`) | `tailscale.com` v1.106.0, run inside the module with the toolchain its `go.mod` selects (Go 1.27.4 or later) | `register`'s request carries Go's `NodeKey`, `OldNodeKey`, `NLKey` and `NodeKeySignature` values, padding included; `resign` reproduces Go's re-signed bytes from `NodeState` keys built from the same seeds; Go's two responses classify as today (`ts_control/src/tokio/register.rs` tests). |
 
 ## Provenance
 
-The vectors built from `gen/`'s shared `go.mod` were generated with the toolchain below. Rows that name their own toolchain or module say so: `tka_signed_netmap.json` comes from `tailscale.com` v1.106.0's own module and toolchain (`gen/tka_wire/gen.sh`).
+The vectors built from `gen/`'s shared `go.mod` were generated with the toolchain below. Rows that name their own toolchain or module say so: `tka_signed_netmap.json` and `register_resign.json` come from `tailscale.com` v1.106.0's own module and toolchain (`gen/tka_wire/gen.sh`, `gen/register_resign/gen.sh`).
 
 - **Toolchain:** `go1.26.4 darwin/arm64`.
 - **`tailscale.com` v1.100.0** — the real shipping TKA package; source of the CBOR + SigHash golden.
@@ -69,6 +70,12 @@ gives an identical file.
 
 ```sh
 ./tka_wire/gen.sh             # writes ../../../ts_runtime/testdata/tka_signed_netmap.json
+```
+
+`register_resign.json` is made the same way by `gen/register_resign/gen.sh`, from fixed seeds:
+
+```sh
+./register_resign/gen.sh      # writes ../../../ts_control/testdata/register_resign.json
 ```
 
 > **These vectors are committed, not git-ignored.** After any Go-Tailscale rebase that could touch
