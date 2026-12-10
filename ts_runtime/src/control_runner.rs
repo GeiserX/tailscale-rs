@@ -263,8 +263,6 @@ impl kameo::Actor for ControlRunner {
         // holds the profile's lease from here on (design F2a-3): the chain and the cached netmap
         // are read from disk, then registration and the session bring-up wait on control.
         let startup = async {
-            let authority = TkaAuthority::open(store).await;
-            enforce_stored_chain(authority.chain(), &params.tka_authority);
             // Cold start: replay the netmap this node cached the last time control granted it
             // `cache-network-maps` (Go `nodecap.CacheNetworkMaps`, capability version 135 — upstream
             // does the same from `ipnlocal.Start`, feeding the cached map through
@@ -278,7 +276,20 @@ impl kameo::Actor for ControlRunner {
             //
             // Nothing here can fail the start-up: no cache configured, nothing cached, or an
             // undecodable cache all mean "carry on without one".
-            let cached_home_derp = replay_cached_netmap(&params, authority.chain()).await;
+            // The chain is opened and put in the tracker's cell first, inside `open_stored_state`.
+            let cache = params
+                .config
+                .netmap_cache_dir
+                .as_ref()
+                .map(ts_control::NetmapCache::new);
+            let (authority, cached_home_derp) = open_stored_state(
+                store,
+                cache.as_ref(),
+                &params.env,
+                &params.home_region,
+                &params.tka_authority,
+            )
+            .await;
 
             // Registration and the session bring-up wait on control: an interactive login, an
             // admin's approval, a rate limit, a request control does not answer. The runner holds the
@@ -1641,12 +1652,18 @@ async fn issue_cert_pair_inner(
     ts_control::issue_cert_pair_via_setdns(config, keys, name, &account_key, &directory).await
 }
 
-/// Publish the cached netmap, if this node has one, onto the netmap bus.
+/// Read what an earlier run left on disk, in the order enforcement needs: open the stored
+/// Tailnet-Lock chain, put it in the peer tracker's enforcement cell ([`enforce_stored_chain`]),
+/// then publish the cached netmap, if this node has one, onto the netmap bus
+/// ([`replay_netmap_cache`]). Start-up and its test run this one function, so the replayed peers
+/// are always admitted under the stored chain. Returns the opened chain and the restored home
+/// region.
 ///
-/// The cold-start half of the netmap cache (Go `nodecap.CacheNetworkMaps`). Reads
-/// [`Config::netmap_cache_dir`](ts_control::Config::netmap_cache_dir) — `None` means the embedder
-/// configured no storage, so there is nothing to replay — and decodes whatever is there with the
-/// same decoder the live map poll uses.
+/// The cold-start half of the netmap cache (Go `nodecap.CacheNetworkMaps`). `cache` is the cache
+/// in [`Config::netmap_cache_dir`](ts_control::Config::netmap_cache_dir) — `None` means the
+/// embedder configured no storage, so there is nothing to replay — and whatever is there is decoded
+/// with the same decoder the live map poll uses. The chain is opened even without a cache, so a
+/// verified chain enforces from the first netmap on, cached or live.
 ///
 /// The read is deliberately **not** gated on the node attributes. Nothing is ever written without
 /// the grant, so the presence of a cache is itself the record that control asked for one (Go makes
@@ -1672,21 +1689,26 @@ async fn issue_cert_pair_inner(
 /// region now, before control answers, so peers that last saw this node there can still reach it
 /// (Go `ForceSetNearestDERP(cachedHome)` on a cached netmap, `ipn/ipnlocal/local.go:2172-2184`).
 /// Only the relay is pointed at it: the latency history is left empty, so the first measurement
-/// after control connects picks a home on its own, as Go's netcheck does. Returns that region, for
-/// the netmap cache writer.
-async fn replay_cached_netmap(params: &Params, chain: &ChainState) -> Option<ts_derp::RegionId> {
-    let dir = params.config.netmap_cache_dir.as_ref()?;
-    replay_netmap_cache(
-        &ts_control::NetmapCache::new(dir),
-        chain,
-        &params.env,
-        &params.home_region,
-    )
-    .await
+/// after control connects picks a home on its own, as Go's netcheck does. The netmap cache writer
+/// takes that region.
+async fn open_stored_state(
+    store: TkaChainStore,
+    cache: Option<&ts_control::NetmapCache>,
+    env: &crate::Env,
+    home_region: &watch::Sender<Option<ts_derp::RegionId>>,
+    tka_cell: &watch::Sender<Option<Arc<ts_tka::Authority>>>,
+) -> (TkaAuthority, Option<ts_derp::RegionId>) {
+    let authority = TkaAuthority::open(store).await;
+    enforce_stored_chain(authority.chain(), tka_cell);
+    let home = match cache {
+        Some(cache) => replay_netmap_cache(cache, authority.chain(), env, home_region).await,
+        None => None,
+    };
+    (authority, home)
 }
 
-/// The body of [`replay_cached_netmap`], over the pieces it uses, so a test can run a cold start
-/// against a real bus.
+/// The netmap half of [`open_stored_state`]: publish the cached netmap, filtered under `chain`,
+/// and restore the cached home region.
 async fn replay_netmap_cache(
     cache: &ts_control::NetmapCache,
     chain: &ChainState,
@@ -4249,12 +4271,12 @@ mod cached_replay_tests {
         }
     }
 
-    /// The same cold start through the start-up path itself, with a real peer tracker on a real
-    /// bus: start-up opens the chain stored beside Go's cached netmap, puts it in the tracker's
-    /// cell ([`super::enforce_stored_chain`]) and replays the cache ([`super::replay_netmap_cache`]).
-    /// Before control sends any map, the tracker holds exactly the peers Go admits; the unsigned
-    /// peer and the one presenting another node's signature are absent. With no authority in the
-    /// cell it would hold all four.
+    /// The same cold start through start-up's own step, [`super::open_stored_state`], which
+    /// `on_start` runs, with a real peer tracker on a real bus: it opens the chain stored beside
+    /// Go's cached netmap, puts it in the tracker's cell and replays the cache. Before control sends
+    /// any map, the tracker holds exactly the peers Go admits; the unsigned peer and the one
+    /// presenting another node's signature are absent. With no authority in the cell it would hold
+    /// all four.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_cold_start_enforces_the_stored_chain_on_the_replayed_go_peers() {
@@ -4294,16 +4316,14 @@ mod cached_replay_tests {
             crate::peer_tracker::tka_tests::no_logout(),
         ));
         let (home_tx, _home_rx) = tokio::sync::watch::channel(None);
+        // The bus has no replay: the tracker must have subscribed before the cache is published,
+        // as `Runtime::spawn` ensures for the real subscribers.
+        tracker.wait_for_startup().await;
 
-        // Start-up, as `on_start` orders it: the chain, then the replay.
-        let chain = crate::tka_chain::TkaAuthority::open(
-            crate::tka_chain::TkaChainStore::open(Some(&dir))
-                .await
-                .expect("the lease"),
-        )
-        .await;
-        super::enforce_stored_chain(chain.chain(), &tka_tx);
-        super::replay_netmap_cache(&cache, chain.chain(), &env, &home_tx).await;
+        let store = crate::tka_chain::TkaChainStore::open(Some(&dir))
+            .await
+            .expect("the lease");
+        super::open_stored_state(store, Some(&cache), &env, &home_tx, &tka_tx).await;
 
         let mut installed = crate::peer_tracker::tka_tests::await_peer_count(&tracker, 2)
             .await
