@@ -99,6 +99,8 @@ impl kameo::Actor for RouteUpdater {
         env.subscribe::<Arc<PeerState>>(&actor_ref).await?;
         env.subscribe::<Arc<ts_control::StateUpdate>>(&actor_ref)
             .await?;
+        env.subscribe::<multiderp::DerpRoutesChanged>(&actor_ref)
+            .await?;
 
         // The direct transport id is fixed once the direct manager has started; fetch it once.
         // On failure we leave it None and stay DERP-only (fail-closed) rather than retrying.
@@ -404,6 +406,20 @@ impl Message<Arc<PeerState>> for RouteUpdater {
     }
 }
 
+impl Message<multiderp::DerpRoutesChanged> for RouteUpdater {
+    type Reply = ();
+
+    /// A DERP region left the map or came back: resolve every peer's route again, so a route that
+    /// named a withdrawn region's transport moves to an inferred region or goes (review 88 R2-H3).
+    async fn handle(
+        &mut self,
+        _msg: multiderp::DerpRoutesChanged,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) {
+        self.rebuild_and_publish(false).await;
+    }
+}
+
 impl Message<RecomputeRoutes> for RouteUpdater {
     type Reply = ();
 
@@ -552,6 +568,7 @@ mod tests {
             ssh_host_keys: vec![],
             service_vips: Default::default(),
             unsigned_peer_api_only: false,
+            extra: Default::default(),
         }
     }
 

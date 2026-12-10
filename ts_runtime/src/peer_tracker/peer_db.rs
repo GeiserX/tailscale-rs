@@ -72,6 +72,8 @@ pub struct PeerDb {
     peers: HashMap<PeerId, Node>,
     index_state: IndexState,
     next_id: u32,
+    /// How many upserts changed a stored node or its inactive disco key.
+    changes: u64,
 }
 
 impl Debug for PeerDb {
@@ -123,6 +125,12 @@ struct IndexState {
 }
 
 impl PeerDb {
+    /// How many upserts have changed a stored node or its inactive disco key, so a caller can tell
+    /// whether one did.
+    pub fn changes(&self) -> u64 {
+        self.changes
+    }
+
     /// Upsert a node into the peer db.
     ///
     /// The [`StableNodeId`] is used as the primary key to identify the node.
@@ -145,6 +153,7 @@ impl PeerDb {
         if old.is_some_and(|x| x == new) {
             return id;
         }
+        self.changes += 1;
 
         maybe_update_idx(new, old, |x| &x.node_key, &mut self.index_state.nk_idx, id);
         maybe_update_idx(
@@ -320,8 +329,24 @@ impl PeerDb {
     /// cannot come in through [`upsert`](Self::upsert); the peer tracker — which owns that state —
     /// writes it here immediately after each upsert. Passing `None` retracts the entry, which is
     /// what a peer that has only ever had one key needs.
+    ///
+    /// A change of the mapping counts in [`changes`](Self::changes), as a changed row does: the
+    /// direct path reads this index from the published peer state, so a change here must be
+    /// published even when the stored row is the same.
+    ///
+    /// Restating the peer's claim unchanged claims nothing new: a key another peer registered
+    /// later stays that peer's, and only a key nobody holds any more comes back to this one.
     pub fn set_inactive_disco_key(&mut self, id: PeerId, key: Option<DiscoPublicKey>) {
         let idx = &mut self.index_state;
+        if idx.inactive_disco.get(&id).copied() == key {
+            if let Some(key) = key
+                && !idx.inactive_disco_idx.contains_key(&key)
+            {
+                idx.inactive_disco_idx.insert(key, id);
+                self.changes += 1;
+            }
+            return;
+        }
 
         // Guarded remove, as everywhere else: only retract a mapping that is still ours.
         if let Some(previous) = idx.inactive_disco.remove(&id)
@@ -337,6 +362,7 @@ impl PeerDb {
             idx.inactive_disco.insert(id, key);
             idx.inactive_disco_idx.insert(key, id);
         }
+        self.changes += 1;
     }
 
     /// Get a reference to the peer map.
@@ -670,6 +696,7 @@ mod test {
             ssh_host_keys: vec![],
             service_vips: Default::default(),
             unsigned_peer_api_only: false,
+            extra: Default::default(),
         }
     }
 
@@ -917,6 +944,42 @@ mod test {
         db.remove(&id);
         assert!(db.peer_by_known_disco_key(&inactive).is_none());
         assert!(db.index_state.is_empty());
+    }
+
+    /// CodeRabbit on #740: B registered the inactive key both peers hold after A did, so B owns
+    /// it. A map that restates both rows unchanged, in either order, leaves B the owner and is
+    /// no change to publish: the direct path would otherwise bind B's pings to A. A key nobody
+    /// holds any more comes back to a peer that restates it.
+    #[test]
+    fn an_unchanged_inactive_key_keeps_its_owner() {
+        let mut db = PeerDb::default();
+        let shared: DiscoPublicKey = [9u8; 32].into();
+        let id_a = db.upsert(&Node {
+            disco_key: Some([1u8; 32].into()),
+            ..rand_node()
+        });
+        let id_b = db.upsert(&Node {
+            disco_key: Some([2u8; 32].into()),
+            ..rand_node()
+        });
+        db.set_inactive_disco_key(id_a, Some(shared));
+        db.set_inactive_disco_key(id_b, Some(shared));
+        let owner = |db: &PeerDb| db.peer_by_known_disco_key(&shared).map(|(id, _, _)| id);
+        assert_eq!(owner(&db), Some(id_b));
+
+        let changes = db.changes();
+        for (first, second) in [(id_b, id_a), (id_a, id_b)] {
+            db.set_inactive_disco_key(first, Some(shared));
+            db.set_inactive_disco_key(second, Some(shared));
+            assert_eq!(owner(&db), Some(id_b), "B keeps the key");
+        }
+        assert_eq!(db.changes(), changes, "nothing to publish");
+
+        db.set_inactive_disco_key(id_b, None);
+        assert_eq!(owner(&db), None, "B retracted it");
+        db.set_inactive_disco_key(id_a, Some(shared));
+        assert_eq!(owner(&db), Some(id_a), "A's restated claim takes it back");
+        assert!(db.changes() > changes);
     }
 
     /// Two peers transiently claiming the same key, the ingress case of
@@ -1367,6 +1430,7 @@ mod test {
                     ssh_host_keys: vec![],
                     service_vips: Default::default(),
                     unsigned_peer_api_only: false,
+                    extra: Default::default(),
                 }
             })
             .collect()

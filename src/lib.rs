@@ -2228,6 +2228,7 @@ mod tests {
             stable_tailnet_id: None,
             peer_relay: false,
             service_vips: Default::default(),
+            extra: Default::default(),
         }
     }
 

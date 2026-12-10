@@ -146,26 +146,27 @@ where
 }
 
 /// Deserialize a map whose values may be `null`, dropping those entries; a `null` or absent map is
-/// empty.
+/// `None`, which Go's `nil` map means ("no change" for `DERPMap.Regions`).
 ///
 /// Go's `controlclient` guards against a control server sending a `nil` value in a map of pointers
 /// and deletes such entries before using the map (`DERPMap.Regions`, which at least Headscale was
 /// observed to send, `control/controlclient/map.go:389-399`). Decoding the value type directly
-/// would instead fail the whole `MapResponse`.
+/// would instead fail the whole `MapResponse`. A map whose every value was `null` stays `Some`
+/// (empty), as Go's non-`nil` map does.
 pub fn null_values_dropped<'de, D, K, V>(
     deserializer: D,
-) -> Result<alloc::collections::BTreeMap<K, V>, D::Error>
+) -> Result<Option<alloc::collections::BTreeMap<K, V>>, D::Error>
 where
     D: Deserializer<'de>,
     K: Deserialize<'de> + Ord,
     V: Deserialize<'de>,
 {
     let map = Option::<alloc::collections::BTreeMap<K, Option<V>>>::deserialize(deserializer)?;
-    Ok(map
-        .into_iter()
-        .flatten()
-        .filter_map(|(k, v)| v.map(|v| (k, v)))
-        .collect())
+    Ok(map.map(|map| {
+        map.into_iter()
+            .filter_map(|(k, v)| v.map(|v| (k, v)))
+            .collect()
+    }))
 }
 
 /// Deserialize a field as `T`, treating a wire `null` as `T::default()`.

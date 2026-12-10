@@ -52,6 +52,11 @@ pub enum Error {
     #[error("{}", ts_control::PEER_KEY_EXPIRED)]
     PeerKeyExpired,
 
+    /// Another node holds this state directory's Tailnet-Lock chain: one node owns a directory
+    /// at a time. Retry once the other one has stopped.
+    #[error("the state directory is in use by another node")]
+    ProfileBusy,
+
     /// An error occurred which can not be anticipated or handled by a library user.
     ///
     /// This is likely due to a bug in our code or a rare and unexpected error.
@@ -176,6 +181,7 @@ impl From<ts_runtime::Error> for Error {
             ts_runtime::ErrorKind::NetworkMonitorUnavailable => {
                 Error::Internal(InternalErrorKind::NetworkMonitorUnavailable)
             }
+            ts_runtime::ErrorKind::ProfileBusy => Error::ProfileBusy,
         }
     }
 }

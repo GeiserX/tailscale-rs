@@ -46,6 +46,8 @@ mod ssh_policy;
 mod tka;
 #[cfg(feature = "async_tokio")]
 mod tokio;
+#[cfg(feature = "async_tokio")]
+pub mod view;
 #[cfg(feature = "identity-federation")]
 pub mod wif;
 
@@ -75,9 +77,9 @@ pub use expiry::{
 };
 pub use net_facets::{PortMapFacets, StunFacts};
 pub use node::{
-    ExitNodeSelector, Id as NodeId, NODE_ATTR_LOG_UPLOAD_AUTH, Node, NodeCapMap, PeerChange,
-    StableId as StableNodeId, StableTailnetId, TailnetAddress, UserProfile, is_tailscale_ip,
-    validate_service_name,
+    ExitNodeSelector, Id as NodeId, NODE_ATTR_LOG_UPLOAD_AUTH, Node, NodeCapMap, NodeExtra,
+    PeerChange, StableId as StableNodeId, StableTailnetId, TailnetAddress, UserProfile,
+    is_tailscale_ip, validate_service_name,
 };
 pub use rate_limit::{MAX_RETRY_WINDOW, RateLimitError};
 #[cfg(feature = "async_tokio")]
@@ -100,6 +102,8 @@ pub use ts_control_serde::{
     TkaSubmitSignatureResponse, TkaSyncOfferRequest, TkaSyncOfferResponse, TkaSyncSendRequest,
     TkaSyncSendResponse, UserId,
 };
+#[cfg(feature = "async_tokio")]
+pub use view::{DisplayNames, NetmapView};
 #[cfg(feature = "identity-federation")]
 pub use wif::{WifConfig, WifError, resolve_auth_key};
 
@@ -117,14 +121,16 @@ pub mod tls {
 pub use crate::tokio::NetmapFrameDecoder;
 #[cfg(feature = "async_tokio")]
 pub use crate::tokio::{
-    AsyncControlClient, AuthFailure, AuthKind, AuthOutcome, ControlHandle, ControlTimeSample,
-    Epoch, FilterUpdate, FoldCursor, IdTokenError, LoginFlags, LoginGen, LoginPermit, LogoutError,
-    LogoutInternalErrorKind, MapChange, MapUpdate, NETMAP_CACHE_FILE, NODE_ATTR_CACHE_NETWORK_MAPS,
-    NODE_ATTR_DISABLE_CACHE_NETWORK_MAPS, NetmapCache, NetmapCacheAck, NetmapCacheWriter,
-    PeerUpdate, Persist, SessionId, SessionOpen, SetDnsError, SetDnsInternalErrorKind, Sideband,
-    StateUpdate, Status, StatusError, StatusReceiver, StatusSource, SubmitError,
-    TKA_CHAIN_CACHE_FILE, TkaSyncError, TkaSyncInternalErrorKind, fetch_id_token, logout,
-    netmap_caching_enabled, set_dns, tka_bootstrap, tka_disable, tka_init_begin, tka_init_finish,
+    AsyncControlClient, AuthFailure, AuthKind, AuthOutcome, ControlHandle, ControlKnobs,
+    ControlTimeSample, DerpHomeParams, DisplayMessage, Epoch, FilterChunk, FilterUpdate,
+    FoldCursor, FoldedDerpMap, FoldedMap, GoDerpNode, GoDerpRegion, IdTokenError, LoginFlags,
+    LoginGen, LoginPermit, LogoutError, LogoutInternalErrorKind, MapChange, MapUpdate,
+    NETMAP_CACHE_FILE, NODE_ATTR_CACHE_NETWORK_MAPS, NODE_ATTR_DISABLE_CACHE_NETWORK_MAPS,
+    NetmapCache, NetmapCacheAck, NetmapCacheWriter, PacketFilterRules, PeerMap, PeerUpdate,
+    Persist, SessionId, SessionOpen, SetDnsError, SetDnsInternalErrorKind, Sideband, StateUpdate,
+    Status, StatusError, StatusReceiver, StatusSource, SubmitError, TKA_CHAIN_CACHE_FILE,
+    TkaSyncError, TkaSyncInternalErrorKind, fetch_id_token, logout, netmap_caching_enabled,
+    resolve_peer_overlap, set_dns, tka_bootstrap, tka_disable, tka_init_begin, tka_init_finish,
     tka_submit_signature, tka_sync_offer, tka_sync_send, wait_retry_after,
 };
 

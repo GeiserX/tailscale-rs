@@ -438,14 +438,25 @@ pub(crate) fn build_file_targets(peers: Vec<Node>, self_user_id: UserId) -> Vec<
     targets
 }
 
-/// Report control liveness alongside the independently retained packet-filter warning.
-pub(crate) fn health_warnings(invalid_packet_filter: bool, control_connected: bool) -> Vec<String> {
+/// Report control liveness, and a control client paused behind a slow status consumer (design
+/// §2a.3), alongside the independently retained packet-filter warning.
+pub(crate) fn health_warnings(
+    invalid_packet_filter: bool,
+    control_connected: bool,
+    control_status_behind: bool,
+) -> Vec<String> {
     let mut warnings = crate::packetfilter::health_warnings(invalid_packet_filter);
     if !control_connected {
         warnings.push("Disconnected from coordination server; retrying map poll".to_string());
     }
+    if control_status_behind {
+        warnings.push(CONTROL_STATUS_BEHIND.to_string());
+    }
     warnings
 }
+
+/// The health warning while the control client holds its map poll for a slow status consumer.
+pub(crate) const CONTROL_STATUS_BEHIND: &str = "Processing of coordination-server updates is behind; the map poll is paused until it catches up";
 
 #[cfg(test)]
 mod tests {
@@ -491,6 +502,7 @@ mod tests {
             ssh_host_keys: vec![],
             service_vips: Default::default(),
             unsigned_peer_api_only: false,
+            extra: Default::default(),
         }
     }
 
@@ -1094,14 +1106,19 @@ mod control_health_tests {
 
     #[test]
     fn disconnected_control_warns_without_hiding_a_rejected_filter() {
-        assert!(health_warnings(false, true).is_empty());
-        let disconnected = health_warnings(false, false);
+        assert!(health_warnings(false, true, false).is_empty());
+        assert_eq!(
+            health_warnings(false, true, true),
+            vec![super::CONTROL_STATUS_BEHIND.to_string()],
+            "a paused map poll is a health warning while it lasts"
+        );
+        let disconnected = health_warnings(false, false, false);
         assert_eq!(disconnected.len(), 1);
         assert!(disconnected[0].contains("Disconnected from coordination server"));
-        let both = health_warnings(true, false);
+        let both = health_warnings(true, false, false);
         assert_eq!(both.len(), 2);
         assert_eq!(both[0], crate::packetfilter::INVALID_PACKET_FILTER_WARNING);
         assert_eq!(both[1], disconnected[0]);
-        assert_eq!(health_warnings(true, true), vec![both[0].clone()]);
+        assert_eq!(health_warnings(true, true, false), vec![both[0].clone()]);
     }
 }
