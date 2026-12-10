@@ -206,9 +206,9 @@ impl ProfileLease {
 
     /// Replace the chain with `blob`, synchronously: a private staging file this call creates (a
     /// name already taken is skipped; stages a crash left were removed when the lease was taken,
-    /// [`sweep_stale_stages`]), renamed onto `tka-chain`, and removed again if anything after its creation fails, so the chain on disk is
-    /// the old one or the new one. An error means the old one. Runs with the lease held by its
-    /// caller.
+    /// [`sweep_stale_stages`]), renamed onto `tka-chain`, and removed again if anything after its
+    /// creation fails, so the chain on disk is the old one or the new one. An error means the old
+    /// one. Runs with the lease held by its caller.
     fn write_chain(&self, blob: &[u8]) -> std::io::Result<()> {
         use std::io::Write as _;
 
