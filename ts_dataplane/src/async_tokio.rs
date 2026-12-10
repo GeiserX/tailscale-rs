@@ -305,7 +305,11 @@ async fn write_to_overlay(slf: &CoreState, packets: HashMap<OverlayTransportId, 
     for (id, packets) in packets {
         if let Some(queue) = slf.overlay_transports.get(&id) {
             tracing::trace!(overlay_id = ?id, n_packets = packets.len());
-            queue.send(packets).unwrap();
+            // As in `write_to_underlay`: a transport whose receiver is gone (its task ended, e.g. a
+            // netstack at shutdown) loses only its own batch, and the pump keeps running.
+            if queue.send(packets).is_err() {
+                tracing::debug!(overlay_id = ?id, "overlay transport closed, dropping its batch");
+            }
         }
     }
 }
@@ -521,6 +525,42 @@ mod tests {
                         "closed {closed:?}, order {order:?}: {tid:?} gets its batch"
                     );
                 }
+            }
+        }
+    }
+
+    /// The same holds towards the overlay: an overlay transport whose receiver is gone (a netstack or
+    /// forwarder task that ended first, e.g. at shutdown) loses only its own batch, and the packet
+    /// pump keeps delivering to the others instead of panicking.
+    #[test]
+    fn a_closed_overlay_queue_loses_only_its_own_batch() {
+        let (a, b) = (OverlayTransportId(0), OverlayTransportId(1));
+        let batch = || vec![PacketMut::from(&[0x45, 0, 0, 20][..])];
+        for closed in [a, b] {
+            let (tx_a, rx_a) = mpsc::unbounded_channel();
+            let (tx_b, rx_b) = mpsc::unbounded_channel();
+            let core = CoreState {
+                sync: crate::DataPlane::new(NodeKeyPair::new()),
+                overlay_transports: HashMap::from([(a, tx_a), (b, tx_b)]),
+                underlay_transports: Default::default(),
+                disco_key_sink: None,
+            };
+            let mut receivers = HashMap::from([(a, rx_a), (b, rx_b)]);
+            drop(receivers.remove(&closed));
+
+            let write = write_to_overlay(&core, HashMap::from([(a, batch()), (b, batch())]));
+            let mut write = std::pin::pin!(write);
+            let polled = write
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+            assert!(polled.is_ready(), "closed {closed:?}");
+
+            for (id, mut rx) in receivers {
+                assert_eq!(
+                    rx.try_recv().ok(),
+                    Some(batch()),
+                    "closed {closed:?}: {id:?} gets its batch"
+                );
             }
         }
     }
