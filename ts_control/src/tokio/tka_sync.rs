@@ -9,8 +9,8 @@
 //!
 //! Transport only: these functions speak the [`ts_control_serde`] wire types (base32 head strings,
 //! base64'd raw-CBOR AUM bytes). Converting to/from the domain `ts_tka::{Aum, AumHash, SyncOffer}`
-//! and driving the offer→Inform→send handshake is the runtime layer's job — keeping `ts_control`
-//! free of a `ts_tka` dependency (it is the wire crate, `ts_tka` is the chain-logic crate).
+//! and driving the offer→Inform→send handshake is the runtime layer's job, which owns the chain;
+//! `ts_control` uses `ts_tka` only to re-sign its own node-key signature at register.
 
 use core::time::Duration;
 use std::fmt;

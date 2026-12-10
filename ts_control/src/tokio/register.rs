@@ -1,8 +1,11 @@
 use std::fmt;
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use ts_capabilityversion::CapabilityVersion;
-use ts_control_serde::{HostInfo, RegisterAuth, RegisterRequest, RegisterResponse};
+use ts_control_serde::{
+    HostInfo, MarshaledSignature, RegisterAuth, RegisterRequest, RegisterResponse,
+};
 use ts_http_util::{BytesBody, ClientExt, Http2, ResponseExt};
 use url::Url;
 
@@ -203,7 +206,11 @@ pub(super) fn register_hostinfo<'a>(
     }
 }
 
+/// Register `node_keystate`'s node key with control. A non-empty `node_key_signature` goes out as
+/// `RegisterRequest.NodeKeySignature`, in the padded standard base64 Go's `encoding/json` writes for
+/// a `[]byte` (Go `doLogin`, `direct.go:771`); an empty one is left out.
 #[tracing::instrument(skip_all, fields(%control_url))]
+#[allow(clippy::too_many_arguments)]
 pub async fn register(
     config: &crate::Config,
     carried: &CarriedNodeState,
@@ -211,6 +218,7 @@ pub async fn register(
     auth_key: Option<&str>,
     followup: Option<&Url>,
     node_keystate: &ts_keys::NodeState,
+    node_key_signature: &[u8],
     http2_conn: &Http2<BytesBody>,
 ) -> Result<(), RegistrationError> {
     let node_public_key = node_keystate.node_keys.public;
@@ -231,6 +239,8 @@ pub async fn register(
     // before the request so its owned strings outlive the borrowing `HostInfo`.
     let host = crate::hostinfo::HostInfoData::detect();
     let client_name = config.format_client_name();
+    let node_key_signature =
+        (!node_key_signature.is_empty()).then(|| STANDARD.encode(node_key_signature));
 
     let register_req = RegisterRequest {
         version: CapabilityVersion::CURRENT,
@@ -243,6 +253,7 @@ pub async fn register(
         // returning a fresh AuthURL each call. This is what makes an interactive login URL stable.
         followup: followup.cloned(),
         ephemeral: config.ephemeral,
+        node_key_signature: node_key_signature.as_deref(),
         ..Default::default()
     };
 
@@ -306,6 +317,28 @@ pub async fn register(
     let register_resp: RegisterResponse = serde_json::from_str(body)?;
 
     classify_register_response(&register_resp)
+}
+
+/// `old_signature` re-signed for `keys`' node key with its tailnet-lock key (Go `tka.ResignNKS`, as
+/// `doLogin` calls it, `direct.go:742-746`). A failure is logged and gives no signature, so the
+/// node registers without one, as Go does.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the login path re-signs once the engine can take a rotated key (after P15)"
+    )
+)]
+pub(super) fn resign(keys: &ts_keys::NodeState, old_signature: &[u8]) -> MarshaledSignature {
+    ts_tka::resign_nks(
+        &keys.network_lock_keys.private.signing_key(),
+        &keys.node_keys.public.to_bytes(),
+        old_signature,
+    )
+    .unwrap_or_else(|error| {
+        tracing::warn!(%error, "failed re-signing the node-key signature; registering without one");
+        MarshaledSignature::new()
+    })
 }
 
 #[cfg(test)]
@@ -373,6 +406,7 @@ mod tests {
                     None,
                     None,
                     &node_keys,
+                    &[],
                     &h2_client,
                 )
             };
@@ -402,6 +436,142 @@ mod tests {
                 .await
                 .unwrap_or_else(|e| panic!("{name}: register after the rejection: {e:?}"));
             assert_eq!(attempts.load(Ordering::SeqCst), 2, "{name}");
+        }
+    }
+
+    /// The register exchange of Go's `doLoginOrRegen` when control asks for a re-signed signature,
+    /// as `tailscale.com` v1.106.0 makes it (`tests/vectors/gen/register_resign`).
+    struct GoResign {
+        json: serde_json::Value,
+    }
+
+    impl GoResign {
+        fn load() -> Self {
+            Self {
+                json: serde_json::from_str(include_str!("../../testdata/register_resign.json"))
+                    .expect("the fixture is JSON"),
+            }
+        }
+
+        fn text(&self, field: &str) -> &str {
+            self.json[field].as_str().expect(field)
+        }
+
+        fn bytes(&self, field: &str) -> Vec<u8> {
+            let hex = self.text(field);
+            (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect(field))
+                .collect()
+        }
+
+        fn seed(&self, field: &str) -> [u8; 32] {
+            self.bytes(field).try_into().expect("a 32-byte seed")
+        }
+
+        /// The node's keys with the node key from the seed `node_key_seed`, its tailnet-lock key,
+        /// and the old node key as the rotation anchor.
+        fn keys(&self, node_key_seed: &str) -> ts_keys::NodeState {
+            let old: ts_keys::NodeKeyPair =
+                ts_keys::NodePrivateKey::from(self.seed("old_node_key_seed_hex")).into();
+            ts_keys::NodeState {
+                node_keys: ts_keys::NodePrivateKey::from(self.seed(node_key_seed)).into(),
+                network_lock_keys: ts_keys::NetworkLockPrivateKey::from(
+                    self.seed("node_lock_key_seed_hex"),
+                )
+                .into(),
+                old_node_key: Some(old.public),
+                ..ts_keys::NodeState::generate()
+            }
+        }
+    }
+
+    /// Go's register responses, with and without a signature to re-sign, parse and classify as
+    /// every register's response does today: nothing reads the signature yet. The field holds
+    /// Go's base64 text, and nothing for Go's `null`.
+    #[test]
+    fn gos_register_responses_classify_as_today() {
+        let go = GoResign::load();
+        for field in ["resign_response", "plain_response"] {
+            let body = go.text(field);
+            let wire: serde_json::Value = serde_json::from_str(body).unwrap();
+            let resp: RegisterResponse = serde_json::from_str(body).expect(field);
+            assert_eq!(
+                resp.node_key_signature,
+                wire["NodeKeySignature"].as_str(),
+                "{field}"
+            );
+            assert_eq!(classify_register_response(&resp), Ok(()), "{field}");
+        }
+        let signed: serde_json::Value = serde_json::from_str(go.text("resign_response")).unwrap();
+        assert!(signed["NodeKeySignature"].is_string(), "{signed}");
+    }
+
+    /// `resign` makes Go's `ResignNKS` bytes from the node's keys (row S1): the tailnet-lock key and
+    /// the node public key reach `ts_tka` in Go's form. A signature that already names the node key
+    /// is sent verbatim (S2), and one that does not decode gives none, so the register goes out
+    /// unsigned, as Go's does (S3).
+    #[test]
+    fn resign_matches_go_and_falls_back_to_none() {
+        let go = GoResign::load();
+        let keys = go.keys("new_node_key_seed_hex");
+        assert_eq!(keys.node_keys.public.to_string(), go.text("new_node_key"));
+        assert_eq!(
+            keys.old_node_key.map(|k| k.to_string()).as_deref(),
+            Some(go.text("old_node_key"))
+        );
+        let old = go.bytes("old_signature_hex");
+        assert_eq!(resign(&keys, &old), go.bytes("resigned_hex"));
+
+        assert_eq!(resign(&go.keys("old_node_key_seed_hex"), &old), old);
+
+        assert_eq!(resign(&keys, &[0x01]), MarshaledSignature::new());
+    }
+
+    /// A register sends its signature as Go's `RegisterRequest` carries it (row Q2): the fields Go
+    /// sets on the re-signed register have Go's values on the wire, and a signature whose base64
+    /// ends in padding is padded as Go pads it. Without one, the field is left out, as on every
+    /// register today (Q1).
+    #[tokio::test]
+    async fn register_sends_the_signature_as_go_does() {
+        let go = GoResign::load();
+        let resigned: serde_json::Value =
+            serde_json::from_str(go.text("resigned_request")).unwrap();
+        let old = go.bytes("old_signature_hex");
+        let mut cases = vec![(go.bytes("resigned_hex"), resigned.clone())];
+        for (cut, request) in (1..).zip(go.json["padded_requests"].as_array().unwrap()) {
+            let request = serde_json::from_str(request.as_str().unwrap()).unwrap();
+            cases.push((old[..old.len() - cut].to_vec(), request));
+        }
+        cases.push((Vec::new(), serde_json::json!({})));
+
+        let keys = go.keys("new_node_key_seed_hex");
+        let (h2_client, mut received) = crate::tokio::fake_control::connect().await;
+        let control_url: Url = "http://127.0.0.1/".parse().unwrap();
+        for (signature, want) in cases {
+            register(
+                &crate::Config::default(),
+                &CarriedNodeState::default(),
+                &control_url,
+                None,
+                None,
+                &keys,
+                &signature,
+                &h2_client,
+            )
+            .await
+            .expect("the fake control accepts the registration");
+            let (path, json, _) = received.try_recv().expect("a register request");
+            assert_eq!(path, "/machine/register");
+            for field in ["NodeKey", "OldNodeKey", "NLKey"] {
+                assert_eq!(json[field], resigned[field], "{field}");
+            }
+            assert_eq!(
+                json.get("NodeKeySignature"),
+                want.get("NodeKeySignature"),
+                "{} signature bytes",
+                signature.len()
+            );
         }
     }
 
