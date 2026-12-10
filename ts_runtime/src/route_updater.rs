@@ -27,6 +27,7 @@ use ts_transport::{OverlayTransportId, PeerId, UnderlayTransportId};
 
 use crate::{
     Error,
+    derive::{self, PeerRoutes, RoutePrefs},
     direct::{self, DirectManager},
     env::Env,
     multiderp,
@@ -204,29 +205,28 @@ impl RouteUpdater {
             return;
         };
 
-        let mut overlay_out = ts_bart::Table::default();
+        // Snapshot the live preferences once per rebuild (they can change at runtime via
+        // `Device::set_exit_node` / `set_accept_routes`); use this single value for the derivation,
+        // the satisfied check and the warnings below so they can't disagree within one rebuild.
+        // Across a back-to-back runtime switch this actor and the source filter may briefly read
+        // different values (each reads the cells when it processes the re-broadcast `PeerState`),
+        // but both converge on the next queued message and both only ever resolve to a
+        // validly-selected exit — the anti-leak coupling never admits a non-exit peer.
+        //
+        // Outbound peer-selection. `derive::peer_routes` MUST stay the same per-peer selection as
+        // `derive::source_filter`, so that on the same peers and preferences a peer can only source
+        // traffic from the exact subnets we route to it; both resolve the exit selector the same
+        // (deterministic) way.
+        let prefs = RoutePrefs::from_env(&self.env);
+        let exit_node_selector = &prefs.exit_node;
+        let PeerRoutes {
+            overlay_out,
+            exit_node_id,
+            exit_node_satisfied,
+        } = derive::peer_routes(state.peers.peers(), &prefs);
+
         let mut derp_underlay = HashMap::default();
         let mut peer_ids = Vec::new();
-
-        // Resolve the exit-node selector against the live peer set once per rebuild. The source
-        // filter resolves the same selector the same (deterministic) way, so both agree on the
-        // chosen peer — the cryptokey-routing coupling the comment below depends on.
-        // Snapshot the live exit-node selector once per rebuild (it can change at runtime via
-        // `Device::set_exit_node`); use this single value for resolution + the satisfied check + the
-        // trace below so they can't disagree within one rebuild. Across a back-to-back runtime
-        // switch this actor and the source filter may briefly read different selector values (each
-        // reads the cell when it processes the re-broadcast `PeerState`), but both converge on the
-        // next queued message and both only ever resolve to a validly-selected exit — the anti-leak
-        // coupling never admits a non-exit peer.
-        let exit_node_selector = self.env.exit_node();
-        let exit_node_id = exit_node_selector
-            .as_ref()
-            .and_then(|sel| sel.resolve(state.peers.peers().values()));
-        // Whether the configured exit node (if any) was matched to a peer that actually advertises
-        // a default route. Stays false on a typo'd/stale selector or a peer that dropped its `/0`,
-        // which is fail-closed (internet-bound traffic is dropped) but otherwise silent — we warn
-        // below so the black-hole is diagnosable in the field.
-        let mut exit_node_satisfied = exit_node_selector.is_none();
 
         for (id, peer) in state.peers.peers() {
             peer_ids.push(*id);
@@ -237,20 +237,6 @@ impl RouteUpdater {
                 region = ?peer.derp_region,
                 peer_id = ?id,
             );
-
-            // Outbound peer-selection. This MUST use the same filtered set as the inbound source
-            // filter in `src_filter.rs` (both call `Node::routes_to_install` with the same
-            // `env.accept_routes()` and the exit node resolved from `env.exit_node`), so a peer can
-            // only source traffic from the exact subnets we route to it. Don't change the filter
-            // here without changing it there. Both read the live `accept_routes` cell, so a runtime
-            // `set_accept_routes` toggle re-filters both on the next recompute (driven by the
-            // `RepublishState` kick), keeping them coupled.
-            for route in peer.routes_to_install(self.env.accept_routes(), exit_node_id.as_ref()) {
-                if route.prefix_len() == 0 {
-                    exit_node_satisfied = true;
-                }
-                overlay_out.insert(*route, OutboundRouteAction::Wireguard(*id));
-            }
 
             // The relay region for this peer. Prefer the netmap's home region; when control carried
             // none (common on a self-hosted control plane that doesn't echo `preferred_derp`, or in

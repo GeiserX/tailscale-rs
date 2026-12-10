@@ -6,7 +6,7 @@ use kameo::{
 };
 use tokio::sync::watch;
 
-use crate::{Error, env::Env};
+use crate::{Error, derive, env::Env};
 
 /// The latest peer-capability grants retained from control's packet-filter application rules, shared
 /// from the [`PacketfilterUpdater`] to [`Runtime::whois`](crate::Runtime::whois) for flow-scoped cap
@@ -15,10 +15,7 @@ pub type CapGrants = Arc<Vec<ts_packetfilter_state::CapGrant>>;
 
 pub struct PacketfilterUpdater {
     env: Env,
-    pf_state: ts_packetfilter::CheckingFilter<
-        ts_packetfilter::HashbrownFilter,
-        ts_bart_packetfilter::BartFilter,
-    >,
+    pf_state: derive::CompiledFilter,
     /// This node's own host addresses (tailnet IPv4/IPv6 + MagicDNS + VIP-service addresses), from
     /// the latest netmap self node — the destinations shields-up ([`Env::block_incoming`]) denies.
     /// Empty until the first netmap carrying a self node.
@@ -131,37 +128,22 @@ impl kameo::Actor for PacketfilterUpdater {
 impl PacketfilterUpdater {
     /// The filter to hand the dataplane: the live control-derived one, unless control has been
     /// caught granting an unlocked peer network access, in which case none of it is installed.
+    ///
+    /// Control handed us an ACL that grants network access to a peer outside tailnet lock's
+    /// coverage, so the whole filter is untrustworthy and none of it is installed. Deny-all, not
+    /// allow-all: Go replaces the match list with `nil` and builds the filter from that, which
+    /// admits nothing. Shields-up ([`Env::block_incoming`]) wraps whichever filter is published,
+    /// so a dropped packet is still reported to the peer as a shields-up drop rather than an ACL
+    /// one: inbound packets destined to one of this node's own addresses are dropped, while
+    /// forwarded transit and replies handled by the underlying ACL pass through.
     fn published_filter(&self) -> PacketFilterState {
-        if self.unlocked_nodes_permitted {
-            // Control handed us an ACL that grants network access to a peer outside tailnet lock's
-            // coverage, so the whole filter is untrustworthy and none of it is installed. Deny-all,
-            // not allow-all: Go replaces the match list with `nil` and builds the filter from that,
-            // which admits nothing. The shields-up wrapper still goes on when it is enabled, so a
-            // dropped packet is still reported to the peer as a shields-up drop rather than an ACL
-            // one.
-            self.wrap_for_publication(ts_packetfilter::HashbrownFilter::default())
-        } else {
-            self.wrap_for_publication(self.pf_state.clone())
-        }
-    }
-
-    /// Apply shields-up to whichever filter is being published, when [`Env::block_incoming`] is
-    /// set: inbound packets destined to one of this node's own addresses are dropped (refuse
-    /// inbound peer connections terminating on us), while forwarded transit and replies handled by
-    /// the underlying ACL pass through. A no-op wrapper when shields-up is off, so the non-shielded
-    /// path is byte-for-byte the prior behavior.
-    fn wrap_for_publication(
-        &self,
-        inner: impl ts_packetfilter::Filter + Send + Sync + 'static,
-    ) -> PacketFilterState {
-        if self.env.block_incoming {
-            PacketFilterState(Arc::new(ts_packetfilter::ShieldsUpFilter {
-                inner,
-                self_addrs: self.self_addrs.clone(),
-            }))
-        } else {
-            PacketFilterState(Arc::new(inner))
-        }
+        derive::filter_for_publication(
+            &self.pf_state,
+            self.unlocked_nodes_permitted,
+            self.env
+                .block_incoming
+                .then_some(self.self_addrs.as_slice()),
+        )
     }
 
     /// Re-track the unlocked (`UnsignedPeerAPIOnly`) peers this netmap carries, reporting whether
@@ -206,17 +188,8 @@ impl PacketfilterUpdater {
     /// directions, because "the ACL this node is enforcing is not the one control sent" is not
     /// something an operator should have to infer from dropped traffic.
     fn reassess_unlocked_nodes(&mut self) -> bool {
-        let allowed: Vec<ipnet::IpNet> = self
-            .unlocked_allowed_ips
-            .values()
-            .flatten()
-            .copied()
-            .collect();
-        let permitted = self
-            .pf_state
-            .0
-            .values()
-            .any(|ruleset| ts_packetfilter::permits_unlocked_nodes(ruleset, &allowed));
+        let permitted =
+            derive::unlocked_verdict(&self.pf_state, self.unlocked_allowed_ips.values().flatten());
 
         if permitted == self.unlocked_nodes_permitted {
             return false;

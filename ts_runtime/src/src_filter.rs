@@ -4,10 +4,12 @@ use kameo::{
     actor::ActorRef,
     message::{Context, Message},
 };
-use ts_bart::{RoutingTable, Table};
+#[cfg(test)]
+use ts_bart::RoutingTable;
+use ts_bart::Table;
 use ts_transport::PeerId;
 
-use crate::{Error, env::Env, peer_tracker::PeerState};
+use crate::{Error, derive, env::Env, peer_tracker::PeerState};
 
 pub struct SourceFilterUpdater {
     env: Env,
@@ -35,29 +37,18 @@ impl Message<Arc<PeerState>> for SourceFilterUpdater {
         state_update: Arc<PeerState>,
         _ctx: &mut Context<Self, Self::Reply>,
     ) {
-        let mut src_filter = Table::default();
-
-        // Resolve the exit-node selector against the live peer set once. The route updater resolves
-        // the same selector the same (deterministic) way, so both agree on the chosen peer — the
-        // cryptokey-routing coupling the comment below depends on.
-        let exit_node_id = self
-            .env
-            .exit_node()
-            .as_ref()
-            .and_then(|sel| sel.resolve(state_update.peers.peers().values()));
-
-        for (id, node) in state_update.peers.peers() {
-            // Inbound source validation. This MUST use the same filtered set as the outbound
-            // route table in `route_updater.rs` (both call `Node::routes_to_install` with the same
-            // `env.accept_routes()` and the exit node resolved from `env.exit_node`), so a peer can
-            // only source traffic from the exact subnets we route to it. Don't change the filter
-            // here without changing it there. Reading the live `accept_routes` cell means a runtime
-            // toggle tightens this source filter in lock-step with the route table (a flip OFF
-            // removes a now-unrouted subnet from BOTH — never accept a source for a route we dropped).
-            for route in node.routes_to_install(self.env.accept_routes(), exit_node_id.as_ref()) {
-                src_filter.insert(route.to_owned(), *id);
-            }
-        }
+        // Inbound source validation. `derive::source_filter` MUST stay the same per-peer selection
+        // as `derive::peer_routes` (the route updater's outbound table): on the same peers and
+        // preferences both call `Node::routes_to_install` with the same accept-routes value and the
+        // exit node resolved the same (deterministic) way, so a peer can only source traffic from
+        // the exact subnets we route to it. The live preferences are read once per rebuild. This
+        // actor and the route updater sample them independently, each when it handles the
+        // re-broadcast `PeerState`, so after a runtime `set_accept_routes` flip OFF the two tables
+        // drop the now-unrouted subnet on their own next rebuild, not at the same instant.
+        let src_filter = derive::source_filter(
+            state_update.peers.peers(),
+            &derive::RoutePrefs::from_env(&self.env),
+        );
 
         tracing::trace!(updated_source_filter = ?src_filter);
 

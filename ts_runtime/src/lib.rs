@@ -23,6 +23,7 @@ mod compat;
 /// Control runner.
 pub mod control_runner;
 mod dataplane;
+mod derive;
 mod derp_latency;
 /// Device connection-state tracking ([`DeviceState`]) and typed registration outcome
 /// ([`RegistrationError`]).
