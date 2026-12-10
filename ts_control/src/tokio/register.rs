@@ -1,6 +1,5 @@
 use std::fmt;
 
-use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use ts_capabilityversion::CapabilityVersion;
 use ts_control_serde::{
@@ -207,8 +206,8 @@ pub(super) fn register_hostinfo<'a>(
 }
 
 /// Register `node_keystate`'s node key with control. A non-empty `node_key_signature` goes out as
-/// `RegisterRequest.NodeKeySignature`, in the padded standard base64 Go's `encoding/json` writes for
-/// a `[]byte` (Go `doLogin`, `direct.go:771`); an empty one is left out.
+/// `RegisterRequest.NodeKeySignature`, which writes it as Go's `encoding/json` writes a `[]byte`
+/// (Go `doLogin`, `direct.go:771`); an empty one is left out.
 #[tracing::instrument(skip_all, fields(%control_url))]
 #[allow(clippy::too_many_arguments)]
 pub async fn register(
@@ -239,8 +238,6 @@ pub async fn register(
     // before the request so its owned strings outlive the borrowing `HostInfo`.
     let host = crate::hostinfo::HostInfoData::detect();
     let client_name = config.format_client_name();
-    let node_key_signature =
-        (!node_key_signature.is_empty()).then(|| STANDARD.encode(node_key_signature));
 
     let register_req = RegisterRequest {
         version: CapabilityVersion::CURRENT,
@@ -253,7 +250,7 @@ pub async fn register(
         // returning a fresh AuthURL each call. This is what makes an interactive login URL stable.
         followup: followup.cloned(),
         ephemeral: config.ephemeral,
-        node_key_signature: node_key_signature.as_deref(),
+        node_key_signature,
         ..Default::default()
     };
 

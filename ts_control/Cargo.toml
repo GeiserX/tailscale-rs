@@ -123,8 +123,6 @@ async_tokio = [
     "dep:tokio-stream",
     "dep:rand",
     "dep:ts_tka",
-    # A register's `NodeKeySignature` is a Go `[]byte`: standard base64 on the wire.
-    "dep:base64",
 ]
 
 # Allow derp connections to be made without verifying TLS certs. Only for use in tests.

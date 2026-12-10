@@ -117,8 +117,14 @@ pub struct RegisterRequest<'a> {
     ///
     /// This field must be set to the new signature when the node retries registration after
     /// learning its node key signature has expired and needs to be rotated.
-    #[serde(borrow)]
-    pub node_key_signature: Option<&'a str>,
+    ///
+    /// A Go `[]byte` (`tkatype.MarshaledSignature`, `tailcfg.go:1375`): padded standard base64 on
+    /// the wire. Empty is left out; Go writes `null` there, and control decodes both as nil.
+    #[serde(
+        serialize_with = "crate::hwattest::go_bytes::serialize",
+        skip_serializing_if = "<[u8]>::is_empty"
+    )]
+    pub node_key_signature: &'a [u8],
 
     /// Optional identifier specifying the name of the recommended or required Tailnet that this
     /// Tailscale node should join. Do not attempt to parse this field or rely on its format; new
