@@ -417,10 +417,11 @@ impl ReceiveSession {
 /// The two directions of one derived session, with what WireGuard keeps beside them (wireguard-go
 /// `Keypair`, `device/keypair.go`).
 ///
-/// A keypair is built in a `Box` when a handshake derives it and stays in that allocation until it
-/// is retired: the endpoint's keypair slots move the box, never the keys, so dropping the box wipes
-/// the keys where they have always been (RustCrypto keys; ring's cannot be wiped, see the crate
-/// README).
+/// A keypair is boxed once, when a handshake derives it, and stays in that allocation until it is
+/// retired: the endpoint's keypair slots move the box, never the keys, so promotion and retirement
+/// do not copy them and dropping the box wipes them where they live (RustCrypto keys; ring's cannot
+/// be wiped, see the crate README). The sessions are built before they are boxed, so those first
+/// copies are not wiped.
 pub(crate) struct Keypair {
     /// Sends to the peer's index (Go `remoteIndex`).
     pub(crate) send: TransmitSession,
@@ -436,7 +437,7 @@ pub(crate) struct Keypair {
 }
 
 impl Keypair {
-    /// A freshly derived keypair, boxed where it will stay.
+    /// A freshly derived keypair, boxed once; it stays in this allocation.
     pub(crate) fn new(
         send: TransmitSession,
         recv: ReceiveSession,

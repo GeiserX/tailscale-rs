@@ -1285,7 +1285,7 @@ impl Endpoint {
         self.state.ids.sessions.len()
     }
 
-    /// The slot/index invariant (`docs/TL2-SCOPE.md`): the session ids mapped to each peer are
+    /// The slot/index invariant (see [`keypairs::Keypairs`]): the session ids mapped to each peer are
     /// exactly its pending initiation's id and the receive ids of its keypair slots, all distinct,
     /// and no peer holds both a `previous` and a `next` keypair.
     #[cfg(test)]

@@ -4,8 +4,36 @@
 //!
 //! The slots are private to this module: a keypair enters, leaves or moves between slots only
 //! through the methods below, and each of them that does also updates the endpoint's session
-//! index ([`IdMap`]) in the same call. The transition table in `docs/TL2-SCOPE.md` names the Go
-//! lines each one follows.
+//! index ([`IdMap`]) in the same call.
+//!
+//! Comments and tests cite the rows of this table ("row 4") and the deliberate differences below
+//! it ("D3"). Go lines are wireguard-go a8c4fbf.
+//!
+//! | Row | Transition | Rust | wireguard-go |
+//! |---|---|---|---|
+//! | 1 | One initiation in flight | `Peer::start_handshake` guard | none: Go guards on `lastSentHandshake` (D1) |
+//! | 2 | Initiator install | [`Keypairs::install_initiator`] | `BeginSymmetricSession`, `device/noise-protocol.go:929-938` |
+//! | 3 | Responder install | [`Keypairs::install_responder`] | `device/noise-protocol.go:939-944` |
+//! | 4 | First authenticated packet on `next` | [`Keypairs::receive`], promotion | `ReceivedWithKeypair`, `device/noise-protocol.go:949-966` |
+//! | 5 | Send expiry | [`Keypairs::retire_expired`] | `SendStagedPackets`, `device/send.go:573-578` (D4) |
+//! | 6 | Rekey: 6a send side, 6b receive side | `Peer::start_handshake` | `keepKeyFreshSending`, `keepKeyFreshReceiving` |
+//! | 7 | Handshake retry | `Peer::handshake_timeout` | `expiredRetransmitHandshake`, `device/timers.go:87-116` |
+//! | 8 | Give-up | `Peer::handshake_timeout` | `expiredRetransmitHandshake`, `device/timers.go:87-116` (D5) |
+//! | 9 | Removal / identity change | [`Keypairs::clear`] | `DeleteKeypair` / `ZeroAndFlushAll`, `device/keypair.go:50-54`, `device/peer.go:361-377` |
+//! | 10 | Response receiver-index check | `Handshake::finish` | `ConsumeMessageResponse` |
+//!
+//! Deliberate differences from wireguard-go:
+//!
+//! - **D1.** The guard is one initiation in flight, not Go's 5 s `lastSentHandshake`.
+//! - **D2.** An initiation of ours in flight when we answer the peer's stays in flight until the
+//!   answer's keypair is promoted. Go overwrites its single handshake state
+//!   (`device/noise-protocol.go:589-601`).
+//! - **D3.** An initiation sent after that answer keeps its retransmit at promotion. Go's
+//!   `timersHandshakeComplete` cancels it; here the D1 guard would then strand the initiation.
+//! - **D4.** Only keypairs past `REJECT_AFTER_TIME` are retired (on send expiry, staged send and
+//!   give-up), in place of the `zeroKeyMaterial` timer (`device/timers.go:135-146`).
+//! - **D5.** Give-up drops the initiation in flight. Otherwise the D1 guard would refuse every
+//!   later one.
 
 use std::time::Instant;
 
@@ -18,10 +46,10 @@ use crate::{messages::SessionId, session::Keypair};
 /// [`IdMap`], and `previous` and `next` are never both occupied (as in Go: a responder install
 /// clears `previous`; an initiator install or a promotion empties `next`).
 ///
-/// Keypairs are boxed where they are derived and move between slots as pointers. Retiring one
-/// removes its receive id and drops the box in place; with the default RustCrypto backend that
-/// wipes its keys where they were created (the opt-in ring backend's keys cannot be wiped, see the
-/// crate README).
+/// Keypairs are boxed once, when a handshake derives them, and move between slots as pointers.
+/// Retiring one removes its receive id and drops the box in place; with the default RustCrypto
+/// backend that wipes its keys where they live (the opt-in ring backend's keys cannot be wiped,
+/// see the crate README).
 #[derive(Default)]
 pub(super) struct Keypairs {
     /// The keypair we send on (and receive on).

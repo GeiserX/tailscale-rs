@@ -1,6 +1,6 @@
-//! Keypair slot transitions: each test drives one row of the transition table in
-//! `docs/TL2-SCOPE.md` through the endpoint's public packet interface and checks frames accepted or
-//! refused and session id counts.
+//! Keypair slot transitions: each test drives one row of the transition table in the
+//! [`keypairs`](super::keypairs) module doc through the endpoint's public packet interface and
+//! checks frames accepted or refused and session id counts.
 //!
 //! Go references are wireguard-go a8c4fbf: `BeginSymmetricSession` and `ReceivedWithKeypair`
 //! (`device/noise-protocol.go:851-966`), `expiredRetransmitHandshake` (`device/timers.go:87-116`),
@@ -132,7 +132,7 @@ fn response_sender(packet: &PacketMut) -> SessionId {
     as_resp(packet).sender_id()
 }
 
-/// Row 6b (receive-side rekey) and row 1 (admission guard); review-90 R2-H1. Go's receive-side
+/// Row 6b (receive-side rekey) and row 1 (admission guard). Go's receive-side
 /// rekey (`keepKeyFreshReceiving`, `device/receive.go:63-72`) goes through
 /// `SendHandshakeInitiation`, which refuses a second initiation (`device/send.go:173-190`). A
 /// packet on an initiator keypair past `REKEY_AFTER_TIME_RECEIVING`, arriving while the rekey our
@@ -164,7 +164,7 @@ fn an_aged_receive_leaves_the_initiation_in_flight_alone() {
     seam::check(&a);
 }
 
-/// Row 7 (retry); review-90 R2-M2. Go's retry only sends a new initiation; `keypairs.next` stays
+/// Row 7 (retry). Go's retry only sends a new initiation; `keypairs.next` stays
 /// (`device/timers.go:107-115`). A responder keypair derived while our own initiation was
 /// unanswered takes its confirming packet after the retransmit timer retried, and the packet we
 /// staged then goes out on it. The retry was sent after we answered, so, as in Go, promotion
@@ -206,7 +206,7 @@ fn a_retry_keeps_the_responder_keypair_receivable() {
     seam::check(&a);
 }
 
-/// Row 4 (D3); review 94 R2-B1. Session ids are random and a freed one can be drawn again: a retry
+/// Row 4 (D3). Session ids are random and a freed one can be drawn again: a retry
 /// that happens to reuse the id of the initiation we answered over is still an initiation sent
 /// after that answer, so promotion keeps it (whether to drop does not depend on the id).
 #[test]
@@ -241,7 +241,7 @@ fn a_retry_that_draws_the_superseded_initiations_id_is_kept() {
     seam::check(&a);
 }
 
-/// Row 8 (give-up); review-90 R2-M2. Go's give-up flushes the staged packets and cancels the
+/// Row 8 (give-up). Go's give-up flushes the staged packets and cancels the
 /// reactive keepalive; it leaves the keypairs alone (`device/timers.go:88-106`). After an
 /// unanswered rekey the young keypair still receives, and still sends.
 #[test]
@@ -266,7 +266,7 @@ fn giving_up_keeps_young_keypairs() {
     assert_eq!(local(&b.recv(vec![after])), [pad16(b"after give-up")]);
 }
 
-/// Row 2 (initiator install with `next` waiting) and row 4; review-90 R2-M3. Go moves `next` to
+/// Row 2 (initiator install with `next` waiting) and row 4. Go moves `next` to
 /// `previous` when our initiation completes (`device/noise-protocol.go:929-938`), so it can no
 /// longer become current. Its delayed confirming packet is delivered, nothing is established, and
 /// we keep sending on the keypair our initiation produced.
@@ -299,7 +299,7 @@ fn a_late_confirmation_after_our_initiation_completed_is_not_promoted() {
     seam::check(&a);
 }
 
-/// Row 2; review-90 R2-H2. When our initiation completes while `next` waits, Go deletes the old
+/// Row 2. When our initiation completes while `next` waits, Go deletes the old
 /// `current` (`device/noise-protocol.go:930-933`): there are never three receive keypairs. A packet
 /// on the old current is refused; one on the old `next`, now `previous`, is delivered.
 #[test]
@@ -333,7 +333,7 @@ fn completing_our_initiation_retires_the_old_current_when_next_is_waiting() {
     seam::check(&a);
 }
 
-/// Row 3; review-90 R3-H3. A new responder keypair deletes `previous` in Go
+/// Row 3. A new responder keypair deletes `previous` in Go
 /// (`device/noise-protocol.go:939-944`). A packet on it is refused afterwards, and the current
 /// keypair still carries traffic both ways.
 #[test]
@@ -367,9 +367,9 @@ fn a_new_responder_keypair_retires_previous() {
     seam::check(&a);
 }
 
-/// Rows 4 and 2; review-90 R3-H2. A keypair stays in the allocation it was derived in: promoting
-/// `next` and moving it to `previous` move the box, not the keys, so they are wiped where they were
-/// created. Safe Rust cannot read freed memory, so this pins the ownership property.
+/// Rows 4 and 2. A keypair is boxed once: promoting `next` and moving it to `previous` move the
+/// box, not the keys, so they are wiped where they live. Safe Rust cannot read freed memory, so
+/// this pins the ownership property.
 #[test]
 fn a_keypair_stays_in_the_allocation_it_was_created_in() {
     let (mut a, mut b) = pair();
@@ -395,8 +395,8 @@ fn a_keypair_stays_in_the_allocation_it_was_created_in() {
     seam::check(&a);
 }
 
-/// Row 5; review-90 R1-M3 class. A current keypair that may no longer send (here its nonces are
-/// spent; S4a's key change will do the same) does not take the receive keys with it: Go keeps the
+/// Row 5. A current keypair that may no longer send (here its nonces are
+/// spent; a key change will do the same) does not take the receive keys with it: Go keeps the
 /// packet staged and starts a handshake (`device/send.go:573-578`). A packet in flight on it is
 /// delivered, and the staged packet goes out once the handshake completes.
 #[test]
@@ -419,9 +419,9 @@ fn a_send_only_expiry_keeps_the_receive_key() {
     seam::check(&a);
 }
 
-/// Row 4; review-90 R1-M1 (send half). Promoting `next` sends staged packets only through a key
+/// Row 4. Promoting `next` sends staged packets only through a key
 /// that may send (Go `SendStagedPackets`, `device/send.go:573-578`). With the promoted keypair's
-/// send key spent (S4a's key change will do this), the confirming packet is delivered and the
+/// send key spent (as a key change would), the confirming packet is delivered and the
 /// staged packet stays staged; no transport frame is sealed.
 #[test]
 fn a_promoted_keypair_that_cannot_send_leaves_staged_packets_staged() {
@@ -651,7 +651,7 @@ fn promoting_next_drops_our_initiation_in_flight() {
     seam::check(&a);
 }
 
-/// Row 4 (D3); review 94 R1-B2. An initiation we sent after answering the peer's is not the one
+/// Row 4 (D3). An initiation we sent after answering the peer's is not the one
 /// Go's handshake state lost: promoting the earlier `next` leaves it in flight with its id and
 /// retransmit, and its response then completes, as in Go.
 #[test]
@@ -675,7 +675,7 @@ fn promoting_next_keeps_an_initiation_sent_after_we_answered() {
     seam::check(&a);
 }
 
-/// Rows 5 and 4 (D4); review 94 R1-B1. Sending staged packets after a promotion follows `send`:
+/// Rows 5 and 4 (D4). Sending staged packets after a promotion follows `send`:
 /// when the promoted keypair cannot send, keypairs that can no longer receive are retired and a
 /// handshake starts. Here the demoted current has aged past `REJECT_AFTER_TIME`.
 #[test]
@@ -706,7 +706,7 @@ fn a_staged_send_retires_expired_keypairs() {
     seam::check(&a);
 }
 
-/// Row 6b; review 94 R1-N1. A packet authenticated on a current keypair we initiated, older than
+/// Row 6b. A packet authenticated on a current keypair we initiated, older than
 /// `REKEY_AFTER_TIME_RECEIVING`, with no initiation in flight, starts one rekey (Go
 /// `keepKeyFreshReceiving`, `device/receive.go:63-72`), which the peer answers.
 #[test]
@@ -767,7 +767,7 @@ mod seam {
     use super::*;
     use crate::session::ReceiveSession;
 
-    /// The slot/index invariant (`docs/TL2-SCOPE.md`).
+    /// The slot/index invariant (see [`Keypairs`](super::super::keypairs::Keypairs)).
     pub(super) fn check(ep: &Endpoint) {
         ep.assert_slot_index_invariant();
     }
