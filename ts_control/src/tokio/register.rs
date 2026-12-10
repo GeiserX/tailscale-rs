@@ -319,14 +319,23 @@ pub async fn register(
 /// `old_signature` re-signed for `keys`' node key with its tailnet-lock key (Go `tka.ResignNKS`, as
 /// `doLogin` calls it, `direct.go:742-746`). A failure is logged and gives no signature, so the
 /// node registers without one, as Go does.
+///
+/// Go re-signs only when the node has an old node key and control sent a signature to re-sign
+/// (`!oldNodeKey.IsZero() && opt.OldNodeKeySignature != nil`, `direct.go:742`); otherwise it sends
+/// none and logs nothing. Go sets that signature only from a non-empty response field
+/// (`direct.go:860-861`), so an empty `old_signature` here is Go's nil.
 #[cfg_attr(
     not(test),
     expect(
         dead_code,
-        reason = "the login path re-signs once the engine can take a rotated key (after P15)"
+        reason = "called once the register loop answers control's re-sign request, which needs \
+                  the engine to take a rotated private node key first"
     )
 )]
 pub(super) fn resign(keys: &ts_keys::NodeState, old_signature: &[u8]) -> MarshaledSignature {
+    if keys.old_node_key.is_none() || old_signature.is_empty() {
+        return MarshaledSignature::new();
+    }
     ts_tka::resign_nks(
         &keys.network_lock_keys.private.signing_key(),
         &keys.node_keys.public.to_bytes(),
@@ -523,6 +532,20 @@ mod tests {
         assert_eq!(resign(&go.keys("old_node_key_seed_hex"), &old), old);
 
         assert_eq!(resign(&keys, &[0x01]), MarshaledSignature::new());
+    }
+
+    /// Go's gate (`direct.go:742`): with no old node key, or no signature from control, `doLogin`
+    /// does not call `ResignNKS`, logs nothing and the register goes out unsigned.
+    #[test]
+    #[tracing_test::traced_test]
+    fn resign_needs_an_old_node_key_and_a_signature() {
+        let go = GoResign::load();
+        let old = go.bytes("old_signature_hex");
+        let mut keys = go.keys("new_node_key_seed_hex");
+        assert_eq!(resign(&keys, &[]), MarshaledSignature::new());
+        keys.old_node_key = None;
+        assert_eq!(resign(&keys, &old), MarshaledSignature::new());
+        assert!(!logs_contain("failed re-signing"));
     }
 
     /// A register sends its signature as Go's `RegisterRequest` carries it (row Q2): the fields Go

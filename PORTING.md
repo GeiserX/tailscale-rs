@@ -1140,11 +1140,12 @@ revision does not re-derive them.
   base64; every caller sends none, so the field is omitted as before), and `resign` is `doLogin`'s
   call (`direct.go:742-746`): `resign_nks` with the node's tailnet-lock key for its node key, a
   failure logged and the register sent unsigned. Both match Go's bytes on a Go-generated fixture
-  (`ts_control/testdata/register_resign.json`). What stays open is reading the response's signature
-  and the retry, owned by the restructure's slice P16b-live: the read at S5b's JSON decode boundary
-  (Go's `[]byte` rules, before `Error` is checked), the retry gated on P15's handoff of the rotated
-  private key to the engine. A node that rotated on control's request before then would have control
-  advertise a key it cannot use.
+  (`ts_control/testdata/register_resign.json`). `resign` carries Go's gate too: no old node key, or
+  no signature from control, sends none. What stays open is reading the response's signature and the
+  retry. The read decodes `RegisterResponse.NodeKeySignature` with Go's `[]byte` rules when the
+  response is decoded, before `Error` is checked (today the field is the raw base64 text). The retry
+  must wait until the engine can take a rotated private node key. A node that rotated on control's
+  request before then would have control advertise a key it cannot use.
   Upstream's registration is a two-shot loop, and the shape is `doLoginOrRegen`: call `doLogin`; if it
   comes back with `mustRegen`, set `opt.Regen` and `opt.OldNodeKeySignature` from what the first call
   returned and call it exactly once more. Two things in the response set `mustRegen`. **`NodeKeySignature`
