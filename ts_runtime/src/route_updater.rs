@@ -219,6 +219,19 @@ impl UnderlayTables {
         };
         Self { routes, derp }
     }
+
+    /// The route update these tables make with `overlay_out_routes`: the routed table and the
+    /// DERP table both reach the dataplane.
+    fn into_peer_routes(
+        self,
+        overlay_out_routes: ts_bart::Table<OutboundRouteAction>,
+    ) -> PeerRoutesInner {
+        PeerRoutesInner {
+            underlay_routes: self.routes,
+            derp_routes: self.derp,
+            overlay_out_routes,
+        }
+    }
 }
 
 /// Whether a rebuild that produced `tables` must be published, given the `last` ones published.
@@ -424,11 +437,7 @@ impl RouteUpdater {
         if let Err(e) = self
             .env
             .publish(PeerRouteUpdate {
-                inner: Arc::new(PeerRoutesInner {
-                    underlay_routes: tables.routes,
-                    derp_routes: tables.derp,
-                    overlay_out_routes: overlay_out,
-                }),
+                inner: Arc::new(tables.into_peer_routes(overlay_out)),
             })
             .await
         {
@@ -767,6 +776,22 @@ mod tests {
                 derp,
             }
         );
+    }
+
+    /// The published route update carries both tables: the direct peer's route and its DERP
+    /// transport, so the dataplane has somewhere to copy its retried handshakes.
+    #[test]
+    fn a_route_update_carries_the_derp_table() {
+        let (direct, derp) = (UnderlayTransportId(99), UnderlayTransportId(1));
+        let peer = PeerId(10);
+        let tables = UnderlayTables::new(
+            HashMap::from([(peer, derp)]),
+            &HashSet::from([peer]),
+            Some(direct),
+        );
+        let update = tables.into_peer_routes(Default::default());
+        assert_eq!(update.underlay_routes, HashMap::from([(peer, direct)]));
+        assert_eq!(update.derp_routes, HashMap::from([(peer, derp)]));
     }
 
     /// A rebuild is published when a direct peer's DERP transport is added, replaced or removed
