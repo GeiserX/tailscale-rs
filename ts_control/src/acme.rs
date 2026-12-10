@@ -40,6 +40,10 @@
 //!
 //! [RFC 8555]: https://www.rfc-editor.org/rfc/rfc8555.txt
 //! [RFC 7638]: https://www.rfc-editor.org/rfc/rfc7638.txt
+//! [`http::Response::headers`]: ts_http_util::Response::headers
+//! [`issue_certificate`]: crate::acme::issue_certificate
+//! [`IssuedCert`]: crate::acme::IssuedCert
+//! [`CertifiedKey`]: tokio_rustls::rustls::sign::CertifiedKey
 
 use std::time::Duration;
 

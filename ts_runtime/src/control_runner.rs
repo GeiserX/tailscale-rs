@@ -1489,12 +1489,14 @@ mod msg_impl {
         /// **PEM pair** — `(cert_chain_pem, key_pem)` — for writing the on-disk `.crt` + `.key`
         /// (the daemon's `tnet cert`, Go's `LocalClient.CertPair`). `acme` feature.
         ///
-        /// Identical issuance to [`get_certificate`](Self::get_certificate) (same client-side ACME
+        /// Identical issuance to [`get_certificate`] (same client-side ACME
         /// DNS-01 flow, same set-dns publish, same account-key handling), only the *shape* of the
         /// result differs: this surfaces the raw chain + leaf-key PEMs instead of the opaque
         /// [`CertifiedKey`](ts_control::tls::CertifiedKey). The leaf **private key** PEM is the
         /// second tuple element and is NEVER logged — the spawned task sends it straight back to the
         /// replier. SaaS-only: against a self-hosted control plane the set-dns publish 501s.
+        ///
+        /// [`get_certificate`]: ControlRunner::get_certificate
         #[message(ctx)]
         pub fn get_cert_pair(
             &self,

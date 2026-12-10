@@ -238,6 +238,8 @@ impl crate::Device {
     /// `window-change` → `TIOCSWINSZ`, and an `exit-status` on shell exit. The exec form
     /// (`<shell> -c <cmd>`) is **not** supported because [`ChannelEvent`] does not surface an SSH
     /// `exec` request in this fork's channel abstraction.
+    ///
+    /// [`Device::authorize_ssh`]: crate::Device::authorize_ssh
     pub async fn listen_ssh(
         self: Arc<Self>,
         config: russh::server::Config,
