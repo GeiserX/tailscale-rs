@@ -114,7 +114,7 @@ impl<'de> Deserialize<'de> for HardwareAttestationPublic {
     }
 }
 
-/// Serde for a Go `[]byte` with `omitempty`.
+/// Serde for a Go `[]byte` with `omitempty`, such as this signature or a node's `KeySignature`.
 ///
 /// Encoding is standard base64 with padding. Decoding is Go's `encoding/json` into a `[]byte`:
 /// `null` (or an absent field) is empty; a string is `base64.StdEncoding` (padding required,
@@ -140,6 +140,35 @@ pub(crate) mod go_bytes {
         deserializer: D,
     ) -> Result<Vec<u8>, D::Error> {
         deserializer.deserialize_any(GoBytes)
+    }
+
+    /// [`deserialize`], keeping Go's nil apart from an empty slice: `null` (or an absent field,
+    /// with `#[serde(default)]`) is `None`; every other value, `""` and `[]` included, is `Some`.
+    pub(crate) fn deserialize_option<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Vec<u8>>, D::Error> {
+        deserializer.deserialize_option(GoBytesOption)
+    }
+
+    struct GoBytesOption;
+
+    impl<'de> serde::de::Visitor<'de> for GoBytesOption {
+        type Value = Option<Vec<u8>>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a base64 string, an array of bytes or null")
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D: Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> Result<Self::Value, D::Error> {
+            deserialize(deserializer).map(Some)
+        }
     }
 
     struct GoBytes;
