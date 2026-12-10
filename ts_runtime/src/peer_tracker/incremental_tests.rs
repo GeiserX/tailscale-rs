@@ -494,9 +494,15 @@ async fn the_incremental_path_declines_when_untouched_verdicts_could_change() {
     let now = local_now();
     // 2099-01-01T00:00:00Z.
     let expiry = chrono::DateTime::from_timestamp(4_070_908_800, 0).expect("a time");
+    // 3's key expires first: the set is good only until the soonest expiry in it.
     let first = opening(
         &[
-            peer(2, 2, Some(&trusted), ""),
+            peer(
+                2,
+                2,
+                Some(&trusted),
+                r#", "KeyExpiry": "2100-01-01T00:00:00Z""#,
+            ),
             peer(
                 3,
                 3,
@@ -556,4 +562,166 @@ async fn the_incremental_path_declines_when_untouched_verdicts_could_change() {
         .patch_in_place(&again, false, now)
         .expect("in place under the authority the set was judged under");
     assert_eq!((upserts.len(), deletions.len()), (1, 0));
+}
+
+/// The tracker's own state after a no-lock session's first two maps, a projection that has
+/// published the second, and a map that only moves 2's endpoint, for the tests that call
+/// [`PeerTracker::patch_in_place`] directly.
+fn admitted_twice(
+    peers: &[String],
+    authority: Option<Authority>,
+) -> (
+    PeerTracker,
+    watch::Sender<Option<Arc<Authority>>>,
+    FoldedMap,
+    FoldedMap,
+) {
+    let (mut tracker, tka) = PeerTracker::for_test(test_env(), authority);
+    let now = local_now();
+    let first = opening(peers, "");
+    let mut shim = LegacyProjection::default();
+    let update = shim.project(SessionOpen::Fresh, &first);
+    tracker.apply_peer_update(update.peer_update.as_ref().expect("peers"), now);
+    let map = next(&first, r#"{"OnlineChange": {"2": false}}"#);
+    let update = shim.project(SessionOpen::Continuing, &map);
+    tracker.apply_peer_update(update.peer_update.as_ref().expect("peers"), now);
+    let moved = next(
+        &map,
+        r#"{"PeersChangedPatch": [{"NodeID": 2, "Endpoints": ["198.51.100.2:1"]}]}"#,
+    );
+    (tracker, tka, map, moved)
+}
+
+/// The update the control runner would send for `moved` after `map`.
+fn continuing(map: &FoldedMap, moved: &FoldedMap) -> ts_control::StateUpdate {
+    let mut shim = LegacyProjection::default();
+    shim.project(SessionOpen::Fresh, map);
+    shim.project(SessionOpen::Continuing, moved)
+}
+
+/// A lock turned on or off changes the verdicts on rows the map did not touch, so the map is
+/// admitted whole, as for a new authority.
+#[tokio::test]
+async fn the_incremental_path_declines_when_the_lock_turns_on_or_off() {
+    let trusted = SigningKey::from_bytes(&[42; 32]);
+    let now = local_now();
+
+    let (mut tracker, tka, map, moved) =
+        admitted_twice(&[peer(2, 2, None, ""), peer(3, 3, None, "")], None);
+    tka.send_replace(Some(Arc::new(authority_trusting(&trusted))));
+    assert!(
+        tracker
+            .patch_in_place(&continuing(&map, &moved), false, now)
+            .is_none(),
+        "the lock turned on"
+    );
+
+    let signed = [
+        peer(2, 2, Some(&trusted), ""),
+        peer(3, 3, Some(&trusted), ""),
+    ];
+    let (mut tracker, tka, map, moved) =
+        admitted_twice(&signed, Some(authority_trusting(&trusted)));
+    tka.send_replace(None);
+    assert!(
+        tracker
+            .patch_in_place(&continuing(&map, &moved), false, now)
+            .is_none(),
+        "the lock turned off"
+    );
+}
+
+/// The legacy channels and removals are left to the whole admission, which restates the set over
+/// them, and so is a set whose node ids are not the installed set's or whose row carries a node
+/// key the installed row does not have.
+#[tokio::test]
+async fn the_incremental_path_declines_what_it_does_not_patch() {
+    let peers = [peer(2, 2, None, ""), peer(3, 3, None, "")];
+    let now = local_now();
+    let (mut tracker, _tka, map, moved) = admitted_twice(&peers, None);
+
+    let mut update = continuing(&map, &moved);
+    update.peer_patches.push(ts_control::PeerChange {
+        id: 2,
+        derp_region: None,
+        cap: None,
+        cap_map: None,
+        underlay_addresses: None,
+        node_key: None,
+        key_signature: None,
+        disco_key: None,
+        node_key_expiry: None,
+        online: Some(false),
+        last_seen: None,
+    });
+    assert!(
+        tracker.patch_in_place(&update, false, now).is_none(),
+        "peer patches"
+    );
+    let mut update = continuing(&map, &moved);
+    update.online_change.insert(2, false);
+    assert!(
+        tracker.patch_in_place(&update, false, now).is_none(),
+        "online changes"
+    );
+    let mut update = continuing(&map, &moved);
+    update.peer_seen_change.insert(2, true);
+    assert!(
+        tracker.patch_in_place(&update, false, now).is_none(),
+        "seen changes"
+    );
+    let mut update = continuing(&map, &moved);
+    if let Some(ts_control::PeerUpdate::Rebuild { remove, .. }) = &mut update.peer_update {
+        remove.push(9);
+    }
+    assert!(
+        tracker.patch_in_place(&update, false, now).is_none(),
+        "a removal"
+    );
+
+    // The same rows under other node ids.
+    let mut renumbered = (*map.peers).clone();
+    let three = renumbered.remove(&3).expect("peer 3");
+    renumbered.insert(9, three);
+    assert!(super::patched_rows(&map.peers, &Arc::new(renumbered)).is_none());
+
+    // The set installed last says 2 has another key than the row the tracker holds for it.
+    let rekeyed = next(
+        &map,
+        &format!(r#"{{"PeersChanged": [{}]}}"#, peer(2, 9, None, "")),
+    );
+    tracker.candidate = Some(super::Candidate::Folded(rekeyed.peers.clone()));
+    let patched = next(
+        &rekeyed,
+        r#"{"PeersChangedPatch": [{"NodeID": 2, "Endpoints": ["198.51.100.2:1"]}]}"#,
+    );
+    assert!(
+        tracker
+            .patch_in_place(&continuing(&rekeyed, &patched), false, now)
+            .is_none(),
+        "a held row with another key"
+    );
+    tracker.candidate = Some(super::Candidate::Folded(map.peers.clone()));
+
+    // The positive control: the same map without any of those goes in place.
+    assert!(
+        tracker
+            .patch_in_place(&continuing(&map, &moved), false, now)
+            .is_some()
+    );
+}
+
+/// A patch that leaves the installed row as it was is not an upsert for the dataplane: an expired
+/// peer's endpoints are cleared on the way in, so moving them changes nothing installed.
+#[tokio::test]
+async fn a_patch_that_changes_no_installed_row_is_no_upsert() {
+    let peers = [
+        peer(2, 2, None, r#", "KeyExpiry": "2020-01-02T00:00:00Z""#),
+        peer(3, 3, None, ""),
+    ];
+    let (mut tracker, _tka, map, moved) = admitted_twice(&peers, None);
+    let (upserts, deletions) = tracker
+        .patch_in_place(&continuing(&map, &moved), false, local_now())
+        .expect("in place");
+    assert_eq!((upserts.len(), deletions.len()), (0, 0));
 }
