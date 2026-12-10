@@ -197,7 +197,12 @@ fn hybrid_type_word(raw: &[u8], ty: MessageType) -> Result<(), ()> {
     }
 }
 
-/// Whether a handshake message carries the retry bit.
+/// Whether a packet carries the retry bit (wireguard-go `device.PacketIsRetry`): at least four bytes
+/// and bit 31 of the little-endian type word set, whatever the type.
+///
+/// Tailscale sets it on retried hybrid handshakes, and the hybrid response echoes it, so that a
+/// caller can also send them over a more reliable path. It is an unauthenticated hint: never base a
+/// security decision on it.
 pub fn is_retry(msg: &[u8]) -> bool {
     msg.get(3).is_some_and(|b| b & RETRY_BIT != 0)
 }

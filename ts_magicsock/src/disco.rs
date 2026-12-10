@@ -1213,4 +1213,23 @@ mod tests {
             other => panic!("expected call-me-maybe, got {other:?}"),
         }
     }
+
+    /// Go `Test_packetLooksLike` rows `naked-WireGuard-{Initiation,Response}-type` and their
+    /// `-retry-set` variants: a naked WireGuard handshake, with or without the retry bit a retried
+    /// hybrid handshake carries, is neither Geneve nor disco. Go's fixtures are 46 zero bytes
+    /// (`len(geneveEncapDisco)`) with the type word written and then `[3] |= 0x80`.
+    #[test]
+    fn retry_marked_naked_wireguard_is_not_geneve_or_disco() {
+        for ty in [1u32, 2] {
+            for retry in [false, true] {
+                let mut msg = [0u8; 46];
+                msg[..4].copy_from_slice(&ty.to_le_bytes());
+                if retry {
+                    msg[3] |= 0x80;
+                }
+                assert_eq!(geneve_prefix(&msg), None, "type {ty}, retry {retry}");
+                assert!(!looks_like_disco(&msg), "type {ty}, retry {retry}");
+            }
+        }
+    }
 }

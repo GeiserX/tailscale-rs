@@ -19,4 +19,5 @@ pub use crate::{
         Endpoint, Event, EventResult, KeyChanged, MAX_PRIORITY_MESSAGE_CONTENT_SIZE, RecvResult,
         SendResult,
     },
+    messages::is_retry,
 };

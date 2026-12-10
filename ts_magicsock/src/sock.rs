@@ -5854,6 +5854,49 @@ mod tests {
         assert_eq!(&wire[offset..], b"hello-over-the-relay");
     }
 
+    /// The hybrid handshake messages cross a confirmed peer-relay leg intact in both directions:
+    /// a retry-marked 1348-byte initiation and 1196-byte response are sent to the relay
+    /// Geneve-framed as WireGuard with the endpoint's VNI, fit the receive buffer, and, received
+    /// back from the relay, are attributed to the peer with the same bytes.
+    ///
+    /// Transport coverage only: the runtime routes a peer direct from `best_addr` alone, so a
+    /// relay-only peer is not routed over the relay yet, and the DERP copy of a retry is made above
+    /// the transport, by the dataplane.
+    #[tokio::test]
+    async fn hybrid_handshake_sizes_cross_a_confirmed_relay_path() {
+        let our_disco = DiscoPrivateKey::random();
+        let fx = RelayFixture::new(0x0B_CD_EF);
+        let peer_pub = fx.peer.public_key();
+        let (a, mut sends) = relay_client(&our_disco).await;
+        confirm_relay_path(&a, &fx, &our_disco, &mut sends).await;
+        assert_eq!(a.best_addr(&peer_pub), None, "the relay is the only path");
+
+        for (ty, len) in [(1u8, 1348usize), (2, 1196)] {
+            let mut frame = vec![0xa5u8; len];
+            frame[..4].copy_from_slice(&[ty, 0, 0, 0x80]);
+
+            a.send_wireguard(&peer_pub, &frame).await.unwrap();
+            let (to, wire) = sends.try_recv().expect("sent over the relay");
+            assert_eq!(to, fx.addr);
+            assert!(
+                wire.len() <= RECV_BUF,
+                "{len}: {} bytes on the wire",
+                wire.len()
+            );
+            let (vni, kind, offset) = disco::geneve_prefix(&wire).expect("Geneve-framed");
+            assert_eq!((vni, kind), (fx.vni, GeneveKind::WireGuard));
+            assert_eq!(&wire[offset..], &frame[..]);
+
+            let received = a
+                .demux_datagram((PacketMut::from(&wire[..]), fx.addr))
+                .await
+                .unwrap()
+                .expect("relayed data from the confirmed endpoint");
+            assert_eq!(received.from_disco, peer_pub);
+            assert_eq!(received.data.as_ref(), &frame[..]);
+        }
+    }
+
     /// A direct path always wins over a relay one, which is upstream's rule: "Direct connections,
     /// e.g. CallMeMaybe-signaled, take priority over CallMeMaybeVia paths".
     #[tokio::test]
