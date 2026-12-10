@@ -101,8 +101,13 @@ verified disablement removed chain H from disk while control already reported a 
 the process restarted before H2 committed.
 
 If that sync fails, or control's lock endpoints do not answer, the held maps are installed with no
-check, as Go's failed bootstrap leaves `b.tka` nil and `tkaFilterNetmapLocked` admits every peer
-(`ipn/ipnlocal/tailnet-lock.go:189-197`). The next map starts the sync again and waits for it. With
+check. This matches Go when its bootstrap fails or control returns no genesis: `b.tka` stays nil and
+`tkaFilterNetmapLocked` admits every peer (`ipn/ipnlocal/tailnet-lock.go:189-197`). It does not
+match Go when the bootstrap succeeds and a later step of the same sync fails (the offer round
+trip, or AUMs that do not verify). Go has already set `b.tka` to the genesis chain
+(`tailnet-lock.go:578`, before `tkaSyncLocked` at `:423-426`) and filters the map with it. Here the
+sync commits nothing in that case, so the held maps go out with no check (#781). The next map starts the
+sync again and waits for it. With
 no chain held, control is trusted to turn the lock on, so keeping the peers out after a failed sync
 would cost connectivity and stop no attack: a control plane that wants a peer admitted can report the
 lock off instead. Each round trip of the sync times out after 30 seconds, so a map waits for one

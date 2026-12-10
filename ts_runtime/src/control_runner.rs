@@ -563,25 +563,42 @@ impl ControlRunner {
     /// `lock` is `None` for a map session with no `TKAInfo`, which reads as the lock off, as Go's
     /// `TKAEnabled` does ([`TkaAuthority::on_lock`]). A status that arrives while a task runs is
     /// judged when the task ends ([`apply_tka_synced`](Self::apply_tka_synced)).
-    async fn maybe_sync_tka(&mut self, lock: Option<&TkaStatus>, self_ref: ActorRef<Self>) {
+    ///
+    /// Then `msg`, the map that reported `lock`, goes to the bus, or waits for the sync just
+    /// started while no chain is in force, as Go's waits for `tkaSyncIfNeeded` ([`MapHold`],
+    /// GeiserX #752).
+    async fn maybe_sync_tka(
+        &mut self,
+        lock: Option<&TkaStatus>,
+        msg: Arc<StateUpdate>,
+        self_ref: ActorRef<Self>,
+    ) {
         let params = &self.params;
-        take_lock_status(
-            &mut self.authority,
-            self.client.netmap_cache(),
-            &self.tka_authority,
-            lock,
-            |authority, kind| start_tka_task(authority, params, kind, self_ref),
-        )
-        .await;
+        self.map_hold
+            .take_map(
+                &mut self.authority,
+                self.client.netmap_cache(),
+                &self.tka_authority,
+                lock,
+                msg,
+                |authority, kind| start_tka_task(authority, params, kind, self_ref),
+            )
+            .await;
     }
 
     /// Stop the running authority task and join it before this runner hands the profile on (a
     /// logout): nothing of it writes the chain afterwards, and a chain it committed before it
-    /// stopped is enforced ([`TkaAuthority::finish`], design F2a-3).
+    /// stopped is enforced ([`TkaAuthority::finish`], design F2a-3). The maps held for it are the
+    /// old session's and are dropped ([`MapHold::finish`]): Go drops a status whose client a
+    /// logout replaced once its sync returns (`ipn/ipnlocal/local.go:2111-2115`).
     async fn finish_tka_task(&mut self) {
-        if let Some(change) = self.authority.finish().await {
-            publish_authority_change(self.client.netmap_cache(), &self.tka_authority, change).await;
-        }
+        self.map_hold
+            .finish(
+                &mut self.authority,
+                self.client.netmap_cache(),
+                &self.tka_authority,
+            )
+            .await;
     }
 
     /// Apply the outcome of a spawned [`maybe_sync_tka`] task on the actor thread: a newer verified
@@ -1818,10 +1835,13 @@ pub(crate) async fn take_task_result(
 /// never wait on control's TKA round trips. Instead, while no chain is in force and a lock-on sync
 /// runs, the runner holds the maps it would publish, in order, and publishes them when that sync
 /// ends: under the chain it committed, or with no check if it committed none. The second matches
-/// Go's failed bootstrap, which leaves `b.tka` nil, so `tkaFilterNetmapLocked` returns early
-/// (`ipn/ipnlocal/tailnet-lock.go:189-197`). Each round trip of the sync times out, so a map waits
-/// for one sync at most. A chain already in force filters each map as it comes, and a logout drops
-/// the held maps with their session.
+/// Go when its bootstrap fails or control returns no genesis: `b.tka` stays nil, so
+/// `tkaFilterNetmapLocked` returns early (`ipn/ipnlocal/tailnet-lock.go:189-197`). It does not
+/// match Go when the bootstrap succeeds and a later step of the sync fails: Go has already set
+/// `b.tka` to the genesis chain (`:578`, before `tkaSyncLocked` at `:423-426`) and filters the map
+/// with it, while [`sync_tka`](crate::tka_sync::sync_tka) commits nothing then (GeiserX #781).
+/// Each round trip of the sync times out, so a map waits for one sync at most. A chain already in
+/// force filters each map as it comes, and a logout drops the held maps with their session.
 pub(crate) struct MapHold {
     env: crate::Env,
     held: Vec<Arc<StateUpdate>>,
@@ -1836,9 +1856,26 @@ impl MapHold {
         }
     }
 
+    /// Take one map: its lock status first ([`take_lock_status`], which may `start` the sync),
+    /// then its update ([`publish`](Self::publish)). The order is the guard: the map that turns
+    /// the lock on starts the sync it then waits for. This is all of
+    /// [`ControlRunner::maybe_sync_tka`] but the actor, so a test can drive it.
+    pub(crate) async fn take_map(
+        &mut self,
+        authority: &mut TkaAuthority,
+        cache: Option<&ts_control::NetmapCacheWriter>,
+        cell: &watch::Sender<Option<Arc<ts_tka::Authority>>>,
+        lock: Option<&TkaStatus>,
+        update: Arc<StateUpdate>,
+        start: impl FnOnce(&mut TkaAuthority, SyncKind),
+    ) {
+        take_lock_status(authority, cache, cell, lock, start).await;
+        self.publish(authority, cell, update).await;
+    }
+
     /// Publish one map's update, after the maps held before it, or hold it while no chain is in
     /// force (`cell` is empty) and `authority` runs a lock-on sync.
-    pub(crate) async fn publish(
+    async fn publish(
         &mut self,
         authority: &TkaAuthority,
         cell: &watch::Sender<Option<Arc<ts_tka::Authority>>>,
@@ -1854,6 +1891,9 @@ impl MapHold {
             self.held.push(update);
             return;
         }
+        // Defensive: maps are held only while a lock-on sync runs with no chain in force, and the
+        // end of that sync releases them, so nothing is held here today. If something ever is, it
+        // goes out before this newer map, never after it.
         self.release().await;
         self.send(update).await;
     }
@@ -1880,8 +1920,19 @@ impl MapHold {
         enforced
     }
 
-    /// Drop the held maps: a logout ended their session.
-    pub(crate) fn clear(&mut self) {
+    /// Stop the running authority task and join it ([`TkaAuthority::finish`]), publish the
+    /// change it returns (a chain it committed before it stopped), then drop the held maps: a
+    /// logout ended their session. This is all of [`ControlRunner::finish_tka_task`] but the
+    /// actor, so a test can drive it.
+    pub(crate) async fn finish(
+        &mut self,
+        authority: &mut TkaAuthority,
+        cache: Option<&ts_control::NetmapCacheWriter>,
+        cell: &watch::Sender<Option<Arc<ts_tka::Authority>>>,
+    ) {
+        if let Some(change) = authority.finish().await {
+            publish_authority_change(cache, cell, change).await;
+        }
         self.held.clear();
     }
 
@@ -2135,9 +2186,6 @@ impl ControlRunner {
         // sync below committed (review 88 R3-H4).
         let epoch = self.backend.epoch();
         self.finish_tka_task().await;
-        // A map held for the stopped sync is the old session's: Go drops a status whose client a
-        // logout replaced once its sync returns (`ipn/ipnlocal/local.go:2111-2115`).
-        self.map_hold.clear();
         // A control time the tracker has not applied yet is from the old epoch.
         self.params.control_time.send_replace(None);
         // The bus subscribers hold the old epoch's netmap; the next map restates everything.
@@ -2241,10 +2289,6 @@ impl ControlRunner {
         // Control's lock status as this map session has it, for `Device::tka_status`: `None` once
         // a new session sends no `TKAInfo`, rather than the last session's.
         retain_tka_status(&self.tka, lock);
-        // A map with no `TKAInfo` this session reads as the lock off, as Go's `TKAEnabled` does
-        // (`map.go`, `lastTKAInfo != nil && !Disabled`): with a chain held, that asks control for
-        // its disablement secret, and only a secret the chain verifies turns the lock off.
-        self.maybe_sync_tka(lock, ctx.actor_ref().clone()).await;
 
         // Track the DNS config for `Device::dns_config` (the daemon's `tnet dns status`) and
         // its cert-domain list for `Device::cert_domains`. See `retain_dns_config`: a delta
@@ -2260,12 +2304,14 @@ impl ControlRunner {
         let epoch = self.backend.epoch();
         forward_control_time(&mut self.client_clock, &self.params.control_time, || epoch);
 
-        // The netmap cache is acknowledged by the peer tracker once it has installed this
-        // update (`ts_control::NetmapCacheAck`), not here: handing it to the bus is not
-        // installing it. With the lock on and no chain in force, the update waits for the sync
-        // `maybe_sync_tka` started above, as Go's waits for `tkaSyncIfNeeded` (GeiserX #752).
-        self.map_hold
-            .publish(&self.authority, &self.tka_authority, msg)
+        // A map with no `TKAInfo` this session reads as the lock off, as Go's `TKAEnabled` does
+        // (`map.go`, `lastTKAInfo != nil && !Disabled`): with a chain held, that asks control for
+        // its disablement secret, and only a secret the chain verifies turns the lock off. Then
+        // the update goes to the bus, or, with the lock on and no chain in force, waits for the
+        // sync this map started (GeiserX #752). The netmap cache is acknowledged by the peer
+        // tracker once it has installed this update (`ts_control::NetmapCacheAck`), not here:
+        // handing it to the bus is not installing it.
+        self.maybe_sync_tka(lock, msg, ctx.actor_ref().clone())
             .await;
     }
 }
@@ -4521,8 +4567,9 @@ mod first_sync_hold_tests {
     //! GeiserX #752: with the lock on and no chain in force, a map waits for the lock's sync and
     //! is filtered by the chain it commits, as Go runs `tkaSyncIfNeeded` before
     //! `tkaFilterNetmapLocked` (`ipn/ipnlocal/local.go:2107`, `:2131`). Driven through the runner's
-    //! own steps, `take_lock_status` (`maybe_sync_tka`), `MapHold::publish` (`on_map_frame`) and
-    //! `MapHold::take_task_result` (`apply_tka_synced`), with a live peer tracker on the bus.
+    //! own steps, `MapHold::take_map` (`on_map_frame`'s `maybe_sync_tka`),
+    //! `MapHold::take_task_result` (`apply_tka_synced`) and `MapHold::finish` (`enter_epoch`'s
+    //! `finish_tka_task`), with a live peer tracker on the bus.
 
     use std::{
         collections::BTreeSet,
@@ -4759,12 +4806,14 @@ mod first_sync_hold_tests {
         let (tx, mut reports) = mpsc::unbounded_channel();
         let (open, gate) = oneshot::channel();
         let sync = starter(&tx, gate, Ok(SyncOutcome::Chain(chain.clone())));
-        take_lock_status(&mut owner, None, &rt.cell, Some(&on), sync).await;
         let peers = vec![
             peer("signed", 2, 9, Some(&signer)),
             peer("unsigned", 3, 10, None),
         ];
-        rt.hold.publish(&owner, &rt.cell, map(&on, peers)).await;
+        let first = map(&on, peers);
+        rt.hold
+            .take_map(&mut owner, None, &rt.cell, Some(&on), first, sync)
+            .await;
         assert_eq!(
             rt.installed_now().await,
             Vec::<String>::new(),
@@ -4788,8 +4837,112 @@ mod first_sync_hold_tests {
         assert_eq!(peers, BTreeSet::from(["signed".to_string()]));
     }
 
+    /// With no `TKAInfo`, or the lock reported off, and no chain, no sync runs: each map is
+    /// published at once and its peers installed with no check, as Go's `b.tka == nil` admits them
+    /// (`ipn/ipnlocal/tailnet-lock.go:189-197`). A hold here would keep every peer of a tailnet
+    /// with no lock out for good.
+    #[tokio::test]
+    async fn with_no_lock_and_no_chain_each_map_is_published_at_once() {
+        let mut rt = Harness::start().await;
+        let mut owner = TkaAuthority::open(TkaChainStore::memory()).await;
+        let no_info = Arc::new(tka_tests::netmap_with_peers(vec![peer(
+            "unsigned", 3, 10, None,
+        )]));
+        rt.hold
+            .take_map(&mut owner, None, &rt.cell, None, no_info, no_task)
+            .await;
+        assert_eq!(rt.installed(1).await, ["unsigned"]);
+        assert_eq!(
+            rt.seen().await.0,
+            1,
+            "a map with no TKAInfo goes out at once"
+        );
+
+        let peers = vec![peer("unsigned", 3, 10, None), peer("other", 4, 11, None)];
+        let off = map(&LOCK_OFF, peers);
+        rt.hold
+            .take_map(&mut owner, None, &rt.cell, Some(&LOCK_OFF), off, no_task)
+            .await;
+        assert_eq!(rt.installed(2).await, ["other", "unsigned"]);
+        assert_eq!(
+            rt.seen().await.0,
+            2,
+            "a map with the lock off goes out at once"
+        );
+    }
+
+    /// With a chain in force, a lock-on map is published at once and filtered by that chain, both
+    /// when control reports the chain's own head (no sync runs) and when it reports a newer head
+    /// (a sync runs, and the peer tracker's `tka_reevaluate_peer_db` re-checks its peers once
+    /// the newer chain commits).
+    #[tokio::test]
+    async fn with_a_chain_in_force_a_lock_on_map_is_filtered_at_once() {
+        let mut rt = Harness::start().await;
+        let (h, h_signer) = lock(1);
+        let (h2, h2_signer) = lock(2);
+        let dir =
+            std::env::temp_dir().join(format!("ts-rs-first-sync-chain-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let store = TkaChainStore::open(Some(&dir)).await.expect("the lease");
+        store.commit(&h).await.expect("H commits");
+        let mut owner = TkaAuthority::open(store).await;
+        enforce_stored_chain(owner.chain(), &rt.cell);
+        assert!(rt.cell.borrow().is_some(), "H is in force");
+        let peers = || {
+            vec![
+                peer("new-lock", 2, 9, Some(&h2_signer)),
+                peer("old-lock", 3, 10, Some(&h_signer)),
+                peer("unsigned", 4, 11, None),
+            ]
+        };
+
+        let on_h = lock_on(&h);
+        rt.hold
+            .take_map(
+                &mut owner,
+                None,
+                &rt.cell,
+                Some(&on_h),
+                map(&on_h, peers()),
+                no_task,
+            )
+            .await;
+        assert_eq!(rt.installed(1).await, ["old-lock"]);
+        assert_eq!(
+            rt.seen().await.0,
+            1,
+            "the map goes out at once, filtered by H"
+        );
+
+        let (tx, _reports) = mpsc::unbounded_channel();
+        let (_h2_pending, gate) = oneshot::channel();
+        let sync_h2 = starter(&tx, gate, Ok(SyncOutcome::Chain(h2.clone())));
+        let on_h2 = lock_on(&h2);
+        rt.hold
+            .take_map(
+                &mut owner,
+                None,
+                &rt.cell,
+                Some(&on_h2),
+                map(&on_h2, peers()),
+                sync_h2,
+            )
+            .await;
+        assert!(owner.syncs_lock(), "H2 syncs");
+        assert_eq!(
+            rt.seen().await.0,
+            2,
+            "the map goes out while H2 syncs, filtered by H"
+        );
+        assert_eq!(rt.installed_now().await, ["old-lock"]);
+        owner.finish().await;
+        drop(owner);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// Go's failed bootstrap: `b.tka` stays nil, so the map's peers are admitted
-    /// (`ipn/ipnlocal/tailnet-lock.go:189-197`). The maps held for a sync that fails go out with no
+    /// (`ipn/ipnlocal/tailnet-lock.go:189-197`). Here control's lock endpoints do not answer, so
+    /// the bootstrap fails as in Go. The maps held for a sync that fails go out with no
     /// check, even when a map that arrived during it starts the next sync at once, so a map waits
     /// for one sync at most. A map that arrives during that retry waits for it.
     #[tokio::test]
@@ -4806,17 +4959,26 @@ mod first_sync_hold_tests {
         };
         let (tx, mut reports) = mpsc::unbounded_channel();
         let (open, gate) = oneshot::channel();
-        take_lock_status(
-            &mut owner,
-            None,
-            &rt.cell,
-            Some(&on),
-            starter(&tx, gate, unreachable()),
-        )
-        .await;
-        rt.hold.publish(&owner, &rt.cell, map(&on, peers())).await;
-        take_lock_status(&mut owner, None, &rt.cell, Some(&on), no_task).await;
-        rt.hold.publish(&owner, &rt.cell, map(&on, peers())).await;
+        rt.hold
+            .take_map(
+                &mut owner,
+                None,
+                &rt.cell,
+                Some(&on),
+                map(&on, peers()),
+                starter(&tx, gate, unreachable()),
+            )
+            .await;
+        rt.hold
+            .take_map(
+                &mut owner,
+                None,
+                &rt.cell,
+                Some(&on),
+                map(&on, peers()),
+                no_task,
+            )
+            .await;
         assert_eq!(rt.seen().await.0, 0, "both maps wait for the sync");
 
         open.send(()).unwrap();
@@ -4839,8 +5001,16 @@ mod first_sync_hold_tests {
             "the held maps are published unchecked"
         );
 
-        take_lock_status(&mut owner, None, &rt.cell, Some(&on), no_task).await;
-        rt.hold.publish(&owner, &rt.cell, map(&on, peers())).await;
+        rt.hold
+            .take_map(
+                &mut owner,
+                None,
+                &rt.cell,
+                Some(&on),
+                map(&on, peers()),
+                no_task,
+            )
+            .await;
         assert_eq!(rt.seen().await.0, 2, "the next map waits for the retry");
         retry.send(()).unwrap();
         let (result, generation) = reports.recv().await.unwrap();
@@ -4897,8 +5067,16 @@ mod first_sync_hold_tests {
                     .is_some_and(|a| a.head_matches(&h.authority.head())),
                 "H stays in force"
             );
+            let on_h2 = lock_on(&h2);
             rt.hold
-                .publish(&owner, &rt.cell, map(&lock_on(&h2), peers()))
+                .take_map(
+                    &mut owner,
+                    None,
+                    &rt.cell,
+                    Some(&on_h2),
+                    map(&on_h2, peers()),
+                    no_task,
+                )
                 .await;
             assert_eq!(rt.installed(1).await, ["old-lock"], "filtered under H");
 
@@ -4919,9 +5097,15 @@ mod first_sync_hold_tests {
         let (tx, mut reports) = mpsc::unbounded_channel();
         let (open, gate) = oneshot::channel();
         let sync_h2 = starter(&tx, gate, Ok(SyncOutcome::Chain(h2.clone())));
-        take_lock_status(&mut owner, None, &rt.cell, Some(&lock_on(&h2)), sync_h2).await;
         rt.hold
-            .publish(&owner, &rt.cell, map(&lock_on(&h2), peers()))
+            .take_map(
+                &mut owner,
+                None,
+                &rt.cell,
+                Some(&lock_on(&h2)),
+                map(&lock_on(&h2), peers()),
+                sync_h2,
+            )
             .await;
         assert_eq!(
             rt.installed_now().await,
@@ -4970,29 +5154,35 @@ mod first_sync_hold_tests {
         };
         let (tx, mut reports) = mpsc::unbounded_channel();
         let (open, gate) = oneshot::channel();
-        take_lock_status(
-            &mut owner,
-            None,
-            &rt.cell,
-            Some(&on),
-            starter(&tx, gate, unreachable()),
-        )
-        .await;
-        rt.hold.publish(&owner, &rt.cell, map(&on, peers())).await;
+        rt.hold
+            .take_map(
+                &mut owner,
+                None,
+                &rt.cell,
+                Some(&on),
+                map(&on, peers()),
+                starter(&tx, gate, unreachable()),
+            )
+            .await;
         open.send(()).unwrap();
         let (stale, stale_generation) = reports.recv().await.unwrap();
 
         // The logout (`enter_epoch`): the sync is stopped and the held map dropped.
-        assert!(
-            owner.finish().await.is_none(),
-            "the failed sync stored nothing"
-        );
-        rt.hold.clear();
+        rt.hold.finish(&mut owner, None, &rt.cell).await;
+        assert!(rt.cell.borrow().is_none(), "the failed sync stored nothing");
 
         let (open, gate) = oneshot::channel();
         let sync = starter(&tx, gate, Ok(SyncOutcome::Chain(chain.clone())));
-        take_lock_status(&mut owner, None, &rt.cell, Some(&on), sync).await;
-        rt.hold.publish(&owner, &rt.cell, map(&on, peers())).await;
+        rt.hold
+            .take_map(
+                &mut owner,
+                None,
+                &rt.cell,
+                Some(&on),
+                map(&on, peers()),
+                sync,
+            )
+            .await;
         rt.hold
             .take_task_result(&mut owner, None, &rt.cell, stale, stale_generation, no_task)
             .await;
