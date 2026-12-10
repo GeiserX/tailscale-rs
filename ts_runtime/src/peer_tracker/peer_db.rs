@@ -85,8 +85,9 @@ impl Debug for PeerDb {
 
 #[derive(Default, Clone)]
 struct IndexState {
-    /// Index on the node's [`NodePublicKey`].
-    nk_idx: Index<NodePublicKey>,
+    /// Index on the node's [`NodePublicKey`]: every row that holds the key. A lookup resolves to
+    /// the row the dataplane gives the key to (`dataplane::contested_rows`).
+    nk_idx: HashMap<NodePublicKey, smallvec::SmallVec<[PeerId; 1]>>,
     /// Index on the [`DiscoPublicKey`], assuming it's known.
     ///
     /// This carries the peer's **effective** (active) key only — the one we would send disco to.
@@ -336,7 +337,14 @@ impl PeerDb {
         self.changes += 1;
         let new = &*new_view;
 
-        maybe_update_idx(new, old, |x| &x.node_key, &mut self.index_state.nk_idx, id);
+        maybe_update(
+            new,
+            old,
+            |x| &x.node_key,
+            &mut self.index_state.nk_idx,
+            |old, idx| delete_holder(idx, &old.node_key, id),
+            |new, idx| idx.entry(new.node_key).or_default().push(id),
+        );
         maybe_update_idx(
             new,
             old,
@@ -560,7 +568,7 @@ impl IndexState {
     /// live owner's entry, leaving a peer that is present and handshaking unresolvable by IP
     /// (whois, peerapi source checks) or by disco key until the next full netmap.
     fn remove(&mut self, id: PeerId, node: &Node) {
-        delete_if_owned(&mut self.nk_idx, &node.node_key, id);
+        delete_holder(&mut self.nk_idx, &node.node_key, id);
         delete_if_owned(&mut self.stableid_idx, &node.stable_id, id);
         if self
             .control_idx
@@ -666,6 +674,20 @@ impl IndexState {
 /// unconditionally would evict the live owner and strand a peer that is present and handshaking.
 /// Never clobber another peer's entry — only ever your own. (An earlier version asserted ownership
 /// instead and panicked the actor under concurrent joins.)
+/// Drop `id` from the rows that hold node key `key`.
+fn delete_holder(
+    idx: &mut HashMap<NodePublicKey, smallvec::SmallVec<[PeerId; 1]>>,
+    key: &NodePublicKey,
+    id: PeerId,
+) {
+    if let Some(holders) = idx.get_mut(key) {
+        holders.retain(|holder| *holder != id);
+        if holders.is_empty() {
+            idx.remove(key);
+        }
+    }
+}
+
 fn delete_if_owned<T: Eq + Hash>(idx: &mut Index<T>, key: &T, id: PeerId) {
     if idx.get(key).is_some_and(|&x| x == id) {
         idx.remove(key);
@@ -748,9 +770,17 @@ impl IndexedField for PeerId {
     }
 }
 
+/// A node key resolves as the dataplane elects its holder: the live row with the highest control
+/// node ID, as Go fills `nodeByKey` over peers sorted by node ID. A key only expired rows hold
+/// resolves to none, as no tunnel peer holds it.
 impl IndexedField for NodePublicKey {
     fn lookup(&self, db: &PeerDb) -> Option<PeerId> {
-        db.index_state.nk_idx.get(self).copied()
+        let holders = db.index_state.nk_idx.get(self)?;
+        let live = holders.iter().filter_map(|&id| {
+            let node = db.peers.get(&id).filter(|node| !node.expired)?;
+            Some((node.id, id))
+        });
+        live.max().map(|(_, id)| id)
     }
 }
 
@@ -1678,6 +1708,59 @@ mod test {
         let marked = ts_keys::node_public_with_bad_old_prefix(row.node_key);
         db.update_view(id, |view| (view.node_key, view.expired) = (marked, true));
         assert_eq!(held(&db), None);
+    }
+
+    /// A node key two live rows hold resolves to the row the dataplane gives it to: the live row
+    /// with the highest control node ID, whichever was written first. An expired row never wins,
+    /// and resolves no key; once the winner leaves, the other row holds the key alone.
+    #[test]
+    fn a_shared_node_key_resolves_to_the_row_the_dataplane_elects() {
+        let key = NodePublicKey::from([7; 32]);
+        let row = |id: ts_control::NodeId| {
+            let tailnet_address = TailnetAddress {
+                ipv4: format!("192.0.2.{id}/32").parse().unwrap(),
+                ipv6: format!("2001:db8::{id}/128").parse().unwrap(),
+            };
+            Node {
+                id,
+                stable_id: ts_control::StableNodeId(format!("n{id}")),
+                node_key: key,
+                addresses: vec![tailnet_address.ipv4.into(), tailnet_address.ipv6.into()],
+                tailnet_address,
+                accepted_routes: vec![],
+                ..rand_node()
+            }
+        };
+        for low_first in [true, false] {
+            let mut db = PeerDb::default();
+            let (low, high) = if low_first {
+                let low = db.upsert(&row(1));
+                (low, db.upsert(&row(2)))
+            } else {
+                let high = db.upsert(&row(2));
+                (db.upsert(&row(1)), high)
+            };
+            assert_eq!(key.lookup(&db), Some(high));
+
+            db.update_view(high, |view| view.expired = true);
+            assert_eq!(key.lookup(&db), Some(low), "an expired row never wins");
+            db.update_view(high, |view| view.expired = false);
+            assert_eq!(key.lookup(&db), Some(high));
+
+            db.update_view(low, |view| view.expired = true);
+            assert_eq!(key.lookup(&db), Some(high));
+            db.remove_peer(high);
+            assert_eq!(
+                key.lookup(&db),
+                None,
+                "no tunnel peer holds a key only expired rows hold"
+            );
+            db.update_view(low, |view| view.expired = false);
+            assert_eq!(key.lookup(&db), Some(low));
+            db.remove_peer(low);
+            assert_eq!(key.lookup(&db), None);
+            assert!(db.index_state.is_empty());
+        }
     }
 
     proptest::prop_compose! {
