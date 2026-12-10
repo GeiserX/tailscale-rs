@@ -236,7 +236,7 @@ struct Candidate {
 }
 
 /// The outcome of adding learned candidates: the addresses now in the candidate set, and the
-/// learned addresses evicted to keep the set within [`MAX_LEARNED_CANDIDATES_PER_PEER`].
+/// learned addresses evicted to keep the set within `MAX_LEARNED_CANDIDATES_PER_PEER`.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct LearnedCandidates {
     /// Addresses in the candidate set after the call (newly inserted, or already present).

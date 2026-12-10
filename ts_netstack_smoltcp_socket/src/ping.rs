@@ -6,6 +6,8 @@
 //!
 //! Anti-leak: this rides the overlay netstack only (via the [`CreateSocket`] channel); it never
 //! touches a host socket. ICMPv4 only — IPv6 is rejected (IPv6-off posture).
+//!
+//! [`CreateSocket`]: crate::CreateSocket
 
 // The echo-build/match helpers (and their smoltcp wire imports + `Ipv4Addr` + `alloc::vec`) are used
 // only by the `tokio`-gated `ping` entry point and the tests; `IpAddr`/`Duration`/`CreateSocket`
@@ -27,7 +29,7 @@ use netcore::smoltcp::{
 #[cfg(feature = "tokio")]
 use crate::CreateSocket;
 
-/// Errors returned by [`ping`].
+/// Errors returned by `ping`.
 #[derive(Debug)]
 pub enum PingError {
     /// No matching Echo Reply arrived before the timeout elapsed.

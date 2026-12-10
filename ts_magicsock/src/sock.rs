@@ -1090,7 +1090,7 @@ impl MagicSock {
     /// A socket bound to a concrete address offers that address. A socket bound to the IPv4
     /// unspecified address (`0.0.0.0:port`, the runtime's default) offers the host's interface
     /// addresses on its port instead, selected as Go's `netmon.LocalAddresses` does (see
-    /// [`local_addresses`](crate::local_addrs::local_addresses)), because `0.0.0.0` names no host
+    /// `local_addresses`), because `0.0.0.0` names no host
     /// a peer can send to. A dual-stack `[::]:port` bind drops its unspecified address and relies on
     /// the IPv6 enumeration below: whether it also receives IPv4 depends on the platform's
     /// `IPV6_V6ONLY` default.
@@ -1102,7 +1102,7 @@ impl MagicSock {
     ///
     /// No endpoint of any type carries an unspecified, multicast or broadcast address, or a
     /// loopback address unless the socket itself is bound to loopback
-    /// ([`is_advertisable`](crate::local_addrs::is_advertisable)).
+    /// (`is_advertisable`).
     pub fn self_endpoints(&self) -> Vec<SelfEndpoint> {
         self.self_endpoints_with_stun().0
     }
@@ -1277,8 +1277,8 @@ impl MagicSock {
     }
 
     /// A STUN sweep is starting: expire reflexive addresses no sweep has re-observed within
-    /// [`REFLEXIVE_LIFETIME`](crate::reflexive::REFLEXIVE_LIFETIME) (see
-    /// [`ReflexiveSet::sweep`](crate::reflexive::ReflexiveSet::sweep) for why the cut is taken
+    /// `REFLEXIVE_LIFETIME` (see
+    /// `ReflexiveSet::sweep` for why the cut is taken
     /// at the previous sweep's start).
     ///
     /// Go evaluates `endpointTracker` expiry only inside `determineEndpoints`
