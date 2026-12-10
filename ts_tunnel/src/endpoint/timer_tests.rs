@@ -122,7 +122,7 @@ impl Pair {
             TimerKind::Retransmit => {
                 let a = &mut self.a;
                 let peer = a.peers.get_mut(&ID).unwrap();
-                peer.start_handshake(&mut a.state, &mut SendResult::default(), false);
+                peer.start_handshake(&mut a.state, &mut SendResult::default());
             }
             TimerKind::Keepalive => {
                 let data = self.b_sends();
@@ -181,7 +181,7 @@ fn a_keepalive_that_cannot_send_still_gives_up_its_slot() {
     p.handshake();
     // B's data arms A's reactive keepalive, ~10 s out.
     p.arm(TimerKind::Keepalive);
-    // A rekey that gives up at its next retransmit, ~5 s out, tearing the session down.
+    // A rekey that gives up at its next retransmit, ~5 s out, cancelling the keepalive.
     p.arm(TimerKind::Retransmit);
     p.a.peers.get_mut(&ID).unwrap().handshake_attempts = MAX_TIMER_HANDSHAKES;
     let out =
@@ -189,8 +189,8 @@ fn a_keepalive_that_cannot_send_still_gives_up_its_slot() {
     assert!(out.to_peers.is_empty(), "{out:?}");
     assert!(!pending(&p.a, TimerKind::Keepalive));
 
-    // A new session; B's data must arm a reactive keepalive again, and it must fire.
-    p.handshake();
+    // The young keypair survives the give-up; B's data must arm a reactive keepalive again, and
+    // it must fire.
     p.arm(TimerKind::Keepalive);
     let out =
         p.a.dispatch_events(Instant::now() + Duration::from_secs(12));
@@ -207,15 +207,41 @@ fn a_keepalive_that_cannot_send_drops_its_pending_repeat() {
     // B's data arms A's reactive keepalive, and more data while it is armed asks for a repeat.
     p.arm(TimerKind::Keepalive);
     p.arm(TimerKind::Keepalive);
-    // A rekey that gives up at its next retransmit, tearing the session down first.
-    p.arm(TimerKind::Retransmit);
-    p.a.peers.get_mut(&ID).unwrap().handshake_attempts = MAX_TIMER_HANDSHAKES;
+    // The session can no longer send (a give-up keeps a young keypair, so spend its nonces).
+    let peer = p.a.peers.get_mut(&ID).unwrap();
+    peer.keypairs.current_mut().unwrap().send.exhaust();
     let out =
         p.a.dispatch_events(Instant::now() + Duration::from_secs(12));
     assert!(out.to_peers.is_empty(), "{out:?}");
 
     // A new session: one data packet from B earns one keepalive, and nothing is armed after it.
     p.handshake();
+    p.arm(TimerKind::Keepalive);
+    let out =
+        p.a.dispatch_events(Instant::now() + Duration::from_secs(12));
+    assert_eq!(lens(&out), vec![KEEPALIVE_LEN], "{out:?}");
+    assert!(
+        !pending(&p.a, TimerKind::Keepalive),
+        "a stale repeat re-armed it"
+    );
+}
+
+/// A give-up cancels the reactive keepalive and drops the repeat it owed (our rule, as above;
+/// wireguard-go's `sendKeepalive.Del()` leaves `needAnotherKeepalive` set). The young keypair
+/// survives, so the next data from B earns exactly one keepalive.
+#[test]
+fn giving_up_drops_the_keepalive_repeat() {
+    let mut p = Pair::new(None);
+    p.handshake();
+    p.arm(TimerKind::Keepalive);
+    p.arm(TimerKind::Keepalive);
+    // A rekey that gives up at its next retransmit, ~5 s out, cancelling the keepalive.
+    p.arm(TimerKind::Retransmit);
+    p.a.peers.get_mut(&ID).unwrap().handshake_attempts = MAX_TIMER_HANDSHAKES;
+    let out =
+        p.a.dispatch_events(Instant::now() + Duration::from_secs(12));
+    assert!(out.to_peers.is_empty(), "{out:?}");
+
     p.arm(TimerKind::Keepalive);
     let out =
         p.a.dispatch_events(Instant::now() + Duration::from_secs(12));

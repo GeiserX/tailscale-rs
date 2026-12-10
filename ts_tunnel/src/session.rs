@@ -214,6 +214,9 @@ pub struct TransmitSession {
     nonce: NonceGenerator,
     id: SessionId,
     created: Instant,
+    /// Test seam: extra age added by [`Self::backdate`].
+    #[cfg(test)]
+    backdated: Duration,
 }
 
 impl TransmitSession {
@@ -223,6 +226,8 @@ impl TransmitSession {
             nonce: Default::default(),
             id,
             created: now,
+            #[cfg(test)]
+            backdated: Duration::ZERO,
         }
     }
 
@@ -264,16 +269,14 @@ impl TransmitSession {
     /// matching wireguard-go (`REKEY_AFTER_TIME` 120s OR `REKEY_AFTER_MESSAGES`). The volume term
     /// makes rotation message-aware so the nonce never approaches the hard ceiling.
     pub fn stale(&self, now: Instant) -> bool {
-        now.duration_since(self.created) > REKEY_AFTER_TIME
-            || self.nonce.count() >= REKEY_AFTER_MESSAGES
+        self.age(now) > REKEY_AFTER_TIME || self.nonce.count() >= REKEY_AFTER_MESSAGES
     }
 
     /// Whether this session must no longer send — TIME past [`REJECT_AFTER_TIME`] (180s) OR the
     /// message count at/over the hard [`REJECT_AFTER_MESSAGES`] ceiling (wireguard-go parity). Past
     /// this the caller drops the send session and triggers a fresh handshake.
     pub fn expired(&self, now: Instant) -> bool {
-        now.duration_since(self.created) > REJECT_AFTER_TIME
-            || self.nonce.count() >= REJECT_AFTER_MESSAGES
+        self.age(now) > REJECT_AFTER_TIME || self.nonce.count() >= REJECT_AFTER_MESSAGES
     }
 
     /// Whether this keypair is old enough to warrant a receive-path rekey
@@ -282,7 +285,36 @@ impl TransmitSession {
     /// age the receive-rekey decision needs. The caller additionally gates on being the initiator
     /// and a once-per-keypair guard.
     pub fn needs_receive_rekey(&self, now: Instant) -> bool {
-        now.duration_since(self.created) > REKEY_AFTER_TIME_RECEIVING
+        self.age(now) > REKEY_AFTER_TIME_RECEIVING
+    }
+
+    /// The session's age at `now`. Tests add the [`Self::backdate`] offset.
+    fn age(&self, now: Instant) -> Duration {
+        #[cfg(test)]
+        let now = now + self.backdated;
+        now.duration_since(self.created)
+    }
+
+    /// Test seam: make the session `by` older, as if it had been created that much earlier.
+    ///
+    /// The age is kept as an offset, not by moving `created` back: on Windows an [`Instant`]
+    /// cannot be earlier than the host's boot, so `created - by` fails on a host that has been
+    /// up for less than `by`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the total offset overflows a [`Duration`]. A later age check panics if `now`
+    /// plus the offset overflows an [`Instant`]. Tests age a session by minutes, far inside both.
+    #[cfg(test)]
+    pub(crate) fn backdate(&mut self, by: Duration) {
+        self.backdated += by;
+    }
+
+    /// Test seam: spend the nonces up to the [`REJECT_AFTER_MESSAGES`] ceiling, so the session
+    /// may no longer send while its age is unchanged.
+    #[cfg(test)]
+    pub(crate) fn exhaust(&self) {
+        self.nonce.set_count(REJECT_AFTER_MESSAGES);
     }
 }
 
@@ -291,6 +323,9 @@ pub struct ReceiveSession {
     cipher: TransportCipher,
     id: SessionId,
     created: Instant,
+    /// Test seam: extra age added by [`Self::backdate`].
+    #[cfg(test)]
+    backdated: Duration,
     window: ReplayWindow,
 }
 
@@ -308,6 +343,8 @@ impl ReceiveSession {
             cipher: TransportCipher::new(key),
             id,
             created: now,
+            #[cfg(test)]
+            backdated: Duration::ZERO,
             window: ReplayWindow::default(),
         }
     }
@@ -385,7 +422,67 @@ impl ReceiveSession {
     /// transmit side and the WireGuard spec, once the receive-triggered rekey (#26) made the
     /// previously-lenient 240s bound unnecessary. See [`REJECT_AFTER_TIME_RECV`].
     pub fn expired(&self, now: Instant) -> bool {
-        now.duration_since(self.created) > REJECT_AFTER_TIME_RECV
+        self.age(now) > REJECT_AFTER_TIME_RECV
+    }
+
+    /// The session's age at `now`. Tests add the [`Self::backdate`] offset.
+    fn age(&self, now: Instant) -> Duration {
+        #[cfg(test)]
+        let now = now + self.backdated;
+        now.duration_since(self.created)
+    }
+
+    /// Test seam: make the session `by` older, as if it had been created that much earlier.
+    ///
+    /// The age is kept as an offset, not by moving `created` back: on Windows an [`Instant`]
+    /// cannot be earlier than the host's boot, so `created - by` fails on a host that has been
+    /// up for less than `by`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the total offset overflows a [`Duration`]. A later age check panics if `now`
+    /// plus the offset overflows an [`Instant`]. Tests age a session by minutes, far inside both.
+    #[cfg(test)]
+    pub(crate) fn backdate(&mut self, by: Duration) {
+        self.backdated += by;
+    }
+}
+
+/// The two directions of one derived session, with what WireGuard keeps beside them (wireguard-go
+/// `Keypair`, `device/keypair.go`).
+///
+/// A keypair is boxed once, when a handshake derives it, and stays in that allocation until it is
+/// retired: the endpoint's keypair slots move the box, never the keys, so promotion and retirement
+/// do not copy them and dropping the box wipes them where they live (RustCrypto keys; ring's cannot
+/// be wiped, see the crate README). The sessions are built before they are boxed, so those first
+/// copies are not wiped.
+pub(crate) struct Keypair {
+    /// Sends to the peer's index (Go `remoteIndex`).
+    pub(crate) send: TransmitSession,
+    /// Receives on our index (Go `localIndex`).
+    pub(crate) recv: ReceiveSession,
+    /// Whether we initiated the handshake that derived this keypair (Go `isInitiator`). Only the
+    /// initiator rekeys from the receive path.
+    pub(crate) is_initiator: bool,
+    /// Set once the receive path has asked for a rekey on this keypair (Go
+    /// `sentLastMinuteHandshake`, which Go clears when a handshake completes, that is, when
+    /// another keypair becomes current).
+    pub(crate) last_minute_handshake_sent: bool,
+}
+
+impl Keypair {
+    /// A freshly derived keypair, boxed once; it stays in this allocation.
+    pub(crate) fn new(
+        send: TransmitSession,
+        recv: ReceiveSession,
+        is_initiator: bool,
+    ) -> Box<Keypair> {
+        Box::new(Keypair {
+            send,
+            recv,
+            is_initiator,
+            last_minute_handshake_sent: false,
+        })
     }
 }
 
@@ -393,6 +490,38 @@ impl ReceiveSession {
 mod tests {
     use super::*;
     use crate::messages::Message;
+
+    /// The `backdate` seams age a session by an offset instead of moving `created` back, so a
+    /// test can ask for an age longer than the host's uptime. The age is exact, so a session
+    /// aged to the reject limit is still valid and one nanosecond more expires it.
+    #[test]
+    fn backdate_does_not_depend_on_the_hosts_uptime() {
+        let now = Instant::now();
+        let key: [u8; 32] = rand::random();
+        let mut send = TransmitSession::new(key.into(), SessionId::random(), now);
+        let mut recv = ReceiveSession::new(key.into(), SessionId::random(), now);
+
+        send.backdate(REJECT_AFTER_TIME);
+        recv.backdate(REJECT_AFTER_TIME_RECV);
+        assert!(!send.expired(now) && !recv.expired(now), "at the limit");
+        send.backdate(Duration::from_nanos(1));
+        recv.backdate(Duration::from_nanos(1));
+        assert!(send.expired(now) && recv.expired(now), "past the limit");
+
+        // Far longer than any host has been up: `created - by` is not a valid `Instant`.
+        let decade = Duration::from_secs(10 * 365 * 24 * 60 * 60);
+        let mut send = TransmitSession::new(key.into(), SessionId::random(), now);
+        let mut recv = ReceiveSession::new(key.into(), SessionId::random(), now);
+        send.backdate(decade);
+        recv.backdate(decade);
+        assert!(send.expired(now) && recv.expired(now));
+        // On Linux and macOS an `Instant` before boot is valid, so only this catches a seam that
+        // moves `created` back, which fails on Windows.
+        assert!(
+            send.created == now && recv.created == now,
+            "created stays put"
+        );
+    }
 
     fn unhex(s: &str) -> Vec<u8> {
         assert!(s.len().is_multiple_of(2), "odd hex length");
