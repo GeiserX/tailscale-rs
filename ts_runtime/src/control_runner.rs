@@ -264,22 +264,7 @@ impl kameo::Actor for ControlRunner {
         // are read from disk, then registration and the session bring-up wait on control.
         let startup = async {
             let authority = TkaAuthority::open(store).await;
-            match authority.chain() {
-                ChainState::Verified(synced) => {
-                    tracing::info!("enforcing the tailnet-lock chain stored by an earlier run");
-                    params
-                        .tka_authority
-                        .send_replace(Some(synced.authority.clone()));
-                }
-                // Go's failed bootstrap: `b.tka` stays nil and the lock admits as off until a sync
-                // verifies a chain; the design's stronger `Unknown` admission is optional and not
-                // applied. The chain vouches for no cached peer and stays stored.
-                ChainState::Unverifiable => tracing::warn!(
-                    "the stored tailnet-lock chain cannot be verified; enforcing nothing until a sync \
-                     verifies one"
-                ),
-                ChainState::None => {}
-            }
+            enforce_stored_chain(authority.chain(), &params.tka_authority);
             // Cold start: replay the netmap this node cached the last time control granted it
             // `cache-network-maps` (Go `nodecap.CacheNetworkMaps`, capability version 135 — upstream
             // does the same from `ipnlocal.Start`, feeding the cached map through
@@ -1725,6 +1710,25 @@ async fn replay_netmap_cache(
     tracing::info!(region_id = %home, "restoring the cached home DERP region");
     home_region.send_replace(Some(home));
     Some(home)
+}
+
+/// Put the chain start-up opened into the peer tracker's enforcement cell, before the cached
+/// netmap is replayed, so the replay's peers are admitted under it.
+fn enforce_stored_chain(chain: &ChainState, cell: &watch::Sender<Option<Arc<ts_tka::Authority>>>) {
+    match chain {
+        ChainState::Verified(synced) => {
+            tracing::info!("enforcing the tailnet-lock chain stored by an earlier run");
+            cell.send_replace(Some(synced.authority.clone()));
+        }
+        // Go's failed bootstrap: `b.tka` stays nil and the lock admits as off until a sync
+        // verifies a chain; the design's stronger `Unknown` admission is optional and not
+        // applied. The chain vouches for no cached peer and stays stored.
+        ChainState::Unverifiable => tracing::warn!(
+            "the stored tailnet-lock chain cannot be verified; enforcing nothing until a sync \
+             verifies one"
+        ),
+        ChainState::None => {}
+    }
 }
 
 /// Start enforcing `authority`: try to invalidate the netmap cache, then publish it to the peer
@@ -4243,6 +4247,72 @@ mod cached_replay_tests {
                 "{label}"
             );
         }
+    }
+
+    /// The same cold start through the start-up path itself, with a real peer tracker on a real
+    /// bus: start-up opens the chain stored beside Go's cached netmap, puts it in the tracker's
+    /// cell ([`super::enforce_stored_chain`]) and replays the cache ([`super::replay_netmap_cache`]).
+    /// Before control sends any map, the tracker holds exactly the peers Go admits; the unsigned
+    /// peer and the one presenting another node's signature are absent. With no authority in the
+    /// cell it would hold all four.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cold_start_enforces_the_stored_chain_on_the_replayed_go_peers() {
+        use kameo::actor::Spawn as _;
+
+        let go = crate::peer_tracker::tka_wire_tests::go_signed_netmap();
+        let authority = go.authority();
+        let store = MemAumStore::from_aums([go.genesis.clone()]);
+        let frame: serde_json::Value = serde_json::from_str(&go.full_map).expect("Go's frame");
+        let peers = frame["Peers"]
+            .as_array()
+            .expect("Go's peers")
+            .iter()
+            .map(serde_json::Value::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let dir = cache_dir_with(
+            "start-up",
+            &format!(
+                r#""TKAInfo": {{ "Head": "{}", "Disabled": false }},"#,
+                authority.head().to_base32()
+            ),
+            &peers,
+        );
+        let cache = ts_control::NetmapCache::new(&dir);
+        crate::tka_chain::store_chain_fixture(
+            &cache,
+            &crate::tka_sync::encode_chain(&store, go.genesis.hash()).expect("encode"),
+        );
+
+        let env = crate::peer_tracker::tka_tests::test_env();
+        let (tka_tx, tka_rx) = tokio::sync::watch::channel(None);
+        let tracker = PeerTracker::spawn((
+            env.clone(),
+            tka_rx,
+            tokio::sync::watch::channel(None).1,
+            crate::peer_tracker::tka_tests::no_logout(),
+        ));
+        let (home_tx, _home_rx) = tokio::sync::watch::channel(None);
+
+        // Start-up, as `on_start` orders it: the chain, then the replay.
+        let chain = crate::tka_chain::TkaAuthority::open(
+            crate::tka_chain::TkaChainStore::open(Some(&dir))
+                .await
+                .expect("the lease"),
+        )
+        .await;
+        super::enforce_stored_chain(chain.chain(), &tka_tx);
+        super::replay_netmap_cache(&cache, chain.chain(), &env, &home_tx).await;
+
+        let mut installed = crate::peer_tracker::tka_tests::await_peer_count(&tracker, 2)
+            .await
+            .into_iter()
+            .map(|peer| peer.stable_id.0)
+            .collect::<Vec<_>>();
+        installed.sort();
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(installed, ["credential", "signed"]);
     }
 
     /// A peer set written under the authority being replaced stays fail-closed on a cold start. The

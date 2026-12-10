@@ -134,17 +134,22 @@ impl Wire {
         self
     }
 
-    /// The stable ids of the installed peers, in [`STABLE_IDS`] order.
-    fn installed(&self) -> Vec<&'static str> {
-        STABLE_IDS
-            .into_iter()
-            .filter(|id| {
-                self.tracker
-                    .peer_db
-                    .get(&StableNodeId(id.to_string()))
-                    .is_some()
-            })
-            .collect()
+    /// The stable id of every row in the peer db, one entry per row, in [`STABLE_IDS`] order, then
+    /// any id the fixture does not name, by name. A retired row left beside its successor, or a
+    /// row the fixture never named, shows up here and fails the comparison.
+    fn installed(&self) -> Vec<String> {
+        let rank = |id: &str| STABLE_IDS.iter().position(|known| *known == id);
+        let mut ids = self
+            .tracker
+            .peer_db
+            .peers()
+            .values()
+            .map(|node| node.stable_id.0.clone())
+            .collect::<Vec<_>>();
+        ids.sort_by(|a, b| {
+            (rank(a).unwrap_or(usize::MAX), a).cmp(&(rank(b).unwrap_or(usize::MAX), b))
+        });
+        ids
     }
 
     /// The node key the tracker installed for `stable_id`.
@@ -174,6 +179,26 @@ async fn a_go_signed_full_map_admits_the_peers_go_admits() {
     let mut wire = Wire::locked(&go);
     wire.feed(&go.full_map);
     assert_eq!(wire.installed(), ["signed", "credential"]);
+}
+
+/// [`Wire::installed`] reports every row of the peer db, so a row the assertions do not expect
+/// fails them: here a row the fixture never names, installed beside Go's admitted peers.
+#[tokio::test]
+async fn installed_reports_every_row_of_the_peer_db() {
+    let go = go_signed_netmap();
+    let mut wire = Wire::locked(&go);
+    wire.feed(&go.full_map);
+    let (_, signed) = wire
+        .tracker
+        .peer_db
+        .get(&StableNodeId("signed".to_string()))
+        .expect("the signed peer is installed");
+    let mut stray = signed.clone();
+    stray.id += 1000;
+    stray.stable_id = StableNodeId("stray".to_string());
+    stray.node_key = ts_keys::NodePublicKey::from([0x5a; 32]);
+    wire.tracker.peer_db.upsert(&stray);
+    assert_eq!(wire.installed(), ["signed", "credential", "stray"]);
 }
 
 impl Wire {

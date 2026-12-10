@@ -16,10 +16,13 @@
 //! concrete properties:
 //!   * No slice-index panic, integer-overflow panic, or unwrap on malformed CBOR heads / truncated
 //!     byte strings / bad major types.
-//!   * No stack overflow or large allocation from adversarial input: the decoder checks each value's
+//!   * No stack overflow, and no allocation larger than the input: the decoder checks each value's
 //!     shape at its head (no collection is materialized), bounds nested signature maps at
 //!     `MAX_SIG_NESTING_DEPTH` (= 16, Go's `MaxNestedLevels`, `ts_tka/src/lib.rs`), and refuses a
-//!     byte string longer than the input left, as Go's `cborDecOpts` bound Go's decoder.
+//!     byte string longer than the input left, as Go's `cborDecOpts` bound Go's decoder. A byte
+//!     string it accepts is still copied out, so a large input can allocate as much as its own
+//!     length; what a declared length cannot do is make the decoder allocate more bytes than the
+//!     input supplies.
 //!
 //! We assert `is_err()` rather than just ignoring the result: on this empty-trusted-key authority a
 //! valid Ed25519-rooted signature is unreachable (no trusted key can match), so EVERY input must be
