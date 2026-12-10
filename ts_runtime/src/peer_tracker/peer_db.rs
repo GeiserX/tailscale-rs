@@ -619,9 +619,10 @@ impl IndexState {
     /// Remove `id` from each of `routes`. The index masks host bits, so routes the row lists
     /// twice, or with different host bits, share one entry and are removed once.
     fn remove_routes(&mut self, routes: &[ipnet::IpNet], id: PeerId) {
-        for (i, route) in routes.iter().enumerate() {
+        let mut seen = HashSet::with_capacity(routes.len());
+        for route in routes {
             let prefix = route.trunc();
-            if !routes[..i].iter().any(|seen| seen.trunc() == prefix) {
+            if seen.insert(prefix) {
                 self.remove_route(prefix, id);
             }
         }
