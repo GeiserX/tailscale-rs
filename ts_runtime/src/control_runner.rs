@@ -4796,9 +4796,17 @@ mod first_sync_hold_tests {
 
     /// No chain is stored and control reports the lock on: the map waits for the sync, and the
     /// peer the synced chain does not sign is never installed. Before, the map was published at
-    /// once and its unsigned peer installed until the sync committed.
+    /// once and its unsigned peer installed until the sync committed. The runner has a netmap
+    /// cache, as a node with a profile directory has: enforcing the chain removes the cache first
+    /// and yields to the tracker meanwhile, so a held map released before the chain is in the cell
+    /// would be installed unchecked.
     #[tokio::test]
     async fn a_lock_on_map_waits_for_the_first_chain() {
+        let dir =
+            std::env::temp_dir().join(format!("ts-rs-first-sync-cache-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let writer = ts_control::NetmapCacheWriter::new(ts_control::NetmapCache::new(&dir));
+        let cache = Some(&writer);
         let mut rt = Harness::start().await;
         let mut owner = TkaAuthority::open(TkaChainStore::memory()).await;
         let (chain, signer) = lock(1);
@@ -4812,7 +4820,7 @@ mod first_sync_hold_tests {
         ];
         let first = map(&on, peers);
         rt.hold
-            .take_map(&mut owner, None, &rt.cell, Some(&on), first, sync)
+            .take_map(&mut owner, cache, &rt.cell, Some(&on), first, sync)
             .await;
         assert_eq!(
             rt.installed_now().await,
@@ -4825,7 +4833,7 @@ mod first_sync_hold_tests {
         let (result, generation) = reports.recv().await.unwrap();
         let enforced = rt
             .hold
-            .take_task_result(&mut owner, None, &rt.cell, result, generation, no_task)
+            .take_task_result(&mut owner, cache, &rt.cell, result, generation, no_task)
             .await;
         assert!(enforced.is_some_and(|a| a.head_matches(&chain.authority.head())));
         assert_eq!(rt.installed(1).await, ["signed"]);
@@ -4835,6 +4843,7 @@ mod first_sync_hold_tests {
             "the held map is published once the chain is in force"
         );
         assert_eq!(peers, BTreeSet::from(["signed".to_string()]));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// With no `TKAInfo`, or the lock reported off, and no chain, no sync runs: each map is
