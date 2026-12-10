@@ -855,7 +855,7 @@ impl Runtime {
         // Join per-peer connectivity (Go `PeerStatus.CurAddr`): one batched query to the direct
         // manager for every peer's current trusted direct endpoint, then fill `cur_addr` on each
         // `StatusNode`. A peer absent from the map has no trusted direct address (`cur_addr =
-        // None`); it may still send over a confirmed peer relay, which status does not report. This
+        // None`); it may still send over a confirmed peer relay (`peer_relay`, below). This
         // is a snapshot of magicsock's path state, not of the route (the route updater may not have
         // caught up), and the path can expire/re-confirm between calls (matches Go's snapshot
         // semantics). The `watch_netmap` stream intentionally carries no connectivity (it is a
@@ -876,28 +876,29 @@ impl Runtime {
             .into_iter()
             .filter(|id| !best_addrs.contains_key(id))
             .collect();
-        let relay_codes = if relay_ids.is_empty() {
+        let (relay_codes, peer_relays) = if relay_ids.is_empty() {
             Default::default()
         } else {
-            self.multiderp
+            // Go `PeerStatus.PeerRelay`: the confirmed peer-relay path a send uses, which is the
+            // case only without a trusted direct address (`endpoint.populatePeerStatus`,
+            // `endpoint.go:2274-2279`). One batched ask for the same peers.
+            let peer_relays = self
+                .direct
+                .ask(direct::PeerRelayPaths {
+                    ids: relay_ids.clone(),
+                })
+                .await
+                .unwrap_or_default();
+            let relay_codes = self
+                .multiderp
                 .ask(multiderp::RelayCodesForPeers { ids: relay_ids })
                 .await
-                .unwrap_or_default()
+                .unwrap_or_default();
+            (relay_codes, peer_relays)
         };
 
-        let peers = peers_with_ids
-            .into_iter()
-            .map(|(id, mut node)| match best_addrs.get(&id).copied() {
-                Some(addr) => {
-                    node.cur_addr = Some(addr);
-                    node
-                }
-                None => {
-                    node.relay = relay_codes.get(&id).cloned();
-                    node
-                }
-            })
-            .collect();
+        let peers =
+            status::join_path_state(peers_with_ids, &best_addrs, &peer_relays, &relay_codes);
 
         let control_connected = self.control.ask(control_runner::ControlConnected).await?;
         let status_behind = self

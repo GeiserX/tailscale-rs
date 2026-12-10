@@ -389,6 +389,15 @@ impl DirectManager {
         .collect()
     }
 
+    /// Of the given peers, the trusted confirmed peer-relay path (relay address and VNI,
+    /// [`MagicSock::relay_path`]) of each that has one. Feeds Go's `PeerStatus.PeerRelay`, which Go
+    /// sets only when it is the path a send uses, so the caller asks only for peers with no trusted
+    /// direct address. Live query, never cached.
+    #[message]
+    pub fn peer_relay_paths(&self, ids: Vec<PeerId>) -> HashMap<PeerId, (SocketAddr, u32)> {
+        self.peers_where(ids, |sock, disco| self.relay_addr(sock, disco))
+    }
+
     /// Re-bind the underlay UDP socket after a network/link change (the engine half of
     /// `Device::rebind`). Delegates to [`MagicSock::rebind`], which swaps the socket and resets the
     /// stale local mapping (clears reflexive + confirmed best paths, keeps candidates) so peers
@@ -1787,23 +1796,33 @@ impl DirectManager {
         sock.best_addr(disco)
     }
 
+    /// The trusted confirmed peer-relay path read ([`MagicSock::relay_path`]).
+    fn relay_addr(&self, sock: &MagicSock, disco: &DiscoPublicKey) -> Option<(SocketAddr, u32)> {
+        #[cfg(test)]
+        if let Some(fake) = &self.fake_paths {
+            return fake.relay.get(disco).copied();
+        }
+        sock.relay_path(disco)
+    }
+
     /// The trusted send path read ([`MagicSock::has_send_path`]): direct or confirmed relay.
     fn has_send_path(&self, sock: &MagicSock, disco: &DiscoPublicKey) -> bool {
         #[cfg(test)]
         if let Some(fake) = &self.fake_paths {
-            return fake.direct.contains_key(disco) || fake.relay_ready.contains(disco);
+            return fake.direct.contains_key(disco) || fake.relay.contains_key(disco);
         }
         sock.has_send_path(disco)
     }
 }
 
-/// Test seam: stands in for the two magicsock path reads, which a runtime test cannot drive
+/// Test seam: stands in for the magicsock path reads, which a runtime test cannot drive
 /// (the relay fixture is private to `ts_magicsock`). Absent from non-test builds.
 #[cfg(test)]
 #[derive(Debug, Default)]
 pub(crate) struct FakePaths {
     pub direct: HashMap<DiscoPublicKey, SocketAddr>,
-    pub relay_ready: HashSet<DiscoPublicKey>,
+    /// Trusted confirmed relay paths: relay address and VNI.
+    pub relay: HashMap<DiscoPublicKey, (SocketAddr, u32)>,
 }
 
 #[cfg(test)]

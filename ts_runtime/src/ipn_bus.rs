@@ -469,6 +469,7 @@ mod tests {
             allowed_routes: Vec::new(),
             is_exit_node: false,
             cur_addr: None,
+            peer_relay: None,
             relay: None,
             ssh_host_keys: Vec::new(),
             expired: false,

@@ -475,9 +475,14 @@ last one.
   readiness read the direct address alone, so a relay-only peer stayed on DERP and the relay leg
   carried data only by accident. `retain_peers` now also retires a departed peer's relay path and its
   `(addr, VNI)` attribution, so a peer readmitted under the same disco key needs a new relay
-  confirmation. Differences kept: Rust holds separate trusted direct and relay paths where Go keeps one
-  `bestAddr`; and promotion and demotion wait for the next route rebuild, which samples readiness on a
-  two-second tick, with actor scheduling and publication time on top.
+  confirmation. Status reports the relay leg as Go's `PeerStatus.PeerRelay` (`endpoint.go:2274-2279`):
+  `StatusNode::peer_relay`, in `epAddr.String` form (`endpoint.go:2065-2070`), for a peer with no
+  trusted direct address. Differences kept: Rust holds separate trusted direct and relay paths where
+  Go keeps one `bestAddr`; and promotion and demotion wait for the next route rebuild, which samples
+  readiness on a two-second tick, with actor scheduling and publication time on top. In that window a
+  peer whose last trusted path lapsed has its packets dropped (`Error::NoPath`), where Go sends to
+  the untrusted address and DERP at once (`endpoint.go:649-651`); a direct-only peer had the same
+  window before this change.
 
 - **A disco ping that arrives over DERP is thrown away, so a Go peer's `tailscale ping` to this node
   gets no pong while the two are on DERP** (`wgengine/magicsock/magicsock.go:2512` `handlePingLocked`;

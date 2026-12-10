@@ -725,7 +725,7 @@ mod tests {
     /// `ts_magicsock`). Everything between the seam and the published routes is production code:
     /// the `PeerState` bus delivery, the `PeersWithSendPath` ask, and `rebuild_and_publish`.
     mod harness {
-        use core::net::{Ipv4Addr, SocketAddr};
+        use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 
         use kameo::{actor::Spawn, message::Context};
         use ts_control::{Node, StableNodeId, TailnetAddress};
@@ -827,6 +827,10 @@ mod tests {
             DiscoPrivateKey::random().public_key()
         }
 
+        /// The relay address every fake relay path uses; each path's VNI is its index plus one.
+        pub(super) const RELAY: SocketAddr =
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 41641);
+
         pub(super) fn paths(
             direct: &[(DiscoPublicKey, u16)],
             relay_ready: &[DiscoPublicKey],
@@ -836,7 +840,11 @@ mod tests {
                     .iter()
                     .map(|(d, port)| (*d, SocketAddr::from((Ipv4Addr::LOCALHOST, *port))))
                     .collect(),
-                relay_ready: relay_ready.iter().copied().collect(),
+                relay: relay_ready
+                    .iter()
+                    .zip(1..)
+                    .map(|(d, vni)| (*d, (RELAY, vni)))
+                    .collect(),
             }
         }
 
@@ -933,7 +941,7 @@ mod tests {
         }
     }
 
-    use harness::{Harness, disco, paths, snapshot};
+    use harness::{Harness, RELAY, disco, paths, snapshot};
 
     /// A peer with only a relay path is routed over the magicsock transport and gets there by the
     /// real readiness query; when readiness is lost the next rebuild withdraws it (it has no DERP
@@ -957,7 +965,8 @@ mod tests {
         assert_eq!(routes.get(&ids[1]), Some(&h.tid), "direct peer unchanged");
     }
 
-    /// The readiness query returns a relay-only peer; the status read `best_addrs` does not.
+    /// The readiness query returns a relay-only peer; the status read `best_addrs` does not, and
+    /// the status read `peer_relay_paths` returns that peer's relay path.
     #[tokio::test]
     async fn readiness_includes_a_relay_only_peer_but_best_addrs_does_not() {
         let mut h = Harness::start().await;
@@ -979,5 +988,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(addrs.keys().copied().collect::<Vec<_>>(), vec![ids[1]]);
+
+        let relays = h
+            .direct
+            .ask(direct::PeerRelayPaths { ids: ids.clone() })
+            .await
+            .unwrap();
+        assert_eq!(relays, HashMap::from([(ids[0], (RELAY, 1))]));
     }
 }
