@@ -308,23 +308,35 @@ impl Peer {
         }
     }
 
-    /// Send the staged packets on `current` if it may send, or start a handshake (wireguard-go
-    /// `SendStagedPackets`, `device/send.go:549-624`).
-    fn send_staged(&mut self, endpoint: &mut EndpointState, out: &mut impl QueueToPeer) {
+    /// Send the staged packets on `current` if it may send at `now`, or start a handshake
+    /// (wireguard-go `SendStagedPackets`, `device/send.go:549-624`). The caller passes the time it
+    /// checked the keypairs at, so a keypair it just installed or promoted is judged on the same
+    /// clock reading.
+    ///
+    /// Returns whether it sent data: a staged packet other than the empty one that confirms a
+    /// handshake, which is a keepalive (Go `timersDataSent` skips keepalives).
+    fn send_staged(
+        &mut self,
+        endpoint: &mut EndpointState,
+        now: Instant,
+        out: &mut impl QueueToPeer,
+    ) -> bool {
         if self.staged.0.is_empty() {
-            return;
+            return false;
         }
-        let now = Instant::now();
         match self.keypairs.sendable(now) {
             Some(current) => {
                 let mut packets = Vec::from(core::mem::take(&mut self.staged));
+                let data_sent = packets.iter().any(|packet| !packet.as_ref().is_empty());
                 current.send.encrypt(&mut packets);
                 out.queue_to_peer(self.id).append(&mut packets);
+                data_sent
             }
             None => {
                 // As in `send`: only keypairs that can no longer receive are retired (D4).
                 self.keypairs.retire_expired(&mut endpoint.ids, now);
                 self.start_handshake(endpoint, out);
+                false
             }
         }
     }
@@ -432,7 +444,7 @@ impl Peer {
             tracing::trace!(n_dropped = pre_len - post_len, "dropped packets");
         }
 
-        self.recv_transport_data(endpoint, session_id, packets, out);
+        self.recv_transport_data(endpoint, session_id, packets, Instant::now(), out);
     }
 
     fn recv_cookie_reply(&mut self, packet: &CookieReply) {
@@ -449,12 +461,13 @@ impl Peer {
         packet: Response<'_>,
         out: &mut RecvResult,
     ) {
+        let now = Instant::now();
         let Some(keypair) = self.handshake.finish(
             packet,
             &self.config.psk,
             &endpoint.my_cookie,
             self.config.hybrid,
-            Instant::now(),
+            now,
         ) else {
             // Remote input that does not complete our handshake: a forged or stale response, or
             // one of the other kind. wireguard-go drops it with a verbose-only log line
@@ -486,7 +499,7 @@ impl Peer {
         if self.staged.0.is_empty() {
             self.staged.append(vec![PacketMut::new(0)]);
         }
-        self.send_staged(endpoint, out);
+        self.send_staged(endpoint, now, out);
         // A fresh send session is live: start the persistent-keepalive clock so an idle tunnel keeps
         // the path warm. The confirmation packet just emitted counts as the most recent outbound
         // traffic, so the first persistent keepalive is a full interval away.
@@ -499,14 +512,17 @@ impl Peer {
         out.note_session_established(self.id);
     }
 
+    /// Decrypt transport packets for `session_id` and act on them, with every keypair check made
+    /// at `now`: one clock reading, so a keypair promoted here is not found expired by the staged
+    /// send that follows.
     fn recv_transport_data(
         &mut self,
         endpoint: &mut EndpointState,
         session_id: SessionId,
         packets: Vec<PacketMut>,
+        now: Instant,
         out: &mut RecvResult,
     ) {
-        let now = Instant::now();
         let (mut packets, promoted) =
             self.keypairs
                 .receive(&mut endpoint.ids, session_id, packets, now);
@@ -563,7 +579,12 @@ impl Peer {
             // and send what is staged (`SendStagedPackets`).
             self.arm_persistent_keepalive(&mut endpoint.scheduler);
             out.note_session_established(self.id);
-            self.send_staged(endpoint, out);
+            // Staged data sent here arms the "stopped hearing back" timer, as in `send` (Go
+            // `timersDataSent`). With the superseded initiation's retransmit cancelled above, it
+            // is what starts a fresh handshake if nothing comes back.
+            if self.send_staged(endpoint, now, out) {
+                self.arm_new_handshake(&mut endpoint.scheduler);
+            }
         }
 
         // Receive-triggered rekey (Go `keepKeyFreshReceiving`): a packet authenticated on this
