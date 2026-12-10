@@ -3270,11 +3270,17 @@ mod tests {
 
         let before = db_of([
             node_with_keys(old, rotator, "n1"),
-            node_with_keys(steady_disco, steady, "n2"),
+            Node {
+                id: 2,
+                ..node_with_keys(steady_disco, steady, "n2")
+            },
         ]);
         let after = db_of([
             node_with_keys(new, rotator, "n1"),
-            node_with_keys(steady_disco, steady, "n2"),
+            Node {
+                id: 2,
+                ..node_with_keys(steady_disco, steady, "n2")
+            },
         ]);
 
         assert_eq!(
