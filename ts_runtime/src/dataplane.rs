@@ -1,4 +1,8 @@
-use std::{collections::HashMap, net::IpAddr, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    net::IpAddr,
+    sync::Arc,
+};
 
 use kameo::{
     actor::ActorRef,
@@ -366,6 +370,9 @@ pub struct DataplaneActor {
     /// Persistent-keepalive interval applied to every upserted peer (or `None` to disable). Snapshot
     /// of [`Env::persistent_keepalive_interval`] taken at actor start. See the peer-upsert handler.
     persistent_keepalive_interval: Option<std::time::Duration>,
+    /// Live peers left without a tunnel peer because another live peer holds the same node key;
+    /// each claims its key once it is the only holder. See [`apply_peer_state`].
+    withheld: HashSet<PeerId>,
     /// Working copy of the netmap state the dataplane needs to send a TSMP disco-key advertisement
     /// when a WireGuard session comes up (Go capability version 144). Two independent sources feed
     /// it — the self node (our own tailnet addresses) and the peer set (each peer's destination
@@ -507,6 +514,7 @@ impl kameo::Actor for DataplaneActor {
             task,
             disco_key_task,
             persistent_keepalive_interval,
+            withheld: HashSet::new(),
             datapath_activity,
             peer_activity,
             // Our disco key is generated once per run and never rotates (unlike the node key), so
@@ -665,31 +673,120 @@ impl Message<Arc<PeerState>> for DataplaneActor {
 
     async fn handle(&mut self, msg: Arc<PeerState>, _ctx: &mut Context<Self, Self::Reply>) {
         self.disco_advertisement.peers = advertisement_targets(&msg.peers);
+        let contested = contested_rows(&msg.peers);
 
         {
             let mut dp = self.dataplane.inner().await;
             dp.disco_advertisement = Some(Arc::new(self.disco_advertisement.clone()));
-            let wg = &mut dp.wireguard;
-
-            for &upsert in &msg.upserts {
-                let Some((_, node)) = msg.peers.get(&upsert) else {
-                    tracing::error!(
-                        ?upsert,
-                        "dataplane: upsert id missing from peer snapshot; skipping"
-                    );
-                    continue;
-                };
-
-                apply_tunnel_peer(wg, upsert, node, self.persistent_keepalive_interval);
-            }
-
-            for delete in &msg.deletions {
-                wg.remove_peer(ts_tunnel::PeerId(delete.0));
-            }
+            apply_peer_state(
+                &mut dp.wireguard,
+                &msg,
+                contested,
+                self.persistent_keepalive_interval,
+                &mut self.withheld,
+            );
         }
 
         tracing::trace!("applied new peer state");
     }
+}
+
+/// Apply one peer snapshot to the tunnel, withdrawing every key claim the snapshot no longer
+/// grants before the claim is made again, so the tunnel's `nodekey collision` assertion cannot
+/// fire.
+///
+/// A key can move between rows in one snapshot: a device that re-registered as a new node keeps
+/// its node key, and a fresh full map then deletes the old row and adds the new one. Deleted rows
+/// leave first; then each row that claims a key takes it from whichever tunnel peer still holds
+/// it, which is always a row the snapshot no longer gives that key (deleted, rotated away, or
+/// gone). Expired rows claim nothing.
+///
+/// A key that several live rows of the snapshot hold goes to the row with the highest control
+/// node ID, as in Go (see [`contested_rows`]). The other rows get no tunnel peer. They are kept in
+/// `withheld`, and each claims its key on a later snapshot once it wins it, even if that snapshot
+/// does not upsert it.
+///
+/// `contested` is [`contested_rows`] of `msg.peers`, computed by the caller before it takes the
+/// dataplane lock.
+pub(crate) fn apply_peer_state(
+    wg: &mut ts_tunnel::Endpoint,
+    msg: &PeerState,
+    contested: HashSet<PeerId>,
+    persistent_keepalive_interval: Option<std::time::Duration>,
+    withheld: &mut HashSet<PeerId>,
+) {
+    for &id in msg.deletions.iter().chain(&contested) {
+        wg.remove_peer(ts_tunnel::PeerId(id.0));
+    }
+
+    let claimants = msg.upserts.iter().chain(withheld.iter()).copied();
+    for id in claimants.collect::<HashSet<PeerId>>() {
+        if msg.deletions.contains(&id) || contested.contains(&id) {
+            continue;
+        }
+        let Some((_, node)) = msg.peers.get(&id) else {
+            if msg.upserts.contains(&id) {
+                tracing::error!(
+                    upsert = ?id,
+                    "dataplane: upsert id missing from peer snapshot; skipping"
+                );
+            }
+            continue;
+        };
+
+        let tunnel_id = ts_tunnel::PeerId(id.0);
+        if !node.expired
+            && let Some(holder) = wg.peer_id(node.node_key)
+            && holder != tunnel_id
+        {
+            wg.remove_peer(holder);
+        }
+        apply_tunnel_peer(wg, id, node, persistent_keepalive_interval);
+    }
+
+    // Log a conflict when it starts or changes, not again on every snapshot while it lasts.
+    if !contested.is_empty() && contested != *withheld {
+        tracing::error!(
+            peers = ?contested,
+            "dataplane: live peers share a node key; only the highest node ID gets a tunnel peer"
+        );
+    }
+    *withheld = contested;
+}
+
+/// The live rows of `peers` that lose their node key to another live row: for each key that more
+/// than one live row holds, every row but the one with the highest control node ID.
+///
+/// This is how Go builds its WireGuard config. `nm.Peers` is sorted by node ID
+/// (`types/netmap/netmap.go:39`), `nodeByKey` is filled in that order, so the highest ID is
+/// written last (`ipn/ipnlocal/node_backend.go:785-786`), and the WireGuard peer for the key
+/// carries that node's addresses (`node_backend.go:278-297`).
+pub(crate) fn contested_rows(peers: &crate::peer_tracker::PeerDb) -> HashSet<PeerId> {
+    let mut winners =
+        HashMap::<ts_keys::NodePublicKey, (ts_control::NodeId, PeerId)>::with_capacity(
+            peers.peers().len(),
+        );
+    let mut contested = HashSet::new();
+    for (&id, node) in peers.peers() {
+        if node.expired {
+            continue;
+        }
+        let candidate = (node.id, id);
+        match winners.entry(node.node_key) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(candidate);
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                let loser = if candidate > *slot.get() {
+                    std::mem::replace(slot.get_mut(), candidate).1
+                } else {
+                    id
+                };
+                contested.insert(loser);
+            }
+        }
+    }
+    contested
 }
 
 /// Keep expired peers in the control snapshot for status, but remove all tunnel authority.
@@ -726,6 +823,7 @@ mod tests {
     use ts_control::{Node, StableNodeId, TailnetAddress};
 
     use super::*;
+    use crate::peer_tracker::PeerDb;
 
     /// A node with the given tailnet addresses. `ipv4`/`ipv6` are prefix strings so a test can hand
     /// in the unspecified placeholders `TailnetAddress` synthesizes for a family the tailnet does
@@ -854,6 +952,270 @@ mod tests {
         apply_tunnel_peer(&mut wg, id, &peer, None);
         assert_eq!(wg.peer_key(tunnel_id), Some(peer.node_key));
         assert!(wg.next_event().is_none());
+    }
+
+    /// A live row under control ID `control_id` that holds the node key `[key; 32]`.
+    fn keyed(stable: &str, control_id: u8, key: u8) -> Node {
+        let mut n = node(
+            stable,
+            &format!("192.0.2.{control_id}/32"),
+            &format!("2001:db8::{control_id}/128"),
+            false,
+        );
+        n.id = control_id.into();
+        n.node_key = [key; 32].into();
+        n
+    }
+
+    /// One snapshot of `db`, upserting `upserts` and deleting `deletions`. Each call builds fresh
+    /// sets, so each iterates in its own order.
+    fn snapshot(db: &PeerDb, upserts: &[PeerId], deletions: &[PeerId]) -> PeerState {
+        PeerState {
+            upserts: upserts.iter().copied().collect(),
+            deletions: deletions.iter().copied().collect(),
+            peers: Arc::new(db.clone()),
+            silent_disco: false,
+        }
+    }
+
+    /// Apply `state` as the actor does.
+    fn apply(wg: &mut ts_tunnel::Endpoint, state: &PeerState, withheld: &mut HashSet<PeerId>) {
+        apply_peer_state(wg, state, contested_rows(&state.peers), None, withheld);
+    }
+
+    fn tunnel_key(wg: &ts_tunnel::Endpoint, id: PeerId) -> Option<ts_keys::NodePublicKey> {
+        wg.peer_key(ts_tunnel::PeerId(id.0))
+    }
+
+    fn key(byte: u8) -> ts_keys::NodePublicKey {
+        [byte; 32].into()
+    }
+
+    /// Each multi-row case runs this many times, each on fresh sets in their own iteration order,
+    /// so a result that depends on the order the snapshot's ids are visited shows up.
+    const ORDERS: usize = 16;
+
+    /// A node key leaves one row and lands on another in one snapshot: the device re-registered as
+    /// a new node while this node was not watching, so a fresh full map has only the new row. The
+    /// old row's key is withdrawn before the new row claims it.
+    #[test]
+    fn a_key_released_by_a_removed_row_is_claimed_in_the_same_snapshot() {
+        let mut db = PeerDb::default();
+        let old = db.upsert(&keyed("old", 1, 7));
+        let mut wg = ts_tunnel::Endpoint::new(ts_tunnel::NodeKeyPair::new());
+        apply(&mut wg, &snapshot(&db, &[old], &[]), &mut HashSet::new());
+        assert_eq!(tunnel_key(&wg, old), Some(key(7)));
+
+        db.remove(&StableNodeId("old".into()));
+        let new = db.upsert(&keyed("new", 2, 7));
+        apply(&mut wg, &snapshot(&db, &[new], &[old]), &mut HashSet::new());
+        assert_eq!(tunnel_key(&wg, old), None);
+        assert_eq!(tunnel_key(&wg, new), Some(key(7)));
+    }
+
+    /// One row moves to a new key while another takes its old one, and two rows swap keys: every
+    /// row ends on its new key, whatever order the snapshot is visited in.
+    #[test]
+    fn key_handoffs_and_swaps_install_every_row_on_its_new_key() {
+        for _ in 0..ORDERS {
+            // a holds 1; then a moves to 2 and b takes 1.
+            let mut db = PeerDb::default();
+            let a = db.upsert(&keyed("a", 1, 1));
+            let mut wg = ts_tunnel::Endpoint::new(ts_tunnel::NodeKeyPair::new());
+            apply(&mut wg, &snapshot(&db, &[a], &[]), &mut HashSet::new());
+            assert_eq!(db.upsert(&keyed("a", 1, 2)), a);
+            let b = db.upsert(&keyed("b", 2, 1));
+            apply(&mut wg, &snapshot(&db, &[a, b], &[]), &mut HashSet::new());
+            assert_eq!(
+                (tunnel_key(&wg, a), tunnel_key(&wg, b)),
+                (Some(key(2)), Some(key(1)))
+            );
+
+            // a and b swap.
+            assert_eq!(db.upsert(&keyed("a", 1, 1)), a);
+            assert_eq!(db.upsert(&keyed("b", 2, 2)), b);
+            apply(&mut wg, &snapshot(&db, &[a, b], &[]), &mut HashSet::new());
+            assert_eq!(
+                (tunnel_key(&wg, a), tunnel_key(&wg, b)),
+                (Some(key(1)), Some(key(2)))
+            );
+        }
+    }
+
+    /// Two live rows share a node key. As in Go's WireGuard config, the row with the higher control
+    /// node ID holds the key while both are live, whichever row arrived first. Once the winner
+    /// leaves, the other row claims the key without being upserted again.
+    #[test]
+    fn a_key_two_live_rows_share_goes_to_the_higher_node_id() {
+        for newcomer_id in [1, 3] {
+            for winner_leaves_by_expiry in [false, true] {
+                for _ in 0..ORDERS {
+                    let mut withheld = HashSet::new();
+                    let mut db = PeerDb::default();
+                    let a = db.upsert(&keyed("a", 2, 7));
+                    let mut wg = ts_tunnel::Endpoint::new(ts_tunnel::NodeKeyPair::new());
+                    apply(&mut wg, &snapshot(&db, &[a], &[]), &mut withheld);
+                    assert_eq!(tunnel_key(&wg, a), Some(key(7)));
+
+                    let b = db.upsert(&keyed("b", newcomer_id, 7));
+                    let (winner, winner_stable, winner_id, loser) = if newcomer_id > 2 {
+                        (b, "b", newcomer_id, a)
+                    } else {
+                        (a, "a", 2, b)
+                    };
+                    apply(&mut wg, &snapshot(&db, &[b], &[]), &mut withheld);
+                    assert_eq!(
+                        (tunnel_key(&wg, winner), tunnel_key(&wg, loser)),
+                        (Some(key(7)), None)
+                    );
+                    // A snapshot that touches neither row keeps the winner on the key.
+                    apply(&mut wg, &snapshot(&db, &[], &[]), &mut withheld);
+                    assert_eq!(
+                        (tunnel_key(&wg, winner), tunnel_key(&wg, loser)),
+                        (Some(key(7)), None)
+                    );
+                    assert_eq!(withheld, HashSet::from([loser]));
+
+                    if winner_leaves_by_expiry {
+                        let mut expired = keyed(winner_stable, winner_id, 7);
+                        expired.expired = true;
+                        db.upsert(&expired);
+                        apply(&mut wg, &snapshot(&db, &[winner], &[]), &mut withheld);
+                    } else {
+                        db.remove(&StableNodeId(winner_stable.into()));
+                        apply(&mut wg, &snapshot(&db, &[], &[winner]), &mut withheld);
+                    }
+                    assert_eq!(
+                        (tunnel_key(&wg, winner), tunnel_key(&wg, loser)),
+                        (None, Some(key(7)))
+                    );
+                    assert!(withheld.is_empty());
+                }
+            }
+        }
+    }
+
+    /// An expired row keeps control's key in the snapshot (control flagged it) but claims nothing,
+    /// so a live row with the same key claims it, whether or not the expired row held it before
+    /// and in either visiting order.
+    #[test]
+    fn an_expired_row_never_blocks_a_live_row_on_the_same_key() {
+        for incumbent_installed in [false, true] {
+            for _ in 0..ORDERS {
+                let mut db = PeerDb::default();
+                let mut wg = ts_tunnel::Endpoint::new(ts_tunnel::NodeKeyPair::new());
+                let a = db.upsert(&keyed("a", 1, 7));
+                if incumbent_installed {
+                    apply(&mut wg, &snapshot(&db, &[a], &[]), &mut HashSet::new());
+                }
+                let mut expired = keyed("a", 1, 7);
+                expired.expired = true;
+                db.upsert(&expired);
+                let c = db.upsert(&keyed("c", 3, 7));
+                apply(&mut wg, &snapshot(&db, &[a, c], &[]), &mut HashSet::new());
+                assert_eq!(
+                    (tunnel_key(&wg, a), tunnel_key(&wg, c)),
+                    (None, Some(key(7)))
+                );
+            }
+        }
+    }
+
+    /// The snapshot decides who holds a key: a tunnel peer the snapshot no longer has, even one it
+    /// did not list as deleted, gives its key up to the row that claims it.
+    #[test]
+    fn a_claimed_key_is_taken_from_a_tunnel_peer_the_snapshot_dropped() {
+        let mut db = PeerDb::default();
+        let old = db.upsert(&keyed("old", 1, 7));
+        let mut wg = ts_tunnel::Endpoint::new(ts_tunnel::NodeKeyPair::new());
+        apply(&mut wg, &snapshot(&db, &[old], &[]), &mut HashSet::new());
+
+        db.remove(&StableNodeId("old".into()));
+        let new = db.upsert(&keyed("new", 2, 7));
+        apply(&mut wg, &snapshot(&db, &[new], &[]), &mut HashSet::new());
+        assert_eq!(
+            (tunnel_key(&wg, old), tunnel_key(&wg, new)),
+            (None, Some(key(7)))
+        );
+    }
+
+    /// A row a snapshot both upserts and deletes leaves the tunnel, as before this ordering.
+    #[test]
+    fn a_row_both_upserted_and_deleted_is_removed() {
+        let mut db = PeerDb::default();
+        let a = db.upsert(&keyed("a", 1, 7));
+        let mut wg = ts_tunnel::Endpoint::new(ts_tunnel::NodeKeyPair::new());
+        apply(&mut wg, &snapshot(&db, &[a], &[]), &mut HashSet::new());
+        apply(&mut wg, &snapshot(&db, &[a], &[a]), &mut HashSet::new());
+        assert_eq!(tunnel_key(&wg, a), None);
+    }
+
+    /// A row that moves onto a key a higher node ID holds gets no tunnel peer, and gives up the
+    /// tunnel peer on its old key too: the snapshot grants that key to no row.
+    #[test]
+    fn a_row_that_loses_a_shared_key_leaves_its_old_key() {
+        let mut withheld = HashSet::new();
+        let mut db = PeerDb::default();
+        let a = db.upsert(&keyed("a", 1, 8));
+        let b = db.upsert(&keyed("b", 2, 7));
+        let mut wg = ts_tunnel::Endpoint::new(ts_tunnel::NodeKeyPair::new());
+        apply(&mut wg, &snapshot(&db, &[a, b], &[]), &mut withheld);
+        assert_eq!(
+            (tunnel_key(&wg, a), tunnel_key(&wg, b)),
+            (Some(key(8)), Some(key(7)))
+        );
+
+        assert_eq!(db.upsert(&keyed("a", 1, 7)), a);
+        apply(&mut wg, &snapshot(&db, &[a], &[]), &mut withheld);
+        assert_eq!(
+            (tunnel_key(&wg, a), tunnel_key(&wg, b)),
+            (None, Some(key(7)))
+        );
+        assert_eq!(wg.peer_id(key(8)), None);
+        assert_eq!(withheld, HashSet::from([a]));
+    }
+
+    /// Counts the error events sent to it while it is the thread's default subscriber.
+    #[derive(Clone, Default)]
+    struct ErrorCount(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl tracing::Subscriber for ErrorCount {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() == tracing::Level::ERROR
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, _: &tracing::Event<'_>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// A shared key is logged once when the conflict starts, not again on each snapshot while it
+    /// lasts.
+    #[test]
+    fn a_shared_key_is_logged_once_while_it_lasts() {
+        let errors = ErrorCount::default();
+        // With one live dispatcher, tracing caches a callsite's interest from the registering
+        // thread's subscriber alone, so a parallel test that reaches the log first would disable
+        // it here. A second live dispatcher makes tracing ask every live one.
+        let _second = tracing::Dispatch::new(ErrorCount::default());
+        tracing::subscriber::with_default(errors.clone(), || {
+            let mut withheld = HashSet::new();
+            let mut db = PeerDb::default();
+            let a = db.upsert(&keyed("a", 1, 7));
+            let mut wg = ts_tunnel::Endpoint::new(ts_tunnel::NodeKeyPair::new());
+            apply(&mut wg, &snapshot(&db, &[a], &[]), &mut withheld);
+            let b = db.upsert(&keyed("b", 2, 7));
+            apply(&mut wg, &snapshot(&db, &[b], &[]), &mut withheld);
+            apply(&mut wg, &snapshot(&db, &[], &[]), &mut withheld);
+            apply(&mut wg, &snapshot(&db, &[a, b], &[]), &mut withheld);
+        });
+        assert_eq!(errors.0.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 
     /// This node's advertisement source addresses (Go `self.Addresses()` as
