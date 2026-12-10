@@ -139,6 +139,13 @@ jobs:
         run: cargo clippy $COMMON_FLAGS --no-deps --lib -- -D warnings
       - name: Lint other targets (cargo clippy)
         run: cargo clippy $COMMON_FLAGS --no-deps --bins --tests --benches --examples -- -D warnings -A missing_docs
+      # Build the rustdoc. The workspace denies broken and private intra-doc links, but the only
+      # other `cargo doc` step is in `build_test`, which never runs on this fork, so broken links
+      # piled up and docs.rs failed for four crates. `bin/check-docs` holds the commands: the
+      # workspace with default and all features, the musl feature set, and each crate on its own,
+      # the way docs.rs builds it.
+      - name: Docs (bin/check-docs)
+        run: bin/check-docs
       - name: Build (cargo build)
         run: cargo build $COMMON_FLAGS --all-targets
       - name: Test (cargo test)

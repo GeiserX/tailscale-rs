@@ -35,7 +35,7 @@ cargo +"${RUST_TOOLCHAIN}" fmt --all -- --check
 cargo run -p checks
 cargo clippy      $SCOPE --lib                               --no-deps --all-features -- -D warnings
 cargo clippy      $SCOPE --bins --tests --benches --examples --no-deps --all-features -- -D warnings -A missing_docs
-cargo doc         $SCOPE                                     --no-deps --all-features
+"$(dirname "$0")/check-docs"
 cargo deny        $SCOPE                                               --all-features check all
 cargo machete     $SCOPE_NO_WS  --with-metadata
 cargo vet         $SCOPE_NO_WS --locked
