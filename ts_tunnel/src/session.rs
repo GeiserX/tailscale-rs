@@ -300,6 +300,11 @@ impl TransmitSession {
     /// The age is kept as an offset, not by moving `created` back: on Windows an [`Instant`]
     /// cannot be earlier than the host's boot, so `created - by` fails on a host that has been
     /// up for less than `by`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the total offset overflows a [`Duration`]. A later age check panics if `now`
+    /// plus the offset overflows an [`Instant`]. Tests age a session by minutes, far inside both.
     #[cfg(test)]
     pub(crate) fn backdate(&mut self, by: Duration) {
         self.backdated += by;
@@ -432,6 +437,11 @@ impl ReceiveSession {
     /// The age is kept as an offset, not by moving `created` back: on Windows an [`Instant`]
     /// cannot be earlier than the host's boot, so `created - by` fails on a host that has been
     /// up for less than `by`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the total offset overflows a [`Duration`]. A later age check panics if `now`
+    /// plus the offset overflows an [`Instant`]. Tests age a session by minutes, far inside both.
     #[cfg(test)]
     pub(crate) fn backdate(&mut self, by: Duration) {
         self.backdated += by;
