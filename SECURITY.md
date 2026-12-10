@@ -74,13 +74,11 @@ neither is admitted into the peer database. With no lock synced, every peer is a
 Go's `b.tka == nil` early return / pre-TKA behavior). A verified chain is the profile's own store. With
 a configured profile directory (`netmap_cache_dir`), a stored chain that verifies is re-opened and
 enforced at start-up, before any cached or live netmap. Without one, the chain lives in memory only,
-and a new runtime enforces nothing until a sync verifies a chain again. A configured directory that
+and a new runtime holds no chain until a sync verifies one again. A configured directory that
 the runtime cannot create, vet as private to this user (not a link, no group or other permission
 bits) or lock is treated the same way: the runtime starts with a warning, an empty in-memory chain
-and no netmap cache, and does not read the chain stored there. Live peers are then admitted without
-a signature check until the first netmap's sync verifies a chain, as with no lock synced. So a
-configured directory alone does not guarantee enforcement from start-up; the directory must also be
-usable. The chain changes only when a
+and no netmap cache, and does not read the chain stored there. In each of these cases, a live map
+that reports the lock on waits for its sync (see below). The chain changes only when a
 sync verifies a newer chain and the store commits it. An absent genesis or a failed sync leaves it in
 force. Control reporting the lock off clears it only for a disablement the chain verifies: the runtime
 fetches control's disablement secret and checks it against the chain's disablement values (Go
@@ -88,15 +86,33 @@ fetches control's disablement secret and checks it against the chain's disableme
 not verify leaves the chain in force, and the check is asked again at most once a minute.
 
 A stored chain that does not read or verify at start-up is not enforced, and it is not removed.
-Cached peers are withheld until a sync verifies a chain, but live peers are admitted without a
-signature check until then, as with no lock synced. With the lock on, the first netmap starts that
-sync.
+Cached peers are withheld until a sync verifies a chain. A live map that reports the lock on waits
+for that sync (see below).
+
+**A map that turns the lock on waits for its sync.** Go runs `tkaSyncIfNeeded` before
+`tkaFilterNetmapLocked` on the same netmap (`ipn/ipnlocal/local.go:2107`, `:2131`), so the map that
+turns the lock on is filtered by the chain its sync bootstraps. Here the sync runs off the map
+stream, so the stream keeps reading frames and keep-alives while it runs. Instead, while control
+reports the lock on and no chain is in force, the control runner holds the maps it would hand to the
+peer tracker until that sync ends. A chain the sync commits is in force before the held maps are installed, so no peer
+it does not sign is installed. This covers a start with no stored chain, an unusable profile
+directory, a stored chain that does not verify, and a restart in the middle of a lock change: a
+verified disablement removed chain H from disk while control already reported a new lock H2, and
+the process restarted before H2 committed.
+
+If that sync fails, or control's lock endpoints do not answer, the held maps are installed with no
+check, as Go's failed bootstrap leaves `b.tka` nil and `tkaFilterNetmapLocked` admits every peer
+(`ipn/ipnlocal/tailnet-lock.go:189-197`). The next map starts the sync again and waits for it. With
+no chain held, control is trusted to turn the lock on, so keeping the peers out after a failed sync
+would cost connectivity and stop no attack: a control plane that wants a peer admitted can report the
+lock off instead. Each round trip of the sync times out after 30 seconds, so a map waits for one
+sync at most. Until the first netmap is installed, the peer lookups that wait for it wait for that
+sync too. A logout drops the maps held for its session.
 
 Installing a freshly-synced authority also **re-filters the peers already in the peer database**,
-not just the ones a later netmap brings. Go filters the very netmap it synced from
-(`SetControlClientStatus` runs `tkaSyncIfNeeded` and then `tkaFilterNetmapLocked` on the same
-netmap); here the sync is asynchronous, so that netmap is admitted before the authority exists and
-the second pass is what stops the initial peer set from escaping the lock.
+not just the ones a later netmap brings. With a chain already in force, a map whose lock head is
+newer is filtered by that chain while the newer chain syncs; Go holds that map until its sync ends.
+The second pass then applies the newer chain to the peers installed meanwhile.
 
 The authority only ever reaches the enforcement path **after** `VerifiedAumChain::verify` — a
 cryptographically verified AUM chain. Enforcement never engages on an unverified chain; the verified
