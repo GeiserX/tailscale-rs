@@ -107,8 +107,9 @@ waits for it. This matches Go: `b.tka` stays nil and
 bootstrap verifies and a later step of the same sync fails (the offer round trip, or AUMs that do
 not verify), the genesis chain is committed and filters the held maps. Go does the same: it sets
 `b.tka` to the genesis chain (`tailnet-lock.go:578`) before `tkaSyncLocked` runs (`:423-426`), logs
-that step's error and filters the map with the genesis chain. Control's head then differs from the
-genesis, so the next map starts the sync again and is filtered by the genesis chain meanwhile. With
+that step's error and filters the map with the genesis chain. A later map whose head differs from
+the genesis starts the sync again and is filtered by the genesis chain meanwhile; one at the genesis
+head starts none, as Go syncs only when the heads differ (`:423`). With
 no chain held, control is trusted to turn the lock on, so keeping the peers out after a failed sync
 would cost connectivity and stop no attack: a control plane that wants a peer admitted can report the
 lock off instead. Each round trip of the sync times out after 30 seconds, so a map waits for one

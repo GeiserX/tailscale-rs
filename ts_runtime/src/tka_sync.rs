@@ -340,7 +340,7 @@ pub(crate) async fn sync_tka(
 /// not verify), the error is logged and `b.tka` keeps the genesis chain, which then filters the
 /// same netmap (`ipn/ipnlocal/local.go:2107-2131`). So here a first run whose bootstrap verifies
 /// returns the genesis chain when the rest of the sync fails: the store commits it and it is
-/// enforced. Its head differs from control's, so the next map starts the sync again, as in Go.
+/// enforced. A later map whose head differs from it starts the sync again, as in Go (`:423`).
 pub(crate) async fn sync_tka_with(
     control: &impl TkaControl,
     node_key: ts_keys::NodePublicKey,
