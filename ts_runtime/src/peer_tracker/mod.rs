@@ -8789,7 +8789,8 @@ mod peer_identity_tests {
     }
 
     /// The reinstall a patch triggers under `disable-delta-updates` runs the expiry pass over every
-    /// stored peer again, as Go's full arm re-runs `flagExpiredPeers` (`map.go:1003-1028`).
+    /// stored peer again, as Go re-runs `flagExpiredPeers` over each new netmap
+    /// (`ipn/ipnlocal/local.go:1967`).
     #[tokio::test]
     async fn the_reinstall_after_patches_runs_the_expiry_pass_again() {
         let mut net = Harness::new();
