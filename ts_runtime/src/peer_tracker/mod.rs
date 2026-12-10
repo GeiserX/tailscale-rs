@@ -2028,6 +2028,9 @@ impl PeerTracker {
         }
 
         self.prune_endpoint_disco();
+        // A later row under the same control ID may have retired a row installed earlier in this
+        // update; publish that one only as a deletion, as the patch path does.
+        upserts.retain(|id| !deletions.contains(id));
 
         (upserts, deletions)
     }
@@ -8754,6 +8757,32 @@ mod peer_identity_tests {
             !net.tracker.learn_disco_key(id, tsmp),
             "the TSMP key is still held"
         );
+    }
+
+    /// A Full or a Delta that lists one control ID twice with two node keys installs the first
+    /// row, then retires it for the second. The retired `PeerId` is published only as a deletion,
+    /// as on the patch path.
+    #[tokio::test]
+    async fn a_control_id_listed_twice_publishes_the_retired_row_only_as_a_deletion() {
+        let mut net = Harness::new();
+        let (upserts, deletions) = net.full(vec![row(1, "a", 7, 1, 1), row(1, "a", 8, 1, 1)]);
+        assert!(
+            upserts.is_disjoint(&deletions),
+            "full: upserts {upserts:?}, deletions {deletions:?}"
+        );
+        assert_eq!(upserts, [net.id(1)].into());
+
+        let before = net.id(1);
+        let (upserts, deletions) = net.install(ts_control::PeerUpdate::Delta {
+            upsert: vec![row(1, "a", 9, 1, 1), row(1, "a", 10, 1, 1)],
+            remove: vec![],
+        });
+        assert!(
+            upserts.is_disjoint(&deletions),
+            "delta: upserts {upserts:?}, deletions {deletions:?}"
+        );
+        assert_eq!(upserts, [net.id(1)].into());
+        assert!(deletions.contains(&before));
     }
 
     /// The reinstall a patch triggers under `disable-delta-updates` runs the expiry pass over every
