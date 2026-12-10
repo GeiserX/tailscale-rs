@@ -259,7 +259,7 @@ not applicable to an embedded userspace node (138 and 146 among them: each is an
 rate-limit handling on register, the map poll and map updates), and 137 with it, whose register-path
 caveat was 147's widening. The declaration stays 125; §B still holds it below 126.
 
-**Above the pin (148–152): transcription, three rows ported (148, 149 and 151), plus one prerequisite.** `ts_capabilityversion` now
+**Above the pin (148–152): transcription, three rows ported (148, 149 and 151), plus two prerequisites.** `ts_capabilityversion` now
 carries the constants `V134` through `V152`, transcribed from upstream `tailcfg/tailcfg.go` at
 `v1.106.0` (where `CurrentCapabilityVersion = 152`). They document what each version means. None is
 declared, and row 152 is not assessed at this revision.
@@ -281,6 +281,21 @@ gates. With 152 declared it would also have passed the hybrid-handshake predicat
 and been sent initiations it cannot answer. A `PeersChangedPatch` entry keeps Go's rule that an
 absent or zero `Cap` means "no change", and applies every nonzero value (`control/controlclient/map.go`). The kill switch
 (`nodecap.DisableHybridHandshakes`) gets its constant with the code that reads it.
+
+A second prerequisite has landed: a retried hybrid handshake is also sent over DERP when the peer
+is routed over a direct path, as Go does (`wgengine/magicsock/magicsock.go:1545-1584`,
+`endpoint.go:635-652` at `v1.106.0`). Without it, a direct path whose PMTU drops the 1348-byte
+initiation while the small disco pings still pass would stay trusted, and a hybrid peer behind it
+would never complete a handshake. The route updater publishes each peer's DERP transport next to
+its route (`DataPlane::derp_routes`), and the inbound and timer paths copy each packet that carries
+the retry bit (wireguard-go `PacketIsRetry`) there. Go mirrors a whole batch; this copies only the
+marked packets, which is the same on the wire because Go always sends a handshake as a batch of
+one. Differences: the copy goes to the region this peer's DERP route uses, which for a peer with
+no home region in the netmap is the region multiderp saw it on, else our own home region; Go
+mirrors only to the netmap home region (`de.derpAddr`) and sends no copy without one. Not done:
+Go's send to an untrusted UDP address next to DERP (an untrusted peer goes over DERP only here),
+and a copy for a peer on a peer-relay path, which waits for relay routing. Nothing is copied while
+every peer is classic: only a hybrid retry carries the bit.
 
 *Superseded: row 133 has since been re-assessed (see the row). The paragraph below records the state
 before that.* Row 133 was re-derived against the tree at this revision — against a tree whose one behaviour change
