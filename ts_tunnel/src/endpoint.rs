@@ -1079,14 +1079,12 @@ impl Endpoint {
                 )
             });
 
+        // Transport packets go before the batch's initiations. wireguard-go looks up each
+        // transport packet's keypair as it reads the batch, and only queues the initiations for
+        // its handshake routine (`device/receive.go:121-215`). Answering an initiation retires
+        // `previous`, so a packet the peer sealed on `previous` just before it sent that
+        // initiation must find its keypair first, even when both arrive in one batch.
         let handshakes = packets.remove(&0).unwrap_or_default();
-        if !handshakes.is_empty() {
-            tracing::trace!(n = handshakes.len(), "processing handshakes");
-        }
-
-        for packet in handshakes {
-            self.process_one_handshake(from, packet, now, &mut ret);
-        }
 
         tracing::trace!(n = packets.len(), "processing packets");
 
@@ -1105,6 +1103,14 @@ impl Endpoint {
             };
 
             peer.recv(&mut self.state, session_id, packets, &mut ret);
+        }
+
+        if !handshakes.is_empty() {
+            tracing::trace!(n = handshakes.len(), "processing handshakes");
+        }
+
+        for packet in handshakes {
+            self.process_one_handshake(from, packet, now, &mut ret);
         }
 
         #[cfg(test)]

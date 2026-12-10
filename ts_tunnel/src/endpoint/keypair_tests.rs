@@ -367,6 +367,39 @@ fn a_new_responder_keypair_retires_previous() {
     seam::check(&a);
 }
 
+/// Row 3, in one receive batch. A packet the peer sealed on `previous` just before its new
+/// initiation is delivered even when both arrive together: wireguard-go looks up a transport
+/// packet's keypair as it reads the batch and handles initiations after
+/// (`device/receive.go:121-215`). A packet on `previous` in a later batch is still refused.
+#[test]
+fn a_packet_on_previous_in_the_initiations_batch_is_delivered() {
+    let (mut a, mut b) = established(b"warm-up");
+    let on_previous = send(&mut b, b"from the previous");
+    let late = send(&mut b, b"late on the previous");
+
+    // A rekeys: the warm-up keypair becomes previous on both sides.
+    seam::backdate_current(&mut a, Duration::from_secs(130));
+    let init_a = only(initiations(&send(&mut a, b"a rekeys")));
+    let response_a = peer_out(b.recv(vec![init_a]));
+    let confirm = peer_out(a.recv(response_a));
+    assert!(b.recv(confirm).sessions_established == [ID]);
+
+    // B rekeys. Its packet on previous and its initiation reach A in one batch.
+    seam::backdate_current(&mut b, Duration::from_secs(130));
+    let out_b = send(&mut b, b"b rekeys");
+    let init_b = only(initiations(&out_b));
+    let mut batch = on_previous;
+    batch.push(init_b);
+    let result = a.recv(batch);
+    assert_eq!(local(&result), [pad16(b"from the previous")]);
+    assert!(!peer_out(result).is_empty(), "answered");
+    assert_eq!(a.session_id_count(), 2, "current and the new next");
+    seam::check(&a);
+
+    assert!(local(&a.recv(late)).is_empty(), "previous retired");
+    seam::check(&a);
+}
+
 /// Rows 4 and 2. A keypair is boxed once: promoting `next` and moving it to `previous` move the
 /// box, not the keys, so they are wiped where they live. Safe Rust cannot read freed memory, so
 /// this pins the ownership property.
