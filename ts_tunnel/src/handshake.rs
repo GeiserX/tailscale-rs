@@ -13,7 +13,7 @@ use crate::{
     kem::{self, DecapKey, EncapKey},
     macs::{MACReceiver, MACSender, Mac},
     messages::*,
-    session::{ReceiveSession, TransmitSession},
+    session::{Keypair, ReceiveSession, TransmitSession},
     time::TAI64N,
 };
 
@@ -320,22 +320,27 @@ impl ReceivedHandshake {
         self.peer_kem.is_some()
     }
 
-    /// Finalize the handshake, producing a handshake response of the initiation's kind.
-    pub fn respond(
+    /// Finalize the handshake, producing a handshake response of the initiation's kind and the
+    /// keypair it derives, which receives on `session_id` (wireguard-go `CreateMessageResponse`
+    /// and the responder half of `BeginSymmetricSession`).
+    pub(crate) fn respond(
         self,
         session_id: SessionId,
         psk: &Psk,
         macs: &MACSender,
         now: Instant,
-    ) -> (SessionPair, PacketMut) {
+    ) -> (Box<Keypair>, PacketMut) {
         let peer_id = self.send_id;
         let kem = self.peer_kem.as_ref().map(EncapKey::encapsulate);
         let my_ephemeral = x25519_dalek::StaticSecret::random();
         let (session_keys, pkt) = self.respond_with(&my_ephemeral, kem, session_id, psk, macs);
 
-        let send = TransmitSession::new(session_keys.responder_to_initiator, peer_id, now);
-        let recv = ReceiveSession::new(session_keys.initiator_to_responder, session_id, now);
-        (SessionPair { send, recv }, pkt)
+        let keypair = Keypair::new(
+            TransmitSession::new(session_keys.responder_to_initiator, peer_id, now),
+            ReceiveSession::new(session_keys.initiator_to_responder, session_id, now),
+            false,
+        );
+        (keypair, pkt)
     }
 
     /// [`Self::respond`] with the responder's ephemeral key and, for a hybrid initiation, the
@@ -544,79 +549,67 @@ impl SentHandshake {
     }
 }
 
-pub struct SessionPair {
-    pub send: TransmitSession,
-    pub recv: ReceiveSession,
-}
-
-/// A handshake with a peer.
+/// A peer's handshake state: the initiation we are waiting on a response to, and the newest
+/// initiation we answered (wireguard-go `Handshake`, `device/noise-protocol.go:281-299`).
 ///
-/// Both roles are tracked simultaneously. WireGuard handshakes are symmetric: either peer may
-/// initiate, and a peer that has sent its own initiation must still respond to the other peer's
-/// initiation (real wireguard-go / Tailscale / kernel peers expect a response and will not
-/// converge otherwise). When both peers initiate at the same time (a "simultaneous initiation"
-/// race, common on an idle relay-only path where both ends rekey in lockstep), each peer ends up
-/// holding *both* an in-flight initiator state (awaiting the peer's response) and a responder
-/// state (awaiting a confirming transport packet). Both handshakes are driven to completion and
-/// the session converges on whichever pair's first transport packet arrives — the existing
-/// `SessionState` rotation absorbs the second completion as an ordinary rekey overlap. Retaining
-/// both roles (rather than a pubkey tie-break, which would be interop-unsafe) is the canonical fix
-/// used by boringtun, wireguard-go, and the Linux kernel.
+/// Derived keys are not kept here. A completed handshake hands its keypair to the peer's keypair
+/// slots (`Keypairs`), as wireguard-go's `BeginSymmetricSession` does.
+///
+/// Both roles are tracked at once. WireGuard handshakes are symmetric: a peer that has sent its own
+/// initiation must still answer the other peer's (real wireguard-go / Tailscale / kernel peers
+/// expect a response and do not converge otherwise). Unlike wireguard-go, whose single handshake
+/// state is overwritten when it consumes the peer's initiation, answering here leaves our own
+/// initiation in flight, so both handshakes of a simultaneous initiation can complete. If it is
+/// still in flight when the peer confirms the keypair we derived while answering, it is dropped
+/// then (`Peer::initiation_superseded`), where Go's handshake state and ours agree again.
 pub(crate) struct Handshake {
     /// Initiator role: we sent a [`HandshakeInitiation`] and are awaiting a [`HandshakeResponse`]
     /// (msg2). Holds the in-progress [`SentHandshake`] and our mac1 (needed to authenticate a
     /// cookie reply). Its `REKEY_TIMEOUT` retransmit timer is one of the peer's timers, not part
     /// of this slot.
     initiated: Option<(SentHandshake, Mac)>,
-    /// Responder role: we responded to the peer's [`HandshakeInitiation`] and are awaiting an
-    /// initial transport message to confirm the new session.
-    responded: Option<Box<SessionPair>>,
+    /// Responder role: the TAI64N timestamp of the newest initiation we answered (wireguard-go
+    /// `Handshake.lastTimestamp`). An initiation that is not strictly newer is a replay.
+    last_timestamp: Option<TAI64N>,
 }
 
 impl Handshake {
-    /// An idle handshake: neither an initiation in flight nor a tentative responder session.
+    /// No initiation in flight and none answered yet.
     pub(crate) const fn none() -> Handshake {
         Handshake {
             initiated: None,
-            responded: None,
+            last_timestamp: None,
         }
     }
 
-    /// Record a freshly-sent initiation as the initiator role, leaving the responder role
-    /// untouched.
+    /// Record a freshly sent initiation as the initiator role, leaving the responder role alone.
     ///
-    /// Setting (not replacing) the slot is load-bearing: a tentative responder session
-    /// (`responded`) may already exist (simultaneous initiation), and it owns an allocated receive
-    /// id — clobbering it here would both drop a convergeable session and leak that id. The
-    /// caller (`start_handshake`) guarantees no initiator is already in flight, so this never
-    /// overwrites a live initiation (which would orphan its allocated id).
+    /// The caller (`Peer::send_initiation`) guarantees no initiation is in flight, so this never
+    /// overwrites one (which would orphan its allocated id).
     pub(crate) fn set_initiated(&mut self, sent: SentHandshake, mac1: Mac) {
         debug_assert!(
             self.initiated.is_none(),
-            "start_handshake should only run with no initiation already in flight"
+            "an initiation is sent only with none in flight"
         );
         self.initiated = Some((sent, mac1));
     }
 
     /// Whether an *initiation* of ours is in flight (awaiting a response).
-    ///
-    /// Deliberately gates ONLY on the initiator role: callers use this to decide whether to start
-    /// a fresh handshake, and a tentative responder session (`responded`) does not represent an
-    /// outgoing handshake we're driving — it's the peer's, awaiting confirmation. Suppressing a
-    /// fresh initiation because we happen to be a tentative responder would stall rekey.
     pub(crate) fn is_active(&self) -> bool {
         self.initiated.is_some()
     }
 
-    /// The session id we allocated for the in-flight initiation, if any (i.e. the recv id of the
-    /// session that completing as initiator will produce).
+    /// Test seam: the session id we allocated for the in-flight initiation, if any: the receive
+    /// id of the keypair that completing it will produce.
+    #[cfg(test)]
     pub(crate) fn initiated_session_id(&self) -> Option<SessionId> {
         self.initiated.as_ref().map(|(handshake, ..)| handshake.id)
     }
 
-    /// The receive session id of the tentative responder session, if any.
-    pub(crate) fn responded_session_id(&self) -> Option<SessionId> {
-        self.responded.as_ref().map(|tentative| tentative.recv.id())
+    /// Drop the in-flight initiation, if any, wiping its secrets, and return its session id for
+    /// the caller to free.
+    pub(crate) fn abandon(&mut self) -> Option<SessionId> {
+        self.initiated.take().map(|(handshake, ..)| handshake.id)
     }
 
     /// Our mac1 from the in-flight initiation, needed to authenticate a cookie reply.
@@ -624,37 +617,37 @@ impl Handshake {
         self.initiated.as_ref().map(|(_, mac1)| mac1)
     }
 
-    /// Respond to a peer's handshake initiation, storing the tentative responder session to await
-    /// confirmation.
+    /// Whether an initiation carrying `timestamp` is a replay.
     ///
-    /// This NEVER touches the initiator role: a simultaneous initiation of ours stays in flight so
-    /// both handshakes can complete. Responding always happens, matching wireguard-go / the kernel
-    /// (a real peer expects a response to its msg1 regardless of our own pending initiation).
-    ///
-    /// If a previous tentative responder session was displaced, its receive session id is returned
-    /// so the caller can free it from the [`crate::endpoint`] id map.
-    pub(crate) fn respond(
-        &mut self,
-        session_id: SessionId,
-        handshake: ReceivedHandshake,
-        psk: &Psk,
-        cookie_sender: &MACSender,
-        now: Instant,
-    ) -> (PacketMut, Option<SessionId>) {
-        let (session, packet) = handshake.respond(session_id, psk, cookie_sender, now);
-        let displaced = self
-            .responded
-            .replace(Box::new(session))
-            .map(|old| old.recv.id());
-        (packet, displaced)
+    /// Mirrors wireguard-go `ConsumeMessageInitiation`, which accepts only
+    /// `timestamp.After(lastTimestamp)`: an initiation whose timestamp is equal to or below the
+    /// last accepted one is a replay, whatever its other bytes. A correct peer re-stamps every
+    /// retransmit (its TAI64N clock is strictly increasing), so its retransmits pass this check
+    /// (the caller's per-peer rate check is separate).
+    pub(crate) fn is_replay(&self, timestamp: TAI64N) -> bool {
+        self.last_timestamp.is_some_and(|last| timestamp <= last)
     }
 
-    /// Finish a handshake as the initiator, returning the newly established sessions.
+    /// Record the timestamp of an initiation we answer as the newest one (Go sets
+    /// `lastTimestamp` only once the initiation passed both the replay and the flood check).
+    pub(crate) fn record_timestamp(&mut self, timestamp: TAI64N) {
+        debug_assert!(!self.is_replay(timestamp), "a replay is never recorded");
+        self.last_timestamp = Some(timestamp);
+    }
+
+    /// Test seam: the newest initiation timestamp accepted, if any.
+    #[cfg(test)]
+    pub(crate) fn last_timestamp(&self) -> Option<TAI64N> {
+        self.last_timestamp
+    }
+
+    /// Finish a handshake as the initiator, returning the keypair it derives. Its receive id is
+    /// the initiation's.
     ///
-    /// Consumes ONLY the initiator role on success (the responder role, if any, is left intact so a
-    /// simultaneously-initiated handshake can still confirm). The handshake state is unchanged if
-    /// the handshake cannot complete, either because there's no initiation in flight or because the
-    /// handshake response isn't a valid completion of it.
+    /// Consumes the pending initiation on success; the replay floor is untouched. Changes
+    /// nothing if no initiation is in flight, the response is not addressed to its index
+    /// (wireguard-go `ConsumeMessageResponse` looks the handshake up by the receiver index and
+    /// checks `localIndex == msg.Receiver`), or the response is not a valid completion of it.
     ///
     /// `hybrid` is the peer's current mode. A response of the other kind is dropped even if it
     /// matches the initiation, so a mode change takes effect at the next handshake and there is
@@ -666,9 +659,12 @@ impl Handshake {
         cookies: &MACReceiver,
         hybrid: bool,
         now: Instant,
-    ) -> Option<SessionPair> {
+    ) -> Option<Box<Keypair>> {
         let (sent_handshake, ..) = self.initiated.as_ref()?;
 
+        if packet.receiver_id() != sent_handshake.id {
+            return None;
+        }
         if packet.is_hybrid() != hybrid {
             return None;
         }
@@ -678,63 +674,16 @@ impl Handshake {
 
         let session_keys = sent_handshake.consume_response(packet, psk)?;
 
-        let send =
-            TransmitSession::new(session_keys.initiator_to_responder, packet.sender_id(), now);
-        let recv = ReceiveSession::new(session_keys.responder_to_initiator, sent_handshake.id, now);
+        let keypair = Keypair::new(
+            TransmitSession::new(session_keys.initiator_to_responder, packet.sender_id(), now),
+            ReceiveSession::new(session_keys.responder_to_initiator, sent_handshake.id, now),
+            true,
+        );
 
-        // Crypto succeeded: consume the initiator role. The responder role (if any) is
-        // intentionally left untouched. The caller cancels the retransmit timer.
+        // Crypto succeeded: consume the initiator role. The caller cancels the retransmit timer.
         self.initiated = None;
 
-        Some(SessionPair { send, recv })
-    }
-
-    /// Confirm a handshake as responder, using the provided ciphertext packets.
-    ///
-    /// A tentative session becomes confirmed when it successfully decrypts its first packet.
-    ///
-    /// Consumes ONLY the responder role on success (the initiator role, if any, is left intact).
-    /// The handshake state is unchanged if the handshake cannot be confirmed, either because
-    /// there's no tentative responder session, its id doesn't match, the tentative session has
-    /// aged past `REJECT_AFTER_TIME`, or no packet decrypted.
-    ///
-    /// A not-yet-confirmed responder keypair is bounded by `REJECT_AFTER_TIME` on the receive
-    /// path, matching canonical WireGuard (wireguard-go `ReceivedWithKeypair`/`counter_validate`
-    /// and the kernel's `wg_noise_received_with_keypair`): a delayed-but-valid (or replayed)
-    /// transport packet must NOT promote a stale tentative session arbitrarily later. When the
-    /// tentative session is expired we leave the `responded` slot in place (rather than clearing
-    /// it): the slot is a single `Option`, so the orphan stays bounded and its receive id is
-    /// reclaimed on the existing paths (teardown / displacement by a fresh `respond` /
-    /// handshake-timeout) — clearing it here would instead orphan that id in the endpoint id map.
-    ///
-    /// Upon successful confirmation, returns the newly established sessions as well as the one
-    /// or more packets that decrypted successfully
-    pub(crate) fn confirm(
-        &mut self,
-        session_id: SessionId,
-        mut packets: Vec<PacketMut>,
-        now: Instant,
-    ) -> Option<(SessionPair, Vec<PacketMut>)> {
-        let tentative = self.responded.as_mut()?;
-
-        if tentative.recv.id() != session_id {
-            return None;
-        };
-
-        if tentative.recv.expired(now) {
-            // Stale tentative responder session: do not promote. Leave the slot intact so the id
-            // is reclaimed on teardown/displacement/timeout rather than leaked.
-            return None;
-        }
-
-        packets = tentative.recv.decrypt(packets);
-        if packets.is_empty() {
-            return None;
-        }
-
-        let tentative = self.responded.take().unwrap();
-
-        Some((*tentative, packets))
+        Some(keypair)
     }
 }
 
@@ -743,7 +692,6 @@ pub(crate) mod tests {
     use ts_keys::{NodeKeyPair, NodePrivateKey};
 
     use super::*;
-    use crate::session::REJECT_AFTER_TIME_RECV;
 
     #[test]
     fn derived_session_keys_wipe_both_directions() {
@@ -955,215 +903,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// Key-confirmation conformance (Dowling–Paterson, IACR 2018/080, Theorem 1, eCK-PFS-PSK).
-    ///
-    /// Their proof shows WireGuard's bare handshake provides NO key confirmation: after sending
-    /// its ResponderHello, the responder has not yet seen any evidence the initiator derived the
-    /// same keys. Deployed WireGuard (and wireguard-go) therefore treat the responder session as
-    /// PROVISIONAL until the first inbound transport message decrypts — only an AEAD-verifying
-    /// packet under the new keys confirms the peer.
-    ///
-    /// This test pins that property in `ts_tunnel`: after `respond()`, the handshake is
-    /// `Responded` (tentative) and `confirm()` returns `None` for a packet that fails to decrypt
-    /// (here, a bogus transport frame). The session is promoted to live (`Handshake::None` +
-    /// returned `SessionPair`) ONLY when `confirm()` is handed a packet that the tentative receive
-    /// session actually decrypts. If this ever regresses — e.g. the responder marking itself live
-    /// at `respond()` time — an unconfirmed/forged peer could be treated as authenticated.
-    #[test]
-    fn responder_stays_provisional_until_first_transport_packet() {
-        let (a_static, b_static) = (NodeKeyPair::new(), NodeKeyPair::new());
-        let psk: Psk = rand::random();
-
-        // A initiates.
-        let a_mac_send = MACSender::new(&b_static.public);
-        let a_session = SessionId::random();
-        let (a_handshake, init_pkt) = initiate_handshake(
-            a_static.private.clone(),
-            b_static.public,
-            a_session,
-            TAI64N::now(),
-            false,
-        );
-        let mut init_pkt = init_pkt;
-        let handshake_mac = a_mac_send.write_macs(init_pkt.as_mut());
-
-        let mut a_handshake = Handshake {
-            initiated: Some((a_handshake, handshake_mac)),
-            responded: None,
-        };
-
-        // B responds, entering the tentative responder state.
-        let init_ref = as_init(&init_pkt);
-        let b_mac_send = MACSender::new(&a_static.public);
-        let b_mac_recv = MACReceiver::new(&b_static.public);
-        let b_received = ReceivedHandshake::new(init_ref, &b_static, &b_mac_recv).unwrap();
-        let b_session = SessionId::random();
-        let mut b_handshake = Handshake::none();
-        let (response_pkt, displaced) =
-            b_handshake.respond(b_session, b_received, &psk, &b_mac_send, Instant::now());
-
-        // ASSERT: the responder is provisional, NOT live, and nothing was displaced.
-        assert!(displaced.is_none(), "first respond() displaces nothing");
-        assert!(
-            b_handshake.responded.is_some() && b_handshake.initiated.is_none(),
-            "responder must be tentative (responded set) after respond(), not live"
-        );
-        assert_eq!(b_handshake.responded_session_id(), Some(b_session));
-
-        // A finishes and gets live sessions (the initiator DOES confirm at finish() — it has the
-        // responder's authenticated empty payload). This is the initiator side; the responder is
-        // still waiting.
-        let a_mac_recv = MACReceiver::new(&a_static.public);
-        let response_ref = as_resp(&response_pkt);
-        let mut a_sessions = a_handshake
-            .finish(response_ref, &psk, &a_mac_recv, false, Instant::now())
-            .expect("initiator finishes");
-
-        // A bogus packet for B's session id must NOT confirm (fails AEAD): responder stays tentative.
-        let mut bogus = PacketMut::new(size_of::<TransportDataHeader>() + 5 + 16);
-        let bogus_hdr = TransportDataHeader {
-            receiver_id: b_session,
-            ..Default::default()
-        };
-        bogus_hdr.write_to_prefix(bogus.as_mut()).unwrap();
-        assert!(
-            b_handshake
-                .confirm(b_session, vec![bogus], Instant::now())
-                .is_none(),
-            "a packet that fails to decrypt must NOT confirm the responder session"
-        );
-        assert!(
-            b_handshake.responded.is_some(),
-            "responder must remain provisional after a non-decrypting packet"
-        );
-
-        // A real first transport packet from A under the new keys: NOW the responder confirms.
-        let mut first = vec![PacketMut::from("confirm-me".as_bytes())];
-        a_sessions.send.encrypt(first.iter_mut());
-        let (b_sessions, decrypted) = b_handshake
-            .confirm(b_session, first, Instant::now())
-            .expect("first AEAD-verifying transport packet confirms the responder");
-        assert_eq!(
-            decrypted,
-            pad16(b"confirm-me"),
-            "confirmed packet must decrypt to the (padded) plaintext"
-        );
-
-        // ASSERT: confirmation consumed the tentative state — the handshake is now idle/live.
-        assert!(
-            b_handshake.responded.is_none() && b_handshake.initiated.is_none(),
-            "confirm() must consume the tentative state once the session is live"
-        );
-
-        // And the now-live responder session round-trips in both directions.
-        let mut reply_pkt = vec![PacketMut::from("ack".as_bytes())];
-        b_sessions.send.encrypt(&mut reply_pkt);
-        assert_eq!(a_sessions.recv.decrypt(reply_pkt), pad16(b"ack"));
-    }
-
-    /// Build a tentative responder `Handshake` and the initiator's live [`SessionPair`] from one
-    /// real handshake, stamping the responder's receive session with `responder_now` as its
-    /// creation instant. Returns `(b_responder_handshake, b_session_id, a_sessions)` where
-    /// `a_sessions.send` produces transport packets the responder's recv session decrypts. Passing
-    /// a `responder_now` far in the past yields an already-expired tentative responder; passing the
-    /// real `now` yields a fresh one.
-    fn tentative_responder_with_recv_age(
-        a_static: &NodeKeyPair,
-        b_static: &NodeKeyPair,
-        psk: &Psk,
-        responder_now: Instant,
-    ) -> (Handshake, SessionId, SessionPair) {
-        let a_mac_send = MACSender::new(&b_static.public);
-        let a_session = SessionId::random();
-        let (a_handshake, init_pkt) = initiate_handshake(
-            a_static.private.clone(),
-            b_static.public,
-            a_session,
-            TAI64N::now(),
-            false,
-        );
-        let mut init_pkt = init_pkt;
-        let handshake_mac = a_mac_send.write_macs(init_pkt.as_mut());
-        let mut a_handshake = Handshake {
-            initiated: Some((a_handshake, handshake_mac)),
-            responded: None,
-        };
-
-        let init_ref = as_init(&init_pkt);
-        let b_mac_send = MACSender::new(&a_static.public);
-        let b_mac_recv = MACReceiver::new(&b_static.public);
-        let b_received = ReceivedHandshake::new(init_ref, b_static, &b_mac_recv).unwrap();
-        let b_session = SessionId::random();
-        let mut b_handshake = Handshake::none();
-        // `respond`'s `now` becomes the responder recv session's `created` — this is the knob that
-        // makes the tentative session fresh or expired.
-        let (response_pkt, _) =
-            b_handshake.respond(b_session, b_received, psk, &b_mac_send, responder_now);
-
-        let a_mac_recv = MACReceiver::new(&a_static.public);
-        let response_ref = as_resp(&response_pkt);
-        let a_sessions = a_handshake
-            .finish(response_ref, psk, &a_mac_recv, false, Instant::now())
-            .expect("initiator finishes");
-
-        (b_handshake, b_session, a_sessions)
-    }
-
-    /// FIX #2: a not-yet-confirmed responder session is bounded by `REJECT_AFTER_TIME` on the
-    /// receive path. `confirm()` must NOT promote a tentative `responded` session whose receive
-    /// session has aged past expiry, even when handed an otherwise AEAD-verifying transport packet
-    /// (a delayed/replayed-but-valid frame). This mirrors wireguard-go
-    /// `ReceivedWithKeypair`/`counter_validate` and the kernel's `wg_noise_received_with_keypair`,
-    /// which reject transport packets against a keypair older than `REJECT_AFTER_TIME`.
-    ///
-    /// Two real handshakes give two valid tentative responders that differ ONLY in recv age: the
-    /// fresh one confirms on a valid packet; the expired one rejects the same kind of valid packet
-    /// and leaves its `responded` slot intact (so the id is reclaimed later, never leaked).
-    #[test]
-    fn confirm_rejects_expired_tentative_responder() {
-        let (a_static, b_static) = (NodeKeyPair::new(), NodeKeyPair::new());
-        let psk: Psk = rand::random();
-        let now = Instant::now();
-        // Safely past the RECEIVE expiry bound (REJECT_AFTER_TIME_RECV = 240s — confirm() gates on
-        // the tentative recv session's expiry, which is the lenient receive bound, not the 180s
-        // transmit bound). Saturating fallback keeps this robust on platforms whose monotonic clock
-        // starts near zero.
-        let long_ago = now
-            .checked_sub(REJECT_AFTER_TIME_RECV + std::time::Duration::from_secs(60))
-            .unwrap_or(now);
-
-        // (1) FRESH tentative responder (recv.created == now): a valid first packet confirms it,
-        // and confirmation consumes the slot.
-        let (mut fresh, fresh_id, fresh_a) =
-            tentative_responder_with_recv_age(&a_static, &b_static, &psk, now);
-        let plaintext = vec![PacketMut::from("confirm-me".as_bytes())];
-        let mut first = plaintext.clone();
-        fresh_a.send.encrypt(first.iter_mut());
-        assert!(
-            fresh.confirm(fresh_id, first, now).is_some(),
-            "a fresh (non-expired) tentative responder must confirm on a valid packet"
-        );
-        assert!(
-            fresh.responded.is_none(),
-            "confirm() consumes the tentative slot on success"
-        );
-
-        // (2) EXPIRED tentative responder (recv.created == long_ago): the SAME kind of valid packet
-        // must NOT confirm, and the slot is left intact (no id leak).
-        let (mut expired, expired_id, expired_a) =
-            tentative_responder_with_recv_age(&a_static, &b_static, &psk, long_ago);
-        let mut late = vec![PacketMut::from("too-late".as_bytes())];
-        expired_a.send.encrypt(late.iter_mut());
-        assert!(
-            expired.confirm(expired_id, late, now).is_none(),
-            "an expired tentative responder must NOT confirm, even on a valid packet"
-        );
-        assert!(
-            expired.responded.is_some(),
-            "confirm() must leave the expired tentative slot intact (no id leak)"
-        );
-    }
-
     /// Parse a packet that must be a handshake initiation.
     pub(crate) fn as_init(pkt: &PacketMut) -> Initiation<'_> {
         match Message::try_from(pkt.as_ref()) {
@@ -1251,7 +990,7 @@ pub(crate) mod tests {
 
         let mut a_handshake = Handshake {
             initiated: Some((a_handshake, handshake_mac)),
-            responded: None,
+            last_timestamp: None,
         };
 
         // Peer B receives it and responds
@@ -1288,6 +1027,9 @@ pub(crate) mod tests {
         else {
             panic!("failed to process handshake response from peer B");
         };
+        // Go `TestNoiseHandshake` derives the initiator's keypair as initiator and the
+        // responder's as responder (`BeginSymmetricSession`).
+        assert!(a_session.is_initiator && !b_session.is_initiator);
 
         // They can now communicate
         let mut packets = vec![PacketMut::from("xyzzy".as_bytes())];
