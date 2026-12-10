@@ -291,8 +291,11 @@ its route (`DataPlane::derp_routes`), and the inbound and timer paths copy each 
 the retry bit (wireguard-go `PacketIsRetry`) there. Go mirrors a whole batch; this copies only the
 marked packets, which is the same on the wire because Go always sends a handshake as a batch of
 one. Differences: the copy goes to the region this peer's DERP route uses, which for a peer with
-no home region in the netmap is the region multiderp saw it on, else our own home region; Go
-mirrors only to the netmap home region (`de.derpAddr`) and sends no copy without one. Not done:
+no home region in the netmap is the region multiderp saw it on, else our own home region. When
+the region it saw the peer on has no live DERP connection (withdrawn, or not up yet), there is no
+copy and our home region is not tried (`resolve_region_for_peer` in `ts_runtime/src/multiderp.rs`)
+until that region is live again or a frame from the peer arrives on another one. Go mirrors only
+to the netmap home region (`de.derpAddr`) and sends no copy without one. Not done:
 Go's send to an untrusted UDP address next to DERP (an untrusted peer goes over DERP only here),
 and a copy for a peer on a peer-relay path, which waits for relay routing. Nothing is copied while
 every peer is classic: only a hybrid retry carries the bit.
