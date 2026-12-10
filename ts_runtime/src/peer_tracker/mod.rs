@@ -13,7 +13,7 @@ use kameo::{
 };
 use tokio::sync::watch;
 use ts_control::{ExpiryManager, Node, UserId, UserProfile};
-use ts_keys::DiscoPublicKey;
+use ts_keys::{DiscoPublicKey, NodePublicKey};
 use ts_transport::PeerId;
 
 use crate::{
@@ -1815,11 +1815,9 @@ impl PeerTracker {
     /// expiry has passed (judged against CONTROL's clock) is rewritten, never dropped: it keeps
     /// its identity so `whois`, `status` and a peerAPI dial can all say *why* it is unreachable,
     /// but it loses its endpoints, its home DERP and its usable node key. Projecting a node twice,
-    /// at the same `now` and under the same `locked`, is the same as once, unless a projection of
-    /// another row with the same stable id came in between with no lock in force: that one can
-    /// leave a memo which the second, restoring, projection then puts back (base behaviour; no
-    /// verdict judges keys without a lock). Under a lock no projection restores, so the second
-    /// projection never changes the key the first one produced.
+    /// at the same `now` and under the same `locked`, is the same as once: the expiry memo is kept
+    /// per control node ID, so only the row's own projection leaves or consumes it, and under a
+    /// lock no projection restores.
     fn project_expiry<'n>(
         expiry: &mut ExpiryManager,
         row: ControlRow<'n>,
@@ -1827,7 +1825,7 @@ impl PeerTracker {
         locked: bool,
     ) -> ControlRow<'n> {
         // `None` is the ordinary case — no transition — and costs no clone.
-        let flagged = Self::flag_expiry(expiry, locked, row.view(), now);
+        let flagged = Self::flag_expiry(expiry, locked, row.view(), row.key(), now);
         // Log the transition, not the rewrite: control restates an expired peer unflagged on every
         // full netmap, so without this the line (and the reader's alarm) would repeat forever.
         if let Some(flagged) = flagged.as_ref().filter(|f| f.first_transition) {
@@ -1852,20 +1850,26 @@ impl PeerTracker {
 
     /// The expiry pass's rewrite of one row. With no lock in force, a row whose expiry control
     /// extended gets back the key the pass broke. Under a lock, nothing is restored: the lock judged
-    /// the broken key at most, never the memo's key (which can even be another row's with the same
-    /// stable id), so the row stays expired until a whole peer set is admitted again, whose verdict
-    /// judges the key control sent. Go's `previouslyExpired` is a `bool` and never
+    /// the broken key at most, never the memo's key, so the row stays expired until a whole peer
+    /// set is admitted again, whose verdict judges the key control sent. Go's `previouslyExpired` is a `bool` and never
     /// substitutes a key (`expiry.go:100-135`).
+    ///
+    /// Without a lock, the memo puts back only `sent`, the key control sent for the row: a view
+    /// key with the broken bytes of the memo's key is this node's own rewrite only then. A wire
+    /// key that merely has those bytes is a key control sent, and stays.
     fn flag_expiry(
         expiry: &mut ExpiryManager,
         locked: bool,
         node: &Node,
+        sent: NodePublicKey,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Option<ts_control::FlaggedPeer> {
         if locked {
             expiry.flag_expired_peer_without_restore(node, now)
         } else {
-            expiry.flag_expired_peer(node, now)
+            expiry
+                .flag_expired_peer(node, now)
+                .filter(|flagged| flagged.peer.expired || flagged.peer.node_key == sent)
         }
     }
 
@@ -2213,12 +2217,16 @@ impl PeerTracker {
     /// node-key index to its now-broken key.
     fn reevaluate_expiry(&mut self, now: chrono::DateTime<chrono::Utc>) -> HashSet<PeerId> {
         let locked = self.lock_in_force();
-        let flagged = self
-            .peer_db
+        let db = &self.peer_db;
+        let flagged = db
             .peers()
             .iter()
             .filter_map(|(&id, peer)| {
-                Some((id, Self::flag_expiry(&mut self.expiry, locked, peer, now)?))
+                let sent = db.sent_key(id)?;
+                Some((
+                    id,
+                    Self::flag_expiry(&mut self.expiry, locked, peer, sent, now)?,
+                ))
             })
             .collect::<Vec<(PeerId, ts_control::FlaggedPeer)>>();
 
@@ -9193,5 +9201,123 @@ mod peer_identity_tests {
             (net.tunnel_key(old), net.tunnel_key(new)),
             (None, Some(key(2)))
         );
+    }
+
+    /// A patch extending only `node_key_expiry` for control ID `id`.
+    fn extend(id: i64, until: chrono::DateTime<chrono::Utc>) -> ts_control::PeerChange {
+        ts_control::PeerChange {
+            node_key: None,
+            node_key_expiry: Some(until),
+            ..rotate(id, 0, None)
+        }
+    }
+
+    /// Who resolves for an inbound disco frame under `[byte; 32]`, and through which slot.
+    fn disco_owner(net: &Harness, byte: u8) -> Option<(PeerId, DiscoKeyMatch)> {
+        let found = net
+            .tracker
+            .peer_db
+            .peer_by_known_disco_key(&DiscoPublicKey::from([byte; 32]));
+        found.map(|(id, _, matched)| (id, matched))
+    }
+
+    /// CodeRabbit on #770: A and B both hold inactive disco key 9 and B registered it last. A
+    /// whole map restates A as it is, then rekeys B, which retires B's row and its claim. A still
+    /// holds 9, so ingress under 9 resolves to A, without waiting for A to be restated again.
+    #[tokio::test]
+    async fn a_rekey_later_in_a_map_leaves_a_shared_inactive_key_to_the_peer_still_holding_it() {
+        let mut net = Harness::new();
+        net.full(vec![row(1, "a", 7, 9, 1), row(2, "b", 8, 9, 2)]);
+        let (a, b) = (net.id(1), net.id(2));
+        assert!(
+            net.tracker
+                .learn_disco_key(a, DiscoPublicKey::from([0x55; 32]))
+        );
+        assert!(
+            net.tracker
+                .learn_disco_key(b, DiscoPublicKey::from([0x66; 32]))
+        );
+        assert_eq!(disco_owner(&net, 9), Some((b, DiscoKeyMatch::Inactive)));
+
+        let (_, deletions) = net.full(vec![row(1, "a", 7, 9, 1), row(2, "b", 18, 19, 2)]);
+        assert_eq!(deletions, [b].into());
+        assert_eq!(net.id(1), a);
+        assert_eq!(disco_owner(&net, 9), Some((a, DiscoKeyMatch::Inactive)));
+    }
+
+    /// CodeRabbit on #770: a second control ID briefly shares the first row's stable ID, node
+    /// key, disco key, addresses and name, and is written last, so it resolves for all of them.
+    /// When the next map drops only the second row, the first row, restated unchanged, still
+    /// resolves for each of them: direct ingress, whois and MagicDNS do not lose it.
+    #[tokio::test]
+    async fn a_departing_twin_row_leaves_its_shared_keys_and_addresses_to_the_row_that_stays() {
+        let mut net = Harness::new();
+        net.full(vec![row(1, "a", 7, 1, 1)]);
+        let a = net.id(1);
+        net.full(vec![row(1, "a", 7, 1, 1), row(2, "a", 7, 1, 1)]);
+        let b = net.id(2);
+        assert_eq!(disco_owner(&net, 1), Some((b, DiscoKeyMatch::Active)));
+
+        let (_, deletions) = net.full(vec![row(1, "a", 7, 1, 1)]);
+        assert_eq!(deletions, [b].into());
+        assert_eq!(net.id(1), a);
+        assert_eq!(disco_owner(&net, 1), Some((a, DiscoKeyMatch::Active)));
+        let db = &net.tracker.peer_db;
+        let ip: std::net::IpAddr = "192.0.2.1".parse().unwrap();
+        assert_eq!(db.has(&ip), Some(a));
+        assert_eq!(db.has(&"runner.example.ts.net"), Some(a));
+        assert_eq!(db.has(&"runner"), Some(a));
+    }
+
+    /// CodeRabbit on #770: two rows share stable ID S and both expire on the timer. Control then
+    /// extends each one's expiry with a patch. Each row gets back its own key, endpoints and home
+    /// DERP: the first extension does not take the other row's memo.
+    #[tokio::test]
+    async fn two_expired_rows_with_one_stable_id_each_recover_their_own_key() {
+        let mut net = Harness::new();
+        let now = local_now();
+        let rows = [row(1, "s", 7, 1, 1), row(2, "s", 8, 2, 2)].map(|mut peer| {
+            peer.node_key_expiry = Some(now + TimeDelta::hours(1));
+            peer
+        });
+        net.install_at(ts_control::PeerUpdate::Full(rows.to_vec()), now);
+        let (a, b) = (net.id(1), net.id(2));
+        let later = now + TimeDelta::hours(2);
+        let expired = net.tracker.reevaluate_expiry(later);
+        net.publish(expired.clone(), HashSet::new());
+        assert_eq!(expired, [a, b].into());
+
+        let until = later + TimeDelta::hours(1);
+        let (upserts, deletions) = net
+            .tracker
+            .apply_peer_patches(&[extend(1, until), extend(2, until)], later);
+        net.publish(upserts, deletions.clone());
+        assert_eq!(deletions, HashSet::new());
+        for (id, byte) in [(a, 7), (b, 8)] {
+            assert!(!net.tracker.peer_db.get(&id).unwrap().1.expired);
+            assert_eq!(net.tunnel_key(id), Some(key(byte)));
+        }
+    }
+
+    /// The expiry memo puts back only the key control sent for the row. A row whose key expired
+    /// on the timer, sent again with a later expiry under a key whose bytes are the broken form of
+    /// the old key, installs the key control sent: it is a new key, not this node's rewrite.
+    #[tokio::test]
+    async fn a_wire_key_with_the_broken_bytes_of_an_expired_key_is_not_restored() {
+        let mut net = Harness::new();
+        let now = local_now();
+        let mut peer = row(1, "a", 7, 1, 1);
+        peer.node_key_expiry = Some(now + TimeDelta::hours(1));
+        net.install_at(ts_control::PeerUpdate::Full(vec![peer.clone()]), now);
+        let later = now + TimeDelta::hours(2);
+        let expired = net.tracker.reevaluate_expiry(later);
+        net.publish(expired, HashSet::new());
+
+        let marked = ts_keys::node_public_with_bad_old_prefix(key(7));
+        (peer.node_key, peer.node_key_expiry) = (marked, Some(later + TimeDelta::hours(1)));
+        net.install_at(ts_control::PeerUpdate::Full(vec![peer]), later);
+        let (_, stored) = net.tracker.peer_db.get(&net.id(1)).unwrap();
+        assert_eq!(stored.node_key, marked);
+        assert!(!stored.expired);
     }
 }
