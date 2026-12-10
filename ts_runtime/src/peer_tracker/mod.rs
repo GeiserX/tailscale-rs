@@ -9416,7 +9416,36 @@ mod peer_identity_tests {
                 (live, key(7), DiscoKeyMatch::Active),
                 "row {latest}"
             );
+            assert_eq!(
+                net.tracker.peer_db.has(&DiscoPublicKey::from([1; 32])),
+                Some(live),
+                "row {latest}"
+            );
         }
+    }
+
+    /// Two rows share a node key, and the tunnel gives it to row 2. Only row 1 claims tailnet IP
+    /// 192.0.2.1 and disco key 1. Both still resolve to row 1: the row the shared key elects wins
+    /// only a value it claims too.
+    #[tokio::test]
+    async fn a_value_only_the_unelected_row_of_a_shared_key_claims_resolves_to_that_row() {
+        let mut net = Harness::new();
+        net.full(vec![row(1, "s", 7, 1, 1), row(2, "s", 7, 2, 2)]);
+        let (claimant, elected) = (net.id(1), net.id(2));
+        assert_eq!(net.tunnel_key(elected), Some(key(7)));
+        assert_eq!(net.tunnel_key(claimant), None);
+
+        let db = &net.tracker.peer_db;
+        for ip in ["192.0.2.1", "2001:db8::1"] {
+            let ip: std::net::IpAddr = ip.parse().unwrap();
+            assert_eq!(db.has(&ip), Some(claimant), "{ip}");
+        }
+        let disco = DiscoPublicKey::from([1; 32]);
+        assert_eq!(db.has(&disco), Some(claimant));
+        let (id, _, matched) = db
+            .peer_by_known_disco_key(&disco)
+            .expect("the disco key is held");
+        assert_eq!((id, matched), (claimant, DiscoKeyMatch::Active));
     }
 
     /// CodeRabbit on #765: two rows share a stable ID and the one with the higher control ID
