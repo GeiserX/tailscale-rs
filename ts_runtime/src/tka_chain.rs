@@ -973,6 +973,18 @@ impl TkaAuthority {
         self.sync_kind(tka).is_some()
     }
 
+    /// Whether the running task syncs the lock (it bootstraps or advances the chain), rather than
+    /// checking a disablement.
+    pub(crate) fn syncs_lock(&self) -> bool {
+        matches!(self.task, Some((_, SyncKind::Sync)))
+    }
+
+    /// Whether a result reported under `generation` is the running task's, so that
+    /// [`accept`](Self::accept) ends that task. The late result of a stopped task is not.
+    pub(crate) fn ends_task(&self, generation: u64) -> bool {
+        self.task.is_some() && generation == self.generation
+    }
+
     /// Start the authority task: `sync` runs from a copy of the verified chain, which stays this
     /// owner's until a newer one commits, and `report` gets the stored result with the generation
     /// to hand back to [`accept`](Self::accept). A sync that verifies the head held now reports

@@ -2213,13 +2213,14 @@ impl PeerTracker {
     /// `tkaFilterNetmapLocked(st.NetMap)` — synchronously, on the same `st.NetMap`, in one pass. So
     /// the peers announced alongside `TKAEnabled` are checked by the authority that sync just built.
     ///
-    /// Here the sync is a spawned task (`control_runner`'s `maybe_sync_tka`), so the ordering is
-    /// inverted: the netmap that carried the `TkaStatus` reaches the peer db *before* the authority
-    /// exists, and is admitted with enforcement inactive. Without this pass those peers stay
-    /// admitted — unauthorized ones included — until control happens to send another `Full`, which on
-    /// a steady map poll may be never. That is the whole initial peer set escaping a lock the node
-    /// really did sync, so this runs the moment the authority is installed ([`TkaAuthorityChanged`])
-    /// and brings the db back in line.
+    /// Here the sync is a spawned task (`control_runner`'s `maybe_sync_tka`). With no chain in
+    /// force, the control runner holds the map that turns the lock on until that sync ends
+    /// (`control_runner::MapHold`), so it is filtered as Go filters it. With a chain in force, a
+    /// map is filtered by that chain while a newer one syncs, so its peers reach the peer db
+    /// *before* the newer authority exists. Without this pass a peer the newer chain rejects stays
+    /// admitted until control happens to send another `Full`, which on a steady map poll may be
+    /// never, so this runs the moment the authority is installed ([`TkaAuthorityChanged`]) and
+    /// brings the db back in line.
     ///
     /// No authority (nothing synced yet, or the lock was disabled) ⇒ no eviction: enforcement is
     /// inactive and every peer is admitted, exactly Go's `b.tka == nil` early return. This pass sees
@@ -3240,8 +3241,10 @@ pub(crate) mod tka_tests {
     /// moment the authority is installed — not left in the db until control happens to send another
     /// `Full`. Go never has this problem: `SetControlClientStatus` runs `tkaSyncIfNeeded` and then
     /// `tkaFilterNetmapLocked(st.NetMap)` on the SAME netmap in one pass, so the netmap that
-    /// announced the lock is itself filtered. Here the sync is a spawned task, so the netmap lands
-    /// first and `tka_reevaluate_peer_db` is what restores Go's ordering.
+    /// announced the lock is itself filtered. Here the sync is a spawned task: the control runner
+    /// holds a map that turns the lock on until it ends (`control_runner::MapHold`), but a map
+    /// filtered by an older chain lands before a newer one, and `tka_reevaluate_peer_db` re-checks
+    /// it.
     ///
     /// Note this test applies NO second netmap: the eviction must come from the authority install
     /// alone, which is exactly what was missing before.
