@@ -17,11 +17,14 @@ use ts_control::{
 /// [`PeerUpdate::Full`]. A continuing map sends [`PeerUpdate::Rebuild`]: the row diff against the
 /// mirror (rows compared by the fold's `Arc`, which changes exactly when a response changed the
 /// row) for the consumers that track the set, and the whole folded set, shared by `Arc`, for the
-/// peer tracker, which runs its full admission (expiry, then the Tailnet-Lock pass with its
-/// rotation check) over it. A map that left the peer set as it was (the same `Arc`) still sends
-/// the whole set, with an empty diff: the verdicts over the same rows can change between maps (a
-/// newer authority, a successor whose key expired), and Go filters every netmap it installs
-/// (review 88 R2-H2). The tracker installs nothing for rows whose verdicts did not change.
+/// peer tracker. The tracker installs a map that only patched the endpoints, home DERP, online
+/// state or last-seen time of rows it holds in place, as Go's incremental path does; for any other
+/// map it runs its full admission (expiry, then the Tailnet-Lock pass with its rotation check)
+/// over the whole set. A map that left the peer set as it was (the same `Arc`) still sends the
+/// whole set, with an empty diff: under a new authority, or with a field Go builds a whole netmap
+/// for, the verdicts over the same rows can change (a newer authority, a successor whose key
+/// expired), and Go filters every netmap it installs (review 88 R2-H2). The tracker installs
+/// nothing for rows whose verdicts did not change.
 ///
 /// **Other fields.** Each goes out only when it differs from what was published last, and a field
 /// the map no longer has goes out as an explicit clear: an empty DERP map, an empty DNS
