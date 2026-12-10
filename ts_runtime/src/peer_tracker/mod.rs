@@ -985,6 +985,22 @@ mod msg_impl {
             self.peer_db.get(&id).map(|(_id, node)| node.clone())
         }
 
+        /// Whether this tracker has installed a netmap yet: a peer set, or a response carrying
+        /// the self node. A netmap replayed from the on-disk cache counts, as Go installs it
+        /// through the same `setControlClientStatusLocked` as a live one (`local.go:3413-3428`).
+        ///
+        /// [`PeerByControlId`] and [`PeerByStableId`] answer `None` both before the first netmap
+        /// and after a netmap withdrew the peer. The Taildrop send path
+        /// (`tailscale::Device::send_file`) tells the two apart with this: before the first
+        /// netmap its caller's snapshot is all there is, but after one a missing row means
+        /// control withdrew the peer, and its old address may now belong to another node.
+        /// Ask this *after* those lookups: the flag never goes back to `false`, so a `false` here
+        /// means no netmap had arrived when they answered either.
+        #[message]
+        pub fn seen_netmap(&self) -> bool {
+            self.seen_state_update
+        }
+
         /// Resolve which node owns a tailnet source address.
         ///
         /// Maps the source IP of `addr` to the owning node via the tailnet-IP index, returning a
@@ -8150,6 +8166,52 @@ mod expiry_tests {
             current.peerapi_addr(),
             None,
             "so a peerAPI dial resolved from it is refused"
+        );
+    }
+
+    /// `SeenNetmap` is what lets the Taildrop send tell "no netmap yet" from "a netmap withdrew
+    /// this peer": both answer `None` from the lookups by ID. It answers immediately before the
+    /// first netmap, and once a netmap has arrived it stays `true` after a later netmap removes the
+    /// peer, so a send refuses the withdrawn peer instead of dialing its old address.
+    #[tokio::test]
+    async fn seen_netmap_tells_no_netmap_yet_from_a_withdrawn_peer() {
+        let env = test_env();
+        let (_tka_tx, tka_rx) = watch::channel(None);
+        let live = PeerTracker::spawn((
+            env.clone(),
+            tka_rx,
+            tokio::sync::watch::channel(None).1,
+            crate::peer_tracker::tka_tests::no_logout(),
+        ));
+
+        let seen = tokio::time::timeout(std::time::Duration::from_secs(5), live.ask(SeenNetmap))
+            .await
+            .expect("the query answers without waiting for a netmap")
+            .expect("peer tracker is alive");
+        assert!(!seen, "no netmap has arrived yet");
+
+        let peer = expiring_peer("wItHdRaWn", 7, None);
+        env.publish(Arc::new(netmap_with_peers(vec![peer.clone()])))
+            .await
+            .expect("publish netmap");
+        await_peer_count(&live, 1).await;
+        assert!(live.ask(SeenNetmap).await.expect("peer tracker is alive"));
+
+        // The next netmap withdraws the peer.
+        env.publish(Arc::new(netmap_with_peers(Vec::new())))
+            .await
+            .expect("publish netmap");
+        await_peer_count(&live, 0).await;
+        assert_eq!(
+            live.ask(PeerByControlId { id: peer.id })
+                .await
+                .expect("peer tracker is alive"),
+            None,
+            "the lookup cannot tell this from no netmap at all"
+        );
+        assert!(
+            live.ask(SeenNetmap).await.expect("peer tracker is alive"),
+            "but the tracker still knows it has seen a netmap"
         );
     }
 
