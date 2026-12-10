@@ -186,6 +186,9 @@ impl ProfileLease {
                 }
             }
         }
+        // Held now: no other owner writes here until this lease is released, so every stage
+        // already in the directory is a dead write's leftover.
+        sweep_stale_stages(&dir);
         let (released, _) = watch::channel(());
         Ok(Arc::new(Self {
             cache: ts_control::NetmapCache::new(&dir),
@@ -202,13 +205,12 @@ impl ProfileLease {
     }
 
     /// Replace the chain with `blob`, synchronously: a private staging file this call creates (a
-    /// name already taken, a stale stage left by a crash, is skipped, never removed), renamed onto
-    /// `tka-chain`, and removed again if anything after its creation fails, so the chain on disk is
-    /// the old one or the new one. An error means the old one. Runs with the lease held by its
-    /// caller.
+    /// name already taken is skipped; stages a crash left were removed when the lease was taken,
+    /// [`sweep_stale_stages`]), renamed onto `tka-chain`, and removed again if anything after its
+    /// creation fails, so the chain on disk is the old one or the new one. An error means the old
+    /// one. Runs with the lease held by its caller.
     fn write_chain(&self, blob: &[u8]) -> std::io::Result<()> {
         use std::io::Write as _;
-        static STAGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
         // Opened before anything changes: a directory this process cannot open fails the write
         // with the old chain in place, not after the rename.
@@ -268,6 +270,55 @@ impl ProfileLease {
         #[cfg(unix)]
         sync_dir(&dir, &self.dir);
         Ok(())
+    }
+}
+
+/// The counter in this process's staging names, `tka-chain.<pid>-<n>.tmp`. It starts at 0 in
+/// every process, so a process that always runs with the same pid (pid 1 in a container) reuses
+/// the names an earlier crash may have left.
+static STAGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Remove the staging files a write that never finished left in `dir` (`tka-chain.<anything>.tmp`),
+/// called with the lease held, so none of them can belong to a live write. Without this, every
+/// crash between a stage's creation and its rename leaves one more, and a process that always
+/// starts with the same pid tries those same names first: after 9 of them every write fails.
+/// Go's `atomicfile.WriteFile` names each stage at random (`os.CreateTemp`,
+/// `atomicfile/atomicfile.go:26`), so its leftovers never block a write, but they stay forever;
+/// here they go. A stage that cannot be removed is logged and left: the write still tries 9 names.
+/// The directory is not synced: a stage the next start finds again is removed again.
+fn sweep_stale_stages(dir: &Path) {
+    let prefix = format!("{}.", ts_control::TKA_CHAIN_CACHE_FILE);
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            tracing::warn!(
+                dir = %dir.display(),
+                error = %e,
+                "cannot list the profile directory for stale tailnet-lock chain stages"
+            );
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let is_stage = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(&prefix))
+            .is_some_and(|rest| rest.ends_with(".tmp"));
+        if !is_stage {
+            continue;
+        }
+        let path = entry.path();
+        match std::fs::remove_file(&path) {
+            Ok(()) => {
+                tracing::debug!(path = %path.display(), "removed a stale tailnet-lock chain stage")
+            }
+            Err(e) => tracing::warn!(
+                path = %path.display(),
+                error = %e,
+                "cannot remove a stale tailnet-lock chain stage"
+            ),
+        }
     }
 }
 
@@ -1274,6 +1325,59 @@ mod tests {
             !entries.iter().any(|name| name.ends_with(".tmp")),
             "no staging file is left: {entries:?}"
         );
+    }
+
+    /// Issue #757: staging files left by crashes never block a write. Each crash between a
+    /// stage's creation and its rename leaves `tka-chain.<pid>-<n>.tmp`, and a process that
+    /// always has the same pid (pid 1 in a container) counts `n` from 0 again, so the names it
+    /// tries next are the ones earlier crashes took. Before the fix, 9 taken names failed every
+    /// write with `AlreadyExists`, so every sync failed and the node never adopted a newer chain.
+    /// Now the stale stages go when the lease is taken, and other entries stay.
+    #[tokio::test]
+    async fn stale_staging_files_never_block_a_chain_write() {
+        let dir = scratch_dir("stale-stages");
+        create_private_dir(&dir).unwrap();
+        // The names this process tries next, with room for the writes of tests running beside
+        // this one: far more than the 9 attempts a write makes.
+        let next = STAGED.load(std::sync::atomic::Ordering::Relaxed);
+        let stale: Vec<PathBuf> = (next..next + 64)
+            .map(|n| {
+                dir.join(format!(
+                    "{}.{}-{n}.tmp",
+                    ts_control::TKA_CHAIN_CACHE_FILE,
+                    std::process::id()
+                ))
+            })
+            .collect();
+        for path in &stale {
+            std::fs::write(path, b"half a chain").unwrap();
+        }
+        // Entries that are not this store's stages stay where they are.
+        let kept = ["netmap.json.tmp", "tka-chain.tmp", "tka-chain.backup"];
+        for name in kept {
+            std::fs::write(dir.join(name), b"kept").unwrap();
+        }
+
+        let store = store_at(&dir).await;
+        let result = store.commit(&chain_of(1)).await;
+        let entries: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        let left = stale.iter().filter(|path| path.exists()).count();
+        drop(store);
+        let stored = stored_head(&dir).await;
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert!(result.is_ok(), "the write succeeds: {result:?}");
+        assert_eq!(stored, Some(head(&chain_of(1))), "the new chain is stored");
+        assert_eq!(left, 0, "no stale stage is left: {entries:?}");
+        for name in kept {
+            assert!(
+                entries.iter().any(|entry| entry == name),
+                "{name} is kept: {entries:?}"
+            );
+        }
     }
 
     /// CodeRabbit on #740: a commit's result says what the disk holds. In a profile directory this
