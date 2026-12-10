@@ -300,12 +300,13 @@ impl NodeKeySignature {
     ///
     /// Fallible to match Go `rotationDetails`, which `UnmarshalBinary`s each nested pubkey into a
     /// `key.NodePublic` and returns an error on a malformed one (which then drops the peer). A
-    /// `NodePublic` is a fixed 32-byte key, so a nested `pubkey` of any other non-empty length is
-    /// rejected here as [`TkaError::Decode`] — fail-closed, so a crafted nested layer with a
-    /// bad-length pubkey (e.g. an unconstrained nested-credential `pubkey` the verify path does not
-    /// bind) cannot be silently admitted. Verification has already succeeded by the time this runs;
-    /// on a normally-signed chain every nested pubkey is a verified 32-byte node key, so this never
-    /// fires.
+    /// signature names a node key in its binary form, `np` and the 32 key bytes (Go
+    /// `NodePublic.MarshalBinary`), so a nested `pubkey` in any other non-empty form is rejected here
+    /// as [`TkaError::Decode`] — fail-closed, so a crafted nested layer with a malformed pubkey (e.g.
+    /// an unconstrained nested-credential `pubkey` the verify path does not bind) cannot be silently
+    /// admitted. As Go's `[]key.NodePublic`, `prev_node_keys` holds the 32 key bytes, without the
+    /// prefix. Verification has already succeeded by the time this runs; on a normally-signed chain
+    /// every nested pubkey is a verified node key, so this never fires.
     fn rotation_details(&self) -> Result<Option<RotationDetails>, TkaError> {
         if self.sig_kind != SigKind::Rotation {
             return Ok(None);
@@ -318,12 +319,10 @@ impl NodeKeySignature {
         while let Some(n) = nested {
             initial = Some(n);
             if !n.pubkey.is_empty() {
-                // A node public key is exactly 32 bytes; Go's `nestedPub.UnmarshalBinary` rejects any
-                // other length. Mirror that (fail-closed) rather than collecting raw bytes.
-                if n.pubkey.len() != 32 {
-                    return Err(TkaError::Decode("nested rotation pubkey wrong length"));
-                }
-                prev_node_keys.push(n.pubkey.clone());
+                // Go's `nestedPub.UnmarshalBinary`: `np` and exactly 32 key bytes, else an error.
+                let key = node_key_from_binary(&n.pubkey)
+                    .ok_or(TkaError::Decode("nested rotation pubkey is not a node key"))?;
+                prev_node_keys.push(key.to_vec());
             }
             if n.sig_kind != SigKind::Rotation {
                 break;
@@ -340,6 +339,28 @@ impl NodeKeySignature {
         }))
     }
 }
+
+/// The binary form in which a signature names a node key: `np`, then the 32 key bytes (Go
+/// `key.NodePublic.MarshalBinary`, `types/key/node.go`; `nodePublicBinaryPrefix`). Every public
+/// entry point that takes a node key takes its 32 raw bytes, as Go takes a `key.NodePublic`, and
+/// builds this form here, so a caller cannot hand a signature check or a signer the wrong form.
+fn node_key_binary(node_key: &[u8; 32]) -> [u8; NODE_KEY_BINARY_LEN] {
+    let mut out = [0u8; NODE_KEY_BINARY_LEN];
+    out[..2].copy_from_slice(NODE_KEY_BINARY_PREFIX);
+    out[2..].copy_from_slice(node_key);
+    out
+}
+
+/// The 32 key bytes of a node key in its binary form (Go `key.NodePublic.UnmarshalBinary`): the
+/// prefix `np` and exactly 32 bytes, else `None`.
+fn node_key_from_binary(binary: &[u8]) -> Option<&[u8; 32]> {
+    binary.strip_prefix(NODE_KEY_BINARY_PREFIX)?.try_into().ok()
+}
+
+/// Go `nodePublicBinaryPrefix`.
+const NODE_KEY_BINARY_PREFIX: &[u8; 2] = b"np";
+/// Length of a node key's binary form: the prefix and the 32 key bytes.
+const NODE_KEY_BINARY_LEN: usize = 34;
 
 /// Errors from TKA verification.
 #[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
@@ -431,14 +452,18 @@ impl NodeKeySignature {
     /// accepts it for that node key (when the signer is trusted) and rejects it for any other
     /// ([`TkaError::NodeKeyMismatch`]). `nested`/`wrapping_pubkey` are empty — those are for
     /// [`SigKind::Rotation`], not a direct signature.
+    ///
+    /// `node_key` is the 32 key bytes (Go `key.NodePublic`); the signature names it in Go's binary
+    /// form, `np` and the key (Go's `signNodeKey` puts `NodePublic.MarshalBinary` in `Pubkey`), which
+    /// is what Go's verifier compares.
     pub fn sign_direct(
-        node_key: &[u8],
+        node_key: &[u8; 32],
         signing_key: &ed25519_dalek::SigningKey,
     ) -> NodeKeySignature {
         use ed25519_dalek::Signer;
         let mut sig = NodeKeySignature {
             sig_kind: SigKind::Direct,
-            pubkey: node_key.to_vec(),
+            pubkey: node_key_binary(node_key).to_vec(),
             key_id: signing_key.verifying_key().to_bytes().to_vec(),
             signature: Vec::new(),
             nested: None,
@@ -449,19 +474,24 @@ impl NodeKeySignature {
         sig
     }
 
-    /// Build a single-level **`Rotation`** chain authorizing `node_key`, rooted in a trusted key
-    /// (Go `tka.signNodeKey` for the rotation case). Constructs the inner `Direct` itself — the
-    /// trusted `inner_signer` signs over the rotation **pivot** (`pivot_key`'s public key), with the
-    /// pivot recorded as the inner's `wrapping_pubkey` (set *before* signing, as Go's rotation-pivot
-    /// inner does) — then the pivot key signs the outer rotation wrap over `node_key`. The outer wrap
-    /// verifies as **standard** ed25519 (not ZIP-215); the inner Direct as ZIP-215. The resulting
-    /// chain's `prev_node_keys` names the pivot pubkey (the key being rotated away).
+    /// Build a single-level **`Rotation`** chain authorizing `node_key`, rooted in a trusted key:
+    /// the chain Go's `tka.ResignNKS` makes from a `Direct` signature whose `WrappingPubkey` is the
+    /// rotation key (Go's `ipnlocal.signNodeKey` makes that `Direct`; `ResignNKS` adds the outer
+    /// `Rotation`). Constructs the inner `Direct` itself — the trusted `inner_signer` signs over the
+    /// rotation **pivot** (`pivot_key`'s public key, named as the node key being rotated away), with
+    /// the pivot recorded as the inner's `wrapping_pubkey` (set *before* signing, as Go's
+    /// rotation-pivot inner does) — then the pivot key signs the outer rotation wrap over `node_key`.
+    /// The outer wrap verifies as **standard** ed25519 (not ZIP-215); the inner Direct as ZIP-215.
+    /// The resulting chain's `prev_node_keys` names the pivot pubkey. Both node keys are named in Go's
+    /// binary form (see [`sign_direct`](NodeKeySignature::sign_direct)); the wrapping key is the raw
+    /// Ed25519 key.
     ///
     /// Symmetric companion to [`sign_direct`](NodeKeySignature::sign_direct) for the rotation case,
     /// so a caller (and the crate's tests) can construct a genuinely-verifiable rotation chain
-    /// without hand-encoding CBOR. For deeper chains, feed the result back in as a further pivot.
+    /// without hand-encoding CBOR. It always builds a new `Direct` root, so it makes a one-level
+    /// chain; re-signing an existing chain is [`resign_nks`].
     pub fn sign_rotation(
-        node_key: &[u8],
+        node_key: &[u8; 32],
         inner_signer: &ed25519_dalek::SigningKey,
         pivot_key: &ed25519_dalek::SigningKey,
     ) -> NodeKeySignature {
@@ -472,9 +502,10 @@ impl NodeKeySignature {
         // the pivot so the outer wrap's verify (`nested.wrapping_public()`) resolves it. Built and
         // signed here so the field is part of its signed preimage (mutating it post-sign would break
         // the inner signature — `wrapping_pubkey` is CBOR key 6, part of the sig_hash).
+        let pivot_node_key: [u8; 32] = pivot_key.verifying_key().to_bytes();
         let mut inner = NodeKeySignature {
             sig_kind: SigKind::Direct,
-            pubkey: pivot_pub.clone(),
+            pubkey: node_key_binary(&pivot_node_key).to_vec(),
             key_id: inner_signer.verifying_key().to_bytes().to_vec(),
             signature: Vec::new(),
             nested: None,
@@ -486,7 +517,7 @@ impl NodeKeySignature {
         // Outer Rotation: the pivot key signs the wrap authorizing `node_key`.
         let mut sig = NodeKeySignature {
             sig_kind: SigKind::Rotation,
-            pubkey: node_key.to_vec(),
+            pubkey: node_key_binary(node_key).to_vec(),
             key_id: Vec::new(),
             signature: Vec::new(),
             nested: Some(alloc::boxed::Box::new(inner)),
@@ -526,7 +557,9 @@ impl NodeKeySignature {
     }
 
     /// Verify this signature authorizes `node_key`, rooted in the trusted `verification_key` (Go
-    /// `NodeKeySignature.verifySignature`).
+    /// `NodeKeySignature.verifySignature`). `node_key` is the node key in its binary form
+    /// ([`node_key_binary`]), as Go's `nodeKey.MarshalBinary()` makes it, or empty for a nested
+    /// credential, whose `pubkey` is not checked.
     fn verify_signature(&self, node_key: &[u8], verification_key: &Key) -> Result<(), TkaError> {
         // For non-credential signatures the signed pubkey must equal the node key being authorized.
         if self.sig_kind != SigKind::Credential && self.pubkey != node_key {
@@ -561,10 +594,16 @@ impl NodeKeySignature {
                 // NOT add an extra `nested.pubkey == verify_pub` bind here — Go has none, and a
                 // SigCredential leaves `Pubkey` unused, so that bind wrongly rejected legitimate
                 // credential-provisioned peers.
+                //
+                // Go parses that key (`nestedPub.UnmarshalBinary`) before recursing, so a nested
+                // non-Credential key that is not a node key's binary form, an empty one included,
+                // fails here rather than matching itself.
                 let nested_node_key: &[u8] = if nested.sig_kind == SigKind::Credential {
                     &[]
-                } else {
+                } else if node_key_from_binary(&nested.pubkey).is_some() {
                     &nested.pubkey
+                } else {
+                    return Err(TkaError::Decode("nested pubkey is not a node key"));
                 };
                 nested.verify_signature(nested_node_key, verification_key)
             }
@@ -601,9 +640,9 @@ const MAX_PREV_KEYS: usize = 15;
 /// names `node_key` as its `pubkey`, `old_nks` is returned unchanged. A chain that already names more
 /// than 15 node keys is first trimmed to its newest 14 rotations over its original signature.
 ///
-/// `node_key` is recorded verbatim and compared byte for byte with the old signature's `pubkey`, so it
-/// must be in the form signatures name node keys in: Go's `key.NodePublic.MarshalBinary` for a
-/// signature Go accepts.
+/// `node_key` is the 32 key bytes (Go `key.NodePublic`). As Go does, it is converted once to its
+/// binary form (`np` and the key, `NodePublic.MarshalBinary`), which is compared byte for byte with
+/// the old signature's `pubkey` and recorded in the new rotation.
 ///
 /// `Ok` means only that `old_nks` decoded and was re-signed or passed through. Nothing here checks
 /// that `old_nks` is authentic: the same-key pass-through compares pubkeys, not signatures. Whether
@@ -625,17 +664,18 @@ const MAX_PREV_KEYS: usize = 15;
 /// [`TkaError::Decode`] if `old_nks` is not a node-key signature.
 pub fn resign_nks(
     signing_key: &ed25519_dalek::SigningKey,
-    node_key: &[u8],
+    node_key: &[u8; 32],
     old_nks: &[u8],
 ) -> Result<Vec<u8>, TkaError> {
+    let node_key = node_key_binary(node_key);
     let old_sig = decode_node_key_signature(old_nks)?;
-    if node_key == old_sig.pubkey.as_slice() {
+    if node_key[..] == old_sig.pubkey[..] {
         // The old signature names the node key we are using as its pubkey, so use it verbatim (Go:
         // "valid for"; only the pubkeys are compared).
         return Ok(old_nks.to_vec());
     }
     let nested = maybe_trim_rotation_signature_chain(old_sig, signing_key);
-    Ok(sign_rotation_wrap(node_key, Some(nested), signing_key).serialize())
+    Ok(sign_rotation_wrap(&node_key, Some(nested), signing_key).serialize())
 }
 
 /// Truncate a rotation chain so it names at most [`MAX_PREV_KEYS`] node keys (Go
@@ -794,6 +834,10 @@ impl Authority {
     /// Verify that `node_key` is authorized under the current authority state by the given
     /// node-key-signature CBOR blob (Go `Authority.NodeKeyAuthorized`).
     ///
+    /// `node_key` is the 32 key bytes, as Go takes a `key.NodePublic`. The signature names a node key
+    /// in its binary form, `np` and the key (Go `NodePublic.MarshalBinary`), and is checked against
+    /// that form of `node_key`, built here as Go's `verifySignature` builds it.
+    ///
     /// Fail-closed: a credential-only signature, an untrusted authorizing key, a malformed blob, or
     /// a bad signature all return `Err`.
     ///
@@ -806,7 +850,7 @@ impl Authority {
     /// [`TkaError::BadSignature`] if cryptographic verification fails.
     pub fn node_key_authorized(
         &self,
-        node_key: &[u8],
+        node_key: &[u8; 32],
         signature_cbor: &[u8],
     ) -> Result<(), TkaError> {
         // Go `Authority.NodeKeyAuthorized` is `NodeKeyAuthorizedWithDetails` with the details
@@ -832,7 +876,7 @@ impl Authority {
     /// [`TkaError::NodeKeyMismatch`], or [`TkaError::BadSignature`].
     pub fn node_key_authorized_with_details(
         &self,
-        node_key: &[u8],
+        node_key: &[u8; 32],
         signature_cbor: &[u8],
     ) -> Result<Option<RotationDetails>, TkaError> {
         let sig = decode_node_key_signature(signature_cbor)?;
@@ -842,7 +886,7 @@ impl Authority {
         }
         let key_id = sig.authorizing_key_id()?;
         let key = self.state.get_key(key_id).ok_or(TkaError::UntrustedKey)?;
-        sig.verify_signature(node_key, key)?;
+        sig.verify_signature(&node_key_binary(node_key), key)?;
         sig.rotation_details()
     }
 }
@@ -2288,65 +2332,120 @@ fn verify_ed25519_zip215(public: &[u8], msg: &[u8], sig: &[u8]) -> Result<(), Tk
     vk.verify(&sig, msg).map_err(|_| TkaError::BadSignature)
 }
 
-/// Decode a [`NodeKeySignature`] from canonical CBOR. This is a minimal decoder for the exact map
-/// shape Go emits (integer keys 1..=6); anything else is rejected (fail-closed).
+/// Decode a [`NodeKeySignature`] from its CBOR bytes (Go `NodeKeySignature.Unserialize`). The bytes
+/// come from a map poll, so they are attacker-controlled; this decoder is bounded as Go's
+/// `cborDecOpts` (`tka/tka.go`) bounds Go's:
+///
+/// - **Shape first.** The signature is read straight from the bytes rather than through the
+///   generic [`decode_value`]: a node-key signature is a map with unsigned keys 1 to 6, whose
+///   values are an unsigned kind, byte strings and (key 5) the nested signature. Anything else,
+///   an array or a text-keyed map included, is refused at its head, so no collection is
+///   materialized before its shape is checked.
+/// - **At most six pairs per map.** A key outside 1 to 6 is refused (fail-closed; Go ignores an
+///   unknown field), as is a repeated one (Go's `DupMapKeyEnforcedAPF`), so no map is read past
+///   its seventh entry, whatever count its head claims.
+/// - **At most 16 maps** (Go `MaxNestedLevels`). A 17th is refused before it is read.
+/// - **Byte strings within the input**: a length beyond the remaining bytes is refused before
+///   anything is copied, so a copy never exceeds the input.
+/// - Indefinite lengths (Go `IndefLengthForbidden`), tags (`TagsForbidden`), negative integers,
+///   floats and simple values are refused; so are bytes after the signature.
+///
+/// Heads are read by the shared [`decode_head`], so a non-shortest head is accepted, as it was
+/// before; the signature hash is taken over the canonical re-encoding, never over the input.
 fn decode_node_key_signature(buf: &[u8]) -> Result<NodeKeySignature, TkaError> {
-    let (val, rest) = decode_value(buf, 0)?;
+    let (sig, rest) = decode_node_key_signature_at(buf, 1)?;
     if !rest.is_empty() {
         return Err(TkaError::Decode("trailing bytes after signature"));
     }
-    node_key_signature_from_value(val, 0)
+    Ok(sig)
 }
 
-fn node_key_signature_from_value(val: Value, depth: usize) -> Result<NodeKeySignature, TkaError> {
-    if depth > MAX_SIG_NESTING_DEPTH {
-        return Err(TkaError::Decode("nested signature too deep"));
+/// One signature map at nesting `level` (the outermost is 1), and the bytes after it.
+fn decode_node_key_signature_at(
+    buf: &[u8],
+    level: usize,
+) -> Result<(NodeKeySignature, &[u8]), TkaError> {
+    if level > MAX_SIG_NESTING_DEPTH {
+        return Err(TkaError::Decode("CBOR nesting too deep"));
     }
-    let Value::IntMap(entries) = val else {
+    let (major, pairs, mut cur) = decode_head(buf)?;
+    if major != 5 {
         return Err(TkaError::Decode("signature is not an int-keyed map"));
-    };
+    }
     let mut sig_kind = None;
     let mut pubkey = Vec::new();
     let mut key_id = Vec::new();
     let mut signature = Vec::new();
     let mut nested = None;
     let mut wrapping_pubkey = Vec::new();
+    let mut seen = 0u8;
 
-    for (k, v) in entries {
-        match k {
+    for _ in 0..pairs {
+        let (key_major, key, rest) = decode_head(cur)?;
+        if key_major != 0 {
+            return Err(TkaError::Decode("signature is not an int-keyed map"));
+        }
+        if !(1..=6).contains(&key) {
+            return Err(TkaError::Decode("unknown signature field"));
+        }
+        let bit = 1u8 << key;
+        if seen & bit != 0 {
+            return Err(TkaError::Decode("duplicate map key"));
+        }
+        seen |= bit;
+        cur = rest;
+        match key {
             1 => {
-                let Value::Uint(n) = v else {
+                let (value_major, n, rest) = decode_head(cur)?;
+                if value_major != 0 {
                     return Err(TkaError::Decode("sig kind not uint"));
-                };
+                }
                 sig_kind = Some(
                     SigKind::from_u8(
                         u8::try_from(n).map_err(|_| TkaError::Decode("sig kind range"))?,
                     )
                     .ok_or(TkaError::Decode("unknown sig kind"))?,
                 );
+                cur = rest;
             }
-            2 => pubkey = expect_bytes(v)?,
-            3 => key_id = expect_bytes(v)?,
-            4 => signature = expect_bytes(v)?,
+            2 => (pubkey, cur) = decode_byte_string(cur)?,
+            3 => (key_id, cur) = decode_byte_string(cur)?,
+            4 => (signature, cur) = decode_byte_string(cur)?,
             5 => {
-                nested = Some(alloc::boxed::Box::new(node_key_signature_from_value(
-                    v,
-                    depth + 1,
-                )?))
+                let (inner, rest) = decode_node_key_signature_at(cur, level + 1)?;
+                nested = Some(alloc::boxed::Box::new(inner));
+                cur = rest;
             }
-            6 => wrapping_pubkey = expect_bytes(v)?,
-            _ => return Err(TkaError::Decode("unknown signature field")),
+            _ => (wrapping_pubkey, cur) = decode_byte_string(cur)?,
         }
     }
 
-    Ok(NodeKeySignature {
+    let sig = NodeKeySignature {
         sig_kind: sig_kind.ok_or(TkaError::Decode("signature missing kind"))?,
         pubkey,
         key_id,
         signature,
         nested,
         wrapping_pubkey,
-    })
+    };
+    Ok((sig, cur))
+}
+
+/// A CBOR byte string at the start of `buf`, and the bytes after it. The length is checked against
+/// the remaining input before anything is copied.
+fn decode_byte_string(buf: &[u8]) -> Result<(Vec<u8>, &[u8]), TkaError> {
+    let (major, len, rest) = decode_head(buf)?;
+    if major != 2 {
+        return Err(TkaError::Decode("expected byte string"));
+    }
+    // A length the input does not hold fails the same way whatever the pointer width.
+    // `usize::try_from` rather than `as usize`: on a 32-bit target a `u64` length above
+    // `usize::MAX` must fail closed, not truncate to a smaller in-bounds length.
+    let len = usize::try_from(len)
+        .ok()
+        .filter(|&len| len <= rest.len())
+        .ok_or(TkaError::Decode("byte string truncated"))?;
+    Ok((rest[..len].to_vec(), &rest[len..]))
 }
 
 fn expect_bytes(v: Value) -> Result<Vec<u8>, TkaError> {
@@ -2618,8 +2717,8 @@ impl Aum {
 fn decode_value(buf: &[u8], depth: usize) -> Result<(Value, &[u8]), TkaError> {
     // Bound generic CBOR container nesting so a deeply-nested array/map (even a non-signature one,
     // e.g. an AUM with nested arrays) cannot overflow the recursive decoder before shape validation
-    // runs. Shared by the AUM and node-key-signature paths, so the message is kept neutral (the
-    // signature-specific depth guard with its own message lives in `node_key_signature_from_value`).
+    // runs. The AUM path decodes through here; a node-key signature has its own decoder
+    // (`decode_node_key_signature`), which bounds its nesting with the same limit and message.
     if depth > MAX_SIG_NESTING_DEPTH {
         return Err(TkaError::Decode("CBOR nesting too deep"));
     }
@@ -2668,8 +2767,8 @@ fn decode_value(buf: &[u8], depth: usize) -> Result<(Value, &[u8]), TkaError> {
         // `last_aum_hash`/`disablement_values`/`keys` (see the encoder's `Value::Null` arm). Any
         // other major-7 simple value or float (booleans, undefined, `f16`/`f32`/`f64`) is rejected:
         // TKA never emits them, so accepting them would only widen the attack surface. The
-        // `NodeKeySignature` path is unaffected — its `expect_bytes` rejects `Value::Null`, so a
-        // null where bytes are required still fails closed there.
+        // `NodeKeySignature` decoder is unaffected: it accepts only a byte string where it wants
+        // bytes, so a null there still fails closed.
         7 if arg == 22 => Ok((Value::Null, rest)),
         // Major types 1 (negative int) and 6 (tag), and any other major-7 value, are unsupported.
         _ => Err(TkaError::Decode("unsupported CBOR major type")),
@@ -2833,6 +2932,11 @@ fn base32_decode_nopad(text: &str) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
 
+    /// A node key in the binary form a signature names it in (Go `NodePublic.MarshalBinary`).
+    fn np(key: &[u8; 32]) -> Vec<u8> {
+        node_key_binary(key).to_vec()
+    }
+
     #[test]
     fn base32_roundtrip_32_bytes() {
         let h = AumHash([0xABu8; 32]);
@@ -2868,7 +2972,7 @@ mod tests {
             wrapping_pubkey: Vec::new(),
         };
         let cbor = sig.to_cbor(true).to_vec();
-        let err = auth.node_key_authorized(&[1, 2, 3], &cbor).unwrap_err();
+        let err = auth.node_key_authorized(&[1; 32], &cbor).unwrap_err();
         assert_eq!(err, TkaError::CredentialCannotAuthorize);
     }
 
@@ -2920,7 +3024,7 @@ mod tests {
         // A trusted Ed25519 key signs a node key directly.
         let signing = SigningKey::from_bytes(&[42u8; 32]);
         let trusted_pub = signing.verifying_key().to_bytes().to_vec();
-        let node_key = alloc::vec![7u8; 32];
+        let node_key = [7u8; 32];
 
         let trusted = Key {
             kind: KeyKind::Ed25519,
@@ -2937,7 +3041,7 @@ mod tests {
         // Build the signature, compute its sig-hash preimage, sign, then fill in the signature.
         let mut sig = NodeKeySignature {
             sig_kind: SigKind::Direct,
-            pubkey: node_key.clone(),
+            pubkey: np(&node_key),
             key_id: trusted_pub.clone(),
             signature: Vec::new(),
             nested: None,
@@ -2952,7 +3056,7 @@ mod tests {
         assert!(auth.node_key_authorized(&node_key, &cbor).is_ok());
 
         // A different node key must NOT be authorized by this signature.
-        let other = alloc::vec![8u8; 32];
+        let other = [8u8; 32];
         assert_eq!(
             auth.node_key_authorized(&other, &cbor).unwrap_err(),
             TkaError::NodeKeyMismatch
@@ -2971,7 +3075,7 @@ mod tests {
 
         let signing = SigningKey::from_bytes(&[42u8; 32]);
         let trusted_pub = signing.verifying_key().to_bytes().to_vec();
-        let node_key = alloc::vec![7u8; 32];
+        let node_key = [7u8; 32];
 
         let auth = Authority::from_state(
             AumHash([0; 32]),
@@ -2987,7 +3091,11 @@ mod tests {
         // The signer builds the whole signature (Direct kind, pubkey = node_key, key_id = signer pub).
         let sig = NodeKeySignature::sign_direct(&node_key, &signing);
         assert_eq!(sig.sig_kind, SigKind::Direct);
-        assert_eq!(sig.pubkey, node_key, "authorizes the given node key");
+        assert_eq!(
+            sig.pubkey,
+            np(&node_key),
+            "authorizes the given node key, in Go's binary form"
+        );
         assert_eq!(
             sig.key_id, trusted_pub,
             "key_id is the signer's pubkey verbatim"
@@ -3003,8 +3111,7 @@ mod tests {
         assert!(auth.node_key_authorized(&node_key, &cbor).is_ok());
         // Rejected for a different node key.
         assert_eq!(
-            auth.node_key_authorized(&alloc::vec![8u8; 32], &cbor)
-                .unwrap_err(),
+            auth.node_key_authorized(&[8u8; 32], &cbor).unwrap_err(),
             TkaError::NodeKeyMismatch
         );
 
@@ -3035,7 +3142,7 @@ mod tests {
         use ed25519_dalek::SigningKey;
 
         let signing = SigningKey::from_bytes(&[42u8; 32]);
-        let node_key = alloc::vec![7u8; 32];
+        let node_key = [7u8; 32];
         let sig = NodeKeySignature::sign_direct(&node_key, &signing);
 
         // `serialize()` == `to_cbor(true).to_vec()` (the with-signature form).
@@ -3066,7 +3173,7 @@ mod tests {
 
         let signing = SigningKey::from_bytes(&[42u8; 32]);
         let trusted_pub = signing.verifying_key().to_bytes().to_vec();
-        let node_key = alloc::vec![7u8; 32];
+        let node_key = [7u8; 32];
         let auth = Authority::from_state(
             AumHash([0; 32]),
             State {
@@ -3079,7 +3186,7 @@ mod tests {
         );
         let mut sig = NodeKeySignature {
             sig_kind: SigKind::Direct,
-            pubkey: node_key.clone(),
+            pubkey: np(&node_key),
             key_id: trusted_pub,
             signature: Vec::new(),
             nested: None,
@@ -3132,8 +3239,7 @@ mod tests {
         }
         let cbor = sig.to_cbor(true).to_vec();
         let err = decode_node_key_signature(&cbor).unwrap_err();
-        // The shared generic-container depth guard in `decode_value` trips first (the CBOR is
-        // nested past the cap before the signature-shape walk runs), so the neutral message.
+        // The signature decoder bounds its maps at Go's `MaxNestedLevels` (16).
         assert_eq!(err, TkaError::Decode("CBOR nesting too deep"));
     }
 
@@ -3173,7 +3279,7 @@ mod tests {
         let wrapping = SigningKey::from_bytes(&[9u8; 32]);
         let wrapping_pub = wrapping.verifying_key().to_bytes().to_vec();
 
-        let node_key = alloc::vec![5u8; 32];
+        let node_key = [5u8; 32];
 
         let auth = Authority::from_state(
             AumHash([0; 32]),
@@ -3190,7 +3296,7 @@ mod tests {
         // signature is accepted.
         let mut inner = NodeKeySignature {
             sig_kind: SigKind::Direct,
-            pubkey: wrapping_pub.clone(),
+            pubkey: np(&wrapping.verifying_key().to_bytes()),
             key_id: trusted_pub.clone(),
             signature: Vec::new(),
             nested: None,
@@ -3202,7 +3308,7 @@ mod tests {
         // Outer Rotation: signs the node key with the wrapping key (verified STANDARD ed25519).
         let mut outer = NodeKeySignature {
             sig_kind: SigKind::Rotation,
-            pubkey: node_key.clone(),
+            pubkey: np(&node_key),
             key_id: Vec::new(),
             signature: Vec::new(),
             nested: Some(alloc::boxed::Box::new(inner)),
@@ -3244,7 +3350,7 @@ mod tests {
         let trusted_pub = trusted.verifying_key().to_bytes().to_vec();
         let wrapping = SigningKey::from_bytes(&[13u8; 32]);
         let wrapping_pub = wrapping.verifying_key().to_bytes().to_vec();
-        let node_key = alloc::vec![6u8; 32];
+        let node_key = [6u8; 32];
 
         let auth = Authority::from_state(
             AumHash([0; 32]),
@@ -3274,7 +3380,7 @@ mod tests {
 
             let mut outer = NodeKeySignature {
                 sig_kind: SigKind::Rotation,
-                pubkey: node_key.clone(),
+                pubkey: np(&node_key),
                 key_id: Vec::new(),
                 signature: Vec::new(),
                 nested: Some(alloc::boxed::Box::new(inner)),
@@ -3292,8 +3398,9 @@ mod tests {
             "a credential with empty pubkey (the Go shape) must verify"
         );
 
-        // An arbitrary credential `pubkey` is IGNORED (Go never checks it) — also accepted.
-        let cbor_arbitrary = build(alloc::vec![0xaau8; 32]);
+        // An arbitrary credential `pubkey` is IGNORED by the verify (Go never checks it) — also
+        // accepted, as long as it is a node key in Go's binary form, which `rotationDetails` parses.
+        let cbor_arbitrary = build(np_of(0xaa));
         assert!(
             auth.node_key_authorized(&node_key, &cbor_arbitrary).is_ok(),
             "a credential's pubkey is unused; an arbitrary value must not change the verdict"
@@ -3313,7 +3420,7 @@ mod tests {
             inner.signature = trusted.sign(&ih).to_bytes().to_vec();
             let mut outer = NodeKeySignature {
                 sig_kind: SigKind::Rotation,
-                pubkey: node_key.clone(),
+                pubkey: np(&node_key),
                 key_id: Vec::new(),
                 signature: Vec::new(),
                 nested: Some(alloc::boxed::Box::new(inner)),
@@ -3348,7 +3455,7 @@ mod tests {
         // The single rotation pivot key, carried only on the INNERMOST signature.
         let pivot = SigningKey::from_bytes(&[23u8; 32]);
         let pivot_pub = pivot.verifying_key().to_bytes().to_vec();
-        let node_key = alloc::vec![7u8; 32];
+        let node_key = [7u8; 32];
 
         let auth = Authority::from_state(
             AumHash([0; 32]),
@@ -3364,7 +3471,7 @@ mod tests {
         // Innermost: a Direct signature by the trusted key, carrying the pivot as its wrapping key.
         let mut inner = NodeKeySignature {
             sig_kind: SigKind::Direct,
-            pubkey: pivot_pub.clone(),
+            pubkey: np(&pivot.verifying_key().to_bytes()),
             key_id: trusted_pub.clone(),
             signature: Vec::new(),
             nested: None,
@@ -3377,7 +3484,7 @@ mod tests {
         // `inner`'s pivot. Its outer-of-inner signature is verified under the pivot key.
         let mut middle = NodeKeySignature {
             sig_kind: SigKind::Rotation,
-            pubkey: pivot_pub.clone(),
+            pubkey: np(&pivot.verifying_key().to_bytes()),
             key_id: Vec::new(),
             signature: Vec::new(),
             nested: Some(alloc::boxed::Box::new(inner)),
@@ -3389,7 +3496,7 @@ mod tests {
         // Outer rotation over `middle`: also resolves its verify key by recursing to the pivot.
         let mut outer = NodeKeySignature {
             sig_kind: SigKind::Rotation,
-            pubkey: node_key.clone(),
+            pubkey: np(&node_key),
             key_id: Vec::new(),
             signature: Vec::new(),
             nested: Some(alloc::boxed::Box::new(middle)),
@@ -4476,11 +4583,11 @@ mod tests {
         let a2 = child(&a1, AumKind::RemoveKey, None, revoked_pub.clone());
         let auth = Authority::from_chain(&[a0, a1, a2]).unwrap();
 
-        let node_key = alloc::vec![7u8; 32];
+        let node_key = [7u8; 32];
         // Signature from the still-trusted key authorizes.
         let mut sig = NodeKeySignature {
             sig_kind: SigKind::Direct,
-            pubkey: node_key.clone(),
+            pubkey: np(&node_key),
             key_id: trusted_pub.clone(),
             signature: Vec::new(),
             nested: None,
@@ -4496,7 +4603,7 @@ mod tests {
         // The same node key signed by the REVOKED key must be rejected (key no longer in state).
         let mut bad = NodeKeySignature {
             sig_kind: SigKind::Direct,
-            pubkey: node_key.clone(),
+            pubkey: np(&node_key),
             key_id: revoked_pub.clone(),
             signature: Vec::new(),
             nested: None,
@@ -5549,8 +5656,8 @@ mod tests {
     }
 
     /// The `null` (0xf6) major-7 arm is accepted ONLY for null; other major-7 simple/float values
-    /// are still rejected (fail-closed), and the `NodeKeySignature` path is unaffected because its
-    /// `expect_bytes` rejects null where bytes are required.
+    /// are still rejected (fail-closed), and the `NodeKeySignature` decoder is unaffected because it
+    /// accepts only a byte string where it wants bytes.
     #[test]
     fn decode_value_accepts_only_null_in_major7() {
         // Bare null decodes.
@@ -6694,14 +6801,14 @@ mod tests {
     fn rotation_chain(
         rotations: usize,
         inner_kind: SigKind,
-    ) -> (Authority, Vec<u8>, Vec<u8>, Vec<u8>) {
+    ) -> (Authority, [u8; 32], Vec<u8>, Vec<u8>) {
         use ed25519_dalek::{Signer, SigningKey};
 
         let trusted = SigningKey::from_bytes(&[7u8; 32]);
         let trusted_pub = trusted.verifying_key().to_bytes().to_vec();
         let wrapping = SigningKey::from_bytes(&[9u8; 32]);
         let wrapping_pub = wrapping.verifying_key().to_bytes().to_vec();
-        let node_key = alloc::vec![5u8; 32];
+        let node_key = [5u8; 32];
 
         let auth = Authority::from_state(
             AumHash([0; 32]),
@@ -6719,7 +6826,7 @@ mod tests {
         // not the kind).
         let mut inner = NodeKeySignature {
             sig_kind: inner_kind,
-            pubkey: wrapping_pub.clone(),
+            pubkey: np(&wrapping.verifying_key().to_bytes()),
             key_id: trusted_pub.clone(),
             signature: Vec::new(),
             nested: None,
@@ -6733,7 +6840,7 @@ mod tests {
         for _ in 0..rotations {
             let mut outer = NodeKeySignature {
                 sig_kind: SigKind::Rotation,
-                pubkey: node_key.clone(),
+                pubkey: np(&node_key),
                 key_id: Vec::new(),
                 signature: Vec::new(),
                 nested: Some(alloc::boxed::Box::new(current)),
@@ -6767,7 +6874,7 @@ mod tests {
         use ed25519_dalek::{Signer, SigningKey};
         let trusted = SigningKey::from_bytes(&[7u8; 32]);
         let trusted_pub = trusted.verifying_key().to_bytes().to_vec();
-        let node_key = alloc::vec![5u8; 32];
+        let node_key = [5u8; 32];
         let auth = Authority::from_state(
             AumHash([0; 32]),
             State {
@@ -6780,11 +6887,11 @@ mod tests {
         );
         let mut direct = NodeKeySignature {
             sig_kind: SigKind::Direct,
-            pubkey: node_key.clone(),
+            pubkey: np(&node_key),
             key_id: trusted_pub.clone(),
             signature: Vec::new(),
             nested: None,
-            wrapping_pubkey: node_key.clone(),
+            wrapping_pubkey: np(&node_key),
         };
         let h = direct.sig_hash();
         direct.signature = trusted.sign(&h).to_bytes().to_vec();
@@ -6845,7 +6952,7 @@ mod tests {
         let trusted_pub = trusted.verifying_key().to_bytes().to_vec();
         let wrapping = SigningKey::from_bytes(&[9u8; 32]);
         let wrapping_pub = wrapping.verifying_key().to_bytes().to_vec();
-        let node_key = alloc::vec![5u8; 32];
+        let node_key = [5u8; 32];
         let auth = Authority::from_state(
             AumHash([0; 32]),
             State {
@@ -6857,39 +6964,51 @@ mod tests {
             },
         );
 
-        // Inner Credential with a deliberately MALFORMED (3-byte) pubkey. The credential is signed by
-        // the trusted key over the wrapping pubkey; the verify path does not constrain its `pubkey`.
-        let mut inner = NodeKeySignature {
-            sig_kind: SigKind::Credential,
-            pubkey: alloc::vec![1u8, 2u8, 3u8], // wrong length (not 32)
-            key_id: trusted_pub.clone(),
-            signature: Vec::new(),
-            nested: None,
-            wrapping_pubkey: wrapping_pub.clone(),
-        };
-        let inner_hash = inner.sig_hash();
-        inner.signature = trusted.sign(&inner_hash).to_bytes().to_vec();
+        // Inner Credential with a deliberately MALFORMED pubkey: 3 bytes, the 32 key bytes without
+        // Go's `np` prefix, and a wrong prefix. The credential is signed by the trusted key over the
+        // wrapping pubkey; the verify path does not constrain its `pubkey`.
+        for malformed in [
+            alloc::vec![1u8, 2u8, 3u8],
+            alloc::vec![0x11u8; 32],
+            [&b"nq"[..], &[0x11u8; 32]].concat(),
+            [&b"np"[..], &[0x11u8; 33]].concat(),
+        ] {
+            let mut inner = NodeKeySignature {
+                sig_kind: SigKind::Credential,
+                pubkey: malformed.clone(),
+                key_id: trusted_pub.clone(),
+                signature: Vec::new(),
+                nested: None,
+                wrapping_pubkey: wrapping_pub.clone(),
+            };
+            let inner_hash = inner.sig_hash();
+            inner.signature = trusted.sign(&inner_hash).to_bytes().to_vec();
 
-        let mut outer = NodeKeySignature {
-            sig_kind: SigKind::Rotation,
-            pubkey: node_key.clone(),
-            key_id: Vec::new(),
-            signature: Vec::new(),
-            nested: Some(alloc::boxed::Box::new(inner)),
-            wrapping_pubkey: Vec::new(),
-        };
-        let outer_hash = outer.sig_hash();
-        outer.signature = wrapping.sign(&outer_hash).to_bytes().to_vec();
-        let cbor = outer.to_cbor(true).to_vec();
+            let mut outer = NodeKeySignature {
+                sig_kind: SigKind::Rotation,
+                pubkey: np(&node_key),
+                key_id: Vec::new(),
+                signature: Vec::new(),
+                nested: Some(alloc::boxed::Box::new(inner)),
+                wrapping_pubkey: Vec::new(),
+            };
+            let outer_hash = outer.sig_hash();
+            outer.signature = wrapping.sign(&outer_hash).to_bytes().to_vec();
+            let cbor = outer.to_cbor(true).to_vec();
 
-        // The signatures themselves verify, but details extraction rejects the bad-length nested
-        // pubkey fail-closed (Go drops the peer here).
-        let err = auth
-            .node_key_authorized_with_details(&node_key, &cbor)
-            .unwrap_err();
-        assert_eq!(err, TkaError::Decode("nested rotation pubkey wrong length"));
-        // And the bool authorize path rejects identically (no fail-open).
-        assert!(auth.node_key_authorized(&node_key, &cbor).is_err());
+            // The signatures themselves verify, but details extraction rejects the malformed nested
+            // pubkey fail-closed (Go drops the peer here).
+            let err = auth
+                .node_key_authorized_with_details(&node_key, &cbor)
+                .unwrap_err();
+            assert_eq!(
+                err,
+                TkaError::Decode("nested rotation pubkey is not a node key"),
+                "{malformed:02x?}"
+            );
+            // And the bool authorize path rejects identically (no fail-open).
+            assert!(auth.node_key_authorized(&node_key, &cbor).is_err());
+        }
     }
 
     /// The verify verdict of `node_key_authorized` is byte-identical to the details path across the
@@ -6969,31 +7088,37 @@ mod tests {
         1 + sig.nested.as_deref().map_or(0, sig_chain_length)
     }
 
+    /// A node key `[b; 32]` in Go's binary form, as signatures name it (`NodePublic.MarshalBinary`).
+    fn np_of(b: u8) -> Vec<u8> {
+        np(&[b; 32])
+    }
+
     /// Go `TestResignNKS`, case for case: the re-signed chain verifies for the new key, names the
-    /// expected previous keys, and a 16-key chain is trimmed to 15. Node keys are the raw 32 bytes,
-    /// the form this crate's verifier compares today.
+    /// expected previous keys (the 32 key bytes, as Go's `[]key.NodePublic`), and a 16-key chain is
+    /// trimmed to 15. Node keys in signatures are in Go's binary form (`np` and the key), as Go's
+    /// test marshals them.
     #[test]
     fn resign_nks_go_cases() {
         let raw = |b: u8| alloc::vec![b; 32];
-        let (auth_key, tl, direct) = resign_fixture(raw);
+        let (auth_key, tl, direct) = resign_fixture(np_of);
         let cases = [
             ("first-rotation", direct.serialize(), alloc::vec![0x30]),
             (
                 "second-rotation",
-                resign_chain(&direct, &tl, raw, 0..1),
+                resign_chain(&direct, &tl, np_of, 0..1),
                 alloc::vec![0x40, 0x30],
             ),
             (
                 "truncate-chain",
-                resign_chain(&direct, &tl, raw, 0..15),
+                resign_chain(&direct, &tl, np_of, 0..15),
                 (0x41..=0x4e).rev().chain([0x30]).collect(),
             ),
         ];
         for (name, old, want_prev) in cases {
-            let new_node = raw(0x90);
+            let new_node = [0x90; 32];
             let got = resign_nks(&tl, &new_node, &old).unwrap();
             let got = decode_node_key_signature(&got).unwrap();
-            got.verify_signature(&new_node, &auth_key)
+            got.verify_signature(&np(&new_node), &auth_key)
                 .unwrap_or_else(|e| panic!("{name}: verify: {e}"));
             let details = got.rotation_details().unwrap().unwrap();
             let want: Vec<Vec<u8>> = want_prev.into_iter().map(raw).collect();
@@ -7006,12 +7131,11 @@ mod tests {
     /// early return, which `TestResignNKS` does not reach).
     #[test]
     fn resign_nks_same_key_returns_old_signature() {
-        let raw = |b: u8| alloc::vec![b; 32];
-        let (_, tl, direct) = resign_fixture(raw);
-        let old = resign_chain(&direct, &tl, raw, 0..1);
-        assert_eq!(resign_nks(&tl, &raw(0x40), &old).unwrap(), old);
+        let (_, tl, direct) = resign_fixture(np_of);
+        let old = resign_chain(&direct, &tl, np_of, 0..1);
+        assert_eq!(resign_nks(&tl, &[0x40; 32], &old).unwrap(), old);
         assert!(matches!(
-            resign_nks(&tl, &raw(0x40), &old[..old.len() - 1]),
+            resign_nks(&tl, &[0x40; 32], &old[..old.len() - 1]),
             Err(TkaError::Decode(_))
         ));
     }
@@ -7049,7 +7173,7 @@ mod tests {
             .serialize();
         // "repeated": 32 successive re-signs from the direct signature, step j to `np(0xc0 + j)`.
         let repeated = (0..32u8).fold(direct.serialize(), |sig, j| {
-            resign_nks(&tl, &np(0xc0 + j), &sig).unwrap()
+            resign_nks(&tl, &[0xc0 + j; 32], &sig).unwrap()
         });
         let cases = [
             ("first-rotation", direct.serialize(), 0x90, None),
@@ -7107,7 +7231,7 @@ mod tests {
                 "{name}"
             );
 
-            let out = out.unwrap_or_else(|| resign_nks(&tl, &np(new_key), &old).unwrap());
+            let out = out.unwrap_or_else(|| resign_nks(&tl, &[new_key; 32], &old).unwrap());
             assert!(out == want_out, "{name}: re-signed bytes differ from Go's");
             assert_eq!(
                 decode_node_key_signature(&out).is_ok(),
@@ -7119,6 +7243,8 @@ mod tests {
 
     /// Go `TestNodeKeySignatureRotationDetails`, case for case: each signature verifies for its node
     /// key, and the details name the previous keys and the initial signature's kind and wrapping key.
+    /// Signatures name node keys in Go's binary form (`np` and the key, as Go's test marshals them);
+    /// the details hold the 32 key bytes, outermost first, as Go's `[]key.NodePublic`.
     #[test]
     fn node_key_signature_rotation_details_go_cases() {
         let k_priv = ed25519_dalek::SigningKey::from_bytes(&[1u8; 32]);
@@ -7130,11 +7256,7 @@ mod tests {
         };
         let c_priv = ed25519_dalek::SigningKey::from_bytes(&[2u8; 32]);
         let c_pub = c_priv.verifying_key().to_bytes().to_vec();
-        let (n1, n2, n3) = (
-            alloc::vec![0x11; 32],
-            alloc::vec![0x12; 32],
-            alloc::vec![0x13; 32],
-        );
+        let (n1, n2, n3) = (np_of(0x11), np_of(0x12), np_of(0x13));
         fn sig(
             sig_kind: SigKind,
             pubkey: &[u8],
@@ -7158,7 +7280,7 @@ mod tests {
         );
         let credential = signed(sig(SigKind::Credential, &[], &pubk, &c_pub, None), &k_priv);
         let details = |prev: &[&Vec<u8>], kind| RotationDetails {
-            prev_node_keys: prev.iter().map(|p| p.to_vec()).collect(),
+            prev_node_keys: prev.iter().map(|p| p[2..].to_vec()).collect(),
             initial_sig_kind: kind,
             initial_wrapping_pubkey: c_pub.clone(),
         };
@@ -7199,5 +7321,566 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{name}: verify: {e}"));
             assert_eq!(s.rotation_details().unwrap(), want, "{name}");
         }
+    }
+
+    // ----- The bounded signature decoder against hostile input -----
+
+    /// A signature from a map poll is attacker-controlled, so its decoder checks each value's shape
+    /// at its head: a collection where a signature has none is refused before a single element of
+    /// it is decoded. Each blob below claims more elements than it holds, which a decoder that
+    /// materialized the collection first would report instead.
+    #[test]
+    fn signature_shape_is_checked_before_a_collection_is_decoded() {
+        let cases: [(&[u8], &str); 6] = [
+            // array(1_048_576), no elements.
+            (
+                &[0x9a, 0x00, 0x10, 0x00, 0x00],
+                "signature is not an int-keyed map",
+            ),
+            // map(1_048_576), no pairs: read pair by pair, so the first is found missing.
+            (&[0xba, 0x00, 0x10, 0x00, 0x00], "empty CBOR"),
+            // { "a": … }: a text-keyed map.
+            (
+                &[0xa1, 0x61, 0x61, 0x00],
+                "signature is not an int-keyed map",
+            ),
+            // { 2: array(4096) holding one element }.
+            (
+                &[0xa1, 0x02, 0x99, 0x10, 0x00, 0x00],
+                "expected byte string",
+            ),
+            // { 5: array(4096) holding one element }: the nested signature is not a map.
+            (
+                &[0xa1, 0x05, 0x99, 0x10, 0x00, 0x00],
+                "signature is not an int-keyed map",
+            ),
+            // { 7: array(4096) holding one element }: no seventh field.
+            (
+                &[0xa1, 0x07, 0x99, 0x10, 0x00, 0x00],
+                "unknown signature field",
+            ),
+        ];
+        for (blob, want) in cases {
+            assert_eq!(
+                decode_node_key_signature(blob),
+                Err(TkaError::Decode(want)),
+                "{blob:02x?}"
+            );
+        }
+    }
+
+    /// A valid `Direct` signature by the trusted key for node key `[7; 32]`, the authority that
+    /// trusts that key, and the signature's bytes.
+    fn trusted_direct() -> (Authority, Vec<u8>) {
+        let signer = ed25519_dalek::SigningKey::from_bytes(&[42; 32]);
+        let auth = Authority::from_state(
+            AumHash([0; 32]),
+            State {
+                keys: alloc::vec![Key {
+                    kind: KeyKind::Ed25519,
+                    votes: 1,
+                    public: signer.verifying_key().to_bytes().to_vec(),
+                }],
+            },
+        );
+        let sig = NodeKeySignature::sign_direct(&[7; 32], &signer).serialize();
+        assert_eq!(auth.node_key_authorized(&[7; 32], &sig), Ok(()));
+        (auth, sig)
+    }
+
+    /// Hostile CBOR in place of a node-key signature (Go `cborDecOpts`, `tka/tka.go:22-32`): each
+    /// fails the check through the public API with a decode error, never a panic and never an
+    /// authorization. The valid signature it is built from authorizes, so each failure is the
+    /// mutation's own.
+    #[test]
+    fn a_hostile_signature_fails_the_check() {
+        let (auth, valid) = trusted_direct();
+        let with = |f: &dyn Fn(&mut Vec<u8>)| {
+            let mut blob = valid.clone();
+            f(&mut blob);
+            blob
+        };
+        let cases: [(&str, Vec<u8>, &str); 17] = [
+            ("empty", Vec::new(), "empty CBOR"),
+            (
+                "a trailing byte",
+                with(&|b| b.push(0x00)),
+                "trailing bytes after signature",
+            ),
+            (
+                "a second signature after the first",
+                with(&|b| b.extend(valid.clone())),
+                "trailing bytes after signature",
+            ),
+            (
+                "truncated by one byte",
+                with(&|b| {
+                    b.pop();
+                }),
+                "byte string truncated",
+            ),
+            (
+                "an indefinite-length map",
+                alloc::vec![0xbf, 0x01, 0x01, 0xff],
+                "indefinite/reserved CBOR length",
+            ),
+            (
+                "an indefinite-length byte string",
+                alloc::vec![0xa2, 0x01, 0x01, 0x02, 0x5f, 0x41, 0x00, 0xff],
+                "indefinite/reserved CBOR length",
+            ),
+            (
+                "a tagged signature",
+                [&[0xc0][..], &valid].concat(),
+                "signature is not an int-keyed map",
+            ),
+            (
+                "a tagged byte string",
+                alloc::vec![0xa2, 0x01, 0x01, 0x02, 0xc2, 0x41, 0x00],
+                "expected byte string",
+            ),
+            (
+                "a byte string claiming 2^64-1 bytes",
+                alloc::vec![
+                    0xa2, 0x01, 0x01, 0x02, 0x5b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                ],
+                "byte string truncated",
+            ),
+            (
+                // 2^32 + 1: its low 32 bits, 1, fit the byte that follows.
+                "a byte string claiming 2^32+1 bytes",
+                alloc::vec![
+                    0xa2, 0x01, 0x01, 0x02, 0x5b, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+                    0x00,
+                ],
+                "byte string truncated",
+            ),
+            (
+                "a negative key",
+                alloc::vec![0xa1, 0x20, 0x01],
+                "signature is not an int-keyed map",
+            ),
+            (
+                "a duplicate key",
+                alloc::vec![0xa2, 0x01, 0x01, 0x01, 0x01],
+                "duplicate map key",
+            ),
+            (
+                "a float kind",
+                alloc::vec![0xa1, 0x01, 0xf9, 0x3c, 0x00],
+                "sig kind not uint",
+            ),
+            (
+                "an unknown kind",
+                alloc::vec![0xa1, 0x01, 0x09],
+                "unknown sig kind",
+            ),
+            ("no kind", alloc::vec![0xa0], "signature missing kind"),
+            (
+                "a nested value that is not a signature",
+                alloc::vec![0xa2, 0x01, 0x02, 0x05, 0x41, 0x00],
+                "signature is not an int-keyed map",
+            ),
+            (
+                "a map claiming 2^32 pairs",
+                alloc::vec![0xbb, 0, 0, 0, 1, 0, 0, 0, 0, 0x01, 0x01],
+                "empty CBOR",
+            ),
+        ];
+        for (name, blob, want) in cases {
+            assert_eq!(
+                auth.node_key_authorized_with_details(&[7; 32], &blob),
+                Err(TkaError::Decode(want)),
+                "{name}"
+            );
+        }
+    }
+
+    /// A head that is not in shortest form is read as it was before this decoder (the shared
+    /// head reader accepts it), and the signature hash is taken over the canonical re-encoding,
+    /// so the same signature still authorizes.
+    #[test]
+    fn a_non_shortest_head_decodes_to_the_same_signature() {
+        let (auth, valid) = trusted_direct();
+        assert_eq!(valid[0], 0xa4, "a Direct signature is map(4)");
+        // map(4) written with a one-byte argument: 0xb8 0x04.
+        let long_head = [&[0xb8, 0x04][..], &valid[1..]].concat();
+        assert_eq!(
+            decode_node_key_signature(&long_head),
+            decode_node_key_signature(&valid)
+        );
+        assert_eq!(auth.node_key_authorized(&[7; 32], &long_head), Ok(()));
+    }
+
+    /// Go's `verifySignature` parses a rotation's nested node key (`nestedPub.UnmarshalBinary`,
+    /// `tka/sig.go:281-285`) before it recurses, so a nested `Direct` whose key is empty, raw or
+    /// otherwise not `np` and 32 bytes fails even when every signature in the chain is valid. An
+    /// empty key is the case nothing later catches: the rotation details skip an empty key, as
+    /// Go's `rotationDetails` does.
+    #[test]
+    fn a_nested_key_not_in_binary_form_fails_the_check() {
+        let (priv_key, k) = go_testing_key(1);
+        let (r_priv, _) = go_testing_key(2);
+        let r_pub = r_priv.verifying_key().to_bytes().to_vec();
+        let auth = go_authority(&k);
+        for nested_key in [
+            Vec::new(),
+            alloc::vec![1u8; 32],
+            [&b"nq"[..], &[1u8; 32]].concat(),
+            [&b"nP"[..], &[1u8; 32]].concat(),
+            [&b"np"[..], &[1u8; 31]].concat(),
+            [&b"np"[..], &[1u8; 33]].concat(),
+        ] {
+            let nested = go_signed(
+                NodeKeySignature {
+                    sig_kind: SigKind::Direct,
+                    pubkey: nested_key.clone(),
+                    key_id: k.id().to_vec(),
+                    signature: Vec::new(),
+                    nested: None,
+                    wrapping_pubkey: r_pub.clone(),
+                },
+                &priv_key,
+            );
+            assert_eq!(nested.verify_signature(&nested_key, &k), Ok(()));
+            let sig = go_rotation(go_node_key(2), nested, &r_priv);
+            assert_eq!(
+                auth.node_key_authorized_with_details(&[2; 32], &sig.serialize()),
+                Err(TkaError::Decode("nested pubkey is not a node key")),
+                "{nested_key:02x?}"
+            );
+        }
+    }
+
+    // ----- Go `tka/sig_test.go` (v1.106.0), case for case -----
+
+    /// Go `testingKey25519(t, seed)` with `Key{Kind: Key25519, Votes: 2}`: a signing key and the
+    /// lock key it is.
+    fn go_testing_key(seed: u8) -> (ed25519_dalek::SigningKey, Key) {
+        let signer = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+        let key = Key {
+            kind: KeyKind::Ed25519,
+            votes: 2,
+            public: signer.verifying_key().to_bytes().to_vec(),
+        };
+        (signer, key)
+    }
+
+    /// Go `key.NewNode().Public().MarshalBinary()`, from a fixed seed: `np` and the 32 key bytes.
+    fn go_node_key(seed: u8) -> Vec<u8> {
+        np(&[seed; 32])
+    }
+
+    /// `sig` with its `Signature` made by `signer` over its `SigHash` (Go
+    /// `sig.Signature = ed25519.Sign(priv, sigHash[:])`).
+    fn go_signed(
+        mut sig: NodeKeySignature,
+        signer: &ed25519_dalek::SigningKey,
+    ) -> NodeKeySignature {
+        use ed25519_dalek::Signer;
+        sig.signature = signer.sign(&sig.sig_hash()).to_bytes().to_vec();
+        sig
+    }
+
+    /// Go `NodeKeySignature{SigKind: SigRotation, Pubkey: node_key, Nested: &nested}`, signed.
+    fn go_rotation(
+        node_key: Vec<u8>,
+        nested: NodeKeySignature,
+        signer: &ed25519_dalek::SigningKey,
+    ) -> NodeKeySignature {
+        go_signed(
+            NodeKeySignature {
+                sig_kind: SigKind::Rotation,
+                pubkey: node_key,
+                key_id: Vec::new(),
+                signature: Vec::new(),
+                nested: Some(alloc::boxed::Box::new(nested)),
+                wrapping_pubkey: Vec::new(),
+            },
+            signer,
+        )
+    }
+
+    /// Go `copy(sig.Signature, []byte{1, 2, 3, 4})`.
+    fn go_corrupted(mut sig: NodeKeySignature) -> NodeKeySignature {
+        sig.signature[..4].copy_from_slice(&[1, 2, 3, 4]);
+        sig
+    }
+
+    /// An authority trusting `k` alone.
+    fn go_authority(k: &Key) -> Authority {
+        Authority::from_state(
+            AumHash([0; 32]),
+            State {
+                keys: alloc::vec![k.clone()],
+            },
+        )
+    }
+
+    /// Go `TestSigDirect`.
+    #[test]
+    fn go_sig_direct() {
+        let node = go_node_key(1);
+        let (priv_key, mut k) = go_testing_key(1);
+        let unsigned = NodeKeySignature {
+            sig_kind: SigKind::Direct,
+            pubkey: node.clone(),
+            key_id: k.id().to_vec(),
+            signature: Vec::new(),
+            nested: None,
+            wrapping_pubkey: Vec::new(),
+        };
+        let sig_hash = unsigned.sig_hash();
+        let sig = go_signed(unsigned, &priv_key);
+        assert_eq!(sig.sig_hash(), sig_hash, "sigHash changed after signing");
+
+        assert_eq!(sig.verify_signature(&node, &k), Ok(()));
+        assert_eq!(
+            go_authority(&k).node_key_authorized(&[1; 32], &sig.serialize()),
+            Ok(())
+        );
+        assert_eq!(
+            sig.verify_signature(&go_node_key(2), &k),
+            Err(TkaError::NodeKeyMismatch),
+            "a different node key"
+        );
+        assert_eq!(
+            go_authority(&k).node_key_authorized(&[2; 32], &sig.serialize()),
+            Err(TkaError::NodeKeyMismatch),
+            "a different node key, through the authority"
+        );
+        k.public[..4].copy_from_slice(&[1, 2, 3, 4]);
+        assert!(
+            sig.verify_signature(&node, &k).is_err(),
+            "the wrong verification key"
+        );
+    }
+
+    /// Go `TestSigNested`. Where Go corrupts the inner signature in place, the outer is signed
+    /// again over the corrupted inner here, so the failure is the inner signature's own.
+    #[test]
+    fn go_sig_nested() {
+        let (priv_key, k) = go_testing_key(1);
+        let (r_priv, _) = go_testing_key(2);
+        let r_pub = r_priv.verifying_key().to_bytes().to_vec();
+        let old_node = go_node_key(1);
+        let node = go_node_key(2);
+
+        let nested_sig = go_signed(
+            NodeKeySignature {
+                sig_kind: SigKind::Direct,
+                pubkey: old_node.clone(),
+                key_id: k.id().to_vec(),
+                signature: Vec::new(),
+                nested: None,
+                wrapping_pubkey: r_pub,
+            },
+            &priv_key,
+        );
+        assert_eq!(nested_sig.verify_signature(&old_node, &k), Ok(()));
+        assert_eq!(sig_chain_length(&nested_sig), 1);
+
+        let sig = go_rotation(node.clone(), nested_sig.clone(), &r_priv);
+        assert_eq!(sig.verify_signature(&node, &k), Ok(()));
+        assert_eq!(sig_chain_length(&sig), 2);
+        assert_eq!(
+            go_authority(&k).node_key_authorized(&[2; 32], &sig.serialize()),
+            Ok(())
+        );
+
+        let k_bad = Key {
+            kind: KeyKind::Ed25519,
+            votes: 2,
+            public: alloc::vec![1, 2, 3, 4],
+        };
+        assert!(
+            sig.verify_signature(&node, &k_bad).is_err(),
+            "the wrong verification key"
+        );
+
+        let bad_inner = go_rotation(node.clone(), go_corrupted(nested_sig.clone()), &r_priv);
+        assert_eq!(
+            bad_inner.verify_signature(&node, &k),
+            Err(TkaError::BadSignature),
+            "a bad inner signature"
+        );
+
+        assert_eq!(
+            go_corrupted(sig.clone()).verify_signature(&node, &k),
+            Err(TkaError::BadSignature),
+            "a bad outer signature"
+        );
+
+        let wrong_signer = go_rotation(node.clone(), nested_sig, &priv_key);
+        assert_eq!(
+            wrong_signer.verify_signature(&node, &k),
+            Err(TkaError::BadSignature),
+            "an outer signature by a key other than the WrappingPubkey"
+        );
+    }
+
+    /// Go `TestSigNested_DeepNesting`: a `Direct` and 15 rotations, Go's `MaxNestedLevels` of 16
+    /// maps, authorize the last node key through the public API; one more level does not decode.
+    /// A corrupt inner or intermediate signature fails (the layers above it are signed again
+    /// over it, so the failure is that signature's own).
+    #[test]
+    fn go_sig_nested_deep_nesting() {
+        let (priv_key, k) = go_testing_key(1);
+        let (r_priv, _) = go_testing_key(2);
+        let r_pub = r_priv.verifying_key().to_bytes().to_vec();
+        let old_node = go_node_key(1);
+        let nested_sig = go_signed(
+            NodeKeySignature {
+                sig_kind: SigKind::Direct,
+                pubkey: old_node.clone(),
+                key_id: k.id().to_vec(),
+                signature: Vec::new(),
+                nested: None,
+                wrapping_pubkey: r_pub,
+            },
+            &priv_key,
+        );
+        assert_eq!(nested_sig.verify_signature(&old_node, &k), Ok(()));
+
+        // Rotation layer `i` (1-based) names node key `i + 1`; `corrupt` is the layer, counted
+        // from the innermost `Direct` (0), whose signature is corrupted.
+        let chain = |layers: u8, corrupt: Option<u8>| {
+            let mut outer = nested_sig.clone();
+            if corrupt == Some(0) {
+                outer = go_corrupted(outer);
+            }
+            for layer in 1..=layers {
+                outer = go_rotation(go_node_key(layer + 1), outer, &r_priv);
+                if corrupt == Some(layer) {
+                    outer = go_corrupted(outer);
+                }
+            }
+            outer
+        };
+        let last_node_key = go_node_key(16);
+
+        let outer = chain(15, None);
+        assert_eq!(outer.verify_signature(&last_node_key, &k), Ok(()));
+        let auth = go_authority(&k);
+        let details = auth
+            .node_key_authorized_with_details(&[16; 32], &outer.serialize())
+            .expect("16 levels authorize")
+            .expect("a rotation has details");
+        let prev: Vec<Vec<u8>> = (1..=15u8).rev().map(|seed| [seed; 32].to_vec()).collect();
+        assert_eq!(
+            details.prev_node_keys, prev,
+            "the prior node keys, outermost first"
+        );
+
+        let too_deep = chain(16, None);
+        assert_eq!(
+            auth.node_key_authorized(&[17; 32], &too_deep.serialize()),
+            Err(TkaError::Decode("CBOR nesting too deep")),
+            "17 levels is past Go's MaxNestedLevels"
+        );
+
+        assert_eq!(
+            chain(15, Some(0)).verify_signature(&last_node_key, &k),
+            Err(TkaError::BadSignature),
+            "a bad inner signature"
+        );
+        // Go's `outer.Nested.Nested`: two layers in from the outermost.
+        assert_eq!(
+            chain(15, Some(13)).verify_signature(&last_node_key, &k),
+            Err(TkaError::BadSignature),
+            "a bad intermediate signature"
+        );
+    }
+
+    /// Go `TestSigCredential`. Where Go corrupts the inner signature in place, the outer is signed
+    /// again over the corrupted inner here, so the failure is the inner signature's own.
+    #[test]
+    fn go_sig_credential() {
+        let (priv_key, k) = go_testing_key(1);
+        let (c_priv, _) = go_testing_key(2);
+        let c_pub = c_priv.verifying_key().to_bytes().to_vec();
+        let node = go_node_key(1);
+
+        let nested_sig = go_signed(
+            NodeKeySignature {
+                sig_kind: SigKind::Credential,
+                pubkey: Vec::new(),
+                key_id: k.id().to_vec(),
+                signature: Vec::new(),
+                nested: None,
+                wrapping_pubkey: c_pub,
+            },
+            &priv_key,
+        );
+        let sig = go_rotation(node.clone(), nested_sig.clone(), &c_priv);
+        assert_eq!(sig.verify_signature(&node, &k), Ok(()));
+
+        let k_bad = Key {
+            kind: KeyKind::Ed25519,
+            votes: 2,
+            public: alloc::vec![1, 2, 3, 4],
+        };
+        assert!(
+            sig.verify_signature(&node, &k_bad).is_err(),
+            "the wrong verification key"
+        );
+
+        let auth = go_authority(&k);
+        assert_eq!(
+            auth.node_key_authorized(&[1; 32], &nested_sig.serialize()),
+            Err(TkaError::CredentialCannotAuthorize),
+            "a SigCredential alone"
+        );
+        assert_eq!(auth.node_key_authorized(&[1; 32], &sig.serialize()), Ok(()));
+
+        let bad_inner = go_rotation(node.clone(), go_corrupted(nested_sig.clone()), &c_priv);
+        assert_eq!(
+            bad_inner.verify_signature(&node, &k),
+            Err(TkaError::BadSignature),
+            "a bad inner signature"
+        );
+        assert_eq!(
+            go_corrupted(sig.clone()).verify_signature(&node, &k),
+            Err(TkaError::BadSignature),
+            "a bad outer signature"
+        );
+        assert_eq!(
+            sig.verify_signature(&go_node_key(2), &k),
+            Err(TkaError::NodeKeyMismatch),
+            "a different node key"
+        );
+        let wrong_signer = go_rotation(node.clone(), nested_sig, &priv_key);
+        assert_eq!(
+            wrong_signer.verify_signature(&node, &k),
+            Err(TkaError::BadSignature),
+            "an outer signature by a key other than the WrappingPubkey"
+        );
+    }
+
+    /// Go `TestSigSerializeUnserialize`: a `Direct` holding a nested `Direct`, which no verify
+    /// accepts, still decodes to the signature that was encoded.
+    #[test]
+    fn go_sig_serialize_unserialize() {
+        let node_key_pub = alloc::vec![1, 2, 3, 4];
+        let (priv_key, k) = go_testing_key(1);
+        let sig = go_signed(
+            NodeKeySignature {
+                sig_kind: SigKind::Direct,
+                pubkey: node_key_pub.clone(),
+                key_id: k.id().to_vec(),
+                signature: Vec::new(),
+                nested: Some(alloc::boxed::Box::new(NodeKeySignature {
+                    sig_kind: SigKind::Direct,
+                    pubkey: node_key_pub,
+                    key_id: k.id().to_vec(),
+                    signature: Vec::new(),
+                    nested: None,
+                    wrapping_pubkey: Vec::new(),
+                })),
+                wrapping_pubkey: Vec::new(),
+            },
+            &priv_key,
+        );
+        assert_eq!(decode_node_key_signature(&sig.serialize()), Ok(sig));
     }
 }
