@@ -209,13 +209,25 @@ fn a_keepalive_that_cannot_send_drops_its_pending_repeat() {
     p.arm(TimerKind::Keepalive);
     // The session can no longer send (a give-up keeps a young keypair, so spend its nonces).
     let peer = p.a.peers.get_mut(&ID).unwrap();
-    peer.keypairs.current_mut().unwrap().send.exhaust();
+    peer.keypairs.current_mut().unwrap().send.expire();
+    // No keepalive goes out on the spent session; it is staged and starts a handshake (wireguard-go
+    // `SendKeepalive`).
     let out =
         p.a.dispatch_events(Instant::now() + Duration::from_secs(12));
-    assert!(out.to_peers.is_empty(), "{out:?}");
+    assert_eq!(lens(&out), vec![INITIATION_LEN], "{out:?}");
 
-    // A new session: one data packet from B earns one keepalive, and nothing is armed after it.
-    p.handshake();
+    // A new session from that handshake: one data packet from B earns one keepalive, and nothing
+    // is armed after it.
+    let at = Instant::now() + REKEY_TIMEOUT * p.handshakes;
+    p.handshakes += 1;
+    let response = packets(p.b.recv_from_at(None, packets(out.to_peers), at).to_peers);
+    let confirm = packets(p.a.recv(response).to_peers);
+    assert_eq!(
+        confirm.len(),
+        1,
+        "the staged keepalive confirms the session"
+    );
+    p.b.recv(confirm);
     p.arm(TimerKind::Keepalive);
     let out =
         p.a.dispatch_events(Instant::now() + Duration::from_secs(12));

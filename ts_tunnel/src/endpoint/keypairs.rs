@@ -173,6 +173,16 @@ impl Keypairs {
         retire(ids, self.next.take());
     }
 
+    /// wireguard-go `ExpireCurrentKeypairs` (`device/peer.go:403-411`): `current` and `next` may
+    /// no longer send (their send nonce is put at `RejectAfterMessages`). No keypair enters,
+    /// leaves or moves, so every slot stays receivable until it is retired as usual, and a `next`
+    /// can still be confirmed.
+    pub(super) fn expire_send(&mut self) {
+        for keypair in [&mut self.current, &mut self.next].into_iter().flatten() {
+            keypair.send.expire();
+        }
+    }
+
     /// The keypair to send on: `current`, if it may still send (wireguard-go
     /// `SendStagedPackets`: not past `RejectAfterTime` and below `RejectAfterMessages`,
     /// `device/send.go:573-578`).

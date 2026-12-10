@@ -13,16 +13,19 @@ use zerocopy::IntoBytes;
 
 use crate::{
     config::{PeerConfig, PeerId},
-    handshake::{Handshake, ReceivedHandshake, initiate_handshake},
-    macs::{CookieGenerator, MACReceiver, MACSender},
+    handshake::{Handshake, ReceivedHandshake, SentHandshake, initiate_handshake},
+    macs::{CookieGenerator, MACSender},
     messages::{
         CookieReply, Initiation, MIN_MESSAGE_SIZE, Message, Response, SessionId, set_retry,
     },
     time::TAI64NClock,
 };
 
+mod key_change;
 mod keypairs;
 
+use key_change::Identity;
+pub use key_change::KeyChanged;
 use keypairs::Keypairs;
 
 const MAX_QUEUED_PER_PEER: usize = 32;
@@ -170,6 +173,12 @@ struct Peer {
     /// [`PeerTimers::claim`].
     timers: PeerTimers,
     send_another_keepalive: bool,
+    /// A key change retired this peer's initiation in flight and no initiation has been sent
+    /// since. The retired initiation's retransmit timer stays armed, as in Go, and when it fires
+    /// [`Peer::handshake_timeout`] sends a retry under the new key. Cleared when an initiation
+    /// goes out ([`Peer::send_initiation`]), when that timer gives up, and when a keypair that may
+    /// send is confirmed.
+    retry_owed: bool,
     /// Consecutive failed handshake-initiation retransmits for the current attempt (Go wireguard-go
     /// `peer.timers.handshakeAttempts`). Incremented each time `REKEY_TIMEOUT` fires with no
     /// response; reset to 0 when a *fresh* (non-retry) handshake is started or a handshake completes.
@@ -192,6 +201,7 @@ impl Peer {
             cookie_sender: macs,
             timers: PeerTimers::default(),
             send_another_keepalive: false,
+            retry_owed: false,
             handshake_attempts: 0,
         }
     }
@@ -479,7 +489,7 @@ impl Peer {
         let Some(keypair) = self.handshake.finish(
             packet,
             &self.config.psk,
-            &endpoint.my_cookie,
+            &endpoint.identity.my_cookie,
             self.config.hybrid,
             now,
         ) else {
@@ -594,6 +604,16 @@ impl Peer {
                 self.timers.cancel(TimerKind::Retransmit);
                 self.handshake_attempts = 0;
             }
+            // A keypair that may send settles the retry a key change left armed: Go's
+            // `timersHandshakeComplete` cancels the kept retransmit here (`device/timers.go:
+            // 205-211`). A `next` the key change expired cannot send once promoted, so its
+            // confirmation leaves the retry armed, where Go would cancel it and wait for the next
+            // send or keepalive.
+            if self.retry_owed && self.keypairs.sendable(now).is_some() {
+                self.timers.cancel(TimerKind::Retransmit);
+                self.handshake_attempts = 0;
+                self.retry_owed = false;
+            }
             // A fresh send session is live: start the persistent-keepalive clock, report the
             // session (wireguard-go calls `peer.SendPriorityMessage()` here, `device/receive.go`)
             // and send what is staged (`SendStagedPackets`).
@@ -698,14 +718,18 @@ impl Peer {
     /// completing the handshake cancels that timer, so no completed or replaced initiation gets
     /// here. Only the unanswered initiation is dropped: the keypairs, including a `next` derived
     /// while it was in flight, stay (Go's retry and give-up leave `keypairs` alone).
+    ///
+    /// The one timer that runs with no initiation in flight is the one a key change kept
+    /// ([`Peer::retry_owed`]): Go's `expiredRetransmitHandshake` does not look for an initiation
+    /// either, so it counts the attempt and sends the retry under the new key.
     fn handshake_timeout(&mut self, endpoint: &mut EndpointState, out: &mut EventResult) {
-        // Every path that drops an initiation cancels its retransmit timer, so this should not
-        // happen. If it does, the stray timer must not count an attempt or send a retry.
+        // Every other path that drops an initiation cancels its retransmit timer, so this should
+        // not happen. If it does, the stray timer must not count an attempt or send a retry.
         debug_assert!(
-            self.handshake.is_active(),
+            self.handshake.is_active() || self.retry_owed,
             "a retransmit timer outlived its initiation"
         );
-        if !self.handshake.is_active() {
+        if !self.handshake.is_active() && !self.retry_owed {
             return;
         }
 
@@ -740,6 +764,7 @@ impl Peer {
             self.keypairs
                 .retire_expired(&mut endpoint.ids, Instant::now());
             self.handshake_attempts = 0;
+            self.retry_owed = false;
             // Clear the "stopped hearing back" timer too: having just decided to STOP retrying this
             // unreachable peer, we must not let a still-pending re-initiate fire and start another
             // handshake to it (which would partially defeat the give-up bound). The next outbound
@@ -752,21 +777,42 @@ impl Peer {
         self.send_initiation(endpoint, out, true);
     }
 
-    fn send_keepalive(&mut self, scheduler: &mut Scheduler<Event>, out: &mut EventResult) {
-        let Some(packet) = self.encrypt_keepalive() else {
-            tracing::trace!("send keepalive: session expired, skipping");
-            // The repeat this keepalive owed was for the session that is gone, so it goes with the
-            // timer. wireguard-go's `expiredSendKeepalive` also consumes `needAnotherKeepalive` on
-            // every expiry, but re-arms the timer with it; giving both up here is our rule.
+    /// Expiry of the reactive keepalive (wireguard-go `expiredSendKeepalive`,
+    /// `device/timers.go:118-126`): send a keepalive, then arm again if more data arrived.
+    fn send_keepalive(&mut self, endpoint: &mut EndpointState, out: &mut EventResult) {
+        if !self.keepalive(endpoint, out) {
+            tracing::trace!("send keepalive: no keypair may send; staged it");
+            // The repeat this keepalive owed was for the session that can no longer send, so it
+            // goes with the timer. wireguard-go's `expiredSendKeepalive` also consumes
+            // `needAnotherKeepalive` on every expiry, but re-arms the timer with it; giving both up
+            // here is our rule.
             self.send_another_keepalive = false;
             return;
-        };
-        out.queue_to_peer(self.id).push(packet);
-
+        }
         if self.send_another_keepalive {
-            self.schedule_keepalive(scheduler);
+            self.schedule_keepalive(&mut endpoint.scheduler);
             self.send_another_keepalive = false;
         }
+    }
+
+    /// wireguard-go `SendKeepalive` (`device/send.go:85-107`), for the reactive keepalive only: an
+    /// empty packet on `current`, or, if `current` may not send (after a key change, say), an empty
+    /// packet staged unless something is staged already, and [`Self::send_staged`], which starts a
+    /// handshake. Returns whether the keepalive went out on `current`. The persistent keepalive
+    /// does not come here ([`Self::send_persistent_keepalive`]).
+    fn keepalive(&mut self, endpoint: &mut EndpointState, out: &mut EventResult) -> bool {
+        if let Some(packet) = self.encrypt_keepalive() {
+            out.queue_to_peer(self.id).push(packet);
+            return true;
+        }
+        if self.staged.0.is_empty() {
+            self.staged.append(vec![PacketMut::new(0)]);
+        }
+        // `current` could not send a moment ago, and only a completed handshake makes it send
+        // again, so this sends no data: it starts the handshake, or finds one in flight. Nothing
+        // here arms the "stopped hearing back" timer.
+        self.send_staged(endpoint, Instant::now(), out);
+        false
     }
 
     /// Fire a *persistent* keepalive: emit one empty authenticated packet and unconditionally re-arm
@@ -779,16 +825,23 @@ impl Peer {
     ///
     /// The emitted packet is empty, so it does **not** advance the send session's rotation/expiry
     /// timers (those are keyed on session age from the handshake) — a genuinely dead peer is still
-    /// detected and rekey still fires. If the session has expired or gone away, we do **not** re-arm:
-    /// `encrypt_keepalive` returns `None`, the timer lapses, and the peer falls back to handshake on
-    /// the next outbound packet (rather than busy-looping keepalives on a dead session).
+    /// detected and rekey still fires.
+    ///
+    /// If `current` may not send (its session aged out, or a key change expired it), we do **not**
+    /// re-arm and start no handshake: the timer lapses, and the peer falls back to a handshake on
+    /// the next outbound packet. This is a deliberate divergence from wireguard-go, whose
+    /// `expiredPersistentKeepalive` goes through `SendKeepalive` and starts a handshake
+    /// (`device/timers.go:158-162`). Here a completed handshake arms this timer again, so that path
+    /// would make an idle tunnel rekey every `REJECT_AFTER_TIME` for as long as both ends are up.
+    /// Go Tailscale configures no persistent keepalive, so it never rekeys an idle tunnel, and the
+    /// keepalive must not drive rekey (`docs/IDLE-WEDGE-RESEARCH.md`).
     fn send_persistent_keepalive(
         &mut self,
         scheduler: &mut Scheduler<Event>,
         out: &mut EventResult,
     ) {
         let Some(packet) = self.encrypt_keepalive() else {
-            tracing::trace!("persistent keepalive: no usable session, not re-arming");
+            tracing::trace!("persistent keepalive: no keypair may send, not re-arming");
             return;
         };
         out.queue_to_peer(self.id).push(packet);
@@ -813,10 +866,28 @@ impl Peer {
 
     /// Drop the initiation in flight, if any, and free its session id.
     fn abandon_initiation(&mut self, ids: &mut IdMap) {
+        drop(self.take_initiation(ids));
+    }
+
+    /// Take the initiation in flight out, if any, and free its session id. Its secrets are wiped
+    /// where they are stored when the returned box is dropped.
+    fn take_initiation(&mut self, ids: &mut IdMap) -> Option<Box<SentHandshake>> {
         self.initiation_superseded = false;
-        if let Some(id) = self.handshake.abandon() {
-            ids.remove_session(id);
-        }
+        let (id, sent) = self.handshake.take_initiated()?;
+        ids.remove_session(id);
+        Some(sent)
+    }
+
+    /// The handshake half of a key change (wireguard-go `ExpireCurrentKeypairs`,
+    /// `device/peer.go:398-400`): take the initiation in flight out, if any, and free its id.
+    ///
+    /// As in Go, the retransmit timer and the attempt count stay: when the timer fires,
+    /// [`Self::handshake_timeout`] sends a retry under the new key (`device/timers.go:87-116`).
+    /// [`Self::retry_owed`] marks that timer as kept.
+    fn retire_initiation(&mut self, ids: &mut IdMap) -> Option<Box<SentHandshake>> {
+        let sent = self.take_initiation(ids)?;
+        self.retry_owed = true;
+        Some(sent)
     }
 
     /// Start a *fresh* handshake (wireguard-go `SendHandshakeInitiation(false)`), unless an
@@ -849,13 +920,14 @@ impl Peer {
         out: &mut impl QueueToPeer,
         is_retry: bool,
     ) {
+        self.retry_owed = false;
         // TODO most of this logic might be better in the `handshake` module.
         let session_id = endpoint.ids.allocate_session(self.id);
         let (handshake, mut packet) = initiate_handshake(
             // `.clone()`: `initiate_handshake` takes the private key by value (it stores it in the
             // returned `SentHandshake`), and the key is no longer `Copy`. The endpoint keeps its
-            // own long-lived copy in `endpoint.my_key.private`; this clones it for the new session.
-            endpoint.my_key.private.clone(),
+            // own long-lived copy in `endpoint.identity`; this clones it for the new session.
+            endpoint.identity.key.private.clone(),
             self.config.key,
             session_id,
             endpoint.timestamps.now(),
@@ -895,12 +967,9 @@ pub struct Endpoint {
 }
 
 struct EndpointState {
-    my_key: NodeKeyPair,
-
-    my_cookie: MACReceiver,
-    /// Responder-side cookie issuance, consulted only while [`HandshakeLoad`] says we are under
-    /// load. Idle (and holding no secret at all) on a normally-loaded node.
-    cookies: CookieGenerator,
+    /// Our private key, with its `mac1` receiver and responder-side cookie issuance (consulted
+    /// only while [`HandshakeLoad`] says we are under load).
+    identity: Identity,
     /// Arrival counter for inbound handshake initiations: the under-load signal that decides
     /// whether an initiation has to carry a valid `mac2`.
     load: HandshakeLoad,
@@ -912,17 +981,9 @@ struct EndpointState {
 impl Endpoint {
     /// Construct a new endpoint with the given keypair.
     pub fn new(my_key: NodeKeyPair) -> Self {
-        // Derive the cookie receiver from the public key BEFORE moving `my_key` into the state:
-        // `NodeKeyPair` is no longer `Copy` (it holds a zeroize-on-drop private key), so the
-        // field move would otherwise invalidate the `&my_key.public` borrow. The public key IS
-        // `Copy`, so this just copies the 32 public bytes out.
-        let my_cookie = MACReceiver::new(&my_key.public);
-        let cookies = CookieGenerator::new(&my_key.public);
         Self {
             state: EndpointState {
-                my_key,
-                my_cookie,
-                cookies,
+                identity: Identity::new(my_key),
                 load: Default::default(),
                 ids: Default::default(),
                 timestamps: Default::default(),
@@ -1237,13 +1298,14 @@ impl Endpoint {
         // sans-io stand-in for wireguard-go's handshake *queue depth*, which likewise counts
         // packets it has not yet looked at (`device.IsUnderLoad`).
         let under_load = self.state.load.record_initiation(now);
+        let identity = &mut self.state.identity;
 
         // mac1 is the cheap authenticator and is checked first, in Go's order
         // (`device/receive.go`: `CheckMAC1`, then `IsUnderLoad`, then `CheckMAC2`, then the
         // expensive handshake). `ReceivedHandshake::new` re-checks it below and keeps that
         // guarantee for its own callers; a second keyed Blake2s over 148 bytes is noise next to
         // the X25519 it guards.
-        if !self.state.my_cookie.verify_macs(init.as_bytes()) {
+        if !identity.my_cookie.verify_macs(init.as_bytes()) {
             tracing::trace!("dropping handshake initiation with an invalid mac1");
             return;
         }
@@ -1255,18 +1317,13 @@ impl Endpoint {
         // sees the reply, so it never gets past this point.
         if under_load && let Some(from) = from {
             let binding = cookie_binding(from);
-            if !self
-                .state
-                .cookies
-                .check_mac2(init.as_bytes(), &binding, now)
-            {
-                self.send_cookie_reply(from, init, &binding, now, out);
+            if !identity.cookies.check_mac2(init.as_bytes(), &binding, now) {
+                Self::send_cookie_reply(&mut identity.cookies, from, init, &binding, now, out);
                 return;
             }
         }
 
-        let Some(handshake) =
-            ReceivedHandshake::new(init, &self.state.my_key, &self.state.my_cookie)
+        let Some(handshake) = ReceivedHandshake::new(init, &identity.key, &identity.my_cookie)
         else {
             tracing::debug!("dropping a handshake initiation that does not decrypt");
             return;
@@ -1294,17 +1351,14 @@ impl Endpoint {
     /// only by the AEAD, whose associated data is the initiation's own `mac1`. That binds it to
     /// the exact initiation it answers, so it is useless to anyone who did not send that packet.
     fn send_cookie_reply(
-        &mut self,
+        cookies: &mut CookieGenerator,
         from: PeerId,
         init: Initiation<'_>,
         binding: &[u8],
         now: Instant,
         out: &mut RecvResult,
     ) {
-        let Some(reply) =
-            self.state
-                .cookies
-                .create_reply(init.as_bytes(), init.sender_id(), binding, now)
+        let Some(reply) = cookies.create_reply(init.as_bytes(), init.sender_id(), binding, now)
         else {
             tracing::warn!("could not build a cookie reply for a handshake initiation");
             return;
@@ -1353,7 +1407,7 @@ impl Endpoint {
         }
         match kind {
             TimerKind::Retransmit => peer.handshake_timeout(&mut self.state, out),
-            TimerKind::Keepalive => peer.send_keepalive(&mut self.state.scheduler, out),
+            TimerKind::Keepalive => peer.send_keepalive(&mut self.state, out),
             TimerKind::PersistentKeepalive => {
                 peer.send_persistent_keepalive(&mut self.state.scheduler, out)
             }
@@ -1381,6 +1435,12 @@ impl Endpoint {
     /// Return the peer id that has the selected node key.
     pub fn peer_id(&self, key: NodePublicKey) -> Option<PeerId> {
         self.state.ids.get_by_nodekey(&key)
+    }
+
+    /// Test seam: the endpoint's key pair.
+    #[cfg(test)]
+    fn my_key(&self) -> &NodeKeyPair {
+        &self.state.identity.key
     }
 
     /// Number of session ids currently allocated in the id map. Used by tests to assert there are
@@ -1754,6 +1814,9 @@ mod timer_tests;
 mod keypair_tests;
 
 #[cfg(test)]
+mod key_change_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{config::PeerConfig, time::TAI64N};
@@ -2022,7 +2085,7 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(old.key, b.state.my_key.public);
+        assert_eq!(old.key, b.my_key().public);
         assert!(a.state.ids.sessions.is_empty());
         assert!(a.next_event().is_none());
         assert!(
@@ -2032,11 +2095,11 @@ mod tests {
         );
 
         // Old static key is no longer registered, even for a fresh initiation.
-        let mut old_peer = Endpoint::new(b.state.my_key.clone());
+        let mut old_peer = Endpoint::new(b.my_key().clone());
         old_peer.upsert_peer(
             id,
             PeerConfig {
-                key: a.state.my_key.public,
+                key: a.my_key().public,
                 psk: psk.clone(),
                 persistent_keepalive_interval: None,
                 hybrid: false,
@@ -2052,7 +2115,7 @@ mod tests {
         c.upsert_peer(
             id,
             PeerConfig {
-                key: a.state.my_key.public,
+                key: a.my_key().public,
                 psk,
                 persistent_keepalive_interval: None,
                 hybrid: false,
@@ -2065,7 +2128,7 @@ mod tests {
     #[test]
     fn psk_change_revokes_old_transport_and_requires_new_handshake() {
         let (mut a, mut b, id, _) = establish_session(None, b"old");
-        let key = b.state.my_key.public;
+        let key = b.my_key().public;
         a.upsert_peer(
             id,
             PeerConfig {
@@ -2084,7 +2147,7 @@ mod tests {
         b.upsert_peer(
             id,
             PeerConfig {
-                key: a.state.my_key.public,
+                key: a.my_key().public,
                 psk: [7; 32].into(),
                 persistent_keepalive_interval: None,
                 hybrid: false,
@@ -2132,7 +2195,7 @@ mod tests {
         a.upsert_peer(
             id,
             PeerConfig {
-                key: b.state.my_key.public,
+                key: b.my_key().public,
                 psk: [8; 32].into(),
                 persistent_keepalive_interval: Some(Duration::from_secs(25)),
                 hybrid: false,
@@ -2160,7 +2223,7 @@ mod tests {
         a.upsert_peer(
             id,
             PeerConfig {
-                key: b.state.my_key.public,
+                key: b.my_key().public,
                 psk: a.peers[&id].config.psk.clone(),
                 persistent_keepalive_interval: Some(Duration::from_secs(25)),
                 hybrid: false,
@@ -2229,8 +2292,8 @@ mod tests {
             );
         }));
         assert!(result.is_err());
-        assert_eq!(a.peer_key(id), Some(b.state.my_key.public));
-        assert_eq!(a.state.ids.get_by_nodekey(&b.state.my_key.public), Some(id));
+        assert_eq!(a.peer_key(id), Some(b.my_key().public));
+        assert_eq!(a.state.ids.get_by_nodekey(&b.my_key().public), Some(id));
         assert_eq!(a.state.ids.get_by_nodekey(&other), Some(PeerId(2)));
         assert!(
             !a.recv(send_test_data(&mut b, id, b"unchanged after collision"))
@@ -3584,7 +3647,7 @@ mod tests {
         // and delivers C's payload locally — the tunnel works after the displacement.
         let response_ref =
             crate::handshake::tests::as_resp(resp_second.first().expect("a response packet"));
-        let c_mac_recv = MACReceiver::new(&c_static.public);
+        let c_mac_recv = crate::macs::MACReceiver::new(&c_static.public);
         let c_session = c_second
             .finish(response_ref, &psk, &c_mac_recv, false, Instant::now())
             .expect("C finishes A's reply to the second initiation");

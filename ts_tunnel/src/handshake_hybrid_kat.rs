@@ -204,7 +204,7 @@ fn initiator_matches_go() {
 
         // The same through `Handshake::finish`, MAC check and mode check included.
         let mut hs = Handshake {
-            initiated: Some((sent, [0; 16])),
+            initiated: Some((sent.id, Box::new(sent), [0; 16])),
             last_timestamp: None,
         };
         let mut sessions = hs
@@ -402,7 +402,7 @@ fn response_of_the_other_kind_is_rejected() {
     // A matching hybrid response is still dropped once the peer has been switched to classic.
     let (sent, _) = rust_initiation(hybrid);
     let mut hs = Handshake {
-        initiated: Some((sent, [0; 16])),
+        initiated: Some((sent.id, Box::new(sent), [0; 16])),
         last_timestamp: None,
     };
     let finish = |hs: &mut Handshake, mode| {
