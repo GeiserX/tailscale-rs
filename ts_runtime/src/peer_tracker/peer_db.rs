@@ -808,6 +808,36 @@ mod test {
         assert_has_routes_exact(&db, &node, id);
     }
 
+    /// Two nodes that accept the same exact route both own it in the route index, and removing
+    /// one leaves the other. Random nodes share an exact route only by chance, so this checks the
+    /// shared-owner path every run.
+    #[test]
+    fn test_shared_exact_route() {
+        let route: ipnet::IpNet = "198.51.100.0/24".parse().unwrap();
+        let mut db = PeerDb::default();
+        let first = Node {
+            accepted_routes: vec![route],
+            ..rand_node()
+        };
+        let second = Node {
+            accepted_routes: vec![route],
+            ..rand_node()
+        };
+        let first_id = db.upsert(&first);
+        let second_id = db.upsert(&second);
+
+        assert_owns_route(&db, route, first_id);
+        assert_owns_route(&db, route, second_id);
+
+        db.remove(&first_id).unwrap();
+        assert_owns_route(&db, route, second_id);
+        let owners = db.index_state.route_idx.lookup_prefix_exact(route);
+        assert!(
+            owners.is_some_and(|owners| !owners.contains(&first_id)),
+            "{route} still lists the removed node: {owners:?}"
+        );
+    }
+
     #[test]
     fn test_names() {
         let mut db = PeerDb::default();
