@@ -1019,27 +1019,32 @@ mod tests {
     #[test]
     fn key_handoffs_and_swaps_install_every_row_on_its_new_key() {
         for _ in 0..ORDERS {
-            // a holds 1; then a moves to 2 and b takes 1.
+            // a holds 1; then a moves to 2 (a new peer, a2) and b takes 1.
             let mut db = PeerDb::default();
             let a = db.upsert(&keyed("a", 1, 1));
             let mut wg = ts_tunnel::Endpoint::new(ts_tunnel::NodeKeyPair::new());
             apply(&mut wg, &snapshot(&db, &[a], &[]), &mut HashSet::new());
-            assert_eq!(db.upsert(&keyed("a", 1, 2)), a);
+            let a2 = db.upsert(&keyed("a", 1, 2));
             let b = db.upsert(&keyed("b", 2, 1));
-            apply(&mut wg, &snapshot(&db, &[a, b], &[]), &mut HashSet::new());
+            apply(&mut wg, &snapshot(&db, &[a2, b], &[a]), &mut HashSet::new());
             assert_eq!(
-                (tunnel_key(&wg, a), tunnel_key(&wg, b)),
-                (Some(key(2)), Some(key(1)))
+                (tunnel_key(&wg, a), tunnel_key(&wg, a2), tunnel_key(&wg, b)),
+                (None, Some(key(2)), Some(key(1)))
             );
 
-            // a and b swap.
-            assert_eq!(db.upsert(&keyed("a", 1, 1)), a);
-            assert_eq!(db.upsert(&keyed("b", 2, 2)), b);
-            apply(&mut wg, &snapshot(&db, &[a, b], &[]), &mut HashSet::new());
+            // a2 and b swap keys, each as a new peer.
+            let a3 = db.upsert(&keyed("a", 1, 1));
+            let b2 = db.upsert(&keyed("b", 2, 2));
+            apply(
+                &mut wg,
+                &snapshot(&db, &[a3, b2], &[a2, b]),
+                &mut HashSet::new(),
+            );
             assert_eq!(
-                (tunnel_key(&wg, a), tunnel_key(&wg, b)),
+                (tunnel_key(&wg, a3), tunnel_key(&wg, b2)),
                 (Some(key(1)), Some(key(2)))
             );
+            assert_eq!((tunnel_key(&wg, a2), tunnel_key(&wg, b)), (None, None));
         }
     }
 
@@ -1151,8 +1156,9 @@ mod tests {
         assert_eq!(tunnel_key(&wg, a), None);
     }
 
-    /// A row that moves onto a key a higher node ID holds gets no tunnel peer, and gives up the
-    /// tunnel peer on its old key too: the snapshot grants that key to no row.
+    /// A row that moves onto a key a higher node ID holds is a new peer, with a fresh `PeerId`, and
+    /// gets no tunnel peer; the tunnel peer on its old key leaves with the old `PeerId`: the
+    /// snapshot grants that key to no row.
     #[test]
     fn a_row_that_loses_a_shared_key_leaves_its_old_key() {
         let mut withheld = HashSet::new();
@@ -1166,14 +1172,14 @@ mod tests {
             (Some(key(8)), Some(key(7)))
         );
 
-        assert_eq!(db.upsert(&keyed("a", 1, 7)), a);
-        apply(&mut wg, &snapshot(&db, &[a], &[]), &mut withheld);
+        let a2 = db.upsert(&keyed("a", 1, 7));
+        apply(&mut wg, &snapshot(&db, &[a2], &[a]), &mut withheld);
         assert_eq!(
-            (tunnel_key(&wg, a), tunnel_key(&wg, b)),
-            (None, Some(key(7)))
+            (tunnel_key(&wg, a), tunnel_key(&wg, a2), tunnel_key(&wg, b)),
+            (None, None, Some(key(7)))
         );
         assert_eq!(wg.peer_id(key(8)), None);
-        assert_eq!(withheld, HashSet::from([a]));
+        assert_eq!(withheld, HashSet::from([a2]));
     }
 
     /// Counts the error events sent to it while it is the thread's default subscriber.
@@ -1338,7 +1344,10 @@ mod tests {
     fn advertisement_targets_follow_the_peer_snapshot() {
         let mut db = crate::peer_tracker::PeerDb::default();
         let a = db.upsert(&node("a", "100.64.0.2/32", "::/128", false));
-        let b = db.upsert(&node("b", "100.64.0.3/32", "::/128", false));
+        let b = db.upsert(&Node {
+            id: 2,
+            ..node("b", "192.0.2.3/32", "::/128", false)
+        });
 
         let targets = advertisement_targets(&db);
         assert_eq!(targets.len(), 2);

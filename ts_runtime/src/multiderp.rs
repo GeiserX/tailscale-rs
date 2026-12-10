@@ -2200,6 +2200,114 @@ mod tests {
         );
     }
 
+    /// Seed a learned route for each of the given peers, as a frame from it on region 1 would.
+    struct SeedRoutes(Vec<PeerId>);
+
+    impl Message<SeedRoutes> for Multiderp {
+        type Reply = ();
+
+        async fn handle(&mut self, msg: SeedRoutes, _ctx: &mut Context<Self, Self::Reply>) {
+            for peer in msg.0 {
+                record_observed_route(&self.observed_routes, peer, rid(1));
+            }
+        }
+    }
+
+    /// The learned routes, for a test.
+    struct LearnedRoutes;
+
+    impl Message<LearnedRoutes> for Multiderp {
+        type Reply = HashMap<PeerId, RegionId>;
+
+        async fn handle(
+            &mut self,
+            _msg: LearnedRoutes,
+            _ctx: &mut Context<Self, Self::Reply>,
+        ) -> Self::Reply {
+            poisoned_read(&self.observed_routes).clone()
+        }
+    }
+
+    /// Go `TestPeerDERPStateCleanup` (`wgengine/magicsock/magicsock_test.go:2534`): a learned route
+    /// survives a peer update only for a peer still present under the same node ID with the same
+    /// node key. Go deletes the key's `derpRoute` when the node ID is gone or its key changed
+    /// (`Conn.updateNodes`, `magicsock.go:3278-3285`), so also when a key moves to a new node ID;
+    /// here each of those is a new `PeerId`. Go's two update paths (full and incremental) are one
+    /// `PeerState` here; the extra `move-A-key` step is the node-ID move.
+    #[tokio::test]
+    async fn go_peer_derp_state_cleanup() {
+        use kameo::actor::Spawn as _;
+
+        let env = crate::peer_tracker::tka_tests::test_env();
+        let dataplane = crate::dataplane::DataplaneActor::spawn(env.clone());
+        let (_home_tx, home_rx) = watch::channel(None);
+        let multiderp = Multiderp::spawn((env.clone(), dataplane, home_rx));
+        let key = |byte: u8| NodePublicKey::from([byte; 32]);
+        let peer = |id: i64, node_key| {
+            let (ipv4, ipv6) = (format!("192.0.2.{id}/32"), format!("2001:db8::{id}/128"));
+            ts_control::Node {
+                id,
+                stable_id: ts_control::StableNodeId(format!("n{id}")),
+                addresses: vec![ipv4.parse().unwrap(), ipv6.parse().unwrap()],
+                tailnet_address: ts_control::TailnetAddress {
+                    ipv4: ipv4.parse().unwrap(),
+                    ipv6: ipv6.parse().unwrap(),
+                },
+                ..relay_peer(node_key)
+            }
+        };
+        // A live key with the bytes of key 3 as this node breaks it on expiry is still a new key.
+        let marked = ts_keys::node_public_with_bad_old_prefix(key(3));
+
+        let steps: [(&str, Vec<ts_control::Node>); 6] = [
+            ("initial", vec![peer(1, key(1)), peer(2, key(2))]),
+            ("rotate-A-key", vec![peer(1, key(3)), peer(2, key(2))]),
+            ("move-A-key", vec![peer(3, key(3)), peer(2, key(2))]),
+            (
+                "rotate-A-key-to-a-marked-shape",
+                vec![peer(3, marked), peer(2, key(2))],
+            ),
+            ("remove-B", vec![peer(3, marked)]),
+            ("remove-all", vec![]),
+        ];
+        let mut db = PeerDb::default();
+        let mut prev_key_by_id: HashMap<i64, NodePublicKey> = HashMap::new();
+        for (name, peers) in steps {
+            for node in &peers {
+                db.upsert(node);
+            }
+            db.retain(|_, node| peers.iter().any(|p| p.id == node.id));
+            multiderp
+                .tell(Arc::new(PeerState {
+                    upserts: Default::default(),
+                    deletions: Default::default(),
+                    peers: Arc::new(db.clone()),
+                    silent_disco: false,
+                }))
+                .await
+                .unwrap();
+
+            let want: std::collections::HashSet<PeerId> = db
+                .peers()
+                .iter()
+                .filter(|(_, n)| prev_key_by_id.get(&n.id) == Some(&n.node_key))
+                .map(|(id, _)| *id)
+                .collect();
+            let got = multiderp.ask(LearnedRoutes).await.unwrap();
+            assert_eq!(
+                got.keys()
+                    .copied()
+                    .collect::<std::collections::HashSet<_>>(),
+                want,
+                "step {name}"
+            );
+
+            prev_key_by_id = peers.iter().map(|n| (n.id, n.node_key)).collect();
+            let seed = db.peers().keys().copied().collect();
+            multiderp.ask(SeedRoutes(seed)).await.unwrap();
+        }
+    }
+
     /// Observed-route LEARNING (`record_observed_route`, the logic `run_derp_once` runs on each
     /// inbound DERP frame): a first frame records the route and returns `true`; a repeat frame from
     /// the same peer on the same region is a no-op returning `false` (no lock churn); a frame on a
