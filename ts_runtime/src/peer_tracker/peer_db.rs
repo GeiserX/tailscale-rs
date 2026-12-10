@@ -495,14 +495,17 @@ impl PeerDb {
     ///
     /// Two peers can transiently claim the same key under netmap churn (see
     /// `disco_key_reassigned_across_peers_no_panic`); like every other index here the answer is the
-    /// last writer's, never a panic.
+    /// last writer's, never a panic. An active key two peers sharing a node key both hold resolves
+    /// as a shared tailnet IP does: to the peer the dataplane gives the key to, so a
+    /// peer whose key expired locally does not take the frames of the live peer beside it.
     ///
     /// [`endpoint.checkAndUpdateDiscoKey`]: https://github.com/tailscale/tailscale/blob/9ea7cba44591e0cd840c6c94d23274dd222059bf/wgengine/magicsock/endpoint.go
     pub fn peer_by_known_disco_key(
         &self,
         key: &DiscoPublicKey,
     ) -> Option<(PeerId, &Node, DiscoKeyMatch)> {
-        let (id, matched) = match latest(&self.index_state.disco_idx, key) {
+        let active = self.index_state.disco_idx.get(key);
+        let (id, matched) = match active.and_then(|holders| elect(self, holders)) {
             Some(id) => (id, DiscoKeyMatch::Active),
             None => (
                 latest(&self.index_state.inactive_disco_idx, key)?,
@@ -802,9 +805,10 @@ impl IndexedField for NodePublicKey {
     }
 }
 
+/// An active disco key resolves as [`PeerDb::peer_by_known_disco_key`] resolves it.
 impl IndexedField for DiscoPublicKey {
     fn lookup(&self, db: &PeerDb) -> Option<PeerId> {
-        latest(&db.index_state.disco_idx, self)
+        elect(db, db.index_state.disco_idx.get(self)?)
     }
 }
 
@@ -838,21 +842,25 @@ impl IndexedField for &str {
     }
 }
 
-/// A tailnet IP resolves to the row that claimed it last, unless that row shares its node key with
-/// a live row the dataplane gives the key to and that row claims the IP too: the tunnel and the
-/// source filter put the address on the elected row, so a lookup (whois) names that row as well.
+/// A tailnet IP resolves as `elect` picks among the rows that claim it: the tunnel and the source
+/// filter put the address on the row the dataplane gives its node key to, so a lookup (whois)
+/// names that row as well.
 impl IndexedField for IpAddr {
     fn lookup(&self, db: &PeerDb) -> Option<PeerId> {
-        let holders = db.index_state.ip_idx.lookup(*self)?;
-        let latest = *holders.last()?;
-        let elected = db
-            .peers
-            .get(&latest)
-            .and_then(|node| node.node_key.lookup(db));
-        match elected {
-            Some(elected) if holders.contains(&elected) => Some(elected),
-            _ => Some(latest),
-        }
+        elect(db, db.index_state.ip_idx.lookup(*self)?)
+    }
+}
+
+/// The row a value several rows claim resolves to: the row that claimed it last, unless the node
+/// key control sent for that row is given by the dataplane to another live row that claims the
+/// value too. The key is the one control sent, not the row's view, so a latest claimant whose key
+/// expired locally (and is broken in its view) still finds the live row that shares it.
+fn elect(db: &PeerDb, holders: &[PeerId]) -> Option<PeerId> {
+    let latest = *holders.last()?;
+    let elected = db.sent_key(latest).and_then(|key| key.lookup(db));
+    match elected {
+        Some(elected) if holders.contains(&elected) => Some(elected),
+        _ => Some(latest),
     }
 }
 

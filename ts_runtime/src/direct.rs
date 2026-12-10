@@ -1623,6 +1623,27 @@ fn disco_key_rotations(previous: Option<&PeerDb>, current: &PeerDb) -> Vec<Disco
         .collect()
 }
 
+/// The underlay endpoints control authorizes for each active disco key in `db`: one list per key,
+/// from the row an inbound frame under the key resolves to
+/// ([`PeerDb::peer_by_known_disco_key`]).
+///
+/// The magicsock keeps path state per disco key, and each reconcile of a key prunes the candidates
+/// its list leaves out. Two rows can hold one disco key: two control node IDs sharing a node key,
+/// or one of them expired, which clears its endpoints. Reconciling each row in turn would let the
+/// row written second prune the path of the one the dataplane elects, in hash-map order.
+fn netmap_endpoints(db: &PeerDb) -> HashMap<DiscoPublicKey, &[SocketAddr]> {
+    let mut endpoints = HashMap::new();
+    for disco in db.peers().values().filter_map(|node| node.disco_key) {
+        if endpoints.contains_key(&disco) {
+            continue;
+        }
+        if let Some((_, node, _)) = db.peer_by_known_disco_key(&disco) {
+            endpoints.insert(disco, node.underlay_addresses.as_slice());
+        }
+    }
+    endpoints
+}
+
 impl Message<Arc<ts_control::StateUpdate>> for DirectManager {
     type Reply = ();
 
@@ -1785,12 +1806,9 @@ impl Message<Arc<PeerState>> for DirectManager {
             }
 
             let mut live = HashSet::new();
-            for node in msg.peers.peers().values() {
-                let Some(disco) = node.disco_key else {
-                    continue;
-                };
+            for (disco, endpoints) in netmap_endpoints(&msg.peers) {
                 live.insert(disco);
-                sock.set_netmap_endpoints(disco, node.underlay_addresses.iter().copied());
+                sock.set_netmap_endpoints(disco, endpoints.iter().copied());
             }
             sock.retain_peers(&live);
 
@@ -3249,6 +3267,49 @@ mod tests {
                     current: new,
                 }],
             );
+        }
+    }
+
+    /// Two control node IDs share a node key and a disco key, with different endpoints. The
+    /// magicsock gets one endpoint list for the key, the list of the row the dataplane elects,
+    /// whichever row was written last. When that row expires locally (its endpoints cleared, its
+    /// key broken), the list is the live row's, so the expired row cannot prune the live path.
+    #[test]
+    fn a_disco_key_two_rows_share_is_reconciled_once_from_the_elected_row() {
+        let node_key = NodePrivateKey::random().public_key();
+        let disco = DiscoPrivateKey::random().public_key();
+        let endpoint =
+            |id: i64| -> SocketAddr { format!("198.51.100.{id}:41641").parse().unwrap() };
+        let row = |id: i64| Node {
+            id,
+            underlay_addresses: vec![endpoint(id)],
+            ..node_with_keys(disco, node_key, &format!("n{id}"))
+        };
+        let expire = |db: &mut PeerDb, control_id: i64| {
+            let (id, _) = db.get(&control_id).unwrap();
+            db.update_view(id, |view| {
+                view.expired = true;
+                view.node_key = ts_keys::node_public_with_bad_old_prefix(view.node_key);
+                view.underlay_addresses.clear();
+            });
+        };
+        let list = |db: &PeerDb| -> Vec<(DiscoPublicKey, Vec<SocketAddr>)> {
+            let endpoints = netmap_endpoints(db);
+            endpoints
+                .into_iter()
+                .map(|(d, e)| (d, e.to_vec()))
+                .collect()
+        };
+        for high_first in [true, false] {
+            let mut db = db_of(if high_first {
+                [row(2), row(1)]
+            } else {
+                [row(1), row(2)]
+            });
+            assert_eq!(list(&db), vec![(disco, vec![endpoint(2)])], "{high_first}");
+
+            expire(&mut db, 2);
+            assert_eq!(list(&db), vec![(disco, vec![endpoint(1)])], "{high_first}");
         }
     }
 

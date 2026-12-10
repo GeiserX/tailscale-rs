@@ -298,9 +298,9 @@ fn taildrop_send_err(e: ts_runtime::taildrop_send::TaildropSendError) -> Error {
 ///   CGNAT address before it is dialed, so a malformed record cannot steer the PUT at a non-tailnet
 ///   host.
 ///
-/// `current` is `None` when the tracker holds no peer with that stable id — it left the tailnet, or
-/// no netmap has arrived. The snapshot is then all there is, and using it keeps the pre-existing
-/// behaviour; the CGNAT assertion still bounds where the send can go.
+/// `current` is `None` when the tracker holds no peer with that control node id — it left the
+/// tailnet, or no netmap has arrived. The snapshot is then all there is, and using it keeps the
+/// pre-existing behaviour; the CGNAT assertion still bounds where the send can go.
 fn taildrop_dst(snapshot: &NodeInfo, current: Option<&NodeInfo>) -> Result<SocketAddr, Error> {
     let peer = current.unwrap_or(snapshot);
 
@@ -1086,28 +1086,24 @@ impl Device {
             .map_err(Into::into)
     }
 
-    /// Look up the current record for a peer by its stable node id, or `None` when the peer
+    /// Look up the current record for a peer by its control node id, or `None` when the peer
     /// tracker holds no such peer (it has left the tailnet, or no netmap has arrived yet).
     ///
     /// Used to refresh a caller-held [`NodeInfo`] snapshot before acting on it — see
-    /// [`Device::send_file`]. Unlike [`Device::peer_by_name`] this never waits for the first netmap:
-    /// the caller has a snapshot to fall back on.
-    async fn peer_by_stable_id(
-        &self,
-        stable_id: &ts_control::StableNodeId,
-    ) -> Result<Option<NodeInfo>, Error> {
+    /// [`Device::send_file`]. The control node id names the row the snapshot came from; a stable
+    /// id two rows share would answer the other row. Unlike [`Device::peer_by_name`] this never
+    /// waits for the first netmap: the caller has a snapshot to fall back on.
+    async fn peer_by_control_id(&self, id: ts_control::NodeId) -> Result<Option<NodeInfo>, Error> {
         let pt = self
             .runtime
             .peer_tracker
             .upgrade()
             .ok_or(Error::Internal(InternalErrorKind::Actor))?;
 
-        pt.ask(ts_runtime::peer_tracker::PeerByStableId {
-            stable_id: stable_id.clone(),
-        })
-        .await
-        .map_err(ts_runtime::Error::from)
-        .map_err(Into::into)
+        pt.ask(ts_runtime::peer_tracker::PeerByControlId { id })
+            .await
+            .map_err(ts_runtime::Error::from)
+            .map_err(Into::into)
     }
 
     /// Look up the peer(s) with the most-specific route matches for `ip`.
@@ -1188,7 +1184,7 @@ impl Device {
     ///
     /// `peer` is a **snapshot**: every lookup on this device hands out a clone, and a caller may
     /// have held it since before the last netmap. So the peer is re-read from the peer tracker by
-    /// [`stable_id`][ts_control::Node::stable_id] first, and everything below — the expiry refusal
+    /// control node [`id`][ts_control::Node::id] first, and everything below — the expiry refusal
     /// and the destination — is decided on that current record; the snapshot is used only when the
     /// tracker no longer knows the peer at all.
     ///
@@ -1215,7 +1211,7 @@ impl Device {
         // peer tracker's own timer flags it. Deciding on the snapshot would miss that entirely and
         // dial a peer whose key this node has already broken, reporting the failed dial as a
         // timeout rather than the reason.
-        let current = self.peer_by_stable_id(&peer.stable_id).await?;
+        let current = self.peer_by_control_id(peer.id).await?;
         let dst = taildrop_dst(peer, current.as_ref())?;
 
         let self_ipv4 = self.ipv4_addr().await?;

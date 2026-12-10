@@ -958,10 +958,10 @@ mod msg_impl {
 
         /// Look up a peer by its control-assigned stable node id ([`Node::stable_id`]).
         ///
-        /// The lookup a caller holding an older [`Node`] snapshot uses to refresh it before acting
-        /// on it — notably the Taildrop send path (`tailscale::Device::send_file`), which must not
-        /// dial a peer this node has since flagged expired. `None` means the db holds no peer with
-        /// that id: either it has left the tailnet, or no netmap has arrived yet.
+        /// A lookup a caller holding an older [`Node`] snapshot can use to refresh it before acting
+        /// on it. Two rows can share a stable ID, and this answers the one with the higher control
+        /// node ID; to refresh one row, use [`PeerByControlId`]. `None` means the db holds no peer
+        /// with that id: either it has left the tailnet, or no netmap has arrived yet.
         ///
         /// Answers immediately in both cases; unlike [`PeerByName`] it does **not** queue until the
         /// first peer update. A caller that already holds a snapshot has one to fall back on, and
@@ -970,6 +970,19 @@ mod msg_impl {
         #[message]
         pub fn peer_by_stable_id(&self, stable_id: ts_control::StableNodeId) -> Option<Node> {
             self.peer_db.get(&stable_id).map(|(_id, node)| node.clone())
+        }
+
+        /// Look up a peer by its control node ID ([`Node::id`]): the current record of that one
+        /// row, the one a caller holding its snapshot means.
+        ///
+        /// Two control node IDs can share a stable ID, and [`PeerByStableId`] then answers the one
+        /// with the higher node ID, whichever row the caller holds. The Taildrop send path
+        /// (`tailscale::Device::send_file`) refreshes its peer through this lookup, so it decides
+        /// on the row it was given. Like [`PeerByStableId`] it answers immediately, with `None`
+        /// when the db holds no such row.
+        #[message]
+        pub fn peer_by_control_id(&self, id: ts_control::NodeId) -> Option<Node> {
+            self.peer_db.get(&id).map(|(_id, node)| node.clone())
         }
 
         /// Resolve which node owns a tailnet source address.
@@ -9351,6 +9364,93 @@ mod peer_identity_tests {
         });
         let ip: std::net::IpAddr = "192.0.2.1".parse().unwrap();
         assert_eq!(net.tracker.peer_db.has(&ip), Some(net.id(1)));
+    }
+
+    /// CodeRabbit on #765: two rows share a stable ID, a node key, a disco key and a tailnet IP,
+    /// and the row that claimed them last expires on the timer, which breaks its key in its view.
+    /// The tunnel gives the key to the live row. Whois names that row, and an inbound disco frame
+    /// under the shared key resolves to it with the shared node key, so a ping that claims that
+    /// key passes the binding check. Before, both resolved to the expired row.
+    #[tokio::test]
+    async fn an_expired_latest_claimant_leaves_a_shared_ip_and_disco_key_to_the_live_row() {
+        for latest in [1, 2] {
+            let mut net = Harness::new();
+            let now = local_now();
+            let other = 3 - latest;
+            let mut expiring = row(latest, "s", 7, 1, 1);
+            expiring.node_key_expiry = Some(now + TimeDelta::hours(1));
+            net.install_at(
+                ts_control::PeerUpdate::Full(vec![row(other, "s", 7, 1, 1)]),
+                now,
+            );
+            net.install_at(
+                ts_control::PeerUpdate::Delta {
+                    upsert: vec![expiring],
+                    remove: vec![],
+                },
+                now,
+            );
+            let (expired, live) = (net.id(latest), net.id(other));
+
+            let flagged = net.tracker.reevaluate_expiry(now + TimeDelta::hours(2));
+            net.publish(flagged.clone(), HashSet::new());
+            assert_eq!(flagged, [expired].into(), "row {latest} expires");
+            assert_eq!(net.tunnel_key(live), Some(key(7)), "row {latest}");
+            assert_eq!(net.tunnel_key(expired), None, "row {latest}");
+
+            for ip in ["192.0.2.1", "2001:db8::1"] {
+                let ip: std::net::IpAddr = ip.parse().unwrap();
+                assert_eq!(
+                    net.tracker.peer_db.has(&ip),
+                    Some(live),
+                    "row {latest}: {ip}"
+                );
+            }
+            let (id, node, matched) = net
+                .tracker
+                .peer_db
+                .peer_by_known_disco_key(&DiscoPublicKey::from([1; 32]))
+                .expect("the disco key is held");
+            assert_eq!(
+                (id, node.node_key, matched),
+                (live, key(7), DiscoKeyMatch::Active),
+                "row {latest}"
+            );
+        }
+    }
+
+    /// CodeRabbit on #765: two rows share a stable ID and the one with the higher control ID
+    /// expires. A lookup by stable ID answers that expired row whichever row the caller holds, so
+    /// a Taildrop send to the live row refreshed through it would fail with `PeerKeyExpired`. The
+    /// send refreshes by control node ID, which answers the row the caller holds.
+    #[tokio::test]
+    async fn a_lookup_by_control_id_answers_the_row_a_shared_stable_id_does_not() {
+        let mut net = Harness::new();
+        let now = local_now();
+        let mut high = row(2, "s", 8, 2, 2);
+        high.node_key_expiry = Some(now + TimeDelta::hours(1));
+        net.install_at(
+            ts_control::PeerUpdate::Full(vec![row(1, "s", 7, 1, 1), high]),
+            now,
+        );
+        let flagged = net.tracker.reevaluate_expiry(now + TimeDelta::hours(2));
+        net.publish(flagged, HashSet::new());
+
+        let by_stable = net
+            .tracker
+            .peer_by_stable_id(ts_control::StableNodeId("s".to_string()))
+            .expect("the stable ID is held");
+        assert_eq!((by_stable.id, by_stable.expired), (2, true));
+
+        let by_control = net
+            .tracker
+            .peer_by_control_id(1)
+            .expect("the control ID is held");
+        assert_eq!(
+            (by_control.id, by_control.expired, by_control.node_key),
+            (1, false, key(7))
+        );
+        assert_eq!(net.tracker.peer_by_control_id(3), None);
     }
 
     /// CodeRabbit on #770: two rows share stable ID S and both expire on the timer. Control then
