@@ -17,6 +17,7 @@ use crate::{
     forwarder_actor::ForwarderActor, multiderp::Multiderp, netstack_actor::NetstackActor,
 };
 
+mod backend;
 /// Pcap stream framer for debug packet capture (`CapturePcap`).
 pub mod capture;
 mod compat;
