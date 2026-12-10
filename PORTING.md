@@ -259,7 +259,7 @@ not applicable to an embedded userspace node (138 and 146 among them: each is an
 rate-limit handling on register, the map poll and map updates), and 137 with it, whose register-path
 caveat was 147's widening. The declaration stays 125; §B still holds it below 126.
 
-**Above the pin (148–152): transcription, two rows ported, plus one prerequisite.** `ts_capabilityversion` now
+**Above the pin (148–152): transcription, three rows ported (148, 149 and 151), plus one prerequisite.** `ts_capabilityversion` now
 carries the constants `V134` through `V152`, transcribed from upstream `tailcfg/tailcfg.go` at
 `v1.106.0` (where `CurrentCapabilityVersion = 152`). They document what each version means. None is
 declared, and row 152 is not assessed at this revision.
