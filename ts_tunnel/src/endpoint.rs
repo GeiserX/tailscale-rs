@@ -256,11 +256,9 @@ impl Peer {
         // persistent keepalive must not jitter upward. Each peer's timer is anchored to its own
         // last-send instant, so peers are naturally desynchronized without added jitter.
         let now = Instant::now();
-        // The interval is capped at wireguard-go's 65535 seconds, so this fits; if a platform's
-        // `Instant` still cannot hold it, leave the timer unarmed rather than panic.
-        let Some(deadline) = now.checked_add(interval) else {
-            return;
-        };
+        // `effective_persistent_keepalive` caps the interval at wireguard-go's 65535 seconds, so
+        // this cannot overflow `Instant`.
+        let deadline = now + interval;
         // Lead = min(1s, interval/4), clamped so the window start never precedes `now`.
         let lead = Duration::from_secs(1).min(interval / 4);
         let tr = TimeRange::new(deadline.checked_sub(lead).unwrap_or(now).max(now), deadline);
