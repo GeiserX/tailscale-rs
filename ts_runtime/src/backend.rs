@@ -6,12 +6,11 @@
 //! [`ControlRunner`](crate::control_runner::ControlRunner), as Go's `LocalBackend` is a struct
 //! under `b.mu` called from the control client's status callback (`ipn/ipnlocal/local.go`).
 //! Every change goes through one method per event, and the method publishes [`Backend::project`]
-//! where the runner wrote the cell before this struct existed, with the same write mode:
-//! `send_replace` for the start-up approval, the start-up failure and the start of the client
-//! (each notifies even when the value is unchanged), `send_if_modified` for a start-up URL, a
-//! login URL and a self node, and nothing for the other events, which change no published field.
-//! Nothing decides from the cell's value: a decision reads this struct. The events log under the
-//! runner's tracing target, as they did before this struct existed.
+//! with one write mode per event: `send_replace` for the start-up approval, the start-up failure
+//! and the start of the client (each notifies even when the value is unchanged),
+//! `send_if_modified` for a start-up URL, a login URL and a self node, and nothing for the other
+//! events, which change no published field. Nothing decides from the cell's value: a decision
+//! reads this struct. The events log under the runner's tracing target.
 
 use tokio::sync::watch;
 use ts_control::{Epoch, LoginFlags, LoginGen, Status, SubmitError};
@@ -153,7 +152,7 @@ impl Backend {
         })
     }
 
-    /// What the start-up registration reported (B1–B3).
+    /// What the start-up registration reported.
     pub(crate) fn on_startup(&mut self, event: StartupEvent) {
         match event {
             StartupEvent::Url(url) => {
@@ -173,7 +172,7 @@ impl Backend {
         }
     }
 
-    /// The control client is started under `epoch` and the goal `login_gen` (B4): the node is up
+    /// The control client is started under `epoch` and the goal `login_gen`: the node is up
     /// until a status says otherwise. Publishes the state, then the epoch.
     pub(crate) fn on_registered(&mut self, epoch: Epoch, login_gen: LoginGen) {
         self.phase = Phase::Registered;
@@ -183,19 +182,19 @@ impl Backend {
         self.epoch_cell.send_replace(epoch);
     }
 
-    /// Whether `st` is accepted (B5): produced in the current epoch and, for a login result,
+    /// Whether `st` is accepted: produced in the current epoch and, for a login result,
     /// under the current goal.
     pub(crate) fn accepts(&self, st: &Status) -> bool {
         accepts(st, self.epoch, self.current_login)
     }
 
-    /// Control asks to authorize this machine again, for the current goal (B6).
+    /// Control asks to authorize this machine again, for the current goal.
     pub(crate) fn on_auth_url(&mut self, url: url::Url) {
         self.auth_url = Some(url);
         self.publish_if_modified();
     }
 
-    /// A self node whose expiry resolves to `action` (B7). Runs one step of the bounded re-auth
+    /// A self node whose expiry resolves to `action`. Runs one step of the bounded re-auth
     /// circuit breaker and publishes the result; returns whether to start the automatic re-auth
     /// now (only when the state changed into it), which the caller does with
     /// [`submit_login`](Self::submit_login) after this returns.
@@ -220,7 +219,7 @@ impl Backend {
         changed && step.fire_reauth
     }
 
-    /// Submit a login goal (B8, Go `Auto.Login`), prepare-and-send: `reserve` is the client's
+    /// Submit a login goal (Go `Auto.Login`), prepare-and-send: `reserve` is the client's
     /// reserved command slot, or why there is none. With a slot, allocate the goal's generation,
     /// record it as the one whose results are accepted, then send; no result can arrive before
     /// its goal is recorded. Without one the current goal stays.
@@ -247,7 +246,7 @@ impl Backend {
         }
     }
 
-    /// Log out (B9): `submit` hands the logout under the next epoch to the client. Unless the
+    /// Log out: `submit` hands the logout under the next epoch to the client. Unless the
     /// queue is full, the epoch moves (the cell first) and no login goal is current any more.
     /// The device state does not change.
     pub(crate) fn logout<F>(
@@ -358,10 +357,10 @@ mod tests {
         assert_quiet(&mut rx, &b);
     }
 
-    /// B1: a start-up URL publishes `NeedsLogin` once; control re-affirming the same URL on each
+    /// A start-up URL publishes `NeedsLogin` once; control re-affirming the same URL on each
     /// long-poll does not notify again, a different URL does.
     #[test]
-    fn b1_a_startup_url_notifies_only_when_it_changes() {
+    fn a_startup_url_notifies_only_when_it_changes() {
         let (mut b, mut rx, _) = backend();
         let (u1, u2) = (
             url("https://login.example/1"),
@@ -375,10 +374,10 @@ mod tests {
         assert_eq!(take(&mut rx), (DeviceState::NeedsLogin(u2), true));
     }
 
-    /// B2: every no-URL approval reply notifies, also with an unchanged value, as the start-up
-    /// loop's `send_replace` did; a URL after it replaces it.
+    /// Every no-URL approval reply notifies, also with an unchanged value (`send_replace`); a
+    /// URL after it replaces it.
     #[test]
-    fn b2_each_approval_reply_notifies() {
+    fn each_approval_reply_notifies() {
         let (mut b, mut rx, _) = backend();
         b.on_startup(StartupEvent::Approval);
         assert_eq!(take(&mut rx), (DeviceState::NeedsMachineAuth, true));
@@ -391,9 +390,9 @@ mod tests {
         assert_eq!(take(&mut rx), (DeviceState::NeedsMachineAuth, true));
     }
 
-    /// B3: a start-up failure publishes `Failed` with its reason, from any start-up state.
+    /// A start-up failure publishes `Failed` with its reason, from any start-up state.
     #[test]
-    fn b3_a_startup_failure_publishes_failed() {
+    fn a_startup_failure_publishes_failed() {
         let (mut b, mut rx, _) = backend();
         b.on_startup(StartupEvent::Url(url("https://login.example/1")));
         rx.mark_unchanged();
@@ -407,10 +406,10 @@ mod tests {
         );
     }
 
-    /// B4: the started client publishes `Running` (also after a URL or an approval wait), then
+    /// The started client publishes `Running` (also after a URL or an approval wait), then
     /// the epoch, each with a notification; the goal it was started under is the accepted one.
     #[test]
-    fn b4_a_started_client_publishes_running_then_the_epoch() {
+    fn a_started_client_publishes_running_then_the_epoch() {
         for before in [
             None,
             Some(StartupEvent::Url(url("https://login.example/1"))),
@@ -430,10 +429,10 @@ mod tests {
         }
     }
 
-    /// B5: a status of another epoch, or a login result of another goal, is not accepted, and
+    /// A status of another epoch, or a login result of another goal, is not accepted, and
     /// checking it changes and publishes nothing.
     #[test]
-    fn b5_stale_statuses_are_not_accepted() {
+    fn stale_statuses_are_not_accepted() {
         let (b, mut rx, _, goal) = registered();
         let epoch = Epoch::initial();
         assert!(b.accepts(&status(epoch, None)));
@@ -443,10 +442,10 @@ mod tests {
         assert_quiet(&mut rx, &b);
     }
 
-    /// B6: a login URL publishes `NeedsLogin`; the same URL again does not notify, a new one
+    /// A login URL publishes `NeedsLogin`; the same URL again does not notify, a new one
     /// does, from `Running` and from `Expired`.
     #[test]
-    fn b6_a_login_url_needs_login_and_notifies_only_on_change() {
+    fn a_login_url_needs_login_and_notifies_only_on_change() {
         let (mut b, mut rx, _, _) = registered();
         let (u1, u2) = (
             url("https://login.example/1"),
@@ -465,9 +464,11 @@ mod tests {
         assert_eq!(take(&mut rx), (DeviceState::NeedsLogin(u2), true));
     }
 
-    /// B6: a URL does not downgrade an automatic re-auth in flight, and does not notify.
+    /// A URL does not downgrade an automatic re-auth in flight, and does not notify. Leaving
+    /// `Reauthenticating` for `NeedsLogin` would show a `browse_to_url` nobody can follow on a
+    /// headless node, and would arm a second node-key rotation that loses the `OldNodeKey` anchor.
     #[test]
-    fn b6_a_login_url_leaves_reauthenticating_alone() {
+    fn a_login_url_leaves_reauthenticating_alone() {
         let (mut b, mut rx, _, _) = registered();
         assert!(b.on_self_node(ExpiryAction::Reauthenticate));
         assert_eq!(take(&mut rx), (DeviceState::Reauthenticating, true));
@@ -476,10 +477,10 @@ mod tests {
         assert_eq!(b.project(), DeviceState::Reauthenticating);
     }
 
-    /// B7: a good self node keeps `Running` without a notification and clears a login URL with
+    /// A good self node keeps `Running` without a notification and clears a login URL with
     /// one; an expired one is `Expired` when no re-auth is allowed.
     #[test]
-    fn b7_a_self_node_supersedes_the_url() {
+    fn a_self_node_supersedes_the_url() {
         let (mut b, mut rx, _, _) = registered();
         assert!(!b.on_self_node(ExpiryAction::Running));
         assert_quiet(&mut rx, &b);
@@ -495,11 +496,11 @@ mod tests {
         assert_eq!(take(&mut rx), (DeviceState::Running, true));
     }
 
-    /// B7 + B8: the breaker. Entry publishes `Reauthenticating` and fires once; two more expired
+    /// The breaker. Entry publishes `Reauthenticating` and fires once; two more expired
     /// self nodes count without notifying and the third trips to `Expired`; the next expired self
-    /// node starts a new episode and fires again (kept as on `main`); a good one recovers.
+    /// node starts a new episode and fires again; a good one recovers.
     #[test]
-    fn b7_the_breaker_fires_on_entry_counts_trips_and_refires() {
+    fn the_breaker_fires_on_entry_counts_trips_and_refires() {
         let (mut b, mut rx, _, _) = registered();
         let sent = Sent::default();
         assert!(b.on_self_node(ExpiryAction::Reauthenticate));
@@ -525,10 +526,10 @@ mod tests {
         );
     }
 
-    /// B7 then B8: the state is published before the login is submitted, and the submitted goal
+    /// The re-auth state is published before the login is submitted, and the submitted goal
     /// becomes the accepted one.
     #[test]
-    fn b8_the_reauth_login_follows_the_published_state() {
+    fn the_reauth_login_follows_the_published_state() {
         let (mut b, rx, _, old) = registered();
         let sent = Sent::default();
         assert!(b.on_self_node(ExpiryAction::Reauthenticate));
@@ -556,10 +557,11 @@ mod tests {
         ));
     }
 
-    /// B8 with a full or a closed queue: nothing is sent, the goal and the rotation stay, and the
-    /// state and attempts B7 recorded stay (the next expired self node counts, not re-fires).
+    /// A login with a full or a closed queue: nothing is sent, the goal and the rotation stay, and
+    /// the state and attempts the self node recorded stay (the next expired self node counts, not
+    /// re-fires).
     #[test]
-    fn b8_a_full_or_closed_queue_keeps_the_goal() {
+    fn a_full_or_closed_queue_keeps_the_goal() {
         for refused in [SubmitError::Busy, SubmitError::Closed] {
             let (mut b, mut rx, _, goal) = registered();
             assert!(b.on_self_node(ExpiryAction::Reauthenticate));
@@ -576,9 +578,9 @@ mod tests {
         }
     }
 
-    /// B9 with a full queue: no epoch change, the goal stays, nothing published.
+    /// A logout with a full queue: no epoch change, the goal stays, nothing published.
     #[test]
-    fn b9_a_busy_logout_changes_nothing() {
+    fn a_busy_logout_changes_nothing() {
         let (mut b, mut rx, erx, goal) = registered();
         let mut asked = None;
         let step = b.logout(|epoch| {
@@ -593,10 +595,10 @@ mod tests {
         assert_quiet(&mut rx, &b);
     }
 
-    /// B9 submitted or closed: the epoch moves (the cell notified), no goal is accepted any more,
-    /// statuses of the old epoch are dropped, and the device state is not published.
+    /// A logout submitted or closed: the epoch moves (the cell notified), no goal is accepted
+    /// any more, statuses of the old epoch are dropped, and the device state is not published.
     #[test]
-    fn b9_a_logout_moves_the_epoch_and_keeps_the_state() {
+    fn a_logout_moves_the_epoch_and_keeps_the_state() {
         for closed in [false, true] {
             let (mut b, mut rx, mut erx, goal) = registered();
             let step = b.logout(|epoch| {
@@ -626,7 +628,7 @@ mod tests {
     /// The start-up script URL → approval → started client: three notifications, in order, then
     /// the epoch.
     #[test]
-    fn b1_b2_b4_url_then_approval_then_running() {
+    fn url_then_approval_then_running() {
         let (mut b, mut rx, mut erx) = backend();
         let u = url("https://login.example/1");
         let mut seen = Vec::new();
@@ -652,10 +654,11 @@ mod tests {
         assert_eq!(*erx.borrow_and_update(), Epoch::initial());
     }
 
-    /// B3 and B4 publish with `send_replace`: they notify even when the cell already holds the
-    /// value (written here behind the backend's back, since no reachable sequence repeats it).
+    /// A start-up failure and the start of the client publish with `send_replace`: they notify
+    /// even when the cell already holds the value (written here behind the backend's back, since
+    /// no reachable sequence repeats it).
     #[test]
-    fn b3_b4_notify_even_when_the_value_is_unchanged() {
+    fn failure_and_start_notify_even_when_the_value_is_unchanged() {
         let reason = RegistrationError::NetworkUnreachable;
         for (alien, event) in [
             (
@@ -705,161 +708,5 @@ mod tests {
         // A trip after the alien write: the third expired self node of the episode.
         assert!(!b.on_self_node(ExpiryAction::Reauthenticate));
         assert_eq!(*rx.borrow_and_update(), DeviceState::Expired);
-    }
-}
-
-/// The login-URL projection's contract, moved here with the helper it tested
-/// (`control_runner::project_login_url`, deleted): the same tests, now driving [`Backend`].
-#[cfg(test)]
-mod login_url_projection_tests {
-    use tokio::sync::watch;
-    use ts_control::{Epoch, LoginGen};
-
-    use super::{Backend, StartupEvent};
-    use crate::{DeviceState, control_runner::ExpiryAction};
-
-    fn url(s: &str) -> url::Url {
-        s.parse().unwrap()
-    }
-
-    /// A started backend whose cell holds `Running`, and the cell's receiver.
-    fn running() -> (Backend, watch::Receiver<DeviceState>) {
-        let (tx, rx) = watch::channel(DeviceState::Connecting);
-        let (epoch, _) = watch::channel(Epoch::initial());
-        let mut b = Backend::new(tx, epoch);
-        b.on_registered(Epoch::initial(), LoginGen::next());
-        assert_eq!(*rx.borrow(), DeviceState::Running);
-        (b, rx)
-    }
-
-    /// The bridge maps a surfaced re-auth URL onto `DeviceState::NeedsLogin(url)` — the fix's core:
-    /// a mid-session `MachineNotAuthorized` (forwarded by the control client as a URL) becomes
-    /// the "needs login" state the IPN bus turns into `browse_to_url`.
-    #[test]
-    fn bridge_maps_auth_url_to_needs_login() {
-        let u = url("https://login.example/auth");
-        let (mut b, rx) = running();
-
-        b.on_auth_url(u.clone());
-
-        assert_eq!(*rx.borrow(), DeviceState::NeedsLogin(u));
-    }
-
-    /// No URL never drives a transition — the recovery to `Running` is the netmap self-node
-    /// handler's job. A status without a URL reaches no URL method; checking whether it is
-    /// accepted leaves the state untouched.
-    #[test]
-    fn bridge_none_leaves_state_unchanged() {
-        let (b, mut rx) = running();
-        rx.mark_unchanged();
-
-        assert!(b.accepts(&ts_control::Status {
-            source: ts_control::StatusSource::Client,
-            epoch: Epoch::initial(),
-            auth: None,
-            err: None,
-            logged_in: true,
-            auth_cant_continue: false,
-            in_map_poll: true,
-            map: None,
-            persist: None,
-        }));
-
-        assert!(!rx.has_changed().unwrap());
-        assert_eq!(*rx.borrow(), DeviceState::Running);
-    }
-
-    /// Re-surfacing the same URL across retries does not re-fire the watch (`send_if_modified`
-    /// dedupe against the published value), so a stuck re-auth does not thrash subscribers.
-    #[test]
-    fn bridge_same_url_does_not_refire() {
-        let u = url("https://login.example/auth");
-        let (mut b, mut rx) = running();
-        rx.mark_unchanged();
-
-        b.on_auth_url(u.clone()); // first: fires
-        assert!(rx.has_changed().unwrap(), "first NeedsLogin fires");
-        rx.mark_unchanged();
-        b.on_auth_url(u); // same URL: deduped
-        assert!(
-            !rx.has_changed().unwrap(),
-            "the same re-auth URL must not re-fire the state watch"
-        );
-    }
-
-    /// A genuinely different re-auth URL after a prior one fires again (the dedupe tracks changes,
-    /// it does not pin the first URL forever).
-    #[test]
-    fn bridge_new_url_after_prior_fires() {
-        let a = url("https://login.example/a");
-        let bu = url("https://login.example/b");
-        let (mut b, rx) = running();
-
-        b.on_auth_url(a);
-        b.on_auth_url(bu.clone());
-
-        assert_eq!(*rx.borrow(), DeviceState::NeedsLogin(bu));
-    }
-
-    /// End-to-end of the *clear* contract: after the bridge sets `NeedsLogin`, the netmap self-node
-    /// path (the next good self node) flips back to `Running`. This pins that the bridge does NOT
-    /// need a `None`-clear arm — recovery is owned elsewhere.
-    #[test]
-    fn running_netmap_clears_needs_login() {
-        let u = url("https://login.example/auth");
-        let (mut b, rx) = running();
-
-        b.on_auth_url(u.clone());
-        assert_eq!(*rx.borrow(), DeviceState::NeedsLogin(u));
-
-        // The self-node handler's recovery transition (next good netmap self-node → Running).
-        assert!(!b.on_self_node(ExpiryAction::Running));
-        assert_eq!(*rx.borrow(), DeviceState::Running);
-    }
-
-    /// The bridge must NOT clobber an in-flight automatic re-auth. While the backend is
-    /// `Reauthenticating`, an auth URL surfaced by the rotated re-register must leave the state
-    /// UNTOUCHED: flipping to `NeedsLogin` would surface a misleading `browse_to_url` on a headless
-    /// node and, by leaving `Reauthenticating`, re-arm a second node-key rotation that loses the
-    /// original `OldNodeKey` anchor. The auto-reauth path owns the state until it recovers to
-    /// `Running` or trips to `Expired`.
-    #[test]
-    fn bridge_does_not_clobber_reauthenticating() {
-        let u = url("https://login.example/auth");
-        let (mut b, rx) = running();
-        assert!(b.on_self_node(ExpiryAction::Reauthenticate));
-        assert_eq!(*rx.borrow(), DeviceState::Reauthenticating);
-
-        b.on_auth_url(u);
-
-        assert_eq!(
-            *rx.borrow(),
-            DeviceState::Reauthenticating,
-            "a surfaced auth URL must not downgrade an in-flight auto-reauth to NeedsLogin"
-        );
-    }
-
-    /// The no-clobber guard is scoped to `Reauthenticating` only. From `Running` and `Expired` a
-    /// surfaced URL still drives `NeedsLogin`, so an ordinary interactive re-auth is unaffected.
-    /// Before the client is started (`Connecting`) URLs come from the start-up registration, which
-    /// drives `NeedsLogin` too.
-    #[test]
-    fn bridge_still_sets_needs_login_from_non_reauthenticating() {
-        let u = url("https://login.example/auth");
-        for expired in [false, true] {
-            let (mut b, rx) = running();
-            if expired {
-                b.on_self_node(ExpiryAction::Expired);
-                assert_eq!(*rx.borrow(), DeviceState::Expired);
-            }
-            b.on_auth_url(u.clone());
-            assert_eq!(*rx.borrow(), DeviceState::NeedsLogin(u.clone()));
-        }
-
-        let (tx, rx) = watch::channel(DeviceState::Connecting);
-        let (epoch, _) = watch::channel(Epoch::initial());
-        let mut b = Backend::new(tx, epoch);
-        b.on_startup(StartupEvent::Url(u.clone()));
-        assert_eq!(*rx.borrow(), DeviceState::NeedsLogin(u));
     }
 }
