@@ -202,6 +202,14 @@ impl Keypairs {
         false
     }
 
+    /// Whether `current` or `previous` holds receive id `id`, expired or not.
+    pub(super) fn holds_established(&self, id: SessionId) -> bool {
+        [&self.current, &self.previous]
+            .into_iter()
+            .flatten()
+            .any(|keypair| keypair.recv.id() == id)
+    }
+
     /// Whether there is a `current` keypair, usable or not.
     pub(super) fn has_current(&self) -> bool {
         self.current.is_some()

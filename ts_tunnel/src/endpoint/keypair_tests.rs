@@ -369,6 +369,132 @@ fn a_response_does_not_retire_the_old_current_before_its_batch_is_read() {
     }
 }
 
+/// The packets of a simultaneous rekey, seen from A. A holds `current` (from the handshake whose
+/// response is `stale_response`), an initiation in flight that it sent before it answered B's (D2),
+/// and B's keypair waiting in `next`.
+struct CrossedRekey {
+    /// A second copy of the response that established A's `current`: same receiver id.
+    stale_response: PacketMut,
+    /// Transport on A's `current`.
+    on_current: PacketMut,
+    /// B's response to A's initiation in flight.
+    response: PacketMut,
+    /// Transport on A's `next`, which would confirm it.
+    confirmation: PacketMut,
+    /// Transport on the keypair `response` establishes.
+    on_new: PacketMut,
+}
+
+fn crossed_rekey() -> (Endpoint, CrossedRekey) {
+    let (mut a, mut b) = pair();
+    let init = send(&mut a, b"warm-up");
+    let earlier = Instant::now() - 2 * HANDSHAKE_INITIATION_RATE;
+    let first = peer_out(b.recv_from_at(None, init, earlier));
+    let stale_response = only(first.clone());
+    assert_eq!(local(&b.recv(peer_out(a.recv(first)))), [pad16(b"warm-up")]);
+    let on_current = only(send(&mut b, b"on current"));
+    assert_eq!(receiver(&on_current), receiver(&stale_response));
+
+    seam::backdate_current(&mut a, Duration::from_secs(130));
+    let init_a = initiations(&send(&mut a, b"a rekeys"));
+    seam::backdate_current(&mut b, Duration::from_secs(130));
+    let init_b = initiations(&send(&mut b, b"b rekeys"));
+    let response_to_b = peer_out(a.recv(init_b));
+    assert_eq!(a.session_id_count(), 3, "current, next and the initiation");
+    let response = only(peer_out(b.recv(init_a)));
+    let on_new = seam::seal_on_next(&mut b, b"on new");
+    assert_eq!(b.recv(response_to_b).sessions_established, [ID]);
+    let confirmation = only(send(&mut b, b"confirmation"));
+    seam::check(&a);
+    let packets = CrossedRekey {
+        stale_response,
+        on_current,
+        response,
+        confirmation,
+        on_new,
+    };
+    (a, packets)
+}
+
+/// Rows 2 and 4 (D2), in one receive batch. wireguard-go binds each transport packet to its
+/// keypair as it reads the batch and completes handshakes later, in its handshake routine
+/// (`device/receive.go:121-215`). So in one batch:
+///
+/// - transport on `current` is delivered before the response that retires it, even when a stale
+///   copy of an older response shares its receiver id;
+/// - the response to our initiation completes before the confirmation on `next` can promote
+///   `next` and drop that initiation, as when they arrive in separate batches; the confirmation
+///   is then delivered on `previous`;
+/// - transport on the keypair a response establishes is delivered after that response.
+///
+/// The batch is grouped by receiver id in a hash map, so each case runs several times to cover
+/// the orders of the groups.
+#[test]
+fn a_batch_reads_transport_before_its_handshakes_change_the_slots() {
+    type Pick = fn(CrossedRekey) -> Vec<PacketMut>;
+    let cases: [(&str, Pick, &[&[u8]]); 5] = [
+        (
+            "transport on current, then the response that retires it",
+            |p| vec![p.response, p.on_current],
+            &[b"on current"],
+        ),
+        (
+            "a stale response shares current's receiver id",
+            |p| vec![p.response, p.stale_response, p.on_current],
+            &[b"on current"],
+        ),
+        (
+            "the response completes before the confirmation on next",
+            |p| vec![p.confirmation, p.response],
+            &[b"confirmation"],
+        ),
+        (
+            "transport on the new keypair after its response",
+            |p| vec![p.on_new, p.response],
+            &[b"on new"],
+        ),
+        (
+            "all of them",
+            |p| {
+                vec![
+                    p.confirmation,
+                    p.on_new,
+                    p.stale_response,
+                    p.response,
+                    p.on_current,
+                ]
+            },
+            &[b"confirmation", b"on current", b"on new"],
+        ),
+    ];
+    for (name, pick, delivered) in cases {
+        for _ in 0..16 {
+            let (mut a, packets) = crossed_rekey();
+            let pending = receiver(&packets.response);
+            let received = a.recv(pick(packets));
+            let mut got: Vec<_> = local(&received)
+                .iter()
+                .map(|p| p.as_ref().to_vec())
+                .collect();
+            got.sort();
+            let want: Vec<_> = delivered
+                .iter()
+                .map(|p| pad16(p).as_ref().to_vec())
+                .collect();
+            assert_eq!(got, want, "{name}: delivered");
+            assert_eq!(received.sessions_established, [ID], "{name}: established");
+            assert!(!a.peers[&ID].handshake.is_active(), "{name}: completed");
+            assert_eq!(
+                u32::from(seam::current_recv_id(&a)),
+                pending,
+                "{name}: current is the keypair the response established"
+            );
+            assert_eq!(a.session_id_count(), 2, "{name}: current and previous");
+            seam::check(&a);
+        }
+    }
+}
+
 /// Row 3. A new responder keypair deletes `previous` in Go
 /// (`device/noise-protocol.go:939-944`). A packet on it is refused afterwards, and the current
 /// keypair still carries traffic both ways.

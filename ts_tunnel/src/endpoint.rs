@@ -1090,37 +1090,57 @@ impl Endpoint {
 
         tracing::trace!(n = packets.len(), "processing packets");
 
-        // A handshake response goes after the transport packets on our other receive ids, for the
-        // same reason: it can retire the old `current` (row 2), and a packet sealed on it that
-        // shares the batch must find it first. wireguard-go takes each transport packet's keypair
-        // as it reads the batch (`device/receive.go:136-179`) and completes the handshake later,
-        // in its handshake routine (`device/receive.go:187-213`). Transport on the keypair the
-        // response establishes has the response's receiver id, so it is in the same group and
-        // `Peer::recv` handles the response before it.
-        let (responses, transport): (Vec<_>, Vec<_>) =
-            packets.into_iter().partition(|(_, packets)| {
-                packets.iter().any(|packet| {
-                    matches!(
-                        Message::try_from(packet.as_ref()),
-                        Ok(Message::HandshakeResponse(_))
-                    )
-                })
-            });
-
-        for (session_id, packets) in transport.into_iter().chain(responses) {
-            let session_id = session_id.into();
+        // The rest goes in three passes, so that no handshake message in the batch changes a
+        // peer's slots before the transport it would strand is read. wireguard-go binds each
+        // transport packet to its keypair as it reads the batch (`device/receive.go:136-179`)
+        // and completes handshakes later, in its handshake routine (`device/receive.go:187-213`).
+        //
+        // 1. Transport on `current` or `previous`: a response can retire either (row 2).
+        // 2. Every other message: responses, cookie replies and anything malformed. A response
+        //    to our initiation completes it before a confirmation on `next` can promote `next`
+        //    and drop that initiation (D2), as when the two arrive in separate batches. A stale
+        //    response that shares a receiver id with transport on `current` completes nothing.
+        // 3. Transport on any other receive id: on `next`, which it may promote (row 4), or on
+        //    the keypair a response in pass 2 established.
+        //
+        // Each transport group's pass is chosen from the slots as the batch arrives.
+        let mut passes: [Vec<(PeerId, SessionId, Vec<PacketMut>)>; 3] = Default::default();
+        for (session_id, packets) in packets {
+            let session_id = SessionId::from(session_id);
 
             // An unknown receiver id is remote input: wireguard-go drops the packet without a log
             // line (`device/receive.go`, the `indexTable.Lookup` miss).
-            let Some(peer_id) = self.state.ids.get_by_session_id(&session_id) else {
+            let Some(&peer_id) = self.state.ids.get_by_session_id(&session_id) else {
                 tracing::trace!(?session_id, "dropping packets for an unknown session");
                 continue;
             };
-            let Some(peer) = self.peers.get_mut(peer_id) else {
+            let Some(peer) = self.peers.get(&peer_id) else {
                 tracing::warn!(?peer_id, "no peer found");
                 continue;
             };
+            let (transport, other): (Vec<_>, Vec<_>) = packets.into_iter().partition(|packet| {
+                matches!(
+                    Message::try_from(packet.as_ref()),
+                    Ok(Message::TransportDataHeader(_))
+                )
+            });
+            if !transport.is_empty() {
+                let pass = if peer.keypairs.holds_established(session_id) {
+                    0
+                } else {
+                    2
+                };
+                passes[pass].push((peer_id, session_id, transport));
+            }
+            if !other.is_empty() {
+                passes[1].push((peer_id, session_id, other));
+            }
+        }
 
+        for (peer_id, session_id, packets) in passes.into_iter().flatten() {
+            let Some(peer) = self.peers.get_mut(&peer_id) else {
+                continue;
+            };
             peer.recv(&mut self.state, session_id, packets, &mut ret);
         }
 
