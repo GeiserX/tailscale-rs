@@ -587,9 +587,12 @@ pub struct PeerChange<'a> {
     /// If present, the node's wireguard public key has changed.
     pub key: Option<NodePublicKey>,
 
-    /// If present, the signature of the node's wireguard public key has changed.
-    #[serde(borrow)]
-    pub key_signature: Option<MarshaledSignature<'a>>,
+    /// If present, the signature of the node's wireguard public key has changed. As Go applies it
+    /// `if pc.KeySignature != nil` (`map.go:660`), `null` or an absent field is `None` (no change)
+    /// while `""` and `[]` are `Some` of an empty signature (cleared). Decoded as
+    /// [`Node::key_signature`](crate::Node::key_signature) is.
+    #[serde(deserialize_with = "crate::hwattest::go_bytes::deserialize_option")]
+    pub key_signature: Option<MarshaledSignature>,
 
     /// If present, the node's disco key has changed.
     pub disco_key: Option<DiscoPublicKey>,
@@ -1034,5 +1037,73 @@ mod test {
         assert_eq!(resp.peers_removed, Some(alloc::vec![2]));
         let set: MapResponse = serde_json::from_str(r#"{"Domain": "example.com"}"#).unwrap();
         assert_eq!(set.domain, "example.com");
+    }
+
+    /// Both `KeySignature` fields against what Go's `encoding/json` makes of each value for a
+    /// `tkatype.MarshaledSignature` (a `[]byte`; every row checked with go1.27.2's `json.Unmarshal`
+    /// into `struct{ KeySignature []byte }`): `base64.StdEncoding`, which wants padding, refuses the URL
+    /// alphabet and surplus padding, skips `\r` and `\n` and allows nonzero unused bits; or an
+    /// array of numbers from 0 to 255, a `null` element being 0. A value Go refuses fails the
+    /// decode, as it fails Go's `json.Unmarshal` of the whole `MapResponse`. A node's `null` or
+    /// absent signature is empty; a patch keeps Go's nil (`null`, absent: no change, `map.go:660`)
+    /// apart from an empty one (`""`, `[]`: the signature is cleared).
+    #[test]
+    fn key_signature_decodes_every_wire_shape_as_go() {
+        let cases: &[(&str, Option<&[u8]>)] = &[
+            (r#""+/8=""#, Some(&[0xfb, 0xff])),
+            (r#""-_8=""#, None),
+            (r#""AQID""#, Some(&[1, 2, 3])),
+            (r#""AQ==""#, Some(&[1])),
+            (r#""AQI""#, None),
+            (r#""AQ""#, None),
+            (r#""AQ=""#, None),
+            (r#""AQI==""#, None),
+            (r#""AQID=""#, None),
+            (r#""AQ==AQ==""#, None),
+            (r#""AQ\r\nID""#, Some(&[1, 2, 3])),
+            (r#""A\rQID""#, Some(&[1, 2, 3])),
+            (r#""AQ ID""#, None),
+            (r#""AQJ=""#, Some(&[1, 2])),
+            (r#""AR==""#, Some(&[1])),
+            (r#""""#, Some(&[])),
+            ("[1,2,3]", Some(&[1, 2, 3])),
+            ("[null,255]", Some(&[0, 255])),
+            ("[0]", Some(&[0])),
+            ("[]", Some(&[])),
+            ("[256]", None),
+            ("[-1]", None),
+            ("[1.5]", None),
+            (r#"["1"]"#, None),
+            ("{}", None),
+            ("true", None),
+            ("1", None),
+        ];
+        for (wire, want) in cases {
+            let json = alloc::format!(r#"{{"KeySignature":{wire}}}"#);
+            let node = serde_json::from_str::<crate::Node>(&json).map(|n| n.key_signature);
+            let patch = serde_json::from_str::<PeerChange>(&json).map(|p| p.key_signature);
+            match want {
+                Some(bytes) => {
+                    assert_eq!(node.as_deref().ok(), Some(*bytes), "Node {wire}");
+                    assert_eq!(
+                        patch.ok().flatten().as_deref(),
+                        Some(*bytes),
+                        "patch {wire}"
+                    );
+                }
+                None => {
+                    assert!(node.is_err(), "Node {wire}");
+                    assert!(patch.is_err(), "patch {wire}");
+                }
+            }
+        }
+
+        // Go's nil: a node has no signature, a patch leaves the signature alone.
+        for json in [r#"{"KeySignature":null}"#, "{}"] {
+            let node = serde_json::from_str::<crate::Node>(json).unwrap();
+            assert!(node.key_signature.is_empty(), "Node {json}");
+            let patch = serde_json::from_str::<PeerChange>(json).unwrap();
+            assert_eq!(patch.key_signature, None, "patch {json}");
+        }
     }
 }
