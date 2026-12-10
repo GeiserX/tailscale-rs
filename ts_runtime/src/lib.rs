@@ -48,6 +48,10 @@ pub mod funnel;
 pub mod ipn_bus;
 mod magic_dns;
 pub use magic_dns::DnsQueryResult;
+/// What the crate's benches reach inside it. Not API: see the module docs.
+#[cfg(feature = "bench-hooks")]
+#[doc(hidden)]
+pub mod bench_hooks;
 mod multiderp;
 /// OS network-link-change supervisor (opt-in `network-monitor` feature): re-binds + re-probes
 /// connectivity on a link change. Compiled out entirely when the feature is off.
