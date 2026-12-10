@@ -13,12 +13,13 @@ use tokio::sync::watch;
 use ts_control::{
     AsyncControlClient, AuthKind, ControlTimeSample, Endpoint, EndpointType, Epoch,
     Error as ControlError, IdTokenError, LoginFlags, LoginGen, LogoutError, MapChange, Node,
-    SetDnsError, Sideband, SshPolicy, StateUpdate, Status, StatusReceiver, SubmitError, TkaStatus,
-    TkaSyncError, tka_disable, tka_init_begin, tka_init_finish, tka_submit_signature,
+    SetDnsError, Sideband, SshPolicy, StateUpdate, Status, StatusReceiver, TkaStatus, TkaSyncError,
+    tka_disable, tka_init_begin, tka_init_finish, tka_submit_signature,
 };
 use ts_magicsock::SelfEndpointType;
 
 use crate::{
+    backend::{Backend, LogoutStep, StartupEvent},
     derp_latency::DerpLatencyMeasurement,
     direct::EndpointAdvertisement,
     tka_chain::{AuthorityChange, ChainState, SyncKind, SyncOutcome, TkaAuthority, TkaChainStore},
@@ -29,6 +30,10 @@ use crate::{
 /// This actor is responsible for proxying the map response stream onto the message bus.
 pub struct ControlRunner {
     client: AsyncControlClient,
+    /// The backend's lifecycle state (epoch, login goal, start-up phase, auth URL, expiry verdict
+    /// and re-auth attempts) and the sole writer of the device-state cell. Declared before
+    /// `params`, whose senders close the cells when they drop.
+    backend: Backend,
     params: Params,
 
     self_node: watch::Sender<Option<Node>>,
@@ -43,14 +48,16 @@ pub struct ControlRunner {
     /// the sync and the result returns via the [`TkaSynced`] self-message).
     authority: TkaAuthority,
     /// The verified TKA [`Authority`](ts_tka::Authority) the peer tracker **enforces** (Go
-    /// `tkaFilterNetmapLocked`). `None` until the first successful sync, and reset to `None` when the
-    /// lock is disabled. This is the SOLE delivery channel to the peer tracker (which holds the
-    /// matching `Receiver` and reads it on every peer upsert): a `watch` cell, not a bus message, so
-    /// the latest value is always readable, never dropped under load, and writes are strictly ordered
-    /// by this actor — a disable (`None`) can never be reordered behind or dropped before a stale
-    /// `Some`. Written only on the actor thread, from start-up and from a committed sync. The
-    /// published `Authority` has always passed `VerifiedAumChain::verify`, and only a verified
-    /// disablement clears it ([`publish_authority_change`]).
+    /// `tkaFilterNetmapLocked`). `None` until start-up publishes a verified stored chain or the
+    /// first sync succeeds, and reset to `None` when the lock is disabled. This is the SOLE
+    /// delivery channel to the peer tracker (which holds the matching `Receiver` and samples it
+    /// once for each whole peer set it admits and each expiry sweep, and on each install of the
+    /// per-peer delta and patch paths): a `watch` cell, not a bus message, so the latest value is
+    /// always readable, never dropped under load, and writes are strictly ordered by this actor — a
+    /// disable (`None`) can never be reordered behind or dropped before a stale `Some`. Written
+    /// only on the actor thread, from start-up and from a committed sync. The published `Authority`
+    /// has always passed `VerifiedAumChain::verify`, and only a verified disablement clears it
+    /// ([`publish_authority_change`]).
     tka_authority: watch::Sender<Option<Arc<ts_tka::Authority>>>,
 
     /// Latest cert-domain list from control's netmap DNS config (Go `nm.DNS.CertDomains`), or empty
@@ -100,36 +107,9 @@ pub struct ControlRunner {
     /// Aged entries are evicted on each measurement; the buffer is therefore bounded by the netcheck
     /// cadence × the window.
     derp_report_history: Vec<(Instant, Arc<Vec<ts_netcheck::RegionResult>>)>,
-    /// Consecutive automatic-reauth attempts that have NOT yet recovered the node to a good (non-
-    /// expired) self-node. The circuit breaker for [`expiry_action`]'s `Reauthenticate` path: a
-    /// one-shot / already-consumed auth key cannot re-register, so without a bound an expired node
-    /// would sit in [`DeviceState::Reauthenticating`] indefinitely (the rotated re-register keeps
-    /// failing or control keeps returning a still-expired self-node).
-    ///
-    /// Incremented once per expired self-node seen while *already* `Reauthenticating` (each such
-    /// arrival is evidence the prior reauth did not recover); reset to `0` whenever a good
-    /// (non-expired) self-node arrives (the node recovered) — see the `on_map_frame` handler.
-    /// At [`MAX_REAUTH_ATTEMPTS`] the runner stops re-arming reauth and flips the cell to the terminal
-    /// [`DeviceState::Expired`], giving the cell a stable terminal state (a genuinely good self-node
-    /// can still recover it later). The one-shot `Command::Reauth` is fired ONLY on the transition
-    /// INTO `Reauthenticating`, never re-fired while already reauthenticating, so the node key is
-    /// rotated at most once per episode (a second rotation would lose the original `OldNodeKey`
-    /// anchor control needs to link the rotation).
-    reauth_attempts: u32,
-    /// Go `b.cc`: the client stamps it on every status and sideband value, and a value from
-    /// another epoch is dropped before it has any effect. A logout moves to the next one.
-    epoch: Epoch,
-    /// The current epoch, for the sideband reader.
-    epoch_tx: watch::Sender<Epoch>,
     /// The client's latest control time, copied to the peer tracker's cell before each netmap
     /// is published (see [`forward_control_time`]).
     client_clock: watch::Receiver<Option<ControlTimeSample>>,
-    /// The login goal whose results this runner accepts (the backend's `current_login`): the one
-    /// it submitted last. `None` after a logout.
-    current_login: Option<LoginGen>,
-    /// A login with a new node key was submitted, so the client may hold a key this runner does
-    /// not know.
-    rotated: bool,
     /// The status pump and the sideband reader. Aborted on [`Drop`] so they cannot outlive the
     /// actor.
     tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -144,7 +124,10 @@ pub struct ControlRunner {
 /// registration, so an auto re-register with it cannot succeed; this bounds that case to today's
 /// terminal behavior instead of an indefinite `Reauthenticating` spell. The first arrival fires the
 /// reauth; each subsequent expired self-node while still reauthenticating counts toward this cap.
-const MAX_REAUTH_ATTEMPTS: u32 = 3;
+pub(crate) const MAX_REAUTH_ATTEMPTS: u32 = 3;
+
+/// The tracing target of the runner's events, which [`Backend`] logs under too.
+pub(crate) const LOG_TARGET: &str = module_path!();
 
 impl Drop for ControlRunner {
     fn drop(&mut self) {
@@ -172,6 +155,8 @@ pub struct Params {
     /// so it outlives the actor's `on_start` (which may publish [`DeviceState::Failed`] and then
     /// return `Err`, before `Self` exists). The runtime keeps the matching `Receiver` for
     /// [`watch_state`](crate::Runtime::watch_state) / [`wait_until_running`](crate::Runtime::wait_until_running).
+    /// The runner's [`Backend`] writes it, through a clone; this one is never written, and closes
+    /// the cell when `Params` drops.
     pub(crate) state_tx: watch::Sender<crate::DeviceState>,
 
     /// Sender for the TKA enforcement-authority cell the peer tracker reads (Go
@@ -193,8 +178,8 @@ pub struct Params {
     /// `onControlTime`). The runner forwards the client's samples of the current epoch.
     pub(crate) control_time: watch::Sender<Option<ControlTimeSample>>,
 
-    /// Sender for the runner's current epoch (Go's `b.cc`). The runner is the sole writer: a
-    /// logout moves it before anything else, and the peer tracker re-admits a retained peer set
+    /// Sender for the runner's current epoch (Go's `b.cc`). The runner's [`Backend`] is the sole
+    /// writer: a logout moves it before anything else, and the peer tracker re-admits a retained peer set
     /// only within the epoch that offered it.
     pub(crate) epoch: watch::Sender<Epoch>,
 
@@ -257,27 +242,15 @@ impl kameo::Actor for ControlRunner {
         // The authority takes the store, and with it the runner's hold on the lease; the empty
         // in-memory store left in `params` is never used.
         let store = std::mem::replace(&mut params.tka_store, TkaChainStore::memory());
+        // The backend writes the device-state and epoch cells from here on, through clones of the
+        // senders; the ones in `params` are never written and keep the cells open until `params`
+        // drops. The device-state cell closes there, as it always did; the epoch cell, which its
+        // readers only borrow, closes there too rather than after the later fields.
+        let mut backend = Backend::new(params.state_tx.clone(), params.epoch.clone());
         // Everything the start-up waits on runs under the runtime's shutdown, since the runner
         // holds the profile's lease from here on (design F2a-3): the chain and the cached netmap
         // are read from disk, then registration and the session bring-up wait on control.
         let startup = async {
-            let authority = TkaAuthority::open(store).await;
-            match authority.chain() {
-                ChainState::Verified(synced) => {
-                    tracing::info!("enforcing the tailnet-lock chain stored by an earlier run");
-                    params
-                        .tka_authority
-                        .send_replace(Some(synced.authority.clone()));
-                }
-                // Go's failed bootstrap: `b.tka` stays nil and the lock admits as off until a sync
-                // verifies a chain; the design's stronger `Unknown` admission is optional and not
-                // applied before S2b. The chain vouches for no cached peer and stays stored.
-                ChainState::Unverifiable => tracing::warn!(
-                    "the stored tailnet-lock chain cannot be verified; enforcing nothing until a sync \
-                     verifies one"
-                ),
-                ChainState::None => {}
-            }
             // Cold start: replay the netmap this node cached the last time control granted it
             // `cache-network-maps` (Go `nodecap.CacheNetworkMaps`, capability version 135 — upstream
             // does the same from `ipnlocal.Start`, feeding the cached map through
@@ -291,7 +264,20 @@ impl kameo::Actor for ControlRunner {
             //
             // Nothing here can fail the start-up: no cache configured, nothing cached, or an
             // undecodable cache all mean "carry on without one".
-            let cached_home_derp = replay_cached_netmap(&params, authority.chain()).await;
+            // The chain is opened and put in the tracker's cell first, inside `open_stored_state`.
+            let cache = params
+                .config
+                .netmap_cache_dir
+                .as_ref()
+                .map(ts_control::NetmapCache::new);
+            let (authority, cached_home_derp) = open_stored_state(
+                store,
+                cache.as_ref(),
+                &params.env,
+                &params.home_region,
+                &params.tka_authority,
+            )
+            .await;
 
             // Registration and the session bring-up wait on control: an interactive login, an
             // admin's approval, a rate limit, a request control does not answer. The runner holds the
@@ -322,16 +308,8 @@ impl kameo::Actor for ControlRunner {
                             // set, the SAME URL is re-affirmed on every long-poll timeout; a bare `send_replace`
                             // re-notifies `state_rx` each cycle, so the bus re-emits `browse_to_url` for a link
                             // the user already has — reopening it repeatedly. `send_if_modified` dedups the
-                            // no-op, mirroring `project_login_url` (the mid-session re-auth path).
-                            let next = crate::DeviceState::NeedsLogin(url);
-                            params.state_tx.send_if_modified(|current| {
-                                if *current == next {
-                                    false
-                                } else {
-                                    *current = next.clone();
-                                    true
-                                }
-                            });
+                            // no-op, as the mid-session re-auth path does.
+                            backend.on_startup(StartupEvent::Url(url));
                             // With followup set, check_auth long-polls until the URL is visited; this short
                             // sleep only applies if control times the poll out, and we re-followup the SAME url.
                             tokio::time::sleep(Duration::from_secs(2)).await;
@@ -348,9 +326,7 @@ impl kameo::Actor for ControlRunner {
                             tracing::info!(
                                 "machine awaiting admin approval to join the tailnet; polling until approved"
                             );
-                            params
-                                .state_tx
-                                .send_replace(crate::DeviceState::NeedsMachineAuth);
+                            backend.on_startup(StartupEvent::Approval);
                             tokio::time::sleep(Duration::from_secs(5)).await;
                         }
                         Err(ControlError::RateLimited(rle)) => {
@@ -394,9 +370,7 @@ impl kameo::Actor for ControlRunner {
                             // sender lives on `Runtime`, not on `Self` (which never gets constructed here).
                             let reason = crate::RegistrationError::from(&e);
                             tracing::error!(error = %e, "registration failed; control runner stopping");
-                            params
-                                .state_tx
-                                .send_replace(crate::DeviceState::Failed(reason));
+                            backend.on_startup(StartupEvent::Failed(reason));
                             return Err(e.into());
                         }
                     }
@@ -456,9 +430,7 @@ impl kameo::Actor for ControlRunner {
                                 "machine awaiting admin approval during session bring-up; polling until \
                                  approved"
                             );
-                            params
-                                .state_tx
-                                .send_replace(crate::DeviceState::NeedsMachineAuth);
+                            backend.on_startup(StartupEvent::Approval);
                             tokio::time::sleep(Duration::from_secs(5)).await;
                         }
                         Err(e) => {
@@ -466,7 +438,7 @@ impl kameo::Actor for ControlRunner {
                             // The control session never came up; surface it as a transient registration
                             // failure (a retry / fresh `Device::new` may succeed) rather than leaving the
                             // state stuck at `Connecting`.
-                            params.state_tx.send_replace(crate::DeviceState::Failed(
+                            backend.on_startup(StartupEvent::Failed(
                                 crate::RegistrationError::NetworkUnreachable,
                             ));
                             return Err(e);
@@ -513,15 +485,14 @@ impl kameo::Actor for ControlRunner {
         }
 
         // The netmap stream is attached: the node is up. The stream `Next` handler keeps this
-        // current (and flips to `Expired` if the self-node's key lapses).
-        params.state_tx.send_replace(crate::DeviceState::Running);
+        // current (and flips to `Expired` if the self-node's key lapses). The epoch is published
+        // after the state.
+        backend.on_registered(epoch, login_gen);
 
         // Statuses reach the actor one at a time (the pump waits for each turn), so a slow turn
         // makes the client hold, then pause, rather than grow a mailbox. The sideband values go
         // straight to their cells.
-        let epoch_tx = params.epoch.clone();
-        epoch_tx.send_replace(epoch);
-        let epoch_rx = epoch_tx.subscribe();
+        let epoch_rx = backend.subscribe_epoch();
         let pop_browser_url = watch::Sender::new(None);
         let client_clock = sideband.control_time.clone();
         let tasks = vec![
@@ -541,6 +512,7 @@ impl kameo::Actor for ControlRunner {
 
         Ok(Self {
             client,
+            backend,
             params,
             self_node: Default::default(),
             ssh_policy: Default::default(),
@@ -553,12 +525,7 @@ impl kameo::Actor for ControlRunner {
             netcheck: Default::default(),
             home_region: None,
             derp_report_history: Vec::new(),
-            reauth_attempts: 0,
-            epoch,
-            epoch_tx,
             client_clock,
-            current_login: Some(login_gen),
-            rotated: false,
             tasks,
             legacy: Default::default(),
         })
@@ -753,43 +720,9 @@ fn retain_self_node(self_node: &watch::Sender<Option<Node>>, incoming: Option<&N
     }
 }
 
-/// Project a login URL from the control client's status stream onto the device-state cell: a
-/// registration on a reconnect that control answered with `MachineNotAuthorized` (the node key
-/// expired or was revoked) becomes [`DeviceState::NeedsLogin`]`(url)`, so the IPN bus derives
-/// `browse_to_url` and the embedder can prompt the user, as the start-up `check_auth` loop does.
-///
-/// The way back to [`DeviceState::Running`] is the netmap self-node handler's (the next good self
-/// node). The [`send_if_modified`](watch::Sender::send_if_modified) guard wakes watchers only on a
-/// real change, so a URL reported again across retries does not thrash the cell.
-///
-/// **Auto-reauth ownership.** While an automatic re-auth is in flight (the cell holds
-/// [`DeviceState::Reauthenticating`]), a URL does not downgrade it to `NeedsLogin`: on a headless
-/// auth-key node nobody can visit it, and leaving `Reauthenticating` would let the next expired
-/// self node start a second key rotation. The auto-reauth path owns the cell until it recovers to
-/// `Running` or its circuit breaker trips it to `Expired`.
-pub(crate) fn project_login_url(
-    state_tx: &watch::Sender<crate::DeviceState>,
-    incoming: Option<&url::Url>,
-) {
-    if let Some(url) = incoming {
-        let next = crate::DeviceState::NeedsLogin(url.clone());
-        state_tx.send_if_modified(|current| {
-            // Do not clobber an in-flight automatic re-auth (see the ownership note above): leave
-            // `Reauthenticating` untouched so it can recover to `Running` or trip to `Expired` on its
-            // own terms.
-            if *current == crate::DeviceState::Reauthenticating || *current == next {
-                false
-            } else {
-                *current = next.clone();
-                true
-            }
-        });
-    }
-}
-
 /// What to do when control delivers a self-node whose node-key expiry has passed — the decision
 /// behind the `on_map_frame` handler's expiry branch, factored into a pure function so the
-/// full input matrix is unit-testable (mirrors [`project_login_url`] being pure).
+/// full input matrix is unit-testable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExpiryAction {
     /// The key is not expired — the node is up. (`→ DeviceState::Running`.)
@@ -861,8 +794,8 @@ pub(crate) enum ReauthState {
     Expired,
 }
 
-/// One step of the bounded reauth sub-state-machine (pure; the `on_map_frame` handler stores
-/// the result back into [`ControlRunner::reauth_attempts`] and publishes [`ReauthStep::next`]). This
+/// One step of the bounded reauth sub-state-machine (pure; [`Backend::on_self_node`] stores
+/// the result in its verdict and attempt counter and publishes [`ReauthStep::next`]). This
 /// is the circuit breaker for the design's deferred-question Q1: a one-shot / already-consumed auth
 /// key cannot re-register, so the `Reauthenticate` path must settle rather than loop forever.
 ///
@@ -1371,26 +1304,29 @@ mod msg_impl {
             let (deleg, replier) = ctx.reply_sender();
 
             if let Some(replier) = replier {
-                let next = self.epoch.next();
-                match self.client.handle().submit_logout(next) {
-                    Ok(done) => {
-                        self.enter_epoch(next).await;
+                let client = &self.client;
+                match self
+                    .backend
+                    .logout(|next| client.handle().submit_logout(next))
+                {
+                    LogoutStep::Submitted(done) => {
+                        self.enter_epoch().await;
                         tokio::spawn(async move { replier.send(done.await) });
                     }
-                    Err(SubmitError::Busy) => {
+                    LogoutStep::Busy => {
                         // Nothing changed; the caller may try again.
                         tracing::warn!("control client command queue full; not logging out");
                         replier.send(Err(LogoutError::NetworkError));
                     }
-                    Err(_) if self.rotated => {
+                    LogoutStep::Closed { rotated: true } => {
                         // The run loop has ended after it may have registered a new node key,
                         // which only it knew: the start-up key is not the one to expire.
-                        self.enter_epoch(next).await;
+                        self.enter_epoch().await;
                         replier.send(Err(LogoutError::NetworkError));
                     }
-                    Err(_) => {
+                    LogoutStep::Closed { rotated: false } => {
                         // The run loop has ended: expire the key directly, as before it existed.
-                        self.enter_epoch(next).await;
+                        self.enter_epoch().await;
                         let config = self.params.config.clone();
                         let keys = self.params.env.keys.clone();
                         tokio::spawn(async move {
@@ -1654,12 +1590,18 @@ async fn issue_cert_pair_inner(
     ts_control::issue_cert_pair_via_setdns(config, keys, name, &account_key, &directory).await
 }
 
-/// Publish the cached netmap, if this node has one, onto the netmap bus.
+/// Read what an earlier run left on disk, in the order enforcement needs: open the stored
+/// Tailnet-Lock chain, put it in the peer tracker's enforcement cell ([`enforce_stored_chain`]),
+/// then publish the cached netmap, if this node has one, onto the netmap bus
+/// ([`replay_netmap_cache`]). Start-up and its test run this one function, so the replayed peers
+/// are always admitted under the stored chain. Returns the opened chain and the restored home
+/// region.
 ///
-/// The cold-start half of the netmap cache (Go `nodecap.CacheNetworkMaps`). Reads
-/// [`Config::netmap_cache_dir`](ts_control::Config::netmap_cache_dir) — `None` means the embedder
-/// configured no storage, so there is nothing to replay — and decodes whatever is there with the
-/// same decoder the live map poll uses.
+/// The cold-start half of the netmap cache (Go `nodecap.CacheNetworkMaps`). `cache` is the cache
+/// in [`Config::netmap_cache_dir`](ts_control::Config::netmap_cache_dir) — `None` means the
+/// embedder configured no storage, so there is nothing to replay — and whatever is there is decoded
+/// with the same decoder the live map poll uses. The chain is opened even without a cache, so a
+/// verified chain enforces from the first netmap on, cached or live.
 ///
 /// The read is deliberately **not** gated on the node attributes. Nothing is ever written without
 /// the grant, so the presence of a cache is itself the record that control asked for one (Go makes
@@ -1685,21 +1627,26 @@ async fn issue_cert_pair_inner(
 /// region now, before control answers, so peers that last saw this node there can still reach it
 /// (Go `ForceSetNearestDERP(cachedHome)` on a cached netmap, `ipn/ipnlocal/local.go:2172-2184`).
 /// Only the relay is pointed at it: the latency history is left empty, so the first measurement
-/// after control connects picks a home on its own, as Go's netcheck does. Returns that region, for
-/// the netmap cache writer.
-async fn replay_cached_netmap(params: &Params, chain: &ChainState) -> Option<ts_derp::RegionId> {
-    let dir = params.config.netmap_cache_dir.as_ref()?;
-    replay_netmap_cache(
-        &ts_control::NetmapCache::new(dir),
-        chain,
-        &params.env,
-        &params.home_region,
-    )
-    .await
+/// after control connects picks a home on its own, as Go's netcheck does. The netmap cache writer
+/// takes that region.
+async fn open_stored_state(
+    store: TkaChainStore,
+    cache: Option<&ts_control::NetmapCache>,
+    env: &crate::Env,
+    home_region: &watch::Sender<Option<ts_derp::RegionId>>,
+    tka_cell: &watch::Sender<Option<Arc<ts_tka::Authority>>>,
+) -> (TkaAuthority, Option<ts_derp::RegionId>) {
+    let authority = TkaAuthority::open(store).await;
+    enforce_stored_chain(authority.chain(), tka_cell);
+    let home = match cache {
+        Some(cache) => replay_netmap_cache(cache, authority.chain(), env, home_region).await,
+        None => None,
+    };
+    (authority, home)
 }
 
-/// The body of [`replay_cached_netmap`], over the pieces it uses, so a test can run a cold start
-/// against a real bus.
+/// The netmap half of [`open_stored_state`]: publish the cached netmap, filtered under `chain`,
+/// and restore the cached home region.
 async fn replay_netmap_cache(
     cache: &ts_control::NetmapCache,
     chain: &ChainState,
@@ -1723,6 +1670,25 @@ async fn replay_netmap_cache(
     tracing::info!(region_id = %home, "restoring the cached home DERP region");
     home_region.send_replace(Some(home));
     Some(home)
+}
+
+/// Put the chain start-up opened into the peer tracker's enforcement cell, before the cached
+/// netmap is replayed, so the replay's peers are admitted under it.
+fn enforce_stored_chain(chain: &ChainState, cell: &watch::Sender<Option<Arc<ts_tka::Authority>>>) {
+    match chain {
+        ChainState::Verified(synced) => {
+            tracing::info!("enforcing the tailnet-lock chain stored by an earlier run");
+            cell.send_replace(Some(synced.authority.clone()));
+        }
+        // Go's failed bootstrap: `b.tka` stays nil and the lock admits as off until a sync
+        // verifies a chain; the design's stronger `Unknown` admission is optional and not
+        // applied. The chain vouches for no cached peer and stays stored.
+        ChainState::Unverifiable => tracing::warn!(
+            "the stored tailnet-lock chain cannot be verified; enforcing nothing until a sync \
+             verifies one"
+        ),
+        ChainState::None => {}
+    }
 }
 
 /// Start enforcing `authority`: try to invalidate the netmap cache, then publish it to the peer
@@ -2056,18 +2022,16 @@ fn forward_control_time(
 }
 
 impl ControlRunner {
-    /// Go `Logout`'s effect here: a new epoch, so every status, sideband value and TKA sync the
-    /// client started before it is dropped on arrival, and no login goal. The running authority
-    /// task is stopped and joined first, so nothing of the old epoch writes the profile's chain
-    /// after the logout returns (design F2a-3).
-    async fn enter_epoch(&mut self, epoch: Epoch) {
-        // The epoch moves first, so from here on the peer tracker installs nothing of the old
-        // session's peer set again, not even for an authority the stopped sync below committed
-        // (review 88 R3-H4).
-        self.epoch = epoch;
-        self.epoch_tx.send_replace(epoch);
+    /// Go `Logout`'s effect here, after [`Backend::logout`] moved to a new epoch with no login
+    /// goal: every status, sideband value and TKA sync the client started before it is dropped on
+    /// arrival. The running authority task is stopped and joined first, so nothing of the old
+    /// epoch writes the profile's chain after the logout returns (design F2a-3).
+    async fn enter_epoch(&mut self) {
+        // The epoch moved first (`Backend::logout`), so from here on the peer tracker installs
+        // nothing of the old session's peer set again, not even for an authority the stopped
+        // sync below committed (review 88 R3-H4).
+        let epoch = self.backend.epoch();
         self.finish_tka_task().await;
-        self.current_login = None;
         // A control time the tracker has not applied yet is from the old epoch.
         self.params.control_time.send_replace(None);
         // The bus subscribers hold the old epoch's netmap; the next map restates everything.
@@ -2083,23 +2047,15 @@ impl ControlRunner {
         }
     }
 
-    /// Submit a login goal (Go `Auto.Login`), prepare-and-send: reserve the command slot, then
-    /// allocate the goal's generation and record it as the one whose results are accepted, then
-    /// send. No result can arrive before its goal is recorded, and a full queue leaves the
-    /// current goal as it was.
+    /// Submit a login goal (Go `Auto.Login`) through [`Backend::submit_login`], with the
+    /// client's reserved command slot.
     fn prepare_and_send_login(&mut self, flags: LoginFlags) {
-        match self.client.handle().try_reserve_login() {
-            Ok(permit) => {
-                let login_gen = LoginGen::next();
-                self.current_login = Some(login_gen);
-                self.rotated |= flags.new_node_key;
-                permit.send(login_gen, flags);
-            }
-            Err(SubmitError::Busy) => {
-                tracing::warn!("control client command queue full; the current login goal stays");
-            }
-            Err(SubmitError::Closed) => tracing::debug!("control client stopped; not logging in"),
-        }
+        let reserve = self
+            .client
+            .handle()
+            .try_reserve_login()
+            .map(|permit| move |login_gen, flags| permit.send(login_gen, flags));
+        self.backend.submit_login(reserve, flags);
     }
 
     /// A login result for the current goal.
@@ -2107,7 +2063,7 @@ impl ControlRunner {
         match kind {
             AuthKind::Url(url) => {
                 tracing::info!(auth_url = %url, "control asks to authorize this machine again");
-                project_login_url(&self.params.state_tx, Some(&url));
+                self.backend.on_auth_url(url);
             }
             AuthKind::Succeeded => tracing::info!("login finished"),
             AuthKind::NeedsMachineApproval => {
@@ -2155,56 +2111,14 @@ impl ControlRunner {
                 self.tka_authority.borrow().is_some(),
             );
 
-            // Bounded reauth sub-state-machine (circuit breaker), evaluated by the pure
-            // `reauth_circuit_step`. The `Reauthenticate` path must settle — a one-shot /
-            // already-consumed auth key cannot re-register, so an unbounded reauth would sit in
-            // `Reauthenticating` forever. The step takes the `expiry_action` verdict, whether we
-            // are ALREADY reauthenticating (i.e. the prior reauth has not recovered), and the
-            // current attempt counter, and returns the target state, the new counter, and
-            // whether to fire the one-shot reauth (fired ONLY on entry, so the node key rotates
-            // at most once per episode — a second rotation would lose the original `OldNodeKey`
-            // anchor). At `MAX_REAUTH_ATTEMPTS` it trips to terminal `Expired`.
-            //
-            // NOTE: we may act (count, and eventually flip to `Expired`) even when the published
-            // state does NOT change — a repeated `Reauthenticating` self-node is exactly the
-            // "prior reauth didn't recover" signal we must tally, so the counting reads the
-            // pre-step state directly here and `send_if_modified`'s `changed` only gates the
-            // log/firing below, never the counting.
-            let already_reauthing = matches!(
-                &*self.params.state_tx.borrow(),
-                crate::DeviceState::Reauthenticating
-            );
-            let step = reauth_circuit_step(action, already_reauthing, self.reauth_attempts);
-            self.reauth_attempts = step.attempts;
-            if step.next == ReauthState::Expired
-                && action == ExpiryAction::Reauthenticate
-                && already_reauthing
-            {
-                tracing::warn!(
-                    attempts = step.attempts,
-                    "automatic re-auth did not recover the node after {MAX_REAUTH_ATTEMPTS} \
-                     attempts (auth key likely one-shot / consumed); falling back to terminal \
-                     Expired"
-                );
-            }
-            let next = match step.next {
-                ReauthState::Running => crate::DeviceState::Running,
-                ReauthState::Reauthenticating => crate::DeviceState::Reauthenticating,
-                ReauthState::Expired => crate::DeviceState::Expired,
-            };
-
-            // `send_if_modified` avoids waking watchers when the state is unchanged (a fresh
-            // self-node arrives on every netmap update). Returns whether the state changed.
-            let changed = self.params.state_tx.send_if_modified(|s| {
-                if *s != next {
-                    *s = next.clone();
-                    true
-                } else {
-                    false
-                }
-            });
-
-            if changed && step.fire_reauth {
+            // Bounded reauth sub-state-machine (circuit breaker): `Backend::on_self_node` runs one
+            // step of the pure `reauth_circuit_step` against its own verdict and attempt counter,
+            // publishes the result, and says whether to fire the one-shot reauth (only on entry,
+            // so the node key rotates at most once per episode — a second rotation would lose the
+            // original `OldNodeKey` anchor). At `MAX_REAUTH_ATTEMPTS` it trips to terminal
+            // `Expired`. A repeated expired self node is counted even when the published state
+            // does not change.
+            if self.backend.on_self_node(action) {
                 tracing::info!(
                     "self node-key expired; starting automatic re-auth (rotate node key + \
                      re-register with stored auth key)"
@@ -2237,7 +2151,7 @@ impl ControlRunner {
 
         // The client wrote this update's control time before it sent the update, so after this
         // copy the cell holds that sample or a later one when the peer tracker installs it.
-        let epoch = self.epoch;
+        let epoch = self.backend.epoch();
         forward_control_time(&mut self.client_clock, &self.params.control_time, || epoch);
 
         // The netmap cache is acknowledged by the peer tracker once it has installed this
@@ -2253,7 +2167,7 @@ impl Message<Status> for ControlRunner {
     type Reply = ();
 
     async fn handle(&mut self, st: Status, ctx: &mut Context<Self, Self::Reply>) {
-        if !accepts(&st, self.epoch, self.current_login) {
+        if !self.backend.accepts(&st) {
             tracing::debug!("dropping a control status from an earlier epoch or login goal");
             return;
         }
@@ -2728,128 +2642,6 @@ mod status_acceptance_tests {
         assert!(!accepts(&succeeded(old), epoch, Some(current)));
         assert!(accepts(&succeeded(current), epoch, Some(current)));
         assert!(!accepts(&succeeded(current), epoch, None), "logged out");
-    }
-}
-
-#[cfg(test)]
-mod login_url_projection_tests {
-    use tokio::sync::watch;
-
-    use super::project_login_url;
-    use crate::DeviceState;
-
-    fn url(s: &str) -> url::Url {
-        s.parse().unwrap()
-    }
-
-    /// The bridge maps a surfaced re-auth URL onto `DeviceState::NeedsLogin(url)` — the fix's core:
-    /// a mid-session `MachineNotAuthorized` (forwarded by the control client as `Some(url)`) becomes
-    /// the "needs login" state the IPN bus turns into `browse_to_url`.
-    #[test]
-    fn bridge_maps_auth_url_to_needs_login() {
-        let u = url("https://login.example/auth");
-        let (tx, rx) = watch::channel(DeviceState::Running);
-
-        project_login_url(&tx, Some(&u));
-
-        assert_eq!(*rx.borrow(), DeviceState::NeedsLogin(u));
-    }
-
-    /// `None` never drives a transition — the recovery to `Running` is the netmap self-node
-    /// handler's job, so the bridge ignores a `None` and leaves the state untouched.
-    #[test]
-    fn bridge_none_leaves_state_unchanged() {
-        let (tx, rx) = watch::channel(DeviceState::Running);
-
-        project_login_url(&tx, None);
-
-        assert_eq!(*rx.borrow(), DeviceState::Running);
-    }
-
-    /// Re-surfacing the same URL across retries does not re-fire the watch (`send_if_modified`
-    /// dedupe against the cell's current value), so a stuck re-auth does not thrash subscribers.
-    #[test]
-    fn bridge_same_url_does_not_refire() {
-        let u = url("https://login.example/auth");
-        let (tx, mut rx) = watch::channel(DeviceState::Running);
-
-        project_login_url(&tx, Some(&u)); // first: fires
-        assert!(rx.has_changed().unwrap(), "first NeedsLogin fires");
-        rx.mark_unchanged();
-        project_login_url(&tx, Some(&u)); // same URL: deduped
-        assert!(
-            !rx.has_changed().unwrap(),
-            "the same re-auth URL must not re-fire the state watch"
-        );
-    }
-
-    /// A genuinely different re-auth URL after a prior one fires again (the dedupe tracks changes,
-    /// it does not pin the first URL forever).
-    #[test]
-    fn bridge_new_url_after_prior_fires() {
-        let a = url("https://login.example/a");
-        let b = url("https://login.example/b");
-        let (tx, rx) = watch::channel(DeviceState::Running);
-
-        project_login_url(&tx, Some(&a));
-        project_login_url(&tx, Some(&b));
-
-        assert_eq!(*rx.borrow(), DeviceState::NeedsLogin(b));
-    }
-
-    /// End-to-end of the *clear* contract: after the bridge sets `NeedsLogin`, the netmap self-node
-    /// path (modeled here as a direct `send_replace(Running)`, the exact transition the
-    /// `on_map_frame` handler performs on the next good self-node) flips back to `Running`.
-    /// This pins that the bridge does NOT need a `None`-clear arm — recovery is owned elsewhere.
-    #[test]
-    fn running_netmap_clears_needs_login() {
-        let u = url("https://login.example/auth");
-        let (tx, rx) = watch::channel(DeviceState::Running);
-
-        project_login_url(&tx, Some(&u));
-        assert_eq!(*rx.borrow(), DeviceState::NeedsLogin(u));
-
-        // The self-node handler's recovery transition (next good netmap self-node → Running).
-        tx.send_replace(DeviceState::Running);
-        assert_eq!(*rx.borrow(), DeviceState::Running);
-    }
-
-    /// Fix 2 — the bridge must NOT clobber an in-flight automatic re-auth. While the cell holds
-    /// `Reauthenticating`, an auth URL surfaced by the rotated re-register (over the same
-    /// `auth_url_tx` cell) must leave the state UNTOUCHED: flipping to `NeedsLogin` would surface a
-    /// misleading `browse_to_url` on a headless node and, by moving the cell off `Reauthenticating`,
-    /// re-arm a second node-key rotation that loses the original `OldNodeKey` anchor. The auto-reauth
-    /// path owns the cell until it recovers to `Running` or trips to `Expired`.
-    #[test]
-    fn bridge_does_not_clobber_reauthenticating() {
-        let u = url("https://login.example/auth");
-        let (tx, rx) = watch::channel(DeviceState::Reauthenticating);
-
-        project_login_url(&tx, Some(&u));
-
-        assert_eq!(
-            *rx.borrow(),
-            DeviceState::Reauthenticating,
-            "a surfaced auth URL must not downgrade an in-flight auto-reauth to NeedsLogin"
-        );
-    }
-
-    /// The no-clobber guard is scoped to `Reauthenticating` only — it does not change the bridge's
-    /// behavior in any other state. From `Running` (and likewise `Connecting`/`NeedsLogin`) a
-    /// surfaced URL still drives `NeedsLogin` as before, so an ordinary interactive re-auth is
-    /// unaffected.
-    #[test]
-    fn bridge_still_sets_needs_login_from_non_reauthenticating() {
-        let u = url("https://login.example/auth");
-        for start in [
-            DeviceState::Running,
-            DeviceState::Connecting,
-            DeviceState::Expired,
-        ] {
-            let (tx, rx) = watch::channel(start);
-            project_login_url(&tx, Some(&u));
-            assert_eq!(*rx.borrow(), DeviceState::NeedsLogin(u.clone()));
-        }
     }
 }
 
@@ -3708,6 +3500,27 @@ mod self_lockout_tests {
         );
     }
 
+    /// The self node of a Go-signed netmap, decoded from the wire as the map poll decodes it, is
+    /// `Authorized` by the lock Go created (Go `tkaFilterNetmapLocked`'s self check passes); the
+    /// same signature for another key is `LockedOut`.
+    #[test]
+    fn a_go_signed_self_node_is_authorized() {
+        let go = crate::peer_tracker::tka_wire_tests::go_signed_netmap();
+        let frame: ts_control_serde::MapResponse =
+            serde_json::from_str(&go.full_map).expect("Go's frame decodes");
+        let wire = frame.node.expect("the self node");
+        let self_node = ts_control::Node::from(&wire);
+        let authority = go.authority();
+        assert_eq!(
+            self_lock_verdict(&self_node.node_key, &self_node.key_signature, &authority),
+            SelfLockVerdict::Authorized
+        );
+        assert!(matches!(
+            self_lock_verdict(&node_key(), &self_node.key_signature, &authority),
+            SelfLockVerdict::LockedOut(_)
+        ));
+    }
+
     /// A non-empty key-signature that does not authorize self classifies as `LockedOut` — the
     /// operator-facing condition — and the verdict carries the verify error string for the log. Here
     /// the blob is non-empty (so we attempt verification rather than short-circuiting to `Unsigned`)
@@ -4077,12 +3890,9 @@ mod cached_replay_tests {
 
     /// End to end over the files a cold start actually finds: the chain start-up opens from the
     /// cache directory is at the cached frame's head, so the cached peers go to the tracker's
-    /// admission under it, which drops the unsigned one while the rest of the netmap replays.
-    ///
-    /// The *admit* side is proven with [`PeerTracker::admitted_for_test`] over typed rows rather
-    /// than here: a cached frame's `KeySignature` decodes to the raw bytes of its JSON string (the
-    /// wire decode is TKA1's), so a real signature (64 arbitrary bytes inside a CBOR structure)
-    /// cannot be written into a JSON fixture at all.
+    /// admission under it, which drops the unsigned one while the rest of the netmap replays. The
+    /// admit side, over a cache holding Go's signatures, is
+    /// [`a_cold_start_admits_the_go_signed_peers_of_the_cache`].
     #[cfg(unix)]
     #[tokio::test]
     async fn a_cold_start_judges_the_cached_peers_against_the_persisted_chain() {
@@ -4122,6 +3932,171 @@ mod cached_replay_tests {
         );
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The cold start over a netmap Go's control encoded, with Go's node-key signatures, cached
+    /// beside the chain of the lock Go created (`tests/vectors/gen/tka_wire`): at the head the
+    /// frame recorded, the tracker's admission installs exactly the peers Go admits; at any other
+    /// head none of them is replayed. A cached `KeySignature` that is not base64 refuses the frame,
+    /// and one whose CBOR the decoder refuses drops only its peer, as on the live path. Before #760
+    /// a cached `KeySignature` decoded to the bytes of its base64 text, so no signed peer survived a
+    /// cold start.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cold_start_admits_the_go_signed_peers_of_the_cache() {
+        let go = crate::peer_tracker::tka_wire_tests::go_signed_netmap();
+        let authority = go.authority();
+        let store = MemAumStore::from_aums([go.genesis.clone()]);
+        let oldest = go.genesis.hash();
+        let frame: serde_json::Value = serde_json::from_str(&go.full_map).expect("Go's frame");
+        // Go's peers, with the first (`signed`) peer's `KeySignature` replaced by `signature`.
+        let peers = |signature: Option<serde_json::Value>| {
+            let mut peers = frame["Peers"].as_array().expect("Go's peers").clone();
+            if let Some(signature) = signature {
+                peers[0]["KeySignature"] = signature;
+            }
+            peers
+                .iter()
+                .map(serde_json::Value::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let with_trailing_byte = {
+            use base64::Engine as _;
+            let b64 = base64::engine::general_purpose::STANDARD;
+            let mut cbor = b64
+                .decode(
+                    frame["Peers"][0]["KeySignature"]
+                        .as_str()
+                        .expect("a signature"),
+                )
+                .expect("base64");
+            cbor.push(0);
+            serde_json::Value::from(b64.encode(cbor))
+        };
+        let head = authority.head().to_base32();
+
+        for (label, head, peers, want) in [
+            (
+                "go-signed",
+                head.clone(),
+                peers(None),
+                Some(&["signed", "credential"][..]),
+            ),
+            (
+                "go-signed-other-head",
+                AumHash([7; 32]).to_base32(),
+                peers(None),
+                Some(&[][..]),
+            ),
+            // A signature that is not base64 refuses the cached frame, as it refuses a live one.
+            (
+                "go-signed-bad-base64",
+                head.clone(),
+                peers(Some("!!".into())),
+                None,
+            ),
+            // CBOR the decoder refuses drops only that peer.
+            (
+                "go-signed-bad-cbor",
+                head.clone(),
+                peers(Some(with_trailing_byte.clone())),
+                Some(&["credential"][..]),
+            ),
+        ] {
+            let dir = cache_dir_with(
+                label,
+                &format!(r#""TKAInfo": {{ "Head": "{head}", "Disabled": false }},"#),
+                &peers,
+            );
+            let cache = ts_control::NetmapCache::new(&dir);
+            crate::tka_chain::store_chain_fixture(
+                &cache,
+                &crate::tka_sync::encode_chain(&store, oldest).expect("encode"),
+            );
+            let replayed = super::replay_from_disk(&cache).await;
+            std::fs::remove_dir_all(&dir).ok();
+            let Some(want) = want else {
+                assert!(replayed.is_none(), "{label}: the frame is refused");
+                continue;
+            };
+            let replayed = replayed.expect("the cached netmap replays");
+
+            let peers = match replayed.peer_update {
+                Some(ts_control::PeerUpdate::Full(peers)) => peers,
+                None => Vec::new(),
+                other => panic!("{label}: {other:?}"),
+            };
+            assert_eq!(
+                PeerTracker::admitted_for_test(Some(authority.clone()), peers),
+                want,
+                "{label}"
+            );
+        }
+    }
+
+    /// The same cold start through start-up's own step, [`super::open_stored_state`], which
+    /// `on_start` runs, with a real peer tracker on a real bus: it opens the chain stored beside
+    /// Go's cached netmap, puts it in the tracker's cell and replays the cache. Before control sends
+    /// any map, the tracker holds exactly the peers Go admits; the unsigned peer and the one
+    /// presenting another node's signature are absent. With no authority in the cell it would hold
+    /// all four.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cold_start_enforces_the_stored_chain_on_the_replayed_go_peers() {
+        use kameo::actor::Spawn as _;
+
+        let go = crate::peer_tracker::tka_wire_tests::go_signed_netmap();
+        let authority = go.authority();
+        let store = MemAumStore::from_aums([go.genesis.clone()]);
+        let frame: serde_json::Value = serde_json::from_str(&go.full_map).expect("Go's frame");
+        let peers = frame["Peers"]
+            .as_array()
+            .expect("Go's peers")
+            .iter()
+            .map(serde_json::Value::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let dir = cache_dir_with(
+            "start-up",
+            &format!(
+                r#""TKAInfo": {{ "Head": "{}", "Disabled": false }},"#,
+                authority.head().to_base32()
+            ),
+            &peers,
+        );
+        let cache = ts_control::NetmapCache::new(&dir);
+        crate::tka_chain::store_chain_fixture(
+            &cache,
+            &crate::tka_sync::encode_chain(&store, go.genesis.hash()).expect("encode"),
+        );
+
+        let env = crate::peer_tracker::tka_tests::test_env();
+        let (tka_tx, tka_rx) = tokio::sync::watch::channel(None);
+        let tracker = PeerTracker::spawn((
+            env.clone(),
+            tka_rx,
+            tokio::sync::watch::channel(None).1,
+            crate::peer_tracker::tka_tests::no_logout(),
+        ));
+        let (home_tx, _home_rx) = tokio::sync::watch::channel(None);
+        // The bus has no replay: the tracker must have subscribed before the cache is published,
+        // as `Runtime::spawn` ensures for the real subscribers.
+        tracker.wait_for_startup().await;
+
+        let store = crate::tka_chain::TkaChainStore::open(Some(&dir))
+            .await
+            .expect("the lease");
+        super::open_stored_state(store, Some(&cache), &env, &home_tx, &tka_tx).await;
+
+        let mut installed = crate::peer_tracker::tka_tests::await_peer_count(&tracker, 2)
+            .await
+            .into_iter()
+            .map(|peer| peer.stable_id.0)
+            .collect::<Vec<_>>();
+        installed.sort();
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(installed, ["credential", "signed"]);
     }
 
     /// A peer set written under the authority being replaced stays fail-closed on a cold start. The

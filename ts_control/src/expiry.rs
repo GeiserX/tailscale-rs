@@ -30,7 +30,10 @@ use chrono::{DateTime, TimeDelta, Utc};
 use ts_derp::RegionId;
 use ts_keys::NodePublicKey;
 
-use crate::{Node, node::StableId};
+use crate::{
+    Node,
+    node::{Id, StableId},
+};
 
 /// The hardcoded epoch a delta-adjusted "now" must not precede — Go `flagExpiredPeersEpoch`
 /// (`ipn/ipnlocal/expiry.go`), the approximate time upstream wrote that code (2023-01-10).
@@ -107,6 +110,12 @@ pub struct ExpiryManager {
     /// Peers already flagged expired, so a transition is logged (and acted on) once rather than on
     /// every netmap — Go `previouslyExpired`, which maps a stable id to a `bool`.
     ///
+    /// Keyed by control node ID and stable ID, not by stable ID alone as upstream: two control node
+    /// IDs can share one stable ID and stand as two rows, and each row's memo must be its own. A
+    /// memo keyed by the shared stable ID would hold one row's key, and the other row's extension
+    /// would consume it. The stable ID stays in the key so a row control sends later under the same
+    /// node ID but another stable ID neither consumes nor restores this row's memo.
+    ///
     /// This fork stores the peer state the flagging pass **destroys** ([`PristinePeer`]) instead of
     /// a bare `true`. Upstream can afford a `bool` because `controlclient` keeps an unmutated peer
     /// store and `flagExpiredPeers` only ever mutates a freshly-derived netmap; here the peer db
@@ -114,7 +123,7 @@ pub struct ExpiryManager {
     /// under the same key, with the same lifetime (dropped the moment the peer is no longer
     /// expired), restores upstream's behaviour when control extends a peer's expiry with a
     /// field-level patch that does not restate those fields.
-    previously_expired: BTreeMap<StableId, PristinePeer>,
+    previously_expired: BTreeMap<(Id, StableId), PristinePeer>,
 
     /// The offset to add to local time to get control's time — Go `clockDelta`, such that
     /// `now() + clock_delta == MapResponse.ControlTime`. Zero until control sends a `ControlTime`
@@ -200,6 +209,30 @@ impl ExpiryManager {
         peer: &Node,
         local_now: DateTime<Utc>,
     ) -> Option<FlaggedPeer> {
+        self.flag(peer, local_now, true)
+    }
+
+    /// [`flag_expired_peer`](Self::flag_expired_peer) without the restore: a row that is not
+    /// expired is returned as it is (`None`) and only its memo is dropped, as Go's
+    /// `delete(em.previouslyExpired, ...)` (Go's `previouslyExpired` is a `bool` and never
+    /// substitutes a key, `expiry.go:100-135`). For a caller that may install a key only once a
+    /// verdict has judged it, such as a node under an active Tailnet Lock: no verdict judged the
+    /// memo's key, and the row's key bytes can equal the marked form of a key this manager
+    /// rewrote without the row being that rewrite.
+    pub fn flag_expired_peer_without_restore(
+        &mut self,
+        peer: &Node,
+        local_now: DateTime<Utc>,
+    ) -> Option<FlaggedPeer> {
+        self.flag(peer, local_now, false)
+    }
+
+    fn flag(
+        &mut self,
+        peer: &Node,
+        local_now: DateTime<Utc>,
+        restore: bool,
+    ) -> Option<FlaggedPeer> {
         let control_now = self.usable_control_now(local_now)?;
 
         // Not expired: nothing to flag. Drop any memo we hold for this peer — and if the peer we
@@ -209,8 +242,12 @@ impl ExpiryManager {
             .node_key_expiry
             .is_none_or(|expiry| expiry > control_now)
         {
-            let pristine = self.previously_expired.remove(&peer.stable_id)?;
-            if peer.node_key != ts_keys::node_public_with_bad_old_prefix(pristine.node_key) {
+            let pristine = self
+                .previously_expired
+                .remove(&(peer.id, peer.stable_id.clone()))?;
+            if !restore
+                || peer.node_key != ts_keys::node_public_with_bad_old_prefix(pristine.node_key)
+            {
                 // The peer has since been restated by control with a key of its own; leave it be.
                 return None;
             }
@@ -247,7 +284,7 @@ impl ExpiryManager {
         let first_transition = self
             .previously_expired
             .insert(
-                peer.stable_id.clone(),
+                (peer.id, peer.stable_id.clone()),
                 PristinePeer {
                     node_key: peer.node_key,
                     underlay_addresses: peer.underlay_addresses.clone(),
@@ -499,6 +536,43 @@ mod tests {
         );
     }
 
+    /// Without the restore nothing is put back from the memo, marked expired or not, whatever the
+    /// row's key bytes (Go's `previouslyExpired` is a `bool`, `expiry.go:100-135`); the memo is
+    /// dropped. A row whose own expiry has passed is still flagged.
+    #[test]
+    fn nothing_is_restored_without_restore() {
+        for marked_expired in [false, true] {
+            let mut em = ExpiryManager::new();
+            let flagged = em
+                .flag_expired_peer(&peer("nOdE1", 7, Some(now() - TimeDelta::hours(1))), now())
+                .expect("peer is flagged")
+                .peer;
+            let mut control_row = flagged.clone();
+            control_row.expired = marked_expired;
+            control_row.node_key_expiry = Some(now() + TimeDelta::days(30));
+            assert_eq!(
+                em.flag_expired_peer_without_restore(&control_row, now()),
+                None,
+                "Expired: {marked_expired}"
+            );
+            // The memo is gone, so the restoring pass has nothing to restore either.
+            let mut rewritten = flagged;
+            rewritten.node_key_expiry = Some(now() + TimeDelta::days(30));
+            assert_eq!(em.flag_expired_peer(&rewritten, now()), None);
+        }
+
+        let mut em = ExpiryManager::new();
+        let expired = peer("nOdE2", 8, Some(now() - TimeDelta::hours(1)));
+        let flagged = em
+            .flag_expired_peer_without_restore(&expired, now())
+            .expect("an expired control row is flagged");
+        assert!(flagged.peer.expired);
+        assert_eq!(
+            flagged.peer.node_key,
+            ts_keys::node_public_with_bad_old_prefix(expired.node_key)
+        );
+    }
+
     /// The restore must not clobber. If the same update that extends the expiry also carries fresh
     /// endpoints or a new home DERP, control's word is newer than anything we memoized at flagging
     /// time and has to survive.
@@ -670,5 +744,64 @@ mod tests {
             em.next_peer_expiry([&p], None, now()),
             Some(now() + TimeDelta::seconds(CLOCK_SKEW_EXPIRY_FLOOR_SECS))
         );
+    }
+
+    /// A row control sends later under the same node ID but another stable ID is not the row this
+    /// manager rewrote, even when its key bytes are the broken form of that row's key: it neither
+    /// takes nor consumes the memo, and the first row's extension still restores its own key.
+    #[test]
+    fn a_new_stable_id_under_the_same_node_id_does_not_take_the_memo() {
+        let mut em = ExpiryManager::new();
+        let a = peer("first", 7, Some(now() - TimeDelta::hours(1)));
+        let flagged = em.flag_expired_peer(&a, now()).expect("a expires").peer;
+
+        let extended = Some(now() + TimeDelta::hours(1));
+        let other = Node {
+            stable_id: StableId("second".to_string()),
+            node_key_expiry: extended,
+            expired: false,
+            ..flagged.clone()
+        };
+        assert_eq!(em.flag_expired_peer(&other, now()), None);
+
+        let restored = em
+            .flag_expired_peer(
+                &Node {
+                    node_key_expiry: extended,
+                    ..flagged
+                },
+                now(),
+            )
+            .expect("the first row still finds its memo")
+            .peer;
+        assert_eq!(restored.node_key, NodePublicKey::from([7; 32]));
+        assert!(!restored.expired);
+    }
+
+    /// Two rows can share a stable ID (two control node IDs). Each expired row keeps its own
+    /// memo, so extending one row's expiry neither consumes nor restores the other's.
+    #[test]
+    fn rows_sharing_a_stable_id_keep_separate_memos() {
+        let mut em = ExpiryManager::new();
+        let expired_at = Some(now() - TimeDelta::hours(1));
+        let mut a = peer("shared", 7, expired_at);
+        let mut b = peer("shared", 8, expired_at);
+        (a.id, b.id) = (1, 2);
+        let a_flagged = em.flag_expired_peer(&a, now()).expect("a expires").peer;
+        let b_flagged = em.flag_expired_peer(&b, now()).expect("b expires").peer;
+
+        let extended = Some(now() + TimeDelta::hours(1));
+        for (flagged, key) in [(a_flagged, 7), (b_flagged, 8)] {
+            let flagged = Node {
+                node_key_expiry: extended,
+                ..flagged
+            };
+            let restored = em
+                .flag_expired_peer(&flagged, now())
+                .expect("each row finds its own memo")
+                .peer;
+            assert_eq!(restored.node_key, NodePublicKey::from([key; 32]));
+            assert!(!restored.expired);
+        }
     }
 }
