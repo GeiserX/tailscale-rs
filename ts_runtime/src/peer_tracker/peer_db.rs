@@ -620,34 +620,54 @@ mod test {
         Alphanumeric.sample_string(rng, len)
     }
 
+    /// The RFC 5737 documentation networks, each a /24.
+    const DOC_V4_NETS: [[u8; 3]; 3] = [[192, 0, 2], [198, 51, 100], [203, 0, 113]];
+
+    /// A route inside the documentation ranges (RFC 5737, RFC 3849), so no prefix shorter than the
+    /// range itself. The property tests below cover the shorter prefixes.
     fn rand_route(rng: &mut dyn rand::Rng) -> ipnet::IpNet {
         if rng.random::<bool>() {
             let ip = rand_ipv4(rng);
-            ipnet::Ipv4Net::new(ip, rand::random_range(0..=32))
+            ipnet::Ipv4Net::new(ip, rand::random_range(24..=32))
                 .unwrap()
                 .trunc()
                 .into()
         } else {
             let ip = rand_ipv6(rng);
-            ipnet::Ipv6Net::new(ip, rand::random_range(0..=128))
+            ipnet::Ipv6Net::new(ip, rand::random_range(32..=128))
                 .unwrap()
                 .trunc()
                 .into()
         }
     }
 
+    /// A random address in one of the RFC 5737 documentation networks.
     fn rand_ipv4(rng: &mut dyn rand::Rng) -> Ipv4Addr {
-        Ipv4Addr::from_octets(rng.random::<[u8; 4]>())
+        let [a, b, c] = DOC_V4_NETS[rng.random_range(0..DOC_V4_NETS.len())];
+        Ipv4Addr::new(a, b, c, rng.random())
     }
 
+    /// A random address in the RFC 3849 documentation network, `2001:db8::/32`.
     fn rand_ipv6(rng: &mut dyn rand::Rng) -> Ipv6Addr {
-        Ipv6Addr::from_segments(rng.random::<[u16; 8]>())
+        let [_, _, rest @ ..] = rng.random::<[u16; 8]>();
+        let [c, d, e, f, g, h] = rest;
+        Ipv6Addr::new(0x2001, 0xdb8, c, d, e, f, g, h)
+    }
+
+    /// A tailnet IPv4 address in the RFC 5737 documentation networks that no other call in this
+    /// test binary returns, until all 768 are used. Random addresses from those 768 would collide
+    /// between two nodes often enough to fail the index checks; the whole IPv4 space did not.
+    fn unique_doc_ipv4() -> Ipv4Addr {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % (256 * DOC_V4_NETS.len());
+        let [a, b, c] = DOC_V4_NETS[n / 256];
+        Ipv4Addr::new(a, b, c, (n % 256) as u8)
     }
 
     fn rand_node() -> Node {
         let mut rng = rand::rng();
         let tailnet_address = TailnetAddress {
-            ipv4: rand_ipv4(&mut rng).into(),
+            ipv4: unique_doc_ipv4().into(),
             ipv6: rand_ipv6(&mut rng).into(),
         };
 
@@ -729,6 +749,8 @@ mod test {
         node.hostname.lookup(db).unwrap();
 
         for &route in &node.accepted_routes {
+            assert_owns_route(db, route, id);
+
             // Generically we don't actually know if this node has the most specific match for this
             // route, but there should at least be one match, and all matches should have at least
             // one route that (inclusively) subsets our route.
@@ -752,10 +774,22 @@ mod test {
         }
     }
 
+    /// Assert that `id` is among the owners of exactly `route` in the route index. A covering
+    /// lookup alone would also pass when another node, or a shorter route of the same node, holds
+    /// the prefix and this entry is missing; the documentation ranges make such overlaps common.
+    fn assert_owns_route(db: &PeerDb, route: ipnet::IpNet, id: PeerId) {
+        let owners = db.index_state.route_idx.lookup_prefix_exact(route);
+        assert!(
+            owners.is_some_and(|owners| owners.contains(&id)),
+            "{route} is not indexed for {id:?}: {owners:?}"
+        );
+    }
+
     /// Assert that the node's routes are all present as the most specific routes in the
     /// db.
     fn assert_has_routes_exact(db: &PeerDb, node: &Node, id: PeerId) {
         for &route in &node.accepted_routes {
+            assert_owns_route(db, route, id);
             let match_exists = db
                 .get_route(route)
                 .any(|(found_id, found_node)| found_id == id && found_node == node);
@@ -772,6 +806,36 @@ mod test {
 
         validate_indices(&db, &node, id);
         assert_has_routes_exact(&db, &node, id);
+    }
+
+    /// Two nodes that accept the same exact route both own it in the route index, and removing
+    /// one leaves the other. Random nodes share an exact route only by chance, so this checks the
+    /// shared-owner path every run.
+    #[test]
+    fn test_shared_exact_route() {
+        let route: ipnet::IpNet = "198.51.100.0/24".parse().unwrap();
+        let mut db = PeerDb::default();
+        let first = Node {
+            accepted_routes: vec![route],
+            ..rand_node()
+        };
+        let second = Node {
+            accepted_routes: vec![route],
+            ..rand_node()
+        };
+        let first_id = db.upsert(&first);
+        let second_id = db.upsert(&second);
+
+        assert_owns_route(&db, route, first_id);
+        assert_owns_route(&db, route, second_id);
+
+        db.remove(&first_id).unwrap();
+        assert_owns_route(&db, route, second_id);
+        let owners = db.index_state.route_idx.lookup_prefix_exact(route);
+        assert!(
+            owners.is_some_and(|owners| !owners.contains(&first_id)),
+            "{route} still lists the removed node: {owners:?}"
+        );
     }
 
     #[test]
