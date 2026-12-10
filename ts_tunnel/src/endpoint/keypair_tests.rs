@@ -957,6 +957,53 @@ fn staged_data_sent_at_promotion_arms_the_new_handshake_timer() {
     seam::check(&a);
 }
 
+/// Row 4 (D3), in one receive batch. The staged data a promotion sends goes out when the caller
+/// transmits the result, after the batch's initiations are handled. A newer initiation from the
+/// peer in the same batch arrived before that data was sent, so it must not cancel the "stopped
+/// hearing back" timer the data arms (wireguard-go `timersDataSent` runs in the send routine).
+#[test]
+fn an_initiation_in_the_promotions_batch_keeps_the_new_handshake_timer() {
+    let (mut a, mut b) = pair();
+    assert!(is_initiation(&only(send(&mut a, b"a staged")))); // lost
+    let response_b = peer_out(a.recv(send(&mut b, b"b first")));
+    let mut batch = peer_out(b.recv(response_b));
+    seam::backdate_current(&mut b, Duration::from_secs(130));
+    batch.extend(initiations(&send(&mut b, b"b rekeys")));
+    assert_eq!(batch.len(), 2, "the confirmation and a newer initiation");
+
+    // Clear of A's per-peer initiation rate.
+    let later = Instant::now() + 2 * HANDSHAKE_INITIATION_RATE;
+    let received = a.recv_from_at(None, batch, later);
+    assert_eq!(received.sessions_established, [ID]);
+    let out = peer_out(received);
+    assert_eq!(transports(&out).len(), 1, "the staged packet");
+    assert_eq!(out.len(), 2, "and the answer to the initiation");
+    assert!(!a.peers[&ID].timers.is_pending(TimerKind::Retransmit));
+    assert!(a.peers[&ID].timers.is_pending(TimerKind::NewHandshake));
+    assert!(initiations(&fire(&mut a, 6)).is_empty(), "no retry");
+    assert_eq!(
+        initiations(&fire(&mut a, 20)).len(),
+        1,
+        "nothing heard back: a fresh handshake"
+    );
+    seam::check(&a);
+}
+
+/// Row 4. A promotion with nothing staged sends no data, so it arms no "stopped hearing back"
+/// timer (wireguard-go `timersDataSent` runs only when data is sent).
+#[test]
+fn a_promotion_with_nothing_staged_arms_no_new_handshake_timer() {
+    let (mut a, mut b) = pair();
+    let response_b = peer_out(a.recv(send(&mut b, b"b first")));
+    let confirm = peer_out(b.recv(response_b));
+
+    let received = a.recv(confirm);
+    assert_eq!(received.sessions_established, [ID]);
+    assert!(transports(&peer_out(received)).is_empty(), "nothing staged");
+    assert!(!a.peers[&ID].timers.is_pending(TimerKind::NewHandshake));
+    seam::check(&a);
+}
+
 /// Row 4 (D4). A receive judges the keypair it promotes and the staged send that follows on one
 /// clock reading. The packet is read at `read_at`, taken before `next` is made; backdated by
 /// `REJECT_AFTER_TIME`, `next` is at most that old at `read_at` and past it at any later reading,
