@@ -293,19 +293,25 @@ impl ExpiryManager {
             )
             .is_none();
 
-        let mut peer = peer.clone();
-        peer.expired = true;
-        // Control clears these on an expired node; do it here too, as defence in depth against a
-        // control server handing us an expired node that still looks live.
-        peer.underlay_addresses.clear();
-        peer.derp_region = None;
-        // And break the key itself, in case something still tries to talk to the peer.
-        peer.node_key = ts_keys::node_public_with_bad_old_prefix(peer.node_key);
-
         Some(FlaggedPeer {
-            peer,
+            peer: expire(peer),
             first_transition,
         })
+    }
+
+    /// Go's `flagExpiredPeers` for one peer, without this manager's memo: `peer` rewritten as
+    /// expired when its key expiry has passed on control's clock and it is not flagged yet, else
+    /// `None`. A peer whose expiry is still ahead is left as it is, flagged or not, as Go's loop
+    /// `continue`s for it, so judging a view this already flagged never restores it. `None` for
+    /// every peer when the delta-adjusted clock is before [`flag_expired_peers_epoch`]. A
+    /// `KeyExpiry` sent as Go's zero time (`0001-01-01T00:00:00Z`) is no expiry, as an omitted one.
+    #[must_use]
+    pub fn expired_view(&self, peer: &Node, local_now: DateTime<Utc>) -> Option<Node> {
+        let control_now = self.usable_control_now(local_now)?;
+        let due = peer
+            .node_key_expiry
+            .is_some_and(|expiry| !is_go_zero(expiry) && expiry <= control_now);
+        (due && !peer.expired).then(|| expire(peer))
     }
 
     /// The soonest *future* key expiry across `peers` and `self_node` — Go `nextPeerExpiry`.
@@ -360,6 +366,26 @@ impl ExpiryManager {
         }
         Some(next)
     }
+}
+
+/// Whether `time` is Go's zero `time.Time`, `0001-01-01T00:00:00Z`, which Go's `KeyExpiry` uses for
+/// "does not expire" (`tailcfg.go:404`).
+fn is_go_zero(time: DateTime<Utc>) -> bool {
+    time.timestamp() == -62_135_596_800 && time.timestamp_subsec_nanos() == 0
+}
+
+/// The body of Go's `flagExpiredPeers` loop for a peer it flags: marked expired, its endpoints
+/// and home DERP cleared, its node key broken.
+fn expire(peer: &Node) -> Node {
+    let mut peer = peer.clone();
+    peer.expired = true;
+    // Control clears these on an expired node; do it here too, as defence in depth against a
+    // control server handing us an expired node that still looks live.
+    peer.underlay_addresses.clear();
+    peer.derp_region = None;
+    // And break the key itself, in case something still tries to talk to the peer.
+    peer.node_key = ts_keys::node_public_with_bad_old_prefix(peer.node_key);
+    peer
 }
 
 #[cfg(test)]

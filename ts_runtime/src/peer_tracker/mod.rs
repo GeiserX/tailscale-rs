@@ -21,6 +21,11 @@ use crate::{
     status::StatusNode,
 };
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "F2b-c: private and unwired until S2b hosts it")
+)]
+mod node_backend;
 mod peer_db;
 #[cfg(test)]
 pub(crate) mod tka_wire_tests;
@@ -4471,7 +4476,7 @@ pub(crate) mod tka_tests {
     }
 
     /// An authority trusting only `signer`'s key.
-    fn authority_trusting(signer: &ed25519_dalek::SigningKey) -> Authority {
+    pub(crate) fn authority_trusting(signer: &ed25519_dalek::SigningKey) -> Authority {
         Authority::from_state(
             AumHash([0; 32]),
             State {
@@ -4795,7 +4800,7 @@ pub(crate) mod tka_tests {
     /// A signed rotation: A, signed by `trusted` with the pivot key as its node key, and B, which
     /// rotates A away and expires in an hour (ids 2 and 3). The lock keeps B and drops A until B
     /// expires.
-    fn rotation_with_expiring_successor(
+    pub(crate) fn rotation_with_expiring_successor(
         trusted: &ed25519_dalek::SigningKey,
         now: chrono::DateTime<chrono::Utc>,
     ) -> (Node, Node) {
@@ -6697,44 +6702,52 @@ pub(crate) mod tka_tests {
         );
     }
 
+    /// Go `signNodeKey` with a `RotationPubkey`: a Direct signature by `nl` over `node`, naming
+    /// `rotation`'s tailnet-lock key, which may re-sign it for a new node key ([`ts_tka::resign_nks`]).
+    pub(crate) fn sign_with_rotation_pubkey(
+        node: &[u8; 32],
+        nl: &SigningKey,
+        rotation: &SigningKey,
+    ) -> Vec<u8> {
+        let mut sig = ts_tka::NodeKeySignature {
+            sig_kind: ts_tka::SigKind::Direct,
+            pubkey: node_key_binary(node),
+            key_id: nl.verifying_key().to_bytes().to_vec(),
+            signature: Vec::new(),
+            nested: None,
+            wrapping_pubkey: rotation.verifying_key().to_bytes().to_vec(),
+        };
+        // Unsigned, `serialize` is the signature-hash preimage.
+        let sig_hash = ts_tka::aum_hash(&sig.serialize()).0;
+        sig.signature = nl.sign(&sig_hash).to_bytes().to_vec();
+        sig.serialize()
+    }
+
     /// Go `TestTKAFilterNetmap`'s rotated-node rows (`ipn/ipnlocal/tailnet-lock_test.go`), with the
     /// rotations made by [`ts_tka::resign_nks`]: a rotated-away key is dropped, two nodes re-signed
     /// from one chain are both dropped, and a chain re-signed 100 times (trimmed on the way) still
     /// obsoletes the key it rotated away. Node keys are the raw 32 bytes the filter compares today.
     #[test]
     fn tka_filter_netmap_rotated_rows() {
-        use ts_tka::{NodeKeySignature, SigKind, resign_nks};
+        use ts_tka::{NodeKeySignature, resign_nks};
 
         let nl = SigningKey::from_bytes(&[0x21; 32]);
-        let nl_pub = nl.verifying_key().to_bytes().to_vec();
         let authority = Authority::from_state(
             AumHash([0; 32]),
             State {
                 keys: vec![Key {
                     kind: KeyKind::Ed25519,
                     votes: 2,
-                    public: nl_pub.clone(),
+                    public: nl.verifying_key().to_bytes().to_vec(),
                 }],
             },
         );
         let n1 = [0x01; 32];
         let n1_sig = NodeKeySignature::sign_direct(&n1, &nl).serialize();
 
-        // Go `signNodeKey` with a `RotationPubkey`: a Direct signature naming n5's tailnet-lock key.
-        // Unsigned, `serialize` is the signature-hash preimage.
         let n5 = [0x05; 32];
         let n5_nl = SigningKey::from_bytes(&[0x25; 32]);
-        let mut n5_initial = NodeKeySignature {
-            sig_kind: SigKind::Direct,
-            pubkey: node_key_binary(&n5),
-            key_id: nl_pub,
-            signature: Vec::new(),
-            nested: None,
-            wrapping_pubkey: n5_nl.verifying_key().to_bytes().to_vec(),
-        };
-        let sig_hash = ts_tka::aum_hash(&n5_initial.serialize()).0;
-        n5_initial.signature = nl.sign(&sig_hash).to_bytes().to_vec();
-        let n5_initial = n5_initial.serialize();
+        let n5_initial = sign_with_rotation_pubkey(&n5, &nl, &n5_nl);
 
         let mut next_key = 0x50u8;
         let mut resign = |sig: &[u8]| {
