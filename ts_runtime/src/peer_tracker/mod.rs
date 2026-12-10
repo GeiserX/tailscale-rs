@@ -212,6 +212,34 @@ impl Candidate {
     }
 }
 
+/// What the peer tracker knows now about a peer a caller holds a snapshot of: the answer to
+/// [`RefreshPeer`].
+///
+/// The tracker decides it in one step, so the row lookups and the "has a netmap arrived" check
+/// cannot see two different netmaps.
+#[derive(Clone, Debug, PartialEq, kameo::Reply)]
+pub enum PeerRefresh {
+    /// The peer's current row: the one with the snapshot's control node ID, else the one with its
+    /// stable ID (the same node under a new control node ID).
+    Current(Box<Node>),
+    /// A netmap (live, or replayed from the disk cache) has arrived and has no row with either ID:
+    /// control withdrew the peer, and may have given its old address to another node.
+    Withdrawn,
+    /// No netmap has arrived yet, so the tracker cannot tell; the caller's snapshot is all there
+    /// is.
+    NoNetmap,
+}
+
+impl From<&Node> for RefreshPeer {
+    /// The [`RefreshPeer`] for a caller-held snapshot: its control node ID and its stable ID.
+    fn from(snapshot: &Node) -> Self {
+        Self {
+            id: snapshot.id,
+            stable_id: snapshot.stable_id.clone(),
+        }
+    }
+}
+
 /// Actor that tracks peer delta updates and emits new states.
 pub struct PeerTracker {
     peer_db: PeerDb,
@@ -976,13 +1004,45 @@ mod msg_impl {
         /// row, the one a caller holding its snapshot means.
         ///
         /// Two control node IDs can share a stable ID, and [`PeerByStableId`] then answers the one
-        /// with the higher node ID, whichever row the caller holds. The Taildrop send path
-        /// (`tailscale::Device::send_file`) refreshes its peer through this lookup, so it decides
-        /// on the row it was given. Like [`PeerByStableId`] it answers immediately, with `None`
-        /// when the db holds no such row.
+        /// with the higher node ID, whichever row the caller holds. [`RefreshPeer`], which the
+        /// Taildrop send path (`tailscale::Device::send_file`) refreshes its peer through, asks
+        /// this row first, so the send decides on the row it was given. Like [`PeerByStableId`] it
+        /// answers immediately, with `None` when the db holds no such row.
         #[message]
         pub fn peer_by_control_id(&self, id: ts_control::NodeId) -> Option<Node> {
             self.peer_db.get(&id).map(|(_id, node)| node.clone())
+        }
+
+        /// Refresh a caller-held peer snapshot, in one step: the row with control node ID `id`,
+        /// else the row with `stable_id`, else whether a netmap has arrived.
+        ///
+        /// The row by control node ID comes first, because two rows can share a stable ID and
+        /// [`PeerByStableId`] answers the one with the higher node ID. When that row is gone the
+        /// node may live on under a new control node ID, and the stable ID finds it there.
+        ///
+        /// With no row by either ID, [`PeerRefresh::Withdrawn`] after a netmap and
+        /// [`PeerRefresh::NoNetmap`] before the first one. A netmap replayed from the on-disk cache
+        /// counts, as Go installs it through the same `setControlClientStatusLocked` as a live one
+        /// (`ipn/ipnlocal/local.go:3413-3428`). The Taildrop send path
+        /// (`tailscale::Device::send_file`) refuses a withdrawn peer, whose old address may now
+        /// belong to another node, and uses its snapshot before the first netmap.
+        ///
+        /// Like [`PeerByControlId`] it answers immediately and never queues for a netmap.
+        #[message]
+        pub fn refresh_peer(
+            &self,
+            id: ts_control::NodeId,
+            stable_id: ts_control::StableNodeId,
+        ) -> PeerRefresh {
+            let current = self
+                .peer_db
+                .get(&id)
+                .or_else(|| self.peer_db.get(&stable_id));
+            match current {
+                Some((_id, node)) => PeerRefresh::Current(Box::new(node.clone())),
+                None if self.seen_state_update => PeerRefresh::Withdrawn,
+                None => PeerRefresh::NoNetmap,
+            }
         }
 
         /// Resolve which node owns a tailnet source address.
@@ -8150,6 +8210,82 @@ mod expiry_tests {
             current.peerapi_addr(),
             None,
             "so a peerAPI dial resolved from it is refused"
+        );
+    }
+
+    /// [`RefreshPeer`] is how `tailscale::Device::send_file` re-reads the peer it was handed,
+    /// through the live actor: `NoNetmap` before the first netmap (answered at once, not queued),
+    /// the row by control node ID over a row that shares its stable ID, the row by stable ID when
+    /// the control node ID is gone, and `Withdrawn` once a netmap has removed the peer (#774).
+    /// The send refuses only `Withdrawn`, so mixing up the last two would dial a withdrawn peer's
+    /// old address, which control may have given to another node.
+    #[tokio::test]
+    async fn refresh_peer_tells_no_netmap_yet_from_a_withdrawn_peer() {
+        let env = test_env();
+        let (_tka_tx, tka_rx) = watch::channel(None);
+        let live = PeerTracker::spawn((
+            env.clone(),
+            tka_rx,
+            tokio::sync::watch::channel(None).1,
+            crate::peer_tracker::tka_tests::no_logout(),
+        ));
+
+        let at = |id: ts_control::NodeId, key: u8, host: u8| {
+            let mut node = expiring_peer("sHaReD", key, None);
+            node.id = id;
+            let ipv4: ipnet::Ipv4Net = format!("192.0.2.{host}/32").parse().unwrap();
+            let ipv6: ipnet::Ipv6Net = format!("2001:db8::{host}/128").parse().unwrap();
+            node.addresses = vec![ipv4.into(), ipv6.into()];
+            node.tailnet_address = ts_control::TailnetAddress { ipv4, ipv6 };
+            node
+        };
+        let low = at(1, 7, 1);
+        let high = at(2, 8, 2);
+        let tracker = &live;
+        // The message `send_file` sends for a snapshot with these IDs.
+        let refresh = move |id: ts_control::NodeId, stable: &str| {
+            let mut snapshot = expiring_peer(stable, 7, None);
+            snapshot.id = id;
+            tracker.ask(RefreshPeer::from(&snapshot))
+        };
+
+        let before = tokio::time::timeout(std::time::Duration::from_secs(5), refresh(1, "sHaReD"))
+            .await
+            .expect("the query answers without waiting for a netmap")
+            .expect("peer tracker is alive");
+        assert_eq!(before, PeerRefresh::NoNetmap, "no netmap has arrived yet");
+
+        env.publish(Arc::new(netmap_with_peers(vec![low.clone(), high.clone()])))
+            .await
+            .expect("publish netmap");
+        await_peer_count(&live, 2).await;
+
+        let PeerRefresh::Current(by_id) = refresh(1, "sHaReD").await.expect("alive") else {
+            panic!("row 1 is in the netmap");
+        };
+        assert_eq!(
+            (by_id.id, by_id.tailnet_address.ipv4),
+            (1, low.tailnet_address.ipv4),
+            "the row by control node ID, not the higher row a stable-ID lookup answers"
+        );
+        let PeerRefresh::Current(by_stable) = refresh(9, "sHaReD").await.expect("alive") else {
+            panic!("the stable ID is in the netmap");
+        };
+        assert_eq!(
+            (by_stable.id, by_stable.tailnet_address.ipv4),
+            (2, high.tailnet_address.ipv4),
+            "with control node ID 9 gone, the row by stable ID"
+        );
+
+        // The next netmap withdraws both rows.
+        env.publish(Arc::new(netmap_with_peers(Vec::new())))
+            .await
+            .expect("publish netmap");
+        await_peer_count(&live, 0).await;
+        assert_eq!(
+            refresh(1, "sHaReD").await.expect("alive"),
+            PeerRefresh::Withdrawn,
+            "a netmap has arrived and has no row by either ID"
         );
     }
 

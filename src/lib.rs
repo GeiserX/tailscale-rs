@@ -190,6 +190,7 @@ use ts_netstack_smoltcp::{CreateSocket, netcore::Channel};
 pub use ts_runtime::fallback_tcp::{
     FallbackConnFuture, FallbackConnHandler, FallbackDecision, FallbackTcpHandle,
 };
+use ts_runtime::peer_tracker::PeerRefresh;
 #[doc(inline)]
 pub use ts_runtime::taildrop::WaitingFile;
 #[doc(inline)]
@@ -298,19 +299,25 @@ fn taildrop_send_err(e: ts_runtime::taildrop_send::TaildropSendError) -> Error {
 ///   CGNAT address before it is dialed, so a malformed record cannot steer the PUT at a non-tailnet
 ///   host.
 ///
-/// The current record is `by_control_id`, the tracker's row with the snapshot's control node id,
-/// when there is one. Two rows can share a stable id, so a stable-id lookup could answer the other
-/// row. When that row is gone, `by_stable_id` is the tracker's row with the snapshot's stable id: the
-/// same node can live on under a new control node id, at a new address, and control may since have
-/// given the old address to another peer. Only when both are `None` (the node left the tailnet, or
-/// no netmap has arrived) is the snapshot all there is; using it keeps the pre-existing behaviour,
-/// and the CGNAT assertion still bounds where the send can go.
-fn taildrop_dst(
-    snapshot: &NodeInfo,
-    by_control_id: Option<&NodeInfo>,
-    by_stable_id: Option<&NodeInfo>,
-) -> Result<SocketAddr, Error> {
-    let peer = by_control_id.or(by_stable_id).unwrap_or(snapshot);
+/// `refresh` is what the peer tracker knows now ([`ts_runtime::peer_tracker::RefreshPeer`]): the
+/// row with the snapshot's control node id, else the row with its stable id (the same node can live
+/// on under a new control node id, at a new address, and control may since have given the old
+/// address to another peer). The tracker decides this in one step, so the lookups and the netmap
+/// check cannot see two different netmaps.
+///
+/// [`PeerRefresh::Withdrawn`] means a netmap (live or replayed from the disk cache) arrived without
+/// the peer: control withdrew it, and may have given its address to another node. The upload checks
+/// neither node id nor node key, so dialing the snapshot could hand the file to that node; the send
+/// is refused with [`InternalErrorKind::NotFound`], as Go answers a send to a peer missing from its
+/// netmap with "node not found" (`feature/taildrop/localapi.go:108-117`). Before the first netmap
+/// ([`PeerRefresh::NoNetmap`]) the snapshot is all there is; using it keeps the pre-existing
+/// behaviour, and the CGNAT assertion still bounds where the send can go.
+fn taildrop_dst(snapshot: &NodeInfo, refresh: &PeerRefresh) -> Result<SocketAddr, Error> {
+    let peer = match refresh {
+        PeerRefresh::Current(current) => current.as_ref(),
+        PeerRefresh::Withdrawn => return Err(Error::Internal(InternalErrorKind::NotFound)),
+        PeerRefresh::NoNetmap => snapshot,
+    };
 
     if peer.expired {
         return Err(Error::PeerKeyExpired);
@@ -1094,49 +1101,22 @@ impl Device {
             .map_err(Into::into)
     }
 
-    /// Look up the current record for a peer by its control node id, or `None` when the peer
-    /// tracker holds no such peer (it has left the tailnet, or no netmap has arrived yet).
-    ///
-    /// Used to refresh a caller-held [`NodeInfo`] snapshot before acting on it — see
-    /// [`Device::send_file`]. The control node id names the row the snapshot came from; a stable
-    /// id two rows share would answer the other row. Unlike [`Device::peer_by_name`] this never
-    /// waits for the first netmap: the caller has a snapshot to fall back on.
-    async fn peer_by_control_id(&self, id: ts_control::NodeId) -> Result<Option<NodeInfo>, Error> {
+    /// Re-read a caller-held [`NodeInfo`] snapshot from the peer tracker in one step
+    /// ([`ts_runtime::peer_tracker::RefreshPeer`]): its row by control node id, else by stable id,
+    /// else whether a netmap has arrived. See [`Device::send_file`]. Unlike
+    /// [`Device::peer_by_name`] this never waits for the first netmap: the caller has a snapshot to
+    /// fall back on.
+    async fn refresh_peer(&self, peer: &NodeInfo) -> Result<PeerRefresh, Error> {
         let pt = self
             .runtime
             .peer_tracker
             .upgrade()
             .ok_or(Error::Internal(InternalErrorKind::Actor))?;
 
-        pt.ask(ts_runtime::peer_tracker::PeerByControlId { id })
+        pt.ask(ts_runtime::peer_tracker::RefreshPeer::from(peer))
             .await
             .map_err(ts_runtime::Error::from)
             .map_err(Into::into)
-    }
-
-    /// Look up the current record for a peer by its stable node id, or `None` when the peer
-    /// tracker holds no such peer. Two rows can share a stable id, and this answers the one with
-    /// the higher control node id.
-    ///
-    /// [`Device::send_file`] uses it only when [`Device::peer_by_control_id`] finds no row: the node
-    /// may live on under a new control node id. Like that lookup, it never waits for the first
-    /// netmap.
-    async fn peer_by_stable_id(
-        &self,
-        stable_id: &ts_control::StableNodeId,
-    ) -> Result<Option<NodeInfo>, Error> {
-        let pt = self
-            .runtime
-            .peer_tracker
-            .upgrade()
-            .ok_or(Error::Internal(InternalErrorKind::Actor))?;
-
-        pt.ask(ts_runtime::peer_tracker::PeerByStableId {
-            stable_id: stable_id.clone(),
-        })
-        .await
-        .map_err(ts_runtime::Error::from)
-        .map_err(Into::into)
     }
 
     /// Look up the peer(s) with the most-specific route matches for `ip`.
@@ -1219,11 +1199,13 @@ impl Device {
     /// have held it since before the last netmap. So the peer is re-read from the peer tracker by
     /// control node [`id`][ts_control::Node::id] first, then by
     /// [`stable_id`][ts_control::Node::stable_id] when that row is gone, and everything below — the
-    /// expiry refusal and the destination — is decided on that current record; the snapshot is used
-    /// only when the tracker knows neither.
+    /// expiry refusal and the destination — is decided on that current record. When the tracker
+    /// knows neither, the snapshot is used only if no netmap has arrived yet; after one, the peer
+    /// has been withdrawn and the send is refused. The tracker answers all of this in one message.
     ///
-    /// Returns [`Error::PeerKeyExpired`] when control has expired the peer's node key (Go refuses
-    /// a peerAPI dial to such a peer with the same message);
+    /// Returns [`InternalErrorKind::NotFound`] when a received netmap no longer has the peer (Go
+    /// answers "node not found"); [`Error::PeerKeyExpired`] when control has expired the peer's
+    /// node key (Go refuses a peerAPI dial to such a peer with the same message);
     /// [`InternalErrorKind::BadRequest`] when the peer advertises no IPv4 peerAPI (so it
     /// cannot receive files), when the name is invalid, or when the peer refuses the transfer
     /// (`403`/`409`/unexpected status); [`Error::Timeout`] on a dial failure or timeout; and
@@ -1247,13 +1229,9 @@ impl Device {
         // timeout rather than the reason.
         // The row by control node id first, so a stable id two rows share cannot answer the other
         // row. When that row is gone, the node may live on under a new control node id at a new
-        // address; the stable id finds it there instead of the old address.
-        let by_control_id = self.peer_by_control_id(peer.id).await?;
-        let by_stable_id = match by_control_id {
-            Some(_) => None,
-            None => self.peer_by_stable_id(&peer.stable_id).await?,
-        };
-        let dst = taildrop_dst(peer, by_control_id.as_ref(), by_stable_id.as_ref())?;
+        // address; the stable id finds it there instead of the old address. With neither, a netmap
+        // withdrew the peer, unless none has arrived yet. One tracker message decides all three.
+        let dst = taildrop_dst(peer, &self.refresh_peer(peer).await?)?;
 
         let self_ipv4 = self.ipv4_addr().await?;
 
@@ -2280,7 +2258,7 @@ mod tests {
 
         // What the snapshot alone says — i.e. what the send used to be decided on.
         assert_eq!(
-            taildrop_dst(&snapshot, None, None),
+            taildrop_dst(&snapshot, &PeerRefresh::NoNetmap),
             Ok("100.64.0.9:8080".parse().unwrap()),
             "the retained snapshot looks perfectly sendable"
         );
@@ -2289,7 +2267,7 @@ mod tests {
         let mut current = peer_snapshot();
         current.expired = true;
         assert_eq!(
-            taildrop_dst(&snapshot, Some(&current), None),
+            taildrop_dst(&snapshot, &PeerRefresh::Current(Box::new(current))),
             Err(Error::PeerKeyExpired),
             "the current record decides, and it names the reason"
         );
@@ -2305,26 +2283,26 @@ mod tests {
         current.peerapi_port = Some(9099);
 
         assert_eq!(
-            taildrop_dst(&snapshot, Some(&current), None),
+            taildrop_dst(&snapshot, &PeerRefresh::Current(Box::new(current))),
             Ok("100.64.0.9:9099".parse().unwrap())
         );
     }
 
-    // No current record (the peer left the tailnet, or no netmap has arrived) leaves the snapshot as
-    // the only thing to go on — the pre-existing behaviour, still bounded by the CGNAT assertion.
+    // No netmap yet leaves the snapshot as the only thing to go on — the
+    // pre-existing behaviour, still bounded by the CGNAT assertion.
     #[test]
     fn taildrop_dst_falls_back_to_the_snapshot() {
         let snapshot = peer_snapshot();
 
         assert_eq!(
-            taildrop_dst(&snapshot, None, None),
+            taildrop_dst(&snapshot, &PeerRefresh::NoNetmap),
             Ok("100.64.0.9:8080".parse().unwrap())
         );
 
         let mut off_tailnet = peer_snapshot();
         off_tailnet.tailnet_address.ipv4 = "192.0.2.9/32".parse().unwrap();
         assert_eq!(
-            taildrop_dst(&off_tailnet, None, None),
+            taildrop_dst(&off_tailnet, &PeerRefresh::NoNetmap),
             Err(Error::Internal(InternalErrorKind::BadRequest)),
             "a record pointing off the tailnet is refused rather than dialed"
         );
@@ -2342,25 +2320,29 @@ mod tests {
         moved.tailnet_address.ipv4 = "100.64.0.2/32".parse().unwrap();
 
         assert_eq!(
-            taildrop_dst(&snapshot, None, Some(&moved)),
+            taildrop_dst(&snapshot, &PeerRefresh::Current(Box::new(moved))),
             Ok("100.64.0.2:8080".parse().unwrap()),
             "the node's current row decides, not the withdrawn row's old address"
         );
     }
 
-    // Two rows share a stable ID and the stable-ID lookup answers the other row, here expired. The
-    // row with the snapshot's control node ID still decides, so the send goes to the live row.
+    // #774: a received netmap withdrew the peer: no row has its control node ID or its stable ID.
+    // Control may have given the snapshot's address to another node, and the upload checks neither
+    // node ID nor node key, so the send must refuse rather than dial it. Go answers a send to a peer
+    // missing from its netmap with "node not found" (`feature/taildrop/localapi.go:116`).
     #[test]
-    fn taildrop_dst_prefers_the_row_by_control_id_over_a_shared_stable_id() {
+    fn taildrop_dst_refuses_a_peer_a_received_netmap_withdrew() {
         let snapshot = peer_snapshot();
-        let live = peer_snapshot();
-        let mut other = peer_snapshot();
-        other.id = 2;
-        other.expired = true;
 
         assert_eq!(
-            taildrop_dst(&snapshot, Some(&live), Some(&other)),
-            Ok("100.64.0.9:8080".parse().unwrap())
+            taildrop_dst(&snapshot, &PeerRefresh::Withdrawn),
+            Err(Error::Internal(InternalErrorKind::NotFound)),
+            "after a netmap, a missing row means the peer is gone, not unknown"
+        );
+        assert_eq!(
+            taildrop_dst(&snapshot, &PeerRefresh::NoNetmap),
+            Ok("100.64.0.9:8080".parse().unwrap()),
+            "before the first netmap the snapshot is still all there is"
         );
     }
 
