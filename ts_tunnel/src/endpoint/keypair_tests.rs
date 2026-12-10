@@ -369,6 +369,41 @@ fn a_response_does_not_retire_the_old_current_before_its_batch_is_read() {
     }
 }
 
+/// Row 2 with no `next`, in one receive batch. Completing our initiation moves `current` to
+/// `previous` and retires the old `previous` (`device/noise-protocol.go:929-938`). A packet on the
+/// old `previous` that arrives with the response is still delivered: wireguard-go looks up a
+/// transport packet's keypair as it reads the batch (`device/receive.go:136-179`). The batch is
+/// grouped by receiver id in a hash map, so the scenario runs several times to cover both orders
+/// of the groups.
+#[test]
+fn a_response_does_not_retire_previous_before_its_batch_is_read() {
+    for _ in 0..16 {
+        let (mut a, mut b) = established(b"warm-up");
+        let on_old_previous = only(send(&mut b, b"on the old previous"));
+
+        // A rekeys and B confirms: the warm-up keypair is now `previous` on A.
+        seam::backdate_current(&mut a, Duration::from_secs(130));
+        let init = initiations(&send(&mut a, b"first rekey"));
+        let response = peer_out(b.recv(init));
+        let confirmation = peer_out(a.recv(response));
+        assert_eq!(b.recv(confirmation).sessions_established, [ID]);
+        assert_eq!(a.session_id_count(), 2, "current and previous");
+
+        // A rekeys again. Its response retires the warm-up keypair. B takes the initiation a
+        // little later, clear of its per-peer initiation rate.
+        seam::backdate_current(&mut a, Duration::from_secs(130));
+        let init = initiations(&send(&mut a, b"second rekey"));
+        let later = Instant::now() + 2 * HANDSHAKE_INITIATION_RATE;
+        let response = only(peer_out(b.recv_from_at(None, init, later)));
+
+        let received = a.recv(vec![response, on_old_previous]);
+        assert_eq!(local(&received), [pad16(b"on the old previous")]);
+        assert_eq!(received.sessions_established, [ID]);
+        assert_eq!(a.session_id_count(), 2, "new current and previous");
+        seam::check(&a);
+    }
+}
+
 /// The packets of a simultaneous rekey, seen from A. A holds `current` (from the handshake whose
 /// response is `stale_response`), an initiation in flight that it sent before it answered B's (D2),
 /// and B's keypair waiting in `next`.
