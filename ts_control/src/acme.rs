@@ -8,7 +8,7 @@
 //! `aws-lc-rs` (a `CryptoProvider`-init race plus the aws-lc supply-chain/musl risk). To keep the
 //! crate **ring-only**, this engine is built directly on:
 //!
-//! - [`ts_http_util`] — ring HTTPS via `ts_tls_util` (the same substrate [`crate::wif`] uses; see
+//! - [`ts_http_util`] — ring HTTPS via `ts_tls_util` (the same substrate `crate::wif` uses; see
 //!   it for the `connect_tls` / `ClientExt::{get,post}` / `ResponseExt::collect_bytes` idiom — we
 //!   additionally read response headers via [`http::Response::headers`]),
 //! - [`ring`] — ES256 JWS signing (P-256, fixed `r||s`) and SHA-256 digests,
@@ -36,10 +36,14 @@
 //! `POST /machine/set-dns` Noise RPC. **A self-hosted control plane typically returns HTTP 501** for `set-dns`, so this
 //! engine cannot complete a challenge there — it is built for full `tsnet` parity and works against
 //! real Let's Encrypt / Pebble plus a control plane that implements `set-dns` (and owns the
-//! `ts.net` zone). This mirrors the SaaS-only posture of [`crate::wif`].
+//! `ts.net` zone). This mirrors the SaaS-only posture of `crate::wif`.
 //!
 //! [RFC 8555]: https://www.rfc-editor.org/rfc/rfc8555.txt
 //! [RFC 7638]: https://www.rfc-editor.org/rfc/rfc7638.txt
+//! [`http::Response::headers`]: ts_http_util::Response::headers
+//! [`issue_certificate`]: crate::acme::issue_certificate
+//! [`IssuedCert`]: crate::acme::IssuedCert
+//! [`CertifiedKey`]: tokio_rustls::rustls::sign::CertifiedKey
 
 use std::time::Duration;
 

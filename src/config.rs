@@ -431,7 +431,7 @@ pub struct Config {
     /// corporate fleet device); **not** appropriate on a personal or BYOD device.
     ///
     /// Only meaningful when this node actually serves a LocalAPI — in this fork that is the
-    /// [`tsnet`](crate::tsnet) facade, which installs its in-process LocalAPI as the proxy target
+    /// `tsnet` facade, which installs its in-process LocalAPI as the proxy target
     /// when it builds the device. A bare [`Device`](crate::Device) has no LocalAPI, so the c2n prefix
     /// route does not exist for it and the path takes the responder's `unknown c2n path` `400`
     /// regardless of this pref (matching an upstream build with the `remoteconfig` feature omitted).
@@ -447,7 +447,7 @@ pub struct Config {
     /// (Go `localapi.NewHandler(...)` inside `handleC2NRemoteAPI`).
     ///
     /// `None` — the default — leaves the c2n prefix route unregistered, so `/remoteapi/localapi/*`
-    /// takes the `unknown c2n path` `400`. The [`tsnet`](crate::tsnet) facade sets this to its
+    /// takes the `unknown c2n path` `400`. The `tsnet` facade sets this to its
     /// in-process LocalAPI when it builds the device; set it directly only to expose a LocalAPI of
     /// your own. Requests reaching it are gated solely by
     /// [`remote_config`](Config::remote_config).
@@ -477,7 +477,7 @@ pub struct Config {
     ///
     /// The cached frame carries the tailnet's peer list (with public keys and endpoints), the DNS
     /// configuration and the packet filter, so the directory is created `0700` and the file `0600`
-    /// on Unix. [`Server::dir`](crate::Server::dir) fills this in as `<dir>/netmap-cache`.
+    /// on Unix. `tsnet::Server::dir` fills this in as `<dir>/netmap-cache`.
     pub netmap_cache_dir: Option<std::path::PathBuf>,
 
     /// Pre-auth key for non-interactive registration (Go `tsnet.Server.AuthKey`). When set, used as

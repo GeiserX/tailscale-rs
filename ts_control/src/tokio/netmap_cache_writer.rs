@@ -441,7 +441,7 @@ impl NetmapCacheWriter {
     /// legacy [`StateUpdate::netmap_cache`](super::StateUpdate::netmap_cache). The frame is
     /// installed whatever the aggregate makes of it, as Go installs every frame it decodes; a
     /// refused one only stops the cache. The client's next poll then opens a new map session
-    /// ([`needs_fresh_session`](Self::needs_fresh_session)).
+    /// (`needs_fresh_session`).
     pub fn fold(&self, frame: &[u8], now: DateTime<Utc>) -> Option<NetmapCacheAck> {
         let mut st = self.lock();
         let (new_session, grants) = match Arc::make_mut(&mut st.aggregate).apply(frame, now) {
