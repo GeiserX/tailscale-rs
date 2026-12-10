@@ -286,6 +286,12 @@ impl TransmitSession {
     }
 
     /// Test seam: make the session `by` older, as if it had been created that much earlier.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the host's monotonic clock started less than `by` ago, so `created - by` is not
+    /// a valid [`Instant`]. A test that asks for an aged session fails rather than run on a
+    /// younger one.
     #[cfg(test)]
     pub(crate) fn backdate(&mut self, by: Duration) {
         self.created = self
@@ -405,6 +411,12 @@ impl ReceiveSession {
     }
 
     /// Test seam: make the session `by` older, as if it had been created that much earlier.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the host's monotonic clock started less than `by` ago, so `created - by` is not
+    /// a valid [`Instant`]. A test that asks for an aged session fails rather than run on a
+    /// younger one.
     #[cfg(test)]
     pub(crate) fn backdate(&mut self, by: Duration) {
         self.created = self
