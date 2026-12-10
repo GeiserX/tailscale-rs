@@ -230,6 +230,16 @@ pub enum PeerRefresh {
     NoNetmap,
 }
 
+impl From<&Node> for RefreshPeer {
+    /// The [`RefreshPeer`] for a caller-held snapshot: its control node ID and its stable ID.
+    fn from(snapshot: &Node) -> Self {
+        Self {
+            id: snapshot.id,
+            stable_id: snapshot.stable_id.clone(),
+        }
+    }
+}
+
 /// Actor that tracks peer delta updates and emits new states.
 pub struct PeerTracker {
     peer_db: PeerDb,
@@ -8232,11 +8242,11 @@ mod expiry_tests {
         let low = at(1, 7, 1);
         let high = at(2, 8, 2);
         let tracker = &live;
+        // The message `send_file` sends for a snapshot with these IDs.
         let refresh = move |id: ts_control::NodeId, stable: &str| {
-            tracker.ask(RefreshPeer {
-                id,
-                stable_id: ts_control::StableNodeId(stable.to_string()),
-            })
+            let mut snapshot = expiring_peer(stable, 7, None);
+            snapshot.id = id;
+            tracker.ask(RefreshPeer::from(&snapshot))
         };
 
         let before = tokio::time::timeout(std::time::Duration::from_secs(5), refresh(1, "sHaReD"))

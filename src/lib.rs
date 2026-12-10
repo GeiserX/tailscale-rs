@@ -1113,13 +1113,10 @@ impl Device {
             .upgrade()
             .ok_or(Error::Internal(InternalErrorKind::Actor))?;
 
-        pt.ask(ts_runtime::peer_tracker::RefreshPeer {
-            id: peer.id,
-            stable_id: peer.stable_id.clone(),
-        })
-        .await
-        .map_err(ts_runtime::Error::from)
-        .map_err(Into::into)
+        pt.ask(ts_runtime::peer_tracker::RefreshPeer::from(peer))
+            .await
+            .map_err(ts_runtime::Error::from)
+            .map_err(Into::into)
     }
 
     /// Look up the peer(s) with the most-specific route matches for `ip`.
@@ -2329,9 +2326,10 @@ mod tests {
         );
     }
 
-    // #774: a received netmap withdrew the peer: no row has its control node ID or its stable ID. Control may have given the snapshot's address to another node, and the upload checks
-    // neither node ID nor node key, so the send must refuse rather than dial it. Go answers a send
-    // to a peer missing from its netmap with "node not found" (`feature/taildrop/localapi.go:116`).
+    // #774: a received netmap withdrew the peer: no row has its control node ID or its stable ID.
+    // Control may have given the snapshot's address to another node, and the upload checks neither
+    // node ID nor node key, so the send must refuse rather than dial it. Go answers a send to a peer
+    // missing from its netmap with "node not found" (`feature/taildrop/localapi.go:116`).
     #[test]
     fn taildrop_dst_refuses_a_peer_a_received_netmap_withdrew() {
         let snapshot = peer_snapshot();
