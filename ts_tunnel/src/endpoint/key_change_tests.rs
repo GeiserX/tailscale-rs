@@ -89,6 +89,15 @@ fn nothing(out: &RecvResult) -> bool {
     out.to_peers.is_empty() && out.to_local.is_empty() && out.sessions_established.is_empty()
 }
 
+/// B answers A's data with its reactive keepalive, so A has heard back and its "stopped hearing
+/// back" timer (Go `newHandshake`) is cancelled. A is then idle with only its persistent
+/// keepalive armed.
+fn hear_back(a: &mut Endpoint, b: &mut Endpoint) {
+    let keepalive = only(fire(b, 11));
+    assert!(is_transport(&keepalive));
+    assert_eq!(local(&a.recv([keepalive])), [PacketMut::new(0)]);
+}
+
 /// wireguard-go `TestConcurrencySafety`, `privateKey` subtest (`device/device_test.go:400-416`),
 /// adapted: the key is set to `77…77` and back while the tunnel is up, and it still carries
 /// traffic both ways. There is no concurrency in a sans-io endpoint, so "while pinging" becomes
@@ -269,8 +278,8 @@ fn a_packet_on_an_old_keypair_does_not_strand_the_retry() {
 /// Go `timersHandshakeComplete` (`device/timers.go:205-211`, called on a confirming packet,
 /// `device/receive.go:490-499`) cancels the kept retransmit: the peer's own handshake under the new
 /// key settles the retry a retired initiation left armed. Nothing more goes out, also after a
-/// second key change expires that session, for a peer with nothing staged. (A confirmation of a `next` the key change expired settles nothing:
-/// `a_responder_keypair_waiting_in_next_is_receivable_but_not_sendable`.)
+/// second key change expires that session, for a peer with nothing staged. (A confirmation of a
+/// `next` the key change expired settles nothing: `a_confirmation_on_an_expired_next_keeps_the_retry`.)
 #[test]
 fn the_peers_own_handshake_settles_the_owed_one() {
     for rotate_again in [false, true] {
@@ -558,31 +567,15 @@ fn simultaneous_handshakes_across_a_key_change() {
     complete(&mut a, &mut b, fresh, b"from a");
 }
 
-/// Go keepalives go through `SendKeepalive` → `SendStagedPackets` (`device/send.go:85-107`,
-/// `:573-578`; `expiredPersistentKeepalive`, `expiredSendKeepalive`, `device/timers.go:118-126`,
-/// `:158-162`): a keepalive due while `current` may not send stages an empty packet and starts a
-/// handshake. After a key change this brings an idle peer back, for the persistent and the
-/// reactive keepalive.
+/// Go's reactive keepalive goes through `SendKeepalive` → `SendStagedPackets`
+/// (`expiredSendKeepalive`, `device/timers.go:118-126`; `device/send.go:85-107`, `:573-578`): a
+/// keepalive due while `current` may not send stages an empty packet and starts a handshake. After
+/// a key change, B's data on the old keypair arms it and A has nothing to send back; the
+/// keepalive brings the session back under the new key.
 #[test]
-fn a_due_keepalive_after_a_key_change_starts_a_handshake() {
-    // Persistent keepalive.
-    let (mut a, mut b) = pair_with(false, Some(Duration::from_secs(25)));
-    connect(&mut a, &mut b, b"warm-up");
-    let new = NodeKeyPair::new();
-    drop(rekey(&mut a, new.clone()));
-    learn(&mut b, new.public);
-    let init = fire(&mut a, 26);
-    assert!(init.iter().all(is_initiation) && init.len() == 1);
-    let data = peer_out(a.recv(peer_out(b.recv(init))));
-    assert_eq!(
-        local(&b.recv(data)),
-        [PacketMut::new(0)],
-        "the staged keepalive"
-    );
-    assert!(is_transport(&only(fire(&mut a, 52))), "armed again");
-
-    // Reactive keepalive: B's data on the old keypair arms it, A has nothing to send back.
+fn a_due_reactive_keepalive_after_a_key_change_starts_a_handshake() {
     let (mut a, mut b) = established(b"warm-up");
+    let new = NodeKeyPair::new();
     drop(rekey(&mut a, new.clone()));
     assert_eq!(local(&a.recv(send(&mut b, b"data"))), [pad16(b"data")]);
     let init = fire(&mut a, 11);
@@ -590,6 +583,59 @@ fn a_due_keepalive_after_a_key_change_starts_a_handshake() {
     learn(&mut b, new.public);
     let data = peer_out(a.recv(peer_out(b.recv(init))));
     assert_eq!(local(&b.recv(data)), [PacketMut::new(0)]);
+}
+
+/// The persistent keepalive never starts a handshake, here unlike wireguard-go's
+/// `expiredPersistentKeepalive` (`device/timers.go:158-162`): a completed handshake arms it again,
+/// so it would rekey an idle tunnel forever, which Go Tailscale (no persistent keepalive) never
+/// does. Due after a key change, it sends nothing and lapses; the next packet starts the
+/// handshake under the new key, and that handshake arms the keepalive again.
+#[test]
+fn a_persistent_keepalive_after_a_key_change_lapses() {
+    let (mut a, mut b) = pair_with(false, Some(Duration::from_secs(25)));
+    connect(&mut a, &mut b, b"warm-up");
+    hear_back(&mut a, &mut b);
+    let new = NodeKeyPair::new();
+    drop(rekey(&mut a, new.clone()));
+    assert!(fire(&mut a, 26).is_empty(), "nothing sent or started");
+    let peer = &a.peers[&ID];
+    assert!(!peer.handshake.is_active() && !peer.timers.is_pending(TimerKind::PersistentKeepalive));
+
+    learn(&mut b, new.public);
+    let init = send(&mut a, b"after");
+    complete(&mut a, &mut b, init, b"after");
+    assert!(
+        a.peers[&ID]
+            .timers
+            .is_pending(TimerKind::PersistentKeepalive),
+        "armed again"
+    );
+}
+
+/// An idle tunnel kept up only by the persistent keepalive does not rekey on its own
+/// (`docs/IDLE-WEDGE-RESEARCH.md`): each time the session ages past `REJECT_AFTER_TIME`, the
+/// keepalive finds nothing that may send, sends nothing, starts no handshake and lapses. Had it
+/// started a handshake, as wireguard-go's does, each round would start one whose completion arms
+/// the keepalive again.
+#[test]
+fn an_idle_tunnel_with_a_persistent_keepalive_does_not_rekey() {
+    let (mut a, mut b) = pair_with(false, Some(Duration::from_secs(25)));
+    for round in 0..3 {
+        connect(&mut a, &mut b, b"warm-up");
+        hear_back(&mut a, &mut b);
+        assert!(
+            is_transport(&only(fire(&mut a, 26))),
+            "a keepalive on the live session"
+        );
+        seam::backdate_current(&mut a, crate::session::REJECT_AFTER_TIME);
+        assert!(
+            fire(&mut a, 52).is_empty(),
+            "round {round}: nothing sent or started"
+        );
+        let peer = &a.peers[&ID];
+        assert!(!peer.handshake.is_active(), "round {round}");
+        assert!(a.next_event().is_none(), "round {round}: nothing armed");
+    }
 }
 
 /// Go `SetPrivateKey` returns early for the same key (`device/device.go:477-479`): nothing is

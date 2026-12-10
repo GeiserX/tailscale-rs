@@ -125,9 +125,10 @@ impl Endpoint {
     ///   keypair stays receivable until it is retired as usual.
     /// - As in Go, the retired initiation's retransmit timer stays armed. When it fires it sends a
     ///   retry under the new key and counts the attempt (`expiredRetransmitHandshake`,
-    ///   `device/timers.go:87-116`), unless a send, a keepalive or a completed handshake gets
-    ///   there first. A peer with no initiation in flight starts its handshake on its next send or
-    ///   keepalive.
+    ///   `device/timers.go:87-116`), unless a send, a reactive keepalive or a completed handshake
+    ///   gets there first. A peer with no initiation in flight starts its handshake on its next
+    ///   send or reactive keepalive. The persistent keepalive starts none: it lapses, as on any
+    ///   session that can no longer send.
     ///
     /// No Diffie-Hellman work happens here: this crate derives the static-static secret per
     /// handshake.
