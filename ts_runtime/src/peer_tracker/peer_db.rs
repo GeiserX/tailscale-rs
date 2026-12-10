@@ -106,8 +106,9 @@ struct IndexState {
     /// Reverse of [`inactive_disco_idx`](Self::inactive_disco_idx), so the entry can be retracted
     /// when the peer's inactive key changes or the peer leaves the db.
     inactive_disco: HashMap<PeerId, DiscoPublicKey>,
-    /// Index on the peer [`StableNodeId`].
-    stableid_idx: Index<StableNodeId>,
+    /// Index on the peer [`StableNodeId`]: every row that holds it, as two control IDs can share
+    /// one. A lookup resolves to the row with the highest control node ID.
+    stableid_idx: HashMap<StableNodeId, smallvec::SmallVec<[PeerId; 1]>>,
     /// Index for the [`ts_control::NodeId`], with the node key control sent: a row's identity.
     ///
     /// This is a numeric ID assigned by control which could overlap across different
@@ -345,12 +346,13 @@ impl PeerDb {
             |old, idx| delete_holder(idx, &old.node_key, id),
             |new, idx| idx.entry(new.node_key).or_default().push(id),
         );
-        maybe_update_idx(
+        maybe_update(
             new,
             old,
             |x| &x.stable_id,
             &mut self.index_state.stableid_idx,
-            id,
+            |old, idx| delete_holder(idx, &old.stable_id, id),
+            |new, idx| idx.entry(new.stable_id.clone()).or_default().push(id),
         );
 
         maybe_update(
@@ -569,7 +571,7 @@ impl IndexState {
     /// (whois, peerapi source checks) or by disco key until the next full netmap.
     fn remove(&mut self, id: PeerId, node: &Node) {
         delete_holder(&mut self.nk_idx, &node.node_key, id);
-        delete_if_owned(&mut self.stableid_idx, &node.stable_id, id);
+        delete_holder(&mut self.stableid_idx, &node.stable_id, id);
         if self
             .control_idx
             .get(&node.id)
@@ -666,18 +668,10 @@ impl IndexState {
     }
 }
 
-/// Retract `key` from `idx`, but only while it still maps to `id`.
-///
-/// The one rule every index retraction in this file obeys — Go's `deleteIfOwned`
-/// (`ipn/ipnlocal/node_backend.go`). Under netmap churn an entry a peer used to own may already
-/// have been re-pointed at a NEWER peer that inherited its address, name or key; retracting it
-/// unconditionally would evict the live owner and strand a peer that is present and handshaking.
-/// Never clobber another peer's entry — only ever your own. (An earlier version asserted ownership
-/// instead and panicked the actor under concurrent joins.)
-/// Drop `id` from the rows that hold node key `key`.
-fn delete_holder(
-    idx: &mut HashMap<NodePublicKey, smallvec::SmallVec<[PeerId; 1]>>,
-    key: &NodePublicKey,
+/// Drop `id` from the rows that hold `key`.
+fn delete_holder<T: Eq + Hash>(
+    idx: &mut HashMap<T, smallvec::SmallVec<[PeerId; 1]>>,
+    key: &T,
     id: PeerId,
 ) {
     if let Some(holders) = idx.get_mut(key) {
@@ -688,6 +682,14 @@ fn delete_holder(
     }
 }
 
+/// Retract `key` from `idx`, but only while it still maps to `id`.
+///
+/// The one rule every index retraction in this file obeys — Go's `deleteIfOwned`
+/// (`ipn/ipnlocal/node_backend.go`). Under netmap churn an entry a peer used to own may already
+/// have been re-pointed at a NEWER peer that inherited its address, name or key; retracting it
+/// unconditionally would evict the live owner and strand a peer that is present and handshaking.
+/// Never clobber another peer's entry — only ever your own. (An earlier version asserted ownership
+/// instead and panicked the actor under concurrent joins.)
 fn delete_if_owned<T: Eq + Hash>(idx: &mut Index<T>, key: &T, id: PeerId) {
     if idx.get(key).is_some_and(|&x| x == id) {
         idx.remove(key);
@@ -736,30 +738,6 @@ fn maybe_update<'n, T, Idx>(
     insert(new, idx)
 }
 
-/// Specialization of [`maybe_update`] to work on [`Index`].
-fn maybe_update_idx<T>(
-    new: &Node,
-    old: Option<&Node>,
-    accessor: impl Fn(&Node) -> &T,
-    idx: &mut Index<T>,
-    new_id: PeerId,
-) where
-    T: Eq + Hash + Clone,
-{
-    maybe_update(
-        new,
-        old,
-        &accessor,
-        idx,
-        |old, idx| {
-            delete_if_owned(idx, accessor(old), new_id);
-        },
-        |new, idx| {
-            idx.insert(accessor(new).clone(), new_id);
-        },
-    )
-}
-
 impl IndexedField for PeerId {
     fn lookup(&self, db: &PeerDb) -> Option<PeerId> {
         if db.peers.contains_key(self) {
@@ -790,9 +768,15 @@ impl IndexedField for DiscoPublicKey {
     }
 }
 
+/// A stable ID two rows share resolves to the one with the highest control node ID, the same rule
+/// as a shared node key, so the lookup does not depend on which row was written last.
 impl IndexedField for StableNodeId {
     fn lookup(&self, db: &PeerDb) -> Option<PeerId> {
-        db.index_state.stableid_idx.get(self).copied()
+        let holders = db.index_state.stableid_idx.get(self)?;
+        let rows = holders
+            .iter()
+            .filter_map(|&id| Some((db.peers.get(&id)?.id, id)));
+        rows.max().map(|(_, id)| id)
     }
 }
 
@@ -1586,6 +1570,37 @@ mod test {
         assert_eq!(owners(&db, other), vec![]);
         db.remove(&id_b).unwrap();
         assert!(db.index_state.is_empty());
+    }
+
+    /// Two live rows under different control IDs can share a stable ID. A lookup by stable ID
+    /// returns the one with the higher control ID, and the other once that one leaves, whichever
+    /// order they were written in.
+    #[test]
+    fn a_stable_id_two_rows_share_resolves_while_either_lives() {
+        let stable = StableNodeId("shared".to_string());
+        for order in [[1, 2], [2, 1]] {
+            let mut db = PeerDb::default();
+            let mut ids = HashMap::new();
+            for control_id in order {
+                let node = Node {
+                    id: control_id,
+                    stable_id: stable.clone(),
+                    ..rand_node()
+                };
+                ids.insert(control_id, db.upsert(&node));
+            }
+            assert_eq!(db.get(&stable).map(|(id, _)| id), Some(ids[&2]));
+
+            db.remove_control(2).unwrap();
+            assert_eq!(
+                db.get(&stable).map(|(id, _)| id),
+                Some(ids[&1]),
+                "the surviving row still resolves by stable ID"
+            );
+            db.remove_control(1).unwrap();
+            assert!(db.get(&stable).is_none());
+            assert!(db.index_state.is_empty());
+        }
     }
 
     #[test]
