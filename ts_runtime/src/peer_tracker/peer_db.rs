@@ -235,23 +235,8 @@ impl PeerDb {
             old,
             |x| &x.accepted_routes,
             &mut self.index_state,
-            |old, idx| {
-                for &route in &old.accepted_routes {
-                    idx.remove_route(route, id);
-                }
-            },
-            |new, idx| {
-                for &route in &new.accepted_routes {
-                    idx.route_idx.modify(route, |val| {
-                        if let Some(val) = val {
-                            val.push(id);
-                            return RouteModification::Noop;
-                        }
-
-                        RouteModification::Insert(smallvec::smallvec![id])
-                    });
-                }
-            },
+            |old, idx| idx.remove_routes(&old.accepted_routes, id),
+            |new, idx| idx.insert_routes(&new.accepted_routes, id),
         );
 
         self.peers.insert(id, new.clone());
@@ -408,9 +393,7 @@ impl IndexState {
             delete_if_owned(&mut self.name_idx, &canon_name(&fqdn), id);
         }
 
-        for route in &node.accepted_routes {
-            self.remove_route(*route, id);
-        }
+        self.remove_routes(&node.accepted_routes, id);
 
         if let Some(disco) = &node.disco_key {
             delete_if_owned(&mut self.disco_idx, disco, id);
@@ -418,6 +401,33 @@ impl IndexState {
 
         if let Some(key) = self.inactive_disco.remove(&id) {
             delete_if_owned(&mut self.inactive_disco_idx, &key, id);
+        }
+    }
+
+    /// Index `id` under each of `routes`, once per route however often the row lists it.
+    fn insert_routes(&mut self, routes: &[ipnet::IpNet], id: PeerId) {
+        for &route in routes {
+            self.route_idx.modify(route, |val| {
+                if let Some(val) = val {
+                    if !val.contains(&id) {
+                        val.push(id);
+                    }
+                    return RouteModification::Noop;
+                }
+
+                RouteModification::Insert(smallvec::smallvec![id])
+            });
+        }
+    }
+
+    /// Remove `id` from each of `routes`. The index masks host bits, so routes the row lists
+    /// twice, or with different host bits, share one entry and are removed once.
+    fn remove_routes(&mut self, routes: &[ipnet::IpNet], id: PeerId) {
+        for (i, route) in routes.iter().enumerate() {
+            let prefix = route.trunc();
+            if !routes[..i].iter().any(|seen| seen.trunc() == prefix) {
+                self.remove_route(prefix, id);
+            }
         }
     }
 
@@ -1312,6 +1322,51 @@ mod test {
             db.index_state.is_empty(),
             "an owned row must still be retracted — the guard is conditional, not a no-op"
         );
+    }
+
+    /// A row that lists a route twice, or once more with other host bits, holds it once, so
+    /// removing or updating the row leaves the route to the other rows that hold it, rather than
+    /// panicking on the second removal.
+    #[test]
+    fn a_route_listed_twice_is_held_once() {
+        let route: ipnet::IpNet = "192.0.2.0/24".parse().unwrap();
+        let host_bits: ipnet::IpNet = "192.0.2.1/24".parse().unwrap();
+        let other: ipnet::IpNet = "198.51.100.0/24".parse().unwrap();
+        let mut db = PeerDb::default();
+        let a = Node {
+            accepted_routes: vec![route, host_bits, route],
+            ..rand_node()
+        };
+        let b = Node {
+            accepted_routes: vec![route],
+            ..rand_node()
+        };
+        let id_a = db.upsert(&a);
+        let id_b = db.upsert(&b);
+        let owners = |db: &PeerDb, route| {
+            let mut ids = db.get_route(route).map(|(id, _)| id).collect::<Vec<_>>();
+            ids.sort();
+            ids
+        };
+        let mut both = vec![id_a, id_b];
+        both.sort();
+        assert_eq!(owners(&db, route), both);
+
+        // An update of the routes removes the row's old routes, then indexes its new ones.
+        let id_a = db.upsert(&Node {
+            accepted_routes: vec![host_bits, other, route],
+            ..a.clone()
+        });
+        let mut both = vec![id_a, id_b];
+        both.sort();
+        assert_eq!(owners(&db, route), both);
+        assert_eq!(owners(&db, other), vec![id_a]);
+
+        db.remove(&id_a).unwrap();
+        assert_eq!(owners(&db, route), vec![id_b]);
+        assert_eq!(owners(&db, other), vec![]);
+        db.remove(&id_b).unwrap();
+        assert!(db.index_state.is_empty());
     }
 
     #[test]
