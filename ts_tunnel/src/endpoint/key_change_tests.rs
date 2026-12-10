@@ -225,6 +225,26 @@ fn a_kept_retransmit_gives_up_after_the_usual_attempts() {
     assert!(fire(&mut a, 600).is_empty());
 }
 
+/// The same bound when the retired initiation had no retries left: its kept timer gives up at its
+/// deadline without sending (`expiredRetransmitHandshake`, `device/timers.go:88-106`), drops the
+/// staged packets, and the retry is no longer owed.
+#[test]
+fn a_kept_retransmit_with_no_retries_left_gives_up_at_its_deadline() {
+    let (mut a, _b) = pair();
+    assert_eq!(initiations(&send(&mut a, b"queued")).len(), 1);
+    a.peers.get_mut(&ID).unwrap().handshake_attempts = MAX_TIMER_HANDSHAKES;
+    drop(rekey(&mut a, NodeKeyPair::new()));
+    assert!(a.peers[&ID].retry_owed);
+
+    assert!(fire(&mut a, 6).is_empty(), "the give-up, no retry");
+    let peer = &a.peers[&ID];
+    assert!(!peer.retry_owed, "the give-up settles the owed retry");
+    assert!(!peer.handshake.is_active());
+    assert!(!peer.timers.is_pending(TimerKind::Retransmit));
+    assert_eq!((peer.handshake_attempts, seam::staged(&a)), (0, 0));
+    assert!(fire(&mut a, 600).is_empty());
+}
+
 /// The retry intent a key change carries for a retired initiation survives packets the peer still
 /// seals on an old keypair, as Go's kept retransmit timer does (`timers.go:87-116`; an
 /// authenticated receive cancels only `newHandshake`, `timersAnyAuthenticatedPacketReceived`): a
