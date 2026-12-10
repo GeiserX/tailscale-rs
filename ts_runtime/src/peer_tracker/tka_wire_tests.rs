@@ -30,11 +30,23 @@ pub(crate) struct GoSignedNetmap {
 }
 
 impl GoSignedNetmap {
-    /// The authority whose genesis Go wrote, verified from that genesis.
+    /// The authority whose genesis Go wrote, verified from that genesis (its AUM signature
+    /// included).
     pub(crate) fn authority(&self) -> ts_tka::Authority {
-        ts_tka::Authority::from_chain(core::slice::from_ref(&self.genesis))
-            .expect("Go's genesis verifies")
+        ts_tka::Authority::from_verified_chain(
+            ts_tka::VerifiedAumChain::verify(core::slice::from_ref(&self.genesis))
+                .expect("Go's genesis verifies"),
+        )
     }
+}
+
+/// [`GoSignedNetmap::authority`] checks the genesis AUM's signature, not only the chain's shape.
+#[test]
+#[should_panic(expected = "Go's genesis verifies")]
+fn the_fixture_authority_checks_the_genesis_signature() {
+    let mut go = go_signed_netmap();
+    go.genesis.signatures[0].signature[0] ^= 1;
+    go.authority();
 }
 
 pub(crate) fn go_signed_netmap() -> GoSignedNetmap {
@@ -662,6 +674,7 @@ async fn a_later_expired_row_cannot_change_the_published_key() {
         tokio::sync::watch::channel(None).1,
         super::tka_tests::no_logout(),
     ));
+    let tap = KeyTap::subscribed(&env).await;
     // Started, and so subscribed to the bus, before anything is published.
     assert!(
         tracker
@@ -710,6 +723,15 @@ async fn a_later_expired_row_cannot_change_the_published_key() {
     .expect("the clock-only response is handled");
     assert_eq!(peers.len(), 1);
     assert_eq!(peers[0].node_key.to_bytes(), marked(key));
+
+    // What the dataplane received: the set's snapshot and the clock-only one, each with the
+    // verified key.
+    let published = KeyTap::published(&env, &tap).await;
+    assert!(published.len() >= 2, "{published:?}");
+    assert!(
+        published.iter().all(|k| *k == Some(marked(key))),
+        "{published:?}"
+    );
 }
 
 /// A bus subscriber that records the key every published [`super::PeerState`] carries for the
@@ -744,6 +766,49 @@ impl kameo::message::Message<std::sync::Arc<super::PeerState>> for KeyTap {
 
 /// Every key published so far, once the tap has handled every snapshot already sent to it.
 struct Published;
+
+/// A delivery barrier: the bus delivers to each subscriber in order, so once the tap has seen
+/// this, it has seen every snapshot published before it.
+#[derive(Clone)]
+struct TapBarrier(std::sync::Arc<tokio::sync::Notify>);
+
+impl kameo::message::Message<TapBarrier> for KeyTap {
+    type Reply = ();
+    async fn handle(&mut self, m: TapBarrier, _: &mut kameo::message::Context<Self, Self::Reply>) {
+        m.0.notify_one();
+    }
+}
+
+impl KeyTap {
+    /// A tap subscribed to the published [`super::PeerState`] and to [`TapBarrier`].
+    async fn subscribed(env: &crate::Env) -> kameo::actor::ActorRef<Self> {
+        use kameo::actor::Spawn as _;
+
+        let tap = Self::spawn(std::sync::Arc::default());
+        env.subscribe::<std::sync::Arc<super::PeerState>>(&tap)
+            .await
+            .expect("subscribe the tap");
+        env.subscribe::<TapBarrier>(&tap)
+            .await
+            .expect("subscribe the tap to the barrier");
+        tap
+    }
+
+    /// Every key published before this call, once the bus has delivered all of them.
+    async fn published(
+        env: &crate::Env,
+        tap: &kameo::actor::ActorRef<Self>,
+    ) -> Vec<Option<[u8; 32]>> {
+        let delivered = std::sync::Arc::new(tokio::sync::Notify::new());
+        env.publish(TapBarrier(delivered.clone()))
+            .await
+            .expect("publish the barrier");
+        tokio::time::timeout(std::time::Duration::from_secs(10), delivered.notified())
+            .await
+            .expect("the tap sees the barrier");
+        tap.ask(Published).await.expect("the tap is alive")
+    }
+}
 
 impl kameo::message::Message<Published> for KeyTap {
     type Reply = Vec<Option<[u8; 32]>>;
@@ -793,11 +858,7 @@ async fn a_clock_correction_restores_no_key_the_lock_did_not_judge() {
             tokio::sync::watch::channel(sample(initial, now + chrono::TimeDelta::hours(2)));
         let (epoch_tx, epoch_rx) = tokio::sync::watch::channel(initial);
         let tracker = PeerTracker::spawn((env.clone(), tka_rx, time_rx, epoch_rx));
-        let seen = Arc::default();
-        let tap = KeyTap::spawn(Arc::clone(&seen));
-        env.subscribe::<Arc<super::PeerState>>(&tap)
-            .await
-            .expect("subscribe the tap");
+        let tap = KeyTap::subscribed(&env).await;
 
         // Signed over the marked key only, and expired on control's clock.
         let mut row = trusted_row(&go, "s", 1, marked(key));
@@ -838,7 +899,7 @@ async fn a_clock_correction_restores_no_key_the_lock_did_not_judge() {
             .await
             .expect("peer tracker is alive");
 
-        let published = tap.ask(Published).await.expect("the tap is alive");
+        let published = KeyTap::published(&env, &tap).await;
         assert!(!published.is_empty(), "{case}");
         if locked {
             assert_eq!(installed().await, Some((1, marked(key), true)), "{case}");
