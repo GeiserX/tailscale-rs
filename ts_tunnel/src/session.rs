@@ -284,6 +284,28 @@ impl TransmitSession {
     pub fn needs_receive_rekey(&self, now: Instant) -> bool {
         now.duration_since(self.created) > REKEY_AFTER_TIME_RECEIVING
     }
+
+    /// Test seam: make the session `by` older, as if it had been created that much earlier.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the host's monotonic clock started less than `by` ago, so `created - by` is not
+    /// a valid [`Instant`]. A test that asks for an aged session fails rather than run on a
+    /// younger one.
+    #[cfg(test)]
+    pub(crate) fn backdate(&mut self, by: Duration) {
+        self.created = self
+            .created
+            .checked_sub(by)
+            .expect("clock far enough along");
+    }
+
+    /// Test seam: spend the nonces up to the [`REJECT_AFTER_MESSAGES`] ceiling, so the session
+    /// may no longer send while its age is unchanged.
+    #[cfg(test)]
+    pub(crate) fn exhaust(&self) {
+        self.nonce.set_count(REJECT_AFTER_MESSAGES);
+    }
 }
 
 /// Established session that can only receive.
@@ -386,6 +408,59 @@ impl ReceiveSession {
     /// previously-lenient 240s bound unnecessary. See [`REJECT_AFTER_TIME_RECV`].
     pub fn expired(&self, now: Instant) -> bool {
         now.duration_since(self.created) > REJECT_AFTER_TIME_RECV
+    }
+
+    /// Test seam: make the session `by` older, as if it had been created that much earlier.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the host's monotonic clock started less than `by` ago, so `created - by` is not
+    /// a valid [`Instant`]. A test that asks for an aged session fails rather than run on a
+    /// younger one.
+    #[cfg(test)]
+    pub(crate) fn backdate(&mut self, by: Duration) {
+        self.created = self
+            .created
+            .checked_sub(by)
+            .expect("clock far enough along");
+    }
+}
+
+/// The two directions of one derived session, with what WireGuard keeps beside them (wireguard-go
+/// `Keypair`, `device/keypair.go`).
+///
+/// A keypair is boxed once, when a handshake derives it, and stays in that allocation until it is
+/// retired: the endpoint's keypair slots move the box, never the keys, so promotion and retirement
+/// do not copy them and dropping the box wipes them where they live (RustCrypto keys; ring's cannot
+/// be wiped, see the crate README). The sessions are built before they are boxed, so those first
+/// copies are not wiped.
+pub(crate) struct Keypair {
+    /// Sends to the peer's index (Go `remoteIndex`).
+    pub(crate) send: TransmitSession,
+    /// Receives on our index (Go `localIndex`).
+    pub(crate) recv: ReceiveSession,
+    /// Whether we initiated the handshake that derived this keypair (Go `isInitiator`). Only the
+    /// initiator rekeys from the receive path.
+    pub(crate) is_initiator: bool,
+    /// Set once the receive path has asked for a rekey on this keypair (Go
+    /// `sentLastMinuteHandshake`, which Go clears when a handshake completes, that is, when
+    /// another keypair becomes current).
+    pub(crate) last_minute_handshake_sent: bool,
+}
+
+impl Keypair {
+    /// A freshly derived keypair, boxed once; it stays in this allocation.
+    pub(crate) fn new(
+        send: TransmitSession,
+        recv: ReceiveSession,
+        is_initiator: bool,
+    ) -> Box<Keypair> {
+        Box::new(Keypair {
+            send,
+            recv,
+            is_initiator,
+            last_minute_handshake_sent: false,
+        })
     }
 }
 
