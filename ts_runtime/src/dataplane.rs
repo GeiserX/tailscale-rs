@@ -704,7 +704,8 @@ impl Message<Arc<PeerState>> for DataplaneActor {
 /// A key that several live rows of the snapshot hold goes to the row with the highest control
 /// node ID, as in Go (see [`contested_rows`]). The other rows get no tunnel peer. They are kept in
 /// `withheld`, and each claims its key on a later snapshot once it wins it, even if that snapshot
-/// does not upsert it.
+/// does not upsert it. The outbound routes and the inbound source filter make the same choice
+/// through [`peer_routes`](crate::src_filter::peer_routes).
 ///
 /// `contested` is [`contested_rows`] of `msg.peers`, computed by the caller before it takes the
 /// dataplane lock.

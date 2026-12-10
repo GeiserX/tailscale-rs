@@ -193,6 +193,24 @@ fn overlay_direct(
     derp_underlay
 }
 
+/// The outbound route table for `peers`, and whether it holds a default route.
+///
+/// Built from [`peer_routes`](crate::src_filter::peer_routes), like the inbound source filter, so
+/// a row that loses a shared node key gets no outbound route.
+fn overlay_routes(
+    peers: &crate::peer_tracker::PeerDb,
+    accept_routes: bool,
+    exit_node: Option<&ts_control::StableNodeId>,
+) -> (ts_bart::Table<OutboundRouteAction>, bool) {
+    let mut table = ts_bart::Table::default();
+    let mut has_default = false;
+    for (id, route) in crate::src_filter::peer_routes(peers, accept_routes, exit_node) {
+        has_default |= route.prefix_len() == 0;
+        table.insert(*route, OutboundRouteAction::Wireguard(id));
+    }
+    (table, has_default)
+}
+
 impl RouteUpdater {
     /// Rebuild and (conditionally) publish the peer route update from cached peer state.
     ///
@@ -204,7 +222,6 @@ impl RouteUpdater {
             return;
         };
 
-        let mut overlay_out = ts_bart::Table::default();
         let mut derp_underlay = HashMap::default();
         let mut peer_ids = Vec::new();
 
@@ -222,11 +239,22 @@ impl RouteUpdater {
         let exit_node_id = exit_node_selector
             .as_ref()
             .and_then(|sel| sel.resolve(state.peers.peers().values()));
+        // Outbound peer-selection. This MUST use the same filtered set as the inbound source
+        // filter in `src_filter.rs` (both come from `src_filter::peer_routes` with the same
+        // `env.accept_routes()` and the exit node resolved from `env.exit_node`), so a peer can
+        // only source traffic from the exact subnets we route to it. Both read the live
+        // `accept_routes` cell, so a runtime `set_accept_routes` toggle re-filters both on the next
+        // recompute (driven by the `RepublishState` kick), keeping them coupled.
+        let (overlay_out, routes_default) = overlay_routes(
+            &state.peers,
+            self.env.accept_routes(),
+            exit_node_id.as_ref(),
+        );
         // Whether the configured exit node (if any) was matched to a peer that actually advertises
         // a default route. Stays false on a typo'd/stale selector or a peer that dropped its `/0`,
         // which is fail-closed (internet-bound traffic is dropped) but otherwise silent — we warn
         // below so the black-hole is diagnosable in the field.
-        let mut exit_node_satisfied = exit_node_selector.is_none();
+        let exit_node_satisfied = exit_node_selector.is_none() || routes_default;
 
         for (id, peer) in state.peers.peers() {
             peer_ids.push(*id);
@@ -237,20 +265,6 @@ impl RouteUpdater {
                 region = ?peer.derp_region,
                 peer_id = ?id,
             );
-
-            // Outbound peer-selection. This MUST use the same filtered set as the inbound source
-            // filter in `src_filter.rs` (both call `Node::routes_to_install` with the same
-            // `env.accept_routes()` and the exit node resolved from `env.exit_node`), so a peer can
-            // only source traffic from the exact subnets we route to it. Don't change the filter
-            // here without changing it there. Both read the live `accept_routes` cell, so a runtime
-            // `set_accept_routes` toggle re-filters both on the next recompute (driven by the
-            // `RepublishState` kick), keeping them coupled.
-            for route in peer.routes_to_install(self.env.accept_routes(), exit_node_id.as_ref()) {
-                if route.prefix_len() == 0 {
-                    exit_node_satisfied = true;
-                }
-                overlay_out.insert(*route, OutboundRouteAction::Wireguard(*id));
-            }
 
             // The relay region for this peer. Prefer the netmap's home region; when control carried
             // none (common on a self-hosted control plane that doesn't echo `preferred_derp`, or in
@@ -600,6 +614,57 @@ mod tests {
         // Exit-node default route -> forwarder netstack. (DirectDialer structurally refuses the
         // egress, so this is leak-free until an exit-capable dialer is explicitly wired.)
         assert_eq!(routed_transport(&table, "8.8.8.8"), Some(fwd));
+    }
+
+    /// Two live rows share a node key and a subnet route. Only the row with the higher node ID
+    /// holds the key in the tunnel, so the shared subnet and the winner's own address route to it,
+    /// and the losing row gets no route. Once the winner leaves, the other row gets its routes
+    /// back.
+    #[test]
+    fn a_row_that_loses_a_shared_key_gets_no_route() {
+        let row = |stable: &str, id: u8| {
+            let mut n = split_router_node();
+            n.id = id.into();
+            n.stable_id = ts_control::StableNodeId(stable.to_string());
+            n.hostname = stable.to_string();
+            let addr: ipnet::IpNet = format!("100.64.0.{id}/32").parse().unwrap();
+            n.addresses = vec![addr];
+            n.tailnet_address.ipv4 = format!("100.64.0.{id}/32").parse().unwrap();
+            n.tailnet_address.ipv6 = format!("fd7a::{id}/128").parse().unwrap();
+            n.accepted_routes = vec![addr, "192.168.1.0/24".parse().unwrap()];
+            n.node_key = [7u8; 32].into();
+            n
+        };
+        let routed = |table: &ts_bart::Table<OutboundRouteAction>, ip: &str| match table
+            .lookup(ip.parse().unwrap())
+        {
+            Some(OutboundRouteAction::Wireguard(id)) => Some(*id),
+            _ => None,
+        };
+
+        // Fresh dbs iterate in their own order, so an order-dependent result shows up.
+        for loser_first in [true, false] {
+            for _ in 0..16 {
+                let mut db = crate::peer_tracker::PeerDb::default();
+                let (loser, winner) = if loser_first {
+                    let loser = db.upsert(&row("loser", 1));
+                    (loser, db.upsert(&row("winner", 2)))
+                } else {
+                    let winner = db.upsert(&row("winner", 2));
+                    (db.upsert(&row("loser", 1)), winner)
+                };
+
+                let (table, _) = overlay_routes(&db, true, None);
+                assert_eq!(routed(&table, "192.168.1.5"), Some(winner));
+                assert_eq!(routed(&table, "100.64.0.2"), Some(winner));
+                assert_eq!(routed(&table, "100.64.0.1"), None);
+
+                db.remove(&ts_control::StableNodeId("winner".into()));
+                let (table, _) = overlay_routes(&db, true, None);
+                assert_eq!(routed(&table, "192.168.1.5"), Some(loser));
+                assert_eq!(routed(&table, "100.64.0.1"), Some(loser));
+            }
+        }
     }
 
     #[test]
