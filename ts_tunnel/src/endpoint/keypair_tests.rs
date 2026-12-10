@@ -187,8 +187,8 @@ fn a_retry_keeps_the_responder_keypair_receivable() {
     assert_eq!(local(&received), [pad16(b"confirming data")]);
     assert_eq!(received.sessions_established, [ID]);
     assert_eq!(
-        a.peers[&ID].handshake_attempts, 0,
-        "the handshake completed"
+        a.peers[&ID].handshake_attempts, 1,
+        "the retry in flight keeps its count"
     );
     let flushed = only(peer_out(received));
     assert!(is_transport(&flushed));
@@ -203,6 +203,31 @@ fn a_retry_keeps_the_responder_keypair_receivable() {
     let response = peer_out(b.recv(vec![retry]));
     assert_eq!(a.recv(response).sessions_established, [ID]);
     assert!(!a.peers[&ID].handshake.is_active());
+    seam::check(&a);
+}
+
+/// Row 4 (D3). An initiation that promotion keeps in flight keeps its give-up count with its
+/// retransmit, so the attempt still gives up after `MAX_TIMER_HANDSHAKES` retries in all
+/// (`expiredRetransmitHandshake`, `device/timers.go:87-116`). Go's `timersHandshakeComplete`
+/// resets the count because it also deletes the retransmit (`device/timers.go:205-212`).
+#[test]
+fn a_kept_retry_at_the_limit_still_gives_up() {
+    let (mut a, mut b) = pair();
+    assert!(is_initiation(&only(send(&mut a, b"staged on a")))); // lost
+    let init = send(&mut b, b"confirming data");
+    let confirm = peer_out(b.recv(peer_out(a.recv(init))));
+    assert!(is_initiation(&only(fire(&mut a, 6))), "retried");
+    a.peers.get_mut(&ID).unwrap().handshake_attempts = MAX_TIMER_HANDSHAKES;
+
+    assert_eq!(a.recv(confirm).sessions_established, [ID]);
+    assert!(a.peers[&ID].handshake.is_active(), "the retry is kept");
+    assert_eq!(a.peers[&ID].handshake_attempts, MAX_TIMER_HANDSHAKES);
+
+    assert!(fire(&mut a, 6).is_empty(), "gave up");
+    assert!(!a.peers[&ID].handshake.is_active());
+    assert!(!a.peers[&ID].timers.is_pending(TimerKind::Retransmit));
+    assert_eq!(a.session_id_count(), 1, "the promoted keypair");
+    assert!(is_transport(&only(send(&mut a, b"after give-up"))));
     seam::check(&a);
 }
 
@@ -366,6 +391,167 @@ fn a_response_does_not_retire_the_old_current_before_its_batch_is_read() {
         assert_eq!(received.sessions_established, [ID]);
         assert_eq!(a.session_id_count(), 2, "new current and the old next");
         seam::check(&a);
+    }
+}
+
+/// Row 2 with no `next`, in one receive batch. Completing our initiation moves `current` to
+/// `previous` and retires the old `previous` (`device/noise-protocol.go:929-938`). A packet on the
+/// old `previous` that arrives with the response is still delivered: wireguard-go looks up a
+/// transport packet's keypair as it reads the batch (`device/receive.go:136-179`). The batch is
+/// grouped by receiver id in a hash map, so the scenario runs several times to cover both orders
+/// of the groups.
+#[test]
+fn a_response_does_not_retire_previous_before_its_batch_is_read() {
+    for _ in 0..16 {
+        let (mut a, mut b) = established(b"warm-up");
+        let on_old_previous = only(send(&mut b, b"on the old previous"));
+
+        // A rekeys and B confirms: the warm-up keypair is now `previous` on A.
+        seam::backdate_current(&mut a, Duration::from_secs(130));
+        let init = initiations(&send(&mut a, b"first rekey"));
+        let response = peer_out(b.recv(init));
+        let confirmation = peer_out(a.recv(response));
+        assert_eq!(b.recv(confirmation).sessions_established, [ID]);
+        assert_eq!(a.session_id_count(), 2, "current and previous");
+
+        // A rekeys again. Its response retires the warm-up keypair. B takes the initiation a
+        // little later, clear of its per-peer initiation rate.
+        seam::backdate_current(&mut a, Duration::from_secs(130));
+        let init = initiations(&send(&mut a, b"second rekey"));
+        let later = Instant::now() + 2 * HANDSHAKE_INITIATION_RATE;
+        let response = only(peer_out(b.recv_from_at(None, init, later)));
+
+        let received = a.recv(vec![response, on_old_previous]);
+        assert_eq!(local(&received), [pad16(b"on the old previous")]);
+        assert_eq!(received.sessions_established, [ID]);
+        assert_eq!(a.session_id_count(), 2, "new current and previous");
+        seam::check(&a);
+    }
+}
+
+/// The packets of a simultaneous rekey, seen from A. A holds `current` (from the handshake whose
+/// response is `stale_response`), an initiation in flight that it sent before it answered B's (D2),
+/// and B's keypair waiting in `next`.
+struct CrossedRekey {
+    /// A second copy of the response that established A's `current`: same receiver id.
+    stale_response: PacketMut,
+    /// Transport on A's `current`.
+    on_current: PacketMut,
+    /// B's response to A's initiation in flight.
+    response: PacketMut,
+    /// Transport on A's `next`, which would confirm it.
+    confirmation: PacketMut,
+    /// Transport on the keypair `response` establishes.
+    on_new: PacketMut,
+}
+
+fn crossed_rekey() -> (Endpoint, CrossedRekey) {
+    let (mut a, mut b) = pair();
+    let init = send(&mut a, b"warm-up");
+    let earlier = Instant::now() - 2 * HANDSHAKE_INITIATION_RATE;
+    let first = peer_out(b.recv_from_at(None, init, earlier));
+    let stale_response = only(first.clone());
+    assert_eq!(local(&b.recv(peer_out(a.recv(first)))), [pad16(b"warm-up")]);
+    let on_current = only(send(&mut b, b"on current"));
+    assert_eq!(receiver(&on_current), receiver(&stale_response));
+
+    seam::backdate_current(&mut a, Duration::from_secs(130));
+    let init_a = initiations(&send(&mut a, b"a rekeys"));
+    seam::backdate_current(&mut b, Duration::from_secs(130));
+    let init_b = initiations(&send(&mut b, b"b rekeys"));
+    let response_to_b = peer_out(a.recv(init_b));
+    assert_eq!(a.session_id_count(), 3, "current, next and the initiation");
+    let response = only(peer_out(b.recv(init_a)));
+    let on_new = seam::seal_on_next(&mut b, b"on new");
+    assert_eq!(b.recv(response_to_b).sessions_established, [ID]);
+    let confirmation = only(send(&mut b, b"confirmation"));
+    seam::check(&a);
+    let packets = CrossedRekey {
+        stale_response,
+        on_current,
+        response,
+        confirmation,
+        on_new,
+    };
+    (a, packets)
+}
+
+/// Rows 2 and 4 (D2), in one receive batch. wireguard-go binds each transport packet to its
+/// keypair as it reads the batch and completes handshakes later, in its handshake routine
+/// (`device/receive.go:121-215`). So in one batch:
+///
+/// - transport on `current` is delivered before the response that retires it, even when a stale
+///   copy of an older response shares its receiver id;
+/// - the response to our initiation completes before the confirmation on `next` can promote
+///   `next` and drop that initiation, as when they arrive in separate batches; the confirmation
+///   is then delivered on `previous`;
+/// - transport on the keypair a response establishes is delivered after that response.
+///
+/// The batch is grouped by receiver id in a hash map, so each case runs several times to cover
+/// the orders of the groups.
+#[test]
+fn a_batch_reads_transport_before_its_handshakes_change_the_slots() {
+    type Pick = fn(CrossedRekey) -> Vec<PacketMut>;
+    let cases: [(&str, Pick, &[&[u8]]); 5] = [
+        (
+            "transport on current, then the response that retires it",
+            |p| vec![p.response, p.on_current],
+            &[b"on current"],
+        ),
+        (
+            "a stale response shares current's receiver id",
+            |p| vec![p.response, p.stale_response, p.on_current],
+            &[b"on current"],
+        ),
+        (
+            "the response completes before the confirmation on next",
+            |p| vec![p.confirmation, p.response],
+            &[b"confirmation"],
+        ),
+        (
+            "transport on the new keypair after its response",
+            |p| vec![p.on_new, p.response],
+            &[b"on new"],
+        ),
+        (
+            "all of them",
+            |p| {
+                vec![
+                    p.confirmation,
+                    p.on_new,
+                    p.stale_response,
+                    p.response,
+                    p.on_current,
+                ]
+            },
+            &[b"confirmation", b"on current", b"on new"],
+        ),
+    ];
+    for (name, pick, delivered) in cases {
+        for _ in 0..16 {
+            let (mut a, packets) = crossed_rekey();
+            let pending = receiver(&packets.response);
+            let received = a.recv(pick(packets));
+            let mut got: Vec<_> = local(&received)
+                .iter()
+                .map(|p| p.as_ref().to_vec())
+                .collect();
+            got.sort();
+            let want: Vec<_> = delivered
+                .iter()
+                .map(|p| pad16(p).as_ref().to_vec())
+                .collect();
+            assert_eq!(got, want, "{name}: delivered");
+            assert_eq!(received.sessions_established, [ID], "{name}: established");
+            assert!(!a.peers[&ID].handshake.is_active(), "{name}: completed");
+            assert_eq!(
+                u32::from(seam::current_recv_id(&a)),
+                pending,
+                "{name}: current is the keypair the response established"
+            );
+            assert_eq!(a.session_id_count(), 2, "{name}: current and previous");
+            seam::check(&a);
+        }
     }
 }
 
@@ -792,6 +978,36 @@ fn an_aged_receive_starts_a_rekey() {
 
     let response = peer_out(b.recv(vec![init]));
     assert_eq!(a.recv(response).sessions_established, [ID]);
+    seam::check(&a);
+}
+
+/// Row 6b (D1). A receive-side rekey refused because an initiation is in flight does not use up
+/// the keypair's one receive-side rekey. Go's refusal lasts `REKEY_TIMEOUT` after the last
+/// initiation sent (`device/send.go:173-190`); ours lasts until that initiation completes or gives
+/// up. If it gives up while the keypair can still receive, the next authenticated packet starts
+/// the rekey.
+#[test]
+fn a_refused_receive_rekey_is_not_used_up() {
+    let (mut a, mut b) = established(b"warm-up");
+    seam::backdate_current(&mut a, Duration::from_secs(170));
+    assert_eq!(initiations(&send(&mut a, b"outbound")).len(), 1);
+    let received = a.recv(send(&mut b, b"while pending"));
+    assert_eq!(local(&received), [pad16(b"while pending")]);
+    assert!(initiations(&peer_out(received)).is_empty(), "refused");
+    for _ in 0..MAX_TIMER_HANDSHAKES {
+        assert_eq!(initiations(&fire(&mut a, 6)).len(), 1);
+    }
+    assert!(initiations(&fire(&mut a, 6)).is_empty(), "gave up");
+    assert!(!a.peers[&ID].handshake.is_active());
+
+    let received = a.recv(send(&mut b, b"after give-up"));
+    assert_eq!(local(&received), [pad16(b"after give-up")]);
+    assert_eq!(
+        initiations(&peer_out(received)).len(),
+        1,
+        "the rekey starts"
+    );
+    assert!(a.peers[&ID].handshake.is_active());
     seam::check(&a);
 }
 
