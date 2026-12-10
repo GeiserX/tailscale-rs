@@ -230,6 +230,12 @@ impl CookieGenerator {
         })
     }
 
+    /// Test seam: whether a cookie secret has been drawn.
+    #[cfg(test)]
+    pub(crate) fn has_secret(&self) -> bool {
+        self.secret.is_some()
+    }
+
     /// Verify the `mac2` in the final 16 bytes of `msg` against the cookie we would have issued for
     /// `binding` (Go `CheckMAC2`).
     ///
