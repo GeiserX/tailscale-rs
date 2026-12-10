@@ -48,6 +48,27 @@ Record breaking or significant changes here. All dates are UTC.
 * **exit node:** forwarded TCP flows run without Nagle, the underlay UDP sockets ask for Go's 7 MiB buffers, netstack egress goes out in batches of up to 64 packets, and the netstack tracks 32 receive holes for uploads. Kernel receive batching, splice coalescing, targeted replay and Apple connected UDP sockets are opt-in experiments, off unless their variable is `1`.
 * **runtime:** the peer tracker no longer waits for netmap cache writes (#715). It hands each acknowledgement, with the peers it installed, to an ordered worker in the cache writer, which serializes the netmap outside the writer's state lock and writes it; with 20,000 peers that took about 32 ms per update on the tracker. A burst of queued writes serializes the netmap once. The removals on a withdrawn grant and a missed update are still performed before the tracker moves on, as Go performs them, and `Runtime::graceful_shutdown` waits for the queued writes within its timeout: a shutdown that times out can leave the older cache on disk. A write the worker reaches after a newer frame was folded removes the cache instead, until that frame's acknowledgement writes it. **API note:** `NetmapCacheAck` gains `submit_installed_with_peers` (async; it waits only for those removals), `submit_installed_peers_changed` and `flush`; they need a Tokio runtime. `ts_runtime::peer_tracker::FlushNetmapCache` is new.
 
+## [0.61.0](https://github.com/GeiserX/tailscale-rs/compare/v0.60.3...v0.61.0) (2026-12-10)
+
+
+### ⚠ BREAKING CHANGES
+
+* **control:** fold maps as Go does and store the lock chain apart, so cache resets keep it ([#740](https://github.com/GeiserX/tailscale-rs/issues/740)) ([78098da](https://github.com/GeiserX/tailscale-rs/commit/78098da37d90640569a1dc03aa4070ff799b1889)), closes [#723](https://github.com/GeiserX/tailscale-rs/issues/723) [#724](https://github.com/GeiserX/tailscale-rs/issues/724) [#725](https://github.com/GeiserX/tailscale-rs/issues/725) [#727](https://github.com/GeiserX/tailscale-rs/issues/727). Code that uses these APIs must change:
+  * `ts_runtime::ErrorKind` and `tailscale::Error` have a new variant, `ProfileBusy`. An exhaustive match must handle it.
+  * `MapChange::Frame` is renamed to `MapChange::Rebuild`. It carries the whole folded map (`ts_control::FoldedMap`), read through `ts_control::NetmapView`. `PeerUpdate` has a new variant, `Rebuild`.
+  * `ts_control::Node` has a new public field, `extra` (`NodeExtra`, the rest of Go's `tailcfg.Node`). Code that builds a `Node` with a struct literal must set it, for example to `Default::default()`. `ts_control_serde::HostInfo` has a new public field, `raw`, which a struct literal must set too.
+  * `NetmapCacheWriter::bind_owner` is new. It ties the cache I/O to the owner of the profile directory, so a write still queued after a timed-out shutdown never lands in a directory another runtime holds. An unbound writer works as before.
+  * `NetmapCache::store_tka_chain` and `NetmapCache::discard_tka_chain` are removed. Only the runtime writes the Tailnet Lock chain, under its profile lock.
+  * `MapResponse::health`, `DerpMap::regions` and `HomeParams::region_score` are now `Option`s, `None` for Go's `nil`.
+  * The four-argument `connect` no longer fills the per-frame fields of its updates (`session_handle`, `seq`, `ping`, `pop_browser_url`, `dial_plan` and `control_time` are empty). Each update carries the DERP map, DNS configuration and SSH policy, empty when the map has none.
+
+### Bug Fixes
+
+* **deps:** clear RUSTSEC-2026-0662 so the advisory audit passes again ([#763](https://github.com/GeiserX/tailscale-rs/issues/763)) ([b5d4e53](https://github.com/GeiserX/tailscale-rs/commit/b5d4e53521f6857426eb948c880fcab9e3be3bc9))
+* **runtime:** withdraw a node key from its old tunnel peer before another peer claims it ([#748](https://github.com/GeiserX/tailscale-rs/issues/748)) ([3482d5c](https://github.com/GeiserX/tailscale-rs/commit/3482d5c1761db053f608e8d5044f2bb34562670d))
+* **tunnel:** keep a peer's keypairs in wireguard-go's three slots under one owner ([#754](https://github.com/GeiserX/tailscale-rs/issues/754)) ([2788b7d](https://github.com/GeiserX/tailscale-rs/commit/2788b7dc387f81f03d52983d66f2e12912ce4ad9))
+* **tunnel:** stop a cancelled peer timer from firing in the same dispatch batch ([#739](https://github.com/GeiserX/tailscale-rs/issues/739)) ([bbcd4cd](https://github.com/GeiserX/tailscale-rs/commit/bbcd4cd7871d2525f8e2dcfc06ba6e5a74ccf5cd))
+
 ## [0.60.3](https://github.com/GeiserX/tailscale-rs/compare/v0.60.2...v0.60.3) (2026-12-09)
 
 
