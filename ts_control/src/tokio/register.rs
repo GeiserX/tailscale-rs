@@ -492,11 +492,12 @@ mod tests {
         }
     }
 
-    /// Go's register responses, with and without a signature to re-sign, parse and classify as
-    /// every register's response does today: nothing reads the signature yet. The field holds
-    /// Go's base64 text, and nothing for Go's `null`.
+    /// Go's register responses, with and without a signature to re-sign, parse. The field holds
+    /// Go's base64 text, and nothing for Go's `null`. How a response with a signature is classified
+    /// is left out on purpose: Go answers it with a re-sign (`mustRegen`, `direct.go:860-861`),
+    /// which nothing here does yet, so a test would only pin the gap.
     #[test]
-    fn gos_register_responses_classify_as_today() {
+    fn gos_register_responses_parse() {
         let go = GoResign::load();
         for field in ["resign_response", "plain_response"] {
             let body = go.text(field);
@@ -507,7 +508,6 @@ mod tests {
                 wire["NodeKeySignature"].as_str(),
                 "{field}"
             );
-            assert_eq!(classify_register_response(&resp), Ok(()), "{field}");
         }
         let signed: serde_json::Value = serde_json::from_str(go.text("resign_response")).unwrap();
         assert!(signed["NodeKeySignature"].is_string(), "{signed}");
@@ -563,6 +563,9 @@ mod tests {
             let request = serde_json::from_str(request.as_str().unwrap()).unwrap();
             cases.push((old[..old.len() - cut].to_vec(), request));
         }
+        // No signature: the field is left out. Go writes `"NodeKeySignature":null` there (no
+        // `omitempty`, `tailcfg.go:1375`); control decodes an absent field and `null` as the same
+        // nil `[]byte`.
         cases.push((Vec::new(), serde_json::json!({})));
 
         let keys = go.keys("new_node_key_seed_hex");
