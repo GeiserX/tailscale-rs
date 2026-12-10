@@ -50,6 +50,23 @@ Record breaking or significant changes here. All dates are UTC.
 * **exit node:** forwarded TCP flows run without Nagle, the underlay UDP sockets ask for Go's 7 MiB buffers, netstack egress goes out in batches of up to 64 packets, and the netstack tracks 32 receive holes for uploads. Kernel receive batching, splice coalescing, targeted replay and Apple connected UDP sockets are opt-in experiments, off unless their variable is `1`.
 * **runtime:** the peer tracker no longer waits for netmap cache writes (#715). It hands each acknowledgement, with the peers it installed, to an ordered worker in the cache writer, which serializes the netmap outside the writer's state lock and writes it; with 20,000 peers that took about 32 ms per update on the tracker. A burst of queued writes serializes the netmap once. The removals on a withdrawn grant and a missed update are still performed before the tracker moves on, as Go performs them, and `Runtime::graceful_shutdown` waits for the queued writes within its timeout: a shutdown that times out can leave the older cache on disk. A write the worker reaches after a newer frame was folded removes the cache instead, until that frame's acknowledgement writes it. **API note:** `NetmapCacheAck` gains `submit_installed_with_peers` (async; it waits only for those removals), `submit_installed_peers_changed` and `flush`; they need a Tokio runtime. `ts_runtime::peer_tracker::FlushNetmapCache` is new.
 
+## [0.62.0](https://github.com/GeiserX/tailscale-rs/compare/v0.61.0...v0.62.0) (2026-12-10)
+
+
+### ⚠ BREAKING CHANGES
+
+* **control, tka:** decode node key signatures from their wire form, so Tailnet Lock admits the peers control signed ([#760](https://github.com/GeiserX/tailscale-rs/issues/760)) ([9a9e6e2](https://github.com/GeiserX/tailscale-rs/commit/9a9e6e284fa7866abb4e10c39c1a8bd8c5003a60))
+  * `ts_control_serde::MarshaledSignature` is now a `Vec<u8>` of the decoded bytes. It was a borrowed `&[u8]` of the JSON text.
+  * `ts_tka::Authority::node_key_authorized`, `Authority::node_key_authorized_with_details`, `NodeKeySignature::sign_direct`, `NodeKeySignature::sign_rotation` and `ts_tka::resign_nks` take the node key as `&[u8; 32]` (was `&[u8]`). They name it in Go's binary form (`np` and the 32 key bytes) themselves, so a `resign_nks` caller passes the raw 32-byte key.
+  * `NodeKeySignature::pubkey` holds a node key in Go's binary form.
+  * A signature made earlier by `sign_direct` or `sign_rotation` from a raw 32-byte key no longer verifies (`TkaError::NodeKeyMismatch`). Make it again.
+  * New: `ts_control::ExpiryManager::flag_expired_peer_without_restore`. Under an active lock, the expiry pass never restores a key.
+* **runtime:** give a peer a fresh PeerId when its node key or control node ID changes ([#765](https://github.com/GeiserX/tailscale-rs/issues/765)) ([d194f94](https://github.com/GeiserX/tailscale-rs/commit/d194f944b3f91caff1f6f4e7e7d419862c3dcf74))
+  * `ts_runtime::peer_tracker::PeerDb::upsert` identifies a row by control node ID and node key, not by stable ID, and takes the node as control sent it. A new node key under a stored node ID gets a fresh `PeerId` and replaces the row. Two node IDs that share a stable ID are two rows.
+  * `PeerByStableId` answers the row with the higher control node ID when two rows share a stable ID.
+  * `ts_control::ExpiryManager` keys its expiry memo by node ID and stable ID, not by stable ID alone.
+  * New: the `ts_runtime::peer_tracker::PeerByControlId` message.
+
 ## [0.61.0](https://github.com/GeiserX/tailscale-rs/compare/v0.60.3...v0.61.0) (2026-12-10)
 
 
