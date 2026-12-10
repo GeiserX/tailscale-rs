@@ -694,11 +694,27 @@ impl NetmapCacheWriter {
         st.discard()
     }
 
+    /// Perform `op` on a task of its own and wait for it. A caller dropped meanwhile (the peer
+    /// tracker, killed when a graceful shutdown times out) does not cut the operation short: the
+    /// task goes on and holds the bound owner until the I/O is done, so a file operation already
+    /// handed to the blocking pool cannot outlast that hold and land in a directory a new owner
+    /// holds.
     async fn perform(&self, op: Option<Op>) {
         let Some(op) = op else {
             return;
         };
-        self.perform_locked(self.io.lock().await, op).await;
+        let writer = Self {
+            worker: Arc::default(),
+            ..self.clone()
+        };
+        let task = tokio::spawn(async move {
+            let io = writer.io.lock().await;
+            writer.perform_locked(io, op).await;
+        });
+        match task.await {
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            _ => {}
+        }
     }
 
     /// [`perform`](Self::perform), with the cache I/O already held. Nothing is performed once the
@@ -2900,6 +2916,47 @@ mod tests {
             cache.path().exists() && !has_dns().await,
             "a write queued before the owner let the directory go was made"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// CodeRabbit on #740: a removal performed before the submission returns runs on its own
+    /// task. A caller dropped meanwhile (the peer tracker, killed when a shutdown times out) does
+    /// not cut it short, so the operation, not its caller, holds the bound owner until its file
+    /// I/O is done. Before, the removal went with its caller, and one already handed to the
+    /// blocking pool could outlast the owner's hold.
+    #[tokio::test]
+    async fn a_dropped_caller_does_not_cut_a_removal_short() {
+        let dir = scratch_dir("dropped-caller");
+        let cache = NetmapCache::new(&dir);
+        let writer = NetmapCacheWriter::new(cache.clone());
+        let owner: Arc<dyn core::any::Any + Send + Sync> = Arc::new(());
+        writer.bind_owner(Arc::downgrade(&owner));
+        install(&writer, &cache_test_netmap(GRANT, None)).await;
+        assert!(cache.path().exists());
+
+        let held = writer.hold_io().await;
+        let ack = writer
+            .fold(cache_test_netmap("{}", None).as_bytes(), epoch())
+            .expect("an acknowledgement");
+        let submission = ack.submit_installed_with_peers(BTreeSet::new());
+        assert!(
+            tokio::time::timeout(core::time::Duration::from_millis(20), submission)
+                .await
+                .is_err(),
+            "the removal waits for the held I/O"
+        );
+        drop(held);
+        for _ in 0..1000 {
+            if !cache.path().exists() {
+                break;
+            }
+            tokio::time::sleep(core::time::Duration::from_millis(5)).await;
+        }
+        assert!(
+            !cache.path().exists(),
+            "the removal went with its dropped caller"
+        );
+        drop(owner);
         std::fs::remove_dir_all(&dir).ok();
     }
 
