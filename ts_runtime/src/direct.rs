@@ -1926,6 +1926,7 @@ mod tests {
             ssh_host_keys: vec![],
             service_vips: Default::default(),
             unsigned_peer_api_only: false,
+            extra: Default::default(),
         }
     }
 
@@ -2875,7 +2876,7 @@ mod tests {
         )
         .expect("write cached netmap");
 
-        let cached = crate::control_runner::load_cached_netmap(&ts_control::NetmapCache::new(&dir))
+        let cached = crate::control_runner::replay_from_disk(&ts_control::NetmapCache::new(&dir))
             .await
             .expect("a cached netmap");
         let force = AtomicBool::new(false);

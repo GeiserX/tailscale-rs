@@ -295,7 +295,7 @@ mod tests {
         let started = Instant::now();
         let mut received = 0;
         let poll = async {
-            let mut stream = core::pin::pin!(map_stream(reader, None));
+            let mut stream = core::pin::pin!(map_stream(reader));
             for _ in 0..4 {
                 tokio::time::sleep(core::time::Duration::from_secs(60)).await;
                 writer.write_all(&bytes).await.unwrap();
@@ -356,8 +356,7 @@ mod tests {
         let watchdog = MapPollWatchdog::new(watch::channel(false).0);
         let (reader, mut writer) = tokio::io::duplex(64);
         let poll = async {
-            let mut stream =
-                core::pin::pin!(map_stream_with_watchdog(reader, None, watchdog.clone()));
+            let mut stream = core::pin::pin!(map_stream_with_watchdog(reader, watchdog.clone()));
             let write_prefix = async {
                 tokio::time::sleep(core::time::Duration::from_secs(119)).await;
                 writer.write_all(&[64, 0]).await.unwrap();
@@ -392,7 +391,7 @@ mod tests {
             writer.write_all(&bytes).await.unwrap();
             let poll = async {
                 let mut stream =
-                    core::pin::pin!(map_stream_with_watchdog(reader, None, watchdog.clone()));
+                    core::pin::pin!(map_stream_with_watchdog(reader, watchdog.clone()));
                 let _response = stream.next().await;
                 Ok(())
             };
@@ -469,8 +468,7 @@ mod tests {
         let watchdog = MapPollWatchdog::new(watch::channel(false).0);
         let mut bytes = frame(br#"{"KeepAlive":true}"#);
         bytes.extend_from_slice(&frame(br#"{"Seq":1}"#));
-        let mut stream =
-            core::pin::pin!(map_stream_with_watchdog(&bytes[..], None, watchdog.clone()));
+        let mut stream = core::pin::pin!(map_stream_with_watchdog(&bytes[..], watchdog.clone()));
         for expected in 1..=2 {
             let _response = stream.next().await.unwrap();
             // Count is already available even before the consumer processes the response.

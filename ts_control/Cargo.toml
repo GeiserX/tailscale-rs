@@ -26,6 +26,7 @@ ts_keys.workspace = true
 ts_nodecapability = { workspace = true, features = ["serde"] }
 ts_packet.workspace = true
 ts_packetfilter.workspace = true
+ts_packetfilter_serde.workspace = true
 ts_packetfilter_state.workspace = true
 ts_tls_util.workspace = true
 ts_derp.workspace = true

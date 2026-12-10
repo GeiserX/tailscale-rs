@@ -369,6 +369,7 @@ fn fixtures() -> Vec<Fixture> {
             let decoded_peers = match update.peer_update {
                 Some(PeerUpdate::Full(nodes)) => nodes.len(),
                 Some(PeerUpdate::Delta { upsert, .. }) => upsert.len(),
+                Some(PeerUpdate::Rebuild { all, .. }) => all.len(),
                 None => 0,
             };
             assert_eq!(decoded_peers, peers, "{name}: decoded peer count");

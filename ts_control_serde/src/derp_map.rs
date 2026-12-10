@@ -114,7 +114,7 @@ pub struct DerpServer<'a> {
 }
 
 /// The port on the DERP server listening for STUN binding requests, or if STUN is disabled on this
-/// DERP server. Defaults to [`StunPort::Port(3478)`].
+/// DERP server. Defaults to [`StunPort::Port`]`(3478)`.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum StunPort {
     /// STUN is disabled on the DERP server. Do not attempt to STUN with it.
@@ -227,9 +227,6 @@ where
 
 /// Contains parameters from the control server related to selecting a DERP home region (sometimes
 /// referred to as the "preferred DERP").
-#[serde_with::apply(
-    BTreeMap => #[serde(default, deserialize_with = "crate::util::null_to_default")],
-)]
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct HomeParams {
@@ -240,7 +237,11 @@ pub struct HomeParams {
     /// If a region is not present in this map, it is treated as having a score of `1.0`. Scores
     /// should not be 0 or negative; such scores must be ignored. A completely empty map indicates
     /// all scores should be reset to `1.0`.
-    pub region_score: BTreeMap<RegionId, f64>,
+    ///
+    /// `None` when `RegionScore` is `null` or absent: Go's `nil`, which keeps the previous scores
+    /// (`map.go:433-441`), unlike an empty map.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region_score: Option<BTreeMap<RegionId, f64>>,
 }
 
 /// A geographic region running DERP relay node(s).
@@ -343,9 +344,12 @@ pub struct DerpMap<'a> {
     /// A region whose value is `null` is dropped, as Go does (`control/controlclient/map.go:392-399`:
     /// "Guard against the control server accidentally sending a nil region definition, which at
     /// least Headscale was observed to send").
+    ///
+    /// `None` when `Regions` is `null` or absent: Go's `nil`, which keeps the previous regions
+    /// (`map.go:427-431`).
     #[serde_with(skip_apply)]
     #[serde(default, borrow, deserialize_with = "crate::util::null_values_dropped")]
-    pub regions: BTreeMap<RegionId, Region<'a>>,
+    pub regions: Option<BTreeMap<RegionId, Region<'a>>>,
     /// If `true`, indicates this Tailscale node should not use Tailscale's DERP servers, and only
     /// use those specified in [`DerpMap::regions`].
     ///
@@ -393,8 +397,14 @@ mod test {
             r#"{ "HomeParams": { "RegionScore": null }, "Regions": null }"#,
         )
         .expect("DerpMap with null Regions/RegionScore must decode");
-        assert!(dm.regions.is_empty());
-        assert!(dm.home_params.unwrap().region_score.is_empty());
+        assert!(dm.regions.is_none());
+        assert!(dm.home_params.unwrap().region_score.is_none());
+        let empty: DerpMap = serde_json::from_str(r#"{ "HomeParams": { "RegionScore": {} } }"#)
+            .expect("an empty score map decodes");
+        assert_eq!(
+            empty.home_params.unwrap().region_score.map(|s| s.len()),
+            Some(0)
+        );
 
         let region = serde_json::from_str::<Region>(
             r#"{ "RegionID": 1, "RegionCode": "sf", "RegionName": "San Francisco", "Nodes": null }"#,
@@ -413,14 +423,15 @@ mod test {
                 "RegionName": "Two", "Nodes": []}}}"#,
         )
         .expect("a null region must not fail the map");
-        assert_eq!(map.regions.len(), 1);
-        assert!(map.regions.values().all(|r| r.code == "two"));
+        let regions = map.regions.expect("present");
+        assert_eq!(regions.len(), 1);
+        assert!(regions.values().all(|r| r.code == "two"));
 
         let all_null: DerpMap = serde_json::from_str(r#"{"Regions": {"1": null}}"#).unwrap();
-        assert!(all_null.regions.is_empty());
+        assert_eq!(all_null.regions.map(|r| r.len()), Some(0));
         let null: DerpMap = serde_json::from_str(r#"{"Regions": null}"#).unwrap();
-        assert!(null.regions.is_empty());
+        assert!(null.regions.is_none());
         let absent: DerpMap = serde_json::from_str("{}").unwrap();
-        assert!(absent.regions.is_empty());
+        assert!(absent.regions.is_none());
     }
 }

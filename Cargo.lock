@@ -1958,6 +1958,7 @@ dependencies = [
  "geiserx_ts_nodecapability",
  "geiserx_ts_packet",
  "geiserx_ts_packetfilter",
+ "geiserx_ts_packetfilter_serde",
  "geiserx_ts_packetfilter_state",
  "geiserx_ts_tls_util",
  "gethostname",

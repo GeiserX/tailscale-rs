@@ -14,6 +14,7 @@ use tokio::{
     task::JoinSet,
 };
 use tokio_stream::wrappers::WatchStream;
+use ts_control_serde::MapResponse;
 use ts_http_util::{BytesBody, Http2};
 use url::Url;
 
@@ -21,7 +22,10 @@ use crate::{
     ControlDialer, DialPlan, Error, RateLimitError,
     map_request_builder::MapRequestBuilder,
     tokio::{
-        map_stream::{MapStreamError, StateUpdate, map_stream_with_watchdog, send_map_request},
+        fold::MapSessionFold,
+        map_stream::{
+            MapStreamError, StateUpdate, for_trace, map_stream_with_watchdog, send_map_request,
+        },
         map_watchdog::{MapPollWatchdog, PollPhase},
         netmap_cache::NetmapCache,
         netmap_cache_writer::NetmapCacheWriter,
@@ -29,9 +33,8 @@ use crate::{
         register::RegistrationError,
         status::{
             AuthFailure, AuthKind, AuthOutcome, CONSENT_URL_QUEUE, ControlTimeSample, Epoch,
-            FoldCursor, LoginGen, MapChange, MapUpdate, OUTBOX_BOUND, Outbox, Persist,
-            STATUS_CHANNEL, SessionId, SessionOpen, Sideband, Status, StatusError, StatusReceiver,
-            StatusSource,
+            FoldCursor, LoginGen, MapChange, MapUpdate, Outbox, Persist, STATUS_CHANNEL, SessionId,
+            SessionOpen, Sideband, Status, StatusError, StatusReceiver, StatusSource,
         },
     },
 };
@@ -316,12 +319,20 @@ impl AsyncControlClient {
     /// Connects to the control plane, registers this Tailscale node, and starts handling the
     /// message stream from control.
     ///
-    /// The second element of the return value is every map response of the client's
-    /// [`Status`] stream, in order: a slow reader makes the client wait, it does not lose a
-    /// response. Keep-alives are not in it. Control time and consent URLs, keep-alives' included,
-    /// are on the [`Sideband`] that [`start_registered`](Self::start_registered) returns, which
-    /// this method discards. Dropping the stream does not stop the client: it
-    /// keeps polling, and discards what it would have sent, until it is dropped.
+    /// The second element of the return value is every map status of the client's [`Status`]
+    /// stream, in order, each the whole folded netmap as one full `StateUpdate`. A slow reader
+    /// makes the client wait; while it is behind, a map held next to an undelivered one that Go's
+    /// `canSkipStatus` lets it skip replaces it (adjacent held maps only; a map already delivered
+    /// is never recalled). Keep-alives are not in it. Dropping the stream does not stop the
+    /// client: it keeps polling, and discards what it would have sent, until it is dropped.
+    ///
+    /// **Changed with the folded map:** each `StateUpdate` describes the netmap, not the frame it
+    /// came in, so its per-frame fields are empty: `session_handle` is `None`, `seq` is `0`, and
+    /// `ping`, `pop_browser_url`, `dial_plan` and `control_time` are `None`. The client acts on
+    /// those itself (it resumes sessions, answers pings and applies dial plans), and reports
+    /// control time and consent URLs on the [`Sideband`] of
+    /// [`start_registered`](Self::start_registered), which this method discards. Read the netmap
+    /// through [`NetmapView`](crate::NetmapView) over the [`Status`] stream there.
     ///
     /// `auth_url_tx` gets the URL a registration on a reconnect returns when the node must be
     /// authorized again, and is cleared by the next status that reports the node logged in with
@@ -431,7 +442,15 @@ pub struct ControlHandle {
     cmd: mpsc::Sender<ControlCommand>,
     carried: watch::Sender<CarriedNodeState>,
     connected: watch::Receiver<bool>,
-    pauses: Arc<core::sync::atomic::AtomicU64>,
+    pauses: Arc<PauseState>,
+}
+
+/// The producer pause (design §2a.3), shared between the run loop and its handles: how often it
+/// paused, and whether it is paused now, for the embedder's health surface.
+#[derive(Debug, Default)]
+struct PauseState {
+    count: core::sync::atomic::AtomicU64,
+    paused: core::sync::atomic::AtomicBool,
 }
 
 /// How many commands the run loop's queue holds, and how many it reads per iteration.
@@ -529,7 +548,17 @@ impl ControlHandle {
     /// How many times the client has paused its map poll because the status consumer fell
     /// behind by the client's whole bound. Each pause is also logged.
     pub fn status_pauses(&self) -> u64 {
-        self.pauses.load(core::sync::atomic::Ordering::Relaxed)
+        self.pauses
+            .count
+            .load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether the client's map poll is paused right now because the status consumer is a whole
+    /// bound behind (design §2a.3): what an embedder reports as a health warning while it lasts.
+    pub fn status_consumer_behind(&self) -> bool {
+        self.pauses
+            .paused
+            .load(core::sync::atomic::Ordering::Relaxed)
     }
 
     /// Set this node's home DERP region and the per-region latencies (Go `NetInfo.PreferredDERP`,
@@ -605,18 +634,31 @@ pub(super) fn is_valid_session_handle(handle: &str) -> bool {
         && handle.bytes().all(|b| b.is_ascii_graphic())
 }
 
-/// Advance the resume cursor from a freshly received [`StateUpdate`]. The handle is assigned once
-/// (first response of a session); `seq` advances on substantive responses and is 0 on keep-alives.
+/// Advance the resume cursor from a freshly received response. The handle is assigned once,
+/// by the first response of a poll (`opening`), the only one control puts it on
+/// (`tailcfg.MapResponse.MapSessionHandle`); `seq` advances on substantive responses and is 0 on
+/// keep-alives.
 ///
 /// If control issues a *new* handle (a fresh session), `seq` is reset to 0 so we never carry a
 /// stale cursor from the prior session into the new one. A control-supplied handle that is empty,
 /// over [`MAX_SESSION_HANDLE_LEN`], or contains non-`ascii_graphic` bytes is rejected (the cursor
 /// is left unchanged) to bound memory and prevent log injection.
-fn advance_session(session: &mut MapSession, update: &StateUpdate) {
-    if let Some(handle) = &update.session_handle {
+///
+/// A different handle on a later response of the poll names no session this client folded from
+/// its start, so it is not adopted: the cursor is dropped instead, and the next poll resumes
+/// nothing and starts the map afresh, as Go always does (review 89 R1-H4). Adopting it would let
+/// the next poll resume that handle onto the map folded under the first one.
+fn advance_session(session: &mut MapSession, update: &MapResponse<'_>, opening: bool) {
+    if let Some(handle) = Some(update.map_session_handle).filter(|h| !h.is_empty()) {
         let valid = is_valid_session_handle(handle);
-        if valid && *handle != session.handle {
-            session.handle = handle.clone();
+        if valid && !opening && handle != session.handle {
+            tracing::warn!(
+                "control named another map session mid-poll; the next poll starts afresh"
+            );
+            *session = MapSession::default();
+            return;
+        } else if valid && handle != session.handle {
+            session.handle = handle.to_owned();
             session.seq = 0;
             session.baseline = false;
         } else if !valid {
@@ -631,7 +673,7 @@ fn advance_session(session: &mut MapSession, update: &StateUpdate) {
     }
 }
 
-/// Whether a received [`StateUpdate`] is a **substantive** netmap response (not a bare keep-alive)
+/// Whether a received response is a **substantive** netmap response (not a bare keep-alive)
 /// and so should reset the reconnect backoff. The discriminator is the `KeepAlive` flag, NOT `seq`:
 /// `seq` is a map-session resume cursor that is only assigned within a named session and is left `0`
 /// on *every* response by a control plane that doesn't implement resumption (e.g. Headscale), so a
@@ -643,8 +685,8 @@ fn advance_session(session: &mut MapSession, update: &StateUpdate) {
 /// classified solely by the `KeepAlive` bool, never by `seq`. So a keep-alive-only-then-close
 /// control server escalates the backoff in both Go and this fork rather than pinning it at the
 /// bottom.
-fn frame_resets_backoff(update: &StateUpdate) -> bool {
-    !update.keep_alive
+fn frame_resets_backoff(update: &MapResponse<'_>) -> bool {
+    !update.keep_alive.unwrap_or(false)
 }
 
 /// Reconnect backoff for the map-poll loop, mirroring Go's `util/backoff` (the schedule
@@ -835,9 +877,11 @@ fn map_frames(
                 auth_url_tx.send_if_modified(|current| current.take().is_some());
             }
             if let Some(map) = st.map {
-                let MapChange::Frame(frame) = map.change;
-                // A dropped stream discards the response; the client keeps running.
-                let _ignore = tx.send(frame).await;
+                let MapChange::Rebuild { map: folded, .. } = map.change;
+                let mut update = folded.state_update();
+                update.netmap_cache = map.cache_ack;
+                // A dropped stream discards the update; the client keeps running.
+                let _ignore = tx.send(Arc::new(update)).await;
             }
         }
     });
@@ -921,7 +965,8 @@ impl AuthMachine {
 enum AttemptEvent {
     Registered(Result<(), RegistrationError>),
     Streaming(Http2<BytesBody>),
-    Frame(Box<StateUpdate>),
+    /// One decompressed frame, the `MapResponse` JSON.
+    Frame(Vec<u8>),
     Ended(Result<(), Error>),
 }
 
@@ -936,6 +981,9 @@ struct Attempt {
     requested: String,
     /// How the session opened, decided by the attempt's first frame.
     open: Option<SessionOpen>,
+    /// The session opened `Fresh` and nothing is folded yet: the next response must carry the
+    /// self node.
+    needs_full: bool,
     /// Whether the first map status of the attempt has been produced.
     opened_map: bool,
     received_frame: bool,
@@ -1097,7 +1145,9 @@ pub(super) struct ClientLoop {
     carried: watch::Receiver<CarriedNodeState>,
     status_tx: mpsc::Sender<Status>,
     outbox: Outbox,
-    pauses: Arc<core::sync::atomic::AtomicU64>,
+    /// Go `mapSession`: the folded map of the current session.
+    fold: MapSessionFold,
+    pauses: Arc<PauseState>,
     paused_at: Option<tokio::time::Instant>,
     control_time: watch::Sender<Option<ControlTimeSample>>,
     consent_urls: mpsc::Sender<(Epoch, Url)>,
@@ -1112,6 +1162,17 @@ enum Wake {
     Work(Work),
     Command(Option<ControlCommand>),
     Room,
+}
+
+impl Drop for ClientLoop {
+    /// The producer is gone, however the loop ended (its receiver closed, its handles dropped, its
+    /// task cancelled): a retained handle must not report a pause that no longer exists (review 88
+    /// R2-M2).
+    fn drop(&mut self) {
+        self.pauses
+            .paused
+            .store(false, core::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 impl ClientLoop {
@@ -1159,6 +1220,7 @@ impl ClientLoop {
             carried,
             status_tx,
             outbox: Outbox::default(),
+            fold: MapSessionFold::default(),
             pauses: Arc::default(),
             paused_at: None,
             control_time,
@@ -1267,15 +1329,21 @@ impl ClientLoop {
             return;
         }
         self.m.paused = at_bound;
+        self.pauses
+            .paused
+            .store(at_bound, core::sync::atomic::Ordering::Relaxed);
         let now = tokio::time::Instant::now();
         if at_bound {
             let pauses = self
                 .pauses
+                .count
                 .fetch_add(1, core::sync::atomic::Ordering::Relaxed)
                 + 1;
             self.paused_at = Some(now);
+            let (held, maps) = self.outbox.occupancy();
             tracing::warn!(
-                held = OUTBOX_BOUND,
+                held,
+                maps,
                 pauses,
                 "control status consumer is behind; pausing the map poll until it catches up"
             );
@@ -1331,6 +1399,7 @@ impl ClientLoop {
                 self.auth.logged_in = false;
                 self.m.map.wait = None;
                 self.m.map.session = MapSession::default();
+                self.fold.reset();
                 self.m.lite = LiteMachine::default();
                 self.last_consent_url = None;
                 self.outbox.push(self.status());
@@ -1402,9 +1471,10 @@ impl ClientLoop {
         {
             return;
         }
-        // The netmap cache refused a frame of the session: resuming it would bring frames that
-        // build on that one, and the cache would refuse the whole poll. Open a new session, as Go
-        // does for every poll (`direct.go:1236`).
+        // The netmap cache refused a frame of the session, or its netmap differed from the fold
+        // after one: resuming it would bring frames that build on that one, and the cache would
+        // refuse the whole poll or never write again. Open a new session, as Go does for every
+        // poll (`direct.go:1236`).
         if map.session.baseline
             && self
                 .shared
@@ -1413,7 +1483,7 @@ impl ClientLoop {
                 .is_some_and(NetmapCacheWriter::needs_fresh_session)
         {
             tracing::info!(
-                "the netmap cache refused a map frame; the next poll opens a new session"
+                "the netmap cache fell behind the map session; the next poll opens a new session"
             );
             map.session = MapSession::default();
         }
@@ -1447,6 +1517,7 @@ impl ClientLoop {
             deadline,
             requested,
             open: None,
+            needs_full: false,
             opened_map: false,
             received_frame: false,
             register_failed: false,
@@ -1544,78 +1615,109 @@ impl ClientLoop {
                 // sends the same non-streaming update once the map poll is up).
                 self.m.lite.pending = true;
             }
-            AttemptEvent::Frame(update) => self.on_frame(*update),
-            AttemptEvent::Ended(outcome) => {
-                // A frame that could not be decoded ends the poll (`map_stream`). Go then opens a
-                // new map session (`direct.go:1293-1297`): the session the frame belonged to cannot
-                // be resumed, since the frame was never installed. So the next poll offers no
-                // handle and no sequence number.
-                if matches!(
-                    outcome,
-                    Err(Error::Internal(
-                        crate::InternalErrorKind::MessageFormat,
-                        crate::Operation::MapRequest,
-                    ))
-                ) {
-                    tracing::warn!("rejected a map frame; the next poll opens a new session");
-                    self.m.map.session = MapSession::default();
-                }
-                self.on_attempt_end(outcome);
+            AttemptEvent::Frame(frame) => self.on_frame(&frame),
+            // A frame control sent that is not a frame this client accepts (an oversized length,
+            // a corrupt zstd frame): rejected like an undecodable one, so the next poll resumes
+            // nothing (design §2b.2). Go then opens a new map session (`direct.go:1293-1297`):
+            // the session the frame belonged to cannot be resumed, since the frame was never
+            // installed.
+            AttemptEvent::Ended(Err(Error::Internal(
+                crate::InternalErrorKind::MessageFormat,
+                crate::Operation::MapRequest,
+            ))) => {
+                tracing::warn!("rejected a map frame; the next poll opens a new session");
+                self.reject_frame();
             }
+            AttemptEvent::Ended(outcome) => self.on_attempt_end(outcome),
         }
     }
 
-    /// One decoded frame: decide the session, hand the out-of-band values on, start a c2n
-    /// answer, and queue the map status, with no await in between.
-    fn on_frame(&mut self, update: StateUpdate) {
+    /// One frame: decode it, decide the session, hand the out-of-band values on, start a c2n
+    /// answer, fold it and queue the map status, with no await in between.
+    fn on_frame(&mut self, frame: &[u8]) {
+        let resp: MapResponse = match serde_json::from_slice(frame) {
+            Ok(resp) => resp,
+            Err(e) => {
+                // The error's category and position only: a `serde_json` message quotes the value
+                // it rejected, which can be the self node's log-upload bearer token.
+                tracing::error!(
+                    category = ?e.classify(),
+                    line = e.line(),
+                    column = e.column(),
+                    "deserializing netmap"
+                );
+                return self.reject_frame();
+            }
+        };
+        if tracing::enabled!(tracing::Level::TRACE) {
+            tracing::trace!(map_response = ?for_trace(&resp));
+        }
         let map = &mut self.m.map;
         let Some(attempt) = map.attempt.as_mut() else {
             return;
         };
         attempt.watchdog.response_received();
         attempt.watchdog.resume_stream();
-        // The first frame of an attempt decides whether control resumed the session.
-        if attempt.open.is_none() {
+        let keep_alive = resp.keep_alive.unwrap_or(false);
+        // The first frame of an attempt decides whether control resumed the session, keep-alive
+        // or not. Anything but the handle asked for, no handle included, is a new session: the
+        // fold starts empty, and its first response must be a whole map.
+        let opening = attempt.open.is_none();
+        if opening {
             let resumed = !attempt.requested.is_empty()
-                && update.session_handle.as_deref() == Some(attempt.requested.as_str());
+                && resp.map_session_handle == attempt.requested.as_str();
             if resumed {
                 attempt.open = Some(SessionOpen::Resumed);
             } else {
-                // A new session: the old one's handle and cursor can no longer be resumed.
                 attempt.open = Some(SessionOpen::Fresh);
+                attempt.needs_full = true;
                 map.session = MapSession::default();
                 map.session_id += 1;
                 map.cursor_n = 0;
+                self.fold.reset();
             }
         }
-        advance_session(&mut map.session, &update);
-        if frame_resets_backoff(&update) {
+        if !keep_alive && attempt.needs_full && resp.node.is_none() {
+            tracing::error!("a new map session's first response has no self node; reconnecting");
+            return self.reject_frame();
+        }
+        advance_session(&mut map.session, &resp, opening);
+        if frame_resets_backoff(&resp) {
             attempt.received_frame = true;
         }
-        if let Some(dial_plan) = &update.dial_plan {
-            self.shared.connector.update_dial_plan(dial_plan);
+        if let Some(plan) = resp.control_dial_plan.clone() {
+            self.shared
+                .connector
+                .update_dial_plan(&DialPlan::from(plan));
         }
 
         let now = crate::tokio::netmap_cache_writer::now();
-        // A zero `ControlTime` is already `None` here, as Go ignores it (`direct.go:1323`).
-        if let Some(control) = update.control_time {
+        // Go ignores a zero `ControlTime` (`direct.go:1323`).
+        if let Some(control) = resp.control_time
+            && control != go_zero_time()
+        {
             self.control_time.send_replace(Some(ControlTimeSample {
                 epoch: self.epoch,
                 control,
                 local_at_receive: now,
             }));
         }
-        if let Some(url) = &update.pop_browser_url
-            && self.last_consent_url.as_ref() != Some(url)
+        let consent_url = resp.pop_browser_url.as_deref().and_then(|u| {
+            u.parse::<Url>()
+                .inspect_err(|e| tracing::error!(error = %e, "invalid pop browser url"))
+                .ok()
+        });
+        if let Some(url) = consent_url
+            && self.last_consent_url.as_ref() != Some(&url)
         {
             self.last_consent_url = Some(url.clone());
             if let Err(mpsc::error::TrySendError::Full(_)) =
-                self.consent_urls.try_send((self.epoch, url.clone()))
+                self.consent_urls.try_send((self.epoch, url))
             {
                 tracing::warn!("consent URL queue full; dropping the new URL");
             }
         }
-        if let (Some(ping), Some(conn)) = (&update.ping, &attempt.conn) {
+        if let (Some(ping), Some(conn)) = (&resp.ping_request, &attempt.conn) {
             if self.m.pinging.contains(&ping.url) {
                 tracing::debug!("c2n ping already being answered; ignoring the duplicate");
             } else if self.m.pinging.len() >= MAX_PINGS {
@@ -1637,9 +1739,19 @@ impl ClientLoop {
             }
         }
 
-        if update.keep_alive {
+        // The netmap cache folds every frame on its raw bytes, a keep-alive included (it can open
+        // the cache's session), and is written once the runtime has installed the update.
+        let cache = self.shared.netmap_cache.as_ref();
+        let cache_ack = cache.and_then(|cache| cache.fold(frame, now));
+        if keep_alive {
             return;
         }
+        self.fold.fold(&resp, frame, now);
+        if let Some(cache) = cache {
+            cache.check_agrees(&resp, self.fold.map(), attempt.needs_full);
+        }
+        attempt.needs_full = false;
+        self.outbox.keep_maps = self.fold.skip_disabled();
         map.session.baseline = true;
         map.in_map_poll = true;
         map.cursor_n += 1;
@@ -1658,15 +1770,29 @@ impl ClientLoop {
             return;
         }
         let persist = Persist::new(self.keys.node_keys.public, self.keys.old_node_key);
-        self.outbox.push(Status {
+        let st = Status {
             map: Some(MapUpdate {
                 cursor,
-                open,
-                change: MapChange::Frame(Arc::new(update)),
+                change: MapChange::Rebuild {
+                    open,
+                    map: self.fold.snapshot(cursor),
+                },
+                cache_ack,
             }),
             persist: Some(persist),
             ..self.status()
-        });
+        };
+        self.outbox.push(st);
+    }
+
+    /// A frame that could not be decoded or does not fit its session: the poll ends, and the next
+    /// one opens a new session (nothing of this one can be resumed).
+    fn reject_frame(&mut self) {
+        self.m.map.session = MapSession::default();
+        self.on_attempt_end(Err(Error::Internal(
+            crate::InternalErrorKind::MessageFormat,
+            crate::Operation::MapRequest,
+        )));
     }
 
     /// Send the node's current state in one non-streaming update when it changed, nothing is in
@@ -1742,7 +1868,7 @@ const DELIVERY_BUDGET: usize = 4;
 mod loop_tests;
 
 /// One map attempt as a stream of events: connect, register, send the streaming request, then
-/// decode each frame (folding it into the netmap cache). Everything in flight lives in the
+/// decompress each frame. Everything in flight lives in the
 /// stream, so the loop pauses the attempt by not polling it.
 fn attempt_events(
     shared: Arc<Shared>,
@@ -1754,7 +1880,7 @@ fn attempt_events(
     enum Step {
         Connect,
         Request(Http2<BytesBody>),
-        Frames(BoxStream<'static, Result<StateUpdate, Error>>),
+        Frames(BoxStream<'static, Result<Vec<u8>, Error>>),
         Fail(Error),
         Done,
     }
@@ -1812,21 +1938,14 @@ fn attempt_events(
                                 cache.begin_stream(&session.handle);
                             }
                             tracing::info!("netmap stream started");
-                            let frames = map_stream_with_watchdog(
-                                reader,
-                                shared.netmap_cache.clone(),
-                                watchdog.clone(),
-                            )
-                            .boxed();
+                            let frames = map_stream_with_watchdog(reader, watchdog.clone()).boxed();
                             Some((AttemptEvent::Streaming(conn), Step::Frames(frames)))
                         }
                         Err(e) => Some((AttemptEvent::Ended(Err(e.into())), Step::Done)),
                     }
                 }
                 Step::Frames(mut frames) => Some(match frames.next().await {
-                    Some(Ok(update)) => {
-                        (AttemptEvent::Frame(Box::new(update)), Step::Frames(frames))
-                    }
+                    Some(Ok(frame)) => (AttemptEvent::Frame(frame), Step::Frames(frames)),
                     Some(Err(e)) => (AttemptEvent::Ended(Err(e)), Step::Done),
                     None => (AttemptEvent::Ended(Ok(())), Step::Done),
                 }),
@@ -1964,33 +2083,17 @@ mod tests {
     use super::*;
 
     /// A substantive (non-keep-alive) response with the given session handle + seq.
-    fn update(handle: Option<&str>, seq: i64) -> StateUpdate {
+    fn update(handle: Option<&str>, seq: i64) -> MapResponse<'_> {
         update_ka(handle, seq, false)
     }
 
     /// A response with an explicit keep-alive flag, for the backoff-reset gate tests.
-    fn update_ka(handle: Option<&str>, seq: i64, keep_alive: bool) -> StateUpdate {
-        StateUpdate {
-            session_handle: handle.map(ToOwned::to_owned),
+    fn update_ka(handle: Option<&str>, seq: i64, keep_alive: bool) -> MapResponse<'_> {
+        MapResponse {
+            map_session_handle: handle.unwrap_or_default(),
             seq,
-            keep_alive,
-            derp: None,
-            node: None,
-            peer_update: None,
-            peer_patches: Vec::new(),
-            user_profiles: Vec::new(),
-            ping: None,
-            packetfilter: None,
-            cap_grants: None,
-            pop_browser_url: None,
-            dial_plan: None,
-            dns_config: None,
-            ssh_policy: None,
-            tka: None,
-            online_change: Default::default(),
-            peer_seen_change: Default::default(),
-            control_time: None,
-            netmap_cache: None,
+            keep_alive: Some(keep_alive),
+            ..MapResponse::default()
         }
     }
 
@@ -1998,7 +2101,7 @@ mod tests {
     fn advance_session_captures_handle_and_seq() {
         let mut session = MapSession::default();
 
-        advance_session(&mut session, &update(Some("sess-1"), 5));
+        advance_session(&mut session, &update(Some("sess-1"), 5), true);
 
         assert_eq!(session.handle, "sess-1");
         assert_eq!(session.seq, 5);
@@ -2013,7 +2116,7 @@ mod tests {
         };
 
         // Keep-alive: no handle, seq == 0. The cursor must not regress.
-        advance_session(&mut session, &update(None, 0));
+        advance_session(&mut session, &update(None, 0), false);
 
         assert_eq!(session.handle, "sess-1");
         assert_eq!(session.seq, 7);
@@ -2029,10 +2132,27 @@ mod tests {
 
         // Control started a fresh session: a new handle must reset seq so we never carry a stale
         // cursor from the prior session.
-        advance_session(&mut session, &update(Some("sess-2"), 0));
+        advance_session(&mut session, &update(Some("sess-2"), 0), true);
 
         assert_eq!(session.handle, "sess-2");
         assert_eq!(session.seq, 0);
+    }
+
+    /// Review 89 R1-H4: a different handle on a later response of the poll is not adopted; the
+    /// cursor is dropped, so the next poll offers no handle.
+    #[test]
+    fn advance_session_drops_the_cursor_on_a_late_new_handle() {
+        let mut session = MapSession {
+            handle: "sess-1".to_owned(),
+            seq: 42,
+            baseline: true,
+        };
+
+        advance_session(&mut session, &update(Some("sess-2"), 43), false);
+
+        assert_eq!(session.handle, "");
+        assert_eq!(session.seq, 0);
+        assert!(!session.baseline);
     }
 
     #[test]
@@ -2044,7 +2164,7 @@ mod tests {
         };
 
         // Re-issuing the same handle (not a new session) must not reset the cursor.
-        advance_session(&mut session, &update(Some("sess-1"), 0));
+        advance_session(&mut session, &update(Some("sess-1"), 0), false);
 
         assert_eq!(session.handle, "sess-1");
         assert_eq!(session.seq, 10);
@@ -2092,7 +2212,7 @@ mod tests {
         let mut session = MapSession::default();
         let huge = "a".repeat(MAX_SESSION_HANDLE_LEN + 1);
 
-        advance_session(&mut session, &update(Some(&huge), 3));
+        advance_session(&mut session, &update(Some(&huge), 3), true);
 
         // The handle is rejected (cursor handle stays empty); seq still advances.
         assert_eq!(session.handle, "");
@@ -2104,7 +2224,7 @@ mod tests {
         let mut session = MapSession::default();
 
         // A handle with control/whitespace bytes (log-injection risk) is rejected.
-        advance_session(&mut session, &update(Some("bad\nhandle"), 1));
+        advance_session(&mut session, &update(Some("bad\nhandle"), 1), true);
 
         assert_eq!(session.handle, "");
         assert_eq!(session.seq, 1);
@@ -2857,10 +2977,10 @@ mod watchdog_reconnect_tests {
                 let mut received_frame = false;
                 let poll = async {
                     let _resource = resource;
-                    let mut stream = core::pin::pin!(map_stream(reader, None));
+                    let mut stream = core::pin::pin!(map_stream(reader));
                     let response = stream.next().await.unwrap();
                     watchdog.response_received();
-                    received_frame = frame_resets_backoff(&response);
+                    received_frame = !response.keep_alive;
                     assert!(*connected_rx.borrow(), "response clears the warning");
                     if attempt == 0 {
                         if stall_in_side_rpc {
@@ -3014,8 +3134,8 @@ mod nodeattr_inert_tests {
                     st = client.statuses.recv() => {
                         let st = st.expect("the client is running");
                         if let Some(map) = st.map {
-                            let MapChange::Frame(frame) = map.change;
-                            updates.push(frame);
+                            let MapChange::Rebuild { map: folded, .. } = map.change;
+                            updates.push(Arc::new(folded.state_update()));
                         } else if !st.in_map_poll && !updates.is_empty() {
                             break;
                         }
