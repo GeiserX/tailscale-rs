@@ -61,9 +61,9 @@ pub struct RouteUpdater {
     /// The most recent peer state, cached so periodic recomputes can re-evaluate direct paths
     /// without waiting for a new control update.
     last_peer_state: Option<Arc<PeerState>>,
-    /// The underlay map we last published, so a periodic recompute that produces no change can
+    /// The underlay tables we last published, so a periodic recompute that produces no change can
     /// skip republishing.
-    last_underlay: HashMap<PeerId, UnderlayTransportId>,
+    last_underlay: UnderlayTables,
     /// The stable id of the exit node we last published via [`ActiveExitNode`], so an unchanged
     /// recompute doesn't republish it. `None` means we last published "no exit node".
     last_exit_node_id: Option<ts_control::StableNodeId>,
@@ -137,7 +137,7 @@ impl kameo::Actor for RouteUpdater {
             forwarder_overlay_transport: forwarder_transport,
             env,
             last_peer_state: None,
-            last_underlay: HashMap::default(),
+            last_underlay: UnderlayTables::default(),
             last_exit_node_id: None,
             active_exit_tx,
         })
@@ -173,6 +173,9 @@ pub struct PeerRouteUpdate {
 
 pub struct PeerRoutesInner {
     pub underlay_routes: HashMap<PeerId, UnderlayTransportId>,
+    /// Each peer's DERP transport, also for peers `underlay_routes` sends direct: retried
+    /// handshakes are copied there ([`ts_dataplane::DataPlane::derp_routes`]).
+    pub derp_routes: HashMap<PeerId, UnderlayTransportId>,
     pub overlay_out_routes: ts_bart::Table<OutboundRouteAction>,
 }
 
@@ -191,6 +194,38 @@ fn overlay_direct(
         derp_underlay.insert(*id, direct_tid);
     }
     derp_underlay
+}
+
+/// The two underlay tables a route update carries, built from one peer snapshot.
+#[derive(Clone, Default, PartialEq, Debug)]
+struct UnderlayTables {
+    /// The transport each peer is routed to: direct when it has a confirmed path, else DERP.
+    routes: HashMap<PeerId, UnderlayTransportId>,
+    /// Each peer's DERP transport, whatever `routes` says.
+    derp: HashMap<PeerId, UnderlayTransportId>,
+}
+
+impl UnderlayTables {
+    fn new(
+        derp: HashMap<PeerId, UnderlayTransportId>,
+        direct_ready: &HashSet<PeerId>,
+        direct_tid: Option<UnderlayTransportId>,
+    ) -> Self {
+        let routes = match direct_tid {
+            Some(direct_tid) if !direct_ready.is_empty() => {
+                overlay_direct(derp.clone(), direct_ready, direct_tid)
+            }
+            _ => derp.clone(),
+        };
+        Self { routes, derp }
+    }
+}
+
+/// Whether a rebuild that produced `tables` must be published, given the `last` ones published.
+/// A change to either table counts: a direct peer's DERP transport can change while its route
+/// stays direct.
+fn must_publish(force: bool, tables: &UnderlayTables, last: &UnderlayTables) -> bool {
+    force || tables != last
 }
 
 /// The outbound route table for `peers`, and whether it holds a default route.
@@ -377,25 +412,21 @@ impl RouteUpdater {
             }
         };
 
-        let underlay_out = match self.direct_tid {
-            Some(direct_tid) if !direct_ready.is_empty() => {
-                overlay_direct(derp_underlay, &direct_ready, direct_tid)
-            }
-            _ => derp_underlay,
-        };
+        let tables = UnderlayTables::new(derp_underlay, &direct_ready, self.direct_tid);
 
-        if !force && underlay_out == self.last_underlay {
+        if !must_publish(force, &tables, &self.last_underlay) {
             tracing::trace!("routes unchanged, skipping republish");
             return;
         }
 
-        self.last_underlay = underlay_out.clone();
+        self.last_underlay = tables.clone();
 
         if let Err(e) = self
             .env
             .publish(PeerRouteUpdate {
                 inner: Arc::new(PeerRoutesInner {
-                    underlay_routes: underlay_out,
+                    underlay_routes: tables.routes,
+                    derp_routes: tables.derp,
                     overlay_out_routes: overlay_out,
                 }),
             })
@@ -685,5 +716,52 @@ mod tests {
             out, derp_underlay,
             "no direct-ready peers => unchanged derp map"
         );
+    }
+
+    /// A peer routed direct keeps its DERP transport in the DERP table, where retried handshakes
+    /// are copied; a peer without a direct path is routed to the same DERP transport.
+    #[test]
+    fn a_direct_peer_keeps_its_derp_transport_for_retries() {
+        let (direct, derp_a, derp_b) = (
+            UnderlayTransportId(99),
+            UnderlayTransportId(1),
+            UnderlayTransportId(2),
+        );
+        let (peer_a, peer_b) = (PeerId(10), PeerId(11));
+        let derp = HashMap::from([(peer_a, derp_a), (peer_b, derp_b)]);
+        let tables = UnderlayTables::new(derp.clone(), &HashSet::from([peer_a]), Some(direct));
+        assert_eq!(
+            tables,
+            UnderlayTables {
+                routes: HashMap::from([(peer_a, direct), (peer_b, derp_b)]),
+                derp,
+            }
+        );
+    }
+
+    /// A rebuild is published when a direct peer's DERP transport is added, replaced or removed
+    /// although every route stays the same (a region came, moved or was withdrawn), and skipped,
+    /// unless forced, when nothing changed.
+    #[test]
+    fn a_derp_change_for_a_direct_peer_is_published() {
+        let direct = UnderlayTransportId(99);
+        let peer = PeerId(10);
+        let ready = HashSet::from([peer]);
+        let tables = |derp: Option<u32>| {
+            UnderlayTables::new(
+                derp.map(|d| (peer, UnderlayTransportId(d)))
+                    .into_iter()
+                    .collect(),
+                &ready,
+                Some(direct),
+            )
+        };
+        for (last, now) in [(None, Some(1)), (Some(1), Some(2)), (Some(1), None)] {
+            let (last, now) = (tables(last), tables(now));
+            assert_eq!(last.routes, now.routes, "the route itself stays direct");
+            assert!(must_publish(false, &now, &last), "{last:?} -> {now:?}");
+        }
+        assert!(!must_publish(false, &tables(Some(1)), &tables(Some(1))));
+        assert!(must_publish(true, &tables(Some(1)), &tables(Some(1))));
     }
 }

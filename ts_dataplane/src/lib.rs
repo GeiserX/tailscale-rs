@@ -1552,6 +1552,12 @@ pub struct DataPlane {
     pub or_out: or::outbound::Router,
     /// Outbound underlay router.
     pub ur_out: ur::outbound::Router,
+    /// Each peer's DERP transport, whether or not [`ur_out`](Self::ur_out) routes the peer there.
+    ///
+    /// A retried handshake routed to a peer over another transport (a trusted direct path) is also
+    /// copied here, so it gets through even when that path cannot carry the larger hybrid messages
+    /// (Go `Conn.SendTo` with `forceMirror`, tailscale `ee54083f3`). Empty: nothing is copied.
+    pub derp_routes: HashMap<PeerId, UnderlayTransportId>,
 
     /// Inbound source filter.
     pub src_filter_in: Arc<ts_bart::Table<PeerId>>,
@@ -1609,6 +1615,7 @@ impl DataPlane {
             wireguard: Endpoint::new(my_key),
             or_out: Default::default(),
             ur_out: Default::default(),
+            derp_routes: Default::default(),
             src_filter_in: Default::default(),
             or_in: Default::default(),
             events: Default::default(),
@@ -1866,7 +1873,8 @@ impl DataPlane {
             .map(|(k, v)| (ts_transport::PeerId(k.0), v));
 
         let to_local = self.or_in.route(to_local.into_iter().flatten());
-        let to_peers = self.ur_out.route(to_peers);
+        // Echoed retries: a hybrid response to a retried initiation carries the retry bit.
+        let to_peers = self.route_mirroring_retries(to_peers);
 
         if let Some(next) = self.wireguard.next_event()
             && let Some(prev) = self
@@ -1884,6 +1892,36 @@ impl DataPlane {
         }
     }
 
+    /// Route encrypted packets to their underlay transports, and copy each retried handshake to
+    /// its peer's DERP transport when the peer is routed elsewhere.
+    ///
+    /// Go `Conn.SendTo` mirrors a batch when [`ts_tunnel::is_retry`] holds for any of its packets
+    /// (wireguard-go `device.PacketIsRetry`); this copies the retry-marked packets themselves, since a
+    /// batch here can hold a keepalive next to a retry. The routed vectors are left as they are and
+    /// the copies keep their relative order. Only the inbound and timer paths call this: the
+    /// outbound path starts fresh handshakes only, which are never marked.
+    fn route_mirroring_retries(
+        &self,
+        batches: impl IntoIterator<Item = (PeerId, Vec<PacketMut>)>,
+    ) -> HashMap<(UnderlayTransportId, PeerId), Vec<PacketMut>> {
+        let mut routed = self.ur_out.route(batches);
+        let mut copies = Vec::new();
+        for (&(transport, peer), packets) in &routed {
+            for packet in packets {
+                if ts_tunnel::is_retry(packet.as_ref())
+                    && let Some(&derp) = self.derp_routes.get(&peer)
+                    && derp != transport
+                {
+                    copies.push(((derp, peer), packet.clone()));
+                }
+            }
+        }
+        for (key, packet) in copies {
+            routed.entry(key).or_default().push(packet);
+        }
+        routed
+    }
+
     /// Return the next time at which [`DataPlane::process_events`] must be called.
     ///
     /// [`DataPlane::process_outbound`], [`DataPlane::process_inbound`] and
@@ -1899,8 +1937,12 @@ impl DataPlane {
     /// Must be called at least as often as dictated by [`DataPlane::next_event`] for the
     /// data plane to function correctly. It is harmless to call it more frequently.
     pub fn process_events(&mut self) -> EventResult {
+        self.process_events_at(Instant::now())
+    }
+
+    /// [`process_events`](Self::process_events) as of `now`.
+    fn process_events_at(&mut self, now: Instant) -> EventResult {
         let mut to_peers = HashMap::new();
-        let now = Instant::now();
         for event in self.events.dispatch(now) {
             match event {
                 Subsystem::Wireguard => {
@@ -1913,7 +1955,8 @@ impl DataPlane {
                 }
             }
         }
-        let to_peers = self.ur_out.route(to_peers);
+        // Retries come from the retransmit timer.
+        let to_peers = self.route_mirroring_retries(to_peers);
 
         if let Some(next) = self.wireguard.next_event()
             && let Some(prev) = self
@@ -5636,5 +5679,286 @@ mod tests {
             take(at_a.to_peers).is_empty(),
             "consuming a reject must put nothing back on the wire"
         );
+    }
+
+    /// The routed transport of a peer that has a direct path, in the DERP-mirror tests.
+    const DIRECT: UnderlayTransportId = UnderlayTransportId(0);
+    /// The peer's DERP transport, in the DERP-mirror tests.
+    const DERP: UnderlayTransportId = UnderlayTransportId(1);
+
+    /// Late enough that the retransmit timer of a handshake started now has fired (`REKEY_TIMEOUT`
+    /// plus jitter), and early enough that the handshake has not been given up.
+    const RETRY_DUE: std::time::Duration = std::time::Duration::from_secs(20);
+
+    /// `(transport, length, retry bit)` of every packet in a routed output, sorted.
+    fn wire(
+        out: &HashMap<(UnderlayTransportId, PeerId), Vec<PacketMut>>,
+    ) -> Vec<(u32, usize, bool)> {
+        let mut v = out
+            .iter()
+            .flat_map(|((t, _), pkts)| {
+                pkts.iter()
+                    .map(|p| (t.0, p.as_ref().len(), ts_tunnel::is_retry(p.as_ref())))
+            })
+            .collect::<Vec<_>>();
+        v.sort();
+        v
+    }
+
+    /// Mirror table M1–M6: which packets the outbound routing step copies to the peer's DERP
+    /// transport. Go `Conn.SendTo` mirrors on `device.PacketIsRetry` (`len >= 4`, bit 31 of the
+    /// little-endian type word, any type); the routed output is never changed.
+    #[test]
+    fn retries_and_only_retries_are_copied_to_a_distinct_derp_route() {
+        let msg = |ty: u8, b3: u8, len: usize| {
+            let mut v = vec![0u8; len];
+            v[0] = ty;
+            v[3] = b3;
+            PacketMut::from(v)
+        };
+        let retry_init = msg(1, 0x80, 1348);
+        let retry_resp = msg(2, 0x80, 1196);
+        let odd_type = msg(9, 0x80, 32);
+        let first_init = msg(1, 0, 1348);
+        let cookie = msg(3, 0, 64);
+        let transport = msg(4, 0, 96);
+        let short = PacketMut::from(&[0x80u8; 3][..]);
+        let bare_word = msg(1, 0x80, 4);
+        let flagged_type_4 = msg(4, 0x80, 96);
+
+        let (direct_peer, derp_peer, no_derp, unrouted) =
+            (PeerId(1), PeerId(2), PeerId(3), PeerId(4));
+        let mut dp = DataPlane::new(NodeKeyPair::new());
+        dp.ur_out.table.insert(direct_peer, DIRECT);
+        dp.ur_out.table.insert(derp_peer, DERP);
+        dp.ur_out.table.insert(no_derp, DIRECT);
+        dp.derp_routes.insert(direct_peer, DERP);
+        dp.derp_routes.insert(derp_peer, DERP);
+        dp.derp_routes.insert(unrouted, DERP);
+
+        // M6: a mixed batch, in this order.
+        let mixed = vec![
+            transport.clone(),
+            retry_init.clone(),
+            first_init.clone(),
+            cookie.clone(),
+            short.clone(),
+            retry_resp.clone(),
+            odd_type.clone(),
+            bare_word.clone(),
+            flagged_type_4.clone(),
+            retry_init.clone(),
+        ];
+        let out = dp.route_mirroring_retries([
+            (direct_peer, mixed.clone()),
+            (derp_peer, vec![retry_init.clone(), transport.clone()]),
+            (no_derp, vec![retry_init.clone()]),
+            (unrouted, vec![retry_init.clone()]),
+        ]);
+
+        let want = HashMap::from([
+            // M1/M5/M6: the routed batch is untouched; only the retry-marked packets are copied,
+            // in their order.
+            ((DIRECT, direct_peer), mixed),
+            (
+                (DERP, direct_peer),
+                vec![
+                    retry_init.clone(),
+                    retry_resp,
+                    odd_type,
+                    bare_word,
+                    flagged_type_4,
+                    retry_init.clone(),
+                ],
+            ),
+            // M2: already on DERP, so sent once.
+            ((DERP, derp_peer), vec![retry_init.clone(), transport]),
+            // M3: no DERP route, nothing to mirror to.
+            ((DIRECT, no_derp), vec![retry_init]),
+            // M4: no route at all is still a drop.
+        ]);
+        assert_eq!(out, want);
+    }
+
+    /// Two hybrid dataplanes with one peer each way: routed to [`DIRECT`], with [`DERP`] as the
+    /// peer's DERP route, and A routing B's address to the peer.
+    fn mirrored_pair(hybrid: bool) -> (DataPlane, DataPlane, std::net::IpAddr) {
+        let b_addr = std::net::IpAddr::from([192, 0, 2, 2]);
+        let (a_static, b_static) = (NodeKeyPair::new(), NodeKeyPair::new());
+        let (mut a, mut b) = (
+            DataPlane::new(a_static.clone()),
+            DataPlane::new(b_static.clone()),
+        );
+        for (dp, key) in [(&mut a, b_static.public), (&mut b, a_static.public)] {
+            dp.wireguard.upsert_peer(
+                ts_tunnel::PeerId(1),
+                ts_tunnel::PeerConfig {
+                    key,
+                    psk: [0u8; 32].into(),
+                    persistent_keepalive_interval: None,
+                    hybrid,
+                },
+            );
+            dp.ur_out.table.insert(PeerId(1), DIRECT);
+            dp.derp_routes.insert(PeerId(1), DERP);
+        }
+        let mut routes = ts_bart::Table::default();
+        routes.insert(
+            ipnet::IpNet::from(b_addr),
+            or::outbound::RouteAction::Wireguard(PeerId(1)),
+        );
+        a.or_out.swap(routes);
+        (a, b, b_addr)
+    }
+
+    /// Record what `dp` decrypts from its peer, before any filtering.
+    fn record_from_peer(dp: &mut DataPlane) -> CaptureLog {
+        let recorded: CaptureLog = Arc::new(Mutex::new(Vec::new()));
+        let sink = recorded.clone();
+        dp.capture = Some(Arc::new(move |path: CapturePath, bytes: &[u8]| {
+            if path == CapturePath::FromPeer {
+                sink.lock().unwrap().push((path, bytes.to_vec()));
+            }
+        }));
+        recorded
+    }
+
+    /// The datagram A's host hands the dataplane for B in the mirror tests.
+    fn mirror_test_datagram(b_addr: std::net::IpAddr) -> PacketMut {
+        PacketMut::from(v4_udp_packet(
+            std::net::SocketAddr::new([192, 0, 2, 1].into(), 4242),
+            std::net::SocketAddr::new(b_addr, 4343),
+            b"after the handshake",
+        ))
+    }
+
+    /// A UDP path that drops every WireGuard message longer than `limit` (a PMTU black hole whose
+    /// disco pings still pass, so the path stays trusted), and a DERP path that carries everything.
+    fn over_paths(
+        out: HashMap<(UnderlayTransportId, PeerId), Vec<PacketMut>>,
+        limit: usize,
+    ) -> Vec<PacketMut> {
+        out.into_iter()
+            .flat_map(|((t, _), pkts)| {
+                pkts.into_iter()
+                    .filter(move |p| t == DERP || p.as_ref().len() <= limit)
+            })
+            .collect()
+    }
+
+    /// The acceptance case for mirroring (Go `ee54083f3`): a hybrid handshake whose first initiation
+    /// is lost completes through the DERP copies of its retry and the echoed response, with the
+    /// direct path dropping large datagrams (1300: the initiation only; 1000: the response too) or
+    /// not at all (both copies arrive, and each side answers once). Afterwards transport data goes
+    /// to the direct transport only.
+    #[test]
+    fn a_lost_hybrid_handshake_completes_through_its_derp_copies() {
+        for limit in [usize::MAX, 1300, 1000] {
+            let (mut a, mut b, b_addr) = mirrored_pair(true);
+            let decrypted_by_b = record_from_peer(&mut b);
+
+            // The first initiation is not a retry: direct only. It is lost.
+            let first = a
+                .process_outbound(vec![mirror_test_datagram(b_addr)])
+                .to_peers;
+            assert_eq!(wire(&first), [(0, 1348, false)], "limit {limit}");
+
+            // The retransmit timer fires: the retry goes to both transports.
+            let retry = a.process_events_at(Instant::now() + RETRY_DUE).to_peers;
+            assert_eq!(
+                wire(&retry),
+                [(0, 1348, true), (1, 1348, true)],
+                "limit {limit}"
+            );
+            assert_eq!(retry[&(DIRECT, PeerId(1))], retry[&(DERP, PeerId(1))]);
+
+            // B answers once (a second copy is a replay), and its response echoes the bit, so it
+            // is mirrored too.
+            let resp = b.process_inbound(over_paths(retry, limit)).to_peers;
+            assert_eq!(
+                wire(&resp),
+                [(0, 1196, true), (1, 1196, true)],
+                "limit {limit}"
+            );
+
+            // A completes once and releases the staged datagram as transport data, direct only.
+            let data = a.process_inbound(over_paths(resp, limit)).to_peers;
+            assert_eq!(
+                data.keys().collect::<Vec<_>>(),
+                [&(DIRECT, PeerId(1))],
+                "limit {limit}"
+            );
+            let data = &data[&(DIRECT, PeerId(1))];
+            assert!(
+                !data.is_empty() && data.iter().all(|p| p.as_ref()[..4] == [4, 0, 0, 0]),
+                "limit {limit}: only transport messages after the handshake"
+            );
+
+            let datagram = mirror_test_datagram(b_addr);
+            assert!(data.iter().all(|p| p.as_ref().len() < 1000));
+            drop(b.process_inbound(over_paths(
+                HashMap::from([((DIRECT, PeerId(1)), data.clone())]),
+                limit,
+            )));
+            assert!(
+                decrypted_by_b
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(_, bytes)| bytes.starts_with(datagram.as_ref())),
+                "limit {limit}: B decrypts the staged datagram"
+            );
+
+            // And new traffic rides the session: direct only, never mirrored.
+            let more = a
+                .process_outbound(vec![mirror_test_datagram(b_addr)])
+                .to_peers;
+            assert_eq!(
+                more.keys().collect::<Vec<_>>(),
+                [&(DIRECT, PeerId(1))],
+                "limit {limit}"
+            );
+        }
+    }
+
+    /// Classic WireGuard never marks retries, so nothing is mirrored for a classic peer.
+    #[test]
+    fn classic_retries_are_not_mirrored() {
+        let (mut a, _b, b_addr) = mirrored_pair(false);
+        let first = a
+            .process_outbound(vec![mirror_test_datagram(b_addr)])
+            .to_peers;
+        assert_eq!(wire(&first), [(0, 148, false)]);
+        let retry = a.process_events_at(Instant::now() + RETRY_DUE).to_peers;
+        assert_eq!(wire(&retry), [(0, 148, false)]);
+    }
+
+    /// A peer routed over DERP alone (no direct path) gets every handshake message and datagram
+    /// once: its DERP route is the routed transport, so there is nothing to copy.
+    #[test]
+    fn a_hybrid_handshake_over_derp_only_sends_each_datagram_once() {
+        let (mut a, mut b, b_addr) = mirrored_pair(true);
+        for dp in [&mut a, &mut b] {
+            dp.ur_out.table.insert(PeerId(1), DERP);
+        }
+        let decrypted_by_b = record_from_peer(&mut b);
+
+        let init = a
+            .process_outbound(vec![mirror_test_datagram(b_addr)])
+            .to_peers;
+        assert_eq!(wire(&init), [(1, 1348, false)]);
+        let resp = b.process_inbound(over_paths(init, usize::MAX)).to_peers;
+        assert_eq!(wire(&resp), [(1, 1196, false)]);
+        let data = a.process_inbound(over_paths(resp, usize::MAX)).to_peers;
+        assert_eq!(data.keys().collect::<Vec<_>>(), [&(DERP, PeerId(1))]);
+        drop(b.process_inbound(over_paths(data, usize::MAX)));
+        assert_eq!(decrypted_by_b.lock().unwrap().len(), 1);
+
+        // A marked retry on a DERP-routed peer is sent once too.
+        let (mut a, _b, b_addr) = mirrored_pair(true);
+        a.ur_out.table.insert(PeerId(1), DERP);
+        drop(a.process_outbound(vec![mirror_test_datagram(b_addr)]));
+        let retry = a.process_events_at(Instant::now() + RETRY_DUE).to_peers;
+        assert_eq!(wire(&retry), [(1, 1348, true)]);
     }
 }

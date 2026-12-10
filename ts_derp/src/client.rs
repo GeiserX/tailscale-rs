@@ -549,6 +549,43 @@ mod tests {
         );
     }
 
+    /// The hybrid handshake messages (a 1348-byte initiation, a 1196-byte response) cross DERP
+    /// framing intact both ways: sent as one `SendPacket` carrying the whole message, and delivered
+    /// whole from a `RecvPacket`. Retried ones are copied to DERP when the direct path cannot carry
+    /// them.
+    #[tokio::test]
+    async fn hybrid_handshake_sizes_cross_derp_framing() {
+        for len in [1348usize, 1196] {
+            let msg: Vec<u8> = (0..len).map(|i| i as u8).collect();
+
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let (read_conn, write_conn) = tokio::io::split(client_io);
+            let client = Client {
+                read_conn: Mutex::new(FramedRead::new(read_conn, frame::Codec)),
+                write_conn: Mutex::new(FramedWrite::new(write_conn, frame::Codec)),
+                rate_limiter: std::sync::Mutex::new(None),
+            };
+            let dest = NodePublicKey::from([0x42u8; 32]);
+            client.send_one(dest, &msg).await.expect("send");
+            drop(client);
+            let mut server_rd = FramedRead::new(server_io, frame::Codec);
+            let sent = server_rd.next().await.expect("one frame").expect("decode");
+            let (send, payload) = sent
+                .get()
+                .as_type::<frame::SendPacket>()
+                .expect("a SendPacket frame");
+            assert_eq!((send.dest, payload), (dest, &msg[..]), "{len} bytes");
+            assert!(server_rd.next().await.is_none(), "{len} bytes: one frame");
+
+            let src: NodePublicKey = [7u8; 32].into();
+            let mut recv_body = src.to_bytes().to_vec();
+            recv_body.extend_from_slice(&msg);
+            let client = client_fed(&[(FrameType::RecvPacket, &recv_body)]).await;
+            let (got_src, pkt) = client.recv_one().await.expect("delivered");
+            assert_eq!((got_src, pkt.as_ref()), (src, &msg[..]), "{len} bytes");
+        }
+    }
+
     /// Regression: a `Health` frame (0x14) must be consumed in-band, NOT treated as a fatal
     /// "unexpected frame type". Before the fix, `recv_one` returned `Err(UnexpectedRecvFrameType)`
     /// on any non-data control frame, tearing down + reconnecting the DERP connection on benign

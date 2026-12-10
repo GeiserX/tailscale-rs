@@ -18,7 +18,7 @@ use crate::{
     env::Env,
     packetfilter::PacketFilterState,
     peer_tracker::PeerState,
-    route_updater::{PeerRouteUpdate, SelfRouteUpdate},
+    route_updater::{PeerRouteUpdate, PeerRoutesInner, SelfRouteUpdate},
     src_filter::SourceFilterState,
 };
 
@@ -534,11 +534,16 @@ impl Message<PeerRouteUpdate> for DataplaneActor {
     async fn handle(&mut self, msg: PeerRouteUpdate, _ctx: &mut Context<Self, Self::Reply>) {
         tracing::trace!("applying peer route update");
 
-        let dp = &mut *self.dataplane.inner().await;
-        dp.or_out.swap(msg.inner.overlay_out_routes.clone());
-
-        dp.ur_out.table = msg.inner.underlay_routes.clone();
+        install_peer_routes(&mut *self.dataplane.inner().await, &msg.inner);
     }
+}
+
+/// Replace the dataplane's outbound routes with `routes`: the overlay table, the underlay table
+/// and each peer's DERP transport.
+fn install_peer_routes(dp: &mut ts_dataplane::DataPlane, routes: &PeerRoutesInner) {
+    dp.or_out.swap(routes.overlay_out_routes.clone());
+    dp.ur_out.table = routes.underlay_routes.clone();
+    dp.derp_routes = routes.derp_routes.clone();
 }
 
 impl Message<SelfRouteUpdate> for DataplaneActor {
@@ -1352,5 +1357,27 @@ mod tests {
         assert_eq!(targets.len(), 1, "a departed peer is no longer a target");
         assert!(targets.contains_key(&a));
         assert!(!targets.contains_key(&b));
+    }
+
+    /// A route update replaces both underlay tables: a DERP transport the new update no longer
+    /// names is gone, and one it names is installed.
+    #[test]
+    fn install_peer_routes_replaces_both_maps() {
+        let (direct, derp) = (UnderlayTransportId(0), UnderlayTransportId(1));
+        let (kept, dropped) = (PeerId(1), PeerId(2));
+        let mut dp = ts_dataplane::DataPlane::new(ts_tunnel::NodeKeyPair::new());
+        dp.ur_out.table.insert(dropped, derp);
+        dp.derp_routes.insert(dropped, derp);
+
+        install_peer_routes(
+            &mut dp,
+            &PeerRoutesInner {
+                underlay_routes: HashMap::from([(kept, direct)]),
+                derp_routes: HashMap::from([(kept, derp)]),
+                overlay_out_routes: Default::default(),
+            },
+        );
+        assert_eq!(dp.ur_out.table, HashMap::from([(kept, direct)]));
+        assert_eq!(dp.derp_routes, HashMap::from([(kept, derp)]));
     }
 }
