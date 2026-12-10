@@ -24,11 +24,25 @@ cargo doc -p geiserx_ts_control --no-deps --features acme
 
 set +x
 
+# One line per crate: its name, then the feature flag docs.rs builds it with, if any. Take the list
+# in an assignment, not in the `for` word list: there `set -e` ignores a failing `cargo metadata` or
+# a missing `jq`, and the loop would document nothing and pass.
+crates=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[]
+    | (.metadata.docs.rs // {}) as $d
+    | .name + " " + (if $d["all-features"] then "--all-features"
+        elif $d.features then "--features=" + ($d.features | join(","))
+        else "" end)')
+if [ -z "${crates}" ]; then
+    echo "bin/check-docs: cargo metadata listed no crates" >&2
+    exit 1
+fi
+
 failed=()
-for crate in $(cargo metadata --no-deps --format-version 1 | jq -r '.packages[].name'); do
-    echo "+ cargo doc -p ${crate} --no-deps"
-    cargo doc -p "${crate}" --no-deps || failed+=("${crate}")
-done
+while read -r crate flags; do
+    echo "+ cargo doc -p ${crate} --no-deps ${flags}"
+    # shellcheck disable=SC2086 # `flags` is empty or one flag.
+    cargo doc -p "${crate}" --no-deps ${flags} </dev/null || failed+=("${crate}")
+done <<<"${crates}"
 if [ "${#failed[@]}" -ne 0 ]; then
     echo "bin/check-docs: rustdoc failed for: ${failed[*]}" >&2
     exit 1

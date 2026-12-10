@@ -14,6 +14,7 @@ We use a few `cargo` components/plugins in our development workflow you should i
 - `cargo nextest`: [Installation Instructions](https://nexte.st/docs/installation/pre-built-binaries/)
 - `cargo vet`: Install with `cargo install --locked cargo-vet --version 0.10.2` (the version CI pins).
 - `cargo xwin`: Install with `cargo install --locked cargo-xwin --version 0.23.1`, plus `clang` and `rustup target add x86_64-pc-windows-msvc`. `bin/check-windows` uses it to check and lint the workspace for Windows.
+- `jq`: `bin/check-docs` uses it to list the workspace crates.
 
 Formatting, linting, dependency checking, and testing:
 
@@ -30,6 +31,9 @@ $ cargo clippy
 $ cargo deny check
 # Detect any unused dependencies in the workspace:
 $ cargo machete --with-metadata
+# Build the rustdoc in every feature set it is built with, including each crate on its own as
+# docs.rs builds it (the workspace denies broken and private intra-doc links):
+$ bin/check-docs
 # Determine how many of our third-party dependencies have been audited:
 $ cargo vet --locked
 # Run all the tests in the codebase, including in doc comments:
