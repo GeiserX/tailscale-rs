@@ -569,9 +569,10 @@ impl Peer {
         // is gated on any authenticated packet, NOT on `data_received`. If we initiated the current
         // keypair and it is past the receive rekey threshold, start a fresh handshake so the keys
         // refresh before they hard-expire at REJECT_AFTER_TIME, keeping a mostly-inbound,
-        // send-idle session alive. One-shot per keypair; initiator-only; and, like every fresh
-        // initiation, refused while one is in flight.
-        if self.keypairs.keep_key_fresh_receiving(now) {
+        // send-idle session alive. One-shot per keypair and initiator-only. While an initiation
+        // is in flight the check is skipped, not spent (D1): if that initiation gives up while
+        // this keypair can still receive, a later packet starts the rekey.
+        if !self.handshake.is_active() && self.keypairs.keep_key_fresh_receiving(now) {
             self.start_handshake(endpoint, out);
         }
     }

@@ -921,6 +921,36 @@ fn an_aged_receive_starts_a_rekey() {
     seam::check(&a);
 }
 
+/// Row 6b (D1). A receive-side rekey refused because an initiation is in flight does not use up
+/// the keypair's one receive-side rekey. Go's refusal lasts `REKEY_TIMEOUT` after the last
+/// initiation sent (`device/send.go:173-190`); ours lasts until that initiation completes or gives
+/// up. If it gives up while the keypair can still receive, the next authenticated packet starts
+/// the rekey.
+#[test]
+fn a_refused_receive_rekey_is_not_used_up() {
+    let (mut a, mut b) = established(b"warm-up");
+    seam::backdate_current(&mut a, Duration::from_secs(170));
+    assert_eq!(initiations(&send(&mut a, b"outbound")).len(), 1);
+    let received = a.recv(send(&mut b, b"while pending"));
+    assert_eq!(local(&received), [pad16(b"while pending")]);
+    assert!(initiations(&peer_out(received)).is_empty(), "refused");
+    for _ in 0..MAX_TIMER_HANDSHAKES {
+        assert_eq!(initiations(&fire(&mut a, 6)).len(), 1);
+    }
+    assert!(initiations(&fire(&mut a, 6)).is_empty(), "gave up");
+    assert!(!a.peers[&ID].handshake.is_active());
+
+    let received = a.recv(send(&mut b, b"after give-up"));
+    assert_eq!(local(&received), [pad16(b"after give-up")]);
+    assert_eq!(
+        initiations(&peer_out(received)).len(),
+        1,
+        "the rekey starts"
+    );
+    assert!(a.peers[&ID].handshake.is_active());
+    seam::check(&a);
+}
+
 /// Row 8: give-up drops the staged packets (Go `FlushStagedPackets`, `device/timers.go:96-98`).
 /// A packet staged before the give-up is not sent once a later handshake completes.
 #[test]

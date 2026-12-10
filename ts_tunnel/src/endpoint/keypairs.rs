@@ -24,7 +24,9 @@
 //!
 //! Deliberate differences from wireguard-go:
 //!
-//! - **D1.** The guard is one initiation in flight, not Go's 5 s `lastSentHandshake`.
+//! - **D1.** The guard is one initiation in flight, not Go's 5 s `lastSentHandshake`. A
+//!   receive-side rekey (row 6b) refused by the guard does not use up the keypair's one attempt:
+//!   the guard can hold for the whole 90 s retry window, where Go's holds for 5 s.
 //! - **D2.** An initiation of ours in flight when we answer the peer's stays in flight until the
 //!   answer's keypair is promoted. Go overwrites its single handshake state
 //!   (`device/noise-protocol.go:589-601`).
@@ -189,7 +191,8 @@ impl Keypairs {
 
     /// Whether a receive should start a rekey now (wireguard-go `keepKeyFreshReceiving`,
     /// `device/receive.go:63-72`): we initiated `current`, it is older than the receive rekey
-    /// threshold, and we have not asked for one on it yet. A `true` return records that we have.
+    /// threshold, and we have not asked for one on it yet. A `true` return records that we have,
+    /// so call it only when an initiation can be sent (D1).
     pub(super) fn keep_key_fresh_receiving(&mut self, now: Instant) -> bool {
         if let Some(keypair) = self.current.as_mut()
             && keypair.is_initiator
