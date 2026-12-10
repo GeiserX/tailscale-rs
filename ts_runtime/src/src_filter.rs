@@ -120,6 +120,7 @@ mod tests {
             ssh_host_keys: vec![],
             service_vips: Default::default(),
             unsigned_peer_api_only: false,
+            extra: Default::default(),
         }
     }
 

@@ -320,6 +320,18 @@ impl UnderlayFromDataplane {
         self.rx.is_closed()
     }
 
+    /// Drop the batches queued now without sending them, and return how many there were. They are
+    /// not noted as traffic: nothing was sent. Bounded by the queue's length when called, so a
+    /// producer that keeps the queue busy cannot hold the caller here.
+    pub(crate) fn discard_queued(&mut self) -> usize {
+        let backlog = self.rx.len();
+        let mut batches = 0;
+        while batches < backlog && self.rx.try_recv().is_ok() {
+            batches += 1;
+        }
+        batches
+    }
+
     /// A receiver recording into `activity`, paired with its send half, for tests.
     #[cfg(test)]
     pub(crate) fn for_test(
@@ -839,6 +851,7 @@ mod tests {
             ssh_host_keys: vec![],
             service_vips: Default::default(),
             unsigned_peer_api_only: false,
+            extra: Default::default(),
         }
     }
 

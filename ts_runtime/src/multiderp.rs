@@ -84,6 +84,15 @@ pub struct Multiderp {
     env: Env,
     dataplane: ActorRef<DataplaneActor>,
     derps: HashMap<RegionId, RegionEntry>,
+    /// Regions a later DERP map no longer has (Go's `SetDERPMap` closes their connections). Their
+    /// tasks are parked here, out of every lookup: a parked task has closed its connection, dials
+    /// nothing, and drops whatever a stale route still queues on its transport, until a map that
+    /// restores the region moves the entry back with the region's current servers (review 88
+    /// R2-H3). The task and its underlay transport are not torn down: the dataplane has no way yet
+    /// to retire a transport (the DERP seam of design §2d.4, S3b-1/S4b). A parked task holds no
+    /// connection, only its channels, and there is at most one per region id a map has named, as
+    /// `derps` already allowed before.
+    withdrawn: HashMap<RegionId, RegionEntry>,
     /// Cached region info from the last derp map, so a `send_disco` to a not-yet-connected
     /// region can re-enter [`Multiderp::ensure_region`] with the region's servers.
     regions: HashMap<RegionId, DerpRegion>,
@@ -114,6 +123,9 @@ pub struct Multiderp {
 
 struct RegionEntry {
     transport_id: UnderlayTransportId,
+    /// The region's current configuration. The task connects with the servers here, reconnects
+    /// when they change, and is parked while the region is withdrawn.
+    config: watch::Sender<RegionConfig>,
     home_derp: watch::Sender<bool>,
     /// Sender for raw sealed disco frames (e.g. CallMeMaybe) to relay through this region's
     /// DERP client, keyed by the destination peer's node public key. Bounded; a dropped frame
@@ -122,109 +134,277 @@ struct RegionEntry {
 }
 
 impl Multiderp {
+    /// Start the region's task, or bring a withdrawn one back, with `region`'s servers; a running
+    /// task whose servers changed reconnects with the new ones. Returns whether the region was
+    /// withdrawn until now, so routes through it may need refreshing.
     #[tracing::instrument(skip_all, fields(region_id = %id))]
     async fn ensure_region(
         &mut self,
         id: RegionId,
         region: &DerpRegion,
-        mut shutdown: watch::Receiver<bool>,
-    ) {
-        // TODO(npry): update if region info changes
-
-        if self.derps.contains_key(&id) {
-            tracing::trace!("region already existed");
-            return;
+        shutdown: watch::Receiver<bool>,
+    ) -> bool {
+        let configure = |entry: &RegionEntry| configure_region(&entry.config, region);
+        if let Some(entry) = self.derps.get(&id) {
+            if configure(entry) {
+                tracing::debug!("the region's servers changed; reconnecting with the new ones");
+            }
+            return false;
+        }
+        if let Some(entry) = self.withdrawn.remove(&id) {
+            tracing::debug!("a withdrawn region is back in the DERP map");
+            configure(&entry);
+            self.derps.insert(id, entry);
+            return true;
         }
 
-        let region = region.clone();
         // `.clone()`: `node_keys` is no longer `Copy`, so own a clone for the spawned task (the
         // shared `self.env` keypair stays put and zeroizes on its own drop).
         let keys = self.env.keys.node_keys.clone();
 
-        let (transport_id, mut up, down) = match self.dataplane.ask(NewUnderlayTransport).await {
+        let (transport_id, up, down) = match self.dataplane.ask(NewUnderlayTransport).await {
             Ok(val) => val,
             Err(SendError::ActorNotRunning(..) | SendError::ActorStopped) => {
                 if !*shutdown.borrow() {
                     panic!("dataplane has stopped but we're not shutting down");
                 }
 
-                return;
+                return false;
             }
             // A transient mailbox-full / timeout (or handler) error must degrade a single region
             // rather than abort DERP setup for the whole node. Skip this region; it is re-attempted
             // on the next derp-map update or send_disco.
             Err(e) => {
                 tracing::error!(error = %e, "multiderp: failed to set up DERP region; skipping");
-                return;
+                return false;
             }
         };
-        let (home_derp_tx, mut home_derp_rx) = watch::channel(false);
-        let (disco_tx, mut disco_rx) = mpsc::channel::<(NodePublicKey, Vec<u8>)>(8);
+        let initial = RegionConfig {
+            region: Some(region.clone()),
+            withdrawals: 0,
+        };
+        let spawned_after = initial.withdrawals;
+        let (config_tx, config_rx) = watch::channel(initial);
+        let (home_derp_tx, home_derp_rx) = watch::channel(false);
+        let (disco_tx, disco_rx) = mpsc::channel::<(NodePublicKey, Vec<u8>)>(8);
 
         let peer_db = self.peer_db.clone();
         let direct_sock = self.direct_sock.clone();
         let observed_routes = self.observed_routes.clone();
 
-        self.tasks.spawn(async move {
-            let mut backoff = DerpBackoff::default();
-            while !*shutdown.borrow() {
-                tokio::select! {
-                    _ = shutdown.changed() => {
-                        break;
-                    },
-                    ret = run_derp_once(
-                        id,
-                        &region,
-                        // `run_derp_once` consumes the keypair and this is a reconnect loop, so
-                        // clone per attempt (the key is no longer `Copy`).
-                        keys.clone(),
-                        &down,
-                        &mut up,
-                        &mut home_derp_rx,
-                        &mut disco_rx,
-                        &peer_db,
-                        &direct_sock,
-                        &observed_routes,
-                    ) => match ret {
-                        // A clean return (e.g. the connection closed without error) resets the
-                        // backoff so the next failure starts from the bottom of the schedule.
-                        Ok(()) => backoff.reset(),
-                        // On error, wait a jittered, n²-growing delay (capped at 5s) before
-                        // reconnecting — Go magicsock's `util/backoff` schedule — rather than the
-                        // old flat 500ms, which hammered a down/restarting region at a steady 2 Hz.
-                        Err(e) => {
-                            let delay = backoff.next_delay(&mut rand::rng());
-                            tracing::error!(
-                                error = %e,
-                                region_id = %id,
-                                backoff_ms = delay.as_millis() as u64,
-                                "running derp client",
-                            );
-                            tokio::time::sleep(delay).await;
-                        }
-                    },
-                }
-
-                if up.is_closed() {
-                    tracing::warn!(region_id = %id, "underlay up channel closed!");
-                    break;
-                }
-
-                if down.is_closed() {
-                    tracing::warn!(region_id = %id, "underlay down channel closed!");
-                    break;
-                }
-            }
-        });
+        self.tasks.spawn(region_worker(
+            id,
+            RegionQueues {
+                config: config_rx,
+                spawned_after,
+                shutdown,
+                up,
+                down,
+                home_derp: home_derp_rx,
+                disco: disco_rx,
+            },
+            async move |region, queues| {
+                run_derp_once(
+                    id,
+                    region,
+                    // `run_derp_once` consumes the keypair and this is a reconnect loop, so clone
+                    // per attempt (the key is no longer `Copy`).
+                    keys.clone(),
+                    &queues.down,
+                    &mut queues.up,
+                    &mut queues.home_derp,
+                    &mut queues.disco,
+                    &peer_db,
+                    &direct_sock,
+                    &observed_routes,
+                )
+                .await
+            },
+        ));
 
         self.derps.insert(
             id,
             RegionEntry {
                 transport_id,
+                config: config_tx,
                 home_derp: home_derp_tx,
                 disco_tx,
             },
         );
+        false
+    }
+}
+
+/// A region task's configuration.
+#[derive(Clone, Debug, PartialEq)]
+struct RegionConfig {
+    /// The region's servers, `None` while the region is withdrawn.
+    region: Option<DerpRegion>,
+    /// How many times the region has been withdrawn. A withdrawal and the restore after it can
+    /// reach the task as one change of the watch; the count is what the withdrawal leaves behind,
+    /// so the task still drops what was queued before it reconnects (review 88 R3-H3).
+    withdrawals: u64,
+}
+
+/// Give the region `region`'s servers, restoring it if it was withdrawn. Returns whether the
+/// configuration changed.
+fn configure_region(config: &watch::Sender<RegionConfig>, region: &DerpRegion) -> bool {
+    config.send_if_modified(|current| {
+        let changed = current.region.as_ref() != Some(region);
+        if changed {
+            current.region = Some(region.clone());
+        }
+        changed
+    })
+}
+
+/// Withdraw the region: its task drops the connection and parks.
+fn withdraw_region(config: &watch::Sender<RegionConfig>) {
+    config.send_modify(|current| {
+        current.region = None;
+        current.withdrawals += 1;
+    });
+}
+
+/// The channels one region's task runs on.
+struct RegionQueues {
+    /// The region's configuration.
+    config: watch::Receiver<RegionConfig>,
+    /// The withdrawal count of the configuration the task was spawned with, taken when the
+    /// channel was made, not when the task first runs: a withdrawal and restore before its first
+    /// poll still count (review 89 R1-H2).
+    spawned_after: u64,
+    shutdown: watch::Receiver<bool>,
+    /// Packets the dataplane routes to the region.
+    up: UnderlayFromDataplane,
+    /// Packets received from the region.
+    down: UnderlayToDataplane,
+    /// Whether the region is this node's home, which keeps its connection up while idle.
+    home_derp: watch::Receiver<bool>,
+    /// Disco frames to relay through the region.
+    disco: mpsc::Receiver<(NodePublicKey, Vec<u8>)>,
+}
+
+/// One region's task: runs `connect` (one connection's lifetime, [`run_derp_once`]) with the
+/// region's current servers, reconnecting with backoff, until shutdown or until the dataplane goes.
+///
+/// A change of servers drops the connection and reconnects with the new ones. A withdrawal drops
+/// the connection and parks the task: it dials nothing, and drops every packet and disco frame
+/// queued for the region, so a route that still names the region's transport carries no traffic,
+/// until the region is restored (review 88 R2-H3). A restored task first drops whatever is still
+/// queued, so nothing routed to the region while it was withdrawn goes out on the new connection,
+/// however soon the restore followed (review 88 R3-H3); a packet routed after the restore but
+/// before the task ran is dropped with them, as a lost packet. A configuration change also cuts a
+/// reconnect backoff short.
+async fn region_worker(
+    id: RegionId,
+    mut queues: RegionQueues,
+    mut connect: impl AsyncFnMut(&DerpRegion, &mut RegionQueues) -> Result<(), ts_derp::Error>,
+) {
+    let mut backoff = DerpBackoff::default();
+    // The withdrawals counted when the task last connected, or was spawned.
+    let mut connected_after = queues.spawned_after;
+    while !*queues.shutdown.borrow() {
+        let current = queues.config.borrow_and_update().clone();
+        if current.region.is_some() && current.withdrawals != connected_after {
+            // Withdrawn since the last connection, and restored, perhaps in the same change: the
+            // traffic queued meanwhile was routed to a withdrawn region.
+            // What is queued now, no more: the drain cannot be held by a busy producer.
+            let packets = queues.up.discard_queued();
+            let backlog = queues.disco.len();
+            let mut frames = 0;
+            while frames < backlog && queues.disco.try_recv().is_ok() {
+                frames += 1;
+            }
+            tracing::debug!(
+                region_id = %id,
+                packets,
+                frames,
+                "a restored DERP region drops what was queued while it was withdrawn"
+            );
+            connected_after = current.withdrawals;
+        }
+        let Some(region) = current.region else {
+            tokio::select! {
+                biased;
+                _ = queues.shutdown.changed() => break,
+                changed = queues.config.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    backoff.reset();
+                }
+                packets = queues.up.recv() => {
+                    let Some((peer, _)) = packets else {
+                        break;
+                    };
+                    tracing::trace!(region_id = %id, ?peer, "dropping a packet for a withdrawn DERP region");
+                }
+                frame = queues.disco.recv() => {
+                    if frame.is_none() {
+                        break;
+                    }
+                    tracing::trace!(region_id = %id, "dropping a disco frame for a withdrawn DERP region");
+                }
+            }
+            continue;
+        };
+
+        let mut config = queues.config.clone();
+        let mut shutdown = queues.shutdown.clone();
+        // A withdrawal or a change of servers takes effect before any traffic queued with it.
+        let ret = tokio::select! {
+            biased;
+            _ = shutdown.changed() => break,
+            changed = config.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                // Withdrawn or given new servers: drop this connection and start again from the
+                // current configuration.
+                backoff.reset();
+                continue;
+            }
+            ret = connect(&region, &mut queues) => ret,
+        };
+        match ret {
+            // A clean return (e.g. the connection closed without error) resets the backoff so the
+            // next failure starts from the bottom of the schedule.
+            Ok(()) => backoff.reset(),
+            // On error, wait a jittered, n²-growing delay (capped at 5s) before reconnecting — Go
+            // magicsock's `util/backoff` schedule — rather than the old flat 500ms, which hammered
+            // a down/restarting region at a steady 2 Hz.
+            Err(e) => {
+                let delay = backoff.next_delay(&mut rand::rng());
+                tracing::error!(
+                    error = %e,
+                    region_id = %id,
+                    backoff_ms = delay.as_millis() as u64,
+                    "running derp client",
+                );
+                tokio::select! {
+                    _ = queues.shutdown.changed() => break,
+                    // A withdrawal or new servers: act on them now, not after the backoff.
+                    changed = queues.config.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        backoff.reset();
+                    }
+                    _ = tokio::time::sleep(delay) => {}
+                }
+            }
+        }
+
+        if queues.up.is_closed() {
+            tracing::warn!(region_id = %id, "underlay up channel closed!");
+            break;
+        }
+
+        if queues.down.is_closed() {
+            tracing::warn!(region_id = %id, "underlay down channel closed!");
+            break;
+        }
     }
 }
 
@@ -772,6 +952,7 @@ impl kameo::Actor for Multiderp {
             direct_sock: Default::default(),
             observed_routes: Default::default(),
             derps: Default::default(),
+            withdrawn: Default::default(),
             regions: Default::default(),
             tasks,
             current_home_derp: None,
@@ -792,25 +973,56 @@ impl Message<Arc<ts_control::StateUpdate>> for Multiderp {
             return;
         };
 
+        // A region the new map does not have is withdrawn (an empty map withdraws every one):
+        // nothing is routed or relayed through it any more.
+        let mut routes_changed = false;
+        let gone: Vec<RegionId> = self
+            .derps
+            .keys()
+            .chain(self.regions.keys())
+            .filter(|id| !derp_map.contains_key(id))
+            .copied()
+            .collect();
+        for id in gone {
+            self.regions.remove(&id);
+            if let Some(entry) = self.derps.remove(&id) {
+                tracing::info!(region_id = %id, "DERP region withdrawn from the map");
+                entry.home_derp.send_replace(false);
+                withdraw_region(&entry.config);
+                self.withdrawn.insert(id, entry);
+                routes_changed = true;
+            }
+        }
+
         for (id, region) in derp_map {
             self.regions.insert(*id, region.clone());
-            self.ensure_region(*id, region, self.env.shutdown.clone())
+            routes_changed |= self
+                .ensure_region(*id, region, self.env.shutdown.clone())
                 .await;
 
             // If this is the home region and it was just started, it needs to be notified that it's
             // the home region.
             if let Some(home_derp) = self.current_home_derp
                 && *id == home_derp
+                && let Some(entry) = self.derps.get(&home_derp)
             {
-                self.derps
-                    .get_mut(&home_derp)
-                    .unwrap()
-                    .home_derp
-                    .send_replace(true);
+                entry.home_derp.send_replace(true);
             }
+        }
+
+        // Routes resolved through a region that left or came back are stale: the route updater
+        // resolves them again against the regions as they are now.
+        if routes_changed && let Err(e) = self.env.publish(DerpRoutesChanged).await {
+            tracing::error!(error = %e, "publishing a DERP region withdrawal");
         }
     }
 }
+
+/// A DERP map withdrew or restored a region, so peer routes resolved through it are stale (review
+/// 88 R2-H3). Published by [`Multiderp`] once its region set is updated; the route updater resolves
+/// every peer's route again.
+#[derive(Debug, Clone, Copy)]
+pub struct DerpRoutesChanged;
 
 impl Message<Arc<PeerState>> for Multiderp {
     type Reply = ();
@@ -936,6 +1148,419 @@ mod tests {
 
     use super::*;
 
+    /// Review 88 H7 (design §2d.5, the DERP clear): a DERP map that no longer has a region
+    /// withdraws it, an empty map withdraws every one, and a later map that restores it brings the
+    /// same region back. Before, the handler only ever inserted, so a cleared region stayed
+    /// routable. The non-home region tasks here never connect: they dial only on traffic.
+    #[tokio::test]
+    async fn a_withdrawn_region_is_no_longer_routable() {
+        use kameo::actor::Spawn as _;
+
+        let env = crate::peer_tracker::tka_tests::test_env();
+        let dataplane = crate::dataplane::DataplaneActor::spawn(env.clone());
+        let (_home_tx, home_rx) = watch::channel(None);
+        let multiderp = Multiderp::spawn((env.clone(), dataplane, home_rx));
+        let with = |regions: &str| {
+            let folded = ts_control::FoldedMap::default()
+                .with_response(format!(r#"{{"DERPMap": {{"Regions": {{{regions}}}}}}}"#).as_bytes())
+                .expect("a map");
+            let mut update = folded.state_update();
+            update.derp = Some(
+                folded
+                    .derp_regions()
+                    .map(|r| (**r).clone())
+                    .unwrap_or_default(),
+            );
+            Arc::new(update)
+        };
+        let region = |id: u32| {
+            format!(
+                r#""{id}": {{"RegionID": {id}, "RegionCode": "r{id}", "RegionName": "R",
+                    "Nodes": [{{"Name": "{id}a", "RegionID": {id}, "HostName": "derp.example.com",
+                    "IPv4": "192.0.2.{id}"}}]}}"#
+            )
+        };
+        let transport = async |id: u32| {
+            multiderp
+                .ask(TransportIdForRegion { id: region_id(id) })
+                .await
+                .expect("multiderp up")
+        };
+
+        multiderp
+            .tell(with(&format!("{}, {}", region(7), region(8))))
+            .await
+            .unwrap();
+        let seven = transport(7).await.expect("region 7 is up");
+        assert!(transport(8).await.is_some());
+
+        multiderp.tell(with(&region(8))).await.unwrap();
+        assert_eq!(
+            transport(7).await,
+            None,
+            "a region the map dropped is withdrawn"
+        );
+        assert!(transport(8).await.is_some());
+
+        multiderp.tell(with("")).await.unwrap();
+        assert_eq!(
+            transport(8).await,
+            None,
+            "an empty map withdraws every region"
+        );
+
+        multiderp.tell(with(&region(7))).await.unwrap();
+        assert_eq!(
+            transport(7).await,
+            Some(seven),
+            "a restored region comes back"
+        );
+    }
+
+    /// A region `id` whose one server is `host`.
+    fn region_on(id: u32, host: &str) -> DerpRegion {
+        let folded = ts_control::FoldedMap::default()
+            .with_response(
+                format!(
+                    r#"{{"DERPMap": {{"Regions": {{"{id}": {{"RegionID": {id}, "RegionCode": "r{id}",
+                    "RegionName": "R", "Nodes": [{{"Name": "{id}a", "RegionID": {id},
+                    "HostName": "{host}", "IPv4": "192.0.2.{id}"}}]}}}}}}}}"#
+                )
+                .as_bytes(),
+            )
+            .expect("a map");
+        folded.derp_regions().expect("a DERP map")[&region_id(id)].clone()
+    }
+
+    /// A region task for region 7 on `host`, with a fake connection that reports each dial and
+    /// each packet it sends, as `(server, peer)`.
+    struct TestWorker {
+        config: watch::Sender<RegionConfig>,
+        home: watch::Sender<bool>,
+        route: mpsc::UnboundedSender<(PeerId, Vec<PacketMut>)>,
+        dials: mpsc::UnboundedReceiver<String>,
+        sent: mpsc::UnboundedReceiver<(String, PeerId)>,
+        _shutdown: watch::Sender<bool>,
+        _disco: mpsc::Sender<(NodePublicKey, Vec<u8>)>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl TestWorker {
+        fn spawn(host: &str) -> Self {
+            let (config, config_rx) = watch::channel(RegionConfig {
+                region: Some(region_on(7, host)),
+                withdrawals: 0,
+            });
+            let spawned_after = config_rx.borrow().withdrawals;
+            let (home, home_rx) = watch::channel(true);
+            let (shutdown, shutdown_rx) = watch::channel(false);
+            let activity = crate::dataplane::PeerActivity::default();
+            let (up, route) = UnderlayFromDataplane::for_test(activity.clone());
+            let (down, _received) = UnderlayToDataplane::for_test(activity);
+            let (disco, disco_rx) = mpsc::channel(8);
+            let (dial_tx, dials) = mpsc::unbounded_channel::<String>();
+            let (sent_tx, sent) = mpsc::unbounded_channel::<(String, PeerId)>();
+            let task = tokio::spawn(region_worker(
+                region_id(7),
+                RegionQueues {
+                    config: config_rx,
+                    spawned_after,
+                    shutdown: shutdown_rx,
+                    up,
+                    down,
+                    home_derp: home_rx,
+                    disco: disco_rx,
+                },
+                async move |region: &DerpRegion, queues: &mut RegionQueues| {
+                    let host = region.servers[0].hostname.clone();
+                    dial_tx.send(host.clone()).ok();
+                    while let Some((peer, _)) = queues.up.recv().await {
+                        sent_tx.send((host.clone(), peer)).ok();
+                    }
+                    Ok(())
+                },
+            ));
+            Self {
+                config,
+                home,
+                route,
+                dials,
+                sent,
+                _shutdown: shutdown,
+                _disco: disco,
+                task,
+            }
+        }
+
+        fn send(&self, peer: PeerId) {
+            self.route
+                .send((peer, vec![PacketMut::from(&[0u8; 4][..])]))
+                .unwrap();
+        }
+
+        /// Withdrawn, as the actor does it: no longer home, no configuration.
+        fn withdraw(&self) {
+            self.home.send_replace(false);
+            withdraw_region(&self.config);
+        }
+    }
+
+    /// Review 88 R2-H3, the region task: a home region with a live route connects on its servers
+    /// and carries the route's packets. Withdrawn, it drops the connection, dials nothing, and drops
+    /// the packets a stale route still queues on its transport. Restored with different servers,
+    /// it connects to the new ones. Before the fix a withdrawn task kept sending, and a restored one
+    /// kept the servers it was spawned with.
+    #[tokio::test]
+    async fn a_withdrawn_region_task_parks_and_returns_with_the_current_servers() {
+        let mut worker = TestWorker::spawn("old.example.com");
+        let (peer, stale) = (PeerId(1), PeerId(2));
+
+        assert_eq!(
+            worker.dials.recv().await.as_deref(),
+            Some("old.example.com")
+        );
+        worker.send(peer);
+        assert_eq!(
+            worker.sent.recv().await,
+            Some(("old.example.com".into(), peer))
+        );
+
+        worker.withdraw();
+        tokio::task::yield_now().await;
+        worker.send(stale);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            worker.sent.try_recv().is_err(),
+            "a withdrawn region sends nothing"
+        );
+        assert!(worker.dials.try_recv().is_err(), "and dials nothing");
+
+        configure_region(&worker.config, &region_on(7, "new.example.com"));
+        assert_eq!(
+            worker.dials.recv().await.as_deref(),
+            Some("new.example.com"),
+            "a restored region connects to its current servers"
+        );
+        worker.send(peer);
+        assert_eq!(
+            worker.sent.recv().await,
+            Some(("new.example.com".into(), peer)),
+            "the packet queued while withdrawn was dropped, not sent on restore"
+        );
+        worker.task.abort();
+    }
+
+    /// Review 88 R3-H3: a restore that follows the withdrawal before the task gets a turn. In the
+    /// first case the task never sees the withdrawal on its own (the watch shows it only the
+    /// restore); in the second it has parked, and the restore is ready together with a packet
+    /// queued while it was withdrawn. Either way that packet is dropped, and the first packet
+    /// routed after the restore is the first one sent to the new servers. Before the fix the
+    /// stale packet went out first.
+    #[tokio::test]
+    async fn a_rapid_restore_drops_what_was_queued_while_withdrawn() {
+        let (peer, stale) = (PeerId(1), PeerId(2));
+        for parked_first in [false, true] {
+            let mut worker = TestWorker::spawn("old.example.com");
+            assert_eq!(
+                worker.dials.recv().await.as_deref(),
+                Some("old.example.com")
+            );
+            worker.send(peer);
+            assert_eq!(
+                worker.sent.recv().await,
+                Some(("old.example.com".into(), peer))
+            );
+
+            worker.withdraw();
+            if parked_first {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            worker.send(stale);
+            configure_region(&worker.config, &region_on(7, "new.example.com"));
+            assert_eq!(
+                worker.dials.recv().await.as_deref(),
+                Some("new.example.com"),
+                "parked first: {parked_first}"
+            );
+            worker.send(peer);
+            assert_eq!(
+                worker.sent.recv().await,
+                Some(("new.example.com".into(), peer)),
+                "parked first: {parked_first}: the stale packet is not sent on restore"
+            );
+            worker.task.abort();
+        }
+    }
+
+    /// Review 89 R1-H2: the region is withdrawn, a stale route queues a packet, and the region is
+    /// restored, all before its new task first runs. The task still drops that packet: the first
+    /// packet sent to the restored servers is the one routed after the restore. Before the fix
+    /// the task read its starting withdrawal count when it first ran, saw the restored count, and
+    /// sent the stale packet first.
+    #[tokio::test]
+    async fn a_withdrawal_before_the_task_first_runs_still_drops_its_queue() {
+        let mut worker = TestWorker::spawn("old.example.com");
+        let (live, stale) = (PeerId(1), PeerId(2));
+        worker.withdraw();
+        worker.send(stale);
+        configure_region(&worker.config, &region_on(7, "new.example.com"));
+        assert_eq!(
+            worker.dials.recv().await.as_deref(),
+            Some("new.example.com")
+        );
+        worker.send(live);
+        assert_eq!(
+            worker.sent.recv().await,
+            Some(("new.example.com".into(), live)),
+            "the stale packet is not sent on restore"
+        );
+        worker.task.abort();
+    }
+
+    /// The region task's configuration and home flag, and whether it is withdrawn, for a test.
+    struct RegionStatus(RegionId);
+
+    impl Message<RegionStatus> for Multiderp {
+        type Reply = Option<(Option<String>, bool, bool)>;
+
+        async fn handle(
+            &mut self,
+            msg: RegionStatus,
+            _ctx: &mut Context<Self, Self::Reply>,
+        ) -> Self::Reply {
+            let (entry, withdrawn) = match self.derps.get(&msg.0) {
+                Some(entry) => (entry, false),
+                None => (self.withdrawn.get(&msg.0)?, true),
+            };
+            let host = entry
+                .config
+                .borrow()
+                .region
+                .as_ref()
+                .map(|region| region.servers[0].hostname.clone());
+            Some((host, *entry.home_derp.borrow(), withdrawn))
+        }
+    }
+
+    /// Counts [`DerpRoutesChanged`] on the bus.
+    struct RoutesTap(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl kameo::Actor for RoutesTap {
+        type Args = Arc<std::sync::atomic::AtomicUsize>;
+        type Error = kameo::error::Infallible;
+        async fn on_start(seen: Self::Args, _s: ActorRef<Self>) -> Result<Self, Self::Error> {
+            Ok(Self(seen))
+        }
+    }
+
+    impl Message<DerpRoutesChanged> for RoutesTap {
+        type Reply = ();
+        async fn handle(&mut self, _m: DerpRoutesChanged, _c: &mut Context<Self, Self::Reply>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// A delivery barrier: the bus delivers to each subscriber in order, so once the tap has
+    /// seen this, it has seen everything published before it.
+    #[derive(Clone)]
+    struct TapBarrier(Arc<tokio::sync::Notify>);
+
+    impl Message<TapBarrier> for RoutesTap {
+        type Reply = ();
+        async fn handle(&mut self, m: TapBarrier, _c: &mut Context<Self, Self::Reply>) {
+            m.0.notify_one();
+        }
+    }
+
+    /// Review 88 R2-H3, the actor: withdrawing the home region clears its home flag and parks its
+    /// task, and tells the route updater to resolve routes again; restoring it with different
+    /// servers hands the task the new servers and tells the route updater again. A map that only
+    /// changes a live region's servers reconfigures it without a route refresh.
+    #[tokio::test]
+    async fn a_withdrawn_home_region_parks_and_refreshes_routes() {
+        use kameo::actor::Spawn as _;
+
+        let env = crate::peer_tracker::tka_tests::test_env();
+        let dataplane = crate::dataplane::DataplaneActor::spawn(env.clone());
+        let (_home_tx, home_rx) = watch::channel(None);
+        let multiderp = Multiderp::spawn((env.clone(), dataplane, home_rx));
+        let refreshes: Arc<std::sync::atomic::AtomicUsize> = Default::default();
+        let tap = RoutesTap::spawn(refreshes.clone());
+        env.subscribe::<DerpRoutesChanged>(&tap).await.unwrap();
+        env.subscribe::<TapBarrier>(&tap).await.unwrap();
+        let with = |regions: Vec<DerpRegion>| {
+            let mut update = ts_control::FoldedMap::default().state_update();
+            update.derp = Some(
+                regions
+                    .into_iter()
+                    .map(|region| (region_id(7), region))
+                    .collect(),
+            );
+            Arc::new(update)
+        };
+        let status = async || multiderp.ask(RegionStatus(region_id(7))).await.unwrap();
+        let refreshed = async || {
+            // One ask round trip settles the actor, so what it published is on the bus; the
+            // barrier then reaches the tap after it.
+            multiderp.ask(RegionStatus(region_id(7))).await.unwrap();
+            let delivered = Arc::new(tokio::sync::Notify::new());
+            env.publish(TapBarrier(delivered.clone())).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), delivered.notified())
+                .await
+                .expect("the tap sees the barrier");
+            refreshes.load(std::sync::atomic::Ordering::SeqCst)
+        };
+
+        multiderp
+            .tell(with(vec![region_on(7, "old.example.com")]))
+            .await
+            .unwrap();
+        // Acknowledged, unlike the watch bridge. The bridge's own first value, `None`, changes
+        // nothing.
+        multiderp
+            .ask(SetHomeRegion(Some(region_id(7))))
+            .await
+            .unwrap();
+        assert_eq!(
+            status().await,
+            Some((Some("old.example.com".into()), true, false)),
+            "region 7 is home"
+        );
+
+        multiderp.tell(with(Vec::new())).await.unwrap();
+        assert_eq!(
+            status().await,
+            Some((None, false, true)),
+            "withdrawn: parked and no longer home"
+        );
+        assert_eq!(refreshed().await, 1, "routes through it are resolved again");
+
+        multiderp
+            .tell(with(vec![region_on(7, "new.example.com")]))
+            .await
+            .unwrap();
+        assert_eq!(
+            status().await,
+            Some((Some("new.example.com".into()), true, false)),
+            "restored with the current servers, home again"
+        );
+        assert_eq!(refreshed().await, 2);
+
+        multiderp
+            .tell(with(vec![region_on(7, "newer.example.com")]))
+            .await
+            .unwrap();
+        assert_eq!(
+            status().await,
+            Some((Some("newer.example.com".into()), true, false))
+        );
+        assert_eq!(
+            refreshed().await,
+            2,
+            "a live region's new servers move no route"
+        );
+    }
+
     fn localhost() -> std::net::SocketAddr {
         "127.0.0.1:0".parse().unwrap()
     }
@@ -1018,6 +1643,7 @@ mod tests {
             ssh_host_keys: vec![],
             service_vips: Default::default(),
             unsigned_peer_api_only: false,
+            extra: Default::default(),
         }
     }
 

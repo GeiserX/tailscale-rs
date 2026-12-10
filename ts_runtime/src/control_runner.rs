@@ -18,7 +18,11 @@ use ts_control::{
 };
 use ts_magicsock::SelfEndpointType;
 
-use crate::{derp_latency::DerpLatencyMeasurement, direct::EndpointAdvertisement};
+use crate::{
+    derp_latency::DerpLatencyMeasurement,
+    direct::EndpointAdvertisement,
+    tka_chain::{AuthorityChange, ChainState, SyncKind, SyncOutcome, TkaAuthority, TkaChainStore},
+};
 
 /// Actor responsible for maintaining the connection to control.
 ///
@@ -33,32 +37,22 @@ pub struct ControlRunner {
     ssh_policy: watch::Sender<Option<SshPolicy>>,
     /// Latest Tailnet Lock status pushed by control, or `None` until control sends one.
     tka: watch::Sender<Option<TkaStatus>>,
-    /// The locally-synced Tailnet-Lock state (verified `Authority` + AUM store), or `None` until a
-    /// successful bootstrap+sync. Held here because `ControlRunner` owns the netmap stream that
-    /// triggers resync. Mutated only on the actor thread (the netmap handler spawns the sync RPC and
-    /// the result returns via the [`TkaSynced`] self-message).
-    tka_synced: Option<crate::tka_sync::SyncedTka>,
-    /// The Tailnet-Lock chain persisted beside the cached netmap for the cold-start replay, and the
-    /// single ordered path that writes or removes it. See [`PersistedTkaChain`].
-    tka_chain: PersistedTkaChain,
+    /// The profile's Tailnet-Lock chain, its store and the one authority task advancing it: opened
+    /// at start-up apart from the netmap cache, and changed only by a verified sync whose chain the
+    /// store committed (design §2a.8). Mutated only on the actor thread (the netmap handler starts
+    /// the sync and the result returns via the [`TkaSynced`] self-message).
+    authority: TkaAuthority,
     /// The verified TKA [`Authority`](ts_tka::Authority) the peer tracker **enforces** (Go
     /// `tkaFilterNetmapLocked`). `None` until the first successful sync, and reset to `None` when the
     /// lock is disabled. This is the SOLE delivery channel to the peer tracker (which holds the
     /// matching `Receiver` and reads it on every peer upsert): a `watch` cell, not a bus message, so
     /// the latest value is always readable, never dropped under load, and writes are strictly ordered
     /// by this actor — a disable (`None`) can never be reordered behind or dropped before a stale
-    /// `Some`. Written only from [`apply_tka_synced`] (enable) and [`maybe_sync_tka`] (disable), both
-    /// on the actor thread. The published `Authority` has always passed `VerifiedAumChain::verify`.
+    /// `Some`. Written only on the actor thread, from start-up and from a committed sync. The
+    /// published `Authority` has always passed `VerifiedAumChain::verify`, and only a verified
+    /// disablement clears it ([`publish_authority_change`]).
     tka_authority: watch::Sender<Option<Arc<ts_tka::Authority>>>,
-    /// In-flight guard: `true` while a sync RPC task is running, so a burst of netmap updates does
-    /// not spawn overlapping syncs (Go serializes sync under `b.mu`).
-    tka_syncing: bool,
-    /// Monotonic generation stamped when a disable (or a fresh sync) supersedes any in-flight sync.
-    /// `maybe_sync_tka` bumps this on a disable transition and captures it into each spawned sync;
-    /// [`apply_tka_synced`] discards a sync result whose captured generation is stale, so a lock
-    /// disabled *while a sync was in flight* is never re-enabled by that sync's late `Ok(Some)`
-    /// (the in-flight window the `tka_synced.is_some()` disable guard alone does not cover).
-    tka_generation: u64,
+
     /// Latest cert-domain list from control's netmap DNS config (Go `nm.DNS.CertDomains`), or empty
     /// until control sends a DNS config carrying one. The facade reads this for `Device::cert_domains`.
     cert_domains: watch::Sender<Vec<String>>,
@@ -139,6 +133,9 @@ pub struct ControlRunner {
     /// The status pump and the sideband reader. Aborted on [`Drop`] so they cannot outlive the
     /// actor.
     tasks: Vec<tokio::task::JoinHandle<()>>,
+    /// The `StateUpdate` published for each accepted map, until the bus subscribers read
+    /// installed state.
+    legacy: crate::compat::LegacyProjection,
 }
 
 /// The number of consecutive failed automatic-reauth attempts after which the runner gives up
@@ -155,6 +152,8 @@ impl Drop for ControlRunner {
         for task in &self.tasks {
             task.abort();
         }
+        // `on_stop` has joined it on every ordinary stop; this only covers a drop without one.
+        self.authority.abort();
     }
 }
 
@@ -193,6 +192,16 @@ pub struct Params {
     /// Sender for the latest control time the peer tracker judges expiry against (Go
     /// `onControlTime`). The runner forwards the client's samples of the current epoch.
     pub(crate) control_time: watch::Sender<Option<ControlTimeSample>>,
+
+    /// Sender for the runner's current epoch (Go's `b.cc`). The runner is the sole writer: a
+    /// logout moves it before anything else, and the peer tracker re-admits a retained peer set
+    /// only within the epoch that offered it.
+    pub(crate) epoch: watch::Sender<Epoch>,
+
+    /// The profile's Tailnet-Lock chain store, opened by [`Runtime::spawn`](crate::Runtime) before
+    /// this runner starts and, for a configured directory, under the profile's lease, which the
+    /// runner holds until it is dropped (design F2a-3).
+    pub(crate) tka_store: TkaChainStore,
 }
 
 #[doc(hidden)]
@@ -240,190 +249,251 @@ impl kameo::Actor for ControlRunner {
     type Args = Params;
     type Error = ControlRunnerError;
 
-    async fn on_start(params: Params, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
-        // Cold start: replay the netmap this node cached the last time control granted it
-        // `cache-network-maps` (Go `nodecap.CacheNetworkMaps`, capability version 135 — upstream
-        // does the same from `ipnlocal.Start`, feeding the cached map through
-        // `setControlClientStatusLocked` before it builds its control client). Publishing it here,
-        // ahead of registration, is the whole point: the peer tracker, dataplane and packet filter
-        // get the last-known peers, DERP map and rules while this node is still doing its
-        // register/poll round trips, so peer connectivity can start coming up before control has
-        // said a word. Control's own first netmap lands on the same bus moments later and replaces
-        // it, and a netmap that no longer carries the attribute deletes the cache once it is
-        // installed (see `ts_control::NetmapCacheWriter`).
-        //
-        // Nothing here can fail the start-up: no cache configured, nothing cached, or an
-        // undecodable cache all mean "carry on without one".
-        let cached_home_derp = replay_cached_netmap(&params).await;
-
-        // The interactive AuthURL, captured on the first unauthorized reply and reused as the
-        // `followup` on every subsequent poll so control long-polls ONE stable URL (rather than
-        // minting a fresh, racing URL each retry) until the user visits it.
-        let mut login_url: Option<url::Url> = None;
-        loop {
-            match AsyncControlClient::check_auth(
-                &params.config,
-                &params.env.keys,
-                params.auth_key.as_deref(),
-                login_url.as_ref(),
-            )
-            .await
-            {
-                Ok(()) => break,
-                Err(ControlError::MachineNotAuthorized(u)) => {
-                    // Capture the FIRST url and keep showing/following-up on it, so the link the
-                    // user opened stays valid instead of being superseded by the next poll.
-                    let url = login_url.get_or_insert(u).clone();
-                    tracing::info!(auth_url = %url, "please authorize this machine or pass an auth key");
-                    // Publish `NeedsLogin(url)` only when it actually changes the cell. With `followup`
-                    // set, the SAME URL is re-affirmed on every long-poll timeout; a bare `send_replace`
-                    // re-notifies `state_rx` each cycle, so the bus re-emits `browse_to_url` for a link
-                    // the user already has — reopening it repeatedly. `send_if_modified` dedups the
-                    // no-op, mirroring `project_login_url` (the mid-session re-auth path).
-                    let next = crate::DeviceState::NeedsLogin(url);
-                    params.state_tx.send_if_modified(|current| {
-                        if *current == next {
-                            false
-                        } else {
-                            *current = next.clone();
-                            true
-                        }
-                    });
-                    // With followup set, check_auth long-polls until the URL is visited; this short
-                    // sleep only applies if control times the poll out, and we re-followup the SAME url.
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                }
-                Err(ControlError::NeedsMachineAuth) => {
-                    // The node is registered with a valid key but awaiting ADMIN APPROVAL on an
-                    // approval-gated tailnet, and control offered NO interactive URL. This is
-                    // TRANSIENT (Go's `NeedsMachineAuth`): poll registration until an admin approves,
-                    // then `check_auth` returns `Ok(())` → the loop breaks and the node comes up with
-                    // no re-registration. Publishing the (no-URL) `NeedsMachineAuth` state — NOT a
-                    // terminal `Failed` and NOT `NeedsLogin` (there is no URL to open) — lets a
-                    // watcher / `wait_until_running` see "awaiting approval" instead of an opaque
-                    // timeout. Same 5s poll cadence as the `MachineNotAuthorized(url)` arm.
-                    tracing::info!(
-                        "machine awaiting admin approval to join the tailnet; polling until approved"
-                    );
+    async fn on_start(mut params: Params, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
+        // The Tailnet-Lock chain is opened and verified on its own, before the cached netmap is
+        // replayed and before control answers, as Go opens a profile's authority apart from its
+        // netmap cache: a verified chain enforces from the first netmap on, cached or live, even
+        // when there is no cache to replay (design §5.2, F2a-2).
+        // The authority takes the store, and with it the runner's hold on the lease; the empty
+        // in-memory store left in `params` is never used.
+        let store = std::mem::replace(&mut params.tka_store, TkaChainStore::memory());
+        // Everything the start-up waits on runs under the runtime's shutdown, since the runner
+        // holds the profile's lease from here on (design F2a-3): the chain and the cached netmap
+        // are read from disk, then registration and the session bring-up wait on control.
+        let startup = async {
+            let authority = TkaAuthority::open(store).await;
+            match authority.chain() {
+                ChainState::Verified(synced) => {
+                    tracing::info!("enforcing the tailnet-lock chain stored by an earlier run");
                     params
-                        .state_tx
-                        .send_replace(crate::DeviceState::NeedsMachineAuth);
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+                        .tka_authority
+                        .send_replace(Some(synced.authority.clone()));
                 }
-                Err(ControlError::RateLimited(rle)) => {
-                    // Control asked us to slow down (429, or 503 with a `Retry-After`). Wait the
-                    // delay it asked for, capped at five minutes, and retry: this is transient, NOT
-                    // a terminal `Failed`, so the runner must not stop (Go's `authRoutine` calls
-                    // `waitRetryAfter` instead of its backoff).
-                    wait_out_startup_rate_limit("authRoutine", &rle, &params.env.shutdown).await?;
-                }
-                Err(e) => {
-                    // Followup auth path gone: while long-polling a STABLE AuthURL, control returns
-                    // an HTTP registration error (410 "auth path not found") once the path is either
-                    // VISITED + approved (consumed) or expired. This is NOT terminal — drop the
-                    // followup and re-register ONCE: an approved node key comes back `MachineAuthorized`
-                    // (`Ok(())` → login completes), an expired one comes back with a fresh AuthURL.
-                    // Without this, the user's own approval (which consumes the path → 410) kills the
-                    // runner. Bounded: on re-register `login_url` is None, so a repeat HTTP error falls
-                    // through to the terminal handling below (no infinite loop).
-                    if login_url.is_some()
-                        && matches!(
-                            e,
-                            ControlError::Internal(
-                                ts_control::InternalErrorKind::Http,
-                                ts_control::Operation::Registration,
-                            )
-                        )
+                // Go's failed bootstrap: `b.tka` stays nil and the lock admits as off until a sync
+                // verifies a chain; the design's stronger `Unknown` admission is optional and not
+                // applied before S2b. The chain vouches for no cached peer and stays stored.
+                ChainState::Unverifiable => tracing::warn!(
+                    "the stored tailnet-lock chain cannot be verified; enforcing nothing until a sync \
+                     verifies one"
+                ),
+                ChainState::None => {}
+            }
+            // Cold start: replay the netmap this node cached the last time control granted it
+            // `cache-network-maps` (Go `nodecap.CacheNetworkMaps`, capability version 135 — upstream
+            // does the same from `ipnlocal.Start`, feeding the cached map through
+            // `setControlClientStatusLocked` before it builds its control client). Publishing it here,
+            // ahead of registration, is the whole point: the peer tracker, dataplane and packet filter
+            // get the last-known peers, DERP map and rules while this node is still doing its
+            // register/poll round trips, so peer connectivity can start coming up before control has
+            // said a word. Control's own first netmap lands on the same bus moments later and replaces
+            // it, and a netmap that no longer carries the attribute deletes the cache once it is
+            // installed (see `ts_control::NetmapCacheWriter`).
+            //
+            // Nothing here can fail the start-up: no cache configured, nothing cached, or an
+            // undecodable cache all mean "carry on without one".
+            let cached_home_derp = replay_cached_netmap(&params, authority.chain()).await;
+
+            // Registration and the session bring-up wait on control: an interactive login, an
+            // admin's approval, a rate limit, a request control does not answer. The runner holds the
+            // profile's lease meanwhile (design F2a-3), so the runtime's shutdown ends them (below);
+            // they would otherwise keep the profile from the next runtime for as long as control
+            // waits.
+            let registration = async {
+                // The interactive AuthURL, captured on the first unauthorized reply and reused as the
+                // `followup` on every subsequent poll so control long-polls ONE stable URL (rather than
+                // minting a fresh, racing URL each retry) until the user visits it.
+                let mut login_url: Option<url::Url> = None;
+                loop {
+                    match AsyncControlClient::check_auth(
+                        &params.config,
+                        &params.env.keys,
+                        params.auth_key.as_deref(),
+                        login_url.as_ref(),
+                    )
+                    .await
                     {
-                        tracing::info!(
-                            "followup auth path gone (approved or expired); re-registering"
-                        );
-                        login_url = None;
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                        continue;
+                        Ok(()) => break,
+                        Err(ControlError::MachineNotAuthorized(u)) => {
+                            // Capture the FIRST url and keep showing/following-up on it, so the link the
+                            // user opened stays valid instead of being superseded by the next poll.
+                            let url = login_url.get_or_insert(u).clone();
+                            tracing::info!(auth_url = %url, "please authorize this machine or pass an auth key");
+                            // Publish `NeedsLogin(url)` only when it actually changes the cell. With `followup`
+                            // set, the SAME URL is re-affirmed on every long-poll timeout; a bare `send_replace`
+                            // re-notifies `state_rx` each cycle, so the bus re-emits `browse_to_url` for a link
+                            // the user already has — reopening it repeatedly. `send_if_modified` dedups the
+                            // no-op, mirroring `project_login_url` (the mid-session re-auth path).
+                            let next = crate::DeviceState::NeedsLogin(url);
+                            params.state_tx.send_if_modified(|current| {
+                                if *current == next {
+                                    false
+                                } else {
+                                    *current = next.clone();
+                                    true
+                                }
+                            });
+                            // With followup set, check_auth long-polls until the URL is visited; this short
+                            // sleep only applies if control times the poll out, and we re-followup the SAME url.
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                        }
+                        Err(ControlError::NeedsMachineAuth) => {
+                            // The node is registered with a valid key but awaiting ADMIN APPROVAL on an
+                            // approval-gated tailnet, and control offered NO interactive URL. This is
+                            // TRANSIENT (Go's `NeedsMachineAuth`): poll registration until an admin approves,
+                            // then `check_auth` returns `Ok(())` → the loop breaks and the node comes up with
+                            // no re-registration. Publishing the (no-URL) `NeedsMachineAuth` state — NOT a
+                            // terminal `Failed` and NOT `NeedsLogin` (there is no URL to open) — lets a
+                            // watcher / `wait_until_running` see "awaiting approval" instead of an opaque
+                            // timeout. Same 5s poll cadence as the `MachineNotAuthorized(url)` arm.
+                            tracing::info!(
+                                "machine awaiting admin approval to join the tailnet; polling until approved"
+                            );
+                            params
+                                .state_tx
+                                .send_replace(crate::DeviceState::NeedsMachineAuth);
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                        }
+                        Err(ControlError::RateLimited(rle)) => {
+                            // Control asked us to slow down (429, or 503 with a `Retry-After`). Wait the
+                            // delay it asked for, capped at five minutes, and retry: this is transient, NOT
+                            // a terminal `Failed`, so the runner must not stop (Go's `authRoutine` calls
+                            // `waitRetryAfter` instead of its backoff).
+                            wait_out_startup_rate_limit("authRoutine", &rle, &params.env.shutdown)
+                                .await?;
+                        }
+                        Err(e) => {
+                            // Followup auth path gone: while long-polling a STABLE AuthURL, control returns
+                            // an HTTP registration error (410 "auth path not found") once the path is either
+                            // VISITED + approved (consumed) or expired. This is NOT terminal — drop the
+                            // followup and re-register ONCE: an approved node key comes back `MachineAuthorized`
+                            // (`Ok(())` → login completes), an expired one comes back with a fresh AuthURL.
+                            // Without this, the user's own approval (which consumes the path → 410) kills the
+                            // runner. Bounded: on re-register `login_url` is None, so a repeat HTTP error falls
+                            // through to the terminal handling below (no infinite loop).
+                            if login_url.is_some()
+                                && matches!(
+                                    e,
+                                    ControlError::Internal(
+                                        ts_control::InternalErrorKind::Http,
+                                        ts_control::Operation::Registration,
+                                    )
+                                )
+                            {
+                                tracing::info!(
+                                    "followup auth path gone (approved or expired); re-registering"
+                                );
+                                login_url = None;
+                                tokio::time::sleep(Duration::from_secs(1)).await;
+                                continue;
+                            }
+                            // A hard registration failure (bad/expired/unknown auth key, etc.). Log the
+                            // specific reason control gave AND publish it as a typed `Failed` state so
+                            // `Device::wait_until_running` returns the actionable reason (tsr-kqj) instead
+                            // of the opaque `Internal(Actor)` the caller would otherwise see once the
+                            // stopped actor is next asked. Publishing before `return Err` is why the state
+                            // sender lives on `Runtime`, not on `Self` (which never gets constructed here).
+                            let reason = crate::RegistrationError::from(&e);
+                            tracing::error!(error = %e, "registration failed; control runner stopping");
+                            params
+                                .state_tx
+                                .send_replace(crate::DeviceState::Failed(reason));
+                            return Err(e.into());
+                        }
                     }
-                    // A hard registration failure (bad/expired/unknown auth key, etc.). Log the
-                    // specific reason control gave AND publish it as a typed `Failed` state so
-                    // `Device::wait_until_running` returns the actionable reason (tsr-kqj) instead
-                    // of the opaque `Internal(Actor)` the caller would otherwise see once the
-                    // stopped actor is next asked. Publishing before `return Err` is why the state
-                    // sender lives on `Runtime`, not on `Self` (which never gets constructed here).
-                    let reason = crate::RegistrationError::from(&e);
-                    tracing::error!(error = %e, "registration failed; control runner stopping");
-                    params
-                        .state_tx
-                        .send_replace(crate::DeviceState::Failed(reason));
-                    return Err(e.into());
                 }
-            }
-        }
-        // check_auth succeeded, but the node is not "up" until the netmap stream is actually
-        // attached below. Publish `Running` only AFTER `attach_stream` so `wait_until_running` never
-        // resolves `Ok` for a device whose stream connect failed (which would leave a stopped actor
-        // behind). If the connect/subscribe steps fail, publish a transient `Failed` first so the
-        // waiter sees an actionable reason instead of the opaque post-mortem `Internal(Actor)`.
-        // The epoch and the first login goal are the runner's (Go `b.cc`, and the goal `Start`
-        // submits). The client stamps the epoch on every status and runs its registrations under
-        // the goal until a new one replaces it, so what it reports passes the `Status` handler's
-        // checks from the first status on.
-        let epoch = Epoch::initial();
-        let login_gen = LoginGen::next();
+                // check_auth succeeded, but the node is not "up" until the netmap stream is actually
+                // attached below. Publish `Running` only AFTER `attach_stream` so `wait_until_running` never
+                // resolves `Ok` for a device whose stream connect failed (which would leave a stopped actor
+                // behind). If the connect/subscribe steps fail, publish a transient `Failed` first so the
+                // waiter sees an actionable reason instead of the opaque post-mortem `Internal(Actor)`.
+                // The epoch and the first login goal are the runner's (Go `b.cc`, and the goal `Start`
+                // submits). The client stamps the epoch on every status and runs its registrations under
+                // the goal until a new one replaces it, so what it reports passes the `Status` handler's
+                // checks from the first status on.
+                let epoch = Epoch::initial();
+                let login_gen = LoginGen::next();
 
-        // `start_registered` issues its own `machine/register` POST (a second one after
-        // `check_auth`'s), so it too can hit a 429. Wrap it in the same honor-`Retry-After` retry as
-        // the `check_auth` loop above: a rate limit is transient and must not stop the runtime.
-        let (client, statuses, sideband) = loop {
-            let bring_up = async {
-                let started = AsyncControlClient::start_registered(
-                    &params.config,
-                    &params.env.keys,
-                    params.auth_key.as_deref(),
-                    epoch,
-                    login_gen,
-                )
-                .await?;
-
-                params.env.subscribe::<DerpLatencyMeasurement>(&slf).await?;
-                params.env.subscribe::<EndpointAdvertisement>(&slf).await?;
-                Ok::<_, ControlRunnerError>(started)
-            };
-
-            match bring_up.await {
-                Ok(started) => break started,
-                Err(ControlRunnerError::Control(ControlError::RateLimited(rle))) => {
-                    wait_out_startup_rate_limit("session bring-up", &rle, &params.env.shutdown)
+                // `start_registered` issues its own `machine/register` POST (a second one after
+                // `check_auth`'s), so it too can hit a 429. Wrap it in the same honor-`Retry-After` retry as
+                // the `check_auth` loop above: a rate limit is transient and must not stop the runtime.
+                let (client, statuses, sideband) = loop {
+                    let bring_up = async {
+                        let started = AsyncControlClient::start_registered(
+                            &params.config,
+                            &params.env.keys,
+                            params.auth_key.as_deref(),
+                            epoch,
+                            login_gen,
+                        )
                         .await?;
-                }
-                Err(ControlRunnerError::Control(ControlError::NeedsMachineAuth)) => {
-                    // `connect` issues its OWN `machine/register` POST (a second one after
-                    // `check_auth`'s), so it too can come back "awaiting admin approval, no URL". In
-                    // the normal flow the `check_auth` loop above already gated this (it only breaks
-                    // once registration returns `Ok`, and approval is monotonic), so this arm is the
-                    // defensive twin for a node de-authorized in the race window between the two POSTs:
-                    // treat it as TRANSIENT exactly like the `check_auth` arm — publish the (no-URL)
-                    // `NeedsMachineAuth` state, poll the same 5s, and retry the bring-up — rather than
-                    // collapsing into the terminal `Failed` arm below (which would permanently stop
-                    // the runner on a recoverable await-approval). Mirrors Go's `NeedsMachineAuth`.
-                    tracing::info!(
-                        "machine awaiting admin approval during session bring-up; polling until \
-                         approved"
-                    );
-                    params
-                        .state_tx
-                        .send_replace(crate::DeviceState::NeedsMachineAuth);
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                }
-                Err(e) => {
-                    tracing::error!(error = %e, "bringing up the control session failed");
-                    // The control session never came up; surface it as a transient registration
-                    // failure (a retry / fresh `Device::new` may succeed) rather than leaving the
-                    // state stuck at `Connecting`.
-                    params.state_tx.send_replace(crate::DeviceState::Failed(
-                        crate::RegistrationError::NetworkUnreachable,
-                    ));
-                    return Err(e);
-                }
+
+                        params.env.subscribe::<DerpLatencyMeasurement>(&slf).await?;
+                        params.env.subscribe::<EndpointAdvertisement>(&slf).await?;
+                        Ok::<_, ControlRunnerError>(started)
+                    };
+
+                    match bring_up.await {
+                        Ok(started) => break started,
+                        Err(ControlRunnerError::Control(ControlError::RateLimited(rle))) => {
+                            wait_out_startup_rate_limit(
+                                "session bring-up",
+                                &rle,
+                                &params.env.shutdown,
+                            )
+                            .await?;
+                        }
+                        Err(ControlRunnerError::Control(ControlError::NeedsMachineAuth)) => {
+                            // `connect` issues its OWN `machine/register` POST (a second one after
+                            // `check_auth`'s), so it too can come back "awaiting admin approval, no URL". In
+                            // the normal flow the `check_auth` loop above already gated this (it only breaks
+                            // once registration returns `Ok`, and approval is monotonic), so this arm is the
+                            // defensive twin for a node de-authorized in the race window between the two POSTs:
+                            // treat it as TRANSIENT exactly like the `check_auth` arm — publish the (no-URL)
+                            // `NeedsMachineAuth` state, poll the same 5s, and retry the bring-up — rather than
+                            // collapsing into the terminal `Failed` arm below (which would permanently stop
+                            // the runner on a recoverable await-approval). Mirrors Go's `NeedsMachineAuth`.
+                            tracing::info!(
+                                "machine awaiting admin approval during session bring-up; polling until \
+                                 approved"
+                            );
+                            params
+                                .state_tx
+                                .send_replace(crate::DeviceState::NeedsMachineAuth);
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                        }
+                        Err(e) => {
+                            tracing::error!(error = %e, "bringing up the control session failed");
+                            // The control session never came up; surface it as a transient registration
+                            // failure (a retry / fresh `Device::new` may succeed) rather than leaving the
+                            // state stuck at `Connecting`.
+                            params.state_tx.send_replace(crate::DeviceState::Failed(
+                                crate::RegistrationError::NetworkUnreachable,
+                            ));
+                            return Err(e);
+                        }
+                    }
+                };
+                Ok::<_, ControlRunnerError>((client, statuses, sideband, epoch, login_gen))
+            };
+            let (client, statuses, sideband, epoch, login_gen) = registration.await?;
+            Ok::<_, ControlRunnerError>((
+                authority,
+                cached_home_derp,
+                client,
+                statuses,
+                sideband,
+                epoch,
+                login_gen,
+            ))
+        };
+        let mut shutdown = params.env.shutdown.clone();
+        let (authority, cached_home_derp, client, statuses, sideband, epoch, login_gen) = tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|stopping| *stopping) => {
+                tracing::info!("runtime shut down while starting; control runner stopping");
+                return Err(ControlRunnerError::Shutdown);
             }
+            started = startup => started?,
         };
 
         // The netmap cache writer records the home region a cold start restored, so the netmap it
@@ -434,6 +504,14 @@ impl kameo::Actor for ControlRunner {
             cache.restore_home_derp(home.0.get());
         }
 
+        // The netmap cache lives in the profile directory: its writer touches it only while the
+        // lease is held, so a write still queued when a shutdown times out and lets the lease go
+        // cannot land in a directory that a new runtime holds.
+        if let (Some(lease), Some(cache)) = (authority.lease(), client.netmap_cache()) {
+            let owner: Arc<dyn std::any::Any + Send + Sync> = lease;
+            cache.bind_owner(Arc::downgrade(&owner));
+        }
+
         // The netmap stream is attached: the node is up. The stream `Next` handler keeps this
         // current (and flips to `Expired` if the self-node's key lapses).
         params.state_tx.send_replace(crate::DeviceState::Running);
@@ -441,7 +519,9 @@ impl kameo::Actor for ControlRunner {
         // Statuses reach the actor one at a time (the pump waits for each turn), so a slow turn
         // makes the client hold, then pause, rather than grow a mailbox. The sideband values go
         // straight to their cells.
-        let (epoch_tx, epoch_rx) = watch::channel(epoch);
+        let epoch_tx = params.epoch.clone();
+        epoch_tx.send_replace(epoch);
+        let epoch_rx = epoch_tx.subscribe();
         let pop_browser_url = watch::Sender::new(None);
         let client_clock = sideband.control_time.clone();
         let tasks = vec![
@@ -459,22 +539,14 @@ impl kameo::Actor for ControlRunner {
         // clear on disable).
         let tka_authority = params.tka_authority.clone();
 
-        // Same reason: the owner of the persisted Tailnet-Lock chain is built from the config before
-        // `params` moves. It starts out assuming a chain may already be on disk — an earlier process
-        // of this node can have left one there, and this one has synced nothing yet.
-        let tka_chain = PersistedTkaChain::new(params.config.netmap_cache_dir.as_ref());
-
         Ok(Self {
             client,
             params,
             self_node: Default::default(),
             ssh_policy: Default::default(),
             tka: Default::default(),
-            tka_synced: None,
-            tka_chain,
+            authority,
             tka_authority,
-            tka_syncing: false,
-            tka_generation: 0,
             cert_domains: Default::default(),
             dns_config: Default::default(),
             pop_browser_url,
@@ -488,200 +560,92 @@ impl kameo::Actor for ControlRunner {
             current_login: Some(login_gen),
             rotated: false,
             tasks,
+            legacy: Default::default(),
         })
+    }
+
+    /// Join the authority task before the runner goes away, so a chain write it started has
+    /// finished before a later owner of this profile (a restart) opens the chain (design F2a-3).
+    async fn on_stop(
+        &mut self,
+        _: kameo::actor::WeakActorRef<Self>,
+        _: kameo::error::ActorStopReason,
+    ) -> Result<(), Self::Error> {
+        self.authority.finish().await;
+        Ok(())
     }
 }
 
 impl ControlRunner {
     /// Decide whether the latest netmap's Tailnet-Lock status warrants a (re)sync and, if so, spawn
-    /// the bootstrap+sync RPC off the actor thread (so the netmap stream never blocks on a control
-    /// round-trip). The result returns via the [`TkaSynced`] self-message.
+    /// the authority task off the actor thread (so the netmap stream never blocks on a control
+    /// round-trip). The result returns via the [`TkaSynced`] self-message, after the task stored
+    /// the chain it verified.
     ///
-    /// Triggers when control reports TKA enabled (`is_enabled`) AND we are not already syncing AND
-    /// either we hold no `Authority` yet (→ bootstrap) or control's head differs from ours (→ catch
-    /// up). When TKA is disabled, clears any synced state (the lock was turned off). Mirrors Go's
-    /// `tkaSyncIfNeeded`: a no-op when our head already matches.
-    async fn maybe_sync_tka(&mut self, tka: &TkaStatus, self_ref: ActorRef<Self>) {
-        if !tka.is_enabled() {
-            // Lock disabled (or never enabled): clear enforcement by writing `None` to the authority
-            // cell the peer tracker reads — synchronously, so it can never be reordered behind or
-            // dropped before a stale `Some` (the failure a best-effort broadcast had). Always bump the
-            // generation so ANY sync currently in flight is invalidated: without this, a disable that
-            // races an in-flight sync (whose `take()` already cleared `tka_synced`) would be a no-op
-            // here, and the sync's late `Ok(Some)` would silently re-enable a lock control just turned
-            // off (the in-flight window the `tka_synced.is_some()` guard alone misses). Cheap and
-            // idempotent: clearing an already-`None` cell and bumping the generation are harmless.
-            self.tka_generation = self.tka_generation.wrapping_add(1);
-            if self.tka_synced.is_some() {
-                tracing::info!("TKA lock disabled; clearing enforcement (admitting all peers)");
-                self.tka_synced = None;
-            }
-            // Outside that guard, deliberately: the chain on disk is not this process's to have
-            // synced. A cold start holds `tka_synced == None` while an earlier process's chain is
-            // still in the cache directory, and that chain is exactly the one the *next* cold start
-            // would find. So a lock control reports off clears it whether or not we ever enforced it.
-            // Dropping it is not what keeps the next cold start honest (the replay only vouches when
-            // the cached frame itself says the lock was on, and only with a chain at that frame's
-            // head) — it is so a disabled lock leaves nothing of itself on disk.
-            self.tka_chain.discard().await;
-            self.tka_authority.send_replace(None);
-            return;
-        }
-        if self.tka_syncing {
-            return; // a sync is already in flight; the next netmap will re-trigger if still stale
-        }
-        // Up-to-date check: if we already have an Authority whose head matches control's, nothing to
-        // do. A malformed control head is treated as "different" (we'll attempt a sync, which
-        // fail-closes harmlessly).
-        if let Some(synced) = &self.tka_synced
-            && let Some(control_head) = ts_tka::AumHash::from_base32(&tka.head)
-            && synced.authority.head_matches(&control_head)
-        {
-            return;
-        }
-
-        // Spawn the sync. Move the current synced state out (the driver takes it by value and returns
-        // the advanced state); `tka_synced` stays `None` until the result lands, guarded by
-        // `tka_syncing` so we don't spawn a second concurrent sync. Capture the current generation so
-        // `apply_tka_synced` can discard this result if a disable bumped the generation while the sync
-        // was in flight (H1: don't re-enable a lock that was disabled mid-sync).
-        self.tka_syncing = true;
-        let generation = self.tka_generation;
-        let current = self.tka_synced.take();
-        let config = self.params.config.clone();
-        let keys = self.params.env.keys.clone();
-        tokio::spawn(async move {
-            let result = crate::tka_sync::sync_tka(&config, &keys, current).await;
-            // Hand the outcome back to the actor thread to apply (mutating actor state off-thread is
-            // not allowed). A send failure just means the actor is gone — nothing to do.
-            if let Err(e) = self_ref.tell(TkaSynced { result, generation }).await {
-                tracing::debug!(error = ?e, "TKA sync result not delivered (actor gone)");
-            }
-        });
+    /// Go `tkaSyncIfNeeded` (`tailnet-lock.go:357-437`): with the lock on, a sync when no chain is
+    /// verified yet (bootstrap) or control's head differs from ours, and at most one at a time.
+    /// With the lock reported off and a verified chain held, the task fetches the disablement
+    /// secret and the lock turns off only if the chain verifies it (Go
+    /// `tkaApplyDisablementLocked`); a bare disabled bit changes nothing, and an unverifiable chain
+    /// stays stored (design §2d.5, the authority bridge).
+    ///
+    /// `lock` is `None` for a map session with no `TKAInfo`, which reads as the lock off, as Go's
+    /// `TKAEnabled` does ([`TkaAuthority::on_lock`]). A status that arrives while a task runs is
+    /// judged when the task ends ([`apply_tka_synced`](Self::apply_tka_synced)).
+    async fn maybe_sync_tka(&mut self, lock: Option<&TkaStatus>, self_ref: ActorRef<Self>) {
+        let params = &self.params;
+        take_lock_status(
+            &mut self.authority,
+            self.client.netmap_cache(),
+            &self.tka_authority,
+            lock,
+            |authority, kind| start_tka_task(authority, params, kind, self_ref),
+        )
+        .await;
     }
 
-    /// Apply the outcome of a spawned [`maybe_sync_tka`] task on the actor thread: store the advanced
-    /// state + publish the `Authority` to the peer tracker's enforcement cell (or, on inert/failed
-    /// sync, leave peers unaffected). Always clears the in-flight guard.
-    ///
-    /// `generation` is the value captured when the sync was spawned. If it no longer matches
-    /// `self.tka_generation`, the lock was disabled (or re-synced) while this sync was in flight, so
-    /// the result is discarded — never re-enabling an authority control has since turned off.
+    /// Stop the running authority task and join it before this runner hands the profile on (a
+    /// logout): nothing of it writes the chain afterwards, and a chain it committed before it
+    /// stopped is enforced ([`TkaAuthority::finish`], design F2a-3).
+    async fn finish_tka_task(&mut self) {
+        if let Some(change) = self.authority.finish().await {
+            publish_authority_change(self.client.netmap_cache(), &self.tka_authority, change).await;
+        }
+    }
+
+    /// Apply the outcome of a spawned [`maybe_sync_tka`] task on the actor thread: a newer verified
+    /// chain the store committed is enforced (the netmap cache invalidated first, see
+    /// [`enforce_tka_authority`]), and a verified disablement clears the authority; anything else,
+    /// or a result from a task finished before it reported, leaves the chain and the authority as
+    /// they were. Then the lock status of a map that arrived while the task ran is judged
+    /// ([`TkaAuthority::after_task`]).
     async fn apply_tka_synced(
         &mut self,
-        result: Result<Option<crate::tka_sync::SyncedTka>, crate::tka_sync::TkaSyncDriverError>,
+        result: crate::tka_chain::SyncResult,
         generation: u64,
+        self_ref: ActorRef<Self>,
     ) {
-        self.tka_syncing = false;
-
-        // H1 guard: a disable (or a superseding sync) bumped the generation while this sync ran. Drop
-        // the stale result — `maybe_sync_tka`'s disable branch already cleared enforcement to `None`,
-        // and re-applying this `Some` would re-enforce a lock that is no longer active.
-        if generation != self.tka_generation {
-            tracing::info!(
-                "TKA sync result superseded (lock disabled or re-synced mid-flight); discarding"
-            );
+        let params = &self.params;
+        let enforced = take_task_result(
+            &mut self.authority,
+            self.client.netmap_cache(),
+            &self.tka_authority,
+            result,
+            generation,
+            |authority, kind| start_tka_task(authority, params, kind, self_ref),
+        )
+        .await;
+        let Some(authority) = enforced else {
             return;
-        }
-
-        match result {
-            Ok(Some(synced)) => {
-                tracing::info!(
-                    head = %synced.authority.head().to_base32(),
-                    "TKA sync succeeded; enforcing verified Authority (Go tkaFilterNetmapLocked)"
-                );
-                // Deliver the verified Authority to the peer tracker's enforcement cell. The tracker
-                // reads it on every peer upsert and drops unauthorized peers. `Some(..)` = enforce; a
-                // `None` is written on disable. `watch` is the sole channel (last-write-wins, never
-                // dropped, ordered by this actor) — no bus, no re-publish-for-replay needed. The
-                // netmap cache is invalidated first (see `enforce_tka_authority`).
-                enforce_tka_authority(
-                    self.client.netmap_cache(),
-                    &self.tka_authority,
-                    synced.authority.clone(),
-                )
-                .await;
-
-                // Observability (Go `tkaFilterNetmapLocked`'s self check → `LockedOut` health
-                // warning): verify SELF's own node-key signature against the freshly-synced
-                // Authority and warn if self is NOT authorized. We never FILTER self (self never
-                // enters the peer db, so enforcement can't lock us out of our own netmap), but Go
-                // raises an operator-facing warning here because a self that the lock does not
-                // authorize means this node's key-signature is missing/invalid for the current lock
-                // — it will be unable to prove itself to locked peers. This fork has no health
-                // subsystem, so the signal is a `tracing::warn!` (its observability channel).
-                //
-                // `self_node` is a sticky cell set on every netmap carrying a self-node; if a sync
-                // somehow lands before the first self-node ever arrived it is `None`, so we skip the
-                // advisory this cycle and re-evaluate on the next sync — fine for observability-only.
-                // The `borrow()` ref is scoped to this `if let` and dropped before the `&mut self`
-                // write below.
-                if let Some(self_node) = self.self_node.borrow().as_ref() {
-                    log_self_lockout(self_node, &synced.authority);
-                }
-
-                // Persist the verified chain beside the cached netmap so the *next* cold start can
-                // run this same filter over the cached peers before control answers — Go's cold
-                // start filters its cached map against the authority it re-opens from disk, and this
-                // is the disk it re-opens (see `replay_cached_netmap`).
-                self.persist_tka_chain(&synced).await;
-
-                self.tka_synced = Some(synced);
-            }
-            Ok(None) => {
-                // Control has no lock for us (no genesis / disabled). Clear any authority we were
-                // previously enforcing — symmetric with the disable path — so a transition to
-                // "no lock" stops dropping peers. Not an error.
-                if self.tka_synced.is_some() {
-                    tracing::info!("TKA sync: control reports no lock; clearing enforcement");
-                    self.tka_synced = None;
-                }
-                // Outside that guard for the same reason as the disable path: a chain an earlier
-                // process persisted outlives the synced state this one holds.
-                self.tka_chain.discard().await;
-                self.tka_authority.send_replace(None);
-            }
-            Err(e) => {
-                // Transport or verify failure: log and leave the prior authority in place (a failed
-                // sync must not drop enforcement — that would fail OPEN). NEVER errors the netmap.
-                // The next netmap update re-triggers a sync attempt.
-                tracing::warn!(error = %e, "TKA sync failed; keeping prior enforcement state");
-            }
-        }
-    }
-
-    /// Persist the freshly-synced AUM chain next to the cached netmap, so a cold start can vouch for
-    /// the peers in that netmap ([`load_cached_netmap`]).
-    ///
-    /// Written only where the netmap itself is written: with no
-    /// [`netmap_cache_dir`](ts_control::Config::netmap_cache_dir) there is nothing to vouch for, and
-    /// with the `cache-network-maps` grant absent or overridden nothing is cached either, so the
-    /// chain is removed instead of written — the same withdrawal rule the netmap cache writer
-    /// applies to the netmap. The grant is read from the last self node control sent, the same
-    /// self node the writer reads it from once the update is installed: nothing is ever cached
-    /// before one arrives, so "no self node yet" is also "nothing to vouch for". A write failure is logged inside the cache and changes
-    /// nothing: the next cold start simply withholds the cached peers.
-    async fn persist_tka_chain(&mut self, synced: &crate::tka_sync::SyncedTka) {
-        // Scoped so the `watch` borrow is dropped before the awaits below (it is not `Send`).
-        let caching_granted = {
-            let self_node = self.self_node.borrow();
-            self_node
-                .as_ref()
-                .is_some_and(|node| ts_control::netmap_caching_enabled(&node.cap_map))
         };
-        if !caching_granted {
-            self.tka_chain.discard().await;
-            return;
-        }
-
-        match crate::tka_sync::encode_chain(&synced.store, synced.oldest) {
-            Some(blob) => self.tka_chain.store(&blob).await,
-            None => {
-                // The store cannot be walked genesis→head, so there is no chain to persist. Drop any
-                // older one rather than leaving a chain that no longer matches what we enforce.
-                tracing::warn!("TKA: synced chain is not walkable; not persisting it");
-                self.tka_chain.discard().await;
-            }
+        // Observability (Go `tkaFilterNetmapLocked`'s self check → `LockedOut` health warning):
+        // verify SELF's own node-key signature against the freshly-synced Authority and warn if self
+        // is NOT authorized. Self never enters the peer db, so enforcement cannot lock us out of our
+        // own netmap; this fork has no health subsystem, so the signal is a `tracing::warn!`.
+        // `self_node` is `None` only if a sync lands before the first self node; the advisory is
+        // then skipped this cycle.
+        if let Some(self_node) = self.self_node.borrow().as_ref() {
+            log_self_lockout(self_node, &authority);
         }
     }
 
@@ -758,6 +722,19 @@ fn retain_dns_config(
         cert_domains.send_replace(cfg.cert_domains.clone());
         dns_config.send_replace(Some(cfg.clone()));
     }
+}
+
+/// Set the cell `Device::tka_status` reads to control's lock status as the folded map holds it:
+/// the last `TKAInfo` of this map session, or `None` once a new session sends none (Go's map
+/// session keeps `lastTKAInfo` per session). Unchanged, the cell's watchers are not woken.
+fn retain_tka_status(cell: &watch::Sender<Option<TkaStatus>>, folded: Option<&TkaStatus>) {
+    cell.send_if_modified(|held| {
+        if held.as_ref() == folded {
+            return false;
+        }
+        *held = folded.cloned();
+        true
+    });
 }
 
 /// Keep the self node across map responses that do not carry one.
@@ -1029,6 +1006,13 @@ mod msg_impl {
             self.client.is_connected()
         }
 
+        /// Whether the control client has paused its map poll because this runner is a whole
+        /// status bound behind (design §2a.3), reported as a health warning while it lasts.
+        #[message]
+        pub fn control_status_behind(&self) -> bool {
+            self.client.handle().status_consumer_behind()
+        }
+
         /// Fetch the IPv4 address for this tailscale device.
         #[message(ctx)]
         pub fn ipv4(
@@ -1116,7 +1100,7 @@ mod msg_impl {
         /// chain is in memory.
         #[message]
         pub fn tka_log(&self, limit: usize) -> Vec<crate::tka_sync::TkaLogEntry> {
-            let Some(synced) = self.tka_synced.as_ref() else {
+            let Some(synced) = self.authority.chain().verified() else {
                 return Vec::new();
             };
             crate::tka_sync::tka_log_entries(&synced.store, synced.oldest, limit)
@@ -1380,7 +1364,7 @@ mod msg_impl {
         /// (the caller follows up with the normal runtime shutdown), and it does not touch the
         /// on-disk node key, so re-registering with the same key is the re-login path.
         #[message(ctx)]
-        pub fn logout(
+        pub async fn logout(
             &mut self,
             ctx: &mut Context<Self, DelegatedReply<Result<(), LogoutError>>>,
         ) -> DelegatedReply<Result<(), LogoutError>> {
@@ -1390,7 +1374,7 @@ mod msg_impl {
                 let next = self.epoch.next();
                 match self.client.handle().submit_logout(next) {
                     Ok(done) => {
-                        self.enter_epoch(next);
+                        self.enter_epoch(next).await;
                         tokio::spawn(async move { replier.send(done.await) });
                     }
                     Err(SubmitError::Busy) => {
@@ -1401,12 +1385,12 @@ mod msg_impl {
                     Err(_) if self.rotated => {
                         // The run loop has ended after it may have registered a new node key,
                         // which only it knew: the start-up key is not the one to expire.
-                        self.enter_epoch(next);
+                        self.enter_epoch(next).await;
                         replier.send(Err(LogoutError::NetworkError));
                     }
                     Err(_) => {
                         // The run loop has ended: expire the key directly, as before it existed.
-                        self.enter_epoch(next);
+                        self.enter_epoch(next).await;
                         let config = self.params.config.clone();
                         let keys = self.params.env.keys.clone();
                         tokio::spawn(async move {
@@ -1703,10 +1687,11 @@ async fn issue_cert_pair_inner(
 /// Only the relay is pointed at it: the latency history is left empty, so the first measurement
 /// after control connects picks a home on its own, as Go's netcheck does. Returns that region, for
 /// the netmap cache writer.
-async fn replay_cached_netmap(params: &Params) -> Option<ts_derp::RegionId> {
+async fn replay_cached_netmap(params: &Params, chain: &ChainState) -> Option<ts_derp::RegionId> {
     let dir = params.config.netmap_cache_dir.as_ref()?;
     replay_netmap_cache(
         &ts_control::NetmapCache::new(dir),
+        chain,
         &params.env,
         &params.home_region,
     )
@@ -1717,10 +1702,11 @@ async fn replay_cached_netmap(params: &Params) -> Option<ts_derp::RegionId> {
 /// against a real bus.
 async fn replay_netmap_cache(
     cache: &ts_control::NetmapCache,
+    chain: &ChainState,
     env: &crate::Env,
     home_region: &watch::Sender<Option<ts_derp::RegionId>>,
 ) -> Option<ts_derp::RegionId> {
-    let update = load_cached_netmap(cache).await?;
+    let update = load_cached_netmap(cache, chain).await?;
 
     let peers = match update.peer_update.as_ref() {
         Some(ts_control::PeerUpdate::Full(peers)) => peers.len(),
@@ -1739,8 +1725,8 @@ async fn replay_netmap_cache(
     Some(home)
 }
 
-/// Start enforcing `authority`: invalidate the netmap cache, then publish it to the peer tracker's
-/// enforcement cell.
+/// Start enforcing `authority`: try to invalidate the netmap cache, then publish it to the peer
+/// tracker's enforcement cell, whether or not the removal succeeded.
 ///
 /// The authority may reject peers the cache on disk holds, and the tracker evicts them as soon as
 /// it reads the cell. The tracker can tell the cache only through the acknowledgement of a live
@@ -1749,9 +1735,12 @@ async fn replay_netmap_cache(
 /// netmap bus are not ordered. A cache written before the lock was on is replayed without a lock
 /// check, so it would bring the evicted peer back on the next cold start. Removing it first, before
 /// any peer is evicted, leaves nothing to replay; the next installed update, or the tracker's report
-/// of the peers it kept, writes it again (Go has no window here: it syncs the authority, filters
-/// the netmap and writes the cache in one `setControlClientStatusLocked` call,
-/// `ipn/ipnlocal/local.go:2106-2131` and `:7907-7928`).
+/// of the peers it kept, writes it again. A removal that fails is logged and does not hold the
+/// authority back: the next operation that discards tries it again, and until then a cold start's
+/// check against the stored chain ([`load_cached_netmap`]) withholds cached peers the chain does
+/// not vouch for (GeiserX #723). The chain is not touched (GeiserX #725). (Go has no window here:
+/// it syncs the authority, filters the netmap and writes the cache in one
+/// `setControlClientStatusLocked` call, `ipn/ipnlocal/local.go:2106-2131` and `:7907-7928`).
 pub(crate) async fn enforce_tka_authority(
     cache: Option<&ts_control::NetmapCacheWriter>,
     cell: &watch::Sender<Option<Arc<ts_tka::Authority>>>,
@@ -1763,51 +1752,119 @@ pub(crate) async fn enforce_tka_authority(
     cell.send_replace(Some(authority));
 }
 
-/// Read the cached netmap, vouching for its peers with the Tailnet-Lock authority persisted beside
-/// it — the whole of the cold-start decision, with no actor state in it so it can be tested directly.
-///
-/// A netmap cached while the lock was **off** replays whole; there is nothing to enforce (Go's
-/// `tkaFilterNetmapLocked` returns early on `b.tka == nil`). A netmap cached while the lock was
-/// **on** replays exactly the peers
-/// [`PeerTracker::tka_keep_verdicts`](crate::peer_tracker::PeerTracker::tka_keep_verdicts) admits —
-/// the same pass the live netmap path runs, so a peer that is dialed from the cache is one the
-/// authority authorized, and an unsigned peer, a peer whose signature fails, or a peer a newer
-/// rotation obsoletes is dropped.
-///
-/// Three things make the persisted authority safe to enforce with:
-///
-/// * it is re-verified from genesis on load ([`crate::tka_sync::authority_from_encoded_chain`]), so a
-///   blob that is not a signed chain yields no authority;
-/// * it is read back out of the same directory the netmap is, vetted as private to this user, so a
-///   local attacker cannot choose which chain we start from any more than they can choose the netmap;
-/// * its head must equal the head the **cached frame** recorded (`MapResponse.TKAInfo.Head`) — see
-///   [`vouch_cached_peers`]. Go does not need that check because it has no second file to reconcile,
-///   only the chonk.
-///
-/// A netmap cached while the lock was off is replayed whole **only when no chain is on disk**. The
-/// lock-off paths remove the chain, so a chain beside a lock-off netmap means the lock came on after
-/// that netmap was written and its removal failed or never ran. Then the cached peers were never
-/// judged by the lock, and they are withheld until control's first netmap.
-pub(crate) async fn load_cached_netmap(cache: &ts_control::NetmapCache) -> Option<StateUpdate> {
-    let chain = cache.load_tka_chain().await;
-    let chain_on_disk = chain.is_some();
-    let authority = match chain {
-        None => None,
-        Some(blob) => match crate::tka_sync::authority_from_encoded_chain(&blob) {
-            Ok(authority) => Some(authority),
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "persisted tailnet-lock chain did not verify; replaying the cached netmap \
-                     without its peers"
-                );
-                None
-            }
-        },
-    };
+/// Make the change the authority asks for in the peer tracker's enforcement cell: a verified chain
+/// is enforced ([`enforce_tka_authority`]), and a verified disablement clears the cell (Go
+/// `tkaApplyDisablementLocked` sets `b.tka = nil`), so the tracker admits its last whole peer set
+/// again with no authority.
+pub(crate) async fn publish_authority_change(
+    cache: Option<&ts_control::NetmapCacheWriter>,
+    cell: &watch::Sender<Option<Arc<ts_tka::Authority>>>,
+    change: AuthorityChange,
+) {
+    match change {
+        AuthorityChange::Enforce(authority) => enforce_tka_authority(cache, cell, authority).await,
+        AuthorityChange::Disable => {
+            cell.send_replace(None);
+        }
+    }
+}
 
+/// Spawn the authority task for `kind` on `authority`; its result returns to `runner` via the
+/// [`TkaSynced`] self-message.
+fn start_tka_task(
+    authority: &mut TkaAuthority,
+    params: &Params,
+    kind: SyncKind,
+    runner: ActorRef<ControlRunner>,
+) {
+    let config = params.config.clone();
+    let keys = params.env.keys.clone();
+    authority.start(
+        kind,
+        move |current| run_tka_sync(config, keys, current, kind),
+        move |result, generation| report_tka_synced(runner, TkaSynced { result, generation }),
+    );
+}
+
+/// Take control's lock status from one map ([`TkaAuthority::on_lock`]): publish the change it
+/// returns (a held disablement, once control reports the lock off), then `start` the task it asks
+/// for. This is all of [`ControlRunner::maybe_sync_tka`] but the actor, so a test can drive it.
+pub(crate) async fn take_lock_status(
+    authority: &mut TkaAuthority,
+    cache: Option<&ts_control::NetmapCacheWriter>,
+    cell: &watch::Sender<Option<Arc<ts_tka::Authority>>>,
+    lock: Option<&TkaStatus>,
+    start: impl FnOnce(&mut TkaAuthority, SyncKind),
+) {
+    let (change, kind) = authority.on_lock(lock);
+    if let Some(change) = change {
+        publish_authority_change(cache, cell, change).await;
+    }
+    if let Some(kind) = kind {
+        start(authority, kind);
+    }
+}
+
+/// Adopt an authority task's result ([`TkaAuthority::accept`]): publish the change it returns,
+/// then publish the change and `start` the task that the lock status of a map that arrived while
+/// it ran needs ([`TkaAuthority::after_task`]). Returns the authority it newly enforces, if any.
+/// This is all of [`ControlRunner::apply_tka_synced`] but the actor and the self check, so a test
+/// can drive it.
+pub(crate) async fn take_task_result(
+    authority: &mut TkaAuthority,
+    cache: Option<&ts_control::NetmapCacheWriter>,
+    cell: &watch::Sender<Option<Arc<ts_tka::Authority>>>,
+    result: crate::tka_chain::SyncResult,
+    generation: u64,
+    start: impl FnOnce(&mut TkaAuthority, SyncKind),
+) -> Option<Arc<ts_tka::Authority>> {
+    let change = authority.accept(result, generation);
+    let enforced = match &change {
+        Some(AuthorityChange::Enforce(enforced)) => Some(enforced.clone()),
+        _ => None,
+    };
+    if let Some(change) = change {
+        publish_authority_change(cache, cell, change).await;
+    }
+    let (change, kind) = authority.after_task();
+    if let Some(change) = change {
+        publish_authority_change(cache, cell, change).await;
+    }
+    if let Some(kind) = kind {
+        start(authority, kind);
+    }
+    enforced
+}
+
+/// Read the cached netmap and decide whether its peers may be replayed, with the chain this run
+/// opened at start-up — the whole of the cold-start decision, with no actor state in it so it can be
+/// tested directly.
+///
+/// The decision here is a gate, not an admission. Peers that pass it go to the peer tracker whole,
+/// and the tracker runs the one admission every map gets: expiry first, then the Tailnet-Lock pass
+/// (Go `tkaFilterNetmapLocked`) under the authority start-up put in its cell, which is this
+/// chain's. So a cached successor that expired while the node was off is key-broken before its
+/// rotation details are read, and cannot evict the predecessor it names (design F2a-1; the
+/// replay used to run the lock pass over the raw rows first).
+///
+/// A netmap cached while the lock was **off** replays whole when no chain is stored: there is
+/// nothing to enforce (Go's `tkaFilterNetmapLocked` returns early on `b.tka == nil`). Otherwise
+/// the peers pass only when the cached frame says the lock was on and the verified chain is at
+/// the head that frame recorded ([`vouch_cached_peers`]); a chain beside a lock-off netmap, a
+/// chain that does not verify, and a chain at another head withhold every cached peer until
+/// control's first netmap. These are conservative gates kept from before the chain store: Go
+/// replays its cached map under whatever authority it opened.
+///
+/// The chain is safe to enforce with because it was re-verified from genesis when start-up opened
+/// it, and it is read out of the same directory the netmap is, vetted as private to this user.
+pub(crate) async fn load_cached_netmap(
+    cache: &ts_control::NetmapCache,
+    chain: &ChainState,
+) -> Option<StateUpdate> {
+    let chain_on_disk = !matches!(chain, ChainState::None);
+    let authority = chain.verified().map(|synced| synced.authority.as_ref());
     let mut update = cache
-        .load_state_update_vouched(|tka, peers| vouch_cached_peers(authority.as_ref(), tka, peers))
+        .load_state_update_vouched(|tka, peers| vouch_cached_peers(authority, tka, peers))
         .await?;
 
     if peers_predate_the_lock(chain_on_disk, update.tka.as_ref()) {
@@ -1822,31 +1879,34 @@ pub(crate) async fn load_cached_netmap(cache: &ts_control::NetmapCache) -> Optio
     Some(update)
 }
 
-/// Whether the cached peers were written before the lock came on: a chain is on disk, but the
-/// cached frame says the lock is off. The lock-off paths remove the chain, so this pair means a
-/// removal of the older netmap failed or never ran, and no lock has judged its peers.
+/// [`load_cached_netmap`] with the chain a start-up opens from `cache`'s directory.
+#[cfg(test)]
+pub(crate) async fn replay_from_disk(cache: &ts_control::NetmapCache) -> Option<StateUpdate> {
+    let chain = crate::tka_chain::read_chain(cache).await;
+    load_cached_netmap(cache, &chain).await
+}
+
+/// Whether the cached peers were written with the lock off while a chain is stored: no lock judged
+/// them when they were cached, and the chain may since have revoked one, so none of them is
+/// replayed. The chain outlives a bare disabled bit (only a verified disablement removes it), so
+/// this is also the netmap of a node whose lock control reported off without a disablement.
 fn peers_predate_the_lock(chain_on_disk: bool, cached_lock: Option<&TkaStatus>) -> bool {
     chain_on_disk && !cached_lock.is_some_and(TkaStatus::is_enabled)
 }
 
-/// The peers of a netmap cached under an **active** Tailnet Lock that may be replayed on this cold
-/// start: those the persisted `authority` authorizes, by exactly the pass a live netmap's peers go
-/// through (Go's `tkaFilterNetmapLocked`, via
-/// [`PeerTracker::tka_keep_verdicts`](crate::peer_tracker::PeerTracker::tka_keep_verdicts) — the
-/// per-peer signature verdict plus the cross-peer rotation filter).
+/// The peers of a netmap cached under an **active** Tailnet Lock that may go on to the peer
+/// tracker's admission on this cold start: all of them when the chain start-up verified is at the
+/// head the cached frame recorded, none otherwise. The tracker then admits them with that chain's
+/// authority, expiry first ([`load_cached_netmap`]); this function decides only whether the chain
+/// speaks for this netmap.
 ///
-/// Nothing is replayed unless the authority can be held to the netmap:
-///
-/// * **no persisted authority** (this node has never completed a TKA sync, or the chain did not
+/// * **no verified chain** (this node has never completed a TKA sync, or the chain did not
 ///   verify) ⇒ no peers. There is nothing to check a `key_signature` against, and admitting them
 ///   unchecked would dial a peer the lock may have revoked while this node was off.
 /// * **the chain is not at the head the cached frame recorded** (`MapResponse.TKAInfo.Head`) ⇒ no
 ///   peers. The netmap and the chain are written on separate events, so they can disagree — a crash
 ///   between them, or a lock disabled and re-enabled under a fresh genesis — and a chain that
 ///   describes a different lock says nothing about these peers.
-///
-/// Separated from the I/O in [`load_cached_netmap`] so the decision itself is directly testable with
-/// a real chain-derived [`Authority`](ts_tka::Authority) and real signatures.
 pub(crate) fn vouch_cached_peers(
     authority: Option<&ts_tka::Authority>,
     tka: &TkaStatus,
@@ -1854,8 +1914,8 @@ pub(crate) fn vouch_cached_peers(
 ) -> Vec<Node> {
     let Some(authority) = authority else {
         tracing::info!(
-            "no persisted tailnet-lock authority to verify the cached peers against; withholding \
-             them until control's first netmap"
+            "no verified tailnet-lock chain to judge the cached peers with; withholding them \
+             until control's first netmap"
         );
         return Vec::new();
     };
@@ -1863,91 +1923,40 @@ pub(crate) fn vouch_cached_peers(
     if !ts_tka::AumHash::from_base32(&tka.head).is_some_and(|head| authority.head_matches(&head)) {
         tracing::warn!(
             head = %tka.head,
-            "persisted tailnet-lock chain is not at the head the cached netmap recorded; \
-             withholding its peers"
+            "the tailnet-lock chain is not at the head the cached netmap recorded; withholding its \
+             peers"
         );
         return Vec::new();
     }
-
-    let keep = {
-        let refs: Vec<&Node> = peers.iter().collect();
-        crate::peer_tracker::PeerTracker::tka_keep_verdicts(Some(authority), &refs)
-    };
     peers
-        .into_iter()
-        .zip(keep)
-        .filter_map(|(peer, keep)| keep.then_some(peer))
-        .collect()
 }
 
-/// The Tailnet-Lock chain persisted beside the cached netmap ([`load_cached_netmap`]), and the only
-/// path that writes or removes it.
-///
-/// It is one owner because the two operations have to be ordered **against each other**. They used
-/// not to be: the write was awaited on the actor thread while the removal was `tokio::spawn`ed, so a
-/// removal scheduled by a lock *disable* could still be sitting in the runtime's queue when a sync
-/// that followed it persisted a fresh chain, and then delete that fresh chain. Nothing tells the node
-/// afterwards — the loss shows up one restart later, as a cold start that withholds peers it was
-/// entitled to dial. Every operation here is awaited by its caller instead, and both callers
-/// ([`ControlRunner::persist_tka_chain`] and the two lock-off paths) run on the actor thread, so the
-/// actor's mailbox is the order.
-///
-/// This owns no policy about *which* chain may be replayed: the cold-start replay judges whatever it
-/// finds on disk against the head the cached netmap frame itself recorded, so nothing here can admit
-/// a peer, and a failed removal is a chain the replay refuses rather than one it trusts.
-struct PersistedTkaChain {
-    /// The cache directory the chain lives in, or `None` when the embedder configured no
-    /// [`netmap_cache_dir`](ts_control::Config::netmap_cache_dir) — then no netmap is cached either,
-    /// so there is nothing to vouch for and nothing to remove.
-    cache: Option<ts_control::NetmapCache>,
-    /// Whether a chain may be on disk right now.
-    ///
-    /// **Starts `true`.** A fresh process has synced nothing, but an earlier process of this node can
-    /// have left a chain in the cache directory, and that chain is precisely what the next cold start
-    /// would load. So "this process never synced a lock" is not evidence that there is nothing to
-    /// remove, and the lock-off paths must not treat it as such.
-    ///
-    /// Its only job is to keep the repeated removal free: a tailnet with no lock reports the lock off
-    /// on *every* netmap, and one `remove_file` per netmap tick is a syscall for nothing. It is never
-    /// trusted in the other direction — a stale `false` cannot admit a peer, because admitting is the
-    /// replay's decision and the replay reads the disk.
-    maybe_on_disk: bool,
+/// One sync over owned inputs, for the authority task.
+async fn run_tka_sync(
+    config: ts_control::Config,
+    keys: Arc<ts_keys::NodeState>,
+    current: Option<crate::tka_sync::SyncedTka>,
+    kind: SyncKind,
+) -> crate::tka_chain::SyncResult {
+    match (kind, current) {
+        (SyncKind::Disable, Some(current)) => {
+            crate::tka_sync::check_disablement(&config, &keys, &current)
+                .await
+                .map(|()| SyncOutcome::Disabled)
+        }
+        // No chain to disable: nothing to ask.
+        (SyncKind::Disable, None) => Ok(SyncOutcome::NoGenesis),
+        (SyncKind::Sync, current) => crate::tka_sync::sync_tka(&config, &keys, current)
+            .await
+            .map(|synced| synced.map_or(SyncOutcome::NoGenesis, SyncOutcome::Chain)),
+    }
 }
 
-impl PersistedTkaChain {
-    /// The chain owner for a node configured with `dir` as its netmap cache directory.
-    fn new(dir: Option<&std::path::PathBuf>) -> Self {
-        Self {
-            cache: dir.map(ts_control::NetmapCache::new),
-            maybe_on_disk: true,
-        }
-    }
-
-    /// Persist `blob` as the chain the cached netmap's peers were admitted under. A write failure is
-    /// logged inside the cache and swallowed; the flag stays set, so the next lock-off still tries to
-    /// remove whatever did land.
-    async fn store(&mut self, blob: &[u8]) {
-        let Some(cache) = self.cache.as_ref() else {
-            return;
-        };
-        cache.store_tka_chain(blob).await;
-        self.maybe_on_disk = true;
-    }
-
-    /// Remove the persisted chain. Awaited, so it has happened by the time this returns and cannot
-    /// overtake a later [`store`](Self::store).
-    async fn discard(&mut self) {
-        if !self.maybe_on_disk {
-            return;
-        }
-        let Some(cache) = self.cache.as_ref() else {
-            // No directory was ever configured, so nothing can be on disk and nothing ever will be.
-            // Settle the flag rather than re-deciding this on every netmap.
-            self.maybe_on_disk = false;
-            return;
-        };
-        cache.discard_tka_chain().await;
-        self.maybe_on_disk = false;
+/// Hand a sync's outcome back to the actor thread to apply. A send failure just means the actor is
+/// gone — nothing to do; the chain the task stored, if any, has committed.
+async fn report_tka_synced(runner: ActorRef<ControlRunner>, synced: TkaSynced) {
+    if let Err(e) = runner.tell(synced).await {
+        tracing::debug!(error = ?e, "TKA sync result not delivered (actor gone)");
     }
 }
 
@@ -2048,15 +2057,30 @@ fn forward_control_time(
 
 impl ControlRunner {
     /// Go `Logout`'s effect here: a new epoch, so every status, sideband value and TKA sync the
-    /// client started before it is dropped on arrival, and no login goal.
-    fn enter_epoch(&mut self, epoch: Epoch) {
+    /// client started before it is dropped on arrival, and no login goal. The running authority
+    /// task is stopped and joined first, so nothing of the old epoch writes the profile's chain
+    /// after the logout returns (design F2a-3).
+    async fn enter_epoch(&mut self, epoch: Epoch) {
+        // The epoch moves first, so from here on the peer tracker installs nothing of the old
+        // session's peer set again, not even for an authority the stopped sync below committed
+        // (review 88 R3-H4).
         self.epoch = epoch;
         self.epoch_tx.send_replace(epoch);
+        self.finish_tka_task().await;
         self.current_login = None;
         // A control time the tracker has not applied yet is from the old epoch.
         self.params.control_time.send_replace(None);
-        // The existing stale-sync guard: a sync in flight now publishes nothing.
-        self.tka_generation = self.tka_generation.wrapping_add(1);
+        // The bus subscribers hold the old epoch's netmap; the next map restates everything.
+        self.legacy.reset();
+        // Behind every update the old epoch published: the peer tracker drops the old set.
+        if let Err(e) = self
+            .params
+            .env
+            .publish(crate::peer_tracker::EpochStarted(epoch))
+            .await
+        {
+            tracing::error!(error = %e, "publishing the new control epoch");
+        }
     }
 
     /// Submit a login goal (Go `Auto.Login`), prepare-and-send: reserve the command slot, then
@@ -2098,9 +2122,15 @@ impl ControlRunner {
         }
     }
 
-    /// One map response from control: the self node's expiry, SSH policy, Tailnet Lock, DNS,
-    /// then the response itself onto the bus.
-    async fn on_map_frame(&mut self, msg: Arc<StateUpdate>, ctx: &mut Context<Self, ()>) {
+    /// One map from control: the self node's expiry, SSH policy, Tailnet Lock, DNS, then its
+    /// compatibility projection onto the bus. `lock` is the map's Tailnet-Lock status, judged on
+    /// every map as Go's `tkaSyncIfNeeded` is, whether or not it changed.
+    async fn on_map_frame(
+        &mut self,
+        msg: Arc<StateUpdate>,
+        lock: Option<&TkaStatus>,
+        ctx: &mut Context<Self, ()>,
+    ) {
         if let Some(node) = msg.node.as_ref() {
             // Reflect node-key expiry into the device state. Control delivering a self-node
             // whose key is in the past means the node must re-authenticate; the arrival of a
@@ -2188,10 +2218,13 @@ impl ControlRunner {
             self.ssh_policy.send_replace(Some(policy.clone()));
         }
 
-        if let Some(tka) = msg.tka.as_ref() {
-            self.tka.send_replace(Some(tka.clone()));
-            self.maybe_sync_tka(tka, ctx.actor_ref().clone()).await;
-        }
+        // Control's lock status as this map session has it, for `Device::tka_status`: `None` once
+        // a new session sends no `TKAInfo`, rather than the last session's.
+        retain_tka_status(&self.tka, lock);
+        // A map with no `TKAInfo` this session reads as the lock off, as Go's `TKAEnabled` does
+        // (`map.go`, `lastTKAInfo != nil && !Disabled`): with a chain held, that asks control for
+        // its disablement secret, and only a secret the chain verifies turns the lock off.
+        self.maybe_sync_tka(lock, ctx.actor_ref().clone()).await;
 
         // Track the DNS config for `Device::dns_config` (the daemon's `tnet dns status`) and
         // its cert-domain list for `Device::cert_domains`. See `retain_dns_config`: a delta
@@ -2232,7 +2265,12 @@ impl Message<Status> for ControlRunner {
         }
         if let Some(map) = st.map {
             match map.change {
-                MapChange::Frame(frame) => self.on_map_frame(frame, ctx).await,
+                MapChange::Rebuild { open, map: folded } => {
+                    let mut update = self.legacy.project(open, &folded);
+                    update.netmap_cache = map.cache_ack;
+                    self.on_map_frame(Arc::new(update), folded.tka.as_ref(), ctx)
+                        .await;
+                }
                 _ => tracing::warn!("unsupported map change"),
             }
         }
@@ -2245,18 +2283,18 @@ impl Message<Status> for ControlRunner {
 /// [`ControlRunner::apply_tka_synced`](ControlRunner).
 #[doc(hidden)]
 pub struct TkaSynced {
-    pub(crate) result:
-        Result<Option<crate::tka_sync::SyncedTka>, crate::tka_sync::TkaSyncDriverError>,
-    /// The [`ControlRunner::tka_generation`] captured when this sync was spawned; the handler
-    /// discards the result if it no longer matches (the lock was disabled/re-synced mid-flight).
+    pub(crate) result: crate::tka_chain::SyncResult,
+    /// The authority generation captured when this sync was spawned; the handler discards the
+    /// result if the task was finished before it arrived ([`TkaAuthority::accept`]).
     pub(crate) generation: u64,
 }
 
 impl Message<TkaSynced> for ControlRunner {
     type Reply = ();
 
-    async fn handle(&mut self, msg: TkaSynced, _ctx: &mut Context<Self, Self::Reply>) {
-        self.apply_tka_synced(msg.result, msg.generation).await;
+    async fn handle(&mut self, msg: TkaSynced, ctx: &mut Context<Self, Self::Reply>) {
+        self.apply_tka_synced(msg.result, msg.generation, ctx.actor_ref().clone())
+            .await;
     }
 }
 
@@ -2846,6 +2884,60 @@ mod retain_dns_config_tests {
         retain_dns_config(&dns_tx, &cert_tx, Some(&emptied));
         assert_eq!(*dns_rx.borrow(), Some(emptied));
         assert!(cert_rx.borrow().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod retain_tka_status_tests {
+    use tokio::sync::watch;
+    use ts_control::TkaStatus;
+
+    use super::retain_tka_status;
+
+    /// CodeRabbit on #740: `Device::tka_status` reads the folded map's lock status, so a new map
+    /// session that sends no `TKAInfo` reports `None`, not the last session's head; an unchanged
+    /// status wakes no watcher.
+    #[test]
+    fn the_reported_status_follows_the_folded_map() {
+        let (cell, mut watcher) = watch::channel(None);
+        let on = TkaStatus {
+            head: "HEAD".into(),
+            disabled: false,
+        };
+        retain_tka_status(&cell, Some(&on));
+        assert_eq!(*watcher.borrow_and_update(), Some(on.clone()));
+        retain_tka_status(&cell, Some(&on));
+        assert!(!watcher.has_changed().unwrap(), "unchanged");
+        retain_tka_status(&cell, None);
+        assert_eq!(
+            *watcher.borrow_and_update(),
+            None,
+            "a session without TKAInfo"
+        );
+    }
+}
+
+#[cfg(test)]
+mod publish_authority_change_tests {
+    use std::sync::Arc;
+
+    use tokio::sync::watch;
+    use ts_tka::{AumHash, Authority, State};
+
+    use super::publish_authority_change;
+    use crate::tka_chain::AuthorityChange;
+
+    /// The peer tracker's enforcement cell follows what the authority asks for, from a finished
+    /// task as from one a logout stopped: a verified chain is enforced, and a verified
+    /// disablement clears the cell, so the tracker admits its peers with no lock.
+    #[tokio::test]
+    async fn a_verified_disablement_clears_the_enforced_authority() {
+        let (cell, enforced) = watch::channel(None);
+        let authority = Arc::new(Authority::from_state(AumHash([1; 32]), State::default()));
+        publish_authority_change(None, &cell, AuthorityChange::Enforce(authority)).await;
+        assert!(enforced.borrow().is_some(), "the chain is enforced");
+        publish_authority_change(None, &cell, AuthorityChange::Disable).await;
+        assert!(enforced.borrow().is_none(), "the lock is off");
     }
 }
 
@@ -3717,8 +3809,12 @@ mod netmap_cache_cold_start_tests {
 
         let env = test_env();
         let (_tka_tx, tka_rx) = watch::channel(None);
-        let tracker =
-            PeerTracker::spawn((env.clone(), tka_rx, tokio::sync::watch::channel(None).1));
+        let tracker = PeerTracker::spawn((
+            env.clone(),
+            tka_rx,
+            tokio::sync::watch::channel(None).1,
+            crate::peer_tracker::tka_tests::no_logout(),
+        ));
         assert!(
             tracker
                 .ask(crate::peer_tracker::AllPeers)
@@ -3733,8 +3829,13 @@ mod netmap_cache_cold_start_tests {
             .expect("subscribe the tap");
         let (home_tx, home_rx) = watch::channel(None);
 
-        let restored =
-            replay_netmap_cache(&ts_control::NetmapCache::new(&dir), &env, &home_tx).await;
+        let restored = replay_netmap_cache(
+            &ts_control::NetmapCache::new(&dir),
+            &crate::tka_chain::ChainState::None,
+            &env,
+            &home_tx,
+        )
+        .await;
         assert_eq!(restored, Some(region(3)));
         assert_eq!(
             *home_rx.borrow(),
@@ -3788,7 +3889,7 @@ mod cached_replay_tests {
     use ts_tka::{Aum, AumHash, AumKey, Authority, KeyKind, MemAumStore, NodeKeySignature};
 
     use super::{TkaStatus, vouch_cached_peers};
-    use crate::peer_tracker::tka_tests::peer_node;
+    use crate::peer_tracker::{PeerTracker, tka_tests::peer_node};
 
     /// The node key of the peer the lock authorizes in these tests.
     const SIGNED_PEER_KEY: [u8; 32] = [9u8; 32];
@@ -3824,13 +3925,14 @@ mod cached_replay_tests {
         }
     }
 
-    /// The headline: with the authority those peers were cached under, the cold start replays the
-    /// peer that authority authorizes and drops the one it does not.
+    /// The headline: with the authority those peers were cached under, the cold start hands every
+    /// cached peer to the tracker's admission, which installs the peer that authority authorizes
+    /// and drops the one it does not.
     ///
     /// Without the persisted authority this replays **nothing** — which is what made a locked
     /// tailnet lose the cache entirely, while Go kept dialing its authorized peers.
-    #[test]
-    fn a_persisted_authority_replays_the_peers_it_authorizes() {
+    #[tokio::test]
+    async fn a_persisted_authority_replays_the_peers_it_authorizes() {
         let signer = SigningKey::from_bytes(&[42u8; 32]);
         let (_store, _oldest, authority) = locked_tailnet(&signer);
 
@@ -3846,14 +3948,60 @@ mod cached_replay_tests {
             &cached_lock(&authority),
             vec![signed, unsigned],
         );
+        assert_eq!(replayed.len(), 2, "the gate passes the whole candidate");
 
         assert_eq!(
-            replayed
-                .iter()
-                .map(|p| p.stable_id.0.as_str())
-                .collect::<Vec<_>>(),
-            vec!["signed-peer"],
+            PeerTracker::admitted_for_test(Some(authority), replayed),
+            ["signed-peer"],
             "the peer the lock authorizes is dialed at cold start; the unsigned one is dropped"
+        );
+    }
+
+    /// Review 88 H4 (design F2a-1 on the replay path): the cache holds signed A and its valid
+    /// rotation successor B, and the node restarts after B expired on the local clock, unflagged by
+    /// control. The replay runs no lock pass of its own over the raw rows; the tracker's admission
+    /// breaks B's key before the lock pass reads its rotation, so B is absent and A stays. Before the
+    /// fix the replay's own pass let raw B obsolete A, and the tracker then dropped B for its expiry:
+    /// neither was installed.
+    #[tokio::test]
+    async fn a_cached_successor_that_expired_offline_keeps_its_predecessor() {
+        let signer = SigningKey::from_bytes(&[42u8; 32]);
+        let (_store, _oldest, authority) = locked_tailnet(&signer);
+        let pivot = SigningKey::from_bytes(&[9u8; 32]);
+        let a_key = pivot.verifying_key().to_bytes();
+        let a = peer_node(
+            "a",
+            a_key,
+            NodeKeySignature::sign_direct(&a_key, &signer).serialize(),
+        );
+        let b_key = [4u8; 32];
+        let mut b = peer_node(
+            "b",
+            b_key,
+            NodeKeySignature::sign_rotation(&b_key, &signer, &pivot).serialize(),
+        );
+        let now = chrono::DateTime::from_timestamp(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("after the epoch")
+                .as_secs() as i64,
+            0,
+        )
+        .expect("a valid time");
+        b.node_key_expiry = Some(now - chrono::TimeDelta::hours(1));
+
+        let fresh = PeerTracker::admitted_for_test(Some(authority.clone()), {
+            let mut live_b = b.clone();
+            live_b.node_key_expiry = None;
+            vec![a.clone(), live_b]
+        });
+        assert_eq!(fresh, ["b"], "while B is live its rotation obsoletes A");
+
+        let replayed = vouch_cached_peers(Some(&authority), &cached_lock(&authority), vec![a, b]);
+        assert_eq!(
+            PeerTracker::admitted_for_test(Some(authority), replayed),
+            ["a"],
+            "A survives B's offline expiry; B is absent under the lock"
         );
     }
 
@@ -3927,13 +4075,14 @@ mod cached_replay_tests {
         "HomeDERP": 3
     }"#;
 
-    /// End to end over the files a cold start actually finds: the persisted chain is read from the
-    /// cache directory, re-verified, and used to judge the cached peers — an unsigned one is dropped
-    /// while the rest of the netmap replays.
+    /// End to end over the files a cold start actually finds: the chain start-up opens from the
+    /// cache directory is at the cached frame's head, so the cached peers go to the tracker's
+    /// admission under it, which drops the unsigned one while the rest of the netmap replays.
     ///
-    /// The *admit* side is proven on [`vouch_cached_peers`] directly rather than here: a cached
-    /// frame's `KeySignature` decodes to the raw bytes of its JSON string, so a real signature (64
-    /// arbitrary bytes inside a CBOR structure) cannot be written into a JSON fixture at all.
+    /// The *admit* side is proven with [`PeerTracker::admitted_for_test`] over typed rows rather
+    /// than here: a cached frame's `KeySignature` decodes to the raw bytes of its JSON string (the
+    /// wire decode is TKA1's), so a real signature (64 arbitrary bytes inside a CBOR structure)
+    /// cannot be written into a JSON fixture at all.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_cold_start_judges_the_cached_peers_against_the_persisted_chain() {
@@ -3948,18 +4097,24 @@ mod cached_replay_tests {
             UNSIGNED_CACHED_PEER,
         );
         let cache = ts_control::NetmapCache::new(&dir);
-        cache
-            .store_tka_chain(&crate::tka_sync::encode_chain(&store, oldest).expect("encode"))
-            .await;
+        crate::tka_chain::store_chain_fixture(
+            &cache,
+            &crate::tka_sync::encode_chain(&store, oldest).expect("encode"),
+        );
 
-        let replayed = super::load_cached_netmap(&cache)
+        let mut replayed = super::replay_from_disk(&cache)
             .await
             .expect("the cached netmap replays");
 
+        let Some(ts_control::PeerUpdate::Full(peers)) = replayed.peer_update.take() else {
+            panic!(
+                "the chain speaks for the cached peers: {:?}",
+                replayed.peer_update
+            );
+        };
         assert!(
-            replayed.peer_update.is_none(),
-            "an unsigned peer is dropped by the same filter the live netmap runs, got {:?}",
-            replayed.peer_update
+            PeerTracker::admitted_for_test(Some(authority), peers).is_empty(),
+            "an unsigned peer is dropped by the same admission the live netmap runs"
         );
         assert!(
             replayed.node.is_some() && replayed.derp.is_some(),
@@ -4013,13 +4168,14 @@ mod cached_replay_tests {
             _ => 0,
         };
 
-        let before_chain = super::load_cached_netmap(&cache)
+        let before_chain = super::replay_from_disk(&cache)
             .await
             .expect("the cached netmap replays");
-        cache
-            .store_tka_chain(&crate::tka_sync::encode_chain(&store, oldest).expect("encode"))
-            .await;
-        let after_chain = super::load_cached_netmap(&cache)
+        crate::tka_chain::store_chain_fixture(
+            &cache,
+            &crate::tka_sync::encode_chain(&store, oldest).expect("encode"),
+        );
+        let after_chain = super::replay_from_disk(&cache)
             .await
             .expect("the cached netmap replays");
         std::fs::remove_dir_all(&dir).ok();
@@ -4030,10 +4186,13 @@ mod cached_replay_tests {
             "replayed without a chain: {:?}",
             before_chain.peer_update
         );
+        let candidate = match after_chain.peer_update {
+            Some(ts_control::PeerUpdate::Full(peers)) => peers,
+            _ => Vec::new(),
+        };
         assert!(
-            after_chain.peer_update.is_none(),
-            "the new authority's chain replayed the unsigned peer: {:?}",
-            after_chain.peer_update
+            PeerTracker::admitted_for_test(Some(authority), candidate).is_empty(),
+            "the new authority's chain admitted the unsigned peer"
         );
     }
 
@@ -4044,7 +4203,7 @@ mod cached_replay_tests {
     async fn a_cold_start_without_a_lock_replays_every_cached_peer() {
         let dir = cache_dir_with("no-lock", "", UNSIGNED_CACHED_PEER);
 
-        let replayed = super::load_cached_netmap(&ts_control::NetmapCache::new(&dir))
+        let replayed = super::replay_from_disk(&ts_control::NetmapCache::new(&dir))
             .await
             .expect("the cached netmap replays");
 
@@ -4057,9 +4216,10 @@ mod cached_replay_tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// A netmap cached with the lock **off** next to a persisted chain was written before the lock
-    /// came on, and the removal that should have followed failed. Its peers were never judged by the
-    /// lock, so none of them replays; the rest of the netmap still does.
+    /// A netmap cached with the lock **off** next to a persisted chain: written before the lock came
+    /// on, or while control reported the lock off without a disablement the chain verifies (the
+    /// chain outlives that). Its peers were never judged by the lock, so none of them replays; the
+    /// rest of the netmap still does.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_lock_off_netmap_beside_a_persisted_chain_replays_no_peer() {
@@ -4068,11 +4228,12 @@ mod cached_replay_tests {
 
         let dir = cache_dir_with("lock-off-with-chain", "", UNSIGNED_CACHED_PEER);
         let cache = ts_control::NetmapCache::new(&dir);
-        cache
-            .store_tka_chain(&crate::tka_sync::encode_chain(&store, oldest).expect("encode"))
-            .await;
+        crate::tka_chain::store_chain_fixture(
+            &cache,
+            &crate::tka_sync::encode_chain(&store, oldest).expect("encode"),
+        );
 
-        let replayed = super::load_cached_netmap(&cache)
+        let replayed = super::replay_from_disk(&cache)
             .await
             .expect("the cached netmap replays");
         assert!(
@@ -4119,7 +4280,7 @@ mod cached_replay_tests {
 
         // No chain at all.
         let dir = cache_dir_with("no-chain", &tka_info, UNSIGNED_CACHED_PEER);
-        let replayed = super::load_cached_netmap(&ts_control::NetmapCache::new(&dir))
+        let replayed = super::replay_from_disk(&ts_control::NetmapCache::new(&dir))
             .await
             .expect("the cached netmap replays");
         assert!(replayed.peer_update.is_none());
@@ -4129,8 +4290,8 @@ mod cached_replay_tests {
         // A chain blob that is not a verified chain.
         let dir = cache_dir_with("bad-chain", &tka_info, UNSIGNED_CACHED_PEER);
         let cache = ts_control::NetmapCache::new(&dir);
-        cache.store_tka_chain(b"ts-tka-chain-v1\nAQID").await;
-        let replayed = super::load_cached_netmap(&cache)
+        crate::tka_chain::store_chain_fixture(&cache, b"ts-tka-chain-v1\nAQID");
+        let replayed = super::replay_from_disk(&cache)
             .await
             .expect("the cached netmap replays");
         assert!(replayed.peer_update.is_none());
@@ -4173,111 +4334,103 @@ mod cached_replay_tests {
 }
 
 #[cfg(test)]
-mod persisted_tka_chain_tests {
-    //! The lifecycle of the Tailnet-Lock chain persisted for the cold-start replay: when it is
-    //! removed, and that a removal can never outlive the write that follows it.
+mod locked_restart_tests {
+    //! Design F2a-2 across the pieces a restart wires together: the chain store, the boot
+    //! authority, the cache replay, the compatibility projection and the tracker's admission.
 
-    use super::PersistedTkaChain;
+    use std::sync::Arc;
 
-    /// A cache directory this test owns, not yet created — [`PersistedTkaChain::store`] creates it
-    /// private to this user, which is the same path the runtime takes.
-    fn scratch_dir(label: &str) -> std::path::PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("ts-rs-tka-chain-{}-{label}", std::process::id()));
-        std::fs::remove_dir_all(&dir).ok();
-        dir
-    }
+    use ed25519_dalek::SigningKey;
+    use ts_control::SessionOpen;
 
-    /// An opaque chain blob. The cache stores and returns bytes; only the runtime decodes them, and
-    /// nothing in this module does.
-    const CHAIN: &[u8] = b"ts-tka-chain-v1\nAQID";
+    use crate::{
+        peer_tracker::PeerTracker,
+        tka_chain::{ChainState, TkaAuthority, TkaChainStore},
+    };
 
-    /// A process that has synced nothing still clears a chain an **earlier** process left behind.
-    ///
-    /// This is the state a cold start is in: `tka_synced` is `None` because this process has not
-    /// spoken to control yet, while the chain the last run persisted is sitting in the cache
-    /// directory — and that chain is exactly the one the *next* cold start would load. Gating the
-    /// removal on live synced state (as the lock-off paths once did) leaves it there for good on a
-    /// node whose lock was turned off between runs.
+    /// Review 88 M11 / design F2a-2: a locked profile whose netmap cache an owed rebuild discarded
+    /// restarts with only its chain on disk. Start-up opens and enforces the chain apart from the
+    /// (absent) netmap, the replay has nothing to install, and control's first map, which says
+    /// the lock is disabled without a verified disablement, starts no change: the unsigned peer it
+    /// lists is not admitted, while a signed one is.
     #[tokio::test]
-    async fn a_chain_an_earlier_process_left_is_cleared_by_one_that_synced_nothing() {
-        let dir = scratch_dir("stale");
-        let cache = ts_control::NetmapCache::new(&dir);
-        cache.store_tka_chain(CHAIN).await;
-        assert!(
-            cache.load_tka_chain().await.is_some(),
-            "the earlier process's chain is on disk"
-        );
-
-        // Freshly constructed, exactly as `on_start` builds it: no sync has happened.
-        let mut chain = PersistedTkaChain::new(Some(&dir));
-        chain.discard().await;
-
-        assert!(
-            cache.load_tka_chain().await.is_none(),
-            "a lock control reports off clears the chain whether or not this process enforced it"
-        );
-
+    async fn a_locked_restart_without_a_cache_keeps_an_unsigned_peer_out() {
+        let dir = std::env::temp_dir().join(format!("ts-rs-locked-restart-{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
-    }
-
-    /// A removal is complete when it returns, so a chain synced *after* it survives.
-    ///
-    /// The removal used to be detached (`tokio::spawn`), so a lock disable could leave one queued
-    /// while a later sync persisted a fresh chain, and the queued removal would then delete it. The
-    /// yields below are where such a task would get to run.
-    #[tokio::test]
-    async fn a_removal_never_outlives_the_chain_synced_after_it() {
-        let dir = scratch_dir("ordering");
+        let signer = SigningKey::from_bytes(&[42u8; 32]);
+        let key = ts_tka::AumKey {
+            kind: ts_tka::KeyKind::Ed25519,
+            votes: 1,
+            public: signer.verifying_key().to_bytes().to_vec(),
+            meta: Vec::new(),
+        };
+        let mut genesis = ts_tka::Aum::new_genesis_checkpoint(vec![key], vec![vec![0x11; 32]])
+            .expect("a genesis checkpoint");
+        genesis.sign(&signer);
+        let oldest = genesis.hash();
+        let store = ts_tka::MemAumStore::from_aums([genesis]);
         let cache = ts_control::NetmapCache::new(&dir);
-        let mut chain = PersistedTkaChain::new(Some(&dir));
+        crate::tka_chain::store_chain_fixture(
+            &cache,
+            &crate::tka_sync::encode_chain(&store, oldest).unwrap(),
+        );
+        assert!(!cache.path().exists(), "no netmap is cached");
 
-        chain.store(CHAIN).await;
-        chain.discard().await;
+        // Start-up: the chain, then the replay, as `on_start` orders them.
+        let authority =
+            TkaAuthority::open(TkaChainStore::open(Some(&dir)).await.expect("the lease")).await;
+        let ChainState::Verified(synced) = authority.chain() else {
+            panic!("the stored chain verifies");
+        };
         assert!(
-            cache.load_tka_chain().await.is_none(),
-            "the removal has happened by the time it returns; nothing is left pending"
+            super::load_cached_netmap(&cache, authority.chain())
+                .await
+                .is_none()
         );
 
-        // The lock comes back on and a sync persists a new chain.
-        let resynced = b"ts-tka-chain-v1\nBBBB".as_slice();
-        chain.store(resynced).await;
-        for _ in 0..8 {
-            tokio::task::yield_now().await;
-        }
-
+        // Control's first map: the lock reported disabled, a signed and an unsigned peer.
+        let disabled = ts_control::TkaStatus {
+            head: String::new(),
+            disabled: true,
+        };
         assert_eq!(
-            cache.load_tka_chain().await.as_deref(),
-            Some(resynced),
-            "the freshly synced chain is what the next cold start finds"
+            authority.sync_kind(&disabled),
+            Some(crate::tka_chain::SyncKind::Disable),
+            "a disabled bit asks for the disablement secret, and changes nothing until the chain \
+             verifies it"
         );
-
+        let signed_key = [9u8; 32];
+        let signed = crate::peer_tracker::tka_tests::peer_node(
+            "signed",
+            signed_key,
+            ts_tka::NodeKeySignature::sign_direct(&signed_key, &signer).serialize(),
+        );
+        let unsigned =
+            crate::peer_tracker::tka_tests::peer_node("unsigned", [10u8; 32], Vec::new());
+        let first = ts_control::FoldedMap {
+            tka: Some(disabled),
+            peers: Arc::new(
+                [signed, unsigned]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, mut n)| {
+                        n.id = 2 + i as i64;
+                        (n.id, Arc::new(n))
+                    })
+                    .collect(),
+            ),
+            ..Default::default()
+        };
+        let update = crate::compat::LegacyProjection::default().project(SessionOpen::Fresh, &first);
+        let Some(ts_control::PeerUpdate::Full(peers)) = update.peer_update else {
+            panic!("a session's first map restates its peers");
+        };
+        assert_eq!(
+            PeerTracker::admitted_for_test(Some((*synced.authority).clone()), peers),
+            ["signed"],
+            "the unsigned peer stays out of the tunnel"
+        );
         std::fs::remove_dir_all(&dir).ok();
-    }
-
-    /// Repeated lock-off netmaps stay cheap: the removal is idempotent and the chain stays gone.
-    #[tokio::test]
-    async fn repeating_the_removal_is_a_no_op() {
-        let dir = scratch_dir("idempotent");
-        let cache = ts_control::NetmapCache::new(&dir);
-        let mut chain = PersistedTkaChain::new(Some(&dir));
-
-        chain.store(CHAIN).await;
-        for _ in 0..3 {
-            chain.discard().await;
-            assert!(cache.load_tka_chain().await.is_none());
-        }
-
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    /// An embedder that configured no netmap cache directory writes nothing and removes nothing —
-    /// there is no cache, so there is never a chain to vouch with.
-    #[tokio::test]
-    async fn no_cache_directory_means_no_chain_at_all() {
-        let mut chain = PersistedTkaChain::new(None);
-        chain.store(CHAIN).await;
-        chain.discard().await;
     }
 }
 

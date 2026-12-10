@@ -18,6 +18,7 @@ pub async fn load_derp_map() -> BTreeMap<RegionId, Vec<ServerConnInfo>> {
 
     map.regions
         .into_iter()
+        .flatten()
         .map(|(id, region)| {
             let id = RegionId(id.into());
 

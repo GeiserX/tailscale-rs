@@ -82,6 +82,11 @@ pub struct Scheduler<E> {
     // Handle's methods. This invariant is relied upon by SchedulerInner, which accounts for all
     // these potential references prior to unwrapping Arc::get_mut and Arc::into_inner.
     // Additional rogue references would invalidate this accounting and cause runtime panics.
+    //
+    // Every strong reference other than the one in this Vec exists only while this Mutex is held:
+    // `dispatch` unwraps the events it takes out before unlocking, and a Handle upgrades its Weak
+    // only under the lock. A Handle on another thread therefore never holds a strong reference
+    // while `dispatch` unwraps.
     events: Arc<Mutex<Vec<Arc<FutureEvent<E>>>>>,
 }
 
@@ -139,21 +144,49 @@ impl<E> Scheduler<E> {
     /// Removes events that are due to happen at or before `now` from the scheduler's queue,
     /// returning an iterator over the removed events.
     ///
-    /// If the iterator is dropped before being fully consumed, it drops the remaining removed
-    /// events.
+    /// All due events are removed before this returns, so cancelling one of them while iterating
+    /// is a no-op. If the iterator is dropped before being fully consumed, it drops the remaining
+    /// removed events.
     pub fn dispatch(&mut self, now: Instant) -> impl Iterator<Item = E> + use<E> {
+        self.take_due(now, |event| Arc::into_inner(event).unwrap().what)
+            .into_iter()
+    }
+
+    /// Like [`Scheduler::dispatch`], but each removed event comes with its [`EventId`].
+    ///
+    /// The id says which scheduling produced the event: [`Handle::refers_to`] is true only for
+    /// the handle [`Scheduler::add`] returned for it, or a handle [`Handle::reschedule`] returned
+    /// for that one in turn. A caller that keeps the handle of the event it currently expects can
+    /// tell that event from one it has since cancelled or replaced, even when both were removed
+    /// in the same call: cancelling an event this call has already removed does not stop it.
+    pub fn dispatch_with_ids(
+        &mut self,
+        now: Instant,
+    ) -> impl Iterator<Item = (EventId<E>, E)> + use<E> {
+        self.take_due(now, |event| {
+            let id = EventId(Arc::downgrade(&event));
+            (id, Arc::into_inner(event).unwrap().what)
+        })
+        .into_iter()
+    }
+
+    /// Removes the events due at or before `now` and returns them in dispatch order, each
+    /// unwrapped by `unwrap` while the lock is held.
+    ///
+    /// `unwrap` receives the queue's reference, which is the only strong reference to the event:
+    /// see the invariant on `events`. A Handle upgrades its Weak only while holding the lock,
+    /// which we hold, so that Arc doesn't exist, and a Weak (the Handle's, or one `unwrap` makes)
+    /// does not block `Arc::into_inner`. Thus, into_inner always succeeds. It runs before the
+    /// lock is released: a Handle on another thread that upgraded after the unlock would
+    /// otherwise make it fail.
+    fn take_due<T>(
+        &mut self,
+        now: Instant,
+        unwrap: impl FnMut(Arc<FutureEvent<E>>) -> T,
+    ) -> Vec<T> {
         let mut events = self.events.lock().unwrap();
         let idx = Scheduler::partition_point(&events, now);
-        let to_dispatch = events.split_off(idx);
-
-        // Invariant: at most 3 refs to the event exist (see doc on SchedulerInner struct).
-        // We haven't upgraded the Handle's Weak, so that Arc doesn't exist. The iterator owns the
-        // Arc that was formerly in self.events, and into_inner is not blocked by the existence of
-        // the Handle's Weak. Thus, into_inner always succeeds.
-        to_dispatch
-            .into_iter()
-            .rev()
-            .map(|e| Arc::into_inner(e).unwrap().what)
+        events.drain(idx..).rev().map(unwrap).collect()
     }
 
     /// Returns the next time range in which [`Scheduler::dispatch`] should next be called to
@@ -220,6 +253,18 @@ impl<E> Scheduler<E> {
     }
 }
 
+/// The identity of one scheduled event, as [`Scheduler::dispatch_with_ids`] returns it.
+///
+/// It keeps the event's allocation (not its value) alive, so no event scheduled while it exists
+/// can share its identity: comparing it with a [`Handle`] is exact for as long as either lives.
+pub struct EventId<E>(Weak<FutureEvent<E>>);
+
+impl<E> std::fmt::Debug for EventId<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("EventId").field(&self.0.as_ptr()).finish()
+    }
+}
+
 /// A handle for a scheduled future event, allowing the holder to reschedule or cancel the event.
 ///
 /// The handle may outlive the event it relates to. Calling methods on such a lapsed Handle is safe.
@@ -232,23 +277,48 @@ pub struct Handle<E> {
 }
 
 impl<E> Handle<E> {
+    /// Whether `id` identifies this handle's event, the one [`Scheduler::add`] (or
+    /// [`Handle::reschedule`]) returned this handle for.
+    ///
+    /// It compares identities only: it takes no lock and no strong reference, and it does not say
+    /// whether the event is still queued. Both sides keep the event's allocation alive, so two
+    /// different events never compare equal.
+    pub fn refers_to(&self, id: &EventId<E>) -> bool {
+        Weak::ptr_eq(&self.event, &id.0)
+    }
+
     /// Attempts to cancel the event.
     ///
     /// If the event hasn't yet occurred when cancel is called, it is canceled and will not be
     /// returned by [`Scheduler::dispatch`]. Cancelling an event that has already been dispatched
     /// is a no-op.
     pub fn cancel(self) {
+        // An event nothing holds strongly is gone for good: return without locking, so that a
+        // payload's `Drop` running under the lock (in `Scheduler::clear`) may cancel a lapsed
+        // handle. The upgrade below handles an event that goes away after this check.
+        if self.event.strong_count() == 0 {
+            return;
+        }
         let Some(events) = self.events.upgrade() else {
             return;
         };
-        let Some(event) = self.event.upgrade() else {
-            return;
+        let what = {
+            // Upgrade only under the lock (see the invariant on [`Scheduler::events`]).
+            let mut events = events.lock().unwrap();
+            let Some(event) = self.event.upgrade() else {
+                return;
+            };
+            let Some(idx) = Scheduler::find(&events, &event) else {
+                return;
+            };
+            let removed = events.remove(idx);
+            drop(event);
+            // Invariant: `removed` is now the event's only strong reference, so this succeeds.
+            Arc::into_inner(removed).unwrap().what
         };
-        let mut events = events.lock().unwrap();
-        let Some(idx) = Scheduler::find(&events, &event) else {
-            return;
-        };
-        events.remove(idx);
+        // Dropped after unlocking: the payload's `Drop` may use this scheduler, or panic,
+        // without deadlocking on or poisoning the lock.
+        drop(what);
     }
 
     /// Attempts to reschedule the event to a new time range.
@@ -315,6 +385,177 @@ mod tests {
     fn check_empty<E>(sched: &mut Scheduler<E>) {
         assert_eq!(sched.next_dispatch(), None);
         assert_eq!(sched.next_dispatch_range(), None);
+    }
+
+    /// Cancels each handle from another thread as soon as the dispatching thread hands it over,
+    /// so the cancel overlaps `dispatch` taking the same event out. `dispatch` takes each due
+    /// event out with `Arc::into_inner`, which fails (and panics the dispatcher) while another
+    /// thread holds a strong reference to it.
+    #[test]
+    fn cancel_does_not_race_dispatch() {
+        let (tx, rx) = std::sync::mpsc::channel::<Handle<u64>>();
+        // Spins rather than blocks, to cancel each handle as soon as it arrives.
+        let canceller = std::thread::spawn(move || {
+            loop {
+                match rx.try_recv() {
+                    Ok(handle) => handle.cancel(),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => std::hint::spin_loop(),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                }
+            }
+        });
+        let datum = Instant::now();
+        let mut sched = Scheduler::default();
+        for i in 0..200_000u64 {
+            tx.send(sched.add(TimeRange::new(datum, datum), i)).unwrap();
+            // Dispatched or cancelled first, either way at most once.
+            assert!(sched.dispatch(datum).all(|e| e == i));
+        }
+        drop(tx);
+        canceller.join().unwrap();
+    }
+
+    /// The same for `reschedule` from another thread.
+    #[test]
+    fn reschedule_does_not_race_dispatch() {
+        let (tx, rx) = std::sync::mpsc::channel::<Handle<u64>>();
+        let rescheduler = std::thread::spawn(move || {
+            loop {
+                match rx.try_recv() {
+                    Ok(handle) => {
+                        let datum = Instant::now();
+                        drop(handle.reschedule(TimeRange::new(datum, datum)));
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => std::hint::spin_loop(),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                }
+            }
+        });
+        let datum = Instant::now();
+        let mut sched = Scheduler::default();
+        let mut seen = 0u64;
+        for i in 0..200_000u64 {
+            tx.send(sched.add(TimeRange::new(datum, datum), i)).unwrap();
+            // A rescheduled event lands at a later start and is collected by a later dispatch.
+            seen += sched.dispatch(Instant::now()).count() as u64;
+        }
+        drop(tx);
+        rescheduler.join().unwrap();
+        seen += sched
+            .dispatch(Instant::now() + Duration::from_secs(1))
+            .count() as u64;
+        assert_eq!(seen, 200_000);
+    }
+
+    /// A payload whose `Drop` uses the scheduler it was queued in.
+    enum Payload {
+        Plain,
+        Cancel(Option<Handle<Payload>>),
+        Panic,
+    }
+
+    impl Drop for Payload {
+        fn drop(&mut self) {
+            match self {
+                Payload::Plain => {}
+                Payload::Cancel(handle) => handle.take().unwrap().cancel(),
+                Payload::Panic => panic!("payload dropped"),
+            }
+        }
+    }
+
+    /// Runs `f` on another thread, failing if it does not return within a few seconds (a
+    /// deadlocked `f` is left behind).
+    fn returns(f: impl FnOnce() + Send + 'static) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            f();
+            tx.send(()).unwrap();
+        });
+        let done = rx.recv_timeout(Duration::from_secs(5));
+        assert_eq!(done, Ok(()), "scheduler operation did not return");
+    }
+
+    /// Cancelling drops the payload after unlocking, so its `Drop` may cancel another event.
+    #[test]
+    fn a_cancelled_payload_may_cancel_another_event() {
+        returns(|| {
+            let datum = Instant::now();
+            let mut sched = Scheduler::default();
+            let other = sched.add(TimeRange::new(datum, datum), Payload::Plain);
+            sched
+                .add(TimeRange::new(datum, datum), Payload::Cancel(Some(other)))
+                .cancel();
+            assert_eq!(sched.dispatch(datum).count(), 0);
+        });
+    }
+
+    /// `clear` drops payloads under the lock; cancelling a lapsed handle from one does not lock.
+    #[test]
+    fn a_cleared_payload_may_cancel_a_lapsed_handle() {
+        returns(|| {
+            let datum = Instant::now();
+            let mut sched = Scheduler::default();
+            let lapsed = sched.add(TimeRange::new(datum, datum), Payload::Plain);
+            assert_eq!(sched.dispatch(datum).count(), 1);
+            sched.add(TimeRange::new(datum, datum), Payload::Cancel(Some(lapsed)));
+            sched.clear();
+            assert_eq!(sched.next_dispatch(), None);
+        });
+    }
+
+    /// A payload that panics when cancelled does not poison the scheduler.
+    #[test]
+    fn a_panicking_cancelled_payload_does_not_poison_the_scheduler() {
+        let datum = Instant::now();
+        let mut sched = Scheduler::default();
+        let survivor = sched.add(TimeRange::new(datum, datum), Payload::Plain);
+        let panicking = sched.add(TimeRange::new(datum, datum), Payload::Panic);
+        let cancel = std::panic::AssertUnwindSafe(|| panicking.cancel());
+        assert!(std::panic::catch_unwind(cancel).is_err());
+        survivor.cancel();
+        assert_eq!(sched.dispatch(datum).count(), 0);
+    }
+
+    /// An id names exactly one scheduling: not another event with the same start in the same
+    /// batch, not an event scheduled after the old handle was dropped (whose allocation the
+    /// allocator could otherwise hand out again), and it survives a reschedule.
+    #[test]
+    fn an_event_id_identifies_only_its_own_event() {
+        let datum = Instant::now();
+        let mut sched = Scheduler::default();
+        let first = sched.add(TimeRange::new(datum, datum), 1u64);
+        let second = sched.add(TimeRange::new(datum, datum), 2u64);
+        let later = datum + Duration::from_secs(1);
+        let moved = sched
+            .add(TimeRange::new(later, later), 3u64)
+            .reschedule(TimeRange::new(datum, datum))
+            .unwrap();
+
+        let batch: Vec<_> = sched.dispatch_with_ids(datum).collect();
+        assert_eq!(batch.len(), 3);
+        for (id, value) in &batch {
+            assert_eq!(first.refers_to(id), *value == 1);
+            assert_eq!(second.refers_to(id), *value == 2);
+            assert_eq!(moved.refers_to(id), *value == 3);
+        }
+
+        // Cancelling a removed event does not take it back, and dropping its handle frees no
+        // identity while the id lives.
+        first.cancel();
+        drop(second);
+        let fresh: Vec<_> = (0..1_000u64)
+            .map(|i| sched.add(TimeRange::new(datum, datum), 10 + i))
+            .collect();
+        for handle in &fresh {
+            assert!(batch.iter().all(|(id, _)| !handle.refers_to(id)));
+        }
+        let next: Vec<_> = sched.dispatch_with_ids(datum).collect();
+        assert_eq!(next.len(), fresh.len());
+        for (handle, (id, value)) in fresh.iter().zip(&next) {
+            assert!(handle.refers_to(id), "{value}");
+            assert!(!moved.refers_to(id));
+        }
     }
 
     #[test]

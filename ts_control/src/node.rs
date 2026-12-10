@@ -349,6 +349,146 @@ pub struct Node {
     /// for peers"), and the tailnet is read from there (`Status::current_tailnet`). A peer node
     /// keeps whatever control sent, as Go stores peers as received.
     pub stable_tailnet_id: Option<StableTailnetId>,
+
+    /// The rest of Go's `tailcfg.Node` (design §2d.2): fields no consumer reads yet, kept so a row
+    /// compares equal only when Go's would and a later consumer has its input.
+    pub extra: NodeExtra,
+}
+
+/// The `tailcfg.Node` fields [`Node`] carries for parity with Go's row, with Go's typed zero
+/// values, beyond the fields the runtime reads. A row restated with only one of these changed is a
+/// different row, as it is in Go's map session (`map.go:803` compares `Sharer`, for example).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub struct NodeExtra {
+    /// Go `Node.Name`, the MagicDNS name control sent, verbatim ([`Node::hostname`] and
+    /// [`Node::tailnet`] are its parts).
+    pub name: String,
+    /// Go `Node.Sharer`: the user who shared this node, `0` for none. Go's netmap carries the
+    /// sharer's profile (`NetmapView::user_profiles` with the `async_tokio` feature).
+    pub sharer: ts_control_serde::UserId,
+    /// Go `Node.Created`.
+    pub created: DateTime<Utc>,
+    /// Go `Node.MachineAuthorized`.
+    pub machine_authorized: bool,
+    /// Go `Node.Capabilities`, the legacy capability list. A self node's entries are also in
+    /// [`Node::cap_map`] ([`Node::from_self`], Go `map.go:189-194`).
+    pub capabilities: Vec<String>,
+    /// Go `Node.PrimaryRoutes`.
+    pub primary_routes: Vec<ipnet::IpNet>,
+    /// Go `Node.DataPlaneAuditLogID`.
+    pub data_plane_audit_log_id: String,
+    /// Go `Node.SelfNodeV4MasqAddrForThisPeer`.
+    pub self_node_v4_masq_addr_for_this_peer: Option<IpAddr>,
+    /// Go `Node.SelfNodeV6MasqAddrForThisPeer`.
+    pub self_node_v6_masq_addr_for_this_peer: Option<IpAddr>,
+    /// Go `Node.IsJailed`.
+    pub is_jailed: bool,
+    /// Go `Node.Hostinfo`: `None` when control sent none (Go's invalid `HostinfoView`), and
+    /// otherwise every member control sent, as compact JSON with its keys in order, less the
+    /// top-level members Go's typed `Hostinfo` reads as absent (a string or `bool` field at its
+    /// zero value, or a `null` slice or pointer), the rest compared as sent. For members under
+    /// Go's own field names, as control sends them, two Hostinfos equal here are equal under Go's
+    /// `Hostinfo.Equal` (`reflect.DeepEqual`); nested members and members Go does not name are
+    /// compared as sent, so two that Go finds equal can differ here, which costs an extra row
+    /// update.
+    /// [`Node`] projects the parts the runtime reads (peerAPI services, SSH host keys, peer relay,
+    /// preferred DERP).
+    pub hostinfo: Option<alloc::sync::Arc<str>>,
+}
+
+/// The [`NodeExtra::hostinfo`] text of a `Hostinfo` member as control sent it (review 88 R3-M1).
+///
+/// A top-level member is left out only when Go's `Hostinfo` decodes it to the value an absent
+/// member has, field by field (`tailcfg.go`'s `Hostinfo`): a string field that is `""` or `null`,
+/// a `bool` field that is `false` or `null`, a slice or pointer field that is `null`. Everything
+/// else stays, as Go tells it from absent: an `opt.Bool` that is `false`, or `null` (Go's
+/// `ExplicitlyUnset`); an empty slice (`[]`, non-nil); an empty object for a pointer (`{}`); and
+/// a member Go v1.106 does not name, kept as sent. Nested values are kept whole, which can only
+/// tell apart two values Go finds equal, never the reverse.
+pub(crate) fn hostinfo_text(raw: &serde_json::value::RawValue) -> Option<String> {
+    use serde_json::Value;
+
+    /// The Go `Hostinfo` fields whose zero value is an absent member: strings and `bool`s.
+    const STRINGS: &[&str] = &[
+        "IPNVersion",
+        "FrontendLogID",
+        "BackendLogID",
+        "OS",
+        "OSVersion",
+        "Env",
+        "Distro",
+        "DistroVersion",
+        "DistroCodeName",
+        "App",
+        "Package",
+        "DeviceModel",
+        "PushDeviceToken",
+        "Hostname",
+        "Machine",
+        "GoArch",
+        "GoArchVar",
+        "GoVersion",
+        "Cloud",
+        "ServicesHash",
+        "ExitNodeID",
+    ];
+    const BOOLS: &[&str] = &[
+        "ShieldsUp",
+        "ShareeNode",
+        "NoLogsNoSupport",
+        "RemoteConfig",
+        "WireIngress",
+        "IngressEnabled",
+        "AllowsUpdate",
+        "PeerRelay",
+    ];
+    /// The slice and pointer fields, which only `null` leaves absent.
+    const NILLABLE: &[&str] = &[
+        "RoutableIPs",
+        "RequestTags",
+        "WoLMACs",
+        "Services",
+        "NetInfo",
+        "sshHostKeys",
+        "Location",
+        "TPM",
+    ];
+
+    let reads_as_absent = |key: &str, value: &Value| match value {
+        Value::Null => STRINGS.contains(&key) || BOOLS.contains(&key) || NILLABLE.contains(&key),
+        Value::String(text) => text.is_empty() && STRINGS.contains(&key),
+        Value::Bool(set) => !set && BOOLS.contains(&key),
+        _ => false,
+    };
+
+    // A text `Value` cannot hold (a number past `f64`, which Go's typed decoder skips in a member
+    // it does not name) is kept as sent rather than dropped.
+    let Ok(mut value) = serde_json::from_str::<Value>(raw.get()) else {
+        return Some(raw.get().to_owned());
+    };
+    if let Value::Object(members) = &mut value {
+        members.retain(|key, member| !reads_as_absent(key, member));
+    }
+    Some(normalized_json(value))
+}
+
+/// `value` as compact JSON with every object's keys in order: two JSON texts of the same value
+/// normalize alike, whatever their spacing and member order.
+pub(crate) fn normalized_json(value: serde_json::Value) -> String {
+    use serde_json::Value;
+
+    fn sorted(value: Value) -> Value {
+        match value {
+            Value::Object(members) => {
+                let mut members: Vec<(String, Value)> = members.into_iter().collect();
+                members.sort_by(|a, b| a.0.cmp(&b.0));
+                Value::Object(members.into_iter().map(|(k, v)| (k, sorted(v))).collect())
+            }
+            Value::Array(items) => Value::Array(items.into_iter().map(sorted).collect()),
+            other => other,
+        }
+    }
+    serde_json::to_string(&sorted(value)).unwrap_or_default()
 }
 
 impl Node {
@@ -1106,11 +1246,23 @@ impl Node {
     /// (`stripLogUploadAuth`, called first thing in `LocalBackend.setNetMapLocked`, both in
     /// `ipn/ipnlocal`), and does so whether or not it has a log uploader to hand the token to. This
     /// port has none, so the token is dropped here, and every consumer of the self node (status,
-    /// WhoIs, the netmap watch, node-attribute gates) sees a node without it. Every other
-    /// capability is kept. The wire node is borrowed, not changed.
+    /// WhoIs, the netmap watch, node-attribute gates) sees a node without it, in either the
+    /// capability map or the legacy `Capabilities` list (Go `stripLogUploadAuth`, `logauth.go`).
+    /// Every other capability is kept. The wire node is borrowed, not changed.
+    ///
+    /// A server that still sends the legacy `Capabilities` list has each entry added to the
+    /// capability map with no value, as Go does for the self node before it derives its control
+    /// knobs (`map.go:189-194`), so a knob such as `disable-skip-status-queue` works from either
+    /// encoding.
     pub fn from_self(value: &ts_control_serde::Node<'_>) -> Self {
         let mut node = Self::from(value);
+        for cap in &node.extra.capabilities {
+            node.cap_map.entry(cap.clone()).or_default();
+        }
         node.cap_map.remove(NODE_ATTR_LOG_UPLOAD_AUTH);
+        node.extra
+            .capabilities
+            .retain(|cap| cap != NODE_ATTR_LOG_UPLOAD_AUTH);
         node
     }
 }
@@ -1237,6 +1389,27 @@ impl From<&ts_control_serde::Node<'_>> for Node {
             service_vips,
             stable_tailnet_id: (!value.stable_tailnet_id.is_empty())
                 .then(|| StableTailnetId(value.stable_tailnet_id.to_string())),
+            extra: NodeExtra {
+                name: value.name.to_string(),
+                sharer: value.sharer,
+                created: value.created,
+                machine_authorized: value.machine_authorized,
+                // Read only to carry it, and to fold it into a self node's `CapMap` as Go does.
+                #[allow(deprecated)]
+                capabilities: value
+                    .capabilities
+                    .iter()
+                    .map(|cap| cap.to_string())
+                    .collect(),
+                primary_routes: value.primary_routes.clone(),
+                data_plane_audit_log_id: value.data_plane_audit_log_id.to_string(),
+                self_node_v4_masq_addr_for_this_peer: value.self_node_v4_masq_addr_for_this_peer,
+                self_node_v6_masq_addr_for_this_peer: value.self_node_v6_masq_addr_for_this_peer,
+                is_jailed: value.is_jailed,
+                // The member as control sent it, so neither its presence nor a member the typed
+                // Hostinfo does not name is lost (review 88 M1).
+                hostinfo: value.host_info.raw.and_then(hostinfo_text).map(Into::into),
+            },
         }
     }
 }
@@ -1977,6 +2150,7 @@ pub(crate) mod tests {
             ssh_host_keys: vec![],
             service_vips: Default::default(),
             unsigned_peer_api_only: false,
+            extra: Default::default(),
         }
     }
 
@@ -2028,12 +2202,212 @@ pub(crate) mod tests {
         let mut plain = Node::from(&wire);
         assert!(plain.cap_map.contains_key(NODE_ATTR_LOG_UPLOAD_AUTH));
         plain.cap_map.remove(NODE_ATTR_LOG_UPLOAD_AUTH);
+        plain
+            .extra
+            .capabilities
+            .retain(|cap| cap != NODE_ATTR_LOG_UPLOAD_AUTH);
         assert_eq!(plain, node);
 
         // A self node without the attribute converts exactly as before.
         let without: ts_control_serde::Node =
             serde_json::from_str(r#"{"ID": 7, "CapMap": {"debug": ["keep-me"]}}"#).unwrap();
         assert_eq!(Node::from_self(&without), Node::from(&without));
+    }
+
+    /// Review 88 M8 (Go `map.go:189-194`): a self node from a server that sends only the legacy
+    /// `Capabilities` list has each entry in its capability map, with no value, so the control
+    /// knobs read either encoding; an entry `CapMap` already has keeps its values. A peer is not
+    /// upgraded (Go upgrades only `resp.Node`).
+    #[test]
+    fn from_self_folds_legacy_capabilities_into_the_cap_map() {
+        let wire: ts_control_serde::Node = serde_json::from_str(
+            r#"{"ID": 7, "Capabilities": ["disable-skip-status-queue", "debug"],
+                "CapMap": {"debug": ["keep-me"]}}"#,
+        )
+        .unwrap();
+        let node = Node::from_self(&wire);
+        assert_eq!(node.cap_map.get("disable-skip-status-queue"), Some(&vec![]));
+        assert_eq!(
+            node.cap_map.get("debug"),
+            Some(&vec![r#""keep-me""#.to_string()])
+        );
+        #[cfg(feature = "async_tokio")]
+        assert!(
+            crate::ControlKnobs::from_cap_map(&node.cap_map).disable_skip_status_queue,
+            "the knob reads the legacy encoding"
+        );
+        assert!(
+            !Node::from(&wire)
+                .cap_map
+                .contains_key("disable-skip-status-queue")
+        );
+    }
+
+    /// Review 88 M1 (design §2d.2): a whole-row restatement that changes only a field the runtime
+    /// does not read (here Go's `Sharer`) is a different row, as it is in Go's map session.
+    #[test]
+    fn a_change_to_any_go_field_changes_the_row() {
+        let row = |extra: &str| {
+            let json = format!(r#"{{"ID": 7, "StableID": "s7", "User": 3{extra}}}"#);
+            let wire: ts_control_serde::Node = serde_json::from_str(&json).unwrap();
+            Node::from(&wire)
+        };
+        assert_eq!(row(""), row(""));
+        for field in [
+            r#", "Sharer": 9"#,
+            r#", "Created": "2026-01-02T03:04:05Z""#,
+            r#", "MachineAuthorized": true"#,
+            r#", "PrimaryRoutes": ["192.0.2.0/24"]"#,
+            r#", "DataPlaneAuditLogID": "audit""#,
+            r#", "IsJailed": true"#,
+            r#", "SelfNodeV4MasqAddrForThisPeer": "192.0.2.5""#,
+            r#", "Hostinfo": {"OS": "linux"}"#,
+        ] {
+            assert_ne!(row(""), row(field), "{field}");
+        }
+        assert_eq!(row(r#", "Sharer": 9"#).extra.sharer, 9);
+    }
+
+    /// Review 88 M1: a node's Hostinfo keeps Go's distinction between none and an empty one, and
+    /// every member control sent, a Go field the typed Hostinfo does not name included. Member
+    /// order and spacing do not change the row, as they do not change Go's typed value.
+    #[test]
+    fn the_hostinfo_keeps_its_presence_and_every_member() {
+        let row = |extra: &str| {
+            let json = format!(r#"{{"ID": 7, "StableID": "s7"{extra}}}"#);
+            let wire: ts_control_serde::Node = serde_json::from_str(&json).unwrap();
+            Node::from(&wire)
+        };
+        let hostinfo = |extra: &str| row(extra).extra.hostinfo.as_deref().map(String::from);
+        assert_eq!(hostinfo(""), None, "no Hostinfo");
+        assert_eq!(
+            hostinfo(r#", "Hostinfo": null"#),
+            None,
+            "null is none, as in Go"
+        );
+        assert_eq!(hostinfo(r#", "Hostinfo": {}"#).as_deref(), Some("{}"));
+        assert_ne!(row(""), row(r#", "Hostinfo": {}"#), "none and empty differ");
+
+        let unknown = r#", "Hostinfo": {"OS": "linux", "FutureGoField": {"A": 1}}"#;
+        assert_eq!(
+            hostinfo(unknown).as_deref(),
+            Some(r#"{"FutureGoField":{"A":1},"OS":"linux"}"#),
+            "a member the typed Hostinfo does not name is kept"
+        );
+        assert_ne!(
+            row(unknown),
+            row(r#", "Hostinfo": {"OS": "linux", "FutureGoField": {"A": 2}}"#)
+        );
+        assert_eq!(
+            row(unknown),
+            row(r#", "Hostinfo": {"FutureGoField": {"A": 1}, "OS": "linux"}"#),
+            "order and spacing are not changes"
+        );
+    }
+
+    /// Review 88 R3-M1: a Hostinfo member is the same as an absent one exactly when Go's typed
+    /// `Hostinfo` decodes it to the absent value, as Go's `Hostinfo.Equal` (`reflect.DeepEqual`)
+    /// compares them: an empty string, a `false` bool and a `null` string, bool, slice or pointer
+    /// are absent; an `opt.Bool` that is `false` or `null` (`ExplicitlyUnset`), an empty slice and
+    /// an empty object are present, as is an unknown member, `null` or not. Before the fix every
+    /// `false`, `[]` and `{}` member read as absent.
+    #[test]
+    fn hostinfo_members_are_absent_exactly_when_go_reads_them_so() {
+        // The member text alone: the typed decoder refuses some of these (a `null` string), which
+        // is outside this rule.
+        let hostinfo = |members: &str| {
+            let raw = serde_json::value::RawValue::from_string(format!("{{{members}}}")).unwrap();
+            hostinfo_text(&raw)
+        };
+        let empty = hostinfo("");
+        for absent in [
+            r#""OS": """#,
+            r#""OS": null"#,
+            r#""ExitNodeID": """#,
+            r#""ShieldsUp": false"#,
+            r#""PeerRelay": null"#,
+            r#""RoutableIPs": null"#,
+            r#""sshHostKeys": null"#,
+            r#""NetInfo": null"#,
+            r#""TPM": null"#,
+        ] {
+            assert_eq!(hostinfo(absent), empty, "{absent} reads as absent");
+        }
+        for present in [
+            r#""Container": false"#,
+            r#""Container": null"#,
+            r#""Container": true"#,
+            r#""StateEncrypted": false"#,
+            r#""RoutableIPs": []"#,
+            r#""RequestTags": []"#,
+            r#""sshHostKeys": []"#,
+            r#""Services": []"#,
+            r#""NetInfo": {}"#,
+            r#""Location": {}"#,
+            r#""TPM": {}"#,
+            r#""ShieldsUp": true"#,
+            r#""OS": "linux""#,
+            r#""FutureGoField": null"#,
+            r#""FutureGoField": false"#,
+        ] {
+            assert_ne!(hostinfo(present), empty, "{present} is not absent");
+        }
+        let row = |members: &str| {
+            let json = format!(r#"{{"ID": 7, "Hostinfo": {{{members}}}}}"#);
+            let wire: ts_control_serde::Node = serde_json::from_str(&json).unwrap();
+            Node::from(&wire)
+        };
+        assert_ne!(
+            row(r#""Container": false"#),
+            row(""),
+            "a decoded row keeps the difference"
+        );
+        // CodeRabbit on #740: a number `Value` cannot hold does not drop the whole Hostinfo.
+        assert_eq!(
+            row(r#""Hostname": "laptop", "FutureGoField": 1e400"#)
+                .extra
+                .hostinfo
+                .as_deref(),
+            Some(r#"{"Hostname": "laptop", "FutureGoField": 1e400}"#),
+            "kept as sent"
+        );
+        assert_eq!(row(r#""ShieldsUp": false"#), row(""));
+        assert_ne!(
+            hostinfo(r#""Container": false"#),
+            hostinfo(r#""Container": null"#),
+            "opt.Bool false and ExplicitlyUnset differ"
+        );
+        assert_ne!(
+            hostinfo(r#""RoutableIPs": []"#),
+            hostinfo(r#""RoutableIPs": null"#),
+            "a non-nil empty slice is not a nil one"
+        );
+    }
+
+    /// Review 88 R3-M1: a node decoded and encoded again keeps its Hostinfo as sent: none stays
+    /// none, `{}` stays `{}`, and a member the typed Hostinfo does not name survives. Before the
+    /// fix the encoding wrote the typed fields only, so none came back as `{}`.
+    #[test]
+    fn a_node_round_trip_keeps_its_hostinfo() {
+        for json in [
+            r#"{"ID": 7}"#,
+            r#"{"ID": 7, "Hostinfo": null}"#,
+            r#"{"ID": 7, "Hostinfo": {}}"#,
+            r#"{"ID": 7, "Hostinfo": {"FutureGoField": 7, "Container": false}}"#,
+        ] {
+            let wire: ts_control_serde::Node = serde_json::from_str(json).unwrap();
+            let mut encoded = serde_json::to_value(&wire).unwrap();
+            // Outside this check: a signature decodes as the bytes of its base64 text, which
+            // do not encode back (PORTING §A row 135).
+            encoded.as_object_mut().unwrap().remove("KeySignature");
+            let encoded = serde_json::to_string(&encoded).unwrap();
+            let again: ts_control_serde::Node = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(
+                Node::from(&wire).extra.hostinfo,
+                Node::from(&again).extra.hostinfo,
+                "{json}"
+            );
+        }
     }
 
     /// Go `tailcfg_test.go:TestNodeEqual`'s three `StableTailnetID` cases, against the domain

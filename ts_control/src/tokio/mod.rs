@@ -3,6 +3,10 @@ use connect::connect;
 pub use connect::{
     CONTROL_PROTOCOL_VERSION, fetch_control_key, read_challenge_packet, upgrade_ts2021,
 };
+pub use fold::{
+    ControlKnobs, DerpHomeParams, DisplayMessage, FilterChunk, FoldedDerpMap, FoldedMap,
+    GoDerpNode, GoDerpRegion, PacketFilterRules, PeerMap, resolve_peer_overlap,
+};
 pub use id_token::{IdTokenError, fetch_id_token};
 pub use logout::{LogoutError, LogoutInternalErrorKind, logout};
 pub use map_stream::{FilterUpdate, NetmapFrameDecoder, PeerUpdate, StateUpdate};
@@ -31,6 +35,7 @@ mod client;
 mod connect;
 #[cfg(test)]
 mod fake_control;
+mod fold;
 mod id_token;
 mod logout;
 mod map_stream;

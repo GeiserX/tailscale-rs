@@ -36,6 +36,7 @@ pub mod util;
 pub use debug::Debug;
 pub use derp_map::{
     DerpMap, DerpServer, IpUsage as DerpIpUsage, Region as DerpRegion, RegionId as DerpRegionId,
+    StunPort as DerpStunPort,
 };
 pub use dial_plan::{ControlDialPlan, ControlIpCandidate};
 pub use dns::{

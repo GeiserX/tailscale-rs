@@ -144,8 +144,15 @@ pub struct Node<'a> {
     ///
     /// Wire key `Hostinfo` — Go names the field `Hostinfo` (lowercase `i`, tailcfg.go:406), so serde
     /// `PascalCase` (`HostInfo`) is wrong and a strict Go decoder drops it.
+    ///
+    /// Decoded with the member as sent kept in [`HostInfo::raw`], which is `None` for a node with
+    /// no Hostinfo, and encoded from it again.
     #[serde(rename = "Hostinfo")]
-    #[serde(borrow)]
+    #[serde(
+        borrow,
+        deserialize_with = "crate::host_info::deserialize_in_node",
+        serialize_with = "crate::host_info::serialize_in_node"
+    )]
     pub host_info: HostInfo<'a>,
     /// The date/time this Tailscale node was created (added to the Tailnet for the first time).
     pub created: DateTime<Utc>,
