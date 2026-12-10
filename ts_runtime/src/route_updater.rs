@@ -945,8 +945,7 @@ mod tests {
 
     /// A peer with only a relay path is routed over the magicsock transport and gets there by the
     /// real readiness query; when readiness is lost the next rebuild withdraws it (it has no DERP
-    /// route here: no region resolves). The P19 `derp_routes` side-table assertion applies only on
-    /// the P19 base and is skipped.
+    /// route here: no region resolves).
     #[tokio::test]
     async fn relay_only_peer_is_routed_over_magicsock_until_readiness_is_lost() {
         let mut h = Harness::start().await;

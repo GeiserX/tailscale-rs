@@ -2054,7 +2054,7 @@ impl MagicSock {
     /// each, except that on a direct path with a connected socket and batched I/O enabled they go
     /// out in as few `sendmsg_x` calls as possible. A packet the batch path couldn't send falls back
     /// to the per-packet path. Errors are as for `send_wireguard`, with [`Error::NoPath`] already
-    /// handled (the batch is dropped, the peer stays on DERP).
+    /// handled (the batch is dropped until the route layer moves the peer to DERP).
     pub async fn send_wireguard_batch<P: AsRef<[u8]>>(
         &self,
         peer: &DiscoPublicKey,
@@ -2091,9 +2091,10 @@ impl MagicSock {
         for p in rest {
             match self.send_wireguard(peer, p.as_ref()).await {
                 Ok(()) => {}
-                // No direct path: drop, fail-closed; the route layer keeps the peer on DERP.
+                // No trusted path, direct or peer relay: drop, fail-closed; the route layer moves
+                // the peer to DERP on its next rebuild.
                 Err(Error::NoPath) => {
-                    tracing::trace!(%peer, "no direct path, dropping (peer stays on DERP)");
+                    tracing::trace!(%peer, "no trusted direct or peer-relay path, dropping");
                     return Ok(());
                 }
                 Err(e) => return Err(e),
