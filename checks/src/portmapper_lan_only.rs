@@ -9,9 +9,8 @@
 //! 1. **Dependency graph** (`cargo metadata`): `ts_portmapper`'s normal and build dependency
 //!    closure contains no TLS or HTTP-client crate, and `ts_control` does not depend on
 //!    `ts_portmapper` at all (control only ever sees transport-neutral facets).
-//! 2. **Feature graph**: no workspace crate enables `ts_portmapper/test-harness` through a normal
-//!    or build dependency or one of its own features (dev-dependencies may), and the feature is
-//!    not on by default.
+//! 2. **Feature graph**: only dev-dependencies may enable `ts_portmapper/test-harness`. The
+//!    `dev_only_features` check enforces it.
 //! 3. **Tripwire scan**: outside `cap.rs` and `testing/`, no line of `ts_portmapper/src` may
 //!    mention a socket type, a socket syscall, a send/connect/write call on a raw fd, a raw-fd
 //!    wrapper, the `nix` crate, a child process, or an IPv6 wildcard. The
@@ -31,8 +30,6 @@ use crate::{Args, BoxResult};
 const PORTMAPPER: &str = "geiserx_ts_portmapper";
 /// The control client's package name.
 const CONTROL: &str = "geiserx_ts_control";
-/// The harness feature only dev-dependencies may enable.
-const HARNESS_FEATURE: &str = "test-harness";
 
 /// Crates (or crate-name prefixes ending in `*`) that mean TLS or an HTTP client.
 const FORBIDDEN_DEPS: &[&str] = &[
@@ -122,7 +119,6 @@ pub fn run(_args: &Args) -> BoxResult<()> {
     let metadata: serde_json::Value = serde_json::from_slice(&out.stdout)?;
 
     let mut problems = graph_problems(&metadata)?;
-    problems.extend(feature_problems(&metadata));
 
     let glob = globwalk::GlobWalkerBuilder::from_patterns(SCAN_ROOT, &["**/*.rs"]).build()?;
     for entry in glob {
@@ -146,8 +142,8 @@ pub fn run(_args: &Args) -> BoxResult<()> {
     }
     eprintln!(
         "Every LAN socket and send must go through GatewayCap (ts_portmapper/src/cap.rs); the \
-         port mapper must not pull in TLS/HTTP clients, ts_control must not depend on it, and \
-         only dev-dependencies may enable its test harness. STOP."
+         port mapper must not pull in TLS/HTTP clients, and ts_control must not depend on it. \
+         STOP."
     );
     Err("port mapper LAN-only invariant violated".into())
 }
@@ -248,75 +244,6 @@ fn graph_problems(metadata: &serde_json::Value) -> BoxResult<Vec<String>> {
         }
     }
     Ok(problems)
-}
-
-/// Invariant 2: only dev-dependencies enable the harness feature.
-fn feature_problems(metadata: &serde_json::Value) -> Vec<String> {
-    let mut problems = Vec::new();
-    let members: BTreeSet<&str> = metadata["workspace_members"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|m| m.as_str())
-        .collect();
-    for p in metadata["packages"].as_array().into_iter().flatten() {
-        let Some(id) = p["id"].as_str() else { continue };
-        if !members.contains(id) {
-            continue;
-        }
-        let name = p["name"].as_str().unwrap_or_default();
-        if name == PORTMAPPER {
-            let default = &p["features"]["default"];
-            if default
-                .as_array()
-                .is_some_and(|d| d.iter().any(|f| f.as_str() == Some(HARNESS_FEATURE)))
-            {
-                problems.push(format!(
-                    "{PORTMAPPER}'s default features enable {HARNESS_FEATURE}"
-                ));
-            }
-            continue;
-        }
-        let mut aliases = vec!["ts_portmapper".to_owned(), PORTMAPPER.to_owned()];
-        for d in p["dependencies"].as_array().into_iter().flatten() {
-            if d["name"].as_str() != Some(PORTMAPPER) {
-                continue;
-            }
-            if let Some(r) = d["rename"].as_str() {
-                aliases.push(r.to_owned());
-            }
-            let dev = d["kind"].as_str() == Some("dev");
-            let harness = d["features"]
-                .as_array()
-                .is_some_and(|fs| fs.iter().any(|f| f.as_str() == Some(HARNESS_FEATURE)));
-            if harness && !dev {
-                problems.push(format!(
-                    "{name} enables {PORTMAPPER}/{HARNESS_FEATURE} on a non-dev dependency"
-                ));
-            }
-        }
-        if let Some(features) = p["features"].as_object() {
-            for (feature, enables) in features {
-                for e in enables
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|e| e.as_str())
-                {
-                    let hit = aliases.iter().any(|a| {
-                        e == format!("{a}/{HARNESS_FEATURE}")
-                            || e == format!("{a}?/{HARNESS_FEATURE}")
-                    });
-                    if hit {
-                        problems.push(format!(
-                            "{name}'s feature `{feature}` enables {PORTMAPPER}/{HARNESS_FEATURE}"
-                        ));
-                    }
-                }
-            }
-        }
-    }
-    problems
 }
 
 /// `line` without its `//` comment (a `//` inside a string literal is kept).
@@ -484,7 +411,7 @@ mod tests {
         assert_eq!(strip_comment("/// doc"), "");
     }
 
-    fn metadata(extra_pm_dep: Option<&str>, control_dep: bool, harness: &str) -> serde_json::Value {
+    fn metadata(extra_pm_dep: Option<&str>, control_dep: bool) -> serde_json::Value {
         let mut pm_deps = vec![serde_json::json!({
             "pkg": "tokio-id", "dep_kinds": [{"kind": null}]
         })];
@@ -502,7 +429,7 @@ mod tests {
             serde_json::json!({"id": "control-id", "name": CONTROL, "features": {}, "dependencies": []}),
             serde_json::json!({
                 "id": "rt-id", "name": "geiserx_ts_runtime",
-                "features": {"portmapper": ["dep:ts_portmapper"], "x": [harness]},
+                "features": {"portmapper": ["dep:ts_portmapper"]},
                 "dependencies": [{"name": PORTMAPPER, "rename": "ts_portmapper", "kind": null, "features": []}]
             }),
         ];
@@ -522,11 +449,7 @@ mod tests {
 
     #[test]
     fn graph_rules() {
-        assert!(
-            graph_problems(&metadata(None, false, ""))
-                .unwrap()
-                .is_empty()
-        );
+        assert!(graph_problems(&metadata(None, false)).unwrap().is_empty());
         for bad in [
             "rustls",
             "hyper",
@@ -535,34 +458,11 @@ mod tests {
             "geiserx_ts_http_util",
         ] {
             assert_eq!(
-                graph_problems(&metadata(Some(bad), false, ""))
-                    .unwrap()
-                    .len(),
+                graph_problems(&metadata(Some(bad), false)).unwrap().len(),
                 1,
                 "{bad}"
             );
         }
-        assert_eq!(graph_problems(&metadata(None, true, "")).unwrap().len(), 1);
-    }
-
-    #[test]
-    fn feature_rules() {
-        assert!(feature_problems(&metadata(None, false, "")).is_empty());
-        assert_eq!(
-            feature_problems(&metadata(None, false, "ts_portmapper/test-harness")).len(),
-            1
-        );
-        assert_eq!(
-            feature_problems(&metadata(None, false, "ts_portmapper?/test-harness")).len(),
-            1
-        );
-        let mut m = metadata(None, false, "");
-        m["packages"][3]["dependencies"][0]["features"] = serde_json::json!(["test-harness"]);
-        assert_eq!(feature_problems(&m).len(), 1);
-        m["packages"][3]["dependencies"][0]["kind"] = serde_json::json!("dev");
-        assert!(feature_problems(&m).is_empty());
-        let mut d = metadata(None, false, "");
-        d["packages"][0]["features"]["default"] = serde_json::json!(["test-harness"]);
-        assert_eq!(feature_problems(&d).len(), 1);
+        assert_eq!(graph_problems(&metadata(None, true)).unwrap().len(), 1);
     }
 }

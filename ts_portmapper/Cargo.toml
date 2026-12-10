@@ -44,7 +44,7 @@ tokio = { workspace = true, features = ["test-util", "macros", "rt", "rt-multi-t
 
 [features]
 # Exposes the fake NAT-PMP/PCP router and `TestCap`, the loopback test transport, to other crates'
-# tests. Never enable it from a normal (non-dev) dependency: the `portmapper_lan_only` check fails
+# tests. Never enable it from a normal (non-dev) dependency: the `dev_only_features` check fails
 # if any crate does.
 test-harness = []
 

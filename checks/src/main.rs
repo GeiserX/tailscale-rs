@@ -4,6 +4,7 @@ use std::{path::PathBuf, process::Command, str::FromStr};
 
 use clap::Parser;
 
+mod dev_only_features;
 mod funnel_fail_closed;
 mod ipv4_only_forwarder;
 mod ipv4_only_host_net;
@@ -42,6 +43,7 @@ pub const CHECK_FNS: &[(&str, CheckFn)] = &[
     ("ssh_isolation", ssh_isolation::run),
     ("portmapper_lan_only", portmapper_lan_only::run),
     ("portmapper_test_isolation", portmapper_test_isolation::run),
+    ("dev_only_features", dev_only_features::run),
     ("porting_ledger", porting_ledger::run),
     ("parity_audit", parity_audit::run),
     ("restock_beads", restock_beads::run),
