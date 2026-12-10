@@ -1150,6 +1150,74 @@ mod tests {
         assert_eq!(tunnel_key(&wg, a), None);
     }
 
+    /// A row that moves onto a key a higher node ID holds gets no tunnel peer, and gives up the
+    /// tunnel peer on its old key too: the snapshot grants that key to no row.
+    #[test]
+    fn a_row_that_loses_a_shared_key_leaves_its_old_key() {
+        let mut withheld = HashSet::new();
+        let mut db = PeerDb::default();
+        let a = db.upsert(&keyed("a", 1, 8));
+        let b = db.upsert(&keyed("b", 2, 7));
+        let mut wg = ts_tunnel::Endpoint::new(ts_tunnel::NodeKeyPair::new());
+        apply(&mut wg, &snapshot(&db, &[a, b], &[]), &mut withheld);
+        assert_eq!(
+            (tunnel_key(&wg, a), tunnel_key(&wg, b)),
+            (Some(key(8)), Some(key(7)))
+        );
+
+        assert_eq!(db.upsert(&keyed("a", 1, 7)), a);
+        apply(&mut wg, &snapshot(&db, &[a], &[]), &mut withheld);
+        assert_eq!(
+            (tunnel_key(&wg, a), tunnel_key(&wg, b)),
+            (None, Some(key(7)))
+        );
+        assert_eq!(wg.peer_id(key(8)), None);
+        assert_eq!(withheld, HashSet::from([a]));
+    }
+
+    /// Counts the error events sent to it while it is the thread's default subscriber.
+    #[derive(Clone, Default)]
+    struct ErrorCount(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl tracing::Subscriber for ErrorCount {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() == tracing::Level::ERROR
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, _: &tracing::Event<'_>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// A shared key is logged once when the conflict starts, not again on each snapshot while it
+    /// lasts.
+    #[test]
+    fn a_shared_key_is_logged_once_while_it_lasts() {
+        let errors = ErrorCount::default();
+        // With one live dispatcher, tracing caches a callsite's interest from the registering
+        // thread's subscriber alone, so a parallel test that reaches the log first would disable
+        // it here. A second live dispatcher makes tracing ask every live one.
+        let _second = tracing::Dispatch::new(ErrorCount::default());
+        tracing::subscriber::with_default(errors.clone(), || {
+            let mut withheld = HashSet::new();
+            let mut db = PeerDb::default();
+            let a = db.upsert(&keyed("a", 1, 7));
+            let mut wg = ts_tunnel::Endpoint::new(ts_tunnel::NodeKeyPair::new());
+            apply(&mut wg, &snapshot(&db, &[a], &[]), &mut withheld);
+            let b = db.upsert(&keyed("b", 2, 7));
+            apply(&mut wg, &snapshot(&db, &[b], &[]), &mut withheld);
+            apply(&mut wg, &snapshot(&db, &[], &[]), &mut withheld);
+            apply(&mut wg, &snapshot(&db, &[a, b], &[]), &mut withheld);
+        });
+        assert_eq!(errors.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
     /// This node's advertisement source addresses (Go `self.Addresses()` as
     /// `selfIPMatchingFamily` walks it): IPv4 first, IPv6 second, and the unspecified placeholder
     /// for a family the tailnet does not assign left out entirely.
