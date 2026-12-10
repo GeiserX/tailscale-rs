@@ -3527,10 +3527,15 @@ mod tests {
         );
         sock.set_netmap_endpoints(idle_disco, [idle_sink.local_addr().unwrap()]);
         sock.set_netmap_endpoints(quiet_disco, [quiet_sink.local_addr().unwrap()]);
-        let peer_db = Arc::new(RwLock::new(Some(Arc::new(db_of([
+        let db = db_of([
             node_with_keys(idle_disco, idle_node, "idle"),
-            node_with_keys(quiet_disco, quiet_node, "quiet"),
-        ])))));
+            Node {
+                id: 2,
+                ..node_with_keys(quiet_disco, quiet_node, "quiet")
+            },
+        ]);
+        assert_eq!(db.peers().len(), 2, "both peers are installed");
+        let peer_db = Arc::new(RwLock::new(Some(Arc::new(db))));
 
         // The quiet peer had traffic just now; the idle one never has.
         sock.note_peer_activity(&quiet_disco, discovery_now());

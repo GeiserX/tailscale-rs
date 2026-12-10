@@ -4322,7 +4322,10 @@ pub(crate) mod tka_tests {
         // stale peer is re-included. The rotation filter now obsoletes the pivot key ⇒ stale evicted.
         let new_key = [4u8; 32];
         let new_sig = NodeKeySignature::sign_rotation(&new_key, &trusted, &pivot).serialize();
-        let new_peer = peer_node("rotated", new_key, new_sig);
+        let new_peer = Node {
+            id: 2,
+            ..peer_node("rotated", new_key, new_sig)
+        };
         tracker.apply_peer_update(
             &ts_control::PeerUpdate::Full(vec![new_peer.clone(), stale_peer.clone()]),
             local_now(),
