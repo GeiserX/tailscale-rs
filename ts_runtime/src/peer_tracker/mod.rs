@@ -9257,16 +9257,44 @@ mod peer_identity_tests {
         net.full(vec![row(1, "a", 7, 1, 1), row(2, "a", 7, 1, 1)]);
         let b = net.id(2);
         assert_eq!(disco_owner(&net, 1), Some((b, DiscoKeyMatch::Active)));
+        let ip: std::net::IpAddr = "192.0.2.1".parse().unwrap();
+        // While both rows hold the address and the names, the latest claim (the new row) wins.
+        let db = &net.tracker.peer_db;
+        assert_eq!(db.has(&ip), Some(b));
+        assert_eq!(db.has(&"runner.example.ts.net"), Some(b));
+        assert_eq!(db.has(&"runner"), Some(b));
 
         let (_, deletions) = net.full(vec![row(1, "a", 7, 1, 1)]);
         assert_eq!(deletions, [b].into());
         assert_eq!(net.id(1), a);
         assert_eq!(disco_owner(&net, 1), Some((a, DiscoKeyMatch::Active)));
         let db = &net.tracker.peer_db;
-        let ip: std::net::IpAddr = "192.0.2.1".parse().unwrap();
         assert_eq!(db.has(&ip), Some(a));
         assert_eq!(db.has(&"runner.example.ts.net"), Some(a));
         assert_eq!(db.has(&"runner"), Some(a));
+    }
+
+    /// A row that moves to a new tailnet address and hostname stops resolving under the old ones:
+    /// the update retracts the old address and names before it indexes the new ones.
+    #[tokio::test]
+    async fn a_row_that_changes_its_address_and_name_no_longer_resolves_the_old_ones() {
+        let mut net = Harness::new();
+        net.full(vec![row(1, "a", 7, 1, 1)]);
+        let a = net.id(1);
+        let mut moved = row(1, "a", 7, 1, 2);
+        moved.hostname = "builder".to_string();
+        net.full(vec![moved]);
+        assert_eq!(net.id(1), a);
+
+        let db = &net.tracker.peer_db;
+        let old_ip: std::net::IpAddr = "192.0.2.1".parse().unwrap();
+        let new_ip: std::net::IpAddr = "192.0.2.2".parse().unwrap();
+        assert_eq!(db.has(&old_ip), None);
+        assert_eq!(db.has(&"runner"), None);
+        assert_eq!(db.has(&"runner.example.ts.net"), None);
+        assert_eq!(db.has(&new_ip), Some(a));
+        assert_eq!(db.has(&"builder"), Some(a));
+        assert_eq!(db.has(&"builder.example.ts.net"), Some(a));
     }
 
     /// CodeRabbit on #770: two rows share stable ID S and both expire on the timer. Control then
