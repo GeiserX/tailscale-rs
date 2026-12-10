@@ -187,8 +187,8 @@ fn a_retry_keeps_the_responder_keypair_receivable() {
     assert_eq!(local(&received), [pad16(b"confirming data")]);
     assert_eq!(received.sessions_established, [ID]);
     assert_eq!(
-        a.peers[&ID].handshake_attempts, 0,
-        "the handshake completed"
+        a.peers[&ID].handshake_attempts, 1,
+        "the retry in flight keeps its count"
     );
     let flushed = only(peer_out(received));
     assert!(is_transport(&flushed));
@@ -203,6 +203,31 @@ fn a_retry_keeps_the_responder_keypair_receivable() {
     let response = peer_out(b.recv(vec![retry]));
     assert_eq!(a.recv(response).sessions_established, [ID]);
     assert!(!a.peers[&ID].handshake.is_active());
+    seam::check(&a);
+}
+
+/// Row 4 (D3). An initiation that promotion keeps in flight keeps its give-up count with its
+/// retransmit, so the attempt still gives up after `MAX_TIMER_HANDSHAKES` retries in all
+/// (`expiredRetransmitHandshake`, `device/timers.go:87-116`). Go's `timersHandshakeComplete`
+/// resets the count because it also deletes the retransmit (`device/timers.go:205-212`).
+#[test]
+fn a_kept_retry_at_the_limit_still_gives_up() {
+    let (mut a, mut b) = pair();
+    assert!(is_initiation(&only(send(&mut a, b"staged on a")))); // lost
+    let init = send(&mut b, b"confirming data");
+    let confirm = peer_out(b.recv(peer_out(a.recv(init))));
+    assert!(is_initiation(&only(fire(&mut a, 6))), "retried");
+    a.peers.get_mut(&ID).unwrap().handshake_attempts = MAX_TIMER_HANDSHAKES;
+
+    assert_eq!(a.recv(confirm).sessions_established, [ID]);
+    assert!(a.peers[&ID].handshake.is_active(), "the retry is kept");
+    assert_eq!(a.peers[&ID].handshake_attempts, MAX_TIMER_HANDSHAKES);
+
+    assert!(fire(&mut a, 6).is_empty(), "gave up");
+    assert!(!a.peers[&ID].handshake.is_active());
+    assert!(!a.peers[&ID].timers.is_pending(TimerKind::Retransmit));
+    assert_eq!(a.session_id_count(), 1, "the promoted keypair");
+    assert!(is_transport(&only(send(&mut a, b"after give-up"))));
     seam::check(&a);
 }
 

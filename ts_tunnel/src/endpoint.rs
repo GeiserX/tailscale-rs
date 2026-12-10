@@ -544,18 +544,20 @@ impl Peer {
         if promoted {
             // The peer's first packet on the keypair we derived as responder confirmed it, and it
             // is now current (wireguard-go `ReceivedWithKeypair`). The handshake is complete, as
-            // in Go's `timersHandshakeComplete` (`device/timers.go:205-212`): reset the give-up
-            // counter. If the initiation in flight was already in flight when we answered, drop
-            // it and its retransmit: Go's handshake state lost it then
+            // in Go's `timersHandshakeComplete` (`device/timers.go:205-212`). If the initiation
+            // in flight was already in flight when we answered, drop it, its retransmit and its
+            // give-up count: Go's handshake state lost it then
             // (`device/noise-protocol.go:589-601`). An initiation sent after we answered (fresh
             // or a retry) stays in flight with its retransmit, which Go cancels here (D3):
             // without it, the one-in-flight guard would refuse every fresh initiation if its
-            // response never came.
+            // response never came. It keeps its give-up count too, so the retransmit that goes
+            // on still gives up after `MAX_TIMER_HANDSHAKES` retries in all. With no initiation
+            // in flight the count is already zero.
             if self.initiation_superseded {
                 self.abandon_initiation(&mut endpoint.ids);
                 self.timers.cancel(TimerKind::Retransmit);
+                self.handshake_attempts = 0;
             }
-            self.handshake_attempts = 0;
             // A fresh send session is live: start the persistent-keepalive clock, report the
             // session (wireguard-go calls `peer.SendPriorityMessage()` here, `device/receive.go`)
             // and send what is staged (`SendStagedPackets`).
