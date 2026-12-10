@@ -930,6 +930,73 @@ fn promoting_next_keeps_an_initiation_sent_after_we_answered() {
     seam::check(&a);
 }
 
+/// Row 4 (D3). Promotion drops the initiation that was in flight when we answered, with its
+/// retransmit. The staged data it then sends is data sent, as in `send`: it arms the "stopped
+/// hearing back" timer (Go `timersDataSent`), so if nothing comes back a fresh handshake starts.
+#[test]
+fn staged_data_sent_at_promotion_arms_the_new_handshake_timer() {
+    let (mut a, mut b) = pair();
+    assert!(is_initiation(&only(send(&mut a, b"a staged")))); // lost
+    let response_b = peer_out(a.recv(send(&mut b, b"b first")));
+    let confirm = peer_out(b.recv(response_b));
+
+    let received = a.recv(confirm);
+    assert_eq!(
+        transports(&peer_out(received)).len(),
+        1,
+        "the staged packet"
+    );
+    assert!(!a.peers[&ID].timers.is_pending(TimerKind::Retransmit));
+    assert!(a.peers[&ID].timers.is_pending(TimerKind::NewHandshake));
+    assert!(initiations(&fire(&mut a, 6)).is_empty(), "no retry");
+    assert_eq!(
+        initiations(&fire(&mut a, 20)).len(),
+        1,
+        "nothing heard back: a fresh handshake"
+    );
+    seam::check(&a);
+}
+
+/// Row 4 (D4). A receive judges the keypair it promotes and the staged send that follows on one
+/// clock reading. The packet is read at `read_at`, taken before `next` is made; backdated by
+/// `REJECT_AFTER_TIME`, `next` is at most that old at `read_at` and past it at any later reading,
+/// as if the thread stalled between the read and the code that follows it. The staged packet
+/// still goes out on the promoted keypair, which stays current, so the session reported as
+/// established can carry the priority message.
+#[test]
+fn a_promotion_and_its_staged_send_read_the_clock_once() {
+    let read_at = Instant::now();
+    let (mut a, mut b) = pair();
+    assert!(is_initiation(&only(send(&mut a, b"staged")))); // lost
+    let response_b = peer_out(a.recv(send(&mut b, b"b first")));
+    let confirm = only(peer_out(b.recv(response_b)));
+    seam::backdate_next(&mut a, crate::session::REJECT_AFTER_TIME);
+    let session_id = SessionId::from(receiver(&confirm));
+
+    let mut received = RecvResult::default();
+    let peer = a.peers.get_mut(&ID).unwrap();
+    peer.recv_transport_data(
+        &mut a.state,
+        session_id,
+        vec![confirm],
+        read_at,
+        &mut received,
+    );
+    assert_eq!(local(&received), [pad16(b"b first")]);
+    assert_eq!(received.sessions_established, [ID]);
+    assert_eq!(
+        transports(&peer_out(received)).len(),
+        1,
+        "the staged packet"
+    );
+    assert_eq!(seam::staged(&a), 0);
+    assert!(
+        a.peers[&ID].keypairs.has_current(),
+        "the promoted keypair stays"
+    );
+    seam::check(&a);
+}
+
 /// Rows 5 and 4 (D4). Sending staged packets after a promotion follows `send`:
 /// when the promoted keypair cannot send, keypairs that can no longer receive are retired and a
 /// handshake starts. Here the demoted current has aged past `REJECT_AFTER_TIME`.
@@ -978,6 +1045,10 @@ fn an_aged_receive_starts_a_rekey() {
 
     let response = peer_out(b.recv(vec![init]));
     assert_eq!(a.recv(response).sessions_established, [ID]);
+    assert!(
+        !a.peers[&ID].timers.is_pending(TimerKind::NewHandshake),
+        "the empty confirmation is a keepalive, not data"
+    );
     seam::check(&a);
 }
 

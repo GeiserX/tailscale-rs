@@ -354,6 +354,8 @@ mod tests {
         let (initiator, _) = keypair(&mut ids, true);
         let id = initiator.recv.id();
         keypairs.install_initiator(&mut ids, initiator);
+        // Read the clock after the fixture is made, so its age at `now` is the backdate alone.
+        let now = Instant::now();
         assert!(!keypairs.keep_key_fresh_receiving(now), "young: not yet");
         age(&mut keypairs, id, Duration::from_secs(170));
         assert!(keypairs.keep_key_fresh_receiving(now), "past 165s: rekey");
