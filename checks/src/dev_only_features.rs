@@ -92,12 +92,9 @@ fn package_problems(p: &serde_json::Value, name: &str, pkg: &str, gated: &str) -
         }
         return problems;
     }
-    // The names a feature of `p` may use for `pkg`: its package name, its `ts_*` workspace name
-    // and any rename.
+    // The names a feature of `p` may use for `pkg`: its package name and any rename. A workspace
+    // dependency such as `ts_runtime.workspace = true` is a rename (`package = "geiserx_..."`).
     let mut aliases = vec![pkg.to_owned()];
-    if let Some(short) = pkg.strip_prefix("geiserx_") {
-        aliases.push(short.to_owned());
-    }
     for d in p["dependencies"].as_array().into_iter().flatten() {
         if d["name"].as_str() != Some(pkg) {
             continue;
@@ -141,7 +138,6 @@ mod tests {
 
     const PM: &str = "geiserx_ts_portmapper";
     const RT: &str = "geiserx_ts_runtime";
-    const RULES: &[(&str, &str)] = &[(PM, "test-harness"), (RT, "bench-hooks")];
 
     /// A workspace of the port mapper, the runtime (which depends on the port mapper and, as a
     /// dev-dependency, on itself with `bench-hooks`) and the facade (which depends on the runtime).
@@ -170,7 +166,7 @@ mod tests {
 
     #[test]
     fn dev_dependencies_may_enable_them() {
-        assert_eq!(problems(&metadata(), RULES), Vec::<String>::new());
+        assert_eq!(problems(&metadata(), DEV_ONLY), Vec::<String>::new());
     }
 
     #[test]
@@ -178,9 +174,9 @@ mod tests {
         for (pkg, dep, feature) in [(1, 0, "test-harness"), (2, 0, "bench-hooks")] {
             let mut m = metadata();
             m["packages"][pkg]["dependencies"][dep]["features"] = serde_json::json!([feature]);
-            assert_eq!(problems(&m, RULES).len(), 1, "{feature}");
+            assert_eq!(problems(&m, DEV_ONLY).len(), 1, "{feature}");
             m["packages"][pkg]["dependencies"][dep]["kind"] = serde_json::json!("build");
-            assert_eq!(problems(&m, RULES).len(), 1, "{feature} (build)");
+            assert_eq!(problems(&m, DEV_ONLY).len(), 1, "{feature} (build)");
         }
     }
 
@@ -195,8 +191,16 @@ mod tests {
         ] {
             let mut m = metadata();
             m["packages"][pkg]["features"]["x"] = serde_json::json!([enables]);
-            assert_eq!(problems(&m, RULES).len(), 1, "{enables}");
+            assert_eq!(problems(&m, DEV_ONLY).len(), 1, "{enables}");
         }
+    }
+
+    #[test]
+    fn a_feature_may_not_through_a_rename() {
+        let mut m = metadata();
+        m["packages"][2]["dependencies"][0]["rename"] = serde_json::json!("rt");
+        m["packages"][2]["features"]["x"] = serde_json::json!(["rt/bench-hooks"]);
+        assert_eq!(problems(&m, DEV_ONLY).len(), 1);
     }
 
     #[test]
@@ -208,7 +212,7 @@ mod tests {
         ] {
             let mut m = metadata();
             m["packages"][pkg]["features"][feature] = serde_json::json!([gated]);
-            assert_eq!(problems(&m, RULES).len(), 1, "{feature} -> {gated}");
+            assert_eq!(problems(&m, DEV_ONLY).len(), 1, "{feature} -> {gated}");
         }
     }
 }
