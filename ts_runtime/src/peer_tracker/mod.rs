@@ -22,6 +22,8 @@ use crate::{
 };
 
 mod peer_db;
+#[cfg(test)]
+pub(crate) mod tka_wire_tests;
 
 pub use peer_db::{DiscoKeyMatch, PeerDb};
 
@@ -404,6 +406,13 @@ impl PeerTracker {
     /// reads the cell once and runs at most one signature verify per peer (not two).
     fn tka_authority_snapshot(&self) -> Option<Arc<ts_tka::Authority>> {
         self.tka_authority.borrow().clone()
+    }
+
+    /// Whether a Tailnet Lock is in force now, by the live authority cell: the expiry policy
+    /// ([`flag_expiry`](Self::flag_expiry)) for an install that is not judged under a sampled
+    /// authority.
+    fn lock_in_force(&self) -> bool {
+        self.tka_authority.borrow().is_some()
     }
 
     /// The per-peer Tailnet-Lock verdict against an already-borrowed `authority` snapshot. Factored
@@ -1750,8 +1759,17 @@ impl PeerTracker {
     /// key is registered for ingress attribution ([`store_disco`](Self::store_disco)).
     ///
     /// [`endpoint.updateFromNode`]: https://github.com/tailscale/tailscale/blob/49e148c4a30b4f8098f69468fd27a7021d85ea02/wgengine/magicsock/endpoint.go
-    fn upsert_from_control(&mut self, node: &Node, now: chrono::DateTime<chrono::Utc>) -> PeerId {
-        let node = self.project_expiry(node, now);
+    ///
+    /// `locked` is whether a Tailnet Lock is in force for this install's expiry pass
+    /// ([`flag_expiry`](Self::flag_expiry)): the lock the caller judged `node` under, so the key
+    /// installed is the key its verdict covered even if the authority cell changed since.
+    fn upsert_from_control(
+        &mut self,
+        node: &Node,
+        now: chrono::DateTime<chrono::Utc>,
+        locked: bool,
+    ) -> PeerId {
+        let node = self.project_expiry(node, now, locked);
         let node = node.as_ref();
 
         let node_key = node.node_key;
@@ -1776,15 +1794,20 @@ impl PeerTracker {
     /// over the whole netmap on the way in, before the Tailnet-Lock filter. A peer whose key
     /// expiry has passed (judged against CONTROL's clock) is rewritten, never dropped: it keeps
     /// its identity so `whois`, `status` and a peerAPI dial can all say *why* it is unreachable,
-    /// but it loses its endpoints, its home DERP and its usable node key. Projecting a node twice
-    /// is the same as once.
+    /// but it loses its endpoints, its home DERP and its usable node key. Projecting a node twice,
+    /// at the same `now` and under the same `locked`, is the same as once, unless a projection of
+    /// another row with the same stable id came in between with no lock in force: that one can
+    /// leave a memo which the second, restoring, projection then puts back (base behaviour; no
+    /// verdict judges keys without a lock). Under a lock no projection restores, so the second
+    /// projection never changes the key the first one produced.
     fn project_expiry<'n>(
         &mut self,
         node: &'n Node,
         now: chrono::DateTime<chrono::Utc>,
+        locked: bool,
     ) -> std::borrow::Cow<'n, Node> {
         // `None` is the ordinary case — no transition — and costs no clone.
-        let flagged = self.expiry.flag_expired_peer(node, now);
+        let flagged = Self::flag_expiry(&mut self.expiry, locked, node, now);
         // Log the transition, not the rewrite: control restates an expired peer unflagged on every
         // full netmap, so without this the line (and the reader's alarm) would repeat forever.
         if let Some(flagged) = flagged.as_ref().filter(|f| f.first_transition) {
@@ -1804,6 +1827,25 @@ impl PeerTracker {
         flagged.map_or(std::borrow::Cow::Borrowed(node), |flagged| {
             std::borrow::Cow::Owned(flagged.peer)
         })
+    }
+
+    /// The expiry pass's rewrite of one row. With no lock in force, a row whose expiry control
+    /// extended gets back the key the pass broke. Under a lock, nothing is restored: the lock judged
+    /// the broken key at most, never the memo's key (which can even be another row's with the same
+    /// stable id), so the row stays expired until a whole peer set is admitted again, whose verdict
+    /// judges the key control sent. Go's `previouslyExpired` is a `bool` and never
+    /// substitutes a key (`expiry.go:100-135`).
+    fn flag_expiry(
+        expiry: &mut ExpiryManager,
+        locked: bool,
+        node: &Node,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Option<ts_control::FlaggedPeer> {
+        if locked {
+            expiry.flag_expired_peer_without_restore(node, now)
+        } else {
+            expiry.flag_expired_peer(node, now)
+        }
     }
 
     /// The disco key control last gave us for `node_key` — Go `endpointDisco.keyFromControl()`.
@@ -1905,9 +1947,13 @@ impl PeerTracker {
                 // key expired on our clock carries a broken key into the verdict, so it is not
                 // admitted under an active lock and its rotation details obsolete nothing
                 // (`expiry.go:100-135`, `tailnet-lock.go:189-246`; design §5.2, F2a-1).
+                // Both expiry passes, this one and the upsert's, follow the authority the set is
+                // judged under, not the live cell: a verified disablement can clear the cell during
+                // the pass, and the upsert's pass must then restore no key the verdict did not judge.
+                let locked = authority.is_some();
                 let projected: Vec<std::borrow::Cow<'_, Node>> = new_nodes
                     .iter()
-                    .map(|node| self.project_expiry(node, now))
+                    .map(|node| self.project_expiry(node, now, locked))
                     .collect();
                 let new_nodes = &projected;
                 let node_refs = new_nodes.iter().map(AsRef::as_ref).collect::<Vec<&Node>>();
@@ -1958,7 +2004,7 @@ impl PeerTracker {
                     // upsert for the dataplane.
                     let changes = self.peer_db.changes();
                     let known = self.peer_db.has(&node.stable_id);
-                    let peer_id = self.upsert_from_control(node, now);
+                    let peer_id = self.upsert_from_control(node, now, locked);
                     if known != Some(peer_id) || self.peer_db.changes() != changes {
                         upserts.insert(peer_id);
                     }
@@ -2020,7 +2066,8 @@ impl PeerTracker {
                         }
                         continue;
                     }
-                    let id = self.upsert_from_control(peer, now);
+                    let locked = self.lock_in_force();
+                    let id = self.upsert_from_control(peer, now, locked);
 
                     upserts.insert(id);
                 }
@@ -2162,11 +2209,12 @@ impl PeerTracker {
     /// upserts. Re-installing goes through the ordinary upsert path so the node-key index follows
     /// the peer's now-broken key; the pass there is a no-op on an already-flagged peer.
     fn reevaluate_expiry(&mut self, now: chrono::DateTime<chrono::Utc>) -> HashSet<PeerId> {
+        let locked = self.lock_in_force();
         let flagged = self
             .peer_db
             .peers()
             .values()
-            .filter_map(|peer| self.expiry.flag_expired_peer(peer, now))
+            .filter_map(|peer| Self::flag_expiry(&mut self.expiry, locked, peer, now))
             .collect::<Vec<ts_control::FlaggedPeer>>();
 
         if flagged.is_empty() {
@@ -2189,7 +2237,7 @@ impl PeerTracker {
                      breaking its node key"
                 );
             }
-            upserts.insert(self.upsert_from_control(&flagged.peer, now));
+            upserts.insert(self.upsert_from_control(&flagged.peer, now, locked));
         }
         self.prune_endpoint_disco();
 
@@ -2343,7 +2391,8 @@ impl PeerTracker {
             // losing the key control actually gave us. Same reasoning as the patch fold's own
             // restatement, applied to every peer because every peer is re-installed here.
             node.disco_key = self.control_disco_key(&node.node_key);
-            upserts.insert(self.upsert_from_control(&node, now));
+            let locked = self.lock_in_force();
+            upserts.insert(self.upsert_from_control(&node, now, locked));
         }
 
         (upserts, deletions)
@@ -2416,7 +2465,8 @@ impl PeerTracker {
                 continue;
             }
 
-            let id = self.upsert_from_control(&node, now);
+            let locked = self.lock_in_force();
+            let id = self.upsert_from_control(&node, now, locked);
             upserts.insert(id);
         }
 
@@ -2696,9 +2746,15 @@ pub(crate) mod tka_tests {
     fn alloc_pairs(node_key: &[u8], key_id: &[u8]) -> Vec<(u64, Option<Value>)> {
         vec![
             (1, Some(Value::Uint(SIG_KIND_DIRECT))),
-            (2, Some(Value::Bytes(node_key.to_vec()))),
+            (2, Some(Value::Bytes(node_key_binary(node_key)))),
             (3, Some(Value::Bytes(key_id.to_vec()))),
         ]
+    }
+
+    /// A node key in Go's binary form (`key.NodePublic.MarshalBinary`: `"np"` then the 32 bytes),
+    /// the form a node-key signature names it in.
+    fn node_key_binary(node_key: &[u8]) -> Vec<u8> {
+        [b"np".as_slice(), node_key].concat()
     }
 
     /// Build a TKA [`Authority`] that trusts `signing.verifying_key()`, plus a valid `Direct`
@@ -3395,27 +3451,13 @@ pub(crate) mod tka_tests {
 
     /// The update the runtime installs from `frame`: exactly what the map poll's decoder makes of
     /// it, with the netmap cache's acknowledgement for that same frame.
-    ///
-    /// One field is put right by hand. The decoder keeps a peer's `KeySignature` as the bytes of
-    /// its JSON string (`ts_control_serde::MarshaledSignature` is a borrowed `&[u8]`), not as the
-    /// signature that base64 encodes, so under an active lock no peer control signs verifies. That
-    /// is inherited, and tracked in PORTING §A row 135 as a prerequisite of a lock-enabled cache;
-    /// here the signature is decoded so that the tracker admits `good`.
     fn installed_from_frame(
         frame: &str,
         writer: &ts_control::NetmapCacheWriter,
     ) -> ts_control::StateUpdate {
-        use base64::Engine as _;
         let mut update = ts_control::NetmapFrameDecoder::default()
             .state_update(frame.as_bytes())
             .expect("an update");
-        if let Some(ts_control::PeerUpdate::Full(peers)) = update.peer_update.as_mut() {
-            for peer in peers.iter_mut().filter(|p| !p.key_signature.is_empty()) {
-                peer.key_signature = base64::engine::general_purpose::STANDARD
-                    .decode(&peer.key_signature)
-                    .expect("the decoder kept the base64 text of KeySignature");
-            }
-        }
         update.netmap_cache = writer.fold(frame.as_bytes(), chrono::DateTime::UNIX_EPOCH);
         update
     }
@@ -3461,13 +3503,11 @@ pub(crate) mod tka_tests {
     /// update that does not re-send the peers does not bring it back (Go writes the netmap
     /// `setNetMapLocked` installed, after `tkaFilterNetmapLocked`).
     ///
-    /// The tracker installs the same decoded frame the cache folds ([`installed_from_frame`]), with
-    /// one documented test-only correction: the peer's `KeySignature` is decoded from the base64
-    /// text the inherited decoder keeps. The cached peer it kept is compared whole: id, stable id,
-    /// node key, addresses, and its signature, which the cache holds in Go's wire form.
+    /// The tracker installs the same decoded frame the cache folds ([`installed_from_frame`]). The
+    /// cached peer it kept is compared whole: id, stable id, node key, addresses, and its
+    /// signature, which the cache holds as the bytes control sent.
     #[tokio::test]
     async fn the_netmap_cache_holds_the_peers_this_tracker_installed() {
-        use base64::Engine as _;
         use kameo::actor::Spawn as _;
 
         let dir =
@@ -3512,10 +3552,7 @@ pub(crate) mod tka_tests {
         assert_eq!(summary(&cached[0]), summary(&installed[0]));
         assert_eq!(cached[0].node_key.to_bytes(), NODE_KEY_BYTES);
         assert_eq!(
-            base64::engine::general_purpose::STANDARD
-                .decode(&cached[0].key_signature)
-                .expect("the cached signature is control's base64"),
-            installed[0].key_signature,
+            cached[0].key_signature, installed[0].key_signature,
             "the cache holds the signature the tracker admitted"
         );
         assert_eq!(installed[0].key_signature, sig);
@@ -6625,7 +6662,7 @@ pub(crate) mod tka_tests {
         let n5_nl = SigningKey::from_bytes(&[0x25; 32]);
         let mut n5_initial = NodeKeySignature {
             sig_kind: SigKind::Direct,
-            pubkey: n5.to_vec(),
+            pubkey: node_key_binary(&n5),
             key_id: nl_pub,
             signature: Vec::new(),
             nested: None,

@@ -1332,7 +1332,7 @@ impl From<&ts_control_serde::Node<'_>> for Node {
             expired: value.expired,
             online: value.online,
             last_seen: value.last_seen,
-            key_signature: value.key_signature.to_vec(),
+            key_signature: value.key_signature.clone(),
             machine_key: value.machine,
             disco_key: value.disco_key,
 
@@ -1519,7 +1519,7 @@ impl From<&ts_control_serde::PeerChange<'_>> for PeerChange {
             cap_map: value.cap_map.as_ref().map(cap_map_from_serde),
             underlay_addresses: value.endpoints.clone(),
             node_key: value.key,
-            key_signature: value.key_signature.map(|s| s.to_vec()),
+            key_signature: value.key_signature.clone(),
             disco_key: value.disco_key,
             node_key_expiry: value.key_expiry,
             online: value.online,
@@ -2396,11 +2396,7 @@ pub(crate) mod tests {
             r#"{"ID": 7, "Hostinfo": {"FutureGoField": 7, "Container": false}}"#,
         ] {
             let wire: ts_control_serde::Node = serde_json::from_str(json).unwrap();
-            let mut encoded = serde_json::to_value(&wire).unwrap();
-            // Outside this check: a signature decodes as the bytes of its base64 text, which
-            // do not encode back (PORTING §A row 135).
-            encoded.as_object_mut().unwrap().remove("KeySignature");
-            let encoded = serde_json::to_string(&encoded).unwrap();
+            let encoded = serde_json::to_string(&wire).unwrap();
             let again: ts_control_serde::Node = serde_json::from_str(&encoded).unwrap();
             assert_eq!(
                 Node::from(&wire).extra.hostinfo,
