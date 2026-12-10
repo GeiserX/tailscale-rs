@@ -53,7 +53,14 @@ Record breaking or significant changes here. All dates are UTC.
 
 ### ⚠ BREAKING CHANGES
 
-* **control:** fold maps as Go does and store the lock chain apart, so cache resets keep it ([#740](https://github.com/GeiserX/tailscale-rs/issues/740))
+* **control:** fold maps as Go does and store the lock chain apart, so cache resets keep it ([#740](https://github.com/GeiserX/tailscale-rs/issues/740)) ([78098da](https://github.com/GeiserX/tailscale-rs/commit/78098da37d90640569a1dc03aa4070ff799b1889)), closes [#723](https://github.com/GeiserX/tailscale-rs/issues/723) [#724](https://github.com/GeiserX/tailscale-rs/issues/724) [#725](https://github.com/GeiserX/tailscale-rs/issues/725) [#727](https://github.com/GeiserX/tailscale-rs/issues/727). Code that uses these APIs must change:
+  * `ts_runtime::ErrorKind` and `tailscale::Error` have a new variant, `ProfileBusy`. An exhaustive match must handle it.
+  * `MapChange::Frame` is renamed to `MapChange::Rebuild`. It carries the whole folded map (`ts_control::FoldedMap`), read through `ts_control::NetmapView`. `PeerUpdate` has a new variant, `Rebuild`.
+  * `ts_control::Node` has a new public field, `extra` (`NodeExtra`, the rest of Go's `tailcfg.Node`). Code that builds a `Node` with a struct literal must set it, for example to `Default::default()`. `ts_control_serde::HostInfo` has a new public field, `raw`, which a struct literal must set too.
+  * `NetmapCacheWriter::bind_owner` is new. It ties the cache I/O to the owner of the profile directory, so a write still queued after a timed-out shutdown never lands in a directory another runtime holds. An unbound writer works as before.
+  * `NetmapCache::store_tka_chain` and `NetmapCache::discard_tka_chain` are removed. Only the runtime writes the Tailnet Lock chain, under its profile lock.
+  * `MapResponse::health`, `DerpMap::regions` and `HomeParams::region_score` are now `Option`s, `None` for Go's `nil`.
+  * The four-argument `connect` no longer fills the per-frame fields of its updates (`session_handle`, `seq`, `ping`, `pop_browser_url`, `dial_plan` and `control_time` are empty). Each update carries the DERP map, DNS configuration and SSH policy, empty when the map has none.
 
 ### Bug Fixes
 
@@ -61,11 +68,6 @@ Record breaking or significant changes here. All dates are UTC.
 * **runtime:** withdraw a node key from its old tunnel peer before another peer claims it ([#748](https://github.com/GeiserX/tailscale-rs/issues/748)) ([3482d5c](https://github.com/GeiserX/tailscale-rs/commit/3482d5c1761db053f608e8d5044f2bb34562670d))
 * **tunnel:** keep a peer's keypairs in wireguard-go's three slots under one owner ([#754](https://github.com/GeiserX/tailscale-rs/issues/754)) ([2788b7d](https://github.com/GeiserX/tailscale-rs/commit/2788b7dc387f81f03d52983d66f2e12912ce4ad9))
 * **tunnel:** stop a cancelled peer timer from firing in the same dispatch batch ([#739](https://github.com/GeiserX/tailscale-rs/issues/739)) ([bbcd4cd](https://github.com/GeiserX/tailscale-rs/commit/bbcd4cd7871d2525f8e2dcfc06ba6e5a74ccf5cd))
-
-
-### Code Refactoring
-
-* **control:** fold maps as Go does and store the lock chain apart, so cache resets keep it ([#740](https://github.com/GeiserX/tailscale-rs/issues/740)) ([78098da](https://github.com/GeiserX/tailscale-rs/commit/78098da37d90640569a1dc03aa4070ff799b1889)), closes [#723](https://github.com/GeiserX/tailscale-rs/issues/723) [#724](https://github.com/GeiserX/tailscale-rs/issues/724) [#725](https://github.com/GeiserX/tailscale-rs/issues/725) [#727](https://github.com/GeiserX/tailscale-rs/issues/727)
 
 ## [0.60.3](https://github.com/GeiserX/tailscale-rs/compare/v0.60.2...v0.60.3) (2026-12-09)
 
