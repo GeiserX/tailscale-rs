@@ -73,7 +73,8 @@ pub struct PeerConfig {
     /// A `Some(Duration::ZERO)` here means "off", matching WireGuard's own `PersistentKeepalive = 0`
     /// semantics — but the *raw* field is not the value consumers should arm timers from. Read
     /// [`PeerConfig::effective_persistent_keepalive`] instead, which normalizes zero/sub-minimum
-    /// intervals so a misconfigured `Some(0)` can't turn into a keepalive send-flood.
+    /// intervals so a misconfigured `Some(0)` can't turn into a keepalive send-flood, and caps
+    /// the interval at wireguard-go's 65535 seconds.
     pub persistent_keepalive_interval: Option<Duration>,
     /// Use Tailscale's hybrid post-quantum handshake (`Noise_IKhfs+psk2_25519+MLKEM768`, Tailscale
     /// v1.106 / capability version 152) with this peer instead of classic WireGuard.
@@ -97,10 +98,16 @@ impl PeerConfig {
     ///   `PersistentKeepalive = 0` semantics; arming a `now + 0` timer would fire immediately and
     ///   re-arm every tick → a send-flood). Zero is the one value that can actually busy-loop the
     ///   sender, so it is the one value normalized here.
-    /// - any positive `Some(d)` → unchanged. A sub-second interval is unusual (the real-world value
-    ///   is ~25s) but is the caller's legitimate choice; it is NOT silently clamped, and it cannot
-    ///   busy-loop the dataplane because the driver's idle wakeup is itself floored (see
-    ///   `ts_dataplane`). Tests use small intervals deliberately for fast, deterministic timing.
+    /// - any positive `Some(d)` up to `MAX_PERSISTENT_KEEPALIVE` → unchanged. A sub-second
+    ///   interval is unusual (the real-world value is ~25s) but is the caller's legitimate choice;
+    ///   it is NOT raised, and it cannot busy-loop the dataplane because the driver's idle wakeup is
+    ///   itself floored (see `ts_dataplane`). Tests use small intervals deliberately for fast,
+    ///   deterministic timing.
+    /// - a `Some(d)` above `MAX_PERSISTENT_KEEPALIVE` (65535 seconds) → that maximum.
+    ///   wireguard-go keeps the interval in seconds as a `uint16` (`device/uapi.go:361`,
+    ///   `strconv.ParseUint(value, 10, 16)`), so no WireGuard peer can be configured with more.
+    ///   Without the bound a value such as `Duration::MAX` overflows the `Instant` deadline the
+    ///   timer is armed with.
     ///
     /// Consumers of the interval (e.g. the endpoint's persistent-keepalive arming path) should read
     /// through this rather than the raw [`PeerConfig::persistent_keepalive_interval`] field so the
@@ -108,10 +115,14 @@ impl PeerConfig {
     pub fn effective_persistent_keepalive(&self) -> Option<Duration> {
         match self.persistent_keepalive_interval {
             Some(d) if d.is_zero() => None,
-            other => other,
+            other => other.map(|d| d.min(MAX_PERSISTENT_KEEPALIVE)),
         }
     }
 }
+
+/// The longest persistent-keepalive interval: 65535 seconds, the largest value wireguard-go accepts
+/// (`device/uapi.go:361`, the `persistent_keepalive_interval` key, parsed as a `uint16` of seconds).
+const MAX_PERSISTENT_KEEPALIVE: Duration = Duration::from_secs(u16::MAX as u64);
 
 #[cfg(test)]
 mod tests {
@@ -170,6 +181,26 @@ mod tests {
         assert_eq!(
             config_with(Some(normal)).effective_persistent_keepalive(),
             Some(normal),
+        );
+    }
+
+    /// An interval above wireguard-go's `uint16` seconds bound is capped at that bound, so the
+    /// timer deadline (`now + interval`) cannot overflow `Instant`.
+    #[test]
+    fn huge_interval_is_capped_at_the_wireguard_go_bound() {
+        assert_eq!(
+            config_with(Some(Duration::MAX)).effective_persistent_keepalive(),
+            Some(Duration::from_secs(65535)),
+        );
+        assert_eq!(
+            config_with(Some(Duration::from_secs(65536))).effective_persistent_keepalive(),
+            Some(Duration::from_secs(65535)),
+        );
+        let max = Duration::from_secs(65535);
+        assert_eq!(
+            config_with(Some(max)).effective_persistent_keepalive(),
+            Some(max),
+            "the bound itself passes through unchanged"
         );
     }
 
