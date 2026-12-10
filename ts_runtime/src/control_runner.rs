@@ -13,12 +13,13 @@ use tokio::sync::watch;
 use ts_control::{
     AsyncControlClient, AuthKind, ControlTimeSample, Endpoint, EndpointType, Epoch,
     Error as ControlError, IdTokenError, LoginFlags, LoginGen, LogoutError, MapChange, Node,
-    SetDnsError, Sideband, SshPolicy, StateUpdate, Status, StatusReceiver, SubmitError, TkaStatus,
-    TkaSyncError, tka_disable, tka_init_begin, tka_init_finish, tka_submit_signature,
+    SetDnsError, Sideband, SshPolicy, StateUpdate, Status, StatusReceiver, TkaStatus, TkaSyncError,
+    tka_disable, tka_init_begin, tka_init_finish, tka_submit_signature,
 };
 use ts_magicsock::SelfEndpointType;
 
 use crate::{
+    backend::{Backend, LogoutStep, StartupEvent},
     derp_latency::DerpLatencyMeasurement,
     direct::EndpointAdvertisement,
     tka_chain::{AuthorityChange, ChainState, SyncKind, SyncOutcome, TkaAuthority, TkaChainStore},
@@ -29,6 +30,10 @@ use crate::{
 /// This actor is responsible for proxying the map response stream onto the message bus.
 pub struct ControlRunner {
     client: AsyncControlClient,
+    /// The backend's lifecycle state (epoch, login goal, start-up phase, auth URL, expiry verdict
+    /// and re-auth attempts) and the sole writer of the device-state cell. Declared before
+    /// `params`, whose senders close the cells when they drop.
+    backend: Backend,
     params: Params,
 
     self_node: watch::Sender<Option<Node>>,
@@ -102,36 +107,9 @@ pub struct ControlRunner {
     /// Aged entries are evicted on each measurement; the buffer is therefore bounded by the netcheck
     /// cadence × the window.
     derp_report_history: Vec<(Instant, Arc<Vec<ts_netcheck::RegionResult>>)>,
-    /// Consecutive automatic-reauth attempts that have NOT yet recovered the node to a good (non-
-    /// expired) self-node. The circuit breaker for [`expiry_action`]'s `Reauthenticate` path: a
-    /// one-shot / already-consumed auth key cannot re-register, so without a bound an expired node
-    /// would sit in [`DeviceState::Reauthenticating`] indefinitely (the rotated re-register keeps
-    /// failing or control keeps returning a still-expired self-node).
-    ///
-    /// Incremented once per expired self-node seen while *already* `Reauthenticating` (each such
-    /// arrival is evidence the prior reauth did not recover); reset to `0` whenever a good
-    /// (non-expired) self-node arrives (the node recovered) — see the `on_map_frame` handler.
-    /// At [`MAX_REAUTH_ATTEMPTS`] the runner stops re-arming reauth and flips the cell to the terminal
-    /// [`DeviceState::Expired`], giving the cell a stable terminal state (a genuinely good self-node
-    /// can still recover it later). The one-shot `Command::Reauth` is fired ONLY on the transition
-    /// INTO `Reauthenticating`, never re-fired while already reauthenticating, so the node key is
-    /// rotated at most once per episode (a second rotation would lose the original `OldNodeKey`
-    /// anchor control needs to link the rotation).
-    reauth_attempts: u32,
-    /// Go `b.cc`: the client stamps it on every status and sideband value, and a value from
-    /// another epoch is dropped before it has any effect. A logout moves to the next one.
-    epoch: Epoch,
-    /// The current epoch, for the sideband reader.
-    epoch_tx: watch::Sender<Epoch>,
     /// The client's latest control time, copied to the peer tracker's cell before each netmap
     /// is published (see [`forward_control_time`]).
     client_clock: watch::Receiver<Option<ControlTimeSample>>,
-    /// The login goal whose results this runner accepts (the backend's `current_login`): the one
-    /// it submitted last. `None` after a logout.
-    current_login: Option<LoginGen>,
-    /// A login with a new node key was submitted, so the client may hold a key this runner does
-    /// not know.
-    rotated: bool,
     /// The status pump and the sideband reader. Aborted on [`Drop`] so they cannot outlive the
     /// actor.
     tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -146,7 +124,10 @@ pub struct ControlRunner {
 /// registration, so an auto re-register with it cannot succeed; this bounds that case to today's
 /// terminal behavior instead of an indefinite `Reauthenticating` spell. The first arrival fires the
 /// reauth; each subsequent expired self-node while still reauthenticating counts toward this cap.
-const MAX_REAUTH_ATTEMPTS: u32 = 3;
+pub(crate) const MAX_REAUTH_ATTEMPTS: u32 = 3;
+
+/// The tracing target of the runner's events, which [`Backend`] logs under too.
+pub(crate) const LOG_TARGET: &str = module_path!();
 
 impl Drop for ControlRunner {
     fn drop(&mut self) {
@@ -174,6 +155,8 @@ pub struct Params {
     /// so it outlives the actor's `on_start` (which may publish [`DeviceState::Failed`] and then
     /// return `Err`, before `Self` exists). The runtime keeps the matching `Receiver` for
     /// [`watch_state`](crate::Runtime::watch_state) / [`wait_until_running`](crate::Runtime::wait_until_running).
+    /// The runner's [`Backend`] writes it, through a clone; this one is never written, and closes
+    /// the cell when `Params` drops.
     pub(crate) state_tx: watch::Sender<crate::DeviceState>,
 
     /// Sender for the TKA enforcement-authority cell the peer tracker reads (Go
@@ -195,8 +178,8 @@ pub struct Params {
     /// `onControlTime`). The runner forwards the client's samples of the current epoch.
     pub(crate) control_time: watch::Sender<Option<ControlTimeSample>>,
 
-    /// Sender for the runner's current epoch (Go's `b.cc`). The runner is the sole writer: a
-    /// logout moves it before anything else, and the peer tracker re-admits a retained peer set
+    /// Sender for the runner's current epoch (Go's `b.cc`). The runner's [`Backend`] is the sole
+    /// writer: a logout moves it before anything else, and the peer tracker re-admits a retained peer set
     /// only within the epoch that offered it.
     pub(crate) epoch: watch::Sender<Epoch>,
 
@@ -259,6 +242,11 @@ impl kameo::Actor for ControlRunner {
         // The authority takes the store, and with it the runner's hold on the lease; the empty
         // in-memory store left in `params` is never used.
         let store = std::mem::replace(&mut params.tka_store, TkaChainStore::memory());
+        // The backend writes the device-state and epoch cells from here on, through clones of the
+        // senders; the ones in `params` are never written and keep the cells open until `params`
+        // drops. The device-state cell closes there, as it always did; the epoch cell, which its
+        // readers only borrow, closes there too rather than after the later fields.
+        let mut backend = Backend::new(params.state_tx.clone(), params.epoch.clone());
         // Everything the start-up waits on runs under the runtime's shutdown, since the runner
         // holds the profile's lease from here on (design F2a-3): the chain and the cached netmap
         // are read from disk, then registration and the session bring-up wait on control.
@@ -320,16 +308,8 @@ impl kameo::Actor for ControlRunner {
                             // set, the SAME URL is re-affirmed on every long-poll timeout; a bare `send_replace`
                             // re-notifies `state_rx` each cycle, so the bus re-emits `browse_to_url` for a link
                             // the user already has — reopening it repeatedly. `send_if_modified` dedups the
-                            // no-op, mirroring `project_login_url` (the mid-session re-auth path).
-                            let next = crate::DeviceState::NeedsLogin(url);
-                            params.state_tx.send_if_modified(|current| {
-                                if *current == next {
-                                    false
-                                } else {
-                                    *current = next.clone();
-                                    true
-                                }
-                            });
+                            // no-op, as the mid-session re-auth path does.
+                            backend.on_startup(StartupEvent::Url(url));
                             // With followup set, check_auth long-polls until the URL is visited; this short
                             // sleep only applies if control times the poll out, and we re-followup the SAME url.
                             tokio::time::sleep(Duration::from_secs(2)).await;
@@ -346,9 +326,7 @@ impl kameo::Actor for ControlRunner {
                             tracing::info!(
                                 "machine awaiting admin approval to join the tailnet; polling until approved"
                             );
-                            params
-                                .state_tx
-                                .send_replace(crate::DeviceState::NeedsMachineAuth);
+                            backend.on_startup(StartupEvent::Approval);
                             tokio::time::sleep(Duration::from_secs(5)).await;
                         }
                         Err(ControlError::RateLimited(rle)) => {
@@ -392,9 +370,7 @@ impl kameo::Actor for ControlRunner {
                             // sender lives on `Runtime`, not on `Self` (which never gets constructed here).
                             let reason = crate::RegistrationError::from(&e);
                             tracing::error!(error = %e, "registration failed; control runner stopping");
-                            params
-                                .state_tx
-                                .send_replace(crate::DeviceState::Failed(reason));
+                            backend.on_startup(StartupEvent::Failed(reason));
                             return Err(e.into());
                         }
                     }
@@ -454,9 +430,7 @@ impl kameo::Actor for ControlRunner {
                                 "machine awaiting admin approval during session bring-up; polling until \
                                  approved"
                             );
-                            params
-                                .state_tx
-                                .send_replace(crate::DeviceState::NeedsMachineAuth);
+                            backend.on_startup(StartupEvent::Approval);
                             tokio::time::sleep(Duration::from_secs(5)).await;
                         }
                         Err(e) => {
@@ -464,7 +438,7 @@ impl kameo::Actor for ControlRunner {
                             // The control session never came up; surface it as a transient registration
                             // failure (a retry / fresh `Device::new` may succeed) rather than leaving the
                             // state stuck at `Connecting`.
-                            params.state_tx.send_replace(crate::DeviceState::Failed(
+                            backend.on_startup(StartupEvent::Failed(
                                 crate::RegistrationError::NetworkUnreachable,
                             ));
                             return Err(e);
@@ -511,15 +485,14 @@ impl kameo::Actor for ControlRunner {
         }
 
         // The netmap stream is attached: the node is up. The stream `Next` handler keeps this
-        // current (and flips to `Expired` if the self-node's key lapses).
-        params.state_tx.send_replace(crate::DeviceState::Running);
+        // current (and flips to `Expired` if the self-node's key lapses). The epoch is published
+        // after the state.
+        backend.on_registered(epoch, login_gen);
 
         // Statuses reach the actor one at a time (the pump waits for each turn), so a slow turn
         // makes the client hold, then pause, rather than grow a mailbox. The sideband values go
         // straight to their cells.
-        let epoch_tx = params.epoch.clone();
-        epoch_tx.send_replace(epoch);
-        let epoch_rx = epoch_tx.subscribe();
+        let epoch_rx = backend.subscribe_epoch();
         let pop_browser_url = watch::Sender::new(None);
         let client_clock = sideband.control_time.clone();
         let tasks = vec![
@@ -539,6 +512,7 @@ impl kameo::Actor for ControlRunner {
 
         Ok(Self {
             client,
+            backend,
             params,
             self_node: Default::default(),
             ssh_policy: Default::default(),
@@ -551,12 +525,7 @@ impl kameo::Actor for ControlRunner {
             netcheck: Default::default(),
             home_region: None,
             derp_report_history: Vec::new(),
-            reauth_attempts: 0,
-            epoch,
-            epoch_tx,
             client_clock,
-            current_login: Some(login_gen),
-            rotated: false,
             tasks,
             legacy: Default::default(),
         })
@@ -751,43 +720,9 @@ fn retain_self_node(self_node: &watch::Sender<Option<Node>>, incoming: Option<&N
     }
 }
 
-/// Project a login URL from the control client's status stream onto the device-state cell: a
-/// registration on a reconnect that control answered with `MachineNotAuthorized` (the node key
-/// expired or was revoked) becomes [`DeviceState::NeedsLogin`]`(url)`, so the IPN bus derives
-/// `browse_to_url` and the embedder can prompt the user, as the start-up `check_auth` loop does.
-///
-/// The way back to [`DeviceState::Running`] is the netmap self-node handler's (the next good self
-/// node). The [`send_if_modified`](watch::Sender::send_if_modified) guard wakes watchers only on a
-/// real change, so a URL reported again across retries does not thrash the cell.
-///
-/// **Auto-reauth ownership.** While an automatic re-auth is in flight (the cell holds
-/// [`DeviceState::Reauthenticating`]), a URL does not downgrade it to `NeedsLogin`: on a headless
-/// auth-key node nobody can visit it, and leaving `Reauthenticating` would let the next expired
-/// self node start a second key rotation. The auto-reauth path owns the cell until it recovers to
-/// `Running` or its circuit breaker trips it to `Expired`.
-pub(crate) fn project_login_url(
-    state_tx: &watch::Sender<crate::DeviceState>,
-    incoming: Option<&url::Url>,
-) {
-    if let Some(url) = incoming {
-        let next = crate::DeviceState::NeedsLogin(url.clone());
-        state_tx.send_if_modified(|current| {
-            // Do not clobber an in-flight automatic re-auth (see the ownership note above): leave
-            // `Reauthenticating` untouched so it can recover to `Running` or trip to `Expired` on its
-            // own terms.
-            if *current == crate::DeviceState::Reauthenticating || *current == next {
-                false
-            } else {
-                *current = next.clone();
-                true
-            }
-        });
-    }
-}
-
 /// What to do when control delivers a self-node whose node-key expiry has passed — the decision
 /// behind the `on_map_frame` handler's expiry branch, factored into a pure function so the
-/// full input matrix is unit-testable (mirrors [`project_login_url`] being pure).
+/// full input matrix is unit-testable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExpiryAction {
     /// The key is not expired — the node is up. (`→ DeviceState::Running`.)
@@ -859,8 +794,8 @@ pub(crate) enum ReauthState {
     Expired,
 }
 
-/// One step of the bounded reauth sub-state-machine (pure; the `on_map_frame` handler stores
-/// the result back into [`ControlRunner::reauth_attempts`] and publishes [`ReauthStep::next`]). This
+/// One step of the bounded reauth sub-state-machine (pure; [`Backend::on_self_node`] stores
+/// the result in its verdict and attempt counter and publishes [`ReauthStep::next`]). This
 /// is the circuit breaker for the design's deferred-question Q1: a one-shot / already-consumed auth
 /// key cannot re-register, so the `Reauthenticate` path must settle rather than loop forever.
 ///
@@ -1369,26 +1304,29 @@ mod msg_impl {
             let (deleg, replier) = ctx.reply_sender();
 
             if let Some(replier) = replier {
-                let next = self.epoch.next();
-                match self.client.handle().submit_logout(next) {
-                    Ok(done) => {
-                        self.enter_epoch(next).await;
+                let client = &self.client;
+                match self
+                    .backend
+                    .logout(|next| client.handle().submit_logout(next))
+                {
+                    LogoutStep::Submitted(done) => {
+                        self.enter_epoch().await;
                         tokio::spawn(async move { replier.send(done.await) });
                     }
-                    Err(SubmitError::Busy) => {
+                    LogoutStep::Busy => {
                         // Nothing changed; the caller may try again.
                         tracing::warn!("control client command queue full; not logging out");
                         replier.send(Err(LogoutError::NetworkError));
                     }
-                    Err(_) if self.rotated => {
+                    LogoutStep::Closed { rotated: true } => {
                         // The run loop has ended after it may have registered a new node key,
                         // which only it knew: the start-up key is not the one to expire.
-                        self.enter_epoch(next).await;
+                        self.enter_epoch().await;
                         replier.send(Err(LogoutError::NetworkError));
                     }
-                    Err(_) => {
+                    LogoutStep::Closed { rotated: false } => {
                         // The run loop has ended: expire the key directly, as before it existed.
-                        self.enter_epoch(next).await;
+                        self.enter_epoch().await;
                         let config = self.params.config.clone();
                         let keys = self.params.env.keys.clone();
                         tokio::spawn(async move {
@@ -2084,18 +2022,16 @@ fn forward_control_time(
 }
 
 impl ControlRunner {
-    /// Go `Logout`'s effect here: a new epoch, so every status, sideband value and TKA sync the
-    /// client started before it is dropped on arrival, and no login goal. The running authority
-    /// task is stopped and joined first, so nothing of the old epoch writes the profile's chain
-    /// after the logout returns (design F2a-3).
-    async fn enter_epoch(&mut self, epoch: Epoch) {
-        // The epoch moves first, so from here on the peer tracker installs nothing of the old
-        // session's peer set again, not even for an authority the stopped sync below committed
-        // (review 88 R3-H4).
-        self.epoch = epoch;
-        self.epoch_tx.send_replace(epoch);
+    /// Go `Logout`'s effect here, after [`Backend::logout`] moved to a new epoch with no login
+    /// goal: every status, sideband value and TKA sync the client started before it is dropped on
+    /// arrival. The running authority task is stopped and joined first, so nothing of the old
+    /// epoch writes the profile's chain after the logout returns (design F2a-3).
+    async fn enter_epoch(&mut self) {
+        // The epoch moved first (`Backend::logout`), so from here on the peer tracker installs
+        // nothing of the old session's peer set again, not even for an authority the stopped
+        // sync below committed (review 88 R3-H4).
+        let epoch = self.backend.epoch();
         self.finish_tka_task().await;
-        self.current_login = None;
         // A control time the tracker has not applied yet is from the old epoch.
         self.params.control_time.send_replace(None);
         // The bus subscribers hold the old epoch's netmap; the next map restates everything.
@@ -2111,23 +2047,15 @@ impl ControlRunner {
         }
     }
 
-    /// Submit a login goal (Go `Auto.Login`), prepare-and-send: reserve the command slot, then
-    /// allocate the goal's generation and record it as the one whose results are accepted, then
-    /// send. No result can arrive before its goal is recorded, and a full queue leaves the
-    /// current goal as it was.
+    /// Submit a login goal (Go `Auto.Login`) through [`Backend::submit_login`], with the
+    /// client's reserved command slot.
     fn prepare_and_send_login(&mut self, flags: LoginFlags) {
-        match self.client.handle().try_reserve_login() {
-            Ok(permit) => {
-                let login_gen = LoginGen::next();
-                self.current_login = Some(login_gen);
-                self.rotated |= flags.new_node_key;
-                permit.send(login_gen, flags);
-            }
-            Err(SubmitError::Busy) => {
-                tracing::warn!("control client command queue full; the current login goal stays");
-            }
-            Err(SubmitError::Closed) => tracing::debug!("control client stopped; not logging in"),
-        }
+        let reserve = self
+            .client
+            .handle()
+            .try_reserve_login()
+            .map(|permit| move |login_gen, flags| permit.send(login_gen, flags));
+        self.backend.submit_login(reserve, flags);
     }
 
     /// A login result for the current goal.
@@ -2135,7 +2063,7 @@ impl ControlRunner {
         match kind {
             AuthKind::Url(url) => {
                 tracing::info!(auth_url = %url, "control asks to authorize this machine again");
-                project_login_url(&self.params.state_tx, Some(&url));
+                self.backend.on_auth_url(url);
             }
             AuthKind::Succeeded => tracing::info!("login finished"),
             AuthKind::NeedsMachineApproval => {
@@ -2183,56 +2111,14 @@ impl ControlRunner {
                 self.tka_authority.borrow().is_some(),
             );
 
-            // Bounded reauth sub-state-machine (circuit breaker), evaluated by the pure
-            // `reauth_circuit_step`. The `Reauthenticate` path must settle — a one-shot /
-            // already-consumed auth key cannot re-register, so an unbounded reauth would sit in
-            // `Reauthenticating` forever. The step takes the `expiry_action` verdict, whether we
-            // are ALREADY reauthenticating (i.e. the prior reauth has not recovered), and the
-            // current attempt counter, and returns the target state, the new counter, and
-            // whether to fire the one-shot reauth (fired ONLY on entry, so the node key rotates
-            // at most once per episode — a second rotation would lose the original `OldNodeKey`
-            // anchor). At `MAX_REAUTH_ATTEMPTS` it trips to terminal `Expired`.
-            //
-            // NOTE: we may act (count, and eventually flip to `Expired`) even when the published
-            // state does NOT change — a repeated `Reauthenticating` self-node is exactly the
-            // "prior reauth didn't recover" signal we must tally, so the counting reads the
-            // pre-step state directly here and `send_if_modified`'s `changed` only gates the
-            // log/firing below, never the counting.
-            let already_reauthing = matches!(
-                &*self.params.state_tx.borrow(),
-                crate::DeviceState::Reauthenticating
-            );
-            let step = reauth_circuit_step(action, already_reauthing, self.reauth_attempts);
-            self.reauth_attempts = step.attempts;
-            if step.next == ReauthState::Expired
-                && action == ExpiryAction::Reauthenticate
-                && already_reauthing
-            {
-                tracing::warn!(
-                    attempts = step.attempts,
-                    "automatic re-auth did not recover the node after {MAX_REAUTH_ATTEMPTS} \
-                     attempts (auth key likely one-shot / consumed); falling back to terminal \
-                     Expired"
-                );
-            }
-            let next = match step.next {
-                ReauthState::Running => crate::DeviceState::Running,
-                ReauthState::Reauthenticating => crate::DeviceState::Reauthenticating,
-                ReauthState::Expired => crate::DeviceState::Expired,
-            };
-
-            // `send_if_modified` avoids waking watchers when the state is unchanged (a fresh
-            // self-node arrives on every netmap update). Returns whether the state changed.
-            let changed = self.params.state_tx.send_if_modified(|s| {
-                if *s != next {
-                    *s = next.clone();
-                    true
-                } else {
-                    false
-                }
-            });
-
-            if changed && step.fire_reauth {
+            // Bounded reauth sub-state-machine (circuit breaker): `Backend::on_self_node` runs one
+            // step of the pure `reauth_circuit_step` against its own verdict and attempt counter,
+            // publishes the result, and says whether to fire the one-shot reauth (only on entry,
+            // so the node key rotates at most once per episode — a second rotation would lose the
+            // original `OldNodeKey` anchor). At `MAX_REAUTH_ATTEMPTS` it trips to terminal
+            // `Expired`. A repeated expired self node is counted even when the published state
+            // does not change.
+            if self.backend.on_self_node(action) {
                 tracing::info!(
                     "self node-key expired; starting automatic re-auth (rotate node key + \
                      re-register with stored auth key)"
@@ -2265,7 +2151,7 @@ impl ControlRunner {
 
         // The client wrote this update's control time before it sent the update, so after this
         // copy the cell holds that sample or a later one when the peer tracker installs it.
-        let epoch = self.epoch;
+        let epoch = self.backend.epoch();
         forward_control_time(&mut self.client_clock, &self.params.control_time, || epoch);
 
         // The netmap cache is acknowledged by the peer tracker once it has installed this
@@ -2281,7 +2167,7 @@ impl Message<Status> for ControlRunner {
     type Reply = ();
 
     async fn handle(&mut self, st: Status, ctx: &mut Context<Self, Self::Reply>) {
-        if !accepts(&st, self.epoch, self.current_login) {
+        if !self.backend.accepts(&st) {
             tracing::debug!("dropping a control status from an earlier epoch or login goal");
             return;
         }
@@ -2756,128 +2642,6 @@ mod status_acceptance_tests {
         assert!(!accepts(&succeeded(old), epoch, Some(current)));
         assert!(accepts(&succeeded(current), epoch, Some(current)));
         assert!(!accepts(&succeeded(current), epoch, None), "logged out");
-    }
-}
-
-#[cfg(test)]
-mod login_url_projection_tests {
-    use tokio::sync::watch;
-
-    use super::project_login_url;
-    use crate::DeviceState;
-
-    fn url(s: &str) -> url::Url {
-        s.parse().unwrap()
-    }
-
-    /// The bridge maps a surfaced re-auth URL onto `DeviceState::NeedsLogin(url)` — the fix's core:
-    /// a mid-session `MachineNotAuthorized` (forwarded by the control client as `Some(url)`) becomes
-    /// the "needs login" state the IPN bus turns into `browse_to_url`.
-    #[test]
-    fn bridge_maps_auth_url_to_needs_login() {
-        let u = url("https://login.example/auth");
-        let (tx, rx) = watch::channel(DeviceState::Running);
-
-        project_login_url(&tx, Some(&u));
-
-        assert_eq!(*rx.borrow(), DeviceState::NeedsLogin(u));
-    }
-
-    /// `None` never drives a transition — the recovery to `Running` is the netmap self-node
-    /// handler's job, so the bridge ignores a `None` and leaves the state untouched.
-    #[test]
-    fn bridge_none_leaves_state_unchanged() {
-        let (tx, rx) = watch::channel(DeviceState::Running);
-
-        project_login_url(&tx, None);
-
-        assert_eq!(*rx.borrow(), DeviceState::Running);
-    }
-
-    /// Re-surfacing the same URL across retries does not re-fire the watch (`send_if_modified`
-    /// dedupe against the cell's current value), so a stuck re-auth does not thrash subscribers.
-    #[test]
-    fn bridge_same_url_does_not_refire() {
-        let u = url("https://login.example/auth");
-        let (tx, mut rx) = watch::channel(DeviceState::Running);
-
-        project_login_url(&tx, Some(&u)); // first: fires
-        assert!(rx.has_changed().unwrap(), "first NeedsLogin fires");
-        rx.mark_unchanged();
-        project_login_url(&tx, Some(&u)); // same URL: deduped
-        assert!(
-            !rx.has_changed().unwrap(),
-            "the same re-auth URL must not re-fire the state watch"
-        );
-    }
-
-    /// A genuinely different re-auth URL after a prior one fires again (the dedupe tracks changes,
-    /// it does not pin the first URL forever).
-    #[test]
-    fn bridge_new_url_after_prior_fires() {
-        let a = url("https://login.example/a");
-        let b = url("https://login.example/b");
-        let (tx, rx) = watch::channel(DeviceState::Running);
-
-        project_login_url(&tx, Some(&a));
-        project_login_url(&tx, Some(&b));
-
-        assert_eq!(*rx.borrow(), DeviceState::NeedsLogin(b));
-    }
-
-    /// End-to-end of the *clear* contract: after the bridge sets `NeedsLogin`, the netmap self-node
-    /// path (modeled here as a direct `send_replace(Running)`, the exact transition the
-    /// `on_map_frame` handler performs on the next good self-node) flips back to `Running`.
-    /// This pins that the bridge does NOT need a `None`-clear arm — recovery is owned elsewhere.
-    #[test]
-    fn running_netmap_clears_needs_login() {
-        let u = url("https://login.example/auth");
-        let (tx, rx) = watch::channel(DeviceState::Running);
-
-        project_login_url(&tx, Some(&u));
-        assert_eq!(*rx.borrow(), DeviceState::NeedsLogin(u));
-
-        // The self-node handler's recovery transition (next good netmap self-node → Running).
-        tx.send_replace(DeviceState::Running);
-        assert_eq!(*rx.borrow(), DeviceState::Running);
-    }
-
-    /// Fix 2 — the bridge must NOT clobber an in-flight automatic re-auth. While the cell holds
-    /// `Reauthenticating`, an auth URL surfaced by the rotated re-register (over the same
-    /// `auth_url_tx` cell) must leave the state UNTOUCHED: flipping to `NeedsLogin` would surface a
-    /// misleading `browse_to_url` on a headless node and, by moving the cell off `Reauthenticating`,
-    /// re-arm a second node-key rotation that loses the original `OldNodeKey` anchor. The auto-reauth
-    /// path owns the cell until it recovers to `Running` or trips to `Expired`.
-    #[test]
-    fn bridge_does_not_clobber_reauthenticating() {
-        let u = url("https://login.example/auth");
-        let (tx, rx) = watch::channel(DeviceState::Reauthenticating);
-
-        project_login_url(&tx, Some(&u));
-
-        assert_eq!(
-            *rx.borrow(),
-            DeviceState::Reauthenticating,
-            "a surfaced auth URL must not downgrade an in-flight auto-reauth to NeedsLogin"
-        );
-    }
-
-    /// The no-clobber guard is scoped to `Reauthenticating` only — it does not change the bridge's
-    /// behavior in any other state. From `Running` (and likewise `Connecting`/`NeedsLogin`) a
-    /// surfaced URL still drives `NeedsLogin` as before, so an ordinary interactive re-auth is
-    /// unaffected.
-    #[test]
-    fn bridge_still_sets_needs_login_from_non_reauthenticating() {
-        let u = url("https://login.example/auth");
-        for start in [
-            DeviceState::Running,
-            DeviceState::Connecting,
-            DeviceState::Expired,
-        ] {
-            let (tx, rx) = watch::channel(start);
-            project_login_url(&tx, Some(&u));
-            assert_eq!(*rx.borrow(), DeviceState::NeedsLogin(u.clone()));
-        }
     }
 }
 
