@@ -721,6 +721,9 @@ impl State {
 pub struct Authority {
     head: AumHash,
     state: State,
+    /// The disablement values of the last checkpoint (Go `State.DisablementValues`), which
+    /// [`valid_disablement`](Self::valid_disablement) checks a secret against.
+    disablement_values: Vec<Vec<u8>>,
 }
 
 impl Authority {
@@ -736,7 +739,27 @@ impl Authority {
     /// trust forged keys and silently defeat tailnet lock — the exact threat TKA exists to stop.)
     #[doc(hidden)]
     pub fn from_state(head: AumHash, state: State) -> Authority {
-        Authority { head, state }
+        Authority {
+            head,
+            state,
+            disablement_values: Vec::new(),
+        }
+    }
+
+    /// Whether `secret` is a disablement secret of this authority (Go `Authority.ValidDisablement`
+    /// and `State.checkDisablement`, `tka/state.go:133-141`): its [`disablement_value`] equals one
+    /// of the values the last checkpoint recorded, compared in constant time. An authority built by
+    /// [`from_state`](Self::from_state) records none, so it accepts no secret.
+    pub fn valid_disablement(&self, secret: &[u8]) -> bool {
+        let derived = disablement_value(secret);
+        self.disablement_values.iter().any(|candidate| {
+            candidate.len() == derived.len()
+                && candidate
+                    .iter()
+                    .zip(derived.iter())
+                    .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+                    == 0
+        })
     }
 
     /// The current chain head hash (Go `Authority.Head`).
@@ -1351,6 +1374,8 @@ fn bytes_or_null(b: &[u8]) -> Value {
 #[derive(Debug, Clone, Default)]
 struct ReplayState {
     keys: Vec<AumKey>,
+    /// The disablement values of the last checkpoint applied (Go `State.DisablementValues`).
+    disablement_values: Vec<Vec<u8>>,
     last_aum_hash: Option<AumHash>,
     /// The `(StateID1, StateID2)` seeded by the genesis checkpoint, if any. A *subsequent*
     /// checkpoint must carry the same pair (Go state.go: "checkpointed state has an incorrect
@@ -1439,8 +1464,10 @@ impl ReplayState {
                     _ => self.state_id = Some(incoming),
                 }
                 // A checkpoint replaces the key set with its snapshot; a nil `keys` (Go nil) means
-                // "no trusted keys", i.e. the empty set.
+                // "no trusted keys", i.e. the empty set. Its disablement values replace the held
+                // ones too (Go copies the checkpoint's whole state).
                 self.keys = state.keys.clone().unwrap_or_default();
+                self.disablement_values = state.disablement_values.clone().unwrap_or_default();
             }
             AumKind::AddKey => {
                 let key = aum
@@ -1654,6 +1681,7 @@ impl Authority {
         Authority {
             head: chain.head,
             state: chain.state.to_state(),
+            disablement_values: chain.state.disablement_values,
         }
     }
 
@@ -1694,6 +1722,7 @@ impl Authority {
         Ok(Authority {
             head,
             state: state.to_state(),
+            disablement_values: state.disablement_values,
         })
     }
 
@@ -1739,6 +1768,7 @@ impl Authority {
         Ok(Authority {
             head: winner[0].hash(),
             state: state.to_state(),
+            disablement_values: state.disablement_values,
         })
     }
 }
@@ -1969,6 +1999,7 @@ fn compute_state_at(
                 .ok_or(TkaError::Decode("checkpoint AUM missing state"))?;
             state = ReplayState {
                 keys: snapshot.keys.clone().unwrap_or_default(),
+                disablement_values: snapshot.disablement_values.clone().unwrap_or_default(),
                 last_aum_hash: Some(curs.hash()),
                 state_id: Some((snapshot.state_id1, snapshot.state_id2)),
             };
@@ -4265,6 +4296,7 @@ mod tests {
         let k1 = test_aum_key(2, 3);
         let state = ReplayState {
             keys: alloc::vec![k0.clone(), k1.clone()],
+            disablement_values: Vec::new(),
             last_aum_hash: None,
             state_id: None,
         };
@@ -4363,6 +4395,7 @@ mod tests {
                 public: signer_pub.clone(),
                 meta: Vec::new(),
             }],
+            disablement_values: Vec::new(),
             last_aum_hash: None,
             state_id: None,
         };
@@ -4876,6 +4909,18 @@ mod tests {
         let auth = Authority::from_verified_chain(chain);
         assert_eq!(auth.head(), genesis.hash());
         assert!(auth.key_trusted(&pubk), "the seeded key is trusted");
+        // Go `ValidDisablement`: the secret whose value the genesis stores disables the lock; any
+        // other secret, the stored value itself and an empty one do not.
+        assert!(
+            auth.valid_disablement(secret),
+            "the operator's secret disables"
+        );
+        assert!(!auth.valid_disablement(b"another secret"));
+        assert!(
+            !auth.valid_disablement(&disablement_value(secret)),
+            "the stored value is not the secret"
+        );
+        assert!(!auth.valid_disablement(b""));
 
         // A genesis signed by a key it does NOT establish is untrusted.
         let other = SigningKey::from_bytes(&[2u8; 32]);

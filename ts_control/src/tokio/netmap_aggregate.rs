@@ -132,9 +132,9 @@ struct SelfNode {
 /// keeps its old value in Go and is dropped here. The aggregate follows the runtime on purpose, so
 /// that a replay installs what the runtime ran; porting the patchify step means changing both.
 ///
-/// The `DERPMap` rules are Go's, and here the runtime differs: its DERP fold only ever adds the
-/// regions a frame carries and never removes one. A replay of a frame from this aggregate can
-/// therefore name fewer regions than the running node had.
+/// The `DERPMap` rules are Go's, as are the live fold's: the runtime withdraws a region a map
+/// drops (its DERP task is parked until a map restores it), so a replay names the regions the
+/// running node had.
 ///
 /// A keep-alive frame changes nothing. Session fields (`MapSessionHandle`, `Seq`, `PingRequest`,
 /// `PopBrowserURL`, `ControlDialPlan`, `ControlTime`, `ClientVersion`, `Debug`) are not part of the
@@ -339,7 +339,8 @@ impl NetmapAggregate {
     ///
     /// A frame that does not decode ends the poll, as Go stops reading a poll at such a frame
     /// (`direct.go:1295-1297`): every later frame of the poll is refused with
-    /// [`NetmapAggregateError::PollEnded`], self-only updates and full netmaps included. Otherwise
+    /// [`NetmapAggregateError::PollEnded`], self-only updates and full netmaps included (a
+    /// keep-alive, which folds nothing, is still [`FoldOutcome::KeepAlive`]). Otherwise
     /// later frames would fold onto a netmap that missed the refused frame's changes. The netmap
     /// stays as it was. A later poll that resumes the session is refused whole with
     /// [`NetmapAggregateError::ResumedAfterRefusal`]: its frames build on a session state the
@@ -353,6 +354,14 @@ impl NetmapAggregate {
         now: DateTime<Utc>,
     ) -> Result<FoldOutcome, NetmapAggregateError> {
         if self.poll_ended {
+            // A keep-alive folds nothing, so it is not refused either: like every keep-alive it
+            // gets no cache acknowledgement and leaves the acknowledgement generation as it was
+            // (GeiserX #724).
+            if serde_json::from_slice::<MapResponse>(frame)
+                .is_ok_and(|r| r.keep_alive == Some(true))
+            {
+                return Ok(FoldOutcome::KeepAlive);
+            }
             return Err(NetmapAggregateError::PollEnded);
         }
         let outcome = self.fold_frame(frame, now);
@@ -367,7 +376,17 @@ impl NetmapAggregate {
                 self.poll_ended = true;
                 self.needs_fresh_session = true;
             }
-            Err(NetmapAggregateError::ResumedAfterRefusal) => self.poll_ended = true,
+            Err(NetmapAggregateError::ResumedAfterRefusal) => {
+                self.poll_ended = true;
+                // A keep-alive that confirms the refused resume folds nothing: like every
+                // keep-alive it gets no cache acknowledgement (GeiserX #724). The poll's later
+                // frames are refused.
+                if serde_json::from_slice::<MapResponse>(frame)
+                    .is_ok_and(|r| r.keep_alive == Some(true))
+                {
+                    return Ok(FoldOutcome::KeepAlive);
+                }
+            }
             _ => {}
         }
         outcome
@@ -380,6 +399,13 @@ impl NetmapAggregate {
     /// `false` for it.
     pub fn opened_a_session(&self) -> bool {
         self.opened_session
+    }
+
+    /// Whether a frame of the session held did not decode, so a poll that resumes the session
+    /// would be refused whole ([`NetmapAggregateError::ResumedAfterRefusal`]). Cleared by the
+    /// first frame of a poll that opens a new session.
+    pub fn needs_fresh_session(&self) -> bool {
+        self.needs_fresh_session
     }
 
     /// [`apply`](Self::apply), without ending the poll after an undecodable frame.
@@ -548,17 +574,21 @@ impl NetmapAggregate {
 
         if let Some(peers) = typed.peers.as_ref().filter(|p| !p.is_empty()) {
             // "Peers precludes all other delta operations so just return." Go returns here
-            // (`map.go:578`) and drops the frame's patches too. This runtime's peer tracker applies
-            // a frame's patches after its full peer set, and the aggregate keeps what the runtime
-            // installed, so the patches below still apply.
+            // (`map.go:578`) and drops the frame's patches too, and so does the client's fold,
+            // whose rows the runtime installs.
             self.peers = peers
                 .iter()
                 .zip(raw.peers.iter().flatten())
                 .map(|(node, raw)| (node.id, peer(node, raw)))
                 .collect();
+            return Ok(());
         } else {
-            for id in typed.peers_removed.iter().flatten() {
-                self.peers.remove(id);
+            // DS1's overlap rule, shared with the fold and the peer tracker.
+            for id in super::fold::resolve_peer_overlap(
+                typed.peers_removed.iter().flatten().copied(),
+                typed.peers_changed.iter().flatten().map(|node| node.id),
+            ) {
+                self.peers.remove(&id);
             }
             for (node, raw) in typed
                 .peers_changed
@@ -700,6 +730,56 @@ impl NetmapAggregate {
         Some(crate::Node::from_self(&wire))
     }
 
+    /// Peer `id` as this client decodes it, or `None` when the aggregate has no such peer (or its
+    /// row no longer decodes).
+    pub fn peer_node(&self, id: NodeId) -> Option<crate::Node> {
+        let peer = self.peers.get(&id)?;
+        let wire: ts_control_serde::Node<'_> = serde_json::from_str(peer.raw.get()).ok()?;
+        Some(crate::Node::from(&wire))
+    }
+
+    /// User profile `id` as this client decodes it, or `None` when the session has none (or it no
+    /// longer decodes).
+    pub fn user_profile(&self, id: UserId) -> Option<crate::UserProfile> {
+        let raw = self.user_profiles.get(&id)?;
+        let wire: ts_control_serde::UserProfile<'_> = serde_json::from_str(raw.get()).ok()?;
+        Some(crate::UserProfile::from(&wire))
+    }
+
+    /// Replace the stored profile `id` and DNS configuration with values this client cannot
+    /// decode, for a test of what a reader does with them.
+    #[cfg(test)]
+    pub(crate) fn corrupt_for_test(&mut self, profile: Option<UserId>, dns: bool) {
+        let garbage = || RawValue::from_string(r#""not an object""#.into()).unwrap();
+        if let Some(id) = profile {
+            self.user_profiles.insert(id, garbage());
+        }
+        if dns {
+            self.dns_config = Some(garbage());
+        }
+    }
+
+    /// The number of peers in the netmap.
+    pub fn peer_count(&self) -> usize {
+        self.peers.len()
+    }
+
+    /// Whether the netmap has peer `id`.
+    pub fn has_peer(&self, id: NodeId) -> bool {
+        self.peers.contains_key(&id)
+    }
+
+    /// Everything but the peers, folded as a fresh map session would fold the frame
+    /// [`to_frame`](Self::to_frame) emits: what the netmap cache's non-peer state reads as. `None`
+    /// without a self node.
+    pub fn non_peer_fold(&self) -> Option<super::fold::FoldedMap> {
+        let frame = self.to_frame_for_cache(0, Some(&BTreeSet::new())).ok()?;
+        let resp: ts_control_serde::MapResponse<'_> = serde_json::from_slice(&frame).ok()?;
+        let mut fold = super::fold::MapSessionFold::default();
+        fold.fold(&resp, &frame, DateTime::<Utc>::UNIX_EPOCH);
+        Some(fold.map().clone())
+    }
+
     /// The self node's `HomeDERP` member, `0` when it has none: what a cold start reads back as the
     /// home DERP region this node last used (Go `SelfNode.HomeDERP()`, `local.go:2172`). Only the
     /// field the cache writes is read; a legacy `DERP` string or the Hostinfo's preferred region,
@@ -754,12 +834,12 @@ impl NetmapAggregate {
         let mut members: Vec<(String, Cow<'_, RawValue>)> = Vec::new();
         let mut push = |name: &str, value| members.push((name.to_string(), value));
 
-        let kept: Vec<&Peer> = self
-            .peers
-            .iter()
-            .filter(|(id, _)| installed.is_none_or(|ids| ids.contains(id)))
-            .map(|(_, peer)| peer)
-            .collect();
+        // In id order either way; a given set is looked up rather than filtered, so a frame for
+        // a few peers (or none) does not walk the whole netmap.
+        let kept: Vec<&Peer> = match installed {
+            Some(ids) => ids.iter().filter_map(|id| self.peers.get(id)).collect(),
+            None => self.peers.values().collect(),
+        };
 
         push("Node", borrowed(node_raw));
         if let Some(derp_map) = &self.derp_map {
@@ -1070,7 +1150,8 @@ pub(super) mod tests {
         )
     }
 
-    /// An aggregate of `frames`, in order, each of which must fold.
+    /// An aggregate of `frames`, in order, each of which must fold. Every port of a Go test that
+    /// builds one also checks the client's typed fold against it ([`live_fold_matches_replay`]).
     fn aggregate(frames: &[&str]) -> NetmapAggregate {
         let mut aggregate = NetmapAggregate::new();
         for frame in frames {
@@ -1078,7 +1159,44 @@ pub(super) mod tests {
                 .apply(frame.as_bytes(), t0())
                 .unwrap_or_else(|e| panic!("frame must fold: {e}\n{frame}"));
         }
+        live_fold_matches_replay(frames, &aggregate, t0());
         aggregate
+    }
+
+    /// Design §5.2 F2a: the client's fold of `frames` (the live map) equals the fold of the one
+    /// frame the cache writes for them (the replay), so a cold start installs what the live session
+    /// had. User profiles are compared by the netmap's users (self, and each peer's user and
+    /// sharer): Go's netmap, and so the cache, keeps only those, while the session keeps every
+    /// profile control sent. [`upsert_replays_user_profiles_matches_go`] has a sharer that owns no
+    /// node.
+    fn live_fold_matches_replay(frames: &[&str], aggregate: &NetmapAggregate, now: DateTime<Utc>) {
+        let live = super::super::fold::tests::folded(frames, now);
+        let frame = String::from_utf8(frame_of(aggregate)).unwrap();
+        let replay = super::super::fold::tests::folded(&[&frame], now);
+        let users = |m: &super::super::FoldedMap| {
+            let mut users: BTreeSet<_> = m
+                .peers
+                .values()
+                .flat_map(|p| [p.user_id, p.extra.sharer])
+                .collect();
+            users.extend(m.self_node.iter().map(|n| n.user_id));
+            users.remove(&0);
+            m.user_profiles
+                .iter()
+                .filter(|(id, _)| users.contains(*id))
+                .map(|(id, p)| (*id, p.clone()))
+                .collect::<BTreeMap<_, _>>()
+        };
+        assert_eq!(users(&live), users(&replay), "profiles: {frames:?}");
+        let without_profiles = |m: super::super::FoldedMap| super::super::FoldedMap {
+            user_profiles: Default::default(),
+            ..m
+        };
+        assert_eq!(
+            without_profiles(live),
+            without_profiles(replay),
+            "live fold vs cache replay: {frames:?}"
+        );
     }
 
     fn frame_of(aggregate: &NetmapAggregate) -> Vec<u8> {
@@ -1425,10 +1543,8 @@ pub(super) mod tests {
     }
 
     /// `map.go` `updatePeersStateFromResponse`: "Peers precludes all other delta operations", so
-    /// a frame with a full peer list ignores its other peer deltas. Its patches still apply, after
-    /// the full list, because the runtime's peer tracker applies them, and a cold start must replay
-    /// the peer the runtime installed, not the one before the patch. Go drops them too
-    /// (`map.go:578`).
+    /// a frame with a full peer list ignores its other peer deltas, its patches included
+    /// (`map.go:578`), as the client's fold does.
     #[test]
     fn a_full_peer_list_ignores_the_frames_peer_deltas() {
         let frame = format!(
@@ -1437,8 +1553,7 @@ pub(super) mod tests {
                 "PeersChangedPatch": [{{"NodeID": 99001, "DERPRegion": 9}}]}}"#
         );
         let aggregate = aggregate(&[&test_map(), &frame]);
-        let patched = TEST_NODE_1.replacen('{', r#"{"HomeDERP": 9, "#, 1);
-        assert_eq!(peers(&aggregate), nodes(&[&patched]));
+        assert_eq!(peers(&aggregate), nodes(&[TEST_NODE_1]));
     }
 
     /// Within a delta, removals come first and upserts after them (`map.go:584-603`), so a peer
@@ -1978,10 +2093,14 @@ pub(super) mod tests {
             test_map(),
         ] {
             aggregate.begin_stream("sess-1");
-            assert!(
-                aggregate.apply(opening.as_bytes(), t0()).is_err(),
-                "{opening}"
-            );
+            let opened = aggregate.apply(opening.as_bytes(), t0());
+            if opening.contains("KeepAlive") {
+                // A keep-alive folds nothing, so it is not refused: it takes no cache
+                // acknowledgement (GeiserX #724), and the poll still ends.
+                assert_eq!(opened, Ok(FoldOutcome::KeepAlive));
+            } else {
+                assert!(opened.is_err(), "{opening}");
+            }
             // The rest of the poll carries no handle, and is refused too.
             for later in [
                 &br#"{"PeersRemoved": [99002]}"#[..],
@@ -2407,11 +2526,17 @@ pub(super) mod tests {
                 prev.join(", ")
             );
             aggregate.apply(opening.as_bytes(), t0()).unwrap();
+            let now = now.unwrap_or_else(t0);
             aggregate
-                .apply(response.as_bytes(), now.unwrap_or_else(t0))
+                .apply(response.as_bytes(), now)
                 .unwrap_or_else(|e| panic!("{name}: {e}"));
             let want: Vec<&str> = want.iter().map(String::as_str).collect();
             assert_eq!(peers(&aggregate), nodes(&want), "{name}");
+            // The client's typed fold, case for case (Go's test drives `mapSession` itself).
+            let live = super::super::fold::tests::folded(&[&opening, &response], now);
+            let live: Vec<_> = live.peers.values().map(|p| (**p).clone()).collect();
+            assert_eq!(live, nodes(&want), "{name}: the fold");
+            live_fold_matches_replay(&[&opening, &response], &aggregate, now);
         }
     }
 
@@ -2553,6 +2678,140 @@ pub(super) mod tests {
         );
     }
 
+    /// Go `TestNetmapForResponse`'s typed assertions on the fold itself (review 88 M12): the
+    /// collect-services sequence, the DNS and domain stickiness, and the named filters in Go's
+    /// concatenation (name) order, each chunk the compiled form of the rules control sent.
+    #[test]
+    fn netmap_for_response_matches_go_on_the_typed_fold() {
+        use alloc::sync::Arc;
+
+        use super::super::fold::tests::folded;
+        let view = |frames: &[&str]| crate::NetmapView::new(Arc::new(folded(frames, t0())));
+
+        let collect = [
+            (vec![r#"{"Node": {"ID": 1}}"#], false),
+            (
+                vec![r#"{"Node": {"ID": 1}, "CollectServices": false}"#],
+                false,
+            ),
+            (
+                vec![r#"{"Node": {"ID": 1}, "CollectServices": true}"#],
+                true,
+            ),
+            (
+                vec![
+                    r#"{"Node": {"ID": 1}, "CollectServices": true}"#,
+                    r#"{"Node": {"ID": 1}}"#,
+                ],
+                true,
+            ),
+        ];
+        for (frames, want) in collect {
+            assert_eq!(
+                view(&frames).collect_services(),
+                want,
+                "collect_services {frames:?}"
+            );
+        }
+        // Go's `implicit_dnsconfig`: the opening map's whole DNS configuration, then the same one
+        // after a response with none (review 88 M12: the opening output, not only the second).
+        let opening = r#"{"Node": {"ID": 1}, "DNSConfig": {"Domains": ["foo", "bar"]}}"#;
+        let want = crate::DnsConfig {
+            search_domains: vec!["foo".to_string(), "bar".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(
+            view(&[opening]).dns(),
+            Some(&want),
+            "implicit_dnsconfig, nm1"
+        );
+        let dns = view(&[opening, r#"{"Node": {"ID": 1}, "DNSConfig": null}"#]);
+        assert_eq!(dns.dns(), Some(&want), "implicit_dnsconfig, nm2");
+        let domain = view(&[
+            r#"{"Node": {"ID": 1}, "Domain": "foo.com"}"#,
+            r#"{"Domain": null}"#,
+        ]);
+        assert_eq!(domain.domain(), "foo.com", "implicit_domain");
+        // Go's `implicit_node`: the whole self node, with its computed names, after the opening
+        // map and again after a response without one (review 88 M12).
+        let want = {
+            let wire: ts_control_serde::Node = serde_json::from_str(r#"{"Name": "foo"}"#).unwrap();
+            crate::Node::from_self(&wire)
+        };
+        assert_eq!(
+            (want.id, want.hostname.as_str(), want.extra.name.as_str()),
+            (0, "foo", "foo")
+        );
+        assert_eq!(want.extra.hostinfo, None);
+        let names = crate::DisplayNames {
+            name: "foo".into(),
+            host_if_different: String::new(),
+            name_with_host: "foo".into(),
+        };
+        for frames in [
+            &[r#"{"Node": {"Name": "foo"}}"#][..],
+            &[r#"{"Node": {"Name": "foo"}}"#, "{}"],
+        ] {
+            let node = view(frames);
+            let self_node = node.self_node().expect("implicit_node: a self node");
+            assert_eq!(self_node, &want, "implicit_node {frames:?}");
+            assert_eq!(
+                node.display_names(self_node),
+                names,
+                "implicit_node {frames:?}"
+            );
+        }
+
+        let pf = |src: &str| {
+            format!(
+                r#"[{{"SrcIPs": ["{src}"], "DstPorts": [{{"IP": "192.0.2.4", "Ports": {{"First": 22, "Last": 22}}}}]}}]"#
+            )
+        };
+        let (pf_a, pf_b) = (pf("192.0.2.1"), pf("192.0.2.2"));
+        let compiled = |json: &str| {
+            let rules: ts_packetfilter_serde::Ruleset<'_> = serde_json::from_str(json).unwrap();
+            Arc::new(
+                ts_packetfilter_state::rules_to_pf(&rules).collect::<ts_packetfilter::Ruleset>(),
+            )
+        };
+        let chunks = |frames: &[&str]| {
+            view(frames)
+                .packet_filter()
+                .named
+                .iter()
+                .map(|(name, chunk)| (name.clone(), chunk.rules.clone()))
+                .collect::<Vec<_>>()
+        };
+        let first = format!(
+            r#"{{"Node": {{"ID": 1}}, "PacketFilter": {pf_a}, "PacketFilters": {{"pf-b": {pf_b}}}}}"#
+        );
+        let noop = r#"{"Node": {"ID": 1}, "PacketFilter": null, "PacketFilters": null}"#;
+        let clear =
+            format!(r#"{{"Node": {{"ID": 1}}, "PacketFilters": {{"*": null, "pf-b": {pf_b}}}}}"#);
+        let add_a = format!(r#"{{"Node": {{"ID": 1}}, "PacketFilters": {{"pf-a": {pf_a}}}}}"#);
+        let n = |s: &str| s.to_string();
+        assert_eq!(
+            chunks(&[&first]),
+            [(n("base"), compiled(&pf_a)), (n("pf-b"), compiled(&pf_b))],
+            "A then B"
+        );
+        assert_eq!(
+            chunks(&[&first, noop]),
+            chunks(&[&first]),
+            "no-op change keeps both"
+        );
+        assert_eq!(
+            chunks(&[&first, noop, &clear]),
+            [(n("pf-b"), compiled(&pf_b))],
+            "new style with clear: B alone"
+        );
+        assert_eq!(
+            chunks(&[&first, noop, &clear, &add_a]),
+            [(n("pf-a"), compiled(&pf_a)), (n("pf-b"), compiled(&pf_b))],
+            "A added back by name, ordered before B"
+        );
+    }
+
     /// The emitted named filters, in emitted order, with their rules.
     fn named_filters(frame: &[u8]) -> Vec<(String, serde_json::Value)> {
         let object: RawObject = serde_json::from_slice(frame).unwrap();
@@ -2678,11 +2937,15 @@ pub(super) mod tests {
         ];
         for (name, steps) in cases {
             let mut aggregate = NetmapAggregate::new();
+            let mut frames = Vec::new();
             for (i, (got, want)) in steps.into_iter().enumerate() {
                 let frame = serde_json::json!({"Node": {"ID": 1}, "DERPMap": got});
                 aggregate
                     .apply(&serde_json::to_vec(&frame).unwrap(), t0())
                     .unwrap_or_else(|e| panic!("{name} step {i}: {e}"));
+                frames.push(frame.to_string());
+                let frames: Vec<&str> = frames.iter().map(String::as_str).collect();
+                live_fold_matches_replay(&frames, &aggregate, t0());
                 let emitted = frame_of(&aggregate);
                 assert_eq!(value(&emitted, "DERPMap"), want, "{name} step {i}");
                 // The emitted map is what a replay installs.
@@ -2744,12 +3007,42 @@ pub(super) mod tests {
                 serde_json::json!({"message-c": title("Message C")}),
             ),
         ];
+        // Go's typed `DisplayMessage` for each golden, so the fold is held to the Go value directly
+        // and not only to the cache's projection of it (review 88 M12).
+        let typed = |want: &serde_json::Value| -> BTreeMap<String, super::super::DisplayMessage> {
+            let s = |v: &serde_json::Value, k: &str| v[k].as_str().unwrap_or_default().to_string();
+            want.as_object()
+                .into_iter()
+                .flatten()
+                .map(|(id, m)| {
+                    (
+                        id.clone(),
+                        super::super::DisplayMessage {
+                            title: s(m, "Title"),
+                            text: s(m, "Text"),
+                            severity: s(m, "Severity"),
+                            impacts_connectivity: m["ImpactsConnectivity"]
+                                .as_bool()
+                                .unwrap_or(false),
+                            primary_action: m
+                                .get("PrimaryAction")
+                                .map(|a| (s(a, "URL"), s(a, "Label"))),
+                        },
+                    )
+                })
+                .collect()
+        };
         for (name, initial, response, want) in cases {
             let mut frames = vec![SELF];
             frames.extend(initial);
             frames.push(&response);
             let emitted = frame_of(&aggregate(&frames));
             assert_eq!(value(&emitted, "DisplayMessages"), want, "{name}");
+            assert_eq!(
+                super::super::fold::tests::folded(&frames, t0()).display_messages_with_health(),
+                typed(&want),
+                "{name}: the typed fold"
+            );
         }
     }
 

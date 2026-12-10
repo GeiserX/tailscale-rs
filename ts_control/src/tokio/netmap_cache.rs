@@ -47,10 +47,12 @@
 //! a state directory reachable through a world-writable parent is the embedder's to fix.
 //!
 //! **Peers cached while Tailnet Lock was on are replayed only if the caller vouches for them** —
-//! see [`NetmapCache::load_state_update_vouched`]. The cache also carries a second, opaque entry
-//! next to the netmap ([`TKA_CHAIN_CACHE_FILE`]) that the runtime uses to persist the Tailnet-Lock
-//! authority the cached peers were admitted under, so a cold start can run that vouching before
-//! control has answered. This module never decodes that entry — it stores and vets bytes.
+//! see [`NetmapCache::load_state_update_vouched`]. The directory also holds a second, opaque entry
+//! ([`TKA_CHAIN_CACHE_FILE`]): the runtime's per-profile Tailnet-Lock chain (Go's
+//! `tka-profiles/<id>`), stored here for its directory vetting and private-file write. It is a
+//! store of its own: written whenever the runtime verifies a newer chain, whatever the netmap
+//! grant says, and never removed by a netmap discard. This module never decodes that entry — it
+//! stores and vets bytes.
 
 use std::{
     borrow::Cow,
@@ -90,16 +92,18 @@ pub const NETMAP_CACHE_FILE: &str = "netmap.json";
 /// crash mid-write cannot leave a half-written netmap behind for the next cold start to read.
 const NETMAP_CACHE_TMP_FILE: &str = "netmap.json.tmp";
 
-/// File name, under [`NetmapCache`]'s directory, of the Tailnet-Lock chain the cached netmap's
-/// peers were admitted under.
+/// File name, under [`NetmapCache`]'s directory, of the profile's Tailnet-Lock chain.
 ///
-/// Written and read by the runtime (`ts_runtime`), which owns every TKA type; this crate deliberately
-/// knows nothing of `ts_tka` and treats the entry as **opaque bytes**. It lives here so it shares the
-/// netmap cache's directory vetting, its private-file write, and its lifetime: the two entries are
-/// only ever useful together, and [`NetmapCache::discard`] drops both.
+/// Written only by the runtime (`ts_runtime`), which owns every TKA type, under the exclusive lease
+/// it holds on the directory; this crate deliberately knows nothing of `ts_tka`, treats the entry
+/// as **opaque bytes** and only reads it, with the netmap cache's directory vetting. It does not
+/// share the cache's lifetime: as Go keeps a profile's authority apart from its netmap cache
+/// (`tka-profiles/<id>`, `tailnet-lock.go:532`), the chain is written whatever the netmap grant
+/// says, and [`NetmapCache::discard`] leaves it.
 pub const TKA_CHAIN_CACHE_FILE: &str = "tka-chain";
 
-/// Temporary file for [`TKA_CHAIN_CACHE_FILE`], renamed into place like the netmap's.
+/// Temporary file for the test fixture that stores a chain, renamed into place like the netmap's.
+#[cfg(test)]
 const TKA_CHAIN_CACHE_TMP_FILE: &str = "tka-chain.tmp";
 
 /// Whether control's node attributes ask this node to persist network maps.
@@ -144,14 +148,17 @@ impl NetmapCache {
     }
 
     /// Persist `frame`, a self-contained `MapResponse` such as
-    /// `NetmapAggregate::to_frame` emits, as the cached netmap.
-    /// Errors are logged and swallowed. The netmap cache writer calls this once the runtime has
+    /// `NetmapAggregate::to_frame` emits, as the cached netmap, saying whether it was written.
+    /// Errors are logged. The netmap cache writer calls this once the runtime has
     /// installed the netmap and the self node grants the cache; see
     /// [`NetmapCacheWriter`](super::NetmapCacheWriter).
-    pub(crate) async fn store_netmap(&self, frame: &[u8]) {
-        if let Err(e) = self.store(frame).await {
-            tracing::warn!(error = %e, path = %self.path().display(), "writing netmap cache");
-        }
+    pub(crate) async fn store_netmap(&self, frame: &[u8]) -> bool {
+        self.store(frame)
+            .await
+            .inspect_err(|e| {
+                tracing::warn!(error = %e, path = %self.path().display(), "writing netmap cache");
+            })
+            .is_ok()
     }
 
     /// Persist `frame` (the raw decompressed `MapResponse` JSON) as the cached netmap.
@@ -185,14 +192,10 @@ impl NetmapCache {
         tokio::fs::rename(&tmp, self.dir.join(name)).await
     }
 
-    /// Persist the Tailnet-Lock chain the cached netmap's peers were admitted under.
-    ///
-    /// `chain` is opaque here: the runtime encodes it (and is the only thing that decodes it), so
-    /// this crate keeps its rule of never depending on `ts_tka`. Written exactly like the netmap —
-    /// same private directory, same `0600` file — because it decides which cached peers a cold start
-    /// dials, and a chain another local user could choose would decide it for us. Errors are logged
-    /// and swallowed: without a chain the replay simply withholds the peers.
-    pub async fn store_tka_chain(&self, chain: &[u8]) {
+    /// Store `chain` as the stored Tailnet-Lock chain, as an earlier run left it: a test fixture.
+    /// The runtime commits its chain itself, under its lease; nothing outside it may write one.
+    #[cfg(test)]
+    pub(crate) async fn store_tka_chain(&self, chain: &[u8]) {
         if let Err(e) = self
             .store_entry(TKA_CHAIN_CACHE_FILE, TKA_CHAIN_CACHE_TMP_FILE, chain)
             .await
@@ -201,16 +204,28 @@ impl NetmapCache {
         }
     }
 
-    /// The persisted Tailnet-Lock chain, or `None` when there is none (or it could not be vouched
-    /// for). Vetted exactly like the netmap; a refusal is a cold start with no chain, which withholds
-    /// the cached peers.
+    /// The persisted Tailnet-Lock chain: `Ok(None)` when there is none, and an error when one may be
+    /// there but cannot be read or fails the vetting below (another owner, group or other mode
+    /// bits, not a regular file). The runtime keeps the two apart: no chain is no lock, while a
+    /// chain it cannot read is a lock it cannot verify.
+    pub async fn read_tka_chain(&self) -> std::io::Result<Option<Vec<u8>>> {
+        match self.read_cached(&self.tka_chain_path()).await {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// [`read_tka_chain`](Self::read_tka_chain), with a refusal logged and read as no chain.
     pub async fn load_tka_chain(&self) -> Option<Vec<u8>> {
         self.load_entry(TKA_CHAIN_CACHE_FILE).await
     }
 
-    /// Remove the persisted Tailnet-Lock chain, if any (the lock was disabled, or the chain no longer
-    /// describes the cached netmap). Leaves the cached netmap alone — its peers are then withheld.
-    pub async fn discard_tka_chain(&self) {
+    /// Remove the stored Tailnet-Lock chain, if any: a test fixture. Nothing removes a chain
+    /// outside tests: a netmap discard never does, and only a verified disablement could, a check
+    /// that is not ported.
+    #[cfg(test)]
+    pub(crate) async fn discard_tka_chain(&self) {
         remove_entry(&self.tka_chain_path()).await;
     }
 
@@ -252,31 +267,29 @@ impl NetmapCache {
         read_private(path).await
     }
 
-    /// Remove the cached netmap **and** the Tailnet-Lock chain that vouches for its peers, if any.
-    /// Errors are logged, never propagated: the cache is being thrown away, so failing to throw it
-    /// away is not something a caller can act on.
+    /// Remove the cached netmap, if any. Errors are logged, never propagated: the cache is being
+    /// thrown away, so failing to throw it away is not something a caller can act on.
     ///
-    /// Both entries go together. The chain exists only to say which of the cached peers may be
-    /// replayed, so keeping it after the netmap it describes is gone would leave a tailnet's key
-    /// authority on disk for nothing.
+    /// The Tailnet-Lock chain stays. It is the profile's authority, not part of the netmap (Go keeps
+    /// it in `tka-profiles/<id>`, apart from the netmap cache), and only a disablement the runtime
+    /// verified removes it: a node that clears its netmap still enforces the lock on its next start.
     pub async fn discard(&self) {
-        self.remove_both().await;
+        self.remove_netmap().await;
     }
 
-    /// [`discard`](Self::discard), saying whether both entries are now gone: removed, or absent
-    /// already. `false` when a removal failed, so the
-    /// [`NetmapCacheWriter`](super::NetmapCacheWriter) tries again rather than taking the cache for
-    /// gone.
-    pub(crate) async fn remove_both(&self) -> bool {
-        let netmap = remove_entry(&self.path()).await;
-        let chain = remove_entry(&self.tka_chain_path()).await;
-        netmap && chain
+    /// Remove the cached netmap only, saying whether it is now gone: removed, or absent already.
+    /// `false` when the removal failed, so the [`NetmapCacheWriter`](super::NetmapCacheWriter) tries
+    /// again rather than taking the cache for gone. The Tailnet-Lock chain stays (see
+    /// [`discard`](Self::discard)).
+    pub(crate) async fn remove_netmap(&self) -> bool {
+        remove_entry(&self.path()).await
     }
 
     /// The cached netmap, decoded into a [`StateUpdate`] ready to publish on a cold start.
     ///
-    /// Decoded by the same (crate-private) frame decoder the live map poll runs every wire frame
-    /// through, so a replayed netmap and a freshly-received one are built identically. Three fields
+    /// Decoded by the crate-private frame decoder, kept for this replay until the typed cache
+    /// store; the live map poll folds every substantive frame instead (`MapSessionFold`), and the
+    /// writer discards the cache when the two disagree after a frame. Three fields
     /// of the live frame are deliberately dropped, because they describe the *session* the frame
     /// arrived on rather than the netmap it carried, and that session is long gone:
     ///
@@ -662,9 +675,12 @@ async fn read_private(path: &Path) -> std::io::Result<Vec<u8>> {
 
     let mut opts = tokio::fs::OpenOptions::new();
     opts.read(true);
+    // No link, and no wait: a FIFO planted at the path would otherwise block the open until a
+    // writer came, holding up the start-up that reads it. A regular file reads as usual with
+    // `O_NONBLOCK`, and anything else is refused below on the opened handle.
     #[cfg(unix)]
     {
-        opts.custom_flags(libc::O_NOFOLLOW);
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
 
     let mut file = opts.open(path).await?;
@@ -728,20 +744,7 @@ fn refused(path: &Path, why: &str) -> std::io::Error {
 
 #[cfg(test)]
 mod tests {
-    use futures_util::StreamExt as _;
-
-    use super::{super::map_stream::map_stream, *};
-
-    /// Frame a JSON body the way control does on a real map poll: zstd-compressed, prefixed with a
-    /// little-endian `u32` length. Feeding the cache through [`map_stream`] and the
-    /// [`NetmapCacheWriter`](super::super::NetmapCacheWriter) is deliberate — the tests then
-    /// exercise the same path a live netmap takes, frame bytes and all.
-    fn frame(body: &str) -> Vec<u8> {
-        let compressed = zrip::compress(body.as_bytes(), 1).expect("compress test frame");
-        let mut buf = (compressed.len() as u32).to_le_bytes().to_vec();
-        buf.extend_from_slice(&compressed);
-        buf
-    }
+    use super::*;
 
     /// A unique, empty scratch directory. No `tempfile` dev-dependency is added for this (the crate
     /// has none, and `cargo deny`/`machete` see every one we add); a pid- and label-keyed directory
@@ -845,17 +848,18 @@ mod tests {
         )
     }
 
-    /// Run framed netmaps through the production map-poll stream into `writer`, one map poll, and
-    /// acknowledge each update as the runtime does once it has installed it.
+    /// Fold netmaps into `writer` as the client's run loop does, one map poll, and acknowledge each
+    /// update as the runtime does once it has installed it.
     async fn poll_installed(
         bodies: &[&str],
         writer: &super::super::NetmapCacheWriter,
     ) -> Vec<StateUpdate> {
-        let buf: Vec<u8> = bodies.iter().flat_map(|body| frame(body)).collect();
-        let mut stream = core::pin::pin!(map_stream(&buf[..], Some(writer.clone())));
         let mut updates = Vec::new();
-        while let Some(update) = stream.next().await {
-            if let Some(ack) = update.netmap_cache.as_ref() {
+        for body in bodies {
+            let Some(update) = state_update_from_frame(body.as_bytes()) else {
+                continue;
+            };
+            if let Some(ack) = writer.fold(body.as_bytes(), chrono::DateTime::UNIX_EPOCH) {
                 ack.installed().await;
             }
             updates.push(update);
@@ -864,8 +868,7 @@ mod tests {
         updates
     }
 
-    /// Run one framed netmap through the production map-poll stream, as a fresh process's first map
-    /// poll, and install it.
+    /// Fold one netmap into a fresh writer, as a fresh process's first map poll, and install it.
     async fn poll_one(body: &str, cache: &NetmapCache) {
         let writer = super::super::NetmapCacheWriter::new(cache.clone());
         poll_installed(&[body], &writer).await;
@@ -1076,8 +1079,21 @@ mod tests {
         let dir = scratch_dir("peerless-session");
         let cache = NetmapCache::new(&dir);
 
-        poll_one(&full_netmap(r#"{"cache-network-maps": null}"#), &cache).await;
-        poll_one(&peerless_netmap(r#"{"cache-network-maps": null}"#), &cache).await;
+        // One writer across the reconnect, as the client keeps it (GeiserX #727): the second poll
+        // offers to resume `sess-1`, control opens `sess-2` instead, with no peers.
+        let writer = super::super::NetmapCacheWriter::new(cache.clone());
+        poll_installed(&[&full_netmap(r#"{"cache-network-maps": null}"#)], &writer).await;
+        assert!(
+            matches!(
+                NetmapCache::new(&dir).load_state_update().await.and_then(|u| u.peer_update),
+                Some(crate::PeerUpdate::Full(peers)) if !peers.is_empty()
+            ),
+            "the first session's peers are cached"
+        );
+        writer.begin_stream("sess-1");
+        let reopened =
+            peerless_netmap(r#"{"cache-network-maps": null}"#).replacen("sess-1", "sess-2", 1);
+        poll_installed(&[&reopened], &writer).await;
 
         let replayed = NetmapCache::new(&dir)
             .load_state_update()
@@ -1642,9 +1658,10 @@ mod tests {
     }
 
     /// The Tailnet-Lock chain the runtime persists beside the netmap round-trips through the same
-    /// vetted directory, and [`NetmapCache::discard`] drops it with the netmap it vouches for.
+    /// vetted directory, and [`NetmapCache::discard`] leaves it: the chain is the profile's
+    /// authority, which only a verified disablement removes (design §2d.5, netmap-only discard).
     #[tokio::test]
-    async fn the_tka_chain_round_trips_and_is_discarded_with_the_netmap() {
+    async fn the_tka_chain_round_trips_and_survives_a_netmap_discard() {
         let dir = scratch_dir("tka-chain");
         let cache = NetmapCache::new(&dir);
 
@@ -1657,10 +1674,17 @@ mod tests {
             "a cold start must read back the chain the last session persisted"
         );
 
-        // Discarding the netmap discards the chain that only exists to vouch for its peers.
         cache.discard().await;
-        assert!(NetmapCache::new(&dir).load_tka_chain().await.is_none());
         assert!(NetmapCache::new(&dir).load_state_update().await.is_none());
+        assert_eq!(
+            NetmapCache::new(&dir)
+                .read_tka_chain()
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(&b"an opaque chain blob"[..]),
+            "a netmap discard leaves the profile's chain"
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }

@@ -208,6 +208,54 @@ pub struct HostInfo<'a> {
     /// * Linux and Windows nodes use the TPM
     /// * Android apps use `EncryptedSharedPreferences`
     pub state_encrypted: Option<bool>,
+
+    /// The `Hostinfo` object exactly as control sent it, set only when it was decoded as part of a
+    /// [`Node`](crate::Node): every member, Go fields this struct does not name included. `None`
+    /// for a node that had none (absent or `null`, which Go reads as an invalid `HostinfoView`),
+    /// so a node with no Hostinfo and one with `{}` stay apart. Not serialized with the
+    /// `HostInfo`; a [`Node`](crate::Node) encodes its `Hostinfo` member from it.
+    #[serde(skip)]
+    pub raw: RawHostInfo<'a>,
+}
+
+/// The type of [`HostInfo::raw`].
+pub type RawHostInfo<'a> = Option<&'a serde_json::value::RawValue>;
+
+/// Decode a node's `Hostinfo` member, keeping it as sent in [`HostInfo::raw`] beside the typed
+/// fields. `null` decodes as no Hostinfo, as Go's pointer does.
+pub(crate) fn deserialize_in_node<'de: 'a, 'a, D>(deserializer: D) -> Result<HostInfo<'a>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let Some(raw) = Option::<&'de serde_json::value::RawValue>::deserialize(deserializer)? else {
+        return Ok(HostInfo::default());
+    };
+    let mut host_info: HostInfo<'a> =
+        serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)?;
+    host_info.raw = Some(raw);
+    Ok(host_info)
+}
+
+/// Encode a node's `Hostinfo` member as [`deserialize_in_node`] decodes it: the member as sent
+/// when it was decoded, so a round trip keeps every member; otherwise the typed fields, or `null`
+/// (Go's encoding of an invalid `HostinfoView`) when they are all unset, so a node that had no
+/// Hostinfo still has none.
+pub(crate) fn serialize_in_node<S>(
+    host_info: &HostInfo<'_>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    use serde::Serialize as _;
+    if let Some(raw) = host_info.raw {
+        return raw.serialize(serializer);
+    }
+    let typed = serde_json::to_value(host_info).map_err(serde::ser::Error::custom)?;
+    if typed.as_object().is_some_and(serde_json::Map::is_empty) {
+        return serializer.serialize_none();
+    }
+    host_info.serialize(serializer)
 }
 
 #[cfg(test)]
@@ -534,6 +582,7 @@ mod tests {
             }),
             tpm: Some(TpmInfo::default()),
             state_encrypted: Some(true),
+            raw: None,
         };
         let encoded = serde_json::to_string(&every_field).unwrap();
         assert_eq!(

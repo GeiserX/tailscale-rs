@@ -32,15 +32,18 @@
 //!   **already** in the db (`peer_tracker::tka_reevaluate_peer_db`), because this sync is
 //!   asynchronous: the netmap that announced the lock was applied before the `Authority` existed,
 //!   whereas Go filters that same netmap in the pass that synced it. With no lock synced, every peer
-//!   is admitted (Go's `b.tka == nil` early return); a control-signalled *disable* clears
-//!   enforcement back to admit-all.
+//!   is admitted (Go's `b.tka == nil` early return). Control reporting the lock off does not by
+//!   itself clear a verified chain: as in Go, [`check_disablement`] fetches control's disablement
+//!   secret, and only a secret the chain verifies (Go `ValidDisablement`) removes the chain and
+//!   clears enforcement. A bare lock-off report, a failed fetch or a refused secret leaves
+//!   enforcement as it was (`tka_chain`).
 //!
 //! The chain always passes through the **un-bypassable trust boundary** `VerifiedAumChain::verify`
 //! before it can reach enforcement, so a malicious control plane cannot forge a trusted key to admit
-//! an unauthorized peer — it can only toggle the lock's enable/disable state. The authoritative
-//! description of the enforcement posture, threat model, and the remaining deferred gaps
-//! (disablement-secret verification, rotation-obsolete/clone-replay dropping) lives in `SECURITY.md`;
-//! keep this doc consistent with it.
+//! an unauthorized peer, nor turn a verified lock off without a disablement secret the chain
+//! verifies. The authoritative description of the enforcement posture, threat model, and the
+//! remaining deferred gaps (rotation-obsolete/clone-replay dropping) lives in `SECURITY.md`; keep
+//! this doc consistent with it.
 //!
 //! **Do not "simplify" by removing enforcement to match an outdated "observe-only" reading** — that
 //! would silently downgrade a working, fail-closed security control to verify-only.
@@ -56,6 +59,7 @@ use ts_tka::{Aum, AumHash, Authority, MemAumStore, SyncOffer, VerifiedAumChain};
 /// The synced TKA state a successful [`sync_tka`] produces: the verified [`Authority`] (for the
 /// verify-and-log consumer) plus the [`MemAumStore`] of AUMs gathered so far (so the next sync can
 /// compute offers/missing-sets without re-bootstrapping).
+#[derive(Clone)]
 pub(crate) struct SyncedTka {
     pub authority: Arc<Authority>,
     pub store: MemAumStore,
@@ -146,21 +150,48 @@ pub(crate) fn encode_chain(store: &MemAumStore, oldest: AumHash) -> Option<Vec<u
     Some(out.into_bytes())
 }
 
-/// Rebuild an [`Authority`] from a blob [`encode_chain`] wrote, **through the trust boundary**.
+/// The [`Authority`] of a blob [`encode_chain`] wrote ([`synced_from_encoded_chain`]'s).
+#[cfg(test)]
+pub(crate) fn authority_from_encoded_chain(blob: &[u8]) -> Result<Authority, ts_tka::TkaError> {
+    synced_from_encoded_chain(blob).map(|synced| (*synced.authority).clone())
+}
+
+/// The synced state a blob [`encode_chain`] wrote stands for, rebuilt **through the trust
+/// boundary**, so start-up enforces it and a sync can continue from it.
 ///
-/// The chain is re-verified from genesis on every load ([`VerifiedAumChain::verify`] →
-/// [`Authority::from_verified_chain`]) rather than trusting the file's contents, so a blob whose AUMs
-/// do not form a signed chain yields no authority at all. What the file's integrity is still load
-/// bearing for is *which* signed chain this is: an attacker who can write it can offer a chain of
-/// their own making, whose genesis introduces their own keys. That is the same trust the cached
-/// netmap itself carries, and it is why both entries are written into, and read back out of, a
-/// directory this user owns with no group/other bits (`ts_control`'s `NetmapCache` vets both ends).
-/// Go's on-disk chonk rests on exactly the same assumption.
+/// The serialized chain is verified from genesis as it stands ([`VerifiedAumChain::verify`] →
+/// [`Authority::from_verified_chain`]) before a store is built from it, rather than trusting the
+/// file's contents: a blob whose AUMs do not form one signed linear chain, extra or out-of-order
+/// AUMs included, yields nothing. What the file's integrity is still load bearing for is *which*
+/// signed chain this is: an attacker who can write it can offer a chain of their own making, whose
+/// genesis introduces their own keys. That is the same trust the cached netmap itself carries, and
+/// it is why the chain is written into, and read back out of, a directory this user owns with no
+/// group/other bits (`ts_control`'s `NetmapCache` vets both ends). Go's on-disk chonk rests on
+/// exactly the same assumption.
 ///
 /// # Errors
 /// [`ts_tka::TkaError::Decode`] for a blob that is not this format, and every error
 /// [`VerifiedAumChain::verify`] raises for a chain that does not verify.
-pub(crate) fn authority_from_encoded_chain(blob: &[u8]) -> Result<Authority, ts_tka::TkaError> {
+pub(crate) fn synced_from_encoded_chain(blob: &[u8]) -> Result<SyncedTka, ts_tka::TkaError> {
+    let chain = decode_chain(blob)?;
+    let authority = Authority::from_verified_chain(VerifiedAumChain::verify(&chain)?);
+    let oldest = chain
+        .first()
+        .ok_or(ts_tka::TkaError::Decode("empty chain blob"))?
+        .hash();
+    let mut store = MemAumStore::new();
+    for aum in chain {
+        store.insert(aum);
+    }
+    Ok(SyncedTka {
+        authority: Arc::new(authority),
+        store,
+        oldest,
+    })
+}
+
+/// The AUMs of a blob [`encode_chain`] wrote, genesis first, not yet verified.
+fn decode_chain(blob: &[u8]) -> Result<Vec<Aum>, ts_tka::TkaError> {
     use base64::Engine as _;
 
     let text =
@@ -179,9 +210,7 @@ pub(crate) fn authority_from_encoded_chain(blob: &[u8]) -> Result<Authority, ts_
     }
 
     // `verify` rejects an empty chain (`BadChain`), which is the right answer for an empty blob.
-    Ok(Authority::from_verified_chain(VerifiedAumChain::verify(
-        &chain,
-    )?))
+    Ok(chain)
 }
 
 /// Errors internal to the sync driver. All map to "no Authority obtained" at the caller — the netmap
@@ -195,6 +224,14 @@ pub(crate) enum TkaSyncDriverError {
     /// An AUM from control failed to decode or verify. Fail-closed: we do NOT advance the Authority.
     #[error("TKA chain verification failed: {0}")]
     Chain(#[from] ts_tka::TkaError),
+    /// The verified chain could not be stored, so it is not adopted (Go advances its authority
+    /// through its storage, `tailnet-lock.go:487-533`).
+    #[error("TKA chain not stored: {0}")]
+    Store(#[from] crate::tka_chain::ChainStoreError),
+    /// Control reported the lock off, but its disablement secret is not one the held chain
+    /// verifies, so the lock stays on (Go "Disablement failed, leaving TKA enabled").
+    #[error("control's disablement secret does not verify against the tailnet-lock chain")]
+    DisablementRefused,
 }
 
 /// Decode a base64-of-CBOR AUM batch (the wire form of `MissingAUMs`) into domain [`Aum`]s.
@@ -304,6 +341,37 @@ pub(crate) async fn sync_tka(
     }))
 }
 
+/// Go `tkaSyncIfNeeded`'s disable branch (`tailnet-lock.go:384-414`): with control reporting the
+/// lock off while `current` is held, fetch the bootstrap and check its disablement secret against
+/// the chain (Go `tkaApplyDisablementLocked`, `Authority.ValidDisablement`). `Ok` only for a secret
+/// the chain verifies; the caller then removes the chain.
+pub(crate) async fn check_disablement(
+    config: &ts_control::Config,
+    keys: &ts_keys::NodeState,
+    current: &SyncedTka,
+) -> Result<(), TkaSyncDriverError> {
+    let resp = tka_bootstrap(
+        &config.server_url,
+        keys,
+        current.authority.head().to_base32(),
+        config.allow_http_key_fetch,
+    )
+    .await?;
+    verify_disablement(current, &resp.disablement_secret)
+}
+
+/// Go `tkaApplyDisablementLocked`'s check (`tailnet-lock.go:517-525`): `Ok` only for a `secret`
+/// whose disablement value the held chain recorded (`ValidDisablement`). Like Go, an empty secret is
+/// checked as any other (`tka/state.go:133-141` has no length check), so it is refused unless the
+/// lock was created with the value of an empty secret.
+fn verify_disablement(current: &SyncedTka, secret: &[u8]) -> Result<(), TkaSyncDriverError> {
+    if current.authority.valid_disablement(secret) {
+        Ok(())
+    } else {
+        Err(TkaSyncDriverError::DisablementRefused)
+    }
+}
+
 /// Parse a wire offer (base32 head + ancestors) into a domain [`SyncOffer`]. A malformed base32 hash
 /// is a decode error (fail-closed).
 fn parse_offer(head: &str, ancestors: &[String]) -> Result<SyncOffer, ts_tka::TkaError> {
@@ -359,6 +427,41 @@ mod tests {
         assert_eq!(decoded[0].hash(), aum.hash());
         // One garbage blob alongside a good one → the whole batch errors.
         assert!(decode_aums(&[good, vec![0xff, 0x00, 0x13]]).is_err());
+    }
+
+    /// The disablement check (Go `tkaApplyDisablementLocked`): only a secret whose disablement
+    /// value the chain recorded turns the lock off. A wrong secret, an empty one, and the value in
+    /// place of the secret are refused, so control cannot turn a verified lock off without it.
+    #[test]
+    fn only_a_secret_the_chain_recorded_disables_it() {
+        let secret = b"the disablement secret";
+        let mut genesis = Aum::new_genesis_checkpoint(
+            vec![test_aum_key(7, 1)],
+            vec![ts_tka::disablement_value(secret).to_vec()],
+        )
+        .expect("a genesis checkpoint");
+        genesis.sign(&ed25519_dalek::SigningKey::from_bytes(&[7; 32]));
+        let oldest = genesis.hash();
+        let blob = encode_chain(&MemAumStore::from_aums([genesis]), oldest).expect("encode");
+        let chain = synced_from_encoded_chain(&blob).expect("the chain verifies");
+
+        assert!(
+            verify_disablement(&chain, secret).is_ok(),
+            "the secret disables"
+        );
+        for refused in [
+            &b"another secret"[..],
+            &b""[..],
+            &ts_tka::disablement_value(secret)[..],
+        ] {
+            assert!(
+                matches!(
+                    verify_disablement(&chain, refused),
+                    Err(TkaSyncDriverError::DisablementRefused)
+                ),
+                "{refused:?} is refused"
+            );
+        }
     }
 
     // ---- tka_log_entries (PR-A) ----------------------------------------------------------------

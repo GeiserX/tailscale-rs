@@ -646,6 +646,7 @@ mod tests {
             // Cross-stream coupling (S4): `Node` gains `key_signature: Vec<u8>`. Empty here so this
             // exhaustive literal compiles once S4's field lands.
             key_signature: vec![],
+            extra: Default::default(),
         }
     }
 

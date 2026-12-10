@@ -182,7 +182,8 @@ impl PacketfilterUpdater {
                     .map(|peer| (peer.id, peer.accepted_routes.clone()))
                     .collect();
             }
-            ts_control::PeerUpdate::Delta { upsert, remove } => {
+            ts_control::PeerUpdate::Delta { upsert, remove }
+            | ts_control::PeerUpdate::Rebuild { upsert, remove, .. } => {
                 for peer in upsert {
                     if peer.unsigned_peer_api_only {
                         self.unlocked_allowed_ips
@@ -546,6 +547,7 @@ mod unlocked_node_tests {
             ssh_host_keys: vec![],
             service_vips: Default::default(),
             unsigned_peer_api_only: unsigned,
+            extra: Default::default(),
         }
     }
 

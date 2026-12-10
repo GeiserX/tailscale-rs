@@ -10,7 +10,7 @@ pub type Map = BTreeMap<ts_derp::RegionId, Region>;
 pub fn convert_derp_map(
     derp_map: &ts_control_serde::DerpMap<'_>,
 ) -> impl Iterator<Item = (ts_derp::RegionId, Region)> {
-    derp_map.regions.iter().map(|(id, region)| {
+    derp_map.regions.iter().flatten().map(|(id, region)| {
         let id = ts_derp::RegionId((*id).into());
         let region: Region = region.into();
 

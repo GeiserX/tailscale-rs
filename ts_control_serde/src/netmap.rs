@@ -433,11 +433,10 @@ pub struct MapResponse<'a> {
     /// list of problems the control plane sees. Either this or
     /// [`display_messages`][MapResponse::display_messages] is set, but not both.
     ///
-    /// This fork decodes the wire value into a `Vec` (the struct-level `apply` block tolerates a
-    /// wire `null`, mapping it to an empty `Vec`); it does not currently distinguish "no change"
-    /// (`nil`) from "all good" (empty) downstream — the field is carried so health warnings are no
-    /// longer silently dropped.
-    pub health: Vec<&'a str>,
+    /// `None` for a `null` or absent value (Go's `nil`, "no change"); `Some` of an empty list
+    /// restores health to good.
+    #[serde(borrow)]
+    pub health: Option<Vec<&'a str>>,
 
     /// Structured health/display messages from the control plane (Go capver 117).
     ///
@@ -755,7 +754,10 @@ mod test {
             "Health": ["control says hello", "second warning"]
         }"#;
         let resp = serde_json::from_str::<MapResponse>(TEST).expect("must decode");
-        assert_eq!(resp.health, ["control says hello", "second warning"]);
+        assert_eq!(
+            resp.health.as_deref(),
+            Some(&["control says hello", "second warning"][..])
+        );
     }
 
     /// `MapResponse.DisplayMessages` (Go capver 117) must decode into the typed map without error,
@@ -884,8 +886,8 @@ mod test {
         assert_eq!(action.label, "Fix & continue");
     }
 
-    /// `null`/absent `Health` and `DisplayMessages` decode as empty (the struct-level `apply` block
-    /// extends the existing null-slice/map tolerance to the new fields), not as a parse error.
+    /// `null` `Health` decodes as Go's `nil` (no change) and `null` `DisplayMessages` as empty, not
+    /// as a parse error; an empty `Health` is a present, empty list.
     #[test]
     fn health_and_display_messages_null_decode_as_empty() {
         const TEST: &str = r#"{
@@ -894,8 +896,10 @@ mod test {
             "DisplayMessages": null
         }"#;
         let resp = serde_json::from_str::<MapResponse>(TEST).expect("null must decode as empty");
-        assert!(resp.health.is_empty());
+        assert!(resp.health.is_none());
         assert!(resp.display_messages.is_empty());
+        let empty = serde_json::from_str::<MapResponse>(r#"{"Health": []}"#).unwrap();
+        assert_eq!(empty.health.as_deref(), Some(&[][..]));
     }
 
     /// `MapResponse::domain` is admin/tenant-authored text typed `Cow<'a, str>` so it tolerates JSON
