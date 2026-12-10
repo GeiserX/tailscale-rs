@@ -1583,8 +1583,10 @@ struct DiscoKeyRotation {
 ///
 /// Only a genuine rotation is reported — a peer that had a key and now has a *different* one:
 ///
-/// - Nodes are matched by **node key**, mirroring Go's peer map. A peer that rotated its node key is
-///   a new endpoint upstream, and gets no path state carried over here either.
+/// - A node is matched with the same peer, by `PeerId` and an unchanged node key, mirroring Go's
+///   endpoint per node ID and key. A peer that rotated its node key is a new endpoint upstream,
+///   and gets no path state carried over here either; nor does a peer whose key another peer
+///   shares.
 /// - Acquiring a first disco key (`None` -> `Some`) is not a rotation: there is no path state
 ///   established under an earlier key, and any state that does exist under the new key was
 ///   confirmed under that key by an inbound ping, so invalidating it would drop a good path.
@@ -1598,10 +1600,13 @@ fn disco_key_rotations(previous: Option<&PeerDb>, current: &PeerDb) -> Vec<Disco
 
     current
         .peers()
-        .values()
-        .filter_map(|node| {
+        .iter()
+        .filter_map(|(&id, node)| {
             let current_key = node.disco_key?;
-            let (_, was) = previous.get(&node.node_key)?;
+            let (_, was) = previous.get(&id)?;
+            if was.node_key != node.node_key {
+                return None;
+            }
             let previous_key = was.disco_key?;
             (previous_key != current_key).then_some(DiscoKeyRotation {
                 node_key: node.node_key,
@@ -3191,6 +3196,56 @@ mod tests {
         db
     }
 
+    /// Two peers that share a node key each keep their own disco key. Republishing them unchanged
+    /// is no rotation, whichever was installed first, and a rotation of either is reported once,
+    /// for that peer alone.
+    #[test]
+    fn a_node_key_two_peers_share_is_no_disco_key_rotation() {
+        let node_key = NodePrivateKey::random().public_key();
+        let row = |id: i64, disco: DiscoPublicKey| {
+            let address = format!("192.0.2.{id}/32")
+                .parse::<ipnet::Ipv4Net>()
+                .unwrap();
+            let address6 = format!("2001:db8::{id}/128")
+                .parse::<ipnet::Ipv6Net>()
+                .unwrap();
+            Node {
+                id,
+                addresses: vec![address.into(), address6.into()],
+                tailnet_address: TailnetAddress {
+                    ipv4: address,
+                    ipv6: address6,
+                },
+                ..node_with_keys(disco, node_key, &format!("n{id}"))
+            }
+        };
+        let (high, low) = (
+            DiscoPrivateKey::random().public_key(),
+            DiscoPrivateKey::random().public_key(),
+        );
+        for high_first in [true, false] {
+            let rows = [row(2, high), row(1, low)];
+            let db = db_of(if high_first {
+                rows
+            } else {
+                [rows[1].clone(), rows[0].clone()]
+            });
+            assert!(disco_key_rotations(Some(&db), &db).is_empty());
+
+            let mut rotated = db.clone();
+            let new = DiscoPrivateKey::random().public_key();
+            rotated.upsert(&row(1, new));
+            assert_eq!(
+                disco_key_rotations(Some(&db), &rotated),
+                vec![DiscoKeyRotation {
+                    node_key,
+                    previous: low,
+                    current: new,
+                }],
+            );
+        }
+    }
+
     /// The signal the disco-path invalidation hangs off: a peer that kept its node key but is now
     /// published under a different disco key has rotated, and its trusted direct path is no longer
     /// backed by anything the peer signs today.
@@ -3270,11 +3325,17 @@ mod tests {
 
         let before = db_of([
             node_with_keys(old, rotator, "n1"),
-            node_with_keys(steady_disco, steady, "n2"),
+            Node {
+                id: 2,
+                ..node_with_keys(steady_disco, steady, "n2")
+            },
         ]);
         let after = db_of([
             node_with_keys(new, rotator, "n1"),
-            node_with_keys(steady_disco, steady, "n2"),
+            Node {
+                id: 2,
+                ..node_with_keys(steady_disco, steady, "n2")
+            },
         ]);
 
         assert_eq!(
@@ -3466,10 +3527,15 @@ mod tests {
         );
         sock.set_netmap_endpoints(idle_disco, [idle_sink.local_addr().unwrap()]);
         sock.set_netmap_endpoints(quiet_disco, [quiet_sink.local_addr().unwrap()]);
-        let peer_db = Arc::new(RwLock::new(Some(Arc::new(db_of([
+        let db = db_of([
             node_with_keys(idle_disco, idle_node, "idle"),
-            node_with_keys(quiet_disco, quiet_node, "quiet"),
-        ])))));
+            Node {
+                id: 2,
+                ..node_with_keys(quiet_disco, quiet_node, "quiet")
+            },
+        ]);
+        assert_eq!(db.peers().len(), 2, "both peers are installed");
+        let peer_db = Arc::new(RwLock::new(Some(Arc::new(db))));
 
         // The quiet peer had traffic just now; the idle one never has.
         sock.note_peer_activity(&quiet_disco, discovery_now());

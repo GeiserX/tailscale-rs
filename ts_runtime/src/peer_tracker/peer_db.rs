@@ -1,5 +1,6 @@
 use std::{
-    collections::HashMap,
+    borrow::Cow,
+    collections::{HashMap, HashSet},
     fmt::{Debug, Formatter},
     hash::Hash,
     net::IpAddr,
@@ -84,8 +85,9 @@ impl Debug for PeerDb {
 
 #[derive(Default, Clone)]
 struct IndexState {
-    /// Index on the node's [`NodePublicKey`].
-    nk_idx: Index<NodePublicKey>,
+    /// Index on the node's [`NodePublicKey`]: every row that holds the key. A lookup resolves to
+    /// the row the dataplane gives the key to (`dataplane::contested_rows`).
+    nk_idx: HashMap<NodePublicKey, smallvec::SmallVec<[PeerId; 1]>>,
     /// Index on the [`DiscoPublicKey`], assuming it's known.
     ///
     /// This carries the peer's **effective** (active) key only — the one we would send disco to.
@@ -104,15 +106,16 @@ struct IndexState {
     /// Reverse of [`inactive_disco_idx`](Self::inactive_disco_idx), so the entry can be retracted
     /// when the peer's inactive key changes or the peer leaves the db.
     inactive_disco: HashMap<PeerId, DiscoPublicKey>,
-    /// Index on the peer [`StableNodeId`].
-    stableid_idx: Index<StableNodeId>,
-    /// Index for the [`ts_control::NodeId`].
+    /// Index on the peer [`StableNodeId`]: every row that holds it, as two control IDs can share
+    /// one. A lookup resolves to the row with the highest control node ID.
+    stableid_idx: HashMap<StableNodeId, smallvec::SmallVec<[PeerId; 1]>>,
+    /// Index for the [`ts_control::NodeId`], with the node key control sent: a row's identity.
     ///
     /// This is a numeric ID assigned by control which could overlap across different
     /// control regions (by contrast to [`StableNodeId`], which should not). We need this
     /// field because control indicates node patches and deletions by this id rather than
     /// the stable id.
-    control_idx: Index<ts_control::NodeId>,
+    control_idx: HashMap<ts_control::NodeId, (PeerId, NodePublicKey)>,
     /// Index on the peer name and FQDN.
     name_idx: Index<PeerName>,
     /// Index on the node's tailnet IPv4 and IPv6.
@@ -124,6 +127,95 @@ struct IndexState {
     route_idx: ts_bart::Table<smallvec::SmallVec<[PeerId; 2]>>,
 }
 
+/// A row control sent. Its control ID and the node key control sent identify it, whatever this
+/// node does to the view it installs: the expiry pass breaks or restores the view's node key.
+#[derive(Clone)]
+pub(crate) struct ControlRow<'n> {
+    key: NodePublicKey,
+    view: View<'n>,
+}
+
+/// A row's view: control's own, or this node's edit of it. Boxed, unlike a `Cow`, which holds an
+/// edited `Node` inline, so each move of a row on the whole-map path is a pointer, not a node.
+#[derive(Clone)]
+enum View<'n> {
+    Wire(&'n Node),
+    Edited(Box<Node>),
+}
+
+impl std::ops::Deref for View<'_> {
+    type Target = Node;
+
+    fn deref(&self) -> &Node {
+        match self {
+            View::Wire(view) => view,
+            View::Edited(view) => view,
+        }
+    }
+}
+
+impl View<'_> {
+    fn to_mut(&mut self) -> &mut Node {
+        if let View::Wire(view) = *self {
+            *self = View::Edited(Box::new(view.clone()));
+        }
+        match self {
+            View::Edited(view) => view,
+            View::Wire(_) => unreachable!("made owned above"),
+        }
+    }
+}
+
+impl<'n> ControlRow<'n> {
+    /// The row as control sent it.
+    pub(crate) fn wire(row: &'n Node) -> Self {
+        let (key, view) = (row.node_key, View::Wire(row));
+        Self { key, view }
+    }
+
+    pub(crate) fn view(&self) -> &Node {
+        &self.view
+    }
+
+    pub(crate) fn set_disco_key(&mut self, key: Option<DiscoPublicKey>) {
+        self.view.to_mut().disco_key = key;
+    }
+
+    /// Replace the view, as the expiry pass does; the control ID stays.
+    pub(crate) fn with_view(self, mut view: Node) -> Self {
+        view.id = self.view.id;
+        let view = View::Edited(Box::new(view));
+        Self { view, ..self }
+    }
+
+    /// Apply a patch control sent: only a node key in it changes the key control sent.
+    pub(crate) fn apply(&mut self, patch: &ts_control::PeerChange) {
+        patch.apply_to(self.view.to_mut());
+        if let Some(key) = patch.node_key {
+            self.key = key;
+            // Control restated the key, so this node's own break of it no longer applies.
+            self.view.to_mut().expired = false;
+        }
+    }
+}
+
+/// What [`PeerDb::upsert_admitted`] did: the row's `PeerId`, whether its view changed, and the row
+/// it retired, stored under its control ID with another key.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Upsert {
+    pub(crate) id: PeerId,
+    pub(crate) changed: bool,
+    pub(crate) retired: Option<PeerId>,
+}
+
+/// What [`PeerDb::update_view`] did: whether the view changed, and whether its node key did, which
+/// makes it a new endpoint.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ViewEdit {
+    pub(crate) changed: bool,
+    pub(crate) new_endpoint: bool,
+}
+
 impl PeerDb {
     /// How many upserts have changed a stored node or its inactive disco key, so a caller can tell
     /// whether one did.
@@ -131,39 +223,137 @@ impl PeerDb {
         self.changes
     }
 
-    /// Upsert a node into the peer db.
+    /// Upsert a row as control sent it: `new.node_key` is the key control sent.
     ///
-    /// The [`StableNodeId`] is used as the primary key to identify the node.
+    /// A row is its control [`NodeId`](ts_control::NodeId) and the node key control sent for it:
+    /// an upsert of the ID and key of a stored row updates that row and keeps its [`PeerId`]. Any
+    /// other upsert gets a fresh `PeerId`, one this db has never used, and replaces the row stored
+    /// under the same control ID, if there is one: a new key, a new control ID, or a row removed
+    /// and added again. The [`StableNodeId`] is indexed for lookup only.
     pub fn upsert(&mut self, new: &Node) -> PeerId {
-        let id = self
-            .index_state
-            .stableid_idx
-            .get(&new.stable_id)
-            .copied()
-            .unwrap_or_else(|| {
-                let id = self.next_id;
+        self.upsert_admitted(&ControlRow::wire(new)).id
+    }
+
+    /// The one replacement operation: `row` keeps the stored row's [`PeerId`] exactly while its
+    /// control ID and the key control sent are the stored row's; otherwise it retires the stored
+    /// row and gets a `PeerId` never used before.
+    pub(crate) fn upsert_admitted(&mut self, row: &ControlRow<'_>) -> Upsert {
+        let stored = self.index_state.control_idx.get(&row.view.id).copied();
+        let (id, retired) = match stored {
+            Some((id, key)) if key == row.key => (id, None),
+            _ => {
+                let retired = stored.and_then(|(id, _)| self.remove_peer(id));
+                let id = PeerId(self.next_id);
                 self.next_id += 1;
+                self.index_state
+                    .control_idx
+                    .insert(row.view.id, (id, row.key));
+                (id, retired)
+            }
+        };
+        let changed = self.write(id, Cow::Borrowed(&row.view));
+        Upsert {
+            id,
+            changed,
+            retired,
+        }
+    }
 
-                PeerId(id)
-            });
+    /// Install a whole map's admitted rows, each by `install` through
+    /// [`upsert_admitted`](Self::upsert_admitted), after removing, and returning, every stored row
+    /// whose control ID is not among them.
+    pub(crate) fn reconcile_full<'n>(
+        &mut self,
+        rows: Vec<ControlRow<'n>>,
+        mut install: impl FnMut(&mut Self, ControlRow<'n>) -> Upsert,
+    ) -> (Vec<Upsert>, Vec<PeerId>) {
+        let admitted = rows.iter().map(|row| row.view.id).collect::<HashSet<_>>();
+        let absent = (self.index_state.control_idx.iter())
+            .filter_map(|(id, &(peer, _))| (!admitted.contains(id)).then_some(peer))
+            .collect::<Vec<_>>();
+        for &id in &absent {
+            self.remove_peer(id);
+        }
+        let upserts = rows.into_iter().map(|row| install(self, row)).collect();
+        (upserts, absent)
+    }
 
+    /// The stored row `row` continues as the same endpoint, which alone keeps its disco state: the
+    /// row [`upsert_admitted`](Self::upsert_admitted) keeps, still installed with `row`'s node key.
+    pub(crate) fn endpoint(&self, row: &ControlRow<'_>) -> Option<PeerId> {
+        let &(id, key) = self.index_state.control_idx.get(&row.view.id)?;
+        (key == row.key && self.peers.get(&id)?.node_key == row.view.node_key).then_some(id)
+    }
+
+    /// The stored row under control ID `id`, to apply a patch to.
+    pub(crate) fn control_row(
+        &self,
+        id: ts_control::NodeId,
+    ) -> Option<(PeerId, ControlRow<'static>)> {
+        let &(peer, key) = self.index_state.control_idx.get(&id)?;
+        let view = View::Edited(Box::new(self.peers.get(&peer)?.clone()));
+        Some((peer, ControlRow { key, view }))
+    }
+
+    /// Edit the stored row `id`'s view, never its identity, so it keeps its [`PeerId`]. A new node
+    /// key in it is a new endpoint, whose inactive disco key goes.
+    pub(crate) fn update_view(
+        &mut self,
+        id: PeerId,
+        edit: impl FnOnce(&mut Node),
+    ) -> Option<ViewEdit> {
+        let mut view = self.peers.get(&id)?.clone();
+        let (control_id, key) = (view.id, view.node_key);
+        edit(&mut view);
+        view.id = control_id;
+        let new_endpoint = view.node_key != key;
+        if new_endpoint {
+            self.set_inactive_disco_key(id, None);
+        }
+        let changed = self.write(id, Cow::Owned(view));
+        Some(ViewEdit {
+            changed,
+            new_endpoint,
+        })
+    }
+
+    /// Remove the row control sent under `id`: a withdrawal, or a row the lock rejects.
+    pub(crate) fn remove_control(&mut self, id: ts_control::NodeId) -> Option<PeerId> {
+        self.remove(&id).map(|(id, _)| id)
+    }
+
+    /// Remove the stored row `id`, which a pass over the stored rows selected.
+    pub(crate) fn remove_peer(&mut self, id: PeerId) -> Option<PeerId> {
+        self.remove(&id).map(|(id, _)| id)
+    }
+
+    /// Store `new_view` as row `id`'s view, maintaining the indexes; whether it changed.
+    fn write(&mut self, id: PeerId, new_view: Cow<'_, Node>) -> bool {
         let old = self.peers.get(&id);
 
         // no update: same node
-        if old.is_some_and(|x| x == new) {
-            return id;
+        if old.is_some_and(|x| *x == *new_view) {
+            return false;
         }
         self.changes += 1;
+        let new = &*new_view;
 
-        maybe_update_idx(new, old, |x| &x.node_key, &mut self.index_state.nk_idx, id);
-        maybe_update_idx(
+        maybe_update(
+            new,
+            old,
+            |x| &x.node_key,
+            &mut self.index_state.nk_idx,
+            |old, idx| delete_holder(idx, &old.node_key, id),
+            |new, idx| idx.entry(new.node_key).or_default().push(id),
+        );
+        maybe_update(
             new,
             old,
             |x| &x.stable_id,
             &mut self.index_state.stableid_idx,
-            id,
+            |old, idx| delete_holder(idx, &old.stable_id, id),
+            |new, idx| idx.entry(new.stable_id.clone()).or_default().push(id),
         );
-        maybe_update_idx(new, old, |x| &x.id, &mut self.index_state.control_idx, id);
 
         maybe_update(
             new,
@@ -235,28 +425,13 @@ impl PeerDb {
             old,
             |x| &x.accepted_routes,
             &mut self.index_state,
-            |old, idx| {
-                for &route in &old.accepted_routes {
-                    idx.remove_route(route, id);
-                }
-            },
-            |new, idx| {
-                for &route in &new.accepted_routes {
-                    idx.route_idx.modify(route, |val| {
-                        if let Some(val) = val {
-                            val.push(id);
-                            return RouteModification::Noop;
-                        }
-
-                        RouteModification::Insert(smallvec::smallvec![id])
-                    });
-                }
-            },
+            |old, idx| idx.remove_routes(&old.accepted_routes, id),
+            |new, idx| idx.insert_routes(&new.accepted_routes, id),
         );
 
-        self.peers.insert(id, new.clone());
+        self.peers.insert(id, new_view.into_owned());
 
-        id
+        true
     }
 
     /// Remove a peer by a given indexed field.
@@ -395,9 +570,15 @@ impl IndexState {
     /// live owner's entry, leaving a peer that is present and handshaking unresolvable by IP
     /// (whois, peerapi source checks) or by disco key until the next full netmap.
     fn remove(&mut self, id: PeerId, node: &Node) {
-        delete_if_owned(&mut self.nk_idx, &node.node_key, id);
-        delete_if_owned(&mut self.stableid_idx, &node.stable_id, id);
-        delete_if_owned(&mut self.control_idx, &node.id, id);
+        delete_holder(&mut self.nk_idx, &node.node_key, id);
+        delete_holder(&mut self.stableid_idx, &node.stable_id, id);
+        if self
+            .control_idx
+            .get(&node.id)
+            .is_some_and(|row| row.0 == id)
+        {
+            self.control_idx.remove(&node.id);
+        }
 
         delete_ip_if_owned(&mut self.ip_idx, node.tailnet_address.ipv4.into(), id);
         delete_ip_if_owned(&mut self.ip_idx, node.tailnet_address.ipv6.into(), id);
@@ -408,9 +589,7 @@ impl IndexState {
             delete_if_owned(&mut self.name_idx, &canon_name(&fqdn), id);
         }
 
-        for route in &node.accepted_routes {
-            self.remove_route(*route, id);
-        }
+        self.remove_routes(&node.accepted_routes, id);
 
         if let Some(disco) = &node.disco_key {
             delete_if_owned(&mut self.disco_idx, disco, id);
@@ -418,6 +597,34 @@ impl IndexState {
 
         if let Some(key) = self.inactive_disco.remove(&id) {
             delete_if_owned(&mut self.inactive_disco_idx, &key, id);
+        }
+    }
+
+    /// Index `id` under each of `routes`, once per route however often the row lists it.
+    fn insert_routes(&mut self, routes: &[ipnet::IpNet], id: PeerId) {
+        for &route in routes {
+            self.route_idx.modify(route, |val| {
+                if let Some(val) = val {
+                    if !val.contains(&id) {
+                        val.push(id);
+                    }
+                    return RouteModification::Noop;
+                }
+
+                RouteModification::Insert(smallvec::smallvec![id])
+            });
+        }
+    }
+
+    /// Remove `id` from each of `routes`. The index masks host bits, so routes the row lists
+    /// twice, or with different host bits, share one entry and are removed once.
+    fn remove_routes(&mut self, routes: &[ipnet::IpNet], id: PeerId) {
+        let mut seen = HashSet::with_capacity(routes.len());
+        for route in routes {
+            let prefix = route.trunc();
+            if seen.insert(prefix) {
+                self.remove_route(prefix, id);
+            }
         }
     }
 
@@ -459,6 +666,20 @@ impl IndexState {
             && self.disco_idx.is_empty()
             && self.inactive_disco_idx.is_empty()
             && self.inactive_disco.is_empty()
+    }
+}
+
+/// Drop `id` from the rows that hold `key`.
+fn delete_holder<T: Eq + Hash>(
+    idx: &mut HashMap<T, smallvec::SmallVec<[PeerId; 1]>>,
+    key: &T,
+    id: PeerId,
+) {
+    if let Some(holders) = idx.get_mut(key) {
+        holders.retain(|holder| *holder != id);
+        if holders.is_empty() {
+            idx.remove(key);
+        }
     }
 }
 
@@ -518,30 +739,6 @@ fn maybe_update<'n, T, Idx>(
     insert(new, idx)
 }
 
-/// Specialization of [`maybe_update`] to work on [`Index`].
-fn maybe_update_idx<T>(
-    new: &Node,
-    old: Option<&Node>,
-    accessor: impl Fn(&Node) -> &T,
-    idx: &mut Index<T>,
-    new_id: PeerId,
-) where
-    T: Eq + Hash + Clone,
-{
-    maybe_update(
-        new,
-        old,
-        &accessor,
-        idx,
-        |old, idx| {
-            delete_if_owned(idx, accessor(old), new_id);
-        },
-        |new, idx| {
-            idx.insert(accessor(new).clone(), new_id);
-        },
-    )
-}
-
 impl IndexedField for PeerId {
     fn lookup(&self, db: &PeerDb) -> Option<PeerId> {
         if db.peers.contains_key(self) {
@@ -552,9 +749,17 @@ impl IndexedField for PeerId {
     }
 }
 
+/// A node key resolves as the dataplane elects its holder: the live row with the highest control
+/// node ID, as Go fills `nodeByKey` over peers sorted by node ID. A key only expired rows hold
+/// resolves to none, as no tunnel peer holds it.
 impl IndexedField for NodePublicKey {
     fn lookup(&self, db: &PeerDb) -> Option<PeerId> {
-        db.index_state.nk_idx.get(self).copied()
+        let holders = db.index_state.nk_idx.get(self)?;
+        let live = holders.iter().filter_map(|&id| {
+            let node = db.peers.get(&id).filter(|node| !node.expired)?;
+            Some((node.id, id))
+        });
+        live.max().map(|(_, id)| id)
     }
 }
 
@@ -564,15 +769,21 @@ impl IndexedField for DiscoPublicKey {
     }
 }
 
+/// A stable ID two rows share resolves to the one with the highest control node ID, the same rule
+/// as a shared node key, so the lookup does not depend on which row was written last.
 impl IndexedField for StableNodeId {
     fn lookup(&self, db: &PeerDb) -> Option<PeerId> {
-        db.index_state.stableid_idx.get(self).copied()
+        let holders = db.index_state.stableid_idx.get(self)?;
+        let rows = holders
+            .iter()
+            .filter_map(|&id| Some((db.peers.get(&id)?.id, id)));
+        rows.max().map(|(_, id)| id)
     }
 }
 
 impl IndexedField for ts_control::NodeId {
     fn lookup(&self, db: &PeerDb) -> Option<PeerId> {
-        db.index_state.control_idx.get(self).copied()
+        db.index_state.control_idx.get(self).map(|row| row.0)
     }
 }
 
@@ -1158,8 +1369,8 @@ mod test {
     /// The removal path's half of the guard: a peer that LEAVES must not evict the entries a
     /// successor already took over.
     ///
-    /// Control can hand a churning peer's tailnet IP, MagicDNS name, disco key or control node id
-    /// to a newer peer and deliver the newer peer's upsert first — which is what
+    /// Control can hand a churning peer's tailnet IP, MagicDNS name, disco key or node key to a
+    /// newer peer and deliver the newer peer's upsert first — which is what
     /// `PeerTracker::apply_peer_update` does with every delta, since it applies upserts before
     /// removals. An unconditional retraction in `IndexState::remove` then wipes the live owner's
     /// rows, and a peer that is present and handshaking stops resolving by IP (whois, peerAPI
@@ -1192,8 +1403,11 @@ mod test {
 
         // The successor inherits every one of those, and — the ordering that matters — is upserted
         // BEFORE the departing peer's removal arrives.
+        // Not the control node id: a row under a stored control id with another identity replaces
+        // the stored row (see `upsert`), and one with the same identity is the same peer.
         let successor = Node {
             stable_id: StableNodeId("successor".to_string()),
+            id: shared_control_id + 1,
             ..departing.clone()
         };
         let successor_id = db.upsert(&successor);
@@ -1224,7 +1438,7 @@ mod test {
             ("fqdn", "churny.ts.net".lookup(&db)),
             ("disco key", shared_disco.lookup(&db)),
             ("node key", shared_node_key.lookup(&db)),
-            ("control node id", shared_control_id.lookup(&db)),
+            ("control node id", (shared_control_id + 1).lookup(&db)),
             ("stable id", successor.stable_id.lookup(&db)),
         ] {
             assert_eq!(
@@ -1314,9 +1528,106 @@ mod test {
         );
     }
 
+    /// A row that lists a route twice, or once more with other host bits, holds it once, so
+    /// removing or updating the row leaves the route to the other rows that hold it, rather than
+    /// panicking on the second removal.
+    #[test]
+    fn a_route_listed_twice_is_held_once() {
+        let route: ipnet::IpNet = "192.0.2.0/24".parse().unwrap();
+        let host_bits: ipnet::IpNet = "192.0.2.1/24".parse().unwrap();
+        let other: ipnet::IpNet = "198.51.100.0/24".parse().unwrap();
+        let mut db = PeerDb::default();
+        let a = Node {
+            accepted_routes: vec![route, host_bits, route],
+            ..rand_node()
+        };
+        let b = Node {
+            accepted_routes: vec![route],
+            ..rand_node()
+        };
+        let id_a = db.upsert(&a);
+        let id_b = db.upsert(&b);
+        let owners = |db: &PeerDb, route| {
+            let mut ids = db.get_route(route).map(|(id, _)| id).collect::<Vec<_>>();
+            ids.sort();
+            ids
+        };
+        let mut both = vec![id_a, id_b];
+        both.sort();
+        assert_eq!(owners(&db, route), both);
+
+        // An update of the routes removes the row's old routes, then indexes its new ones.
+        let id_a = db.upsert(&Node {
+            accepted_routes: vec![host_bits, other, route],
+            ..a.clone()
+        });
+        let mut both = vec![id_a, id_b];
+        both.sort();
+        assert_eq!(owners(&db, route), both);
+        assert_eq!(owners(&db, other), vec![id_a]);
+
+        db.remove(&id_a).unwrap();
+        assert_eq!(owners(&db, route), vec![id_b]);
+        assert_eq!(owners(&db, other), vec![]);
+        db.remove(&id_b).unwrap();
+        assert!(db.index_state.is_empty());
+    }
+
+    /// Two live rows under different control IDs can share a stable ID. A lookup by stable ID
+    /// returns the one with the higher control ID, and the other once that one leaves, whichever
+    /// order they were written in.
+    #[test]
+    fn a_stable_id_two_rows_share_resolves_while_either_lives() {
+        let stable = StableNodeId("shared".to_string());
+        for order in [[1, 2], [2, 1]] {
+            let mut db = PeerDb::default();
+            let mut ids = HashMap::new();
+            for control_id in order {
+                let node = Node {
+                    id: control_id,
+                    stable_id: stable.clone(),
+                    ..rand_node()
+                };
+                ids.insert(control_id, db.upsert(&node));
+            }
+            assert_eq!(db.get(&stable).map(|(id, _)| id), Some(ids[&2]));
+
+            db.remove_control(2).unwrap();
+            assert_eq!(
+                db.get(&stable).map(|(id, _)| id),
+                Some(ids[&1]),
+                "the surviving row still resolves by stable ID"
+            );
+            db.remove_control(1).unwrap();
+            assert!(db.get(&stable).is_none());
+            assert!(db.index_state.is_empty());
+        }
+    }
+
+    /// A row whose stable ID changes under the same control ID and node key keeps its `PeerId`
+    /// and leaves the old stable ID's index entry: the old ID stops resolving, the new one resolves.
+    #[test]
+    fn a_changed_stable_id_leaves_the_old_entry() {
+        let mut db = PeerDb::default();
+        let node = Node {
+            stable_id: StableNodeId("old".to_string()),
+            ..rand_node()
+        };
+        let id = db.upsert(&node);
+        let renamed = Node {
+            stable_id: StableNodeId("new".to_string()),
+            ..node.clone()
+        };
+        assert_eq!(db.upsert(&renamed), id);
+        assert!(db.get(&node.stable_id).is_none());
+        assert_eq!(db.get(&renamed.stable_id).map(|(id, _)| id), Some(id));
+        db.remove_peer(id).unwrap();
+        assert!(db.index_state.is_empty());
+    }
+
     #[test]
     fn node_key_or_stableid_churn_no_panic() {
-        // Exercises the generic `maybe_update_idx` path (node_key / stable_id / control_idx). A
+        // Exercises the generic `maybe_update` path (node_key / stable_id / control_idx). A
         // peer re-registering with a node_key that another peer transiently claimed must not panic
         // the actor on the old-value removal (tsr-gxq).
         let mut db = PeerDb::default();
@@ -1337,18 +1648,156 @@ mod test {
         let id_b = db.upsert(&node_b);
         assert_ne!(id_a, id_b);
 
-        // Re-upsert A with a fresh node_key. The old-value removal must not panic even though the
-        // old node_key entry now belongs to B.
+        // Re-upsert A with a fresh node_key: a new peer that replaces A's row. The old row's
+        // removal must not panic even though the old node_key entry now belongs to B.
         let node_a2 = Node {
             node_key: [10u8; 32].into(),
             ..node_a.clone()
         };
         let id_a2 = db.upsert(&node_a2);
-        assert_eq!(id_a, id_a2);
+        assert_ne!(id_a, id_a2);
+        assert!(db.get(&id_a).is_none());
 
         // The churned node_key still resolves to B; A's fresh key resolves to A.
         assert_eq!(key.lookup(&db), Some(id_b));
-        assert_eq!(NodePublicKey::from([10u8; 32]).lookup(&db), Some(id_a));
+        assert_eq!(NodePublicKey::from([10u8; 32]).lookup(&db), Some(id_a2));
+    }
+
+    /// The upsert takes a row as control sent it, even when its key has the bytes of the stored
+    /// row's view: a row stored for N with the key K that control sent, whose view
+    /// holds K broken for expiry as M, and a fresh row for N with key M from control, are two
+    /// rows. Only a view edit keeps the `PeerId` while the view's key is not control's.
+    #[test]
+    fn a_wire_key_with_the_bytes_of_a_stored_view_key_is_a_new_row() {
+        let mut db = PeerDb::default();
+        let tailnet_address = TailnetAddress {
+            ipv4: "192.0.2.1/32".parse().unwrap(),
+            ipv6: "2001:db8::1/128".parse().unwrap(),
+        };
+        let raw = Node {
+            addresses: vec![tailnet_address.ipv4.into(), tailnet_address.ipv6.into()],
+            tailnet_address,
+            accepted_routes: vec![],
+            ..rand_node()
+        };
+        let marked = ts_keys::node_public_with_bad_old_prefix(raw.node_key);
+        let id = db.upsert(&raw);
+
+        let expire = |view: &mut Node| (view.node_key, view.expired) = (marked, true);
+        let edit = db
+            .update_view(id, expire)
+            .map(|e| (e.changed, e.new_endpoint));
+        assert_eq!(edit, Some((true, true)));
+        let flip = |view: &mut Node| view.online = Some(view.online != Some(true));
+        let edit = db
+            .update_view(id, flip)
+            .map(|e| (e.changed, e.new_endpoint));
+        assert_eq!(edit, Some((true, false)));
+        assert_eq!(
+            db.get(&raw.id).map(|(id, _)| id),
+            Some(id),
+            "view edits keep the row"
+        );
+
+        let fresh = Node {
+            node_key: marked,
+            ..raw.clone()
+        };
+        let new = db.upsert(&fresh);
+        assert_ne!(new, id);
+        assert!(db.get(&id).is_none(), "the stored row is retired");
+        assert_eq!(marked.lookup(&db), Some(new));
+        let restated = db.upsert_admitted(&ControlRow::wire(&fresh));
+        assert_eq!((restated.id, restated.retired), (new, None));
+
+        // Control's K again is another row still: a `PeerId` is never used twice.
+        let again = db.upsert(&raw);
+        assert!(again != id && again != new);
+    }
+
+    /// A view edit that changes the node key makes the row a new endpoint, which holds no inactive
+    /// disco key any more; an edit that keeps the key bytes keeps it.
+    #[test]
+    fn a_view_edit_to_a_new_key_drops_the_inactive_disco_key() {
+        let tailnet_address = TailnetAddress {
+            ipv4: "192.0.2.1/32".parse().unwrap(),
+            ipv6: "2001:db8::1/128".parse().unwrap(),
+        };
+        let row = Node {
+            addresses: vec![tailnet_address.ipv4.into(), tailnet_address.ipv6.into()],
+            tailnet_address,
+            accepted_routes: vec![],
+            ..rand_node()
+        };
+        let mut db = PeerDb::default();
+        let id = db.upsert(&row);
+        let inactive = DiscoPublicKey::from([0x55; 32]);
+        db.set_inactive_disco_key(id, Some(inactive));
+        let held = |db: &PeerDb| {
+            db.peer_by_known_disco_key(&inactive)
+                .map(|(id, _, m)| (id, m))
+        };
+
+        let flip = |view: &mut Node| view.online = Some(view.online != Some(true));
+        db.update_view(id, flip);
+        assert_eq!(held(&db), Some((id, DiscoKeyMatch::Inactive)));
+
+        let marked = ts_keys::node_public_with_bad_old_prefix(row.node_key);
+        db.update_view(id, |view| (view.node_key, view.expired) = (marked, true));
+        assert_eq!(held(&db), None);
+    }
+
+    /// A node key two live rows hold resolves to the row the dataplane gives it to: the live row
+    /// with the highest control node ID, whichever was written first. An expired row never wins,
+    /// and resolves no key; once the winner leaves, the other row holds the key alone.
+    #[test]
+    fn a_shared_node_key_resolves_to_the_row_the_dataplane_elects() {
+        let key = NodePublicKey::from([7; 32]);
+        let row = |id: ts_control::NodeId| {
+            let tailnet_address = TailnetAddress {
+                ipv4: format!("192.0.2.{id}/32").parse().unwrap(),
+                ipv6: format!("2001:db8::{id}/128").parse().unwrap(),
+            };
+            Node {
+                id,
+                stable_id: ts_control::StableNodeId(format!("n{id}")),
+                node_key: key,
+                addresses: vec![tailnet_address.ipv4.into(), tailnet_address.ipv6.into()],
+                tailnet_address,
+                accepted_routes: vec![],
+                ..rand_node()
+            }
+        };
+        for low_first in [true, false] {
+            let mut db = PeerDb::default();
+            let (low, high) = if low_first {
+                let low = db.upsert(&row(1));
+                (low, db.upsert(&row(2)))
+            } else {
+                let high = db.upsert(&row(2));
+                (db.upsert(&row(1)), high)
+            };
+            assert_eq!(key.lookup(&db), Some(high));
+
+            db.update_view(high, |view| view.expired = true);
+            assert_eq!(key.lookup(&db), Some(low), "an expired row never wins");
+            db.update_view(high, |view| view.expired = false);
+            assert_eq!(key.lookup(&db), Some(high));
+
+            db.update_view(low, |view| view.expired = true);
+            assert_eq!(key.lookup(&db), Some(high));
+            db.remove_peer(high);
+            assert_eq!(
+                key.lookup(&db),
+                None,
+                "no tunnel peer holds a key only expired rows hold"
+            );
+            db.update_view(low, |view| view.expired = false);
+            assert_eq!(key.lookup(&db), Some(low));
+            db.remove_peer(low);
+            assert_eq!(key.lookup(&db), None);
+            assert!(db.index_state.is_empty());
+        }
     }
 
     proptest::prop_compose! {
