@@ -172,7 +172,7 @@ fn a_key_change_retires_the_initiation_with_its_retransmit_timer() {
             !peer.timers.is_pending(TimerKind::Retransmit),
             "no retransmit timer without its initiation"
         );
-        assert!(peer.retry_owed && a.recovery_at.is_some());
+        assert!(peer.retry_owed && a.recovery.is_some());
         assert_eq!(
             peer.handshake_attempts, 0,
             "the count goes with the initiation (K10)"
@@ -290,7 +290,7 @@ fn a_withdrawal_keeps_the_owed_handshake_until_a_key_returns() {
                 peer.start_handshake(&mut a.state, &mut SendResult::default());
                 let retired = rekey(&mut a, Some(NodeKeyPair::new())).retired_initiations();
                 assert_eq!(retired, 1);
-                assert!(a.recovery_at.is_some(), "{case}");
+                assert!(a.recovery.is_some(), "{case}");
             }
             _ => {}
         }
@@ -885,7 +885,7 @@ fn a_stale_change_leaves_the_initiation_in_flight() {
     assert!(a.set_private_key(change).is_err());
     let peer = &a.peers[&ID];
     assert!(peer.handshake.is_active() && peer.timers.is_pending(TimerKind::Retransmit));
-    assert!(!peer.retry_owed && a.recovery_at.is_none());
+    assert!(!peer.retry_owed && a.recovery.is_none());
     assert_eq!(seam::staged(&a), 1);
     complete(&mut a, &mut b, init, b"queued");
 }
@@ -997,7 +997,7 @@ fn take_peers_clears_a_scheduled_recovery() {
     let (mut a, _b) = pair();
     assert_eq!(initiations(&send(&mut a, b"queued")).len(), 1);
     drop(rekey(&mut a, Some(NodeKeyPair::new())));
-    assert!(a.recovery_at.is_some());
+    assert!(a.recovery.is_some());
     let psk = a.peers[&ID].config.psk.clone();
 
     drop(a.take_peers());
@@ -1104,4 +1104,250 @@ fn the_retired_values_can_move_to_another_thread() {
     assert_send::<KeyChanged>();
     assert_send::<PreparedKeyChange>();
     assert_send::<StalePrepared>();
+}
+
+/// An endpoint with peers `0..n`, each owing a key-change recovery handshake under a new key:
+/// with `retired`, its initiation in flight was retired by the key change; otherwise a packet was
+/// staged while the key was withdrawn (no initiation to set up, so large `n` stays cheap).
+fn owing(n: u32, retired: bool) -> Endpoint {
+    let mut ep = Endpoint::new(NodeKeyPair::new());
+    let psk = rand::random::<Psk>();
+    for i in 0..n {
+        ep.upsert_peer(PeerId(i), cfg(NodeKeyPair::new().public, &psk, false));
+    }
+    if !retired {
+        drop(rekey(&mut ep, None));
+    }
+    let pings = (0..n).map(|i| (PeerId(i), vec![PacketMut::from(&b"ping"[..])]));
+    let out = ep.send(pings);
+    assert_eq!(out.to_peers.len(), if retired { n as usize } else { 0 });
+    let changed = rekey(&mut ep, Some(NodeKeyPair::new()));
+    assert_eq!(
+        changed.retired_initiations(),
+        if retired { n as usize } else { 0 }
+    );
+    assert!(ep.recovery.is_some());
+    ep
+}
+
+/// Seam: make the scheduled recovery due now, so the retransmit timers the recovery arms (5 s
+/// on) cannot come due in the same calls. Returns that instant.
+fn recovery_due(ep: &mut Endpoint) -> Instant {
+    assert!(ep.recovery.is_some(), "a recovery is scheduled");
+    let now = Instant::now();
+    ep.recovery = Some(TimeRange::new(now, now));
+    now
+}
+
+/// One `dispatch_events` call at `now`: the peers it sent a handshake initiation to, each one.
+fn recovery_call(ep: &mut Endpoint, now: Instant) -> Vec<PeerId> {
+    let out = ep.dispatch_events(now);
+    out.to_peers
+        .into_iter()
+        .map(|(id, packets)| {
+            assert!(packets.len() == 1 && is_initiation(&packets[0]), "{id:?}");
+            id
+        })
+        .collect()
+}
+
+/// Call `dispatch_events` at `now` while `next_event` says a call is due then, as a host does,
+/// at most `limit` times: the peers each call started.
+fn drain(ep: &mut Endpoint, now: Instant, limit: usize) -> Vec<Vec<PeerId>> {
+    let mut calls = Vec::new();
+    while ep.next_event().is_some_and(|due| due.start() <= now) {
+        assert!(calls.len() < limit, "the recovery makes no progress");
+        calls.push(recovery_call(ep, now));
+        if ep.recovery.is_some() {
+            assert_eq!(
+                ep.next_event().map(|due| due.end()),
+                Some(now),
+                "the next call is due at once, with no coalescing tail"
+            );
+        }
+    }
+    calls
+}
+
+/// Every peer in `calls` once, and their number.
+fn started_once(calls: &[Vec<PeerId>]) -> HashSet<PeerId> {
+    let all: Vec<_> = calls.iter().flatten().copied().collect();
+    let set: HashSet<_> = all.iter().copied().collect();
+    assert_eq!(set.len(), all.len(), "a peer started twice");
+    set
+}
+
+/// D-K2's recovery pass, bounded: with no other timer due, one `dispatch_events` call starts at
+/// most [`RECOVERY_BATCH`] owed handshakes and reports the next call as due at once while a peer
+/// still waits; the call that leaves none waiting asks for nothing more, also when it ends
+/// exactly at the cap. Each peer is started once, with a fresh initiation. (Go: one timer per
+/// peer, `device/timers.go:31-49`.)
+#[test]
+fn the_recovery_starts_at_most_a_batch_per_call() {
+    let batch = RECOVERY_BATCH as u32;
+    for (n, expected) in [(2 * batch, vec![8, 8]), (3 * batch + 3, vec![8, 8, 8, 3])] {
+        assert_eq!(RECOVERY_BATCH, 8);
+        let mut a = owing(n, true);
+        let now = recovery_due(&mut a);
+        let calls = drain(&mut a, now, expected.len());
+        assert_eq!(
+            calls.iter().map(Vec::len).collect::<Vec<_>>(),
+            expected,
+            "n={n}"
+        );
+        assert_eq!(started_once(&calls), (0..n).map(PeerId).collect());
+        assert!(a.recovery.is_none(), "n={n}: nothing left to recover");
+        assert!(a.next_event().is_some_and(|due| due.start() > now));
+        for peer in a.peers.values() {
+            assert!(peer.handshake.is_active() && !peer.retry_owed);
+            assert_eq!(peer.handshake_attempts, 0);
+            assert!(peer.timers.is_pending(TimerKind::Retransmit));
+        }
+    }
+}
+
+/// With a fixed set of waiting peers under one key and nothing else running, the recovery starts
+/// every one of them, in `n / RECOVERY_BATCH` passes.
+fn the_recovery_reaches_every_peer(n: u32) {
+    let mut a = owing(n, false);
+    let now = recovery_due(&mut a);
+    let calls = drain(&mut a, now, n as usize);
+    assert_eq!(calls.len(), n as usize / RECOVERY_BATCH);
+    assert!(calls.iter().all(|call| call.len() == RECOVERY_BATCH));
+    assert_eq!(started_once(&calls).len(), n as usize);
+    assert!(a.recovery.is_none());
+}
+
+#[test]
+fn the_recovery_reaches_every_peer_of_200() {
+    the_recovery_reaches_every_peer(200);
+}
+
+/// At the size the cap was measured for (`benches/key_change.rs`, `recovery-*`).
+#[test]
+#[ignore = "5,000 initiations take about 40 s in a debug build; run with --ignored"]
+fn the_recovery_reaches_every_peer_of_5000() {
+    the_recovery_reaches_every_peer(5_000);
+}
+
+/// Between recovery calls the endpoint carries traffic as usual: data both ways with a peer that
+/// has a session under the new key, and a send to a peer still waiting starts its handshake,
+/// which the later calls then leave alone.
+#[test]
+fn packets_flow_between_recovery_calls() {
+    let (mut a, mut b) = pair();
+    let psk = rand::random::<Psk>();
+    let waiting: Vec<_> = (100..120).map(PeerId).collect();
+    for &id in &waiting {
+        a.upsert_peer(id, cfg(NodeKeyPair::new().public, &psk, false));
+    }
+    let pings = waiting
+        .iter()
+        .map(|&id| (id, vec![PacketMut::from(&b"ping"[..])]));
+    assert_eq!(a.send(pings).to_peers.len(), waiting.len());
+    let key = NodeKeyPair::new();
+    drop(rekey(&mut a, Some(key.clone())));
+    learn(&mut b, key.public);
+    connect(&mut a, &mut b, b"under the new key");
+
+    let now = recovery_due(&mut a);
+    let mut calls = vec![recovery_call(&mut a, now)];
+    assert_eq!(calls[0].len(), RECOVERY_BATCH);
+    assert!(!calls[0].contains(&ID));
+
+    let data = send(&mut a, b"between calls");
+    assert!(data.iter().all(is_transport));
+    assert_eq!(local(&b.recv(data)), [pad16(b"between calls")]);
+    let back = send(&mut b, b"and back");
+    assert_eq!(local(&a.recv(back)), [pad16(b"and back")]);
+    let next = *waiting.iter().find(|id| !calls[0].contains(id)).unwrap();
+    let out = a.send([(next, vec![PacketMut::from(&b"now"[..])])]);
+    assert!(out.to_peers[&next].iter().all(is_initiation));
+
+    calls.extend(drain(&mut a, now, 3));
+    let started = started_once(&calls);
+    assert_eq!(started.len(), waiting.len() - 1);
+    assert!(!started.contains(&next) && !started.contains(&ID));
+    assert!(a.recovery.is_none());
+}
+
+/// Peers that started their handshakes themselves leave the recovery nothing to do: its call
+/// sends nothing and schedules no other.
+#[test]
+fn no_recovery_call_is_scheduled_once_no_peer_waits() {
+    let mut a = owing(10, true);
+    let pings = (0..10).map(|i| (PeerId(i), vec![PacketMut::from(&b"ping"[..])]));
+    assert_eq!(a.send(pings).to_peers.len(), 10);
+    let now = recovery_due(&mut a);
+    assert!(a.dispatch_events(now).to_peers.is_empty());
+    assert!(a.recovery.is_none());
+    assert!(a.next_event().is_some_and(|due| due.start() > now));
+}
+
+/// A withdrawal in the middle of the recovery: the peers already started lose their initiations
+/// and owe again, the call after it starts nothing and schedules nothing (no key, no loop), and
+/// the next key schedules the recovery for all of them.
+#[test]
+fn a_withdrawal_mid_recovery_keeps_the_rest_owed() {
+    let n = 20;
+    let mut a = owing(n, true);
+    let now = recovery_due(&mut a);
+    assert_eq!(recovery_call(&mut a, now).len(), RECOVERY_BATCH);
+
+    assert_eq!(rekey(&mut a, None).retired_initiations(), RECOVERY_BATCH);
+    assert!(a.dispatch_events(now).to_peers.is_empty());
+    assert!(a.recovery.is_none(), "without a key nothing is scheduled");
+    assert!(
+        a.peers
+            .values()
+            .all(|peer| peer.retry_owed && !peer.handshake.is_active())
+    );
+
+    drop(rekey(&mut a, Some(NodeKeyPair::new())));
+    assert!(a.recovery.is_some_and(|due| due.start() > now));
+    let now = recovery_due(&mut a);
+    let calls = drain(&mut a, now, 3);
+    assert_eq!(calls.iter().map(Vec::len).collect::<Vec<_>>(), [8, 8, 4]);
+    assert_eq!(started_once(&calls).len(), n as usize);
+}
+
+/// `take_peers` in the middle of the recovery takes the rest of it with the peers.
+#[test]
+fn take_peers_mid_recovery_ends_it() {
+    let mut a = owing(20, true);
+    let now = recovery_due(&mut a);
+    assert_eq!(recovery_call(&mut a, now).len(), RECOVERY_BATCH);
+    assert_eq!(a.take_peers().len(), 20);
+    assert!(a.recovery.is_none());
+    assert!(a.next_event().is_none());
+    assert!(a.dispatch_events(now).to_peers.is_empty());
+}
+
+/// D-K2's schedule across two changes to a key: an earlier pending range is kept. A second change
+/// whose start comes before the pending range's replaces it; one whose start comes after keeps it.
+/// The delays differ by 55 s, so the order of the starts does not depend on how far apart the two
+/// calls run (review 96 R10-N1).
+#[test]
+fn a_second_key_change_keeps_the_earlier_recovery() {
+    for (first_ms, second_ms) in [(60_000, 5_000), (5_000, 60_000)] {
+        let (mut a, _b) = pair();
+        assert_eq!(initiations(&send(&mut a, b"queued")).len(), 1);
+        let prepare = |ep: &Endpoint, ms| {
+            PreparedKeyChange::new(Some(NodeKeyPair::new()), ep.peer_set_version())
+                .with_recovery_delay(Duration::from_millis(ms))
+        };
+        drop(a.set_private_key(prepare(&a, first_ms)).expect("current"));
+        let first = a.recovery.expect("the first change schedules the recovery");
+        drop(a.set_private_key(prepare(&a, second_ms)).expect("current"));
+        let second = a.recovery.expect("still scheduled");
+        if second_ms < first_ms {
+            assert!(
+                second.start() < first.start(),
+                "the earlier range replaces it"
+            );
+            assert_eq!(second.end() - second.start(), HANDSHAKE_RETRANSMIT_COALESCE);
+        } else {
+            assert_eq!(second, first, "the earlier pending range is kept");
+        }
+    }
 }

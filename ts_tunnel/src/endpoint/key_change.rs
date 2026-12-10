@@ -20,7 +20,7 @@ use std::{
 
 use subtle::ConstantTimeEq;
 use ts_keys::{NodeKeyPair, NodePrivateKey, NodePublicKey};
-use ts_time::Scheduler;
+use ts_time::{Scheduler, TimeRange};
 use zeroize::Zeroizing;
 
 use super::{Endpoint, Event, IdMap, Peer};
@@ -104,6 +104,13 @@ impl PreparedKeyChange {
             identity: key.map(|key| Box::new(Identity::new(key))),
             recovery_delay: super::rekey_retransmit_delay(),
         }
+    }
+
+    /// Test seam: the recovery delay this change schedules, in place of the drawn jitter.
+    #[cfg(test)]
+    pub(super) fn with_recovery_delay(mut self, delay: Duration) -> Self {
+        self.recovery_delay = delay;
+        self
     }
 
     /// The endpoint version this change was prepared against.
@@ -305,16 +312,19 @@ impl Endpoint {
     ///   keypair stays receivable until it is retired as usual. The retired initiation's
     ///   retransmit timer goes with it.
     /// - A peer that still wants a handshake (its initiation was retired, or packets are staged)
-    ///   gets a fresh one under the new key at the endpoint's one recovery, a retransmit period
-    ///   after the change, or earlier if an earlier change's recovery is still pending (see
-    ///   [`Endpoint::next_event`]); all of them start in that one [`Endpoint::dispatch_events`]
-    ///   call. With the key withdrawn (`None`) nothing starts; the next change to a key schedules
-    ///   the recovery. Before it, an ordinary send or a due keepalive starts the handshake. A
-    ///   confirming packet of the peer's own handshake settles it if the keypair it promotes may
-    ///   send; if not (a `next` this change expired), it starts a handshake only when packets are
-    ///   staged, and otherwise leaves it to the recovery. Go instead retries or gives up at each
-    ///   retired retransmit timer's own deadline, unless a confirmation cancels that timer first
-    ///   (`device/timers.go:87-116`, `:205-211`).
+    ///   is left to the endpoint's recovery. A change to a key schedules it a retransmit period
+    ///   later, with the usual coalescing tail; an earlier pending range is kept. Each
+    ///   [`Endpoint::dispatch_events`] call that finds it due starts fresh handshakes under the
+    ///   current key for up to eight waiting peers (timers due in the same call run as usual)
+    ///   and, if more wait, schedules the next pass at that call's `now` (see
+    ///   [`Endpoint::next_event`]). A change to `None` schedules no recovery; a pass that runs
+    ///   without a key starts nothing and clears the schedule, and the peers keep the intent
+    ///   for the next change to a key. Before a peer's turn, an ordinary send or a due keepalive
+    ///   starts its handshake. A confirming packet of the peer's own handshake settles it if the
+    ///   keypair it promotes may send; if not (a `next` this change expired), it starts a
+    ///   handshake only when packets are staged, and otherwise leaves it to the recovery. Go
+    ///   instead retries or gives up at each retired retransmit timer's own deadline, unless a
+    ///   confirmation cancels that timer first (`device/timers.go:87-116`, `:205-211`).
     ///
     /// No Diffie-Hellman work happens here: this crate derives the static-static secret per
     /// handshake. The cost is one pass over the peers writing pointers and counters. Dropped
@@ -355,12 +365,16 @@ impl Endpoint {
             peer.keypairs.expire_send();
             owed |= peer.owes_handshake();
         }
-        // One wakeup for every peer left wanting a handshake (D-K2), a retransmit period out as
-        // Go's kept retransmit is at most. Without a key nothing can start; the next key change
-        // to a key schedules it, since the intent stays on the peers.
+        // The peers left wanting a handshake share one recovery (D-K2), a retransmit period out
+        // as Go's kept retransmit is at most; an earlier pending range is kept. Without a key none
+        // is scheduled: the intent stays on the peers for the next change to a key.
         if owed && self.state.identity.is_some() {
             let at = Instant::now() + change.recovery_delay;
-            self.recovery_at = Some(self.recovery_at.map_or(at, |earlier| earlier.min(at)));
+            let window = TimeRange::new(at, at + super::HANDSHAKE_RETRANSMIT_COALESCE);
+            self.recovery = Some(match self.recovery {
+                Some(earlier) if earlier.start() <= at => earlier,
+                _ => window,
+            });
         }
         self.version = PeerSetVersion::next();
         #[cfg(test)]
@@ -382,7 +396,7 @@ impl Endpoint {
     /// the lock.
     pub fn take_peers(&mut self) -> RetiredPeers {
         self.version = PeerSetVersion::next();
-        self.recovery_at = None;
+        self.recovery = None;
         RetiredPeers {
             peers: core::mem::take(&mut self.peers),
             _ids: core::mem::take(&mut self.state.ids),

@@ -8,10 +8,23 @@
 //! keypair whose send a first key change expired, a hybrid initiation in flight (retired by the key
 //! change and wiped when the `KeyChanged` is dropped) and a responder keypair waiting in `next`.
 //!
+//! Then the recovery a key change schedules (`recovery-classic`, `recovery-hybrid`): every peer
+//! with an initiation in flight and a packet staged behind it, so after the key change every peer
+//! owes a fresh handshake. The `dispatch_events` calls that start them are driven as a host does,
+//! at the recovery's due time, with a data round trip to an unrelated peer between calls and no
+//! other timer due: `pass_us` is one `dispatch_events` call, `drain_ms` all of them, `passes` their
+//! number, `scan_us` the cost of walking the peers that no longer wait (a least-squares fit of
+//! `pass_us` against the call index, times the number of calls), and `other_send_us` /
+//! `other_recv_us` the round trip in between. `recovery-scan` times the one call that walks `n`
+//! peers with nothing owed and starts one handshake; against `peers=0`, the walk alone.
+//!
 //! Run with `cargo bench -p geiserx_ts_tunnel --bench key_change`; set `BENCH_SAMPLES` to change
 //! the number of samples per size (default 5) and `BENCH_PEERS` to a comma-separated list of sizes.
 
-use std::{collections::HashMap, time::Instant};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 use ts_packet::PacketMut;
 use ts_tunnel::{Endpoint, NodeKeyPair, PeerConfig, PeerId, PreparedKeyChange};
@@ -92,6 +105,162 @@ fn us(start: Instant) -> f64 {
     start.elapsed().as_secs_f64() * 1e6
 }
 
+/// Measurements of one key-change recovery drain: `n` peers each with an initiation in flight and
+/// a packet staged, a key change, then `dispatch_events` at `next_event` until no call is due,
+/// with a data round trip to a peer outside the drain between calls.
+fn recovery_drain(n: u32, hybrid: bool, rows: &mut HashMap<&'static str, Vec<f64>>) {
+    let cfg = |key, psk: &ts_tunnel::Psk| PeerConfig {
+        key,
+        psk: psk.clone(),
+        persistent_keepalive_interval: None,
+        hybrid,
+    };
+    let mut ep = Endpoint::new(NodeKeyPair::new());
+    let psk: ts_tunnel::Psk = rand::random();
+    for i in 0..n {
+        ep.upsert_peer(PeerId(i), cfg(NodeKeyPair::new().public, &psk));
+    }
+    let pings = (0..n).map(|i| (PeerId(i), vec![PacketMut::from(&b"ping"[..])]));
+    assert_eq!(ep.send(pings).to_peers.len(), n as usize);
+    let key = NodeKeyPair::new();
+    let change = PreparedKeyChange::new(Some(key.clone()), ep.peer_set_version());
+    let changed = ep.set_private_key(change).expect("current");
+    assert_eq!(changed.retired_initiations(), n as usize);
+    drop(changed);
+
+    // A peer outside the drain, with a session under the new key.
+    let other = PeerId(n);
+    let them = NodeKeyPair::new();
+    ep.upsert_peer(other, cfg(them.public, &psk));
+    let mut remote = Endpoint::new(them);
+    remote.upsert_peer(PeerId(0), cfg(key.public, &psk));
+    let init = ep.send([(other, vec![PacketMut::from(&b"ping"[..])])]);
+    let resp = remote.recv(init.to_peers.into_values().flatten());
+    let data = ep.recv(resp.to_peers.into_values().flatten());
+    assert_eq!(
+        remote
+            .recv(data.to_peers.into_values().flatten())
+            .to_local
+            .len(),
+        1
+    );
+
+    // The retired initiations' retransmit events are still queued (disowned) and may come due
+    // before the recovery: dispatch them as a host would, until the recovery's first call starts
+    // handshakes. The drain then runs at that time. The pause keeps the retransmit timers the
+    // drain arms (5 s or more after it starts) after that time, which is at most 5.334 s after
+    // the key change.
+    std::thread::sleep(Duration::from_millis(400));
+    let initiations =
+        |out: ts_tunnel::EventResult| out.to_peers.values().map(Vec::len).sum::<usize>();
+    let mut passes = Vec::new();
+    let (at, mut started) = loop {
+        let at = ep.next_event().expect("the recovery is scheduled").start();
+        let start = Instant::now();
+        let out = ep.dispatch_events(at);
+        let pass = us(start);
+        let started = initiations(out);
+        if started > 0 {
+            passes.push(pass);
+            break (at, started);
+        }
+    };
+    loop {
+        let start = Instant::now();
+        let sent = ep.send([(other, vec![PacketMut::from(&b"ping"[..])])]);
+        rows.entry("other_send_us").or_default().push(us(start));
+        assert_eq!(
+            remote
+                .recv(sent.to_peers.into_values().flatten())
+                .to_local
+                .len(),
+            1
+        );
+        let back = remote.send([(PeerId(0), vec![PacketMut::from(&b"pong"[..])])]);
+        let start = Instant::now();
+        let got = ep.recv(back.to_peers.into_values().flatten());
+        rows.entry("other_recv_us").or_default().push(us(start));
+        assert_eq!(got.to_local.len(), 1);
+
+        if ep.next_event().is_none_or(|due| due.start() > at) {
+            break;
+        }
+        let start = Instant::now();
+        let out = ep.dispatch_events(at);
+        passes.push(us(start));
+        started += initiations(out);
+    }
+    assert_eq!(started, n as usize, "one fresh initiation per peer");
+    let k = passes.len() as f64;
+    let mean_i = (k - 1.0) / 2.0;
+    let mean_t = passes.iter().sum::<f64>() / k;
+    let (mut cov, mut var) = (0.0, 0.0);
+    for (i, t) in passes.iter().enumerate() {
+        cov += (i as f64 - mean_i) * (t - mean_t);
+        var += (i as f64 - mean_i).powi(2);
+    }
+    let slope = if var > 0.0 { cov / var } else { 0.0 };
+    rows.entry("scan_us").or_default().push(slope * k);
+    rows.entry("passes").or_default().push(k);
+    rows.entry("drain_ms")
+        .or_default()
+        .push(passes.iter().sum::<f64>() / 1e3);
+    rows.entry("pass_us").or_default().extend(passes);
+}
+
+/// The recovery call's walk over peers that do not wait for it: `idle` peers with nothing owed
+/// and one peer whose initiation each sample's key change retires, so every recovery call walks
+/// all of them and starts one handshake. Compare `pass_us` with `idle` = 0 for the walk alone.
+fn recovery_scan(idle: u32, samples: usize, rows: &mut HashMap<&'static str, Vec<f64>>) {
+    let mut ep = Endpoint::new(NodeKeyPair::new());
+    let psk: ts_tunnel::Psk = rand::random();
+    for i in 0..=idle {
+        let config = PeerConfig {
+            key: NodeKeyPair::new().public,
+            psk: psk.clone(),
+            persistent_keepalive_interval: None,
+            hybrid: false,
+        };
+        ep.upsert_peer(PeerId(i), config);
+    }
+    let owed = PeerId(idle);
+    ep.send([(owed, vec![PacketMut::from(&b"ping"[..])])]);
+    for _ in 0..samples {
+        let change = PreparedKeyChange::new(Some(NodeKeyPair::new()), ep.peer_set_version());
+        let changed = ep.set_private_key(change).expect("current");
+        assert_eq!(changed.retired_initiations(), 1);
+        loop {
+            let at = ep.next_event().expect("the recovery is scheduled").start();
+            let start = Instant::now();
+            let out = ep.dispatch_events(at);
+            let pass = us(start);
+            if !out.to_peers.is_empty() {
+                assert_eq!(out.to_peers[&owed].len(), 1);
+                rows.entry("pass_us").or_default().push(pass);
+                break;
+            }
+        }
+    }
+}
+
+fn print_rows(shape: &str, n: u32, mut rows: HashMap<&str, Vec<f64>>) {
+    let mut names: Vec<_> = rows.keys().copied().collect();
+    names.sort();
+    for name in names {
+        let mut v = rows.remove(name).unwrap();
+        v.sort_by(f64::total_cmp);
+        // Nearest-rank percentiles.
+        let rank = |p: f64| v[((p * v.len() as f64).ceil() as usize).clamp(1, v.len()) - 1];
+        println!(
+            "shape={shape} peers={n} {name} p50={:.1} p99={:.1} max={:.1} samples={}",
+            rank(0.50),
+            rank(0.99),
+            v[v.len() - 1],
+            v.len()
+        );
+    }
+}
+
 fn main() {
     let samples = std::env::var("BENCH_SAMPLES")
         .ok()
@@ -148,21 +317,22 @@ fn main() {
                 drop(retired);
                 rows.entry("drop_retired_us").or_default().push(us(start));
             }
-            let mut names: Vec<_> = rows.keys().copied().collect();
-            names.sort();
-            for name in names {
-                let mut v = rows.remove(name).unwrap();
-                v.sort_by(f64::total_cmp);
-                // Nearest-rank percentiles.
-                let rank = |p: f64| v[((p * v.len() as f64).ceil() as usize).clamp(1, v.len()) - 1];
-                println!(
-                    "shape={shape} peers={n} {name} p50={:.1} p99={:.1} max={:.1} samples={}",
-                    rank(0.50),
-                    rank(0.99),
-                    v[v.len() - 1],
-                    v.len()
-                );
+            print_rows(shape, n, rows);
+        }
+    }
+    for &n in [0].iter().chain(&sizes) {
+        let mut rows = HashMap::new();
+        recovery_scan(n, samples * 10, &mut rows);
+        print_rows("recovery-scan", n, rows);
+    }
+    for (shape, hybrid) in [("recovery-classic", false), ("recovery-hybrid", true)] {
+        // With no peers there is nothing to recover.
+        for &n in sizes.iter().filter(|&&n| n > 0) {
+            let mut rows = HashMap::new();
+            for _ in 0..samples {
+                recovery_drain(n, hybrid, &mut rows);
             }
+            print_rows(shape, n, rows);
         }
     }
 }

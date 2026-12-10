@@ -882,6 +882,14 @@ impl Peer {
         self.retry_owed || !self.staged.0.is_empty()
     }
 
+    /// Whether the key-change recovery still has to start this peer's handshake: it owes one
+    /// and none is in flight. [`Self::recover`] ends it with a key: it starts an initiation, or
+    /// (staged packets and a keypair that may send) sends them, and a sendable keypair has
+    /// already settled [`Self::retry_owed`].
+    fn awaits_recovery(&self) -> bool {
+        !self.handshake.is_active() && self.owes_handshake()
+    }
+
     /// The key-change recovery (D-K2): unless an initiation is in flight, send what is staged
     /// (which starts a handshake if no keypair may send, [`Self::send_staged`]), or start the
     /// handshake a retired initiation was owed. Whatever makes a keypair sendable after a key
@@ -981,11 +989,13 @@ pub struct Endpoint {
     /// Moves with every change to the node-key index or the private key; see
     /// [`PeerSetVersion`]. Read only by [`Endpoint::set_private_key`].
     version: PeerSetVersion,
-    /// When the peers a key change left wanting a handshake start one ([`Peer::recover`]; D-K2).
-    /// One wakeup for all of them, outside the scheduler, so the key change does no scheduler work
-    /// per peer. Run first by [`Endpoint::dispatch_events`] and reported by
-    /// [`Endpoint::next_event`].
-    recovery_at: Option<Instant>,
+    /// When the next pass of the key-change recovery is due ([`Peer::recover`]; D-K2): a
+    /// retransmit period after a change to a key, with the coalescing tail (an earlier pending
+    /// range is kept), or, after a pass that left peers waiting, that pass's `now` with no tail;
+    /// `None` when no pass is scheduled. One wakeup for all the peers, outside the scheduler, so
+    /// the key change does no scheduler work per peer. Run by [`Endpoint::dispatch_events`] (at most [`RECOVERY_BATCH`] peers a pass)
+    /// and reported by [`Endpoint::next_event`].
+    recovery: Option<TimeRange>,
 }
 
 struct EndpointState {
@@ -1014,7 +1024,7 @@ impl Endpoint {
             },
             peers: HashMap::new(),
             version: PeerSetVersion::next(),
-            recovery_at: None,
+            recovery: None,
         }
     }
 
@@ -1411,11 +1421,8 @@ impl Endpoint {
         let mut out = EventResult::default();
         // The due batch is taken out first, so a retransmit the recovery arms is not in it.
         let due = self.state.scheduler.dispatch_with_ids(now);
-        if self.recovery_at.is_some_and(|at| at <= now) {
-            self.recovery_at = None;
-            for peer in self.peers.values_mut() {
-                peer.recover(&mut self.state, &mut out);
-            }
+        if self.recovery.is_some_and(|at| at.start() <= now) {
+            self.recovery = self.recover_batch(now, &mut out);
         }
         for (id, event) in due {
             self.fire(&id, event, &mut out);
@@ -1423,6 +1430,28 @@ impl Endpoint {
         #[cfg(test)]
         self.assert_slot_index_invariant();
         out
+    }
+
+    /// One pass of the key-change recovery (D-K2): start the owed handshakes of at most
+    /// [`RECOVERY_BATCH`] peers waiting for it ([`Peer::awaits_recovery`]), and return when the
+    /// next pass is due: at `now`, with no coalescing tail, if another peer was seen waiting,
+    /// else never. A started peer has an initiation in flight and no longer waits, so the peers'
+    /// own state is the cursor. Without a key nothing can start: the intent stays on the peers
+    /// and the next key change to a key schedules the recovery again.
+    fn recover_batch(&mut self, now: Instant, out: &mut EventResult) -> Option<TimeRange> {
+        self.state.identity.as_ref()?;
+        let mut started = 0;
+        for peer in self.peers.values_mut() {
+            if !peer.awaits_recovery() {
+                continue;
+            }
+            if started == RECOVERY_BATCH {
+                return Some(TimeRange::new(now, now));
+            }
+            peer.recover(&mut self.state, out);
+            started += 1;
+        }
+        None
     }
 
     /// The dispatch gate: run `event`'s callback only if `id` is the arm its peer currently owns
@@ -1459,13 +1488,16 @@ impl Endpoint {
     /// [`Endpoint::dispatch_events`] should be called at some point in the returned [`TimeRange`]
     /// to keep the wireguard state machine functioning correctly.
     ///
-    /// See [`Scheduler::next_dispatch_range`] for additional details.
+    /// See [`Scheduler::next_dispatch_range`] for additional details. A scheduled key-change
+    /// recovery is merged in: a change to a key schedules it a retransmit period later with the
+    /// usual coalescing tail (an earlier pending range is kept); a pass that left peers waiting
+    /// schedules the next at its own `now` with no tail, so the range returned after it ends at
+    /// or before that `now`, and a host that waits for the range's end calls again at once.
     pub fn next_event(&self) -> Option<TimeRange> {
         let timers = self.state.scheduler.next_dispatch_range();
-        let Some(at) = self.recovery_at else {
+        let Some(recovery) = self.recovery else {
             return timers;
         };
-        let recovery = TimeRange::new(at, at + HANDSHAKE_RETRANSMIT_COALESCE);
         let Some(timers) = timers else {
             return Some(recovery);
         };
@@ -1786,6 +1818,24 @@ fn new_handshake_delay() -> Duration {
 /// `target` (which already carries Go's upward jitter). Kept small so the effective retransmit
 /// window stays within a few tens of ms of Go's `[5.000s, 5.334s)`.
 const HANDSHAKE_RETRANSMIT_COALESCE: Duration = Duration::from_millis(50);
+
+/// The most peers one [`Endpoint::dispatch_events`] call's key-change recovery pass starts a
+/// handshake for (D-K2); if more wait, the pass schedules the next at its own `now`.
+///
+/// wireguard-go has no shared pass: each retired initiation keeps its own retransmit timer, a
+/// `time.AfterFunc` (`device/timers.go:31-49`) whose deadline carries up to 334 ms of jitter
+/// (`:197-200`); each callback handles one peer, building its initiation
+/// (`expiredRetransmitHandshake`, `:87-116` → `SendHandshakeInitiation`, `device/send.go:168-192`)
+/// under that peer's handshake lock and a read lock on the static identity
+/// (`device/noise-protocol.go:351-357`), and callbacks may run concurrently. This endpoint is
+/// single-threaded and runs under its caller's lock. Measured on an Apple M4 under load,
+/// starting every owed handshake in one call took 1.9 s (classic) and 2.8 s (hybrid) at 5,000
+/// peers, about 385 µs and 565 µs per initiation; from that, eight initiations are an estimated
+/// 4.5 ms (hybrid) or 3.1 ms (classic) of initiation building.
+/// The cap limits the recovery pass only: the same call also walks the peers that no longer
+/// wait (measured at about 40 µs for 5,000) and runs every ordinary timer that is due, which may
+/// start handshakes of its own.
+const RECOVERY_BATCH: usize = 8;
 
 /// How many handshake initiations must arrive inside [`UNDER_LOAD_WINDOW`] before the endpoint
 /// treats itself as under load and starts demanding cookies.
