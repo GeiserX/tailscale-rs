@@ -405,6 +405,7 @@ impl Peer {
         true
     }
 
+    /// Returns whether a promotion sent staged data, as [`Self::recv_transport_data`] does.
     #[tracing::instrument(level = "trace", skip_all, fields(?session_id, n_packets = packets.len()))]
     fn recv(
         &mut self,
@@ -412,7 +413,7 @@ impl Peer {
         session_id: SessionId,
         mut packets: Vec<PacketMut>,
         out: &mut RecvResult,
-    ) {
+    ) -> bool {
         let pre_len = packets.len();
 
         packets.retain_mut(|packet| match Message::try_from(packet.as_ref()) {
@@ -444,7 +445,7 @@ impl Peer {
             tracing::trace!(n_dropped = pre_len - post_len, "dropped packets");
         }
 
-        self.recv_transport_data(endpoint, session_id, packets, Instant::now(), out);
+        self.recv_transport_data(endpoint, session_id, packets, Instant::now(), out)
     }
 
     fn recv_cookie_reply(&mut self, packet: &CookieReply) {
@@ -515,6 +516,10 @@ impl Peer {
     /// Decrypt transport packets for `session_id` and act on them, with every keypair check made
     /// at `now`: one clock reading, so a keypair promoted here is not found expired by the staged
     /// send that follows.
+    ///
+    /// Returns whether a promotion sent staged data. That data goes out when the caller transmits
+    /// the result, after the whole batch is read, so [`Endpoint::recv_from_at`] arms the "stopped
+    /// hearing back" timer for it once the batch is done.
     fn recv_transport_data(
         &mut self,
         endpoint: &mut EndpointState,
@@ -522,12 +527,12 @@ impl Peer {
         packets: Vec<PacketMut>,
         now: Instant,
         out: &mut RecvResult,
-    ) {
+    ) -> bool {
         let (mut packets, promoted) =
             self.keypairs
                 .receive(&mut endpoint.ids, session_id, packets, now);
         if packets.is_empty() {
-            return;
+            return false;
         }
 
         // Any authenticated packet (data OR keepalive — both decrypt non-empty here, a keepalive's
@@ -557,6 +562,7 @@ impl Peer {
             self.schedule_keepalive(&mut endpoint.scheduler);
         }
 
+        let mut data_sent = false;
         if promoted {
             // The peer's first packet on the keypair we derived as responder confirmed it, and it
             // is now current (wireguard-go `ReceivedWithKeypair`). The handshake is complete, as
@@ -581,10 +587,9 @@ impl Peer {
             out.note_session_established(self.id);
             // Staged data sent here arms the "stopped hearing back" timer, as in `send` (Go
             // `timersDataSent`). With the superseded initiation's retransmit cancelled above, it
-            // is what starts a fresh handshake if nothing comes back.
-            if self.send_staged(endpoint, now, out) {
-                self.arm_new_handshake(&mut endpoint.scheduler);
-            }
+            // is what starts a fresh handshake if nothing comes back. The caller arms it after the
+            // batch, so an initiation later in the batch does not cancel it.
+            data_sent = self.send_staged(endpoint, now, out);
         }
 
         // Receive-triggered rekey (Go `keepKeyFreshReceiving`): a packet authenticated on this
@@ -598,6 +603,7 @@ impl Peer {
         if !self.handshake.is_active() && self.keypairs.keep_key_fresh_receiving(now) {
             self.start_handshake(endpoint, out);
         }
+        data_sent
     }
 
     fn respond_to_handshake(
@@ -1162,11 +1168,14 @@ impl Endpoint {
             }
         }
 
+        let mut data_sent = Vec::new();
         for (peer_id, session_id, packets) in passes.into_iter().flatten() {
             let Some(peer) = self.peers.get_mut(&peer_id) else {
                 continue;
             };
-            peer.recv(&mut self.state, session_id, packets, &mut ret);
+            if peer.recv(&mut self.state, session_id, packets, &mut ret) {
+                data_sent.push(peer_id);
+            }
         }
 
         if !handshakes.is_empty() {
@@ -1175,6 +1184,18 @@ impl Endpoint {
 
         for packet in handshakes {
             self.process_one_handshake(from, packet, now, &mut ret);
+        }
+
+        // Staged data sent at a promotion goes out when the caller transmits `ret`, after every
+        // message in the batch is handled. wireguard-go arms the "stopped hearing back" timer when
+        // its send routine sends the data (`timersDataSent`, `device/send.go:767-781`), and a
+        // verified initiation cancels it (`device/receive.go:354-355`). Arm it here, after the
+        // initiations: one later in the batch arrived before the data went out, so it does not
+        // show that the peer heard it.
+        for peer_id in data_sent {
+            if let Some(peer) = self.peers.get_mut(&peer_id) {
+                peer.arm_new_handshake(&mut self.state.scheduler);
+            }
         }
 
         #[cfg(test)]
