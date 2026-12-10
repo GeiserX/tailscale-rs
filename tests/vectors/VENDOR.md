@@ -26,7 +26,7 @@ set. These vectors are the guard against that silent wire-incompatibility. They 
 
 ## Provenance
 
-All vectors were generated with:
+The vectors built from `gen/`'s shared `go.mod` were generated with the toolchain below. Rows that name their own toolchain or module say so: `tka_signed_netmap.json` comes from `tailscale.com` v1.106.0's own module and toolchain (`gen/tka_wire/gen.sh`).
 
 - **Toolchain:** `go1.26.4 darwin/arm64`.
 - **`tailscale.com` v1.100.0** — the real shipping TKA package; source of the CBOR + SigHash golden.

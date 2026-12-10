@@ -4148,7 +4148,7 @@ mod cached_replay_tests {
     /// beside the chain of the lock Go created (`tests/vectors/gen/tka_wire`): at the head the
     /// frame recorded, the tracker's admission installs exactly the peers Go admits; at any other
     /// head none of them is replayed. A cached `KeySignature` that is not base64 refuses the frame,
-    /// and one whose CBOR the decoder refuses drops only its peer, as on the live path. Before TKA1
+    /// and one whose CBOR the decoder refuses drops only its peer, as on the live path. Before #760
     /// a cached `KeySignature` decoded to the bytes of its base64 text, so no signed peer survived a
     /// cold start.
     #[cfg(unix)]
