@@ -106,8 +106,17 @@ network-monitor = ["dep:ts_netmon"]
 # `GetCertificate` message; a self-hosted control plane 501s on set-dns so issuance is
 # non-functional there.
 acme = ["ts_control/acme"]
+# Off by default. The hidden `bench_hooks` module: what `benches/map_frame.rs` reaches inside the
+# crate (a peer tracker fed folded maps the way the control runner feeds it). Not API. Only the
+# dev-dependency on this crate below turns it on; never enable it from a normal dependency
+# (`cargo run -p checks` fails if one does).
+bench-hooks = []
 
 [dev-dependencies]
+# This crate with `bench-hooks`, so its benches build wherever they are built (`cargo bench`, and
+# CI's clippy `--benches` lane) without a feature flag. A dev-dependency only, so no normal build of
+# this crate or of a crate that depends on it compiles the hooks.
+geiserx_ts_runtime = { path = ".", features = ["bench-hooks"] }
 proptest = "1.11"
 # The fake NAT-PMP/PCP router and `TestCap` for the port-mapper driver tests (loopback only; the
 # `test-harness` feature is never enabled by a normal dependency).
@@ -126,6 +135,18 @@ ed25519-dalek = "2"
 # feature of the tokio already in the graph, and it is dev-only, so nothing on any egress path
 # changes.
 tokio = { workspace = true, features = ["test-util"] }
+
+# CPU per applied map frame, from the client's fold to the peer tracker's install, at 100, 1k and
+# 5k peers, with Tailnet Lock off and on. A plain binary that prints a table; see the file header:
+#   cargo bench -p geiserx_ts_runtime --bench map_frame
+# In this repository the dev-dependency above supplies `bench-hooks`. A published package drops that
+# dev-dependency, so there the bench needs `--features bench-hooks`, and without it is skipped.
+# `cargo test` runs it as one short run at 10 peers, so its checks run in CI.
+[[bench]]
+name = "map_frame"
+harness = false
+test = true
+required-features = ["bench-hooks"]
 
 [lints]
 workspace = true
