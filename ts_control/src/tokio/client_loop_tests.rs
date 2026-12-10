@@ -1973,7 +1973,7 @@ async fn a_later_handle_cannot_rename_the_folded_session() {
     assert!(next.1.peers.is_empty(), "the old session's peer is gone");
 }
 
-// ---- FX: Go testcontrol's key expiry and node removal, as this client sees them today ----
+// ---- Go testcontrol's key expiry and node removal, as this client sees them today ----
 
 /// A control that answers under `expire_all`.
 fn expiring(expire_all: &ExpireAllNodes) -> impl Fn(usize) -> FakeControl + Send + Sync + 'static {
@@ -2010,7 +2010,7 @@ fn registrations(client: &mut Loop) -> usize {
 /// goes: `SetExpireAllNodes(true)` reaches the open poll as a map whose self node expired a minute
 /// ago, and `SetExpireAllNodes(false)` as one whose self node does not expire. This pins what the
 /// client does today: it hands both maps on and does nothing itself. The same poll stays up and
-/// nothing registers again. `NeedsLogin` and the way back to `Running` are the backend's (P13).
+/// nothing registers again. `NeedsLogin` and the way back to `Running` are the backend's.
 #[tokio::test(start_paused = true)]
 async fn expire_all_nodes_reaches_the_open_poll() {
     let expire_all = ExpireAllNodes::default();
@@ -2055,9 +2055,9 @@ async fn expire_all_nodes_reaches_the_open_poll() {
 /// Go's `doLogin` (`direct.go:864-871`) does not log in on it: unless the attempt is already a
 /// regeneration, it registers once more with a new node key, the old one as `OldNodeKey` when one
 /// is persisted (`doLoginOrRegen`, `direct.go:536-547`), and that attempt fails if control still
-/// says expired. This pins what the client does today, the gap S5b closes: it ignores the field,
-/// reports the login as a success and polls with the key control called expired. The poll's self
-/// node has expired, as testcontrol sends it.
+/// says expired. This pins what the client does today, a gap still to close: it ignores the
+/// field, reports the login as a success and polls with the key control called expired. The poll's
+/// self node has expired, as testcontrol sends it.
 #[tokio::test(start_paused = true)]
 async fn node_key_expired_register_is_taken_as_a_login() {
     let expire_all = ExpireAllNodes::default();
@@ -2104,9 +2104,10 @@ async fn node_key_expired_register_is_taken_as_a_login() {
 /// Go `TestMapRequestNodeRemoved` (`controlclient_test.go:600-633`): control answers every map
 /// request with 404 or 500 and "node not found" (the fake's wire test
 /// `rejecting_map_requests_rejects_only_map_requests` pins each status, which this client does not
-/// tell apart). Go wraps `ErrNodeRemoved` around the 404 error, and not around the 500. This pins what the client does today, the gap P13b closes: both are the
-/// same plain poll error (`Error::Internal(Http, MapRequest)`), never `StatusError::NodeRemoved`,
-/// and after either the client registers again and polls again.
+/// tell apart). Go wraps `ErrNodeRemoved` around the 404 error, and not around the 500. This
+/// pins what the client does today, a gap still to close: both are the same plain poll error
+/// (`Error::Internal(Http, MapRequest)`), never `StatusError::NodeRemoved`, and after either the
+/// client registers again and polls again.
 #[tokio::test(start_paused = true)]
 async fn map_request_404_and_500_are_plain_poll_errors() {
     for (name, status, go_node_removed) in [("404", 404, true), ("500", 500, false)] {

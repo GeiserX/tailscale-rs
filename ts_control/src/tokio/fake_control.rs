@@ -119,8 +119,10 @@ impl FakeControl {
 #[derive(Clone)]
 pub(crate) struct ExpireAllNodes(Arc<watch::Sender<bool>>);
 
-/// The self node [`ExpireAllNodes`] sends, before its `Key` and `KeyExpiry`: a usable node on
-/// documentation addresses, as a testcontrol node has its addresses (`testcontrol.go:1105-1139`).
+/// The self node [`ExpireAllNodes`] sends, before its `Key` and `KeyExpiry`: a usable node with
+/// addresses and allowed IPs, as a testcontrol node has (`testcontrol.go:1105-1139`). Its
+/// addresses are documentation addresses, where testcontrol gives `100.64.x.y` and the matching
+/// `Tailscale4To6` address.
 const SELF_NODE: &str = r#"{"ID": 1, "StableID": "self-1",
     "Addresses": ["192.0.2.1/32", "2001:db8::1/128"],
     "AllowedIPs": ["192.0.2.1/32", "2001:db8::1/128"], "MachineAuthorized": true}"#;
