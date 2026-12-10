@@ -1604,9 +1604,30 @@ mod test {
         }
     }
 
+    /// A row whose stable ID changes under the same control ID and node key keeps its `PeerId`
+    /// and leaves the old stable ID's index entry: the old ID stops resolving, the new one resolves.
+    #[test]
+    fn a_changed_stable_id_leaves_the_old_entry() {
+        let mut db = PeerDb::default();
+        let node = Node {
+            stable_id: StableNodeId("old".to_string()),
+            ..rand_node()
+        };
+        let id = db.upsert(&node);
+        let renamed = Node {
+            stable_id: StableNodeId("new".to_string()),
+            ..node.clone()
+        };
+        assert_eq!(db.upsert(&renamed), id);
+        assert!(db.get(&node.stable_id).is_none());
+        assert_eq!(db.get(&renamed.stable_id).map(|(id, _)| id), Some(id));
+        db.remove_peer(id).unwrap();
+        assert!(db.index_state.is_empty());
+    }
+
     #[test]
     fn node_key_or_stableid_churn_no_panic() {
-        // Exercises the generic `maybe_update_idx` path (node_key / stable_id / control_idx). A
+        // Exercises the generic `maybe_update` path (node_key / stable_id / control_idx). A
         // peer re-registering with a node_key that another peer transiently claimed must not panic
         // the actor on the old-value removal (tsr-gxq).
         let mut db = PeerDb::default();
