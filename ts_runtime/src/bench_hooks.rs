@@ -2,32 +2,30 @@
 //!
 //! The feature is off by default. Only this crate's own dev-dependency on itself turns it on, so
 //! the benches build in every lane that builds them, and no crate that depends on this one compiles
-//! this module unless it asks for the feature. Hidden and unstable: none of this is API.
+//! this module unless it asks for the feature (`cargo run -p checks` fails if a normal dependency
+//! does). Hidden and unstable: none of this is API.
 //!
 //! Every bench touch point lives here, so when the way a map reaches the peer tracker changes, this
 //! module is the one place to re-point.
 
 use std::sync::Arc;
 
-use kameo::{
-    actor::{ActorRef, Spawn as _},
-    message::{Context, Message},
-};
-use kameo_actors::message_bus::Unregister;
+use kameo::actor::{ActorRef, Spawn as _};
 use tokio::sync::watch;
 use ts_control::{FoldedMap, SessionOpen};
 
 use crate::{Env, compat::LegacyProjection, env::ForwarderConfig, peer_tracker::PeerTracker};
 
-/// A peer tracker on a bus of its own, fed folded maps the way the control runner feeds it.
+/// A peer tracker fed folded maps the way the control runner feeds it.
 ///
 /// The tracker is spawned with the arguments `Runtime::spawn` gives it: a Tailnet-Lock authority
-/// cell, an empty control-clock cell and the initial epoch. Nothing else subscribes to the bus, so
-/// only the tracker installs the updates.
+/// cell, an empty control-clock cell and the initial epoch. Its bus has no other subscriber, so
+/// only the tracker's own work is measured, not the dataplane's, MagicDNS's or the route
+/// updater's.
 pub struct PeerTrackerRig {
-    env: Env,
     tracker: ActorRef<PeerTracker>,
     projection: LegacyProjection,
+    _env: Env,
     _authority: watch::Sender<Option<Arc<ts_tka::Authority>>>,
     _control_time: watch::Sender<Option<ts_control::ControlTimeSample>>,
     _epoch: watch::Sender<ts_control::Epoch>,
@@ -49,15 +47,10 @@ impl PeerTrackerRig {
         let (control_time_tx, control_time) = watch::channel(None);
         let (epoch_tx, epoch) = watch::channel(ts_control::Epoch::initial());
         let tracker = PeerTracker::spawn((env.clone(), authority, control_time, epoch));
-        // The tracker subscribes in `on_start`; this answer comes after it.
-        tracker
-            .ask(Barrier)
-            .await
-            .expect("the peer tracker started");
         Self {
-            env,
             tracker,
             projection: LegacyProjection::default(),
+            _env: env,
             _authority: authority_tx,
             _control_time: control_time_tx,
             _epoch: epoch_tx,
@@ -66,27 +59,18 @@ impl PeerTrackerRig {
 
     /// Hand `map` to the tracker as the control runner hands it a map status that opened its
     /// session as `open`: project it onto a `StateUpdate` (a `Full` peer set for a session's first
-    /// map, a `Rebuild` after that), publish that on the bus, and return once the tracker has
-    /// installed it.
+    /// map, a `Rebuild` after that), and return once the tracker has installed it.
     ///
-    /// The runner's other per-map work (self-node expiry, SSH policy, the lock status, DNS) is not
-    /// done here, and the update carries no netmap-cache acknowledgement.
+    /// This repeats the runner's `MapChange::Rebuild` arm (`ControlRunner`'s `Status` handler in
+    /// `control_runner.rs`). When the runner hands the tracker maps another way, change this too,
+    /// or the bench keeps timing the old path. The update goes to the tracker with an `ask`, the
+    /// same handler the runner's bus publish reaches. The runner's other per-map work (self-node
+    /// expiry, SSH policy, the lock status, DNS) is not done here, and the update carries no
+    /// netmap-cache acknowledgement.
     pub async fn install_map(&mut self, open: SessionOpen, map: &FoldedMap) {
         let update = self.projection.project(open, map);
-        self.env
-            .publish(Arc::new(update))
-            .await
-            .expect("the bus is running");
-        // The bus hands a published message to each subscriber's mailbox before it reads its next
-        // message, so once it has answered this no-op the update is in the tracker's mailbox, and
-        // the tracker answers the barrier only after it has handled the update.
-        self.env
-            .bus
-            .ask(Unregister::<Barrier>::new(self.tracker.id()))
-            .await
-            .expect("the bus is running");
         self.tracker
-            .ask(Barrier)
+            .ask(Arc::new(update))
             .await
             .expect("the peer tracker is running");
     }
@@ -95,14 +79,4 @@ impl PeerTrackerRig {
     pub fn tracker(&self) -> &ActorRef<PeerTracker> {
         &self.tracker
     }
-}
-
-/// A message the tracker answers with nothing, once it has handled every message queued before it.
-#[derive(Clone, Copy)]
-struct Barrier;
-
-impl Message<Barrier> for PeerTracker {
-    type Reply = ();
-
-    async fn handle(&mut self, _: Barrier, _: &mut Context<Self, Self::Reply>) {}
 }

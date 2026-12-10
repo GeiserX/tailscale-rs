@@ -108,7 +108,8 @@ network-monitor = ["dep:ts_netmon"]
 acme = ["ts_control/acme"]
 # Off by default. The hidden `bench_hooks` module: what `benches/map_frame.rs` reaches inside the
 # crate (a peer tracker fed folded maps the way the control runner feeds it). Not API. Only the
-# dev-dependency on this crate below turns it on; never enable it from a normal dependency.
+# dev-dependency on this crate below turns it on; never enable it from a normal dependency
+# (`cargo run -p checks` fails if one does).
 bench-hooks = []
 
 [dev-dependencies]
@@ -140,9 +141,11 @@ tokio = { workspace = true, features = ["test-util"] }
 #   cargo bench -p geiserx_ts_runtime --bench map_frame
 # In this repository the dev-dependency above supplies `bench-hooks`. A published package drops that
 # dev-dependency, so there the bench needs `--features bench-hooks`, and without it is skipped.
+# `cargo test` runs it as one short run at 10 peers, so its checks run in CI.
 [[bench]]
 name = "map_frame"
 harness = false
+test = true
 required-features = ["bench-hooks"]
 
 [lints]

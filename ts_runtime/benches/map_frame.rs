@@ -3,23 +3,25 @@
 //!
 //! Each frame takes the path a live map frame takes today:
 //!
-//! 1. `FoldedMap::with_response` folds the frame's bytes into the session's map, as the control
-//!    client's run loop does;
+//! 1. `FoldedMap::with_response` decodes the frame's JSON and folds it into the session's map, the
+//!    fold the control client's run loop does (timed as `fold`);
 //! 2. the control runner's projection turns the folded map into a `StateUpdate` (a `Rebuild` with
-//!    the whole peer set), which is published on the bus;
+//!    the whole peer set);
 //! 3. the spawned `PeerTracker` actor installs it: expiry, then the Tailnet-Lock admission over the
-//!    whole set, then the peer db and the peer-state publication.
+//!    whole set, then the peer db and the peer-state publication (2 and 3 are timed as `install`).
 //!
 //! Steps 2 and 3 go through `ts_runtime::bench_hooks::PeerTrackerRig` (feature `bench-hooks`, which
 //! this crate's own dev-dependency turns on in this repository; from a published package, add
-//! `--features bench-hooks`). The control runner's other per-map work (self-node
-//! expiry, SSH policy, lock status, DNS) and the other bus subscribers (dataplane, MagicDNS, route
-//! updater, ...) are not part of it.
+//! `--features bench-hooks`). Not part of it: the client's frame read and decompression, its
+//! run-loop session checks and its netmap-cache aggregate; the control runner's other per-map work
+//! (self-node expiry, SSH policy, lock status, DNS); and the other bus subscribers (dataplane,
+//! MagicDNS, route updater, ...).
 //!
-//! Two frames, each changing one peer, the peer picked by a fixed stride:
+//! Three frames, each changing one peer, the peer picked by a fixed stride:
 //!
 //! - `endpoint`: a `PeersChangedPatch` with new `Endpoints`;
-//! - `online`: an `OnlineChange` that flips the peer's online state.
+//! - `online`: an `OnlineChange` that flips the peer's online state;
+//! - `seen`: a `PeerSeenChange` that sets or clears the peer's last-seen time.
 //!
 //! Three lock settings: `none` (no authority), `direct` (every peer carries a direct signature by
 //! the trusted key) and `rot10` (as `direct`, but every 10th peer carries a one-level rotation chain,
@@ -30,16 +32,16 @@
 //! admitted.
 //!
 //! **What is timed.** Thread CPU time (wall time where there is no thread clock: the output names
-//! the clock) of steps 1-3 for one frame. Everything runs on one current-thread runtime, so the bus
-//! and the tracker run on the timed thread. Building the fixtures, the first map, the frame bytes and
+//! the clock) of steps 1-3 for one frame. Everything runs on one current-thread runtime, so the
+//! tracker runs on the timed thread. Building the fixtures, the first map, the frame bytes and
 //! the check that each frame was installed (the changed peer is read back from the tracker after
 //! every frame) are not timed. The first map's install, which verifies every signature, is timed
 //! once per rig and shown as `first map`.
 //!
 //! **What is printed.** One `sample` line per run and point (the mean of that run's frames: 200
 //! frames at 100 peers, 20 at 1k, 10 at 5k), then a table: the median and min-max of those means in
-//! ms, and the number of runs. Runs are interleaved across all points, so drift in machine load
-//! spreads over every point rather than landing on one.
+//! ms, the medians of the `fold` and `install` halves, and the number of runs. Runs are interleaved
+//! across all points, so drift in machine load spreads over every point rather than landing on one.
 //!
 //! Fixtures: peers with node and disco keys from a fixed-seed PRNG, one `2001:db8::/32` address
 //! each (RFC 3849), endpoints in `192.0.2.0/24` and `198.51.100.0/24` (RFC 5737); the lock keys
@@ -55,6 +57,9 @@
 //! (`cargo bench --bench map_frame --no-run` prints the binary), then run the two binaries in turn
 //! several times (A, B, A, B, ...) with a few runs each and compare the pooled `sample` lines, so
 //! both see the same load.
+//!
+//! `cargo test` runs it too (the target sets `test = true`): without cargo bench's `--bench`
+//! argument it makes one short run at 10 peers, so the checks above run in CI.
 
 use std::{net::SocketAddr, sync::Arc, time::Instant};
 
@@ -140,6 +145,7 @@ impl Lock {
 enum Frame {
     Endpoint,
     Online,
+    Seen,
 }
 
 impl Frame {
@@ -147,6 +153,7 @@ impl Frame {
         match self {
             Frame::Endpoint => "endpoint",
             Frame::Online => "online",
+            Frame::Seen => "seen",
         }
     }
 }
@@ -250,6 +257,7 @@ struct Rig {
     tracker: PeerTrackerRig,
     map: FoldedMap,
     online: Vec<bool>,
+    seen: Vec<bool>,
     step: usize,
     first_map_ns: u64,
 }
@@ -271,14 +279,15 @@ impl Rig {
             tracker,
             map,
             online: vec![true; n],
+            seen: vec![false; n],
             step: 0,
             first_map_ns,
         }
     }
 
-    /// Fold and install one frame; returns the timed ns. Checks, untimed, that the tracker
-    /// installed the change.
-    async fn frame(&mut self, kind: Frame) -> u64 {
+    /// Fold and install one frame; returns the timed ns of the fold and of the install. Checks,
+    /// untimed, that the tracker installed the change.
+    async fn frame(&mut self, kind: Frame) -> (u64, u64) {
         self.step += 1;
         let i = (self.step * 7919) % self.n;
         let id = node_id(i);
@@ -290,6 +299,7 @@ impl Rig {
         .parse()
         .expect("an endpoint");
         let online = !self.online[i];
+        let seen = !self.seen[i];
         let bytes = match kind {
             Frame::Endpoint => {
                 format!(
@@ -297,6 +307,7 @@ impl Rig {
                 )
             }
             Frame::Online => format!(r#"{{"OnlineChange": {{"{id}": {online}}}}}"#),
+            Frame::Seen => format!(r#"{{"PeerSeenChange": {{"{id}": {seen}}}}}"#),
         };
 
         // The fold replaces the held map before the install, as the client's run loop does, so the
@@ -306,10 +317,11 @@ impl Rig {
             .map
             .with_response(bytes.as_bytes())
             .expect("a MapResponse");
+        let t1 = clock_ns();
         self.tracker
             .install_map(SessionOpen::Continuing, &self.map)
             .await;
-        let ns = clock_ns() - t0;
+        let t2 = clock_ns();
 
         let row = self.installed(i).await;
         match kind {
@@ -318,8 +330,12 @@ impl Rig {
                 assert_eq!(row.online, Some(online), "online state installed");
                 self.online[i] = online;
             }
+            Frame::Seen => {
+                assert_eq!(row.last_seen.is_some(), seen, "last-seen time installed");
+                self.seen[i] = seen;
+            }
         }
-        ns
+        (t1 - t0, t2 - t1)
     }
 
     async fn installed(&self, i: usize) -> Node {
@@ -379,16 +395,32 @@ fn ms(ns: u64) -> f64 {
     ns as f64 / 1e6
 }
 
-async fn run() {
-    let runs: usize = env_or("BENCH_RUNS", 10);
-    let sizes: Vec<usize> = std::env::var("BENCH_PEERS")
-        .unwrap_or_else(|_| "100,1000,5000".into())
-        .split(',')
-        .map(|s| s.trim().parse().expect("BENCH_PEERS: peer counts"))
-        .collect();
-    assert!(runs > 0, "BENCH_RUNS must be at least 1");
-    let frames_per_run = |n: usize| (20_000 / n.max(1)).clamp(10, 200);
-    let kinds = [Frame::Endpoint, Frame::Online];
+/// How long a run is: cargo bench's full settings, or `cargo test`'s one short run.
+#[derive(Clone, Copy)]
+enum Mode {
+    Bench,
+    Smoke,
+}
+
+async fn run(mode: Mode) {
+    let (runs, sizes, frames_per_run): (usize, Vec<usize>, fn(usize) -> usize) = match mode {
+        Mode::Bench => {
+            let runs = env_or("BENCH_RUNS", 10);
+            let sizes: Vec<usize> = std::env::var("BENCH_PEERS")
+                .unwrap_or_else(|_| "100,1000,5000".into())
+                .split(',')
+                .map(|s| s.trim().parse().expect("BENCH_PEERS: peer counts"))
+                .collect();
+            assert!(runs > 0, "BENCH_RUNS must be at least 1");
+            assert!(
+                sizes.iter().all(|&n| n > 0),
+                "BENCH_PEERS: peer counts must be at least 1"
+            );
+            (runs, sizes, |n| (20_000 / n).clamp(10, 200))
+        }
+        Mode::Smoke => (1, vec![10], |_| 2),
+    };
+    let kinds = [Frame::Endpoint, Frame::Online, Frame::Seen];
 
     check_lock_enforced().await;
 
@@ -408,23 +440,29 @@ async fn run() {
     }
 
     let start = Instant::now();
-    let mut samples: Vec<[Vec<u64>; 2]> = vec![[Vec::new(), Vec::new()]; rigs.len()];
+    // Per rig and frame kind, each run's mean ns per frame: [total, fold, install].
+    let mut samples = vec![vec![Vec::<[u64; 3]>::new(); kinds.len()]; rigs.len()];
     for run in 0..runs {
         for (r, rig) in rigs.iter_mut().enumerate() {
             for (k, kind) in kinds.into_iter().enumerate() {
                 let frames = frames_per_run(rig.n);
-                let mut total = 0;
+                let (mut fold, mut install) = (0, 0);
                 for _ in 0..frames {
-                    total += rig.frame(kind).await;
+                    let (f, i) = rig.frame(kind).await;
+                    fold += f;
+                    install += i;
                 }
-                let mean = total / frames as u64;
+                let fold = fold / frames as u64;
+                let install = install / frames as u64;
+                let mean = fold + install;
                 println!(
-                    "sample clock={CLOCK} run={run} peers={} frame={} lock={} frames={frames} ns_per_frame={mean}",
+                    "sample clock={CLOCK} run={run} peers={} frame={} lock={} frames={frames} \
+                     ns_per_frame={mean} fold_ns={fold} install_ns={install}",
                     rig.n,
                     kind.name(),
                     rig.lock.name(),
                 );
-                samples[r][k].push(mean);
+                samples[r][k].push([mean, fold, install]);
             }
         }
     }
@@ -432,23 +470,29 @@ async fn run() {
     println!();
     println!(
         "map_frame: {CLOCK} ms per applied frame (fold + projection + tracker install); \
-         median and min-max of {runs} run means; {:.0} s",
+         median and min-max of {runs} run means, and the medians of the fold and the install; \
+         {:.0} s",
         start.elapsed().as_secs_f64()
     );
     println!(
-        "{:>6}  {:<8}  {:<6}  {:>9}  {:>19}  {:>4}  {:>9}",
-        "peers", "frame", "lock", "median", "min-max", "runs", "first map"
+        "{:>6}  {:<8}  {:<6}  {:>9}  {:>19}  {:>9}  {:>9}  {:>4}  {:>9}",
+        "peers", "frame", "lock", "median", "min-max", "fold", "install", "runs", "first map"
     );
     for (r, rig) in rigs.iter().enumerate() {
         for (k, kind) in kinds.into_iter().enumerate() {
-            let (median, min, max) = median_min_max(samples[r][k].clone());
+            let column = |c: usize| samples[r][k].iter().map(|s| s[c]).collect::<Vec<_>>();
+            let (median, min, max) = median_min_max(column(0));
+            let (fold, _, _) = median_min_max(column(1));
+            let (install, _, _) = median_min_max(column(2));
             println!(
-                "{:>6}  {:<8}  {:<6}  {:>9.3}  {:>19}  {:>4}  {:>9.1}",
+                "{:>6}  {:<8}  {:<6}  {:>9.3}  {:>19}  {:>9.3}  {:>9.3}  {:>4}  {:>9.1}",
                 rig.n,
                 kind.name(),
                 rig.lock.name(),
                 ms(median),
                 format!("{:.3}-{:.3}", ms(min), ms(max)),
+                ms(fold),
+                ms(install),
                 samples[r][k].len(),
                 ms(rig.first_map_ns),
             );
@@ -457,9 +501,15 @@ async fn run() {
 }
 
 fn main() {
+    // cargo bench passes `--bench`; cargo test does not.
+    let mode = if std::env::args().any(|a| a == "--bench") {
+        Mode::Bench
+    } else {
+        Mode::Smoke
+    };
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("a tokio runtime")
-        .block_on(run());
+        .block_on(run(mode));
 }
