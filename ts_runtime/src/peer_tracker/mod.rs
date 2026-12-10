@@ -21,6 +21,8 @@ use crate::{
     status::StatusNode,
 };
 
+#[cfg(test)]
+mod incremental_tests;
 mod peer_db;
 #[cfg(test)]
 pub(crate) mod tka_wire_tests;
@@ -240,6 +242,50 @@ impl From<&Node> for RefreshPeer {
     }
 }
 
+/// The rows of `new` that are not `old`'s, when `new` holds exactly `old`'s node ids and each of
+/// those rows differs from `old`'s only in what Go's node mutations carry
+/// ([`differs_only_in_mutations`]); `None` otherwise. Rows the fold left as they were are the same
+/// `Arc`, so a set with a few patched rows costs one walk of pointer comparisons.
+fn patched_rows<'a>(
+    old: &ts_control::PeerMap,
+    new: &'a ts_control::PeerMap,
+) -> Option<Vec<&'a Node>> {
+    if old.len() != new.len() {
+        return None;
+    }
+    let mut patched = Vec::new();
+    for ((old_id, old), (new_id, new)) in old.iter().zip(new.iter()) {
+        if old_id != new_id {
+            return None;
+        }
+        if Arc::ptr_eq(old, new) {
+            continue;
+        }
+        if !differs_only_in_mutations(old, new) {
+            return None;
+        }
+        patched.push(&**new);
+    }
+    Some(patched)
+}
+
+/// Whether `new` differs from `old` only in the fields Go's node mutations carry: the endpoints,
+/// the home DERP region, the online state and the last-seen time (`NodeMutationsFromPatch`,
+/// `nodemut.go:111-138`). Go's map session can patch a few more fields (the node key, its
+/// signature and expiry, the disco key, the capability version and map, `map.go:620-668`), but
+/// none of those has a mutation, so Go rebuilds its netmap for them; so does this tracker. Any
+/// other field, including one added to [`Node`] later, makes the rows differ here.
+fn differs_only_in_mutations(old: &Node, new: &Node) -> bool {
+    let mut patched = old.clone();
+    patched
+        .underlay_addresses
+        .clone_from(&new.underlay_addresses);
+    patched.derp_region = new.derp_region;
+    patched.online = new.online;
+    patched.last_seen = new.last_seen;
+    patched == *new
+}
+
 /// Actor that tracks peer delta updates and emits new states.
 pub struct PeerTracker {
     peer_db: PeerDb,
@@ -248,8 +294,10 @@ pub struct PeerTracker {
     /// unfiltered netmap in the status it installs and runs the whole admission again over it when
     /// the lock changes or a peer's key expires (`SetControlClientStatus` from the expiry timer,
     /// `local.go:2255-2270`; `tkaFilterNetmapLocked` after a sync), so a peer kept out under the old
-    /// verdicts comes back once the new ones admit it (review 88 R2-H2). `None` before the first
-    /// whole set, and after a response this tracker patched in place, until the next whole set.
+    /// verdicts comes back once the new ones admit it (review 88 R2-H2). A continuing map installed
+    /// in place ([`patch_in_place`](Self::patch_in_place)) replaces it with its own set. `None`
+    /// before the first whole set, and after a response whose legacy `peer_patches` this tracker
+    /// applied to the installed rows, until the next whole set.
     candidate: Option<Candidate>,
     /// The control epoch the retained [`candidate`](Self::candidate) belongs to: the one the last
     /// [`EpochStarted`] fence named. A candidate is re-admitted only while the control runner is
@@ -258,6 +306,15 @@ pub struct PeerTracker {
     /// session, and the fence, which reaches this tracker after every update the old epoch
     /// published, drops the old set.
     candidate_epoch: ts_control::Epoch,
+    /// Control's time until which the last whole admission's expiry pass holds: the soonest key
+    /// expiry in the set it judged that was still ahead (`None`: none was). From then on a key in
+    /// that set has expired, and only a whole admission flags it and judges what that changes (a
+    /// rotation's predecessor coming back), so [`patch_in_place`](Self::patch_in_place) declines.
+    admitted_until: Option<chrono::DateTime<chrono::Utc>>,
+    /// Control's time when the last whole admission ran its expiry pass. Before it (our clock
+    /// stepped back), a key that pass found expired is not expired any more, and only a whole
+    /// admission restores it, so [`patch_in_place`](Self::patch_in_place) declines.
+    admitted_at: Option<chrono::DateTime<chrono::Utc>>,
     /// The control runner's current epoch (Go's `b.cc`), bumped by a logout before anything else.
     epoch: watch::Receiver<ts_control::Epoch>,
     seen_state_update: bool,
@@ -581,10 +638,12 @@ struct TkaVerdict {
 
 /// The per-peer Tailnet-Lock verdicts ([`PeerTracker::tka_snapshot_admits`]) of the last whole-set
 /// admission, by node key, with the signature each was judged on, under the authority they were
-/// judged by. Every map installs the whole folded set, so without it a frame that only flips a
-/// peer online would verify every peer's signature again. A verdict depends only on the authority,
-/// the node key and the signature, so one whose three are unchanged is reused; the cross-peer
-/// rotation filter still runs over the whole set each time. Holds the last set's entries only.
+/// judged by. A map that changes more than Go's node mutations carry is admitted whole, so without
+/// it a map that changes one peer's key would verify every peer's signature again. A verdict
+/// depends only on the authority, the node key and the signature, so one whose three are unchanged
+/// is reused; the cross-peer rotation filter still runs over the whole set each time. Holds the
+/// last set's entries only. Its authority also gates [`PeerTracker::patch_in_place`]: a map is
+/// installed in place only under the authority the installed set was judged by.
 #[derive(Default)]
 struct TkaVerdictMemo {
     authority: Option<Arc<ts_tka::Authority>>,
@@ -592,9 +651,22 @@ struct TkaVerdictMemo {
     /// How many verdicts were computed rather than reused.
     #[cfg(test)]
     computed: usize,
+    /// How many whole sets were judged.
+    #[cfg(test)]
+    sets: usize,
 }
 
 impl TkaVerdictMemo {
+    /// Whether the last whole admission judged its set under `authority`: the same authority, or no
+    /// lock both times.
+    fn judged_under(&self, authority: Option<&Arc<ts_tka::Authority>>) -> bool {
+        match (&self.authority, authority) {
+            (None, None) => true,
+            (Some(held), Some(authority)) => Arc::ptr_eq(held, authority),
+            _ => false,
+        }
+    }
+
     /// The verdict of each of `nodes` under `authority`, reused where the memo holds one for the
     /// same node key and signature under the same authority.
     fn verdicts(
@@ -602,6 +674,10 @@ impl TkaVerdictMemo {
         authority: Option<&Arc<ts_tka::Authority>>,
         nodes: &[&Node],
     ) -> Vec<TkaVerdict> {
+        #[cfg(test)]
+        {
+            self.sets += 1;
+        }
         let Some(authority) = authority else {
             self.authority = None;
             self.verdicts.clear();
@@ -811,6 +887,8 @@ impl kameo::Actor for PeerTracker {
             peer_db: PeerDb::default(),
             candidate: None,
             candidate_epoch,
+            admitted_until: None,
+            admitted_at: None,
             epoch,
             pending_requests: Default::default(),
             seen_state_update: false,
@@ -1271,11 +1349,16 @@ impl PeerTracker {
         // carry either, both, or (with a liveness-only delta) neither. Merge the upsert/deletion sets
         // so the published `PeerState` reflects every node touched by both passes; a node both
         // upserted by the set and patched stays in `upserts` (the patch removes it from `deletions`).
-        let (mut upserts, mut deletions) = msg
-            .peer_update
-            .as_ref()
-            .map(|u| self.apply_peer_update(u, now))
-            .unwrap_or_default();
+        // A continuing map that only patched peers this tracker holds is installed in place, as
+        // Go's map session hands its backend node mutations rather than a whole netmap.
+        let (mut upserts, mut deletions) = match self.patch_in_place(&msg, clock_moved, now) {
+            Some(patched) => patched,
+            None => msg
+                .peer_update
+                .as_ref()
+                .map(|u| self.apply_peer_update(u, now))
+                .unwrap_or_default(),
+        };
 
         if !msg.peer_patches.is_empty() {
             // The patched rows live in the peer db only; the next whole set restores the candidate.
@@ -2048,6 +2131,13 @@ impl PeerTracker {
                 // judged under, not the live cell: a verified disablement can clear the cell during
                 // the pass, and the upsert's pass must then restore no key the verdict did not judge.
                 let locked = authority.is_some();
+                let control_now = self.expiry.control_now(now);
+                self.admitted_at = Some(control_now);
+                self.admitted_until = rows
+                    .iter()
+                    .filter_map(|node| node.node_key_expiry)
+                    .filter(|expiry| *expiry > control_now)
+                    .min();
                 let projected: Vec<ControlRow<'_>> = rows
                     .iter()
                     .map(|node| {
@@ -2158,13 +2248,119 @@ impl PeerTracker {
         (upserts, deletions)
     }
 
+    /// Go's incremental path (`tryHandleIncrementally`, `map.go:277-355`): install a continuing
+    /// map that only patched peers in place, and return the peers it touched. `None` when the map
+    /// needs the whole admission instead ([`apply_peer_update`](Self::apply_peer_update)).
+    ///
+    /// Go hands its backend node mutations (`UpdateNetmapDelta`, `local.go:2565`) instead of a whole
+    /// netmap when a response says nothing a mutation cannot say. Here the client folds every
+    /// response and the runtime gets the whole folded set, so this finds the mutations by comparing
+    /// that set with the one installed last, as Go's `patchifyPeer` compares a restated peer with
+    /// the one it holds (`map.go:741-976`). A map takes this path only when:
+    ///
+    /// - it is a continuing `Rebuild` of the set installed last ([`Candidate::Folded`]), with the
+    ///   same node ids, and each row it changed differs only in what Go's node mutations carry
+    ///   ([`differs_only_in_mutations`]);
+    /// - it carries nothing Go builds a whole netmap for (`mapResponseContainsNonPatchFields`,
+    ///   `nodemut.go:200-216`): no new self node, DERP map, DNS configuration, SSH policy or lock
+    ///   status. A packet filter and user profiles do not count: Go hands them over on their own
+    ///   (`map.go:284-347`), and here other subscribers and the profile table take them;
+    /// - control has not set `disable-delta-updates` (`map.go:278-280`);
+    /// - the lock authority is the one the installed set was judged under, control's clock offset
+    ///   did not move, the time is not before the set was judged ([`admitted_at`](Self::admitted_at))
+    ///   and no key in the set has expired since then ([`admitted_until`](Self::admitted_until)),
+    ///   since each changes verdicts on rows the map did not touch.
+    ///
+    /// None of those fields enters a verdict: the node key, its signature and its expiry are as
+    /// they were, so the whole admission would keep exactly the rows it kept. Each changed row this
+    /// tracker holds is installed through the same [`install`](Self::install) the whole admission
+    /// uses, expiry pass first. A changed row it does not hold (the lock, the rotation filter or the
+    /// expiry pass kept it out) stays out, as Go skips a mutation for a peer the lock filtered
+    /// (`node_backend.go:1203-1214`). The new set becomes the retained candidate, so the next
+    /// re-admission (a new authority, an expired key) judges the rows control sent last.
+    ///
+    /// Go's backend applies a mutation without its expiry pass or lock filter and flags expired
+    /// peers only when it builds a netmap (`expiry.go:100-135`); declining once a key in the set
+    /// has expired keeps every expiry transition on the whole admission, as before.
+    fn patch_in_place(
+        &mut self,
+        msg: &ts_control::StateUpdate,
+        clock_moved: bool,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Option<(HashSet<PeerId>, HashSet<PeerId>)> {
+        let Some(ts_control::PeerUpdate::Rebuild { remove, all, .. }) = &msg.peer_update else {
+            return None;
+        };
+        let whole_netmap = msg.node.is_some()
+            || msg.derp.is_some()
+            || msg.dns_config.is_some()
+            || msg.ssh_policy.is_some()
+            || msg.tka.is_some();
+        // The legacy channels edit the installed rows outside the set; the whole admission
+        // restates the set over them, as it always has.
+        let legacy = !msg.peer_patches.is_empty()
+            || !msg.online_change.is_empty()
+            || !msg.peer_seen_change.is_empty();
+        if whole_netmap
+            || legacy
+            || clock_moved
+            || !remove.is_empty()
+            || self
+                .self_node
+                .as_ref()
+                .is_some_and(Node::delta_updates_disabled)
+        {
+            return None;
+        }
+        let Some(Candidate::Folded(installed)) = &self.candidate else {
+            return None;
+        };
+        let authority = self.tka_authority_snapshot();
+        let control_now = self.expiry.control_now(now);
+        if !self.tka_verdicts.judged_under(authority.as_ref())
+            || self.admitted_at.is_none_or(|at| control_now < at)
+            || self
+                .admitted_until
+                .is_some_and(|until| control_now >= until)
+        {
+            return None;
+        }
+        let mut patched = Vec::new();
+        for row in patched_rows(installed, all)? {
+            match self.peer_db.control_row(row.id) {
+                // Kept out by the last admission; the same verdict keeps it out.
+                None => {}
+                Some((_, held)) if held.key() == row.node_key => patched.push(row),
+                // The installed row is not the set's: let the whole admission decide.
+                Some(_) => return None,
+            }
+        }
+
+        let locked = authority.is_some();
+        let mut upserts = HashSet::default();
+        let mut deletions = HashSet::default();
+        for row in patched {
+            let upsert = self.upsert_from_control(ControlRow::wire(row), now, locked);
+            deletions.extend(upsert.retired);
+            if upsert.changed {
+                upserts.insert(upsert.id);
+            }
+        }
+        self.candidate = Some(Candidate::Folded(all.clone()));
+        if !deletions.is_empty() {
+            self.prune_endpoint_disco();
+            upserts.retain(|id| !deletions.contains(id));
+        }
+        Some((upserts, deletions))
+    }
+
     /// Run the whole admission again over the last whole peer set control offered (Go installing
     /// its unfiltered netmap again, review 88 R2-H2), for a change of verdicts no map carried: the
     /// lock's authority changed, or a peer's key expired. A peer the old verdicts kept out comes
     /// back when the new ones admit it (a row rejected under H that H' signs; a rotation's
     /// predecessor once its successor expires), and one they now reject leaves. `None` without a
-    /// retained set (before the first whole set, or after a patch), when the caller falls back to
-    /// re-judging the installed peers alone.
+    /// retained set (before the first whole set, or after legacy `peer_patches`), when the caller
+    /// falls back to re-judging the installed peers alone.
     ///
     /// Also `None` once the control runner has left the candidate's epoch (a logout): the old
     /// session's set is never installed again (review 88 R3-H4). The pass holds the epoch cell's
@@ -2654,6 +2850,8 @@ impl PeerTracker {
             peer_db: PeerDb::default(),
             candidate: None,
             candidate_epoch: ts_control::Epoch::initial(),
+            admitted_until: None,
+            admitted_at: None,
             epoch: watch::channel(ts_control::Epoch::initial()).1,
             seen_state_update: false,
             #[cfg(test)]

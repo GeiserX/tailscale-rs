@@ -119,6 +119,13 @@ not just the ones a later netmap brings. With a chain already in force, a map wh
 newer is filtered by that chain while the newer chain syncs; Go holds that map until its sync ends.
 The second pass then applies the newer chain to the peers installed meanwhile.
 
+A map that only changes the endpoints, home DERP region, online state or last-seen time of peers
+the tracker already judged is installed without running the filter again, as Go's incremental path
+applies node mutations without `tkaFilterNetmapLocked` (`ipn/ipnlocal/local.go:2565`). None of
+those fields enters a verdict, and a peer the lock kept out stays out. Any other map, a new
+authority, a change of control's clock and a key that expired since the last pass run the whole
+filter.
+
 The authority only ever reaches the enforcement path **after** `VerifiedAumChain::verify` — a
 cryptographically verified AUM chain. Enforcement never engages on an unverified chain; the verified
 authority is delivered from the control runner to the peer tracker over an internal watch channel.
