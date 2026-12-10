@@ -333,6 +333,42 @@ fn completing_our_initiation_retires_the_old_current_when_next_is_waiting() {
     seam::check(&a);
 }
 
+/// Row 2, in one receive batch, with `current`, `next` and our initiation all present. A packet on
+/// the old current that arrives with the response retiring it is delivered: wireguard-go looks up a
+/// transport packet's keypair as it reads the batch, and completes the handshake later, in its
+/// handshake routine (`device/receive.go:136-213`). A packet on the keypair the response
+/// establishes is delivered after the response. The batch is grouped by receiver id in a hash map,
+/// so the scenario runs several times to cover both orders of the groups.
+#[test]
+fn a_response_does_not_retire_the_old_current_before_its_batch_is_read() {
+    for _ in 0..16 {
+        let (mut a, mut b) = established(b"warm-up");
+        let on_old_current = only(send(&mut b, b"from the old current"));
+
+        // B rekeys; A answers and holds the result as next.
+        seam::backdate_current(&mut b, Duration::from_secs(130));
+        let init_b = only(initiations(&send(&mut b, b"b rekeys")));
+        let response_b = peer_out(a.recv(vec![init_b]));
+        b.recv(response_b);
+
+        // A rekeys too. Its initiation is in flight while current and next are occupied.
+        seam::backdate_current(&mut a, Duration::from_secs(130));
+        let init_a = only(initiations(&send(&mut a, b"a rekeys")));
+        assert_eq!(a.session_id_count(), 3, "current, next and the initiation");
+        let response_a = only(peer_out(b.recv(vec![init_a])));
+        let on_new = seam::seal_on_next(&mut b, b"on the new keypair");
+
+        let received = a.recv(vec![on_old_current, response_a, on_new]);
+        assert_eq!(
+            local(&received),
+            [pad16(b"from the old current"), pad16(b"on the new keypair")]
+        );
+        assert_eq!(received.sessions_established, [ID]);
+        assert_eq!(a.session_id_count(), 2, "new current and the old next");
+        seam::check(&a);
+    }
+}
+
 /// Row 3. A new responder keypair deletes `previous` in Go
 /// (`device/noise-protocol.go:939-944`). A packet on it is refused afterwards, and the current
 /// keypair still carries traffic both ways.
@@ -834,6 +870,16 @@ mod seam {
     pub(super) fn exhaust_next_send(ep: &mut Endpoint) {
         let keypair = ep.peers.get_mut(&ID).unwrap().keypairs.next_mut();
         keypair.expect("a next keypair").send.exhaust();
+    }
+
+    /// A transport packet sealed on `next`'s send half. A responder does not send on `next`
+    /// before it is confirmed; this stands in for a packet on that keypair.
+    pub(super) fn seal_on_next(ep: &mut Endpoint, payload: &[u8]) -> PacketMut {
+        let keypair = ep.peers.get_mut(&ID).unwrap().keypairs.next_mut();
+        let mut packets = [PacketMut::from(payload)];
+        keypair.expect("a next keypair").send.encrypt(&mut packets);
+        let [packet] = packets;
+        packet
     }
 
     pub(super) fn current_recv_id(ep: &Endpoint) -> SessionId {

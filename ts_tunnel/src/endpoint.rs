@@ -675,9 +675,11 @@ impl Peer {
         // reactive keepalive and drop the staged packets (a peer with no reachable path shouldn't
         // accumulate a queue indefinitely; Go's `FlushStagedPackets`), and keep the keypairs: one
         // that is still young may still receive, and send. Keypairs that can no longer receive
-        // are retired (Go's `zeroKeyMaterial` timer, armed here, eventually does that). We do NOT
-        // re-arm: the next outbound packet that needs a handshake starts a fresh one, which resets
-        // the counter.
+        // are retired now. Go also arms its `zeroKeyMaterial` timer here
+        // (`device/timers.go:100-105`); we have no such timer (D4), so a keypair kept here is
+        // retired after it expires by the next send, a handshake that rotates it out, or
+        // peer removal. Until then it refuses every packet, as any expired keypair does. We do NOT re-arm: the next outbound
+        // packet that needs a handshake starts a fresh one, which resets the counter.
         if self.handshake_attempts >= MAX_TIMER_HANDSHAKES {
             tracing::debug!(
                 peer_id = ?self.id,
@@ -1088,7 +1090,24 @@ impl Endpoint {
 
         tracing::trace!(n = packets.len(), "processing packets");
 
-        for (session_id, packets) in packets {
+        // A handshake response goes after the transport packets on our other receive ids, for the
+        // same reason: it can retire the old `current` (row 2), and a packet sealed on it that
+        // shares the batch must find it first. wireguard-go takes each transport packet's keypair
+        // as it reads the batch (`device/receive.go:136-179`) and completes the handshake later,
+        // in its handshake routine (`device/receive.go:187-213`). Transport on the keypair the
+        // response establishes has the response's receiver id, so it is in the same group and
+        // `Peer::recv` handles the response before it.
+        let (responses, transport): (Vec<_>, Vec<_>) =
+            packets.into_iter().partition(|(_, packets)| {
+                packets.iter().any(|packet| {
+                    matches!(
+                        Message::try_from(packet.as_ref()),
+                        Ok(Message::HandshakeResponse(_))
+                    )
+                })
+            });
+
+        for (session_id, packets) in transport.into_iter().chain(responses) {
             let session_id = session_id.into();
 
             // An unknown receiver id is remote input: wireguard-go drops the packet without a log
