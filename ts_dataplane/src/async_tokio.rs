@@ -305,7 +305,11 @@ async fn write_to_overlay(slf: &CoreState, packets: HashMap<OverlayTransportId, 
     for (id, packets) in packets {
         if let Some(queue) = slf.overlay_transports.get(&id) {
             tracing::trace!(overlay_id = ?id, n_packets = packets.len());
-            queue.send(packets).unwrap();
+            // As in `write_to_underlay`: a transport whose receiver is gone (its task ended, e.g. a
+            // netstack at shutdown) loses only its own batch, and the pump keeps running.
+            if queue.send(packets).is_err() {
+                tracing::debug!(overlay_id = ?id, "overlay transport closed, dropping its batch");
+            }
         }
     }
 }
@@ -317,8 +321,13 @@ async fn write_to_underlay(
     for ((tid, peer_id), packets) in packets {
         tracing::trace!(underlay_id = ?tid, %peer_id, n_packets = packets.len());
 
-        if let Some(queue) = slf.underlay_transports.get(&tid) {
-            queue.send((peer_id, packets)).unwrap();
+        // A transport whose receiver is gone (its task ended, e.g. a DERP region at shutdown) loses
+        // only its own batch; the other destinations still get theirs. A retried handshake copied
+        // to DERP and its routed original are independent sends.
+        if let Some(queue) = slf.underlay_transports.get(&tid)
+            && queue.send((peer_id, packets)).is_err()
+        {
+            tracing::debug!(underlay_id = ?tid, %peer_id, "underlay transport closed, dropping its batch");
         }
     }
 }
@@ -479,6 +488,80 @@ mod tests {
                 now + MAX_IDLE_SLEEP,
                 "idle wakeup must land on the bounded coarse floor, never sooner and never never"
             );
+        }
+    }
+
+    /// A transport whose receiver is gone loses only its own batch: the queue writer still hands the
+    /// other destination its batch, whichever is visited first and whichever of the two is closed.
+    /// A retried handshake copied to DERP must not be lost with a dead direct leg, nor the reverse.
+    #[test]
+    fn a_closed_underlay_queue_loses_only_its_own_batch() {
+        let (direct, derp, peer) = (UnderlayTransportId(0), UnderlayTransportId(1), PeerId(1));
+        let batch = || vec![PacketMut::from(&[1, 0, 0, 0x80][..])];
+        for closed in [direct, derp] {
+            for order in [[direct, derp], [derp, direct]] {
+                let (tx_direct, rx_direct) = mpsc::unbounded_channel();
+                let (tx_derp, rx_derp) = mpsc::unbounded_channel();
+                let core = CoreState {
+                    sync: crate::DataPlane::new(NodeKeyPair::new()),
+                    overlay_transports: Default::default(),
+                    underlay_transports: HashMap::from([(direct, tx_direct), (derp, tx_derp)]),
+                    disco_key_sink: None,
+                };
+                let mut receivers = HashMap::from([(direct, rx_direct), (derp, rx_derp)]);
+                drop(receivers.remove(&closed));
+
+                let write = write_to_underlay(&core, order.map(|tid| ((tid, peer), batch())));
+                let mut write = std::pin::pin!(write);
+                let polled = write
+                    .as_mut()
+                    .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+                assert!(polled.is_ready(), "closed {closed:?}, order {order:?}");
+
+                for (tid, mut rx) in receivers {
+                    assert_eq!(
+                        rx.try_recv().ok(),
+                        Some((peer, batch())),
+                        "closed {closed:?}, order {order:?}: {tid:?} gets its batch"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The same holds towards the overlay: an overlay transport whose receiver is gone (a netstack or
+    /// forwarder task that ended first, e.g. at shutdown) loses only its own batch, and the packet
+    /// pump keeps delivering to the others instead of panicking.
+    #[test]
+    fn a_closed_overlay_queue_loses_only_its_own_batch() {
+        let (a, b) = (OverlayTransportId(0), OverlayTransportId(1));
+        let batch = || vec![PacketMut::from(&[0x45, 0, 0, 20][..])];
+        for closed in [a, b] {
+            let (tx_a, rx_a) = mpsc::unbounded_channel();
+            let (tx_b, rx_b) = mpsc::unbounded_channel();
+            let core = CoreState {
+                sync: crate::DataPlane::new(NodeKeyPair::new()),
+                overlay_transports: HashMap::from([(a, tx_a), (b, tx_b)]),
+                underlay_transports: Default::default(),
+                disco_key_sink: None,
+            };
+            let mut receivers = HashMap::from([(a, rx_a), (b, rx_b)]);
+            drop(receivers.remove(&closed));
+
+            let write = write_to_overlay(&core, HashMap::from([(a, batch()), (b, batch())]));
+            let mut write = std::pin::pin!(write);
+            let polled = write
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+            assert!(polled.is_ready(), "closed {closed:?}");
+
+            for (id, mut rx) in receivers {
+                assert_eq!(
+                    rx.try_recv().ok(),
+                    Some(batch()),
+                    "closed {closed:?}: {id:?} gets its batch"
+                );
+            }
         }
     }
 }
