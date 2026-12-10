@@ -256,7 +256,11 @@ impl Peer {
         // persistent keepalive must not jitter upward. Each peer's timer is anchored to its own
         // last-send instant, so peers are naturally desynchronized without added jitter.
         let now = Instant::now();
-        let deadline = now + interval;
+        // The interval is capped at wireguard-go's 65535 seconds, so this fits; if a platform's
+        // `Instant` still cannot hold it, leave the timer unarmed rather than panic.
+        let Some(deadline) = now.checked_add(interval) else {
+            return;
+        };
         // Lead = min(1s, interval/4), clamped so the window start never precedes `now`.
         let lead = Duration::from_secs(1).min(interval / 4);
         let tr = TimeRange::new(deadline.checked_sub(lead).unwrap_or(now).max(now), deadline);
@@ -405,7 +409,8 @@ impl Peer {
         true
     }
 
-    /// Returns whether a promotion sent staged data, as [`Self::recv_transport_data`] does.
+    /// Returns whether a completed handshake or a promotion sent staged data, as
+    /// [`Self::recv_handshake_response`] and [`Self::recv_transport_data`] do.
     #[tracing::instrument(level = "trace", skip_all, fields(?session_id, n_packets = packets.len()))]
     fn recv(
         &mut self,
@@ -415,6 +420,7 @@ impl Peer {
         out: &mut RecvResult,
     ) -> bool {
         let pre_len = packets.len();
+        let mut data_sent = false;
 
         packets.retain_mut(|packet| match Message::try_from(packet.as_ref()) {
             Err(()) => {
@@ -423,7 +429,7 @@ impl Peer {
             }
             Ok(Message::TransportDataHeader(_)) => true,
             Ok(Message::HandshakeResponse(resp)) => {
-                self.recv_handshake_response(endpoint, resp, out);
+                data_sent |= self.recv_handshake_response(endpoint, resp, out);
                 false
             }
             Ok(Message::CookieReply(resp)) => {
@@ -445,7 +451,9 @@ impl Peer {
             tracing::trace!(n_dropped = pre_len - post_len, "dropped packets");
         }
 
-        self.recv_transport_data(endpoint, session_id, packets, Instant::now(), out)
+        let promotion_sent =
+            self.recv_transport_data(endpoint, session_id, packets, Instant::now(), out);
+        data_sent || promotion_sent
     }
 
     fn recv_cookie_reply(&mut self, packet: &CookieReply) {
@@ -456,12 +464,19 @@ impl Peer {
         self.cookie_sender.receive_cookie(packet, handshake_mac1);
     }
 
+    /// Complete our initiation with the peer's response and send what is staged.
+    ///
+    /// Returns whether it sent staged data, not just the empty packet that confirms the session.
+    /// That data goes out when the caller transmits the result, so [`Endpoint::recv_from_at`] arms
+    /// the "stopped hearing back" timer for it after the batch, as for a promotion (wireguard-go
+    /// `SendKeepalive` → `SendStagedPackets` → `timersDataSent`, `device/receive.go:427`,
+    /// `device/send.go:767-781`).
     fn recv_handshake_response(
         &mut self,
         endpoint: &mut EndpointState,
         packet: Response<'_>,
         out: &mut RecvResult,
-    ) {
+    ) -> bool {
         let now = Instant::now();
         let Some(keypair) = self.handshake.finish(
             packet,
@@ -477,7 +492,7 @@ impl Peer {
                 peer_id = ?self.id,
                 "dropping a handshake response that does not complete the handshake"
             );
-            return;
+            return false;
         };
         // The initiation's session id is now the keypair's receive id (Go `SwapIndexForKeypair`).
         // `next`, if any, moves to `previous` and can no longer be promoted.
@@ -500,7 +515,7 @@ impl Peer {
         if self.staged.0.is_empty() {
             self.staged.append(vec![PacketMut::new(0)]);
         }
-        self.send_staged(endpoint, now, out);
+        let data_sent = self.send_staged(endpoint, now, out);
         // A fresh send session is live: start the persistent-keepalive clock so an idle tunnel keeps
         // the path warm. The confirmation packet just emitted counts as the most recent outbound
         // traffic, so the first persistent keepalive is a full interval away.
@@ -511,6 +526,7 @@ impl Peer {
         // `BeginSymmetricSession` / `timersHandshakeComplete` for a received handshake response).
         // The caller turns this into the actual send — see [`Endpoint::send_priority_message`].
         out.note_session_established(self.id);
+        data_sent
     }
 
     /// Decrypt transport packets for `session_id` and act on them, with every keypair check made
@@ -1186,12 +1202,12 @@ impl Endpoint {
             self.process_one_handshake(from, packet, now, &mut ret);
         }
 
-        // Staged data sent at a promotion goes out when the caller transmits `ret`, after every
-        // message in the batch is handled. wireguard-go arms the "stopped hearing back" timer when
-        // its send routine sends the data (`timersDataSent`, `device/send.go:767-781`), and a
-        // verified initiation cancels it (`device/receive.go:354-355`). Arm it here, after the
-        // initiations: one later in the batch arrived before the data went out, so it does not
-        // show that the peer heard it.
+        // Staged data sent at a promotion or a completed initiation goes out when the caller
+        // transmits `ret`, after every message in the batch is handled. wireguard-go arms the
+        // "stopped hearing back" timer when its send routine sends the data (`timersDataSent`,
+        // `device/send.go:767-781`), and a verified initiation cancels it
+        // (`device/receive.go:354-355`). Arm it here, after the initiations: one later in the
+        // batch arrived before the data went out, so it does not show that the peer heard it.
         for peer_id in data_sent {
             if let Some(peer) = self.peers.get_mut(&peer_id) {
                 peer.arm_new_handshake(&mut self.state.scheduler);
@@ -2534,6 +2550,52 @@ mod tests {
         );
     }
 
+    /// Data staged before our initiation completed is sent when the response arrives, and that send
+    /// arms the "stopped hearing back" timer, as any data send does (wireguard-go
+    /// `SendKeepalive` → `SendStagedPackets` → `timersDataSent`, `device/receive.go:427`,
+    /// `device/send.go:767-781`). If the peer then goes quiet and we send nothing more, we
+    /// re-initiate instead of waiting for the session to expire.
+    #[test]
+    fn completed_initiation_sending_staged_data_arms_stopped_hearing_back() {
+        // A stages `hello`, initiates, and sends `hello` when B's response completes the handshake.
+        // No persistent keepalive, and A received no data, so only the new-handshake timer can fire.
+        let (mut a_ep, mut b_ep, a_peer, b_peer) = establish_session(None, b"hello");
+        assert!(
+            a_ep.peers[&a_peer]
+                .timers
+                .is_pending(TimerKind::NewHandshake),
+            "sending staged data at handshake completion must arm the new-handshake timer"
+        );
+
+        let at = Instant::now() + Duration::from_secs(16);
+        let reinit = a_ep
+            .dispatch_events(at)
+            .to_peers
+            .remove(&a_peer)
+            .filter(|p| !p.is_empty())
+            .expect("A must re-initiate after hearing nothing back for ~15s");
+        let resp = b_ep
+            .recv_from_at(None, reinit, at)
+            .to_peers
+            .remove(&b_peer)
+            .expect("B answers the re-initiation, so it was a valid initiation");
+
+        // This initiation had nothing staged: A confirms it with an empty keepalive only. Go skips
+        // keepalives in `timersDataSent`, so the timer stays unarmed.
+        let confirm = a_ep.recv(resp).to_peers.remove(&a_peer).unwrap();
+        assert_eq!(
+            confirm.iter().map(|p| p.len()).collect::<Vec<_>>(),
+            vec![KEEPALIVE_LEN],
+            "an initiation with nothing staged is confirmed by one empty keepalive"
+        );
+        assert!(
+            !a_ep.peers[&a_peer]
+                .timers
+                .is_pending(TimerKind::NewHandshake),
+            "an empty confirmation keepalive is not data and must not arm the new-handshake timer"
+        );
+    }
+
     /// The "stopped hearing back" timer is CANCELLED by an authenticated packet received (Go
     /// `timersAnyAuthenticatedPacketReceived`): if A sends data and then hears something back (here a
     /// keepalive from B), A must NOT re-initiate — the path is proven live.
@@ -2620,9 +2682,18 @@ mod tests {
     /// persistent keepalive is ever sent.
     #[test]
     fn no_persistent_keepalive_when_unconfigured() {
-        let (mut a_ep, _b_ep, a_peer, _b_peer) = establish_session(None, b"hello");
+        let (mut a_ep, mut b_ep, a_peer, b_peer) = establish_session(None, b"hello");
 
-        // Dispatch far into the future: with no persistent keepalive and no inbound traffic to arm
+        // B answers the `hello` A sent at handshake completion with its reactive keepalive, as a
+        // live peer does. That cancels A's "stopped hearing back" timer, which the send armed.
+        let b_keepalive = b_ep
+            .dispatch_events(Instant::now() + Duration::from_secs(12))
+            .to_peers
+            .remove(&b_peer)
+            .expect("B sends its reactive keepalive");
+        drop(a_ep.recv(b_keepalive));
+
+        // Dispatch far into the future: with no persistent keepalive and no inbound data to arm
         // the reactive one, nothing should be emitted to the peer.
         let now = Instant::now();
         let out = a_ep.dispatch_events(now + Duration::from_secs(60));
@@ -2839,11 +2910,15 @@ mod tests {
         );
 
         // Finally advance past C's own interval: C fires on its own schedule, proving its timer was
-        // armed and tracked independently the whole time (never reset or starved by B).
+        // armed and tracked independently the whole time (never reset or starved by B). C's remote
+        // never answered the data sent at handshake completion, so C also re-initiates by now;
+        // count only the keepalives.
         let now = Instant::now();
         let out = a_ep.dispatch_events(now + c_interval * 2);
         assert_eq!(
-            out.to_peers.get(&c_peer).map(|p| p.len()),
+            out.to_peers
+                .get(&c_peer)
+                .map(|p| p.iter().filter(|p| p.len() == KEEPALIVE_LEN).count()),
             Some(1),
             "C must fire on its own long interval, independent of B"
         );
@@ -2879,9 +2954,10 @@ mod tests {
             out.to_peers.get(&a_peer).is_none_or(|p| p.is_empty()),
             "disabling the interval (Some->None) must cancel the keepalive timer"
         );
-        // No timer should remain scheduled for this otherwise-idle endpoint.
         assert!(
-            a_ep.next_event().is_none(),
+            !a_ep.peers[&a_peer]
+                .timers
+                .is_pending(TimerKind::PersistentKeepalive),
             "no persistent keepalive should remain scheduled after Some->None"
         );
 
@@ -2896,7 +2972,9 @@ mod tests {
             },
         );
         assert!(
-            a_ep.next_event().is_some(),
+            a_ep.peers[&a_peer]
+                .timers
+                .is_pending(TimerKind::PersistentKeepalive),
             "re-enabling the interval (None->Some) on a live session must arm a timer"
         );
         let now = Instant::now();
@@ -2905,6 +2983,52 @@ mod tests {
             out.to_peers.get(&a_peer).map(|p| p.len()),
             Some(1),
             "re-arming (None->Some) must make keepalives fire again"
+        );
+    }
+
+    /// A huge persistent-keepalive interval must not panic when a session starts. The timer is
+    /// armed at `now + interval`, and `Instant + Duration` panics on overflow; the interval is
+    /// capped at wireguard-go's 65535 seconds first.
+    #[test]
+    fn huge_persistent_keepalive_interval_does_not_panic_at_session_start() {
+        // Completing the handshake arms the timer.
+        let (a_ep, _b_ep, a_peer, _b_peer) = establish_session(Some(Duration::MAX), b"hello");
+        assert!(
+            a_ep.peers[&a_peer]
+                .timers
+                .is_pending(TimerKind::PersistentKeepalive),
+            "the capped interval is still armed at session start"
+        );
+    }
+
+    /// The other arm site of a huge interval: `upsert_peer` turning it on for a live session.
+    #[test]
+    fn huge_persistent_keepalive_interval_does_not_panic_at_upsert_peer() {
+        let (mut a_ep, _b_ep, a_peer, _b_peer) = establish_session(None, b"hello");
+        let key = a_ep.peer_key(a_peer).expect("peer key");
+        let psk = a_ep.peers[&a_peer].config.psk.clone();
+        a_ep.upsert_peer(
+            a_peer,
+            PeerConfig {
+                key,
+                psk,
+                persistent_keepalive_interval: Some(Duration::MAX),
+                hybrid: false,
+            },
+        );
+        assert!(
+            a_ep.peers[&a_peer]
+                .timers
+                .is_pending(TimerKind::PersistentKeepalive),
+            "the capped interval is armed when upsert_peer turns it on"
+        );
+        // Nothing fires long before the cap.
+        let out = a_ep.dispatch_events(Instant::now() + Duration::from_secs(60 * 60));
+        assert!(
+            out.to_peers
+                .get(&a_peer)
+                .is_none_or(|p| p.iter().all(|p| p.len() != KEEPALIVE_LEN)),
+            "no persistent keepalive fires an hour in"
         );
     }
 
