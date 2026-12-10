@@ -794,7 +794,10 @@ impl Peer {
         if self.staged.0.is_empty() {
             self.staged.append(vec![PacketMut::new(0)]);
         }
-        self.flush_staged(endpoint, out);
+        // `current` could not send a moment ago, and only a completed handshake makes it send
+        // again, so this sends no data: it starts the handshake, or finds one in flight. Nothing
+        // here arms the "stopped hearing back" timer.
+        self.send_staged(endpoint, Instant::now(), out);
         false
     }
 
@@ -871,14 +874,6 @@ impl Peer {
         let sent = self.take_initiation(ids)?;
         self.retry_owed = true;
         Some(sent)
-    }
-
-    /// [`Self::send_staged`] from a timer: data it sends arms the "stopped hearing back" timer, as
-    /// in `send` (Go `timersDataSent`).
-    fn flush_staged(&mut self, endpoint: &mut EndpointState, out: &mut impl QueueToPeer) {
-        if self.send_staged(endpoint, Instant::now(), out) {
-            self.arm_new_handshake(&mut endpoint.scheduler);
-        }
     }
 
     /// Start a *fresh* handshake (wireguard-go `SendHandshakeInitiation(false)`), unless an
