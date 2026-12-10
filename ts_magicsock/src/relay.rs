@@ -429,6 +429,13 @@ impl RelayPaths {
         self.by_peer.remove(peer);
     }
 
+    /// Keep only the peers in `live`, dropping the rest's relay paths and `(addr, VNI)`
+    /// attributions in one pass over each map.
+    pub(crate) fn retain(&mut self, live: &std::collections::HashSet<DiscoPublicKey>) {
+        self.by_peer.retain(|peer, _| live.contains(peer));
+        self.by_addr_vni.retain(|_, peer| live.contains(peer));
+    }
+
     /// Every peer that currently wants a relayed ping, with the address and VNI to ping through.
     pub(crate) fn wanting_ping(
         &self,

@@ -1669,7 +1669,10 @@ impl MagicSock {
     /// Drop all path state for peers absent from `live`.
     ///
     /// Called after a netmap update so peers removed from the tailnet stop being ping targets and
-    /// release their `addr -> disco` attributions, bounding the growth of both maps.
+    /// release their `addr -> disco` attributions, bounding the growth of both maps. Their
+    /// peer-relay paths and `(relay addr, VNI)` attributions go too, so a peer readmitted under the
+    /// same disco key needs a new relay confirmation before [`has_send_path`](Self::has_send_path)
+    /// is true again.
     pub fn retain_peers(&self, live: &std::collections::HashSet<DiscoPublicKey>) {
         let _owners = lock(&self.endpoint_owners);
         let mut paths = lock(&self.paths);
@@ -1678,6 +1681,9 @@ impl MagicSock {
 
         let mut a2d = lock(&self.addr_to_disco);
         a2d.retain(|_, peer| live.contains(peer));
+        drop(a2d);
+
+        lock(&self.relay_paths).retain(live);
     }
 
     /// Send a disco ping to every candidate endpoint of every known peer whose path needs
@@ -1968,6 +1974,14 @@ impl MagicSock {
         paths.get(peer)?.best_addr(Instant::now())
     }
 
+    /// Whether `peer` has a trusted path [`send_wireguard`](Self::send_wireguard) would send on:
+    /// a trusted direct address or, only when there is none, a trusted confirmed peer-relay path.
+    /// This is the same two reads in the same order, so it is true exactly when a send does not
+    /// fail with [`Error::NoPath`]. Go: `endpoint.addrForSendLocked`, `endpoint.go:635-651`.
+    pub fn has_send_path(&self, peer: &DiscoPublicKey) -> bool {
+        self.best_addr(peer).is_some() || self.relay_path(peer).is_some()
+    }
+
     /// The current best confirmed direct address for a peer **and its last-measured RTT**, or `None`
     /// if there is no trusted direct path. The latency is from the most recent confirming pong (up
     /// to one probe interval stale). Used to report per-peer direct-path latency.
@@ -1987,9 +2001,10 @@ impl MagicSock {
     /// one UDP hop through a relay a peer named and we handshook with, rather than a round trip
     /// through a DERP region — so it is tried before giving up.
     ///
-    /// Fails with [`Error::NoPath`] when neither exists. This is deliberately a hard error: the
-    /// caller keeps the peer on DERP rather than leaking via a host dial. Both legs go out of the
-    /// one bound socket, so neither is a second egress.
+    /// Fails with [`Error::NoPath`] when neither exists ([`has_send_path`](Self::has_send_path) is
+    /// that same predicate). This is deliberately a hard error: the caller keeps the peer on DERP
+    /// rather than leaking via a host dial. Both legs go out of the one bound socket, so neither is
+    /// a second egress.
     pub async fn send_wireguard(&self, peer: &DiscoPublicKey, data: &[u8]) -> Result<(), Error> {
         let m = crate::metrics::metrics();
         if let Some(addr) = self.best_addr(peer) {
@@ -7249,6 +7264,135 @@ mod tests {
             None,
             "the source of a losing pong carries no data and must not be attributed"
         );
+    }
+
+    /// Re-date the relay path's confirmation to `at`, so its trust runs `TRUST_DURATION` from there
+    /// (std `Instant`; tokio's paused clock does not age it).
+    fn set_relay_confirmed_at(a: &MagicSock, fx: &RelayFixture, tx: u8, at: Instant) {
+        let mut relay = lock(&a.relay_paths);
+        let path = relay.get_mut(&fx.peer.public_key()).expect("a relay path");
+        assert!(path.note_ping_sent([tx; 12], fx.addr, at));
+        assert!(path.note_pong([tx; 12], at).is_some());
+    }
+
+    fn lapse_relay(a: &MagicSock, fx: &RelayFixture, tx: u8) {
+        let stale = Instant::now() - crate::TRUST_DURATION - Duration::from_millis(500);
+        set_relay_confirmed_at(a, fx, tx, stale);
+    }
+
+    fn lapse_direct(a: &MagicSock, peer: &DiscoPublicKey, addr: SocketAddr, tx: u8) {
+        let stale = Instant::now() - crate::TRUST_DURATION - Duration::from_millis(500);
+        let mut paths = lock(&a.paths);
+        let path = paths.get_mut(peer).expect("a direct path");
+        path.note_ping_sent([tx; 12], addr, stale);
+        assert!(path.note_pong([tx; 12], addr, stale).is_some());
+    }
+
+    /// `has_send_path` is exactly what `send_wireguard` acts on: a trusted direct address, else a
+    /// trusted confirmed relay path.
+    #[tokio::test]
+    async fn has_send_path_is_the_predicate_send_wireguard_acts_on() {
+        // These bump process-global disco counters other tests read tightly.
+        let _guard = counter_test_guard().await;
+        let our_disco = DiscoPrivateKey::random();
+        let fx = RelayFixture::new(61);
+        let peer = fx.peer.public_key();
+        let (a, mut sends) = relay_client(&our_disco).await;
+        let direct: SocketAddr = "127.0.0.1:51821".parse().unwrap();
+
+        assert!(!a.has_send_path(&peer), "no path at all");
+
+        confirm_relay_path(&a, &fx, &our_disco, &mut sends).await;
+        assert_eq!(a.best_addr(&peer), None);
+        assert!(a.has_send_path(&peer), "a confirmed relay path alone");
+        a.send_wireguard(&peer, b"relay").await.unwrap();
+
+        lapse_relay(&a, &fx, 90);
+        assert!(!a.has_send_path(&peer), "a lapsed relay path is not a path");
+        assert!(matches!(
+            a.send_wireguard(&peer, b"none").await.unwrap_err(),
+            Error::NoPath
+        ));
+
+        confirm_direct_path(&a, &our_disco, &fx.peer, direct).await;
+        assert!(a.has_send_path(&peer), "a trusted direct address alone");
+
+        set_relay_confirmed_at(&a, &fx, 91, Instant::now());
+        lapse_direct(&a, &peer, direct, 92);
+        assert_eq!(a.best_addr(&peer), None, "the direct trust lapsed");
+        assert!(a.has_send_path(&peer), "direct lapsed, relay trusted");
+        a.send_wireguard(&peer, b"relay-again").await.unwrap();
+
+        lapse_relay(&a, &fx, 93);
+        assert!(!a.has_send_path(&peer), "both lapsed");
+    }
+
+    /// `retain_peers` retires a departed peer's relay path and attribution, and keeps a live one's.
+    #[tokio::test]
+    async fn retain_peers_retires_relay_state_of_departed_peers_only() {
+        // These bump process-global disco counters other tests read tightly.
+        let _guard = counter_test_guard().await;
+        let our_disco = DiscoPrivateKey::random();
+        let fx = RelayFixture::new(62);
+        let peer = fx.peer.public_key();
+        let (a, mut sends) = relay_client(&our_disco).await;
+        confirm_relay_path(&a, &fx, &our_disco, &mut sends).await;
+        assert!(a.has_send_path(&peer));
+
+        a.retain_peers(&std::collections::HashSet::from([peer]));
+        assert!(a.has_send_path(&peer), "a live key keeps its relay entry");
+        assert_eq!(
+            lock(&a.relay_paths).peer_for_addr(fx.addr, fx.vni),
+            Some(peer)
+        );
+
+        a.retain_peers(&std::collections::HashSet::new());
+        assert_eq!(a.relay_path(&peer), None);
+        assert!(!a.has_send_path(&peer));
+        assert!(lock(&a.relay_paths).get(&peer).is_none());
+        assert_eq!(
+            lock(&a.relay_paths).peer_for_addr(fx.addr, fx.vni),
+            None,
+            "the (addr, VNI) attribution is retired with the path"
+        );
+    }
+
+    /// A peer removed and readmitted under the same disco key gets no relay path from a relayed
+    /// pong that was outstanding when it left: it is eligible only after a new confirmation.
+    #[tokio::test]
+    async fn a_readmitted_peer_needs_a_new_relay_confirmation() {
+        // These bump process-global disco counters other tests read tightly.
+        let _guard = counter_test_guard().await;
+        let our_disco = DiscoPrivateKey::random();
+        let fx = RelayFixture::new(63);
+        let peer = fx.peer.public_key();
+        let (a, mut sends) = relay_client(&our_disco).await;
+
+        // Handshake up to the relayed ping, whose pong is still outstanding.
+        let generation = begin_handshake(&a, &fx, &our_disco, &mut sends).await;
+        let mut challenge = fx.challenge(our_disco.public_key(), fx.vni, generation, 0);
+        a.handle_relay_disco(&mut challenge, fx.addr, fx.vni, true)
+            .await;
+        drop(sends.try_recv().expect("an answer must be sent"));
+        let (_, wire) = sends.try_recv().expect("a relayed ping must be sent");
+        let mut ping = expect_relay_frame(&wire, fx.vni, false);
+        let Inbound::Ping { tx_id, .. } = disco::open(&fx.peer, &mut ping).unwrap() else {
+            panic!("expected a ping");
+        };
+
+        // The peer leaves and is readmitted under the same disco key; only then does the old
+        // pong arrive.
+        a.retain_peers(&std::collections::HashSet::new());
+        a.retain_peers(&std::collections::HashSet::from([peer]));
+        let mut pong = disco::seal_pong(&fx.peer, &our_disco.public_key(), tx_id, fx.addr).unwrap();
+        a.handle_relay_disco(&mut pong, fx.addr, fx.vni, false)
+            .await;
+        assert!(!a.has_send_path(&peer), "the old pong confirms nothing");
+        assert_eq!(a.relay_path(&peer), None);
+
+        // A new confirmation under the new installation makes it eligible.
+        confirm_relay_path(&a, &fx, &our_disco, &mut sends).await;
+        assert!(a.has_send_path(&peer));
     }
 
     /// A relay path that is not refreshed lapses back to DERP, and `send_pings` is what refreshes

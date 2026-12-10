@@ -148,17 +148,21 @@ pub struct StatusNode {
     /// Whether this node advertises a default route (`0.0.0.0/0` or `::/0`), making it eligible to
     /// be selected as an exit node.
     pub is_exit_node: bool,
-    /// The current trusted direct UDP endpoint for this peer, if a direct path is confirmed right now
-    /// (Go `ipnstate.PeerStatus.CurAddr`). `Some` ⇒ traffic to this peer flows directly to this
-    /// address; `None` ⇒ it relays via DERP (see [`relay`](Self::relay)). Mutually exclusive with a
-    /// `relay` for a routed peer, mirroring Go's empty-vs-set `CurAddr`/`Relay` strings. A live
-    /// snapshot — the direct path can expire/re-confirm between calls. Always `None` for the self node
-    /// and a whois lookup (no path to oneself; whois is an ownership query).
+    /// The trusted direct UDP endpoint magicsock holds for this peer right now (Go
+    /// `ipnstate.PeerStatus.CurAddr`). It is a snapshot of magicsock's path state, not of the
+    /// route: a fresh address can show before the route updater moves the peer onto the magicsock
+    /// transport, and `None` can coincide with a route that is stale until the next rebuild, or
+    /// with no resolved route at all. `None` means no trusted direct address; the peer may still
+    /// send over a confirmed peer relay, which status does not report. The path can expire or
+    /// re-confirm between calls. Always `None` for the self node and a whois lookup (no path to
+    /// oneself; whois is an ownership query).
     pub cur_addr: Option<SocketAddr>,
-    /// The DERP region code this peer relays through when there is **no** direct path (Go
-    /// `ipnstate.PeerStatus.Relay`, e.g. `"nyc"`). `Some` ⇔ [`cur_addr`](Self::cur_addr) is `None`
-    /// and the peer's home DERP region is known; `None` when a direct path is confirmed, or the
-    /// region code is unknown. Carries the region **code**, not its numeric id.
+    /// The peer's inferred DERP region code (Go `ipnstate.PeerStatus.Relay`, e.g. `"nyc"`), when
+    /// one is known: its observed region, else this node's own home region. It does not name the
+    /// active transport, since the peer may be sending over a direct or peer-relay path. Go can
+    /// report it alongside `CurAddr`; this crate fills it only for a peer with no trusted direct
+    /// address (`cur_addr` is `None`), which is Rust's choice and not Go's. Carries the region
+    /// **code**, not its numeric id.
     pub relay: Option<String>,
     /// The node's advertised SSH host public keys in known_hosts format (Go
     /// `ipnstate.PeerStatus.SSH_HostKeys`), used by `tailscale ssh` to pin the peer's host key.

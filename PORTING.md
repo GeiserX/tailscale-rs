@@ -466,6 +466,19 @@ last one.
   differing pong source still belongs in the attribution map. Re-pin #458's test to upstream's rule
   rather than deleting it, and keep `a_relay_message_from_a_forbidden_source_is_dropped` passing.
 
+- **A peer whose only trusted path is a confirmed peer relay is routed over magicsock, as Go sends it
+  over the relay** (`wgengine/magicsock/endpoint.go:635-651` `addrForSendLocked`, with `:1112-1130` and
+  `:1167-1180` for the relay `bestAddr`) — **already covered** (since this change):
+  `ts_runtime::route_updater` promotes a peer to the magicsock transport on
+  `DirectManager::peers_with_send_path`, which asks `MagicSock::has_send_path`, the predicate
+  `send_wireguard` acts on (a trusted direct address, else a trusted confirmed relay path). Before,
+  readiness read the direct address alone, so a relay-only peer stayed on DERP and the relay leg
+  carried data only by accident. `retain_peers` now also retires a departed peer's relay path and its
+  `(addr, VNI)` attribution, so a peer readmitted under the same disco key needs a new relay
+  confirmation. Differences kept: Rust holds separate trusted direct and relay paths where Go keeps one
+  `bestAddr`; and promotion and demotion wait for the next route rebuild, which samples readiness on a
+  two-second tick, with actor scheduling and publication time on top.
+
 - **A disco ping that arrives over DERP is thrown away, so a Go peer's `tailscale ping` to this node
   gets no pong while the two are on DERP** (`wgengine/magicsock/magicsock.go:2512` `handlePingLocked`;
   `wgengine/magicsock/derp.go:734` `processDERPReadResult`, `:747`–`:751`;

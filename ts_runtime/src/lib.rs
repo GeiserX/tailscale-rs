@@ -854,10 +854,12 @@ impl Runtime {
 
         // Join per-peer connectivity (Go `PeerStatus.CurAddr`): one batched query to the direct
         // manager for every peer's current trusted direct endpoint, then fill `cur_addr` on each
-        // `StatusNode`. A peer absent from the map is relayed via DERP (`cur_addr = None`). This is a
-        // live snapshot — the direct path can expire/re-confirm between calls (matches Go's snapshot
-        // semantics). The `watch_netmap` stream intentionally carries no connectivity (it is a netmap
-        // watch, not a path-state watch, and does not re-fire on direct↔relay flips).
+        // `StatusNode`. A peer absent from the map has no trusted direct address (`cur_addr =
+        // None`); it may still send over a confirmed peer relay, which status does not report. This
+        // is a snapshot of magicsock's path state, not of the route (the route updater may not have
+        // caught up), and the path can expire/re-confirm between calls (matches Go's snapshot
+        // semantics). The `watch_netmap` stream intentionally carries no connectivity (it is a
+        // netmap watch, not a path-state watch, and does not re-fire on direct↔relay flips).
         let ids: Vec<ts_transport::PeerId> = peers_with_ids.iter().map(|(id, _)| *id).collect();
         let best_addrs = self
             .direct
@@ -865,9 +867,11 @@ impl Runtime {
             .await
             .unwrap_or_default();
 
-        // For the peers with NO direct path (relayed via DERP), resolve the region CODE they relay
-        // through (Go `PeerStatus.Relay`). One batched ask to multiderp; `cur_addr` and `relay` are
-        // mutually exclusive for a routed peer, mirroring Go's empty-vs-set strings.
+        // For the peers with NO trusted direct address, resolve the inferred DERP region CODE (Go
+        // `PeerStatus.Relay`). One batched ask to multiderp. Go can report `Relay` alongside
+        // `CurAddr`; filling it only when `cur_addr` is `None` is this crate's choice. The code is
+        // an observed or home-fallback region and does not name the active transport: a peer may be
+        // sending over a confirmed peer relay while it shows a code here.
         let relay_ids: Vec<ts_transport::PeerId> = ids
             .into_iter()
             .filter(|id| !best_addrs.contains_key(id))

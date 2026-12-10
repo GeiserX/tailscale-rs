@@ -319,6 +319,9 @@ pub struct DirectManager {
     /// [`run_discovery_on_traffic`] task; held here so departed peers can be pruned from it on each
     /// netmap.
     peer_activity: PeerActivity,
+    /// Test-only stand-in for the magicsock path reads; see [`FakePaths`].
+    #[cfg(test)]
+    fake_paths: Option<FakePaths>,
     /// The NAT port-mapper driver's handle, when the port mapper runs (see [`crate::portmap`]).
     /// Rebinds invalidate through it synchronously; `re_stun`, the first peer and a lifted
     /// `only-tcp-443` kick it.
@@ -343,38 +346,15 @@ impl DirectManager {
     /// Of the given peers, the current trusted direct UDP endpoint (`MagicSock::best_addr`) for each
     /// that has one — Go's per-peer `CurAddr`. A peer appears in the map only if its disco key is
     /// known and `best_addr` returns `Some` right now (live query — never cached — so trust expiry
-    /// downgrades immediately); an absent peer is relayed via DERP.
+    /// downgrades immediately); an absent peer has no trusted direct address (it may still have a
+    /// confirmed peer-relay path, see [`peers_with_send_path`](Self::peers_with_send_path)).
     #[message]
     pub fn best_addrs(&self, ids: Vec<PeerId>) -> HashMap<PeerId, SocketAddr> {
-        let mut addrs = HashMap::new();
-
-        // No bound underlay socket (bind failed => inert, DERP-only): no peer has a direct path.
-        let Some(sock) = self.sock.as_ref() else {
-            return addrs;
-        };
-
-        let db = poisoned_read(&self.peer_db);
-        let Some(db) = db.as_ref() else {
-            return addrs;
-        };
-
-        for id in ids {
-            let Some((_, node)) = db.get(&id) else {
-                continue;
-            };
-            let Some(disco) = node.disco_key else {
-                continue;
-            };
-            if let Some(addr) = sock.best_addr(&disco) {
-                addrs.insert(id, addr);
-            }
-        }
-
-        addrs
+        self.peers_where(ids, |sock, disco| self.direct_addr(sock, disco))
     }
 
     /// The current trusted direct endpoint **and its last-measured RTT** for the peer with this
-    /// disco key, or `None` if it has no direct path right now (relayed via DERP, or the underlay is
+    /// disco key, or `None` if it has no trusted direct address right now (or the underlay is
     /// inert). The latency is the most recent confirming pong's RTT — up to one probe interval
     /// stale, not a fresh on-demand measurement. Keyed by disco (the caller resolves the peer's
     /// disco key from its node) so no `PeerId`↔node-id ambiguity enters here. Backs `Device`'s
@@ -394,13 +374,19 @@ impl DirectManager {
         self.sock.clone()
     }
 
-    /// Of the given peers, return those that currently have a trusted direct path — the key set of
-    /// [`best_addrs`](Self::best_addrs). A peer is included only if its disco key is known and
-    /// [`MagicSock::best_addr`] returns `Some` for it right now (live query — never cached — so trust
-    /// expiry downgrades immediately).
+    /// Of the given peers, return those the magicsock currently has a trusted send path for: a
+    /// trusted direct address or a trusted confirmed peer-relay path ([`MagicSock::has_send_path`],
+    /// the predicate `send_wireguard` acts on). A peer is included only if its disco key is known
+    /// and the path exists right now (live query — never cached — so trust expiry downgrades
+    /// immediately). This is the route updater's readiness input, deliberately wider than
+    /// [`best_addrs`](Self::best_addrs).
     #[message]
-    pub fn peers_with_direct_path(&self, ids: Vec<PeerId>) -> HashSet<PeerId> {
-        self.best_addrs(ids).into_keys().collect()
+    pub fn peers_with_send_path(&self, ids: Vec<PeerId>) -> HashSet<PeerId> {
+        self.peers_where(ids, |sock, disco| {
+            self.has_send_path(sock, disco).then_some(())
+        })
+        .into_keys()
+        .collect()
     }
 
     /// Re-bind the underlay UDP socket after a network/link change (the engine half of
@@ -1436,6 +1422,8 @@ impl kameo::Actor for DirectManager {
                     stun_cursor,
                     force_background_stun,
                     peer_activity: env.peer_activity.clone(),
+                    #[cfg(test)]
+                    fake_paths: None,
                     #[cfg(feature = "portmapper")]
                     portmap: None,
                     tasks,
@@ -1557,6 +1545,8 @@ impl kameo::Actor for DirectManager {
             stun_cursor,
             force_background_stun,
             peer_activity: env.peer_activity.clone(),
+            #[cfg(test)]
+            fake_paths: None,
             #[cfg(feature = "portmapper")]
             portmap,
             tasks,
@@ -1723,15 +1713,15 @@ fn apply_self_node_knobs(
 /// socket (the caller logs it; the count is what the test asserts on).
 ///
 /// This is what keeps a rotation cheap. `PeerPaths::invalidate_disco_path` drops the trust window,
-/// so `MagicSock::best_addr` reports no direct path and the route updater relays the peer over DERP
-/// until a fresh pong lands. Upstream covers that gap differently — `addrForSendLocked`
-/// (`wgengine/magicsock/endpoint.go`) returns the retained-but-untrusted `bestAddr` *and* the DERP
-/// address, so a packet goes over both while the path is re-confirmed — which this tree cannot do:
-/// the dataplane routes each peer through exactly one underlay transport
-/// (`route_updater::overlay_direct`). What it can do is make the re-confirmation prompt. Without
-/// this, nothing re-probes a rotated peer until the next `PING_INTERVAL` tick, so the detour is
-/// up to a ping interval *plus* the round trip; with it, the pong is in flight before the netmap
-/// handler returns.
+/// so `MagicSock::best_addr` reports no direct path and, absent a confirmed peer-relay path, the
+/// route updater moves the peer to DERP until a fresh pong lands. Upstream covers that gap
+/// differently — `addrForSendLocked` (`wgengine/magicsock/endpoint.go`) returns the
+/// retained-but-untrusted `bestAddr` *and* the DERP address, so a packet goes over both while the
+/// path is re-confirmed — which this tree cannot do: the dataplane routes each peer through exactly
+/// one underlay transport (`route_updater::overlay_send_path`). What it can do is make the
+/// re-confirmation prompt. Without this, nothing re-probes a rotated peer until the next
+/// `PING_INTERVAL` tick, so the detour is up to a ping interval *plus* the round trip; with it, the
+/// pong is in flight before the netmap handler returns.
 ///
 /// It is the same event-driven trigger a `CallMeMaybe` gets, for the same reason: an event has just
 /// told us this peer's path must be re-established now. For a peer whose state was carried over,
@@ -1759,6 +1749,73 @@ async fn reprobe_rotated_peers(sock: &MagicSock, rotated: &[DiscoPublicKey]) -> 
         }
     }
     sent
+}
+
+impl DirectManager {
+    /// The peers among `ids` whose disco key is known and for which `read` returns `Some`; empty
+    /// when the underlay is inert or no netmap has arrived.
+    fn peers_where<T>(
+        &self,
+        ids: Vec<PeerId>,
+        read: impl Fn(&MagicSock, &DiscoPublicKey) -> Option<T>,
+    ) -> HashMap<PeerId, T> {
+        let mut out = HashMap::new();
+        let Some(sock) = self.sock.as_ref() else {
+            return out;
+        };
+        let db = poisoned_read(&self.peer_db);
+        let Some(db) = db.as_ref() else {
+            return out;
+        };
+        for id in ids {
+            let Some(disco) = db.get(&id).and_then(|(_, node)| node.disco_key) else {
+                continue;
+            };
+            if let Some(value) = read(sock, &disco) {
+                out.insert(id, value);
+            }
+        }
+        out
+    }
+
+    /// The trusted direct address read ([`MagicSock::best_addr`]).
+    fn direct_addr(&self, sock: &MagicSock, disco: &DiscoPublicKey) -> Option<SocketAddr> {
+        #[cfg(test)]
+        if let Some(fake) = &self.fake_paths {
+            return fake.direct.get(disco).copied();
+        }
+        sock.best_addr(disco)
+    }
+
+    /// The trusted send path read ([`MagicSock::has_send_path`]): direct or confirmed relay.
+    fn has_send_path(&self, sock: &MagicSock, disco: &DiscoPublicKey) -> bool {
+        #[cfg(test)]
+        if let Some(fake) = &self.fake_paths {
+            return fake.direct.contains_key(disco) || fake.relay_ready.contains(disco);
+        }
+        sock.has_send_path(disco)
+    }
+}
+
+/// Test seam: stands in for the two magicsock path reads, which a runtime test cannot drive
+/// (the relay fixture is private to `ts_magicsock`). Absent from non-test builds.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct FakePaths {
+    pub direct: HashMap<DiscoPublicKey, SocketAddr>,
+    pub relay_ready: HashSet<DiscoPublicKey>,
+}
+
+#[cfg(test)]
+pub(crate) struct SetFakePaths(pub FakePaths);
+
+#[cfg(test)]
+impl Message<SetFakePaths> for DirectManager {
+    type Reply = ();
+
+    async fn handle(&mut self, msg: SetFakePaths, _ctx: &mut Context<Self, Self::Reply>) {
+        self.fake_paths = Some(msg.0);
+    }
 }
 
 impl Message<Arc<PeerState>> for DirectManager {
