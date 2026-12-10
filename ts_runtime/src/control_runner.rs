@@ -1836,10 +1836,11 @@ pub(crate) async fn take_task_result(
 /// runs, the runner holds the maps it would publish, in order, and publishes them when that sync
 /// ends: under the chain it committed, or with no check if it committed none. The second matches
 /// Go when its bootstrap fails or control returns no genesis: `b.tka` stays nil, so
-/// `tkaFilterNetmapLocked` returns early (`ipn/ipnlocal/tailnet-lock.go:189-197`). It does not
-/// match Go when the bootstrap succeeds and a later step of the sync fails: Go has already set
-/// `b.tka` to the genesis chain (`:578`, before `tkaSyncLocked` at `:423-426`) and filters the map
-/// with it, while [`sync_tka`](crate::tka_sync::sync_tka) commits nothing then (GeiserX #781).
+/// `tkaFilterNetmapLocked` returns early (`ipn/ipnlocal/tailnet-lock.go:189-197`). When the
+/// bootstrap verifies and a later step of the sync fails, Go has already set `b.tka` to the
+/// genesis chain (`:578`, before `tkaSyncLocked` at `:423-426`) and filters the map with it, so
+/// [`sync_tka`](crate::tka_sync::sync_tka) returns the genesis chain then and it is committed
+/// (GeiserX #781).
 /// Each round trip of the sync times out, so a map waits for one sync at most. A chain already in
 /// force filters each map as it comes, and a logout drops the held maps with their session.
 pub(crate) struct MapHold {
@@ -4573,7 +4574,7 @@ mod first_sync_hold_tests {
 
     use std::{
         collections::BTreeSet,
-        sync::{Arc, Mutex},
+        sync::{Arc, Mutex, atomic::Ordering},
     };
 
     use ed25519_dalek::SigningKey;
@@ -4588,7 +4589,7 @@ mod first_sync_hold_tests {
     use crate::{
         peer_tracker::{AllPeers, PeerState, PeerTracker, tka_tests},
         tka_chain::{ChainState, SyncKind, SyncOutcome, SyncResult, TkaAuthority, TkaChainStore},
-        tka_sync::{SyncedTka, TkaSyncDriverError},
+        tka_sync::{SyncedTka, TkaSyncDriverError, test_control::StubControl},
     };
 
     const LOCK_OFF: TkaStatus = TkaStatus {
@@ -5206,6 +5207,75 @@ mod first_sync_hold_tests {
         let (updates, peers) = rt.seen().await;
         assert_eq!(updates, 1, "only the new session's map is published");
         assert_eq!(peers, BTreeSet::from(["signed".to_string()]));
+    }
+
+    /// GeiserX #781: control answers the bootstrap with the lock's genesis, then fails the offer.
+    /// Go has set `b.tka` to the genesis chain before its offer (`ipn/ipnlocal/tailnet-lock.go:578`,
+    /// then `:423-426`) and filters the map with it, so the held map's unsigned peer is never
+    /// installed. Control reports a newer head than the genesis, so the next map syncs again, as
+    /// Go's next netmap does. Before, the sync committed nothing and the held map went out
+    /// unchecked.
+    #[tokio::test]
+    async fn a_failed_sync_after_the_bootstrap_filters_the_held_maps_with_the_genesis_chain() {
+        let mut rt = Harness::start().await;
+        let mut owner = TkaAuthority::open(TkaChainStore::memory()).await;
+        let (chain, signer) = lock(1);
+        let genesis = chain
+            .store
+            .linear_chain_from(chain.oldest)
+            .expect("the chain walks")
+            .remove(0);
+        let control = Arc::new(StubControl::offer_fails_after(&genesis));
+        let on = TkaStatus {
+            head: ts_tka::AumHash([0x42; 32]).to_base32(),
+            disabled: false,
+        };
+        let peers = vec![
+            peer("signed", 2, 9, Some(&signer)),
+            peer("unsigned", 3, 10, None),
+        ];
+        let (tx, mut reports) = mpsc::unbounded_channel();
+        let sync = {
+            let control = control.clone();
+            let node_key = ts_keys::NodePrivateKey::random().public_key();
+            move |owner: &mut TkaAuthority, kind: SyncKind| {
+                assert_eq!(kind, SyncKind::Sync);
+                owner.start(
+                    kind,
+                    async move |current| {
+                        crate::tka_sync::sync_tka_with(&*control, node_key, current)
+                            .await
+                            .map(|synced| synced.map_or(SyncOutcome::NoGenesis, SyncOutcome::Chain))
+                    },
+                    async move |result, generation| {
+                        tx.send((result, generation)).ok();
+                    },
+                );
+            }
+        };
+        rt.hold
+            .take_map(&mut owner, None, &rt.cell, Some(&on), map(&on, peers), sync)
+            .await;
+        let (result, generation) = reports.recv().await.unwrap();
+        let enforced = rt
+            .hold
+            .take_task_result(&mut owner, None, &rt.cell, result, generation, no_task)
+            .await;
+
+        assert_eq!(control.offers.load(Ordering::SeqCst), 1, "the offer ran");
+        assert!(
+            enforced.is_some_and(|a| a.head_matches(&genesis.hash())),
+            "the genesis chain is in force"
+        );
+        assert_eq!(rt.installed(1).await, ["signed"]);
+        let (updates, peers) = rt.seen().await;
+        assert_eq!(updates, 1, "the held map is published under the genesis");
+        assert_eq!(peers, BTreeSet::from(["signed".to_string()]));
+        assert_eq!(
+            owner.sync_kind(&on),
+            Some(SyncKind::Sync),
+            "control's head is not the genesis, so the next map syncs again"
+        );
     }
 }
 

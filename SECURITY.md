@@ -100,14 +100,15 @@ directory, a stored chain that does not verify, and a restart in the middle of a
 verified disablement removed chain H from disk while control already reported a new lock H2, and
 the process restarted before H2 committed.
 
-If that sync fails, or control's lock endpoints do not answer, the held maps are installed with no
-check. This matches Go when its bootstrap fails or control returns no genesis: `b.tka` stays nil and
-`tkaFilterNetmapLocked` admits every peer (`ipn/ipnlocal/tailnet-lock.go:189-197`). It does not
-match Go when the bootstrap succeeds and a later step of the same sync fails (the offer round
-trip, or AUMs that do not verify). Go has already set `b.tka` to the genesis chain
-(`tailnet-lock.go:578`, before `tkaSyncLocked` at `:423-426`) and filters the map with it. Here the
-sync commits nothing in that case, so the held maps go out with no check (#781). The next map starts the
-sync again and waits for it. With
+If the bootstrap of that sync fails, control returns no genesis, or control's lock endpoints do
+not answer, the held maps are installed with no check, and the next map starts the sync again and
+waits for it. This matches Go: `b.tka` stays nil and
+`tkaFilterNetmapLocked` admits every peer (`ipn/ipnlocal/tailnet-lock.go:189-197`). If the
+bootstrap verifies and a later step of the same sync fails (the offer round trip, or AUMs that do
+not verify), the genesis chain is committed and filters the held maps. Go does the same: it sets
+`b.tka` to the genesis chain (`tailnet-lock.go:578`) before `tkaSyncLocked` runs (`:423-426`), logs
+that step's error and filters the map with the genesis chain. Control's head then differs from the
+genesis, so the next map starts the sync again and is filtered by the genesis chain meanwhile. With
 no chain held, control is trusted to turn the lock on, so keeping the peers out after a failed sync
 would cost connectivity and stop no attack: a control plane that wants a peer admitted can report the
 lock off instead. Each round trip of the sync times out after 30 seconds, so a map waits for one

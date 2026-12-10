@@ -23,7 +23,9 @@
 //!   malformed AUM, a verify failure) returns `Ok(None)` or an `Err` that the caller treats as "no
 //!   new Authority obtained this round" — a failed *sync* never blocks the netmap and leaves the
 //!   prior enforcement state untouched (see `control_runner`'s apply step). It does NOT mean TKA is
-//!   observe-only.
+//!   observe-only. The one exception is a first sync whose bootstrap verified: a later failure
+//!   returns the genesis chain, which is then enforced, as Go's `b.tka` keeps it
+//!   ([`sync_tka_with`]).
 //! - *A successfully synced `Authority` is actively enforced*: once this module returns an
 //!   `Authority`, the control runner publishes it to the peer tracker's enforcement cell and the
 //!   peer-trust chokepoint fails **closed** — a peer presenting a missing or unauthorized
@@ -51,8 +53,8 @@
 use std::sync::Arc;
 
 use ts_control::{
-    TkaSyncError, TkaSyncOfferRequest, TkaSyncSendRequest, tka_bootstrap, tka_sync_offer,
-    tka_sync_send,
+    TkaBootstrapResponse, TkaSyncError, TkaSyncOfferRequest, TkaSyncOfferResponse,
+    TkaSyncSendRequest, TkaSyncSendResponse, tka_bootstrap, tka_sync_offer, tka_sync_send,
 };
 use ts_tka::{Aum, AumHash, Authority, MemAumStore, SyncOffer, VerifiedAumChain};
 
@@ -252,48 +254,154 @@ fn rebuild_authority(store: &MemAumStore, oldest: AumHash) -> Result<Authority, 
     Ok(Authority::from_verified_chain(verified))
 }
 
+/// Control's three Tailnet-Lock sync endpoints, as [`sync_tka`] calls them. A test answers them in
+/// control's place.
+pub(crate) trait TkaControl: Sync {
+    /// `/machine/tka/bootstrap` with this node's head (empty when it holds no chain).
+    fn bootstrap(
+        &self,
+        head: String,
+    ) -> impl Future<Output = Result<TkaBootstrapResponse, TkaSyncError>> + Send;
+    /// `/machine/tka/sync/offer`.
+    fn offer(
+        &self,
+        offer: TkaSyncOfferRequest,
+    ) -> impl Future<Output = Result<TkaSyncOfferResponse, TkaSyncError>> + Send;
+    /// `/machine/tka/sync/send`.
+    fn send(
+        &self,
+        send: TkaSyncSendRequest,
+    ) -> impl Future<Output = Result<TkaSyncSendResponse, TkaSyncError>> + Send;
+}
+
+/// The control server `config` names, reached with `keys`.
+struct Control<'a> {
+    config: &'a ts_control::Config,
+    keys: &'a ts_keys::NodeState,
+}
+
+impl TkaControl for Control<'_> {
+    fn bootstrap(
+        &self,
+        head: String,
+    ) -> impl Future<Output = Result<TkaBootstrapResponse, TkaSyncError>> + Send {
+        tka_bootstrap(
+            &self.config.server_url,
+            self.keys,
+            head,
+            self.config.allow_http_key_fetch,
+        )
+    }
+
+    fn offer(
+        &self,
+        offer: TkaSyncOfferRequest,
+    ) -> impl Future<Output = Result<TkaSyncOfferResponse, TkaSyncError>> + Send {
+        tka_sync_offer(
+            &self.config.server_url,
+            self.keys,
+            offer,
+            self.config.allow_http_key_fetch,
+        )
+    }
+
+    fn send(
+        &self,
+        send: TkaSyncSendRequest,
+    ) -> impl Future<Output = Result<TkaSyncSendResponse, TkaSyncError>> + Send {
+        tka_sync_send(
+            &self.config.server_url,
+            self.keys,
+            send,
+            self.config.allow_http_key_fetch,
+        )
+    }
+}
+
 /// Run a TKA bootstrap+sync cycle against control.
 ///
 /// `current` is our existing synced state (`None` on first run → bootstrap first). Returns
 /// `Ok(Some(SyncedTka))` with the advanced Authority on success, `Ok(None)` when control has no lock
-/// for us (inert), or `Err` on a transport/verify failure (caller stays inert).
+/// for us (inert), or `Err` on a transport/verify failure (caller stays inert). A first run whose
+/// bootstrap verifies and whose later step fails returns the genesis chain ([`sync_tka_with`]).
 pub(crate) async fn sync_tka(
     config: &ts_control::Config,
     keys: &ts_keys::NodeState,
     current: Option<SyncedTka>,
 ) -> Result<Option<SyncedTka>, TkaSyncDriverError> {
-    let control_url = &config.server_url;
-    let allow_http_key_fetch = config.allow_http_key_fetch;
+    sync_tka_with(&Control { config, keys }, keys.node_keys.public, current).await
+}
 
-    // Phase 1: bootstrap if we have no chain yet.
-    let (mut store, oldest, mut authority) = match current {
-        Some(s) => (s.store, s.oldest, (*s.authority).clone()),
-        None => {
-            let resp = tka_bootstrap(
-                control_url,
-                keys,
-                String::new(), // no local head yet
-                allow_http_key_fetch,
-            )
-            .await?;
-            if resp.genesis_aum.is_empty() {
-                // Control returned no genesis: TKA is not enabled for us. Stay inert (not an error).
-                return Ok(None);
-            }
-            let genesis = Aum::from_cbor(&resp.genesis_aum)?;
-            let oldest = genesis.hash();
-            let mut store = MemAumStore::new();
-            store.insert(genesis);
-            let authority = rebuild_authority(&store, oldest)?;
-            (store, oldest, authority)
-        }
+/// [`sync_tka`] against `control`, for this node's `node_key`.
+///
+/// Go's first sync bootstraps the genesis chain and sets `b.tka` to it
+/// (`tkaBootstrapFromGenesisLocked`, `ipn/ipnlocal/tailnet-lock.go:578`) before it runs
+/// `tkaSyncLocked` (`:423-426`). When that later step fails (the offer round trip, or AUMs that do
+/// not verify), the error is logged and `b.tka` keeps the genesis chain, which then filters the
+/// same netmap (`ipn/ipnlocal/local.go:2107-2131`). So here a first run whose bootstrap verifies
+/// returns the genesis chain when the rest of the sync fails: the store commits it and it is
+/// enforced. Its head differs from control's, so the next map starts the sync again, as in Go.
+pub(crate) async fn sync_tka_with(
+    control: &impl TkaControl,
+    node_key: ts_keys::NodePublicKey,
+    current: Option<SyncedTka>,
+) -> Result<Option<SyncedTka>, TkaSyncDriverError> {
+    if let Some(current) = current {
+        return advance(control, node_key, current).await.map(Some);
+    }
+    let Some(genesis) = bootstrap(control).await? else {
+        return Ok(None);
     };
+    match advance(control, node_key, genesis.clone()).await {
+        Ok(synced) => Ok(Some(synced)),
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                head = %genesis.authority.head().to_base32(),
+                "TKA sync failed after its bootstrap; enforcing the genesis chain"
+            );
+            Ok(Some(genesis))
+        }
+    }
+}
+
+/// Phase 1, with no chain held: fetch the genesis AUM and verify it into the initial chain.
+/// `Ok(None)` when control returns no genesis: the lock is not enabled for us (inert, not an error).
+async fn bootstrap(control: &impl TkaControl) -> Result<Option<SyncedTka>, TkaSyncDriverError> {
+    let resp = control.bootstrap(String::new()).await?; // no local head yet
+    if resp.genesis_aum.is_empty() {
+        return Ok(None);
+    }
+    let genesis = Aum::from_cbor(&resp.genesis_aum)?;
+    let oldest = genesis.hash();
+    let mut store = MemAumStore::new();
+    store.insert(genesis);
+    let authority = rebuild_authority(&store, oldest)?;
+    Ok(Some(SyncedTka {
+        authority: Arc::new(authority),
+        store,
+        oldest,
+    }))
+}
+
+/// Phases 2 and 3: advance `current` to control's head.
+async fn advance(
+    control: &impl TkaControl,
+    node_key: ts_keys::NodePublicKey,
+    current: SyncedTka,
+) -> Result<SyncedTka, TkaSyncDriverError> {
+    let SyncedTka {
+        authority,
+        mut store,
+        oldest,
+    } = current;
+    let mut authority = (*authority).clone();
 
     // Phase 2: offer → (decode + inform) → send. Mirror Go's order exactly.
     let local_offer = authority.sync_offer(&store, oldest)?;
     let offer_req = TkaSyncOfferRequest {
         version: Default::default(), // overwritten by the RPC with CURRENT
-        node_key: keys.node_keys.public,
+        node_key,
         head: local_offer.head.to_base32(),
         ancestors: local_offer
             .ancestors
@@ -301,7 +409,7 @@ pub(crate) async fn sync_tka(
             .map(|a| a.to_base32())
             .collect(),
     };
-    let offer_resp = tka_sync_offer(control_url, keys, offer_req, allow_http_key_fetch).await?;
+    let offer_resp = control.offer(offer_req).await?;
 
     // Reconstruct control's offer from the response so we can compute what *control* is missing —
     // BEFORE we Inform ourselves with control's AUMs (Go computes missing-to-send pre-Inform).
@@ -324,21 +432,21 @@ pub(crate) async fn sync_tka(
     // Phase 3: send control the AUMs it lacks (best-effort; a failure here doesn't undo our advance).
     let send_req = TkaSyncSendRequest {
         version: Default::default(),
-        node_key: keys.node_keys.public,
+        node_key,
         head: authority.head().to_base32(),
         missing_aums: to_send.iter().map(Aum::serialize).collect(),
         interactive: false,
     };
-    if let Err(e) = tka_sync_send(control_url, keys, send_req, allow_http_key_fetch).await {
+    if let Err(e) = control.send(send_req).await {
         // We already advanced locally; control not accepting our AUMs is logged, not fatal.
         tracing::warn!(error = ?e, "TKA sync/send failed (local Authority already advanced)");
     }
 
-    Ok(Some(SyncedTka {
+    Ok(SyncedTka {
         authority: Arc::new(authority),
         store,
         oldest,
-    }))
+    })
 }
 
 /// Go `tkaSyncIfNeeded`'s disable branch (`tailnet-lock.go:384-414`): with control reporting the
@@ -698,5 +806,236 @@ mod chain_blob_tests {
             "the chain is re-verified from genesis on load; an unsigned one must not become an \
              authority"
         );
+    }
+}
+
+/// A control stub for the sync's three endpoints ([`TkaControl`]).
+#[cfg(test)]
+pub(crate) mod test_control {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    type Answer<T> = Box<dyn Fn() -> Result<T, TkaSyncError> + Send + Sync>;
+
+    /// Answers the bootstrap and the offer as its fields say, and every send with an empty `200`.
+    pub(crate) struct StubControl {
+        pub(crate) bootstrap: Answer<TkaBootstrapResponse>,
+        pub(crate) offer: Answer<TkaSyncOfferResponse>,
+        /// How many offers were asked for.
+        pub(crate) offers: AtomicUsize,
+    }
+
+    impl StubControl {
+        /// Bootstraps `genesis`, then fails the offer round trip.
+        pub(crate) fn offer_fails_after(genesis: &Aum) -> Self {
+            Self::offer_answers_after(genesis, || Err(TkaSyncError::NetworkError))
+        }
+
+        /// Bootstraps `genesis`, then answers the offer with `offer`.
+        pub(crate) fn offer_answers_after(
+            genesis: &Aum,
+            offer: impl Fn() -> Result<TkaSyncOfferResponse, TkaSyncError> + Send + Sync + 'static,
+        ) -> Self {
+            let genesis_aum = genesis.serialize();
+            Self {
+                bootstrap: Box::new(move || {
+                    Ok(TkaBootstrapResponse {
+                        genesis_aum: genesis_aum.clone(),
+                        ..Default::default()
+                    })
+                }),
+                offer: Box::new(offer),
+                offers: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl TkaControl for StubControl {
+        fn bootstrap(
+            &self,
+            _head: String,
+        ) -> impl Future<Output = Result<TkaBootstrapResponse, TkaSyncError>> + Send {
+            std::future::ready((self.bootstrap)())
+        }
+
+        fn offer(
+            &self,
+            _offer: TkaSyncOfferRequest,
+        ) -> impl Future<Output = Result<TkaSyncOfferResponse, TkaSyncError>> + Send {
+            self.offers.fetch_add(1, Ordering::SeqCst);
+            std::future::ready((self.offer)())
+        }
+
+        fn send(
+            &self,
+            _send: TkaSyncSendRequest,
+        ) -> impl Future<Output = Result<TkaSyncSendResponse, TkaSyncError>> + Send {
+            std::future::ready(Ok(TkaSyncSendResponse::default()))
+        }
+    }
+}
+
+#[cfg(test)]
+mod first_sync_tests {
+    //! GeiserX #781: a first sync whose bootstrap verifies keeps the genesis chain when a later
+    //! step fails, as Go's `b.tka` does (`ipn/ipnlocal/tailnet-lock.go:578`, then `:423-426`).
+
+    use std::sync::atomic::Ordering;
+
+    use ed25519_dalek::SigningKey;
+
+    use super::{test_control::StubControl, *};
+
+    /// A genesis checkpoint trusting `signer`, signed by it.
+    fn signed_genesis(signer: &SigningKey) -> Aum {
+        let key = ts_tka::AumKey {
+            kind: ts_tka::KeyKind::Ed25519,
+            votes: 1,
+            public: signer.verifying_key().to_bytes().to_vec(),
+            meta: Vec::new(),
+        };
+        let mut genesis = Aum::new_genesis_checkpoint(vec![key], vec![vec![0x11; 32]])
+            .expect("a genesis checkpoint");
+        genesis.sign(signer);
+        genesis
+    }
+
+    fn node_key() -> ts_keys::NodePublicKey {
+        ts_keys::NodePrivateKey::random().public_key()
+    }
+
+    /// The genesis chain a sync returned: its head is the genesis, it walks from it, and it
+    /// authorizes the node key its key signed and no other.
+    fn assert_genesis_chain(synced: &SyncedTka, genesis: &Aum, signer: &SigningKey) {
+        assert_eq!(synced.oldest, genesis.hash());
+        assert!(
+            synced.authority.head_matches(&genesis.hash()),
+            "the chain is at the genesis"
+        );
+        assert!(
+            encode_chain(&synced.store, synced.oldest).is_some(),
+            "the store holds a chain to commit"
+        );
+        let signed = [9u8; 32];
+        let signature = ts_tka::NodeKeySignature::sign_direct(&signed, signer).serialize();
+        assert!(
+            synced
+                .authority
+                .node_key_authorized(&signed, &signature)
+                .is_ok()
+        );
+        let other = SigningKey::from_bytes(&[8u8; 32]);
+        let forged = ts_tka::NodeKeySignature::sign_direct(&signed, &other).serialize();
+        assert!(
+            synced
+                .authority
+                .node_key_authorized(&signed, &forged)
+                .is_err()
+        );
+    }
+
+    /// The bootstrap verifies and the offer round trip fails: the genesis chain is returned, so the
+    /// store commits it and it filters the held maps. Before, the sync returned the offer's error
+    /// and no chain was in force.
+    #[tokio::test]
+    async fn a_failed_offer_after_the_bootstrap_keeps_the_genesis_chain() {
+        let signer = SigningKey::from_bytes(&[7u8; 32]);
+        let genesis = signed_genesis(&signer);
+        let control = StubControl::offer_fails_after(&genesis);
+
+        let synced = sync_tka_with(&control, node_key(), None)
+            .await
+            .expect("the bootstrap verified")
+            .expect("control returned a genesis");
+
+        assert_eq!(control.offers.load(Ordering::SeqCst), 1, "the offer ran");
+        assert_genesis_chain(&synced, &genesis, &signer);
+    }
+
+    /// The bootstrap verifies and control's AUMs do not: one that does not decode, and an `AddKey`
+    /// no trusted key signed. The genesis chain is returned without them, as Go's `Inform` failure
+    /// leaves `b.tka` at the genesis.
+    #[tokio::test]
+    async fn aums_that_do_not_verify_after_the_bootstrap_keep_the_genesis_chain() {
+        let signer = SigningKey::from_bytes(&[7u8; 32]);
+        let genesis = signed_genesis(&signer);
+        let unsigned = Aum {
+            message_kind: ts_tka::AumKind::AddKey,
+            prev_aum_hash: Some(genesis.hash()),
+            key: Some(ts_tka::AumKey {
+                kind: ts_tka::KeyKind::Ed25519,
+                votes: 1,
+                public: SigningKey::from_bytes(&[8u8; 32])
+                    .verifying_key()
+                    .to_bytes()
+                    .to_vec(),
+                meta: Vec::new(),
+            }),
+            key_id: Vec::new(),
+            state: None,
+            votes: None,
+            meta: Vec::new(),
+            signatures: Vec::new(),
+        };
+        for missing in [unsigned.serialize(), vec![0xff, 0x00, 0x13]] {
+            let head = unsigned.hash().to_base32();
+            let ancestors = vec![genesis.hash().to_base32()];
+            let control = StubControl::offer_answers_after(&genesis, move || {
+                Ok(TkaSyncOfferResponse {
+                    head: head.clone(),
+                    ancestors: ancestors.clone(),
+                    missing_aums: vec![missing.clone()],
+                })
+            });
+
+            let synced = sync_tka_with(&control, node_key(), None)
+                .await
+                .expect("the bootstrap verified")
+                .expect("control returned a genesis");
+
+            assert_genesis_chain(&synced, &genesis, &signer);
+            assert!(
+                synced
+                    .store
+                    .linear_chain_from(synced.oldest)
+                    .is_ok_and(|chain| chain.len() == 1),
+                "control's AUMs are not in the chain"
+            );
+        }
+    }
+
+    /// With a chain held, a failed sync is still an error: the held chain stays, as Go returns
+    /// `tkaSyncLocked`'s error with `b.tka` unchanged. A bootstrap that fails or returns no genesis
+    /// commits nothing, as Go's `b.tka` stays nil (`tailnet-lock.go:391-401`).
+    #[tokio::test]
+    async fn a_held_chain_or_a_failed_bootstrap_commits_nothing() {
+        let signer = SigningKey::from_bytes(&[7u8; 32]);
+        let genesis = signed_genesis(&signer);
+        let control = StubControl::offer_fails_after(&genesis);
+        let held = sync_tka_with(&control, node_key(), None)
+            .await
+            .expect("the bootstrap verified")
+            .expect("control returned a genesis");
+        assert!(matches!(
+            sync_tka_with(&control, node_key(), Some(held)).await,
+            Err(TkaSyncDriverError::Rpc(TkaSyncError::NetworkError))
+        ));
+
+        let mut unreachable = StubControl::offer_fails_after(&genesis);
+        unreachable.bootstrap = Box::new(|| Err(TkaSyncError::NetworkError));
+        assert!(matches!(
+            sync_tka_with(&unreachable, node_key(), None).await,
+            Err(TkaSyncDriverError::Rpc(TkaSyncError::NetworkError))
+        ));
+        assert_eq!(unreachable.offers.load(Ordering::SeqCst), 0);
+
+        let mut no_lock = StubControl::offer_fails_after(&genesis);
+        no_lock.bootstrap = Box::new(|| Ok(TkaBootstrapResponse::default()));
+        assert!(matches!(
+            sync_tka_with(&no_lock, node_key(), None).await,
+            Ok(None)
+        ));
+        assert_eq!(no_lock.offers.load(Ordering::SeqCst), 0);
     }
 }
