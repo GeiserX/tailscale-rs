@@ -59,7 +59,8 @@
 //! both see the same load.
 //!
 //! `cargo test` runs it too (the target sets `test = true`): without cargo bench's `--bench`
-//! argument it makes one short run at 10 peers, so the checks above run in CI.
+//! argument it makes one short run at 10 peers, so the checks above run in CI. Asked for its test
+//! list (`--list`, as cargo-nextest asks every test binary), it names that run as one test, `smoke`.
 
 use std::{net::SocketAddr, sync::Arc, time::Instant};
 
@@ -501,8 +502,17 @@ async fn run(mode: Mode) {
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // A test runner lists a binary's tests before it runs them: answer in libtest's terse format,
+    // with no ignored tests.
+    if args.iter().any(|a| a == "--list") {
+        if !args.iter().any(|a| a == "--ignored") {
+            println!("smoke: test");
+        }
+        return;
+    }
     // cargo bench passes `--bench`; cargo test does not.
-    let mode = if std::env::args().any(|a| a == "--bench") {
+    let mode = if args.iter().any(|a| a == "--bench") {
         Mode::Bench
     } else {
         Mode::Smoke
