@@ -570,7 +570,7 @@ pub(crate) struct Handshake {
     initiated: Option<(SentHandshake, Mac)>,
     /// Responder role: the TAI64N timestamp of the newest initiation we answered (wireguard-go
     /// `Handshake.lastTimestamp`). An initiation that is not strictly newer is a replay.
-    responded: Option<TAI64N>,
+    last_timestamp: Option<TAI64N>,
 }
 
 impl Handshake {
@@ -578,7 +578,7 @@ impl Handshake {
     pub(crate) const fn none() -> Handshake {
         Handshake {
             initiated: None,
-            responded: None,
+            last_timestamp: None,
         }
     }
 
@@ -625,20 +625,20 @@ impl Handshake {
     /// retransmit (its TAI64N clock is strictly increasing), so its retransmits pass this check
     /// (the caller's per-peer rate check is separate).
     pub(crate) fn is_replay(&self, timestamp: TAI64N) -> bool {
-        self.responded.is_some_and(|last| timestamp <= last)
+        self.last_timestamp.is_some_and(|last| timestamp <= last)
     }
 
     /// Record the timestamp of an initiation we answer as the newest one (Go sets
     /// `lastTimestamp` only once the initiation passed both the replay and the flood check).
     pub(crate) fn record_timestamp(&mut self, timestamp: TAI64N) {
         debug_assert!(!self.is_replay(timestamp), "a replay is never recorded");
-        self.responded = Some(timestamp);
+        self.last_timestamp = Some(timestamp);
     }
 
     /// Test seam: the newest initiation timestamp accepted, if any.
     #[cfg(test)]
     pub(crate) fn last_timestamp(&self) -> Option<TAI64N> {
-        self.responded
+        self.last_timestamp
     }
 
     /// Finish a handshake as the initiator, returning the keypair it derives. Its receive id is
@@ -990,7 +990,7 @@ pub(crate) mod tests {
 
         let mut a_handshake = Handshake {
             initiated: Some((a_handshake, handshake_mac)),
-            responded: None,
+            last_timestamp: None,
         };
 
         // Peer B receives it and responds
