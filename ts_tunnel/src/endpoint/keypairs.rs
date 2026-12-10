@@ -34,8 +34,9 @@
 //!   `timersHandshakeComplete` cancels it; here the D1 guard would then strand the initiation.
 //! - **D4.** Only keypairs past `REJECT_AFTER_TIME` are retired (on send expiry, staged send and
 //!   give-up), in place of the `zeroKeyMaterial` timer (`device/timers.go:135-146`). No timer
-//!   runs: a keypair that expires while the peer is idle stays, refusing every packet, until the
-//!   next send, a handshake that rotates it out, or peer removal.
+//!   runs: an expired keypair stays, refusing every packet, until a send finds no `current` that
+//!   may send, a handshake rotates it out, or the peer is removed. While `current` can still send,
+//!   a send leaves an expired `previous` in place.
 //! - **D5.** Give-up drops the initiation in flight. Otherwise the D1 guard would refuse every
 //!   later one.
 

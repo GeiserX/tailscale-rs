@@ -678,9 +678,10 @@ impl Peer {
         // that is still young may still receive, and send. Keypairs that can no longer receive
         // are retired now. Go also arms its `zeroKeyMaterial` timer here
         // (`device/timers.go:100-105`); we have no such timer (D4), so a keypair kept here is
-        // retired after it expires by the next send, a handshake that rotates it out, or
-        // peer removal. Until then it refuses every packet, as any expired keypair does. We do NOT re-arm: the next outbound
-        // packet that needs a handshake starts a fresh one, which resets the counter.
+        // retired after it expires by a send that finds no `current` that may send, a handshake
+        // that rotates it out, or peer removal. Until then it refuses every packet, as any
+        // expired keypair does. We do NOT re-arm: the next outbound packet that needs a handshake
+        // starts a fresh one, which resets the counter.
         if self.handshake_attempts >= MAX_TIMER_HANDSHAKES {
             tracing::debug!(
                 peer_id = ?self.id,
