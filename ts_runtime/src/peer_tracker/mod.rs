@@ -9295,6 +9295,62 @@ mod peer_identity_tests {
         assert_eq!(db.has(&new_ip), Some(a));
         assert_eq!(db.has(&"builder"), Some(a));
         assert_eq!(db.has(&"builder.example.ts.net"), Some(a));
+        let old_ip6: std::net::IpAddr = "2001:db8::1".parse().unwrap();
+        let new_ip6: std::net::IpAddr = "2001:db8::2".parse().unwrap();
+        assert_eq!(db.has(&old_ip6), None);
+        assert_eq!(db.has(&new_ip6), Some(a));
+    }
+
+    /// Two live rows share a stable ID, a node key and a tailnet IP, and the lower control ID
+    /// claims them last. The tunnel gives the key and the IP to the higher control ID, so whois
+    /// names that row and its user, not the row that claimed the IP last.
+    #[tokio::test]
+    async fn whois_names_the_row_the_tunnel_gives_a_shared_key_and_ip_to() {
+        let mut net = Harness::new();
+        let mut high = row(2, "s", 7, 1, 1);
+        high.user_id = 20;
+        let mut low = row(1, "s", 7, 2, 1);
+        low.user_id = 10;
+        net.full(vec![high]);
+        net.install(ts_control::PeerUpdate::Delta {
+            upsert: vec![low],
+            remove: vec![],
+        });
+        let elected = net.id(2);
+        assert_eq!(net.tunnel_key(elected), Some(key(7)));
+        assert_eq!(net.tunnel_key(net.id(1)), None);
+        for user_id in [10, 20] {
+            net.tracker
+                .accumulate_user_profiles(&[ts_control::UserProfile {
+                    id: user_id,
+                    login_name: format!("user{user_id}@example.com"),
+                    display_name: None,
+                    groups: Vec::new(),
+                }]);
+        }
+
+        for ip in ["192.0.2.1", "2001:db8::1"] {
+            let ip: std::net::IpAddr = ip.parse().unwrap();
+            assert_eq!(net.tracker.peer_db.has(&ip), Some(elected), "{ip}");
+            let whois = net
+                .tracker
+                .whois_opt(std::net::SocketAddr::new(ip, 0))
+                .expect("the IP is held");
+            assert_eq!(whois.node.id, 2, "{ip}");
+            assert_eq!(
+                whois.user_profile.map(|profile| profile.login_name),
+                Some("user20@example.com".to_string()),
+                "{ip}"
+            );
+        }
+
+        // Once the elected row leaves, the IP resolves to the row that still claims it.
+        net.install(ts_control::PeerUpdate::Delta {
+            upsert: vec![],
+            remove: vec![2],
+        });
+        let ip: std::net::IpAddr = "192.0.2.1".parse().unwrap();
+        assert_eq!(net.tracker.peer_db.has(&ip), Some(net.id(1)));
     }
 
     /// CodeRabbit on #770: two rows share stable ID S and both expire on the timer. Control then

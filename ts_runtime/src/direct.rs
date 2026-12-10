@@ -1592,6 +1592,9 @@ struct DiscoKeyRotation {
 ///   confirmed under that key by an inbound ping, so invalidating it would drop a good path.
 /// - Losing a key (`Some` -> `None`) is not one either: with no active key the peer has no path
 ///   state to carry, and `MagicSock::retain_peers` drops the old entry on this same update.
+/// - A peer whose old key another peer still holds as its active key does not take the old key's
+///   path state with it: the magicsock keeps path state per disco key, and that state now serves
+///   the other peer. The rotated peer starts under its new key as a peer with a first key does.
 fn disco_key_rotations(previous: Option<&PeerDb>, current: &PeerDb) -> Vec<DiscoKeyRotation> {
     let Some(previous) = previous else {
         // First snapshot: nothing was reconciled before it, so nothing can have rotated.
@@ -1608,6 +1611,9 @@ fn disco_key_rotations(previous: Option<&PeerDb>, current: &PeerDb) -> Vec<Disco
                 return None;
             }
             let previous_key = was.disco_key?;
+            if current.has(&previous_key).is_some() {
+                return None;
+            }
             (previous_key != current_key).then_some(DiscoKeyRotation {
                 node_key: node.node_key,
                 previous: previous_key,
@@ -3244,6 +3250,42 @@ mod tests {
                 }],
             );
         }
+    }
+
+    /// Two peers hold one disco key as their active key, and only one of them rotates. The other
+    /// still uses the old key, so the old key's path state stays with it: no rotation moves it.
+    #[test]
+    fn a_disco_key_another_peer_still_uses_is_not_moved() {
+        let shared = DiscoPrivateKey::random().public_key();
+        let row = |id: i64, disco: DiscoPublicKey| {
+            let address = format!("192.0.2.{id}/32")
+                .parse::<ipnet::Ipv4Net>()
+                .unwrap();
+            let address6 = format!("2001:db8::{id}/128")
+                .parse::<ipnet::Ipv6Net>()
+                .unwrap();
+            Node {
+                id,
+                addresses: vec![address.into(), address6.into()],
+                tailnet_address: TailnetAddress {
+                    ipv4: address,
+                    ipv6: address6,
+                },
+                ..node_with_keys(
+                    disco,
+                    NodePrivateKey::random().public_key(),
+                    &format!("n{id}"),
+                )
+            }
+        };
+        let (a, b) = (row(1, shared), row(2, shared));
+        let before = db_of([a.clone(), b]);
+        let mut after = before.clone();
+        after.upsert(&Node {
+            disco_key: Some(DiscoPrivateKey::random().public_key()),
+            ..a
+        });
+        assert!(disco_key_rotations(Some(&before), &after).is_empty());
     }
 
     /// The signal the disco-path invalidation hangs off: a peer that kept its node key but is now

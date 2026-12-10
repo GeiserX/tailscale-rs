@@ -709,7 +709,14 @@ fn latest<T: Eq + Hash>(idx: &Index<T>, key: &T) -> Option<PeerId> {
 }
 
 /// [`add_holder`] for the prefix-keyed IP index, which is a routing table rather than a map.
+///
+/// The unspecified address is not indexed. `TailnetAddress` puts `0.0.0.0/32` or `::/128` in
+/// place of a family the node has no address in, so every row of a single-family tailnet would
+/// otherwise claim the same entry, and a lookup of the placeholder would name one of them.
 fn add_ip_holder(idx: &mut ts_bart::Table<Holders>, prefix: ipnet::IpNet, id: PeerId) {
+    if prefix.addr().is_unspecified() {
+        return;
+    }
     idx.modify(prefix, |holders| match holders {
         Some(holders) => {
             holders.retain(|holder| *holder != id);
@@ -723,6 +730,9 @@ fn add_ip_holder(idx: &mut ts_bart::Table<Holders>, prefix: ipnet::IpNet, id: Pe
 /// [`delete_holder`] for the IP index. It edits the EXACT prefix, never a longest-prefix match: a
 /// peer claims the entry for its own address, not whatever covering route answers a lookup.
 fn delete_ip_holder(idx: &mut ts_bart::Table<Holders>, prefix: ipnet::IpNet, id: PeerId) {
+    if prefix.addr().is_unspecified() {
+        return;
+    }
     idx.modify(prefix, |holders| match holders {
         Some(holders) => {
             holders.retain(|holder| *holder != id);
@@ -828,9 +838,21 @@ impl IndexedField for &str {
     }
 }
 
+/// A tailnet IP resolves to the row that claimed it last, unless that row shares its node key with
+/// a live row the dataplane gives the key to and that row claims the IP too: the tunnel and the
+/// source filter put the address on the elected row, so a lookup (whois) names that row as well.
 impl IndexedField for IpAddr {
     fn lookup(&self, db: &PeerDb) -> Option<PeerId> {
-        db.index_state.ip_idx.lookup(*self)?.last().copied()
+        let holders = db.index_state.ip_idx.lookup(*self)?;
+        let latest = *holders.last()?;
+        let elected = db
+            .peers
+            .get(&latest)
+            .and_then(|node| node.node_key.lookup(db));
+        match elected {
+            Some(elected) if holders.contains(&elected) => Some(elected),
+            _ => Some(latest),
+        }
     }
 }
 
@@ -965,8 +987,16 @@ mod test {
         let ipv6 = IpAddr::from(node.tailnet_address.ipv6.addr());
         let fqdn = node.fqdn_opt(false);
 
-        let mut keys: Vec<&dyn IndexedField> =
-            vec![&id, &node.node_key, &node.stable_id, &node.id, &ipv4, &ipv6];
+        let mut keys: Vec<&dyn IndexedField> = vec![&id, &node.node_key, &node.stable_id, &node.id];
+        // The unspecified address is the placeholder for a family the node has no address in,
+        // and is not indexed.
+        for ip in [&ipv4, &ipv6] {
+            if ip.is_unspecified() {
+                assert_eq!(ip.lookup(db), None, "the placeholder {ip} is not indexed");
+            } else {
+                keys.push(ip);
+            }
+        }
 
         if let Some(disco) = &node.disco_key {
             keys.push(disco);
@@ -1776,6 +1806,58 @@ mod test {
         let marked = ts_keys::node_public_with_bad_old_prefix(row.node_key);
         db.update_view(id, |view| (view.node_key, view.expired) = (marked, true));
         assert_eq!(held(&db), None);
+    }
+
+    /// A row with no address in one family carries the unspecified placeholder for it
+    /// (`TailnetAddress`). The IP index leaves the placeholder out, so rows of an IPv4-only (or
+    /// IPv6-only) tailnet do not all claim `::/128` (or `0.0.0.0/32`), and the placeholder
+    /// resolves to no row.
+    #[test]
+    fn the_unspecified_placeholder_address_is_not_indexed() {
+        let row = |n: u8, v4: bool| {
+            let tailnet_address = TailnetAddress {
+                ipv4: if v4 {
+                    format!("192.0.2.{n}/32").parse().unwrap()
+                } else {
+                    "0.0.0.0/32".parse().unwrap()
+                },
+                ipv6: if v4 {
+                    "::/128".parse().unwrap()
+                } else {
+                    format!("2001:db8::{n}/128").parse().unwrap()
+                },
+            };
+            Node {
+                addresses: vec![if v4 {
+                    tailnet_address.ipv4.into()
+                } else {
+                    tailnet_address.ipv6.into()
+                }],
+                tailnet_address,
+                ..rand_node()
+            }
+        };
+        let mut db = PeerDb::default();
+        let ids = [
+            db.upsert(&row(1, true)),
+            db.upsert(&row(2, true)),
+            db.upsert(&row(3, false)),
+        ];
+        for placeholder in ["::", "0.0.0.0"] {
+            let placeholder: IpAddr = placeholder.parse().unwrap();
+            assert_eq!(db.has(&placeholder), None, "{placeholder}");
+        }
+        assert_eq!(db.index_state.ip_idx.size(), 3);
+        for (ip, id) in ["192.0.2.1", "192.0.2.2", "2001:db8::3"]
+            .into_iter()
+            .zip(ids)
+        {
+            assert_eq!(db.has(&ip.parse::<IpAddr>().unwrap()), Some(id), "{ip}");
+        }
+        for id in ids {
+            db.remove_peer(id).unwrap();
+        }
+        assert!(db.index_state.is_empty());
     }
 
     /// A node key two live rows hold resolves to the row the dataplane gives it to: the live row
