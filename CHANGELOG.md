@@ -63,6 +63,42 @@ Record breaking or significant changes here. All dates are UTC.
 * **runtime:** the peer tracker no longer waits for netmap cache writes (#715). It hands each acknowledgement, with the peers it installed, to an ordered worker in the cache writer, which serializes the netmap outside the writer's state lock and writes it; with 20,000 peers that took about 32 ms per update on the tracker. A burst of queued writes serializes the netmap once. The removals on a withdrawn grant and a missed update are still performed before the tracker moves on, as Go performs them, and `Runtime::graceful_shutdown` waits for the queued writes within its timeout: a shutdown that times out can leave the older cache on disk. A write the worker reaches after a newer frame was folded removes the cache instead, until that frame's acknowledgement writes it. **API note:** `NetmapCacheAck` gains `submit_installed_with_peers` (async; it waits only for those removals), `submit_installed_peers_changed` and `flush`; they need a Tokio runtime. `ts_runtime::peer_tracker::FlushNetmapCache` is new.
 * **runtime:** install a map frame that only changes known peers' endpoints, home DERP region, online state or last-seen time in place, as Go's map session hands its backend node mutations instead of a whole netmap (`tryHandleIncrementally`, `control/controlclient/map.go:277-355`). Since #740 every such frame ran the whole admission again: expiry, the Tailnet-Lock verdicts and the rotation check over every peer. On the `map_frame` bench from #772, at 1,000 and 5,000 peers, a frame now costs 1.5x less with the lock off and 1.7-1.9x less with it on. Any other change in the frame, control's `disable-delta-updates` attribute, a new lock authority, a change of control's clock, a key that expired since the last admission, and a last admission made while the clock was below the expiry floor (where the expiry pass skips every peer, as Go's `flagExpiredPeers` does) still run the whole admission. A peer the lock kept out stays out, as Go skips a mutation for a peer its lock filtered (`ipn/ipnlocal/node_backend.go:1203-1214`).
 
+## [0.63.0](https://github.com/GeiserX/tailscale-rs/compare/v0.62.0...v0.63.0) (2026-12-11)
+
+
+### ⚠ BREAKING CHANGES
+
+* **runtime:** route a peer with only a confirmed peer-relay path over the relay instead of DERP, as Go does ([#784](https://github.com/GeiserX/tailscale-rs/issues/784))
+* **control:** let register send a re-signed node-key signature in Go's wire form ([#773](https://github.com/GeiserX/tailscale-rs/issues/773))
+
+### Features
+
+* **control:** let register send a re-signed node-key signature in Go's wire form ([#773](https://github.com/GeiserX/tailscale-rs/issues/773)) ([90ebe26](https://github.com/GeiserX/tailscale-rs/commit/90ebe26e4f1fd6a9a49d16b5ad829b177fe8fb9a))
+* **dataplane, runtime:** copy retried hybrid handshakes to DERP, so a direct path that drops large packets cannot stall the handshake ([#769](https://github.com/GeiserX/tailscale-rs/issues/769)) ([3d43e51](https://github.com/GeiserX/tailscale-rs/commit/3d43e5153e30315572ebcfb9b0ced1ab9fcad1ae))
+* **tunnel:** let the node key change in place, as wireguard-go's SetPrivateKey does ([#771](https://github.com/GeiserX/tailscale-rs/issues/771)) ([d9c9422](https://github.com/GeiserX/tailscale-rs/commit/d9c942290a3827cdc41179e93d817d542c6f3ec0))
+
+
+### Bug Fixes
+
+* **check:** keep a scoped bin/check run to the crates it names ([#768](https://github.com/GeiserX/tailscale-rs/issues/768)) ([ecde6d4](https://github.com/GeiserX/tailscale-rs/commit/ecde6d44fdc7ae983ed8b5160f574698a71c0a36))
+* **control:** read Go's zero KeyExpiry as no expiry, so peers that never expire stay reachable ([#788](https://github.com/GeiserX/tailscale-rs/issues/788)) ([b4ed261](https://github.com/GeiserX/tailscale-rs/commit/b4ed261105426f33162b04c9117ae6aa73385003)), closes [#787](https://github.com/GeiserX/tailscale-rs/issues/787)
+* **runtime:** admit the next map whole after an admission below the expiry clock floor ([#783](https://github.com/GeiserX/tailscale-rs/issues/783)) ([42e2800](https://github.com/GeiserX/tailscale-rs/commit/42e2800d629a24cd5bfc7b771ca3978c74b7e9e2))
+* **runtime:** filter the held Tailnet Lock maps with the genesis chain when the first sync fails after its bootstrap ([#785](https://github.com/GeiserX/tailscale-rs/issues/785)) ([41a6173](https://github.com/GeiserX/tailscale-rs/commit/41a617309e8f2465a683184e07baf316ead08b4f)), closes [#781](https://github.com/GeiserX/tailscale-rs/issues/781)
+* **runtime:** hold a lock-on map until the first Tailnet Lock sync ends, so unsigned peers never get in ([#780](https://github.com/GeiserX/tailscale-rs/issues/780)) ([a1fa92a](https://github.com/GeiserX/tailscale-rs/commit/a1fa92ae62fe943939c601b50ac9689303956d34)), closes [#752](https://github.com/GeiserX/tailscale-rs/issues/752)
+* **runtime:** keep only a new session's profiles when a held map merges into its first map ([#780](https://github.com/GeiserX/tailscale-rs/issues/780)) ([0dcb872](https://github.com/GeiserX/tailscale-rs/commit/0dcb8720033f041e05af794eda0b62285e19fa60))
+* **runtime:** merge the maps held for the first lock sync, and say what the hold waits for ([#780](https://github.com/GeiserX/tailscale-rs/issues/780)) ([a8ee65c](https://github.com/GeiserX/tailscale-rs/commit/a8ee65c840830fd8c6bc88c07c0668d7ab3951c2))
+* **runtime:** refuse a Taildrop send to a peer a netmap withdrew, since its old address may now be another node's ([#779](https://github.com/GeiserX/tailscale-rs/issues/779)) ([ba03f76](https://github.com/GeiserX/tailscale-rs/commit/ba03f76eb941f872a98697bf1759420d6b44d68f)), closes [#774](https://github.com/GeiserX/tailscale-rs/issues/774)
+* **runtime:** remove stale Tailnet-Lock chain stages so crashes cannot block every chain write ([#777](https://github.com/GeiserX/tailscale-rs/issues/777)) ([ceb3940](https://github.com/GeiserX/tailscale-rs/commit/ceb39408c1d868e8c13ba56f3644610993f5bd49)), closes [#757](https://github.com/GeiserX/tailscale-rs/issues/757)
+* **runtime:** route a peer with only a confirmed peer-relay path over the relay instead of DERP, as Go does ([#784](https://github.com/GeiserX/tailscale-rs/issues/784)) ([727f0e3](https://github.com/GeiserX/tailscale-rs/commit/727f0e3a30056def7f8ae2c9338862de210ebb5a))
+* **runtime:** sweep only the chain writer's own stages, and say only the first write failed ([#777](https://github.com/GeiserX/tailscale-rs/issues/777)) ([46a1a40](https://github.com/GeiserX/tailscale-rs/commit/46a1a40f333939155156317dbddba7b487a2528f))
+* **tunnel:** cap huge keepalive intervals instead of panicking, and watch staged data for a reply ([#778](https://github.com/GeiserX/tailscale-rs/issues/778)) ([a188868](https://github.com/GeiserX/tailscale-rs/commit/a188868c57782d23f5f8d0253583dbd4b2d109ee)), closes [#764](https://github.com/GeiserX/tailscale-rs/issues/764) [#766](https://github.com/GeiserX/tailscale-rs/issues/766)
+* **tunnel:** take the new private key alone, and report no session a key change left unable to send ([#771](https://github.com/GeiserX/tailscale-rs/issues/771)) ([faa2185](https://github.com/GeiserX/tailscale-rs/commit/faa2185514800ba0fb118630b5d1f061a74c80c4))
+
+
+### Performance Improvements
+
+* **runtime:** install a patch-only map frame in place, as Go's map session does, to cut its cost 1.5-1.9x ([#783](https://github.com/GeiserX/tailscale-rs/issues/783)) ([7b024df](https://github.com/GeiserX/tailscale-rs/commit/7b024df484c0a7b1304125b0bce4ac0aa36181a4)), closes [#758](https://github.com/GeiserX/tailscale-rs/issues/758)
+
 ## [0.62.0](https://github.com/GeiserX/tailscale-rs/compare/v0.61.0...v0.62.0) (2026-12-10)
 
 
