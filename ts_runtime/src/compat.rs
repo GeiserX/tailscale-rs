@@ -174,7 +174,8 @@ impl LegacyProjection {
 /// change to a whole folded netmap, so the merge is the newer map's change from what the subscribers
 /// held before the older one. The peer set is the newer one; its diff names every row either
 /// update changed and every row that left and did not come back. A field the later update leaves
-/// unchanged keeps the earlier update's value. The netmap-cache acknowledgement of the later update
+/// unchanged keeps the earlier update's value. User profiles accumulate, as the subscribers
+/// accumulate them, except after a later whole peer set, whose profiles replace the table. The netmap-cache acknowledgement of the later update
 /// stands for the earlier one's frames too ([`ts_control::NetmapCacheAck::absorb`]).
 #[allow(
     clippy::result_large_err,
@@ -222,6 +223,9 @@ pub(crate) fn merge(
         return Err((earlier, later));
     }
 
+    // A whole peer set (a new session's first map) makes the peer tracker replace its profile
+    // table with the update's profiles, so the earlier update's profiles go, even when it has none.
+    let later_restates = matches!(later.peer_update, Some(PeerUpdate::Full(_)));
     let StateUpdate {
         derp,
         node,
@@ -284,7 +288,9 @@ pub(crate) fn merge(
         }
         _ => unreachable!("checked above"),
     };
-    let user_profiles = if later.user_profiles.is_empty() {
+    let user_profiles = if later_restates {
+        later.user_profiles
+    } else if later.user_profiles.is_empty() {
         user_profiles
     } else if user_profiles.is_empty() {
         later.user_profiles
@@ -534,6 +540,36 @@ mod tests {
         assert!(merge(filter(clear()), filter(partial)).is_err());
         let restated = merge(filter(BTreeMap::new()), filter(clear())).expect("restated");
         assert_eq!(restated.packetfilter.map(|(_, named)| named), Some(clear()));
+    }
+
+    /// A map poll that reconnects while the maps are held opens a new session, whose first map
+    /// restates the whole peer set. The peer tracker then replaces its profile table with that
+    /// map's profiles, so the merge keeps only the new session's profiles, even none: an earlier
+    /// session's profile must not answer `WhoIs` for this one.
+    #[test]
+    fn a_new_session_merged_after_an_old_map_keeps_only_its_own_profiles() {
+        let mut projection = LegacyProjection::default();
+        let opening = || map(&[&format!(r#"{{"Node": {{"ID": 1}}, "Peers": [{PEER}]}}"#)]);
+        let first = opening();
+        projection.project(SessionOpen::Fresh, &first);
+        let old = projection.project(
+            SessionOpen::Continuing,
+            &next(
+                &first,
+                r#"{"UserProfiles": [{"ID": 7, "LoginName": "old@example.com"}]}"#,
+            ),
+        );
+        assert_eq!(old.user_profiles.len(), 1, "the old session's profile");
+        let new = projection.project(SessionOpen::Fresh, &opening());
+        assert!(new.user_profiles.is_empty());
+
+        let merged = merge(old, new).expect("projected updates merge");
+        assert!(matches!(merged.peer_update, Some(PeerUpdate::Full(_))));
+        assert!(
+            merged.user_profiles.is_empty(),
+            "the old session's profile is dropped: {:?}",
+            merged.user_profiles
+        );
     }
 
     /// A continuing update of `map` against itself: an empty diff and nothing else.
