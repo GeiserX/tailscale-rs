@@ -470,6 +470,25 @@ mod tests {
         assert_eq!(em.next_peer_expiry([&p], None, now()), None);
     }
 
+    /// A peer whose `KeyExpiry` control sent as Go's zero time does not expire, exactly like one
+    /// with no `KeyExpiry` at all: Go's `flagExpiredPeers` skips `KeyExpiry().IsZero()`
+    /// (`ipn/ipnlocal/expiry.go:104`). Read as an instant, the zero time is in the past, and the
+    /// peer lost its key, endpoints and home DERP.
+    #[test]
+    fn a_peer_with_a_go_zero_expiry_is_never_flagged() {
+        let json = r#"{"ID": 7, "StableID": "zErO", "Addresses": ["100.64.0.7/32"],
+            "Endpoints": ["192.0.2.7:41641"], "HomeDERP": 2,
+            "KeyExpiry": "0001-01-01T00:00:00Z"}"#;
+        let wire: ts_control_serde::Node = serde_json::from_str(json).expect("wire node decodes");
+        let p = Node::from(&wire);
+
+        let mut em = ExpiryManager::new();
+        assert_eq!(em.flag_expired_peer(&p, now()), None);
+        assert_eq!(em.flag_expired_peer_without_restore(&p, now()), None);
+        assert!(!p.expired);
+        assert_eq!(em.next_peer_expiry([&p], None, now()), None);
+    }
+
     #[test]
     fn a_future_expiry_is_not_flagged() {
         let mut em = ExpiryManager::new();

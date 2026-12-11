@@ -1787,6 +1787,9 @@ revision does not re-derive them.
   read. The peer is **flagged, not dropped** — that is the point: it keeps its identity, so `whois`,
   `status` and a refused peerAPI dial can each say *why* it is unreachable rather than "no such peer",
   which is what Go's "peer's node key has expired" refusal reads as.
+  A `KeyExpiry` of Go's zero time (`0001-01-01T00:00:00Z`, which control servers on an older
+  `tailcfg` send instead of omitting it) decodes to "no expiry", as Go's `IsZero()` check reads it
+  (`expiry.go:104`); a `PeersChangedPatch` carrying it clears the peer's expiry (#787).
   Two fork-local consequences were found and fixed in #410 rather than left to be rediscovered, and
   both are worth keeping in view because they are consequences of this tree's shape, not Go's. Upstream
   re-derives its netmap from `controlclient`'s pristine peer store on every pass, so a peer whose key
