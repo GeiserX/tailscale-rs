@@ -1190,8 +1190,8 @@ revision does not re-derive them.
   no signature from control, sends none. What stays open is reading the response's signature and the
   retry. The read decodes `RegisterResponse.NodeKeySignature` with Go's `[]byte` rules when the
   response is decoded, before `Error` is checked (today the field is the raw base64 text). The retry
-  must wait until the engine can take a rotated private node key. A node that rotated on control's
-  request before then would have control advertise a key it cannot use.
+  no longer waits on the engine: a rotated private node key now reaches the tunnel, DERP and disco
+  (`ts_runtime::key_handoff`, see "A node key that changes at runtime reaches the engine" below).
   Upstream's registration is a two-shot loop, and the shape is `doLoginOrRegen`: call `doLogin`; if it
   comes back with `mustRegen`, set `opt.Regen` and `opt.OldNodeKeySignature` from what the first call
   returned and call it exactly once more. Two things in the response set `mustRegen`. **`NodeKeySignature`
@@ -2520,8 +2520,8 @@ substantive commits are assessed above.
   map's self node key (Go's `nm.NodeKey`) and the engine is not on it yet. A map held for a lock-on
   sync counts when it is released with that sync; maps merged while held count once, with the later
   self key; a map a logout drops never counts. The engine switches in Go's order: the magicsock key
-  cell (`MagicSock::set_node_key`, written through the socket handle, not the direct manager's
-  mailbox), then the DERP configuration, then the tunnel (`Endpoint::set_private_key`). The runner
+  cell (`MagicSock::set_node_key`, written through the socket handle the runner takes when it
+  starts, not the direct manager's mailbox), then the DERP configuration, then the tunnel (`Endpoint::set_private_key`). The runner
   writes every region's DERP configuration before it switches the tunnel, but does not wait for the
   old connections to close. Each region worker drops its connection when it sees the change; the
   home region then dials under the new key at once, and the others on their next send, as Go's

@@ -155,7 +155,8 @@ pub enum MapChange {
 /// It carries the private node key, as Go's `Persist.PrivateNodeKey` does. Equality compares the
 /// public halves only, and `Debug` redacts the private half.
 ///
-/// The node key is read from the key pair, so the two cannot disagree:
+/// The node key is read from the key pair, so `Persist` holds no second copy that could disagree
+/// with it:
 ///
 /// ```
 /// # use std::sync::Arc;
@@ -172,6 +173,9 @@ pub enum MapChange {
 /// let mut persist = ts_control::Persist::new(Arc::new(ts_keys::NodeKeyPair::new()), None);
 /// persist.node_key = ts_keys::NodeKeyPair::new().public;
 /// ```
+///
+/// The pair is taken as given: `Persist` does not check that its public half derives from its
+/// private half. A pair from [`NodeKeyPair::new`](ts_keys::NodeKeyPair::new) always does.
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct Persist {
