@@ -142,12 +142,14 @@ pub(crate) mod tests {
         direct: ActorRef<DirectManager>,
         sock: Arc<MagicSock>,
         _home: watch::Sender<Option<ts_derp::RegionId>>,
+        /// Kept so the DERP region workers stay up instead of taking the shutdown branch.
+        _shutdown: watch::Sender<bool>,
     }
 
     impl Stack {
         /// Regions 7 (live) and 8 (withdrawn) exist.
         pub(crate) async fn start() -> Self {
-            let env = crate::peer_tracker::tka_tests::test_env();
+            let (env, shutdown) = crate::peer_tracker::tka_tests::test_env_with_shutdown();
             let dataplane = DataplaneActor::spawn(env.clone());
             let (home, home_rx) = watch::channel(None);
             let multiderp = Multiderp::spawn((env.clone(), dataplane.clone(), home_rx));
@@ -168,6 +170,7 @@ pub(crate) mod tests {
                 direct,
                 sock: sock.expect("the underlay bound"),
                 _home: home,
+                _shutdown: shutdown,
             };
             assert_eq!(stack.engine_keys().await, [stack.startup; 4]);
             stack
@@ -764,15 +767,17 @@ pub(crate) mod tests {
 
         // A's first map under K reaches the engine. A sends nothing: B's retry of the initiation
         // is answered under K, and B's staged packet arrives on that session.
+        // Delivery is checked before the engine keys, so a missing handoff fails on the
+        // connectivity it costs.
         a_stack
             .map(Some(&persist(&new)), Some(new.public), true)
             .await;
-        assert_eq!(a_stack.engine_keys().await, [new.public; 4]);
         assert_eq!(
             a.delivered(Duration::from_secs(20)).await.as_deref(),
             Some(&b"to K"[..]),
             "A answers B's initiation to K"
         );
+        assert_eq!(a_stack.engine_keys().await, [new.public; 4]);
         // Then the session carries A's own packet too.
         a.overlay
             .send(vec![udp([100, 64, 0, 1], [100, 64, 0, 2], b"after")])

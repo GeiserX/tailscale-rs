@@ -1135,7 +1135,11 @@ async fn an_owed_rebuild_after_a_pause_delivers_the_newest_fold() {
     assert_eq!(folded.cursor, map.cursor);
     assert_eq!(folded.peers.len(), 20, "the newest fold");
     assert!(last.logged_in && last.in_map_poll, "its facts: {last:?}");
-    assert_eq!(last.persist.map(|p| p.node_key()), Some(keys), "its persist");
+    assert_eq!(
+        last.persist.map(|p| p.node_key()),
+        Some(keys),
+        "its persist"
+    );
     assert_eq!(
         map.cache_ack().map(|a| a.generation()),
         Some(n),
@@ -2165,10 +2169,16 @@ async fn map_statuses_carry_the_private_half_of_the_registered_node_key() {
         })
         .await;
     let new: ts_keys::NodePublicKey = register["NodeKey"].as_str().unwrap().parse().unwrap();
+    // The first map status after the register, within one deadline: statuses without a map are
+    // skipped, and that map must already carry the new key.
+    let deadline = tokio::time::Instant::now() + WAIT;
     let persist = loop {
-        let st = client.next_status().await;
-        if let Some(p) = st.persist.filter(|p| p.node_key() != old) {
-            break p;
+        let st = tokio::time::timeout_at(deadline, client.statuses.recv())
+            .await
+            .expect("a map status within the wait")
+            .expect("the client is running");
+        if st.map.is_some() {
+            break st.persist.expect("a map status carries a persist");
         }
     };
     assert_eq!(persist.node_key(), new, "the registered key");
