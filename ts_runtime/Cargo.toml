@@ -121,6 +121,10 @@ proptest = "1.11"
 # The fake NAT-PMP/PCP router and `TestCap` for the port-mapper driver tests (loopback only; the
 # `test-harness` feature is never enabled by a normal dependency).
 ts_portmapper = { workspace = true, features = ["test-harness"] }
+# Test-only: `MagicSock::confirm_direct_path_for_test` and `confirm_relay_path_for_test`, so the
+# route and status tests read the real magicsock path state rather than a stand-in. The
+# `dev_only_features` check keeps the feature out of normal dependencies.
+ts_magicsock = { workspace = true, features = ["test-util"] }
 # Test-only: decode a real `MapResponse` JSON body so the WhoIs user-profile tests start from the
 # bytes control sends rather than from a hand-built domain struct. `ts_control` already depends on
 # it, so this pulls in no new crate.

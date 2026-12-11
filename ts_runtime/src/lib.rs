@@ -856,48 +856,7 @@ impl Runtime {
             .ask(peer_tracker::GetStatus)
             .await?;
 
-        // Join per-peer connectivity (Go `PeerStatus.CurAddr`): one batched query to the direct
-        // manager for every peer's current trusted direct endpoint, then fill `cur_addr` on each
-        // `StatusNode`. A peer absent from the map is relayed via DERP (`cur_addr = None`). This is a
-        // live snapshot — the direct path can expire/re-confirm between calls (matches Go's snapshot
-        // semantics). The `watch_netmap` stream intentionally carries no connectivity (it is a netmap
-        // watch, not a path-state watch, and does not re-fire on direct↔relay flips).
-        let ids: Vec<ts_transport::PeerId> = peers_with_ids.iter().map(|(id, _)| *id).collect();
-        let best_addrs = self
-            .direct
-            .ask(direct::BestAddrs { ids: ids.clone() })
-            .await
-            .unwrap_or_default();
-
-        // For the peers with NO direct path (relayed via DERP), resolve the region CODE they relay
-        // through (Go `PeerStatus.Relay`). One batched ask to multiderp; `cur_addr` and `relay` are
-        // mutually exclusive for a routed peer, mirroring Go's empty-vs-set strings.
-        let relay_ids: Vec<ts_transport::PeerId> = ids
-            .into_iter()
-            .filter(|id| !best_addrs.contains_key(id))
-            .collect();
-        let relay_codes = if relay_ids.is_empty() {
-            Default::default()
-        } else {
-            self.multiderp
-                .ask(multiderp::RelayCodesForPeers { ids: relay_ids })
-                .await
-                .unwrap_or_default()
-        };
-
-        let peers = peers_with_ids
-            .into_iter()
-            .map(|(id, mut node)| match best_addrs.get(&id).copied() {
-                Some(addr) => {
-                    node.cur_addr = Some(addr);
-                    node
-                }
-                None => {
-                    node.relay = relay_codes.get(&id).cloned();
-                    node
-                }
-            })
-            .collect();
+        let peers = peer_path_state(&self.direct, &self.multiderp, peers_with_ids).await;
 
         let control_connected = self.control.ask(control_runner::ControlConnected).await?;
         let status_behind = self
@@ -1284,8 +1243,9 @@ impl Runtime {
     }
 
     /// The current direct-path status to the peer holding tailnet IP `dst`: its confirmed direct UDP
-    /// endpoint and that path's last-measured RTT, or `None` when there is no direct path right now
-    /// (the peer is relayed via DERP, is unknown, or has no disco key).
+    /// endpoint and that path's last-measured RTT, or `None` when there is no trusted direct address
+    /// right now (the peer sends over a confirmed peer relay or DERP, is unknown, or has no disco
+    /// key).
     ///
     /// The latency is the RTT of the most recent disco ping/pong that confirmed the path — a live
     /// snapshot up to one probe interval stale, NOT a fresh on-demand round-trip (that is a separate,
@@ -1950,6 +1910,59 @@ fn flatten_cert_send_err<M>(
             "control runner unavailable for certificate issuance",
         )),
     }
+}
+
+/// Fill each peer's path state for [`Runtime::status`] from the direct manager's and multiderp's
+/// batched reads: `cur_addr`, then `peer_relay` and `relay` for the peers with no trusted direct
+/// address. A failed ask reads as "no path" rather than failing the whole status.
+async fn peer_path_state(
+    direct_manager: &ActorRef<DirectManager>,
+    derp: &ActorRef<Multiderp>,
+    peers_with_ids: Vec<(ts_transport::PeerId, status::StatusNode)>,
+) -> Vec<status::StatusNode> {
+    // Join per-peer connectivity (Go `PeerStatus.CurAddr`): one batched query to the direct
+    // manager for every peer's current trusted direct endpoint, then fill `cur_addr` on each
+    // `StatusNode`. A peer absent from the map has no trusted direct address (`cur_addr =
+    // None`); it may still send over a confirmed peer relay (`peer_relay`, below). This
+    // is a snapshot of magicsock's path state, not of the route (the route updater may not have
+    // caught up), and the path can expire/re-confirm between calls (matches Go's snapshot
+    // semantics). The `watch_netmap` stream intentionally carries no connectivity (it is a
+    // netmap watch, not a path-state watch, and does not re-fire on direct↔relay flips).
+    let ids: Vec<ts_transport::PeerId> = peers_with_ids.iter().map(|(id, _)| *id).collect();
+    let best_addrs = direct_manager
+        .ask(direct::BestAddrs { ids: ids.clone() })
+        .await
+        .unwrap_or_default();
+
+    // For the peers with NO trusted direct address, resolve the inferred DERP region CODE (Go
+    // `PeerStatus.Relay`). One batched ask to multiderp. Go can report `Relay` alongside
+    // `CurAddr`; filling it only when `cur_addr` is `None` is this crate's choice. The code is
+    // an observed or home-fallback region and does not name the active transport: a peer may be
+    // sending over a confirmed peer relay while it shows a code here.
+    let relay_ids: Vec<ts_transport::PeerId> = ids
+        .into_iter()
+        .filter(|id| !best_addrs.contains_key(id))
+        .collect();
+    let (relay_codes, peer_relays) = if relay_ids.is_empty() {
+        Default::default()
+    } else {
+        // Go `PeerStatus.PeerRelay`: the confirmed peer-relay path a send uses, which is the
+        // case only without a trusted direct address (`endpoint.populatePeerStatus`,
+        // `endpoint.go:2274-2279`). One batched ask for the same peers.
+        let peer_relays = direct_manager
+            .ask(direct::PeerRelayPaths {
+                ids: relay_ids.clone(),
+            })
+            .await
+            .unwrap_or_default();
+        let relay_codes = derp
+            .ask(multiderp::RelayCodesForPeers { ids: relay_ids })
+            .await
+            .unwrap_or_default();
+        (relay_codes, peer_relays)
+    };
+
+    status::join_path_state(peers_with_ids, &best_addrs, &peer_relays, &relay_codes)
 }
 
 #[cfg(test)]
