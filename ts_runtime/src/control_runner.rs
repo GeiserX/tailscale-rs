@@ -6098,8 +6098,8 @@ mod first_sync_hold_tests {
         );
     }
 
-    /// A logout drops the held maps: nothing is handed off after it, not even by a result the
-    /// stopped sync reports late.
+    /// A logout drops the held maps: nothing is handed off after it, not by a result the stopped
+    /// sync reports late, and not by the next map, which goes out alone.
     #[tokio::test]
     async fn a_logout_drops_the_handoffs_of_the_held_maps() {
         let mut rt = Harness::start().await;
@@ -6143,6 +6143,15 @@ mod first_sync_hold_tests {
             .await;
         assert!(stack.steps().is_empty(), "a late result hands nothing off");
         assert_eq!(rt.seen().await.0, 0);
+        assert_eq!(stack.engine_keys().await, [stack.startup; 4]);
+
+        // The next map goes out alone: the dropped map is not released before it.
+        send_now(&mut rt, &mut stack, None).await;
+        assert_eq!(rt.seen().await.0, 1, "only the next map is published");
+        assert!(
+            stack.steps().is_empty(),
+            "the dropped map hands nothing off"
+        );
         assert_eq!(stack.engine_keys().await, [stack.startup; 4]);
     }
 }
