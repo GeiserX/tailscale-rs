@@ -68,4 +68,29 @@ mod tests {
         d["packages"][0]["features"]["default"] = serde_json::json!(["test-util"]);
         assert_eq!(problems(&d).len(), 1);
     }
+
+    /// A magicsock feature that turns `test-util` on through another, in a cycle, is `test-util`
+    /// for every rule: on by default, asked for by a normal dependency, or named by a feature.
+    #[test]
+    fn a_feature_that_enables_it_indirectly_counts() {
+        let chain = |m: &mut serde_json::Value| {
+            m["packages"][0]["features"] = serde_json::json!({
+                "test-util": [], "seed": ["test-util", "loop"], "loop": ["seed"],
+            });
+        };
+        let mut m = metadata(None, &["loop"], "");
+        chain(&mut m);
+        assert_eq!(problems(&m).len(), 1);
+        m["packages"][1]["dependencies"][0]["kind"] = serde_json::json!("dev");
+        assert!(problems(&m).is_empty());
+        let mut m = metadata(None, &[], "ts_magicsock?/seed");
+        chain(&mut m);
+        assert_eq!(problems(&m).len(), 1);
+        let mut m = metadata(None, &[], "");
+        chain(&mut m);
+        m["packages"][0]["features"]["default"] = serde_json::json!(["loop"]);
+        assert_eq!(problems(&m).len(), 1);
+        m["packages"][0]["features"]["default"] = serde_json::json!(["dep:other"]);
+        assert!(problems(&m).is_empty());
+    }
 }

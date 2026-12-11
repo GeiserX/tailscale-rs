@@ -262,7 +262,8 @@ fn feature_problems(metadata: &serde_json::Value) -> Vec<String> {
 
 /// Where `package`'s `feature` is reachable outside dev-dependencies: on by default, enabled by a
 /// workspace crate's normal or build dependency, or enabled by one of its own features. `alias` is
-/// the name the workspace depends on `package` under.
+/// the name the workspace depends on `package` under. A feature of `package` that turns `feature`
+/// on through other features of `package` counts as `feature` itself.
 pub(crate) fn dev_only_feature_problems(
     metadata: &serde_json::Value,
     package: &str,
@@ -270,6 +271,15 @@ pub(crate) fn dev_only_feature_problems(
     feature: &str,
 ) -> Vec<String> {
     let mut problems = Vec::new();
+    let enablers = metadata["packages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|p| p["name"].as_str() == Some(package))
+        .map_or_else(
+            || BTreeSet::from([feature]),
+            |p| enabling_features(p, feature),
+        );
     let members: BTreeSet<&str> = metadata["workspace_members"]
         .as_array()
         .into_iter()
@@ -283,11 +293,7 @@ pub(crate) fn dev_only_feature_problems(
         }
         let name = p["name"].as_str().unwrap_or_default();
         if name == package {
-            let default = &p["features"]["default"];
-            if default
-                .as_array()
-                .is_some_and(|d| d.iter().any(|f| f.as_str() == Some(feature)))
-            {
+            if enablers.contains("default") {
                 problems.push(format!("{package}'s default features enable {feature}"));
             }
             continue;
@@ -301,9 +307,10 @@ pub(crate) fn dev_only_feature_problems(
                 aliases.push(r.to_owned());
             }
             let dev = d["kind"].as_str() == Some("dev");
-            let harness = d["features"]
-                .as_array()
-                .is_some_and(|fs| fs.iter().any(|f| f.as_str() == Some(feature)));
+            let harness = d["features"].as_array().is_some_and(|fs| {
+                fs.iter()
+                    .any(|f| f.as_str().is_some_and(|f| enablers.contains(f)))
+            });
             if harness && !dev {
                 problems.push(format!(
                     "{name} enables {package}/{feature} on a non-dev dependency"
@@ -318,9 +325,11 @@ pub(crate) fn dev_only_feature_problems(
                     .flatten()
                     .filter_map(|e| e.as_str())
                 {
-                    let hit = aliases
-                        .iter()
-                        .any(|a| e == format!("{a}/{feature}") || e == format!("{a}?/{feature}"));
+                    let hit = aliases.iter().any(|a| {
+                        enablers
+                            .iter()
+                            .any(|f| e == format!("{a}/{f}") || e == format!("{a}?/{f}"))
+                    });
                     if hit {
                         problems.push(format!(
                             "{name}'s feature `{own}` enables {package}/{feature}"
@@ -331,6 +340,32 @@ pub(crate) fn dev_only_feature_problems(
         }
     }
     problems
+}
+
+/// The features of `pkg` that turn `feature` on, directly or through its other features, with
+/// `feature` itself. The set only grows, so a cycle in the feature table ends the loop.
+fn enabling_features<'a>(pkg: &'a serde_json::Value, feature: &'a str) -> BTreeSet<&'a str> {
+    let mut set = BTreeSet::from([feature]);
+    let Some(features) = pkg["features"].as_object() else {
+        return set;
+    };
+    loop {
+        let before = set.len();
+        for (name, enables) in features {
+            let on = enables
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e.as_str())
+                .any(|e| set.contains(e));
+            if on {
+                set.insert(name.as_str());
+            }
+        }
+        if set.len() == before {
+            return set;
+        }
+    }
 }
 
 /// `line` without its `//` comment (a `//` inside a string literal is kept).
