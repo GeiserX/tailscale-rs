@@ -4,7 +4,7 @@ use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::{
     collections::{HashMap, VecDeque},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -352,7 +352,10 @@ pub struct MagicSock {
     /// Datagrams the connected sockets' receive pumps hand to [`MagicSock::recv_data`].
     connected_rx: tokio::sync::Mutex<ReceiveState>,
     our_disco: DiscoPrivateKey,
-    our_node_key: NodePublicKey,
+    /// Our node key, which every disco and relay ping carries. A runtime key rotation replaces it
+    /// through [`set_node_key`](Self::set_node_key). Locked alone: it is read and released in one
+    /// expression at the seal sites and never held with another lock or across an `.await`.
+    our_node_key: RwLock<NodePublicKey>,
     paths: Paths,
     /// Maps an observed source address back to the disco key that owns it, so inbound
     /// WireGuard data (which has no disco header) can be attributed to a peer.
@@ -597,7 +600,7 @@ impl MagicSock {
                 receiver: crate::receive_batch::enabled().then(crate::receive_batch::Receiver::new),
             }),
             our_disco,
-            our_node_key,
+            our_node_key: RwLock::new(our_node_key),
             paths: Default::default(),
             addr_to_disco: Default::default(),
             endpoint_owners: Mutex::new(()),
@@ -1044,6 +1047,23 @@ impl MagicSock {
                     || ip.is_unicast_link_local())
             }
         }
+    }
+
+    /// Replace the node key that disco and relay pings carry (Go `Conn.SetPrivateKey`). Peers check
+    /// it against the disco binding control gave them, so it must follow the key control holds.
+    pub fn set_node_key(&self, key: NodePublicKey) {
+        *self
+            .our_node_key
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = key;
+    }
+
+    /// The node key a ping seals now: one copy, read once per ping.
+    pub fn node_key(&self) -> NodePublicKey {
+        *self
+            .our_node_key
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Install the disco<->node-key binding verifier (see [`BindingVerifier`]).
@@ -1843,7 +1863,7 @@ impl MagicSock {
         let mut last_error = None;
         let m = crate::metrics::metrics();
         for (peer, addr, tx_id) in to_ping {
-            let wire = disco::seal_ping(&self.our_disco, self.our_node_key, &peer, tx_id)?;
+            let wire = disco::seal_ping(&self.our_disco, self.node_key(), &peer, tx_id)?;
             // A refusal by the TCP-443-only gate is not a send: it must not move `disco_ping_sent`
             // and must not be reported to the caller as one. The ping stays stamped in the path's
             // in-flight set, which is upstream's ordering too (`startDiscoPingLocked` records the
@@ -1924,7 +1944,7 @@ impl MagicSock {
         let (tx, rx) = oneshot::channel();
         lock(&self.ping_waiters).insert(tx_id, tx);
 
-        let wire = disco::seal_ping(&self.our_disco, self.our_node_key, peer, tx_id)?;
+        let wire = disco::seal_ping(&self.our_disco, self.node_key(), peer, tx_id)?;
         if !self.send_udp(&wire, addr).await? {
             // TCP-443-only mode: the ping never left, so no pong can ever arrive. Drop the waiter
             // and report "no answer" now rather than parking the caller for the full timeout — the
@@ -2956,7 +2976,7 @@ impl MagicSock {
         if !recorded {
             return Ok(false);
         }
-        let ping = disco::seal_ping(&self.our_disco, self.our_node_key, &peer, tx_id)?;
+        let ping = disco::seal_ping(&self.our_disco, self.node_key(), &peer, tx_id)?;
         let wire = disco::geneve_encap_disco(vni, false, &ping);
         if !self.send_relay_datagram(&wire, addr).await? {
             // Refused by the TCP-443-only gate: nothing went out, so this is "not sent" — the same
@@ -11362,5 +11382,92 @@ mod tests {
             0,
             "the relayed CallMeMaybe already force-pinged the candidate, so the sweep floors it"
         );
+    }
+
+    /// The node key a sealed ping carries, opened as the peer holding `peer`.
+    fn ping_node_key(mut wire: Vec<u8>, peer: &DiscoPrivateKey) -> Option<NodePublicKey> {
+        match disco::open(peer, &mut wire).expect("a sealed ping") {
+            Inbound::Ping {
+                claimed_node_key, ..
+            } => claimed_node_key,
+            other => panic!("expected a ping, got {other:?}"),
+        }
+    }
+
+    /// Go `Conn.SetPrivateKey`: pings carry the node key in force when they are sealed. The
+    /// periodic sweep and the on-demand `ping_now` seal the key `set_node_key` last installed.
+    #[tokio::test]
+    async fn disco_pings_seal_the_current_node_key() {
+        let old = ts_keys::NodePrivateKey::random().public_key();
+        let new = ts_keys::NodePrivateKey::random().public_key();
+        let sock = Arc::new(
+            MagicSock::bind(localhost(), DiscoPrivateKey::random(), old)
+                .await
+                .unwrap(),
+        );
+        let sink = UdpSocket::bind(localhost()).await.unwrap();
+        let peer = DiscoPrivateKey::random();
+        sock.add_peer_endpoints_unfiltered(peer.public_key(), [sink.local_addr().unwrap()]);
+        let mut buf = vec![0u8; 2048];
+
+        sock.note_peer_activity(&peer.public_key(), Instant::now());
+        assert_eq!(sock.send_pings().await.unwrap(), 1);
+        let n = tokio::time::timeout(Duration::from_secs(5), sink.recv(&mut buf))
+            .await
+            .expect("a ping reaches the sink")
+            .unwrap();
+        assert_eq!(ping_node_key(buf[..n].to_vec(), &peer), Some(old));
+
+        sock.set_node_key(new);
+        assert_eq!(
+            sock.send_pings_to_peer_now(&peer.public_key())
+                .await
+                .unwrap(),
+            1
+        );
+        let n = tokio::time::timeout(Duration::from_secs(5), sink.recv(&mut buf))
+            .await
+            .expect("a ping reaches the sink")
+            .unwrap();
+        assert_eq!(
+            ping_node_key(buf[..n].to_vec(), &peer),
+            Some(new),
+            "the sweep's ping"
+        );
+
+        let pinger = sock.clone();
+        let target = peer.public_key();
+        let ping =
+            tokio::spawn(async move { pinger.ping_now(&target, Duration::from_millis(300)).await });
+        let n = tokio::time::timeout(Duration::from_secs(5), sink.recv(&mut buf))
+            .await
+            .expect("a ping reaches the sink")
+            .unwrap();
+        assert_eq!(
+            ping_node_key(buf[..n].to_vec(), &peer),
+            Some(new),
+            "the on-demand ping"
+        );
+        assert_eq!(ping.await.unwrap().unwrap(), None, "nobody answers");
+    }
+
+    /// The relay-path ping seals the current node key too.
+    #[tokio::test]
+    async fn a_relay_ping_seals_the_current_node_key() {
+        let our_disco = DiscoPrivateKey::random();
+        let fx = RelayFixture::new(41);
+        let (a, mut sends) = relay_client(&our_disco).await;
+        confirm_relay_path(&a, &fx, &our_disco, &mut sends).await;
+
+        let new = ts_keys::NodePrivateKey::random().public_key();
+        a.set_node_key(new);
+        assert!(
+            a.send_relay_ping(fx.peer.public_key(), fx.addr, fx.vni)
+                .await
+                .unwrap()
+        );
+        let (_, wire) = sends.try_recv().expect("a relayed ping must be sent");
+        let ping = expect_relay_frame(&wire, fx.vni, false);
+        assert_eq!(ping_node_key(ping, &fx.peer), Some(new));
     }
 }

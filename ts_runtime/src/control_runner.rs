@@ -118,6 +118,9 @@ pub struct ControlRunner {
     legacy: crate::compat::LegacyProjection,
     /// The maps that wait for the first chain of a lock control reports on ([`MapHold`]).
     map_hold: MapHold,
+    /// The keys control RPCs use, and the node key the engine runs under (see
+    /// [`KeyHandoff`](crate::key_handoff::KeyHandoff)).
+    handoff: crate::key_handoff::KeyHandoff,
 }
 
 /// The number of consecutive failed automatic-reauth attempts after which the runner gives up
@@ -189,6 +192,18 @@ pub struct Params {
     /// this runner starts and, for a configured directory, under the profile's lease, which the
     /// runner holds until it is dropped (design F2a-3).
     pub(crate) tka_store: TkaChainStore,
+
+    /// What a node-key handoff switches, in Go's order: the underlay socket (magicsock), DERP,
+    /// then the tunnel. [`Runtime::spawn`](crate::Runtime) spawns all three before this runner,
+    /// which takes the socket's handle from the direct manager as it starts.
+    pub(crate) direct: ActorRef<crate::direct::DirectManager>,
+    pub(crate) multiderp: ActorRef<crate::multiderp::Multiderp>,
+    pub(crate) dataplane: ActorRef<crate::dataplane::DataplaneActor>,
+
+    /// Test only: a client that stands for a finished registration, so a test runs this actor
+    /// with no control behind it. Start-up then skips registration and uses this client.
+    #[cfg(test)]
+    pub(crate) registered: Option<(AsyncControlClient, StatusReceiver, Sideband)>,
 }
 
 #[doc(hidden)]
@@ -244,6 +259,17 @@ impl kameo::Actor for ControlRunner {
         // The authority takes the store, and with it the runner's hold on the lease; the empty
         // in-memory store left in `params` is never used.
         let store = std::mem::replace(&mut params.tka_store, TkaChainStore::memory());
+        // The node-key handoff writes the socket's key cell through this handle, never through
+        // the direct manager's mailbox, so a stalled direct message cannot stall control. It is
+        // taken here, before registration, while the direct manager has just started; `None`
+        // when the socket's bind failed.
+        let sock = params
+            .direct
+            .ask(crate::direct::SockHandle)
+            .await
+            .map_err(crate::Error::from)?;
+        #[cfg(test)]
+        let registered = params.registered.take();
         // The backend writes the device-state and epoch cells from here on, through clones of the
         // senders; the ones in `params` are never written and keep the cells open until `params`
         // drops. The device-state cell closes there, as it always did; the epoch cell, which its
@@ -287,6 +313,18 @@ impl kameo::Actor for ControlRunner {
             // they would otherwise keep the profile from the next runtime for as long as control
             // waits.
             let registration = async {
+                #[cfg(test)]
+                if let Some((client, statuses, sideband)) = registered {
+                    params.env.subscribe::<DerpLatencyMeasurement>(&slf).await?;
+                    params.env.subscribe::<EndpointAdvertisement>(&slf).await?;
+                    return Ok((
+                        client,
+                        statuses,
+                        sideband,
+                        Epoch::initial(),
+                        LoginGen::next(),
+                    ));
+                }
                 // The interactive AuthURL, captured on the first unauthorized reply and reused as the
                 // `followup` on every subsequent poll so control long-polls ONE stable URL (rather than
                 // minting a fresh, racing URL each retry) until the user visits it.
@@ -512,6 +550,14 @@ impl kameo::Actor for ControlRunner {
         // clear on disable).
         let tka_authority = params.tka_authority.clone();
         let map_hold = MapHold::new(params.env.clone());
+        // Start-up registration (`check_auth`, `start_registered`) ran under the start-up keys, as
+        // no status exists yet to name another; the first `Persist` replaces them for RPCs.
+        let handoff = crate::key_handoff::KeyHandoff::new(
+            params.env.keys.clone(),
+            sock,
+            params.multiderp.clone(),
+            params.dataplane.clone(),
+        );
 
         Ok(Self {
             client,
@@ -532,6 +578,7 @@ impl kameo::Actor for ControlRunner {
             tasks,
             legacy: Default::default(),
             map_hold,
+            handoff,
         })
     }
 
@@ -571,9 +618,12 @@ impl ControlRunner {
         &mut self,
         lock: Option<&TkaStatus>,
         msg: Arc<StateUpdate>,
+        self_key: Option<ts_keys::NodePublicKey>,
         self_ref: ActorRef<Self>,
     ) {
-        let params = &self.params;
+        let config = &self.params.config;
+        // The keys of the status this map came with: its `Persist` was adopted first.
+        let keys = self.handoff.keys().clone();
         self.map_hold
             .take_map(
                 &mut self.authority,
@@ -581,7 +631,9 @@ impl ControlRunner {
                 &self.tka_authority,
                 lock,
                 msg,
-                |authority, kind| start_tka_task(authority, params, kind, self_ref),
+                self_key,
+                Some(&mut self.handoff),
+                |authority, kind| start_tka_task(authority, config, keys, kind, self_ref),
             )
             .await;
     }
@@ -614,7 +666,8 @@ impl ControlRunner {
         generation: u64,
         self_ref: ActorRef<Self>,
     ) {
-        let params = &self.params;
+        let config = &self.params.config;
+        let keys = self.handoff.keys().clone();
         let enforced = self
             .map_hold
             .take_task_result(
@@ -623,7 +676,8 @@ impl ControlRunner {
                 &self.tka_authority,
                 result,
                 generation,
-                |authority, kind| start_tka_task(authority, params, kind, self_ref),
+                Some(&mut self.handoff),
+                |authority, kind| start_tka_task(authority, config, keys, kind, self_ref),
             )
             .await;
         let Some(authority) = enforced else {
@@ -1088,7 +1142,7 @@ mod msg_impl {
 
             if let Some(replier) = replier {
                 let config = self.params.config.clone();
-                let keys = self.params.env.keys.clone();
+                let keys = self.handoff.keys().clone();
                 tokio::spawn(async move {
                     // Sign the node key with our network-lock key, then submit the raw-CBOR NKS.
                     let nks = ts_tka::NodeKeySignature::sign_direct(
@@ -1141,7 +1195,7 @@ mod msg_impl {
                 // across the await). No head ⇒ no lock to disable ⇒ Unsupported.
                 let head = self.tka.borrow().as_ref().map(|s| s.head.clone());
                 let config = self.params.config.clone();
-                let keys = self.params.env.keys.clone();
+                let keys = self.handoff.keys().clone();
                 tokio::spawn(async move {
                     let result = match head {
                         Some(head) => {
@@ -1194,7 +1248,7 @@ mod msg_impl {
 
             if let Some(replier) = replier {
                 let config = self.params.config.clone();
-                let keys = self.params.env.keys.clone();
+                let keys = self.handoff.keys().clone();
                 tokio::spawn(async move {
                     let result = tka_init_run(&config, &keys, disablement_secret).await;
                     replier.send(result);
@@ -1300,7 +1354,7 @@ mod msg_impl {
 
             if let Some(replier) = replier {
                 let config = self.params.config.clone();
-                let keys = self.params.env.keys.clone();
+                let keys = self.handoff.keys().clone();
                 tokio::spawn(async move {
                     let result = ts_control::fetch_id_token(&config, &keys, &audience).await;
                     replier.send(result);
@@ -1382,7 +1436,7 @@ mod msg_impl {
 
             if let Some(replier) = replier {
                 let config = self.params.config.clone();
-                let keys = self.params.env.keys.clone();
+                let keys = self.handoff.keys().clone();
                 tokio::spawn(async move {
                     let result = ts_control::set_dns(&config, &keys, &name, "TXT", &value).await;
                     replier.send(result);
@@ -1435,7 +1489,7 @@ mod msg_impl {
 
             if let Some(replier) = replier {
                 let config = self.params.config.clone();
-                let keys = self.params.env.keys.clone();
+                let keys = self.handoff.keys().clone();
                 tokio::spawn(async move {
                     let result = issue_certificate(&config, &keys, &name).await;
                     replier.send(result);
@@ -1467,7 +1521,7 @@ mod msg_impl {
 
             if let Some(replier) = replier {
                 let config = self.params.config.clone();
-                let keys = self.params.env.keys.clone();
+                let keys = self.handoff.keys().clone();
                 tokio::spawn(async move {
                     let result = issue_cert_pair(&config, &keys, &name).await;
                     replier.send(result);
@@ -1766,12 +1820,12 @@ pub(crate) async fn publish_authority_change(
 /// [`TkaSynced`] self-message.
 fn start_tka_task(
     authority: &mut TkaAuthority,
-    params: &Params,
+    config: &ts_control::Config,
+    keys: Arc<ts_keys::NodeState>,
     kind: SyncKind,
     runner: ActorRef<ControlRunner>,
 ) {
-    let config = params.config.clone();
-    let keys = params.env.keys.clone();
+    let config = config.clone();
     authority.start(
         kind,
         move |current| run_tka_sync(config, keys, current, kind),
@@ -1853,9 +1907,17 @@ pub(crate) async fn take_task_result(
 /// peer set, not one per frame. An update the merge refuses is held beside the others. Unlike Go,
 /// the hold merges even when control sets `DisableSkipStatusQueue` (the client's outbox honours
 /// that knob): the merged update leaves the subscribers where the held ones in turn would.
+///
+/// Each map carries its own folded self node key. Once the map is sent, in the one send path that
+/// immediate and released maps share, the engine takes the latest `Persist` key if that is the
+/// map's self key ([`KeyHandoff::apply`](crate::key_handoff::KeyHandoff::apply)), as Go's
+/// `authReconfig` does for each netmap. A failed handoff does not stop the maps released after it,
+/// and a map that is held, dropped by a logout or refused by the bus hands off nothing. Maps merged
+/// while held keep the later map's self key.
 pub(crate) struct MapHold {
     env: crate::Env,
-    held: Vec<Arc<StateUpdate>>,
+    /// Each held update with its maps' latest self node key.
+    held: Vec<(Arc<StateUpdate>, Option<ts_keys::NodePublicKey>)>,
     /// How many maps the held updates stand for, for the log.
     held_maps: usize,
 }
@@ -1881,10 +1943,13 @@ impl MapHold {
         cell: &watch::Sender<Option<Arc<ts_tka::Authority>>>,
         lock: Option<&TkaStatus>,
         update: Arc<StateUpdate>,
+        self_key: Option<ts_keys::NodePublicKey>,
+        engine: Option<&mut crate::key_handoff::KeyHandoff>,
         start: impl FnOnce(&mut TkaAuthority, SyncKind),
     ) {
         take_lock_status(authority, cache, cell, lock, start).await;
-        self.publish(authority, cell, update).await;
+        self.publish(authority, cell, update, self_key, engine)
+            .await;
     }
 
     /// Publish one map's update, after the maps held before it, or hold it while no chain is in
@@ -1894,6 +1959,8 @@ impl MapHold {
         authority: &TkaAuthority,
         cell: &watch::Sender<Option<Arc<ts_tka::Authority>>>,
         update: Arc<StateUpdate>,
+        self_key: Option<ts_keys::NodePublicKey>,
+        mut engine: Option<&mut crate::key_handoff::KeyHandoff>,
     ) {
         if cell.borrow().is_none() && authority.syncs_lock() {
             if self.held.is_empty() {
@@ -1902,14 +1969,14 @@ impl MapHold {
                      netmap until the lock's sync ends"
                 );
             }
-            self.hold(update);
+            self.hold(update, self_key);
             return;
         }
         // Defensive: maps are held only while a lock-on sync runs with no chain in force, and the
         // end of that sync releases them, so nothing is held here today. If something ever is, it
         // goes out before this newer map, never after it.
-        self.release().await;
-        self.send(update).await;
+        self.release(engine.as_deref_mut()).await;
+        self.send(update, self_key, engine).await;
     }
 
     /// Adopt an authority task's result ([`take_task_result`]), then publish the maps held for the
@@ -1924,12 +1991,13 @@ impl MapHold {
         cell: &watch::Sender<Option<Arc<ts_tka::Authority>>>,
         result: crate::tka_chain::SyncResult,
         generation: u64,
+        engine: Option<&mut crate::key_handoff::KeyHandoff>,
         start: impl FnOnce(&mut TkaAuthority, SyncKind),
     ) -> Option<Arc<ts_tka::Authority>> {
         let ends_sync = authority.ends_task(generation);
         let enforced = take_task_result(authority, cache, cell, result, generation, start).await;
         if ends_sync {
-            self.release().await;
+            self.release(engine).await;
         }
         enforced
     }
@@ -1951,34 +2019,36 @@ impl MapHold {
         self.held_maps = 0;
     }
 
-    /// Hold `update` after the held ones, merged into the last of them when it can be.
-    fn hold(&mut self, update: Arc<StateUpdate>) {
+    /// Hold `update` after the held ones, merged into the last of them when it can be. A merged
+    /// update keeps the later map's self key; a refused merge keeps each map's own.
+    fn hold(&mut self, update: Arc<StateUpdate>, self_key: Option<ts_keys::NodePublicKey>) {
         self.held_maps += 1;
-        let Some(last) = self.held.pop() else {
-            self.held.push(update);
+        let Some((last, last_key)) = self.held.pop() else {
+            self.held.push((update, self_key));
             return;
         };
         // Both are owned here: the runner hands each map over and keeps no copy.
         let (last, update) = match (Arc::try_unwrap(last), Arc::try_unwrap(update)) {
             (Ok(last), Ok(update)) => (last, update),
             (last, update) => {
-                self.held.push(last.map_or_else(|shared| shared, Arc::new));
                 self.held
-                    .push(update.map_or_else(|shared| shared, Arc::new));
+                    .push((last.map_or_else(|shared| shared, Arc::new), last_key));
+                self.held
+                    .push((update.map_or_else(|shared| shared, Arc::new), self_key));
                 return;
             }
         };
         match crate::compat::merge(last, update) {
-            Ok(merged) => self.held.push(Arc::new(merged)),
+            Ok(merged) => self.held.push((Arc::new(merged), self_key)),
             Err((last, update)) => {
-                self.held.push(Arc::new(last));
-                self.held.push(Arc::new(update));
+                self.held.push((Arc::new(last), last_key));
+                self.held.push((Arc::new(update), self_key));
             }
         }
     }
 
     /// Publish the held maps, in the order they arrived.
-    async fn release(&mut self) {
+    async fn release(&mut self, mut engine: Option<&mut crate::key_handoff::KeyHandoff>) {
         if !self.held.is_empty() {
             tracing::info!(
                 maps = self.held_maps,
@@ -1987,14 +2057,26 @@ impl MapHold {
             );
         }
         self.held_maps = 0;
-        for update in core::mem::take(&mut self.held) {
-            self.send(update).await;
+        for (update, self_key) in core::mem::take(&mut self.held) {
+            self.send(update, self_key, engine.as_deref_mut()).await;
         }
     }
 
-    async fn send(&self, update: Arc<StateUpdate>) {
-        if let Err(e) = self.env.publish(update).await {
-            tracing::error!(error = %e, "publishing netmap update");
+    /// Hand one map's update to the bus, the one place a map is sent. Only a map the bus took
+    /// hands its self key to the engine, at once, in the order the maps are sent.
+    async fn send(
+        &mut self,
+        update: Arc<StateUpdate>,
+        self_key: Option<ts_keys::NodePublicKey>,
+        engine: Option<&mut crate::key_handoff::KeyHandoff>,
+    ) {
+        match self.env.publish(update).await {
+            Ok(()) => {
+                if let Some(engine) = engine {
+                    engine.apply(self_key).await;
+                }
+            }
+            Err(e) => tracing::error!(error = %e, "publishing netmap update"),
         }
     }
 }
@@ -2282,6 +2364,7 @@ impl ControlRunner {
         &mut self,
         msg: Arc<StateUpdate>,
         lock: Option<&TkaStatus>,
+        self_key: Option<ts_keys::NodePublicKey>,
         ctx: &mut Context<Self, ()>,
     ) {
         if let Some(node) = msg.node.as_ref() {
@@ -2354,8 +2437,47 @@ impl ControlRunner {
         // sync this map started (GeiserX #752). The netmap cache is acknowledged by the peer
         // tracker once it has installed this update (`ts_control::NetmapCacheAck`), not here:
         // handing it to the bus is not installing it.
-        self.maybe_sync_tka(lock, msg, ctx.actor_ref().clone())
+        self.maybe_sync_tka(lock, msg, self_key, ctx.actor_ref().clone())
             .await;
+    }
+}
+
+/// What a status's map hands the runner's frame.
+pub(crate) struct StatusMap {
+    pub(crate) update: Arc<StateUpdate>,
+    /// The folded map the update projects, for its lock status.
+    pub(crate) folded: Arc<ts_control::FoldedMap>,
+    /// The folded map's own self node key, which the engine checks against the latest `Persist`
+    /// key once the map is sent ([`KeyHandoff::apply`](crate::key_handoff::KeyHandoff::apply)).
+    pub(crate) self_key: Option<ts_keys::NodePublicKey>,
+}
+
+/// A status as the runner takes it: its `Persist` first (control RPCs use its node key from here
+/// on, even for a status with no map), then, for a map, its projection and the node key it offers
+/// the engine. The folded map's self node names the key, not `update.node`, which only a change
+/// carries.
+pub(crate) fn status_map(
+    handoff: &mut crate::key_handoff::KeyHandoff,
+    legacy: &mut crate::compat::LegacyProjection,
+    st: Status,
+) -> Option<StatusMap> {
+    handoff.adopt(st.persist.as_ref());
+    let map = st.map?;
+    match map.change {
+        MapChange::Rebuild { open, map: folded } => {
+            let mut update = legacy.project(open, &folded);
+            update.netmap_cache = map.cache_ack;
+            let self_key = folded.self_node.as_ref().map(|node| node.node_key);
+            Some(StatusMap {
+                update: Arc::new(update),
+                self_key,
+                folded,
+            })
+        }
+        _ => {
+            tracing::warn!("unsupported map change");
+            None
+        }
     }
 }
 
@@ -2367,22 +2489,15 @@ impl Message<Status> for ControlRunner {
             tracing::debug!("dropping a control status from an earlier epoch or login goal");
             return;
         }
-        if let Some(auth) = st.auth {
-            self.on_auth(auth.kind);
+        if let Some(auth) = &st.auth {
+            self.on_auth(auth.kind.clone());
         }
         if let Some(err) = &st.err {
             tracing::warn!(error = %err, "control map poll");
         }
-        if let Some(map) = st.map {
-            match map.change {
-                MapChange::Rebuild { open, map: folded } => {
-                    let mut update = self.legacy.project(open, &folded);
-                    update.netmap_cache = map.cache_ack;
-                    self.on_map_frame(Arc::new(update), folded.tka.as_ref(), ctx)
-                        .await;
-                }
-                _ => tracing::warn!("unsupported map change"),
-            }
+        if let Some(m) = status_map(&mut self.handoff, &mut self.legacy, st) {
+            self.on_map_frame(m.update, m.folded.tka.as_ref(), m.self_key, ctx)
+                .await;
         }
     }
 }
@@ -4628,6 +4743,18 @@ mod first_sync_hold_tests {
     use ts_control::{Node, StateUpdate, TkaStatus};
 
     use super::{MapHold, enforce_stored_chain, take_lock_status};
+    use crate::key_handoff::tests::Stack;
+
+    /// Adopt `pair` as the latest `Persist` key, as its status does when it arrives, and return
+    /// the self key of a map whose self node is `pair`'s key.
+    fn rotate(
+        stack: &mut Stack,
+        pair: &Arc<ts_keys::NodeKeyPair>,
+    ) -> Option<ts_keys::NodePublicKey> {
+        let persist = crate::key_handoff::tests::persist(pair);
+        stack.handoff.adopt(Some(&persist));
+        Some(pair.public)
+    }
     use crate::{
         peer_tracker::{AllPeers, PeerState, PeerTracker, tka_tests},
         tka_chain::{ChainState, SyncKind, SyncOutcome, SyncResult, TkaAuthority, TkaChainStore},
@@ -4725,6 +4852,8 @@ mod first_sync_hold_tests {
     struct Seen {
         updates: usize,
         peers: BTreeSet<String>,
+        /// The self node key each update carries.
+        self_keys: Vec<Option<ts_keys::NodePublicKey>>,
     }
 
     struct Tap(Arc<Mutex<Seen>>);
@@ -4739,8 +4868,10 @@ mod first_sync_hold_tests {
 
     impl Message<Arc<StateUpdate>> for Tap {
         type Reply = ();
-        async fn handle(&mut self, _: Arc<StateUpdate>, _: &mut Context<Self, Self::Reply>) {
-            self.0.lock().unwrap().updates += 1;
+        async fn handle(&mut self, m: Arc<StateUpdate>, _: &mut Context<Self, Self::Reply>) {
+            let mut seen = self.0.lock().unwrap();
+            seen.updates += 1;
+            seen.self_keys.push(m.node.as_ref().map(|n| n.node_key));
         }
     }
 
@@ -4863,7 +4994,16 @@ mod first_sync_hold_tests {
         ];
         let first = map(&on, peers);
         rt.hold
-            .take_map(&mut owner, cache, &rt.cell, Some(&on), first, sync)
+            .take_map(
+                &mut owner,
+                cache,
+                &rt.cell,
+                Some(&on),
+                first,
+                None,
+                None,
+                sync,
+            )
             .await;
         assert_eq!(
             rt.installed_now().await,
@@ -4876,7 +5016,9 @@ mod first_sync_hold_tests {
         let (result, generation) = reports.recv().await.unwrap();
         let enforced = rt
             .hold
-            .take_task_result(&mut owner, cache, &rt.cell, result, generation, no_task)
+            .take_task_result(
+                &mut owner, cache, &rt.cell, result, generation, None, no_task,
+            )
             .await;
         assert!(enforced.is_some_and(|a| a.head_matches(&chain.authority.head())));
         assert_eq!(rt.installed(1).await, ["signed"]);
@@ -4901,7 +5043,9 @@ mod first_sync_hold_tests {
             "unsigned", 3, 10, None,
         )]));
         rt.hold
-            .take_map(&mut owner, None, &rt.cell, None, no_info, no_task)
+            .take_map(
+                &mut owner, None, &rt.cell, None, no_info, None, None, no_task,
+            )
             .await;
         assert_eq!(rt.installed(1).await, ["unsigned"]);
         assert_eq!(
@@ -4913,7 +5057,16 @@ mod first_sync_hold_tests {
         let peers = vec![peer("unsigned", 3, 10, None), peer("other", 4, 11, None)];
         let off = map(&LOCK_OFF, peers);
         rt.hold
-            .take_map(&mut owner, None, &rt.cell, Some(&LOCK_OFF), off, no_task)
+            .take_map(
+                &mut owner,
+                None,
+                &rt.cell,
+                Some(&LOCK_OFF),
+                off,
+                None,
+                None,
+                no_task,
+            )
             .await;
         assert_eq!(rt.installed(2).await, ["other", "unsigned"]);
         assert_eq!(
@@ -4956,6 +5109,8 @@ mod first_sync_hold_tests {
                 &rt.cell,
                 Some(&on_h),
                 map(&on_h, peers()),
+                None,
+                None,
                 no_task,
             )
             .await;
@@ -4977,6 +5132,8 @@ mod first_sync_hold_tests {
                 &rt.cell,
                 Some(&on_h2),
                 map(&on_h2, peers()),
+                None,
+                None,
                 sync_h2,
             )
             .await;
@@ -5019,6 +5176,8 @@ mod first_sync_hold_tests {
                 &rt.cell,
                 Some(&on),
                 map(&on, peers()),
+                None,
+                None,
                 starter(&tx, gate, unreachable()),
             )
             .await;
@@ -5029,6 +5188,8 @@ mod first_sync_hold_tests {
                 &rt.cell,
                 Some(&on),
                 map(&on, peers()),
+                None,
+                None,
                 no_task,
             )
             .await;
@@ -5040,7 +5201,7 @@ mod first_sync_hold_tests {
         let sync = starter(&tx, gate, Ok(SyncOutcome::Chain(chain.clone())));
         let enforced = rt
             .hold
-            .take_task_result(&mut owner, None, &rt.cell, result, generation, sync)
+            .take_task_result(&mut owner, None, &rt.cell, result, generation, None, sync)
             .await;
         assert!(enforced.is_none());
         assert!(
@@ -5061,6 +5222,8 @@ mod first_sync_hold_tests {
                 &rt.cell,
                 Some(&on),
                 map(&on, peers()),
+                None,
+                None,
                 no_task,
             )
             .await;
@@ -5068,7 +5231,9 @@ mod first_sync_hold_tests {
         retry.send(()).unwrap();
         let (result, generation) = reports.recv().await.unwrap();
         rt.hold
-            .take_task_result(&mut owner, None, &rt.cell, result, generation, no_task)
+            .take_task_result(
+                &mut owner, None, &rt.cell, result, generation, None, no_task,
+            )
             .await;
         assert_eq!(rt.installed(1).await, ["signed"]);
         assert_eq!(rt.seen().await.0, 2);
@@ -5095,6 +5260,8 @@ mod first_sync_hold_tests {
                 &rt.cell,
                 Some(&on),
                 map(&on, vec![peer("first", 2, 9, Some(&signer))]),
+                None,
+                None,
                 sync,
             )
             .await;
@@ -5110,6 +5277,8 @@ mod first_sync_hold_tests {
                     &rt.cell,
                     Some(&on),
                     map(&on, peers),
+                    None,
+                    None,
                     no_task,
                 )
                 .await;
@@ -5119,7 +5288,9 @@ mod first_sync_hold_tests {
         open.send(()).unwrap();
         let (result, generation) = reports.recv().await.unwrap();
         rt.hold
-            .take_task_result(&mut owner, None, &rt.cell, result, generation, no_task)
+            .take_task_result(
+                &mut owner, None, &rt.cell, result, generation, None, no_task,
+            )
             .await;
         assert_eq!(rt.installed(2).await, ["first", "peer-49"]);
         assert_eq!(rt.seen().await.0, 1, "one update published");
@@ -5161,7 +5332,9 @@ mod first_sync_hold_tests {
             let (_h2_pending, gate) = oneshot::channel();
             let sync_h2 = starter(&tx, gate, Ok(SyncOutcome::Chain(h2.clone())));
             rt.hold
-                .take_task_result(&mut owner, None, &rt.cell, result, generation, sync_h2)
+                .take_task_result(
+                    &mut owner, None, &rt.cell, result, generation, None, sync_h2,
+                )
                 .await;
             assert!(owner.syncs_lock(), "H2 syncs");
             assert!(
@@ -5179,6 +5352,8 @@ mod first_sync_hold_tests {
                     &rt.cell,
                     Some(&on_h2),
                     map(&on_h2, peers()),
+                    None,
+                    None,
                     no_task,
                 )
                 .await;
@@ -5208,6 +5383,8 @@ mod first_sync_hold_tests {
                 &rt.cell,
                 Some(&lock_on(&h2)),
                 map(&lock_on(&h2), peers()),
+                None,
+                None,
                 sync_h2,
             )
             .await;
@@ -5225,7 +5402,9 @@ mod first_sync_hold_tests {
         open.send(()).unwrap();
         let (result, generation) = reports.recv().await.unwrap();
         rt.hold
-            .take_task_result(&mut owner, None, &rt.cell, result, generation, no_task)
+            .take_task_result(
+                &mut owner, None, &rt.cell, result, generation, None, no_task,
+            )
             .await;
         assert_eq!(rt.installed(1).await, ["new-lock"]);
         let (updates, peers) = rt.seen().await;
@@ -5265,6 +5444,8 @@ mod first_sync_hold_tests {
                 &rt.cell,
                 Some(&on),
                 map(&on, peers()),
+                None,
+                None,
                 starter(&tx, gate, unreachable()),
             )
             .await;
@@ -5284,18 +5465,30 @@ mod first_sync_hold_tests {
                 &rt.cell,
                 Some(&on),
                 map(&on, peers()),
+                None,
+                None,
                 sync,
             )
             .await;
         rt.hold
-            .take_task_result(&mut owner, None, &rt.cell, stale, stale_generation, no_task)
+            .take_task_result(
+                &mut owner,
+                None,
+                &rt.cell,
+                stale,
+                stale_generation,
+                None,
+                no_task,
+            )
             .await;
         assert_eq!(rt.seen().await.0, 0, "the stale result releases nothing");
 
         open.send(()).unwrap();
         let (result, generation) = reports.recv().await.unwrap();
         rt.hold
-            .take_task_result(&mut owner, None, &rt.cell, result, generation, no_task)
+            .take_task_result(
+                &mut owner, None, &rt.cell, result, generation, None, no_task,
+            )
             .await;
         assert_eq!(rt.installed(1).await, ["signed"]);
         let (updates, peers) = rt.seen().await;
@@ -5347,16 +5540,41 @@ mod first_sync_hold_tests {
                 );
             }
         };
+        let mut stack = Stack::start().await;
+        let new = Arc::new(ts_keys::NodeKeyPair::new());
+        let self_key = rotate(&mut stack, &new);
         rt.hold
-            .take_map(&mut owner, None, &rt.cell, Some(&on), map(&on, peers), sync)
+            .take_map(
+                &mut owner,
+                None,
+                &rt.cell,
+                Some(&on),
+                map(&on, peers),
+                self_key,
+                Some(&mut stack.handoff),
+                sync,
+            )
             .await;
         let (result, generation) = reports.recv().await.unwrap();
         let enforced = rt
             .hold
-            .take_task_result(&mut owner, None, &rt.cell, result, generation, no_task)
+            .take_task_result(
+                &mut owner,
+                None,
+                &rt.cell,
+                result,
+                generation,
+                Some(&mut stack.handoff),
+                no_task,
+            )
             .await;
 
         assert_eq!(control.offers.load(Ordering::SeqCst), 1, "the offer ran");
+        assert_eq!(
+            stack.engine_keys().await,
+            [new.public; 4],
+            "the map released under the genesis chain hands its key off"
+        );
         assert!(
             enforced.is_some_and(|a| a.head_matches(&genesis.hash())),
             "the genesis chain is in force"
@@ -5370,6 +5588,571 @@ mod first_sync_hold_tests {
             Some(SyncKind::Sync),
             "control's head is not the genesis, so the next map syncs again"
         );
+    }
+
+    /// The engine's node key follows the map hold: a map held for the lock's first sync hands its
+    /// key off only when the sync ends and the map is sent, not while it is held.
+    #[tokio::test]
+    async fn a_held_map_hands_off_the_node_key_when_it_is_released() {
+        let mut rt = Harness::start().await;
+        let mut stack = Stack::start().await;
+        let mut owner = TkaAuthority::open(TkaChainStore::memory()).await;
+        let (chain, signer) = lock(1);
+        let on = lock_on(&chain);
+        let (tx, mut reports) = mpsc::unbounded_channel();
+        let (open, gate) = oneshot::channel();
+        let sync = starter(&tx, gate, Ok(SyncOutcome::Chain(chain.clone())));
+        let new = Arc::new(ts_keys::NodeKeyPair::new());
+        let self_key = rotate(&mut stack, &new);
+        let held = map(&on, vec![peer("signed", 2, 9, Some(&signer))]);
+        rt.hold
+            .take_map(
+                &mut owner,
+                None,
+                &rt.cell,
+                Some(&on),
+                held,
+                self_key,
+                Some(&mut stack.handoff),
+                sync,
+            )
+            .await;
+        assert!(stack.steps().is_empty(), "no handoff while the map is held");
+        assert_eq!(stack.engine_keys().await, [stack.startup; 4]);
+
+        open.send(()).unwrap();
+        let (result, generation) = reports.recv().await.unwrap();
+        rt.hold
+            .take_task_result(
+                &mut owner,
+                None,
+                &rt.cell,
+                result,
+                generation,
+                Some(&mut stack.handoff),
+                no_task,
+            )
+            .await;
+        assert_eq!(rt.seen().await.0, 1, "the held map was sent");
+        assert_eq!(stack.steps(), ["magicsock", "derp", "tunnel"]);
+        assert_eq!(stack.engine_keys().await, [new.public; 4]);
+    }
+
+    /// A release the bus refuses sends nothing, so the engine keeps its key.
+    #[tokio::test]
+    async fn a_release_the_bus_refuses_hands_off_nothing() {
+        let mut rt = Harness::start().await;
+        let mut stack = Stack::start().await;
+        let mut owner = TkaAuthority::open(TkaChainStore::memory()).await;
+        let (chain, signer) = lock(1);
+        let on = lock_on(&chain);
+        let (tx, mut reports) = mpsc::unbounded_channel();
+        let (open, gate) = oneshot::channel();
+        let sync = starter(&tx, gate, Ok(SyncOutcome::Chain(chain.clone())));
+        let new = Arc::new(ts_keys::NodeKeyPair::new());
+        let self_key = rotate(&mut stack, &new);
+        let held = map(&on, vec![peer("signed", 2, 9, Some(&signer))]);
+        rt.hold
+            .take_map(
+                &mut owner,
+                None,
+                &rt.cell,
+                Some(&on),
+                held,
+                self_key,
+                Some(&mut stack.handoff),
+                sync,
+            )
+            .await;
+        rt.env.bus.stop_gracefully().await.unwrap();
+        rt.env.bus.wait_for_shutdown().await;
+
+        open.send(()).unwrap();
+        let (result, generation) = reports.recv().await.unwrap();
+        rt.hold
+            .take_task_result(
+                &mut owner,
+                None,
+                &rt.cell,
+                result,
+                generation,
+                Some(&mut stack.handoff),
+                no_task,
+            )
+            .await;
+        assert!(stack.steps().is_empty());
+        assert_eq!(stack.engine_keys().await, [stack.startup; 4]);
+    }
+
+    /// Hold one map per `self_keys` entry for a lock-on sync, each with that self node key, then
+    /// end the sync with the engine attached. The caller adopts each map's `Persist` first, in
+    /// arrival order, as the runner does when each status arrives. With `split`, no two maps can
+    /// merge (each carries a sequence number the merge refuses), so each stays its own held update.
+    async fn hold_then_release(
+        rt: &mut Harness,
+        stack: &mut Stack,
+        self_keys: Vec<Option<ts_keys::NodePublicKey>>,
+        split: bool,
+    ) {
+        let mut owner = TkaAuthority::open(TkaChainStore::memory()).await;
+        let (chain, signer) = lock(1);
+        let on = lock_on(&chain);
+        let (tx, mut reports) = mpsc::unbounded_channel();
+        let (open, gate) = oneshot::channel();
+        let mut sync = Some(starter(&tx, gate, Ok(SyncOutcome::Chain(chain.clone()))));
+        for (n, self_key) in self_keys.into_iter().enumerate() {
+            let update = StateUpdate {
+                seq: if split { n as i64 + 1 } else { 0 },
+                tka: Some(on.clone()),
+                ..tka_tests::netmap_with_peers(vec![peer("signed", 2, 9, Some(&signer))])
+            };
+            let engine = Some(&mut stack.handoff);
+            let update = Arc::new(update);
+            match sync.take() {
+                Some(sync) => {
+                    rt.hold
+                        .take_map(
+                            &mut owner,
+                            None,
+                            &rt.cell,
+                            Some(&on),
+                            update,
+                            self_key,
+                            engine,
+                            sync,
+                        )
+                        .await
+                }
+                None => {
+                    rt.hold
+                        .take_map(
+                            &mut owner,
+                            None,
+                            &rt.cell,
+                            Some(&on),
+                            update,
+                            self_key,
+                            engine,
+                            no_task,
+                        )
+                        .await
+                }
+            }
+        }
+        assert!(stack.steps().is_empty(), "every map is held");
+        open.send(()).unwrap();
+        let (result, generation) = reports.recv().await.unwrap();
+        rt.hold
+            .take_task_result(
+                &mut owner,
+                None,
+                &rt.cell,
+                result,
+                generation,
+                Some(&mut stack.handoff),
+                no_task,
+            )
+            .await;
+    }
+
+    /// Send one map with self node key `self_key` at once, with no lock in force.
+    async fn send_now(
+        rt: &mut Harness,
+        stack: &mut Stack,
+        self_key: Option<ts_keys::NodePublicKey>,
+    ) {
+        let mut owner = TkaAuthority::open(TkaChainStore::memory()).await;
+        let later = Arc::new(tka_tests::netmap_with_peers(vec![]));
+        rt.hold
+            .take_map(
+                &mut owner,
+                None,
+                &rt.cell,
+                None,
+                later,
+                self_key,
+                Some(&mut stack.handoff),
+                no_task,
+            )
+            .await;
+    }
+
+    /// Go's `authReconfig` takes the latest `Persist` key, and only when it is the netmap's node
+    /// key (`ipn/ipnlocal/local.go:6486-6489`). A has self K under `Persist` K, B has self K under
+    /// `Persist` K2: they merge into one map whose self key is K while the latest `Persist` is K2,
+    /// so the engine is handed nothing and RPCs follow K2. The next map whose self key is K2 hands
+    /// K2 off.
+    #[tokio::test]
+    async fn a_merged_map_whose_self_key_is_not_the_latest_persist_key_hands_off_nothing() {
+        let mut rt = Harness::start().await;
+        let mut stack = Stack::start().await;
+        let (k, k2) = (
+            Arc::new(ts_keys::NodeKeyPair::new()),
+            Arc::new(ts_keys::NodeKeyPair::new()),
+        );
+        let a = rotate(&mut stack, &k);
+        let k2_key = rotate(&mut stack, &k2);
+        let b = Some(k.public);
+        hold_then_release(&mut rt, &mut stack, vec![a, b], false).await;
+        assert_eq!(rt.seen().await.0, 1, "the two maps merged into one update");
+        assert!(stack.steps().is_empty(), "K is not the latest Persist key");
+        assert_eq!(stack.engine_keys().await, [stack.startup; 4]);
+        assert_eq!(
+            stack.handoff.keys().node_keys.public,
+            k2.public,
+            "RPCs follow K2"
+        );
+
+        send_now(&mut rt, &mut stack, k2_key).await;
+        assert_eq!(stack.steps(), ["magicsock", "derp", "tunnel"]);
+        assert_eq!(stack.engine_keys().await, [k2.public; 4]);
+    }
+
+    /// A merged pair whose maps carry K1 then K2 is sent once, with the newer self node, so only K2
+    /// reaches the engine, in one handoff.
+    #[tokio::test]
+    async fn merged_held_maps_hand_off_only_the_newer_key() {
+        let mut rt = Harness::start().await;
+        let mut stack = Stack::start().await;
+        let (k1, k2) = (
+            Arc::new(ts_keys::NodeKeyPair::new()),
+            Arc::new(ts_keys::NodeKeyPair::new()),
+        );
+        let keys = vec![rotate(&mut stack, &k1), rotate(&mut stack, &k2)];
+        hold_then_release(&mut rt, &mut stack, keys, false).await;
+        assert_eq!(rt.seen().await.0, 1, "one update");
+        assert_eq!(
+            stack.steps(),
+            ["magicsock", "derp", "tunnel"],
+            "one handoff"
+        );
+        assert_eq!(stack.engine_keys().await, [k2.public; 4]);
+    }
+
+    /// A merged pair whose newer map has another self node hands off nothing: the merged map's
+    /// self node is not the `Persist` key K. The next map whose self node is K hands it off.
+    #[tokio::test]
+    async fn a_merged_map_whose_self_node_is_not_the_persist_key_hands_off_nothing() {
+        let mut rt = Harness::start().await;
+        let mut stack = Stack::start().await;
+        let k = Arc::new(ts_keys::NodeKeyPair::new());
+        let other = ts_keys::NodeKeyPair::new().public;
+        let a = rotate(&mut stack, &k);
+        hold_then_release(&mut rt, &mut stack, vec![a, Some(other)], false).await;
+        assert_eq!(rt.seen().await.0, 1, "one merged update");
+        assert!(stack.steps().is_empty(), "the merged self key is not K");
+        assert_eq!(stack.engine_keys().await, [stack.startup; 4]);
+
+        send_now(&mut rt, &mut stack, Some(k.public)).await;
+        assert_eq!(stack.steps(), ["magicsock", "derp", "tunnel"]);
+        assert_eq!(stack.engine_keys().await, [k.public; 4]);
+    }
+
+    /// Held maps that name K, then K2, then K merge into one map whose self node is K, and K is
+    /// the latest `Persist` key. Only K is handed off, once.
+    #[tokio::test]
+    async fn merged_held_maps_that_return_to_a_key_hand_off_only_that_key() {
+        let mut rt = Harness::start().await;
+        let mut stack = Stack::start().await;
+        let (k, k2) = (
+            Arc::new(ts_keys::NodeKeyPair::new()),
+            Arc::new(ts_keys::NodeKeyPair::new()),
+        );
+        let keys = vec![
+            rotate(&mut stack, &k),
+            rotate(&mut stack, &k2),
+            rotate(&mut stack, &k),
+        ];
+        hold_then_release(&mut rt, &mut stack, keys, false).await;
+        assert_eq!(
+            rt.seen().await.0,
+            1,
+            "the three maps merged into one update"
+        );
+        assert_eq!(
+            stack.steps(),
+            ["magicsock", "derp", "tunnel"],
+            "exactly one handoff"
+        );
+        assert_eq!(stack.engine_keys().await, [k.public; 4], "to K, not K2");
+    }
+
+    /// Updates the merge refuses stay separate, and each hands off right after its own send. The
+    /// first map's handoff is held open at its tunnel step, and while it is, the bus has delivered
+    /// only the first update: the second is sent after the first map's handoff, not before. The
+    /// second map names the key already applied, so it asks nothing.
+    #[tokio::test]
+    async fn held_updates_that_do_not_merge_hand_off_in_order() {
+        use crate::dataplane::test_support::Park;
+
+        let mut rt = Harness::start().await;
+        let mut stack = Stack::start().await;
+        let k = Arc::new(ts_keys::NodeKeyPair::new());
+        let keys = vec![rotate(&mut stack, &k), Some(k.public)];
+        // The tunnel actor is busy until `unpark`, so the first handoff waits at its last step.
+        let (unpark, parked) = oneshot::channel();
+        stack.dataplane.tell(Park(parked)).await.unwrap();
+        let (env, seen, steps) = (rt.env.clone(), rt.seen.clone(), stack.handoff.steps.clone());
+        let observe = async {
+            while steps.lock().unwrap().len() < 3 {
+                tokio::task::yield_now().await;
+            }
+            let delivered = Arc::new(Notify::new());
+            env.publish(Barrier(delivered.clone())).await.unwrap();
+            delivered.notified().await;
+            assert_eq!(
+                seen.lock().unwrap().updates,
+                1,
+                "only the first map is sent while its handoff is at the tunnel step"
+            );
+            unpark.send(()).unwrap();
+        };
+        let release = hold_then_release(&mut rt, &mut stack, keys, true);
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            tokio::join!(observe, release)
+        })
+        .await
+        .expect("the release finishes once the tunnel step is let go");
+        assert_eq!(rt.seen().await.0, 2, "both updates were sent");
+        assert_eq!(
+            stack.steps(),
+            ["magicsock", "derp", "tunnel"],
+            "one handoff, after the first send"
+        );
+        assert_eq!(stack.engine_keys().await, [k.public; 4]);
+    }
+
+    /// Held updates the merge refuses, for K1 then K2, are sent in order, but only the latest
+    /// `Persist` key reaches the engine: when the K1 map is sent the latest key is already K2, so
+    /// Go's `authReconfig` would refuse K1 too. The engine goes from the start-up key to K2 in one
+    /// handoff, never through K1.
+    #[tokio::test]
+    async fn held_updates_for_two_keys_hand_off_only_the_latest() {
+        let mut rt = Harness::start().await;
+        let mut stack = Stack::start().await;
+        let (k1, k2) = (
+            Arc::new(ts_keys::NodeKeyPair::new()),
+            Arc::new(ts_keys::NodeKeyPair::new()),
+        );
+        let keys = vec![rotate(&mut stack, &k1), rotate(&mut stack, &k2)];
+        hold_then_release(&mut rt, &mut stack, keys, true).await;
+        assert_eq!(rt.seen().await.0, 2, "both updates were sent");
+        assert_eq!(
+            stack.steps(),
+            ["magicsock", "derp", "tunnel"],
+            "one handoff, to K2"
+        );
+        assert_eq!(stack.engine_keys().await, [k2.public; 4]);
+    }
+
+    /// Held projected statuses whose merged self node is not the `Persist` key hand off nothing.
+    /// The merged update is published with the later self node, and the next status that confirms
+    /// that key hands it off.
+    #[tokio::test]
+    async fn a_merge_off_the_persist_key_waits_for_the_next_matching_status() {
+        type Start<'a> = Box<dyn FnOnce(&mut TkaAuthority, SyncKind) + 'a>;
+        use crate::{
+            control_runner::status_map,
+            key_handoff::tests::{map_status, persist},
+        };
+
+        let mut rt = Harness::start().await;
+        let mut stack = Stack::start().await;
+        let mut legacy = crate::compat::LegacyProjection::default();
+        let (k1, k2) = (
+            Arc::new(ts_keys::NodeKeyPair::new()),
+            Arc::new(ts_keys::NodeKeyPair::new()),
+        );
+        let node_of = |pair: &Arc<ts_keys::NodeKeyPair>| {
+            Arc::new(tka_tests::peer_node(
+                "self",
+                pair.public.to_bytes(),
+                Vec::new(),
+            ))
+        };
+        let mut owner = TkaAuthority::open(TkaChainStore::memory()).await;
+        let (chain, _) = lock(1);
+        let on = lock_on(&chain);
+        let (tx, mut reports) = mpsc::unbounded_channel();
+        let (open, gate) = oneshot::channel();
+        let mut sync = Some(starter(&tx, gate, Ok(SyncOutcome::Chain(chain.clone()))));
+
+        // Map 1: self K1 and `Persist` K1. Map 2: self K2 under a `Persist` that still names K1.
+        for self_pair in [&k1, &k2] {
+            let status = map_status(Some(&persist(&k1)), &node_of(self_pair));
+            let mut m = status_map(&mut stack.handoff, &mut legacy, status).unwrap();
+            Arc::get_mut(&mut m.update).unwrap().tka = Some(on.clone());
+            let start: Start<'_> = match sync.take() {
+                Some(sync) => Box::new(sync),
+                None => Box::new(no_task),
+            };
+            rt.hold
+                .take_map(
+                    &mut owner,
+                    None,
+                    &rt.cell,
+                    Some(&on),
+                    m.update,
+                    m.self_key,
+                    Some(&mut stack.handoff),
+                    start,
+                )
+                .await;
+        }
+        assert_eq!(rt.seen().await.0, 0, "both maps are held");
+        open.send(()).unwrap();
+        let (result, generation) = reports.recv().await.unwrap();
+        rt.hold
+            .take_task_result(
+                &mut owner,
+                None,
+                &rt.cell,
+                result,
+                generation,
+                Some(&mut stack.handoff),
+                no_task,
+            )
+            .await;
+        assert_eq!(rt.seen().await.0, 1, "one merged update");
+        assert_eq!(
+            rt.seen.lock().unwrap().self_keys,
+            [Some(k2.public)],
+            "published with the later self node"
+        );
+        assert!(stack.steps().is_empty(), "K2 is not the Persist key");
+        assert_eq!(stack.engine_keys().await, [stack.startup; 4]);
+
+        // The next status carries K2 as both its self key and its `Persist` key.
+        let status = map_status(Some(&persist(&k2)), &node_of(&k2));
+        let mut m = status_map(&mut stack.handoff, &mut legacy, status).unwrap();
+        Arc::get_mut(&mut m.update).unwrap().tka = Some(on.clone());
+        rt.hold
+            .take_map(
+                &mut owner,
+                None,
+                &rt.cell,
+                Some(&on),
+                m.update,
+                m.self_key,
+                Some(&mut stack.handoff),
+                no_task,
+            )
+            .await;
+        assert_eq!(rt.seen().await.0, 2);
+        assert_eq!(stack.steps(), ["magicsock", "derp", "tunnel"]);
+        assert_eq!(stack.engine_keys().await, [k2.public; 4]);
+    }
+
+    /// A failed handoff does not stop the release: with DERP stopped, both held updates are sent,
+    /// and each map that names K attempts the handoff right after its own send.
+    #[tokio::test]
+    async fn a_failed_handoff_does_not_stop_the_release() {
+        let mut rt = Harness::start().await;
+        let mut stack = Stack::start().await;
+        let k = Arc::new(ts_keys::NodeKeyPair::new());
+        stack.multiderp.stop_gracefully().await.unwrap();
+        stack.multiderp.wait_for_shutdown().await;
+        let keys = vec![rotate(&mut stack, &k), Some(k.public)];
+        hold_then_release(&mut rt, &mut stack, keys, true).await;
+        assert_eq!(rt.seen().await.0, 2, "both updates were sent");
+        assert_eq!(
+            stack.steps(),
+            ["magicsock", "derp", "magicsock", "derp"],
+            "each map's handoff is attempted after its own send"
+        );
+    }
+
+    /// A handoff that failed is tried again by a later sent map that names the same key: with DERP
+    /// stopped, the release attempts K and fails, and the next map, sent at once under the chain
+    /// the release left in force, attempts it again; the tunnel keeps the start-up key.
+    #[tokio::test]
+    async fn a_failed_handoff_is_tried_again_by_a_later_map_that_names_the_key() {
+        let mut rt = Harness::start().await;
+        let mut stack = Stack::start().await;
+        let k = Arc::new(ts_keys::NodeKeyPair::new());
+        stack.multiderp.stop_gracefully().await.unwrap();
+        stack.multiderp.wait_for_shutdown().await;
+        let keys = vec![rotate(&mut stack, &k)];
+        hold_then_release(&mut rt, &mut stack, keys, false).await;
+        assert_eq!(
+            stack.steps(),
+            ["magicsock", "derp"],
+            "the release attempt fails"
+        );
+
+        send_now(&mut rt, &mut stack, Some(k.public)).await;
+        assert_eq!(rt.seen().await.0, 2, "both maps reach the bus");
+        assert_eq!(
+            stack.steps(),
+            ["magicsock", "derp", "magicsock", "derp"],
+            "the later map retries the handoff"
+        );
+        let tunnel = stack
+            .dataplane
+            .ask(crate::dataplane::test_support::TunnelKey)
+            .await;
+        assert_eq!(
+            tunnel.unwrap(),
+            Some(stack.startup),
+            "the tunnel keeps the old key"
+        );
+    }
+
+    /// A logout drops the held maps: nothing is handed off after it, not by a result the stopped
+    /// sync reports late, and not by the next map, which goes out alone.
+    #[tokio::test]
+    async fn a_logout_drops_the_handoffs_of_the_held_maps() {
+        let mut rt = Harness::start().await;
+        let mut stack = Stack::start().await;
+        let mut owner = TkaAuthority::open(TkaChainStore::memory()).await;
+        let (chain, signer) = lock(1);
+        let on = lock_on(&chain);
+        let (tx, mut reports) = mpsc::unbounded_channel();
+        let (open, gate) = oneshot::channel();
+        let sync = starter(&tx, gate, Ok(SyncOutcome::Chain(chain.clone())));
+        let new = Arc::new(ts_keys::NodeKeyPair::new());
+        let self_key = rotate(&mut stack, &new);
+        let held = map(&on, vec![peer("signed", 2, 9, Some(&signer))]);
+        rt.hold
+            .take_map(
+                &mut owner,
+                None,
+                &rt.cell,
+                Some(&on),
+                held,
+                self_key,
+                Some(&mut stack.handoff),
+                sync,
+            )
+            .await;
+        open.send(()).unwrap();
+        let (late, generation) = reports.recv().await.unwrap();
+
+        rt.hold.finish(&mut owner, None, &rt.cell).await;
+        assert!(stack.steps().is_empty(), "the logout hands nothing off");
+        rt.hold
+            .take_task_result(
+                &mut owner,
+                None,
+                &rt.cell,
+                late,
+                generation,
+                Some(&mut stack.handoff),
+                no_task,
+            )
+            .await;
+        assert!(stack.steps().is_empty(), "a late result hands nothing off");
+        assert_eq!(rt.seen().await.0, 0);
+        assert_eq!(stack.engine_keys().await, [stack.startup; 4]);
+
+        // The next map goes out alone: the dropped map is not released before it.
+        send_now(&mut rt, &mut stack, None).await;
+        assert_eq!(rt.seen().await.0, 1, "only the next map is published");
+        assert!(
+            stack.steps().is_empty(),
+            "the dropped map hands nothing off"
+        );
+        assert_eq!(stack.engine_keys().await, [stack.startup; 4]);
     }
 }
 
@@ -5414,5 +6197,109 @@ mod forward_control_time_tests {
         client.send_replace(Some(sample(epoch.next(), 20_000)));
         forward_control_time(&mut reader, &cell, || epoch);
         assert_eq!(*tracker.borrow(), Some(sample(epoch, 2_800)));
+    }
+}
+
+#[cfg(test)]
+mod status_handoff_tests {
+    //! The runner's own wiring of the node-key handoff, on the real actor with no control behind
+    //! it: the `Status` handler, the socket handle the runner takes as it starts, and the keys its
+    //! RPCs read. The handoff's rules are tested in `key_handoff` and `first_sync_hold_tests`.
+
+    use std::sync::Arc;
+
+    use kameo::actor::Spawn as _;
+    use ts_keys::NodeKeyPair;
+
+    use super::*;
+    use crate::key_handoff::tests::{Stack, map_status, persist};
+
+    /// A runner over `stack`'s actors and bus, past registration.
+    async fn runner(stack: &Stack) -> ActorRef<ControlRunner> {
+        let config = ts_control::Config::default();
+        let registered = AsyncControlClient::unstarted_for_test(
+            &config,
+            &stack.env.keys,
+            Epoch::initial(),
+            LoginGen::next(),
+        );
+        let runner = ControlRunner::spawn_with_mailbox(
+            Params {
+                config,
+                auth_key: None,
+                env: stack.env.clone(),
+                state_tx: watch::Sender::new(crate::DeviceState::Connecting),
+                tka_authority: watch::Sender::new(None),
+                home_region: watch::Sender::new(None),
+                control_time: watch::Sender::new(None),
+                epoch: watch::Sender::new(Epoch::initial()),
+                tka_store: TkaChainStore::memory(),
+                direct: stack.direct.clone(),
+                multiderp: stack.multiderp.clone(),
+                dataplane: stack.dataplane.clone(),
+                registered: Some(registered),
+            },
+            kameo::mailbox::unbounded(),
+        );
+        runner.wait_for_startup().await;
+        assert!(runner.is_alive(), "the runner starts");
+        runner
+    }
+
+    /// A map-bearing status sent to the runner hands the engine its `Persist` key once the map's
+    /// self node names it: the magicsock cell (through the handle the runner took at start-up),
+    /// every DERP region and the tunnel. A status whose map names another key moves nothing.
+    #[tokio::test]
+    async fn a_status_the_runner_accepts_hands_its_persist_key_to_the_engine() {
+        let stack = Stack::start().await;
+        let runner = runner(&stack).await;
+        let new = Arc::new(NodeKeyPair::new());
+        let node_of = |pair: &Arc<NodeKeyPair>| {
+            Arc::new(crate::peer_tracker::tka_tests::peer_node(
+                "self",
+                pair.public.to_bytes(),
+                Vec::new(),
+            ))
+        };
+
+        // `Persist` names the new key, but the map's self node is still the start-up key.
+        let startup = Arc::new(stack.env.keys.node_keys.clone());
+        runner
+            .ask(map_status(Some(&persist(&new)), &node_of(&startup)))
+            .await
+            .unwrap();
+        assert_eq!(stack.engine_keys().await, [stack.startup; 4]);
+
+        // The map whose self node is the new key.
+        runner
+            .ask(map_status(Some(&persist(&new)), &node_of(&new)))
+            .await
+            .unwrap();
+        assert_eq!(stack.engine_keys().await, [new.public; 4]);
+    }
+
+    /// After start-up the runner reads node keys only from its handoff, so every control RPC
+    /// and Tailnet-Lock sync uses the latest `Persist` key. The start-up keys are read only to
+    /// register, to seed the handoff, and for a logout whose run loop ended before it rotated a
+    /// key. The scan covers the file up to its first test module.
+    #[test]
+    fn after_start_up_the_runner_reads_node_keys_only_from_its_handoff() {
+        let source = include_str!("control_runner.rs");
+        let end = source.find("\n#[cfg(test)]\nmod ").expect("a test module");
+        let reads: Vec<&str> = source[..end]
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.starts_with("//") && line.contains("env.keys"))
+            .collect();
+        assert_eq!(
+            reads,
+            [
+                "&params.env.keys,",
+                "&params.env.keys,",
+                "params.env.keys.clone(),",
+                "let keys = self.params.env.keys.clone();",
+            ],
+            "a new read of the start-up keys: use `self.handoff.keys()`"
+        );
     }
 }

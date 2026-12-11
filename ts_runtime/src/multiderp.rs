@@ -82,6 +82,9 @@ impl DerpBackoff {
 /// short grace period afterward. Connections are otherwise closed not in use.
 pub struct Multiderp {
     env: Env,
+    /// The node key regions authenticate with: the start-up key until
+    /// [`set_node_key`](Self::set_node_key) replaces it.
+    keys: Arc<NodeKeyPair>,
     dataplane: ActorRef<DataplaneActor>,
     derps: HashMap<RegionId, RegionEntry>,
     /// Regions a later DERP map no longer has (Go's `SetDERPMap` closes their connections). Their
@@ -158,10 +161,6 @@ impl Multiderp {
             return true;
         }
 
-        // `.clone()`: `node_keys` is no longer `Copy`, so own a clone for the spawned task (the
-        // shared `self.env` keypair stays put and zeroizes on its own drop).
-        let keys = self.env.keys.node_keys.clone();
-
         let (transport_id, up, down) = match self.dataplane.ask(NewUnderlayTransport).await {
             Ok(val) => val,
             Err(SendError::ActorNotRunning(..) | SendError::ActorStopped) => {
@@ -182,6 +181,7 @@ impl Multiderp {
         let initial = RegionConfig {
             region: Some(region.clone()),
             withdrawals: 0,
+            keys: self.keys.clone(),
         };
         let spawned_after = initial.withdrawals;
         let (config_tx, config_rx) = watch::channel(initial);
@@ -203,13 +203,11 @@ impl Multiderp {
                 home_derp: home_derp_rx,
                 disco: disco_rx,
             },
-            async move |region, queues| {
+            async move |region, keys, queues| {
                 run_derp_once(
                     id,
                     region,
-                    // `run_derp_once` consumes the keypair and this is a reconnect loop, so clone
-                    // per attempt (the key is no longer `Copy`).
-                    keys.clone(),
+                    keys,
                     &queues.down,
                     &mut queues.up,
                     &mut queues.home_derp,
@@ -244,6 +242,10 @@ struct RegionConfig {
     /// reach the task as one change of the watch; the count is what the withdrawal leaves behind,
     /// so the task still drops what was queued before it reconnects (review 88 R3-H3).
     withdrawals: u64,
+    /// The node key the region authenticates with. A change drops the connection like new servers
+    /// do, and the task reconnects under the new key. It survives a withdrawal, so a restored
+    /// region connects with the current key.
+    keys: Arc<NodeKeyPair>,
 }
 
 /// Give the region `region`'s servers, restoring it if it was withdrawn. Returns whether the
@@ -253,6 +255,17 @@ fn configure_region(config: &watch::Sender<RegionConfig>, region: &DerpRegion) -
         let changed = current.region.as_ref() != Some(region);
         if changed {
             current.region = Some(region.clone());
+        }
+        changed
+    })
+}
+
+/// Give the region `keys` to authenticate with, withdrawn or not. Returns whether they changed.
+fn rekey_region(config: &watch::Sender<RegionConfig>, keys: &Arc<NodeKeyPair>) -> bool {
+    config.send_if_modified(|current| {
+        let changed = current.keys != *keys;
+        if changed {
+            current.keys = keys.clone();
         }
         changed
     })
@@ -299,7 +312,11 @@ struct RegionQueues {
 async fn region_worker(
     id: RegionId,
     mut queues: RegionQueues,
-    mut connect: impl AsyncFnMut(&DerpRegion, &mut RegionQueues) -> Result<(), ts_derp::Error>,
+    mut connect: impl AsyncFnMut(
+        &DerpRegion,
+        &NodeKeyPair,
+        &mut RegionQueues,
+    ) -> Result<(), ts_derp::Error>,
 ) {
     let mut backoff = DerpBackoff::default();
     // The withdrawals counted when the task last connected, or was spawned.
@@ -365,7 +382,7 @@ async fn region_worker(
                 backoff.reset();
                 continue;
             }
-            ret = connect(&region, &mut queues) => ret,
+            ret = connect(&region, &current.keys, &mut queues) => ret,
         };
         match ret {
             // A clean return (e.g. the connection closed without error) resets the backoff so the
@@ -476,6 +493,19 @@ impl Multiderp {
     #[message]
     pub fn stun_servers_v4(&self) -> (Vec<SocketAddr>,) {
         (stun_servers_from_regions(self.regions.values()),)
+    }
+
+    /// Switch every region to authenticate with `keys` (the DERP step of a node-key handoff, Go
+    /// `Conn.SetPrivateKey`): the key is stored for regions started later, and written to every
+    /// region's configuration, withdrawn ones included. Each running task drops its connection at its
+    /// next poll and reconnects under the new key; nothing is joined, so this replies before the old
+    /// writers have stopped, and the transports keep their ids.
+    #[message]
+    pub fn set_node_key(&mut self, keys: Arc<NodeKeyPair>) {
+        self.keys = keys;
+        for entry in self.derps.values().chain(self.withdrawn.values()) {
+            rekey_region(&entry.config, &self.keys);
+        }
     }
 
     /// Install the direct underlay socket so disco frames (e.g. a `CallMeMaybe`) relayed to us
@@ -648,11 +678,49 @@ impl ts_transport::PeerLookup<NodePublicKey, PeerId> for PeerDbLookup<'_> {
     }
 }
 
+/// Wait until a connection is wanted: at once for the home region, which stays up, else for the
+/// first packet or disco frame to relay, which it returns to send first. Go dials the home region
+/// when it rekeys (`startDerpHomeConnectLocked`) and the others on their next send.
+async fn wait_to_dial(
+    home_derp_rx: &mut watch::Receiver<bool>,
+    from_dataplane: &mut UnderlayFromDataplane,
+    disco_rx: &mut mpsc::Receiver<(NodePublicKey, Vec<u8>)>,
+) -> (
+    Option<(PeerId, Vec<ts_packet::PacketMut>)>,
+    Option<(NodePublicKey, Vec<u8>)>,
+) {
+    let mut pending = None;
+    let mut pending_disco = None;
+
+    tracing::trace!("waiting for packet activity or for this to become home derp");
+
+    while !*home_derp_rx.borrow_and_update() {
+        tokio::select! {
+            _ = home_derp_rx.changed() => {
+                tracing::trace!(is_home_derp = *home_derp_rx.borrow());
+            },
+
+            from_net = from_dataplane.recv() => {
+                tracing::trace!("received packet to send");
+                pending = from_net;
+                break;
+            }
+
+            disco = disco_rx.recv() => {
+                tracing::trace!("received disco frame to relay, waking connection");
+                pending_disco = disco;
+                break;
+            }
+        }
+    }
+    (pending, pending_disco)
+}
+
 #[tracing::instrument(skip_all, fields(region_id = %id), name = "derp runner")]
 async fn run_derp_once(
     id: RegionId,
     region: &DerpRegion,
-    keys: NodeKeyPair,
+    keys: &NodeKeyPair,
     to_dataplane: &UnderlayToDataplane,
     from_dataplane: &mut UnderlayFromDataplane,
     home_derp_rx: &mut watch::Receiver<bool>,
@@ -670,37 +738,14 @@ async fn run_derp_once(
     const INACTIVITY_TIMEOUT: Duration = Duration::from_secs(60);
 
     loop {
-        let mut pending = None;
-        let mut pending_disco = None;
-
-        tracing::trace!("waiting for packet activity or for this to become home derp");
-
-        while !*home_derp_rx.borrow_and_update() {
-            tokio::select! {
-                _ = home_derp_rx.changed() => {
-                    tracing::trace!(is_home_derp = *home_derp_rx.borrow());
-                },
-
-                from_net = from_dataplane.recv() => {
-                    tracing::trace!("received packet to send");
-                    pending = from_net;
-                    break;
-                }
-
-                disco = disco_rx.recv() => {
-                    tracing::trace!("received disco frame to relay, waking connection");
-                    pending_disco = disco;
-                    break;
-                }
-            }
-        }
+        let (pending, pending_disco) = wait_to_dial(home_derp_rx, from_dataplane, disco_rx).await;
 
         tracing::trace!("establishing derp connection");
 
         // Hold the client in an `Arc` so we can both wrap a clone with the PeerId<->NodeKey
         // lookup (for dataplane traffic) and keep a raw handle for `send_one` (disco frames
         // addressed directly by node public key, bypassing the PeerId mapping).
-        let client = Arc::new(ts_derp::DefaultClient::connect(&region.servers, &keys).await?);
+        let client = Arc::new(ts_derp::DefaultClient::connect(&region.servers, keys).await?);
         let transport = client.clone().with_key_lookup(PeerDbLookup(peer_db));
 
         if let Some(pending) = pending {
@@ -946,6 +991,7 @@ impl kameo::Actor for Multiderp {
         });
 
         Ok(Self {
+            keys: Arc::new(env.keys.node_keys.clone()),
             env,
             dataplane,
             peer_db: Default::default(),
@@ -1250,6 +1296,7 @@ mod tests {
             let (config, config_rx) = watch::channel(RegionConfig {
                 region: Some(region_on(7, host)),
                 withdrawals: 0,
+                keys: Arc::new(NodeKeyPair::new()),
             });
             let spawned_after = config_rx.borrow().withdrawals;
             let (home, home_rx) = watch::channel(true);
@@ -1271,7 +1318,7 @@ mod tests {
                     home_derp: home_rx,
                     disco: disco_rx,
                 },
-                async move |region: &DerpRegion, queues: &mut RegionQueues| {
+                async move |region: &DerpRegion, _keys: &NodeKeyPair, queues: &mut RegionQueues| {
                     let host = region.servers[0].hostname.clone();
                     dial_tx.send(host.clone()).ok();
                     while let Some((peer, _)) = queues.up.recv().await {
@@ -2426,5 +2473,451 @@ mod tests {
             Duration::ZERO,
             "reset must return the schedule to its zero-delay floor"
         );
+    }
+
+    /// Go `Conn.SetPrivateKey`: the handler writes the key into every region's configuration,
+    /// live and withdrawn, replies at once (it joins no task), and a region started or restored
+    /// later takes the current key, not the start-up one in `env.keys`.
+    #[tokio::test]
+    async fn set_node_key_rekeys_every_region_and_replies_without_joining() {
+        use kameo::actor::Spawn as _;
+
+        let (env, _shutdown) = crate::peer_tracker::tka_tests::test_env_with_shutdown();
+        let startup = env.keys.node_keys.public;
+        let dataplane = crate::dataplane::DataplaneActor::spawn(env.clone());
+        let (_home_tx, home_rx) = watch::channel(None);
+        let multiderp = Multiderp::spawn((env.clone(), dataplane, home_rx));
+        let with = test_support::derp_update;
+        let key_of = async |id: u32| {
+            multiderp
+                .ask(test_support::RegionKey(region_id(id)))
+                .await
+                .expect("multiderp up")
+        };
+
+        multiderp.tell(with(&[7, 8])).await.unwrap();
+        multiderp.tell(with(&[7])).await.unwrap();
+        assert_eq!(key_of(7).await, Some(startup));
+        assert_eq!(key_of(8).await, Some(startup), "withdrawn");
+
+        let new = Arc::new(NodeKeyPair::new());
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            multiderp.ask(SetNodeKey { keys: new.clone() }),
+        )
+        .await
+        .expect("the handler replies without waiting for any task")
+        .expect("multiderp up");
+        assert_eq!(key_of(7).await, Some(new.public), "a live region");
+        assert_eq!(key_of(8).await, Some(new.public), "a withdrawn region");
+
+        // A region restored from the withdrawn set, and one started now.
+        multiderp.tell(with(&[7, 8, 9])).await.unwrap();
+        assert_eq!(key_of(8).await, Some(new.public), "restored");
+        assert_eq!(key_of(9).await, Some(new.public), "started later");
+    }
+
+    /// A region task whose connection is mid-batch when the key changes. The handler's write
+    /// returns before the old writer has exited; the task's next poll drops the old writer without
+    /// polling it again, so the batch it held is lost, as `closeAllDerpLocked` allows; a batch
+    /// still unread goes out on the connection under the new key; a region restored later connects
+    /// with the key written while it was withdrawn.
+    #[tokio::test]
+    async fn a_rekeyed_region_drops_the_old_writer_and_sends_the_unread_batch_under_the_new_key() {
+        /// Each expected event within a bound, so a stopped reconnect fails instead of hanging.
+        async fn within<T>(what: &str, event: impl Future<Output = T>) -> T {
+            tokio::time::timeout(Duration::from_secs(5), event)
+                .await
+                .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+        }
+        struct Dropped(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        let old = Arc::new(NodeKeyPair::new());
+        let (config, config_rx) = watch::channel(RegionConfig {
+            region: Some(region_on(7, "derp.example.com")),
+            withdrawals: 0,
+            keys: old.clone(),
+        });
+        let spawned_after = config_rx.borrow().withdrawals;
+        let (_home, home_rx) = watch::channel(true);
+        let (_shutdown, shutdown_rx) = watch::channel(false);
+        let activity = crate::dataplane::PeerActivity::default();
+        let (up, route) = UnderlayFromDataplane::for_test(activity.clone());
+        let (down, _received) = UnderlayToDataplane::for_test(activity);
+        let (_disco, disco_rx) = mpsc::channel(8);
+        // `(key, peer)` for each batch a connection took off the queue, and for each it sent.
+        let (dial_tx, mut dials) = mpsc::unbounded_channel::<NodePublicKey>();
+        let (taken_tx, mut taken) = mpsc::unbounded_channel::<(NodePublicKey, PeerId)>();
+        let (sent_tx, mut sent) = mpsc::unbounded_channel::<(NodePublicKey, PeerId)>();
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let writer_gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let task = tokio::spawn(region_worker(
+            region_id(7),
+            RegionQueues {
+                config: config_rx,
+                spawned_after,
+                shutdown: shutdown_rx,
+                up,
+                down,
+                home_derp: home_rx,
+                disco: disco_rx,
+            },
+            {
+                let (gate, writer_gone) = (gate.clone(), writer_gone.clone());
+                async move |_region: &DerpRegion, keys: &NodeKeyPair, queues: &mut RegionQueues| {
+                    let _guard = Dropped(writer_gone.clone());
+                    writer_gone.store(false, std::sync::atomic::Ordering::SeqCst);
+                    dial_tx.send(keys.public).ok();
+                    while let Some((peer, _)) = queues.up.recv().await {
+                        taken_tx.send((keys.public, peer)).ok();
+                        // Mid-batch: the connection waits here before it writes the batch.
+                        gate.notified().await;
+                        sent_tx.send((keys.public, peer)).ok();
+                    }
+                    Ok(())
+                }
+            },
+        ));
+        let send = |peer: PeerId| {
+            route
+                .send((peer, vec![PacketMut::from(&[0u8; 4][..])]))
+                .unwrap()
+        };
+        let (parked, unread) = (PeerId(1), PeerId(2));
+
+        assert_eq!(
+            within("the first dial", dials.recv()).await,
+            Some(old.public)
+        );
+        send(parked);
+        assert_eq!(
+            within("the parked batch", taken.recv()).await,
+            Some((old.public, parked))
+        );
+        send(unread);
+
+        // The handler's write, then the parked writer is released before the task polls again: a
+        // writer polled once more would write the batch under the old key.
+        let new = Arc::new(NodeKeyPair::new());
+        assert!(rekey_region(&config, &new));
+        gate.notify_one();
+        assert!(
+            !writer_gone.load(std::sync::atomic::Ordering::SeqCst),
+            "the write returns before the old writer has exited"
+        );
+
+        assert_eq!(
+            within("the unread batch", taken.recv()).await,
+            Some((new.public, unread)),
+            "the unread batch is taken by the connection under the new key"
+        );
+        assert_eq!(
+            within("the reconnect", dials.recv()).await,
+            Some(new.public),
+            "the reconnect"
+        );
+        // The release the old writer never used lets the new connection write its batch.
+        assert_eq!(
+            within("the first write under the new key", sent.recv()).await,
+            Some((new.public, unread)),
+            "the first write after the change is under the new key"
+        );
+        assert!(
+            sent.try_recv().is_err(),
+            "the parked batch was lost, not sent"
+        );
+
+        // Withdrawn, rekeyed, restored: the connection uses the key written meanwhile.
+        withdraw_region(&config);
+        let newer = Arc::new(NodeKeyPair::new());
+        assert!(rekey_region(&config, &newer));
+        configure_region(&config, &region_on(7, "derp.example.com"));
+        assert_eq!(
+            within("the restored region's dial", dials.recv()).await,
+            Some(newer.public),
+            "the restored region"
+        );
+        task.abort();
+    }
+
+    /// One region's worker on the seam. Its connection is [`wait_to_dial`], the wait the real
+    /// connection makes before it dials, then reports `(key, whether a frame woke it)` and parks.
+    struct SeamRegion {
+        config: watch::Sender<RegionConfig>,
+        route: tokio::sync::mpsc::UnboundedSender<(PeerId, Vec<ts_packet::PacketMut>)>,
+        dials: mpsc::UnboundedReceiver<(NodePublicKey, bool)>,
+        _home: watch::Sender<bool>,
+        _disco: mpsc::Sender<(NodePublicKey, Vec<u8>)>,
+        _shutdown: watch::Sender<bool>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    fn seam_region(keys: &Arc<NodeKeyPair>, home: bool) -> SeamRegion {
+        let (config, config_rx) = watch::channel(RegionConfig {
+            region: Some(region_on(7, "derp.example.com")),
+            withdrawals: 0,
+            keys: keys.clone(),
+        });
+        let (home_tx, home_rx) = watch::channel(home);
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let activity = crate::dataplane::PeerActivity::default();
+        let (up, route) = UnderlayFromDataplane::for_test(activity.clone());
+        let (down, _received) = UnderlayToDataplane::for_test(activity);
+        let (disco, disco_rx) = mpsc::channel(8);
+        let (dial_tx, dials) = mpsc::unbounded_channel();
+        let task = tokio::spawn(region_worker(
+            region_id(7),
+            RegionQueues {
+                spawned_after: 0,
+                config: config_rx,
+                shutdown: shutdown_rx,
+                up,
+                down,
+                home_derp: home_rx,
+                disco: disco_rx,
+            },
+            async move |_region: &DerpRegion, keys: &NodeKeyPair, queues: &mut RegionQueues| {
+                let (packet, disco) =
+                    wait_to_dial(&mut queues.home_derp, &mut queues.up, &mut queues.disco).await;
+                dial_tx
+                    .send((keys.public, packet.is_some() || disco.is_some()))
+                    .ok();
+                std::future::pending().await
+            },
+        ));
+        SeamRegion {
+            config,
+            route,
+            dials,
+            _home: home_tx,
+            _disco: disco,
+            _shutdown: shutdown,
+            task,
+        }
+    }
+
+    async fn dial_within(region: &mut SeamRegion, what: &str) -> (NodePublicKey, bool) {
+        tokio::time::timeout(Duration::from_secs(5), region.dials.recv())
+            .await
+            .unwrap_or_else(|_| panic!("no dial: {what}"))
+            .expect("worker up")
+    }
+
+    /// Go `closeAllDerpLocked` then `startDerpHomeConnectLocked`: after a key change the home
+    /// region reconnects under the new key with no traffic, and an idle non-home region does not
+    /// dial until its next outbound frame, which then goes out on a connection under the new key.
+    #[tokio::test]
+    async fn a_rekey_redials_home_at_once_and_other_regions_on_their_next_send() {
+        let old = Arc::new(NodeKeyPair::new());
+        let new = Arc::new(NodeKeyPair::new());
+        let mut home = seam_region(&old, true);
+        let mut other = seam_region(&old, false);
+
+        assert_eq!(
+            dial_within(&mut home, "home at start").await,
+            (old.public, false)
+        );
+        other
+            .route
+            .send((PeerId(1), vec![ts_packet::PacketMut::from(&[0u8; 4][..])]))
+            .unwrap();
+        assert_eq!(
+            dial_within(&mut other, "first frame").await,
+            (old.public, true)
+        );
+
+        assert!(rekey_region(&home.config, &new));
+        assert!(rekey_region(&other.config, &new));
+
+        assert_eq!(
+            dial_within(&mut home, "the home region redials without traffic").await,
+            (new.public, false)
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), other.dials.recv())
+                .await
+                .is_err(),
+            "an idle non-home region does not dial on a rekey"
+        );
+        other
+            .route
+            .send((PeerId(2), vec![ts_packet::PacketMut::from(&[0u8; 4][..])]))
+            .unwrap();
+        assert_eq!(
+            dial_within(&mut other, "the next outbound frame").await,
+            (new.public, true)
+        );
+        home.task.abort();
+        other.task.abort();
+    }
+
+    /// The real `SetNodeKey` ask returns while a region's writer is parked mid-batch, with the
+    /// shutdown sender alive, so no task is exiting: the handler joins nothing, and the region then
+    /// reconnects under the new key.
+    #[tokio::test]
+    async fn the_set_node_key_ask_replies_while_a_region_writer_is_parked() {
+        use kameo::actor::Spawn as _;
+
+        let (env, _shutdown) = crate::peer_tracker::tka_tests::test_env_with_shutdown();
+        let old = env.keys.node_keys.clone();
+        let dataplane = crate::dataplane::DataplaneActor::spawn(env.clone());
+        let (_home_tx, home_rx) = watch::channel(None);
+        let multiderp = Multiderp::spawn((env.clone(), dataplane.clone(), home_rx));
+        let (transport_id, _up, _down) = dataplane.ask(NewUnderlayTransport).await.unwrap();
+        let activity = crate::dataplane::PeerActivity::default();
+        let (up, route) = UnderlayFromDataplane::for_test(activity.clone());
+        let (down, _received) = UnderlayToDataplane::for_test(activity);
+
+        let (config, config_rx) = watch::channel(RegionConfig {
+            region: Some(region_on(7, "derp.example.com")),
+            withdrawals: 0,
+            keys: Arc::new(old.clone()),
+        });
+        let (home_tx, home_derp) = watch::channel(true);
+        let (disco_tx, disco) = mpsc::channel(8);
+        let (taken_tx, mut taken) = mpsc::unbounded_channel::<NodePublicKey>();
+        let (dial_tx, mut dials) = mpsc::unbounded_channel::<NodePublicKey>();
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let worker = region_worker(
+            region_id(7),
+            RegionQueues {
+                spawned_after: 0,
+                config: config_rx,
+                shutdown: env.shutdown.clone(),
+                up,
+                down,
+                home_derp,
+                disco,
+            },
+            {
+                let gate = gate.clone();
+                async move |_region: &DerpRegion, keys: &NodeKeyPair, queues: &mut RegionQueues| {
+                    dial_tx.send(keys.public).ok();
+                    while queues.up.recv().await.is_some() {
+                        taken_tx.send(keys.public).ok();
+                        gate.notified().await;
+                    }
+                    Ok(())
+                }
+            },
+        );
+        multiderp
+            .tell(test_support::Install {
+                id: region_id(7),
+                entry: RegionEntry {
+                    transport_id,
+                    config,
+                    home_derp: home_tx,
+                    disco_tx,
+                },
+                worker: Box::pin(worker),
+            })
+            .await
+            .unwrap();
+
+        let within = Duration::from_secs(5);
+        assert_eq!(
+            tokio::time::timeout(within, dials.recv())
+                .await
+                .expect("first dial"),
+            Some(old.public)
+        );
+        // Park the writer mid-batch: the dataplane routes a packet to the transport.
+        route
+            .send((PeerId(1), vec![ts_packet::PacketMut::from(&[0u8; 4][..])]))
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(within, taken.recv())
+                .await
+                .expect("batch taken"),
+            Some(old.public)
+        );
+
+        let new = Arc::new(NodeKeyPair::new());
+        tokio::time::timeout(within, multiderp.ask(SetNodeKey { keys: new.clone() }))
+            .await
+            .expect("the ask replies while the writer is parked")
+            .expect("multiderp up");
+        gate.notify_one();
+        assert_eq!(
+            tokio::time::timeout(within, dials.recv())
+                .await
+                .expect("redial"),
+            Some(new.public)
+        );
+    }
+}
+
+/// What the runner's handoff tests read off a live [`Multiderp`].
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    /// Run a region's worker under the actor, as `ensure_region` would, so the actor owns its task.
+    pub(super) struct Install {
+        pub(super) id: RegionId,
+        pub(super) entry: RegionEntry,
+        pub(super) worker: std::pin::Pin<Box<dyn Future<Output = ()> + Send>>,
+    }
+
+    impl Message<Install> for Multiderp {
+        type Reply = ();
+
+        async fn handle(&mut self, msg: Install, _ctx: &mut Context<Self, Self::Reply>) {
+            self.tasks.spawn(msg.worker);
+            self.derps.insert(msg.id, msg.entry);
+        }
+    }
+
+    /// The node key a region task will authenticate with, live or withdrawn.
+    pub(crate) struct RegionKey(pub(crate) RegionId);
+
+    impl Message<RegionKey> for Multiderp {
+        type Reply = Option<NodePublicKey>;
+
+        async fn handle(
+            &mut self,
+            msg: RegionKey,
+            _ctx: &mut Context<Self, Self::Reply>,
+        ) -> Self::Reply {
+            let entry = self
+                .derps
+                .get(&msg.0)
+                .or_else(|| self.withdrawn.get(&msg.0))?;
+            let key = entry.config.borrow().keys.public;
+            Some(key)
+        }
+    }
+
+    /// A DERP map update naming the regions `ids`, all on one documentation-range server.
+    pub(crate) fn derp_update(ids: &[u32]) -> Arc<ts_control::StateUpdate> {
+        let regions: Vec<String> = ids
+            .iter()
+            .map(|id| {
+                format!(
+                    r#""{id}": {{"RegionID": {id}, "RegionCode": "r{id}", "RegionName": "R",
+                    "Nodes": [{{"Name": "{id}a", "RegionID": {id}, "HostName": "derp.example.com",
+                    "IPv4": "192.0.2.{id}"}}]}}"#
+                )
+            })
+            .collect();
+        let folded = ts_control::FoldedMap::default()
+            .with_response(
+                format!(r#"{{"DERPMap": {{"Regions": {{{}}}}}}}"#, regions.join(",")).as_bytes(),
+            )
+            .expect("a map");
+        let mut update = folded.state_update();
+        update.derp = Some(
+            folded
+                .derp_regions()
+                .map(|r| (**r).clone())
+                .unwrap_or_default(),
+        );
+        Arc::new(update)
     }
 }

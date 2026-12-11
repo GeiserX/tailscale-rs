@@ -2954,8 +2954,13 @@ pub(crate) mod tka_tests {
     }
 
     pub(crate) fn test_env() -> Env {
-        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
-        Env::new(
+        test_env_with_shutdown().0
+    }
+
+    /// [`test_env`] with the shutdown sender kept, so tasks that stop on shutdown stay up.
+    pub(crate) fn test_env_with_shutdown() -> (Env, watch::Sender<bool>) {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let env = Env::new(
             ts_keys::NodeState::generate(),
             shutdown_rx,
             crate::env::ForwarderConfig {
@@ -2979,7 +2984,8 @@ pub(crate) mod tka_tests {
                 persistent_keepalive_interval: None,
                 ingress_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             },
-        )
+        );
+        (env, shutdown_tx)
     }
 
     /// A minimal peer [`Node`] carrying `node_key` and the given `key_signature`.

@@ -1866,6 +1866,24 @@ impl Message<Arc<PeerState>> for DirectManager {
     }
 }
 
+/// Test-only messages.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    /// Keeps the actor busy until the sender is dropped or used, so asks queue behind it, as a
+    /// STUN sweep waiting for a socket does after a failed rebind.
+    pub(crate) struct Park(pub(crate) tokio::sync::oneshot::Receiver<()>);
+
+    impl Message<Park> for DirectManager {
+        type Reply = ();
+
+        async fn handle(&mut self, park: Park, _ctx: &mut Context<Self, Self::Reply>) {
+            park.0.await.ok();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use core::net::Ipv4Addr;

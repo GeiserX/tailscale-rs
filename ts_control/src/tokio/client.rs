@@ -318,6 +318,38 @@ impl AsyncControlClient {
         ))
     }
 
+    /// A client as [`start_registered`](Self::start_registered) returns it, with no control: no
+    /// connection is made and the run loop never starts, so its status stream ends at once and
+    /// its commands go nowhere. For other crates' tests of what consumes a client. Not API.
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn unstarted_for_test(
+        config: &crate::Config,
+        node_keys: &ts_keys::NodeState,
+        epoch: Epoch,
+        login_gen: LoginGen,
+    ) -> (Self, StatusReceiver, Sideband) {
+        let (_client_loop, handle, statuses, sideband) = ClientLoop::new(LoopParams {
+            config: config.clone(),
+            keys: node_keys.clone(),
+            auth_key: None,
+            epoch,
+            login_gen,
+            connector: Connector::dial(config, node_keys),
+            netmap_cache: None,
+        });
+        (
+            Self {
+                base_url: config.server_url.clone(),
+                handle,
+                netmap_cache: None,
+                _tasks: JoinSet::new(),
+            },
+            statuses,
+            sideband,
+        )
+    }
+
     /// Connects to the control plane, registers this Tailscale node, and starts handling the
     /// message stream from control.
     ///
@@ -1139,6 +1171,9 @@ pub(super) struct ClientLoop {
     keys: ts_keys::NodeState,
     /// The keys control last accepted, which a logout expires.
     accepted_keys: ts_keys::NodeState,
+    /// One shared copy of `keys.node_keys`, rebuilt only when that key changes, so each map status
+    /// costs an `Arc` clone.
+    node_pair: Arc<ts_keys::NodeKeyPair>,
     epoch: Epoch,
     auth: AuthMachine,
     m: Machines,
@@ -1199,6 +1234,7 @@ impl ClientLoop {
                 map_url,
             }),
             accepted_keys: p.keys.clone(),
+            node_pair: Arc::new(p.keys.node_keys.clone()),
             keys: p.keys,
             epoch: p.epoch,
             // The caller registered under `gen` before the loop starts.
@@ -1771,7 +1807,10 @@ impl ClientLoop {
         if !self.auth.logged_in {
             return;
         }
-        let persist = Persist::new(self.keys.node_keys.public, self.keys.old_node_key);
+        if self.node_pair.public != self.keys.node_keys.public {
+            self.node_pair = Arc::new(self.keys.node_keys.clone());
+        }
+        let persist = Persist::new(self.node_pair.clone(), self.keys.old_node_key);
         let st = Status {
             map: Some(MapUpdate {
                 cursor,
