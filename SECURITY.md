@@ -122,7 +122,9 @@ too, its disk writes included. All of a held map waits, its packet filter and a 
 grant included, as Go applies both after the sync (`setNetMapLocked` and `updateFilterLocked`,
 `ipn/ipnlocal/local.go:2138-2139`). While it holds maps, the runner merges each into the one held
 before it, as Go's status queue keeps only the newer of two netmaps (`canSkipStatus`), so a long
-sync holds one peer set, not one per frame. A logout drops the maps held for its session.
+sync holds one peer set, not one per frame. A held map keeps its own map's node key for the
+engine's key switch, and a merge keeps the later one. The switch runs only after the bus has taken
+both halves of a map. A logout drops the maps held for its session.
 
 Installing a freshly-synced authority also **re-filters the peers already in the peer database**,
 not just the ones a later netmap brings. With a chain already in force, a map whose lock head is
@@ -133,8 +135,15 @@ A map that only changes the endpoints, home DERP region, online state or last-se
 the tracker already judged is installed without running the filter again, as Go's incremental path
 applies node mutations without `tkaFilterNetmapLocked` (`ipn/ipnlocal/local.go:2565`). None of
 those fields enters a verdict, and a peer the lock kept out stays out. Any other map, a new
-authority, a change of control's clock, a key that expired since the last pass, and a last pass
-made while the clock was below the expiry floor (where expiry flags nothing) run the whole filter.
+authority, a change of control's clock, a key that expired since the last whole pass, and a timer
+or clock pass that changed the installed peers send the next map through the whole filter.
+
+A timer or clock pass judges the installed rows only, as Go's `handleNetmapExpiry` does
+(`ipn/ipnlocal/local.go:2255-2270`): it never re-offers the last peer set to the filter, so a peer
+the lock kept out stays out until a map or an authority change admits it. A whole admission
+made while control's clock reads before the expiry pass's hardcoded epoch (2023-01-10; such a
+pass flags nothing), or whose next expiry is the clock-skew floor and not a real expiry, grants
+no in-place eligibility: the next map is admitted whole.
 
 The authority only ever reaches the enforcement path **after** `VerifiedAumChain::verify` — a
 cryptographically verified AUM chain. Enforcement never engages on an unverified chain; the verified
