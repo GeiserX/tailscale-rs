@@ -175,8 +175,9 @@ impl LegacyProjection {
 /// held before the older one. The peer set is the newer one; its diff names every row either
 /// update changed and every row that left and did not come back. A field the later update leaves
 /// unchanged keeps the earlier update's value. User profiles accumulate, as the subscribers
-/// accumulate them, except after a later whole peer set, whose profiles replace the table. The netmap-cache acknowledgement of the later update
-/// stands for the earlier one's frames too ([`ts_control::NetmapCacheAck::absorb`]).
+/// accumulate them, except after a later whole peer set, whose profiles replace the table. The
+/// netmap-cache acknowledgement of the later update stands for the earlier one's frames too
+/// ([`ts_control::NetmapCacheAck::absorb`]).
 #[allow(
     clippy::result_large_err,
     reason = "the error hands both updates back unchanged, to be published in turn"
@@ -569,6 +570,135 @@ mod tests {
             merged.user_profiles.is_empty(),
             "the old session's profile is dropped: {:?}",
             merged.user_profiles
+        );
+    }
+
+    /// The hold most often merges a session's first map with the continuing maps after it. Nothing
+    /// was published for the first map, so the merge restates the whole newest peer set, and each
+    /// field two updates both carry takes the later value: the subscribers end where the updates
+    /// applied in turn leave them. Profiles from two continuing updates accumulate, and the
+    /// netmap-cache acknowledgement stands for both frames, so the cache is still written.
+    #[tokio::test]
+    async fn a_merge_keeps_what_the_updates_applied_in_turn_leave() {
+        let mut projection = LegacyProjection::default();
+        let first = map(&[&format!(
+            r#"{{"Node": {{"ID": 1, "StableID": "self-a"}}, "Peers": [{PEER}],
+            "DNSConfig": {{"Domains": ["a.example"]}}}}"#
+        )]);
+        let whole = projection.project(SessionOpen::Fresh, &first);
+        let m1 = next(
+            &first,
+            &format!(
+                r#"{{"Node": {{"ID": 1, "StableID": "self-b"}}, "PeersChanged": [{PEER_6}],
+                "DNSConfig": {{"Domains": ["b.example"]}}}}"#
+            ),
+        );
+        let continuing = projection.project(SessionOpen::Continuing, &m1);
+
+        let merged = merge(whole, continuing).expect("projected updates merge");
+        let Some(PeerUpdate::Full(rows)) = &merged.peer_update else {
+            panic!(
+                "the first map was never published, so the whole set: {:?}",
+                merged.peer_update
+            );
+        };
+        assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), [5, 6]);
+        assert_eq!(
+            merged.node.map(|node| node.stable_id.0),
+            Some("self-b".to_string()),
+            "the later self node"
+        );
+        assert_eq!(
+            merged.dns_config.map(|dns| dns.search_domains),
+            Some(vec!["b.example".to_string()]),
+            "the later DNS configuration"
+        );
+
+        // Two continuing updates: the subscribers accumulate profiles, so the merge keeps both.
+        let quiet = || projection_of(&m1);
+        let profile = |id, login: &str| UserProfile {
+            id,
+            login_name: login.to_string(),
+            display_name: None,
+            groups: Vec::new(),
+        };
+        let with = |profiles| StateUpdate {
+            user_profiles: profiles,
+            ..quiet()
+        };
+        let merged = merge(
+            with(vec![profile(7, "seven@example.com")]),
+            with(vec![profile(8, "eight@example.com")]),
+        )
+        .expect("continuing updates merge");
+        assert_eq!(
+            merged
+                .user_profiles
+                .iter()
+                .map(|p| p.id)
+                .collect::<Vec<_>>(),
+            [7, 8],
+            "both profiles"
+        );
+
+        // A per-frame field the projection never sets is never merged away, in either update.
+        let per_frame: [(&str, &dyn Fn() -> StateUpdate); 5] = [
+            ("session_handle", &|| StateUpdate {
+                session_handle: Some("h".into()),
+                ..quiet()
+            }),
+            ("seq", &|| StateUpdate { seq: 1, ..quiet() }),
+            ("online_change", &|| StateUpdate {
+                online_change: BTreeMap::from([(5, true)]),
+                ..quiet()
+            }),
+            ("peer_seen_change", &|| StateUpdate {
+                peer_seen_change: BTreeMap::from([(5, true)]),
+                ..quiet()
+            }),
+            ("control_time", &|| StateUpdate {
+                control_time: Some(chrono::DateTime::UNIX_EPOCH),
+                ..quiet()
+            }),
+        ];
+        for (field, update) in per_frame {
+            assert!(merge(quiet(), update()).is_err(), "a later {field}");
+            assert!(merge(update(), quiet()).is_err(), "an earlier {field}");
+        }
+
+        // The later acknowledgement stands for the earlier frame, a session's first, so the cache
+        // is written once the merged update is installed. Alone it would follow no installed
+        // frame, and the writer would take the merge for a missed update and discard the cache.
+        let dir =
+            std::env::temp_dir().join(format!("ts-rs-merged-cache-ack-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let cache = ts_control::NetmapCache::new(&dir);
+        let writer = ts_control::NetmapCacheWriter::new(cache.clone());
+        let fold = |frame: &[u8]| {
+            writer
+                .fold(frame, chrono::DateTime::UNIX_EPOCH)
+                .expect("an acknowledgement")
+        };
+        let opened = fold(
+            br#"{"Node": {"ID": 1, "StableID": "self-1", "Addresses": ["100.64.0.1/32"],
+                          "CapMap": {"cache-network-maps": null}}}"#,
+        );
+        let changed = fold(br#"{"DNSConfig": {"Domains": ["b.example"]}}"#);
+        let acked = |ack| StateUpdate {
+            netmap_cache: Some(ack),
+            ..quiet()
+        };
+        let merged = merge(acked(opened), acked(changed)).expect("continuing updates merge");
+        merged
+            .netmap_cache
+            .expect("the later acknowledgement")
+            .installed()
+            .await;
+        let written = cache.path().exists();
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(
+            written,
+            "the merged frames are installed, so the cache is written"
         );
     }
 
