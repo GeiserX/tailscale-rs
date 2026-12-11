@@ -313,7 +313,10 @@ pub struct PeerTracker {
     admitted_until: Option<chrono::DateTime<chrono::Utc>>,
     /// Control's time when the last whole admission ran its expiry pass. Before it (our clock
     /// stepped back), a key that pass found expired is not expired any more, and only a whole
-    /// admission restores it, so [`patch_in_place`](Self::patch_in_place) declines.
+    /// admission restores it, so [`patch_in_place`](Self::patch_in_place) declines. `None` also
+    /// when that admission ran below the expiry clock floor
+    /// ([`ts_control::flag_expired_peers_epoch`]), where the expiry pass flags nothing: it judged
+    /// no expiry, so the next map is admitted whole.
     admitted_at: Option<chrono::DateTime<chrono::Utc>>,
     /// The control runner's current epoch (Go's `b.cc`), bumped by a logout before anything else.
     epoch: watch::Receiver<ts_control::Epoch>,
@@ -2132,7 +2135,11 @@ impl PeerTracker {
                 // the pass, and the upsert's pass must then restore no key the verdict did not judge.
                 let locked = authority.is_some();
                 let control_now = self.expiry.control_now(now);
-                self.admitted_at = Some(control_now);
+                // Below the expiry clock floor the expiry pass skips the set (Go
+                // `flagExpiredPeers` returns early), so this admission flagged nothing it should
+                // have, and the in-place path must not reuse it once the clock is usable.
+                self.admitted_at =
+                    (control_now >= ts_control::flag_expired_peers_epoch()).then_some(control_now);
                 self.admitted_until = rows
                     .iter()
                     .filter_map(|node| node.node_key_expiry)

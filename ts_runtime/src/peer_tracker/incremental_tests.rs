@@ -752,3 +752,36 @@ async fn the_incremental_path_declines_when_the_clock_steps_back() {
         "the same map goes in place at the time it was judged"
     );
 }
+
+/// Below the expiry clock floor ([`ts_control::flag_expired_peers_epoch`]) the expiry pass skips
+/// every peer, so a whole admission there flags no expired key. Once the clock reaches the floor,
+/// the next map is admitted whole, which flags it; it is not installed in place on the strength of
+/// an admission that judged no expiry.
+#[tokio::test]
+async fn the_incremental_path_declines_after_an_admission_below_the_expiry_clock_floor() {
+    let floor = ts_control::flag_expired_peers_epoch();
+    // 3's key expired two seconds below the floor (1_673_373_066), and the set is judged one
+    // second below it.
+    let peers = [
+        peer(2, 2, None, ""),
+        peer(3, 3, None, r#", "KeyExpiry": "2023-01-10T17:51:04Z""#),
+    ];
+    assert_eq!(floor.timestamp(), 1_673_373_066, "2023-01-10T17:51:06Z");
+    let below = floor - chrono::TimeDelta::seconds(1);
+    let (mut tracker, _tka, map, moved) = admitted_twice(&peers, None, below);
+    assert!(
+        tracker
+            .patch_in_place(&continuing(&map, &moved), false, floor)
+            .is_none(),
+        "the clock reached the floor: 3's expiry was never judged"
+    );
+
+    // Judged whole with a usable clock, the same map goes in place.
+    let (mut tracker, _tka, map, moved) = admitted_twice(&peers, None, floor);
+    assert!(
+        tracker
+            .patch_in_place(&continuing(&map, &moved), false, floor)
+            .is_some(),
+        "in place after an admission that judged expiry"
+    );
+}
