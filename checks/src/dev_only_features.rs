@@ -20,6 +20,10 @@ const DEV_ONLY: &[(&str, &str)] = &[
     ("geiserx_ts_portmapper", "test-harness"),
     // The hidden `bench_hooks` module, for `ts_runtime/benches/map_frame.rs`.
     ("geiserx_ts_runtime", "bench-hooks"),
+    // `MagicSock::confirm_direct_path_for_test` and `confirm_relay_path_for_test`, which mark a
+    // path trusted with no ping or pong. In a normal build they would let a caller steer traffic
+    // to an address nobody confirmed.
+    ("geiserx_ts_magicsock", "test-util"),
 ];
 
 pub fn run(_args: &Args) -> BoxResult<()> {
@@ -201,6 +205,53 @@ mod tests {
         m["packages"][2]["dependencies"][0]["rename"] = serde_json::json!("rt");
         m["packages"][2]["features"]["x"] = serde_json::json!(["rt/bench-hooks"]);
         assert_eq!(problems(&m, DEV_ONLY).len(), 1);
+    }
+
+    /// The magicsock's `test-util`: a dev-dependency may enable it; a normal or build dependency,
+    /// a feature of another crate, and any feature of the magicsock itself may not. A magicsock
+    /// feature that turns it on through another (`default` -> `seed` -> `test-util`) is caught at
+    /// the link that names it.
+    #[test]
+    fn the_magicsock_test_util_is_dev_only() {
+        const MS: &str = "geiserx_ts_magicsock";
+        let base = || {
+            let mut m = metadata();
+            m["packages"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!(
+                    {"id": "ms-id", "name": MS, "features": {"test-util": []}, "dependencies": []}
+                ));
+            m["workspace_members"]
+                .as_array_mut()
+                .unwrap()
+                .push("ms-id".into());
+            m["packages"][1]["dependencies"].as_array_mut().unwrap().extend([
+                serde_json::json!({"name": MS, "rename": "ts_magicsock", "kind": null, "features": []}),
+                serde_json::json!({"name": MS, "rename": "ts_magicsock", "kind": "dev", "features": ["test-util"]}),
+            ]);
+            m
+        };
+        assert_eq!(problems(&base(), DEV_ONLY), Vec::<String>::new());
+        for kind in [serde_json::Value::Null, "build".into()] {
+            let mut m = base();
+            m["packages"][1]["dependencies"][3]["features"] = serde_json::json!(["test-util"]);
+            m["packages"][1]["dependencies"][3]["kind"] = kind;
+            assert_eq!(problems(&m, DEV_ONLY).len(), 1);
+        }
+        for enables in ["ts_magicsock/test-util", "ts_magicsock?/test-util"] {
+            let mut m = base();
+            m["packages"][1]["features"]["x"] = serde_json::json!([enables]);
+            assert_eq!(problems(&m, DEV_ONLY).len(), 1, "{enables}");
+        }
+        let mut m = base();
+        m["packages"][3]["features"] = serde_json::json!(
+            {"test-util": [], "seed": ["test-util"], "default": ["seed"]}
+        );
+        assert_eq!(
+            problems(&m, DEV_ONLY),
+            vec![format!("{MS}'s feature `seed` enables test-util")]
+        );
     }
 
     #[test]

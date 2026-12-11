@@ -413,7 +413,7 @@ impl PeerTracker {
 
     /// Build the peer entries for a [`Status`](crate::Status) snapshot from the current peer db.
     ///
-    /// Connectivity fields (`cur_addr`/`relay`) are left at their `from_node` defaults (`None`) here:
+    /// Connectivity fields (`cur_addr`/`peer_relay`/`relay`) are left at their `from_node` defaults (`None`) here:
     /// this is the live-watch/hot path and must stay magicsock-free and synchronous. The explicit
     /// [`GetStatus`] snapshot enriches them ([`status_peers_with_ids`](Self::status_peers_with_ids)).
     fn status_peers(&self) -> Vec<StatusNode> {
@@ -1029,7 +1029,7 @@ mod msg_impl {
 
         /// Build the peer entries of a [`Status`](crate::Status) snapshot, each paired with its
         /// [`PeerId`] so [`Runtime::status`](crate::Runtime::status) can join per-peer connectivity
-        /// (`cur_addr`/`relay`) from the direct manager before returning. The self node is *not*
+        /// (`cur_addr`/`peer_relay`/`relay`) from the direct manager before returning. The self node is *not*
         /// included here (it lives in the control runner); `Runtime::status` combines both and drops
         /// the ids.
         ///
