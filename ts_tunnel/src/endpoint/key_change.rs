@@ -126,9 +126,10 @@ impl Endpoint {
     ///   [`KeyChanged`]; `current` and a `next` waiting for confirmation may no longer send; every
     ///   keypair stays receivable until it is retired as usual.
     /// - As in Go, the retired initiation's retransmit timer stays armed. When it fires it sends a
-    ///   retry under the new key and counts the attempt (`expiredRetransmitHandshake`,
-    ///   `device/timers.go:87-116`), unless a send, a reactive keepalive or a completed handshake
-    ///   gets there first. A peer with no initiation in flight starts its handshake on its next
+    ///   retry under the new key and counts the attempt, if attempts remain; if the retired
+    ///   initiation already used them all, it gives up at that deadline and drops the staged
+    ///   packets instead (`expiredRetransmitHandshake`, `device/timers.go:87-116`). Either way a
+    ///   send, a reactive keepalive or a completed handshake may get there first. A peer with no initiation in flight starts its handshake on its next
     ///   send or reactive keepalive. The persistent keepalive starts none: it lapses, as on any
     ///   session that can no longer send.
     ///
