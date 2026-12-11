@@ -10,7 +10,9 @@
 //! Transport only: these functions speak the [`ts_control_serde`] wire types (base32 head strings,
 //! base64'd raw-CBOR AUM bytes). Converting to/from the domain `ts_tka::{Aum, AumHash, SyncOffer}`
 //! and driving the offer→Inform→send handshake is the runtime layer's job, which owns the chain;
-//! `ts_control` uses `ts_tka` only to re-sign its own node-key signature at register.
+//! `ts_control` uses `ts_tka` only in register's `resign` helper, which re-signs the node's own
+//! node-key signature for a new node key. Nothing calls that helper yet: every register still
+//! sends no node-key signature.
 
 use core::time::Duration;
 use std::fmt;
