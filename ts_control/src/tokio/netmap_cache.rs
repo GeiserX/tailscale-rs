@@ -1033,6 +1033,53 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// Go's zero `KeyExpiry` means "never expires" through the cache too: a node that does not
+    /// expire must not come back expired on a cold start, whether the zero time arrived on the full
+    /// node or in a later `PeersChangedPatch` (Go `ipn/ipnlocal/expiry.go:104`).
+    #[tokio::test]
+    async fn a_go_zero_key_expiry_replays_as_no_expiry() {
+        let dir = scratch_dir("zero-expiry");
+        let cache = NetmapCache::new(&dir);
+        let writer = super::super::NetmapCacheWriter::new(cache.clone());
+        let peer = |id: u8, expiry: &str| {
+            format!(
+                r#"{{"ID": {id}, "StableID": "peer-{id}", "Name": "p{id}.example.ts.net.",
+                    "Addresses": ["100.64.0.{id}/32"], "KeyExpiry": "{expiry}"}}"#
+            )
+        };
+        let peers = [
+            peer(2, "0001-01-01T00:00:00Z"),
+            peer(3, "2099-01-01T00:00:00Z"),
+        ]
+        .join(",");
+
+        poll_installed(
+            &[
+                &full_netmap_with_peers(r#"{"cache-network-maps": null}"#, "", &peers),
+                r#"{"Seq": 10, "PeersChangedPatch": [
+                    {"NodeID": 3, "KeyExpiry": "0001-01-01T00:00:00Z"}]}"#,
+            ],
+            &writer,
+        )
+        .await;
+
+        let replayed = NetmapCache::new(&dir)
+            .load_state_update()
+            .await
+            .expect("cached");
+        let Some(PeerUpdate::Full(peers)) = replayed.peer_update.as_ref() else {
+            panic!("a full peer set, got {:?}", replayed.peer_update);
+        };
+        let now = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        for p in peers {
+            assert_eq!(p.node_key_expiry, None, "{}", p.stable_id.0);
+            assert!(!p.key_expired(now), "{}", p.stable_id.0);
+        }
+        assert_eq!(peers.len(), 2);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// A netmap with no peers in it is still a netmap, and Go caches it: `netmapcache.Cache.Store`
     /// writes the self node, DNS config, DERP map and packet filter whatever the peer count. A node
     /// that sees no peers — a solo tailnet, or one whose ACLs show it nobody — gets no other kind of

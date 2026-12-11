@@ -181,7 +181,9 @@ pub struct Node {
 
     /// The node's [`NodePublicKey`].
     pub node_key: NodePublicKey,
-    /// The node key's expiration.
+    /// The node key's expiration, or `None` if the key never expires. Go's zero time
+    /// (`0001-01-01T00:00:00Z`), which a control server on an older `tailcfg` sends for a node that
+    /// does not expire, decodes to `None`, as Go reads it (`KeyExpiry().IsZero()`).
     pub node_key_expiry: Option<DateTime<Utc>>,
 
     /// Whether this node's key is expired (`tailcfg.Node.Expired`).
@@ -1267,6 +1269,20 @@ impl Node {
     }
 }
 
+/// Go's zero `time.Time` (`0001-01-01T00:00:00Z`) as Unix seconds.
+const GO_ZERO_TIME_UNIX: i64 = -62_135_596_800;
+
+/// A key expiry as Go reads it: its zero time means the key never expires.
+///
+/// Go's `tailcfg.Node.KeyExpiry` is "the zero value if this node does not expire"
+/// (`tailcfg/tailcfg.go:404`), and Go's expiry pass tests `IsZero()` before it compares
+/// (`flagExpiredPeers`, `ipn/ipnlocal/expiry.go:104`). Current Go omits the zero value (`omitzero`), but a control
+/// server built on an older `tailcfg` writes it out, and read as a real instant it is two thousand
+/// years in the past.
+fn key_expiry_from_wire(expiry: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
+    expiry.filter(|t| !(t.timestamp() == GO_ZERO_TIME_UNIX && t.timestamp_subsec_nanos() == 0))
+}
+
 impl From<&ts_control_serde::Node<'_>> for Node {
     /// Converts a wire node with every capability it carries. The map-poll decode uses it for
     /// peers, and [`Node::from_self`] for the self node.
@@ -1327,7 +1343,7 @@ impl From<&ts_control_serde::Node<'_>> for Node {
             addresses: value.addresses.clone(),
             tailnet_address: TailnetAddress { ipv4, ipv6 },
             node_key: value.key,
-            node_key_expiry: value.key_expiry,
+            node_key_expiry: key_expiry_from_wire(value.key_expiry),
             // Control's own verdict, carried verbatim; `ExpiryManager` only ever raises it.
             expired: value.expired,
             online: value.online,
@@ -1448,7 +1464,9 @@ pub struct PeerChange {
     pub disco_key: Option<DiscoPublicKey>,
     /// If `Some`, the peer's new node-key expiry (`KeyExpiry` in Go). Maps to
     /// [`Node::node_key_expiry`]; carried so an expiry-only patch isn't lost until the next full
-    /// resync.
+    /// resync. `Some` of Go's zero time is carried too: it says the key no longer expires, and
+    /// [`apply_to`](Self::apply_to) sets the node's expiry to `None` for it, as Go's
+    /// `mut.KeyExpiry = *v` stores the zero time (`control/controlclient/map.go:656-657`).
     pub node_key_expiry: Option<DateTime<Utc>>,
     /// If `Some`, the peer's new online status (`PeerChange.Online`). `None` here means "this patch
     /// did not touch online", **not** "offline" — the merge sets [`Node::online`] only when present.
@@ -1492,7 +1510,7 @@ impl PeerChange {
             node.disco_key = Some(disco_key);
         }
         if let Some(expiry) = self.node_key_expiry {
-            node.node_key_expiry = Some(expiry);
+            node.node_key_expiry = key_expiry_from_wire(Some(expiry));
         }
         // A patch only ever *sets* liveness (never back to unknown).
         if let Some(online) = self.online {
@@ -2079,6 +2097,63 @@ pub(crate) mod tests {
         assert_eq!(n.key_expired(now), n.key_expired_at_unix(now_unix));
         assert!(n.key_expired_at_unix(now_unix));
         assert_eq!(n.key_expiry_unix(), Some(past.timestamp()));
+    }
+
+    /// Go's zero time on the wire is "never expires" (`tailcfg.go:404`; Go tests `IsZero()` first,
+    /// `ipn/ipnlocal/expiry.go:104`). A control server on an older `tailcfg` sends it explicitly
+    /// for every node that does not expire; read as an instant, it made each one expired.
+    #[test]
+    fn a_go_zero_key_expiry_never_expires() {
+        let now: DateTime<Utc> = "2026-06-05T00:00:00Z".parse().unwrap();
+        for zero in [
+            r#", "KeyExpiry": "0001-01-01T00:00:00Z""#,
+            // The same instant at another offset is still Go's zero time.
+            r#", "KeyExpiry": "0001-01-01T01:00:00+01:00""#,
+        ] {
+            let n = peer_from_wire(zero);
+            assert_eq!(n.node_key_expiry, None, "{zero}");
+            assert!(!n.key_expired(now), "{zero}");
+            assert!(!n.key_expired_at_unix(now.timestamp()), "{zero}");
+            assert_eq!(n, peer_from_wire(""), "{zero} reads as an absent KeyExpiry");
+        }
+
+        // Only the zero instant itself means "never": a real past expiry is still expired, even a
+        // nanosecond or a second either side of it (Go's `IsZero` needs both seconds and
+        // nanoseconds zero).
+        for past in [
+            "0001-01-01T00:00:00.000000001Z",
+            "0000-12-31T23:59:59.999999999Z",
+            "0000-12-31T23:59:59Z",
+            "0001-01-01T00:00:01Z",
+            "2020-01-01T00:00:00Z",
+        ] {
+            let n = peer_from_wire(&format!(r#", "KeyExpiry": "{past}""#));
+            assert_eq!(n.node_key_expiry, Some(past.parse().unwrap()));
+            assert!(n.key_expired(now), "{past}");
+        }
+    }
+
+    /// A `PeersChangedPatch` carrying Go's zero `KeyExpiry` says the key no longer expires: Go
+    /// stores the zero time (`mut.KeyExpiry = *v`, `control/controlclient/map.go:656-657`). The
+    /// patched node must equal the node decoded whole with that value, not hold a past expiry.
+    #[test]
+    fn a_go_zero_key_expiry_patch_clears_the_expiry() {
+        let patch = |json: &str| {
+            let wire: ts_control_serde::PeerChange = serde_json::from_str(json).unwrap();
+            PeerChange::from(&wire)
+        };
+        let expiring = r#", "KeyExpiry": "2099-01-01T00:00:00Z""#;
+        let mut node = peer_from_wire(expiring);
+
+        patch(r#"{"NodeID": 9}"#).apply_to(&mut node);
+        assert_eq!(node, peer_from_wire(expiring), "no KeyExpiry is no change");
+
+        patch(r#"{"NodeID": 9, "KeyExpiry": "0001-01-01T00:00:00Z"}"#).apply_to(&mut node);
+        assert_eq!(node.node_key_expiry, None);
+        assert_eq!(
+            node,
+            peer_from_wire(r#", "KeyExpiry": "0001-01-01T00:00:00Z""#)
+        );
     }
 
     #[test]
