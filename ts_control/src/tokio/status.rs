@@ -150,23 +150,48 @@ pub enum MapChange {
     },
 }
 
-/// The node identity that travels with a map (Go `persist.PersistView`), public halves only.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// The node identity that travels with a map (Go `persist.PersistView`).
+///
+/// It carries the private node key, as Go's `Persist.PrivateNodeKey` does. Equality compares the
+/// public halves only, and `Debug` redacts the private half.
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct Persist {
     /// The node key the client is registered with.
     pub node_key: ts_keys::NodePublicKey,
+    /// The key pair behind `node_key`. Its secret derives `node_key`.
+    pub private: Arc<ts_keys::NodeKeyPair>,
     /// The node key a rotation replaced, until control accepts the new one.
     pub old_node_key: Option<ts_keys::NodePublicKey>,
 }
 
+impl PartialEq for Persist {
+    fn eq(&self, other: &Self) -> bool {
+        self.node_key == other.node_key && self.old_node_key == other.old_node_key
+    }
+}
+
+impl Eq for Persist {}
+
+impl core::fmt::Debug for Persist {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Persist")
+            .field("node_key", &self.node_key)
+            .field("private", &"<redacted>")
+            .field("old_node_key", &self.old_node_key)
+            .finish()
+    }
+}
+
 impl Persist {
-    pub(super) const fn new(
-        node_key: ts_keys::NodePublicKey,
+    /// The identity of the key pair `private`, with the key a rotation replaced, if any.
+    pub fn new(
+        private: Arc<ts_keys::NodeKeyPair>,
         old_node_key: Option<ts_keys::NodePublicKey>,
     ) -> Self {
         Self {
-            node_key,
+            node_key: private.public,
+            private,
             old_node_key,
         }
     }
@@ -532,10 +557,7 @@ pub(super) mod tests {
     }
 
     fn persist() -> Persist {
-        Persist {
-            node_key: ts_keys::NodePrivateKey::random().public_key(),
-            old_node_key: None,
-        }
+        Persist::new(Arc::new(ts_keys::NodeKeyPair::new()), None)
     }
 
     /// Go `TestStatusEqual`: the five rows, then two maps. Go's nil `*Status` is `None` here.
@@ -671,13 +693,13 @@ pub(super) mod tests {
                 nm1(Status {
                     logged_in: true,
                     in_map_poll: true,
-                    persist: Some(common),
+                    persist: Some(common.clone()),
                     ..status()
                 }),
                 Some(nm2(Status {
                     logged_in: true,
                     in_map_poll: true,
-                    persist: Some(common),
+                    persist: Some(common.clone()),
                     ..status()
                 })),
                 true,
@@ -691,7 +713,7 @@ pub(super) mod tests {
             nm1(Status {
                 logged_in: true,
                 in_map_poll,
-                persist: Some(common),
+                persist: Some(common.clone()),
                 ..status()
             })
         };
@@ -710,7 +732,7 @@ pub(super) mod tests {
         let skippable = nm1(Status {
             logged_in: true,
             in_map_poll: true,
-            persist: Some(common),
+            persist: Some(common.clone()),
             ..status()
         });
         assert!(can_skip_status(&skippable, Some(&skippable.clone())));
@@ -898,7 +920,7 @@ pub(super) mod tests {
         let map = owed.map.unwrap();
         assert_eq!((map.cursor.n, map.open()), (2, SessionOpen::Fresh));
 
-        let persist = Persist::new(ts_keys::NodeState::generate().node_keys.public, None);
+        let persist = persist();
         for (name, changed) in [
             (
                 "logged_in",

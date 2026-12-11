@@ -1139,6 +1139,9 @@ pub(super) struct ClientLoop {
     keys: ts_keys::NodeState,
     /// The keys control last accepted, which a logout expires.
     accepted_keys: ts_keys::NodeState,
+    /// One shared copy of `keys.node_keys`, rebuilt only when that key changes, so each map status
+    /// costs an `Arc` clone.
+    node_pair: Arc<ts_keys::NodeKeyPair>,
     epoch: Epoch,
     auth: AuthMachine,
     m: Machines,
@@ -1199,6 +1202,7 @@ impl ClientLoop {
                 map_url,
             }),
             accepted_keys: p.keys.clone(),
+            node_pair: Arc::new(p.keys.node_keys.clone()),
             keys: p.keys,
             epoch: p.epoch,
             // The caller registered under `gen` before the loop starts.
@@ -1771,7 +1775,10 @@ impl ClientLoop {
         if !self.auth.logged_in {
             return;
         }
-        let persist = Persist::new(self.keys.node_keys.public, self.keys.old_node_key);
+        if self.node_pair.public != self.keys.node_keys.public {
+            self.node_pair = Arc::new(self.keys.node_keys.clone());
+        }
+        let persist = Persist::new(self.node_pair.clone(), self.keys.old_node_key);
         let st = Status {
             map: Some(MapUpdate {
                 cursor,

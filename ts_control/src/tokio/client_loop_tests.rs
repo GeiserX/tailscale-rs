@@ -2134,3 +2134,44 @@ async fn map_request_404_and_500_are_plain_poll_errors() {
         assert_eq!(client.attempts.load(Ordering::SeqCst), 2, "{name}");
     }
 }
+
+/// After a login with a new node key registers, each map status carries a `Persist` whose
+/// private half is the new key (Go `Persist.PrivateNodeKey`), so the runtime can hand it on. Before
+/// the registration the statuses carry the old key.
+#[tokio::test(start_paused = true)]
+async fn map_statuses_carry_the_private_half_of_the_registered_node_key() {
+    let keys = ts_keys::NodeState::generate();
+    let old = keys.node_keys.public;
+    let wire = frames(&[r#"{"Node": {"ID": 1, "StableID": "self-1"}}"#]);
+    let mut client = start_with(
+        Setup {
+            keys,
+            ..Default::default()
+        },
+        move |_| FakeControl {
+            stream_prefix: wire.clone(),
+            ..FakeControl::with_keep_alives()
+        },
+    );
+    let derived = |p: &Persist| ts_keys::NodePublicKey::from(&p.private.private);
+    let first = client.next_status().await;
+    let persist = first.persist.expect("a map status carries a persist");
+    assert_eq!((persist.node_key, derived(&persist)), (old, old));
+
+    client.login(LoginFlags { new_node_key: true });
+    let (register, _) = client
+        .next_request("/machine/register", |json| {
+            json["NodeKey"] != old.to_string().as_str()
+        })
+        .await;
+    let new: ts_keys::NodePublicKey = register["NodeKey"].as_str().unwrap().parse().unwrap();
+    let persist = loop {
+        let st = client.next_status().await;
+        if let Some(p) = st.persist.filter(|p| p.node_key != old) {
+            break p;
+        }
+    };
+    assert_eq!(persist.node_key, new, "the registered key");
+    assert_eq!(derived(&persist), new, "its secret derives that key");
+    assert_eq!(persist.old_node_key, None, "control accepted it");
+}

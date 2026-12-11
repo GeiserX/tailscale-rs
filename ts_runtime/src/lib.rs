@@ -47,6 +47,7 @@ pub mod funnel;
 /// Unified IPN notification bus ([`Notify`] / [`watch_ipn_bus`](Runtime::watch_ipn_bus)), mirroring
 /// Go `ipn` `LocalBackend.WatchNotifications` / the `WatchIPNBus` LocalAPI.
 pub mod ipn_bus;
+mod key_handoff;
 mod magic_dns;
 pub use magic_dns::DnsQueryResult;
 /// What the crate's benches reach inside it. Not API: see the module docs.
@@ -580,6 +581,9 @@ impl Runtime {
                 control_time: control_time_tx,
                 epoch: control_epoch_tx,
                 tka_store,
+                direct: direct.clone(),
+                multiderp: multiderp.clone(),
+                dataplane: dataplane.clone(),
             },
             kameo::mailbox::unbounded(),
         );
