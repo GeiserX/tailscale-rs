@@ -2519,9 +2519,21 @@ pub(crate) mod tka_tests {
 
     /// [`test_env`] with the shutdown sender kept, so tasks that stop on shutdown stay up.
     pub(crate) fn test_env_with_shutdown() -> (Env, watch::Sender<bool>) {
+        test_env_keyed(ts_keys::NodeState::generate())
+    }
+
+    /// [`test_env`] booted under the node key the cached self nodes of the replay fixtures carry:
+    /// a cache is replayed only under the key its node booted with.
+    pub(crate) fn test_env_booted_as_the_cached_node() -> Env {
+        let mut keys = ts_keys::NodeState::generate();
+        keys.node_keys.public = [0xee; 32].into();
+        test_env_keyed(keys).0
+    }
+
+    fn test_env_keyed(keys: ts_keys::NodeState) -> (Env, watch::Sender<bool>) {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let env = Env::new(
-            ts_keys::NodeState::generate(),
+            keys,
             shutdown_rx,
             crate::env::ForwarderConfig {
                 accept_routes: false,
@@ -3836,8 +3848,7 @@ pub(crate) mod tka_tests {
         let unsigned_peer = format!(
             r#"{{"ID": 2, "StableID": "unsigned", "Key": "{unsigned_key}", "Addresses": ["100.64.0.3/32"]}}"#
         );
-        let self_node =
-            r#""Node": {"ID": 9, "StableID": "self", "CapMap": {"cache-network-maps": null}}"#;
+        let self_node = r#""Node": {"ID": 9, "StableID": "self", "Key": "nodekey:0101010101010101010101010101010101010101010101010101010101010101", "CapMap": {"cache-network-maps": null}}"#;
 
         // The earlier process: an unlocked, granted cache with the unsigned peer.
         let earlier = ts_control::NetmapCacheWriter::new(cache.clone());

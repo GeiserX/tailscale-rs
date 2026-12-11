@@ -17,7 +17,9 @@
 //! 2. In `<dir>/ts_runtime/src/peer_tracker/mod.rs`: copy this branch's `test_acks` and
 //!    `test_clock` modules (both `#[cfg(test)]`, next to `local_now`); make `local_now` return
 //!    `test_clock::now()` first when it has a value; add `#[cfg(test)] mod differential_tests;`;
-//!    make `authority_trusting` `pub(crate)`; and in the two watchers that tell the tracker
+//!    make `authority_trusting` `pub(crate)`; copy this branch's `test_env_booted_as_the_cached_node`
+//!    and `test_env_keyed` into `tka_tests` (the scripts boot under the cached self node's key); and in
+//!    the two watchers that tell the tracker
 //!    `TkaAuthorityChanged` and `ControlTimeChanged`, call `test_acks::take()` once before the task
 //!    is spawned and bump the matching counter after each successful `tell`.
 //! 3. Append this branch's `control_runner::test_support::replay` (as a `#[cfg(test)]` module of
