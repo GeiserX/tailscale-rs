@@ -113,6 +113,8 @@ impl Endpoint {
     }
 
     /// Install a new private key: wireguard-go `Device.SetPrivateKey` (`device/device.go:471-524`).
+    /// As in Go, the call takes the private key alone and derives its public half once, so the
+    /// identity, the `mac1` state and the peer it removes always follow the key that handshakes.
     ///
     /// - The same private key as the current one (compared in constant time) changes nothing.
     /// - The peer whose node key is the new public key is removed as [`Self::remove_peer`] removes
@@ -132,10 +134,11 @@ impl Endpoint {
     ///
     /// No Diffie-Hellman work happens here: this crate derives the static-static secret per
     /// handshake.
-    pub fn set_private_key(&mut self, key: NodeKeyPair) -> KeyChanged {
-        if same_private_key(&key.private, &self.state.identity.key.private) {
+    pub fn set_private_key(&mut self, private: NodePrivateKey) -> KeyChanged {
+        if same_private_key(&private, &self.state.identity.key.private) {
             return KeyChanged::default();
         }
+        let key = NodeKeyPair::from(private);
 
         // Go removes every peer whose key is the new public key; the node-key index holds at most
         // one.

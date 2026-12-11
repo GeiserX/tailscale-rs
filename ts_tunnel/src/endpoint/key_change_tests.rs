@@ -12,9 +12,9 @@ use super::{
 };
 use crate::{NodePrivateKey, Psk, messages::HandshakeInitiation};
 
-/// Install `key` on `ep`.
+/// Install `key`'s private half on `ep`.
 fn rekey(ep: &mut Endpoint, key: NodeKeyPair) -> KeyChanged {
-    ep.set_private_key(key)
+    ep.set_private_key(key.private)
 }
 
 fn cfg(key: NodePublicKey, psk: &Psk, hybrid: bool) -> PeerConfig {
@@ -495,6 +495,10 @@ fn a_responder_keypair_waiting_in_next_is_receivable_but_not_sendable() {
         let mut out = a.recv(peer_out(b.recv(resp)));
         assert_eq!(local(&out), [pad16(b"confirming")], "hybrid={hybrid}");
         assert!(
+            out.sessions_established.is_empty(),
+            "a keypair that cannot send is no established session"
+        );
+        assert!(
             peer_out(core::mem::take(&mut out)).is_empty(),
             "nothing sealed"
         );
@@ -524,6 +528,7 @@ fn a_confirmation_on_an_expired_next_keeps_the_retry() {
 
     let got = a.recv(peer_out(b.recv(resp)));
     assert_eq!(local(&got), [pad16(b"confirming")]);
+    assert!(got.sessions_established.is_empty(), "no session to report");
     assert!(peer_out(got).is_empty(), "nothing sealed or started");
     let peer = &a.peers[&ID];
     assert!(peer.retry_owed && peer.timers.is_pending(TimerKind::Retransmit));
