@@ -1972,6 +1972,17 @@ pub(crate) struct HeldMap {
     pub(crate) self_key: Option<ts_keys::NodePublicKey>,
 }
 
+#[cfg(test)]
+impl From<(Arc<StateUpdate>, Install)> for HeldMap {
+    fn from((update, install): (Arc<StateUpdate>, Install)) -> Self {
+        Self {
+            update,
+            install,
+            self_key: None,
+        }
+    }
+}
+
 impl MapHold {
     /// A hold that publishes to `env`'s bus.
     pub(crate) fn new(env: crate::Env) -> Self {
@@ -4225,7 +4236,10 @@ mod cached_replay_tests {
             SIGNED_PEER_KEY,
             NodeKeySignature::sign_direct(&SIGNED_PEER_KEY, &signer).serialize(),
         );
-        let unsigned = peer_node("unsigned-peer", UNSIGNED_PEER_KEY, Vec::new());
+        let unsigned = ts_control::Node {
+            id: 2,
+            ..peer_node("unsigned-peer", UNSIGNED_PEER_KEY, Vec::new())
+        };
 
         let replayed = vouch_cached_peers(
             Some(&authority),
@@ -4259,11 +4273,14 @@ mod cached_replay_tests {
             NodeKeySignature::sign_direct(&a_key, &signer).serialize(),
         );
         let b_key = [4u8; 32];
-        let mut b = peer_node(
-            "b",
-            b_key,
-            NodeKeySignature::sign_rotation(&b_key, &signer, &pivot).serialize(),
-        );
+        let mut b = ts_control::Node {
+            id: 2,
+            ..peer_node(
+                "b",
+                b_key,
+                NodeKeySignature::sign_rotation(&b_key, &signer, &pivot).serialize(),
+            )
+        };
         let now = chrono::DateTime::from_timestamp(
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -4402,6 +4419,117 @@ mod cached_replay_tests {
             "the rest of the netmap carries no peer identity and still replays"
         );
 
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A cached netmap with peers and no self node cannot be installed (the tracker's backend needs
+    /// the self node), so its peers are not replayed to anyone: the legacy update carries none and
+    /// the tracker installs none, as for a list the chain does not vouch for.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cached_netmap_with_peers_and_no_self_node_replays_no_peers() {
+        use kameo::actor::Spawn as _;
+        use tokio::sync::watch;
+
+        use super::replay_netmap_cache;
+        use crate::peer_tracker::{PeerTracker, tka_tests::test_env};
+
+        let dir = cache_dir_with("no-self-node", "", UNSIGNED_CACHED_PEER);
+        let file = dir.join(ts_control::NETMAP_CACHE_FILE);
+        let body = std::fs::read_to_string(&file).expect("cache file");
+        let (node, peers) = (
+            body.find("\"Node\"").unwrap(),
+            body.find("\"Peers\"").unwrap(),
+        );
+        std::fs::write(&file, format!("{}{}", &body[..node], &body[peers..])).expect("rewrite");
+        let cache = ts_control::NetmapCache::new(&dir);
+
+        let replayed = super::replay_from_disk(&cache).await.expect("replays");
+        assert!(replayed.node.is_none());
+        assert!(
+            replayed.peer_update.is_none(),
+            "the peers of a map with no self node are withheld: {:?}",
+            replayed.peer_update
+        );
+
+        let env = test_env();
+        let tracker = PeerTracker::spawn((
+            env.clone(),
+            watch::channel(None).1,
+            tokio::sync::watch::channel(None).1,
+            crate::peer_tracker::tka_tests::no_logout(),
+        ));
+        assert!(
+            tracker
+                .ask(crate::peer_tracker::AllPeers)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let (home_tx, _home_rx) = watch::channel(None);
+        replay_netmap_cache(&cache, &crate::tka_chain::ChainState::None, &env, &home_tx).await;
+        let installed = tracker.ask(crate::peer_tracker::AllPeers).await.unwrap();
+        assert!(installed.is_empty(), "{installed:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A raw cache from before the cache stored folded maps can list one node ID twice. A map holds
+    /// one row per ID and the order of the rows is gone, so such a list is not replayed (the same
+    /// as a list the chain does not vouch for): neither the signed row nor the unsigned one
+    /// stands for the peer until control's first map. The rest of the netmap still replays.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cached_peer_list_that_repeats_an_id_is_not_replayed() {
+        use base64::Engine as _;
+        let signer = SigningKey::from_bytes(&[42u8; 32]);
+        let (store, oldest, authority) = locked_tailnet(&signer);
+        let row = |key: [u8; 32], signature: Option<Vec<u8>>| {
+            let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+            let signature = signature
+                .map(|sig| {
+                    format!(
+                        r#", "KeySignature": "{}""#,
+                        base64::engine::general_purpose::STANDARD.encode(sig)
+                    )
+                })
+                .unwrap_or_default();
+            format!(
+                r#"{{"ID": 2, "StableID": "peer-2", "Name": "peer.example.ts.net.",
+                    "Key": "nodekey:{hex}", "Addresses": ["100.64.0.2/32"]{signature}}}"#
+            )
+        };
+        let signed = row(
+            SIGNED_PEER_KEY,
+            Some(NodeKeySignature::sign_direct(&SIGNED_PEER_KEY, &signer).serialize()),
+        );
+        let unsigned = row(UNSIGNED_PEER_KEY, None);
+        let tka_info = format!(
+            r#""TKAInfo": {{ "Head": "{}", "Disabled": false }},"#,
+            authority.head().to_base32()
+        );
+        let replay = |label: &str, peers: String| {
+            let dir = cache_dir_with(label, &tka_info, &peers);
+            let cache = ts_control::NetmapCache::new(&dir);
+            crate::tka_chain::store_chain_fixture(
+                &cache,
+                &crate::tka_sync::encode_chain(&store, oldest).expect("encode"),
+            );
+            (dir, cache)
+        };
+
+        let (dir, cache) = replay("repeat-once", signed.clone());
+        let once = super::replay_from_disk(&cache).await.expect("replays");
+        assert!(
+            matches!(&once.peer_update, Some(ts_control::PeerUpdate::Full(rows)) if rows.len() == 1),
+            "a list with one row per ID is replayed: {:?}",
+            once.peer_update
+        );
+        std::fs::remove_dir_all(&dir).ok();
+
+        let (dir, cache) = replay("repeat-twice", format!("{signed}, {unsigned}"));
+        let twice = super::replay_from_disk(&cache).await.expect("replays");
+        assert!(twice.peer_update.is_none(), "{:?}", twice.peer_update);
+        assert!(twice.node.is_some() && twice.derp.is_some());
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -4902,7 +5030,7 @@ mod first_sync_hold_tests {
     use tokio::sync::{Notify, mpsc, oneshot, watch};
     use ts_control::{Node, StateUpdate, TkaStatus};
 
-    use super::{MapHold, enforce_stored_chain, take_lock_status};
+    use super::{HeldMap, MapHold, enforce_stored_chain, take_lock_status};
     use crate::key_handoff::tests::Stack;
 
     /// Adopt `pair` as the latest `Persist` key, as its status does when it arrives, and return
@@ -5634,6 +5762,10 @@ mod first_sync_hold_tests {
         // The logout (`enter_epoch`): the sync is stopped and the held map dropped.
         rt.hold.finish(&mut owner, None, &rt.cell).await;
         assert!(rt.cell.borrow().is_none(), "the failed sync stored nothing");
+        assert!(
+            rt.hold.held.is_empty() && rt.hold.held_maps == 0,
+            "the logout ended the session the held map belonged to"
+        );
 
         let (open, gate) = oneshot::channel();
         let sync = starter(&tx, gate, Ok(SyncOutcome::Chain(chain.clone())));
@@ -6122,6 +6254,108 @@ mod first_sync_hold_tests {
         assert_eq!(stack.engine_keys().await, [k2.public; 4]);
     }
 
+    /// Two held maps whose merge is refused (their sequence numbers differ) stay two entries, each
+    /// with the self key of its own folded map, in arrival order; the release then sends them in
+    /// that order, so the engine ends on the later map's key.
+    #[tokio::test]
+    async fn a_refused_merge_keeps_each_maps_own_self_key() {
+        type Start<'a> = Box<dyn FnOnce(&mut TkaAuthority, SyncKind) + 'a>;
+        use crate::{
+            control_runner::status_map,
+            key_handoff::tests::{map_status, persist},
+        };
+
+        let mut rt = Harness::start().await;
+        let mut stack = Stack::start().await;
+        let mut legacy = crate::compat::LegacyProjection::default();
+        let (k1, k2) = (
+            Arc::new(ts_keys::NodeKeyPair::new()),
+            Arc::new(ts_keys::NodeKeyPair::new()),
+        );
+        let node_of = |pair: &Arc<ts_keys::NodeKeyPair>| {
+            Arc::new(tka_tests::peer_node(
+                "self",
+                pair.public.to_bytes(),
+                Vec::new(),
+            ))
+        };
+        let mut owner = TkaAuthority::open(TkaChainStore::memory()).await;
+        let (chain, _) = lock(1);
+        let on = lock_on(&chain);
+        let (tx, mut reports) = mpsc::unbounded_channel();
+        let (open, gate) = oneshot::channel();
+        let mut sync = Some(starter(&tx, gate, Ok(SyncOutcome::Chain(chain.clone()))));
+
+        for (n, pair) in [&k1, &k2].into_iter().enumerate() {
+            let status = map_status(Some(&persist(pair)), &node_of(pair));
+            let mut m = status_map(
+                &mut stack.handoff,
+                &mut legacy,
+                ts_control::Epoch::initial(),
+                status,
+            )
+            .unwrap();
+            let update = Arc::get_mut(&mut m.update).unwrap();
+            update.tka = Some(on.clone());
+            update.seq = n as i64 + 1;
+            let start: Start<'_> = match sync.take() {
+                Some(sync) => Box::new(sync),
+                None => Box::new(no_task),
+            };
+            rt.hold
+                .take_map(
+                    &mut owner,
+                    None,
+                    &rt.cell,
+                    Some(&on),
+                    (m.update, m.install),
+                    m.self_key,
+                    Some(&mut stack.handoff),
+                    start,
+                )
+                .await;
+        }
+
+        let held: Vec<_> = rt
+            .hold
+            .held
+            .iter()
+            .map(|map| {
+                let own = map.install.map.self_node.as_ref().map(|node| node.node_key);
+                (map.self_key, own)
+            })
+            .collect();
+        assert_eq!(
+            held,
+            [
+                (Some(k1.public), Some(k1.public)),
+                (Some(k2.public), Some(k2.public)),
+            ],
+            "two entries, each with its own map's self key, in arrival order"
+        );
+
+        open.send(()).unwrap();
+        let (result, generation) = reports.recv().await.unwrap();
+        rt.hold
+            .take_task_result(
+                &mut owner,
+                None,
+                &rt.cell,
+                result,
+                generation,
+                Some(&mut stack.handoff),
+                no_task,
+            )
+            .await;
+        assert_eq!(rt.seen().await.0, 2, "both updates were sent");
+        assert_eq!(
+            stack.steps(),
+            ["magicsock", "derp", "tunnel"],
+            "one handoff: the first map's key is not the latest Persist key"
+        );
+        assert_eq!(stack.engine_keys().await, [k2.public; 4]);
+    }
+
     /// Held projected statuses whose merged self node is not the `Persist` key hand off nothing.
     /// The merged update is published with the later self node, and the next status that confirms
     /// that key hands it off.
@@ -6343,6 +6577,102 @@ mod first_sync_hold_tests {
         );
         assert_eq!(stack.engine_keys().await, [stack.startup; 4]);
     }
+
+    /// The pair of a map of `epoch` that opens a session (`open`) or continues it.
+    fn pair_in(
+        epoch: ts_control::Epoch,
+        open: ts_control::SessionOpen,
+        peers: Vec<Node>,
+    ) -> (Arc<StateUpdate>, Install) {
+        let map = ts_control::FoldedMap {
+            self_node: Some(Arc::new(tka_tests::peer_node(
+                "self",
+                [0xee; 32],
+                Vec::new(),
+            ))),
+            peers: Arc::new(peers.into_iter().map(|p| (p.id, Arc::new(p))).collect()),
+            ..Default::default()
+        };
+        let (update, install) =
+            super::map_messages(&mut Default::default(), open, Arc::new(map), None, epoch);
+        (Arc::new(update), install)
+    }
+
+    /// A logout withdraws the old session's peers before it waits for the authority task to end:
+    /// with the stop still pending (a chain write in flight) the tracker has already deleted every
+    /// peer, and the logout finishes once the stop does.
+    #[tokio::test]
+    async fn a_logout_withdraws_the_peers_before_the_authority_task_has_ended() {
+        use ts_control::SessionOpen;
+
+        let rt = Harness::start().await;
+        let first = ts_control::Epoch::initial();
+        let (update, install) = pair_in(
+            first,
+            SessionOpen::Fresh,
+            vec![peer("a", 2, 2, None), peer("b", 3, 3, None)],
+        );
+        assert!(super::publish_map(&rt.env, update, install).await);
+        assert_eq!(rt.installed(2).await, ["a", "b"]);
+
+        let (open, gate) = oneshot::channel::<()>();
+        let (entered_tx, entered) = oneshot::channel::<()>();
+        let logout = tokio::spawn({
+            let env = rt.env.clone();
+            async move {
+                super::end_epoch(&env, first.next(), async move {
+                    // `end_epoch` publishes `Reset` before it first polls this future, so once
+                    // the signal arrives the reset is on the bus.
+                    entered_tx.send(()).ok();
+                    gate.await.ok();
+                })
+                .await;
+            }
+        });
+        entered.await.expect("the logout reached the stop");
+        assert_eq!(
+            rt.installed_now().await,
+            Vec::<String>::new(),
+            "the peers are gone while the stop is still pending"
+        );
+        assert!(!logout.is_finished(), "the logout waits for the stop");
+        open.send(()).unwrap();
+        logout.await.expect("the logout ends");
+    }
+
+    /// Held maps of one epoch merge, both halves together: the update and the `Install` the
+    /// tracker takes (which opens the session when the earlier one did). Maps of two epochs are
+    /// held apart, whatever they would merge to: the merged `Install` would carry one epoch for
+    /// both sessions' peers.
+    #[tokio::test]
+    async fn held_maps_merge_within_an_epoch_and_never_across_epochs() {
+        use ts_control::SessionOpen;
+
+        let mut hold = MapHold::new(tka_tests::test_env());
+        let first = ts_control::Epoch::initial();
+        let peers = |id: i64| vec![peer("p", id, id as u8, None)];
+
+        hold.hold(HeldMap::from(pair_in(first, SessionOpen::Fresh, peers(2))));
+        hold.hold(HeldMap::from(pair_in(
+            first,
+            SessionOpen::Continuing,
+            peers(3),
+        )));
+        assert_eq!(hold.held.len(), 1, "two maps of one epoch are one entry");
+        assert_eq!(hold.held[0].install.open, SessionOpen::Fresh);
+        assert_eq!(hold.held[0].install.epoch, first);
+        assert_eq!(hold.held_maps, 2);
+
+        hold.hold(HeldMap::from(pair_in(
+            first.next(),
+            SessionOpen::Fresh,
+            peers(4),
+        )));
+        assert_eq!(hold.held.len(), 2, "a map of another epoch is held beside");
+        assert_eq!(hold.held[1].install.epoch, first.next());
+        assert_eq!(hold.held[0].install.epoch, first);
+        assert_eq!(hold.held_maps, 3);
+    }
 }
 
 #[cfg(test)]
@@ -6490,5 +6820,78 @@ mod status_handoff_tests {
             ],
             "a new read of the start-up keys: use `self.handoff.keys()`"
         );
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    //! The runner's own cold-start replay, for the differential test of the peer tracker
+    //! (`peer_tracker/differential_tests.rs`): it needs the private function.
+
+    use kameo::actor::ActorRef;
+
+    use crate::peer_tracker::PeerTracker;
+
+    /// The runner's own hand-over of an accepted map: the update, then the `Install`, on the bus.
+    pub(crate) async fn publish_map(
+        env: &crate::Env,
+        update: std::sync::Arc<ts_control::StateUpdate>,
+        install: crate::peer_tracker::Install,
+    ) -> bool {
+        super::publish_map(env, update, install).await
+    }
+
+    /// The runner's hold of maps behind a first sync, for the boundary tests: the maps it keeps and
+    /// what it publishes when it lets them go.
+    pub(crate) struct Hold(super::MapHold);
+
+    impl Hold {
+        pub(crate) fn new(env: crate::Env) -> Self {
+            Self(super::MapHold::new(env))
+        }
+
+        /// Hold one map, merged into the last held when the pair can be.
+        pub(crate) fn hold(
+            &mut self,
+            update: std::sync::Arc<ts_control::StateUpdate>,
+            install: crate::peer_tracker::Install,
+        ) {
+            self.0.hold(super::HeldMap::from((update, install)));
+        }
+
+        /// The held entries, oldest first.
+        pub(crate) fn held(
+            &self,
+        ) -> Vec<(&ts_control::StateUpdate, &crate::peer_tracker::Install)> {
+            (self.0.held.iter())
+                .map(|map| (map.update.as_ref(), &map.install))
+                .collect()
+        }
+
+        /// How many maps the held entries stand for.
+        pub(crate) fn held_maps(&self) -> usize {
+            self.0.held_maps
+        }
+
+        /// Publish the held maps in order.
+        pub(crate) async fn release(&mut self) {
+            self.0.release(None).await;
+        }
+    }
+
+    /// Run the runner's replay over the netmap cache in `dir`, with no chain stored.
+    pub(crate) async fn replay(
+        dir: &std::path::Path,
+        env: &crate::Env,
+        _tracker: &ActorRef<PeerTracker>,
+    ) -> Option<ts_derp::RegionId> {
+        let (home_tx, _home_rx) = tokio::sync::watch::channel(None);
+        super::replay_netmap_cache(
+            &ts_control::NetmapCache::new(dir),
+            &crate::tka_chain::ChainState::None,
+            env,
+            &home_tx,
+        )
+        .await
     }
 }

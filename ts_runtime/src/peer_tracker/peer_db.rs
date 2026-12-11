@@ -1294,7 +1294,7 @@ mod test {
         });
         db.set_inactive_disco_key(id_a, Some(shared));
         db.set_inactive_disco_key(id_b, Some(shared));
-        let owner = |db: &PeerDb| db.peer_by_known_disco_key(&shared).map(|(id, _, _)| id);
+        let owner = |db: &PeerDb| db.peer_by_known_disco_key(&shared).map(|(id, ..)| id);
         assert_eq!(owner(&db), Some(id_b));
 
         let changes = db.changes();

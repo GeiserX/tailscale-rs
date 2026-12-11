@@ -850,6 +850,47 @@ async fn forward_disco_key_adverts(
     }
 }
 
+/// Test access to the TSMP advertisement forwarder ([`forward_disco_key_adverts`]), and what the
+/// runner's handoff tests read off a live [`DataplaneActor`].
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    /// Run the real forwarder until its channel closes.
+    pub(crate) async fn forward_adverts(
+        adverts: mpsc::UnboundedReceiver<ts_dataplane::async_tokio::LearnedDiscoKey>,
+        env: Env,
+    ) {
+        forward_disco_key_adverts(adverts, env).await;
+    }
+
+    /// Keeps the actor busy until the sender is dropped or used, so asks queue behind it.
+    pub(crate) struct Park(pub(crate) tokio::sync::oneshot::Receiver<()>);
+
+    impl Message<Park> for DataplaneActor {
+        type Reply = ();
+
+        async fn handle(&mut self, park: Park, _ctx: &mut Context<Self, Self::Reply>) {
+            park.0.await.ok();
+        }
+    }
+
+    /// The public half of the key the tunnel runs under.
+    pub(crate) struct TunnelKey;
+
+    impl Message<TunnelKey> for DataplaneActor {
+        type Reply = Option<ts_keys::NodePublicKey>;
+
+        async fn handle(
+            &mut self,
+            _: TunnelKey,
+            _ctx: &mut Context<Self, Self::Reply>,
+        ) -> Self::Reply {
+            Some(self.dataplane.inner().await.wireguard.public_key())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use ts_control::{Node, StableNodeId, TailnetAddress};
@@ -1414,37 +1455,5 @@ mod tests {
         );
         assert_eq!(dp.ur_out.table, HashMap::from([(kept, direct)]));
         assert_eq!(dp.derp_routes, HashMap::from([(kept, derp)]));
-    }
-}
-
-/// What the runner's handoff tests read off a live [`DataplaneActor`].
-#[cfg(test)]
-pub(crate) mod test_support {
-    use super::*;
-
-    /// Keeps the actor busy until the sender is dropped or used, so asks queue behind it.
-    pub(crate) struct Park(pub(crate) tokio::sync::oneshot::Receiver<()>);
-
-    impl Message<Park> for DataplaneActor {
-        type Reply = ();
-
-        async fn handle(&mut self, park: Park, _ctx: &mut Context<Self, Self::Reply>) {
-            park.0.await.ok();
-        }
-    }
-
-    /// The public half of the key the tunnel runs under.
-    pub(crate) struct TunnelKey;
-
-    impl Message<TunnelKey> for DataplaneActor {
-        type Reply = Option<ts_keys::NodePublicKey>;
-
-        async fn handle(
-            &mut self,
-            _: TunnelKey,
-            _ctx: &mut Context<Self, Self::Reply>,
-        ) -> Self::Reply {
-            Some(self.dataplane.inner().await.wireguard.public_key())
-        }
     }
 }

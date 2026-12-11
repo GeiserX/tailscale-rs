@@ -22,6 +22,8 @@ use crate::{
 };
 
 #[cfg(test)]
+mod differential_tests;
+#[cfg(test)]
 mod incremental_tests;
 mod node_backend;
 mod peer_db;
@@ -51,11 +53,123 @@ fn disco_key_from_control(key: Option<DiscoPublicKey>) -> Option<DiscoPublicKey>
 /// (unrepresentable) falls back to the epoch itself, which the expiry pass then refuses as being
 /// before its hardcoded epoch — fail-safe: flag nothing rather than expire everything.
 fn local_now() -> chrono::DateTime<chrono::Utc> {
+    #[cfg(test)]
+    if let Some(now) = test_clock::now() {
+        return now;
+    }
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
         .and_then(|d| chrono::DateTime::from_timestamp(d.as_secs() as i64, d.subsec_nanos()))
         .unwrap_or_default()
+}
+
+/// A wall clock that moves only with tokio's (paused) clock, for the tests whose expectations sit a
+/// few seconds from a key's expiry: a scheduler pause then cannot move the wall time past them.
+#[cfg(test)]
+pub(crate) mod test_clock {
+    use std::cell::RefCell;
+
+    use chrono::{DateTime, Utc};
+
+    thread_local! {
+        static CLOCK: RefCell<Option<(DateTime<Utc>, tokio::time::Instant)>> =
+            const { RefCell::new(None) };
+    }
+
+    /// The installed clock's reading: its base plus the tokio time elapsed since it was installed.
+    pub(crate) fn now() -> Option<DateTime<Utc>> {
+        CLOCK.with_borrow(|clock| {
+            let (base, start) = (*clock)?;
+            let elapsed = tokio::time::Instant::now().saturating_duration_since(start);
+            Some(base + chrono::TimeDelta::from_std(elapsed).ok()?)
+        })
+    }
+
+    /// Keeps the clock installed on this thread until dropped.
+    pub(crate) struct Guard;
+
+    /// Read `base` now, and `base` plus tokio's elapsed time after that, on this thread.
+    pub(crate) fn install(base: DateTime<Utc>) -> Guard {
+        CLOCK.set(Some((base, tokio::time::Instant::now())));
+        Guard
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            CLOCK.set(None);
+        }
+    }
+}
+
+#[cfg(test)]
+/// An observation seam for the tests: a count, per watched cell, of the notifications its watcher has
+/// put in the tracker's mailbox. A test installs the counters before it spawns the tracker, writes
+/// a cell, and waits for the count to move, which orders its next barrier behind the notification.
+pub(crate) mod test_acks {
+    use std::{
+        cell::RefCell,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+
+    use tokio::sync::Notify;
+
+    /// How many notifications one watcher has sent.
+    #[derive(Default)]
+    pub(crate) struct Sent {
+        count: AtomicUsize,
+        moved: Notify,
+    }
+
+    impl Sent {
+        pub(crate) fn count(&self) -> usize {
+            self.count.load(Ordering::SeqCst)
+        }
+
+        pub(super) fn bump(&self) {
+            self.count.fetch_add(1, Ordering::SeqCst);
+            self.moved.notify_waiters();
+        }
+
+        /// Wait until more than `seen` notifications have been sent.
+        pub(crate) async fn after(&self, seen: usize) {
+            loop {
+                let moved = self.moved.notified();
+                tokio::pin!(moved);
+                moved.as_mut().enable();
+                if self.count() > seen {
+                    return;
+                }
+                moved.await;
+            }
+        }
+    }
+
+    /// The counters of the authority watcher and of the control-time watcher.
+    #[derive(Default)]
+    pub(crate) struct Acks {
+        pub(crate) authority: Sent,
+        pub(crate) time: Sent,
+    }
+
+    thread_local! {
+        static NEXT: RefCell<Option<Arc<Acks>>> = const { RefCell::new(None) };
+    }
+
+    /// The counters the next tracker spawned on this thread reports to.
+    pub(crate) fn install() -> Arc<Acks> {
+        let acks = Arc::new(Acks::default());
+        NEXT.set(Some(acks.clone()));
+        acks
+    }
+
+    /// The installed counters, or fresh ones nothing reads.
+    pub(super) fn take() -> Arc<Acks> {
+        NEXT.take().unwrap_or_default()
+    }
 }
 
 /// The two disco keys a peer can present, and which of them is currently active — Go
@@ -775,6 +889,10 @@ impl kameo::Actor for PeerTracker {
         // a strong one parked in this task would keep the actor's mailbox alive past shutdown.
         let mut authority_changes = tka_authority.clone();
         let notify = slf.downgrade();
+        #[cfg(test)]
+        let acks = test_acks::take();
+        #[cfg(test)]
+        let authority_acks = acks.clone();
         tokio::spawn(async move {
             while authority_changes.changed().await.is_ok() {
                 let Some(tracker) = notify.upgrade() else {
@@ -783,6 +901,8 @@ impl kameo::Actor for PeerTracker {
                 if tracker.tell(TkaAuthorityChanged).await.is_err() {
                     break; // the peer tracker stopped
                 }
+                #[cfg(test)]
+                authority_acks.authority.bump();
             }
         });
 
@@ -800,6 +920,8 @@ impl kameo::Actor for PeerTracker {
                 if tracker.tell(ControlTimeChanged).await.is_err() {
                     break;
                 }
+                #[cfg(test)]
+                acks.time.bump();
             }
         });
 
@@ -2675,8 +2797,14 @@ pub(crate) mod tka_tests {
         // Only the authorized peer carries NODE_KEY_BYTES (the key the authority signed); the
         // rejected peers use distinct node keys so the survivor is unambiguous.
         let good = peer_node("good", NODE_KEY_BYTES, sig);
-        let unsigned = peer_node("unsigned", [8u8; 32], vec![]);
-        let bad = peer_node("bad", [9u8; 32], bad_sig);
+        let unsigned = Node {
+            id: 2,
+            ..peer_node("unsigned", [8u8; 32], vec![])
+        };
+        let bad = Node {
+            id: 3,
+            ..peer_node("bad", [9u8; 32], bad_sig)
+        };
 
         let update =
             ts_control::PeerUpdate::Full(vec![good.clone(), unsigned.clone(), bad.clone()]);
@@ -3986,7 +4114,10 @@ pub(crate) mod tka_tests {
         // and uses a different node key. Order them unsigned-last so a last-writer-wins stable_id set
         // would (wrongly) leave the unsigned node's key in the db.
         let signed = peer_node("dup", NODE_KEY_BYTES, sig);
-        let unsigned = peer_node("dup", [8u8; 32], vec![]);
+        let unsigned = Node {
+            id: 2,
+            ..peer_node("dup", [8u8; 32], vec![])
+        };
         tracker.apply_peer_update(
             &ts_control::PeerUpdate::Full(vec![signed.clone(), unsigned.clone()]),
             local_now(),
@@ -4011,27 +4142,19 @@ pub(crate) mod tka_tests {
     async fn tka_full_duplicate_stable_id_both_kept_is_consistent() {
         let (mut tracker, _tka_tx) = PeerTracker::for_test(test_env(), None);
         let first = peer_node("dup", [1u8; 32], vec![]);
-        let last = peer_node("dup", [2u8; 32], vec![]);
+        let last = Node {
+            id: 2,
+            ..peer_node("dup", [2u8; 32], vec![])
+        };
         tracker.apply_peer_update(
             &ts_control::PeerUpdate::Full(vec![first.clone(), last.clone()]),
             local_now(),
         );
 
-        // Exactly one db entry for the shared stable_id, holding the LAST node (upsert is
-        // last-writer-wins on stable_id); the first node's key was transparently superseded.
-        assert_eq!(
-            tracker.peer_db().peers().len(),
-            1,
-            "one entry for the shared stable_id"
-        );
-        assert!(
-            tracker.peer_db().get(&last.node_key).is_some(),
-            "the db holds the last-upserted node for the shared id"
-        );
-        assert!(
-            tracker.peer_db().get(&first.node_key).is_none(),
-            "the first node's key was superseded by the last at the shared id"
-        );
+        // Two control IDs sharing a stable ID are two rows; each is kept on its own verdict.
+        assert_eq!(tracker.peer_db().peers().len(), 2, "one row per control ID");
+        assert!(tracker.peer_db().get(&last.node_key).is_some());
+        assert!(tracker.peer_db().get(&first.node_key).is_some());
     }
 
     /// A peer admitted in one `Full`, then in a later `Full` presenting a key that a co-resident
@@ -4185,12 +4308,11 @@ pub(crate) mod tka_tests {
         )
     }
 
-    /// Review 88 R2-H2, expiry: A and its rotation successor B are offered; B obsoletes A. B's key
-    /// then expires and a map arrives that changes only DNS, so the fold keeps the same peer `Arc`.
-    /// The shim still hands the tracker the whole set, and the expiry-first admission over it
-    /// brings A back and keeps B out. The expiry timer alone does the same, as Go's timer installs
-    /// its last status again. Before the fix the unchanged set sent no peer update and A stayed
-    /// out.
+    /// A and its rotation successor B are offered; B obsoletes A. B's key then expires and a map
+    /// arrives that changes only DNS, so the fold keeps the same peer `Arc`. Every map is installed
+    /// whole, and the expiry-first admission over it brings A back and keeps B out. The expiry
+    /// timer alone does not: it judges the installed rows only, so A comes back with the next map
+    /// or an authority change, as in Go.
     #[tokio::test]
     async fn a_peer_free_rebuild_readmits_the_predecessor_after_expiry() {
         use ed25519_dalek::SigningKey;
@@ -4534,11 +4656,11 @@ pub(crate) mod tka_tests {
         (a, b)
     }
 
-    /// After the timer judges only the installed peers: B rotates A away, and the cache holds B alone. Control's clock
-    /// moves two hours on and B expires: the expiry pass judges the installed peers only, so B
-    /// leaves (its broken key fails the lock) and A stays out, as in Go's `handleNetmapExpiry`. The
-    /// cache follows the installed set at once, without another map: it holds nothing. The next map
-    /// admits A and the cache holds A.
+    /// B rotates A away, and the cache holds B alone. Control's clock moves two hours on and B
+    /// expires. The expiry pass judges the installed peers only, as Go's `handleNetmapExpiry` does
+    /// (`local.go:2255-2270`): B leaves, its broken key failing the lock, and A, which the lock
+    /// kept out, stays out. The cache follows the installed set at once, without another map: it
+    /// holds nothing. The next map judges control's rows again and admits A, and the cache holds A.
     #[tokio::test]
     async fn an_expiry_readmission_rewrites_the_cached_peers() {
         use base64::Engine as _;
@@ -5725,7 +5847,10 @@ pub(crate) mod tka_tests {
         // Stale peer: still presents the pivot pubkey (the rotated-away key) with its own valid
         // Direct signature — valid in isolation, but obsoleted by the fresh peer's rotation chain.
         let stale_sig = NodeKeySignature::sign_direct(&pivot_pub, &trusted).serialize();
-        let stale_peer = peer_node("stale", pivot_pub, stale_sig);
+        let stale_peer = Node {
+            id: 2,
+            ..peer_node("stale", pivot_pub, stale_sig)
+        };
 
         let (mut tracker, _tka_tx) = PeerTracker::for_test(test_env(), Some(authority));
         tracker.apply_peer_update(
@@ -5788,7 +5913,7 @@ pub(crate) mod tka_tests {
 
         let n5 = [0x05; 32];
         let n5_nl = SigningKey::from_bytes(&[0x25; 32]);
-        let n5_initial = sign_with_rotation_pubkey(&n5, &nl, &n5_nl);
+        let n5_initial = sign_with_rotation_pubkey(&[0x05; 32], &nl, &n5_nl);
 
         let mut next_key = 0x50u8;
         let mut resign = |sig: &[u8]| {
@@ -7607,17 +7732,20 @@ mod peer_identity_tests {
         );
     }
 
-    /// A Full that lists one control ID twice with two node keys installs the first row, then
-    /// retires it for the second. The retired `PeerId` is published only as a deletion.
+    /// A whole map that gives a control ID a new node key retires the old row for a new one. The
+    /// retired `PeerId` is published only as a deletion.
     #[tokio::test]
     async fn a_control_id_listed_twice_publishes_the_retired_row_only_as_a_deletion() {
         let mut net = Harness::new();
-        let (upserts, deletions) = net.full(vec![row(1, "a", 7, 1, 1), row(1, "a", 8, 1, 1)]);
+        net.full(vec![row(1, "a", 7, 1, 1)]);
+        let before = net.id(1);
+        let (upserts, deletions) = net.full(vec![row(1, "a", 8, 1, 1)]);
         assert!(
             upserts.is_disjoint(&deletions),
             "full: upserts {upserts:?}, deletions {deletions:?}"
         );
         assert_eq!(upserts, [net.id(1)].into());
+        assert_eq!(deletions, [before].into());
     }
 
     /// Expiry on the timer breaks the key in place, so the peer keeps its `PeerId` but is a new

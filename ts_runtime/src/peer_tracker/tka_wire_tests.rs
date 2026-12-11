@@ -681,8 +681,9 @@ async fn a_later_expired_row_cannot_change_a_verified_key() {
 }
 
 /// [`a_later_expired_row_cannot_change_a_verified_key`] through the `StateUpdate` handler, with
-/// control's clock moving in the response that carries the set and again in one that carries
-/// none, asserting the key the tracker publishes.
+/// control's clock in the cell the control runner writes (a sample of the installed map's epoch),
+/// first read by the install of the set and then moved again; the tracker has handled the move
+/// when `ControlTimeChanged` is answered. Asserts the key the tracker publishes.
 #[tokio::test]
 async fn a_later_expired_row_cannot_change_the_published_key() {
     use std::sync::Arc;
@@ -693,12 +694,16 @@ async fn a_later_expired_row_cannot_change_the_published_key() {
     let key = [0x33; 32];
     let env = test_env();
     let (_tka_tx, tka_rx) = tokio::sync::watch::channel(Some(Arc::new(go.authority())));
-    let tracker = PeerTracker::spawn((
-        env.clone(),
-        tka_rx,
-        tokio::sync::watch::channel(None).1,
-        super::tka_tests::no_logout(),
-    ));
+    let now = local_now();
+    let sample = |hours| {
+        Some(ts_control::ControlTimeSample {
+            epoch: ts_control::Epoch::initial(),
+            control: now + chrono::TimeDelta::hours(hours),
+            local_at_receive: now,
+        })
+    };
+    let (time_tx, time_rx) = tokio::sync::watch::channel(sample(2));
+    let tracker = PeerTracker::spawn((env.clone(), tka_rx, time_rx, super::tka_tests::no_logout()));
     let tap = KeyTap::subscribed(&env).await;
     // Started, and so subscribed to the bus, before anything is published.
     assert!(
@@ -714,25 +719,21 @@ async fn a_later_expired_row_cannot_change_the_published_key() {
     let mut later = trusted_row(&go, "s", 2, key);
     later.node_key_expiry = Some(long_ago());
     tracker
-        .tell(Arc::new(ts_control::StateUpdate {
-            control_time: Some(local_now() + chrono::TimeDelta::hours(2)),
-            ..super::tka_tests::netmap_with_peers(vec![kept, later])
-        }))
+        .tell(Arc::new(super::tka_tests::netmap_with_peers(vec![
+            kept, later,
+        ])))
         .await
         .expect("publish the set");
     let peers = super::tka_tests::await_peer_count(&tracker, 1).await;
     assert_eq!(peers[0].node_key.to_bytes(), marked(key));
 
-    // A response with no peer set, control's clock moved again: the expiry pass runs over the
-    // installed rows. Asked, so it has been handled when the reply arrives.
+    // Control's clock moves again, in the cell alone: the expiry pass runs over the installed
+    // rows. Asked, so it has been handled when the reply arrives.
+    time_tx.send_replace(sample(4));
     tracker
-        .ask(Arc::new(ts_control::StateUpdate {
-            control_time: Some(local_now() + chrono::TimeDelta::hours(4)),
-            peer_update: None,
-            ..super::tka_tests::netmap_with_peers(Vec::new())
-        }))
+        .ask(super::ControlTimeChanged)
         .await
-        .expect("the clock-only response is handled");
+        .expect("the clock change is handled");
     let peers = tracker
         .ask(super::AllPeers)
         .await

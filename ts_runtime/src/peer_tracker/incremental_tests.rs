@@ -14,11 +14,12 @@ use kameo::{
     message::{Context, Message},
 };
 use tokio::sync::watch;
-use ts_control::{ExpiryManager, FoldedMap, Node, SessionOpen};
+use ts_control::{ControlTimeSample, ExpiryManager, FoldedMap, Node, SessionOpen};
 use ts_tka::{Authority, NodeKeySignature};
 
 use super::{
-    AllPeers, ControlRow, PeerByControlId, PeerTracker, TkaAuthorityChanged, local_now,
+    AllPeers, ControlRow, ControlTimeChanged, Install, LegacyBits, PeerByControlId, PeerTracker,
+    TkaAuthorityChanged, local_now,
     node_backend::{AdmitCtx, NodeBackend, plain_hook},
     tka_tests::{authority_trusting, no_logout, test_env},
 };
@@ -84,17 +85,62 @@ struct Rig {
     tracker: ActorRef<PeerTracker>,
     shim: LegacyProjection,
     tka: watch::Sender<Option<Arc<Authority>>>,
+    /// Control's clock, as the runner's cell holds it.
+    time: watch::Sender<Option<ControlTimeSample>>,
 }
 
 impl Rig {
     fn spawn(authority: Option<Authority>) -> Self {
         let (tka, tka_rx) = watch::channel(authority.map(Arc::new));
-        let tracker = PeerTracker::spawn((test_env(), tka_rx, watch::channel(None).1, no_logout()));
+        let (time, time_rx) = watch::channel(None);
+        let tracker = PeerTracker::spawn((test_env(), tka_rx, time_rx, no_logout()));
         Self {
             tracker,
             shim: LegacyProjection::default(),
             tka,
+            time,
         }
+    }
+
+    /// Install `map` with the projection bits of a map that patched peers and nothing else, and
+    /// `change` applied to them: what the runner's projection says is decided by the frame, so a
+    /// test that needs one it does not produce says it here.
+    async fn install_as(
+        &mut self,
+        open: SessionOpen,
+        map: &FoldedMap,
+        change: impl FnOnce(&mut LegacyBits),
+    ) {
+        let mut legacy = LegacyBits {
+            peers: true,
+            node: false,
+            whole_netmap: false,
+            rebuild_without_removal: true,
+            control_time: None,
+        };
+        change(&mut legacy);
+        self.tracker
+            .ask(Install {
+                epoch: ts_control::Epoch::initial(),
+                open,
+                map: Arc::new(map.clone()),
+                cache_ack: None,
+                legacy,
+            })
+            .await
+            .expect("tracker");
+    }
+
+    /// Control's clock reads `ahead` seconds more than ours now, as the runner's cell says, and the
+    /// tracker is told.
+    async fn control_clock(&self, ahead: i64) {
+        let now = local_now();
+        self.time.send_replace(Some(ControlTimeSample {
+            epoch: ts_control::Epoch::initial(),
+            control: now + chrono::TimeDelta::seconds(ahead),
+            local_at_receive: now,
+        }));
+        self.tracker.ask(ControlTimeChanged).await.expect("tracker");
     }
 
     async fn install(&mut self, open: SessionOpen, map: &FoldedMap) {
@@ -509,6 +555,51 @@ impl Backend {
         installed.expect("a self node");
     }
 
+    fn refilter(
+        &mut self,
+        authority: Option<&Arc<Authority>>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> super::Admission {
+        let ctx = AdmitCtx {
+            authority,
+            clock: &self.clock,
+            local_now: now,
+        };
+        self.nb.refilter_expiry_with(&ctx, &mut plain_hook)
+    }
+
+    fn readmit(
+        &mut self,
+        authority: Option<&Arc<Authority>>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> super::Admission {
+        let ctx = AdmitCtx {
+            authority,
+            clock: &self.clock,
+            local_now: now,
+        };
+        self.nb.readmit_with(&ctx, &mut plain_hook)
+    }
+
+    /// Control's clock reads `ahead` seconds more than `now`, as of `now`.
+    fn control_clock(&mut self, now: chrono::DateTime<chrono::Utc>, ahead: i64) {
+        self.clock
+            .on_control_time(now + chrono::TimeDelta::seconds(ahead), now);
+    }
+
+    /// The installed rows and the map held, as a test compares a backend with itself.
+    fn state(&self) -> (Vec<(ts_transport::PeerId, Node)>, Option<*const FoldedMap>) {
+        let mut rows = self
+            .nb
+            .peers()
+            .peers()
+            .iter()
+            .map(|(id, node)| (*id, node.clone()))
+            .collect::<Vec<_>>();
+        rows.sort_by_key(|(id, _)| *id);
+        (rows, self.nb.map().map(Arc::as_ptr))
+    }
+
     fn delta(
         &mut self,
         map: &FoldedMap,
@@ -721,4 +812,558 @@ fn the_delta_entry_declines_after_an_admission_below_the_expiry_clock_floor() {
         backend.delta(&moved, None, floor).is_some(),
         "in place after an admission that judged expiry"
     );
+}
+
+// ---- one test per gate of the delta entry, and per rule that ends its record ---------------------
+
+fn at(secs: i64) -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::from_timestamp(secs, 0).expect("a time")
+}
+
+/// A `KeyExpiry` member for a peer row.
+fn expiring_at(when: chrono::DateTime<chrono::Utc>) -> String {
+    use chrono::{Datelike as _, Timelike as _};
+    format!(
+        r#", "KeyExpiry": "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z""#,
+        when.year(),
+        when.month(),
+        when.day(),
+        when.hour(),
+        when.minute(),
+        when.second()
+    )
+}
+
+/// 2027-01-15, well past the expiry clock floor.
+const T0: i64 = 1_800_000_000;
+
+/// A backend that admitted a session's two peers at `T0`, and a map that only moves 2's endpoint.
+fn settled() -> (Backend, FoldedMap) {
+    let (backend, _map, moved) =
+        admitted_twice(&[peer(2, 2, None, ""), peer(3, 3, None, "")], None, at(T0));
+    (backend, moved)
+}
+
+/// No whole admission, no delta: a backend that holds nothing declines and changes nothing.
+#[test]
+fn the_delta_entry_declines_with_no_record_of_a_whole_admission() {
+    let first = opening(&[peer(2, 2, None, "")], "");
+    let moved = next(&first, &endpoint_patch(2, "198.51.100.2:1"));
+    let mut backend = Backend::new();
+    assert!(backend.delta(&moved, None, at(T0)).is_none());
+    assert_eq!(backend.state(), (vec![], None));
+}
+
+/// A reset drops the map and the record: the next map is admitted whole.
+#[test]
+fn a_reset_ends_the_record() {
+    let (mut backend, moved) = settled();
+    assert!(backend.nb.reset().deletions.len() == 2);
+    assert!(backend.delta(&moved, None, at(T0)).is_none());
+}
+
+/// The authority changed, so the map is judged again whatever the record says, and a delta after
+/// that judges whole first.
+#[test]
+fn a_readmission_ends_the_record() {
+    let (mut backend, moved) = settled();
+    backend.readmit(None, at(T0));
+    assert!(backend.delta(&moved, None, at(T0)).is_none());
+    // Judged whole again, the map goes in place once more.
+    backend.whole(&moved, None, at(T0));
+    let again = next(&moved, &endpoint_patch(2, "198.51.100.2:2"));
+    assert!(backend.delta(&again, None, at(T0)).is_some());
+}
+
+/// A pass over the installed rows that changed one (the clock moved and a key expired) ends the
+/// record; one that changed none keeps it, and so does a delta.
+#[test]
+fn only_a_refilter_that_changed_rows_ends_the_record() {
+    let peers = [
+        peer(2, 2, None, ""),
+        peer(3, 3, None, &expiring_at(at(T0 + 3600))),
+    ];
+    let (mut backend, _map, moved) = admitted_twice(&peers, None, at(T0));
+
+    let quiet = backend.refilter(None, at(T0));
+    assert!((quiet.upserts.len(), quiet.deletions.len()) == (0, 0));
+    let admission = backend
+        .delta(&moved, None, at(T0))
+        .expect("the record holds");
+    assert_eq!(admission.upserts.len(), 1);
+    let again = next(&moved, &endpoint_patch(2, "198.51.100.2:2"));
+    assert!(
+        backend.delta(&again, None, at(T0)).is_some(),
+        "a delta keeps the record"
+    );
+
+    // Control's clock reads two hours on: 3's key expired, so the pass flags it.
+    backend.control_clock(at(T0), 7200);
+    let flagged = backend.refilter(None, at(T0));
+    assert_eq!(flagged.upserts.len(), 1, "3 was flagged");
+    let third = next(&again, &endpoint_patch(2, "198.51.100.2:3"));
+    assert!(
+        backend.delta(&third, None, at(T0)).is_none(),
+        "the pass changed a row, so the record ended"
+    );
+}
+
+/// The clock offset is the same throughout: a pass at a later time flags a row (a changed row ends
+/// the record by itself, not through the clock or the deadline), and a delta back at the first
+/// time, which the other gates would admit, is declined.
+#[test]
+fn a_pass_that_changed_a_row_ends_the_record_on_an_unchanged_clock() {
+    let peers = [
+        peer(2, 2, None, ""),
+        peer(3, 3, None, &expiring_at(at(T0 + 3600))),
+    ];
+    let (mut backend, _map, moved) = admitted_twice(&peers, None, at(T0));
+    let flagged = backend.refilter(None, at(T0 + 7200));
+    assert_eq!(flagged.upserts.len(), 1, "3 was flagged");
+    assert!(
+        backend.delta(&moved, None, at(T0)).is_none(),
+        "the pass changed a row, so the record ended"
+    );
+}
+
+/// A pass under another authority than the record's ends it, even when it changed no row; going
+/// back to the first authority does not bring it back (A, B, A).
+#[test]
+fn a_refilter_under_another_authority_ends_the_record() {
+    let trusted = SigningKey::from_bytes(&[42; 32]);
+    let a = Arc::new(authority_trusting(&trusted));
+    let b = Arc::new(authority_trusting(&trusted));
+    let signed = [
+        peer(2, 2, Some(&trusted), ""),
+        peer(3, 3, Some(&trusted), ""),
+    ];
+    let (mut backend, _map, moved) = admitted_twice(&signed, Some(&a), at(T0));
+    let quiet = backend.refilter(Some(&b), at(T0));
+    assert_eq!((quiet.upserts.len(), quiet.deletions.len()), (0, 0));
+    assert!(
+        backend.delta(&moved, Some(&b), at(T0)).is_none(),
+        "not the authority the set was judged under"
+    );
+    assert!(
+        backend.delta(&moved, Some(&a), at(T0)).is_none(),
+        "the pass under B ended the record: A again does not revive it"
+    );
+}
+
+/// A whole admission below the expiry clock floor records nothing a delta may lean on.
+#[test]
+fn a_whole_admission_below_the_clock_floor_leaves_no_record() {
+    let floor = ts_control::flag_expired_peers_epoch();
+    let (mut backend, _map, moved) = admitted_twice(
+        &[peer(2, 2, None, ""), peer(3, 3, None, "")],
+        None,
+        floor - chrono::TimeDelta::seconds(1),
+    );
+    assert!(
+        backend
+            .delta(&moved, None, floor - chrono::TimeDelta::seconds(1))
+            .is_none()
+    );
+}
+
+/// Control's clock offset is part of the record: a delta under another offset is admitted whole,
+/// though control's time is still inside the window the pass judged.
+#[test]
+fn the_delta_entry_declines_when_controls_clock_offset_changed() {
+    let (mut backend, moved) = settled();
+    backend.control_clock(at(T0), 3600);
+    assert!(backend.delta(&moved, None, at(T0)).is_none());
+    // The offset back to the one the pass ran under.
+    backend.control_clock(at(T0), 0);
+    assert!(backend.delta(&moved, None, at(T0)).is_some());
+}
+
+/// The window of control's time the pass judged is `[judged_at, judged_until)`: its start is in,
+/// before it is out; the soonest expiry in the set is out, one second before it is in.
+#[test]
+fn the_delta_entry_holds_between_the_pass_and_the_soonest_expiry_and_not_past_it() {
+    let expiry = at(T0 + 600);
+    let peers = [peer(2, 2, None, ""), peer(3, 3, None, &expiring_at(expiry))];
+    let (mut backend, _map, moved) = admitted_twice(&peers, None, at(T0));
+    assert!(
+        backend.delta(&moved, None, at(T0)).is_some(),
+        "control's time equals the pass's"
+    );
+    assert!(
+        backend.delta(&moved, None, at(T0 - 1)).is_none(),
+        "control's time before the pass's"
+    );
+    assert!(
+        backend
+            .delta(&moved, None, expiry - chrono::TimeDelta::seconds(1))
+            .is_some(),
+        "one second before the soonest expiry"
+    );
+    assert!(
+        backend.delta(&moved, None, expiry).is_none(),
+        "control's time equals the soonest expiry: the pass would flag it"
+    );
+}
+
+/// The deadline a delta carries on is the pass's own, so it must still lie ahead of both clocks
+/// (its own key's expiry holds no row of the map, so nothing else bounds it).
+#[test]
+fn the_delta_entry_declines_once_the_deadline_passed_on_either_clock() {
+    let first = opening(
+        &[peer(2, 2, None, ""), peer(3, 3, None, "")],
+        &expiring_at(at(T0 + 200)),
+    );
+    let map = next(&first, r#"{"OnlineChange": {"2": false}}"#);
+    let moved = next(&map, &endpoint_patch(2, "198.51.100.2:1"));
+    let admit = |ahead: i64| {
+        let mut backend = Backend::new();
+        backend.control_clock(at(T0), ahead);
+        backend.whole(&first, None, at(T0));
+        backend.whole(&map, None, at(T0));
+        backend
+    };
+
+    // Our clock ahead of the deadline, control's behind it.
+    let mut backend = admit(-3600);
+    assert!(
+        backend.delta(&moved, None, at(T0 + 50)).is_some(),
+        "both clocks are before the deadline"
+    );
+    assert!(
+        backend.delta(&moved, None, at(T0 + 201)).is_none(),
+        "our clock passed the deadline, control's did not"
+    );
+
+    // Control's clock ahead of the deadline, ours behind it.
+    let mut backend = admit(120);
+    assert!(
+        backend.delta(&moved, None, at(T0 + 10)).is_some(),
+        "control's time is before the deadline"
+    );
+    assert!(
+        backend.delta(&moved, None, at(T0 + 100)).is_none(),
+        "control's clock passed the deadline, ours did not"
+    );
+}
+
+/// A deadline raised to the skew floor stands for no expiry of any row, so a pass that found one
+/// is not reused: a delta is admitted whole, and so finds the real one.
+#[test]
+fn the_delta_entry_declines_a_floored_deadline() {
+    // Control's clock reads an hour behind ours, and 3's key expires half an hour before ours: by
+    // control's clock it has not expired, and its expiry is already past on ours.
+    let peers = [
+        peer(2, 2, None, ""),
+        peer(3, 3, None, &expiring_at(at(T0 - 1800))),
+    ];
+    let first = opening(&peers, "");
+    let map = next(&first, r#"{"OnlineChange": {"2": false}}"#);
+    let moved = next(&map, &endpoint_patch(2, "198.51.100.2:1"));
+    let mut backend = Backend::new();
+    backend.control_clock(at(T0), -3600);
+    backend.whole(&first, None, at(T0));
+    backend.whole(&map, None, at(T0));
+    let admission = backend.delta(&moved, None, at(T0));
+    assert!(admission.is_none(), "{admission:?}");
+}
+
+/// A declined delta changes nothing: the rows and the map are the ones it found.
+#[test]
+fn a_declined_delta_leaves_the_backend_as_it_was() {
+    let (mut backend, moved) = settled();
+    backend.control_clock(at(T0), 3600);
+    let before = backend.state();
+    assert!(backend.delta(&moved, None, at(T0)).is_none());
+    assert_eq!(backend.state(), before);
+
+    let trusted = SigningKey::from_bytes(&[42; 32]);
+    let (mut backend, _map, moved) =
+        admitted_twice(&[peer(2, 2, None, ""), peer(3, 3, None, "")], None, at(T0));
+    let other = Arc::new(authority_trusting(&trusted));
+    let before = backend.state();
+    assert!(backend.delta(&moved, Some(&other), at(T0)).is_none());
+    assert_eq!(backend.state(), before);
+}
+
+/// A map that restates the same peers with another key expiry for the self node is not the one the
+/// last whole admission judged: its deadline included the self node's expiry. It goes whole and
+/// finds the new deadline, where the delta entry would have returned the old one (here none).
+#[test]
+fn the_delta_entry_declines_when_the_self_nodes_expiry_changed() {
+    let (mut backend, moved) = settled();
+    let expiry = at(T0 + 7200);
+    let restated = next(
+        &moved,
+        &format!(
+            r#"{{"Node": {{"ID": 1, "StableID": "self", "Name": "self.ts.example.",
+            "Key": "nodekey:{}", "Addresses": ["100.64.0.1/32"]{}}}}}"#,
+            hex32(1),
+            expiring_at(expiry)
+        ),
+    );
+    let before = backend.state();
+    assert!(
+        backend.delta(&restated, None, at(T0)).is_none(),
+        "the self node's expiry moved"
+    );
+    assert_eq!(backend.state(), before);
+
+    let ctx = AdmitCtx {
+        authority: None,
+        clock: &backend.clock,
+        local_now: at(T0),
+    };
+    let whole = backend
+        .nb
+        .install_with(Arc::new(restated), &ctx, &mut plain_hook)
+        .expect("a self node");
+    assert_eq!(whole.next_expiry, Some(expiry), "the whole pass finds it");
+}
+
+/// A map with no self node is refused by the whole install, so the delta entry does not take it
+/// either.
+#[test]
+fn the_delta_entry_declines_a_map_with_no_self_node() {
+    let (mut backend, moved) = settled();
+    let headless = FoldedMap {
+        self_node: None,
+        ..moved
+    };
+    let before = backend.state();
+    assert!(backend.delta(&headless, None, at(T0)).is_none());
+    assert_eq!(backend.state(), before);
+    let ctx = AdmitCtx {
+        authority: None,
+        clock: &backend.clock,
+        local_now: at(T0),
+    };
+    assert!(
+        backend
+            .nb
+            .install_with(Arc::new(headless), &ctx, &mut plain_hook)
+            .is_err(),
+        "the whole install refuses it too"
+    );
+}
+
+/// A real key expiry at exactly `local_now + 30 s` is indistinguishable from the skew floor by
+/// value, so the delta entry takes it for the floor and declines: conservative, and only slower.
+#[test]
+fn a_deadline_at_the_floors_instant_counts_as_the_floor() {
+    let at_floor = [
+        peer(2, 2, None, ""),
+        peer(3, 3, None, &expiring_at(at(T0 + 30))),
+    ];
+    let (mut backend, _map, moved) = admitted_twice(&at_floor, None, at(T0));
+    assert!(backend.delta(&moved, None, at(T0)).is_none());
+
+    let past_floor = [
+        peer(2, 2, None, ""),
+        peer(3, 3, None, &expiring_at(at(T0 + 31))),
+    ];
+    let (mut backend, _map, moved) = admitted_twice(&past_floor, None, at(T0));
+    assert!(backend.delta(&moved, None, at(T0)).is_some());
+}
+
+/// A patch of two rows whose second has an installed key the map does not: the first row is only
+/// scanned, so the decline happens before any row is written. The hook never ran, and the rows, the
+/// map, the memo and the record are as they were (the record: a delta against the held map is
+/// still accepted).
+#[test]
+fn a_delta_refused_at_its_second_row_has_written_nothing() {
+    let peers = [peer(2, 2, None, ""), peer(3, 3, None, "")];
+    let (mut backend, map, _moved) = admitted_twice(&peers, None, at(T0));
+    let rekeyed = next(
+        &map,
+        &format!(r#"{{"PeersChanged": [{}]}}"#, peer(3, 9, None, "")),
+    );
+    backend
+        .nb
+        .peers_mut()
+        .upsert_admitted(&ControlRow::wire(&rekeyed.peers[&3]));
+
+    let both = next(
+        &next(&map, &endpoint_patch(2, "198.51.100.2:1")),
+        &endpoint_patch(3, "198.51.100.3:1"),
+    );
+    let before = backend.state();
+    let memo = (backend.nb.verdicts().sets, backend.nb.verdicts().computed);
+    let mut calls = 0;
+    let ctx = AdmitCtx {
+        authority: None,
+        clock: &backend.clock,
+        local_now: at(T0),
+    };
+    let declined =
+        backend
+            .nb
+            .update_delta(Arc::new(both), &ctx, &mut |db: &mut _, row, wire: &Node| {
+                calls += 1;
+                plain_hook(db, row, wire)
+            });
+    assert!(declined.is_none());
+    assert_eq!(calls, 0, "no row was written through the hook");
+    assert_eq!(backend.state(), before);
+    assert_eq!(
+        (backend.nb.verdicts().sets, backend.nb.verdicts().computed),
+        memo
+    );
+    let only_two = next(&map, &endpoint_patch(2, "198.51.100.2:2"));
+    assert!(
+        backend.delta(&only_two, None, at(T0)).is_some(),
+        "the record is still there"
+    );
+}
+
+/// An accepted delta keeps the map it installed, so the next delta is a diff against it.
+#[test]
+fn an_accepted_delta_keeps_the_map_it_installed() {
+    let (mut backend, moved) = settled();
+    backend.delta(&moved, None, at(T0)).expect("in place");
+    assert!(
+        backend
+            .nb
+            .map()
+            .is_some_and(|held| held.peers == moved.peers),
+        "the held map is the delta's"
+    );
+    let again = next(&moved, &endpoint_patch(3, "198.51.100.3:9"));
+    let admission = backend.delta(&again, None, at(T0)).expect("in place again");
+    assert_eq!(admission.upserts.len(), 1);
+}
+
+/// A row the last admission kept out stays out: its patch lands in the held map only, and no
+/// upsert or install follows.
+#[test]
+fn a_delta_skips_the_rows_the_lock_kept_out() {
+    let (k1, k2) = (
+        SigningKey::from_bytes(&[42; 32]),
+        SigningKey::from_bytes(&[43; 32]),
+    );
+    let authority = Arc::new(authority_trusting(&k1));
+    let (mut backend, _map, _moved) = admitted_twice(
+        &[peer(2, 2, Some(&k1), ""), peer(3, 3, Some(&k2), "")],
+        Some(&authority),
+        at(T0),
+    );
+    let map = backend.nb.map().expect("a map").clone();
+    let patched = next(&map, &endpoint_patch(3, "198.51.100.3:1"));
+    let before = backend.state().0;
+    let admission = backend
+        .delta(&patched, Some(&authority), at(T0))
+        .expect("in place");
+    assert_eq!((admission.upserts.len(), admission.deletions.len()), (0, 0));
+    assert_eq!(backend.state().0, before, "no row was installed or changed");
+    assert!(
+        backend.nb.map().is_some_and(
+            |held| held.peers[&3].underlay_addresses == patched.peers[&3].underlay_addresses
+        ),
+        "the retained map carries the patch"
+    );
+}
+
+/// The delta writes a held row through the install hook, as the whole admission does.
+#[test]
+fn a_delta_writes_each_patched_held_row_through_the_hook() {
+    let (mut backend, moved) = settled();
+    let mut seen = Vec::new();
+    let ctx = AdmitCtx {
+        authority: None,
+        clock: &backend.clock,
+        local_now: at(T0),
+    };
+    let mut hook = |db: &mut super::PeerDb, row: ControlRow<'_>, wire: &Node| {
+        seen.push(wire.id);
+        db.upsert_admitted(&row)
+    };
+    backend
+        .nb
+        .update_delta(Arc::new(moved), &ctx, &mut hook)
+        .expect("in place");
+    assert_eq!(seen, [2]);
+}
+
+// ---- the host's gates in front of the delta entry --------------------------------------------
+
+/// A map that opens a session is a whole set: the host does not offer it to the delta entry, even
+/// when every bit of its projection says the peers were only patched.
+#[tokio::test]
+async fn an_opening_map_is_admitted_whole_whatever_its_projection_says() {
+    let mut rig = Rig::spawn(None);
+    let mut map = warmed_up(&mut rig).await;
+    map = next(&map, &endpoint_patch(2, "198.51.100.2:1"));
+    for open in [SessionOpen::Fresh, SessionOpen::Resumed] {
+        let before = rig.whole_admissions().await;
+        rig.install_as(open, &map, |_| {}).await;
+        assert_eq!(rig.whole_admissions().await, before + 1, "{open:?}");
+    }
+    // The same bits on a continuing map go in place.
+    map = next(&map, &endpoint_patch(2, "198.51.100.2:2"));
+    let before = rig.whole_admissions().await;
+    rig.install_as(SessionOpen::Continuing, &map, |_| {}).await;
+    assert_eq!(rig.whole_admissions().await, before, "continuing: in place");
+}
+
+/// A map whose projection restated more than patches (a whole netmap) or removed a peer is
+/// admitted whole, and so is one whose self node asks for it.
+#[tokio::test]
+async fn a_map_the_projection_says_restated_or_removed_something_is_admitted_whole() {
+    let mut rig = Rig::spawn(None);
+    let mut map = warmed_up(&mut rig).await;
+    for (what, change) in [
+        (
+            "a whole netmap",
+            (|bits: &mut LegacyBits| bits.whole_netmap = true) as fn(&mut LegacyBits),
+        ),
+        ("a removal", |bits: &mut LegacyBits| {
+            bits.rebuild_without_removal = false;
+        }),
+    ] {
+        map = next(
+            &map,
+            &endpoint_patch(3, &format!("198.51.100.3:{}", what.len())),
+        );
+        let before = rig.whole_admissions().await;
+        rig.install_as(SessionOpen::Continuing, &map, change).await;
+        assert_eq!(rig.whole_admissions().await, before + 1, "{what}");
+    }
+}
+
+/// A frame that moves control's clock is admitted whole, though its rows would go in place: the
+/// clock went from A to B by a sample that changed no row (so the record taken under A stands),
+/// and the frame brings it back to A. The record agrees with the clock the frame leaves, so only
+/// the host's own comparison with the clock it found sees the move.
+#[tokio::test]
+async fn a_frame_that_moves_controls_clock_is_admitted_whole() {
+    let mut rig = Rig::spawn(None);
+    let mut map = warmed_up(&mut rig).await;
+
+    // B: control's clock two hours on. No peer expires, no row changes.
+    rig.control_clock(7200).await;
+
+    // The frame carries the sample that puts it back to A.
+    let before = rig.whole_admissions().await;
+    let now = local_now();
+    rig.time.send_replace(Some(ControlTimeSample {
+        epoch: ts_control::Epoch::initial(),
+        control: now,
+        local_at_receive: now,
+    }));
+    map = next(&map, &endpoint_patch(2, "198.51.100.2:1"));
+    rig.install_as(SessionOpen::Continuing, &map, |_| {}).await;
+    assert_eq!(
+        rig.whole_admissions().await,
+        before + 1,
+        "the frame moved the clock"
+    );
+    assert_eq!(
+        rig.peer(2).await.expect("peer 2").underlay_addresses,
+        ["198.51.100.2:1".parse().unwrap()]
+    );
+
+    // The next one finds the clock where it left it.
+    let before = rig.whole_admissions().await;
+    map = next(&map, &endpoint_patch(2, "198.51.100.2:2"));
+    rig.install_as(SessionOpen::Continuing, &map, |_| {}).await;
+    assert_eq!(rig.whole_admissions().await, before, "in place again");
 }

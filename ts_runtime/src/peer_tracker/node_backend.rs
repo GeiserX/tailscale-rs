@@ -689,28 +689,28 @@ mod tests {
             node.id = id;
             node
         };
-        let (n1, n2, n3, n4, n5) = ([1; 32], [2; 32], [3; 32], [4; 32], [5; 32]);
-        let n1_sig = NodeKeySignature::sign_direct(&n1, &nl).serialize();
-        let mut n4_sig = NodeKeySignature::sign_direct(&n4, &nl);
-        n4_sig.signature[3] = 42;
-        n4_sig.signature[4] = 42;
-        let n4_sig = n4_sig.serialize();
-        let n5_nl = SigningKey::from_bytes(&[0x25; 32]);
-        let n5_initial = sign_with_rotation_pubkey(&n5, &nl, &n5_nl);
+        let (nk1, nk2, nk3, nk4, nk5) = ([1; 32], [2; 32], [3; 32], [4; 32], [5; 32]);
+        let nk1_sig = NodeKeySignature::sign_direct(&nk1, &nl).serialize();
+        let mut nk4_sig = NodeKeySignature::sign_direct(&nk4, &nl);
+        nk4_sig.signature[3] = 42;
+        nk4_sig.signature[4] = 42;
+        let nk4_sig = nk4_sig.serialize();
+        let nk5_nl = SigningKey::from_bytes(&[0x25; 32]);
+        let nk5_initial = sign_with_rotation_pubkey(&nk5, &nl, &nk5_nl);
         let mut next_key = 0x50u8;
         let mut resign = |sig: &[u8]| {
             next_key += 1;
             let key = [next_key; 32];
-            (key, resign_nks(&n5_nl, &key, sig).unwrap())
+            (key, resign_nks(&nk5_nl, &key, sig).unwrap())
         };
-        let (n5_rotated, n5_rotated_sig) = resign(&n5_initial);
+        let (nk5_rotated, nk5_rotated_sig) = resign(&nk5_initial);
         let base = [
-            signed(1, n1, &n1_sig),
-            signed(2, n2, &[]),
-            signed(3, n3, &n1_sig),
-            signed(4, n4, &n4_sig),
-            signed(50, n5, &n5_initial),
-            signed(51, n5_rotated, &n5_rotated_sig),
+            signed(1, nk1, &nk1_sig),
+            signed(2, nk2, &[]),
+            signed(3, nk3, &nk1_sig),
+            signed(4, nk4, &nk4_sig),
+            signed(50, nk5, &nk5_initial),
+            signed(51, nk5_rotated, &nk5_rotated_sig),
         ];
         let clock = ExpiryManager::new();
         let ctx = ctx(&clock, Some(&authority), at(1_700_000_000));
@@ -721,21 +721,21 @@ mod tests {
         assert_eq!(installed(&nb), BTreeSet::from([1, 51]));
 
         // Two more nodes re-signed from one chain: both are filtered, and so is the one they extend.
-        let (n7, n7_sig) = resign(&n5_rotated_sig);
-        let (n8, n8_sig) = resign(&n5_rotated_sig);
+        let (n7, n7_sig) = resign(&nk5_rotated_sig);
+        let (n8, n8_sig) = resign(&nk5_rotated_sig);
         let mut rows = base.to_vec();
         rows.extend([signed(7, n7, &n7_sig), signed(8, n8, &n8_sig)]);
         nb.install_with(map(rows), &ctx, &mut plain_hook).unwrap();
         assert_eq!(installed(&nb), BTreeSet::from([1]));
 
         // A chain re-signed a hundred times still obsoletes the key it rotated away.
-        let (mut key, mut sig) = (n5_rotated, n5_rotated_sig);
+        let (mut key, mut sig) = (nk5_rotated, nk5_rotated_sig);
         for _ in 0..100 {
             (key, sig) = resign(&sig);
         }
         let (n51, n51_sig) = resign(&sig);
         let rows = vec![
-            signed(1, n1, &n1_sig),
+            signed(1, nk1, &nk1_sig),
             signed(5, key, &sig),
             signed(51, n51, &n51_sig),
         ];
@@ -951,13 +951,13 @@ mod tests {
     /// counts.
     #[test]
     fn readmit_judges_the_whole_map_under_the_new_authority() {
-        let (h, h2) = (
+        let (key_a, key_b) = (
             SigningKey::from_bytes(&[42; 32]),
             SigningKey::from_bytes(&[43; 32]),
         );
-        let (lock_h, lock_h2) = (
-            Arc::new(authority_trusting(&h)),
-            Arc::new(authority_trusting(&h2)),
+        let (lock_a, lock_b) = (
+            Arc::new(authority_trusting(&key_a)),
+            Arc::new(authority_trusting(&key_b)),
         );
         let signed = |id: NodeId, key: [u8; 32], by: &SigningKey| {
             let mut node = peer_node(
@@ -980,15 +980,15 @@ mod tests {
         // Go reads expiries before its lock filter, so the filtered row's expiry still counts.
         let soon = Some(now + TimeDelta::hours(1));
         let rows = vec![
-            signed(1, [1; 32], &h),
-            with_expiry(signed(2, [2; 32], &h2), soon),
+            signed(1, [1; 32], &key_a),
+            with_expiry(signed(2, [2; 32], &key_b), soon),
         ];
-        let first = nb.install_with(map(rows), &ctx(&clock, Some(&lock_h), now), &mut plain_hook);
+        let first = nb.install_with(map(rows), &ctx(&clock, Some(&lock_a), now), &mut plain_hook);
         assert_eq!(first.unwrap().next_expiry, soon);
         let x = id_of(&nb, 1);
         assert_eq!(installed(&nb), BTreeSet::from([1]));
 
-        let swapped = nb.readmit_with(&ctx(&clock, Some(&lock_h2), now), &mut plain_hook);
+        let swapped = nb.readmit_with(&ctx(&clock, Some(&lock_b), now), &mut plain_hook);
         let y = id_of(&nb, 2);
         assert_eq!((swapped.upserts, swapped.deletions), (set([y]), set([x])));
         assert_eq!(installed(&nb), BTreeSet::from([2]));

@@ -446,7 +446,7 @@ mod tests {
     /// does, from `Running` and from `Expired`.
     #[test]
     fn a_login_url_needs_login_and_notifies_only_on_change() {
-        let (mut b, mut rx, _, _) = registered();
+        let (mut b, mut rx, ..) = registered();
         let (u1, u2) = (
             url("https://login.example/1"),
             url("https://login.example/2"),
@@ -469,7 +469,7 @@ mod tests {
     /// headless node, and would arm a second node-key rotation that loses the `OldNodeKey` anchor.
     #[test]
     fn a_login_url_leaves_reauthenticating_alone() {
-        let (mut b, mut rx, _, _) = registered();
+        let (mut b, mut rx, ..) = registered();
         assert!(b.on_self_node(ExpiryAction::Reauthenticate));
         assert_eq!(take(&mut rx), (DeviceState::Reauthenticating, true));
         b.on_auth_url(url("https://login.example/1"));
@@ -481,7 +481,7 @@ mod tests {
     /// one; an expired one is `Expired` when no re-auth is allowed.
     #[test]
     fn a_self_node_supersedes_the_url() {
-        let (mut b, mut rx, _, _) = registered();
+        let (mut b, mut rx, ..) = registered();
         assert!(!b.on_self_node(ExpiryAction::Running));
         assert_quiet(&mut rx, &b);
         b.on_auth_url(url("https://login.example/1"));
@@ -501,7 +501,7 @@ mod tests {
     /// node starts a new episode and fires again; a good one recovers.
     #[test]
     fn the_breaker_fires_on_entry_counts_trips_and_refires() {
-        let (mut b, mut rx, _, _) = registered();
+        let (mut b, mut rx, ..) = registered();
         let sent = Sent::default();
         assert!(b.on_self_node(ExpiryAction::Reauthenticate));
         assert_eq!(take(&mut rx), (DeviceState::Reauthenticating, true));

@@ -4378,7 +4378,7 @@ mod tests {
                     for port in 1..=u16::MAX {
                         let plan = plan_intercept(&view, &service_probe(dst, tcp, port));
                         let ok = match (&plan, served, port == MAGIC_DNS_PORT, tcp) {
-                            (Intercept::Absorbed { reset: None }, false, _, _) => true,
+                            (Intercept::Absorbed { reset: None }, false, ..) => true,
                             (Intercept::DnsStream, true, true, true) => true,
                             (Intercept::Dropped, true, true, false) => true,
                             (Intercept::Absorbed { reset }, true, false, _) => {
