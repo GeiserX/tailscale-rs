@@ -2117,8 +2117,16 @@ pub(crate) mod tests {
             assert_eq!(n, peer_from_wire(""), "{zero} reads as an absent KeyExpiry");
         }
 
-        // Only the zero instant itself means "never": a real past expiry is still expired.
-        for past in ["0001-01-01T00:00:01Z", "2020-01-01T00:00:00Z"] {
+        // Only the zero instant itself means "never": a real past expiry is still expired, even a
+        // nanosecond or a second either side of it (Go's `IsZero` needs both seconds and
+        // nanoseconds zero).
+        for past in [
+            "0001-01-01T00:00:00.000000001Z",
+            "0000-12-31T23:59:59.999999999Z",
+            "0000-12-31T23:59:59Z",
+            "0001-01-01T00:00:01Z",
+            "2020-01-01T00:00:00Z",
+        ] {
             let n = peer_from_wire(&format!(r#", "KeyExpiry": "{past}""#));
             assert_eq!(n.node_key_expiry, Some(past.parse().unwrap()));
             assert!(n.key_expired(now), "{past}");
