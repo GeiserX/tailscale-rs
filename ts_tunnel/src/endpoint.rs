@@ -616,9 +616,14 @@ impl Peer {
             }
             // A fresh send session is live: start the persistent-keepalive clock, report the
             // session (wireguard-go calls `peer.SendPriorityMessage()` here, `device/receive.go`)
-            // and send what is staged (`SendStagedPackets`).
+            // and send what is staged (`SendStagedPackets`). A `next` the key change expired
+            // cannot send, so it is not reported: Go's `SendPriorityMessage` returns before it
+            // asks for the message when the current keypair cannot send (`device/send.go:
+            // 113-126`).
             self.arm_persistent_keepalive(&mut endpoint.scheduler);
-            out.note_session_established(self.id);
+            if self.keypairs.sendable(now).is_some() {
+                out.note_session_established(self.id);
+            }
             // Staged data sent here arms the "stopped hearing back" timer, as in `send` (Go
             // `timersDataSent`). With the superseded initiation's retransmit cancelled above, it
             // is what starts a fresh handshake if nothing comes back. The caller arms it after the

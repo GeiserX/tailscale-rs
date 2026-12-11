@@ -689,7 +689,10 @@ fn a_promoted_keypair_that_cannot_send_leaves_staged_packets_staged() {
 
     let received = a.recv(confirm);
     assert_eq!(local(&received), [pad16(b"confirming")]);
-    assert_eq!(received.sessions_established, [ID]);
+    assert!(
+        received.sessions_established.is_empty(),
+        "no session to report on a spent key (Go `SendPriorityMessage`, `device/send.go:113-126`)"
+    );
     assert!(
         transports(&peer_out(received)).is_empty(),
         "nothing sealed under the spent key"
@@ -1060,7 +1063,10 @@ fn a_staged_send_retires_expired_keypairs() {
     seam::backdate_current(&mut a, Duration::from_secs(200));
 
     let received = a.recv(confirm);
-    assert_eq!(received.sessions_established, [ID]);
+    assert!(
+        received.sessions_established.is_empty(),
+        "the promoted key cannot send"
+    );
     let out = peer_out(received);
     assert!(transports(&out).is_empty());
     assert_eq!(initiations(&out).len(), 1, "a fresh handshake");
