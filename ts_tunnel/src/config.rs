@@ -72,9 +72,9 @@ pub struct PeerConfig {
     ///
     /// A `Some(Duration::ZERO)` here means "off", matching WireGuard's own `PersistentKeepalive = 0`
     /// semantics — but the *raw* field is not the value consumers should arm timers from. Read
-    /// [`PeerConfig::effective_persistent_keepalive`] instead, which normalizes zero/sub-minimum
-    /// intervals so a misconfigured `Some(0)` can't turn into a keepalive send-flood, and caps
-    /// the interval at wireguard-go's 65535 seconds.
+    /// [`PeerConfig::effective_persistent_keepalive`] instead, which turns zero into "off" so a
+    /// misconfigured `Some(0)` can't turn into a keepalive send-flood, and caps the interval at
+    /// wireguard-go's 65535 seconds. It does not raise a short positive interval.
     pub persistent_keepalive_interval: Option<Duration>,
     /// Use Tailscale's hybrid post-quantum handshake (`Noise_IKhfs+psk2_25519+MLKEM768`, Tailscale
     /// v1.106 / capability version 152) with this peer instead of classic WireGuard.
@@ -99,10 +99,11 @@ impl PeerConfig {
     ///   re-arm every tick → a send-flood). Zero is the one value that can actually busy-loop the
     ///   sender, so it is the one value normalized here.
     /// - any positive `Some(d)` up to `MAX_PERSISTENT_KEEPALIVE` → unchanged. A sub-second
-    ///   interval is unusual (the real-world value is ~25s) but is the caller's legitimate choice;
-    ///   it is NOT raised, and it cannot busy-loop the dataplane because the driver's idle wakeup is
-    ///   itself floored (see `ts_dataplane`). Tests use small intervals deliberately for fast,
-    ///   deterministic timing.
+    ///   interval is unusual (the real-world value is ~25s) but is the caller's legitimate choice,
+    ///   and it is NOT raised. Nothing else floors it: the dataplane sleeps until the keepalive's
+    ///   deadline (its idle floor applies only when no event is scheduled), so a very short
+    ///   interval wakes the driver and sends a keepalive that often. Tests use small intervals
+    ///   deliberately for fast, deterministic timing.
     /// - a `Some(d)` above `MAX_PERSISTENT_KEEPALIVE` (65535 seconds) → that maximum.
     ///   wireguard-go keeps the interval in seconds as a `uint16` (`device/uapi.go:361`,
     ///   `strconv.ParseUint(value, 10, 16)`), so no WireGuard peer can be configured with more.
