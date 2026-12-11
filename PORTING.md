@@ -482,7 +482,11 @@ last one.
   readiness on a two-second tick, with actor scheduling and publication time on top. In that window a
   peer whose last trusted path lapsed has its packets dropped (`Error::NoPath`), where Go sends to
   the untrusted address and DERP at once (`endpoint.go:649-651`); a direct-only peer had the same
-  window before this change.
+  window before this change. On a disco-key rotation the old key's relay path is dropped with the
+  old key (`retain_peers`), where Go keeps its `bestAddr`, relay or not, untrusted until a new pong
+  (`changedActiveDiscoLocked`, `endpoint.go:1721-1724`). The rotated peer needs a new relay
+  confirmation, which costs nothing a send could use: an untrusted path carries no data here, and
+  the relay path was keyed by the old disco key, which sends no longer look up.
 
 - **A disco ping that arrives over DERP is thrown away, so a Go peer's `tailscale ping` to this node
   gets no pong while the two are on DERP** (`wgengine/magicsock/magicsock.go:2512` `handlePingLocked`;

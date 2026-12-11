@@ -1817,8 +1817,8 @@ impl Device {
     /// Unlike [`direct_path`](Device::direct_path) — which reports the *last periodic probe's* RTT
     /// from cache — this actively sends a ping and waits for the reply, so the latency is current. A
     /// `None` here means "no direct path confirmed within the timeout" (the peer may still be
-    /// reachable over a peer relay or DERP). Unlike [`ping`](Device::ping) (an ICMP echo over the netstack), this
-    /// measures the disco/underlay path the data plane uses for direct connections.
+    /// reachable over a peer relay or DERP). Unlike [`ping`](Device::ping) (an ICMP echo over the
+    /// netstack), this measures the disco/underlay path the data plane uses for direct connections.
     pub async fn ping_disco(
         &self,
         dst: IpAddr,
