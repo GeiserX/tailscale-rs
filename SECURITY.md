@@ -106,13 +106,18 @@ check. This matches Go when its bootstrap fails or control returns no genesis: `
 match Go when the bootstrap succeeds and a later step of the same sync fails (the offer round
 trip, or AUMs that do not verify). Go has already set `b.tka` to the genesis chain
 (`tailnet-lock.go:578`, before `tkaSyncLocked` at `:423-426`) and filters the map with it. Here the
-sync commits nothing in that case, so the held maps go out with no check (#781). The next map starts the
-sync again and waits for it. With
+sync commits nothing in that case, so the held maps go out with no check (#781). Every map held
+for the failed sync goes out then, even one whose lock status starts the sync again: the retry
+checks only the maps that arrive while it runs, which wait for it. With
 no chain held, control is trusted to turn the lock on, so keeping the peers out after a failed sync
 would cost connectivity and stop no attack: a control plane that wants a peer admitted can report the
-lock off instead. Each round trip of the sync times out after 30 seconds, so a map waits for one
-sync at most. Until the first netmap is installed, the peer lookups that wait for it wait for that
-sync too. A logout drops the maps held for its session.
+lock off instead. Each round trip of the sync times out after 30 seconds, and a map waits for one
+sync at most. The timeouts bound the round trips, not the whole wait: a sync that succeeds then writes the chain to the profile directory and
+removes the netmap cache before the held maps go out, so slow disk I/O there makes the maps wait
+longer. Until the first netmap is installed, the peer lookups that wait for it wait for that sync
+too, its disk writes included. While it holds maps, the runner merges each into the one held before
+it, as Go's status queue keeps only the newer of two netmaps (`canSkipStatus`), so a long sync holds
+one peer set, not one per frame. A logout drops the maps held for its session.
 
 Installing a freshly-synced authority also **re-filters the peers already in the peer database**,
 not just the ones a later netmap brings. With a chain already in force, a map whose lock head is

@@ -211,11 +211,13 @@ impl NetmapCacheAck {
         self.generation
     }
 
-    /// Stand also for `earlier`, the acknowledgement of a status the client's outbox merged into
-    /// this one (Go `canSkipStatus`): the map this one carries is folded from every frame both
-    /// stand for, so installing it installs them all, and the writer must not take the merge for a
-    /// missed update. An acknowledgement from another writer is ignored.
-    pub(crate) fn absorb(&mut self, earlier: &Self) {
+    /// Stand also for `earlier`, the acknowledgement of an update merged into this one (Go
+    /// `canSkipStatus`): by the client's outbox, or by a consumer that holds updates and merges
+    /// them before it installs them, as the runtime does while a Tailnet-Lock sync runs. The map
+    /// this one carries is folded from every frame both stand for, so installing it installs them
+    /// all, and the writer must not take the merge for a missed update. An acknowledgement from
+    /// another writer is ignored, and so is `earlier` when this one opened a new session.
+    pub fn absorb(&mut self, earlier: &Self) {
         if !Arc::ptr_eq(&self.writer.state, &earlier.writer.state) || self.new_session {
             return;
         }
