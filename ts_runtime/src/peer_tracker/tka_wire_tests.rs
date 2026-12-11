@@ -141,7 +141,7 @@ impl Wire {
         let rank = |id: &str| STABLE_IDS.iter().position(|known| *known == id);
         let mut ids = self
             .tracker
-            .peer_db
+            .peer_db()
             .peers()
             .values()
             .map(|node| node.stable_id.0.clone())
@@ -155,7 +155,7 @@ impl Wire {
     /// The node key the tracker installed for `stable_id`.
     fn installed_key(&self, stable_id: &str) -> Option<ts_keys::NodePublicKey> {
         self.tracker
-            .peer_db
+            .peer_db()
             .get(&StableNodeId(stable_id.to_string()))
             .map(|(_, node)| node.node_key)
     }
@@ -190,14 +190,14 @@ async fn installed_reports_every_row_of_the_peer_db() {
     wire.feed(&go.full_map);
     let (_, signed) = wire
         .tracker
-        .peer_db
+        .peer_db()
         .get(&StableNodeId("signed".to_string()))
         .expect("the signed peer is installed");
     let mut stray = signed.clone();
     stray.id += 1000;
     stray.stable_id = StableNodeId("stray".to_string());
     stray.node_key = ts_keys::NodePublicKey::from([0x5a; 32]);
-    wire.tracker.peer_db.upsert(&stray);
+    wire.tracker.peer_db_mut().upsert(&stray);
     assert_eq!(wire.installed(), ["signed", "credential", "stray"]);
 }
 
@@ -622,7 +622,7 @@ async fn a_control_row_with_marked_key_bytes_is_verified_as_sent() {
         expired.node_key_expiry = Some(long_ago());
         tracker.apply_peer_update(&ts_control::PeerUpdate::Full(vec![expired]), local_now());
         assert_eq!(
-            tracker.peer_db.peers().len(),
+            tracker.peer_db().peers().len(),
             0,
             "the expired row's broken key does not verify"
         );
@@ -631,7 +631,7 @@ async fn a_control_row_with_marked_key_bytes_is_verified_as_sent() {
         row.expired = control_marked_expired;
         tracker.apply_peer_update(&ts_control::PeerUpdate::Full(vec![row]), local_now());
         let installed = tracker
-            .peer_db
+            .peer_db()
             .get(&StableNodeId("s".into()))
             .map(|(_, node)| node.node_key.to_bytes());
         assert_eq!(
@@ -662,7 +662,7 @@ async fn a_later_expired_row_cannot_change_a_verified_key() {
         );
         let installed = |tracker: &PeerTracker| {
             tracker
-                .peer_db
+                .peer_db()
                 .get(&StableNodeId("s".into()))
                 .map(|(_, node)| (node.id, node.node_key.to_bytes()))
         };
@@ -713,46 +713,37 @@ async fn a_later_expired_row_cannot_change_the_published_key() {
     kept.expired = true;
     let mut later = trusted_row(&go, "s", 2, key);
     later.node_key_expiry = Some(long_ago());
-    env.publish(Arc::new(ts_control::StateUpdate {
-        control_time: Some(local_now() + chrono::TimeDelta::hours(2)),
-        ..super::tka_tests::netmap_with_peers(vec![kept, later])
-    }))
-    .await
-    .expect("publish the set");
+    tracker
+        .tell(Arc::new(ts_control::StateUpdate {
+            control_time: Some(local_now() + chrono::TimeDelta::hours(2)),
+            ..super::tka_tests::netmap_with_peers(vec![kept, later])
+        }))
+        .await
+        .expect("publish the set");
     let peers = super::tka_tests::await_peer_count(&tracker, 1).await;
     assert_eq!(peers[0].node_key.to_bytes(), marked(key));
 
     // A response with no peer set, control's clock moved again: the expiry pass runs over the
-    // installed rows. The online flip marks when it has been handled.
-    env.publish(Arc::new(ts_control::StateUpdate {
-        control_time: Some(local_now() + chrono::TimeDelta::hours(4)),
-        peer_update: None,
-        online_change: [(1, true)].into(),
-        ..super::tka_tests::netmap_with_peers(Vec::new())
-    }))
-    .await
-    .expect("publish the clock");
-    let peers = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        loop {
-            let peers = tracker
-                .ask(super::AllPeers)
-                .await
-                .expect("peer tracker is alive");
-            if peers.iter().any(|p| p.online == Some(true)) {
-                return peers;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("the clock-only response is handled");
+    // installed rows. Asked, so it has been handled when the reply arrives.
+    tracker
+        .ask(Arc::new(ts_control::StateUpdate {
+            control_time: Some(local_now() + chrono::TimeDelta::hours(4)),
+            peer_update: None,
+            ..super::tka_tests::netmap_with_peers(Vec::new())
+        }))
+        .await
+        .expect("the clock-only response is handled");
+    let peers = tracker
+        .ask(super::AllPeers)
+        .await
+        .expect("peer tracker is alive");
     assert_eq!(peers.len(), 1);
     assert_eq!(peers[0].node_key.to_bytes(), marked(key));
 
-    // What the dataplane received: the set's snapshot and the clock-only one, each with the
-    // verified key.
+    // What the dataplane received, each snapshot with the verified key. The clock-only response
+    // changes no row, so it may publish nothing after the set's snapshot.
     let published = KeyTap::published(&env, &tap).await;
-    assert!(published.len() >= 2, "{published:?}");
+    assert!(!published.is_empty(), "{published:?}");
     assert!(
         published.iter().all(|k| *k == Some(marked(key))),
         "{published:?}"
@@ -848,11 +839,11 @@ impl kameo::message::Message<Published> for KeyTap {
 
 /// Review 95 R1B-B1: under a lock, a row the lock admitted in its expired form (its signature
 /// covers the marked key only) stays expired when control's clock steps back across its expiry
-/// with no whole set to admit again (a logout's fence dropped it). Before the fix the expiry pass
-/// restored the memo's key, which no verdict judged: the row's own pre-expiry key, or that of a
-/// rejected row sharing its stable id whose key differs only in the bytes the marking overwrites.
-/// Asserted on the installed row and on every snapshot published to the dataplane. Without the
-/// lock, the clock correction still gives the row its key back.
+/// with no whole set to admit again (a logout dropped the map, and withdrew the row). Before
+/// the fix the expiry pass restored the memo's key, which no verdict judged: the row's own
+/// pre-expiry key, or that of a rejected row sharing its stable id whose key differs only in the
+/// bytes the marking overwrites. Asserted on the installed row and on every snapshot published to
+/// the dataplane. Without the lock the clock correction restores nothing either.
 #[tokio::test]
 async fn a_clock_correction_restores_no_key_the_lock_did_not_judge() {
     use std::sync::Arc;
@@ -911,11 +902,12 @@ async fn a_clock_correction_restores_no_key_the_lock_did_not_judge() {
         };
         assert_eq!(installed().await, Some((1, marked(key), true)), "{case}");
 
-        // The logout's fence drops the retained set, then control's clock steps back.
+        // The logout withdraws the installed peer and drops the map, then control's clock
+        // steps back.
         let next = initial.next();
         epoch_tx.send_replace(next);
         tracker
-            .ask(super::EpochStarted(next))
+            .ask(super::Reset { epoch: next })
             .await
             .expect("peer tracker is alive");
         time_tx.send_replace(sample(next, now));
@@ -926,16 +918,15 @@ async fn a_clock_correction_restores_no_key_the_lock_did_not_judge() {
 
         let published = KeyTap::published(&env, &tap).await;
         assert!(!published.is_empty(), "{case}");
-        if locked {
-            assert_eq!(installed().await, Some((1, marked(key), true)), "{case}");
-            assert!(
-                published.iter().all(|k| *k == Some(marked(key))),
-                "{case}: {published:?}"
-            );
-        } else {
-            assert_eq!(installed().await, Some((1, key, false)), "{case}");
-            assert_eq!(published.last(), Some(&Some(key)), "{case}");
-        }
+        // The row left with the logout, and the clock step restores no key of it: what
+        // the dataplane received before the logout carried the key the lock judged, and the last
+        // snapshot carries no row.
+        assert_eq!(installed().await, None, "{case}");
+        assert_eq!(published.last(), Some(&None), "{case}: {published:?}");
+        assert!(
+            published.iter().flatten().all(|k| *k == marked(key)),
+            "{case}: {published:?}"
+        );
     }
 }
 
@@ -995,14 +986,14 @@ async fn a_restated_go_signed_map_reuses_its_verdicts() {
     assert_eq!(wire_computed(&wire), 7);
     assert_eq!(wire.installed(), ["credential"]);
     assert_eq!(
-        wire.tracker.tka_verdicts.verdicts.len(),
+        wire.tracker.node.verdicts().verdicts.len(),
         4,
         "one verdict per row of the set"
     );
 }
 
 fn wire_computed(wire: &Wire) -> usize {
-    wire.tracker.tka_verdicts.computed
+    wire.tracker.node.verdicts().computed
 }
 
 /// A memoized verdict is for the key the lock judged, after the expiry projection. A peer admitted
@@ -1020,7 +1011,7 @@ async fn an_expired_peer_is_judged_on_its_broken_key() {
     let update = ts_control::PeerUpdate::Full(vec![row]);
     let installed = |tracker: &PeerTracker| {
         tracker
-            .peer_db
+            .peer_db()
             .get(&StableNodeId("s".into()))
             .map(|(_, node)| node.node_key.to_bytes())
     };
@@ -1038,72 +1029,5 @@ async fn an_expired_peer_is_judged_on_its_broken_key() {
         installed(&tracker),
         Some(key),
         "its own key is admitted again"
-    );
-}
-
-/// [`a_later_expired_row_cannot_change_a_verified_key`] when the authority the set is judged under
-/// is not the one in the live cell, as when verified disablement clears the cell while a pass is
-/// running (`readmit_candidate` samples the authority, and a disablement can land between that
-/// sample, the expiry projection and the upsert). The pass's expiry policy follows the authority
-/// it judges under, so the key installed is still the key its verdict covered.
-#[tokio::test]
-async fn a_lock_cleared_during_a_pass_restores_no_unjudged_key() {
-    let go = go_signed_netmap();
-    let key = [0x36; 32];
-    let (mut tracker, tka_tx) = PeerTracker::for_test(test_env(), Some(go.authority()));
-    let authority = tracker.tka_authority_snapshot();
-    tka_tx.send(None).expect("the tracker holds the receiver");
-    let kept = trusted_row(&go, "s", 1, marked(key));
-    let mut later = trusted_row(&go, "s", 2, key);
-    later.node_key_expiry = Some(long_ago());
-    tracker.apply_peer_update_under(
-        &ts_control::PeerUpdate::Full(vec![kept, later]),
-        local_now(),
-        authority,
-    );
-    assert_eq!(
-        tracker
-            .peer_db
-            .get(&StableNodeId("s".into()))
-            .map(|(_, node)| (node.id, node.node_key.to_bytes())),
-        Some((1, marked(key))),
-        "the kept row is installed with the key the lock judged"
-    );
-}
-
-/// [`a_lock_cleared_during_a_pass_restores_no_unjudged_key`] for the first expiry pass, the one the
-/// verdict judges: an earlier map's pass left a memo of a key it broke, and the live cell is
-/// cleared before a set judged under the lock arrives. Its row carries the marked bytes of that
-/// key, signed as sent. A restoring projection would hand the verdict the memo's key, which the
-/// row's signature does not cover, and drop the peer. The pass follows its own authority, so the
-/// key judged and installed is the one control sent.
-#[tokio::test]
-async fn the_first_expiry_pass_follows_the_authority_the_set_is_judged_under() {
-    let go = go_signed_netmap();
-    let key = [0x37; 32];
-    let (mut tracker, tka_tx) = PeerTracker::for_test(test_env(), Some(go.authority()));
-    let mut expired = trusted_row(&go, "s", 1, key);
-    expired.node_key_expiry = Some(long_ago());
-    tracker.apply_peer_update(&ts_control::PeerUpdate::Full(vec![expired]), local_now());
-    assert_eq!(
-        tracker.peer_db.peers().len(),
-        0,
-        "the expired row's broken key does not verify"
-    );
-
-    let authority = tracker.tka_authority_snapshot();
-    tka_tx.send(None).expect("the tracker holds the receiver");
-    tracker.apply_peer_update_under(
-        &ts_control::PeerUpdate::Full(vec![trusted_row(&go, "s", 1, marked(key))]),
-        local_now(),
-        authority,
-    );
-    assert_eq!(
-        tracker
-            .peer_db
-            .get(&StableNodeId("s".into()))
-            .map(|(_, node)| node.node_key.to_bytes()),
-        Some(marked(key)),
-        "the row is judged and installed with the key control sent"
     );
 }

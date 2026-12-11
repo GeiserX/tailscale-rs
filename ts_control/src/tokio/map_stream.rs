@@ -637,10 +637,8 @@ pub(crate) fn state_update_from_frame(decoded: &[u8]) -> Option<StateUpdate> {
             .as_ref()
             .map(crate::TkaStatus::from_serde),
         // Online/last-seen delta maps (channels C/D). `NodeId` is the control node id
-        // (`Id`), so these copy across directly. The peer tracker applies them on every
-        // update — including responses that carry NO peer_update — so a standalone online
-        // flip (the common case) isn't lost. (Control sends these on their own, never
-        // alongside a `peers*` set for the same node, so apply-order vs the peer set is moot.)
+        // (`Id`), so these copy across directly. The runtime folds them into its map with the
+        // rest of the frame (`FoldedMap`), which its peer tracker installs.
         online_change: map_response.online_change.clone(),
         peer_seen_change: map_response.peer_seen_change.clone(),
         // Control's clock, when this response carried it. The consumer keeps the delta against the

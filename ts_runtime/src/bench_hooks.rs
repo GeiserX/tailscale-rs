@@ -58,19 +58,26 @@ impl PeerTrackerRig {
     }
 
     /// Hand `map` to the tracker as the control runner hands it a map status that opened its
-    /// session as `open`: project it onto a `StateUpdate` (a `Full` peer set for a session's first
-    /// map, a `Rebuild` after that), and return once the tracker has installed it.
+    /// session as `open`: build the pair the runner publishes (the legacy `StateUpdate`, a `Full`
+    /// peer set for a session's first map and a `Rebuild` after that, and the `Install` that
+    /// carries the map), and return once the tracker has installed the map.
     ///
     /// This repeats the runner's `MapChange::Rebuild` arm (`ControlRunner`'s `Status` handler in
     /// `control_runner.rs`). When the runner hands the tracker maps another way, change this too,
-    /// or the bench keeps timing the old path. The update goes to the tracker with an `ask`, the
+    /// or the bench keeps timing the old path. The `Install` goes to the tracker with an `ask`, the
     /// same handler the runner's bus publish reaches. The runner's other per-map work (self-node
-    /// expiry, SSH policy, the lock status, DNS) is not done here, and the update carries no
-    /// netmap-cache acknowledgement.
+    /// expiry, SSH policy, the lock status, DNS, the two bus sends) is not done here, and the map
+    /// carries no netmap-cache acknowledgement.
     pub async fn install_map(&mut self, open: SessionOpen, map: &FoldedMap) {
-        let update = self.projection.project(open, map);
+        let (_update, install) = crate::control_runner::map_messages(
+            &mut self.projection,
+            open,
+            Arc::new(map.clone()),
+            None,
+            ts_control::Epoch::initial(),
+        );
         self.tracker
-            .ask(Arc::new(update))
+            .ask(install)
             .await
             .expect("the peer tracker is running");
     }

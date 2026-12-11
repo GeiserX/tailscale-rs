@@ -13,8 +13,8 @@ use tokio::sync::watch;
 use ts_control::{
     AsyncControlClient, AuthKind, ControlTimeSample, Endpoint, EndpointType, Epoch,
     Error as ControlError, IdTokenError, LoginFlags, LoginGen, LogoutError, MapChange, Node,
-    SetDnsError, Sideband, SshPolicy, StateUpdate, Status, StatusReceiver, TkaStatus, TkaSyncError,
-    tka_disable, tka_init_begin, tka_init_finish, tka_submit_signature,
+    SessionOpen, SetDnsError, Sideband, SshPolicy, StateUpdate, Status, StatusReceiver, TkaStatus,
+    TkaSyncError, tka_disable, tka_init_begin, tka_init_finish, tka_submit_signature,
 };
 use ts_magicsock::SelfEndpointType;
 
@@ -22,6 +22,7 @@ use crate::{
     backend::{Backend, LogoutStep, StartupEvent},
     derp_latency::DerpLatencyMeasurement,
     direct::EndpointAdvertisement,
+    peer_tracker::{Install, LegacyBits, Reset},
     tka_chain::{AuthorityChange, ChainState, SyncKind, SyncOutcome, TkaAuthority, TkaChainStore},
 };
 
@@ -51,10 +52,10 @@ pub struct ControlRunner {
     /// `tkaFilterNetmapLocked`). `None` until start-up publishes a verified stored chain or the
     /// first sync succeeds, and reset to `None` when the lock is disabled. This is the SOLE
     /// delivery channel to the peer tracker (which holds the matching `Receiver` and samples it
-    /// once for each whole peer set it admits and each expiry sweep, and on each install of the
-    /// per-peer delta and patch paths): a `watch` cell, not a bus message, so the latest value is
-    /// always readable, never dropped under load, and writes are strictly ordered by this actor — a
-    /// disable (`None`) can never be reordered behind or dropped before a stale `Some`. Written
+    /// once for each map it installs and each pass over the installed rows): a `watch` cell, not a
+    /// bus message, so the latest value is always readable, never dropped under load, and writes
+    /// are strictly ordered by this actor — a disable (`None`) can never be reordered behind or
+    /// dropped before a stale `Some`. Written
     /// only on the actor thread, from start-up and from a committed sync. The published `Authority`
     /// has always passed `VerifiedAumChain::verify`, and only a verified disablement clears it
     /// ([`publish_authority_change`]).
@@ -184,8 +185,8 @@ pub struct Params {
     pub(crate) control_time: watch::Sender<Option<ControlTimeSample>>,
 
     /// Sender for the runner's current epoch (Go's `b.cc`). The runner's [`Backend`] is the sole
-    /// writer: a logout moves it before anything else, and the peer tracker re-admits a retained peer set
-    /// only within the epoch that offered it.
+    /// writer: a logout moves it before anything else, and the peer tracker judges its installed map
+    /// again only within the epoch that offered it.
     pub(crate) epoch: watch::Sender<Epoch>,
 
     /// The profile's Tailnet-Lock chain store, opened by [`Runtime::spawn`](crate::Runtime) before
@@ -611,13 +612,14 @@ impl ControlRunner {
     /// `TKAEnabled` does ([`TkaAuthority::on_lock`]). A status that arrives while a task runs is
     /// judged when the task ends ([`apply_tka_synced`](Self::apply_tka_synced)).
     ///
-    /// Then `msg`, the map that reported `lock`, goes to the bus, or waits for the sync just
-    /// started while no chain is in force, as Go's waits for `tkaSyncIfNeeded` ([`MapHold`],
-    /// GeiserX #752).
+    /// Then `msg` and `install`, the map that reported `lock`, go to the bus, or wait for the sync
+    /// just started while no chain is in force, as Go's waits for `tkaSyncIfNeeded`
+    /// ([`MapHold`], GeiserX #752).
     async fn maybe_sync_tka(
         &mut self,
         lock: Option<&TkaStatus>,
         msg: Arc<StateUpdate>,
+        install: Install,
         self_key: Option<ts_keys::NodePublicKey>,
         self_ref: ActorRef<Self>,
     ) {
@@ -630,7 +632,7 @@ impl ControlRunner {
                 self.client.netmap_cache(),
                 &self.tka_authority,
                 lock,
-                msg,
+                (msg, install),
                 self_key,
                 Some(&mut self.handoff),
                 |authority, kind| start_tka_task(authority, config, keys, kind, self_ref),
@@ -1741,8 +1743,35 @@ async fn replay_netmap_cache(
     };
     tracing::info!(peers, "replaying cached netmap on cold start");
 
-    if let Err(e) = env.publish(Arc::new(update)).await {
-        tracing::warn!(error = %e, "publishing the cached netmap");
+    // The same vouched frame, as the map the peer tracker installs (Go's cached `setNetMapLocked`):
+    // withheld peers are an empty set, and the tracker still learns the self node and profiles.
+    let install = Install {
+        epoch: Epoch::initial(),
+        open: SessionOpen::Fresh,
+        map: Arc::new(ts_control::FoldedMap {
+            self_node: update.node.clone().map(Arc::new),
+            peers: match update.peer_update.as_ref() {
+                Some(ts_control::PeerUpdate::Full(rows)) => Arc::new(
+                    rows.iter()
+                        .map(|row| (row.id, Arc::new(row.clone())))
+                        .collect(),
+                ),
+                _ => Default::default(),
+            },
+            user_profiles: Arc::new(
+                update
+                    .user_profiles
+                    .iter()
+                    .map(|profile| (profile.id, Arc::new(profile.clone())))
+                    .collect(),
+            ),
+            ..ts_control::FoldedMap::default()
+        }),
+        cache_ack: None,
+        legacy: LegacyBits::of(&update),
+    };
+
+    if !publish_map(env, Arc::new(update), install).await {
         return None;
     }
 
@@ -1750,6 +1779,17 @@ async fn replay_netmap_cache(
     tracing::info!(region_id = %home, "restoring the cached home DERP region");
     home_region.send_replace(Some(home));
     Some(home)
+}
+
+/// The bus side of a logout: publish [`Reset`] for the new `epoch`, and only then run `finish`, the
+/// stop of the old epoch's authority task, which may wait on a chain write. The tracker withdraws
+/// the old session's peers at the `Reset`, so they are not left installed for as long as the task
+/// takes to end.
+async fn end_epoch(env: &crate::Env, epoch: Epoch, finish: impl Future<Output = ()>) {
+    if let Err(e) = env.publish(Reset { epoch }).await {
+        tracing::error!(error = %e, "publishing the end of the control epoch");
+    }
+    finish.await;
 }
 
 /// Put the chain start-up opened into the peer tracker's enforcement cell, before the cached
@@ -1801,7 +1841,7 @@ pub(crate) async fn enforce_tka_authority(
 
 /// Make the change the authority asks for in the peer tracker's enforcement cell: a verified chain
 /// is enforced ([`enforce_tka_authority`]), and a verified disablement clears the cell (Go
-/// `tkaApplyDisablementLocked` sets `b.tka = nil`), so the tracker admits its last whole peer set
+/// `tkaApplyDisablementLocked` sets `b.tka = nil`), so the tracker judges its installed map
 /// again with no authority.
 pub(crate) async fn publish_authority_change(
     cache: Option<&ts_control::NetmapCacheWriter>,
@@ -1901,12 +1941,13 @@ pub(crate) async fn take_task_result(
 /// force filters each map as it comes, and a logout drops the held maps with their session.
 ///
 /// The map stream keeps running meanwhile, so the hold merges each map into the one held before
-/// it ([`compat::merge`](crate::compat::merge)), as Go's status queue keeps only the newer of two
-/// netmaps (`canSkipStatus`, `control/controlclient/auto.go:797-835`) while its
-/// `SetControlClientStatus` waits for the sync. A long sync on a large tailnet then holds one
-/// peer set, not one per frame. An update the merge refuses is held beside the others. Unlike Go,
-/// the hold merges even when control sets `DisableSkipStatusQueue` (the client's outbox honours
-/// that knob): the merged update leaves the subscribers where the held ones in turn would.
+/// it ([`compat::merge`](crate::compat::merge) for the update, [`Install::merged_with`] for the
+/// install), as Go's status queue keeps only the newer of two netmaps (`canSkipStatus`,
+/// `control/controlclient/auto.go:797-835`) while its `SetControlClientStatus` waits for the sync.
+/// A long sync on a large tailnet then holds one peer set, not one per frame. Maps the merge
+/// refuses, or of different epochs, are held beside the others. Unlike Go, the hold merges even
+/// when control sets `DisableSkipStatusQueue` (the client's outbox honours that knob): the merged
+/// update leaves the subscribers where the held ones in turn would.
 ///
 /// Each map carries its own folded self node key. Once the map is sent, in the one send path that
 /// immediate and released maps share, the engine takes the latest `Persist` key if that is the
@@ -1916,10 +1957,19 @@ pub(crate) async fn take_task_result(
 /// while held keep the later map's self key.
 pub(crate) struct MapHold {
     env: crate::Env,
-    /// Each held update with its maps' latest self node key.
-    held: Vec<(Arc<StateUpdate>, Option<ts_keys::NodePublicKey>)>,
-    /// How many maps the held updates stand for, for the log.
+    held: Vec<HeldMap>,
+    /// How many maps the held entries stand for, for the log.
     held_maps: usize,
+}
+
+/// One map the runner publishes: its legacy update and the [`Install`] the peer tracker takes it
+/// from, which [`publish_map`] sends as a pair, and the self node key of its folded map, which the
+/// engine takes once the pair is sent. Entries are never coalesced beyond a merge of all three,
+/// so each keeps its own epoch and acknowledgement; a merge keeps the later map's key.
+pub(crate) struct HeldMap {
+    pub(crate) update: Arc<StateUpdate>,
+    pub(crate) install: Install,
+    pub(crate) self_key: Option<ts_keys::NodePublicKey>,
 }
 
 impl MapHold {
@@ -1942,24 +1992,32 @@ impl MapHold {
         cache: Option<&ts_control::NetmapCacheWriter>,
         cell: &watch::Sender<Option<Arc<ts_tka::Authority>>>,
         lock: Option<&TkaStatus>,
-        update: Arc<StateUpdate>,
+        (update, install): (Arc<StateUpdate>, Install),
         self_key: Option<ts_keys::NodePublicKey>,
         engine: Option<&mut crate::key_handoff::KeyHandoff>,
         start: impl FnOnce(&mut TkaAuthority, SyncKind),
     ) {
         take_lock_status(authority, cache, cell, lock, start).await;
-        self.publish(authority, cell, update, self_key, engine)
-            .await;
+        self.publish(
+            authority,
+            cell,
+            HeldMap {
+                update,
+                install,
+                self_key,
+            },
+            engine,
+        )
+        .await;
     }
 
-    /// Publish one map's update, after the maps held before it, or hold it while no chain is in
-    /// force (`cell` is empty) and `authority` runs a lock-on sync.
+    /// Publish one map, after the maps held before it, or hold it while no chain is in force
+    /// (`cell` is empty) and `authority` runs a lock-on sync.
     async fn publish(
         &mut self,
         authority: &TkaAuthority,
         cell: &watch::Sender<Option<Arc<ts_tka::Authority>>>,
-        update: Arc<StateUpdate>,
-        self_key: Option<ts_keys::NodePublicKey>,
+        map: HeldMap,
         mut engine: Option<&mut crate::key_handoff::KeyHandoff>,
     ) {
         if cell.borrow().is_none() && authority.syncs_lock() {
@@ -1969,14 +2027,14 @@ impl MapHold {
                      netmap until the lock's sync ends"
                 );
             }
-            self.hold(update, self_key);
+            self.hold(map);
             return;
         }
         // Defensive: maps are held only while a lock-on sync runs with no chain in force, and the
         // end of that sync releases them, so nothing is held here today. If something ever is, it
         // goes out before this newer map, never after it.
         self.release(engine.as_deref_mut()).await;
-        self.send(update, self_key, engine).await;
+        self.send(map, engine).await;
     }
 
     /// Adopt an authority task's result ([`take_task_result`]), then publish the maps held for the
@@ -2019,31 +2077,61 @@ impl MapHold {
         self.held_maps = 0;
     }
 
-    /// Hold `update` after the held ones, merged into the last of them when it can be. A merged
-    /// update keeps the later map's self key; a refused merge keeps each map's own.
-    fn hold(&mut self, update: Arc<StateUpdate>, self_key: Option<ts_keys::NodePublicKey>) {
+    /// Hold `map` after the held ones, merged into the last of them when it can be: both halves
+    /// merge, or neither does. A merged map keeps the later map's self key; a refused merge or an
+    /// epoch split keeps each map's own.
+    fn hold(&mut self, map: HeldMap) {
         self.held_maps += 1;
-        let Some((last, last_key)) = self.held.pop() else {
-            self.held.push((update, self_key));
+        let Some(last) = self.held.pop() else {
+            self.held.push(map);
             return;
         };
-        // Both are owned here: the runner hands each map over and keeps no copy.
-        let (last, update) = match (Arc::try_unwrap(last), Arc::try_unwrap(update)) {
-            (Ok(last), Ok(update)) => (last, update),
-            (last, update) => {
-                self.held
-                    .push((last.map_or_else(|shared| shared, Arc::new), last_key));
-                self.held
-                    .push((update.map_or_else(|shared| shared, Arc::new), self_key));
-                return;
-            }
+        if last.install.epoch != map.install.epoch {
+            self.held.extend([last, map]);
+            return;
+        }
+        let rewrap = |update: Result<StateUpdate, Arc<StateUpdate>>| {
+            update.map_or_else(|shared| shared, Arc::new)
         };
-        match crate::compat::merge(last, update) {
-            Ok(merged) => self.held.push((Arc::new(merged), self_key)),
-            Err((last, update)) => {
-                self.held.push((Arc::new(last), last_key));
-                self.held.push((Arc::new(update), self_key));
-            }
+        let (earlier, later) = (last.install, map.install);
+        let (earlier_key, later_key) = (last.self_key, map.self_key);
+        // Both are owned here: the runner hands each map over and keeps no copy.
+        match (Arc::try_unwrap(last.update), Arc::try_unwrap(map.update)) {
+            (Ok(first), Ok(second)) => match crate::compat::merge(first, second) {
+                Ok(merged) => {
+                    let install = earlier.merged_with(later, &merged);
+                    let update = Arc::new(merged);
+                    self.held.push(HeldMap {
+                        update,
+                        install,
+                        self_key: later_key,
+                    });
+                }
+                Err((first, second)) => self.held.extend([
+                    HeldMap {
+                        update: Arc::new(first),
+                        install: earlier,
+                        self_key: earlier_key,
+                    },
+                    HeldMap {
+                        update: Arc::new(second),
+                        install: later,
+                        self_key: later_key,
+                    },
+                ]),
+            },
+            (first, second) => self.held.extend([
+                HeldMap {
+                    update: rewrap(first),
+                    install: earlier,
+                    self_key: earlier_key,
+                },
+                HeldMap {
+                    update: rewrap(second),
+                    install: later,
+                    self_key: later_key,
+                },
+            ]),
         }
     }
 
@@ -2057,27 +2145,28 @@ impl MapHold {
             );
         }
         self.held_maps = 0;
-        for (update, self_key) in core::mem::take(&mut self.held) {
-            self.send(update, self_key, engine.as_deref_mut()).await;
+        for map in core::mem::take(&mut self.held) {
+            self.send(map, engine.as_deref_mut()).await;
         }
     }
 
-    /// Hand one map's update to the bus, the one place a map is sent. Only a map the bus took
-    /// hands its self key to the engine, at once, in the order the maps are sent.
+    /// Publish one map as the runner does ([`publish_map`]), the one place a map is sent. Only a
+    /// map the bus took in full hands its self key to the engine, at once, in the order the maps
+    /// are sent. Whether the broker took both halves.
     async fn send(
-        &mut self,
-        update: Arc<StateUpdate>,
-        self_key: Option<ts_keys::NodePublicKey>,
+        &self,
+        HeldMap {
+            update,
+            install,
+            self_key,
+        }: HeldMap,
         engine: Option<&mut crate::key_handoff::KeyHandoff>,
-    ) {
-        match self.env.publish(update).await {
-            Ok(()) => {
-                if let Some(engine) = engine {
-                    engine.apply(self_key).await;
-                }
-            }
-            Err(e) => tracing::error!(error = %e, "publishing netmap update"),
+    ) -> bool {
+        let sent = publish_map(&self.env, update, install).await;
+        if sent && let Some(engine) = engine {
+            engine.apply(self_key).await;
         }
+        sent
     }
 }
 
@@ -2100,6 +2189,12 @@ impl MapHold {
 /// control's first netmap. These are conservative gates kept from before the chain store: Go
 /// replays its cached map under whatever authority it opened.
 ///
+/// A cached peer list that repeats a node ID is ambiguous: the folded map keeps one row per ID, so
+/// replaying it would keep whichever row came last, which the cache's order does not vouch for.
+/// Such a list withholds every cached peer (with a warning) until control's first netmap.
+///
+/// A cache with no self node withholds its peers too: the tracker's backend installs no map without one.
+///
 /// The chain is safe to enforce with because it was re-verified from genesis when start-up opened
 /// it, and it is read out of the same directory the netmap is, vetted as private to this user.
 pub(crate) async fn load_cached_netmap(
@@ -2119,6 +2214,32 @@ pub(crate) async fn load_cached_netmap(
         );
         update.peer_update = None;
         update.peer_patches.clear();
+    }
+
+    // The tracker installs a map only with a self node, so the peers of a cache that has none
+    // would reach the legacy subscribers and no one else: they wait for control's first map.
+    if update.node.is_none() && update.peer_update.is_some() {
+        tracing::warn!(
+            "the cached netmap has no self node; withholding its peers until control's first netmap"
+        );
+        update.peer_update = None;
+        update.peer_patches.clear();
+    }
+
+    // A raw cache written before the cache stored folded maps could repeat a node ID in its
+    // `Peers`. A map holds one row per ID and the old order of the rows is not kept, so which one
+    // stood for the peer is not known: none is replayed, as when the chain cannot vouch for them,
+    // and control's first map brings them back.
+    if let Some(ts_control::PeerUpdate::Full(rows)) = update.peer_update.as_ref() {
+        let ids: std::collections::HashSet<_> = rows.iter().map(|row| row.id).collect();
+        if ids.len() != rows.len() {
+            tracing::warn!(
+                "the cached netmap lists a node ID twice; withholding its peers until control's \
+                 first netmap"
+            );
+            update.peer_update = None;
+            update.peer_patches.clear();
+        }
     }
 
     Some(update)
@@ -2275,6 +2396,46 @@ fn spawn_sideband_reader(
     })
 }
 
+/// Publish a map's legacy `StateUpdate` and then its [`Install`] on the bus, as one pair under
+/// [`Env::tracker_input_order`](crate::Env::tracker_input_order): no TSMP or observed disco key
+/// is published between them. The broker delivers every message the peer tracker takes in one
+/// order, so the tracker meets each disco key on the same side of the map as the update, and a
+/// subscriber of both values gets the update before any `PeerState` the map causes. Whether the
+/// broker took **both** sends.
+async fn publish_map(env: &crate::Env, update: Arc<StateUpdate>, install: Install) -> bool {
+    let _order = env.tracker_input_order().await;
+    if let Err(e) = env.publish(update).await {
+        tracing::error!(error = %e, "publishing netmap update");
+        return false;
+    }
+    if let Err(e) = env.publish(install).await {
+        tracing::error!(error = %e, "publishing the map to install");
+        return false;
+    }
+    true
+}
+
+/// A map's legacy projection and the [`Install`] the peer tracker gets for it: the projection's
+/// bits decide the tracker's publication and whether it installs the map in place, and the frame's
+/// cache acknowledgement rides the install.
+pub(crate) fn map_messages(
+    legacy: &mut crate::compat::LegacyProjection,
+    open: SessionOpen,
+    map: Arc<ts_control::FoldedMap>,
+    cache_ack: Option<ts_control::NetmapCacheAck>,
+    epoch: Epoch,
+) -> (StateUpdate, Install) {
+    let update = legacy.project(open, &map);
+    let install = Install {
+        epoch,
+        open,
+        legacy: LegacyBits::of(&update),
+        cache_ack,
+        map,
+    };
+    (update, install)
+}
+
 /// Copy the client's latest control time to the peer tracker's cell, if it is of the current
 /// epoch. Two writers do this: the sideband reader, for keep-alives, and the runner before it
 /// publishes each netmap, so that the tracker finds that netmap's sample, or a later one, when it
@@ -2303,27 +2464,22 @@ fn forward_control_time(
 impl ControlRunner {
     /// Go `Logout`'s effect here, after [`Backend::logout`] moved to a new epoch with no login
     /// goal: every status, sideband value and TKA sync the client started before it is dropped on
-    /// arrival. The running authority task is stopped and joined first, so nothing of the old
-    /// epoch writes the profile's chain after the logout returns (design F2a-3).
+    /// arrival. The old session's peers are withdrawn first ([`end_epoch`]), then the running
+    /// authority task is stopped and joined, so nothing of the old epoch writes the profile's
+    /// chain after the logout returns.
     async fn enter_epoch(&mut self) {
-        // The epoch moved first (`Backend::logout`), so from here on the peer tracker installs
-        // nothing of the old session's peer set again, not even for an authority the stopped
-        // sync below committed (review 88 R3-H4).
-        let epoch = self.backend.epoch();
-        self.finish_tka_task().await;
+        // The epoch moved first (`Backend::logout`). The peer tracker drops the old session's map
+        // (Go `resetForProfileChangeLocked`); the broker delivers in publication order, so the
+        // reset lands behind every map of the old epoch the runner published. It is published
+        // before the sync below is stopped, and an authority that sync commits before the tracker
+        // takes the reset is refused by the tracker's epoch guard (the shared epoch already moved),
+        // so it never judges the old map.
+        let env = self.params.env.clone();
+        end_epoch(&env, self.backend.epoch(), self.finish_tka_task()).await;
         // A control time the tracker has not applied yet is from the old epoch.
         self.params.control_time.send_replace(None);
         // The bus subscribers hold the old epoch's netmap; the next map restates everything.
         self.legacy.reset();
-        // Behind every update the old epoch published: the peer tracker drops the old set.
-        if let Err(e) = self
-            .params
-            .env
-            .publish(crate::peer_tracker::EpochStarted(epoch))
-            .await
-        {
-            tracing::error!(error = %e, "publishing the new control epoch");
-        }
     }
 
     /// Submit a login goal (Go `Auto.Login`) through [`Backend::submit_login`], with the
@@ -2363,6 +2519,7 @@ impl ControlRunner {
     async fn on_map_frame(
         &mut self,
         msg: Arc<StateUpdate>,
+        install: Install,
         lock: Option<&TkaStatus>,
         self_key: Option<ts_keys::NodePublicKey>,
         ctx: &mut Context<Self, ()>,
@@ -2433,11 +2590,12 @@ impl ControlRunner {
         // A map with no `TKAInfo` this session reads as the lock off, as Go's `TKAEnabled` does
         // (`map.go`, `lastTKAInfo != nil && !Disabled`): with a chain held, that asks control for
         // its disablement secret, and only a secret the chain verifies turns the lock off. Then
-        // the update goes to the bus, or, with the lock on and no chain in force, waits for the
-        // sync this map started (GeiserX #752). The netmap cache is acknowledged by the peer
-        // tracker once it has installed this update (`ts_control::NetmapCacheAck`), not here:
-        // handing it to the bus is not installing it.
-        self.maybe_sync_tka(lock, msg, self_key, ctx.actor_ref().clone())
+        // the map goes to the bus (its update, then its install, [`publish_map`]), or, with the
+        // lock on and no chain in force, waits for the sync this map started (GeiserX #752). The
+        // netmap cache is acknowledged by the peer tracker once it has installed this map
+        // (`ts_control::NetmapCacheAck`, which rides the install), not here: handing the update to
+        // the bus is not installing it.
+        self.maybe_sync_tka(lock, msg, install, self_key, ctx.actor_ref().clone())
             .await;
     }
 }
@@ -2445,33 +2603,33 @@ impl ControlRunner {
 /// What a status's map hands the runner's frame.
 pub(crate) struct StatusMap {
     pub(crate) update: Arc<StateUpdate>,
-    /// The folded map the update projects, for its lock status.
-    pub(crate) folded: Arc<ts_control::FoldedMap>,
+    /// The map the peer tracker installs, with the folded map for its lock status.
+    pub(crate) install: Install,
     /// The folded map's own self node key, which the engine checks against the latest `Persist`
     /// key once the map is sent ([`KeyHandoff::apply`](crate::key_handoff::KeyHandoff::apply)).
     pub(crate) self_key: Option<ts_keys::NodePublicKey>,
 }
 
 /// A status as the runner takes it: its `Persist` first (control RPCs use its node key from here
-/// on, even for a status with no map), then, for a map, its projection and the node key it offers
-/// the engine. The folded map's self node names the key, not `update.node`, which only a change
-/// carries.
+/// on, even for a status with no map), then, for a map, its update and install ([`map_messages`])
+/// and the node key it offers the engine. The folded map's self node names the key, not
+/// `update.node`, which only a change carries.
 pub(crate) fn status_map(
     handoff: &mut crate::key_handoff::KeyHandoff,
     legacy: &mut crate::compat::LegacyProjection,
+    epoch: Epoch,
     st: Status,
 ) -> Option<StatusMap> {
     handoff.adopt(st.persist.as_ref());
     let map = st.map?;
     match map.change {
         MapChange::Rebuild { open, map: folded } => {
-            let mut update = legacy.project(open, &folded);
-            update.netmap_cache = map.cache_ack;
             let self_key = folded.self_node.as_ref().map(|node| node.node_key);
+            let (update, install) = map_messages(legacy, open, folded, map.cache_ack, epoch);
             Some(StatusMap {
                 update: Arc::new(update),
+                install,
                 self_key,
-                folded,
             })
         }
         _ => {
@@ -2495,8 +2653,10 @@ impl Message<Status> for ControlRunner {
         if let Some(err) = &st.err {
             tracing::warn!(error = %err, "control map poll");
         }
-        if let Some(m) = status_map(&mut self.handoff, &mut self.legacy, st) {
-            self.on_map_frame(m.update, m.folded.tka.as_ref(), m.self_key, ctx)
+        let epoch = self.backend.epoch();
+        if let Some(m) = status_map(&mut self.handoff, &mut self.legacy, epoch, st) {
+            let folded = m.install.map.clone();
+            self.on_map_frame(m.update, m.install, folded.tka.as_ref(), m.self_key, ctx)
                 .await;
         }
     }
@@ -4756,7 +4916,7 @@ mod first_sync_hold_tests {
         Some(pair.public)
     }
     use crate::{
-        peer_tracker::{AllPeers, PeerState, PeerTracker, tka_tests},
+        peer_tracker::{AllPeers, Install, PeerState, PeerTracker, tka_tests},
         tka_chain::{ChainState, SyncKind, SyncOutcome, SyncResult, TkaAuthority, TkaChainStore},
         tka_sync::{SyncedTka, TkaSyncDriverError, test_control::StubControl},
     };
@@ -4803,12 +4963,33 @@ mod first_sync_hold_tests {
         node
     }
 
-    /// A map that reports `lock` and lists `peers`.
-    fn map(lock: &TkaStatus, peers: Vec<Node>) -> Arc<StateUpdate> {
-        Arc::new(StateUpdate {
-            tka: Some(lock.clone()),
-            ..tka_tests::netmap_with_peers(peers)
-        })
+    /// A map that reports `lock` and lists `peers`, as the runner hands it over.
+    fn map(lock: &TkaStatus, peers: Vec<Node>) -> (Arc<StateUpdate>, Install) {
+        pair(Some(lock), peers)
+    }
+
+    /// The runner's own pair for a fresh session's map that reports `lock` (`None`: no `TKAInfo`)
+    /// and lists `peers` beside a self node: its update and its [`Install`], as `on_map_frame`
+    /// hands them to [`MapHold::take_map`] ([`map_messages`](super::map_messages)).
+    fn pair(lock: Option<&TkaStatus>, peers: Vec<Node>) -> (Arc<StateUpdate>, Install) {
+        let map = ts_control::FoldedMap {
+            self_node: Some(Arc::new(tka_tests::peer_node(
+                "self",
+                [0xee; 32],
+                Vec::new(),
+            ))),
+            peers: Arc::new(peers.into_iter().map(|p| (p.id, Arc::new(p))).collect()),
+            tka: lock.cloned(),
+            ..Default::default()
+        };
+        let (update, install) = super::map_messages(
+            &mut Default::default(),
+            ts_control::SessionOpen::Fresh,
+            Arc::new(map),
+            None,
+            ts_control::Epoch::initial(),
+        );
+        (Arc::new(update), install)
     }
 
     /// A `start` that runs a task returning `result` once `gate` opens, reporting into `reports`.
@@ -5039,9 +5220,7 @@ mod first_sync_hold_tests {
     async fn with_no_lock_and_no_chain_each_map_is_published_at_once() {
         let mut rt = Harness::start().await;
         let mut owner = TkaAuthority::open(TkaChainStore::memory()).await;
-        let no_info = Arc::new(tka_tests::netmap_with_peers(vec![peer(
-            "unsigned", 3, 10, None,
-        )]));
+        let no_info = pair(None, vec![peer("unsigned", 3, 10, None)]);
         rt.hold
             .take_map(
                 &mut owner, None, &rt.cell, None, no_info, None, None, no_task,
@@ -5701,13 +5880,11 @@ mod first_sync_hold_tests {
         let (open, gate) = oneshot::channel();
         let mut sync = Some(starter(&tx, gate, Ok(SyncOutcome::Chain(chain.clone()))));
         for (n, self_key) in self_keys.into_iter().enumerate() {
-            let update = StateUpdate {
-                seq: if split { n as i64 + 1 } else { 0 },
-                tka: Some(on.clone()),
-                ..tka_tests::netmap_with_peers(vec![peer("signed", 2, 9, Some(&signer))])
-            };
+            let (mut update, install) = pair(Some(&on), vec![peer("signed", 2, 9, Some(&signer))]);
+            let held = Arc::get_mut(&mut update).expect("the pair's update is unshared");
+            held.seq = if split { n as i64 + 1 } else { 0 };
+            let update = (update, install);
             let engine = Some(&mut stack.handoff);
-            let update = Arc::new(update);
             match sync.take() {
                 Some(sync) => {
                     rt.hold
@@ -5762,7 +5939,7 @@ mod first_sync_hold_tests {
         self_key: Option<ts_keys::NodePublicKey>,
     ) {
         let mut owner = TkaAuthority::open(TkaChainStore::memory()).await;
-        let later = Arc::new(tka_tests::netmap_with_peers(vec![]));
+        let later = pair(None, vec![]);
         rt.hold
             .take_map(
                 &mut owner,
@@ -5980,7 +6157,13 @@ mod first_sync_hold_tests {
         // Map 1: self K1 and `Persist` K1. Map 2: self K2 under a `Persist` that still names K1.
         for self_pair in [&k1, &k2] {
             let status = map_status(Some(&persist(&k1)), &node_of(self_pair));
-            let mut m = status_map(&mut stack.handoff, &mut legacy, status).unwrap();
+            let mut m = status_map(
+                &mut stack.handoff,
+                &mut legacy,
+                ts_control::Epoch::initial(),
+                status,
+            )
+            .unwrap();
             Arc::get_mut(&mut m.update).unwrap().tka = Some(on.clone());
             let start: Start<'_> = match sync.take() {
                 Some(sync) => Box::new(sync),
@@ -5992,7 +6175,7 @@ mod first_sync_hold_tests {
                     None,
                     &rt.cell,
                     Some(&on),
-                    m.update,
+                    (m.update, m.install),
                     m.self_key,
                     Some(&mut stack.handoff),
                     start,
@@ -6024,7 +6207,13 @@ mod first_sync_hold_tests {
 
         // The next status carries K2 as both its self key and its `Persist` key.
         let status = map_status(Some(&persist(&k2)), &node_of(&k2));
-        let mut m = status_map(&mut stack.handoff, &mut legacy, status).unwrap();
+        let mut m = status_map(
+            &mut stack.handoff,
+            &mut legacy,
+            ts_control::Epoch::initial(),
+            status,
+        )
+        .unwrap();
         Arc::get_mut(&mut m.update).unwrap().tka = Some(on.clone());
         rt.hold
             .take_map(
@@ -6032,7 +6221,7 @@ mod first_sync_hold_tests {
                 None,
                 &rt.cell,
                 Some(&on),
-                m.update,
+                (m.update, m.install),
                 m.self_key,
                 Some(&mut stack.handoff),
                 no_task,

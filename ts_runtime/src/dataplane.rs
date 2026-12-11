@@ -492,24 +492,11 @@ impl kameo::Actor for DataplaneActor {
         // Peers advertise their disco key over TSMP immediately after an eligible WireGuard
         // session is established, so the sink must be installed before the dataplane starts
         // running or the first advertisement is lost.
-        let (disco_key_tx, mut disco_key_rx) = mpsc::unbounded_channel();
+        let (disco_key_tx, disco_key_rx) = mpsc::unbounded_channel();
         dataplane.install_disco_key_sink(Some(disco_key_tx)).await;
 
-        let disco_key_env = env.clone();
-        let disco_key_task = tokio::task::spawn(async move {
-            while let Some((peer, advert)) = disco_key_rx.recv().await {
-                let key = ts_keys::DiscoPublicKey::from(advert.key);
-
-                tracing::debug!(?peer, %key, "publishing TSMP-advertised peer disco key");
-
-                if let Err(e) = disco_key_env
-                    .publish(PeerDiscoKeyAdvertisement { peer, key })
-                    .await
-                {
-                    tracing::error!(error = %e, "publishing TSMP disco-key advertisement");
-                }
-            }
-        });
+        let disco_key_task =
+            tokio::task::spawn(forward_disco_key_adverts(disco_key_rx, env.clone()));
 
         env.subscribe::<PeerRouteUpdate>(&slf).await?;
         env.subscribe::<SelfRouteUpdate>(&slf).await?;
@@ -841,6 +828,26 @@ fn apply_tunnel_peer(
             hybrid: false,
         },
     );
+}
+
+/// Publish each TSMP disco-key advertisement the data plane learns as a
+/// [`PeerDiscoKeyAdvertisement`] for the peer tracker, under
+/// [`Env::tracker_input_order`](crate::Env::tracker_input_order) so none lands between a map's two
+/// bus messages. Ends when the data plane drops its sink.
+async fn forward_disco_key_adverts(
+    mut adverts: mpsc::UnboundedReceiver<ts_dataplane::async_tokio::LearnedDiscoKey>,
+    env: Env,
+) {
+    while let Some((peer, advert)) = adverts.recv().await {
+        let key = ts_keys::DiscoPublicKey::from(advert.key);
+
+        tracing::debug!(?peer, %key, "publishing TSMP-advertised peer disco key");
+
+        let _order = env.tracker_input_order().await;
+        if let Err(e) = env.publish(PeerDiscoKeyAdvertisement { peer, key }).await {
+            tracing::error!(error = %e, "publishing TSMP disco-key advertisement");
+        }
+    }
 }
 
 #[cfg(test)]

@@ -30,10 +30,11 @@
 //!   `Authority`, the control runner publishes it to the peer tracker's enforcement cell and the
 //!   peer-trust chokepoint fails **closed** — a peer presenting a missing or unauthorized
 //!   `key_signature` is **dropped** at the peer-db upsert path (`peer_tracker::tka_snapshot_admits`,
-//!   matching Go's `tkaFilterNetmapLocked`). Installing the `Authority` also re-filters the peers
-//!   **already** in the db (`peer_tracker::tka_reevaluate_peer_db`), because this sync is
-//!   asynchronous: the netmap that announced the lock was applied before the `Authority` existed,
-//!   whereas Go filters that same netmap in the pass that synced it. With no lock synced, every peer
+//!   matching Go's `tkaFilterNetmapLocked`). The sync is asynchronous, so when no chain is in
+//!   force the map that announces the lock starts the first sync and waits in the runner's
+//!   `MapHold`; the runner adopts the sync's result before it releases that map, as Go filters
+//!   the netmap in the pass that synced it. Installing a later `Authority` judges whatever map is
+//!   already installed again (`peer_tracker::TkaAuthorityChanged`). With no lock synced, every peer
 //!   is admitted (Go's `b.tka == nil` early return). Control reporting the lock off does not by
 //!   itself clear a verified chain: as in Go, [`check_disablement`] fetches control's disablement
 //!   secret, and only a secret the chain verifies (Go `ValidDisablement`) removes the chain and

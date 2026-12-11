@@ -97,6 +97,7 @@ async fn run_disco_key_observer(
             },
         };
 
+        let _order = env.tracker_input_order().await;
         if let Err(e) = env.publish(msg).await {
             tracing::error!(error = %e, "publishing an observed peer disco key");
         }
