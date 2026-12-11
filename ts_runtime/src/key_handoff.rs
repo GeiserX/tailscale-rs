@@ -14,18 +14,13 @@ use ts_keys::{NodeKeyPair, NodePublicKey, NodeState};
 
 use crate::{dataplane::DataplaneActor, direct::DirectManager, multiderp::Multiderp};
 
-/// What a map offers the engine: its own folded self node key, and the `Persist` key if that is it.
-#[derive(Clone, Default)]
-pub(crate) struct Offer {
-    pub(crate) self_key: Option<NodePublicKey>,
-    pub(crate) candidate: Option<Arc<NodeKeyPair>>,
-}
-
 /// The keys the runner uses, and the node key the engine runs under.
 #[derive(Clone)]
 pub(crate) struct KeyHandoff {
     /// The keys control RPCs use: the latest `Persist`'s node key over the start-up keys.
     keys: Arc<NodeState>,
+    /// The latest `Persist`'s key pair, shared, the one key the engine may be handed.
+    pair: Arc<NodeKeyPair>,
     /// The node key the magicsock cell, every DERP region and the tunnel all hold.
     applied: NodePublicKey,
     direct: ActorRef<DirectManager>,
@@ -45,6 +40,7 @@ impl KeyHandoff {
     ) -> Self {
         Self {
             applied: keys.node_keys.public,
+            pair: Arc::new(keys.node_keys.clone()),
             keys,
             direct,
             derp,
@@ -72,25 +68,17 @@ impl KeyHandoff {
         keys.node_keys = (**persist.private()).clone();
         keys.old_node_key = persist.old_node_key;
         self.keys = Arc::new(keys);
+        self.pair = persist.private().clone();
     }
 
-    /// What a map offers the engine: its status's `Persist` key as the candidate, if the map's own self node
-    /// key (the folded map's, not the projected update's) is that key. Go derives the engine key
-    /// from `Persist.PrivateNodeKey` only when its public half is the netmap's node key.
-    pub(crate) fn offer(persist: Option<&Persist>, self_key: Option<NodePublicKey>) -> Offer {
-        Offer {
-            self_key,
-            candidate: persist
-                .filter(|p| self_key == Some(p.node_key()))
-                .map(|p| p.private().clone()),
-        }
-    }
-
-    /// Hand the engine the key a map offered, right after the bus took that map, if it is not the
-    /// one the engine runs under. Each sent map is applied in order: a failed handoff records
-    /// nothing, so a later map offering the same key retries it.
-    pub(crate) async fn apply(&mut self, candidate: Option<Arc<NodeKeyPair>>) {
-        if let Some(keys) = candidate.filter(|k| k.public != self.applied) {
+    /// Hand the engine the latest `Persist` key right after the bus took a map whose own self node
+    /// key (the folded map's) is that key, if the engine is not on it yet. This is Go's
+    /// `authReconfig` rule (`ipn/ipnlocal/local.go:6486-6489`): the engine key is the current
+    /// `Persist.PrivateNodeKey`, used only when its public half is the netmap's node key. A failed
+    /// handoff records nothing, so the next such map retries it.
+    pub(crate) async fn apply(&mut self, self_key: Option<NodePublicKey>) {
+        if self_key == Some(self.pair.public) && self.pair.public != self.applied {
+            let keys = self.pair.clone();
             self.hand_off(&keys).await;
         }
     }
@@ -196,7 +184,7 @@ pub(crate) mod tests {
             self.handoff.steps.lock().unwrap().clone()
         }
 
-        /// One map: its `Persist` adopted first, then, if the bus `took` the map, its candidate
+        /// One map: its `Persist` adopted first, then, if the bus `took` the map, its self key
         /// applied. Returns the RPC keys the map's frame sees.
         async fn map(
             &mut self,
@@ -206,8 +194,7 @@ pub(crate) mod tests {
         ) -> NodePublicKey {
             self.handoff.adopt(persist);
             let seen = self.handoff.keys().node_keys.public;
-            let candidate = KeyHandoff::offer(persist, self_key).candidate;
-            self.handoff.apply(candidate.filter(|_| took)).await;
+            self.handoff.apply(self_key.filter(|_| took)).await;
             seen
         }
     }
@@ -393,10 +380,10 @@ pub(crate) mod tests {
     }
 
     /// The runner's status path, on real `Status` values: the `Persist` is adopted for RPCs first,
-    /// and a map offers the engine the `Persist` key only when the map's own folded self key is it,
-    /// even when the projected update omits the self node.
+    /// and a map carries its own folded self key, even when the projected update omits the self
+    /// node. The engine takes the `Persist` key only after a map whose self key is that key.
     #[tokio::test]
-    async fn a_status_map_offers_the_engine_the_persist_key_of_its_own_map() {
+    async fn a_status_map_carries_the_self_key_of_its_own_map() {
         use crate::control_runner::status_map;
 
         let mut stack = Stack::start().await;
@@ -423,7 +410,8 @@ pub(crate) mod tests {
         assert!(status_map(&mut stack.handoff, &mut legacy, auth).is_none());
         assert_eq!(stack.handoff.keys().node_keys.public, old);
 
-        // The map that carries K: RPC keys are K, and K is on offer, with the self node projected.
+        // The map that carries K: RPC keys are K, and the map's self key is K, with the self node
+        // projected.
         let m = status_map(
             &mut stack.handoff,
             &mut legacy,
@@ -431,10 +419,10 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(m.keys.node_keys.public, new.public);
-        assert_eq!(m.offer.candidate.map(|k| k.public), Some(new.public));
+        assert_eq!(m.self_key, Some(new.public));
         assert!(m.update.node.is_some());
 
-        // The same self node again: the projected update omits it, and K is still on offer.
+        // The same self node again: the projected update omits it, and the self key is still K.
         let m = status_map(
             &mut stack.handoff,
             &mut legacy,
@@ -445,9 +433,10 @@ pub(crate) mod tests {
             m.update.node.is_none(),
             "a continuing map omits the self node"
         );
-        assert_eq!(m.offer.candidate.map(|k| k.public), Some(new.public));
+        assert_eq!(m.self_key, Some(new.public));
 
-        // A map whose self key is not its `Persist` key offers nothing, but RPCs follow `Persist`.
+        // A map whose self key is not its `Persist` key: RPCs follow `Persist`, and the engine,
+        // handed that map, takes nothing.
         let m = status_map(
             &mut stack.handoff,
             &mut legacy,
@@ -455,14 +444,8 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(m.keys.node_keys.public, other.public);
-        assert!(
-            m.offer.candidate.is_none(),
-            "a mismatch changes no engine key"
-        );
-
-        // No `Persist`: nothing on offer.
-        let m = status_map(&mut stack.handoff, &mut legacy, map_status(None, &node)).unwrap();
-        assert!(m.offer.candidate.is_none());
+        stack.handoff.apply(m.self_key).await;
+        assert!(stack.steps().is_empty(), "a mismatch changes no engine key");
         assert_eq!(stack.engine_keys().await, [old; 4]);
     }
 
