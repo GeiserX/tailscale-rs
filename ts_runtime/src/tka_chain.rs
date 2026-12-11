@@ -278,10 +278,13 @@ impl ProfileLease {
 /// the names an earlier crash may have left.
 static STAGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Remove the staging files a write that never finished left in `dir` (`tka-chain.<anything>.tmp`),
-/// called with the lease held, so none of them can belong to a live write. Without this, every
-/// crash between a stage's creation and its rename leaves one more, and a process that always
-/// starts with the same pid tries those same names first: after 9 of them every write fails.
+/// Remove the staging files a write that never finished left in `dir` (`tka-chain.<pid>-<n>.tmp`,
+/// both parts decimal digits, as [`ProfileLease::write_chain`] names them), called with the lease
+/// held, so none of them can belong to a live write. Any other file, such as a
+/// `tka-chain.manual-backup.tmp` an operator left there, stays. Without this, every crash between
+/// a stage's creation and its rename leaves one more, and a process that always starts with the
+/// same pid tries those same names first: after 9 of them the first write of that process fails
+/// (each name it tries moves its counter on, so a later write can find a free one).
 /// Go's `atomicfile.WriteFile` names each stage at random (`os.CreateTemp`,
 /// `atomicfile/atomicfile.go:26`), so its leftovers never block a write, but they stay forever;
 /// here they go. A stage that cannot be removed is logged and left: the write still tries 9 names.
@@ -301,10 +304,13 @@ fn sweep_stale_stages(dir: &Path) {
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
         let is_stage = name
             .to_str()
             .and_then(|name| name.strip_prefix(&prefix))
-            .is_some_and(|rest| rest.ends_with(".tmp"));
+            .and_then(|rest| rest.strip_suffix(".tmp"))
+            .and_then(|rest| rest.split_once('-'))
+            .is_some_and(|(pid, n)| digits(pid) && digits(n));
         if !is_stage {
             continue;
         }
@@ -1342,9 +1348,10 @@ mod tests {
     /// Issue #757: staging files left by crashes never block a write. Each crash between a
     /// stage's creation and its rename leaves `tka-chain.<pid>-<n>.tmp`, and a process that
     /// always has the same pid (pid 1 in a container) counts `n` from 0 again, so the names it
-    /// tries next are the ones earlier crashes took. Before the fix, 9 taken names failed every
-    /// write with `AlreadyExists`, so every sync failed and the node never adopted a newer chain.
-    /// Now the stale stages go when the lease is taken, and other entries stay.
+    /// tries next are the ones earlier crashes took. Before the fix, 9 taken names failed the
+    /// process's first write with `AlreadyExists`, so its first sync could not adopt a newer
+    /// chain. Now the stale stages go when the lease is taken, and other entries stay, a file
+    /// that only looks like a stage among them.
     #[tokio::test]
     async fn stale_staging_files_never_block_a_chain_write() {
         let dir = scratch_dir("stale-stages");
@@ -1365,7 +1372,16 @@ mod tests {
             std::fs::write(path, b"half a chain").unwrap();
         }
         // Entries that are not this store's stages stay where they are.
-        let kept = ["netmap.json.tmp", "tka-chain.tmp", "tka-chain.backup"];
+        let kept = [
+            "netmap.json.tmp",
+            "tka-chain.tmp",
+            "tka-chain.backup",
+            "tka-chain.manual-backup.tmp",
+            "tka-chain.12-.tmp",
+            "tka-chain.-3.tmp",
+            "tka-chain.12-3-4.tmp",
+            "tka-chain.12-3.tmp.old",
+        ];
         for name in kept {
             std::fs::write(dir.join(name), b"kept").unwrap();
         }
