@@ -2169,8 +2169,9 @@ async fn map_statuses_carry_the_private_half_of_the_registered_node_key() {
         })
         .await;
     let new: ts_keys::NodePublicKey = register["NodeKey"].as_str().unwrap().parse().unwrap();
-    // The first map status after the register, within one deadline: statuses without a map are
-    // skipped, and that map must already carry the new key.
+    // The first map status after the register, within one deadline: statuses without a map, the
+    // login result among them, carry no `Persist` and are skipped, and that map must already
+    // carry the new key.
     let deadline = tokio::time::Instant::now() + WAIT;
     let persist = loop {
         let st = tokio::time::timeout_at(deadline, client.statuses.recv())
@@ -2180,6 +2181,11 @@ async fn map_statuses_carry_the_private_half_of_the_registered_node_key() {
         if st.map.is_some() {
             break st.persist.expect("a map status carries a persist");
         }
+        assert!(
+            st.persist.is_none(),
+            "a status without a map carries no persist: {:?}",
+            st.auth
+        );
     };
     assert_eq!(persist.node_key(), new, "the registered key");
     assert_eq!(derived(&persist), new, "its secret derives that key");
