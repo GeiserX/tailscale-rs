@@ -1371,6 +1371,7 @@ fn status_node_json(n: &StatusNode) -> serde_json::Value {
         "allowed_routes": n.allowed_routes.iter().map(|r| r.to_string()).collect::<Vec<_>>(),
         "is_exit_node": n.is_exit_node,
         "cur_addr": n.cur_addr.map(|a| a.to_string()),
+        "peer_relay": n.peer_relay,
         "relay": n.relay,
         "ssh_host_keys": n.ssh_host_keys,
         // Go `ipnstate.PeerStatus.Expired`. An expired peer is still listed — that is the whole
@@ -2775,6 +2776,7 @@ mod tests {
             allowed_routes: vec![],
             is_exit_node: false,
             cur_addr: None,
+            peer_relay: Some("192.0.2.9:7777:vni:42".to_string()),
             relay: Some("nyc".to_string()),
             ssh_host_keys: vec![],
             expired: false,
@@ -2794,6 +2796,7 @@ mod tests {
         assert_eq!(v["self"]["ipv4"], "100.64.0.1");
         assert_eq!(v["self"]["online"], true);
         assert_eq!(v["self"]["relay"], "nyc");
+        assert_eq!(v["self"]["peer_relay"], "192.0.2.9:7777:vni:42");
         assert_eq!(v["magic_dns_suffix"], "tail0.ts.net");
         assert!(v["peers"].as_array().unwrap().is_empty());
         assert!(v["active_exit_node"].is_null());

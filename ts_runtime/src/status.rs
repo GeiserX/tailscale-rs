@@ -23,7 +23,7 @@
 //!   `online` stays tri-state (`None` = unknown), never fabricated to `false`.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     net::{IpAddr, SocketAddr},
 };
 
@@ -148,17 +148,29 @@ pub struct StatusNode {
     /// Whether this node advertises a default route (`0.0.0.0/0` or `::/0`), making it eligible to
     /// be selected as an exit node.
     pub is_exit_node: bool,
-    /// The current trusted direct UDP endpoint for this peer, if a direct path is confirmed right now
-    /// (Go `ipnstate.PeerStatus.CurAddr`). `Some` ⇒ traffic to this peer flows directly to this
-    /// address; `None` ⇒ it relays via DERP (see [`relay`](Self::relay)). Mutually exclusive with a
-    /// `relay` for a routed peer, mirroring Go's empty-vs-set `CurAddr`/`Relay` strings. A live
-    /// snapshot — the direct path can expire/re-confirm between calls. Always `None` for the self node
-    /// and a whois lookup (no path to oneself; whois is an ownership query).
+    /// The trusted direct UDP endpoint magicsock holds for this peer right now (Go
+    /// `ipnstate.PeerStatus.CurAddr`). It is a snapshot of magicsock's path state, not of the
+    /// route: a fresh address can show before the route updater moves the peer onto the magicsock
+    /// transport, and `None` can coincide with a route that is stale until the next rebuild, or
+    /// with no resolved route at all. `None` means no trusted direct address; the peer may still
+    /// send over a confirmed peer relay (see [`peer_relay`](Self::peer_relay)). The path can
+    /// expire or re-confirm between calls. Always `None` for the self node and a whois lookup (no
+    /// path to oneself; whois is an ownership query).
     pub cur_addr: Option<SocketAddr>,
-    /// The DERP region code this peer relays through when there is **no** direct path (Go
-    /// `ipnstate.PeerStatus.Relay`, e.g. `"nyc"`). `Some` ⇔ [`cur_addr`](Self::cur_addr) is `None`
-    /// and the peer's home DERP region is known; `None` when a direct path is confirmed, or the
-    /// region code is unknown. Carries the region **code**, not its numeric id.
+    /// The trusted confirmed peer-relay path magicsock sends this peer's traffic over right now,
+    /// in Go's form `"{ip}:{port}:vni:{vni}"` (Go `ipnstate.PeerStatus.PeerRelay`, filled by
+    /// `endpoint.populatePeerStatus`). `Some` only when [`cur_addr`](Self::cur_addr) is `None`:
+    /// magicsock prefers a trusted direct address, as Go's `betterAddr` does. Like `cur_addr`, it
+    /// is a snapshot of magicsock's path state, not of the route. Always `None` for the self node
+    /// and a whois lookup.
+    pub peer_relay: Option<String>,
+    /// The peer's inferred DERP region code (Go `ipnstate.PeerStatus.Relay`, e.g. `"nyc"`), when
+    /// one is known: its observed region, else this node's own home region. It does not name the
+    /// active transport: a peer with a [`peer_relay`](Self::peer_relay) sends over that, and Go's
+    /// CLI prints the DERP region only when `CurAddr` and `PeerRelay` are both empty. Go can
+    /// report it alongside `CurAddr`; this crate fills it only for a peer with no trusted direct
+    /// address (`cur_addr` is `None`), which is Rust's choice and not Go's. Carries the region
+    /// **code**, not its numeric id.
     pub relay: Option<String>,
     /// The node's advertised SSH host public keys in known_hosts format (Go
     /// `ipnstate.PeerStatus.SSH_HostKeys`), used by `tailscale ssh` to pin the peer's host key.
@@ -174,6 +186,40 @@ pub struct StatusNode {
     /// no endpoints, no home DERP, and a broken node key, so nothing routes to it and a peerAPI
     /// dial to it is refused ([`ts_control::PEER_KEY_EXPIRED`]).
     pub expired: bool,
+}
+
+/// A peer-relay path in Go's `epAddr.String` form, `"{ip}:{port}:vni:{vni}"`
+/// (`wgengine/magicsock/endpoint.go:2065-2070`); the address part is `netip.AddrPort.String`, which
+/// brackets an IPv6 address as [`SocketAddr`]'s `Display` does.
+pub(crate) fn peer_relay_string(addr: SocketAddr, vni: u32) -> String {
+    format!("{addr}:vni:{vni}")
+}
+
+/// Fill each peer's path state from the direct manager's and multiderp's batched reads, for
+/// [`Runtime::status`](crate::Runtime::status). A peer with a trusted direct address gets
+/// `cur_addr` only. One without gets its confirmed peer-relay path as `peer_relay`, when it has
+/// one, and its inferred DERP region code as `relay`, when one is known.
+pub(crate) fn join_path_state(
+    peers: Vec<(ts_transport::PeerId, StatusNode)>,
+    best_addrs: &HashMap<ts_transport::PeerId, SocketAddr>,
+    peer_relays: &HashMap<ts_transport::PeerId, (SocketAddr, u32)>,
+    relay_codes: &HashMap<ts_transport::PeerId, String>,
+) -> Vec<StatusNode> {
+    peers
+        .into_iter()
+        .map(|(id, mut node)| {
+            match best_addrs.get(&id) {
+                Some(addr) => node.cur_addr = Some(*addr),
+                None => {
+                    node.peer_relay = peer_relays
+                        .get(&id)
+                        .map(|(addr, vni)| peer_relay_string(*addr, *vni));
+                    node.relay = relay_codes.get(&id).cloned();
+                }
+            }
+            node
+        })
+        .collect()
 }
 
 /// Whether `prefix` covers exactly one address (a `/32` or a `/128`) — Go `netip.Prefix.IsSingleIP`.
@@ -245,6 +291,7 @@ impl StatusNode {
             // tracker overwrites these in `status_peers` by joining against the direct manager; the
             // self node and whois lookups (which also use `from_node`) correctly keep `None`.
             cur_addr: None,
+            peer_relay: None,
             relay: None,
             ssh_host_keys: node.ssh_host_keys.clone(),
             expired: node.expired,
@@ -895,7 +942,59 @@ mod tests {
         let n = node("n1", "host", Some("ts.net"), "100.64.0.7");
         let s = StatusNode::from_node(&n);
         assert_eq!(s.cur_addr, None, "a bare Node has no direct endpoint");
+        assert_eq!(s.peer_relay, None, "a bare Node has no peer-relay path");
         assert_eq!(s.relay, None, "a bare Node has no resolved relay");
+    }
+
+    /// A direct peer reports `cur_addr` alone; a relay-only peer reports its peer-relay path and
+    /// its DERP region code, as Go's `PeerRelay` and `Relay`; a peer with neither path reports the
+    /// region code alone.
+    #[test]
+    fn join_path_state_reports_a_relay_only_peer_as_peer_relay() {
+        use ts_transport::PeerId;
+        let (direct, relay, none) = (PeerId(1), PeerId(2), PeerId(3));
+        let entry = |host: &str| StatusNode::from_node(&node("n", host, None, "100.64.0.7"));
+        let peers = vec![
+            (direct, entry("a")),
+            (relay, entry("b")),
+            (none, entry("c")),
+        ];
+        let direct_addr: SocketAddr = "192.0.2.1:41641".parse().unwrap();
+        let relay_addr: SocketAddr = "192.0.2.9:7777".parse().unwrap();
+        let codes = HashMap::from([
+            (direct, "nyc".to_string()),
+            (relay, "fra".to_string()),
+            (none, "sea".to_string()),
+        ]);
+
+        let out = join_path_state(
+            peers,
+            &HashMap::from([(direct, direct_addr)]),
+            &HashMap::from([(relay, (relay_addr, 42)), (direct, (relay_addr, 43))]),
+            &codes,
+        );
+
+        assert_eq!(out[0].cur_addr, Some(direct_addr));
+        assert_eq!(out[0].peer_relay, None, "a send prefers the direct address");
+        assert_eq!(out[0].relay, None);
+        assert_eq!(out[1].cur_addr, None);
+        assert_eq!(out[1].peer_relay.as_deref(), Some("192.0.2.9:7777:vni:42"));
+        assert_eq!(out[1].relay.as_deref(), Some("fra"));
+        assert_eq!(out[2].peer_relay, None);
+        assert_eq!(out[2].relay.as_deref(), Some("sea"));
+    }
+
+    /// The peer-relay string is Go's `epAddr.String` for an address with a VNI.
+    #[test]
+    fn peer_relay_string_is_go_ep_addr_form() {
+        assert_eq!(
+            peer_relay_string("192.0.2.7:7777".parse().unwrap(), 42),
+            "192.0.2.7:7777:vni:42"
+        );
+        assert_eq!(
+            peer_relay_string("[2001:db8::7]:7777".parse().unwrap(), 16_777_215),
+            "[2001:db8::7]:7777:vni:16777215"
+        );
     }
 
     #[test]

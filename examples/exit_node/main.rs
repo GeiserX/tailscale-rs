@@ -470,10 +470,11 @@ async fn log_status(dev: &Device) {
     }
     // Online state is often unknown in this engine (None), so only skip peers known offline.
     for p in status.peers.iter().filter(|p| p.online != Some(false)) {
-        let path = match (&p.cur_addr, &p.relay) {
-            (Some(a), _) => format!("direct {a}"),
-            (None, Some(r)) => format!("derp {r}"),
-            (None, None) => "idle".to_owned(),
+        let path = match (&p.cur_addr, &p.peer_relay, &p.relay) {
+            (Some(a), _, _) => format!("direct {a}"),
+            (None, Some(pr), _) => format!("peer-relay {pr}"),
+            (None, None, Some(r)) => format!("derp {r}"),
+            (None, None, None) => "idle".to_owned(),
         };
         tracing::info!(peer = %p.display_name, ip = %p.ipv4, online = ?p.online, %path, "peer");
     }

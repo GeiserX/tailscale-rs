@@ -484,6 +484,34 @@ last one.
   differing pong source still belongs in the attribution map. Re-pin #458's test to upstream's rule
   rather than deleting it, and keep `a_relay_message_from_a_forbidden_source_is_dropped` passing.
 
+- **A peer whose only trusted path is a confirmed peer relay is routed over magicsock, as Go sends it
+  over the relay** (`wgengine/magicsock/endpoint.go:635-651` `addrForSendLocked`, with `:1112-1130` and
+  `:1167-1180` for the relay `bestAddr`) — **already covered** (since this change):
+  `ts_runtime::route_updater` promotes a peer to the magicsock transport on
+  `DirectManager::peers_with_send_path`, which asks `MagicSock::has_send_path`, the predicate
+  `send_wireguard` acts on (a trusted direct address, else a trusted confirmed relay path). Before,
+  readiness read the direct address alone, so a relay-only peer stayed on DERP and the relay leg
+  carried data only by accident. `retain_peers` now also retires a departed peer's relay path and its
+  `(addr, VNI)` attribution, so a peer readmitted under the same disco key needs a new relay
+  confirmation. A rebind drops the relay leg's trust and its in-flight relayed pings with the direct
+  path's, as Go's `resetEndpointStates` clears `bestAddr` whether it is direct or a relay address
+  (`magicsock.go:4090`, `endpoint.go:1878-1882`, `:1903-1907`); the relay server bound the old
+  socket's source, so the path carries data again only after a relayed pong over the new socket.
+  Go then discovers a relay path anew, while this tree re-pings the address that answered the
+  challenge, since it cannot allocate one (`docs/PARITY_ROADMAP.md` row M18). Status reports the
+  relay leg as Go's `PeerStatus.PeerRelay` (`endpoint.go:2274-2279`):
+  `StatusNode::peer_relay`, in `epAddr.String` form (`endpoint.go:2065-2070`), for a peer with no
+  trusted direct address. Differences kept: Rust holds separate trusted direct and relay paths where
+  Go keeps one `bestAddr`; and promotion and demotion wait for the next route rebuild, which samples
+  readiness on a two-second tick, with actor scheduling and publication time on top. In that window a
+  peer whose last trusted path lapsed has its packets dropped (`Error::NoPath`), where Go sends to
+  the untrusted address and DERP at once (`endpoint.go:649-651`); a direct-only peer had the same
+  window before this change. On a disco-key rotation the old key's relay path is dropped with the
+  old key (`retain_peers`), where Go keeps its `bestAddr`, relay or not, untrusted until a new pong
+  (`changedActiveDiscoLocked`, `endpoint.go:1721-1724`). The rotated peer needs a new relay
+  confirmation, which costs nothing a send could use: an untrusted path carries no data here, and
+  the relay path was keyed by the old disco key, which sends no longer look up.
+
 - **A disco ping that arrives over DERP is thrown away, so a Go peer's `tailscale ping` to this node
   gets no pong while the two are on DERP** (`wgengine/magicsock/magicsock.go:2512` `handlePingLocked`;
   `wgengine/magicsock/derp.go:734` `processDERPReadResult`, `:747`–`:751`;
