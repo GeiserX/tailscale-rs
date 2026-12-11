@@ -156,10 +156,11 @@ mod tests {
         );
     }
 
-    /// A small-but-nonzero interval passes through unchanged: zero is the only value that can
-    /// busy-loop (a `now + 0` timer), and the dataplane's own idle-wakeup floor — not a config
-    /// clamp — is what bounds wakeup cadence. Sub-second intervals are unusual but a legitimate
-    /// caller choice (tests rely on them for fast, deterministic timing).
+    /// A small-but-nonzero interval passes through unchanged: zero is the only value normalized
+    /// (a `now + 0` timer re-arms every tick). Nothing bounds the wakeup cadence of a short
+    /// interval: the dataplane sleeps until the keepalive's deadline, and its idle floor applies
+    /// only when nothing is scheduled. Sub-second intervals are unusual but a legitimate caller
+    /// choice (tests rely on them for fast, deterministic timing).
     #[test]
     fn small_nonzero_interval_is_preserved() {
         let small = Duration::from_millis(1);
