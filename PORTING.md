@@ -2515,22 +2515,24 @@ substantive commits are assessed above.
   `wgengine/magicsock/magicsock.go:2882-2926`, `ipn/ipnlocal/local.go:6486-6489`) — **ported, with
   one kept difference**. After a re-auth, the control client's `Persist` carries the new private key
   (`ts_control::Persist::private`, as Go's `Persist.PrivateNodeKey`). `ts_runtime::key_handoff`
-  takes it for control RPCs when the status arrives, and hands the engine the new key only with a map
-  whose self node key is that key and which was sent to the tracker (a map held for a lock-on sync
-  hands off when it is released with that sync; each held map carries at most one key, and maps
-  merged while held hand off at most once, with the latest key that is the merged map's self node key,
-  so a key an intermediate map offered is skipped, and with no matching key nothing is handed off
-  and the engine keeps its last key until a later map whose self key matches its offered key is sent
-  and that key is handed off successfully; a map a logout drops never does). Go derives the engine key from
-  `Persist.PrivateNodeKey` only if its public half equals `nm.NodeKey`. The engine switches in Go's order: the magicsock
-  cell (`MagicSock::set_node_key`), then DERP, then the tunnel (`Endpoint::set_private_key`). DERP
-  matches Go: `SetPrivateKey` closes every DERP connection and reconnects the home region at once
-  (`startDerpHomeConnectLocked`); here every region's worker drops its connection, the home region
-  dials under the new key at once, and the others dial on their next send. A withdrawn region takes
-  the key for when it is restored. **Kept difference.** On a mismatch between the map's self key and
-  the client's key Go makes the engine keyless (`local.go:6487`); this tree keeps the last applied
-  key, since the tunnel has no keyless state. Restart after a rotation is unchanged: the stored start-up
-  key is loaded and tried, and the durable write of the new key is the next slice's.
+  takes it for control RPCs when the status arrives. The engine follows Go's `authReconfig` rule:
+  each time the bus accepts a map, the latest `Persist` key is handed off if its public half is the
+  map's self node key (Go's `nm.NodeKey`) and the engine is not on it yet. A map held for a lock-on
+  sync counts when it is released with that sync; maps merged while held count once, with the later
+  self key; a map a logout drops never counts. The engine switches in Go's order: the magicsock key
+  cell (`MagicSock::set_node_key`, written through the socket handle, not the direct manager's
+  mailbox), then the DERP configuration, then the tunnel (`Endpoint::set_private_key`). The runner
+  writes every region's DERP configuration before it switches the tunnel, but does not wait for the
+  old connections to close. Each region worker drops its connection when it sees the change; the
+  home region then dials under the new key at once, and the others on their next send, as Go's
+  `SetPrivateKey` closes every DERP connection and reconnects the home region
+  (`startDerpHomeConnectLocked`). A withdrawn region takes the key for when it is restored. A failed
+  DERP or tunnel step stops the switch without undoing the steps before it, and the next matching
+  map runs all three again; Go logs a failed step and goes on, but here a step fails only when its
+  actor has stopped. **Kept difference.** When the latest `Persist` key is not the map's self key Go
+  makes the engine keyless (`local.go:6487`); this tree keeps the last applied key, since the tunnel
+  has no keyless state. Restart after a rotation is unchanged: the stored start-up key is loaded and
+  tried, and the durable write of the new key is the next slice's.
 
 `tsnet` has over a hundred commits in the window and is **not** re-derived here: that facade has its
 own line-by-line parity matrix in [`docs/TSNET_PARITY.md`](docs/TSNET_PARITY.md), and duplicating it
