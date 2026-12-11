@@ -3,10 +3,12 @@
 //! [`RouteUpdater`] resolves the exit-node selector against the live peer set, builds the outbound
 //! cryptokey-routing table and the DERP/direct underlay map, splits inbound self-routes between the
 //! application and forwarder netstacks, and republishes on every peer/control update plus a periodic
-//! recompute that upgrades/downgrades peers as direct paths come and go.
+//! recompute that moves peers on and off the magicsock transport as their trusted paths (direct, or
+//! a confirmed peer relay) come and go.
 //!
-//! Fail-closed: a peer is routed direct only while it holds a live confirmed path (else DERP), and
-//! a stale/typo'd exit-node selector grants no `/0` (internet-bound traffic is dropped, not leaked).
+//! Fail-closed: a peer is routed over magicsock only while it holds a trusted direct address or a
+//! trusted confirmed peer-relay path (else DERP), and a stale/typo'd exit-node selector grants no
+//! `/0` (internet-bound traffic is dropped, not leaked).
 
 use core::time::Duration;
 use std::{
@@ -34,12 +36,12 @@ use crate::{
     peer_tracker::PeerState,
 };
 
-/// How often to recompute routes to re-evaluate direct-path availability.
+/// How often to recompute routes to re-evaluate magicsock send-path availability.
 ///
-/// Direct paths are confirmed/expired asynchronously by the disco machinery, so we poll on
-/// this interval to upgrade peers onto a freshly-confirmed direct path and (critically)
-/// downgrade them back to DERP the moment a path's trust lapses. Matched to the disco pinger
-/// interval; `TRUST_DURATION` (6.5s) is the actual bound on staleness.
+/// Direct and peer-relay paths are confirmed/expired asynchronously by the disco machinery, so we
+/// poll on this interval to move peers onto the magicsock transport once one is trusted and
+/// (critically) back to DERP once neither is. Matched to the disco pinger interval;
+/// `TRUST_DURATION` (6.5s) is the actual bound on staleness.
 const RECOMPUTE_INTERVAL: Duration = Duration::from_secs(2);
 
 pub struct RouteUpdater {
@@ -720,22 +722,22 @@ mod tests {
         );
     }
 
-    /// The real actors, wired as `Runtime::spawn` wires them, with the magicsock path reads
-    /// replaced by the `#[cfg(test)]` seam on `DirectManager` (the relay fixture is private to
-    /// `ts_magicsock`). Everything between the seam and the published routes is production code:
-    /// the `PeerState` bus delivery, the `PeersWithSendPath` ask, and `rebuild_and_publish`.
+    /// The real actors, wired as `Runtime::spawn` wires them, over the real `MagicSock`. A test
+    /// installs a trusted direct or peer-relay path with magicsock's `test-util` seeds, which make
+    /// the same state changes a confirming pong makes without a second node or a relay server.
+    /// Everything from the magicsock reads to the published routes and the status join is
+    /// production code: the `PeerState` bus delivery, `DirectManager`'s reads, the
+    /// `PeersWithSendPath` ask, `rebuild_and_publish`, and `peer_path_state`.
     mod harness {
         use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 
         use kameo::{actor::Spawn, message::Context};
         use ts_control::{Node, StableNodeId, TailnetAddress};
         use ts_keys::{DiscoPrivateKey, DiscoPublicKey, NodePrivateKey};
+        use ts_magicsock::MagicSock;
 
         use super::super::*;
-        use crate::{
-            direct::{FakePaths, SetFakePaths},
-            peer_tracker::{PeerDb, PeerState},
-        };
+        use crate::peer_tracker::{PeerDb, PeerState};
 
         pub(super) type Routes = HashMap<PeerId, UnderlayTransportId>;
 
@@ -758,6 +760,7 @@ mod tests {
 
         pub(super) struct Harness {
             pub direct: ActorRef<DirectManager>,
+            pub multiderp: ActorRef<Multiderp>,
             pub updater: ActorRef<RouteUpdater>,
             pub env: Env,
             pub tid: UnderlayTransportId,
@@ -767,7 +770,7 @@ mod tests {
             _home: watch::Sender<Option<ts_derp::RegionId>>,
         }
 
-        fn node(id: u64, disco: DiscoPublicKey, host: u8) -> Node {
+        pub(super) fn node(id: u64, disco: DiscoPublicKey, host: u8) -> Node {
             Node {
                 id: id as _,
                 stable_id: StableNodeId(format!("n{id}")),
@@ -827,25 +830,13 @@ mod tests {
             DiscoPrivateKey::random().public_key()
         }
 
-        /// The relay address every fake relay path uses; each path's VNI is its index plus one.
+        /// The relay address every seeded relay path uses.
         pub(super) const RELAY: SocketAddr =
             SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 41641);
 
-        pub(super) fn paths(
-            direct: &[(DiscoPublicKey, u16)],
-            relay_ready: &[DiscoPublicKey],
-        ) -> FakePaths {
-            FakePaths {
-                direct: direct
-                    .iter()
-                    .map(|(d, port)| (*d, SocketAddr::from((Ipv4Addr::LOCALHOST, *port))))
-                    .collect(),
-                relay: relay_ready
-                    .iter()
-                    .zip(1..)
-                    .map(|(d, vni)| (*d, (RELAY, vni)))
-                    .collect(),
-            }
+        /// The loopback address a seeded direct path on `port` uses.
+        pub(super) fn direct_addr(port: u16) -> SocketAddr {
+            SocketAddr::from((Ipv4Addr::LOCALHOST, port))
         }
 
         impl Harness {
@@ -880,6 +871,7 @@ mod tests {
                 let (home, home_rx) = watch::channel(None);
                 let multiderp = Multiderp::spawn((env.clone(), dataplane.clone(), home_rx));
                 let direct = DirectManager::spawn((env.clone(), dataplane, multiderp.clone()));
+                multiderp.wait_for_startup().await;
                 direct.wait_for_startup().await;
                 let tid = direct
                     .ask(direct::DirectTransportId)
@@ -892,7 +884,7 @@ mod tests {
                 env.subscribe::<PeerRouteUpdate>(&tap).await.unwrap();
                 let (active_exit_tx, _) = watch::channel(None);
                 let updater = RouteUpdater::spawn((
-                    multiderp,
+                    multiderp.clone(),
                     direct.clone(),
                     env.clone(),
                     OverlayTransportId(1),
@@ -902,6 +894,7 @@ mod tests {
                 updater.wait_for_startup().await;
                 Self {
                     direct,
+                    multiderp,
                     updater,
                     env,
                     tid,
@@ -935,13 +928,18 @@ mod tests {
                 panic!("routes never settled: {:?}", self.routes.borrow());
             }
 
-            pub async fn set_paths(&self, p: FakePaths) {
-                self.direct.ask(SetFakePaths(p)).await.unwrap();
+            /// The direct manager's real `MagicSock`.
+            pub async fn sock(&self) -> Arc<MagicSock> {
+                self.direct
+                    .ask(direct::SockHandle)
+                    .await
+                    .unwrap()
+                    .expect("the loopback underlay socket binds")
             }
         }
     }
 
-    use harness::{Harness, RELAY, disco, paths, snapshot};
+    use harness::{Harness, RELAY, direct_addr, disco, node, snapshot};
 
     /// A peer with only a relay path is routed over the magicsock transport and gets there by the
     /// real readiness query; when readiness is lost the next rebuild withdraws it (it has no DERP
@@ -951,14 +949,16 @@ mod tests {
         let mut h = Harness::start().await;
         let (relay, direct, none) = (disco(), disco(), disco());
         let (state, ids) = snapshot(&[relay, direct, none]);
-        h.set_paths(paths(&[(direct, 40001)], &[relay])).await;
+        let sock = h.sock().await;
+        sock.confirm_direct_path_for_test(direct, direct_addr(40001));
+        sock.confirm_relay_path_for_test(relay, RELAY, 1);
 
         let routes = h.settle(Some(state), |r| r.contains_key(&ids[0])).await;
         assert_eq!(routes.get(&ids[0]), Some(&h.tid), "relay-only peer");
         assert_eq!(routes.get(&ids[1]), Some(&h.tid), "direct peer");
         assert_eq!(routes.get(&ids[2]), None, "no path, no DERP route here");
 
-        h.set_paths(paths(&[(direct, 40001)], &[])).await;
+        sock.forget_relay_path(&relay);
         let routes = h.settle(None, |r| !r.contains_key(&ids[0])).await;
         assert_eq!(routes.get(&ids[0]), None, "readiness lost, demoted");
         assert_eq!(routes.get(&ids[1]), Some(&h.tid), "direct peer unchanged");
@@ -971,7 +971,9 @@ mod tests {
         let mut h = Harness::start().await;
         let (relay, direct) = (disco(), disco());
         let (state, ids) = snapshot(&[relay, direct]);
-        h.set_paths(paths(&[(direct, 40002)], &[relay])).await;
+        let sock = h.sock().await;
+        sock.confirm_direct_path_for_test(direct, direct_addr(40002));
+        sock.confirm_relay_path_for_test(relay, RELAY, 1);
         h.settle(Some(state), |r| r.contains_key(&ids[0])).await;
 
         let ready = h
@@ -994,5 +996,37 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(relays, HashMap::from([(ids[0], (RELAY, 1))]));
+    }
+
+    /// `Runtime::status`'s path join, run against the real actors and magicsock: a direct peer
+    /// reports `cur_addr` alone, a relay-only peer reports its peer-relay path in Go's
+    /// `epAddr.String` form, and a peer with neither reports no path.
+    #[tokio::test]
+    async fn status_reports_a_relay_only_peer_as_peer_relay() {
+        let mut h = Harness::start().await;
+        let (relay, direct, none) = (disco(), disco(), disco());
+        let (state, ids) = snapshot(&[relay, direct, none]);
+        let sock = h.sock().await;
+        sock.confirm_direct_path_for_test(direct, direct_addr(40003));
+        sock.confirm_relay_path_for_test(relay, RELAY, 5);
+        h.settle(Some(state), |r| r.contains_key(&ids[0])).await;
+
+        let peers = ids
+            .iter()
+            .zip([relay, direct, none])
+            .zip(1u8..)
+            .map(|((id, d), n)| {
+                let entry = crate::status::StatusNode::from_node(&node(n.into(), d, n));
+                (*id, entry)
+            })
+            .collect();
+        let out = crate::peer_path_state(&h.direct, &h.multiderp, peers).await;
+
+        assert_eq!(out[0].cur_addr, None);
+        assert_eq!(out[0].peer_relay.as_deref(), Some("127.0.0.1:41641:vni:5"));
+        assert_eq!(out[1].cur_addr, Some(direct_addr(40003)));
+        assert_eq!(out[1].peer_relay, None, "a send prefers the direct address");
+        assert_eq!(out[2].cur_addr, None);
+        assert_eq!(out[2].peer_relay, None);
     }
 }

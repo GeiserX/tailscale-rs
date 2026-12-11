@@ -41,6 +41,13 @@ zerocopy = { workspace = true, features = ["std"] }
 # Darwin IP_DONTFRAG/recvmsg_x and Linux recvmmsg/recvfrom. Already in the lockfile.
 libc = "0.2"
 
+[features]
+# Off by default. Exposes `MagicSock::confirm_direct_path_for_test` and
+# `confirm_relay_path_for_test`, which install a trusted path with no packet exchanged, so another
+# crate's tests can read the real path state. Never enable it from a normal (non-dev) dependency:
+# the `magicsock_test_util_dev_only` check fails if any crate does.
+test-util = []
+
 [dev-dependencies]
 # `test-util` provides the paused clock the receive-pump backoff tests run on.
 tokio = { workspace = true, features = ["full", "test-util"] }

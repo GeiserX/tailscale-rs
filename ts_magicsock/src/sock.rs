@@ -1503,7 +1503,7 @@ impl MagicSock {
     /// rejected by the production filter. This seam lets those tests exercise the real
     /// ping/pong/data path over loopback without weakening the filter that guards the live
     /// entry point [`MagicSock::add_peer_endpoints`].
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     fn add_peer_endpoints_unfiltered(
         &self,
         peer: DiscoPublicKey,
@@ -3006,6 +3006,61 @@ impl MagicSock {
     /// Forget `peer`\'s relay path (it left the netmap, or the caller is tearing it down).
     pub fn forget_relay_path(&self, peer: &DiscoPublicKey) {
         lock(&self.relay_paths).remove(peer);
+    }
+
+    /// Test-util: give `peer` a trusted direct path to `addr`, through the same state changes a
+    /// real ping and its pong make (candidate added, ping recorded, pong consumed), with no packet
+    /// sent. Skips the candidate filter, so a loopback address works.
+    ///
+    /// Exists so another crate's tests can read the real [`best_addr`](Self::best_addr) and
+    /// [`has_send_path`](Self::has_send_path) without a second node. Compiled only under this
+    /// crate's tests or the non-default `test-util` feature, which only dev-dependencies may
+    /// enable (the `magicsock_test_util_dev_only` check).
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn confirm_direct_path_for_test(&self, peer: DiscoPublicKey, addr: SocketAddr) {
+        self.add_peer_endpoints_unfiltered(peer, [addr]);
+        let tx_id: crate::disco::TxId = rand::random();
+        let now = Instant::now();
+        let mut paths = lock(&self.paths);
+        let path = self.peer_paths_entry(&mut paths, peer);
+        path.note_ping_sent(tx_id, addr, now);
+        path.note_pong(tx_id, addr, now);
+    }
+
+    /// Test-util: give `peer` a trusted confirmed peer-relay path through `relay` on `vni`, through
+    /// the same state changes the bind handshake and a relayed pong make (endpoint installed,
+    /// challenge answered, relayed ping recorded, pong consumed, inbound attribution set), with no
+    /// packet sent. Replaces any relay path `peer` had.
+    ///
+    /// Exists so another crate's tests can read the real [`relay_path`](Self::relay_path) and
+    /// [`has_send_path`](Self::has_send_path) without a relay server. Compiled only under this
+    /// crate's tests or the non-default `test-util` feature, which only dev-dependencies may
+    /// enable (the `magicsock_test_util_dev_only` check).
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn confirm_relay_path_for_test(&self, peer: DiscoPublicKey, relay: SocketAddr, vni: u32) {
+        let endpoint = RelayServerEndpoint {
+            server_disco: DiscoPrivateKey::random().public_key(),
+            client_disco: [self.our_disco.public_key(), peer],
+            lamport_id: 1,
+            vni,
+            bind_lifetime: Duration::from_secs(30),
+            steady_state_lifetime: Duration::from_secs(300),
+            addr_ports: vec![relay],
+        };
+        let tx_id: crate::disco::TxId = rand::random();
+        let now = Instant::now();
+        let mut relay_paths = lock(&self.relay_paths);
+        relay_paths.remove(&peer);
+        relay_paths.insert(peer, endpoint, 1);
+        let path = relay_paths
+            .get_mut(&peer)
+            .expect("the relay path was just installed");
+        path.note_answered(relay);
+        path.note_ping_sent(tx_id, relay, now);
+        path.note_pong(tx_id, now);
+        relay_paths.set_confirmed_addrs(peer, [relay], vni);
     }
 
     /// The one place the peer-relay leg writes to the socket.
@@ -7326,6 +7381,35 @@ mod tests {
 
         lapse_relay(&a, &fx, 93);
         assert!(!a.has_send_path(&peer), "both lapsed");
+    }
+
+    /// The test-util seeds leave the state the real reads act on: a seeded relay path is what
+    /// `relay_path` and `has_send_path` see (and attributes inbound datagrams), and a seeded direct
+    /// path is what `best_addr` sees and wins over the relay path.
+    #[tokio::test]
+    async fn test_util_seeds_are_what_the_real_reads_see() {
+        let our_disco = DiscoPrivateKey::random();
+        let (a, _sends) = relay_client(&our_disco).await;
+        let peer = DiscoPrivateKey::random().public_key();
+        let relay: SocketAddr = "127.0.0.1:41641".parse().unwrap();
+        let direct: SocketAddr = "127.0.0.1:51822".parse().unwrap();
+
+        a.confirm_relay_path_for_test(peer, relay, 7);
+        assert_eq!(a.relay_path(&peer), Some((relay, 7)));
+        assert_eq!(a.best_addr(&peer), None);
+        assert!(a.has_send_path(&peer));
+        assert_eq!(lock(&a.relay_paths).peer_for_addr(relay, 7), Some(peer));
+
+        a.confirm_relay_path_for_test(peer, relay, 8);
+        assert_eq!(a.relay_path(&peer), Some((relay, 8)), "a reseed replaces");
+        assert_eq!(lock(&a.relay_paths).peer_for_addr(relay, 7), None);
+
+        a.confirm_direct_path_for_test(peer, direct);
+        assert_eq!(a.best_addr(&peer), Some(direct));
+
+        a.forget_relay_path(&peer);
+        assert_eq!(a.relay_path(&peer), None);
+        assert!(a.has_send_path(&peer), "the direct path alone");
     }
 
     /// `retain_peers` retires a departed peer's relay path and attribution, and keeps a live one's.

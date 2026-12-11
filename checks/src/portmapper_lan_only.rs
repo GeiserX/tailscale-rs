@@ -102,24 +102,7 @@ const PATTERNS: &[&str] = &[
 ];
 
 pub fn run(_args: &Args) -> BoxResult<()> {
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
-    let out = std::process::Command::new(cargo)
-        .args([
-            "metadata",
-            "--format-version",
-            "1",
-            "--locked",
-            "--all-features",
-        ])
-        .output()?;
-    if !out.status.success() {
-        return Err(format!(
-            "cargo metadata failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        )
-        .into());
-    }
-    let metadata: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    let metadata = cargo_metadata()?;
 
     let mut problems = graph_problems(&metadata)?;
     problems.extend(feature_problems(&metadata));
@@ -150,6 +133,28 @@ pub fn run(_args: &Args) -> BoxResult<()> {
          only dev-dependencies may enable its test harness. STOP."
     );
     Err("port mapper LAN-only invariant violated".into())
+}
+
+/// The workspace's `cargo metadata`, with every feature on so a feature-gated dependency shows.
+pub(crate) fn cargo_metadata() -> BoxResult<serde_json::Value> {
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    let out = std::process::Command::new(cargo)
+        .args([
+            "metadata",
+            "--format-version",
+            "1",
+            "--locked",
+            "--all-features",
+        ])
+        .output()?;
+    if !out.status.success() {
+        return Err(format!(
+            "cargo metadata failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        )
+        .into());
+    }
+    Ok(serde_json::from_slice(&out.stdout)?)
 }
 
 fn forbidden_dep(name: &str) -> bool {
@@ -252,6 +257,18 @@ fn graph_problems(metadata: &serde_json::Value) -> BoxResult<Vec<String>> {
 
 /// Invariant 2: only dev-dependencies enable the harness feature.
 fn feature_problems(metadata: &serde_json::Value) -> Vec<String> {
+    dev_only_feature_problems(metadata, PORTMAPPER, "ts_portmapper", HARNESS_FEATURE)
+}
+
+/// Where `package`'s `feature` is reachable outside dev-dependencies: on by default, enabled by a
+/// workspace crate's normal or build dependency, or enabled by one of its own features. `alias` is
+/// the name the workspace depends on `package` under.
+pub(crate) fn dev_only_feature_problems(
+    metadata: &serde_json::Value,
+    package: &str,
+    alias: &str,
+    feature: &str,
+) -> Vec<String> {
     let mut problems = Vec::new();
     let members: BTreeSet<&str> = metadata["workspace_members"]
         .as_array()
@@ -265,21 +282,19 @@ fn feature_problems(metadata: &serde_json::Value) -> Vec<String> {
             continue;
         }
         let name = p["name"].as_str().unwrap_or_default();
-        if name == PORTMAPPER {
+        if name == package {
             let default = &p["features"]["default"];
             if default
                 .as_array()
-                .is_some_and(|d| d.iter().any(|f| f.as_str() == Some(HARNESS_FEATURE)))
+                .is_some_and(|d| d.iter().any(|f| f.as_str() == Some(feature)))
             {
-                problems.push(format!(
-                    "{PORTMAPPER}'s default features enable {HARNESS_FEATURE}"
-                ));
+                problems.push(format!("{package}'s default features enable {feature}"));
             }
             continue;
         }
-        let mut aliases = vec!["ts_portmapper".to_owned(), PORTMAPPER.to_owned()];
+        let mut aliases = vec![alias.to_owned(), package.to_owned()];
         for d in p["dependencies"].as_array().into_iter().flatten() {
-            if d["name"].as_str() != Some(PORTMAPPER) {
+            if d["name"].as_str() != Some(package) {
                 continue;
             }
             if let Some(r) = d["rename"].as_str() {
@@ -288,28 +303,27 @@ fn feature_problems(metadata: &serde_json::Value) -> Vec<String> {
             let dev = d["kind"].as_str() == Some("dev");
             let harness = d["features"]
                 .as_array()
-                .is_some_and(|fs| fs.iter().any(|f| f.as_str() == Some(HARNESS_FEATURE)));
+                .is_some_and(|fs| fs.iter().any(|f| f.as_str() == Some(feature)));
             if harness && !dev {
                 problems.push(format!(
-                    "{name} enables {PORTMAPPER}/{HARNESS_FEATURE} on a non-dev dependency"
+                    "{name} enables {package}/{feature} on a non-dev dependency"
                 ));
             }
         }
         if let Some(features) = p["features"].as_object() {
-            for (feature, enables) in features {
+            for (own, enables) in features {
                 for e in enables
                     .as_array()
                     .into_iter()
                     .flatten()
                     .filter_map(|e| e.as_str())
                 {
-                    let hit = aliases.iter().any(|a| {
-                        e == format!("{a}/{HARNESS_FEATURE}")
-                            || e == format!("{a}?/{HARNESS_FEATURE}")
-                    });
+                    let hit = aliases
+                        .iter()
+                        .any(|a| e == format!("{a}/{feature}") || e == format!("{a}?/{feature}"));
                     if hit {
                         problems.push(format!(
-                            "{name}'s feature `{feature}` enables {PORTMAPPER}/{HARNESS_FEATURE}"
+                            "{name}'s feature `{own}` enables {package}/{feature}"
                         ));
                     }
                 }

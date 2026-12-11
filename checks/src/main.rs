@@ -8,6 +8,7 @@ mod funnel_fail_closed;
 mod ipv4_only_forwarder;
 mod ipv4_only_host_net;
 mod lints_enabled;
+mod magicsock_test_util_dev_only;
 mod no_std_deps;
 mod no_std_honest;
 mod parity_audit;
@@ -42,6 +43,10 @@ pub const CHECK_FNS: &[(&str, CheckFn)] = &[
     ("ssh_isolation", ssh_isolation::run),
     ("portmapper_lan_only", portmapper_lan_only::run),
     ("portmapper_test_isolation", portmapper_test_isolation::run),
+    (
+        "magicsock_test_util_dev_only",
+        magicsock_test_util_dev_only::run,
+    ),
     ("porting_ledger", porting_ledger::run),
     ("parity_audit", parity_audit::run),
     ("restock_beads", restock_beads::run),

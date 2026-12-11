@@ -319,9 +319,6 @@ pub struct DirectManager {
     /// [`run_discovery_on_traffic`] task; held here so departed peers can be pruned from it on each
     /// netmap.
     peer_activity: PeerActivity,
-    /// Test-only stand-in for the magicsock path reads; see [`FakePaths`].
-    #[cfg(test)]
-    fake_paths: Option<FakePaths>,
     /// The NAT port-mapper driver's handle, when the port mapper runs (see [`crate::portmap`]).
     /// Rebinds invalidate through it synchronously; `re_stun`, the first peer and a lifted
     /// `only-tcp-443` kick it.
@@ -350,7 +347,7 @@ impl DirectManager {
     /// confirmed peer-relay path, see [`peers_with_send_path`](Self::peers_with_send_path)).
     #[message]
     pub fn best_addrs(&self, ids: Vec<PeerId>) -> HashMap<PeerId, SocketAddr> {
-        self.peers_where(ids, |sock, disco| self.direct_addr(sock, disco))
+        self.peers_where(ids, MagicSock::best_addr)
     }
 
     /// The current trusted direct endpoint **and its last-measured RTT** for the peer with this
@@ -382,11 +379,9 @@ impl DirectManager {
     /// [`best_addrs`](Self::best_addrs).
     #[message]
     pub fn peers_with_send_path(&self, ids: Vec<PeerId>) -> HashSet<PeerId> {
-        self.peers_where(ids, |sock, disco| {
-            self.has_send_path(sock, disco).then_some(())
-        })
-        .into_keys()
-        .collect()
+        self.peers_where(ids, |sock, disco| sock.has_send_path(disco).then_some(()))
+            .into_keys()
+            .collect()
     }
 
     /// Of the given peers, the trusted confirmed peer-relay path (relay address and VNI,
@@ -395,7 +390,7 @@ impl DirectManager {
     /// direct address. Live query, never cached.
     #[message]
     pub fn peer_relay_paths(&self, ids: Vec<PeerId>) -> HashMap<PeerId, (SocketAddr, u32)> {
-        self.peers_where(ids, |sock, disco| self.relay_addr(sock, disco))
+        self.peers_where(ids, MagicSock::relay_path)
     }
 
     /// Re-bind the underlay UDP socket after a network/link change (the engine half of
@@ -1431,8 +1426,6 @@ impl kameo::Actor for DirectManager {
                     stun_cursor,
                     force_background_stun,
                     peer_activity: env.peer_activity.clone(),
-                    #[cfg(test)]
-                    fake_paths: None,
                     #[cfg(feature = "portmapper")]
                     portmap: None,
                     tasks,
@@ -1554,8 +1547,6 @@ impl kameo::Actor for DirectManager {
             stun_cursor,
             force_background_stun,
             peer_activity: env.peer_activity.clone(),
-            #[cfg(test)]
-            fake_paths: None,
             #[cfg(feature = "portmapper")]
             portmap,
             tasks,
@@ -1785,55 +1776,6 @@ impl DirectManager {
             }
         }
         out
-    }
-
-    /// The trusted direct address read ([`MagicSock::best_addr`]).
-    fn direct_addr(&self, sock: &MagicSock, disco: &DiscoPublicKey) -> Option<SocketAddr> {
-        #[cfg(test)]
-        if let Some(fake) = &self.fake_paths {
-            return fake.direct.get(disco).copied();
-        }
-        sock.best_addr(disco)
-    }
-
-    /// The trusted confirmed peer-relay path read ([`MagicSock::relay_path`]).
-    fn relay_addr(&self, sock: &MagicSock, disco: &DiscoPublicKey) -> Option<(SocketAddr, u32)> {
-        #[cfg(test)]
-        if let Some(fake) = &self.fake_paths {
-            return fake.relay.get(disco).copied();
-        }
-        sock.relay_path(disco)
-    }
-
-    /// The trusted send path read ([`MagicSock::has_send_path`]): direct or confirmed relay.
-    fn has_send_path(&self, sock: &MagicSock, disco: &DiscoPublicKey) -> bool {
-        #[cfg(test)]
-        if let Some(fake) = &self.fake_paths {
-            return fake.direct.contains_key(disco) || fake.relay.contains_key(disco);
-        }
-        sock.has_send_path(disco)
-    }
-}
-
-/// Test seam: stands in for the magicsock path reads, which a runtime test cannot drive
-/// (the relay fixture is private to `ts_magicsock`). Absent from non-test builds.
-#[cfg(test)]
-#[derive(Debug, Default)]
-pub(crate) struct FakePaths {
-    pub direct: HashMap<DiscoPublicKey, SocketAddr>,
-    /// Trusted confirmed relay paths: relay address and VNI.
-    pub relay: HashMap<DiscoPublicKey, (SocketAddr, u32)>,
-}
-
-#[cfg(test)]
-pub(crate) struct SetFakePaths(pub FakePaths);
-
-#[cfg(test)]
-impl Message<SetFakePaths> for DirectManager {
-    type Reply = ();
-
-    async fn handle(&mut self, msg: SetFakePaths, _ctx: &mut Context<Self, Self::Reply>) {
-        self.fake_paths = Some(msg.0);
     }
 }
 
