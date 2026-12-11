@@ -100,24 +100,29 @@ directory, a stored chain that does not verify, and a restart in the middle of a
 verified disablement removed chain H from disk while control already reported a new lock H2, and
 the process restarted before H2 committed.
 
-If that sync fails, or control's lock endpoints do not answer, the held maps are installed with no
-check. This matches Go when its bootstrap fails or control returns no genesis: `b.tka` stays nil and
-`tkaFilterNetmapLocked` admits every peer (`ipn/ipnlocal/tailnet-lock.go:189-197`). It does not
-match Go when the bootstrap succeeds and a later step of the same sync fails (the offer round
-trip, or AUMs that do not verify). Go has already set `b.tka` to the genesis chain
-(`tailnet-lock.go:578`, before `tkaSyncLocked` at `:423-426`) and filters the map with it. Here the
-sync commits nothing in that case, so the held maps go out with no check (#781). Every map held
-for the failed sync goes out then, even one whose lock status starts the sync again: the retry
-checks only the maps that arrive while it runs, which wait for it. With
+If the bootstrap of that sync fails (control's bootstrap endpoint does not answer, or the genesis
+does not verify) or control returns no genesis, the held maps are installed with no check. This
+matches Go: `b.tka` stays nil and
+`tkaFilterNetmapLocked` admits every peer (`ipn/ipnlocal/tailnet-lock.go:189-197`). Every map held
+for such a failed sync goes out then, even one whose lock status starts the sync again: the retry
+checks only the maps that arrive while it runs, which wait for it. If the bootstrap verifies and a
+later step of the same sync fails (the offer round trip, or AUMs that do not verify), the genesis
+chain is committed and filters the held maps. Go does the same: it sets `b.tka` to the genesis
+chain (`tailnet-lock.go:578`) before `tkaSyncLocked` runs (`:423-426`), logs that step's error and
+filters the map with the genesis chain. A later map whose head differs from the genesis starts the
+sync again and is filtered by the genesis chain meanwhile; one at the genesis head starts none, as
+Go syncs only when the heads differ (`:423`). With
 no chain held, control is trusted to turn the lock on, so keeping the peers out after a failed sync
 would cost connectivity and stop no attack: a control plane that wants a peer admitted can report the
 lock off instead. Each round trip of the sync times out after 30 seconds, and a map waits for one
-sync at most. The timeouts bound the round trips, not the whole wait: a sync that succeeds then writes the chain to the profile directory and
+sync at most. The timeouts bound the round trips, not the whole wait: a sync that commits a chain then writes it to the profile directory and
 removes the netmap cache before the held maps go out, so slow disk I/O there makes the maps wait
 longer. Until the first netmap is installed, the peer lookups that wait for it wait for that sync
-too, its disk writes included. While it holds maps, the runner merges each into the one held before
-it, as Go's status queue keeps only the newer of two netmaps (`canSkipStatus`), so a long sync holds
-one peer set, not one per frame. A logout drops the maps held for its session.
+too, its disk writes included. All of a held map waits, its packet filter and a withdrawn cache
+grant included, as Go applies both after the sync (`setNetMapLocked` and `updateFilterLocked`,
+`ipn/ipnlocal/local.go:2138-2139`). While it holds maps, the runner merges each into the one held
+before it, as Go's status queue keeps only the newer of two netmaps (`canSkipStatus`), so a long
+sync holds one peer set, not one per frame. A logout drops the maps held for its session.
 
 Installing a freshly-synced authority also **re-filters the peers already in the peer database**,
 not just the ones a later netmap brings. With a chain already in force, a map whose lock head is
