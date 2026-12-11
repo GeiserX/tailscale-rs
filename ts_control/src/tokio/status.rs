@@ -154,20 +154,36 @@ pub enum MapChange {
 ///
 /// It carries the private node key, as Go's `Persist.PrivateNodeKey` does. Equality compares the
 /// public halves only, and `Debug` redacts the private half.
+///
+/// The node key is read from the key pair, so the two cannot disagree:
+///
+/// ```
+/// # use std::sync::Arc;
+/// let pair = Arc::new(ts_keys::NodeKeyPair::new());
+/// let persist = ts_control::Persist::new(pair.clone(), None);
+/// assert_eq!(persist.node_key(), pair.public);
+/// assert_eq!(persist.private().public, pair.public);
+/// ```
+///
+/// and neither half can be replaced on its own:
+///
+/// ```compile_fail
+/// # use std::sync::Arc;
+/// let mut persist = ts_control::Persist::new(Arc::new(ts_keys::NodeKeyPair::new()), None);
+/// persist.node_key = ts_keys::NodeKeyPair::new().public;
+/// ```
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct Persist {
-    /// The node key the client is registered with.
-    pub node_key: ts_keys::NodePublicKey,
-    /// The key pair behind `node_key`. Its secret derives `node_key`.
-    pub private: Arc<ts_keys::NodeKeyPair>,
+    /// The key pair the client is registered with. Its public half is the node key.
+    private: Arc<ts_keys::NodeKeyPair>,
     /// The node key a rotation replaced, until control accepts the new one.
     pub old_node_key: Option<ts_keys::NodePublicKey>,
 }
 
 impl PartialEq for Persist {
     fn eq(&self, other: &Self) -> bool {
-        self.node_key == other.node_key && self.old_node_key == other.old_node_key
+        self.node_key() == other.node_key() && self.old_node_key == other.old_node_key
     }
 }
 
@@ -176,7 +192,7 @@ impl Eq for Persist {}
 impl core::fmt::Debug for Persist {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Persist")
-            .field("node_key", &self.node_key)
+            .field("node_key", &self.node_key())
             .field("private", &"<redacted>")
             .field("old_node_key", &self.old_node_key)
             .finish()
@@ -190,10 +206,19 @@ impl Persist {
         old_node_key: Option<ts_keys::NodePublicKey>,
     ) -> Self {
         Self {
-            node_key: private.public,
             private,
             old_node_key,
         }
+    }
+
+    /// The node key the client is registered with: the public half of [`private`](Self::private).
+    pub fn node_key(&self) -> ts_keys::NodePublicKey {
+        self.private.public
+    }
+
+    /// The key pair behind [`node_key`](Self::node_key) (Go `Persist.PrivateNodeKey`).
+    pub fn private(&self) -> &Arc<ts_keys::NodeKeyPair> {
+        &self.private
     }
 }
 

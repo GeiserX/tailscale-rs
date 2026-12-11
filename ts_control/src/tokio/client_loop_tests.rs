@@ -1135,7 +1135,7 @@ async fn an_owed_rebuild_after_a_pause_delivers_the_newest_fold() {
     assert_eq!(folded.cursor, map.cursor);
     assert_eq!(folded.peers.len(), 20, "the newest fold");
     assert!(last.logged_in && last.in_map_poll, "its facts: {last:?}");
-    assert_eq!(last.persist.map(|p| p.node_key), Some(keys), "its persist");
+    assert_eq!(last.persist.map(|p| p.node_key()), Some(keys), "its persist");
     assert_eq!(
         map.cache_ack().map(|a| a.generation()),
         Some(n),
@@ -2153,10 +2153,10 @@ async fn map_statuses_carry_the_private_half_of_the_registered_node_key() {
             ..FakeControl::with_keep_alives()
         },
     );
-    let derived = |p: &Persist| ts_keys::NodePublicKey::from(&p.private.private);
+    let derived = |p: &Persist| ts_keys::NodePublicKey::from(&p.private().private);
     let first = client.next_status().await;
     let persist = first.persist.expect("a map status carries a persist");
-    assert_eq!((persist.node_key, derived(&persist)), (old, old));
+    assert_eq!((persist.node_key(), derived(&persist)), (old, old));
 
     client.login(LoginFlags { new_node_key: true });
     let (register, _) = client
@@ -2167,11 +2167,11 @@ async fn map_statuses_carry_the_private_half_of_the_registered_node_key() {
     let new: ts_keys::NodePublicKey = register["NodeKey"].as_str().unwrap().parse().unwrap();
     let persist = loop {
         let st = client.next_status().await;
-        if let Some(p) = st.persist.filter(|p| p.node_key != old) {
+        if let Some(p) = st.persist.filter(|p| p.node_key() != old) {
             break p;
         }
     };
-    assert_eq!(persist.node_key, new, "the registered key");
+    assert_eq!(persist.node_key(), new, "the registered key");
     assert_eq!(derived(&persist), new, "its secret derives that key");
     assert_eq!(persist.old_node_key, None, "control accepted it");
 }

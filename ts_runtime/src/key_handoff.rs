@@ -64,12 +64,12 @@ impl KeyHandoff {
     /// once control accepts the key, so a `Persist` that only clears the anchor is taken too.
     pub(crate) fn adopt(&mut self, persist: Option<&Persist>) {
         let Some(persist) = persist.filter(|p| {
-            p.node_key != self.keys.node_keys.public || p.old_node_key != self.keys.old_node_key
+            p.node_key() != self.keys.node_keys.public || p.old_node_key != self.keys.old_node_key
         }) else {
             return;
         };
         let mut keys = (*self.keys).clone();
-        keys.node_keys = (*persist.private).clone();
+        keys.node_keys = (**persist.private()).clone();
         keys.old_node_key = persist.old_node_key;
         self.keys = Arc::new(keys);
     }
@@ -81,8 +81,8 @@ impl KeyHandoff {
         Offer {
             self_key,
             candidate: persist
-                .filter(|p| self_key == Some(p.node_key))
-                .map(|p| p.private.clone()),
+                .filter(|p| self_key == Some(p.node_key()))
+                .map(|p| p.private().clone()),
         }
     }
 
