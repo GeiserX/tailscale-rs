@@ -114,7 +114,12 @@ no chain held, control is trusted to turn the lock on, so keeping the peers out 
 would cost connectivity and stop no attack: a control plane that wants a peer admitted can report the
 lock off instead. Each round trip of the sync times out after 30 seconds, so a map waits for one
 sync at most. Until the first netmap is installed, the peer lookups that wait for it wait for that
-sync too. A logout drops the maps held for its session.
+sync too. A logout drops the maps held for its session. All of a held map waits, its packet filter
+and a withdrawn cache grant included, as Go applies both after the sync (`setNetMapLocked` and
+`updateFilterLocked`, `ipn/ipnlocal/local.go:2138-2139`). The held maps are kept one by one: each is
+a change to the one before it, so none can be skipped, where Go's status queue skips a netmap a
+newer one replaces (`control/controlclient/auto.go:764`). Their memory grows with the maps control
+sends during that one sync.
 
 Installing a freshly-synced authority also **re-filters the peers already in the peer database**,
 not just the ones a later netmap brings. With a chain already in force, a map whose lock head is
