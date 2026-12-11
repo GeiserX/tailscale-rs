@@ -100,8 +100,9 @@ directory, a stored chain that does not verify, and a restart in the middle of a
 verified disablement removed chain H from disk while control already reported a new lock H2, and
 the process restarted before H2 committed.
 
-If the bootstrap of that sync fails, control returns no genesis, or control's lock endpoints do
-not answer, the held maps are installed with no check. This matches Go: `b.tka` stays nil and
+If the bootstrap of that sync fails (control's bootstrap endpoint does not answer, or the genesis
+does not verify) or control returns no genesis, the held maps are installed with no check. This
+matches Go: `b.tka` stays nil and
 `tkaFilterNetmapLocked` admits every peer (`ipn/ipnlocal/tailnet-lock.go:189-197`). Every map held
 for such a failed sync goes out then, even one whose lock status starts the sync again: the retry
 checks only the maps that arrive while it runs, which wait for it. If the bootstrap verifies and a
