@@ -24,6 +24,9 @@ const DEV_ONLY: &[(&str, &str)] = &[
     // path trusted with no ping or pong. In a normal build they would let a caller steer traffic
     // to an address nobody confirmed.
     ("geiserx_ts_magicsock", "test-util"),
+    // `AsyncControlClient::unstarted_for_test`, a control client with no control behind it, for
+    // `ts_runtime`'s control-runner tests.
+    ("geiserx_ts_control", "test-util"),
 ];
 
 pub fn run(_args: &Args) -> BoxResult<()> {

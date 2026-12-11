@@ -193,12 +193,17 @@ pub struct Params {
     /// runner holds until it is dropped (design F2a-3).
     pub(crate) tka_store: TkaChainStore,
 
-    /// What a node-key handoff switches, in Go's order: the underlay socket (magicsock, `None`
-    /// when its bind failed), DERP, then the tunnel. [`Runtime::spawn`](crate::Runtime) spawns all
-    /// three before this runner.
-    pub(crate) sock: Option<Arc<ts_magicsock::MagicSock>>,
+    /// What a node-key handoff switches, in Go's order: the underlay socket (magicsock), DERP,
+    /// then the tunnel. [`Runtime::spawn`](crate::Runtime) spawns all three before this runner,
+    /// which takes the socket's handle from the direct manager as it starts.
+    pub(crate) direct: ActorRef<crate::direct::DirectManager>,
     pub(crate) multiderp: ActorRef<crate::multiderp::Multiderp>,
     pub(crate) dataplane: ActorRef<crate::dataplane::DataplaneActor>,
+
+    /// Test only: a client that stands for a finished registration, so a test runs this actor
+    /// with no control behind it. Start-up then skips registration and uses this client.
+    #[cfg(test)]
+    pub(crate) registered: Option<(AsyncControlClient, StatusReceiver, Sideband)>,
 }
 
 #[doc(hidden)]
@@ -254,6 +259,17 @@ impl kameo::Actor for ControlRunner {
         // The authority takes the store, and with it the runner's hold on the lease; the empty
         // in-memory store left in `params` is never used.
         let store = std::mem::replace(&mut params.tka_store, TkaChainStore::memory());
+        // The node-key handoff writes the socket's key cell through this handle, never through
+        // the direct manager's mailbox, so a stalled direct message cannot stall control. It is
+        // taken here, before registration, while the direct manager has just started; `None`
+        // when the socket's bind failed.
+        let sock = params
+            .direct
+            .ask(crate::direct::SockHandle)
+            .await
+            .map_err(crate::Error::from)?;
+        #[cfg(test)]
+        let registered = params.registered.take();
         // The backend writes the device-state and epoch cells from here on, through clones of the
         // senders; the ones in `params` are never written and keep the cells open until `params`
         // drops. The device-state cell closes there, as it always did; the epoch cell, which its
@@ -297,6 +313,18 @@ impl kameo::Actor for ControlRunner {
             // they would otherwise keep the profile from the next runtime for as long as control
             // waits.
             let registration = async {
+                #[cfg(test)]
+                if let Some((client, statuses, sideband)) = registered {
+                    params.env.subscribe::<DerpLatencyMeasurement>(&slf).await?;
+                    params.env.subscribe::<EndpointAdvertisement>(&slf).await?;
+                    return Ok((
+                        client,
+                        statuses,
+                        sideband,
+                        Epoch::initial(),
+                        LoginGen::next(),
+                    ));
+                }
                 // The interactive AuthURL, captured on the first unauthorized reply and reused as the
                 // `followup` on every subsequent poll so control long-polls ONE stable URL (rather than
                 // minting a fresh, racing URL each retry) until the user visits it.
@@ -526,7 +554,7 @@ impl kameo::Actor for ControlRunner {
         // no status exists yet to name another; the first `Persist` replaces them for RPCs.
         let handoff = crate::key_handoff::KeyHandoff::new(
             params.env.keys.clone(),
-            params.sock.clone(),
+            sock,
             params.multiderp.clone(),
             params.dataplane.clone(),
         );
@@ -590,11 +618,12 @@ impl ControlRunner {
         &mut self,
         lock: Option<&TkaStatus>,
         msg: Arc<StateUpdate>,
-        keys: Arc<ts_keys::NodeState>,
         self_key: Option<ts_keys::NodePublicKey>,
         self_ref: ActorRef<Self>,
     ) {
         let config = &self.params.config;
+        // The keys of the status this map came with: its `Persist` was adopted first.
+        let keys = self.handoff.keys().clone();
         self.map_hold
             .take_map(
                 &mut self.authority,
@@ -2335,7 +2364,6 @@ impl ControlRunner {
         &mut self,
         msg: Arc<StateUpdate>,
         lock: Option<&TkaStatus>,
-        keys: Arc<ts_keys::NodeState>,
         self_key: Option<ts_keys::NodePublicKey>,
         ctx: &mut Context<Self, ()>,
     ) {
@@ -2409,7 +2437,7 @@ impl ControlRunner {
         // sync this map started (GeiserX #752). The netmap cache is acknowledged by the peer
         // tracker once it has installed this update (`ts_control::NetmapCacheAck`), not here:
         // handing it to the bus is not installing it.
-        self.maybe_sync_tka(lock, msg, keys, self_key, ctx.actor_ref().clone())
+        self.maybe_sync_tka(lock, msg, self_key, ctx.actor_ref().clone())
             .await;
     }
 }
@@ -2419,8 +2447,6 @@ pub(crate) struct StatusMap {
     pub(crate) update: Arc<StateUpdate>,
     /// The folded map the update projects, for its lock status.
     pub(crate) folded: Arc<ts_control::FoldedMap>,
-    /// The keys control RPCs use for this map, after its `Persist`.
-    pub(crate) keys: Arc<ts_keys::NodeState>,
     /// The folded map's own self node key, which the engine checks against the latest `Persist`
     /// key once the map is sent ([`KeyHandoff::apply`](crate::key_handoff::KeyHandoff::apply)).
     pub(crate) self_key: Option<ts_keys::NodePublicKey>,
@@ -2445,7 +2471,6 @@ pub(crate) fn status_map(
             Some(StatusMap {
                 update: Arc::new(update),
                 self_key,
-                keys: handoff.keys().clone(),
                 folded,
             })
         }
@@ -2471,7 +2496,7 @@ impl Message<Status> for ControlRunner {
             tracing::warn!(error = %err, "control map poll");
         }
         if let Some(m) = status_map(&mut self.handoff, &mut self.legacy, st) {
-            self.on_map_frame(m.update, m.folded.tka.as_ref(), m.keys, m.self_key, ctx)
+            self.on_map_frame(m.update, m.folded.tka.as_ref(), m.self_key, ctx)
                 .await;
         }
     }
@@ -6163,5 +6188,109 @@ mod forward_control_time_tests {
         client.send_replace(Some(sample(epoch.next(), 20_000)));
         forward_control_time(&mut reader, &cell, || epoch);
         assert_eq!(*tracker.borrow(), Some(sample(epoch, 2_800)));
+    }
+}
+
+#[cfg(test)]
+mod status_handoff_tests {
+    //! The runner's own wiring of the node-key handoff, on the real actor with no control behind
+    //! it: the `Status` handler, the socket handle the runner takes as it starts, and the keys its
+    //! RPCs read. The handoff's rules are tested in `key_handoff` and `first_sync_hold_tests`.
+
+    use std::sync::Arc;
+
+    use kameo::actor::Spawn as _;
+    use ts_keys::NodeKeyPair;
+
+    use super::*;
+    use crate::key_handoff::tests::{Stack, map_status, persist};
+
+    /// A runner over `stack`'s actors and bus, past registration.
+    async fn runner(stack: &Stack) -> ActorRef<ControlRunner> {
+        let config = ts_control::Config::default();
+        let registered = AsyncControlClient::unstarted_for_test(
+            &config,
+            &stack.env.keys,
+            Epoch::initial(),
+            LoginGen::next(),
+        );
+        let runner = ControlRunner::spawn_with_mailbox(
+            Params {
+                config,
+                auth_key: None,
+                env: stack.env.clone(),
+                state_tx: watch::Sender::new(crate::DeviceState::Connecting),
+                tka_authority: watch::Sender::new(None),
+                home_region: watch::Sender::new(None),
+                control_time: watch::Sender::new(None),
+                epoch: watch::Sender::new(Epoch::initial()),
+                tka_store: TkaChainStore::memory(),
+                direct: stack.direct.clone(),
+                multiderp: stack.multiderp.clone(),
+                dataplane: stack.dataplane.clone(),
+                registered: Some(registered),
+            },
+            kameo::mailbox::unbounded(),
+        );
+        runner.wait_for_startup().await;
+        assert!(runner.is_alive(), "the runner starts");
+        runner
+    }
+
+    /// A map-bearing status sent to the runner hands the engine its `Persist` key once the map's
+    /// self node names it: the magicsock cell (through the handle the runner took at start-up),
+    /// every DERP region and the tunnel. A status whose map names another key moves nothing.
+    #[tokio::test]
+    async fn a_status_the_runner_accepts_hands_its_persist_key_to_the_engine() {
+        let stack = Stack::start().await;
+        let runner = runner(&stack).await;
+        let new = Arc::new(NodeKeyPair::new());
+        let node_of = |pair: &Arc<NodeKeyPair>| {
+            Arc::new(crate::peer_tracker::tka_tests::peer_node(
+                "self",
+                pair.public.to_bytes(),
+                Vec::new(),
+            ))
+        };
+
+        // `Persist` names the new key, but the map's self node is still the start-up key.
+        let startup = Arc::new(stack.env.keys.node_keys.clone());
+        runner
+            .ask(map_status(Some(&persist(&new)), &node_of(&startup)))
+            .await
+            .unwrap();
+        assert_eq!(stack.engine_keys().await, [stack.startup; 4]);
+
+        // The map whose self node is the new key.
+        runner
+            .ask(map_status(Some(&persist(&new)), &node_of(&new)))
+            .await
+            .unwrap();
+        assert_eq!(stack.engine_keys().await, [new.public; 4]);
+    }
+
+    /// After start-up the runner reads node keys only from its handoff, so every control RPC
+    /// and Tailnet-Lock sync uses the latest `Persist` key. The start-up keys are read only to
+    /// register, to seed the handoff, and for a logout whose run loop ended before it rotated a
+    /// key. The scan covers the file up to its first test module.
+    #[test]
+    fn after_start_up_the_runner_reads_node_keys_only_from_its_handoff() {
+        let source = include_str!("control_runner.rs");
+        let end = source.find("\n#[cfg(test)]\nmod ").expect("a test module");
+        let reads: Vec<&str> = source[..end]
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.starts_with("//") && line.contains("env.keys"))
+            .collect();
+        assert_eq!(
+            reads,
+            [
+                "&params.env.keys,",
+                "&params.env.keys,",
+                "params.env.keys.clone(),",
+                "let keys = self.params.env.keys.clone();",
+            ],
+            "a new read of the start-up keys: use `self.handoff.keys()`"
+        );
     }
 }

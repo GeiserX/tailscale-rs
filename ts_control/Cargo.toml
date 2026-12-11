@@ -129,6 +129,9 @@ async_tokio = [
 insecure-derp = ["ts_derp/insecure-for-tests"]
 # Allow control keys to be fetched over plain HTTP1 without TLS. Only for use in tests.
 insecure-keyfetch = []
+# Test only: `AsyncControlClient::unstarted_for_test`, a client with no control behind it, so
+# `ts_runtime`'s tests can run its control runner. Only a dev-dependency may enable it (`checks`).
+test-util = ["async_tokio"]
 # SaaS-only WIF/OAuth-client auth-key bootstrap (off by default; a self-hosted control plane lacks these endpoints).
 identity-federation = []
 # Client-side ACME (Let's Encrypt) cert issuance + the POST /machine/set-dns Noise RPC that

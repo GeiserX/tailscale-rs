@@ -139,7 +139,9 @@ pub(crate) mod tests {
         pub(crate) handoff: KeyHandoff,
         pub(crate) dataplane: ActorRef<DataplaneActor>,
         pub(crate) multiderp: ActorRef<Multiderp>,
-        direct: ActorRef<DirectManager>,
+        pub(crate) direct: ActorRef<DirectManager>,
+        /// The bus and the start-up keys every actor here was spawned with.
+        pub(crate) env: crate::Env,
         sock: Arc<MagicSock>,
         _home: watch::Sender<Option<ts_derp::RegionId>>,
         /// Kept so the DERP region workers stay up instead of taking the shutdown branch.
@@ -168,6 +170,7 @@ pub(crate) mod tests {
                 dataplane,
                 multiderp,
                 direct,
+                env,
                 sock: sock.expect("the underlay bound"),
                 _home: home,
                 _shutdown: shutdown,
@@ -455,7 +458,7 @@ pub(crate) mod tests {
             map_status(Some(&persist(&new)), &node),
         )
         .unwrap();
-        assert_eq!(m.keys.node_keys.public, new.public);
+        assert_eq!(stack.handoff.keys().node_keys.public, new.public);
         assert_eq!(m.self_key, Some(new.public));
         assert!(m.update.node.is_some());
 
@@ -480,7 +483,7 @@ pub(crate) mod tests {
             map_status(Some(&persist(&other)), &node),
         )
         .unwrap();
-        assert_eq!(m.keys.node_keys.public, other.public);
+        assert_eq!(stack.handoff.keys().node_keys.public, other.public);
         stack.handoff.apply(m.self_key).await;
         assert!(stack.steps().is_empty(), "a mismatch changes no engine key");
         assert_eq!(stack.engine_keys().await, [old; 4]);
