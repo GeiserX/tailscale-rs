@@ -1844,9 +1844,19 @@ pub(crate) async fn take_task_result(
 /// with it, while [`sync_tka`](crate::tka_sync::sync_tka) commits nothing then (GeiserX #781).
 /// Each round trip of the sync times out, so a map waits for one sync at most. A chain already in
 /// force filters each map as it comes, and a logout drops the held maps with their session.
+///
+/// The map stream keeps running meanwhile, so the hold merges each map into the one held before
+/// it ([`compat::merge`](crate::compat::merge)), as Go's status queue keeps only the newer of two
+/// netmaps (`canSkipStatus`, `control/controlclient/auto.go:797-835`) while its
+/// `SetControlClientStatus` waits for the sync. A long sync on a large tailnet then holds one
+/// peer set, not one per frame. An update the merge refuses is held beside the others. Unlike Go,
+/// the hold merges even when control sets `DisableSkipStatusQueue` (the client's outbox honours
+/// that knob): the merged update leaves the subscribers where the held ones in turn would.
 pub(crate) struct MapHold {
     env: crate::Env,
     held: Vec<Arc<StateUpdate>>,
+    /// How many maps the held updates stand for, for the log.
+    held_maps: usize,
 }
 
 impl MapHold {
@@ -1855,6 +1865,7 @@ impl MapHold {
         Self {
             env,
             held: Vec::new(),
+            held_maps: 0,
         }
     }
 
@@ -1890,7 +1901,7 @@ impl MapHold {
                      netmap until the lock's sync ends"
                 );
             }
-            self.held.push(update);
+            self.hold(update);
             return;
         }
         // Defensive: maps are held only while a lock-on sync runs with no chain in force, and the
@@ -1936,16 +1947,45 @@ impl MapHold {
             publish_authority_change(cache, cell, change).await;
         }
         self.held.clear();
+        self.held_maps = 0;
+    }
+
+    /// Hold `update` after the held ones, merged into the last of them when it can be.
+    fn hold(&mut self, update: Arc<StateUpdate>) {
+        self.held_maps += 1;
+        let Some(last) = self.held.pop() else {
+            self.held.push(update);
+            return;
+        };
+        // Both are owned here: the runner hands each map over and keeps no copy.
+        let (last, update) = match (Arc::try_unwrap(last), Arc::try_unwrap(update)) {
+            (Ok(last), Ok(update)) => (last, update),
+            (last, update) => {
+                self.held.push(last.map_or_else(|shared| shared, Arc::new));
+                self.held
+                    .push(update.map_or_else(|shared| shared, Arc::new));
+                return;
+            }
+        };
+        match crate::compat::merge(last, update) {
+            Ok(merged) => self.held.push(Arc::new(merged)),
+            Err((last, update)) => {
+                self.held.push(Arc::new(last));
+                self.held.push(Arc::new(update));
+            }
+        }
     }
 
     /// Publish the held maps, in the order they arrived.
     async fn release(&mut self) {
         if !self.held.is_empty() {
             tracing::info!(
-                maps = self.held.len(),
+                maps = self.held_maps,
+                updates = self.held.len(),
                 "the tailnet lock's sync ended; publishing the netmaps held for it"
             );
         }
+        self.held_maps = 0;
         for update in core::mem::take(&mut self.held) {
             self.send(update).await;
         }
@@ -4955,7 +4995,8 @@ mod first_sync_hold_tests {
     /// (`ipn/ipnlocal/tailnet-lock.go:189-197`). Here control's lock endpoints do not answer, so
     /// the bootstrap fails as in Go. The maps held for a sync that fails go out with no
     /// check, even when a map that arrived during it starts the next sync at once, so a map waits
-    /// for one sync at most. A map that arrives during that retry waits for it.
+    /// for one sync at most. A map that arrives during that retry waits for it. The two maps held
+    /// for the first sync go out as one update, the newer map's.
     #[tokio::test]
     async fn a_failed_first_sync_admits_the_held_maps_and_the_next_map_waits_for_the_retry() {
         let mut rt = Harness::start().await;
@@ -5008,8 +5049,8 @@ mod first_sync_hold_tests {
         assert_eq!(rt.installed(2).await, ["signed", "unsigned"]);
         assert_eq!(
             rt.seen().await.0,
-            2,
-            "the held maps are published unchecked"
+            1,
+            "the held maps are published unchecked, merged"
         );
 
         rt.hold
@@ -5022,14 +5063,65 @@ mod first_sync_hold_tests {
                 no_task,
             )
             .await;
-        assert_eq!(rt.seen().await.0, 2, "the next map waits for the retry");
+        assert_eq!(rt.seen().await.0, 1, "the next map waits for the retry");
         retry.send(()).unwrap();
         let (result, generation) = reports.recv().await.unwrap();
         rt.hold
             .take_task_result(&mut owner, None, &rt.cell, result, generation, no_task)
             .await;
         assert_eq!(rt.installed(1).await, ["signed"]);
-        assert_eq!(rt.seen().await.0, 3);
+        assert_eq!(rt.seen().await.0, 2);
+    }
+
+    /// The map stream keeps running while the hold waits for the sync, so on a large tailnet a
+    /// long sync would hold one whole peer set per frame. The hold merges each map into the one
+    /// before it, as Go's status queue keeps only the newer of two netmaps (`canSkipStatus`,
+    /// `control/controlclient/auto.go:797-835`): however many maps arrive, one update is held,
+    /// and it installs what the newest map lists.
+    #[tokio::test]
+    async fn the_maps_held_for_a_sync_are_merged_into_one() {
+        let mut rt = Harness::start().await;
+        let mut owner = TkaAuthority::open(TkaChainStore::memory()).await;
+        let (chain, signer) = lock(1);
+        let on = lock_on(&chain);
+        let (tx, mut reports) = mpsc::unbounded_channel();
+        let (open, gate) = oneshot::channel();
+        let sync = starter(&tx, gate, Ok(SyncOutcome::Chain(chain.clone())));
+        rt.hold
+            .take_map(
+                &mut owner,
+                None,
+                &rt.cell,
+                Some(&on),
+                map(&on, vec![peer("first", 2, 9, Some(&signer))]),
+                sync,
+            )
+            .await;
+        for n in 0..50 {
+            let peers = vec![
+                peer("first", 2, 9, Some(&signer)),
+                peer(&format!("peer-{n}"), 3 + n, 10, Some(&signer)),
+            ];
+            rt.hold
+                .take_map(
+                    &mut owner,
+                    None,
+                    &rt.cell,
+                    Some(&on),
+                    map(&on, peers),
+                    no_task,
+                )
+                .await;
+        }
+        assert_eq!(rt.hold.held.len(), 1, "one update held for 51 maps");
+
+        open.send(()).unwrap();
+        let (result, generation) = reports.recv().await.unwrap();
+        rt.hold
+            .take_task_result(&mut owner, None, &rt.cell, result, generation, no_task)
+            .await;
+        assert_eq!(rt.installed(2).await, ["first", "peer-49"]);
+        assert_eq!(rt.seen().await.0, 1, "one update published");
     }
 
     /// The restart in the middle of a lock change (GeiserX #752, from the review of #740). A

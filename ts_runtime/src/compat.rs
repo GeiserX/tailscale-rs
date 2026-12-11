@@ -160,6 +160,167 @@ impl LegacyProjection {
     }
 }
 
+/// Merge `later` into `earlier`, two updates [`LegacyProjection::project`] made in turn, into the
+/// one update that leaves a subscriber where the two applied in order leave it. `Err` hands both
+/// back when they cannot be merged: either carries a per-frame field the projection never sets (a
+/// session handle or sequence number, a keep-alive, a ping, a URL, a dial plan, legacy peer
+/// patches, online or last-seen flips, a control time), or a pair of changes this merge does not
+/// combine (a filter update that does not restate the whole filter after another one, a
+/// [`PeerUpdate::Delta`] with a `Rebuild`).
+///
+/// This is Go's `canSkipStatus` for the maps the control runner holds while a Tailnet-Lock sync
+/// runs ([`MapHold`](crate::control_runner::MapHold)): Go's status queue keeps only the newer of two
+/// adjacent netmaps (`control/controlclient/auto.go:797-835`), and each of these updates is the
+/// change to a whole folded netmap, so the merge is the newer map's change from what the subscribers
+/// held before the older one. The peer set is the newer one; its diff names every row either
+/// update changed and every row that left and did not come back. A field the later update leaves
+/// unchanged keeps the earlier update's value. The netmap-cache acknowledgement of the later update
+/// stands for the earlier one's frames too ([`ts_control::NetmapCacheAck::absorb`]).
+#[allow(
+    clippy::result_large_err,
+    reason = "the error hands both updates back unchanged, to be published in turn"
+)]
+pub(crate) fn merge(
+    earlier: StateUpdate,
+    later: StateUpdate,
+) -> Result<StateUpdate, (StateUpdate, StateUpdate)> {
+    fn per_frame(u: &StateUpdate) -> bool {
+        u.session_handle.is_some()
+            || u.seq != 0
+            || u.keep_alive
+            || u.ping.is_some()
+            || u.pop_browser_url.is_some()
+            || u.dial_plan.is_some()
+            || !u.peer_patches.is_empty()
+            || !u.online_change.is_empty()
+            || !u.peer_seen_change.is_empty()
+            || u.control_time.is_some()
+    }
+    let restates_filter = |u: &StateUpdate| {
+        u.packetfilter.as_ref().is_some_and(|(_, named)| {
+            named
+                .get(ts_packetfilter::CLEAR_MAP_KEY)
+                .is_some_and(Option::is_none)
+        })
+    };
+    let peers_merge = matches!(
+        (&earlier.peer_update, &later.peer_update),
+        (_, None | Some(PeerUpdate::Full(_)))
+            | (None | Some(PeerUpdate::Full(_)), _)
+            | (
+                Some(PeerUpdate::Rebuild { .. }),
+                Some(PeerUpdate::Rebuild { .. })
+            )
+    );
+    if per_frame(&earlier)
+        || per_frame(&later)
+        || !peers_merge
+        || (earlier.packetfilter.is_some()
+            && later.packetfilter.is_some()
+            && !restates_filter(&later))
+    {
+        return Err((earlier, later));
+    }
+
+    let StateUpdate {
+        derp,
+        node,
+        peer_update,
+        user_profiles,
+        packetfilter,
+        cap_grants,
+        dns_config,
+        ssh_policy,
+        tka,
+        netmap_cache,
+        ..
+    } = earlier;
+    let peer_update = match (peer_update, later.peer_update) {
+        (earlier, None) => earlier,
+        (_, Some(PeerUpdate::Full(rows))) => Some(PeerUpdate::Full(rows)),
+        (None, later) => later,
+        (Some(PeerUpdate::Full(_)), Some(PeerUpdate::Rebuild { all, .. })) => Some(
+            PeerUpdate::Full(all.values().map(|row| (**row).clone()).collect()),
+        ),
+        (Some(PeerUpdate::Full(rows)), Some(PeerUpdate::Delta { upsert, remove })) => {
+            let mut set: BTreeMap<_, _> = rows.into_iter().map(|row| (row.id, row)).collect();
+            for id in remove {
+                set.remove(&id);
+            }
+            set.extend(upsert.into_iter().map(|row| (row.id, row)));
+            Some(PeerUpdate::Full(set.into_values().collect()))
+        }
+        (
+            Some(PeerUpdate::Rebuild {
+                upsert: first,
+                remove: gone,
+                ..
+            }),
+            Some(PeerUpdate::Rebuild {
+                upsert,
+                remove,
+                all,
+            }),
+        ) => {
+            let changed: std::collections::BTreeSet<_> =
+                first.iter().chain(&upsert).map(|row| row.id).collect();
+            let upsert = changed
+                .iter()
+                .filter_map(|id| all.get(id))
+                .map(|row| (**row).clone())
+                .collect();
+            let mut remove: Vec<_> = gone
+                .into_iter()
+                .chain(remove)
+                .filter(|id| !all.contains_key(id))
+                .collect();
+            remove.sort_unstable();
+            remove.dedup();
+            Some(PeerUpdate::Rebuild {
+                upsert,
+                remove,
+                all,
+            })
+        }
+        _ => unreachable!("checked above"),
+    };
+    let user_profiles = if later.user_profiles.is_empty() {
+        user_profiles
+    } else if user_profiles.is_empty() {
+        later.user_profiles
+    } else {
+        // Subscribers accumulate profiles: a later profile replaces an earlier one with its id.
+        let mut by_id: BTreeMap<_, _> = user_profiles.into_iter().map(|p| (p.id, p)).collect();
+        by_id.extend(later.user_profiles.into_iter().map(|p| (p.id, p)));
+        by_id.into_values().collect()
+    };
+    let (packetfilter, cap_grants) = if later.packetfilter.is_some() {
+        (later.packetfilter, later.cap_grants)
+    } else {
+        (packetfilter, cap_grants)
+    };
+    let netmap_cache = match (netmap_cache, later.netmap_cache) {
+        (Some(earlier), Some(mut ack)) => {
+            ack.absorb(&earlier);
+            Some(ack)
+        }
+        (earlier, later) => later.or(earlier),
+    };
+    Ok(StateUpdate {
+        derp: later.derp.or(derp),
+        node: later.node.or(node),
+        peer_update,
+        user_profiles,
+        packetfilter,
+        cap_grants,
+        dns_config: later.dns_config.or(dns_config),
+        ssh_policy: later.ssh_policy.or(ssh_policy),
+        tka: later.tka.or(tka),
+        netmap_cache,
+        ..later
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -297,5 +458,88 @@ mod tests {
             matches!(resumed.peer_update, Some(PeerUpdate::Full(ref p)) if p.len() == 1),
             "a resumed session's first map restates the set"
         );
+    }
+
+    /// The maps the control runner holds during a Tailnet-Lock sync are merged ([`merge`]): the
+    /// result leaves a subscriber where the updates applied in turn leave it. The peer diff names
+    /// each row either update changed that is still in the newer set, and each row that left and
+    /// did not come back; a field the later update leaves unchanged keeps the earlier value.
+    #[test]
+    fn merged_updates_restate_the_newest_map_against_what_came_before() {
+        let mut projection = LegacyProjection::default();
+        let first = map(&[&format!(
+            r#"{{"Node": {{"ID": 1}}, "Peers": [{PEER}, {PEER_6}],
+            "DNSConfig": {{"Domains": ["a.example"]}}}}"#
+        )]);
+        projection.project(SessionOpen::Fresh, &first);
+        // 6 leaves and the DNS configuration changes.
+        let m1 = next(
+            &first,
+            r#"{"PeersRemoved": [6], "DNSConfig": {"Domains": ["b.example"]}}"#,
+        );
+        // 6 comes back and 5 moves.
+        let m2 = next(
+            &m1,
+            &format!(
+                r#"{{"PeersChanged": [{PEER_6}],
+                "PeersChangedPatch": [{{"NodeID": 5, "Endpoints": ["192.0.2.1:1"]}}]}}"#
+            ),
+        );
+        // 5 leaves.
+        let m3 = next(&m2, r#"{"PeersRemoved": [5]}"#);
+        let updates = [&m1, &m2, &m3].map(|m| projection.project(SessionOpen::Continuing, m));
+
+        let merged = updates
+            .into_iter()
+            .reduce(|a, b| merge(a, b).expect("projected updates merge"))
+            .unwrap();
+        let Some(PeerUpdate::Rebuild {
+            upsert,
+            remove,
+            all,
+        }) = &merged.peer_update
+        else {
+            panic!("a rebuild: {:?}", merged.peer_update);
+        };
+        assert!(Arc::ptr_eq(all, &m3.peers), "the newest set");
+        assert_eq!(
+            upsert.iter().map(|row| row.id).collect::<Vec<_>>(),
+            [6],
+            "6 came back; 5 changed but left"
+        );
+        assert_eq!(remove, &[5], "5 left; 6 left and came back");
+        assert_eq!(
+            merged.dns_config.map(|dns| dns.search_domains),
+            Some(vec!["b.example".to_string()]),
+            "the change the later updates did not repeat"
+        );
+
+        // A per-frame field the projection never sets is not merged away.
+        let quiet = || projection_of(&m3);
+        let keep_alive = StateUpdate {
+            keep_alive: true,
+            ..quiet()
+        };
+        assert!(
+            merge(quiet(), keep_alive).is_err(),
+            "a per-frame field is never merged away"
+        );
+        // A filter change that does not restate the whole filter is not merged over another one.
+        let filter = |named: BTreeMap<String, Option<ts_packetfilter::Ruleset>>| StateUpdate {
+            packetfilter: Some((None, named)),
+            ..quiet()
+        };
+        let clear = || BTreeMap::from([(ts_packetfilter::CLEAR_MAP_KEY.to_string(), None)]);
+        let partial = BTreeMap::from([("chunk".to_string(), None)]);
+        assert!(merge(filter(clear()), filter(partial)).is_err());
+        let restated = merge(filter(BTreeMap::new()), filter(clear())).expect("restated");
+        assert_eq!(restated.packetfilter.map(|(_, named)| named), Some(clear()));
+    }
+
+    /// A continuing update of `map` against itself: an empty diff and nothing else.
+    fn projection_of(map: &FoldedMap) -> StateUpdate {
+        let mut projection = LegacyProjection::default();
+        projection.project(SessionOpen::Fresh, map);
+        projection.project(SessionOpen::Continuing, map)
     }
 }
