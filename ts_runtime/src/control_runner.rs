@@ -193,10 +193,10 @@ pub struct Params {
     /// runner holds until it is dropped (design F2a-3).
     pub(crate) tka_store: TkaChainStore,
 
-    /// The actors a node-key handoff switches, in Go's order: the direct underlay (magicsock),
-    /// DERP, then the tunnel. [`Runtime::spawn`](crate::Runtime) spawns all three before this
-    /// runner.
-    pub(crate) direct: ActorRef<crate::direct::DirectManager>,
+    /// What a node-key handoff switches, in Go's order: the underlay socket (magicsock, `None`
+    /// when its bind failed), DERP, then the tunnel. [`Runtime::spawn`](crate::Runtime) spawns all
+    /// three before this runner.
+    pub(crate) sock: Option<Arc<ts_magicsock::MagicSock>>,
     pub(crate) multiderp: ActorRef<crate::multiderp::Multiderp>,
     pub(crate) dataplane: ActorRef<crate::dataplane::DataplaneActor>,
 }
@@ -526,7 +526,7 @@ impl kameo::Actor for ControlRunner {
         // no status exists yet to name another; the first `Persist` replaces them for RPCs.
         let handoff = crate::key_handoff::KeyHandoff::new(
             params.env.keys.clone(),
-            params.direct.clone(),
+            params.sock.clone(),
             params.multiderp.clone(),
             params.dataplane.clone(),
         );

@@ -378,6 +378,9 @@ impl Runtime {
         security.ready(&direct).await?;
         #[cfg(feature = "portmapper")]
         let portmap = portmap::PortmapRelease::new(direct.ask(direct::PortmapClient).await?);
+        // The control runner's node-key handoff sets the socket's key cell through this handle, never
+        // through the direct manager's mailbox, so a stalled direct message cannot stall control.
+        let handoff_sock = direct.ask(direct::SockHandle).await?;
 
         // Spawn the forwarder before the route updater. Its `on_start` builds the forwarder
         // netstack, enables any-IP acceptance, and starts the per-port accept loops synchronously,
@@ -581,7 +584,7 @@ impl Runtime {
                 control_time: control_time_tx,
                 epoch: control_epoch_tx,
                 tka_store,
-                direct: direct.clone(),
+                sock: handoff_sock,
                 multiderp: multiderp.clone(),
                 dataplane: dataplane.clone(),
             },

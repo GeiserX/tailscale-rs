@@ -12,7 +12,9 @@ use kameo::actor::ActorRef;
 use ts_control::Persist;
 use ts_keys::{NodeKeyPair, NodePublicKey, NodeState};
 
-use crate::{dataplane::DataplaneActor, direct::DirectManager, multiderp::Multiderp};
+use ts_magicsock::MagicSock;
+
+use crate::{dataplane::DataplaneActor, multiderp::Multiderp};
 
 /// The keys the runner uses, and the node key the engine runs under.
 #[derive(Clone)]
@@ -23,7 +25,9 @@ pub(crate) struct KeyHandoff {
     pair: Arc<NodeKeyPair>,
     /// The node key the magicsock cell, every DERP region and the tunnel all hold.
     applied: NodePublicKey,
-    direct: ActorRef<DirectManager>,
+    /// The underlay socket whose disco and relay pings carry the node key, held directly so the
+    /// handoff never waits in the direct manager's mailbox. `None` when the bind failed at start-up.
+    sock: Option<Arc<MagicSock>>,
     derp: ActorRef<Multiderp>,
     dataplane: ActorRef<DataplaneActor>,
     /// The handoff steps taken, in order, for a test.
@@ -34,7 +38,7 @@ pub(crate) struct KeyHandoff {
 impl KeyHandoff {
     pub(crate) fn new(
         keys: Arc<NodeState>,
-        direct: ActorRef<DirectManager>,
+        sock: Option<Arc<MagicSock>>,
         derp: ActorRef<Multiderp>,
         dataplane: ActorRef<DataplaneActor>,
     ) -> Self {
@@ -42,7 +46,7 @@ impl KeyHandoff {
             applied: keys.node_keys.public,
             pair: Arc::new(keys.node_keys.clone()),
             keys,
-            direct,
+            sock,
             derp,
             dataplane,
             #[cfg(test)]
@@ -83,14 +87,14 @@ impl KeyHandoff {
         }
     }
 
-    /// Go's order (`userspace.go:888-899`): magicsock, DERP, then the tunnel. A failed step stops
-    /// the handoff and the key stays unapplied, so the next map retries all three.
+    /// Go's order (`userspace.go:888-899`): magicsock, DERP, then the tunnel. The magicsock step
+    /// writes the socket's key cell and cannot fail. A failed later step stops the handoff and the
+    /// key stays unapplied, so the next map retries all three.
     async fn hand_off(&mut self, keys: &Arc<NodeKeyPair>) {
         self.step("magicsock");
         let key = keys.public;
-        if let Err(e) = self.direct.ask(crate::direct::SetNodeKey { key }).await {
-            tracing::warn!(error = %e, "node-key handoff: the disco step failed");
-            return;
+        if let Some(sock) = &self.sock {
+            sock.set_node_key(key);
         }
         self.step("derp");
         let set = crate::multiderp::SetNodeKey { keys: keys.clone() };
@@ -125,6 +129,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::{
         dataplane::test_support::TunnelKey,
+        direct::DirectManager,
         multiderp::test_support::{RegionKey, derp_update},
     };
 
@@ -135,6 +140,7 @@ pub(crate) mod tests {
         pub(crate) dataplane: ActorRef<DataplaneActor>,
         pub(crate) multiderp: ActorRef<Multiderp>,
         direct: ActorRef<DirectManager>,
+        sock: Arc<MagicSock>,
         _home: watch::Sender<Option<ts_derp::RegionId>>,
     }
 
@@ -148,17 +154,19 @@ pub(crate) mod tests {
             let direct = DirectManager::spawn((env.clone(), dataplane.clone(), multiderp.clone()));
             multiderp.tell(derp_update(&[7, 8])).await.unwrap();
             multiderp.tell(derp_update(&[7])).await.unwrap();
+            let sock = direct.ask(crate::direct::SockHandle).await.unwrap();
             let stack = Self {
                 startup: env.keys.node_keys.public,
                 handoff: KeyHandoff::new(
                     env.keys.clone(),
-                    direct.clone(),
+                    sock.clone(),
                     multiderp.clone(),
                     dataplane.clone(),
                 ),
                 dataplane,
                 multiderp,
                 direct,
+                sock: sock.expect("the underlay bound"),
                 _home: home,
             };
             assert_eq!(stack.engine_keys().await, [stack.startup; 4]);
@@ -167,13 +175,12 @@ pub(crate) mod tests {
 
         /// The key the magicsock cell, region 7, region 8 (withdrawn) and the tunnel hold.
         pub(crate) async fn engine_keys(&self) -> [NodePublicKey; 4] {
-            let sock = self.direct.ask(crate::direct::SockHandle).await.unwrap();
             let region = async |id| {
                 let key = self.multiderp.ask(RegionKey(ts_derp::RegionId(id))).await;
                 key.unwrap().expect("the region exists")
             };
             [
-                sock.expect("the underlay bound").node_key(),
+                self.sock.node_key(),
                 region(7.try_into().unwrap()).await,
                 region(8.try_into().unwrap()).await,
                 self.dataplane.ask(TunnelKey).await.unwrap().unwrap(),
@@ -259,8 +266,7 @@ pub(crate) mod tests {
             .map(Some(&persist(&new)), Some(new.public), true)
             .await;
         assert_eq!(stack.steps(), ["magicsock", "derp"], "no tunnel step");
-        let sock = stack.direct.ask(crate::direct::SockHandle).await.unwrap();
-        assert_eq!(sock.unwrap().node_key(), new.public, "step 1 ran");
+        assert_eq!(stack.sock.node_key(), new.public, "step 1 ran");
         assert_eq!(
             stack.dataplane.ask(TunnelKey).await.unwrap().unwrap(),
             old,
@@ -295,6 +301,34 @@ pub(crate) mod tests {
             .map(Some(&persist(&new)), Some(new.public), true)
             .await;
         assert_eq!(stack.steps().len(), 6, "retried");
+    }
+
+    /// The magicsock step does not wait in the direct manager's mailbox. A STUN sweep that waits
+    /// there for a socket after a failed rebind holds every later direct message behind it; the
+    /// control runner awaits the handoff, so a mailbox step would stall every later status too.
+    /// With the direct manager parked, the whole handoff still completes.
+    #[tokio::test]
+    async fn a_busy_direct_manager_does_not_hold_up_the_handoff() {
+        let mut stack = Stack::start().await;
+        let new = Arc::new(NodeKeyPair::new());
+        let (unpark, parked) = tokio::sync::oneshot::channel();
+        stack
+            .direct
+            .tell(crate::direct::test_support::Park(parked))
+            .await
+            .unwrap();
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            stack.map(Some(&persist(&new)), Some(new.public), true),
+        )
+        .await
+        .expect("the handoff does not wait for the direct manager");
+        assert_eq!(stack.steps(), ["magicsock", "derp", "tunnel"]);
+        assert_eq!(stack.sock.node_key(), new.public);
+        assert_eq!(stack.handoff.applied, new.public);
+        unpark.send(()).unwrap();
+        assert_eq!(stack.engine_keys().await, [new.public; 4]);
     }
 
     /// A map whose self key is not the `Persist` key (stale, or out of order) changes no engine key.

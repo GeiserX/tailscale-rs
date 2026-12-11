@@ -499,15 +499,6 @@ impl DirectManager {
         Ok(())
     }
 
-    /// Switch the node key that disco and relay pings carry to `key` (the disco step of a node-key
-    /// handoff, Go `Conn.SetPrivateKey`). A no-op when the underlay bind failed at startup.
-    #[message]
-    pub fn set_node_key(&self, key: NodePublicKey) {
-        if let Some(sock) = self.sock.as_ref() {
-            sock.set_node_key(key);
-        }
-    }
-
     /// Tell the port mapper about a rebind, synchronously: the port of whatever socket is bound
     /// now, or that nothing is. A failed rebind does not mean "no socket": with connected sockets
     /// on (`SO_REUSEPORT`) the old socket keeps serving, and its mapping stays valid.
@@ -1872,6 +1863,24 @@ impl Message<Arc<PeerState>> for DirectManager {
         }
         #[cfg(not(feature = "portmapper"))]
         let _ = had_peers;
+    }
+}
+
+/// Test-only messages.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    /// Keeps the actor busy until the sender is dropped or used, so asks queue behind it, as a
+    /// STUN sweep waiting for a socket does after a failed rebind.
+    pub(crate) struct Park(pub(crate) tokio::sync::oneshot::Receiver<()>);
+
+    impl Message<Park> for DirectManager {
+        type Reply = ();
+
+        async fn handle(&mut self, park: Park, _ctx: &mut Context<Self, Self::Reply>) {
+            park.0.await.ok();
+        }
     }
 }
 
