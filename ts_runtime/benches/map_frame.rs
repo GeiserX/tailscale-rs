@@ -7,8 +7,13 @@
 //!    fold the control client's run loop does (timed as `fold`);
 //! 2. the control runner's projection turns the folded map into a `StateUpdate` (a `Rebuild` with
 //!    the whole peer set);
-//! 3. the spawned `PeerTracker` actor installs it: expiry, then the Tailnet-Lock admission over the
-//!    whole set, then the peer db and the peer-state publication (2 and 3 are timed as `install`).
+//! 3. the spawned `PeerTracker` actor installs it, then publishes the peer state (2 and 3 are timed
+//!    as `install`). Each of the three frames below only patches one known peer, so after the
+//!    first map the tracker installs it in place: it rewrites that row and runs no whole-set
+//!    admission and no signature check. Only the first map, and a frame the in-place path declines
+//!    (it then falls back to expiry and the Tailnet-Lock admission over the whole set), verifies
+//!    signatures. So `direct` and `rot10` per-frame times are not repeated signature checks; the
+//!    lock's admission cost shows in `first map`.
 //!
 //! Steps 2 and 3 go through `ts_runtime::bench_hooks::PeerTrackerRig` (feature `bench-hooks`, which
 //! this crate's own dev-dependency turns on in this repository; from a published package, add
