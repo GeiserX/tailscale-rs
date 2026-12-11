@@ -72,6 +72,17 @@ Record breaking or significant changes here. All dates are UTC.
 * **runtime:** the peer tracker no longer waits for netmap cache writes (#715). It hands each acknowledgement, with the peers it installed, to an ordered worker in the cache writer, which serializes the netmap outside the writer's state lock and writes it; with 20,000 peers that took about 32 ms per update on the tracker. A burst of queued writes serializes the netmap once. The removals on a withdrawn grant and a missed update are still performed before the tracker moves on, as Go performs them, and `Runtime::graceful_shutdown` waits for the queued writes within its timeout: a shutdown that times out can leave the older cache on disk. A write the worker reaches after a newer frame was folded removes the cache instead, until that frame's acknowledgement writes it. **API note:** `NetmapCacheAck` gains `submit_installed_with_peers` (async; it waits only for those removals), `submit_installed_peers_changed` and `flush`; they need a Tokio runtime. `ts_runtime::peer_tracker::FlushNetmapCache` is new.
 * **runtime:** install a map frame that only changes known peers' endpoints, home DERP region, online state or last-seen time in place, as Go's map session hands its backend node mutations instead of a whole netmap (`tryHandleIncrementally`, `control/controlclient/map.go:277-355`). Since #740 every such frame ran the whole admission again: expiry, the Tailnet-Lock verdicts and the rotation check over every peer. On the `map_frame` bench from #772, at 1,000 and 5,000 peers, a frame now costs 1.5x less with the lock off and 1.7-1.9x less with it on. Any other change in the frame, control's `disable-delta-updates` attribute, a new lock authority, a change of control's clock, a key that expired since the last admission, and a last admission made while the clock was below the expiry floor (where the expiry pass skips every peer, as Go's `flagExpiredPeers` does) still run the whole admission. A peer the lock kept out stays out, as Go skips a mutation for a peer its lock filtered (`ipn/ipnlocal/node_backend.go:1203-1214`).
 
+## [0.64.0](https://github.com/GeiserX/tailscale-rs/compare/v0.63.0...v0.64.0) (2026-12-11)
+
+
+### ⚠ BREAKING CHANGES
+
+* **runtime, control:** let a node that re-authenticated answer peers on its new node key without a restart ([#793](https://github.com/GeiserX/tailscale-rs/issues/793))
+
+### Features
+
+* **runtime, control:** let a node that re-authenticated answer peers on its new node key without a restart ([#793](https://github.com/GeiserX/tailscale-rs/issues/793)) ([591151a](https://github.com/GeiserX/tailscale-rs/commit/591151a6d0c70c8d3bc50cb14a10f7d67f6a1f68))
+
 ## [0.63.0](https://github.com/GeiserX/tailscale-rs/compare/v0.62.0...v0.63.0) (2026-12-11)
 
 
