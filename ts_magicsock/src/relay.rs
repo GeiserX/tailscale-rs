@@ -300,6 +300,15 @@ impl RelayPath {
         (c.trust_until > now).then_some((c.addr, self.endpoint.vni))
     }
 
+    /// Drop the confirmed address and every relayed ping still in flight, keeping the endpoint
+    /// and its handshake. Called on a rebind: the relay server bound this node's old source, so
+    /// the path carries data again only after a relayed pong over the new socket. The retry ping
+    /// goes to the address that answered the challenge (see [`wants_ping`](Self::wants_ping)).
+    pub(crate) fn invalidate_trust(&mut self) {
+        self.confirmed = None;
+        self.in_flight.clear();
+    }
+
     /// The last measured relayed round-trip latency, if the path is confirmed.
     pub(crate) fn latency(&self) -> Option<Duration> {
         Some(self.confirmed?.latency)
@@ -427,6 +436,13 @@ impl RelayPaths {
     pub(crate) fn remove(&mut self, peer: &DiscoPublicKey) {
         self.forget_addrs(peer);
         self.by_peer.remove(peer);
+    }
+
+    /// [`RelayPath::invalidate_trust`] for every peer's path, on a rebind.
+    pub(crate) fn invalidate_trust(&mut self) {
+        for path in self.by_peer.values_mut() {
+            path.invalidate_trust();
+        }
     }
 
     /// Keep only the peers in `live`, dropping the rest's relay paths and `(addr, VNI)`

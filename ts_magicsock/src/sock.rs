@@ -851,6 +851,11 @@ impl MagicSock {
                 peer.invalidate_best();
             }
         }
+        // The peer-relay leg too: the relay server bound the old socket's source. Go's
+        // `resetEndpointStates` clears `bestAddr` whether it is direct or a relay address
+        // (`magicsock.go:4090`, `endpoint.go:1878-1882`, `:1903-1907`), so a relay-only peer goes
+        // back to DERP until a relayed pong comes back over the new socket.
+        lock(&self.relay_paths).invalidate_trust();
         // Outstanding STUN transactions were sent from the old socket; their replies can't arrive on
         // the new one, so drop them rather than leave them pinned until TTL.
         lock(&self.stun_in_flight).clear();
@@ -7477,6 +7482,60 @@ mod tests {
 
         // A new confirmation under the new installation makes it eligible.
         confirm_relay_path(&a, &fx, &our_disco, &mut sends).await;
+        assert!(a.has_send_path(&peer));
+    }
+
+    /// A rebind drops the relay leg's trust as it drops the direct path's, since the relay server
+    /// bound the old socket's source. A pong to a relayed ping sent before the rebind confirms
+    /// nothing; the next relayed ping and its pong make the path usable again. Go clears
+    /// `bestAddr`, relay or not, on a rebind (`resetEndpointStates`, `endpoint.go:1903-1907`).
+    #[tokio::test]
+    async fn a_rebind_drops_relay_trust_until_a_new_pong() {
+        // These bump process-global disco counters other tests read tightly.
+        let _guard = counter_test_guard().await;
+        let our_disco = DiscoPrivateKey::random();
+        let fx = RelayFixture::new(64);
+        let peer = fx.peer.public_key();
+        let (a, mut sends) = relay_client(&our_disco).await;
+        confirm_relay_path(&a, &fx, &our_disco, &mut sends).await;
+
+        // Make the path due for a refresh while still trusted, and send that refresh ping.
+        let due = Instant::now() - crate::TRUST_DURATION + Duration::from_secs(1);
+        set_relay_confirmed_at(&a, &fx, 95, due);
+        assert!(a.has_send_path(&peer), "trusted before the rebind");
+        let relayed_ping = |sends: &mut RelaySendTapRx| {
+            let (to, wire) = sends.try_recv().expect("a relayed ping must be sent");
+            assert_eq!(to, fx.addr);
+            let mut ping = expect_relay_frame(&wire, fx.vni, false);
+            match disco::open(&fx.peer, &mut ping).unwrap() {
+                Inbound::Ping { tx_id, .. } => tx_id,
+                other => panic!("expected a ping, got {other:?}"),
+            }
+        };
+        assert_eq!(a.send_pings().await.unwrap(), 1);
+        let old_tx = relayed_ping(&mut sends);
+
+        a.rebind().await.expect("rebind must succeed");
+        assert_eq!(a.relay_path(&peer), None, "the rebind drops relay trust");
+        assert!(!a.has_send_path(&peer));
+
+        let mut pong =
+            disco::seal_pong(&fx.peer, &our_disco.public_key(), old_tx, fx.addr).unwrap();
+        a.handle_relay_disco(&mut pong, fx.addr, fx.vni, false)
+            .await;
+        assert_eq!(
+            a.relay_path(&peer),
+            None,
+            "a pre-rebind pong confirms nothing"
+        );
+
+        assert_eq!(a.send_pings().await.unwrap(), 1);
+        let new_tx = relayed_ping(&mut sends);
+        let mut pong =
+            disco::seal_pong(&fx.peer, &our_disco.public_key(), new_tx, fx.addr).unwrap();
+        a.handle_relay_disco(&mut pong, fx.addr, fx.vni, false)
+            .await;
+        assert_eq!(a.relay_path(&peer), Some((fx.addr, fx.vni)));
         assert!(a.has_send_path(&peer));
     }
 
