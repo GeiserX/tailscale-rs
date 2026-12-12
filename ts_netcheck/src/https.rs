@@ -3,9 +3,9 @@
 use core::{net::SocketAddr, time::Duration};
 use std::{io, time::Instant};
 
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use ts_derp::ServerConnInfo;
-use ts_http_util::{ClientExt, EmptyBody, Http1};
+use ts_http_util::{ClientExt, EmptyBody, Http1, ResponseExt};
 use url::Url;
 
 /// Errors that may occur while probing derp latency.
@@ -172,7 +172,7 @@ pub async fn measure_server_latency(
 ///
 /// This measures just the RTT between initiating the request send and having received the response
 /// headers. The time to connect the `http_client` prior to calling this method isn't counted, nor
-/// is the time to complete downloading the body.
+/// is the time to read the body. A read error within the first 8 KiB invalidates the sample.
 pub async fn measure_http_request(
     server: &ServerConnInfo,
     http_client: impl ts_http_util::Client<EmptyBody>,
@@ -191,6 +191,11 @@ pub async fn measure_http_request(
         return Err(Error::HttpStatus);
     }
 
+    // Go net/netcheck/netcheck.go:1203-1221 stops timing at the headers, then
+    // reads up to 8 KiB so a broken response can't count as a fast relay.
+    let mut body = resp.into_read().take(8 << 10);
+    tokio::io::copy(&mut body, &mut tokio::io::sink()).await?;
+
     Ok(dur)
 }
 
@@ -200,6 +205,36 @@ mod test {
 
     fn info() -> ServerConnInfo {
         ServerConnInfo::default_from_url(&"https://derp1f.tailscale.com".parse().unwrap()).unwrap()
+    }
+
+    async fn probe_response(content_length: usize, sent: usize) -> Result<Duration, Error> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, duplex};
+
+        let (conn, mut peer) = duplex(16 * 1024);
+        let client: Http1<EmptyBody> = ts_http_util::http1::connect(conn).await.unwrap();
+        let server = async move {
+            let mut lines = BufReader::new(&mut peer).lines();
+            while !lines.next_line().await.unwrap().unwrap().is_empty() {}
+            let headers = format!("HTTP/1.1 200 OK\r\nContent-Length: {content_length}\r\n\r\n");
+            peer.write_all(headers.as_bytes()).await.unwrap();
+            peer.write_all(&vec![0; sent]).await.unwrap();
+            peer.shutdown().await.unwrap();
+        };
+        let server_info = info();
+        let (result, ()) = tokio::join!(measure_http_request(&server_info, &client, true), server);
+        result
+    }
+
+    #[tokio::test]
+    async fn probe_rejects_truncation_before_the_body_limit() {
+        assert_eq!(probe_response(8193, 8191).await, Err(Error::Io));
+    }
+
+    #[tokio::test]
+    async fn probe_accepts_complete_short_body_or_first_eight_kib() {
+        probe_response(2, 2).await.unwrap();
+        // Go stops reading at 8 KiB even when the advertised body is longer.
+        probe_response(8193, 8192).await.unwrap();
     }
 
     #[tracing_test::traced_test]
