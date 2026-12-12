@@ -121,6 +121,7 @@ pub struct Netstack {
     /// ready one.
     tcp_listeners: BTreeMap<socket_impl::tcp::ListenerHandle, socket_impl::tcp::TcpListenerState>,
     next_tcp_listener_id: usize,
+    next_tcp_listener_port: u16,
 }
 
 impl Netstack {
@@ -167,6 +168,7 @@ impl Netstack {
             blocked_commands: Default::default(),
             socket_registry: BTreeMap::new(),
             next_gen: 0,
+            next_tcp_listener_port: 0,
             tcp_socket_count: 0,
             next_orphan_sweep: now + ORPHAN_SWEEP_INTERVAL,
             orphan_sweep_armed: false,
@@ -392,6 +394,12 @@ impl Netstack {
         tracing::trace!(?cmd_resp, "command processed");
 
         match cmd_resp {
+            Response::TcpListen(tcp::listen::Response::Listening { handle }) => {
+                if resp.send(cmd_resp).is_err() {
+                    self.process_tcp_listen(tcp::listen::Command::Close { handle }, None);
+                }
+                true
+            }
             Response::WouldBlock { command, handle } => {
                 // Capture the generation of the handle *in the returned `WouldBlock`*, not the
                 // incoming one: a fresh `Connect` adds its socket inside the match arm above and
@@ -430,6 +438,7 @@ impl Netstack {
     ///
     /// - A receive would take data off the socket and lose it. It is dropped; the data stays for
     ///   the next receive.
+    /// - A `Listen` would reserve a port for a caller that cannot close it.
     /// - An `Accept` would dequeue a connection nobody serves. It is dropped; the connection stays
     ///   queued for the next `Accept`.
     /// - A `Connect` that already opened a socket would complete a connection nobody owns. The
@@ -446,6 +455,9 @@ impl Netstack {
                 tracing::trace!(?handle, "dropping abandoned receive");
                 true
             }
+            Command::TcpListen(
+                tcp::listen::Command::Listen { .. } | tcp::listen::Command::ListenPending { .. },
+            ) => true,
             Command::TcpListen(tcp::listen::Command::Accept { handle: listener }) => {
                 tracing::trace!(?listener, "dropping abandoned accept");
                 true

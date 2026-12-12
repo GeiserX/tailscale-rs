@@ -1,6 +1,10 @@
 //! TCP listener commands.
 
-use core::net::SocketAddr;
+use alloc::sync::Arc;
+use core::{
+    net::SocketAddr,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use smoltcp::iface::SocketHandle;
 
@@ -11,9 +15,19 @@ use crate::{command, socket_impl::tcp::ListenerHandle};
 pub enum Command {
     /// Begin listening on the given endpoint.
     Listen {
-        /// The endpoint to begin listening on.
+        /// Port zero requests an available port, reported by [`ListenerHandle::port`].
         local_endpoint: SocketAddr,
     },
+
+    /// Internal form of Listen while its async request is pending.
+    #[doc(hidden)]
+    ListenPending {
+        local_endpoint: SocketAddr,
+        cancelled: Arc<AtomicBool>,
+    },
+    /// Release any listeners whose requests were cancelled after registration.
+    #[doc(hidden)]
+    ReapCancelled,
 
     /// Accept an incoming connection on the given listener.
     ///
@@ -81,5 +95,45 @@ pub enum Response {
 impl From<Response> for command::Response {
     fn from(value: Response) -> Self {
         Self::TcpListen(value)
+    }
+}
+
+// A successful send can still leave the reply buffered when the requester goes away.
+// Keep cancellation tied to this request, never just a port that could have been reused.
+pub(crate) struct PendingListen<'a> {
+    sender: &'a flume::Sender<command::Request>,
+    cancelled: Arc<AtomicBool>,
+    pub(crate) received: bool,
+}
+
+impl<'a> PendingListen<'a> {
+    pub(crate) fn prepare(
+        sender: &'a flume::Sender<command::Request>,
+        cmd: &mut command::Command,
+    ) -> Option<Self> {
+        let command::Command::TcpListen(Command::Listen { local_endpoint }) = *cmd else {
+            return None;
+        };
+        let cancelled = Arc::new(AtomicBool::new(false));
+        *cmd = Command::ListenPending {
+            local_endpoint,
+            cancelled: cancelled.clone(),
+        }
+        .into();
+        Some(Self {
+            sender,
+            cancelled,
+            received: false,
+        })
+    }
+}
+
+impl Drop for PendingListen<'_> {
+    fn drop(&mut self) {
+        if self.received {
+            return;
+        }
+        self.cancelled.store(true, Ordering::Release);
+        let _ = command::request_nonblocking(self.sender, None, Command::ReapCancelled);
     }
 }

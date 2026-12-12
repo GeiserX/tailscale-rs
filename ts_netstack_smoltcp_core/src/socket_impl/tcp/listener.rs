@@ -1,5 +1,8 @@
-use alloc::collections::VecDeque;
-use core::net::SocketAddr;
+use alloc::{collections::VecDeque, sync::Arc};
+use core::{
+    net::SocketAddr,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use smoltcp::{iface::SocketHandle, socket::tcp, wire::IpListenEndpoint};
 
@@ -31,7 +34,22 @@ fn listen_endpoint(addr: SocketAddr) -> IpListenEndpoint {
 
 /// Opaque handle to a TCP listener.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ListenerHandle(usize);
+pub struct ListenerHandle {
+    // Keep the registry ordered by port so a probe only scans listeners on that port.
+    port: u16,
+    id: usize,
+}
+
+impl ListenerHandle {
+    /// Actual port assigned by the stack, including for a port-zero request.
+    pub const fn port(self) -> u16 {
+        self.port
+    }
+}
+
+// Go v1.106.0 tsnet/tsnet.go:2134-2143 (non-TUN listener range).
+const FIRST_PORT: u16 = 10002;
+const LAST_PORT: u16 = 19999;
 
 /// State for a particular TCP listener, supporting the abstraction of a single persistent
 /// listener object that can spin off connections by calling `accept`.
@@ -43,6 +61,7 @@ pub struct ListenerHandle(usize);
 pub struct TcpListenerState {
     /// The local endpoint on which this listener is listening.
     local_endpoint: SocketAddr,
+    cancelled: Option<Arc<AtomicBool>>,
 
     /// Socket currently in listening state and waiting for a new connection.
     ///
@@ -74,7 +93,62 @@ pub struct TcpListenerState {
     pub(super) accept_queue: VecDeque<SocketHandle>,
 }
 
+impl TcpListenerState {
+    fn is_cancelled(&self) -> bool {
+        self.cancelled
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+}
+
 impl Netstack {
+    fn tcp_listen_available(&self, local: SocketAddr) -> bool {
+        let port = local.port();
+        self.tcp_listeners
+            .range(ListenerHandle { port, id: 0 }..)
+            .take_while(|(handle, _)| handle.port == port)
+            .all(|(_, listener)| {
+                // Both wildcards become None in smoltcp and match both families. Unlike
+                // Go's exact-key dispatch, the first matching socket would shadow the other.
+                let bound = listener.local_endpoint.ip();
+                !bound.is_unspecified() && !local.ip().is_unspecified() && bound != local.ip()
+            })
+    }
+
+    // Go v1.106.0 tsnet/tsnet.go:2218-2243,2262-2283. The stack processes one command
+    // at a time, so no other bind can intervene between selection and registration.
+    fn tcp_listen_addr(&mut self, mut local: SocketAddr) -> Option<SocketAddr> {
+        if local.port() != 0 {
+            return self.tcp_listen_available(local).then_some(local);
+        }
+        for _ in FIRST_PORT..=LAST_PORT {
+            let port = self.next_tcp_listener_port.max(FIRST_PORT);
+            self.next_tcp_listener_port = if port == LAST_PORT {
+                FIRST_PORT
+            } else {
+                port + 1
+            };
+            local.set_port(port);
+            if self.tcp_listen_available(local) {
+                return Some(local);
+            }
+        }
+        None
+    }
+
+    // Usually the cancellation command wakes the stack. A full bounded command queue
+    // can drop that notification, so check again before reusing or reporting bindings.
+    fn reap_cancelled_listeners(&mut self) {
+        let cancelled: alloc::vec::Vec<_> = self
+            .tcp_listeners
+            .iter()
+            .filter_map(|(&handle, listener)| listener.is_cancelled().then_some(handle))
+            .collect();
+        for handle in cancelled {
+            self.process_tcp_listen(TcpListenCommand::Close { handle }, None);
+        }
+    }
+
     /// Process a TCP listener command.
     #[tracing::instrument(skip_all, fields(?cmd), level = "debug")]
     pub(crate) fn process_tcp_listen(
@@ -85,7 +159,22 @@ impl Netstack {
         debug_assert!(handle.is_none());
 
         match cmd {
-            TcpListenCommand::Listen { local_endpoint } => {
+            TcpListenCommand::ReapCancelled => {
+                self.reap_cancelled_listeners();
+                Response::Ok
+            }
+            TcpListenCommand::Listen { local_endpoint }
+            | TcpListenCommand::ListenPending { local_endpoint, .. } => {
+                if self.config.command_channel_capacity.is_some() {
+                    self.reap_cancelled_listeners();
+                }
+                let cancelled = match cmd {
+                    TcpListenCommand::ListenPending { cancelled, .. } => Some(cancelled),
+                    _ => None,
+                };
+                let Some(local_endpoint) = self.tcp_listen_addr(local_endpoint) else {
+                    return Error::unaddressable().into();
+                };
                 let mut listener = self.new_tcp_socket();
 
                 if let Err(e) = listener.listen(listen_endpoint(local_endpoint)) {
@@ -94,13 +183,17 @@ impl Netstack {
 
                 let socket_handle = self.add_socket(listener);
 
-                let listener_handle = ListenerHandle(self.next_tcp_listener_id);
+                let listener_handle = ListenerHandle {
+                    port: local_endpoint.port(),
+                    id: self.next_tcp_listener_id,
+                };
                 self.next_tcp_listener_id += 1;
 
                 self.tcp_listeners.insert(
                     listener_handle,
                     TcpListenerState {
                         current_socket_handle: socket_handle,
+                        cancelled,
                         local_endpoint,
                         half_open_queue: Default::default(),
                         accept_queue: Default::default(),
@@ -280,6 +373,7 @@ impl Netstack {
                 let ports = self
                     .tcp_listeners
                     .values()
+                    .filter(|l| !l.is_cancelled())
                     .map(|l| l.local_endpoint.port())
                     .collect();
                 TcpListenResponse::BoundPorts { ports }.into()
@@ -296,7 +390,13 @@ impl Netstack {
         // which never runs concurrently with a pump), so a snapshot of handles is stable.
         let handles: alloc::vec::Vec<ListenerHandle> = self.tcp_listeners.keys().copied().collect();
         for handle in handles {
-            self.pump_one_tcp_listener(handle);
+            if self.config.command_channel_capacity.is_some()
+                && self.tcp_listeners[&handle].is_cancelled()
+            {
+                self.process_tcp_listen(TcpListenCommand::Close { handle }, None);
+            } else {
+                self.pump_one_tcp_listener(handle);
+            }
         }
     }
 
@@ -462,25 +562,90 @@ mod tests {
     use super::*;
     use crate::{Config, Netstack};
 
-    /// Build a listener registered in the stack with an empty current listen socket, returning its
-    /// handle. Mirrors what `process_tcp_listen(Listen)` does, without needing the command channel.
     fn register_listener(stack: &mut Netstack, port: u16) -> ListenerHandle {
         let local_endpoint = SocketAddr::from(([0, 0, 0, 0], port));
-        let mut sock = stack.new_tcp_socket();
-        sock.listen(listen_endpoint(local_endpoint)).unwrap();
-        let current = stack.add_socket(sock);
-        let lh = ListenerHandle(stack.next_tcp_listener_id);
-        stack.next_tcp_listener_id += 1;
-        stack.tcp_listeners.insert(
-            lh,
-            TcpListenerState {
-                current_socket_handle: current,
-                local_endpoint,
-                half_open_queue: VecDeque::new(),
-                accept_queue: VecDeque::new(),
+        match stack.process_tcp_listen(TcpListenCommand::Listen { local_endpoint }, None) {
+            Response::TcpListen(TcpListenResponse::Listening { handle }) => handle,
+            other => panic!("expected Listening, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn wildcard_conflicts_and_distinct_concrete_ips_can_share_a_port() {
+        let mut stack = Netstack::new(Config::default(), Instant::ZERO);
+        let a = SocketAddr::from(([127, 0, 0, 1], FIRST_PORT));
+        let b = SocketAddr::from(([127, 0, 0, 2], FIRST_PORT));
+        let mut bind = |local_endpoint| {
+            stack.process_tcp_listen(TcpListenCommand::Listen { local_endpoint }, None)
+        };
+        assert!(matches!(bind(a), Response::TcpListen(_)));
+        assert!(matches!(bind(a), Response::Error(_)));
+        assert!(matches!(bind(b), Response::TcpListen(_)));
+        assert!(matches!(
+            bind(SocketAddr::from(([0; 4], FIRST_PORT))),
+            Response::Error(_)
+        ));
+        let wildcard = register_listener(&mut stack, 0);
+        assert_eq!(wildcard.port(), FIRST_PORT + 1);
+        let v6 = SocketAddr::from(([0u16; 8], wildcard.port()));
+        assert!(!stack.tcp_listen_available(v6));
+        assert!(!stack.tcp_listen_available(SocketAddr::from(([127, 0, 0, 1], wildcard.port()))));
+    }
+
+    #[test]
+    fn ephemeral_range_wraps_and_exhaustion_releases_on_close() {
+        let mut stack = Netstack::new(
+            Config {
+                tcp_buffer_size: 1,
+                ..Config::default()
             },
+            Instant::ZERO,
         );
-        lh
+        stack.next_tcp_listener_port = LAST_PORT;
+        let last = register_listener(&mut stack, 0);
+        assert_eq!(last.port(), LAST_PORT);
+        let first = register_listener(&mut stack, 0);
+        assert_eq!(first.port(), FIRST_PORT);
+        // Fill the registry only. smoltcp socket allocation scans for a free slot each time.
+        for port in FIRST_PORT + 1..LAST_PORT {
+            stack.tcp_listeners.insert(
+                ListenerHandle { port, id: 0 },
+                TcpListenerState {
+                    current_socket_handle: stack.tcp_listeners[&first].current_socket_handle,
+                    local_endpoint: SocketAddr::from(([0; 4], port)),
+                    cancelled: None,
+                    half_open_queue: VecDeque::new(),
+                    accept_queue: VecDeque::new(),
+                },
+            );
+        }
+        let local_endpoint = SocketAddr::from(([0; 4], 0));
+        assert!(matches!(
+            stack.process_tcp_listen(TcpListenCommand::Listen { local_endpoint }, None),
+            Response::Error(_)
+        ));
+        assert_eq!(stack.tcp_socket_count, 2);
+        stack.process_tcp_listen(TcpListenCommand::Close { handle: last }, None);
+        let reused = register_listener(&mut stack, 0);
+        assert_eq!(reused.port(), LAST_PORT);
+        assert_ne!(reused, last);
+    }
+
+    #[test]
+    fn abandoned_listen_does_not_allocate_a_socket() {
+        let mut stack = Netstack::new(Config::default(), Instant::ZERO);
+        let (resp, rx) = flume::bounded(1);
+        drop(rx);
+        stack.process_one_cmd(crate::Request {
+            command: TcpListenCommand::Listen {
+                local_endpoint: SocketAddr::from(([0; 4], 0)),
+            }
+            .into(),
+            handle: None,
+            resp,
+        });
+        assert_eq!(stack.tcp_socket_count, 0);
+        assert!(stack.tcp_listeners.is_empty());
     }
 
     /// Push `n` freshly-created sockets onto the listener's half-open queue and return their handles
