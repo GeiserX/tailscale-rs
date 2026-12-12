@@ -1198,8 +1198,10 @@ where
 /// [`Device::watch_key_state`](crate::Device::watch_key_state).
 ///
 /// Use the same path as [`load_key_file`] or [`Config::default_with_key_file`]. The parent
-/// directory must already exist. The file contains private keys and is written with owner-only
-/// access. Serialize writes for each path so an older identity cannot replace a newer one.
+/// directory must already exist. On Unix the file is written with mode `0600`. On Windows
+/// the file inherits permissions from its parent directory, so use a private directory.
+/// Serialize writes for each path so an older identity cannot replace a newer one. A timed-out
+/// save may still finish in the background. Wait for completion before reusing the path.
 pub async fn save_key_file(
     path: impl AsRef<Path>,
     key_state: PersistState,
