@@ -3,7 +3,7 @@ use std::net::IpAddr;
 
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
     sync::OnceCell,
     time::{Instant, sleep},
@@ -67,6 +67,7 @@ impl Debug for ControlTcpDialer<'_> {
             ControlTcpDialer::UseDns => write!(f, "TcpDialer::Dns"),
             ControlTcpDialer::Planned { candidate, .. } => match &candidate.mode {
                 DialMode::Ip(ip) => f.debug_tuple("TcpDialer::Ip").field(ip).finish(),
+                DialMode::Dns => write!(f, "TcpDialer::PlannedDns"),
                 DialMode::Ace { ip: Some(ip), host } => f
                     .debug_tuple("TcpDialer::Ace")
                     .field(ip)
@@ -95,16 +96,19 @@ impl TcpDialer for ControlTcpDialer<'_> {
                             .timeout(candidate.timeout)
                             .await?
                     }
+                    DialMode::Dns => {
+                        TcpStream::connect(format!("{host}:{port}"))
+                            .timeout(candidate.timeout)
+                            .await?
+                    }
                     DialMode::Ace { .. } => {
-                        // ACE (CONNECT-proxy) dial mode is not implemented. `next_dialer` skips every
-                        // `Ace` candidate before it can reach here, so this arm is unreachable today —
-                        // but `candidate.mode` is control-supplied wire data, so return a typed error
-                        // rather than `unimplemented!()`: a future change that wires Ace dialing
-                        // without re-checking the skip must NOT be able to panic the reconnect path on
-                        // a hostile/MITM control dial plan (which would drop the node off control).
+                        // An ACE dial yields a TLS tunnel, not a `TcpStream`, so this single-step
+                        // API cannot return one. `next_dialer` skips every `Ace` candidate before
+                        // it can reach here; `full_connect_next` dials ACE. `candidate.mode` is
+                        // control-supplied wire data, so return a typed error rather than panic.
                         Err(tokio::io::Error::new(
                             tokio::io::ErrorKind::Unsupported,
-                            "control dial plan: ACE dial mode is unsupported",
+                            "control dial plan: ACE needs full_connect_next",
                         ))
                     }
                 }
@@ -165,7 +169,8 @@ impl ControlDialer {
                     }
 
                     if matches!(candidate.mode, DialMode::Ace { .. }) {
-                        // TODO(npry): ACE unsupported
+                        // A `TcpDialer` returns a bare `TcpStream`; ACE needs a TLS tunnel.
+                        // `full_connect_next` dials ACE candidates.
                         continue;
                     }
 
@@ -194,9 +199,11 @@ impl ControlDialer {
     }
 
     // Go v1.106.0 control/controlhttp/client.go:104-169. Every connection gets a fresh
-    // race, independent of the cursor used by next_dialer. Dropping the futures on
-    // success or caller cancellation also cancels pending timers and connections.
-    async fn dial_with<T, F>(&self, dial: impl Fn(Option<IpAddr>) -> F) -> Result<T, Error>
+    // race, independent of the cursor used by next_dialer. Every candidate is raced (IP,
+    // DNS and ACE alike, `client.go:122-149`), and the final DNS dial (`None`) runs only
+    // after every candidate failed or timed out (`client.go:161-164`). Dropping the futures
+    // on success or caller cancellation also cancels pending timers and connections.
+    async fn dial_with<T, F>(&self, dial: impl Fn(Option<DialMode>) -> F) -> Result<T, Error>
     where
         F: Future<Output = Result<T, Error>>,
     {
@@ -207,35 +214,37 @@ impl ControlDialer {
         let start = Instant::now();
         let mut attempts = FuturesUnordered::new();
         for candidate in candidates {
-            let DialMode::Ip(ip) = candidate.mode else {
-                // An ACE IP belongs to the proxy, never dial it as a control IP.
-                continue;
-            };
             let dial = &dial;
             attempts.push(async move {
                 let delay = candidate.start_delay_sec.saturating_sub(start.elapsed());
                 if !delay.is_zero() {
                     sleep(delay).await;
                 }
-                // The timeout starts after the delay and covers the entire handshake.
-                let result = dial(Some(ip)).timeout(candidate.timeout).await;
-                (ip, result)
+                // The timeout starts after the delay and covers the entire handshake
+                // (`client.go:129`).
+                let result = dial(Some(candidate.mode.clone()))
+                    .timeout(candidate.timeout)
+                    .await;
+                (&candidate.mode, result)
             });
         }
 
-        while let Some((ip, result)) = attempts.next().await {
+        while let Some((mode, result)) = attempts.next().await {
             match result {
                 Ok(Ok(conn)) => return Ok(conn),
-                Ok(Err(error)) => tracing::debug!(%ip, %error, "control candidate failed"),
-                Err(_) => tracing::debug!(%ip, "control candidate timed out"),
+                Ok(Err(error)) => tracing::debug!(?mode, %error, "control candidate failed"),
+                Err(_) => tracing::debug!(?mode, "control candidate timed out"),
             }
         }
 
+        if !candidates.is_empty() {
+            tracing::debug!("every dial plan candidate failed; falling back to DNS");
+        }
         dial(None).await
     }
 
-    /// Race the plan's direct IPs through [`complete_connection`], falling back to
-    /// the configured hostname only when no supported candidate succeeds.
+    /// Race every candidate of the plan through [`complete_connection`], falling back to
+    /// the configured hostname only when no candidate succeeds.
     #[tracing::instrument(skip_all, fields(control_url = %url))]
     pub async fn full_connect_next(
         &mut self,
@@ -251,21 +260,189 @@ impl ControlDialer {
         // All candidates use the same control hostname. Share a successful /key
         // bootstrap within this race only, so concurrent handshakes need one fetch.
         let control_key = OnceCell::new();
-        self.dial_with(async |ip| {
-            let conn = match ip {
-                Some(ip) => TcpStream::connect((ip, port)).await,
-                None => ControlTcpDialer::UseDns.dial(host, port).await,
-            }
-            .map_err(|e| {
-                tracing::debug!(error = %e, %host, port, ?ip, "dialing tcp");
+        self.dial_with(async |mode| {
+            let io_error = |e: tokio::io::Error| {
+                tracing::debug!(error = %e, %host, port, ?mode, "dialing control");
                 Error::Internal(InternalErrorKind::Io, Operation::ConnectToControlServer)
-            })?;
+            };
+            let conn = match &mode {
+                Some(DialMode::Ip(ip)) => TcpStream::connect((*ip, port)).await,
+                Some(DialMode::Ace { host: ace_host, ip }) => {
+                    let upgrade_url = ace_upgrade_url(url)?;
+                    let stream = ace_dial(ace_host, *ip, &ace_target(&upgrade_url)?)
+                        .await
+                        .map_err(io_error)?;
+                    tracing::debug!(%ace_host, "control tunnel through ACE");
+                    return complete_with_key(
+                        url,
+                        &upgrade_url,
+                        machine_keys,
+                        stream,
+                        allow_http_key_fetch,
+                        &control_key,
+                    )
+                    .await;
+                }
+                Some(DialMode::Dns) | None => ControlTcpDialer::UseDns.dial(host, port).await,
+            }
+            .map_err(io_error)?;
 
             tracing::debug!(remote_endpoint = ?conn.peer_addr(), "tcp connection to control");
-            complete_with_key(url, machine_keys, conn, allow_http_key_fetch, &control_key).await
+            complete_with_key(
+                url,
+                url,
+                machine_keys,
+                conn,
+                allow_http_key_fetch,
+                &control_key,
+            )
+            .await
         })
         .await
     }
+}
+
+/// The port Go's ACE proxy dialer uses to reach the ACE host (`net/ace/ace.go:44`, `ACEPort`
+/// zero means 443; `feature/ace/ace.go` never sets it).
+const ACE_PORT: u16 = 443;
+
+/// Upper bound on the ACE proxy's CONNECT response head. Go reads it with no limit
+/// (`net/ace/ace.go:105`); a proxy that never ends its headers must not grow memory forever.
+const ACE_MAX_RESPONSE_HEAD: usize = 16 * 1024;
+
+/// The URL the ts2021 upgrade uses through an ACE tunnel.
+///
+/// Go never tries HTTPS through ACE (`control/controlhttp/client.go:261-263` drops `u443`), so
+/// the upgrade is plain HTTP inside the proxy's TLS tunnel, to the control host's HTTP port.
+/// That port is the URL's own port for an `http` URL and 80 otherwise (Go
+/// `control/ts2021/client.go:150-171`, then `strDef(a.HTTPPort, "80")` at `client.go:253`).
+fn ace_upgrade_url(url: &Url) -> Result<Url, Error> {
+    // Build u80 from the authority alone (client.go:251-255). The HTTP request uses an
+    // absolute URL, so cloning the control URL would expose its userinfo to the proxy.
+    let host = url
+        .host_str()
+        .ok_or_else(|| Error::InvalidUrl(url.clone()))?;
+    let port = match url.scheme() {
+        "http" => url.port().unwrap_or(80),
+        "https" => 80,
+        _ => return Err(Error::InvalidUrl(url.clone())),
+    };
+    Url::parse(&format!("http://{host}:{port}")).map_err(|_| Error::InvalidUrl(url.clone()))
+}
+
+/// The CONNECT target: always the control host and port, never an IP (Go `tailcfg.go`
+/// `ControlIPCandidate.ACEHost`).
+fn ace_target(upgrade_url: &Url) -> Result<String, Error> {
+    let host = upgrade_url
+        .host_str()
+        .ok_or_else(|| Error::InvalidUrl(upgrade_url.clone()))?;
+    let port = upgrade_url
+        .port_or_known_default()
+        .ok_or_else(|| Error::InvalidUrl(upgrade_url.clone()))?;
+    Ok(format!("{host}:{port}"))
+}
+
+/// Open a tunnel to `target` through the ACE proxy `ace_host`
+/// (Go v1.106.0 `net/ace/ace.go:46-125`).
+///
+/// Dials `ace_ip` when control supplied it, else resolves `ace_host`, on port 443. Then runs a
+/// verified TLS handshake with SNI `ace_host` and sends `CONNECT target`.
+async fn ace_dial(
+    ace_host: &str,
+    ace_ip: Option<IpAddr>,
+    target: &str,
+) -> tokio::io::Result<impl AsyncRead + AsyncWrite + Send + Unpin + 'static> {
+    let tcp = match ace_ip {
+        Some(ip) => TcpStream::connect((ip, ACE_PORT)).await?,
+        None => TcpStream::connect((ace_host, ACE_PORT)).await?,
+    };
+    let server_name = tokio_rustls::rustls::pki_types::ServerName::try_from(ace_host.to_owned())
+        .map_err(|e| tokio::io::Error::new(tokio::io::ErrorKind::InvalidInput, e))?;
+    let tls = ts_tls_util::connect(server_name, tcp).await?;
+    ace_connect(tls, ace_host, target).await
+}
+
+/// Send `CONNECT target` over an open proxy connection and read the proxy's answer (Go v1.106.0
+/// `net/ace/ace.go:100-124`). Only a 200 with nothing after its header block opens the tunnel.
+async fn ace_connect<S>(mut stream: S, ace_host: &str, target: &str) -> tokio::io::Result<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncBufReadExt, BufReader, Error as IoError, ErrorKind};
+    use ts_http_util::{HeaderName, HeaderValue, StatusCode};
+
+    stream
+        .write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {ace_host}\r\n\r\n").as_bytes())
+        .await?;
+    stream.flush().await?;
+
+    // Like Go's bufio.Reader + http.ReadResponse (ace.go:104-105), accept CRLF or LF.
+    // Limit the reader before collecting lines, including a fragmented final delimiter.
+    let mut reader = BufReader::with_capacity(4096, &mut stream).take(ACE_MAX_RESPONSE_HEAD as u64);
+    let mut line = Vec::new();
+    let mut first_line = true;
+    loop {
+        line.clear();
+        reader.read_until(b'\n', &mut line).await?;
+        if line.pop() != Some(b'\n') {
+            return Err(if reader.limit() == 0 {
+                IoError::new(
+                    ErrorKind::InvalidData,
+                    "ACE CONNECT response head too large",
+                )
+            } else {
+                IoError::new(
+                    ErrorKind::UnexpectedEof,
+                    "reading ACE CONNECT response: connection closed",
+                )
+            });
+        }
+        let line = line.strip_suffix(b"\r").unwrap_or(&line);
+        if first_line {
+            let mut parts = line.split(|&b| b == b' ');
+            let version = parts.next();
+            let code = parts.find(|part| !part.is_empty()).unwrap_or_default();
+            if !matches!(version, Some(b"HTTP/1.0" | b"HTTP/1.1"))
+                || HeaderValue::from_bytes(line).is_err()
+            {
+                return Err(IoError::new(
+                    ErrorKind::InvalidData,
+                    "malformed ACE CONNECT status line",
+                ));
+            }
+            let code = StatusCode::from_bytes(code)
+                .map_err(|e| IoError::new(ErrorKind::InvalidData, e))?;
+            if code != StatusCode::OK {
+                return Err(IoError::other(format!("ACE CONNECT response: {code}")));
+            }
+            first_line = false;
+        } else if line.is_empty() {
+            break;
+        } else {
+            let mut parts = line.splitn(2, |&b| b == b':');
+            if parts
+                .next()
+                .is_none_or(|name| HeaderName::from_bytes(name).is_err())
+                || parts
+                    .next()
+                    .is_none_or(|value| HeaderValue::from_bytes(value).is_err())
+            {
+                return Err(IoError::new(
+                    ErrorKind::InvalidData,
+                    "malformed ACE CONNECT header",
+                ));
+            }
+        }
+    }
+
+    let buffered = reader.get_ref().buffer().len();
+    if buffered != 0 {
+        return Err(IoError::new(
+            ErrorKind::InvalidData,
+            format!("unexpected {buffered} bytes of buffered data after ACE CONNECT"),
+        ));
+    }
+    Ok(stream)
 }
 
 /// Complete a connection to control over the supplied I/O `stream`.
@@ -284,6 +461,7 @@ where
 {
     complete_with_key(
         url,
+        url,
         machine_keys,
         stream,
         allow_http_key_fetch,
@@ -292,8 +470,11 @@ where
     .await
 }
 
+/// `url` is the control URL the `/key` bootstrap uses. `upgrade_url` picks TLS or plain HTTP
+/// for `stream` and is where the ts2021 upgrade goes; it differs from `url` only through ACE.
 async fn complete_with_key<Io>(
     url: &Url,
+    upgrade_url: &Url,
     machine_keys: &ts_keys::MachineKeyPair,
     stream: Io,
     allow_http_key_fetch: bool,
@@ -302,10 +483,11 @@ async fn complete_with_key<Io>(
 where
     Io: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
-    let h1_client = match url.scheme() {
+    let h1_client = match upgrade_url.scheme() {
         "https" => {
             let conn = ts_tls_util::connect(
-                ts_tls_util::server_name(url).ok_or_else(|| Error::InvalidUrl(url.clone()))?,
+                ts_tls_util::server_name(upgrade_url)
+                    .ok_or_else(|| Error::InvalidUrl(upgrade_url.clone()))?,
                 stream,
             )
             .await
@@ -318,7 +500,7 @@ where
         "http" => ts_http_util::http1::connect(stream).await?,
         other => {
             tracing::error!(invalid_scheme = other);
-            return Err(Error::InvalidUrl(url.clone()));
+            return Err(Error::InvalidUrl(upgrade_url.clone()));
         }
     };
     let control_public_key = control_key
@@ -332,7 +514,7 @@ where
         CapabilityVersion::CURRENT,
     );
 
-    let conn = crate::tokio::upgrade_ts2021(url, &init_msg, handshake, h1_client).await?;
+    let conn = crate::tokio::upgrade_ts2021(upgrade_url, &init_msg, handshake, h1_client).await?;
     let conn = crate::tokio::read_challenge_packet(conn).await?;
 
     let h2_conn = ts_http_util::http2::connect(conn).await?;
@@ -349,6 +531,8 @@ mod tests {
 
     const FIRST: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1));
     const SECOND: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 2));
+    const IP_FIRST: Option<DialMode> = Some(DialMode::Ip(FIRST));
+    const IP_SECOND: Option<DialMode> = Some(DialMode::Ip(SECOND));
 
     fn candidate(ip: IpAddr, delay: u64) -> DialCandidate {
         DialCandidate {
@@ -356,6 +540,20 @@ mod tests {
             priority: 1,
             start_delay_sec: Duration::from_secs(delay),
             timeout: Duration::from_secs(10),
+        }
+    }
+
+    fn with_mode(mode: DialMode, delay: u64) -> DialCandidate {
+        DialCandidate {
+            mode,
+            ..candidate(FIRST, delay)
+        }
+    }
+
+    fn ace() -> DialMode {
+        DialMode::Ace {
+            ip: Some(FIRST),
+            host: "proxy.example".into(),
         }
     }
 
@@ -371,10 +569,7 @@ mod tests {
 
         assert!(dialer.update_dial_plan(&DialPlan::Plan(vec![candidate(SECOND, 0)])));
         assert!(!dialer.attempted_candidates.test(0));
-        assert_eq!(
-            dialer.dial_with(async |ip| Ok(ip)).await.unwrap(),
-            Some(SECOND)
-        );
+        assert_eq!(dialer.dial_with(async |m| Ok(m)).await.unwrap(), IP_SECOND);
     }
 
     #[tokio::test(start_paused = true)]
@@ -389,20 +584,20 @@ mod tests {
             tokio::time::advance(Duration::from_secs(60)).await;
             let start = Instant::now();
             let winner = dialer
-                .dial_with(async |ip| match ip {
-                    Some(FIRST) => {
+                .dial_with(async |mode| match mode {
+                    IP_FIRST => {
                         assert_eq!(start.elapsed(), Duration::from_secs(1));
                         let _guard = stalled.lock().await;
                         pending().await
                     }
-                    Some(SECOND) => {
+                    IP_SECOND => {
                         assert!(
                             stalled.try_lock().is_err(),
                             "first dial must still be pending"
                         );
                         Ok(SECOND)
                     }
-                    _ => panic!("unexpected DNS fallback"),
+                    _ => panic!("unexpected dial {mode:?}"),
                 })
                 .await
                 .unwrap();
@@ -422,39 +617,318 @@ mod tests {
         let start = Instant::now();
         let calls = RefCell::new(Vec::new());
         dialer
-            .dial_with(async |ip| {
-                calls.borrow_mut().push((ip, start.elapsed().as_secs()));
-                match ip {
-                    Some(FIRST) => Err(Error::NetworkError(Operation::ConnectToControlServer)),
+            .dial_with(async |mode| {
+                calls
+                    .borrow_mut()
+                    .push((mode.clone(), start.elapsed().as_secs()));
+                match mode {
+                    IP_FIRST => Err(Error::NetworkError(Operation::ConnectToControlServer)),
                     Some(_) => pending().await,
                     None => Ok(()),
                 }
             })
             .await
             .unwrap();
-        assert_eq!(
-            *calls.borrow(),
-            [(Some(FIRST), 0), (Some(SECOND), 2), (None, 12)]
-        );
+        assert_eq!(*calls.borrow(), [(IP_FIRST, 0), (IP_SECOND, 2), (None, 12)]);
     }
 
+    // Go dials an empty plan straight through DNS (`control/controlhttp/client.go:106`).
     #[tokio::test(start_paused = true)]
-    async fn no_direct_candidates_use_dns_immediately() {
-        let mut ace = candidate(FIRST, 5);
-        ace.mode = DialMode::Ace {
-            ip: Some(FIRST),
-            host: "proxy.example".into(),
-        };
+    async fn no_plan_uses_dns_immediately() {
         let mut dialer = ControlDialer::default();
         let start = Instant::now();
-        for plan in [
-            DialPlan::UseDns,
-            DialPlan::Plan(vec![]),
-            DialPlan::Plan(vec![ace]),
-        ] {
+        for plan in [DialPlan::UseDns, DialPlan::Plan(vec![])] {
             dialer.update_dial_plan(&plan);
-            assert_eq!(dialer.dial_with(async |ip| Ok(ip)).await.unwrap(), None);
+            assert_eq!(dialer.dial_with(async |m| Ok(m)).await.unwrap(), None);
         }
         assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    // A candidate with neither IP nor ACE host is dialed by DNS on its own delay and timeout
+    // (Go `client.go:131`), and counts towards "every candidate failed" (`client.go:161`).
+    #[tokio::test(start_paused = true)]
+    async fn dns_candidate_keeps_its_delay_and_timeout() {
+        let mut dialer = ControlDialer::default();
+        dialer.update_dial_plan(&DialPlan::Plan(vec![with_mode(DialMode::Dns, 2)]));
+        let start = Instant::now();
+        let calls = RefCell::new(Vec::new());
+        dialer
+            .dial_with(async |mode| {
+                calls
+                    .borrow_mut()
+                    .push((mode.clone(), start.elapsed().as_secs()));
+                match mode {
+                    Some(_) => pending().await,
+                    None => Ok(()),
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(*calls.borrow(), [(Some(DialMode::Dns), 2), (None, 12)]);
+    }
+
+    // Go races ACE candidates with the others (`client.go:122-149`): the ACE candidate is
+    // dialed after its delay, and it wins without a DNS fallback.
+    #[tokio::test(start_paused = true)]
+    async fn ace_candidate_races_after_its_delay() {
+        let mut dialer = ControlDialer::default();
+        dialer.update_dial_plan(&DialPlan::Plan(vec![
+            with_mode(ace(), 5),
+            candidate(SECOND, 0),
+        ]));
+        let start = Instant::now();
+        let calls = RefCell::new(Vec::new());
+        let winner = dialer
+            .dial_with(async |mode| {
+                calls
+                    .borrow_mut()
+                    .push((mode.clone(), start.elapsed().as_secs()));
+                match mode {
+                    IP_SECOND => Err(Error::NetworkError(Operation::ConnectToControlServer)),
+                    Some(DialMode::Ace { .. }) => Ok(mode),
+                    _ => panic!("unexpected dial {mode:?}"),
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(winner, Some(ace()));
+        assert_eq!(*calls.borrow(), [(IP_SECOND, 0), (Some(ace()), 5)]);
+    }
+
+    // Go closes a pending CONNECT when the candidate times out or loses the race
+    // (net/ace/ace.go:63-78, control/controlhttp/client.go:110-113,129).
+    #[tokio::test(start_paused = true)]
+    async fn stalled_ace_connect_is_cancelled() {
+        for has_winner in [false, true] {
+            let mut dialer = ControlDialer::default();
+            let mut plan = vec![with_mode(ace(), 1)];
+            if has_winner {
+                plan.push(candidate(SECOND, 3));
+            }
+            dialer.update_dial_plan(&DialPlan::Plan(plan));
+            let start = Instant::now();
+            let peer = RefCell::new(None);
+            let winner = dialer
+                .dial_with(async |mode| {
+                    if let Some(DialMode::Ace { host, .. }) = &mode {
+                        let (client, proxy) = tokio::io::duplex(1024);
+                        peer.replace(Some(proxy));
+                        ace_connect(client, host, "control.example:80")
+                            .await
+                            .unwrap();
+                        panic!("proxy never answered");
+                    }
+                    Ok(mode)
+                })
+                .await
+                .unwrap();
+            assert_eq!(winner, if has_winner { IP_SECOND } else { None });
+            assert_eq!(
+                start.elapsed(),
+                Duration::from_secs(if has_winner { 3 } else { 11 })
+            );
+            let mut request = Vec::new();
+            peer.into_inner()
+                .unwrap()
+                .read_to_end(&mut request)
+                .await
+                .unwrap();
+            assert!(request.starts_with(b"CONNECT control.example:80 "));
+        }
+    }
+
+    fn url(s: &str) -> Url {
+        Url::parse(s).unwrap()
+    }
+
+    // Go tries only plain HTTP through ACE (`client.go:261-263`), on the control's HTTP port
+    // (`control/ts2021/client.go:150-171`).
+    #[test]
+    fn ace_tunnels_plain_http_to_the_control_http_port() {
+        for (control, upgrade, target) in [
+            (
+                "https://controlplane.example",
+                "http://controlplane.example/",
+                "controlplane.example:80",
+            ),
+            (
+                "https://hs.example:8443/",
+                "http://hs.example/",
+                "hs.example:80",
+            ),
+            (
+                "http://hs.example:8080",
+                "http://hs.example:8080/",
+                "hs.example:8080",
+            ),
+            ("http://hs.example", "http://hs.example/", "hs.example:80"),
+            ("http://[::1]:8080", "http://[::1]:8080/", "[::1]:8080"),
+        ] {
+            let up = ace_upgrade_url(&url(control)).unwrap();
+            assert_eq!(up.as_str(), upgrade, "{control}");
+            assert_eq!(ace_target(&up).unwrap(), target, "{control}");
+        }
+    }
+
+    // Go builds u80 from the hostname and port alone (control/controlhttp/client.go:251-255).
+    // Inspect the actual HTTP request before the Noise handshake completes.
+    #[tokio::test]
+    async fn ace_upgrade_excludes_control_url_credentials() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let control = url("https://user:sample@control.example/private?query=value");
+        let upgrade = ace_upgrade_url(&control).unwrap();
+        let keys = ts_keys::MachineKeyPair::new();
+        let control_key =
+            OnceCell::new_with(Some(ts_keys::MachinePrivateKey::random().public_key()));
+        let (client, proxy) = tokio::io::duplex(4096);
+        let request = async move {
+            let mut lines = BufReader::new(proxy).lines();
+            let mut head = Vec::new();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if line.is_empty() {
+                    break;
+                }
+                head.push(line);
+            }
+            head.join("\n").to_ascii_lowercase()
+        };
+        let (conn, head) = tokio::join!(
+            complete_with_key(&control, &upgrade, &keys, client, false, &control_key),
+            request,
+        );
+        assert!(conn.is_err(), "the proxy did not complete Noise");
+        assert!(head.starts_with("post "));
+        assert!(head.contains("/ts2021 http/1.1"));
+        assert!(head.contains("\nx-tailscale-handshake:"));
+        for forbidden in ["user:sample", "private?", "query=", "authorization:"] {
+            assert!(
+                !head.contains(forbidden),
+                "unexpected {forbidden} in upgrade"
+            );
+        }
+        assert_eq!(upgrade.as_str(), "http://control.example/");
+    }
+
+    /// Run `ace_connect` against a fake proxy that checks the request and answers `reply`.
+    async fn connect_through(reply: &'static [u8]) -> tokio::io::Result<Vec<u8>> {
+        const REQUEST: &[u8] = b"CONNECT control.example:80 HTTP/1.1\r\nHost: ace.example\r\n\r\n";
+        let (client, mut proxy) = tokio::io::duplex(64 * 1024);
+        let proxy = async move {
+            let mut req = vec![0; REQUEST.len()];
+            proxy.read_exact(&mut req).await.unwrap();
+            assert_eq!(req, REQUEST);
+            // Split the answer to prove the reader joins partial reads.
+            let (a, b) = reply.split_at(reply.len().min(7));
+            proxy.write_all(a).await.unwrap();
+            tokio::task::yield_now().await;
+            proxy.write_all(b).await.unwrap();
+            let mut tunneled = [0; 4];
+            if proxy.read_exact(&mut tunneled).await.is_ok() {
+                proxy.write_all(b"pong").await.unwrap();
+            }
+        };
+        let client = async {
+            let mut tunnel = ace_connect(client, "ace.example", "control.example:80").await?;
+            tunnel.write_all(b"ping").await?;
+            let mut out = vec![0; 4];
+            tunnel.read_exact(&mut out).await?;
+            Ok(out)
+        };
+        let (result, ()) = tokio::join!(client, proxy);
+        result
+    }
+
+    #[tokio::test]
+    async fn ace_connect_opens_a_tunnel_on_200() {
+        let out = connect_through(b"HTTP/1.1 200 Connection established\r\nVia: ace\r\n\r\n")
+            .await
+            .unwrap();
+        assert_eq!(out, b"pong");
+    }
+
+    // Go uses http.ReadResponse (net/ace/ace.go:105), which also accepts LF line endings.
+    #[tokio::test]
+    async fn ace_connect_accepts_lf() {
+        let stream = tokio::io::join(&b"HTTP/1.0 200 OK\nVia: ace\n\n"[..], tokio::io::sink());
+        ace_connect(stream, "ace.example", "control.example:80")
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn ace_connect_bounds_fragmented_response() {
+        for size in [ACE_MAX_RESPONSE_HEAD, ACE_MAX_RESPONSE_HEAD + 1] {
+            let mut head = b"HTTP/1.1 200 OK\r\nX: ".to_vec();
+            head.resize(size - 4, b'a');
+            head.extend_from_slice(b"\r\n\r\n");
+            // Force the last read to straddle the limit.
+            let stream = tokio::io::join(head[..7].chain(&head[7..]), tokio::io::sink());
+            let result = ace_connect(stream, "ace.example", "control.example:80").await;
+            assert_eq!(result.is_ok(), size == ACE_MAX_RESPONSE_HEAD, "{size}");
+        }
+    }
+
+    // Go fails anything but 200 (`net/ace/ace.go:117-119`).
+    #[tokio::test]
+    async fn ace_connect_rejects_a_refusal() {
+        let err = connect_through(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("407"), "{err}");
+    }
+
+    // Go fails when the proxy sent bytes after its answer (`net/ace/ace.go:121-123`).
+    #[tokio::test]
+    async fn ace_connect_rejects_bytes_after_the_answer() {
+        let err = connect_through(b"HTTP/1.1 200 OK\r\n\r\nextra")
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), tokio::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("5 bytes"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn ace_connect_rejects_bad_answers() {
+        for reply in [
+            &b"garbage\r\n\r\n"[..],
+            b"HTTP/1.1 2xx OK\r\n\r\n",
+            b"HTTP/1.1 2000 OK\r\n\r\n",
+            b"HTTP/1.1 200OK\r\n\r\n",
+            b"HTTP/oops 200 OK\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nbad header\r\n\r\n",
+            b"\r\n\r\n",
+        ] {
+            let (client, mut proxy) = tokio::io::duplex(1024);
+            proxy.write_all(reply).await.unwrap();
+            let err = ace_connect(client, "ace.example", "control.example:80")
+                .await
+                .expect_err("malformed answer must fail");
+            assert_eq!(err.kind(), tokio::io::ErrorKind::InvalidData, "{reply:?}");
+        }
+
+        let (client, proxy) = tokio::io::duplex(1024);
+        drop(proxy);
+        let err = ace_connect(client, "ace.example", "control.example:80")
+            .await
+            .expect_err("closed proxy must fail");
+        assert!(
+            matches!(
+                err.kind(),
+                tokio::io::ErrorKind::UnexpectedEof | tokio::io::ErrorKind::BrokenPipe
+            ),
+            "{err}"
+        );
+
+        let (client, mut proxy) = tokio::io::duplex(64 * 1024);
+        proxy.write_all(b"HTTP/1.1 200 OK\r\n").await.unwrap();
+        proxy
+            .write_all(&b"X: y\r\n".repeat(4 * 1024))
+            .await
+            .unwrap();
+        let err = ace_connect(client, "ace.example", "control.example:80")
+            .await
+            .expect_err("endless head must fail");
+        assert!(err.to_string().contains("too large"), "{err}");
     }
 }
