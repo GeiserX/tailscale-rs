@@ -203,6 +203,8 @@ pub enum InternalErrorKind {
     Url,
     /// An unsuccessful HTTP request or upgrade.
     Http,
+    /// The map poll returned 404 (Go control/controlclient/direct.go:1221-1223).
+    NodeRemoved,
     /// An error in serialization or deserialization.
     SerDe,
     /// An error in I/O.
@@ -225,6 +227,7 @@ impl fmt::Display for InternalErrorKind {
         match self {
             InternalErrorKind::Url => write!(f, "URL parsing error"),
             InternalErrorKind::Http => write!(f, "unsuccessful HTTP request or upgrade"),
+            InternalErrorKind::NodeRemoved => write!(f, "node removed by control"),
             InternalErrorKind::SerDe => write!(f, "serialization/deserialization error"),
             InternalErrorKind::Io => write!(f, "I/O error"),
             InternalErrorKind::MessageFormat => write!(f, "message format error"),

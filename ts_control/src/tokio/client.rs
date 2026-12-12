@@ -1589,7 +1589,15 @@ impl ClientLoop {
         match &outcome {
             Err(e) if !attempt.register_failed => {
                 let st = Status {
-                    err: Some(StatusError::Poll(Arc::new(e.clone()))),
+                    // Go control/controlclient/auto.go:625-645 reports removal
+                    // through the ordinary retrying poll loop.
+                    err: Some(match e {
+                        Error::Internal(
+                            crate::InternalErrorKind::NodeRemoved,
+                            crate::Operation::MapRequest,
+                        ) => StatusError::NodeRemoved,
+                        _ => StatusError::Poll(Arc::new(e.clone())),
+                    }),
                     ..self.status()
                 };
                 self.outbox.push(st);

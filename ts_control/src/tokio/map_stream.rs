@@ -19,6 +19,8 @@ pub enum MapStreamError {
     SerDe,
     #[error("unsuccessful HTTP request or upgrade")]
     Http,
+    #[error("node removed by control")]
+    NodeRemoved,
     #[error("Network error")]
     NetworkError,
     /// Control rate-limited the map request: HTTP 429, or 503 with a `Retry-After` (Go
@@ -51,6 +53,10 @@ impl From<MapStreamError> for crate::Error {
         match e {
             MapStreamError::SerDe => crate::Error::Internal(
                 crate::InternalErrorKind::SerDe,
+                crate::Operation::MapRequest,
+            ),
+            MapStreamError::NodeRemoved => crate::Error::Internal(
+                crate::InternalErrorKind::NodeRemoved,
                 crate::Operation::MapRequest,
             ),
             MapStreamError::Http => {
@@ -723,14 +729,18 @@ pub async fn send_map_request(
     tracing::trace!(?status, "received map response");
 
     // A rate limit is a typed error carrying control's delay, so the caller waits that long
-    // instead of its own backoff (Go `sendMapRequest`, `control/controlclient/direct.go`). Any other
-    // failure stays the generic one, including a 503 without a `Retry-After`.
+    // instead of its own backoff (Go `sendMapRequest`, `control/controlclient/direct.go`).
     if super::rate_limit::is_rate_limited_response(&resp) {
         let rle = super::rate_limit::parse_rate_limit_error(resp).await;
         tracing::warn!(status = status.as_u16(), error = %rle, "control rate-limited the map request");
         return Err(MapStreamError::RateLimited(rle));
     }
 
+    // Go control/controlclient/direct.go:1219-1224 classifies the status alone.
+    // A 500 can carry exactly the same body as a 404.
+    if status == ts_http_util::StatusCode::NOT_FOUND {
+        return Err(MapStreamError::NodeRemoved);
+    }
     if !status.is_success() {
         tracing::error!(
             status = status.as_u16(),

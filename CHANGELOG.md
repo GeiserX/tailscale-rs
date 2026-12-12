@@ -6,6 +6,8 @@ Record breaking or significant changes here. All dates are UTC.
 
 ### ⚠ BREAKING CHANGES
 
+* **runtime:** A map-poll 404 now publishes `DeviceState::NodeRemoved`. A caller waiting in that state gets `RegistrationError::NodeRemoved` immediately. This is recoverable and the runner continues polling. The public `RegistrationError` enum is now non-exhaustive. Add a wildcard arm to downstream matches and use `is_permanent()` to decide whether to retry (#797).
+
 * **runtime, control:** `ts_control::Persist` carries the private node key (`private: Arc<ts_keys::NodeKeyPair>`, as Go's `Persist.PrivateNodeKey`) and is no longer `Copy`.
   * Every `StatusReceiver` consumer now sees the private key. `Debug` redacts it, and equality compares the public keys.
   * `Persist::node_key` is now a method that reads the public half of the key pair, so the two cannot disagree; `Persist::private()` returns the pair. Code that read the `node_key` field calls the method.
