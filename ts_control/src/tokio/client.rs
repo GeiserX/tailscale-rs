@@ -823,12 +823,17 @@ fn reconnect_delay(
     }
 }
 
-/// How the run loop opens a control connection: a dial through the [`ControlDialer`], which a
-/// map response's dial plan updates; tests hand it a fake control server.
+/// How the run loop opens a control connection: a dial through a [`ControlDialer`] for the
+/// current dial plan, which a map response updates; tests hand it a fake control server.
 #[derive(Clone)]
 pub(super) enum Connector {
     Dial {
-        dialer: Arc<tokio::sync::Mutex<ControlDialer>>,
+        /// The latest dial plan from control. Go stores it atomically
+        /// (`controlclient/direct.go:1332-1336`) and each dial loads it once
+        /// (`direct.go:1728-1730`, `controlhttp/client.go:104-109`), so the lock is never held
+        /// across a dial: a plan that arrives while one is in flight is kept, and concurrent
+        /// dials (the logout's and the map poll's) do not wait for each other.
+        plan: Arc<std::sync::Mutex<DialPlan>>,
         control_url: Url,
         machine_keys: ts_keys::MachineKeyPair,
         allow_http_key_fetch: bool,
@@ -840,7 +845,7 @@ pub(super) enum Connector {
 impl Connector {
     fn dial(config: &crate::Config, node_keys: &ts_keys::NodeState) -> Self {
         Self::Dial {
-            dialer: Arc::default(),
+            plan: Arc::default(),
             control_url: config.server_url.clone(),
             machine_keys: node_keys.machine_keys.clone(),
             allow_http_key_fetch: config.allow_http_key_fetch,
@@ -850,14 +855,15 @@ impl Connector {
     async fn connect(&self) -> Result<Http2<BytesBody>, Error> {
         match self {
             Self::Dial {
-                dialer,
+                plan,
                 control_url,
                 machine_keys,
                 allow_http_key_fetch,
             } => {
+                let plan = plan.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let mut dialer = ControlDialer::default();
+                dialer.update_dial_plan(&plan);
                 dialer
-                    .lock()
-                    .await
                     .full_connect_next(control_url, machine_keys, *allow_http_key_fetch)
                     .await
             }
@@ -868,16 +874,23 @@ impl Connector {
 
     fn update_dial_plan(&self, plan: &DialPlan) {
         match self {
-            Self::Dial { dialer, .. } => match dialer.try_lock() {
-                Ok(mut dialer) => {
-                    if dialer.update_dial_plan(plan) {
-                        tracing::trace!(new_dial_plan = ?plan);
-                    }
+            Self::Dial { plan: current, .. } => {
+                let mut current = current.lock().unwrap_or_else(|e| e.into_inner());
+                if *current != *plan {
+                    tracing::trace!(new_dial_plan = ?plan);
+                    *current = plan.clone();
                 }
-                Err(_) => tracing::debug!("dialer busy; keeping the previous dial plan"),
-            },
+            }
             #[cfg(test)]
             Self::Fake(_) => {}
+        }
+    }
+
+    #[cfg(test)]
+    fn dial_plan(&self) -> DialPlan {
+        match self {
+            Self::Dial { plan, .. } => plan.lock().unwrap().clone(),
+            Self::Fake(_) => DialPlan::UseDns,
         }
     }
 }
