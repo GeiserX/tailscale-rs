@@ -245,8 +245,8 @@ pub struct Device {
     serve: std::sync::Mutex<Option<ts_runtime::serve::ServeManager>>,
     /// The live Funnel ingress manager (`tsnet`'s `ListenFunnel` data path), built on
     /// [`Device::listen_funnel`](crate::Device::listen_funnel). Held here so its TLS-termination pump and the installed peerAPI
-    /// ingress sink stay alive for the device's life (and tear down when a new `listen_funnel`
-    /// replaces it, or the `Device` drops). `None` until the first `listen_funnel`.
+    /// ingress sink stay alive until the receiver closes, a new listener replaces it or
+    /// the `Device` drops. `None` until the first `listen_funnel`.
     funnel: std::sync::Mutex<Option<ts_runtime::funnel::FunnelManager>>,
 }
 
@@ -2033,6 +2033,11 @@ impl Device {
     /// arrives on the overlay peerAPI listener), never a host socket; there is no self-signed or
     /// plaintext fallback. A new `listen_funnel` replaces the previous manager (its pump + sink tear
     /// down); dropping the `Device` tears it down too.
+    ///
+    /// **Turning Funnel off.** Drop the returned receiver (Go: close the `ListenFunnel` listener).
+    /// When the pump observes the close it removes the `/v0/ingress` route and clears
+    /// `HostInfo.IngressEnabled` for the next Hostinfo update to control. Calling
+    /// `listen_funnel` again turns it back on.
     pub async fn listen_funnel(
         &self,
         cfg: &ts_control::ServeConfig,
@@ -2059,22 +2064,17 @@ impl Device {
         // tailnet-internal leg on this listener to reject. Documented as a no-op here for now.
         let _ = opts;
 
-        // Build the funnel manager + its ingress sink + the hand-back receiver, install the sink into
-        // the runtime's shared peerAPI `/v0/ingress` slot (making the route live), and flip the
-        // IngressEnabled map signal. Hold the manager on the device so its pump/sink live as long as
-        // the listener; replacing a prior manager tears the old one down on drop at end of scope.
-        let (manager, sink, receiver) = ts_runtime::funnel::FunnelManager::new(acceptor);
-        {
-            let slot = self.runtime.funnel_ingress_slot();
-            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(sink);
-        }
-        self.runtime
-            .ingress_active_flag()
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-
-        let old = {
+        // Serialize publication and manager replacement. Otherwise concurrent listens could
+        // publish A then B, store B then A, and drop B while its sink is the current one.
+        // Take the manager lock before the ingress slot and drop the old manager outside both.
+        let (old, receiver) = {
             let mut held = self.funnel.lock().unwrap_or_else(|e| e.into_inner());
-            held.replace(manager)
+            let (manager, receiver) = ts_runtime::funnel::FunnelManager::advertise(
+                acceptor,
+                self.runtime.funnel_ingress_slot(),
+                self.runtime.ingress_active_flag(),
+            );
+            (held.replace(manager), receiver)
         };
         drop(old);
 

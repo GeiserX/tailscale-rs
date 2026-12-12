@@ -32,7 +32,10 @@
 //! traffic, structurally separate from the exit-node anti-leak chokepoint. There is no plaintext
 //! downgrade: if TLS termination fails, the connection is dropped (logged).
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use netstack::netsock::TcpStream as OverlayStream;
 use tokio::{
@@ -115,10 +118,15 @@ pub struct FunnelManager {
     _ingress_tx: FunnelIngressSink,
     /// Aborts the TLS-termination pump task when the manager drops.
     pump: tokio::task::AbortHandle,
+    /// The ingress advertisement this manager owns, when built with
+    /// [`advertise`](FunnelManager::advertise). Dropping it withdraws the advertisement.
+    advertisement: Option<AdvertisementGuard>,
 }
 
 impl Drop for FunnelManager {
     fn drop(&mut self) {
+        // Remove the route before stopping the pump, even if the runtime is no longer polling.
+        drop(self.advertisement.take());
         self.pump.abort();
     }
 }
@@ -133,19 +141,90 @@ impl FunnelManager {
     /// failure drops that connection (fail-closed, logged) and the pump continues. The pump ends when
     /// the sink is dropped (manager dropped) or the embedder drops the receiver.
     pub fn new(acceptor: TlsAcceptor) -> (Self, FunnelIngressSink, FunnelAcceptedReceiver) {
+        Self::start(acceptor, None)
+    }
+
+    /// Like [`new`](Self::new), and also advertise the listener for as long as it lives: install
+    /// the sink into the peerAPI `slot` (the `/v0/ingress` route goes live) and set `active`, the
+    /// flag the control session reads into `HostInfo.IngressEnabled`.
+    ///
+    /// The advertisement is withdrawn (the slot cleared, so `/v0/ingress` fails closed with `404`,
+    /// and `active` set `false` for the next Hostinfo update) when the pump observes that the
+    /// returned [`FunnelAcceptedReceiver`] closed, or synchronously on manager drop. The receiver
+    /// drop is the equivalent of closing the listener Go `tsnet.ListenFunnel` returns, whose
+    /// cleanup removes the `AllowFunnel` entry (`tsnet/tsnet.go:1659-1670`); Go then derives
+    /// `Hostinfo.IngressEnabled = ServeConfig.IsFunnelOn()` and sends the change to control
+    /// (`ipn/ipnlocal/serve.go:1893-1899`, `ipn/ipnlocal/local.go:8052-8066`).
+    ///
+    /// A newer advertisement replaces this one: a withdrawal only clears the slot and the flag
+    /// while the slot still holds this manager's own sink, so dropping a replaced manager never
+    /// withdraws its successor. Use the same `active` flag for all listeners sharing a slot.
+    /// Both installation and manager drop lock the slot, so release any slot guard first.
+    pub fn advertise(
+        acceptor: TlsAcceptor,
+        slot: FunnelIngressSlot,
+        active: Arc<AtomicBool>,
+    ) -> (Self, FunnelAcceptedReceiver) {
+        let (manager, _, receiver) = Self::start(acceptor, Some((slot, active)));
+        (manager, receiver)
+    }
+
+    fn start(
+        acceptor: TlsAcceptor,
+        advertise: Option<(FunnelIngressSlot, Arc<AtomicBool>)>,
+    ) -> (Self, FunnelIngressSink, FunnelAcceptedReceiver) {
         let (ingress_tx, ingress_rx) = mpsc::channel::<IngressConn>(MAX_INGRESS_INFLIGHT);
         let (accept_tx, accept_rx) = mpsc::channel::<FunnelAccepted>(MAX_INGRESS_INFLIGHT);
-
-        let pump = tokio::spawn(run_pump(acceptor, ingress_rx, accept_tx)).abort_handle();
+        let advertisement = advertise
+            .map(|(slot, active)| AdvertisementGuard::install(slot, active, ingress_tx.clone()));
+        let pump = tokio::spawn(run_pump(
+            acceptor,
+            ingress_rx,
+            accept_tx,
+            advertisement.clone(),
+        ))
+        .abort_handle();
 
         (
             Self {
                 _ingress_tx: ingress_tx.clone(),
                 pump,
+                advertisement,
             },
             ingress_tx,
             accept_rx,
         )
+    }
+}
+
+/// The manager and pump each hold one guard. Dropping either withdraws the advertisement.
+/// The slot lock serializes both writes with replacement, and the channel identity makes
+/// late cleanup harmless even if the old pump runs after a new listener starts.
+#[derive(Clone)]
+struct AdvertisementGuard {
+    slot: FunnelIngressSlot,
+    active: Arc<AtomicBool>,
+    sink: FunnelIngressSink,
+}
+
+impl AdvertisementGuard {
+    fn install(slot: FunnelIngressSlot, active: Arc<AtomicBool>, sink: FunnelIngressSink) -> Self {
+        {
+            let mut held = slot.lock().unwrap_or_else(|e| e.into_inner());
+            *held = Some(sink.clone());
+            active.store(true, Ordering::Relaxed);
+        }
+        Self { slot, active, sink }
+    }
+}
+
+impl Drop for AdvertisementGuard {
+    fn drop(&mut self) {
+        let mut held = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if held.as_ref().is_some_and(|s| s.same_channel(&self.sink)) {
+            *held = None;
+            self.active.store(false, Ordering::Relaxed);
+        }
     }
 }
 
@@ -158,14 +237,26 @@ async fn run_pump(
     acceptor: TlsAcceptor,
     mut ingress_rx: mpsc::Receiver<IngressConn>,
     accept_tx: mpsc::Sender<FunnelAccepted>,
+    advertisement: Option<AdvertisementGuard>,
 ) {
-    while let Some(conn) = ingress_rx.recv().await {
+    loop {
+        // Prefer closure over queued ingress, including sends through a peerAPI snapshot
+        // taken before withdrawal. No separate task is needed to watch the receiver.
+        let conn = tokio::select! {
+            biased;
+            _ = accept_tx.closed() => break,
+            conn = ingress_rx.recv() => match conn {
+                Some(conn) => conn,
+                None => break,
+            },
+        };
         let acceptor = acceptor.clone();
         let accept_tx = accept_tx.clone();
         tokio::spawn(async move {
             terminate_and_forward(&acceptor, conn, &accept_tx).await;
         });
     }
+    drop(advertisement);
 }
 
 /// Terminate TLS on one hijacked ingress stream and forward the decrypted stream. Anti-leak: TLS is
@@ -211,11 +302,119 @@ mod tests {
         assert_eq!(MAX_INGRESS_INFLIGHT, 256);
     }
 
-    // NOTE: a live TLS-termination test needs both a `TlsAcceptor` (a real `CertifiedKey`, which
-    // `ts_control::serve` already exercises via `tls_acceptor_builds_from_certified_key`) and an
-    // `OverlayStream` (constructible only with a live netstack channel). `ts_runtime` carries no
-    // `rcgen` dev-dep and cannot build either in isolation, so — like the netstack-backed managers
-    // (`serve`/`fallback_tcp`) — the pump's accept/forward path is left to integration coverage
-    // (`Device::listen_funnel` against a real device). The pure pieces (the inflight cap here, the
-    // ingress header parse + 101-response bytes + route classification in `peerapi`) are unit-tested.
+    // Test-only, self-signed funnel.invalid certificate and PKCS#8 Ed25519 key with an
+    // all-zero seed. Only the key match is checked. No TLS handshake, socket or ACME request.
+    fn test_acceptor() -> TlsAcceptor {
+        let cert = b"-----BEGIN CERTIFICATE-----
+MIIBDzCBwqADAgECAgEBMAUGAytlcDAZMRcwFQYDVQQDDA5mdW5uZWwuaW52YWxp
+ZDAeFw0yNjEyMTIxMjI2MDBaFw0zNjEyMDkxMjI2MDBaMBkxFzAVBgNVBAMMDmZ1
+bm5lbC5pbnZhbGlkMCowBQYDK2VwAyEAO2onvM62pC1io6jQKm8Nc2UyFXcd4kOm
+OsBIoYtZ2imjLzAtMB0GA1UdDgQWBBSMMMl+f9VGDOO5YttM11h57s2KvTAMBgNV
+HRMBAf8EAjAAMAUGAytlcANBAMp6zCpJFN8H5xfmIToOD4R+LqwbbF4ghqYMCLSS
+KDxrmyqjS2QfUAu03dnCd3DyjyEaupwVhbaKgnSU+oIjNAk=
+-----END CERTIFICATE-----";
+        let key = b"-----BEGIN PRIVATE KEY-----
+MC4CAQAwBQYDK2VwBCIEIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+-----END PRIVATE KEY-----";
+        ts_control::tls_acceptor(ts_control::certified_key_from_pem(cert, key).unwrap()).unwrap()
+    }
+
+    #[derive(Default)]
+    struct Parts {
+        slot: FunnelIngressSlot,
+        active: Arc<AtomicBool>,
+    }
+
+    impl Parts {
+        fn advertise(&self) -> (FunnelManager, FunnelIngressSink, FunnelAcceptedReceiver) {
+            let (manager, receiver) =
+                FunnelManager::advertise(test_acceptor(), self.slot.clone(), self.active.clone());
+            let sink = self.slot.lock().unwrap().clone().expect("installed sink");
+            assert!(!sink.is_closed());
+            assert!(self.active.load(Ordering::Relaxed));
+            (manager, sink, receiver)
+        }
+
+        fn assert_withdrawn(&self) {
+            assert!(
+                !self.active.load(Ordering::Relaxed),
+                "IngressEnabled still set"
+            );
+            assert!(
+                self.slot.lock().unwrap().is_none(),
+                "/v0/ingress still live"
+            );
+        }
+
+        fn assert_current(&self, sink: &FunnelIngressSink) {
+            assert!(self.active.load(Ordering::Relaxed));
+            let held = self.slot.lock().unwrap();
+            assert!(held.as_ref().unwrap().same_channel(sink));
+            assert!(!sink.is_closed());
+        }
+    }
+
+    // Wait for the pump to exit even with a peerAPI snapshot of the old sink still held.
+    async fn wait_for_close(sink: &FunnelIngressSink) {
+        tokio::time::timeout(std::time::Duration::from_secs(1), sink.closed())
+            .await
+            .expect("pump still accepting ingress after close");
+    }
+
+    /// Go removes the listener's AllowFunnel entry (tsnet/tsnet.go:1659-1670) and derives
+    /// IngressEnabled from IsFunnelOn (ipn/ipnlocal/serve.go:1757-1759,1893-1899).
+    #[tokio::test(start_paused = true)]
+    async fn dropping_the_receiver_withdraws_the_advertisement() {
+        let parts = Parts::default();
+        let (_manager, sink, receiver) = parts.advertise();
+        drop(receiver);
+        wait_for_close(&sink).await;
+        parts.assert_withdrawn();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_the_manager_withdraws_the_advertisement() {
+        let parts = Parts::default();
+        let (manager, sink, _receiver) = parts.advertise();
+        drop(manager);
+        parts.assert_withdrawn();
+        wait_for_close(&sink).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn advertising_again_after_a_withdrawal_readvertises() {
+        let parts = Parts::default();
+        let (first, sink, mut receiver) = parts.advertise();
+        receiver.close();
+        wait_for_close(&sink).await;
+        parts.assert_withdrawn();
+        let (_second, new_sink, _receiver) = parts.advertise();
+        drop(first);
+        parts.assert_current(&new_sink);
+    }
+
+    // Device::listen_funnel replaces the manager while the old receiver can still be live.
+    #[tokio::test(start_paused = true)]
+    async fn replacing_a_manager_leaves_the_new_pump_running() {
+        let parts = Parts::default();
+        let (old, sink, _old_receiver) = parts.advertise();
+        let (_new, new_sink, _receiver) = parts.advertise();
+        drop(old);
+        parts.assert_current(&new_sink);
+        wait_for_close(&sink).await;
+        parts.assert_current(&new_sink);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_replaced_listener_does_not_withdraw_its_successor() {
+        let parts = Parts::default();
+        let (old, sink, receiver) = parts.advertise();
+        // Don't yield until the successor is installed. The old pump sees the close late.
+        drop(receiver);
+        let (_new, new_sink, _receiver) = parts.advertise();
+        wait_for_close(&sink).await;
+        parts.assert_current(&new_sink);
+        drop(old);
+        parts.assert_current(&new_sink);
+    }
 }
