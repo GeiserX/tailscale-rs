@@ -1,8 +1,10 @@
+use core::net::{IpAddr, SocketAddr};
+
 use bytes::{Bytes, BytesMut};
 use smoltcp::{iface::SocketHandle, socket::tcp};
 
 use crate::{
-    Netstack,
+    Netstack, TcpBinding,
     command::{
         Error, Response,
         tcp::stream::{Command as TcpStreamCommand, Response as TcpStreamResponse},
@@ -10,6 +12,75 @@ use crate::{
 };
 
 impl Netstack {
+    // Go v1.106.0 tsnet/tsnet.go:972-982 selects the node IP in the remote family.
+    // wgengine/netstack/netstack.go:1009-1027 binds it on an available port.
+    fn tcp_dial_addr(
+        &mut self,
+        local: SocketAddr,
+        remote: SocketAddr,
+    ) -> Result<SocketAddr, Error> {
+        if remote.port() == 0 || remote.ip().is_unspecified() {
+            return Err(Error::unaddressable());
+        }
+        let ip = if local.ip().is_unspecified() {
+            // The application stack installs node addresses before service IPs and aliases.
+            self.iface
+                .ip_addrs()
+                .iter()
+                .map(|cidr| IpAddr::from(cidr.address()))
+                .find(|ip| ip.is_ipv4() == remote.is_ipv4() && !ip.is_unspecified())
+                .ok_or_else(Error::unaddressable)?
+        } else if local.is_ipv4() != remote.is_ipv4() {
+            return Err(Error::wrong_ip_version());
+        } else {
+            local.ip()
+        };
+
+        self.reap_cancelled_listeners();
+        // smoltcp identifies endpoints by IP and port, ignoring IPv6 scope and flow info.
+        let peer = SocketAddr::new(remote.ip(), remote.port());
+        let available = |stack: &Self, addr| {
+            stack.tcp_listen_available(addr)
+                && !stack
+                    .tcp_bindings
+                    .contains_key(&TcpBinding::new(addr, Some(peer)))
+        };
+        if local.port() != 0 {
+            let addr = SocketAddr::new(ip, local.port());
+            return available(self, addr)
+                .then_some(addr)
+                .ok_or_else(Error::unaddressable);
+        }
+        for _ in super::FIRST_DIAL_PORT..=u16::MAX {
+            let port = self.next_tcp_dial_port;
+            self.next_tcp_dial_port = port.checked_add(1).unwrap_or(super::FIRST_DIAL_PORT);
+            let addr = SocketAddr::new(ip, port);
+            if available(self, addr) {
+                return Ok(addr);
+            }
+        }
+        Err(Error::unaddressable())
+    }
+
+    // Go v1.106.0 net/netx/racedial.go:58-73 closes late successes. A queued reply
+    // has no stream owner until the requester actually receives it. Scan only pending
+    // handoffs on each drive, including when a bounded queue lost the cancellation wake.
+    pub(crate) fn reap_tcp_connects(&mut self) {
+        let mut cancelled = alloc::vec::Vec::new();
+        self.pending_tcp_connects
+            .retain(|&handle, state| match state.received() {
+                None => true,
+                Some(true) => false,
+                Some(false) => {
+                    cancelled.push(handle);
+                    false
+                }
+            });
+        for handle in cancelled {
+            self.abort_and_reclaim_tcp(handle);
+        }
+    }
+
     /// Process a TCP stream command.
     #[tracing::instrument(skip_all, fields(?cmd, ?handle), level = "debug")]
     pub(crate) fn process_tcp_stream(
@@ -18,25 +89,27 @@ impl Netstack {
         handle: Option<SocketHandle>,
     ) -> Response {
         match cmd {
+            TcpStreamCommand::ReapCancelled => {
+                self.reap_tcp_connects();
+                Response::Ok
+            }
             TcpStreamCommand::Connect {
                 remote_endpoint,
                 local_endpoint,
+            }
+            | TcpStreamCommand::ConnectPending {
+                remote_endpoint,
+                local_endpoint,
+                ..
             } => {
-                if remote_endpoint.is_ipv4() != local_endpoint.is_ipv4() {
-                    return Response::Error(Error::wrong_ip_version());
-                }
-
-                // Only occurs if we're polling a `WouldBlock`.
                 if let Some(handle) = handle {
-                    return self.check_conn(
-                        handle,
-                        TcpStreamCommand::Connect {
-                            local_endpoint,
-                            remote_endpoint,
-                        },
-                    );
+                    return self.check_conn(handle, cmd);
                 }
 
+                let local_endpoint = match self.tcp_dial_addr(local_endpoint, remote_endpoint) {
+                    Ok(addr) => addr,
+                    Err(err) => return err.into(),
+                };
                 let mut sock = self.new_tcp_socket();
 
                 if let Err(e) = sock.connect(self.iface.context(), remote_endpoint, local_endpoint)
@@ -46,7 +119,11 @@ impl Netstack {
                 }
 
                 let handle = self.add_socket(sock);
+                self.register_tcp_binding(handle, TcpBinding::new(local_endpoint, None));
                 self.connecting_tcp_sockets.insert(handle);
+                if let TcpStreamCommand::ConnectPending { state, .. } = cmd {
+                    self.pending_tcp_connects.insert(handle, state);
+                }
 
                 Response::WouldBlock {
                     handle: Some(handle),
@@ -301,9 +378,17 @@ impl Netstack {
             // is then in CLOSE-WAIT with the reply buffered and its send half still open: the
             // connect succeeded, exactly as for a listener socket accepted in CLOSE-WAIT.
             tcp::State::Established | tcp::State::CloseWait => {
+                let Some(local) = sock.local_endpoint() else {
+                    self.abort_and_reclaim_tcp(handle);
+                    return Error::unaddressable().into();
+                };
                 self.connecting_tcp_sockets.remove(&handle);
                 tracing::trace!("connection succeeded");
-                TcpStreamResponse::Connected { handle }.into()
+                TcpStreamResponse::Connected {
+                    handle,
+                    local: SocketAddr::new(local.addr.into(), local.port),
+                }
+                .into()
             }
 
             tcp::State::SynReceived | tcp::State::SynSent => Response::WouldBlock {
@@ -339,16 +424,104 @@ mod connect_tests {
 
     fn connect_cmd() -> TcpStreamCommand {
         TcpStreamCommand::Connect {
-            local_endpoint: SocketAddr::from((LOCAL, 50000)),
+            local_endpoint: SocketAddr::from((LOCAL, 0)),
             remote_endpoint: SocketAddr::from((PEER, 80)),
         }
     }
 
+    #[test]
+    fn dial_wraps_skips_conflicts_and_releases_only_on_removal() {
+        use crate::tcp::listen::{Command::Listen, Response::Listening};
+
+        let mut stack = Netstack::new(Config::default(), Instant::ZERO);
+        let source = |port| SocketAddr::from((LOCAL, port));
+        let dial = |local_endpoint| TcpStreamCommand::Connect {
+            local_endpoint,
+            remote_endpoint: (PEER, 80).into(),
+        };
+        stack.next_tcp_dial_port = u16::MAX;
+        assert!(matches!(
+            stack.process_tcp_listen(
+                Listen {
+                    local_endpoint: "[::]:65535".parse().unwrap()
+                },
+                None
+            ),
+            Response::TcpListen(Listening { .. })
+        ));
+        assert!(matches!(
+            stack.process_tcp_stream(dial(source(u16::MAX)), None),
+            Response::Error(e) if e == Error::unaddressable()
+        ));
+        let reserved = source(49152);
+        let Response::WouldBlock {
+            handle: Some(handle),
+            ..
+        } = stack.process_tcp_stream(dial(reserved), None)
+        else {
+            panic!("explicit bind failed");
+        };
+        assert!(matches!(
+            stack.process_tcp_stream(connect_cmd(), None),
+            Response::WouldBlock { command: crate::Command::TcpStream(
+                TcpStreamCommand::Connect { local_endpoint, .. }
+            ), .. } if local_endpoint == source(49153)
+        ));
+        assert!(matches!(
+            stack.process_tcp_stream(dial(reserved), None),
+            Response::Error(e) if e == Error::unaddressable()
+        ));
+        for local_endpoint in [
+            reserved,
+            "0.0.0.0:49152".parse().unwrap(),
+            "[::]:49152".parse().unwrap(),
+        ] {
+            assert!(matches!(
+                stack.process_tcp_listen(Listen { local_endpoint }, None),
+                Response::Error(e) if e == Error::unaddressable()
+            ));
+        }
+        let other = SocketAddr::from(([203, 0, 113, 3], 49152));
+        assert!(matches!(
+            stack.process_tcp_stream(dial(other), None),
+            Response::WouldBlock { .. }
+        ));
+        stack.abort_and_reclaim_tcp(handle);
+        assert!(matches!(
+            stack.process_tcp_stream(dial(reserved), None),
+            Response::Error(e) if e == Error::unaddressable()
+        ));
+        stack.drain_tcp_closes(Instant::ZERO);
+        assert!(matches!(
+            stack.process_tcp_stream(dial(reserved), None),
+            Response::WouldBlock { .. }
+        ));
+    }
+
+    #[test]
+    fn exhausted_dial_range_makes_one_pass_without_allocating_a_socket() {
+        let mut stack = Netstack::new(Config::default(), Instant::ZERO);
+        let placeholder = stack.add_socket(stack.new_tcp_socket());
+        for port in 49152..=u16::MAX {
+            stack
+                .tcp_bindings
+                .insert(TcpBinding::new((LOCAL, port).into(), None), placeholder);
+        }
+        stack.next_tcp_dial_port = 53000;
+        assert!(matches!(
+            stack.process_tcp_stream(connect_cmd(), None),
+            Response::Error(e) if e == Error::unaddressable()
+        ));
+        assert_eq!(stack.next_tcp_dial_port, 53000);
+        assert_eq!(stack.tcp_socket_count, 1);
+        assert!(stack.connecting_tcp_sockets.is_empty());
+    }
+
     /// A segment from the peer to the connecting socket.
-    fn from_peer(control: TcpControl, seq: u32, ack: u32, payload: &[u8]) -> Bytes {
+    fn from_peer(port: u16, control: TcpControl, seq: u32, ack: u32, payload: &[u8]) -> Bytes {
         let tcp = TcpRepr {
             src_port: 80,
-            dst_port: 50000,
+            dst_port: port,
             control,
             seq_number: TcpSeqNumber(seq as i32),
             ack_number: Some(TcpSeqNumber(ack as i32)),
@@ -379,8 +552,8 @@ mod connect_tests {
         Bytes::from(buf)
     }
 
-    /// Control flag and sequence number of a segment the connecting socket sent.
-    fn parse_sent(pkt: &[u8]) -> (TcpControl, u32) {
+    /// Control flag, sequence number and source port of a segment the connecting socket sent.
+    fn parse_sent(pkt: &[u8]) -> (TcpControl, u32, u16) {
         let ip = Ipv4Packet::new_checked(pkt).unwrap();
         let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
         let control = if tcp.rst() {
@@ -392,7 +565,7 @@ mod connect_tests {
         } else {
             TcpControl::None
         };
-        (control, tcp.seq_number().0 as u32)
+        (control, tcp.seq_number().0 as u32, tcp.src_port())
     }
 
     fn present(stack: &Netstack, handle: SocketHandle) -> bool {
@@ -406,6 +579,7 @@ mod connect_tests {
         reply: flume::Receiver<Response>,
         phy: Pipe,
         dev: PipeDev,
+        port: u16,
         /// Acknowledgement of the connecting socket's SYN.
         ack: u32,
     }
@@ -435,14 +609,16 @@ mod connect_tests {
                 mtu: 1500,
             };
             stack.poll_device_io(Instant::ZERO, &mut dev);
-            let (control, isn) = parse_sent(&phy.rx.try_recv().expect("the SYN"));
+            let (control, isn, port) = parse_sent(&phy.rx.try_recv().expect("the SYN"));
             assert_eq!(control, TcpControl::Syn);
+            assert_ne!(port, 0);
             Self {
                 stack,
                 handle,
                 reply,
                 phy,
                 dev,
+                port,
                 ack: isn.wrapping_add(1),
             }
         }
@@ -457,7 +633,7 @@ mod connect_tests {
         }
 
         fn syn_ack(&self) -> Bytes {
-            from_peer(TcpControl::Syn, PEER_ISN, self.ack, &[])
+            from_peer(self.port, TcpControl::Syn, PEER_ISN, self.ack, &[])
         }
     }
 
@@ -469,13 +645,14 @@ mod connect_tests {
         let mut c = Connecting::start();
         c.deliver(&[
             c.syn_ack(),
-            from_peer(TcpControl::None, PEER_ISN + 1, c.ack, b"reply"),
-            from_peer(TcpControl::Fin, PEER_ISN + 6, c.ack, &[]),
+            from_peer(c.port, TcpControl::None, PEER_ISN + 1, c.ack, b"reply"),
+            from_peer(c.port, TcpControl::Fin, PEER_ISN + 6, c.ack, &[]),
         ]);
 
         match c.reply.try_recv() {
-            Ok(Response::TcpStream(TcpStreamResponse::Connected { handle })) => {
-                assert_eq!(handle, c.handle)
+            Ok(Response::TcpStream(TcpStreamResponse::Connected { handle, local })) => {
+                assert_eq!(handle, c.handle);
+                assert_eq!(local, SocketAddr::from((LOCAL, c.port)));
             }
             other => panic!("connect must complete, got {other:?}"),
         }
@@ -498,11 +675,12 @@ mod connect_tests {
             reply,
             phy,
             mut dev,
+            port,
             ack,
         } = Connecting::start();
         drop(reply);
         phy.tx
-            .try_send(from_peer(TcpControl::Syn, PEER_ISN, ack, &[]))
+            .try_send(from_peer(port, TcpControl::Syn, PEER_ISN, ack, &[]))
             .unwrap();
         stack.poll_device_io(Instant::ZERO, &mut dev);
 
@@ -541,13 +719,13 @@ mod connect_tests {
     fn undelivered_connection_is_aborted_and_reclaimed() {
         let mut c = Connecting::start();
         c.deliver(&[c.syn_ack()]);
+        let reply = c.reply.try_recv().unwrap();
         assert!(matches!(
-            c.reply.try_recv(),
-            Ok(Response::TcpStream(TcpStreamResponse::Connected { .. }))
+            reply,
+            Response::TcpStream(TcpStreamResponse::Connected { .. })
         ));
 
-        c.stack
-            .reclaim_undelivered(&TcpStreamResponse::Connected { handle: c.handle }.into());
+        c.stack.reclaim_undelivered(&reply);
         assert_eq!(
             c.stack.socket_set.get::<tcp::Socket>(c.handle).state(),
             tcp::State::Closed
@@ -1158,6 +1336,7 @@ mod reap_tests {
         assert!(stack.drain_tcp_closes(Instant::ZERO));
         assert!(stack.handle_gen(handle).is_none());
         assert!(stack.connecting_tcp_sockets.is_empty());
+        assert!(stack.tcp_bindings.is_empty());
         assert_eq!(stack.metrics.counts().orphan_sweeps, 0);
         assert_eq!(stack.metrics.counts().orphan_socket_visits, 0);
     }

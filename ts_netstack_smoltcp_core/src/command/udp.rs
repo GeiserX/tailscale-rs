@@ -1,11 +1,9 @@
 //! Commands for UDP sockets.
 
-use alloc::sync::Arc;
 use core::{
     fmt::{Debug, Formatter},
     net::{IpAddr, SocketAddr},
     num::NonZeroUsize,
-    sync::atomic::{AtomicU8, Ordering},
 };
 
 use bytes::Bytes;
@@ -94,59 +92,8 @@ impl From<Command> for command::Command {
     }
 }
 
-// A successful send can leave Bound buffered in the reply channel. Only the
-// requester knows whether that reply was actually taken before cancellation.
-const PENDING: u8 = 0;
-const RECEIVED: u8 = 1;
-const CANCELLED: u8 = 2;
-
 #[doc(hidden)]
-pub struct BindState(Arc<AtomicU8>);
-
-impl BindState {
-    /// None while pending, otherwise whether the requester took the reply.
-    pub(crate) fn received(&self) -> Option<bool> {
-        match self.0.load(Ordering::Acquire) {
-            PENDING => None,
-            RECEIVED => Some(true),
-            _ => Some(false),
-        }
-    }
-}
-
-pub(crate) struct PendingBind<'a> {
-    sender: &'a flume::Sender<command::Request>,
-    state: Arc<AtomicU8>,
-}
-
-impl<'a> PendingBind<'a> {
-    pub(crate) fn new(
-        sender: &'a flume::Sender<command::Request>,
-        endpoint: SocketAddr,
-    ) -> (Command, Self) {
-        let state = Arc::new(AtomicU8::new(PENDING));
-        (
-            Command::BindPending {
-                endpoint,
-                state: BindState(state.clone()),
-            },
-            Self { sender, state },
-        )
-    }
-
-    pub(crate) fn received(self) {
-        self.state.store(RECEIVED, Ordering::Release);
-    }
-}
-
-impl Drop for PendingBind<'_> {
-    fn drop(&mut self) {
-        if self.state.load(Ordering::Relaxed) == PENDING {
-            self.state.store(CANCELLED, Ordering::Release);
-            let _ = command::request_nonblocking(self.sender, None, Command::ReapCancelled);
-        }
-    }
-}
+pub use super::request::ReplyState as BindState;
 
 /// UDP response messages.
 pub enum Response {

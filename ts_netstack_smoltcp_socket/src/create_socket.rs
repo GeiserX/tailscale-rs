@@ -43,7 +43,8 @@ pub trait CreateSocket {
     /// Create a new [`TcpStream`] bound to the given `local` address and connected to
     /// the given `remote`.
     ///
-    /// Waits for the handshake to complete before returning.
+    /// A wildcard IP selects a source in the remote family. Port zero selects an available
+    /// port. After the handshake, [`TcpStream::local_addr`] reports the actual source.
     fn tcp_connect_blocking(
         &self,
         local_endpoint: SocketAddr,
@@ -52,7 +53,8 @@ pub trait CreateSocket {
     /// Asynchronously create a new [`TcpStream`] bound to the given `local` address and
     /// connected to the given `remote`.
     ///
-    /// Waits for the handshake to complete before returning.
+    /// A wildcard IP selects a source in the remote family. Port zero selects an available
+    /// port. After the handshake, [`TcpStream::local_addr`] reports the actual source.
     fn tcp_connect(
         &self,
         local_endpoint: SocketAddr,
@@ -167,13 +169,13 @@ where
             },
         )?;
 
-        netcore::try_response_as!(resp, tcp::stream::Response::Connected { handle });
+        netcore::try_response_as!(resp, tcp::stream::Response::Connected { handle, local });
 
         Ok(TcpStream::new(
             self.command_channel(),
             handle,
             remote_endpoint,
-            local_endpoint,
+            local,
         ))
     }
 
@@ -192,13 +194,13 @@ where
             )
             .await?;
 
-        netcore::try_response_as!(resp, tcp::stream::Response::Connected { handle });
+        netcore::try_response_as!(resp, tcp::stream::Response::Connected { handle, local });
 
         Ok(TcpStream::new(
             self.command_channel(),
             handle,
             remote_endpoint,
-            local_endpoint,
+            local,
         ))
     }
 

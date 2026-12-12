@@ -47,7 +47,7 @@ pub use command::{
 pub use config::Config;
 pub use pipe::{Pipe, PipeDev};
 use pipeline_metrics::{Metric, Metrics};
-use registry::{RegisteredSocket, SocketEntry, SocketKind};
+use registry::{RegisteredSocket, SocketEntry, SocketKind, TcpBinding};
 pub use socket_impl::tcp::ListenerHandle as TcpListenerHandle;
 pub use stack_control_impl::NetstackControl;
 use util::NoopCapDev;
@@ -107,6 +107,11 @@ pub struct Netstack {
     pending_tcp_closes: BTreeSet<SocketHandle>,
     /// Connects awaiting a result: reset connects retain prompt reclamation without a full sweep.
     connecting_tcp_sockets: BTreeSet<SocketHandle>,
+
+    tcp_bindings: BTreeMap<TcpBinding, SocketHandle>,
+    next_tcp_dial_port: u16,
+    /// Attached on add and detached on removal, including when a slot is recycled.
+    pending_tcp_connects: BTreeMap<SocketHandle, tcp::stream::ConnectState>,
 
     /// Live UDP endpoints by port. A wildcard (None) covers both address families.
     udp_bindings: BTreeSet<(u16, Option<IpAddr>)>,
@@ -174,6 +179,9 @@ impl Netstack {
             orphan_sweep_armed: false,
             pending_tcp_closes: Default::default(),
             connecting_tcp_sockets: Default::default(),
+            tcp_bindings: BTreeMap::new(),
+            next_tcp_dial_port: socket_impl::tcp::FIRST_DIAL_PORT,
+            pending_tcp_connects: BTreeMap::new(),
             udp_bindings: BTreeSet::new(),
             pending_udp_binds: BTreeMap::new(),
             next_udp_port: socket_impl::udp::FIRST_EPHEMERAL,
@@ -202,6 +210,7 @@ impl Netstack {
             SocketEntry {
                 generation: g,
                 kind: T::KIND,
+                tcp_binding: None,
             },
         );
         if T::KIND == SocketKind::Tcp {
@@ -218,12 +227,16 @@ impl Netstack {
     /// re-added with a new generation.
     pub(crate) fn remove_socket(&mut self, handle: SocketHandle) {
         self.remove_targeted_queue(handle);
-        if self
-            .socket_registry
-            .remove(&handle)
-            .is_some_and(|entry| entry.kind == SocketKind::Tcp)
+        if let Some(entry) = self.socket_registry.remove(&handle)
+            && entry.kind == SocketKind::Tcp
         {
             self.tcp_socket_count -= 1;
+            self.pending_tcp_connects.remove(&handle);
+            if let Some(binding) = entry.tcp_binding
+                && self.tcp_bindings.get(&binding) == Some(&handle)
+            {
+                self.tcp_bindings.remove(&binding);
+            }
         }
         self.pending_tcp_closes.remove(&handle);
         self.connecting_tcp_sockets.remove(&handle);
@@ -462,7 +475,9 @@ impl Netstack {
                 tracing::trace!(?listener, "dropping abandoned accept");
                 true
             }
-            Command::TcpStream(tcp::stream::Command::Connect { .. }) => {
+            Command::TcpStream(
+                tcp::stream::Command::Connect { .. } | tcp::stream::Command::ConnectPending { .. },
+            ) => {
                 tracing::trace!(?handle, "aborting abandoned connect");
                 if let Some(handle) = handle {
                     self.abort_and_reclaim_tcp(handle);
@@ -480,7 +495,7 @@ impl Netstack {
         match resp {
             Response::Udp(udp::Response::Bound { handle, .. }) => self.remove_socket(*handle),
             Response::TcpListen(tcp::listen::Response::Accepted { handle, .. })
-            | Response::TcpStream(tcp::stream::Response::Connected { handle }) => {
+            | Response::TcpStream(tcp::stream::Response::Connected { handle, .. }) => {
                 self.abort_and_reclaim_tcp(*handle);
             }
             _ => {}
@@ -530,6 +545,7 @@ impl Netstack {
         // Unfortunately poll_egress is O(n) in the number of sockets, but that's an unavoidable
         // cost of correctness given the design of smoltcp.
 
+        self.reap_tcp_connects();
         self.service_replay_deadline(now);
         let mut changed = false;
 
@@ -882,6 +898,7 @@ where
             ..
         } = self.get_mut();
 
+        stack.reap_tcp_connects();
         stack.service_replay_deadline(*now);
         stack.ingress_budget_exhausted = false;
         stack.metrics.record(Metric::IoPolls, 1);

@@ -813,11 +813,10 @@ impl Device {
             false => self.ipv6_addr().await?.into(),
         };
 
-        // TODO(npry): collision checking
-        let ephemeral_port = rand::random_range(49152..=u16::MAX);
-
+        // As in Go v1.106.0 tsnet/tsnet.go:972-982, keep the node address
+        // and let the stack reserve an available source port.
         channel
-            .tcp_connect((ip, ephemeral_port).into(), remote)
+            .tcp_connect((ip, 0).into(), remote)
             .await
             .map_err(Into::into)
     }
