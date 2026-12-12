@@ -268,7 +268,7 @@ impl RelayPath {
 
     /// Consume a relayed pong. Returns the address the matching ping was **sent to** and the
     /// round-trip latency when `tx_id` matched a ping we sent through this endpoint, and marks
-    /// that address confirmed and trusted unless a better one is already held.
+    /// that address confirmed and trusted unless a better one is still trusted.
     ///
     /// Refresh pongs must arrive before the ping times out. The transaction id is single-use
     /// (removed on match), so a replayed pong confirms nothing.
@@ -303,13 +303,9 @@ impl RelayPath {
             self.in_flight.clear();
         }
         match self.confirmed {
-            // A pong from a *different*, no-faster address of the same endpoint is a rival: it
-            // neither takes over nor refreshes the address currently in use. (The direct path
-            // holds the same rule — a rival pong must not extend the trust of the held best, or a
-            // dead best would be kept alive by a live rival.)
-            Some(c) if c.addr != to && latency >= c.latency => {}
-            // Otherwise this address becomes (or stays) the one in use: the first to answer, a
-            // faster rival, or the same address re-confirming and refreshing its trust.
+            // Only a trusted incumbent can win on latency. A losing rival must not
+            // extend its trust (Go v1.106.0 wgengine/magicsock/endpoint.go:2020-2047).
+            Some(c) if c.trust_until > now && c.addr != to && latency >= c.latency => {}
             _ => {
                 self.confirmed = Some(ConfirmedRelay {
                     addr: to,
@@ -625,6 +621,35 @@ mod tests {
             Some((b, Duration::from_millis(10)))
         );
         assert_eq!(path.usable(later + Duration::from_millis(10)), Some((b, 7)));
+    }
+
+    #[test]
+    fn a_slower_relay_wins_only_after_the_incumbent_expires() {
+        let mut ep = endpoint(1, 7, "192.0.2.10:41641");
+        let incumbent = ep.addr_ports[0];
+        let rival = "192.0.2.11:41641".parse().unwrap();
+        ep.addr_ports.push(rival);
+        let mut path = RelayPath::new(ep, 1);
+        path.note_answered(incumbent);
+        let now = Instant::now();
+        assert!(path.note_ping_sent([1; 12], incumbent, now));
+        assert!(path.note_pong([1; 12], now).is_some());
+
+        // Both probes leave while the incumbent is trusted. Trust at pong time decides.
+        let expiry = now + TRUST_DURATION;
+        let sent = expiry - Duration::from_millis(100);
+        assert!(path.note_ping_sent([2; 12], rival, sent));
+        assert!(path.note_ping_sent([3; 12], rival, sent));
+        let before = expiry - Duration::from_millis(1);
+        assert!(path.note_pong([2; 12], before).is_some());
+        assert_eq!(path.usable(before), Some((incumbent, 7)));
+        assert_eq!(path.usable(expiry), None);
+
+        let after = expiry + Duration::from_millis(1);
+        assert!(path.note_pong([3; 12], after).is_some());
+        assert_eq!(path.usable(after), Some((rival, 7)));
+        assert_eq!(path.latency(), Some(after - sent));
+        assert_eq!(path.usable(after + TRUST_DURATION), None);
     }
 
     #[test]
