@@ -28,11 +28,9 @@ pub fn apply_update(
         storage.insert(crate::DEFAULT_RULESET_NAME, ruleset);
     }
 
-    let packet_filters = packet_filters.filter(|(k, v)| {
-        let is_clear_rule = *k == crate::CLEAR_MAP_KEY && v.is_none();
-
-        !is_clear_rule
-    });
+    // Go control/controlclient/map.go:454-468 reserves "*" even for non-null values.
+    // The caller already accounted for the null clear marker in clear_storage.
+    let packet_filters = packet_filters.filter(|(k, _)| *k != crate::CLEAR_MAP_KEY);
 
     for (ruleset_name, ruleset) in packet_filters {
         match ruleset {

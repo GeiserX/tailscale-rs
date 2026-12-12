@@ -10,8 +10,10 @@ pub type Ruleset = Vec<Rule>;
 /// A network packet filter rule. Permits tailnet peers to access specific IPs
 /// and ports.
 ///
-/// Conjunctive: `src` _and_ `protos` _and_ `dst` must match for this rule to accept a
-/// packet.
+/// TCP, UDP and SCTP check the source, protocol, destination and port. ICMP of the
+/// packet's family ignores the protocol list and ports. A matching source capability
+/// suffices for ICMP if the rule has a destination in that family. Other protocols
+/// require a source prefix, a listed protocol and an all-ports destination.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Rule {
     /// Sender info this rule applies to.
@@ -31,35 +33,76 @@ impl Rule {
         info: &PacketInfo,
         caps: impl IntoIterator<Item = &'cap str>,
     ) -> bool {
-        // Whether the destination port participates in the match, mirroring Go's `runIn4`/`runIn6`:
-        // TCP/UDP/SCTP match against the rule's port range; ICMP/ICMPv6 match IPs-only (ports are
-        // ignored — a portless packet surfaces as port 0, which must not be tested against a
-        // `1..=65535`-style range); any other ("portless") protocol matches IPs-only too but only
-        // when the rule opens *all* ports (Go's `matchProtoAndIPsOnlyIfAllPorts`).
-        let port_mode = PortMode::for_proto(info.ip_proto);
-        self.protos.contains(&info.ip_proto)
-            && self.src.matches(info, caps)
-            && self.dst.iter().any(|dst| dst.matches(info, port_mode))
+        // Go Filter.Check and matchesFamily keep synthetic checks within one family
+        // (wgengine/filter/filter.go:377-399, 267-289).
+        if info.src.is_ipv4() != info.dst.is_ipv4() {
+            return false;
+        }
+
+        // Go `runIn4`/`runIn6` (wgengine/filter/filter.go:502-560 and :564) pick one of three
+        // matchers by protocol, and the three differ in more than the port test:
+        //
+        // - TCP/UDP/SCTP, `matches.match` (match.go:17): the rule must list the protocol, the
+        //   source must match by prefix or capability, and one destination must cover both the
+        //   address and the port.
+        // - ICMP of the packet's own family, `matches.matchIPsOnly` (match.go:62): the protocol
+        //   list is not consulted ("If any port is open to an IP, allow ICMP to it"). A source
+        //   prefix needs a destination prefix covering the packet; a held source capability is
+        //   enough on its own, once the rule has a destination of the packet's family (the
+        //   `matchesFamily` split, filter.go:267).
+        // - Anything else, `matches.matchProtoAndIPsOnlyIfAllPorts` (match.go:89): the rule must
+        //   list the protocol, the source must match by *prefix* (capabilities are not
+        //   consulted), and the covering destination must open all ports.
+        //
+        // A portless packet surfaces as port 0, which is why only the first matcher reads it.
+        match PortMode::for_packet(info) {
+            PortMode::Check => {
+                self.protos.contains(&info.ip_proto)
+                    && self.src.matches(info, caps)
+                    && self
+                        .dst
+                        .iter()
+                        .any(|dst| dst.matches(info, PortMode::Check))
+            }
+            PortMode::IpsOnly => {
+                (self.src.matches_prefix(info)
+                    && self
+                        .dst
+                        .iter()
+                        .any(|dst| dst.matches(info, PortMode::IpsOnly)))
+                    || (self.src.matches_cap(caps)
+                        && self.dst.iter().any(|dst| dst.has_family_of(&info.dst)))
+            }
+            PortMode::IpsOnlyIfAllPorts => {
+                self.protos.contains(&info.ip_proto)
+                    && self.src.matches_prefix(info)
+                    && self
+                        .dst
+                        .iter()
+                        .any(|dst| dst.matches(info, PortMode::IpsOnlyIfAllPorts))
+            }
+        }
     }
 }
 
-/// How a [`DstMatch`]'s port range participates in a match for a given protocol — the fork's
-/// equivalent of Go's per-protocol dispatch in `wgengine/filter`'s `runIn4`/`runIn6`.
+/// Which of Go's three matchers applies to a packet, by how a [`DstMatch`]'s port range
+/// participates — the fork's equivalent of the per-protocol dispatch in `wgengine/filter`'s
+/// `runIn4`/`runIn6`.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 enum PortMode {
     /// The packet carries an L4 port (TCP/UDP/SCTP): the rule's port range is checked normally.
     Check,
-    /// ICMP/ICMPv6: match IPs only, ignoring the rule's port range entirely.
+    /// ICMP of the packet's family: match IPs only, ignoring the rule's port range entirely.
     IpsOnly,
     /// Any other protocol: match IPs only, but *only* if the rule opens all ports (`0..=65535`).
     IpsOnlyIfAllPorts,
 }
 
 impl PortMode {
-    fn for_proto(proto: IpProto) -> Self {
-        if proto.is_port_ful() {
+    fn for_packet(info: &PacketInfo) -> Self {
+        if info.ip_proto.is_port_ful() {
             PortMode::Check
-        } else if proto == IpProto::ICMP || proto == IpProto::ICMPV6 {
+        } else if info.is_family_icmp() {
             PortMode::IpsOnly
         } else {
             PortMode::IpsOnlyIfAllPorts
@@ -93,17 +136,24 @@ impl SrcMatch {
         info: &PacketInfo,
         caps: impl IntoIterator<Item = &'cap str>,
     ) -> bool {
+        self.matches_prefix(info) || self.matches_cap(caps)
+    }
+
+    /// Whether one of [`Self::pfxs`] covers the packet's source (Go `Match.SrcsContains`).
+    fn matches_prefix(&self, info: &PacketInfo) -> bool {
         self.pfxs.iter().any(|pfx| pfx.contains(&info.src))
-            || caps
-                .into_iter()
-                .any(|cap| self.caps.iter().any(|c| c == cap))
+    }
+
+    /// Whether the source holds one of [`Self::caps`] (Go `Match.SrcCaps` through `hasCap`).
+    fn matches_cap<'cap>(&self, caps: impl IntoIterator<Item = &'cap str>) -> bool {
+        caps.into_iter()
+            .any(|cap| self.caps.iter().any(|c| c == cap))
     }
 }
 
 /// Matcher for the destination of a given packet.
 ///
-/// Conjunctive: _all_ of `protos`, `ports`, and `ips` must match for this matcher to
-/// accept a packet.
+/// The protocol determines how [`Rule::matches`] uses the port range and IP prefixes.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DstMatch {
     /// The range of ports this match applies to.
@@ -126,6 +176,18 @@ impl DstMatch {
             PortMode::IpsOnlyIfAllPorts => self.ports == ALL_PORTS,
         };
         port_ok && self.ips.iter().any(|pfx| pfx.contains(&info.dst))
+    }
+
+    /// Whether any of [`Self::ips`] is of the same address family as `addr` — what keeps a rule in
+    /// Go's per-family match set (`matchesFamily`, filter.go:267).
+    fn has_family_of(&self, addr: &core::net::IpAddr) -> bool {
+        self.ips.iter().any(|pfx| {
+            matches!(
+                (pfx, addr),
+                (ipnet::IpNet::V4(_), core::net::IpAddr::V4(_))
+                    | (ipnet::IpNet::V6(_), core::net::IpAddr::V6(_))
+            )
+        })
     }
 }
 
