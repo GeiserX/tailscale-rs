@@ -2920,8 +2920,8 @@ mod tests {
 
     #[test]
     fn extra_record_matches_query_case_insensitively() {
-        // The query name is canonicalized (lowercased) at decode time, so a mixed-case query
-        // matches a lowercase extra record.
+        // Name::to_canon lowercases the lookup key. The question and answer owner
+        // keep the original spelling (Go net/dns/resolver/tsdns.go:1258-1293,1503).
         let mut view = view_with_peer();
         view.cfg.extra_records = vec![ts_control::ExtraRecord {
             name: "static.user.ts.net".to_string(),
@@ -2933,6 +2933,9 @@ mod tests {
         let (_, rcode, ancount) = parse_header(&resp);
         assert_eq!(rcode, 0, "NoError: case-insensitive match");
         assert_eq!(ancount, 1);
+        assert_eq!(&resp[12..buf.len()], &buf[12..]);
+        let owner = &buf[12..buf.len() - 4];
+        assert_eq!(&resp[buf.len()..buf.len() + owner.len()], owner);
         let tail = &resp[resp.len() - 4..];
         assert_eq!(tail, &[100, 64, 0, 9]);
     }
