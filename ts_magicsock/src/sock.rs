@@ -5341,6 +5341,31 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn expired_disco_pong_cannot_restore_a_direct_path_or_teach_a_mapping() {
+        let fx = LanFixture::new().await;
+        let peer = fx.peer_disco.public_key();
+        let addr = "203.0.113.50:41641".parse().unwrap();
+        fx.node.set_netmap_endpoints(peer, [addr]);
+
+        // No later probe prunes the last ping before its delayed reply arrives.
+        let tx_id = disco::random_tx_id();
+        lock(&fx.node.paths).get_mut(&peer).unwrap().note_ping_sent(
+            tx_id,
+            addr,
+            Instant::now() - Duration::from_secs(6),
+        );
+        let src = "198.51.100.88:52000".parse().unwrap();
+        let pong = disco::seal_pong(&fx.peer_disco, &fx.node_disco, tx_id, src).unwrap();
+        fx.receive(&pong, addr).await;
+        assert_eq!(fx.node.best_addr(&peer), None);
+        assert!(lock(&fx.node.reflexive).is_empty());
+
+        fx.pong(addr, addr).await;
+        assert_eq!(fx.node.best_addr(&peer), Some(addr));
+        assert!(!lock(&fx.node.reflexive).is_empty());
+    }
+
     /// A peer on the same LAN reached this node only through the router's hairpin NAT, so its
     /// authenticated pings arrived from the router's LAN address. A Go client learns that source
     /// and goes direct. This node answered the pings without learning the source, so it stayed on
