@@ -131,9 +131,8 @@ fn default_true() -> bool {
 
 /// Default WireGuard persistent-keepalive interval: 25s.
 ///
-/// A deliberate divergence: upstream sets no WireGuard persistent keepalive on any peer
-/// (wgengine/wgcfg/config.go:16-25); 25s is WireGuard's conventional value. 25s sits just under the ~30s lower bound for UDP NAT/firewall mapping
-/// timeouts, so the mapping (and any DERP relay path) is refreshed before it can expire.
+/// Go Tailscale v1.106.0 leaves this option unset (`wgengine/wgcfg/config.go:28-39`).
+/// This fork enables it to refresh idle relay paths.
 pub const DEFAULT_PERSISTENT_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(25);
 
 /// Default for [`Config::persistent_keepalive_interval`]: `Some(25s)`
@@ -453,18 +452,15 @@ pub struct Config {
     #[serde(default)]
     pub port_mapper: PortMapperOptions,
 
-    /// WireGuard persistent-keepalive interval applied to every peer, or `None` to disable persistent
-    /// keepalives (`PersistentKeepalive`; Tailscale uses 25s).
+    /// WireGuard persistent keepalive for established peers. This fork defaults to 25 seconds.
+    /// Set to `None` to disable it. Go Tailscale leaves this WireGuard option unset.
     ///
-    /// When `Some(interval)`, each peer emits an empty authenticated keepalive every `interval` of
-    /// outbound silence, holding the (typically DERP-relayed) path/NAT mapping warm so an idle
-    /// session doesn't age past expiry and wedge the next dial — the failure this fork's primary
-    /// userspace-netstack deployment hits, where the relay is the only path to a peer. Unlike the
-    /// reactive WireGuard §6.5 keepalive (armed only by inbound traffic), this re-arms unconditionally
-    /// and fires on a fully idle tunnel; the empty packet does not advance the session's
-    /// rotation/expiry timers, so a genuinely dead peer is still detected. Defaults to `Some(25s)`
-    /// ([`DEFAULT_PERSISTENT_KEEPALIVE`]). Like the other dataplane fields it is not read inside
-    /// `ts_control`; it is carried here only to be threaded into the runtime's dataplane actor.
+    /// After a full interval without authenticated traffic in either direction, send an empty
+    /// packet to keep an idle path warm. Received keepalives, data and rekey messages postpone
+    /// the next send. A busy inbound path can therefore defer outbound keepalives indefinitely.
+    /// Only received data arms the separate reactive keepalive.
+    ///
+    /// The runtime passes this value to the dataplane. See [`DEFAULT_PERSISTENT_KEEPALIVE`].
     #[serde(default = "default_persistent_keepalive")]
     pub persistent_keepalive_interval: Option<std::time::Duration>,
 

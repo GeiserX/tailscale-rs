@@ -1,0 +1,1 @@
+* **tunnel** Persistent keepalives now wait for a quiet interval in both directions. Receiving authenticated traffic, sending a reactive reply or exchanging rekey messages postpones the next persistent keepalive.
