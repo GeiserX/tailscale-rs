@@ -233,6 +233,14 @@ struct Candidate {
     last_learned: Option<Instant>,
 }
 
+impl Candidate {
+    /// Go wgengine/magicsock/endpoint.go:482-487 keeps the source and lastGotPing.
+    fn clear_measurements(&mut self) {
+        self.latency = None;
+        self.last_ping = None;
+    }
+}
+
 /// The outcome of adding learned candidates: the addresses now in the candidate set, and the
 /// learned addresses evicted to keep the set within `MAX_LEARNED_CANDIDATES_PER_PEER`.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -478,17 +486,28 @@ impl PeerPaths {
         self.candidates_to_ping(now)
     }
 
-    /// Drop the confirmed best path and its trust, **keeping the candidate set**. Used on a socket
-    /// rebind (`MagicSock::rebind`): the local NAT mapping changed, so any previously-confirmed
-    /// direct `best` is stale and must be re-validated by a fresh pong — but the candidate endpoints
-    /// (where the peer *might* be reachable) are still valid and should be re-probed, not forgotten.
-    /// The peer fails closed back to DERP (best `None`) until a candidate re-confirms over the new
-    /// socket. Mirrors Go magicsock's `resetEndpointStates` on rebind (clears best-addr, keeps
-    /// candidates), the in-flight probes are also cleared since they were sent from the old socket.
+    /// A rebind changes the local mapping. Drop the best path and let the very next
+    /// sweep probe every candidate, including the one we just heartbeated. Keep the
+    /// outstanding transactions since a pong can still reach the rebound port.
+    /// Go wgengine/magicsock/endpoint.go:1903-1912,1962-1968.
     pub fn invalidate_best(&mut self) {
         self.best = None;
         self.trust_until = None;
-        self.in_flight.clear();
+        for candidate in self.candidates.values_mut() {
+            candidate.clear_measurements();
+        }
+    }
+
+    /// Go wgengine/magicsock/endpoint.go:1887-1898 resets only the failed endpoint.
+    /// A different address may have won while the send was awaiting the socket.
+    pub(crate) fn note_bad_endpoint(&mut self, addr: SocketAddr) {
+        if self.best == Some(addr) {
+            self.best = None;
+            self.trust_until = None;
+        }
+        if let Some(candidate) = self.candidates.get_mut(&addr) {
+            candidate.clear_measurements();
+        }
     }
 
     /// Invalidate the *disco path* for this peer after its active disco key changed, **keeping the
@@ -547,15 +566,7 @@ impl PeerPaths {
         self.in_flight.clear();
         self.last_full_ping = None;
         for cand in self.candidates.values_mut() {
-            // Keep where the candidate came from and when the peer last named it; every measurement
-            // is pre-rotation. Go keeps `lastGotPing` across the rotation too (it only zeroes
-            // `lastPing`, `invalidateDiscoPathLocked`), so a source the peer named just before it
-            // rotated still outranks one it named a day ago when the learned set is full.
-            *cand = Candidate {
-                source: cand.source,
-                last_learned: cand.last_learned,
-                ..Candidate::default()
-            };
+            cand.clear_measurements();
         }
     }
 
@@ -2027,6 +2038,53 @@ mod tests {
             "only a path re-confirmed under the new key may be trusted, even if a stale \
              measurement for another candidate was faster"
         );
+    }
+
+    // Go wgengine/magicsock/endpoint.go:482-487,1903-1912 resets every endpoint's
+    // measurements on a connectivity change, even just after a heartbeat.
+    #[test]
+    fn path_recovery_rebind_reprobes_all_candidates_immediately() {
+        let best = "203.0.113.1:41641".parse().unwrap();
+        let other = "203.0.113.2:41641".parse().unwrap();
+        let (mut paths, now) = confirmed_best(best, Instant::now());
+        paths.add_learned_candidates_at([other], now);
+        paths.note_ping_sent(tx(2), best, now);
+        paths.note_ping_sent(tx(3), other, now);
+
+        paths.invalidate_best();
+        let mut due = paths.candidates_to_ping(now);
+        due.sort_unstable();
+        assert_eq!(due, [best, other]);
+        assert_eq!(paths.candidates[&best].latency, None);
+        assert_eq!(paths.candidates[&other].last_learned, Some(now));
+    }
+
+    // Go endpoint.go:1903-1912 leaves sentPing intact. A matching pong can still
+    // arrive when the new socket binds the same port (endpoint.go:1962-1968).
+    #[test]
+    fn path_recovery_rebind_accepts_an_outstanding_pong_once() {
+        let addr = "203.0.113.1:41641".parse().unwrap();
+        let (mut paths, now) = confirmed_best(addr, Instant::now());
+        paths.note_ping_sent(tx(2), addr, now);
+        paths.invalidate_best();
+        let rtt = Duration::from_millis(5);
+        assert_eq!(paths.note_pong(tx(2), addr, now + rtt), Some(rtt));
+        assert_eq!(paths.best_addr(now + rtt), Some(addr));
+        assert_eq!(paths.note_pong(tx(2), addr, now + rtt), None);
+    }
+
+    #[test]
+    fn delayed_send_error_keeps_a_different_best_path() {
+        let old = "203.0.113.1:41641".parse().unwrap();
+        let new = "203.0.113.2:41641".parse().unwrap();
+        let (mut paths, now) = confirmed_best(old, Instant::now());
+        let later = now + TRUST_DURATION;
+        paths.note_ping_sent(tx(2), new, later);
+        paths.note_pong(tx(2), new, later);
+
+        paths.note_bad_endpoint(old);
+        assert_eq!(paths.best_addr(later), Some(new));
+        assert_eq!(paths.stored_latency(old), None);
     }
 
     /// The rebind invalidation is the stricter sibling and must stay that way: a rebind changed the
