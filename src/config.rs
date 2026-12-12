@@ -1194,9 +1194,13 @@ where
     Ok(value)
 }
 
-#[cfg(feature = "tsnet")]
-/// Write `key_state` to `path` in the format [`load_key_file`] reads, atomically and owner-only.
-pub(crate) async fn save_key_file(
+/// Atomically replace a key file with the identity returned by
+/// [`Device::watch_key_state`](crate::Device::watch_key_state).
+///
+/// Use the same path as [`load_key_file`] or [`Config::default_with_key_file`]. The parent
+/// directory must already exist. The file contains private keys and is written with owner-only
+/// access. Serialize writes for each path so an older identity cannot replace a newer one.
+pub async fn save_key_file(
     path: impl AsRef<Path>,
     key_state: PersistState,
 ) -> Result<(), crate::Error> {
