@@ -44,7 +44,10 @@ mod ratatui;
 pub mod recording;
 mod shell;
 
-pub use channel_server::{ChannelContext, ChannelEvent, ChannelHandler, ChannelServer};
+pub use channel_server::{
+    ChannelContext, ChannelEvent, ChannelHandler, ChannelServer, SshActionFetcher,
+    SshActionResponse,
+};
 pub use ratatui::{RatatuiApp, RatatuiEnv, RatatuiTerm};
 pub use shell::ShellHandler;
 
@@ -69,16 +72,27 @@ impl crate::Device {
         remote: SocketAddr,
         requested_user: &str,
     ) -> Result<SshDecision, crate::Error> {
+        self.ssh_decision(remote, requested_user)
+            .await
+            .map(|(decision, _)| decision)
+    }
+
+    // Keep the same peer snapshot for authorization and $SRC_NODE_ID.
+    async fn ssh_decision(
+        &self,
+        remote: SocketAddr,
+        requested_user: &str,
+    ) -> Result<(SshDecision, Option<crate::NodeInfo>), crate::Error> {
         use ts_control::SshDenyReason;
 
         let Some(peer) = self.peer_by_tailnet_ip(remote.ip()).await? else {
             tracing::warn!(remote = %remote, "ssh: source IP does not match a known tailnet peer");
-            return Ok(SshDecision::Deny(SshDenyReason::NoRuleMatched));
+            return Ok((SshDecision::Deny(SshDenyReason::NoRuleMatched), None));
         };
 
         let Some(policy) = self.ssh_policy().await? else {
             tracing::warn!(remote = %remote, "ssh: no SSH policy pushed by control; deny-all");
-            return Ok(SshDecision::Deny(SshDenyReason::NoRuleMatched));
+            return Ok((SshDecision::Deny(SshDenyReason::NoRuleMatched), None));
         };
 
         let id = SshConnIdentity {
@@ -88,7 +102,8 @@ impl crate::Device {
             user_login: None,
         };
 
-        Ok(policy.evaluate_at_unix(&id, requested_user, now_unix_secs()))
+        let decision = policy.evaluate_at_unix(&id, requested_user, now_unix_secs());
+        Ok((decision, Some(peer)))
     }
 }
 
@@ -160,6 +175,51 @@ pub(crate) fn new_conn_id(now_unix: i64) -> String {
 pub trait TailnetServer {
     /// Construct a new handler.
     fn new_client(dev: Arc<crate::Device>, addr: SocketAddr) -> Self;
+
+    /// Called before authentication with the actual local endpoint and a
+    /// receiver that closes when the peer stops sending. Retain the receiver
+    /// to enable bounded read-ahead while an auth callback is pending.
+    fn set_transport(&mut self, _local: SocketAddr, _closed: tokio::sync::watch::Receiver<()>) {}
+}
+
+// russh awaits auth callbacks inside its read loop. Keep reading a bounded
+// amount independently so EOF (including a queued disconnect packet) can
+// cancel a pending check. Writes still go straight to the original stream.
+fn read_ahead<T>(
+    conn: T,
+    closed: tokio::sync::watch::Sender<()>,
+) -> (
+    impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    impl Future<Output = ()>,
+)
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let (mut input, output) = tokio::io::split(conn);
+    let (reader, mut writer) = tokio::io::duplex(16 * 1024);
+    let pump = async move {
+        if let Err(error) = tokio::io::copy(&mut input, &mut writer).await {
+            tracing::debug!(%error, "ssh: read-ahead stopped");
+        }
+        drop(closed);
+    };
+    (tokio::io::join(reader, output), pump)
+}
+
+async fn run_session<H, T>(config: Arc<russh::server::Config>, conn: T, handler: H)
+where
+    H: Handler + Send + 'static,
+    H::Error: Debug,
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    match russh::server::run_stream(config, conn, handler).await {
+        Ok(session) => {
+            if let Err(error) = session.await {
+                tracing::error!(?error, "running ssh session");
+            }
+        }
+        Err(error) => tracing::error!(?error, "establishing session"),
+    }
 }
 
 impl crate::Device {
@@ -200,26 +260,26 @@ impl crate::Device {
             };
             let conn = listener.accept().await?;
 
-            let handler = H::new_client(self.clone(), conn.remote_addr());
+            let mut handler = H::new_client(self.clone(), conn.remote_addr());
+            let (closed, rx) = tokio::sync::watch::channel(());
+            handler.set_transport(conn.local_addr(), rx);
             let config = config.clone();
 
             sessions.spawn(async move {
                 // Hold the permit for the connection's lifetime; dropping it on task end frees the
                 // slot for the next accept.
                 let _permit = permit;
-                let sess = match russh::server::run_stream(config, conn, handler).await {
-                    Ok(sess) => sess,
-                    Err(e) => {
-                        tracing::error!(error = ?e, "establishing session");
-                        return;
-                    }
-                };
-
-                match sess.await {
-                    Ok(()) => {}
-                    Err(e) => {
-                        tracing::error!(error = ?e, "running ssh session");
-                    }
+                if closed.is_closed() {
+                    run_session(config, conn, handler).await;
+                    return;
+                }
+                let (stream, pump) = read_ahead(conn, closed);
+                let session = run_session(config, stream, handler);
+                tokio::pin!(session);
+                // No detached pump. On EOF, let russh drain any queued bytes.
+                tokio::select! {
+                    () = pump => session.await,
+                    () = &mut session => {}
                 }
             });
         }

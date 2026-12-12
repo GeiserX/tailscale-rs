@@ -1034,6 +1034,20 @@ impl Runtime {
         self.active_exit_rx.borrow().clone()
     }
 
+    /// Long-poll one SSH check action on control's Noise channel. Dropping
+    /// this future cancels the request (Go ssh/tailssh/tailssh.go:537-547).
+    pub async fn fetch_ssh_action(&self, target: &str) -> std::io::Result<(u16, Vec<u8>)> {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        self.control
+            .tell(control_runner::FetchSshAction {
+                target: target.to_owned(),
+                reply,
+            })
+            .await
+            .map_err(|_| std::io::Error::other("control runner unavailable"))?;
+        result.await.map_err(std::io::Error::other)?
+    }
+
     /// Request an OIDC ID token from control scoped to `audience` (workload-identity federation).
     ///
     /// Returns the signed JWT, or the token RPC's own [`ts_control::IdTokenError`]. The kameo

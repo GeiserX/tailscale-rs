@@ -82,9 +82,9 @@ pub struct SshPrincipal {
 ///
 /// Recording (`recorders` / `on_recording_failure`) and the interactive `hold_and_delegate`
 /// control round-trip are carried through from the wire so the server can enforce them. Recording
-/// is now implemented (`tailscale::ssh::recording` streams the session to the recorders and
-/// applies `on_recording_failure`); `hold_and_delegate` still has **no delegate round-trip**, so a
-/// rule bearing it is refused rather than silently downgraded to a plain accept.
+/// is implemented by `tailscale::ssh::recording`; `hold_and_delegate` is resolved by
+/// `tailscale::ssh` through [`SshAccept::after_delegate`] when the server has a delegate fetcher, and
+/// refused fail-closed when it has none.
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct SshAction {
     /// Optional message shown to the user.
@@ -108,12 +108,10 @@ pub struct SshAction {
     /// `None` is Go's "ignore recording failures" (fail-open).
     pub on_recording_failure: Option<SshRecorderFailureAction>,
     /// If non-empty, the rule wants the final decision delegated to this URL over a control
-    /// round-trip (Go `HoldAndDelegate`). Carried for fidelity; this fork does **not** perform the
-    /// delegate fetch, so a rule bearing it is treated as not-yet-supported and denied (fail-closed)
-    /// rather than silently accepted. Mirrors `tailcfg.SSHAction.HoldAndDelegate`.
-    // TODO: implement the HoldAndDelegate check-mode round-trip (needs a live Noise control
-    // channel the turnkey `listen_ssh` server does not currently have); until then a
-    // `hold_and_delegate`-bearing rule is denied with a clear message instead of accepted.
+    /// round-trip (Go `HoldAndDelegate`, "check" mode): the server holds the connection, fetches
+    /// the next [`SshAction`] from control over Noise, and follows it with
+    /// [`SshAccept::after_delegate`]. Mirrors
+    /// `tailcfg.SSHAction.HoldAndDelegate`.
     pub hold_and_delegate: String,
 }
 
@@ -175,12 +173,14 @@ pub struct SshAccept {
     /// What the server must do when recording cannot be started or its upload fails; mirrors
     /// `tailcfg.SSHAction.OnRecordingFailure`. `None` is Go's fail-open default.
     pub on_recording_failure: Option<SshRecorderFailureAction>,
-    /// The `holdAndDelegate` URL the matched rule carries, or empty. **Non-empty means the rule
-    /// demands a capability this fork cannot provide** (there is no delegate round-trip), so the
-    /// server MUST refuse the session rather than accept it un-delegated. The common case leaves
-    /// it empty and the gate is a no-op.
+    /// The `holdAndDelegate` URL the matched rule carries, or empty. **Non-empty means the
+    /// decision is not final**: the server must hold the connection and resolve it with
+    /// [`SshAccept::after_delegate`] (Go "check" mode), or refuse it when it cannot reach control. It
+    /// is never set together with an accepting action: Go accepts those at once. The common case
+    /// leaves it empty.
     pub hold_and_delegate: String,
-    /// The message to surface when the session must be refused for an action the server cannot
+    /// While held, the check instructions from control. Otherwise the message to
+    /// surface when the session must be refused for an action the server cannot
     /// honor: the policy's `on_recording_failure.reject_session_with_message` when set (Go's
     /// explicit fail-closed message), else the action `message`, else empty (the caller
     /// substitutes a default).
@@ -316,24 +316,9 @@ impl SshRule {
         let local_user =
             map_local_user(&self.ssh_users, requested_user).ok_or(RuleSkip::UserMatch)?;
 
-        // SECURITY: a matched accept rule that demands recording carries its recorders and its
-        // `on_recording_failure` into the accept, so the server records the session (and applies
-        // Go's fail-open / fail-closed rules) instead of silently downgrading to a plain accept.
-        // `hold_and_delegate` still has no transport, so it is carried as the fail-closed signal.
-        let recording_refusal_message = action.recording_refusal_message();
-
-        Ok(SshDecision::Accept(SshAccept {
-            local_user,
-            accept_env: self.accept_env.clone(),
-            session_duration_nanos: action.session_duration_nanos,
-            allow_agent_forwarding: action.allow_agent_forwarding,
-            allow_local_port_forwarding: action.allow_local_port_forwarding,
-            allow_remote_port_forwarding: action.allow_remote_port_forwarding,
-            recorders: action.recorders.clone(),
-            on_recording_failure: action.on_recording_failure.clone(),
-            hold_and_delegate: action.hold_and_delegate.clone(),
-            recording_refusal_message,
-        }))
+        // Go `clientAuth` (ssh/tailssh/tailssh.go:510-553) tests Accept, then Reject, then
+        // HoldAndDelegate. Reject was handled above.
+        Ok(accept_or_hold(action, local_user, self.accept_env.clone()))
     }
 
     fn is_expired(&self, now: DateTime<Utc>) -> bool {
@@ -385,6 +370,17 @@ impl SshPrincipal {
 }
 
 impl SshAction {
+    /// Decode the JSON `tailcfg.SSHAction` that control serves from a `holdAndDelegate` URL (Go
+    /// `fetchSSHAction`, ssh/tailssh/tailssh.go:1367-1373).
+    pub fn from_json(body: &[u8]) -> Result<Self, serde_json::Error> {
+        // The wire type borrows the delegate URL as &str. Decode JSON
+        // escapes first so Go's escaped ampersands in query strings can
+        // be borrowed from the decoded string even when absent verbatim.
+        let json: serde_json::Value = serde_json::from_slice(body)?;
+        let wire: ts_control_serde::SSHAction<'_> = serde::Deserialize::deserialize(&json)?;
+        Ok(Self::from_serde(&wire))
+    }
+
     fn from_serde(a: &ts_control_serde::SSHAction<'_>) -> Self {
         SshAction {
             message: a.message.to_string(),
@@ -430,6 +426,70 @@ impl SshRecorderFailureAction {
             notify_url: f.notify_url.to_string(),
         }
     }
+}
+
+impl SshAccept {
+    /// Follow `delegated`, the action control served from this held accept's
+    /// [`hold_and_delegate`](Self::hold_and_delegate) URL: one turn of Go `clientAuth`'s action
+    /// loop (ssh/tailssh/tailssh.go:510-553), which tests `Accept`, then `Reject`, then
+    /// `HoldAndDelegate`.
+    ///
+    /// * Accept: an [`SshDecision::Accept`] with an empty `hold_and_delegate`. It keeps this
+    ///   accept's local user and `acceptEnv` and takes everything else (session duration,
+    ///   forwarding, recorders) from `delegated`, as Go's `finalAction` does.
+    /// * Reject: [`SshDenyReason::ExplicitReject`] with the delegated message.
+    /// * Another hold: an [`SshDecision::Accept`] whose `hold_and_delegate` is the next URL and
+    ///   whose `recording_refusal_message` carries the delegated message, to be held again.
+    /// * Neither: [`SshDenyReason::ExplicitReject`] with Go's malformed-action message.
+    pub fn after_delegate(&self, delegated: &SshAction) -> SshDecision {
+        if !delegated.accept && delegated.reject {
+            return SshDecision::Deny(SshDenyReason::ExplicitReject {
+                message: delegated.message.clone(),
+            });
+        }
+        accept_or_hold(delegated, self.local_user.clone(), self.accept_env.clone())
+    }
+}
+
+/// Go's banner for an action with neither `Accept`, `Reject` nor `HoldAndDelegate`
+/// (ssh/tailssh/tailssh.go:551).
+const MALFORMED_ACTION: &str =
+    "reached Action that had neither Accept, Reject, nor HoldAndDelegate";
+
+/// The non-reject half of Go `clientAuth`'s action loop (ssh/tailssh/tailssh.go:510-553): accept
+/// (Accept wins over HoldAndDelegate), hold, or refuse an action that is neither.
+fn accept_or_hold(action: &SshAction, local_user: String, accept_env: Vec<String>) -> SshDecision {
+    if !action.accept && action.hold_and_delegate.is_empty() {
+        return SshDecision::Deny(SshDenyReason::ExplicitReject {
+            message: MALFORMED_ACTION.to_string(),
+        });
+    }
+    let hold_and_delegate = if action.accept {
+        String::new()
+    } else {
+        action.hold_and_delegate.clone()
+    };
+    // SECURITY: an accept that demands recording carries its recorders and its
+    // `on_recording_failure`, so the server records the session (and applies Go's fail-open /
+    // fail-closed rules) instead of silently downgrading to a plain accept.
+    SshDecision::Accept(SshAccept {
+        local_user,
+        accept_env,
+        session_duration_nanos: action.session_duration_nanos,
+        allow_agent_forwarding: action.allow_agent_forwarding,
+        allow_local_port_forwarding: action.allow_local_port_forwarding,
+        allow_remote_port_forwarding: action.allow_remote_port_forwarding,
+        recorders: action.recorders.clone(),
+        on_recording_failure: action.on_recording_failure.clone(),
+        // Go displays the hold action's Message before fetching the final
+        // action. A recorder error on the hold must not hide the approval URL.
+        recording_refusal_message: if hold_and_delegate.is_empty() {
+            action.recording_refusal_message()
+        } else {
+            action.message.clone()
+        },
+        hold_and_delegate,
+    })
 }
 
 /// Mirror of Go `mapLocalUser`: look up the requested user, falling back to the `"*"` wildcard. A
@@ -825,29 +885,182 @@ mod tests {
         }
     }
 
-    /// A `holdAndDelegate`-bearing rule is treated as not-yet-supported: its URL is carried into
-    /// the accept, which is the server's fail-closed signal, rather than silently accepted.
+    /// A check-mode rule (`holdAndDelegate` without `accept`) evaluates to a held accept: the URL
+    /// and the hold message are carried so the server can hold the connection and ask control.
     #[test]
-    fn hold_and_delegate_is_carried_as_the_fail_closed_signal() {
+    fn hold_and_delegate_is_carried_as_a_held_accept() {
+        let pol = SshPolicy {
+            rules: vec![SshRule {
+                action: Some(SshAction {
+                    message: "check required".to_string(),
+                    on_recording_failure: Some(SshRecorderFailureAction {
+                        reject_session_with_message: "recording failed".to_string(),
+                        ..Default::default()
+                    }),
+                    hold_and_delegate: "https://unused/machine/ssh/action/xyz".to_string(),
+                    ..Default::default()
+                }),
+                ..accept_rule(vec![any_principal()], &[("alice", "ubuntu")])
+            }],
+        };
+        match pol.evaluate(&id("n1", "100.64.0.1", None), "alice", now()) {
+            SshDecision::Accept(a) => {
+                assert_eq!(a.hold_and_delegate, "https://unused/machine/ssh/action/xyz");
+                assert_eq!(a.local_user, "ubuntu");
+                assert_eq!(a.recording_refusal_message, "check required");
+            }
+            other => panic!("expected a held accept, got {other:?}"),
+        }
+    }
+
+    fn held() -> SshAccept {
+        SshAccept {
+            local_user: "ubuntu".to_string(),
+            accept_env: vec!["LANG".to_string()],
+            session_duration_nanos: None,
+            allow_agent_forwarding: false,
+            allow_local_port_forwarding: false,
+            allow_remote_port_forwarding: false,
+            recorders: vec![],
+            on_recording_failure: None,
+            hold_and_delegate: "https://unused/machine/ssh/action/1".to_string(),
+            recording_refusal_message: String::new(),
+        }
+    }
+
+    /// An approving delegated action ends the hold. The accept keeps the held rule's local user
+    /// and `acceptEnv` (Go sets them before the loop, ssh/tailssh/tailssh.go:489-507) and takes
+    /// the rest from the delegated action (Go `c.finalAction = action`).
+    #[test]
+    fn after_delegate_accept_merges_final_action() {
+        let recorder: SocketAddr = "100.64.0.9:80".parse().unwrap();
+        let next = held().after_delegate(&SshAction {
+            accept: true,
+            reject: true,
+            hold_and_delegate: "https://unused/ignored".to_string(),
+            session_duration_nanos: Some(60_000_000_000),
+            allow_agent_forwarding: true,
+            recorders: vec![recorder],
+            ..Default::default()
+        });
+        match next {
+            SshDecision::Accept(a) => {
+                assert_eq!(a.local_user, "ubuntu");
+                assert_eq!(a.accept_env, vec!["LANG".to_string()]);
+                assert!(
+                    a.hold_and_delegate.is_empty(),
+                    "accept wins over reject and hold"
+                );
+                assert_eq!(a.session_duration_nanos, Some(60_000_000_000));
+                assert!(a.allow_agent_forwarding);
+                assert_eq!(a.recorders, vec![recorder]);
+            }
+            other => panic!("expected accept, got {other:?}"),
+        }
+    }
+
+    /// A rejecting delegated action denies with its message; another hold carries the next URL
+    /// and message; an action with none of the three is refused as malformed.
+    #[test]
+    fn after_delegate_reject_hold_and_malformed() {
+        assert_eq!(
+            held().after_delegate(&SshAction {
+                reject: true,
+                message: "denied by admin".to_string(),
+                ..Default::default()
+            }),
+            SshDecision::Deny(SshDenyReason::ExplicitReject {
+                message: "denied by admin".to_string()
+            })
+        );
+        match held().after_delegate(&SshAction {
+            message: "still waiting".to_string(),
+            hold_and_delegate: "https://unused/machine/ssh/action/2".to_string(),
+            ..Default::default()
+        }) {
+            SshDecision::Accept(a) => {
+                assert_eq!(a.hold_and_delegate, "https://unused/machine/ssh/action/2");
+                assert_eq!(a.recording_refusal_message, "still waiting");
+                assert_eq!(a.local_user, "ubuntu");
+            }
+            other => panic!("expected another hold, got {other:?}"),
+        }
+        assert_eq!(
+            held().after_delegate(&SshAction::default()),
+            SshDecision::Deny(SshDenyReason::ExplicitReject {
+                message: MALFORMED_ACTION.to_string()
+            })
+        );
+    }
+
+    // Go encoding/json escapes '&' in a query as \u0026 by default.
+    #[test]
+    fn from_json_decodes_go_escaped_check_url() {
+        let a = SshAction::from_json(
+            br#"{"holdAndDelegate":"https://unused/x?a=1\u0026b=2","message":"Check\nURL"}"#,
+        )
+        .unwrap();
+        assert_eq!(a.hold_and_delegate, "https://unused/x?a=1&b=2");
+        assert_eq!(a.message, "Check\nURL");
+    }
+
+    /// The delegated action is control's `tailcfg.SSHAction` JSON (camelCase keys).
+    #[test]
+    fn from_json_decodes_a_delegated_action() {
+        let a = SshAction::from_json(
+            br#"{"accept":true,"message":"ok \u00e9","sessionDuration":5,"holdAndDelegate":"https://unused/x"}"#,
+        )
+        .unwrap();
+        assert!(a.accept);
+        assert_eq!(a.message, "ok \u{e9}");
+        assert_eq!(a.session_duration_nanos, Some(5));
+        assert_eq!(a.hold_and_delegate, "https://unused/x");
+        assert!(SshAction::from_json(b"not json").is_err());
+    }
+
+    /// Go `clientAuth` (ssh/tailssh/tailssh.go:510-519) tests `Accept` before `HoldAndDelegate`, so
+    /// an action carrying both is accepted at once and never held.
+    #[test]
+    fn accept_wins_over_hold_and_delegate() {
         let pol = SshPolicy {
             rules: vec![SshRule {
                 action: Some(SshAction {
                     accept: true,
-                    hold_and_delegate: "https://control.example/ssh/action/xyz".to_string(),
+                    hold_and_delegate: "https://unused/machine/ssh/action/xyz".to_string(),
                     ..Default::default()
                 }),
                 ..accept_rule(vec![any_principal()], &[("*", "=")])
             }],
         };
         match pol.evaluate(&id("n1", "100.64.0.1", None), "root", now()) {
-            SshDecision::Accept(a) => {
-                assert_eq!(
-                    a.hold_and_delegate, "https://control.example/ssh/action/xyz",
-                    "holdAndDelegate must be enforced fail-closed (not silently accepted)"
-                );
-            }
+            SshDecision::Accept(a) => assert!(
+                a.hold_and_delegate.is_empty(),
+                "an accepting action must not be held"
+            ),
             other => panic!("expected accept, got {other:?}"),
         }
+    }
+
+    /// An action with neither `Accept`, `Reject` nor `HoldAndDelegate` is malformed and Go refuses
+    /// it (ssh/tailssh/tailssh.go:550-552). It must never become an accept.
+    #[test]
+    fn action_without_accept_reject_or_hold_is_denied() {
+        let pol = SshPolicy {
+            rules: vec![SshRule {
+                action: Some(SshAction {
+                    message: "hello".to_string(),
+                    ..Default::default()
+                }),
+                ..accept_rule(vec![any_principal()], &[("*", "=")])
+            }],
+        };
+        assert!(
+            matches!(
+                pol.evaluate(&id("n1", "100.64.0.1", None), "root", now()),
+                SshDecision::Deny(_)
+            ),
+            "a malformed action must be denied, not accepted"
+        );
     }
 
     /// `from_serde` must carry `recorders` and `onRecordingFailure` into the domain (the fields

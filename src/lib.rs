@@ -229,6 +229,9 @@ pub use loopback::LoopbackHandle;
 /// construction-time.
 pub struct Device {
     runtime: ts_runtime::Runtime,
+    /// Authority allowed in an SSH check URL.
+    #[cfg(feature = "ssh")]
+    control_server_url: url::Url,
     /// Command channel to the application netstack. `None` in TUN transport mode, where there is
     /// no userspace application netstack; the channel-driven socket APIs ([`Device::udp_bind`],
     /// [`Device::tcp_listen`], [`Device::tcp_connect`], [`Device::ping`]) are unsupported there.
@@ -414,6 +417,8 @@ impl Device {
 
         Ok(Self {
             runtime: rt,
+            #[cfg(feature = "ssh")]
+            control_server_url: config.control_server_url.clone(),
             channel,
             enable_ipv6: config.enable_ipv6,
             serve: std::sync::Mutex::new(None),
