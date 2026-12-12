@@ -1,9 +1,10 @@
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use kameo::{
     actor::ActorRef,
     message::{Context, Message},
 };
+use ts_derp::RegionId;
 use ts_netcheck::RegionResult;
 
 use crate::{Error, env::Env};
@@ -11,6 +12,53 @@ use crate::{Error, env::Env};
 #[derive(Clone)]
 pub struct DerpLatencyMeasurement {
     pub measurement: Arc<Vec<RegionResult>>,
+}
+
+/// Go net/netcheck/netcheck.go:1437-1485,1487-1522. Rank reachable regions by their
+/// recent minimum, then compare the challenger with the incumbent's current sample.
+/// Apply this map's scores to both comparisons only. History, control and the report
+/// all need the original measurements, even if a later map changes the scores.
+pub(crate) fn select_home_region<'a>(
+    current: Option<RegionId>,
+    measurements: &'a [RegionResult],
+    best_recent: &HashMap<RegionId, Duration>,
+    map: Option<&ts_control::FoldedDerpMap>,
+) -> Option<&'a RegionResult> {
+    let scores = map
+        .and_then(|m| m.home_params.as_ref())
+        .and_then(|p| p.region_score.as_ref());
+    let scored = |id: RegionId, latency: Duration| {
+        match scores.and_then(|s| s.get(&id)) {
+            // Go converts the product to an integer number of nanoseconds, truncating
+            // fractions. The saturating cast also keeps extreme scores from panicking.
+            Some(&score) if score > 0.0 => {
+                Duration::from_nanos((latency.as_nanos() as f64 * score) as u64)
+            }
+            _ => latency,
+        }
+    };
+    let (best, best_any) = measurements
+        .iter()
+        .map(|m| {
+            let recent = best_recent.get(&m.id).copied().unwrap_or(m.latency);
+            (m, scored(m.id, recent))
+        })
+        .min_by_key(|&(_, latency)| latency)?;
+
+    // Go net/netcheck/netcheck.go:1380-1387,1503-1517. Divide before multiplying
+    // to preserve Go's integer rounding at the two-thirds boundary.
+    if let Some(old_id) = current.filter(|&id| id != best.id)
+        && let Some(old) = measurements.iter().find(|m| m.id == old_id)
+    {
+        let old_now = scored(old.id, old.latency);
+        if !old_now.is_zero()
+            && (old_now.saturating_sub(best_any) < Duration::from_millis(10)
+                || best_any > old_now / 3 * 2)
+        {
+            return Some(old);
+        }
+    }
+    Some(best)
 }
 
 /// Bus request to re-measure DERP latency **now**, against the most recently seen derp map.
