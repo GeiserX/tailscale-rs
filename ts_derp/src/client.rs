@@ -76,6 +76,11 @@ impl<Io: AsyncRead + AsyncWrite> Reader<Io> {
                 .deadline
                 .get_or_insert_with(|| time::Instant::now() + READ_TIMEOUT);
             let error = match time::timeout_at(deadline, self.frames.next()).await {
+                // Tokio polls the inner future first. After cancellation it may be
+                // ready even though the original deadline has already passed.
+                Ok(Some(Ok(_))) if time::Instant::now() >= deadline => {
+                    io::Error::new(io::ErrorKind::TimedOut, "DERP frame read timed out")
+                }
                 Ok(Some(Ok(frame))) => {
                     self.deadline = None;
                     if let Some(frame) = frame {
@@ -607,6 +612,25 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(retry, Err(Error::IoFailure(e)) if e.kind() == io::ErrorKind::TimedOut));
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[allow(deprecated)]
+    async fn buffered_packet_cannot_revive_an_expired_read() {
+        let (client, mut server) = client_pair();
+        assert!(futures::poll!(Box::pin(client.recv_one())).is_pending());
+        time::advance(Duration::from_secs(121)).await;
+        server
+            .write_all(&[FrameType::RecvPacket as u8, 0, 0, 0, 33])
+            .await
+            .unwrap();
+        server.write_all(&[7; 33]).await.unwrap();
+        for _ in 0..2 {
+            let result = client.recv_one().await;
+            assert!(
+                matches!(result, Err(Error::IoFailure(e)) if e.kind() == io::ErrorKind::TimedOut)
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]
