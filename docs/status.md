@@ -31,7 +31,10 @@ These are features that are currently implemented:
       selectable by Tailscale stable ID, tailnet IP, or MagicDNS name; opt-in, fail-closed off by
       default). The exit node can also be changed at runtime with `Device::set_exit_node` — the
       equivalent of Go `tsnet`'s `LocalClient.EditPrefs(ExitNodeID/ExitNodeIP)` — without recreating
-      the device.
+      the device. Recursive DNS goes through the selected exit node's DoH endpoint; resolvers marked
+      `use_with_exit_node` stay local.
+    - Automatic node-key rotation and reauthentication on key expiry on unlocked tailnets when a
+      usable auth key is retained (`reauth_on_expiry`, on by default).
     - Recursive MagicDNS forwarding in TUN mode (the `100.100.100.100:53` resolver now forwards
       non-tailnet names recursively in TUN mode, matching the netstack-mode behavior; the same
       fail-closed default applies — without `fallback_resolvers`, non-tailnet names get NXDOMAIN)
@@ -56,7 +59,7 @@ These are features that are currently implemented:
     - HTTPS certificates through ACME DNS-01 (`listen_tls`, `get_certificate`, feature `acme`)
     - Tailscale Serve: the stored config in Go's `ipn.ServeConfig` shape (`set_serve_config`)
     - Tailscale Funnel, the client leg (`listen_funnel`)
-    - Tailscale SSH server, login shell only (`listen_ssh`, feature `ssh`)
+    - Tailscale SSH server, login shell with policy-driven session recording (`listen_ssh`, feature `ssh`)
     - Tailscale Services, the consuming side (`listen_service` binds a service the netmap granted)
     - Peer relays, the receiving side (answering a relay a peer allocated)
     - Client metrics as unlabelled counters (`Device::metrics`) and application capabilities in WhoIs
@@ -87,7 +90,6 @@ Unsupported features
     - Peer relays, the client side (finding a relay server and allocating one)
     - Exit Nodes, one gap when being one: a forwarded connection to a dead backend is closed instead
       of refused
-    - Exit node DNS (`ExitNodeDNSResolvers` — routing DNS through the exit node)
     - Private DERP relays
     - Subnet Routers, two gaps when being one: a forwarded connection to a dead backend is closed
       instead of refused, and pings to hosts on the subnet get no answer
@@ -107,7 +109,6 @@ Unsupported features
     - Network Flow Logs
 - Other Features
     - Application Capabilities in packet-filter rules (`cap:` rules never match)
-    - Automatic Key Rotation
     - HTTPS certificate renewal (a running TLS listener keeps the certificate it started with)
     - Kubernetes
     - Mullvad VPN
@@ -122,7 +123,7 @@ Unsupported features
     - Tailscale Funnel, the public relay leg (Tailscale-operated)
     - Tailscale Serve identity headers (`Tailscale-User-*`), and the Serve options this repository
       refuses on purpose (the stored config and its handlers are implemented)
-    - Tailscale SSH beyond a login shell: exec, SFTP, port forwarding, check mode, session recording
+    - Tailscale SSH beyond a login shell: exec, SFTP, port forwarding and check mode
     - Tailscale Services: advertising at runtime, and Go's TLS and app-capability service modes
     - Webhooks
 - Any other features not listed in "Implemented" or "Coming Soon"
