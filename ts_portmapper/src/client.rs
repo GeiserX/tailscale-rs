@@ -447,7 +447,9 @@ impl<T: PxpTransport + 'static> Client<T> {
         let mapping = st
             .mapping
             .as_ref()
-            .filter(|_| !st.rebind_pending)
+            // A probe or rebind can publish before the expiry timer runs. Like Go's cache
+            // (net/portmapper/portmapper.go:189-193,484-496), expose only a live lease.
+            .filter(|h| !st.rebind_pending && !h.lease.expired(self.now()))
             .map(|h| PortmapEndpoint {
                 external: h.m.external,
                 proto: h.m.proto,
