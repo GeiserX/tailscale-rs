@@ -1042,6 +1042,23 @@ impl Device {
         self.runtime.suggest_exit_node().await?.map_err(Into::into)
     }
 
+    /// Suggest an exit node using the stable IDs permitted by `AllowedSuggestedExitNodes`.
+    ///
+    /// `None` allows every eligible peer, as in [`suggest_exit_node`](Self::suggest_exit_node).
+    /// An empty set permits none. The picker filters peers before ranking them, so it can
+    /// suggest the best permitted alternative even if the previous choice is now excluded.
+    ///
+    /// Both methods share the previous suggestion. The policy applies only to this call.
+    pub async fn suggest_exit_node_allowed(
+        &self,
+        allowed: Option<&std::collections::HashSet<StableNodeId>>,
+    ) -> Result<Option<ExitNodeSuggestion>, Error> {
+        self.runtime
+            .suggest_exit_node_allowed(allowed)
+            .await?
+            .map_err(Into::into)
+    }
+
     /// This node's key-expiry instant as Unix seconds (`Node.KeyExpiry` in Go), or `Ok(None)` if
     /// the key never expires.
     ///

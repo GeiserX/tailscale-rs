@@ -2,10 +2,9 @@
 //!
 //! This is the Rust port of Go `ipnlocal`'s `suggestExitNodeUsingDERP` (the classic DERP-region
 //! -latency path; tailscale `ipn/ipnlocal/local.go` @ `3945b82f8a9550b54c33e61d4ed2227862d53e8a`),
-//! surfaced as [`Runtime::suggest_exit_node`](crate::Runtime::suggest_exit_node) and consumed by
-//! the daemon's `tnet exit-node suggest`. The traffic-steering path (`NodeAttrTrafficSteering`) and
-//! the Mullvad geo-distance path are **Phase 2** and deliberately not ported here (see
-//! `suggest_exit_node`).
+//! surfaced as [`Runtime::suggest_exit_node`](crate::Runtime::suggest_exit_node) and
+//! [`Runtime::suggest_exit_node_allowed`](crate::Runtime::suggest_exit_node_allowed).
+//! The traffic-steering and Mullvad geo-distance paths are deferred to Phase 2.
 //!
 //! ## Determinism contract (this corrects a common misconception)
 //!
@@ -37,26 +36,24 @@
 //! suggestion degrades to the uniform `select_region` pick — the nearest exit node loses to a coin
 //! flip. Ranked against the history's union, it does not.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use ts_control::StableNodeId;
 use ts_derp::RegionId;
 
 /// The lowest latency seen for each DERP region across the retained measurement history — the Rust
 /// analog of the map Go's `netcheck.Client.RecentRegionLatency()` returns, and the input
-/// `suggest_exit_node` ranks candidate regions on. A region absent from the map has no recent
+/// the picker uses to rank candidate regions. A region absent from the map has no recent
 /// measurement and ranks after every measured region.
 pub type RegionLatencies = HashMap<RegionId, core::time::Duration>;
 
 /// A peer being considered as an exit-node suggestion, carrying exactly the inputs the suggestion
-/// algorithm reads. Built (in [`Runtime::suggest_exit_node`](crate::Runtime::suggest_exit_node))
-/// from a domain [`Node`](ts_control::Node); kept as a small standalone struct so the algorithm is a
+/// algorithm reads. [`Runtime::suggest_exit_node_allowed`](crate::Runtime::suggest_exit_node_allowed)
+/// builds it from a domain [`Node`](ts_control::Node) so the algorithm is a
 /// pure function over its inputs (unit-testable without the actor graph, mirroring how the runtime's
 /// `build_file_targets` factors out the file-target rules).
 ///
-/// The eligibility predicate (`is_eligible`) is applied *inside* the `suggest_exit_node` function,
-/// so callers pass every peer and the pure function does the filtering — this keeps the predicate
-/// itself covered by the same tests as the selection logic.
+/// Callers pass every peer. The picker checks eligibility and policy together before ranking.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExitNodeCandidate {
     /// The peer's stable node id (`Node.StableID()`), the identity returned in the suggestion and
@@ -75,8 +72,8 @@ pub struct ExitNodeCandidate {
     /// `online == Some(true)`; a tri-state `None`/`Some(false)` is treated as *not reachable*
     /// (fail-closed — never suggest a peer control has not asserted is up).
     pub online: Option<bool>,
-    /// Whether the peer advertises an exit route. Per the IPv4-only fork parity decision (see the
-    /// `suggest_exit_node` function) this is `true` when the peer advertises `0.0.0.0/0`
+    /// Whether the peer advertises an exit route. In this IPv4-only fork this is `true`
+    /// when the peer advertises `0.0.0.0/0`
     /// (`prefix_len == 0`), matching the fork's family-agnostic
     /// [`StatusNode::is_exit_node`](crate::status::StatusNode::is_exit_node) check — *not* Go's
     /// strict both-`0.0.0.0/0`-and-`::/0` `tsaddr.ContainsExitRoutes`.
@@ -91,10 +88,8 @@ pub struct ExitNodeCandidate {
 impl ExitNodeCandidate {
     /// Whether this peer is eligible to be suggested, mirroring Go's `AppendMatchingPeers` predicate
     /// in `suggestExitNodeUsingDERP`: it must be reachable (online), carry the `suggest-exit-node`
-    /// cap, and advertise an exit route. (Go also requires `peer.Valid()` and an allow-list
-    /// membership check; a domain [`Node`](ts_control::Node) we hold is always valid, and this fork
-    /// has no `AllowedSuggestedExitNodes` policy yet, so that gate is allow-all — both are noted on
-    /// the `suggest_exit_node` function.) Fail-closed: any missing condition excludes the peer.
+    /// cap, and advertise an exit route. A domain [`Node`](ts_control::Node) already satisfies
+    /// Go's `peer.Valid()` check. The picker checks the allow list alongside this predicate.
     fn is_eligible(&self) -> bool {
         self.online == Some(true) && self.has_suggest_cap && self.advertises_exit_route
     }
@@ -169,6 +164,11 @@ pub type SelectNode<'a> =
 /// `select_region` / `select_node` are injected (Go's `selectRegionFunc` / `selectNodeFunc`) so the
 /// algorithm is deterministic under test; production passes `random_region` / `random_node`.
 ///
+/// `allowed` is the `AllowedSuggestedExitNodes` policy (Go `allowList`): `None` when the policy is
+/// unset (every node is permitted), otherwise the permitted stable ids (an empty set permits none).
+/// It filters candidates before ranking, so a non-permitted best node yields to the best permitted
+/// one, and a sticky `prev_suggestion` that is no longer permitted cannot be kept.
+///
 /// Returns:
 /// - `Err(`[`SuggestExitNodeError::NoPreferredDerp`]`)` when `preferred_region` is `None`/`0`
 ///   (Go's `ErrNoPreferredDERP` precondition — no netcheck yet).
@@ -177,7 +177,8 @@ pub type SelectNode<'a> =
 ///
 /// ## Algorithm (faithful to Go)
 /// 1. Precondition: a preferred DERP region must exist, else `NoPreferredDerp`.
-/// 2. Filter to eligible candidates (`ExitNodeCandidate::is_eligible`). 0 ⇒ `Ok(None)`.
+/// 2. Filter to eligible, permitted candidates (`ExitNodeCandidate::is_eligible` and `allowed`).
+///    0 ⇒ `Ok(None)`.
 /// 3. Exactly 1 ⇒ return it directly (no region/RNG logic), as Go does.
 /// 4. 2+ ⇒ partition by home DERP region. If any candidate is DERP-homed: `min_region` =
 ///    lowest-latency region (tiebreak lowest id); if no region has a usable latency, fall back to
@@ -194,21 +195,21 @@ pub type SelectNode<'a> =
 /// - **No traffic-steering path.** Go's `suggestExitNode` first dispatches to
 ///   `suggestExitNodeUsingTrafficSteering` when the tailnet sets `NodeAttrTrafficSteering`; that
 ///   path is Phase 2 and not ported (this is the `else` branch only).
-/// - **No Mullvad geo path / no `AllowedSuggestedExitNodes` policy.** When *no* candidate has a DERP
+/// - **No Mullvad geo path.** When *no* candidate has a DERP
 ///   home, Go ranks region-less (Mullvad) candidates by geographic distance + location priority.
 ///   This fork's domain node carries no location, so the geo weighting is deferred to Phase 2;
 ///   under Phase 1 a purely region-less candidate set falls back to `select_node` over all
-///   candidates *without* geo weighting (the simplest faithful behavior). The allow-list gate is
-///   likewise absent (allow-all) since the fork has no such policy yet.
+///   candidates *without* geo weighting (the simplest faithful behavior).
 /// - **`Location` omitted** from the result (the domain node has none yet) — see
 ///   [`ExitNodeSuggestion`].
-pub(crate) fn suggest_exit_node(
+pub(crate) fn suggest_exit_node_allowed(
     preferred_region: Option<u32>,
     region_latency: &RegionLatencies,
     candidates: &[ExitNodeCandidate],
     prev_suggestion: Option<&StableNodeId>,
     select_region: &SelectRegion<'_>,
     select_node: &SelectNode<'_>,
+    allowed: Option<&HashSet<StableNodeId>>,
 ) -> Result<Option<ExitNodeSuggestion>, SuggestExitNodeError> {
     // 1. Precondition: a measured preferred DERP region must exist (Go: report == nil ||
     //    preferredDERP == 0 || no DERPMap ⇒ ErrNoPreferredDERP). The fork's report carries no
@@ -220,8 +221,14 @@ pub(crate) fn suggest_exit_node(
         Some(_) => {}
     }
 
-    // 2. Filter to eligible candidates (Go's AppendMatchingPeers predicate).
-    let eligible: Vec<&ExitNodeCandidate> = candidates.iter().filter(|c| c.is_eligible()).collect();
+    // 2. Filter to eligible candidates (Go's AppendMatchingPeers predicate), including the
+    //    permitted-ID policy *before* any ranking (Go v1.106.0 `ipn/ipnlocal/local.go:9353-9359`:
+    //    `allowList != nil && !allowList.Contains(peer.StableID())`). `None` permits every node;
+    //    an empty set permits none.
+    let eligible: Vec<&ExitNodeCandidate> = candidates
+        .iter()
+        .filter(|c| c.is_eligible() && allowed.is_none_or(|ids| ids.contains(&c.stable_id)))
+        .collect();
 
     // 3. 0 ⇒ no suggestion (Go: empty response, nil error). 1 ⇒ return it directly (no RNG).
     match eligible.as_slice() {
@@ -277,6 +284,27 @@ pub(crate) fn suggest_exit_node(
         id: chosen.stable_id,
         name: chosen.name,
     }))
+}
+
+/// [`suggest_exit_node_allowed`] with the policy unset (every node permitted).
+#[cfg(test)]
+pub(crate) fn suggest_exit_node(
+    preferred_region: Option<u32>,
+    region_latency: &RegionLatencies,
+    candidates: &[ExitNodeCandidate],
+    prev_suggestion: Option<&StableNodeId>,
+    select_region: &SelectRegion<'_>,
+    select_node: &SelectNode<'_>,
+) -> Result<Option<ExitNodeSuggestion>, SuggestExitNodeError> {
+    suggest_exit_node_allowed(
+        preferred_region,
+        region_latency,
+        candidates,
+        prev_suggestion,
+        select_region,
+        select_node,
+        None,
+    )
 }
 
 /// The region with the lowest recent latency in `region_latency`, tiebroken by the lowest region id;
@@ -790,5 +818,189 @@ mod tests {
         // Empty prefer ⇒ no sticky match; with one candidate the uniform pick returns it.
         let picked = random_node(std::slice::from_ref(&only), Some(&empty));
         assert_eq!(picked.stable_id, only.stable_id);
+    }
+
+    /// A permitted-ID set (the `AllowedSuggestedExitNodes` policy) built from `ids` as `stable<id>`.
+    fn allow(ids: &[u32]) -> HashSet<StableNodeId> {
+        ids.iter()
+            .map(|id| StableNodeId(format!("stable{id}")))
+            .collect()
+    }
+
+    /// Policy unset (`None`, Go `allowList == nil`): every eligible candidate is ranked, so the
+    /// lowest-latency region wins. Go `local.go:9353-9359` only filters when the set is non-nil.
+    #[test]
+    fn allow_list_unset_ranks_every_candidate() {
+        let r = latencies(&[(1, 10), (2, 20)]);
+        let cands = [candidate(1, Some(1)), candidate(2, Some(2))];
+        let select_node = pick_node(vec!["stable1"], None, "stable1");
+        let got = suggest_exit_node_allowed(
+            Some(1),
+            &r,
+            &cands,
+            None,
+            &unused_region(),
+            &select_node,
+            None,
+        )
+        .expect("ok")
+        .expect("some");
+        assert_eq!(got.id, StableNodeId("stable1".into()));
+    }
+
+    /// Policy set to an empty list: Go's `fillAllowedSuggestions` (`local.go:9286-9299`) turns
+    /// `[]` into an empty non-nil set, which permits no node, so there is no suggestion (Go test
+    /// `no-allowed-suggestions`). An empty set is not the same as an unset policy.
+    #[test]
+    fn allow_list_empty_permits_nothing() {
+        // Even a sole eligible peer must pass the policy before the single-node shortcut.
+        let r = latencies(&[(1, 10)]);
+        let cands = [candidate(1, Some(1))];
+        let empty = HashSet::new();
+        let got = suggest_exit_node_allowed(
+            Some(1),
+            &r,
+            &cands,
+            None,
+            &unused_region(),
+            &unused_node(),
+            Some(&empty),
+        );
+        assert_eq!(got, Ok(None));
+        // The empty result clears the sticky id, as Go assigns `lastSuggestedExitNode = ""`.
+        assert_eq!(
+            next_sticky(Some(StableNodeId("stable1".into())), &got),
+            None
+        );
+    }
+
+    /// The policy filters *before* ranking (Go `local.go:9353-9359`): when the best node is not
+    /// permitted, the best permitted runner-up wins instead of the suggestion being dropped. Go
+    /// tests `only-worst-derp` and `only-derp-suggestions`.
+    #[test]
+    fn allow_list_runner_up_wins_when_best_is_not_permitted() {
+        let r = latencies(&[(1, 10), (2, 20), (3, 30)]);
+        let cands = [
+            candidate(1, Some(1)),
+            candidate(2, Some(2)),
+            candidate(3, Some(3)),
+        ];
+
+        // Only the runner-up: the single permitted candidate is returned directly.
+        let got = suggest_exit_node_allowed(
+            Some(1),
+            &r,
+            &cands,
+            None,
+            &unused_region(),
+            &unused_node(),
+            Some(&allow(&[2])),
+        )
+        .expect("ok")
+        .expect("some");
+        assert_eq!(got.id, StableNodeId("stable2".into()));
+        assert_eq!(got.name, "peer2");
+
+        // Runner-up and third: ranking runs over the permitted pair, so region 2 wins and region 1
+        // is never offered to the node selector.
+        let select_node = pick_node(vec!["stable2"], None, "stable2");
+        let got = suggest_exit_node_allowed(
+            Some(1),
+            &r,
+            &cands,
+            None,
+            &unused_region(),
+            &select_node,
+            Some(&allow(&[2, 3])),
+        )
+        .expect("ok")
+        .expect("some");
+        assert_eq!(got.id, StableNodeId("stable2".into()));
+
+        // With no measurements the fallback must see only permitted regions (Go local.go:9416-9425).
+        let got = suggest_exit_node_allowed(
+            Some(1),
+            &latencies(&[]),
+            &cands,
+            None,
+            &pick_region(vec![region(2), region(3)], region(2)),
+            &select_node,
+            Some(&allow(&[2, 3])),
+        )
+        .expect("ok")
+        .expect("some");
+        assert_eq!(got.id, StableNodeId("stable2".into()));
+
+        // A permitted ID does not bypass the other eligibility checks: an offline permitted peer
+        // is still excluded, leaving no suggestion.
+        let mut offline = candidate(2, Some(2));
+        offline.online = Some(false);
+        let got = suggest_exit_node_allowed(
+            Some(1),
+            &r,
+            &[candidate(1, Some(1)), offline],
+            None,
+            &unused_region(),
+            &unused_node(),
+            Some(&allow(&[2])),
+        );
+        assert_eq!(got, Ok(None));
+    }
+
+    /// A policy change that disallows the sticky winner: the previous suggestion is no longer a
+    /// candidate, so stickiness cannot keep it and the next permitted node wins and becomes the new
+    /// sticky id. Go keeps `lastSuggestedExitNode` only through `randomNode` over the filtered
+    /// candidates (`local.go:9353-9359,9589-9596`).
+    #[test]
+    fn allow_list_change_drops_disallowed_sticky_winner() {
+        let r = latencies(&[(1, 10), (2, 20)]);
+        let cands = [
+            candidate(1, Some(1)),
+            candidate(2, Some(1)),
+            candidate(3, Some(2)),
+        ];
+
+        // No policy: stable1 is picked and remembered.
+        let first_pick = pick_node(vec!["stable1", "stable2"], None, "stable1");
+        let first = suggest_exit_node_allowed(
+            Some(1),
+            &r,
+            &cands,
+            None,
+            &unused_region(),
+            &first_pick,
+            None,
+        );
+        let sticky = next_sticky(None, &first);
+        assert_eq!(sticky, Some(StableNodeId("stable1".into())));
+
+        // Keep two permitted peers so the single-node shortcut cannot bypass random_node.
+        // Only stable2 remains in the winning region, making the fallback deterministic.
+        let second = suggest_exit_node_allowed(
+            Some(1),
+            &r,
+            &cands,
+            sticky.as_ref(),
+            &unused_region(),
+            &random_node,
+            Some(&allow(&[2, 3])),
+        );
+        let sticky = next_sticky(sticky, &second);
+        assert_eq!(sticky, Some(StableNodeId("stable2".into())));
+
+        // The sticky node stays while it is still permitted.
+        let third = suggest_exit_node_allowed(
+            Some(1),
+            &r,
+            &cands,
+            sticky.as_ref(),
+            &unused_region(),
+            &random_node,
+            Some(&allow(&[1, 2])),
+        );
+        assert_eq!(
+            third.expect("ok").expect("some").id,
+            StableNodeId("stable2".into())
+        );
     }
 }
