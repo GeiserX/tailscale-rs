@@ -8,8 +8,10 @@ use crate::{RawSocket, TcpListener, TcpStream, UdpSocket};
 /// API for creating sockets over a [`HasChannel`].
 pub trait CreateSocket {
     /// Create and bind a new [`UdpSocket`] to the given local endpoint.
+    /// Port zero selects an available port. [`UdpSocket::local_addr`] reports the result.
     fn udp_bind_blocking(&self, endpoint: SocketAddr) -> Result<UdpSocket, netcore::Error>;
     /// Asynchronously create and bind a new [`UdpSocket`] to the given local endpoint.
+    /// Port zero selects an available port. [`UdpSocket::local_addr`] reports the result.
     fn udp_bind(
         &self,
         endpoint: SocketAddr,

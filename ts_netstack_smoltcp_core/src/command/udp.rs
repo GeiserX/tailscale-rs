@@ -1,9 +1,11 @@
 //! Commands for UDP sockets.
 
+use alloc::sync::Arc;
 use core::{
     fmt::{Debug, Formatter},
     net::{IpAddr, SocketAddr},
     num::NonZeroUsize,
+    sync::atomic::{AtomicU8, Ordering},
 };
 
 use bytes::Bytes;
@@ -17,9 +19,19 @@ pub enum Command {
     Bind {
         /// The endpoint to bind to.
         ///
-        /// The port on this endpoint may not be unspecified.
+        /// Port zero requests an available port, returned in [`Response::Bound`].
         endpoint: SocketAddr,
     },
+
+    /// Internal form of an async bind until the requester takes its reply.
+    #[doc(hidden)]
+    BindPending {
+        endpoint: SocketAddr,
+        state: BindState,
+    },
+    /// Wake the stack after an async bind was cancelled.
+    #[doc(hidden)]
+    ReapCancelled,
 
     /// Send a message to the given endpoint.
     Send {
@@ -56,7 +68,10 @@ pub enum Command {
 impl Debug for Command {
     fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::Bind { endpoint } => f.debug_struct("Bind").field("endpoint", endpoint).finish(),
+            Self::ReapCancelled => f.write_str("ReapCancelled"),
+            Self::Bind { endpoint } | Self::BindPending { endpoint, .. } => {
+                f.debug_struct("Bind").field("endpoint", endpoint).finish()
+            }
             Self::Send {
                 endpoint,
                 local,
@@ -76,6 +91,60 @@ impl Debug for Command {
 impl From<Command> for command::Command {
     fn from(value: Command) -> Self {
         command::Command::Udp(value)
+    }
+}
+
+// A successful send can leave Bound buffered in the reply channel. Only the
+// requester knows whether that reply was actually taken before cancellation.
+const PENDING: u8 = 0;
+const RECEIVED: u8 = 1;
+const CANCELLED: u8 = 2;
+
+#[doc(hidden)]
+pub struct BindState(Arc<AtomicU8>);
+
+impl BindState {
+    /// None while pending, otherwise whether the requester took the reply.
+    pub(crate) fn received(&self) -> Option<bool> {
+        match self.0.load(Ordering::Acquire) {
+            PENDING => None,
+            RECEIVED => Some(true),
+            _ => Some(false),
+        }
+    }
+}
+
+pub(crate) struct PendingBind<'a> {
+    sender: &'a flume::Sender<command::Request>,
+    state: Arc<AtomicU8>,
+}
+
+impl<'a> PendingBind<'a> {
+    pub(crate) fn new(
+        sender: &'a flume::Sender<command::Request>,
+        endpoint: SocketAddr,
+    ) -> (Command, Self) {
+        let state = Arc::new(AtomicU8::new(PENDING));
+        (
+            Command::BindPending {
+                endpoint,
+                state: BindState(state.clone()),
+            },
+            Self { sender, state },
+        )
+    }
+
+    pub(crate) fn received(self) {
+        self.state.store(RECEIVED, Ordering::Release);
+    }
+}
+
+impl Drop for PendingBind<'_> {
+    fn drop(&mut self) {
+        if self.state.load(Ordering::Relaxed) == PENDING {
+            self.state.store(CANCELLED, Ordering::Release);
+            let _ = command::request_nonblocking(self.sender, None, Command::ReapCancelled);
+        }
     }
 }
 
