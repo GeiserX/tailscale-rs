@@ -12,6 +12,29 @@ START = "<!-- changelog.d -->"
 END = "<!-- /changelog.d -->"
 
 
+def validate_entry(path, entry):
+    if not re.match(r"^[-*] \S", entry):
+        raise ValueError(f"{path}: start with a Markdown bullet")
+    # Section extraction scans the raw changelog, including any code samples.
+    if START in entry or END in entry or VERSION.search(entry):
+        raise ValueError(f"{path}: reserved changelog marker or version heading")
+
+    fence = None
+    for line in entry[2:].splitlines():  # Skip the first bullet marker.
+        text = line.strip()
+        if fence:
+            if text.startswith(fence) and not text.strip(fence[0]):
+                fence = None
+            continue
+        opening = re.match(r"`{3,}|~{3,}", text)
+        if opening and (text[0] == "~" or "`" not in text[opening.end():]):
+            fence = opening.group()
+        elif re.match(r"#+(?:\s|$)", text):
+            raise ValueError(f"{path}: omit headings outside code blocks")
+    if fence:
+        raise ValueError(f"{path}: unclosed code fence")
+
+
 def fragments(directory):
     if directory.is_symlink():
         raise ValueError("expected a changelog.d directory")
@@ -22,10 +45,7 @@ def fragments(directory):
         if path.is_symlink() or not path.is_file() or path.suffix != ".md":
             raise ValueError(f"{path}: expected a Markdown file")
         entry = path.read_text(encoding="utf-8").strip()
-        if not re.match(r"^[-*] \S", entry) or re.search(r"^\s*#+\s", entry, re.M):
-            raise ValueError(f"{path}: start with a Markdown bullet and omit headings")
-        if START in entry or END in entry:
-            raise ValueError(f"{path}: reserved changelog marker")
+        validate_entry(path, entry)
         entries.append(entry)
     return "\n".join(entries)
 
