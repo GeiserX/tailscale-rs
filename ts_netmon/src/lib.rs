@@ -10,10 +10,8 @@ use tokio::task::JoinHandle;
 /// coalesced [`LinkChangeEvent`]. A single user-visible link change (a Wi-Fi switch, a sleep/wake)
 /// emits a *burst* of OS notifications — link-down, addr-del, route-del, link-up, addr-add,
 /// route-add — over a few tens of milliseconds. Collapsing them with a trailing settle window
-/// turns that burst into exactly one reaction, mirroring Go `net/netmon`, which likewise coalesces
-/// a `ChangeDelta` flurry over a settle window before declaring one "major change". 250 ms is long
-/// enough to swallow a normal interface-reconfiguration burst yet short enough that recovery feels
-/// immediate.
+/// turns that burst into one reaction. Go v1.106.0 (`net/netmon/netmon.go:613-637`) instead
+/// checks state on the first event and waits one second before checking again.
 pub const DEBOUNCE_SETTLE: Duration = Duration::from_millis(250);
 
 /// Maximum wall-clock time a *single* pending burst may keep deferring its emission. The trailing
@@ -21,8 +19,7 @@ pub const DEBOUNCE_SETTLE: Duration = Duration::from_millis(250);
 /// full `DEBOUNCE_SETTLE` would otherwise push the emit out forever and starve the consumer — zero
 /// reactions for the whole storm. This cap bounds that: once a burst has been pending for
 /// `DEBOUNCE_MAX_WAIT`, one [`LinkChangeEvent`] is emitted even though the flurry has not fully
-/// quieted, then a fresh burst begins. Mirrors Go `net/netmon`, which likewise declares a major
-/// change when a flurry runs long rather than waiting for perfect quiet. 1 s matches the
+/// quieted, then a fresh burst begins. 1 s matches the
 /// supervisor's 1 s min-rebind backstop, so the cap never out-runs the reaction it feeds; it only
 /// kicks in for a pathological never-quiet stream — a normal quiet-terminated burst still emits on
 /// the trailing settle.
@@ -33,8 +30,8 @@ pub const DEBOUNCE_MAX_WAIT: Duration = Duration::from_secs(1);
 /// Deliberately **detail-free**: the runtime's reaction (re-bind the underlay socket, re-ping
 /// peers, re-STUN, re-netcheck) is identical regardless of *what* changed, so carrying a cause
 /// would be dead weight that every backend would have to synthesize and every consumer would have
-/// to ignore. Go `net/netmon` collapses the same way — it reacts to "a major change happened", not
-/// to the specific delta. `#[non_exhaustive]` so a future slice can add a cause field (should one
+/// to ignore. Go v1.106.0 publishes a full `ChangeDelta` (`net/netmon/netmon.go:685-688`).
+/// `#[non_exhaustive]` so a future slice can add a cause field (should one
 /// ever earn its keep) without breaking downstream `LinkChangeEvent { .. }` / construction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -105,18 +102,32 @@ impl Drop for LinkMonitorHandle {
 /// then a fresh burst begins. The common quiet-terminated burst is unaffected — it still emits on
 /// the trailing settle, well before the cap.
 ///
-/// The task ends when the raw-event sender is dropped (the backend stopped) or `shutdown` flips to
-/// `true`; if a settle is pending when the raw stream closes, the final coalesced event is still
-/// flushed so a change that arrived just before shutdown is not silently dropped. Output is best
-/// effort: if the consumer's receiver is gone the loop exits.
+/// Closing the raw stream flushes any pending change. Shutdown takes priority over delivery,
+/// including that final flush. A true shutdown value or a closed shutdown channel ends the task
+/// even if the consumer's queue is full.
 ///
 /// Pure `tokio::time` — no OS dependency — so it is unit-testable on a paused virtual clock.
 pub async fn debounce(
-    mut raw: mpsc::Receiver<()>,
+    raw: mpsc::Receiver<()>,
     out: mpsc::Sender<LinkChangeEvent>,
     settle: Duration,
     max_wait: Duration,
     mut shutdown: watch::Receiver<bool>,
+) {
+    // Go v1.106.0 net/netmon/netmon.go:518-544,613-637,685-688 stops the monitor
+    // independently of callback completion. Cover both output sends as well as idle waits.
+    tokio::select! {
+        biased;
+        _ = shutdown.wait_for(|stopping| *stopping) => {}
+        () = debounce_events(raw, out, settle, max_wait) => {}
+    }
+}
+
+async fn debounce_events(
+    mut raw: mpsc::Receiver<()>,
+    out: mpsc::Sender<LinkChangeEvent>,
+    settle: Duration,
+    max_wait: Duration,
 ) {
     // `false` = idle (no change pending); `true` = a change is pending and will be emitted when the
     // armed `timer` fires unless another raw event re-arms it first.
@@ -134,14 +145,7 @@ pub async fn debounce(
 
     loop {
         tokio::select! {
-            // Bias toward shutdown so a flip during a pending settle stops promptly.
             biased;
-
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
-                    break;
-                }
-            }
 
             raw_event = raw.recv() => {
                 match raw_event {
@@ -542,6 +546,67 @@ mod tests {
             None,
             "the noop monitor's channel is closed and never yields an event"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_cancels_blocked_delivery() {
+        for flush_on_close in [false, true] {
+            let (raw_tx, raw_rx) = mpsc::channel(1);
+            let (out_tx, mut out_rx) = mpsc::channel(1);
+            let (sd_tx, sd_rx) = watch::channel(false);
+            // Leave the consumer alive but unable to accept another notification.
+            out_tx.try_send(LinkChangeEvent).unwrap();
+            raw_tx.try_send(()).unwrap();
+            if flush_on_close {
+                drop(raw_tx);
+            }
+            let task = tokio::spawn(debounce(
+                raw_rx,
+                out_tx,
+                DEBOUNCE_SETTLE,
+                DEBOUNCE_MAX_WAIT,
+                sd_rx,
+            ));
+
+            // Let the debouncer reach the blocked send, via expiry or raw-stream close.
+            tokio::time::sleep(DEBOUNCE_SETTLE * 2).await;
+            assert!(!task.is_finished());
+            sd_tx.send(true).unwrap();
+            tokio::time::timeout(Duration::from_secs(1), task)
+                .await
+                .expect("shutdown must not wait for output capacity")
+                .unwrap();
+            assert_eq!(out_rx.recv().await, Some(LinkChangeEvent));
+            assert_eq!(out_rx.recv().await, None);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn already_stopped_monitor_discards_queued_change() {
+        let (raw_tx, raw_rx) = mpsc::channel(1);
+        let (out_tx, mut out_rx) = mpsc::channel(1);
+        let (_sd_tx, sd_rx) = watch::channel(true);
+        raw_tx.try_send(()).unwrap();
+        drop(raw_tx);
+
+        debounce(raw_rx, out_tx, DEBOUNCE_SETTLE, DEBOUNCE_MAX_WAIT, sd_rx).await;
+        assert_eq!(out_rx.recv().await, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_shutdown_sender_stops_idle_debouncer() {
+        let (_raw_tx, raw_rx) = mpsc::channel(1);
+        let (out_tx, mut out_rx) = mpsc::channel(1);
+        let (sd_tx, sd_rx) = watch::channel(false);
+        drop(sd_tx);
+
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            debounce(raw_rx, out_tx, DEBOUNCE_SETTLE, DEBOUNCE_MAX_WAIT, sd_rx),
+        )
+        .await
+        .expect("a closed shutdown channel must stop the watcher");
+        assert_eq!(out_rx.recv().await, None);
     }
 
     /// A `shutdown` flip ends the debouncer task even with no raw activity.
