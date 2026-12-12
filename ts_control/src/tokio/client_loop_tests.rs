@@ -2140,6 +2140,57 @@ async fn only_a_map_404_reports_node_removal_and_the_next_poll_can_recover() {
     }
 }
 
+/// A removed node must see a fresh self node before returning to Running. A generic
+/// failure can still resume the previous session and accept a delta without a self node.
+#[tokio::test(start_paused = true)]
+async fn only_removal_discards_the_pre_error_map_session() {
+    for status in [404, 500] {
+        let mut client = start(move |attempt| match attempt {
+            0 => FakeControl {
+                stream_prefix: frames(&[SELF_AND_PEER]),
+                stream_ends_after: Some(Duration::from_secs(1)),
+                ..Default::default()
+            },
+            1 => FakeControl::rejecting_map_requests(status),
+            2 => FakeControl {
+                stream_prefix: frames(&[
+                    r#"{"MapSessionHandle":"sess-1","Seq":2,"PeersRemoved":[2]}"#,
+                ]),
+                ..FakeControl::with_keep_alives()
+            },
+            _ => FakeControl {
+                stream_prefix: frames(&[r#"{"Node":{"ID":1,"StableID":"self-1"}}"#]),
+                ..FakeControl::with_keep_alives()
+            },
+        });
+        let streaming = |json: &serde_json::Value| json["Stream"] == true;
+        client.next_request("/machine/map", streaming).await;
+        let (initial, _) = client.next_frame().await;
+        let (resume, _) = client.next_request("/machine/map", streaming).await;
+        assert_eq!(resume["MapSessionHandle"], "sess-1");
+        let (next, _) = client.next_request("/machine/map", streaming).await;
+        if status == 404 {
+            assert!(next["MapSessionHandle"].is_null(), "{next}");
+            assert!(next["MapSessionSeq"].is_null(), "{next}");
+        } else {
+            assert_eq!(next["MapSessionHandle"], "sess-1");
+            assert_eq!(next["MapSessionSeq"], 1);
+        }
+        let (map, folded) = client.next_frame().await;
+        assert_eq!(folded.self_node.as_ref().unwrap().id, 1);
+        if status == 404 {
+            // The self-less delta was rejected. Only the fourth poll can recover.
+            assert_eq!(client.attempts.load(Ordering::SeqCst), 4);
+            assert_eq!(map.open(), SessionOpen::Fresh);
+            assert_ne!(map.cursor.session, initial.cursor.session);
+        } else {
+            assert_eq!(client.attempts.load(Ordering::SeqCst), 3);
+            assert_eq!(map.open(), SessionOpen::Resumed);
+            assert_eq!(map.cursor.session, initial.cursor.session);
+        }
+    }
+}
+
 /// After a login with a new node key registers, each map status carries a `Persist` whose
 /// private half is the new key (Go `Persist.PrivateNodeKey`), so the runtime can hand it on. Before
 /// the registration the statuses carry the old key.

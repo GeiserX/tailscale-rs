@@ -1595,7 +1595,13 @@ impl ClientLoop {
                         Error::Internal(
                             crate::InternalErrorKind::NodeRemoved,
                             crate::Operation::MapRequest,
-                        ) => StatusError::NodeRemoved,
+                        ) => {
+                            // Go starts a new map session on each poll (direct.go:1236).
+                            // After removal, resuming a delta could reuse the old self node
+                            // and report recovery without control sending a new one.
+                            self.m.map.session = MapSession::default();
+                            StatusError::NodeRemoved
+                        }
                         _ => StatusError::Poll(Arc::new(e.clone())),
                     }),
                     ..self.status()
