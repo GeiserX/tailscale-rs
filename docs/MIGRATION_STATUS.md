@@ -12,8 +12,8 @@ the beads (`bd list --status open`, prefix `tsr-`) — every open bead is cross-
 > changes on its own: the link monitor is off by default (`src/config.rs:719`) and, when on, runs a
 > backend that never emits an event (`ts_runtime/src/lib.rs:426-433`), so a network change needs a
 > manual `Device::rebind`. What remains is
-> **edge-clustered**: two genuinely-absent subsystems (NAT port-mapping, app-connector data path), a
-> set of partial subsystems with named hardening/parity gaps, and a tail of small surface polish. None
+> **edge-clustered**: the app-connector data path is genuinely absent, UPnP-IGD port mapping is missing,
+> and the rest is a set of partial subsystems with named hardening/parity gaps plus a tail of small surface polish. None
 > of it blocks the engine's mission (embed a Tailscale node + the residential-proxy exit path).
 
 *Last updated: 2026-06-16. Engine at v0.41.0 (crates.io). Beads: 35 open + 2 in-progress under the P0
@@ -38,7 +38,7 @@ Verdict legend: **PRESENT** = works, no material gap · **PARTIAL** = works with
 | Tailnet Lock (TKA) | **PARTIAL** | **actively enforcing, fail-closed**; init/sign/disable/status + `tka_log` shipped; add/remove/local-disable designed-not-built | add/remove/log/local-disable = ENGINE_ASKS #25/#27 (see §4); hardening (disablement-secret verify) tracked under `tsr-am9`; rotation-obsolete dropping shipped (`ts_runtime/src/peer_tracker/mod.rs:421-453`, commit `c145ddf`) |
 | Taildrop / PeerAPI | **PARTIAL** | full send/receive data path works | `tsr-dlzn` (cap enforcement membership-only), `tsr-cvh` (resume hash-exchange + header gaps) |
 | Serve / Funnel | **PARTIAL** | all handlers (Path/Redirect/Proxy/Text/TcpForward) + funnel client leg ship | `tsr-0xn` closed by `50611ab` (ServeConfig stored in Go's `ipn.ServeConfig` shape; deliberate refusals listed at `ts_control/src/serve/ipn.rs:386-394`), `tsr-am9.11` (Funnel public relay leg — externally blocked) |
-| SSH server | **PARTIAL** | login-shell PTY works | `tsr-v5gw` (no exec/SFTP/port-forward; userLogin principals), `tsr-0h2` (check-mode HoldAndDelegate) |
+| SSH server | **PARTIAL** | login-shell PTY and policy-driven session recording work | `tsr-v5gw` (no exec/SFTP/port-forward; userLogin principals), `tsr-0h2` (check-mode HoldAndDelegate) |
 | Exit nodes / subnet routes (using and being) | **PARTIAL** | accept-routes + exit-node + `suggest_exit_node` shipped. Being one ships too: `advertise_routes`, `advertise_exit_node`, `forward_exit_egress`, `exit_proxy` (`src/config.rs:109`, `:118`, `:155`, `:174`) and runtime setters (`src/lib.rs:1574`, `:1592`), served by `ts_forwarder`. The forwarder answers a dead backend with FIN instead of RST and relays no ICMP echo (2026-10-14 rows N1, N4) | rows N1 and N4 have no bead |
 | netmon / link-change | **PARTIAL** | supervisor + debouncer + rebind/re-probe (slice a) shipped; OS event sources pending | `tsr-7wrn` (Linux netlink), `tsr-cnlh` (macOS PF_ROUTE) |
 | App-connector / 4via6 | **ABSENT** | advertise-bool only (`HostInfo.AppConnector`); no domain-routing data path | `tsr-o7m8` |
@@ -121,8 +121,8 @@ after this cycle:
 - **#25** `Device::tka_add`/`tka_remove`/`tka_log` — `tka_log` shipped (this cycle); add/remove
   designed (`docs/research/loop-asks25-27-tka-verbs.md`), consensus-critical, not yet built.
 - **#27** `Device::tka_local_disable` — designed, not yet built.
-- **#7 / #18 / #28** SSH session-recording transport (CastV2) + check-mode, Windows host-net router,
-  SSH recorder — deferred/lower-priority.
+- **#7 / #18 / #28** SSH check mode, Windows host-net router and the SSH recorder remain
+  deferred/lower-priority. The CastV2 session-recording transport now ships (`src/ssh/recording.rs`).
 - **auto-update / webclient behavioral subsystems** — per direction, these are to mirror Go's
   *behavior* (a real updater + web client), not just carry the pref → genuinely large separate efforts.
 
