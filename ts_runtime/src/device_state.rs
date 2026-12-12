@@ -106,9 +106,8 @@ pub enum RegistrationError {
 impl RegistrationError {
     /// Whether this outcome is **permanent** — re-pairing / new credentials are required and
     /// retrying as-is will not succeed (`AuthRejected`, `KeyExpired`). Everything else is not
-    /// permanent: `NetworkUnreachable`/`Timeout` are transient (retry may succeed), and `NeedsLogin`
-    /// is actionable-but-recoverable (the runtime keeps retrying and reaches `Running` once the user
-    /// authorizes the offered URL — so it is *not* permanent).
+    /// permanent. A retry may succeed after `NetworkUnreachable` or `Timeout`. A new map can
+    /// clear `NodeRemoved`, and authorizing the offered URL can resolve `NeedsLogin`.
     pub fn is_permanent(&self) -> bool {
         matches!(
             self,
@@ -127,6 +126,11 @@ impl From<&ts_control::Error> for RegistrationError {
                 RegistrationError::AuthRejected(reason.clone())
             }
             ts_control::Error::NetworkError(_) => RegistrationError::NetworkUnreachable,
+            // Keep the public conversion consistent with the map poll and the waiter.
+            ts_control::Error::Internal(
+                ts_control::InternalErrorKind::NodeRemoved,
+                ts_control::Operation::MapRequest,
+            ) => RegistrationError::NodeRemoved,
             // A 429 rate-limit is **transient** — control is asking us to wait, not rejecting us —
             // so it must NOT become a permanent `AuthRejected`. The control runner's `check_auth`
             // loop already intercepts `RateLimited` and sleeps the server delay before this mapping
@@ -235,6 +239,13 @@ mod tests {
                 ts_control::Operation::Registration
             )),
             RegistrationError::NetworkUnreachable
+        );
+        assert_eq!(
+            RegistrationError::from(&ts_control::Error::Internal(
+                ts_control::InternalErrorKind::NodeRemoved,
+                ts_control::Operation::MapRequest,
+            )),
+            RegistrationError::NodeRemoved
         );
         // A 429 rate-limit is TRANSIENT and must map to a non-permanent state, never the
         // `AuthRejected` catch-all (which would wrongly stop the runtime). This pins the explicit
