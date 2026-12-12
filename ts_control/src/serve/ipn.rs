@@ -389,8 +389,8 @@ impl ServeState {
     /// `Text` handler (Go frames it as an HTTP response, the runtime writes bare bytes); a
     /// `Redirect` using `${HOST}` or `${REQUEST_URI}`; a `Path` (file-serving) handler; a `Proxy`
     /// at any mount but `/` (Go strips the mount prefix), with `AcceptAppCaps`, or to an
-    /// `https://`, `https+insecure://` or `unix:` backend or one with a path; an empty handler;
-    /// `Services`; `Foreground`; and an `AllowFunnel` entry that is on (Funnel is served by
+    /// `https://`, `https+insecure://` or `unix:` backend or one with a path; an empty mount or
+    /// handler; `Services`; `Foreground`; and an `AllowFunnel` entry that is on (Funnel is served by
     /// `listen_funnel`).
     ///
     /// Refused as [`ServeConfigError::Invalid`]: port 0, and a lowered target that fails this
@@ -492,6 +492,12 @@ fn plan_tcp_forward(handler: &TcpPortHandler) -> Result<PlannedPort, ServeConfig
 /// Lower one web handler mounted at `mount`, in Go `serveWebHandler`'s order.
 fn plan_http_handler(mount: &str, h: &HttpHandler) -> Result<ServeTarget, ServeConfigError> {
     let unsupported = |what: &str| Err(ServeConfigError::Unsupported(what.to_string()));
+    // Go stores the mount verbatim (ipn/serve.go:453). Only an exact empty path can match
+    // "" because the parent walk stops at "/" (ipn/ipnlocal/serve.go:860-883). The runtime
+    // treats "" as a root mount, which would send unrelated requests to this handler.
+    if mount.is_empty() {
+        return unsupported("empty mount point");
+    }
     if !h.text.is_empty() {
         return unsupported("Text handlers");
     }
@@ -509,9 +515,8 @@ fn plan_http_handler(mount: &str, h: &HttpHandler) -> Result<ServeTarget, ServeC
         return unsupported("Path (file-serving) handlers");
     }
     if !h.proxy.is_empty() {
-        // Go strips the mount from the request path before proxying, except for a mount that is
-        // `/` (or empty) once its one trailing slash is trimmed.
-        if !mount.strip_suffix('/').unwrap_or(mount).is_empty() {
+        // Only "/" needs no prefix stripping (ipn/ipnlocal/serve.go:1306-1309).
+        if mount != "/" {
             return unsupported("Proxy at a mount other than /");
         }
         if !h.accept_app_caps.is_empty() {
@@ -1560,6 +1565,22 @@ mod tests {
         let mut st = https_on(443, handlers(&[("/", proxy("3000"))]));
         st.allow_funnel.insert(hp(443), false);
         assert!(st.serve_plan().is_ok());
+    }
+
+    #[test]
+    fn empty_mount_round_trips_but_cannot_be_planned_as_root() {
+        let json = concat!(
+            r#"{"TCP":{"443":{"HTTPS":true}},"#,
+            r#""Web":{"host.tail1.ts.net:443":{"Handlers":{"":{"Proxy":"3000"}}}}}"#,
+        );
+        let st: ServeState = serde_json::from_str(json).unwrap();
+        assert_eq!(serde_json::to_string(&st).unwrap(), json);
+        assert!(unsupported(&st));
+
+        let mixed = handlers(&[("", redirect("/new")), ("/api", redirect("/v2"))]);
+        assert!(unsupported(&https_on(443, mixed)));
+        let root = https_on(443, handlers(&[("/", redirect("/new"))]));
+        assert!(root.serve_plan().is_ok());
     }
 
     #[test]
