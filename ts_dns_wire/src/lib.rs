@@ -81,10 +81,11 @@ pub struct Question {
     pub qclass: u16,
 }
 
-/// A DNS name as a sequence of lowercased labels with no trailing dot.
+/// A DNS name preserving the original label case for wire encoding.
+/// Use [`Name::to_canon`] for case-insensitive lookups.
 #[derive(Clone)]
 pub struct Name(
-    /// The labels, each lowercased ASCII, in order, with no trailing root label.
+    /// The ASCII labels in order, with no trailing root label.
     pub Vec<String>,
 );
 
@@ -95,7 +96,10 @@ impl Name {
     /// This matches the `peer_db` canonicalization (lowercase, no trailing
     /// dot).
     pub fn to_canon(&self) -> String {
-        self.0.join(".")
+        // Go net/dns/resolver/tsdns.go:1502-1503 lowercases a separate lookup key.
+        let mut canon = self.0.join(".");
+        canon.make_ascii_lowercase();
+        canon
     }
 
     /// If this name is an `in-addr.arpa` reverse-lookup name with four
@@ -112,7 +116,9 @@ impl Name {
             return None;
         }
         let n = labels.len();
-        if labels[n - 2] != "in-addr" || labels[n - 1] != "arpa" {
+        if !labels[n - 2].eq_ignore_ascii_case("in-addr")
+            || !labels[n - 1].eq_ignore_ascii_case("arpa")
+        {
             return None;
         }
         let mut octets = [0u8; 4];
@@ -343,7 +349,9 @@ fn decode_name(buf: &[u8], off: &mut usize) -> Result<Vec<String>, DecodeError> 
             if !b.is_ascii() {
                 return Err(DecodeError::BadName);
             }
-            label.push((b as char).to_ascii_lowercase());
+            // Go net/dns/resolver/tsdns.go:1258,1284,1293 echoes the original
+            // question and uses its name as the owner of each answer.
+            label.push(b as char);
         }
         labels.push(label);
         *off = end;
@@ -616,11 +624,33 @@ mod tests {
         assert_eq!(q.question.qclass, 1);
     }
 
+    // See Go net/dns/resolver/tsdns_test.go:981-996,1115 (ipv4UppercaseResponse).
     #[test]
-    fn decode_lowercases_labels() {
-        let buf = build_query(0x1, &["HOST", "User", "TS", "NET"], 1, 1);
+    fn mixed_case_query_preserves_question_and_answer_name() {
+        let buf = build_query(0x1, &["HoST", "User", "TS", "NET"], 1, 1);
         let q = decode_query(&buf).expect("decodes");
         assert_eq!(q.question.name.to_canon(), "host.user.ts.net");
+
+        let out = encode_response(
+            q.id,
+            &q.question,
+            q.recursion_desired,
+            Rcode::NoError,
+            &[RData::A([100, 64, 0, 1])],
+            None,
+        );
+        assert_eq!(&out[HEADER_LEN..buf.len()], &buf[HEADER_LEN..]);
+        // The single answer repeats QNAME without the question's QTYPE and QCLASS.
+        let qname = &buf[HEADER_LEN..buf.len() - 4];
+        assert_eq!(&out[buf.len()..buf.len() + qname.len()], qname);
+    }
+
+    #[test]
+    fn mixed_case_reverse_query_still_resolves_ipv4() {
+        let buf = build_query(0x2, &["1", "0", "64", "100", "In-AdDr", "ARPA"], 12, 1);
+        let q = decode_query(&buf).expect("decodes");
+        assert_eq!(q.question.name.ptr_to_ipv4(), Some([100, 64, 0, 1]));
+        assert_eq!(encode_query(q.id, &q.question.name, &QType::Ptr, 1), buf);
     }
 
     #[test]
@@ -864,8 +894,7 @@ mod tests {
 
     #[test]
     fn ascii_label_round_trips_byte_for_byte() {
-        // For any all-ASCII (already lowercased) QNAME, encoding the decoded
-        // name reproduces the original wire bytes exactly.
+        // Encoding a decoded ASCII QNAME reproduces the original wire bytes exactly.
         let labels: &[&str] = &["host", "user", "ts", "net"];
         let buf = build_query(0x1234, labels, 1, 1);
         let q = decode_query(&buf).expect("decodes");
