@@ -17,7 +17,7 @@ pub enum Command {
     Bind {
         /// The endpoint to bind to.
         ///
-        /// The port on this endpoint may not be unspecified.
+        /// Port zero requests an available port, returned in [`Response::Bound`].
         endpoint: SocketAddr,
     },
 

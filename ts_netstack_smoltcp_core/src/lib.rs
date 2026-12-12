@@ -108,6 +108,10 @@ pub struct Netstack {
     /// Connects awaiting a result: reset connects retain prompt reclamation without a full sweep.
     connecting_tcp_sockets: BTreeSet<SocketHandle>,
 
+    /// Live UDP endpoints by port. A wildcard (None) covers both address families.
+    udp_bindings: BTreeSet<(u16, Option<IpAddr>)>,
+    next_udp_port: u16,
+
     /// Active TCP listeners.
     ///
     /// These are registered here so that they can be polled to accept incoming connections
@@ -167,6 +171,8 @@ impl Netstack {
             orphan_sweep_armed: false,
             pending_tcp_closes: Default::default(),
             connecting_tcp_sockets: Default::default(),
+            udp_bindings: BTreeSet::new(),
+            next_udp_port: socket_impl::udp::FIRST_EPHEMERAL,
             tcp_listeners: Default::default(),
             next_tcp_listener_id: 0,
         }
@@ -217,7 +223,11 @@ impl Netstack {
         }
         self.pending_tcp_closes.remove(&handle);
         self.connecting_tcp_sockets.remove(&handle);
-        self.socket_set.remove(handle);
+        if let smoltcp::socket::Socket::Udp(sock) = self.socket_set.remove(handle) {
+            let local = sock.endpoint();
+            self.udp_bindings
+                .remove(&(local.port, local.addr.map(Into::into)));
+        }
     }
 
     /// Current generation of `handle`, or `None` if no live socket occupies that slot.
@@ -444,15 +454,17 @@ impl Netstack {
     }
 
     /// The caller went away between the check in [`Netstack::execute_cmd`] and the reply. A
-    /// connection in an undelivered reply has no owner, so it is aborted and reclaimed rather than
-    /// left open until its idle timeout.
+    /// socket in an undelivered reply has no owner. UDP has no idle timeout, so release its
+    /// endpoint immediately. TCP needs to abort the connection first.
     fn reclaim_undelivered(&mut self, resp: &Response) {
-        let handle = match resp {
+        match resp {
+            Response::Udp(udp::Response::Bound { handle, .. }) => self.remove_socket(*handle),
             Response::TcpListen(tcp::listen::Response::Accepted { handle, .. })
-            | Response::TcpStream(tcp::stream::Response::Connected { handle }) => *handle,
-            _ => return,
-        };
-        self.abort_and_reclaim_tcp(handle);
+            | Response::TcpStream(tcp::stream::Response::Connected { handle }) => {
+                self.abort_and_reclaim_tcp(*handle);
+            }
+            _ => {}
+        }
     }
 
     /// Abort a TCP socket, which sends the peer a RST on the next egress, and queue it for

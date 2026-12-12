@@ -1,5 +1,5 @@
 use alloc::vec;
-use core::net::SocketAddr;
+use core::net::{IpAddr, SocketAddr};
 
 use bytes::Bytes;
 use smoltcp::{
@@ -13,7 +13,39 @@ use crate::command::{
     udp::{Command as UdpCommand, Response as UdpResponse},
 };
 
+// Use the same dynamic port range as Device::tcp_connect, with independent UDP ownership.
+pub(crate) const FIRST_EPHEMERAL: u16 = 49152;
+
 impl crate::Netstack {
+    fn udp_port_available(&self, port: u16, addr: Option<IpAddr>) -> bool {
+        // Both wildcard IPs become None in smoltcp. They must exclude every other binding
+        // on this port, while distinct concrete addresses can share a port.
+        match addr {
+            None => self
+                .udp_bindings
+                .range((port, None)..)
+                .next()
+                .is_none_or(|(p, _)| *p != port),
+            Some(_) => {
+                !self.udp_bindings.contains(&(port, None))
+                    && !self.udp_bindings.contains(&(port, addr))
+            }
+        }
+    }
+
+    fn udp_ephemeral_port(&mut self, addr: Option<IpAddr>) -> Option<u16> {
+        // Probe the entire range at most once. Rotate the start so a new socket doesn't
+        // immediately receive late datagrams for the last one to close.
+        for _ in FIRST_EPHEMERAL..=u16::MAX {
+            let port = self.next_udp_port;
+            self.next_udp_port = port.checked_add(1).unwrap_or(FIRST_EPHEMERAL);
+            if self.udp_port_available(port, addr) {
+                return Some(port);
+            }
+        }
+        None
+    }
+
     /// Process a UDP socket command.
     #[tracing::instrument(skip_all, fields(?handle, ?cmd), level = "debug")]
     pub(crate) fn process_udp(
@@ -22,32 +54,30 @@ impl crate::Netstack {
         handle: Option<SocketHandle>,
     ) -> Response {
         match cmd {
-            UdpCommand::Bind { endpoint } => {
-                let mut sock = udp::Socket::new(self.udp_buffer(), self.udp_buffer());
-
+            UdpCommand::Bind { mut endpoint } => {
+                // Go v1.106.0 wgengine/netstack/netstack.go:1046-1065 and tsnet/tsnet.go:1454-1465:
+                // bind an available port and return the actual endpoint. The stack processes one
+                // command at a time, so selection and registration cannot race another bind.
+                let addr = (!endpoint.ip().is_unspecified()).then_some(endpoint.ip());
                 if endpoint.port() == 0 {
-                    tracing::error!(?endpoint, "udp bind: zero port");
-                    return Response::Error(Error::unaddressable());
+                    let Some(port) = self.udp_ephemeral_port(addr) else {
+                        return Error::unaddressable().into();
+                    };
+                    endpoint.set_port(port);
+                } else if !self.udp_port_available(endpoint.port(), addr) {
+                    return Error::unaddressable().into();
                 }
 
-                // A wildcard bind (`0.0.0.0` / `::`) must become `addr: None` so smoltcp's
-                // `accepts()` matches datagrams to *any* destination IP (any-IP forwarding).
-                // The blanket `From<SocketAddr>` would yield `addr: Some(0.0.0.0)`, which only
-                // matches a literal `0.0.0.0` destination and silently drops forwarded flows.
-                let listen = if endpoint.ip().is_unspecified() {
-                    IpListenEndpoint {
-                        addr: None,
-                        port: endpoint.port(),
-                    }
-                } else {
-                    endpoint.into()
+                let mut sock = udp::Socket::new(self.udp_buffer(), self.udp_buffer());
+                let listen = IpListenEndpoint {
+                    addr: addr.map(Into::into),
+                    port: endpoint.port(),
                 };
-
-                // The two possible failure cases for `bind` are that the port is zero or the socket
-                // was already open. Those are handled, so failure is impossible here.
-                sock.bind(listen).unwrap();
-
+                if let Err(e) = sock.bind(listen) {
+                    return Error::from(e).into();
+                }
                 let handle = self.add_socket(sock);
+                self.udp_bindings.insert((endpoint.port(), addr));
 
                 UdpResponse::Bound {
                     local: endpoint,
@@ -185,5 +215,87 @@ impl crate::Netstack {
             vec![udp::PacketMetadata::EMPTY; self.config.udp_message_count],
             vec![0; self.config.udp_buffer_size],
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use smoltcp::time::Instant;
+
+    use super::*;
+    use crate::{Netstack, Request};
+
+    fn bind(
+        stack: &mut Netstack,
+        endpoint: SocketAddr,
+    ) -> Result<(SocketHandle, SocketAddr), Error> {
+        match stack.process_udp(UdpCommand::Bind { endpoint }, None) {
+            Response::Udp(UdpResponse::Bound { handle, local }) => Ok((handle, local)),
+            Response::Error(e) => Err(e),
+            other => panic!("unexpected bind result {other:?}"),
+        }
+    }
+
+    #[test]
+    fn wildcard_and_concrete_collisions_in_both_orders() {
+        let mut stack = Netstack::new(Default::default(), Instant::ZERO);
+        let wildcard = SocketAddr::from(([0; 4], FIRST_EPHEMERAL));
+        let v4 = SocketAddr::from(([192, 0, 2, 1], FIRST_EPHEMERAL));
+        let v6 = SocketAddr::from(([1; 16], FIRST_EPHEMERAL));
+        let (handle, _) = bind(&mut stack, wildcard).unwrap();
+        for addr in [wildcard, v4, v6] {
+            assert_eq!(bind(&mut stack, addr), Err(Error::unaddressable()));
+        }
+        let (_, assigned) = bind(&mut stack, SocketAddr::new(v6.ip(), 0)).unwrap();
+        assert_eq!(assigned.port(), FIRST_EPHEMERAL + 1);
+        stack
+            .process_udp(UdpCommand::Close, Some(handle))
+            .to_ok()
+            .unwrap();
+
+        bind(&mut stack, v4).unwrap();
+        bind(&mut stack, v6).unwrap();
+        assert_eq!(bind(&mut stack, v6), Err(Error::unaddressable()));
+        assert_eq!(bind(&mut stack, wildcard), Err(Error::unaddressable()));
+        stack.next_udp_port = FIRST_EPHEMERAL;
+        let (_, assigned) = bind(&mut stack, "[::]:0".parse().unwrap()).unwrap();
+        assert_eq!(assigned.port(), FIRST_EPHEMERAL + 2);
+        assert!(assigned.is_ipv6() && assigned.ip().is_unspecified());
+    }
+
+    #[test]
+    fn exhaustion_wrap_and_reuse() {
+        let mut stack = Netstack::new(Default::default(), Instant::ZERO);
+        // Fill only the index to exercise the entire range without allocating 16K buffer pairs.
+        stack
+            .udp_bindings
+            .extend((FIRST_EPHEMERAL..u16::MAX).map(|p| (p, None)));
+        let ep = SocketAddr::from(([192, 0, 2, 1], 0));
+        let (handle, assigned) = bind(&mut stack, ep).unwrap();
+        assert_eq!(assigned.port(), u16::MAX);
+        assert_eq!(bind(&mut stack, ep), Err(Error::unaddressable()));
+        assert_eq!(stack.socket_registry.len(), 1);
+        stack
+            .process_udp(UdpCommand::Close, Some(handle))
+            .to_ok()
+            .unwrap();
+        assert_eq!(bind(&mut stack, ep).unwrap().1, assigned);
+    }
+
+    #[test]
+    fn abandoned_bind_releases_socket_and_port() {
+        let mut stack = Netstack::new(Default::default(), Instant::ZERO);
+        let (resp, rx) = flume::bounded(1);
+        drop(rx);
+        stack.process_one_cmd(Request {
+            handle: None,
+            command: UdpCommand::Bind {
+                endpoint: SocketAddr::from(([192, 0, 2, 1], 0)),
+            }
+            .into(),
+            resp,
+        });
+        assert!(stack.socket_registry.is_empty());
+        assert!(stack.udp_bindings.is_empty());
     }
 }
