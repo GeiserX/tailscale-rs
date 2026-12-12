@@ -793,7 +793,7 @@ impl Server {
     /// escape hatch to fork capabilities that have no Go `tsnet` field. Ignored if the server has
     /// already started.
     ///
-    /// If the hook replaces the machine, network-lock or node key, the server runs with
+    /// If the hook replaces the machine, network-lock, node or ACME account key, the server runs with
     /// that identity but leaves subsequent rotations out of the original store or file.
     /// Use [`Device::watch_key_state`] to persist a substituted identity explicitly.
     pub fn configure<F>(&mut self, f: F) -> &mut Self
@@ -889,8 +889,13 @@ impl Server {
         // node whose tailnet never asks for caching nothing at all — no file is ever created.
         // Its own subdirectory, not `dir` itself, so discarding the cache can never touch the
         // identity keys sharing that root.
+        // Reuse the absolute root reserved before boot I/O, even across a chdir.
+        // An explicit store leaves the cache rooted independently at Server::dir.
         if let Some(dir) = &self.dir {
-            config.netmap_cache_dir = Some(dir.join(NETMAP_CACHE_DIR));
+            config.netmap_cache_dir = Some(match &dest {
+                Some(KeyDest::File(path, _)) => path.with_file_name(NETMAP_CACHE_DIR),
+                _ => std::path::absolute(dir.join(NETMAP_CACHE_DIR)).map_err(Error::Store)?,
+            });
         }
 
         if let Some(raw) = &self.control_url {
@@ -900,13 +905,14 @@ impl Server {
             config = config.use_tun(tun.name.clone(), tun.mtu);
         }
         if let Some(hook) = &self.configure {
-            // Write-back belongs to the identity loaded above. Compare public keys
-            // before starting the device, so genuine rotations after startup still persist.
+            // Write-back persists the entire identity, including the ACME account.
+            // Compare before startup so genuine rotations after startup still persist.
             let identity = |keys: &PersistState| {
                 (
                     keys.machine_key.public_key(),
                     keys.network_lock_key.public_key(),
                     keys.node_key.public_key(),
+                    keys.acme_account_key.clone(),
                 )
             };
             let loaded = dest.as_ref().map(|_| identity(&config.key_state));
@@ -3337,7 +3343,7 @@ mod key_commit_tests {
     #[tokio::test]
     async fn only_a_hook_that_keeps_the_loaded_keys_preserves_write_back() {
         let store = Arc::new(RecordingStore::default());
-        for which in ["machine", "lock", "node", "unrelated"] {
+        for which in ["machine", "lock", "node", "acme", "unrelated"] {
             let mut srv = server_on(&store);
             srv.configure(move |config| {
                 let other = PersistState::default();
@@ -3345,6 +3351,7 @@ mod key_commit_tests {
                     "machine" => config.key_state.machine_key = other.machine_key,
                     "lock" => config.key_state.network_lock_key = other.network_lock_key,
                     "node" => config.key_state.node_key = other.node_key,
+                    "acme" => config.key_state.acme_account_key = Some(vec![7; 32].into()),
                     _ => config.accept_routes = true,
                 }
             });
@@ -3941,9 +3948,27 @@ mod key_commit_tests {
             let later = dir.join("later");
             std::fs::create_dir_all(&later).unwrap();
             std::env::set_current_dir(dir).unwrap();
+            let root = std::env::current_dir().unwrap();
             let mut srv = Server::new();
+            srv.dir = Some(PathBuf::from("profile"));
+            let dest = srv.key_dest().unwrap();
+            std::env::set_current_dir(&later).unwrap();
+            let (cfg, _) = srv.build_config_at(dest).await.unwrap();
+            assert_eq!(
+                cfg.netmap_cache_dir,
+                Some(root.join("profile").join(NETMAP_CACHE_DIR))
+            );
+            assert!(root.join("profile").join(STATE_FILE).exists());
+            std::env::set_current_dir(&root).unwrap();
+
             srv.store = Some(Arc::new(FileStore::new("state")));
-            let boot = srv.build_config().await.unwrap().key_state;
+            srv.dir = Some(PathBuf::from("separate"));
+            let cfg = srv.build_config().await.unwrap();
+            assert_eq!(
+                cfg.netmap_cache_dir,
+                Some(root.join("separate").join(NETMAP_CACHE_DIR))
+            );
+            let boot = cfg.key_state;
             let (tx, rx) = watch::channel(boot.clone());
             let writer = srv.key_dest().unwrap().unwrap().spawn_writer(rx);
             std::env::set_current_dir(&later).unwrap();

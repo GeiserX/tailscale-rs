@@ -349,6 +349,8 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
                 self.data.owned.orphan(old.rule_id);
                 need_cleanup = true;
             }
+            // A valid response ends backoff even if its grant has already expired.
+            self.data.sched.note_success();
             if lease.expired(now) {
                 // A successful renewal supersedes even a longer previous lease.
                 self.data
@@ -385,7 +387,6 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
                 net_gen: ctx.net_gen,
                 rule_id: ctx.rule_id,
             });
-            self.data.sched.note_success();
             publish = true;
         }
         (publish, need_cleanup)

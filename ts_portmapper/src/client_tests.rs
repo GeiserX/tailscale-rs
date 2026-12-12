@@ -505,6 +505,37 @@ async fn delayed_map_never_advertises_an_expired_grant() {
 }
 
 #[tokio::test]
+async fn expired_success_clears_backoff_and_still_requests_a_retry() {
+    let r = rig_with(Opts {
+        protos: ProtoSet {
+            pmp: true,
+            pcp: false,
+        },
+        ..Opts::default()
+    })
+    .await;
+    r.router.set_result(
+        RequestKind::PmpMap,
+        Some(ResultOverride {
+            code: 3,
+            lifetime: 0,
+        }),
+    );
+    assert!(r.map().await.is_none());
+    assert!(r.client.schedule().backing_off);
+    r.router.set_result(RequestKind::PmpMap, None);
+    r.advance(secs(60));
+    r.router.set_lifetime_override(Some(1));
+    delayed_map(&r, secs(1)).await;
+    r.client.cleanup().await;
+    assert!(!r.client.have_mapping());
+    let schedule = r.client.schedule();
+    assert!(schedule.retry_at.is_some());
+    assert!(!schedule.backing_off);
+    r.shutdown().await;
+}
+
+#[tokio::test]
 async fn delayed_map_expired_renewal_withdraws_previous_lease() {
     let r = rig().await;
     r.map().await.unwrap();
