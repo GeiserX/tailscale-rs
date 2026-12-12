@@ -1,0 +1,1 @@
+* **wire:** Match Go when decoding compressed DNS questions, enforcing the 255-byte name limit, omitting QTYPE 0 questions on errors, sending TSMP rejects and reading partial CallMeMaybe lists and zero-key Pings.

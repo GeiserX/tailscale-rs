@@ -24,8 +24,15 @@ const HEADER_LEN: usize = 12;
 /// Maximum length of a single DNS label (RFC 1035 §2.3.4).
 const MAX_LABEL_LEN: usize = 63;
 
-/// Maximum total length of a DNS name (RFC 1035 §2.3.4).
-const MAX_NAME_LEN: usize = 255;
+/// Longest name text `decode_query` accepts, counted the way Go's `dnsmessage` counts it: the
+/// labels joined with a dot after each one (`"a.b."`). That text is one byte shorter than the wire
+/// form (which adds a length byte per label and the root label), so this is the RFC 1035 §2.3.4
+/// 255-byte wire limit. x/net v0.62.0 `dns/dnsmessage` `nonEncodedNameMax`.
+const MAX_NAME_TEXT_LEN: usize = 254;
+
+/// Most compression pointers one name may follow before decoding gives up (x/net v0.62.0
+/// `dns/dnsmessage` `Name.unpack`, "too many pointers (>10)"), so a pointer loop cannot spin.
+const MAX_NAME_POINTERS: usize = 10;
 
 /// TTL (seconds) applied to every positive answer record we emit.
 ///
@@ -187,8 +194,8 @@ pub enum DecodeError {
     NotQuery,
     /// The message declares no questions (`QDCOUNT == 0`).
     NoQuestion,
-    /// The question name was malformed (compression pointer, oversized
-    /// label, or oversized name).
+    /// The question name was malformed: a reserved label prefix, a non-ASCII octet, a name longer
+    /// than 255 wire bytes, or a compression pointer that is cut off or loops.
     BadName,
 }
 
@@ -234,8 +241,12 @@ fn read_u16(buf: &[u8], off: &mut usize) -> Result<u16, DecodeError> {
 /// Decode the first question of a DNS query message.
 ///
 /// Returns an error (and never panics) for any malformed or non-query input.
-/// Compression pointers in the question name are rejected with
-/// [`DecodeError::BadName`]; queries never need them.
+///
+/// The question name is read the way Go's `dnsmessage` parser reads it (x/net v0.62.0
+/// `dns/dnsmessage/message.go` `Name.unpack`, which Go v1.106.0 `net/dns/resolver/tsdns.go`
+/// `parseQuery` uses): compression pointers are followed, at most ten of them, and the name may be
+/// at most 255 bytes on the wire. QTYPE and QCLASS are read after the name's first pointer, not
+/// after the bytes the pointer led to.
 pub fn decode_query(buf: &[u8]) -> Result<Query, DecodeError> {
     if buf.len() < HEADER_LEN {
         return Err(DecodeError::Truncated);
@@ -301,62 +312,78 @@ pub fn encode_query(id: u16, name: &Name, qtype: &QType, qclass: u16) -> Vec<u8>
     out
 }
 
-/// Decode a length-prefixed QNAME starting at `off`, advancing `off` past the
-/// terminating zero label. Rejects compression pointers and enforces the RFC
-/// 1035 label/name length limits.
+/// Decode a QNAME starting at `off`, advancing `off` past it: past the terminating zero label, or
+/// past the first compression pointer when the name uses one.
+///
+/// A port of x/net v0.62.0 `dns/dnsmessage/message.go` `Name.unpack`: a pointer may point anywhere
+/// in `buf`, at most [`MAX_NAME_POINTERS`] are followed, and the name text (labels plus a dot after
+/// each) may not reach [`MAX_NAME_TEXT_LEN`] + 1 bytes. Two rules differ from Go on purpose. A label
+/// holding a `.` byte is kept, because the MagicDNS responder answers it with its own FORMERR. A
+/// non-ASCII octet is rejected, because [`Name`] stores labels as `String`s.
 fn decode_name(buf: &[u8], off: &mut usize) -> Result<Vec<String>, DecodeError> {
     let mut labels: Vec<String> = Vec::new();
-    // Total wire length consumed by the name, including length bytes and the
-    // terminating zero, capped per RFC 1035.
-    let mut total_len: usize = 0;
+    // Go's `len(name)`: the labels so far, each followed by a dot.
+    let mut text_len: usize = 0;
+    // Where the next field starts once the name is read: set at the first pointer.
+    let mut next: Option<usize> = None;
+    let mut pointers: usize = 0;
+    let mut cur = *off;
 
     loop {
-        let len_byte = *buf.get(*off).ok_or(DecodeError::Truncated)?;
-        // Reject compression pointers (top two bits set): queries never need
-        // them and we do not follow them.
-        if len_byte & 0xC0 == 0xC0 {
-            return Err(DecodeError::BadName);
-        }
-        // Any other use of the high bits is reserved/invalid.
-        if len_byte & 0xC0 != 0 {
-            return Err(DecodeError::BadName);
-        }
-        let len = len_byte as usize;
-        *off += 1;
-        total_len += 1;
-        if len == 0 {
-            // Root label terminates the name.
-            break;
-        }
-        if len > MAX_LABEL_LEN {
-            return Err(DecodeError::BadName);
-        }
-        total_len += len;
-        if total_len > MAX_NAME_LEN {
-            return Err(DecodeError::BadName);
-        }
-        let end = *off + len;
-        let label_bytes = buf.get(*off..end).ok_or(DecodeError::Truncated)?;
-        let mut label = String::with_capacity(len);
-        for &b in label_bytes {
-            // Reject non-ASCII label octets (0x80-0xFF). DNS hostnames, and
-            // IDN punycode (`xn--`), are entirely ASCII, so a non-ASCII byte
-            // is not valid hostname material. Rejecting fail-closed (rather
-            // than lossily transcoding Latin-1 -> multi-byte UTF-8) keeps the
-            // stored label ASCII, which guarantees a byte-for-byte round trip
-            // (`encode_name(decode_name(x)) == x`) and correct name
-            // comparison.
-            if !b.is_ascii() {
-                return Err(DecodeError::BadName);
+        let len_byte = *buf.get(cur).ok_or(DecodeError::Truncated)?;
+        cur += 1;
+        match len_byte & 0xC0 {
+            0x00 => {
+                let len = len_byte as usize;
+                if len == 0 {
+                    // Root label terminates the name.
+                    break;
+                }
+                let end = cur + len;
+                let label_bytes = buf.get(cur..end).ok_or(DecodeError::Truncated)?;
+                // Go: `if len(name)+(endOff-currOff) >= nonEncodedNameMax { errNameTooLong }`.
+                if text_len + len >= MAX_NAME_TEXT_LEN {
+                    return Err(DecodeError::BadName);
+                }
+                let mut label = String::with_capacity(len);
+                for &b in label_bytes {
+                    // Reject non-ASCII label octets (0x80-0xFF). DNS hostnames, and
+                    // IDN punycode (`xn--`), are entirely ASCII, so a non-ASCII byte
+                    // is not valid hostname material. Rejecting fail-closed (rather
+                    // than lossily transcoding Latin-1 -> multi-byte UTF-8) keeps the
+                    // stored label ASCII, which guarantees a byte-for-byte round trip
+                    // (`encode_name(decode_name(x)) == x`) and correct name
+                    // comparison.
+                    if !b.is_ascii() {
+                        return Err(DecodeError::BadName);
+                    }
+                    // Go net/dns/resolver/tsdns.go:1258,1284,1293 echoes the original
+                    // question and uses its name as the owner of each answer.
+                    label.push(b as char);
+                }
+                labels.push(label);
+                text_len += len + 1;
+                cur = end;
             }
-            // Go net/dns/resolver/tsdns.go:1258,1284,1293 echoes the original
-            // question and uses its name as the owner of each answer.
-            label.push(b as char);
+            0xC0 => {
+                // Go: a pointer cut off after its first byte is `errInvalidPtr`.
+                let low = *buf.get(cur).ok_or(DecodeError::BadName)?;
+                cur += 1;
+                if next.is_none() {
+                    next = Some(cur);
+                }
+                pointers += 1;
+                if pointers > MAX_NAME_POINTERS {
+                    return Err(DecodeError::BadName);
+                }
+                cur = usize::from(len_byte & 0x3F) << 8 | usize::from(low);
+            }
+            // Go: "segment prefix is reserved" for 0x40 and 0x80.
+            _ => return Err(DecodeError::BadName),
         }
-        labels.push(label);
-        *off = end;
     }
 
+    *off = next.unwrap_or(cur);
     Ok(labels)
 }
 
@@ -477,16 +504,21 @@ fn encode_soa(out: &mut Vec<u8>, soa: &SoaZone) {
 /// (RA), matching Go `net/dns/resolver` `marshalResponse`, which derives the response header from the
 /// parsed query header (so a reply to a stub resolver, which always sets RD=1, has RD=1+RA=1). It
 /// places `rcode` in the low 4 bits; Z and the opcode stay clear (MagicDNS answers standard opcode-0
-/// queries). `QDCOUNT` is 1, `ANCOUNT` is the number of answers actually included, `NSCOUNT` is 1
+/// queries). `QDCOUNT` is normally 1, `ANCOUNT` counts the answers included, `NSCOUNT` is 1
 /// when an `soa` was given and fitted, and `ARCOUNT` is 0. The question `q` is echoed in the
-/// question section. A single answer's NAME is written uncompressed (full label sequence);
-/// compression pointers (`0xC0 0x0C` back to the question name) are used only when there is more
+/// question section. A single answer and the root name are always written uncompressed.
+/// Compression pointers (`0xC0 0x0C` back to the question name) are used only when there is more
 /// than one answer — matching Go, which calls `EnableCompression` only for `len(IPs) > 1`. Answer
 /// records use class IN and a TTL of `ANSWER_TTL` (5) seconds.
 ///
 /// `soa` attaches the zone's SOA record to the authority section, advertising a `NEGATIVE_TTL`
 /// (10-second) negative-caching bound to downstream resolvers (RFC 2308). Pass it only on an authoritative
 /// negative answer — see [`SoaZone`].
+///
+/// Only NOERROR responses include answers. On error, the encoder ignores `answers`.
+/// A question whose QTYPE is 0 is left out of an error response, and
+/// `QDCOUNT` is then 0: Go `marshalResponse` writes the question section only
+/// `if resp.Question.Type != 0 || isSuccess`.
 ///
 /// The encoded datagram is capped at the classic 512-byte UDP limit
 /// (`MAX_UDP_MSG_LEN`); this fork does not implement EDNS(0). If the full
@@ -512,41 +544,140 @@ pub fn encode_response(
     answers: &[RData],
     soa: Option<&SoaZone>,
 ) -> Vec<u8> {
+    let query_flags = if recursion_desired { FLAG_RD } else { 0 };
+    encode(
+        id,
+        response_flags(query_flags, &rcode),
+        q,
+        &rcode,
+        answers,
+        soa,
+        Some(MAX_UDP_MSG_LEN),
+    )
+}
+
+/// Encode a DNS response using the query flags and size rules of Go v1.106.0
+/// `net/dns/resolver/tsdns.go` `marshalResponse`.
+///
+/// `query_flags` is the query's second header word (bytes 2..4, big-endian). Go builds the response
+/// header from the parsed query header, so the response keeps the query's OPCODE, TC, RD, RA, AD and
+/// CD bits, sets QR and AA, sets RA when RD is set, and carries `rcode`. The Z bit is dropped,
+/// because `dnsmessage.Header` has no field for it. A `dig` query (RD=1, AD=1) therefore gets RD,
+/// RA and AD back; [`encode_response`] clears AD.
+///
+/// The body is laid out exactly as [`encode_response`] lays it out, with one difference: nothing is
+/// dropped to fit 512 bytes. Go does not truncate a local answer. Its caller sets TC when the
+/// message is larger than the client's UDP limit and still sends the whole message
+/// (`checkResponseSizeAndSetTC`, net/dns/resolver/forwarder.go), and a TCP client gets every
+/// record. Apply that size check to the result before sending it over UDP.
+///
+/// The caller must check transport size limits. If the answer count itself exceeds the
+/// 16-bit ANCOUNT field, this infallible API sets TC and omits excess records. Go returns
+/// an error in that case (x/net v0.62.0 `dnsmessage` `Builder.incrementSectionCount`).
+pub fn encode_response_with_query_flags(
+    query_flags: u16,
+    id: u16,
+    q: &Question,
+    rcode: Rcode,
+    answers: &[RData],
+    soa: Option<&SoaZone>,
+) -> Vec<u8> {
+    encode(
+        id,
+        response_flags(query_flags, &rcode),
+        q,
+        &rcode,
+        answers,
+        soa,
+        None,
+    )
+}
+
+/// QR: the message is a response (RFC 1035 §4.1.1).
+const FLAG_QR: u16 = 0x8000;
+/// OPCODE, four bits.
+const FLAG_OPCODE: u16 = 0x7800;
+/// AA: authoritative answer.
+const FLAG_AA: u16 = 0x0400;
+/// TC: truncated.
+const FLAG_TC: u16 = 0x0200;
+/// RD: recursion desired.
+const FLAG_RD: u16 = 0x0100;
+/// RA: recursion available.
+const FLAG_RA: u16 = 0x0080;
+/// AD: authentic data (RFC 4035 §3.2.3).
+const FLAG_AD: u16 = 0x0020;
+/// CD: checking disabled (RFC 4035 §3.2.2).
+const FLAG_CD: u16 = 0x0010;
+
+/// The response flags word Go `marshalResponse` writes for a query whose flags word is
+/// `query_flags`: x/net v0.62.0 `dnsmessage` `Header.pack` over the parsed query header with
+/// `Response` and `Authoritative` set, `RecursionAvailable` set when `RecursionDesired` is, and
+/// `rcode` in place of the query's RCODE. Z (0x0040) has no `Header` field, so it is dropped.
+fn response_flags(query_flags: u16, rcode: &Rcode) -> u16 {
+    let echoed = query_flags & (FLAG_OPCODE | FLAG_TC | FLAG_RD | FLAG_RA | FLAG_AD | FLAG_CD);
+    let mut flags = echoed | FLAG_QR | FLAG_AA | u16::from(rcode.value());
+    if query_flags & FLAG_RD != 0 {
+        flags |= FLAG_RA;
+    }
+    flags
+}
+
+/// Shared body of [`encode_response`] and [`encode_response_with_query_flags`]: the header with
+/// `flags`, the question, the answers and the optional SOA. With `cap` set, answers that would push
+/// the message past it are dropped and TC is set, and an SOA that does not fit is left out.
+fn encode(
+    id: u16,
+    flags: u16,
+    q: &Question,
+    rcode: &Rcode,
+    answers: &[RData],
+    soa: Option<&SoaZone>,
+    cap: Option<usize>,
+) -> Vec<u8> {
+    let fits = |len: usize| cap.is_none_or(|cap| len <= cap);
     let mut out: Vec<u8> = Vec::new();
 
-    // Header. The flags word is finalized after the answer loop so we can set
-    // the TC bit if any answers were dropped.
+    // Go writes the question unless it has QTYPE 0 and the answer is not a success
+    // (`if resp.Question.Type != 0 || isSuccess`).
+    let success = matches!(rcode, Rcode::NoError);
+    let with_question = qtype_value(&q.qtype) != 0 || success;
+    // Go v1.106.0 tsdns.go:1264-1275 finishes error replies before the answer section.
+    // In particular, a QTYPE 0 error has no question name for a pointer to reference.
+    let answers = if success { answers } else { &[] };
+
+    // Header. The flags word and the counts are finalized below.
     out.extend_from_slice(&id.to_be_bytes());
-    // Placeholder for the flags word (bytes 2..4); rewritten below.
-    out.extend_from_slice(&0u16.to_be_bytes());
-    out.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT
-    // Placeholder for ANCOUNT (bytes 6..8); rewritten below once we know how
-    // many answers actually fit.
+    out.extend_from_slice(&0u16.to_be_bytes()); // flags
+    out.extend_from_slice(&u16::from(with_question).to_be_bytes()); // QDCOUNT
     out.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT
     out.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT
     out.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT
 
     // Question section: echo the name, qtype, qclass. We decode and answer
-    // only a single question (QDCOUNT is always 1 in our responses), matching
+    // only a single question (QDCOUNT is at most 1 in our responses), matching
     // the decoder which reads only the first question.
-    encode_name(&mut out, &q.name);
-    out.extend_from_slice(&qtype_value(&q.qtype).to_be_bytes());
-    out.extend_from_slice(&q.qclass.to_be_bytes());
+    if with_question {
+        encode_name(&mut out, &q.name);
+        out.extend_from_slice(&qtype_value(&q.qtype).to_be_bytes());
+        out.extend_from_slice(&q.qclass.to_be_bytes());
+    }
 
-    // Answer section. Append answers only while they fit within the 512-byte
-    // UDP limit. If any answer would overflow, stop and set TC.
+    // Answer section. Append answers only while they fit within the cap, if any.
+    // If any answer would overflow, stop and set TC.
     //
     // Compression: only when there is more than one answer (Go calls `EnableCompression` solely for
     // `len(IPs) > 1`). A single answer's NAME is written in full (uncompressed) label form; with >1,
     // each answer NAME is a `0xC0 0x0C` pointer back to the question name. This matches Go's answer-
     // section byte layout instead of always emitting a pointer (a fingerprint on every reply).
-    let compress = answers.len() > 1;
+    // x/net v0.62.0 dnsmessage/message.go:1979-1982 encodes the root before compression.
+    let compress = answers.len() > 1 && !q.name.0.is_empty();
     let mut ancount: u16 = 0;
     let mut truncated = false;
     for ans in answers {
         let mut rr: Vec<u8> = Vec::new();
         encode_answer(&mut rr, ans, compress, &q.name);
-        if out.len() + rr.len() > MAX_UDP_MSG_LEN {
+        if ancount == u16::MAX || !fits(out.len() + rr.len()) {
             // This answer (and any after it) does not fit. Drop the rest and
             // mark the response truncated.
             truncated = true;
@@ -557,29 +688,19 @@ pub fn encode_response(
     }
 
     // Authority section: the zone's SOA, when this is an authoritative negative answer. Appended
-    // only if it fits within what is left of the 512-byte budget; see the note above on why an
-    // SOA that does not fit is dropped rather than truncating the message or setting TC.
+    // only if it fits within what is left of the cap; see `encode_response` on why an SOA that
+    // does not fit is dropped rather than truncating the message or setting TC.
     let mut nscount: u16 = 0;
     if let Some(soa) = soa {
         let mut rr: Vec<u8> = Vec::new();
         encode_soa(&mut rr, soa);
-        if out.len() + rr.len() <= MAX_UDP_MSG_LEN {
+        if fits(out.len() + rr.len()) {
             out.extend_from_slice(&rr);
             nscount = 1;
         }
     }
 
-    // Finalize the flags word: QR=1 (bit15), AA=1 (bit10); echo RD (bit8) from the query and set RA
-    // (bit7) when RD is set (Go derives the response header from the query header — a stub resolver's
-    // RD=1 query gets RD=1+RA=1 back); TC (bit9) if any answers were dropped; low 4 RCODE bits.
-    let mut flags: u16 = 0x8000 | 0x0400 | (rcode.value() as u16);
-    if recursion_desired {
-        flags |= 0x0100; // RD (echoed from the query)
-        flags |= 0x0080; // RA (we set it whenever RD was requested, matching Go)
-    }
-    if truncated {
-        flags |= 0x0200; // TC
-    }
+    let flags = if truncated { flags | FLAG_TC } else { flags };
     out[2..4].copy_from_slice(&flags.to_be_bytes());
     out[6..8].copy_from_slice(&ancount.to_be_bytes());
     out[8..10].copy_from_slice(&nscount.to_be_bytes());
@@ -843,8 +964,10 @@ mod tests {
         assert!(matches!(res, Err(DecodeError::Truncated)));
     }
 
+    /// A pointer back to the question name itself loops; Go gives up after ten pointers
+    /// (x/net v0.62.0 `dnsmessage` "too many pointers (>10)").
     #[test]
-    fn compression_pointer_in_qname_is_bad_name() {
+    fn compression_pointer_loop_in_qname_is_bad_name() {
         let mut buf: Vec<u8> = Vec::new();
         buf.extend_from_slice(&0x1u16.to_be_bytes()); // id
         buf.extend_from_slice(&0u16.to_be_bytes()); // flags QR=0
@@ -852,7 +975,7 @@ mod tests {
         buf.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT
         buf.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT
         buf.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT
-        // QNAME: a normal label then a compression pointer.
+        // QNAME: a normal label then a compression pointer back to it.
         buf.push(4);
         buf.extend_from_slice(b"host");
         buf.push(0xC0);
