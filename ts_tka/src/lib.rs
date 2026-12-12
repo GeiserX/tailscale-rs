@@ -51,6 +51,14 @@ pub const AUM_HASH_LEN: usize = 32;
 /// Enforced at DECODE time (before any crypto), and also bounds generic CBOR container nesting.
 const MAX_SIG_NESTING_DEPTH: usize = 16;
 
+/// Most elements a CBOR array may claim (Go `cborDecOpts.MaxArrayElements`, `tka/tka.go:30`). Go's
+/// decoder rejects a longer array before it decodes anything, so an AUM with more signatures than
+/// this is not an AUM to a Go node, and must not be one here either.
+const MAX_ARRAY_ELEMENTS: u64 = 4096;
+
+/// Most key/value pairs a CBOR map may claim (Go `cborDecOpts.MaxMapPairs`, `tka/tka.go:31`).
+const MAX_MAP_PAIRS: u64 = 1024;
+
 // ---------------------------------------------------------------------------------------------
 // Static-validation limits — mirror Go `tka/limits.go` (v1.100.0) byte-for-byte. These bound the
 // accept/reject boundary so a Rust node and a Go node agree on which AUMs/keys/checkpoints are
@@ -146,29 +154,41 @@ impl AumHash {
     }
 }
 
-/// The kind of an AUM (Authority Update Message) (Go `AUMKind`; integer values are wire-stable, do
-/// not reorder).
+/// The kind of an AUM (Authority Update Message) (Go `AUMKind`, a `uint8`; integer values are
+/// wire-stable, do not reorder).
+///
+/// Go decodes any `uint8` kind, and its contract for new kinds is that old clients ignore them
+/// (`tka/aum.go:117-124`; `AUM.StaticValidate` and `State.applyVerifiedAUM` both treat an unknown
+/// kind as a no-op, `tka/aum.go:216-223`, `tka/state.go:243-253`). [`AumKind::Unknown`] carries such
+/// a kind, so it round-trips through [`Aum::hash`] byte for byte and the chain keeps going past it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
 pub enum AumKind {
     /// Invalid / unset (0).
-    Invalid = 0,
+    Invalid,
     /// Add a trusted key (1).
-    AddKey = 1,
+    AddKey,
     /// Remove a trusted key (2).
-    RemoveKey = 2,
+    RemoveKey,
     /// No-op (3).
-    NoOp = 3,
+    NoOp,
     /// Update an existing key's votes/metadata (4).
-    UpdateKey = 4,
+    UpdateKey,
     /// Checkpoint: a full state snapshot (5).
-    Checkpoint = 5,
+    Checkpoint,
+    /// A kind this version does not know (6 to 255), from a newer Tailscale. Signed and chained like
+    /// any AUM, and otherwise a no-op, as in Go.
+    Unknown(u8),
+}
+
+impl From<u8> for AumKind {
+    fn from(n: u8) -> Self {
+        Self::from_u8(n).unwrap_or(Self::Unknown(n))
+    }
 }
 
 impl AumKind {
-    /// Decode an [`AumKind`] from its wire integer, or `None` for an unknown kind. Provided for a
-    /// future AUM-chain replayer (the admin-side authority-derivation half), which is out of scope
-    /// for the current client-verify path.
+    /// Look up a known kind, returning `None` for future kinds. Use `AumKind::from(n)`
+    /// to preserve every wire value, including [`AumKind::Unknown`].
     pub fn from_u8(n: u8) -> Option<AumKind> {
         Some(match n {
             0 => AumKind::Invalid,
@@ -181,19 +201,32 @@ impl AumKind {
         })
     }
 
-    /// The human-readable change string, byte-for-byte Go `AUMKind.String()` (`tka/aum.go`,
-    /// v1.100.0): the `Change` field of an `ipnstate.NetworkLockUpdate` row (`tailscale lock log`).
-    /// All six values are confirmed verbatim against Go's `switch` (Go's `default`,
-    /// `AUM?<n>`, is unreachable here — this enum has no unknown variant).
-    pub fn as_str(&self) -> &'static str {
+    /// The wire integer of this kind, the inverse of `AumKind::from(n)`.
+    pub const fn to_u8(self) -> u8 {
         match self {
+            AumKind::Invalid => 0,
+            AumKind::AddKey => 1,
+            AumKind::RemoveKey => 2,
+            AumKind::NoOp => 3,
+            AumKind::UpdateKey => 4,
+            AumKind::Checkpoint => 5,
+            AumKind::Unknown(n) => n,
+        }
+    }
+
+    /// The human-readable change string, byte-for-byte Go `AUMKind.String()` (`tka/aum.go:96-113`):
+    /// the `Change` field of an `ipnstate.NetworkLockUpdate` row (`tailscale lock log`). An unknown
+    /// kind is `AUM?<n>`, Go's `default` arm.
+    pub fn as_str(&self) -> alloc::borrow::Cow<'static, str> {
+        alloc::borrow::Cow::Borrowed(match self {
             AumKind::AddKey => "add-key",
             AumKind::RemoveKey => "remove-key",
             AumKind::UpdateKey => "update-key",
             AumKind::Checkpoint => "checkpoint",
             AumKind::NoOp => "no-op",
             AumKind::Invalid => "invalid",
-        }
+            AumKind::Unknown(n) => return alloc::borrow::Cow::Owned(alloc::format!("AUM?<{n}>")),
+        })
     }
 }
 
@@ -1137,7 +1170,7 @@ pub struct Aum {
 
 impl Aum {
     fn message_kind_u8(&self) -> u8 {
-        self.message_kind as u8
+        self.message_kind.to_u8()
     }
 
     /// Build the canonical CBOR value. When `include_signatures` is false, key 23 is omitted (the
@@ -1356,9 +1389,13 @@ impl Aum {
                     return Err(TkaError::Decode("Checkpoint AUMs may only specify State"));
                 }
             }
-            // NoOp + Invalid (and, once an AUM decoder exists, any unknown forward-compat kind):
-            // no field constraints, matching Go's `AUMNoOp` empty case + tolerant `default`.
-            AumKind::NoOp | AumKind::Invalid => {}
+            // Only Rust callers can construct a second spelling for an existing wire kind.
+            AumKind::Unknown(n) if AumKind::from_u8(n).is_some() => {
+                return Err(TkaError::Decode("known AUM kind represented as unknown"));
+            }
+            // NoOp, Invalid and any unknown (future) kind: no field constraints, matching Go's
+            // `AUMNoOp` empty case and tolerant `default` (`tka/aum.go:216-223`).
+            AumKind::NoOp | AumKind::Invalid | AumKind::Unknown(_) => {}
         }
         Ok(())
     }
@@ -1421,10 +1458,11 @@ struct ReplayState {
     /// The disablement values of the last checkpoint applied (Go `State.DisablementValues`).
     disablement_values: Vec<Vec<u8>>,
     last_aum_hash: Option<AumHash>,
-    /// The `(StateID1, StateID2)` seeded by the genesis checkpoint, if any. A *subsequent*
-    /// checkpoint must carry the same pair (Go state.go: "checkpointed state has an incorrect
-    /// stateID"); `None` until a checkpoint is applied.
-    state_id: Option<(u64, u64)>,
+    /// Go `State.StateID1`/`StateID2`: taken from the checkpoint the state starts at, and `(0, 0)`
+    /// for a state that starts at an `AddKey`/`NoOp` genesis (Go's zero `State`). Every checkpoint
+    /// applied later must carry the same pair (`tka/state.go:176-183`, "checkpointed state has an
+    /// incorrect stateID").
+    state_id: (u64, u64),
 }
 
 impl ReplayState {
@@ -1457,59 +1495,84 @@ impl ReplayState {
 
     /// Fold one already-signature-verified AUM into the state (Go `State.applyVerifiedAUM`).
     ///
-    /// Checks the parent-hash chain link first (a brand-new state with no `last_aum_hash` matches any
-    /// parent — the genesis case), then applies the per-kind mutation. Advances `last_aum_hash` to
-    /// the applied AUM's own hash so the next link can be verified.
+    /// Checks the parent-hash chain link first, then applies the per-kind mutation, and advances
+    /// `last_aum_hash` to the applied AUM's own hash so the next link can be verified.
     ///
-    /// When this is the genesis (the state has no `last_aum_hash` yet), Go restricts the kind to
-    /// `NoOp`/`AddKey`/`Checkpoint` (Go `computeStateAt` rejects anything else as
-    /// "invalid genesis update") and a genesis AUM must carry no parent — both are enforced here so a
-    /// non-genesis-rooted slice can't be silently accepted as if it were a genesis.
+    /// A state with no `last_aum_hash` yet has no AUM to chain from, so the AUM is where the state
+    /// starts ([`start_at`](Self::start_at), Go `computeStateAt`'s starting point).
     fn apply_verified_aum(&mut self, aum: &Aum) -> Result<(), TkaError> {
-        match &self.last_aum_hash {
-            // Once the chain is rolling, the AUM must name the current head as its parent.
-            Some(head) => match &aum.prev_aum_hash {
-                Some(prev) if prev == head => {}
-                _ => return Err(TkaError::BadParent),
-            },
-            // Genesis: must have no parent, and only certain kinds may start a chain.
-            None => {
-                if aum.prev_aum_hash.is_some() {
-                    return Err(TkaError::BadParent);
-                }
-                if !matches!(
-                    aum.message_kind,
-                    AumKind::NoOp | AumKind::AddKey | AumKind::Checkpoint
-                ) {
-                    return Err(TkaError::BadChain);
-                }
-            }
+        let Some(head) = &self.last_aum_hash else {
+            return self.start_at(aum);
+        };
+        // Once the chain is rolling, the AUM must name the current head as its parent.
+        if aum.prev_aum_hash.as_ref() != Some(head) {
+            return Err(TkaError::BadParent);
         }
+        self.apply_kind(aum)?;
+        self.last_aum_hash = Some(aum.hash());
+        Ok(())
+    }
 
+    /// Start this (empty) state at `aum`, as Go `computeStateAt` (`tka/tka.go:265-292`) and
+    /// `Bootstrap` (`tka/tka.go:536-560`) do:
+    ///
+    /// - A **checkpoint** carries the whole state, so the state is its snapshot, StateIDs included
+    ///   (Go `curs.State.cloneForUpdate(&curs)`), whatever its parent: a node may bootstrap from a
+    ///   later checkpoint, not only the first AUM. No StateID comparison happens here: in Go a
+    ///   starting checkpoint never goes through `applyVerifiedAUM`.
+    /// - Otherwise the AUM must be a **genesis**: no parent, and a `NoOp` or `AddKey` applied to
+    ///   the zero state ("invalid genesis update" for any other kind).
+    fn start_at(&mut self, aum: &Aum) -> Result<(), TkaError> {
+        if aum.message_kind == AumKind::Checkpoint {
+            let snapshot = aum
+                .state
+                .as_ref()
+                .ok_or(TkaError::Decode("checkpoint AUM missing state"))?;
+            *self = ReplayState {
+                keys: snapshot.keys.clone().unwrap_or_default(),
+                disablement_values: snapshot.disablement_values.clone().unwrap_or_default(),
+                last_aum_hash: Some(aum.hash()),
+                state_id: (snapshot.state_id1, snapshot.state_id2),
+            };
+            return Ok(());
+        }
+        if aum.prev_aum_hash.is_some() {
+            return Err(TkaError::BadParent);
+        }
+        if !matches!(aum.message_kind, AumKind::NoOp | AumKind::AddKey) {
+            return Err(TkaError::BadChain);
+        }
+        *self = ReplayState::default();
+        self.apply_kind(aum)?;
+        self.last_aum_hash = Some(aum.hash());
+        Ok(())
+    }
+
+    /// The per-kind mutation of [`apply_verified_aum`](Self::apply_verified_aum) (Go
+    /// `State.applyVerifiedAUM`'s `switch`, `tka/state.go:167-253`), the parent link already
+    /// checked.
+    fn apply_kind(&mut self, aum: &Aum) -> Result<(), TkaError> {
         match aum.message_kind {
-            AumKind::NoOp | AumKind::Invalid => {
+            AumKind::NoOp | AumKind::Invalid | AumKind::Unknown(_) => {
                 // No state change (unknown/forward-compat kinds are tolerated as no-ops, matching
-                // Go's `default` arm). The chain cursor still advances (below).
+                // Go's `default` arm, `tka/state.go:243-253`). The chain cursor still advances.
             }
             AumKind::Checkpoint => {
-                // A checkpoint replaces the whole key set with its embedded snapshot. A genesis
-                // checkpoint seeds the authority's StateID; a later checkpoint must match it (Go
-                // rejects "checkpointed state has an incorrect stateID") — otherwise it belongs to a
-                // different authority and replaying it would silently fork the trusted-key set.
+                // A checkpoint replaces the whole state with its snapshot, and must carry this
+                // state's StateIDs (Go "checkpointed state has an incorrect stateID") — otherwise
+                // it belongs to a different authority and replaying it would silently fork the
+                // trusted-key set. A state that started at an `AddKey`/`NoOp` genesis has StateIDs
+                // `(0, 0)`, as Go's zero `State` does.
                 let state = aum
                     .state
                     .as_ref()
                     .ok_or(TkaError::Decode("checkpoint AUM missing state"))?;
-                let incoming = (state.state_id1, state.state_id2);
-                match self.state_id {
-                    Some(existing) if existing != incoming => {
-                        return Err(TkaError::BadKeyState);
-                    }
-                    _ => self.state_id = Some(incoming),
+                if (state.state_id1, state.state_id2) != self.state_id {
+                    return Err(TkaError::BadKeyState);
                 }
-                // A checkpoint replaces the key set with its snapshot; a nil `keys` (Go nil) means
-                // "no trusted keys", i.e. the empty set. Its disablement values replace the held
-                // ones too (Go copies the checkpoint's whole state).
+                // A nil `keys` (Go nil) means "no trusted keys", i.e. the empty set. Its
+                // disablement values replace the held ones too (Go copies the checkpoint's whole
+                // state).
                 self.keys = state.keys.clone().unwrap_or_default();
                 self.disablement_values = state.disablement_values.clone().unwrap_or_default();
             }
@@ -1561,8 +1624,6 @@ impl ReplayState {
                 self.keys.remove(idx);
             }
         }
-
-        self.last_aum_hash = Some(aum.hash());
         Ok(())
     }
 
@@ -1633,8 +1694,9 @@ impl VerifiedAumChain {
     /// signatures against the trusted-key state at its parent (MUST-1). On success the returned
     /// value witnesses that every link is authentic and the chain folds cleanly.
     ///
-    /// `aums` must be ordered parent→child (the first is the genesis). The genesis is verified
-    /// against the trusted-key set it establishes: a genesis **`Checkpoint`** self-certifies (its
+    /// `aums` must be ordered parent→child (the first is the genesis, or a later checkpoint the
+    /// chain starts at, as Go `Bootstrap` accepts). The first AUM is verified
+    /// against the trusted-key set it establishes: a **`Checkpoint`** self-certifies (its
     /// signatures must verify against the keys it embeds, exactly Go's
     /// `aumVerify(bootstrap, *bootstrap.State, true)`); a genesis `AddKey`/`NoOp` is verified
     /// against the keys present *after* it seeds them, so a bootstrapping `AddKey` must be
@@ -1743,17 +1805,18 @@ impl Authority {
     /// impossible to bypass. (A malicious control plane could otherwise forge an `AddKey`/`RemoveKey`
     /// here and silently defeat tailnet lock — the exact threat TKA exists to stop.)
     ///
-    /// `aums` must be ordered parent→child: the first is the genesis — a `NoOp`, `AddKey`, or
-    /// `Checkpoint` with **no** parent (Go `computeStateAt` rejects any other kind as an invalid
+    /// `aums` must be ordered parent→child: the first is where the state starts — a `Checkpoint`
+    /// (whatever its parent: it carries the whole state, as Go `computeStateAt` and `Bootstrap`
+    /// treat it), or a `NoOp`/`AddKey` with **no** parent (Go rejects any other kind as an invalid
     /// genesis) — and each subsequent AUM's `prev_aum_hash` must equal the prior AUM's [`Aum::hash`].
-    /// A slice that is actually a *suffix* of a chain (its first AUM names a parent not in the slice)
+    /// A slice whose first AUM is not a checkpoint and names a parent is a *suffix* of a chain and
     /// is rejected rather than mis-rooted.
     ///
     /// For the **forked** case (competing children of one parent), use [`Authority::from_forked_chain`].
     ///
     /// # Errors
     /// [`TkaError::BadChain`] if `aums` is empty or its genesis is an invalid kind;
-    /// [`TkaError::BadParent`] if a link doesn't chain (incl. a genesis that carries a parent);
+    /// [`TkaError::BadParent`] if a link is broken or a non-checkpoint start names a parent;
     /// [`TkaError::BadKeyState`] for an invalid add/remove/update or a mismatched checkpoint StateID;
     /// [`TkaError::Decode`] for a malformed checkpoint/add.
     pub fn from_chain(aums: &[Aum]) -> Result<Authority, TkaError> {
@@ -2028,45 +2091,13 @@ fn compute_state_at(
         }
         path.insert(curs.hash());
 
-        if curs.message_kind == AumKind::Checkpoint {
-            // A checkpoint encapsulates the state at that point: take its embedded snapshot as the
-            // starting state, with the cursor set to the checkpoint itself (Go
-            // `curs.State.cloneForUpdate(&curs)`).
-            //
-            // Not `apply_verified_aum` into an empty state: that path is the *genesis* path and
-            // refuses an AUM that names a parent, so a mid-chain checkpoint — the normal kind —
-            // would come back `BadParent` and no state could be computed at it at all. Since
-            // `sync_offer` now offers checkpoints, every tail-intersection candidate lands here.
-            let snapshot = curs
-                .state
-                .as_ref()
-                .ok_or(TkaError::Decode("checkpoint AUM missing state"))?;
-            state = ReplayState {
-                keys: snapshot.keys.clone().unwrap_or_default(),
-                disablement_values: snapshot.disablement_values.clone().unwrap_or_default(),
-                last_aum_hash: Some(curs.hash()),
-                state_id: Some((snapshot.state_id1, snapshot.state_id2)),
-            };
-            started = true;
-            break;
-        }
-        match curs.prev_aum_hash {
-            None => {
-                // Genesis: applies to the empty state. Only NoOp/AddKey reach here (Checkpoint broke
-                // above); anything else is an invalid genesis. `apply_verified_aum` enforces the
-                // same kind restriction, so just fold and let it reject a bad genesis.
-                let mut s = ReplayState::default();
-                s.apply_verified_aum(&curs)?;
-                state = s;
+        match (curs.message_kind, curs.prev_aum_hash) {
+            (AumKind::Checkpoint, _) | (_, None) => {
+                state.start_at(&curs)?;
                 started = true;
                 break;
             }
-            Some(parent) => {
-                let Some(p) = storage.aum(&parent) else {
-                    return Err(TkaError::BadParent); // dangling parent link
-                };
-                curs = p;
-            }
+            (_, Some(parent)) => curs = storage.aum(&parent).ok_or(TkaError::BadParent)?,
         }
     }
     debug_assert!(
@@ -2628,8 +2659,9 @@ impl Aum {
     /// non-`omitempty` (a nil prev arrives as CBOR null → `None`); `key`=3, `key_id`=4, `state`=5,
     /// `votes`=6, `meta`=7, `signatures`=23 are `omitempty` (absent ⇒ the field's zero value).
     ///
-    /// Fail-closed: a trailing byte after the AUM, an unknown field key, a wrong value type, an
-    /// unknown `message_kind`, or any malformed CBOR head all return [`TkaError::Decode`]. The
+    /// Fail-closed: a trailing byte after the AUM, an unknown field key, a wrong value type, a
+    /// `message_kind` above 255, or any malformed CBOR head all return [`TkaError::Decode`]. A kind
+    /// this version does not know (6 to 255) decodes as [`AumKind::Unknown`], as Go decodes it. The
     /// decoder does NOT re-canonicalize or validate chain structure — that is the verifier's job; it
     /// only reconstructs the struct the bytes describe.
     ///
@@ -2656,13 +2688,12 @@ impl Aum {
         for (k, v) in entries {
             match k {
                 1 => {
-                    message_kind = Some(
-                        AumKind::from_u8(
-                            u8::try_from(expect_uint(v)?)
-                                .map_err(|_| TkaError::Decode("message kind out of range"))?,
-                        )
-                        .ok_or(TkaError::Decode("unknown AUM message kind"))?,
-                    )
+                    // Any `u8` is a kind (Go `AUMKind uint8`); 6..=255 are future kinds Go
+                    // ignores, not a decode error. Above 255 does not fit, as in Go.
+                    message_kind = Some(AumKind::from(
+                        u8::try_from(expect_uint(v)?)
+                            .map_err(|_| TkaError::Decode("message kind out of range"))?,
+                    ))
                 }
                 2 => {
                     have_prev = true;
@@ -2742,6 +2773,9 @@ fn decode_value(buf: &[u8], depth: usize) -> Result<(Value, &[u8]), TkaError> {
             Ok((Value::Text(rest[..len].to_vec()), &rest[len..]))
         }
         4 => {
+            if arg > MAX_ARRAY_ELEMENTS {
+                return Err(TkaError::Decode("CBOR array has too many elements"));
+            }
             let mut items = Vec::new();
             let mut cur = rest;
             for _ in 0..arg {
@@ -2784,6 +2818,9 @@ fn decode_value(buf: &[u8], depth: usize) -> Result<(Value, &[u8]), TkaError> {
 /// input simply produces a different (still self-consistent) struct, never a hash that silently
 /// matches Go's for different bytes.
 fn decode_map(buf: &[u8], count: u64, depth: usize) -> Result<(Value, &[u8]), TkaError> {
+    if count > MAX_MAP_PAIRS {
+        return Err(TkaError::Decode("CBOR map has too many pairs"));
+    }
     if count == 0 {
         return Ok((Value::IntMap(Vec::new()), buf));
     }
@@ -4405,7 +4442,7 @@ mod tests {
             keys: alloc::vec![k0.clone(), k1.clone()],
             disablement_values: Vec::new(),
             last_aum_hash: None,
-            state_id: None,
+            state_id: (0, 0),
         };
 
         // Empty signatures → 0.
@@ -4504,7 +4541,7 @@ mod tests {
             }],
             disablement_values: Vec::new(),
             last_aum_hash: None,
-            state_id: None,
+            state_id: (0, 0),
         };
 
         let a0 = genesis_add(test_aum_key(1, 1));
@@ -5695,10 +5732,15 @@ mod tests {
             Aum::from_cbor(&[0xa2, 0x01, 0x03, 0x18, 0x63, 0x00]).is_err(),
             "an unknown AUM field key must be rejected"
         );
-        // Unknown message kind (9): a2 01 09 02 f6.
+        // An unknown message kind (9) is not malformed: Go decodes any `uint8` kind and ignores
+        // one it does not know (`tka/aum.go:117-124`). One above 255 does not fit a `uint8`.
+        assert_eq!(
+            Aum::from_cbor(&[0xa2, 0x01, 0x09, 0x02, 0xf6]).map(|aum| aum.message_kind),
+            Ok(AumKind::Unknown(9)),
+        );
         assert!(
-            Aum::from_cbor(&[0xa2, 0x01, 0x09, 0x02, 0xf6]).is_err(),
-            "an unknown message_kind must be rejected"
+            Aum::from_cbor(&[0xa2, 0x01, 0x19, 0x01, 0x00, 0x02, 0xf6]).is_err(),
+            "a message_kind above 255 must be rejected"
         );
         // Trailing byte after a complete AUM: (a2 01 03 02 f6) + 00.
         assert!(
@@ -7882,5 +7924,220 @@ mod tests {
             &priv_key,
         );
         assert_eq!(decode_node_key_signature(&sig.serialize()), Ok(sig));
+    }
+
+    // ---- Wave 6 Go-parity regressions (tka/aum.go, tka/state.go, tka/tka.go, v1.106.0) ----------
+
+    /// A genesis checkpoint trusting `seeds` (one vote each), signed by the first, with the given
+    /// StateIDs and one disablement value.
+    fn signed_checkpoint_genesis(seeds: &[u8], state_id1: u64) -> Aum {
+        let mut g = Aum {
+            message_kind: AumKind::Checkpoint,
+            prev_aum_hash: None,
+            key: None,
+            key_id: Vec::new(),
+            state: Some(AumState {
+                last_aum_hash: None,
+                disablement_values: Some(alloc::vec![alloc::vec![0x11; 32]]),
+                keys: Some(seeds.iter().map(|&s| test_aum_key(s, 1)).collect()),
+                state_id1,
+                state_id2: 0,
+            }),
+            votes: None,
+            meta: Vec::new(),
+            signatures: Vec::new(),
+        };
+        sign_aum(&mut g, &seeds[..1]);
+        g
+    }
+
+    /// Go decodes any `uint8` AUM kind and treats one it does not know as a signed no-op
+    /// (`tka/aum.go:117-124`, `:216-223`; `tka/state.go:243-253`): the chain goes on past it. A
+    /// decoder that refused it would stop every later AUM from applying, a revocation included, so
+    /// the removed key would stay trusted on this node only.
+    #[test]
+    fn a_future_aum_kind_is_a_signed_no_op_and_the_chain_goes_on() {
+        let genesis = signed_checkpoint_genesis(&[1, 2], 0);
+        // A NoOp child, re-labelled on the wire as kind 6, which no released Tailscale defines.
+        let noop = child(&genesis, AumKind::NoOp, None, Vec::new());
+        let mut wire = noop.serialize();
+        assert_eq!(&wire[..3], &[0xa2, 0x01, 0x03], "kind is the third byte");
+        wire[2] = 0x06;
+        let mut future = Aum::from_cbor(&wire).expect("Go decodes every uint8 kind");
+        assert_eq!(future.serialize(), wire, "an unknown kind keeps its hash");
+        // The usual fields are included in the hash, even when the kind has no effect on state
+        // (Go tka/aum.go:159-180,213-224 and tka/state.go:243-253).
+        future.key = Some(test_aum_key(3, 1));
+        sign_aum(&mut future, &[1]);
+        let decoded = Aum::from_cbor(&future.serialize()).expect("signed future kind");
+        assert_eq!(decoded.hash(), future.hash());
+        let before = VerifiedAumChain::verify(core::slice::from_ref(&genesis)).expect("genesis");
+        let after = VerifiedAumChain::verify(&[genesis.clone(), decoded]).expect("future kind");
+        assert_eq!(after.head, future.hash());
+        assert_eq!(after.state.keys, before.state.keys);
+        assert_eq!(after.state.state_id, before.state.state_id);
+        assert_eq!(
+            after.state.disablement_values,
+            before.state.disablement_values
+        );
+
+        // The revocation after it applies.
+        let mut remove = child(&future, AumKind::RemoveKey, None, test_aum_key(2, 1).public);
+        sign_aum(&mut remove, &[1]);
+        let chain = [genesis, future.clone(), remove.clone()];
+        let authority = Authority::from_verified_chain(
+            VerifiedAumChain::verify(&chain).expect("a signed future kind verifies"),
+        );
+        assert_eq!(authority.head(), remove.hash());
+        assert!(authority.key_trusted(&test_aum_key(1, 1).public));
+        assert!(
+            !authority.key_trusted(&test_aum_key(2, 1).public),
+            "the revocation after the unknown kind applied"
+        );
+
+        // A kind above 255 does not fit Go's `uint8` either.
+        assert!(Aum::from_cbor(&[0xa2, 0x01, 0x19, 0x01, 0x00, 0x02, 0xf6]).is_err());
+    }
+
+    /// `tailscale lock log` names an unknown kind as Go's `AUMKind.String()` default does.
+    #[test]
+    fn an_unknown_aum_kind_reads_as_go_names_it() {
+        assert_eq!(AumKind::from_u8(5), Some(AumKind::Checkpoint));
+        assert_eq!(AumKind::from_u8(6), None);
+        assert_eq!(AumKind::from(6).as_str(), "AUM?<6>");
+        assert_eq!(AumKind::from(255).as_str(), "AUM?<255>");
+        for n in 0..=u8::MAX {
+            assert_eq!(AumKind::from(n).to_u8(), n);
+        }
+    }
+
+    /// Every validated kind has a unique wire representation (Go tka/aum.go:69-94).
+    #[test]
+    fn unknown_is_reserved_for_future_wire_values() {
+        let mut aum = signed_checkpoint_genesis(&[1], 0);
+        for n in 0..=5 {
+            aum.message_kind = AumKind::Unknown(n);
+            assert!(aum.static_validate().is_err(), "known wire kind {n}");
+        }
+    }
+
+    /// Go's AUM decoder allows at most 4096 array elements and 1024 map pairs
+    /// (`cborDecOpts`, `tka/tka.go:23-32`). Copies of one valid signature verify one by one, so
+    /// without the limit an AUM a Go node cannot even decode would verify and advance this node's
+    /// chain alone.
+    #[test]
+    fn aum_arrays_and_maps_beyond_go_decoder_limits_are_refused() {
+        let genesis = signed_checkpoint_genesis(&[1], 0);
+        let mut update = child(&genesis, AumKind::NoOp, None, Vec::new());
+        sign_aum(&mut update, &[1]);
+        let one = update.signatures[0].clone();
+
+        update.signatures = alloc::vec![one.clone(); 4096];
+        let at_limit = Aum::from_cbor(&update.serialize()).expect("4096 elements is Go's maximum");
+        assert!(VerifiedAumChain::verify(&[genesis.clone(), at_limit]).is_ok());
+
+        update.signatures.push(one);
+        assert_eq!(
+            Aum::from_cbor(&update.serialize()),
+            Err(TkaError::Decode("CBOR array has too many elements")),
+            "Go: exceeded max number of elements 4096 for CBOR array"
+        );
+
+        // A map of 1025 pairs (an UpdateKey's `Meta`) is refused before its contents are read.
+        let mut meta = child(
+            &genesis,
+            AumKind::UpdateKey,
+            None,
+            test_aum_key(1, 1).public,
+        );
+        meta.meta = (0..1025u32)
+            .map(|i| (alloc::format!("{i:04}"), String::new()))
+            .collect();
+        assert_eq!(
+            Aum::from_cbor(&meta.serialize()),
+            Err(TkaError::Decode("CBOR map has too many pairs"))
+        );
+        meta.meta.truncate(1024);
+        assert!(Aum::from_cbor(&meta.serialize()).is_ok());
+    }
+
+    /// Go `Bootstrap` accepts "the returned genesis AUM from Create(), or a later checkpoint AUM"
+    /// (`tka/tka.go:530-560`), and `computeStateAt` starts at any checkpoint whatever its parent
+    /// (`tka/tka.go:272-275`). A chain that starts at a later checkpoint verifies and goes on.
+    #[test]
+    fn a_chain_may_start_at_a_later_checkpoint() {
+        let mut later = signed_checkpoint_genesis(&[1], 9);
+        later.prev_aum_hash = Some(AumHash([0x42; 32]));
+        later.signatures.clear();
+        sign_aum(&mut later, &[1]);
+        let mut add = child(
+            &later,
+            AumKind::AddKey,
+            Some(test_aum_key(2, 1)),
+            Vec::new(),
+        );
+        sign_aum(&mut add, &[1]);
+
+        let authority = Authority::from_verified_chain(
+            VerifiedAumChain::verify(&[later.clone(), add.clone()])
+                .expect("a chain may start at a checkpoint with a parent"),
+        );
+        assert_eq!(authority.head(), add.hash());
+        assert!(authority.key_trusted(&test_aum_key(2, 1).public));
+        // The store walks, offers and serves it from that checkpoint too.
+        let store = MemAumStore::from_aums([later.clone(), add.clone()]);
+        assert_eq!(
+            store.linear_chain_from(later.hash()).map(|c| c.len()),
+            Ok(2)
+        );
+        let offer = authority.sync_offer(&store, later.hash()).expect("offer");
+        assert_eq!(offer.ancestors, alloc::vec![later.hash()]);
+    }
+
+    /// Go's zero `State` has StateIDs `(0, 0)`, so after an `AddKey` genesis a checkpoint with any
+    /// other StateID is refused (`tka/state.go:176-183`), as after a checkpoint genesis
+    /// (`TestApplyUpdateErrors` "Bad StateID", `tka/state_test.go:235-238`).
+    #[test]
+    fn a_checkpoint_must_carry_the_state_ids_of_the_chain_it_extends() {
+        let genesis = signed_genesis_add(1, 1);
+        let mut snapshot = signed_checkpoint_genesis(&[1], 7);
+        snapshot.prev_aum_hash = Some(genesis.hash());
+        snapshot.signatures.clear();
+        sign_aum(&mut snapshot, &[1]);
+        assert_eq!(
+            VerifiedAumChain::verify(&[genesis.clone(), snapshot]).map(|_| ()),
+            Err(TkaError::BadKeyState),
+            "Go: checkpointed state has an incorrect stateID"
+        );
+
+        let mut same = signed_checkpoint_genesis(&[1], 0);
+        same.prev_aum_hash = Some(genesis.hash());
+        same.signatures.clear();
+        sign_aum(&mut same, &[1]);
+        assert!(VerifiedAumChain::verify(&[genesis, same]).is_ok());
+
+        // Go computeStateAt also starts a NoOp at State{} (tka/tka.go:284-289).
+        // This is structural replay only, since a NoOp seeds no signing keys.
+        let mut noop = genesis_add(test_aum_key(1, 1));
+        noop.message_kind = AumKind::NoOp;
+        noop.key = None;
+        let mut second = signed_checkpoint_genesis(&[1], 0);
+        second.prev_aum_hash = Some(noop.hash());
+        second.state.as_mut().expect("checkpoint").state_id2 = 1;
+        assert_eq!(
+            Authority::from_chain(&[noop, second]).unwrap_err(),
+            TkaError::BadKeyState
+        );
+
+        // Go "Bad StateID": a state with StateID1 42 refuses a checkpoint with StateID1 1.
+        let g42 = signed_checkpoint_genesis(&[1], 42);
+        let mut c1 = signed_checkpoint_genesis(&[1], 1);
+        c1.prev_aum_hash = Some(g42.hash());
+        c1.signatures.clear();
+        sign_aum(&mut c1, &[1]);
+        assert_eq!(
+            VerifiedAumChain::verify(&[g42, c1]).map(|_| ()),
+            Err(TkaError::BadKeyState)
+        );
     }
 }
