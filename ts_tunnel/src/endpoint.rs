@@ -596,9 +596,8 @@ impl Peer {
             // (`device/noise-protocol.go:589-601`). An initiation sent after we answered (fresh
             // or a retry) stays in flight with its retransmit, which Go cancels here (D3):
             // without it, the one-in-flight guard would refuse every fresh initiation if its
-            // response never came. It keeps its give-up count too, so the retransmit that goes
-            // on still gives up after `MAX_TIMER_HANDSHAKES` retries in all. With no initiation
-            // in flight the count is already zero.
+            // response never came. It keeps its retry count so promotion cannot extend the
+            // retry window. With no initiation in flight the count is already zero.
             if self.initiation_superseded {
                 self.abandon_initiation(&mut endpoint.ids);
                 self.timers.cancel(TimerKind::Retransmit);
@@ -742,9 +741,9 @@ impl Peer {
         // retry (Go's `CreateMessageInitiation` deletes its index) or give up.
         self.abandon_initiation(&mut endpoint.ids);
 
-        // Give-up bound (Go wireguard-go `expiredRetransmitHandshake`): after
-        // `MAX_TIMER_HANDSHAKES` consecutive failed retransmits stop retransmitting rather than
-        // re-initiating every `REKEY_TIMEOUT` forever to an unreachable peer. Like Go, cancel the
+        // wireguard-go a8c4fbf2 checks for strictly more than MaxTimerHandshakes before
+        // incrementing (device/timers.go:87-115). At equality the peer still gets one retry
+        // and a full timeout to answer before we flush its staged packets. Like Go, cancel the
         // reactive keepalive and drop the staged packets (a peer with no reachable path shouldn't
         // accumulate a queue indefinitely; Go's `FlushStagedPackets`), and keep the keypairs: one
         // that is still young may still receive, and send. Keypairs that can no longer receive
@@ -754,7 +753,7 @@ impl Peer {
         // that rotates it out, or peer removal. Until then it refuses every packet, as any
         // expired keypair does. We do NOT re-arm: the next outbound packet that needs a handshake
         // starts a fresh one, which resets the counter.
-        if self.handshake_attempts >= MAX_TIMER_HANDSHAKES {
+        if self.handshake_attempts > MAX_TIMER_HANDSHAKES {
             tracing::debug!(
                 peer_id = ?self.id,
                 attempts = self.handshake_attempts,
@@ -1799,17 +1798,9 @@ fn cookie_binding(peer: PeerId) -> [u8; 4] {
     peer.0.to_le_bytes()
 }
 
-/// Max consecutive handshake-initiation retransmits before giving up (Go wireguard-go
-/// `MaxTimerHandshakes = RekeyAttemptTime / RekeyTimeout = 90s / 5s = 18`). After this many failed
-/// retransmits, [`Peer::handshake_timeout`] stops retransmitting and tears the session down rather
-/// than re-initiating forever; the next outbound packet re-triggers a fresh handshake. Count-based
-/// (not a wall clock) to avoid drift from the per-retransmit jitter.
-///
-/// Total initiations before give-up = 1 (initial) + 18 retransmits = 19, ≈95s of trying. This is
-/// one retransmit (~5s) shy of wireguard-go, which gives up on `attempts > 18` (20 initiations,
-/// ≈100s); the gate here is `attempts >= 18` after the post-increment. The difference is immaterial
-/// — both are within `REKEY_ATTEMPT_TIME`'s intent and the give-up→retry-on-next-packet behavior is
-/// identical — but noting it so the count isn't mistaken for byte-exact Go parity.
+/// wireguard-go a8c4fbf2 `MaxTimerHandshakes` (90s / 5s, `device/constants.go:18-20`).
+/// The retry counter starts at zero and the timer retries while it is at or below this
+/// threshold (`device/timers.go:87-115`), for one initial send and 19 retransmits.
 const MAX_TIMER_HANDSHAKES: u32 = 18;
 
 #[cfg(test)]
@@ -3693,10 +3684,8 @@ mod tests {
             .unwrap_or(0)
     }
 
-    /// Regression for the WG handshake give-up bound (Go wireguard-go `expiredRetransmitHandshake` /
-    /// `MaxTimerHandshakes`): the initiator must stop retransmitting after [`MAX_TIMER_HANDSHAKES`]
-    /// failed attempts instead of re-initiating every `REKEY_TIMEOUT` forever to an unreachable
-    /// peer, and the next outbound packet must re-trigger exactly one fresh handshake.
+    /// wireguard-go a8c4fbf2 sends 20 initiations in all before giving up
+    /// (`device/timers.go:87-115`). The next outbound packet starts a fresh handshake.
     ///
     /// A is the initiator; its peer B never answers (no `recv` is fed back). We `send` once to kick
     /// off the first initiation, then fire `HandshakeTimeout` past the cap and assert: (i) once at
@@ -3737,9 +3726,8 @@ mod tests {
             total_initiations += count_initiations(&a_ep.dispatch_events(now).to_peers, b_peer);
         }
         assert_eq!(
-            total_initiations,
-            (MAX_TIMER_HANDSHAKES + 1) as usize,
-            "exactly the initial initiation + MAX_TIMER_HANDSHAKES retransmits, then give-up (no more)"
+            total_initiations, 20,
+            "one initial send and 19 retries, then give-up"
         );
         assert_eq!(
             a_ep.session_id_count(),
