@@ -26,7 +26,7 @@
 //!
 //! - **D1.** The guard is one initiation in flight, not Go's 5 s `lastSentHandshake`. A
 //!   receive-side rekey (row 6b) refused by the guard does not use up the keypair's one attempt:
-//!   the guard can hold for the whole 90 s retry window, where Go's holds for 5 s.
+//!   the guard can hold for the whole retry window, where Go's holds for 5 s.
 //! - **D2.** An initiation of ours in flight when we answer the peer's stays in flight until the
 //!   answer's keypair is promoted. Go overwrites its single handshake state
 //!   (`device/noise-protocol.go:589-601`).

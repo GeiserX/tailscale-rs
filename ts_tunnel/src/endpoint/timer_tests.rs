@@ -160,7 +160,7 @@ fn give_up_disowns_a_new_handshake_due_in_the_same_batch() {
     p.arm(TimerKind::NewHandshake);
     // A rekey that has already used its retries; its retransmit is due ~5 s out.
     p.arm(TimerKind::Retransmit);
-    p.a.peers.get_mut(&ID).unwrap().handshake_attempts = MAX_TIMER_HANDSHAKES;
+    p.a.peers.get_mut(&ID).unwrap().handshake_attempts = MAX_TIMER_HANDSHAKES + 1;
 
     let out =
         p.a.dispatch_events(Instant::now() + Duration::from_secs(20));
@@ -183,7 +183,7 @@ fn a_keepalive_that_cannot_send_still_gives_up_its_slot() {
     p.arm(TimerKind::Keepalive);
     // A rekey that gives up at its next retransmit, ~5 s out, cancelling the keepalive.
     p.arm(TimerKind::Retransmit);
-    p.a.peers.get_mut(&ID).unwrap().handshake_attempts = MAX_TIMER_HANDSHAKES;
+    p.a.peers.get_mut(&ID).unwrap().handshake_attempts = MAX_TIMER_HANDSHAKES + 1;
     let out =
         p.a.dispatch_events(Instant::now() + Duration::from_secs(12));
     assert!(out.to_peers.is_empty(), "{out:?}");
@@ -249,7 +249,7 @@ fn giving_up_drops_the_keepalive_repeat() {
     p.arm(TimerKind::Keepalive);
     // A rekey that gives up at its next retransmit, ~5 s out, cancelling the keepalive.
     p.arm(TimerKind::Retransmit);
-    p.a.peers.get_mut(&ID).unwrap().handshake_attempts = MAX_TIMER_HANDSHAKES;
+    p.a.peers.get_mut(&ID).unwrap().handshake_attempts = MAX_TIMER_HANDSHAKES + 1;
     let out =
         p.a.dispatch_events(Instant::now() + Duration::from_secs(12));
     assert!(out.to_peers.is_empty(), "{out:?}");
