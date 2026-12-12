@@ -857,6 +857,77 @@ mod tests {
         assert_eq!(watcher.next().await, None);
     }
 
+    /// Only the stalled watch should close on overflow (Go ipn/ipnlocal/local.go:3972,
+    /// 4396-4402,4409-4429,4451-4459). A new subscription should see the current peer set.
+    #[test]
+    fn stalled_watcher_lags_alone_and_resubscribes_cleanly() {
+        use futures::FutureExt;
+
+        // Poll each bus once per change so watch cannot coalesce updates. Outside a Tokio task
+        // there is no cooperative budget. A missing frame fails immediately since neither bus
+        // can make progress while we read its queue.
+        let (state_tx, _) = watch::channel(DeviceState::Running);
+        let (peer_tx, _) = watch::channel(Vec::<StatusNode>::new());
+        let (browser_tx, _) = watch::channel(None::<url::Url>);
+        let (self_tx, _) = watch::channel(None::<ts_control::Node>);
+        let (shutdown_tx, _) = watch::channel(false);
+        let bus = |mask, sender| {
+            run_bus(
+                mask,
+                state_tx.subscribe(),
+                peer_tx.subscribe(),
+                browser_tx.subscribe(),
+                self_tx.subscribe(),
+                shutdown_tx.subscribe(),
+                sender,
+            )
+        };
+        let peers = |i: usize| vec![peer(&format!("n{i}"))];
+        let recv = |watcher: &mut IpnBusWatcher| {
+            watcher
+                .recv()
+                .now_or_never()
+                .expect("expected a ready frame or terminal error")
+        };
+        let (slow_tx, mut slow) = bus_channel();
+        let (fast_tx, mut fast) = bus_channel();
+        let mut slow_bus = std::pin::pin!(bus(NotifyWatchOpt::empty(), slow_tx));
+        let mut fast_bus = std::pin::pin!(bus(NotifyWatchOpt::empty(), fast_tx));
+        assert!(slow_bus.as_mut().now_or_never().is_none());
+        assert!(fast_bus.as_mut().now_or_never().is_none());
+
+        // Neither watch requested a snapshot, so all 128 slots are free before the first change.
+        assert_eq!(NOTIFY_BUFFER, 128);
+        const OVERFLOW: usize = NOTIFY_BUFFER + 1;
+        const ATTEMPTS: usize = 2 * NOTIFY_BUFFER;
+        for i in 1..=ATTEMPTS {
+            peer_tx.send_replace(peers(i));
+            if i <= OVERFLOW {
+                assert_eq!(
+                    slow_bus.as_mut().now_or_never().is_some(),
+                    i == OVERFLOW,
+                    "slow bus at attempt {i}"
+                );
+            }
+            assert!(fast_bus.as_mut().now_or_never().is_none());
+            assert_eq!(recv(&mut fast).unwrap().net_map, Some(peers(i)));
+        }
+
+        assert_eq!(recv(&mut slow), Err(WatchError::Lagged));
+        assert_eq!(recv(&mut slow), Err(WatchError::Closed));
+        assert_eq!(slow.next().now_or_never(), Some(None));
+
+        let (again_tx, mut again) = bus_channel();
+        let mut again_bus = std::pin::pin!(bus(NotifyWatchOpt::INITIAL_NETMAP, again_tx));
+        assert!(again_bus.as_mut().now_or_never().is_none());
+        assert_eq!(recv(&mut again).unwrap().net_map, Some(peers(ATTEMPTS)));
+        peer_tx.send_replace(peers(ATTEMPTS + 1));
+        assert!(again_bus.as_mut().now_or_never().is_none());
+        assert!(fast_bus.as_mut().now_or_never().is_none());
+        assert_eq!(recv(&mut again).unwrap().net_map, Some(peers(ATTEMPTS + 1)));
+        assert_eq!(recv(&mut fast).unwrap().net_map, Some(peers(ATTEMPTS + 1)));
+    }
+
     #[tokio::test]
     async fn parked_next_skips_stale_backlog_on_overflow() {
         let (sender, mut watcher) = bus_channel();
