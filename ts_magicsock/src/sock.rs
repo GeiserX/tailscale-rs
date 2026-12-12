@@ -3653,7 +3653,9 @@ impl MagicSock {
             Inbound::Pong { sender, tx_id, src } => {
                 // Count every inbound pong, solicited or not, before classifying it.
                 crate::metrics::metrics().disco_pong_recv.inc();
-                let latency = {
+                // `stale` marks a pong to a ping sent before the last rebind: it still confirms
+                // the path, but its `src` was observed for the old socket (see below).
+                let (latency, stale) = {
                     let mut paths = lock(&self.paths);
                     match paths.get_mut(&sender) {
                         // A pong confirms the address we PINGED for this `tx_id`, regardless of the
@@ -3665,8 +3667,11 @@ impl MagicSock {
                         // routing). `note_pong` returns `Some(rtt)` exactly when `tx_id` matched an
                         // outstanding ping we sent. `from` is passed for the recv contract but not
                         // used for selection.
-                        Some(pp) => pp.note_pong(tx_id, from, Instant::now()),
-                        None => None,
+                        Some(pp) => {
+                            let stale = pp.probe_predates_rebind(&tx_id);
+                            (pp.note_pong(tx_id, from, Instant::now()), stale)
+                        }
+                        None => (None, false),
                     }
                 };
                 let solicited = latency.is_some();
@@ -3701,7 +3706,10 @@ impl MagicSock {
                     // A solicited pong matched an outstanding ping we sent — this confirms a direct
                     // path and feeds the direct-vs-DERP ratio.
                     crate::metrics::metrics().disco_pong_recv_solicited.inc();
-                    if self.disco_sender_is_member(&sender) {
+                    // A pong to a ping sent before the last rebind reports the mapping of the old
+                    // socket, which the rebind cleared from the reflexive set; learning it would
+                    // advertise that address again until it ages out.
+                    if !stale && self.disco_sender_is_member(&sender) {
                         self.note_reflexive(src, ReflexiveSource::PeerPong);
                     }
                 }
@@ -8843,6 +8851,83 @@ mod tests {
         assert!(
             sock.reflexive.lock().unwrap().is_empty(),
             "an unsolicited pong (no matching in-flight ping) must not harvest its src"
+        );
+    }
+
+    /// A pong to a ping sent before a rebind still confirms the path (the transaction survives the
+    /// rebind, Go endpoint.go:1903-1912), but the `src` it reports was observed for the old socket,
+    /// which the rebind just dropped from the reflexive set: it must not be learned again. A pong
+    /// to a ping sent after the rebind is harvested as usual.
+    #[tokio::test]
+    async fn pre_rebind_pong_confirms_path_without_relearning_reflexive() {
+        let member_disco = DiscoPrivateKey::random();
+        let member_pub = member_disco.public_key();
+        let verifier: BindingVerifier = Arc::new(
+            move |disco: &DiscoPublicKey, claimed: Option<&NodePublicKey>| {
+                claimed.is_none() && *disco == member_pub
+            },
+        );
+        let sock = MagicSock::bind(
+            localhost(),
+            DiscoPrivateKey::random(),
+            ts_keys::NodePrivateKey::random().public_key(),
+        )
+        .await
+        .unwrap()
+        .with_binding_verifier(verifier);
+
+        let cand: SocketAddr = "203.0.113.50:41641".parse().unwrap();
+        sock.set_netmap_endpoints(member_pub, [cand]);
+        let old_src: SocketAddr = "192.0.2.10:60000".parse().unwrap();
+        let new_src: SocketAddr = "192.0.2.20:60001".parse().unwrap();
+
+        let old_tx = disco::random_tx_id();
+        lock(&sock.paths)
+            .entry(member_pub)
+            .or_default()
+            .note_ping_sent(old_tx, cand, Instant::now());
+        sock.rebind().await.expect("rebind must succeed");
+
+        sock.handle_disco(
+            Inbound::Pong {
+                sender: member_pub,
+                tx_id: old_tx,
+                src: old_src,
+            },
+            cand,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            sock.best_addr(&member_pub),
+            Some(cand),
+            "the delayed pong still confirms the path"
+        );
+        assert!(
+            lock(&sock.reflexive).is_empty(),
+            "a pre-rebind pong must not re-learn the old mapping"
+        );
+
+        let new_tx = disco::random_tx_id();
+        lock(&sock.paths)
+            .entry(member_pub)
+            .or_default()
+            .note_ping_sent(new_tx, cand, Instant::now());
+        sock.handle_disco(
+            Inbound::Pong {
+                sender: member_pub,
+                tx_id: new_tx,
+                src: new_src,
+            },
+            cand,
+        )
+        .await
+        .unwrap();
+        let reflexive: Vec<SocketAddr> = lock(&sock.reflexive).iter().copied().collect();
+        assert_eq!(
+            reflexive,
+            vec![new_src],
+            "a post-rebind pong is learned as before"
         );
     }
 

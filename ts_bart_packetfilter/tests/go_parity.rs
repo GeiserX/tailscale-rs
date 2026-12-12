@@ -652,6 +652,46 @@ fn ruleset_replacement_drops_the_old_rules() {
     }
 }
 
+/// Replacing a ruleset also replaces the destination families its capability rules cover: once
+/// the only IPv4 destination is swapped for an IPv6 one, the capability opens ICMPv6 and no longer
+/// opens IPv4 ICMP (match.go:74-82, filter.go:267 `matchesFamily`).
+#[test]
+fn ruleset_replacement_moves_the_capability_icmp_family() {
+    let rule = |dst: &str| Rule {
+        protos: vec![IpProto::TCP],
+        src: SrcMatch {
+            pfxs: vec![],
+            caps: vec!["cap/a".into()],
+        },
+        dst: vec![DstMatch {
+            ports: 22..=22,
+            ips: vec![net(dst)],
+        }],
+    };
+    let mut bart = BartFilter::default();
+    let mut map = BTreeFilter::default();
+    for f in [&mut bart as &mut dyn FilterStorage, &mut map] {
+        f.insert("acl", [rule("100.100.1.1/32")]);
+    }
+    for f in [&bart as &dyn Filter, &map] {
+        assert!(f.can_access(
+            &packet(IpProto::ICMP, "100.64.0.9", "100.100.1.1", 0),
+            ["cap/a"]
+        ));
+        assert!(!f.can_access(&packet(IpProto::ICMPV6, "fd7a::9", "fd7a::1", 0), ["cap/a"]));
+    }
+    for f in [&mut bart as &mut dyn FilterStorage, &mut map] {
+        f.insert("acl", [rule("fd7a::1/128")]);
+    }
+    for f in [&bart as &dyn Filter, &map] {
+        assert!(!f.can_access(
+            &packet(IpProto::ICMP, "100.64.0.9", "100.100.1.1", 0),
+            ["cap/a"]
+        ));
+        assert!(f.can_access(&packet(IpProto::ICMPV6, "fd7a::9", "fd7a::1", 0), ["cap/a"]));
+    }
+}
+
 /// Rules are independent: a packet from inside one rule's narrow source prefix is still matched
 /// by another rule whose broader source prefix also covers it (match.go:23 tests each rule's own
 /// `SrcsContains`).
