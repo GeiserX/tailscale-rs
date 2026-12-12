@@ -3806,12 +3806,7 @@ mod key_commit_tests {
                 std::fs::remove_dir_all(dir).ok();
                 write_cache(&dir.join(NETMAP_CACHE_DIR), k2.public).await;
 
-                // The runner publishes the replay before it connects for registration. A
-                // separate listener per boot lets us observe that boundary even when a key
-                // mismatch keeps whois and route queries waiting for the first live map.
-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-                let mut srv = offline(&store, dir);
-                srv.control_url = Some(format!("http://{}", listener.local_addr().unwrap()));
+                let srv = offline(&store, dir);
                 let want = if committed {
                     k2.public
                 } else {
@@ -3823,14 +3818,26 @@ mod key_commit_tests {
                     want,
                     "registration key"
                 );
+                // Hold the child runtime's only blocking worker so tokio::fs cannot
+                // read the cache before we subscribe. Registration only tells us the
+                // runner queued the replay, not that the tracker processed it.
+                let (ready, occupied) = tokio::sync::oneshot::channel();
+                let (release, gate) = tokio::sync::oneshot::channel::<()>();
+                let worker = tokio::task::spawn_blocking(move || {
+                    ready.send(()).unwrap();
+                    let _ = gate.blocking_recv();
+                });
+                occupied.await.unwrap();
                 let dev = srv.device().await.expect("the device starts offline");
-                let _registration =
-                    tokio::time::timeout(Duration::from_secs(10), listener.accept())
-                        .await
-                        .expect("registration started after replay")
-                        .unwrap();
-                // Ask the tracker for its snapshot after the replay was enqueued.
-                let peers = dev.watch_netmap().await.unwrap();
+                let mut peers = dev.watch_netmap().await.unwrap();
+                release.send(()).unwrap();
+                worker.await.unwrap();
+                // The tracker publishes even when a mismatched key withholds all
+                // peers. In that case route lookups wait for a live map.
+                tokio::time::timeout(Duration::from_secs(10), peers.changed())
+                    .await
+                    .expect("the tracker processed the replay")
+                    .expect("the tracker is alive");
                 assert_eq!(peers.borrow().len(), usize::from(committed));
                 if committed {
                     let route = std::net::IpAddr::from([100, 64, 0, 2]);
@@ -3899,6 +3906,7 @@ mod key_commit_tests {
         fn real_device_scenarios() {
             let dir = PathBuf::from(std::env::var_os(SCENARIO_DIR).expect("run by its parent"));
             tokio::runtime::Builder::new_multi_thread()
+                .max_blocking_threads(1)
                 .enable_all()
                 .build()
                 .unwrap()
