@@ -97,8 +97,37 @@ async fn run_disco_key_observer(
             },
         };
 
+        let _order = env.tracker_input_order().await;
         if let Err(e) = env.publish(msg).await {
             tracing::error!(error = %e, "publishing an observed peer disco key");
+        }
+    }
+}
+
+/// Test access to the observer forwarder (`run_disco_key_observer`), over a channel the test
+/// feeds, and test-only messages.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    /// Run the real observer forwarder until its channel closes.
+    pub(crate) async fn run_observer(
+        observed: tokio::sync::mpsc::UnboundedReceiver<DiscoKeyObserved>,
+        env: Env,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) {
+        run_disco_key_observer(observed, env, shutdown).await;
+    }
+
+    /// Keeps the actor busy until the sender is dropped or used, so asks queue behind it, as a
+    /// STUN sweep waiting for a socket does after a failed rebind.
+    pub(crate) struct Park(pub(crate) tokio::sync::oneshot::Receiver<()>);
+
+    impl Message<Park> for DirectManager {
+        type Reply = ();
+
+        async fn handle(&mut self, park: Park, _ctx: &mut Context<Self, Self::Reply>) {
+            park.0.await.ok();
         }
     }
 }
@@ -1863,24 +1892,6 @@ impl Message<Arc<PeerState>> for DirectManager {
         }
         #[cfg(not(feature = "portmapper"))]
         let _ = had_peers;
-    }
-}
-
-/// Test-only messages.
-#[cfg(test)]
-pub(crate) mod test_support {
-    use super::*;
-
-    /// Keeps the actor busy until the sender is dropped or used, so asks queue behind it, as a
-    /// STUN sweep waiting for a socket does after a failed rebind.
-    pub(crate) struct Park(pub(crate) tokio::sync::oneshot::Receiver<()>);
-
-    impl Message<Park> for DirectManager {
-        type Reply = ();
-
-        async fn handle(&mut self, park: Park, _ctx: &mut Context<Self, Self::Reply>) {
-            park.0.await.ok();
-        }
     }
 }
 

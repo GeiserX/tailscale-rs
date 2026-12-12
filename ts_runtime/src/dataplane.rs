@@ -492,24 +492,11 @@ impl kameo::Actor for DataplaneActor {
         // Peers advertise their disco key over TSMP immediately after an eligible WireGuard
         // session is established, so the sink must be installed before the dataplane starts
         // running or the first advertisement is lost.
-        let (disco_key_tx, mut disco_key_rx) = mpsc::unbounded_channel();
+        let (disco_key_tx, disco_key_rx) = mpsc::unbounded_channel();
         dataplane.install_disco_key_sink(Some(disco_key_tx)).await;
 
-        let disco_key_env = env.clone();
-        let disco_key_task = tokio::task::spawn(async move {
-            while let Some((peer, advert)) = disco_key_rx.recv().await {
-                let key = ts_keys::DiscoPublicKey::from(advert.key);
-
-                tracing::debug!(?peer, %key, "publishing TSMP-advertised peer disco key");
-
-                if let Err(e) = disco_key_env
-                    .publish(PeerDiscoKeyAdvertisement { peer, key })
-                    .await
-                {
-                    tracing::error!(error = %e, "publishing TSMP disco-key advertisement");
-                }
-            }
-        });
+        let disco_key_task =
+            tokio::task::spawn(forward_disco_key_adverts(disco_key_rx, env.clone()));
 
         env.subscribe::<PeerRouteUpdate>(&slf).await?;
         env.subscribe::<SelfRouteUpdate>(&slf).await?;
@@ -841,6 +828,67 @@ fn apply_tunnel_peer(
             hybrid: false,
         },
     );
+}
+
+/// Publish each TSMP disco-key advertisement the data plane learns as a
+/// [`PeerDiscoKeyAdvertisement`] for the peer tracker, under
+/// [`Env::tracker_input_order`](crate::Env::tracker_input_order) so none lands between a map's two
+/// bus messages. Ends when the data plane drops its sink.
+async fn forward_disco_key_adverts(
+    mut adverts: mpsc::UnboundedReceiver<ts_dataplane::async_tokio::LearnedDiscoKey>,
+    env: Env,
+) {
+    while let Some((peer, advert)) = adverts.recv().await {
+        let key = ts_keys::DiscoPublicKey::from(advert.key);
+
+        tracing::debug!(?peer, %key, "publishing TSMP-advertised peer disco key");
+
+        let _order = env.tracker_input_order().await;
+        if let Err(e) = env.publish(PeerDiscoKeyAdvertisement { peer, key }).await {
+            tracing::error!(error = %e, "publishing TSMP disco-key advertisement");
+        }
+    }
+}
+
+/// Test access to the TSMP advertisement forwarder ([`forward_disco_key_adverts`]), and what the
+/// runner's handoff tests read off a live [`DataplaneActor`].
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    /// Run the real forwarder until its channel closes.
+    pub(crate) async fn forward_adverts(
+        adverts: mpsc::UnboundedReceiver<ts_dataplane::async_tokio::LearnedDiscoKey>,
+        env: Env,
+    ) {
+        forward_disco_key_adverts(adverts, env).await;
+    }
+
+    /// Keeps the actor busy until the sender is dropped or used, so asks queue behind it.
+    pub(crate) struct Park(pub(crate) tokio::sync::oneshot::Receiver<()>);
+
+    impl Message<Park> for DataplaneActor {
+        type Reply = ();
+
+        async fn handle(&mut self, park: Park, _ctx: &mut Context<Self, Self::Reply>) {
+            park.0.await.ok();
+        }
+    }
+
+    /// The public half of the key the tunnel runs under.
+    pub(crate) struct TunnelKey;
+
+    impl Message<TunnelKey> for DataplaneActor {
+        type Reply = Option<ts_keys::NodePublicKey>;
+
+        async fn handle(
+            &mut self,
+            _: TunnelKey,
+            _ctx: &mut Context<Self, Self::Reply>,
+        ) -> Self::Reply {
+            Some(self.dataplane.inner().await.wireguard.public_key())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1407,37 +1455,5 @@ mod tests {
         );
         assert_eq!(dp.ur_out.table, HashMap::from([(kept, direct)]));
         assert_eq!(dp.derp_routes, HashMap::from([(kept, derp)]));
-    }
-}
-
-/// What the runner's handoff tests read off a live [`DataplaneActor`].
-#[cfg(test)]
-pub(crate) mod test_support {
-    use super::*;
-
-    /// Keeps the actor busy until the sender is dropped or used, so asks queue behind it.
-    pub(crate) struct Park(pub(crate) tokio::sync::oneshot::Receiver<()>);
-
-    impl Message<Park> for DataplaneActor {
-        type Reply = ();
-
-        async fn handle(&mut self, park: Park, _ctx: &mut Context<Self, Self::Reply>) {
-            park.0.await.ok();
-        }
-    }
-
-    /// The public half of the key the tunnel runs under.
-    pub(crate) struct TunnelKey;
-
-    impl Message<TunnelKey> for DataplaneActor {
-        type Reply = Option<ts_keys::NodePublicKey>;
-
-        async fn handle(
-            &mut self,
-            _: TunnelKey,
-            _ctx: &mut Context<Self, Self::Reply>,
-        ) -> Self::Reply {
-            Some(self.dataplane.inner().await.wireguard.public_key())
-        }
     }
 }

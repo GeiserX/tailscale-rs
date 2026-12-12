@@ -451,8 +451,8 @@ impl Runtime {
         // The control runner forwards control's clock (Go `onControlTime`) to the peer tracker,
         // which judges peer expiry against it.
         let (control_time_tx, control_time_rx) = watch::channel(None);
-        // The control runner's epoch (Go's `b.cc`), which a logout moves: the peer tracker
-        // re-admits a retained peer set only within the epoch that offered it.
+        // The control runner's epoch (Go's `b.cc`), which a logout moves: the peer tracker judges
+        // its installed map again only within the epoch that offered it.
         let (control_epoch_tx, control_epoch_rx) = watch::channel(ts_control::Epoch::initial());
         let peer_tracker = PeerTracker::spawn((
             env.clone(),

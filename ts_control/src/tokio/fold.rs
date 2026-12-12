@@ -673,7 +673,7 @@ fn apply_peer_deltas(
 }
 
 /// DS1's overlap rule for one frame's `PeersRemoved` and `PeersChanged`, the one decision the
-/// fold, the netmap cache's aggregate and the runtime's peer tracker share: every removal before
+/// fold and the netmap cache's aggregate share: every removal before
 /// every upsert (Go `map.go:577-603`), so a node a frame both removes and upserts is kept, with the
 /// upserted row, and stays one row per control node id. Returns the removals to apply first: the
 /// removed ids the frame does not also upsert, each once. The caller then applies every upsert in
@@ -1223,6 +1223,27 @@ pub(super) mod tests {
         );
         assert_eq!(m.peers.keys().copied().collect::<Vec<_>>(), [5]);
         assert_eq!(m.peers[&5].stable_id.0, "new");
+    }
+
+    /// `tsr-5u0`, on the live fold (`map.go:584-672`): a frame that upserts a node and also
+    /// carries liveness and a patch for it applies them on top of the row it just upserted, so
+    /// the new peer is not left with the stale (empty) reachability the upsert carried.
+    #[test]
+    fn a_frames_patch_and_liveness_apply_to_the_node_it_upserts() {
+        let at = DateTime::<Utc>::UNIX_EPOCH;
+        let m = folded(
+            &[
+                r#"{"Node": {"ID": 1}, "Peers": [{"ID": 5}]}"#,
+                r#"{"PeersChanged": [{"ID": 7, "StableID": "n7"}], "OnlineChange": {"7": true},
+                    "PeersChangedPatch": [{"NodeID": 7, "DERPRegion": 9,
+                        "Endpoints": ["192.0.2.7:41641"]}]}"#,
+            ],
+            at,
+        );
+        let row = &m.peers[&7];
+        assert_eq!(row.underlay_addresses, ["192.0.2.7:41641".parse().unwrap()]);
+        assert_eq!(row.derp_region.map(|r| r.0.get()), Some(9));
+        assert_eq!(row.online, Some(true));
     }
 
     /// Review 88 M3: the packet filter's chunks and their capability grants in sequence, as Go's

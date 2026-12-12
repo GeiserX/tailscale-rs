@@ -1,0 +1,65 @@
+//! The recorder of the differential test, for the tree before the install cutover: the same
+//! scripts as the branch's `differential_tests.rs`, driven the way the base's control runner drove
+//! the tracker (`Arc<StateUpdate>` and `EpochStarted`, both published on the bus). It is not
+//! compiled on the branch; the module docs of `differential_tests.rs` ("Recording the base") say
+//! where it goes. Its output is `peer_tracker/testdata/differential_base.txt`.
+
+#[path = "differential_script.rs"]
+mod script;
+
+use std::sync::Arc;
+
+use ts_control::{FoldedMap, NetmapCacheAck, SessionOpen};
+
+use self::script::{Driver, Harness, run, scripts};
+use super::EpochStarted;
+
+struct Base;
+
+impl Driver for Base {
+    /// What `Message<Status>` did: project the map, put the cache acknowledgement on the update,
+    /// and publish it (the tracker took it off the bus).
+    async fn map(
+        h: &mut Harness,
+        open: SessionOpen,
+        folded: Arc<FoldedMap>,
+        ack: Option<NetmapCacheAck>,
+    ) {
+        let mut update = h.projection.project(open, &folded);
+        update.netmap_cache = ack;
+        h.env
+            .publish(Arc::new(update))
+            .await
+            .expect("the bus is alive");
+    }
+
+    async fn replay(h: &mut Harness) {
+        crate::control_runner::test_support::replay(&h.cache_dir, &h.env, &h.tracker).await;
+    }
+
+    /// `ControlRunner::enter_epoch` at the base: the epoch moved first, the control time and the
+    /// projection were cleared, `EpochStarted` followed.
+    async fn logout(h: &mut Harness) {
+        h.epoch = h.epoch.next();
+        h.epoch_tx.send_replace(h.epoch);
+        h.write_time(None).await;
+        h.projection.reset();
+        h.env
+            .publish(EpochStarted(h.epoch))
+            .await
+            .expect("the bus is alive");
+    }
+}
+
+#[tokio::test]
+#[ignore = "a recorder, run by hand"]
+async fn record_the_base_transcripts() {
+    let path = std::env::var("TRANSCRIPT_OUT").expect("TRANSCRIPT_OUT");
+    let all: std::collections::BTreeMap<_, _> = scripts()
+        .into_iter()
+        .map(|s| (s.name, run::<Base>(s.name)))
+        .collect();
+    let header = "# The base's transcripts (commit d4449ed5, the tree before the install cutover), recorded as the module docs of `differential_tests.rs` describe (\"Recording the base\"): TRANSCRIPT_OUT=<file> cargo +1.95.0 test -p geiserx_ts_runtime --lib -- --ignored record_the_base_transcripts\n";
+    std::fs::write(path, header.to_string() + &all.values().cloned().collect::<String>())
+        .expect("write");
+}
