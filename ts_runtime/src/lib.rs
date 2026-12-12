@@ -176,6 +176,9 @@ pub struct Runtime {
     /// Receiver for the device connection-state cell, fed by the control runner. Read by
     /// [`Runtime::watch_state`] and [`Runtime::wait_until_running`].
     state_rx: watch::Receiver<DeviceState>,
+    /// Receiver for the node's identity, fed by the control runner's key handoff. Read by
+    /// [`Runtime::watch_key_state`].
+    key_rx: watch::Receiver<ts_keys::PersistState>,
     /// Receiver for the retained peer-capability grants, fed by the packet-filter updater. Read by
     /// [`Runtime::whois`] to resolve the flow-scoped cap map (Go `apitype.WhoIsResponse.CapMap`).
     cap_grants_rx: watch::Receiver<packetfilter::CapGrants>,
@@ -550,6 +553,9 @@ impl Runtime {
         // `on_start` can publish `Failed`/`NeedsLogin` and still return `Err` without the sender
         // being tied to a `Self` that never gets constructed on a hard registration failure.
         let (state_tx, state_rx) = watch::channel(DeviceState::Connecting);
+        // The identity the node runs under, republished when control accepts another; the runtime
+        // keeps this receiver, which has already seen the start-up value.
+        let (key_tx, key_rx) = watch::channel(ts_keys::PersistState::from(&*env.keys));
 
         // Seed the live advertised-route preference from the startup config before `config` moves
         // into the control runner, so the runtime setters compose against the configured baseline.
@@ -576,6 +582,7 @@ impl Runtime {
                 auth_key,
                 env: env.clone(),
                 state_tx,
+                key_tx,
                 tka_authority: tka_authority_tx,
                 home_region: home_region_tx,
                 control_time: control_time_tx,
@@ -658,6 +665,7 @@ impl Runtime {
             accept_dns_tx: pref_cells.accept_dns,
             active_exit_rx,
             state_rx,
+            key_rx,
             cap_grants_rx,
             invalid_filter_rx,
             advertise,
@@ -1550,6 +1558,19 @@ impl Runtime {
     /// outcome and node-key expiry.
     pub fn watch_state(&self) -> watch::Receiver<DeviceState> {
         self.state_rx.clone()
+    }
+
+    /// Watch the node's identity as control last accepted it.
+    ///
+    /// The initial value is the start-up keys. Each time a map's `Persist` names another node key,
+    /// or only clears the rotation anchor, the new [`PersistState`](ts_keys::PersistState) is
+    /// published here, before that map's tailnet-lock sync. The machine, network-lock and ACME keys
+    /// are the start-up ones. Persist each value to restart on the key control holds; the runtime
+    /// does not wait for the write. The receiver starts with the start-up value already seen, so
+    /// a rotation published before the first [`changed`](watch::Receiver::changed) is not lost, and
+    /// after the runtime stops, the last value is still delivered.
+    pub fn watch_key_state(&self) -> watch::Receiver<ts_keys::PersistState> {
+        self.key_rx.clone()
     }
 
     /// Wait until the device finishes registering, returning a typed outcome.

@@ -2525,8 +2525,24 @@ substantive commits are assessed above.
   map runs all three again; Go logs a failed step and goes on, but here a step fails only when its
   actor has stopped. **Kept difference.** When the latest `Persist` key is not the map's self key Go
   makes the engine keyless (`local.go:6487`); this tree keeps the last applied key, since the tunnel
-  has no keyless state. Restart after a rotation is unchanged: the stored start-up key is loaded and
-  tried, and the durable write of the new key is the next slice's.
+  has no keyless state. Restart after a rotation: see the next row.
+- **The node key control accepted is committed, and a cache is replayed only under it**
+  (`ipn/ipnlocal/local.go:2039-2043`, `:2083`, `:6486-6497`, `netmapcache/netmapcache.go:270-281`) —
+  **ported, with two kept differences**. `KeyHandoff::adopt` publishes each changed `Persist` (a new
+  node key, or only a cleared rotation anchor) on `Device::watch_key_state`, where Go calls
+  `SetPrefs`. `tsnet::Server` commits the latest value to its `store` or `dir`; `Server::close`
+  waits, within its timeout, for the writer to handle the latest identity published (intermediate
+  rotations may be coalesced by the watch, and a failed write is only logged). The cold start boots
+  the committed key and, when the cached netmap has a self node, replays its peers only if that
+  node's key is the boot key (`load_cached_netmap`); a cache with no self node has its peers
+  withheld by the existing no-self-node gate. The self node, DERP map and home region always replay. **Differences.** (1) The embedder
+  writes asynchronously, from a task that reads the watch; Go writes synchronously before the TKA
+  sync (`local.go:2083` before `:2107`), so a crash in the window loses the write. (2) A cache
+  whose self node has another key has its peers cleared. Go zeroes the engine key instead
+  (`local.go:6486-6497`); this tree has no keyless engine, so withholding the peers is the same
+  effect. **Shared with Go:** an identity control accepted but no map has carried yet is not
+  persisted, because Go also stores it only with the first status that carries the new `Persist`
+  (`control/controlclient/auto.go:428-430`, `:730-741`).
 
 `tsnet` has over a hundred commits in the window and is **not** re-derived here: that facade has its
 own line-by-line parity matrix in [`docs/TSNET_PARITY.md`](docs/TSNET_PARITY.md), and duplicating it

@@ -2223,6 +2223,7 @@ async fn the_installer_keeps_the_predecessor_of_an_expired_rotation_successor() 
 /// What a map that only patched peers looks like to the tracker.
 fn in_place_bits() -> LegacyBits {
     LegacyBits {
+        cached_key_mismatch: false,
         peers: true,
         node: false,
         whole_netmap: false,
