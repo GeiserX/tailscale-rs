@@ -1,9 +1,8 @@
 //! Network-link-change supervisor (opt-in, `network-monitor` feature).
 //!
 //! Bridges an OS [`LinkMonitor`](ts_netmon::LinkMonitor) to the engine's auto-recovery path. On
-//! each coalesced [`LinkChangeEvent`](ts_netmon::LinkChangeEvent) — a Wi-Fi switch, sleep/wake, or
-//! default-route change — it fires the engine's three "kicks" so the node recovers a direct path
-//! instead of silently degrading to DERP until the periodic timers eventually re-probe:
+//! loss of connectivity it cancels pending work. Minor online changes ask for a STUN refresh.
+//! Major changes such as a default-route switch trigger both recovery steps below.
 //!
 //! 1. **Re-bind + re-ping + immediate STUN** — `direct.ask(`[`RebindAndReprobe`]`)`. The single
 //!    message swaps the underlay socket, re-pings all candidates on it, and fires an immediate STUN
@@ -36,12 +35,12 @@
 use std::{sync::Arc, time::Duration};
 
 use kameo::{actor::ActorRef, message::Message};
-use ts_netmon::{LinkMonitor, LinkMonitorHandle};
+use ts_netmon::{LinkAction, LinkChangeEvent, LinkMonitor, LinkMonitorHandle};
 
 use crate::{
     Env, Error,
     derp_latency::MeasureNow,
-    direct::{DirectManager, RebindAndReprobe},
+    direct::{DirectManager, ReStun, RebindAndReprobe},
 };
 
 /// Minimum wall-clock interval between two rebinds. An event arriving within this window of the
@@ -59,17 +58,30 @@ const MIN_REBIND_INTERVAL: Duration = Duration::from_secs(1);
 pub struct NetmonSupervisor {
     /// Held for the actor's life: its `Drop` aborts the monitor's watcher task (clean shutdown).
     _handle: LinkMonitorHandle,
+    _reaction: LinkMonitorHandle,
 }
 
 /// Construction args: the link monitor to watch, the direct manager to drive, and the env (bus +
 /// shutdown).
 pub struct NetmonSupervisorArgs {
-    /// The OS (or, in this slice, synthetic / no-op) link-change source.
+    /// The OS or synthetic link-change source.
     pub monitor: Arc<dyn LinkMonitor>,
-    /// The direct underlay manager — `ask`ed [`RebindAndReprobe`] on each event.
+    /// The direct underlay manager that handles the selected action.
     pub direct: ActorRef<DirectManager>,
     /// Bus + shutdown signal. `MeasureNow` is published here; the loop exits when `shutdown` flips.
     pub env: Env,
+}
+
+// Production startup supplies just the direct manager and env. Tests can still inject
+// a manual source using the full args struct.
+impl From<(ActorRef<DirectManager>, Env)> for NetmonSupervisorArgs {
+    fn from((direct, env): (ActorRef<DirectManager>, Env)) -> Self {
+        Self {
+            monitor: Arc::new(SystemLinkMonitor),
+            direct,
+            env,
+        }
+    }
 }
 
 impl kameo::Actor for NetmonSupervisor {
@@ -83,57 +95,49 @@ impl kameo::Actor for NetmonSupervisor {
             env,
         } = args;
 
-        // Start the monitor's watcher, wired to the runtime shutdown signal. A failure to start the
-        // OS watcher (e.g. a route/netlink socket could not be opened) is non-fatal: log and run a
-        // never-yielding loop so the actor still exists (and tears down cleanly on shutdown) rather
-        // than failing the whole device for an opt-in convenience.
-        let (mut events, handle) = match monitor.watch(env.shutdown.clone()) {
-            Ok(pair) => pair,
-            Err(e) => {
-                tracing::error!(error = %e, "network monitor failed to start; link-change auto-rebind disabled");
-                // A no-op monitor's watch is infallible, but a real OS backend's may fail; keep the
-                // actor alive with a closed event stream so its lifecycle matches the others.
-                let (mut events, handle) = ts_netmon::NoopLinkMonitor
-                    .watch(env.shutdown.clone())
-                    .expect("noop monitor watch is infallible");
-                let loop_env = env.clone();
-                tokio::spawn(async move {
-                    run(&mut events, &direct, &loop_env).await;
-                });
-                return Ok(Self { _handle: handle });
-            }
-        };
-
-        tracing::debug!("network-monitor supervisor running");
-
-        // The reaction loop runs detached; it observes `env.shutdown` and ends when the event
-        // stream closes (handle dropped on actor stop) or shutdown flips. `direct`/`env` are moved
-        // in; the handle stays on `Self` so dropping the actor aborts the watcher.
-        tokio::spawn(async move {
+        // Watch failures remain non-fatal. Keep the same actor lifetime on unsupported targets.
+        let (mut events, handle) = monitor.watch(env.shutdown.clone()).unwrap_or_else(|e| {
+            tracing::error!(error = %e, "network monitor failed to start; link-change auto-rebind disabled");
+            ts_netmon::NoopLinkMonitor
+                .watch(env.shutdown.clone())
+                .expect("noop monitor watch is infallible")
+        });
+        let reaction = tokio::spawn(async move {
             run(&mut events, &direct, &env).await;
         });
-
-        Ok(Self { _handle: handle })
+        Ok(Self {
+            _handle: handle,
+            _reaction: LinkMonitorHandle::new(reaction),
+        })
     }
 }
 
-/// The reaction loop, factored out of `on_start` so the success and watch-failure paths share it.
-///
-/// For each coalesced event: if within [`MIN_REBIND_INTERVAL`] of the last completed rebind, mark a
-/// deferred rebind (coalescing further within-interval events into it) rather than reacting now;
-/// otherwise `direct.ask(RebindAndReprobe)` (serially) then `env.publish(MeasureNow)`. A deferred
-/// rebind fires once the interval elapses. Exits when the event stream closes or `env.shutdown`
-/// flips to `true` (shutdown wins over a pending deferred rebind).
-///
-/// Generic over the target actor purely so the unit tests can drive this **exact** production loop
-/// with a lightweight `RebindAndReprobe`-counting stand-in instead of standing up the whole
-/// dataplane; in production `A` is always [`DirectManager`].
+/// Stop even if startup races shutdown or an actor is blocked accepting a request.
 async fn run<A>(
-    events: &mut tokio::sync::mpsc::Receiver<ts_netmon::LinkChangeEvent>,
+    events: &mut tokio::sync::mpsc::Receiver<LinkChangeEvent>,
     direct: &ActorRef<A>,
     env: &Env,
 ) where
-    A: kameo::Actor + Message<RebindAndReprobe, Reply = Result<(), ts_magicsock::Error>>,
+    A: kameo::Actor
+        + Message<RebindAndReprobe, Reply = Result<(), ts_magicsock::Error>>
+        + Message<ReStun, Reply = Result<(), ts_magicsock::Error>>,
+{
+    let mut shutdown = env.shutdown.clone();
+    tokio::select! {
+        biased;
+        _ = shutdown.wait_for(|stop| *stop) => {}
+        () = reactions(events, direct, env) => {}
+    }
+}
+
+async fn reactions<A>(
+    events: &mut tokio::sync::mpsc::Receiver<LinkChangeEvent>,
+    direct: &ActorRef<A>,
+    env: &Env,
+) where
+    A: kameo::Actor
+        + Message<RebindAndReprobe, Reply = Result<(), ts_magicsock::Error>>
+        + Message<ReStun, Reply = Result<(), ts_magicsock::Error>>,
 {
     // The reaction itself: rebind + re-ping + immediate STUN (atomic in DirectManager, serial), then
     // re-netcheck via the bus. Shared by the immediate and deferred paths. Returns the completion
@@ -157,7 +161,6 @@ async fn run<A>(
         done
     }
 
-    let mut shutdown = env.shutdown.clone();
     // `None` until the first rebind completes; then the `Instant` the last rebind finished.
     let mut last_rebind: Option<tokio::time::Instant> = None;
     // Set when an event lands inside `MIN_REBIND_INTERVAL`: a rebind is owed and runs when the
@@ -171,18 +174,18 @@ async fn run<A>(
 
     loop {
         tokio::select! {
-            // Bias toward shutdown so a flip wins even over a pending deferred rebind.
+            // Go v1.106.0 wgengine/userspace.go:1165-1178,1218-1234. A queued
+            // loss of connectivity wins over a simultaneously due rebind.
             biased;
-
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
-                    break;
-                }
-            }
-
             event = events.recv() => {
-                match event {
-                    Some(_link_change) => {
+                match event.map(LinkChangeEvent::action) {
+                    Some(LinkAction::Minor { viable }) => {
+                        pending_event &= viable;
+                        if let Err(e) = direct.ask(ReStun).await {
+                            tracing::warn!(error = %e, "STUN refresh on minor link change");
+                        }
+                    }
+                    Some(LinkAction::Major) => {
                         // Event-storm backstop: an event landing too soon after the last completed
                         // rebind is DEFERRED, not dropped. (The debouncer already coalesces a single
                         // change's burst; this guards distinct settled events arriving back-to-back,
@@ -209,6 +212,7 @@ async fn run<A>(
                         pending_event = false;
                         last_rebind = Some(react(direct, env).await);
                     }
+                    Some(_) => pending_event = false, // Offline or an unknown action.
                     None => {
                         // Event stream closed (monitor watcher ended, e.g. handle dropped on actor
                         // stop, or a no-op monitor). Nothing more to react to.
@@ -271,17 +275,26 @@ mod tests {
         )
     }
 
-    /// A stand-in for `DirectManager` that counts `RebindAndReprobe` messages, so the reaction loop
-    /// can be tested with a real `ActorRef` without standing up the whole dataplane. The supervisor
-    /// only ever `ask`s `RebindAndReprobe`, so a counter actor answering that one message suffices.
+    /// Count both kinds of direct request without starting any network services.
     struct RebindCounter {
         count: Arc<AtomicUsize>,
+        stuns: Arc<AtomicUsize>,
     }
     impl kameo::Actor for RebindCounter {
-        type Args = Arc<AtomicUsize>;
+        type Args = (Arc<AtomicUsize>, Arc<AtomicUsize>);
         type Error = Error;
-        async fn on_start(count: Self::Args, _s: ActorRef<Self>) -> Result<Self, Self::Error> {
-            Ok(Self { count })
+        async fn on_start(
+            (count, stuns): Self::Args,
+            _s: ActorRef<Self>,
+        ) -> Result<Self, Self::Error> {
+            Ok(Self { count, stuns })
+        }
+    }
+    impl Message<ReStun> for RebindCounter {
+        type Reply = Result<(), ts_magicsock::Error>;
+        async fn handle(&mut self, _m: ReStun, _c: &mut Context<Self, Self::Reply>) -> Self::Reply {
+            self.stuns.fetch_add(1, Ordering::SeqCst);
+            Ok(())
         }
     }
     impl Message<RebindAndReprobe> for RebindCounter {
@@ -341,7 +354,7 @@ mod tests {
         // A real `ActorRef` answering only `RebindAndReprobe` — the one message the supervisor
         // sends. Because the production `run` is generic over the actor type, the test drives the
         // EXACT production loop with this stand-in (no dataplane required, no logic duplicated).
-        let direct = RebindCounter::spawn(rebinds.clone());
+        let direct = RebindCounter::spawn((rebinds.clone(), Arc::default()));
 
         let tap = MeasureNowTap::spawn(measures.clone());
         env.subscribe::<MeasureNow>(&tap).await.unwrap();
@@ -381,18 +394,14 @@ mod tests {
     /// rebind that fires once the interval elapses — WITHOUT any further event being fired. Proves
     /// Fix 2: a genuine second link change inside the interval still drives a rebind (bounded to the
     /// interval) instead of being lost until the periodic re-probe. Driven through a real
-    /// `ManualLinkMonitor` (so `LinkChangeEvent`s come from the legitimate event source — the type is
-    /// `#[non_exhaustive]` and can't be constructed outside `ts_netmon`) against the EXACT production
-    /// `run` loop via the generic stand-in. Uses real (short) time — this crate's dev-deps don't
-    /// enable tokio `test-util`, so the existing netmon tests all use real time; the one ~1s wait
-    /// exercises the real backstop interval (as the prior drop-test did).
+    /// `ManualLinkMonitor` against the production `run` loop via the generic stand-in.
     #[tokio::test]
     async fn min_interval_defers_within_interval_event() {
         let (_sd_tx, sd_rx) = watch::channel(false);
         let env = test_env(sd_rx);
 
         let rebinds = Arc::new(AtomicUsize::new(0));
-        let direct = RebindCounter::spawn(rebinds.clone());
+        let direct = RebindCounter::spawn((rebinds.clone(), Arc::default()));
 
         // Real monitor with a tiny settle so each burst coalesces quickly into one real event.
         let (monitor, trigger) = ManualLinkMonitor::with_settle(Duration::from_millis(30));
@@ -446,7 +455,7 @@ mod tests {
         let env = test_env(sd_rx);
 
         let rebinds = Arc::new(AtomicUsize::new(0));
-        let direct = RebindCounter::spawn(rebinds.clone());
+        let direct = RebindCounter::spawn((rebinds.clone(), Arc::default()));
 
         let (monitor, trigger) = ManualLinkMonitor::with_settle(Duration::from_millis(30));
         let (mut events, _handle) = monitor.watch(env.shutdown.clone()).unwrap();
@@ -483,13 +492,64 @@ mod tests {
         drop(tokio::time::timeout(Duration::from_secs(1), loop_task).await);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn minor_refreshes_only_and_offline_cancels_deferred_rebind() {
+        use LinkAction::*;
+        for (change, expected, probes) in [
+            (Offline, 1, 0),
+            (Minor { viable: false }, 1, 1),
+            (Minor { viable: true }, 2, 1),
+        ] {
+            let (sd_tx, sd_rx) = watch::channel(false);
+            let env = test_env(sd_rx);
+            let rebinds = Arc::new(AtomicUsize::new(0));
+            let stuns = Arc::new(AtomicUsize::new(0));
+            let measures = Arc::new(AtomicUsize::new(0));
+            let direct = RebindCounter::spawn((rebinds.clone(), stuns.clone()));
+            let tap = MeasureNowTap::spawn(measures.clone());
+            env.subscribe::<MeasureNow>(&tap).await.unwrap();
+            let (tx, mut events) = tokio::sync::mpsc::channel(4);
+            let task = tokio::spawn(async move { run(&mut events, &direct, &env).await });
+            for event in [Major, Major, change] {
+                tx.try_send(event.into()).unwrap();
+            }
+            tokio::time::sleep(MIN_REBIND_INTERVAL * 2).await;
+            assert_eq!(stuns.load(Ordering::SeqCst), probes);
+            assert_eq!(rebinds.load(Ordering::SeqCst), expected);
+            assert_eq!(measures.load(Ordering::SeqCst), expected);
+            drop(sd_tx);
+            tokio::time::timeout(Duration::from_secs(1), task)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn stopped_system_monitor_never_opens_a_subscription() {
+        let (_tx, shutdown) = watch::channel(true);
+        let (mut events, _handle) = SystemLinkMonitor.watch(shutdown).unwrap();
+        assert_eq!(events.recv().await, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn already_stopped_supervisor_exits_even_with_idle_source() {
+        let (_sd_tx, sd_rx) = watch::channel(true);
+        let env = test_env(sd_rx);
+        let direct = RebindCounter::spawn(Default::default());
+        let (_tx, mut events) = tokio::sync::mpsc::channel(1);
+        tokio::time::timeout(Duration::from_secs(1), run(&mut events, &direct, &env))
+            .await
+            .expect("already true must stop the reaction loop");
+    }
+
     /// A shutdown flip ends the reaction loop even with the monitor still alive (no events fired).
     #[tokio::test]
     async fn shutdown_ends_loop() {
         let (sd_tx, sd_rx) = watch::channel(false);
         let env = test_env(sd_rx);
         let rebinds = Arc::new(AtomicUsize::new(0));
-        let direct = RebindCounter::spawn(rebinds.clone());
+        let direct = RebindCounter::spawn((rebinds.clone(), Arc::default()));
 
         // A real monitor's event stream that we never trigger — the loop should still end on the
         // shutdown flip alone.
@@ -510,7 +570,7 @@ mod tests {
     /// synthetic link event and asserts the reaction actually happened: the underlay socket is
     /// rebound AND a `MeasureNow`-driven re-measure path is exercised (the supervisor publishes
     /// `MeasureNow` on the bus). This proves the whole slice-(a) pipeline with no OS code — the
-    /// manual monitor stands in for the (later-slice) OS backend.
+    /// manual monitor stands in for the OS backend.
     ///
     /// A rebind is a NEW socket on the SAME port, as Go's `Rebind` (`rebind(keepCurrentPort)`,
     /// `wgengine/magicsock/magicsock.go:3840-3846`) followed by `ReSTUN`
@@ -640,5 +700,470 @@ mod tests {
         );
 
         drop(trigger);
+    }
+}
+
+/// Production selector. Constructing it does no work until the opt-in supervisor starts.
+struct SystemLinkMonitor;
+
+impl LinkMonitor for SystemLinkMonitor {
+    fn watch(
+        &self,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> std::io::Result<(
+        tokio::sync::mpsc::Receiver<LinkChangeEvent>,
+        LinkMonitorHandle,
+    )> {
+        if *shutdown.borrow() || shutdown.has_changed().is_err() {
+            return ts_netmon::NoopLinkMonitor.watch(shutdown);
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            Ok(ts_netmon::watch_changes(
+                shutdown,
+                system::subscribe,
+                system::snapshot,
+            ))
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            drop(shutdown);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "no link monitor on this platform",
+            ))
+        }
+    }
+}
+
+// Keep platform bindings here: the opt-in runtime already depends on Unix libc and Tokio net.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod system {
+    use std::{
+        ffi::CStr,
+        io,
+        net::IpAddr,
+        os::fd::{AsRawFd, FromRawFd, OwnedFd},
+        ptr,
+    };
+    use tokio::{io::unix::AsyncFd, sync::mpsc};
+    use ts_netmon::NetworkState;
+
+    pub(super) fn subscribe(
+        tx: mpsc::Sender<()>,
+    ) -> io::Result<impl Future<Output = io::Result<()>>> {
+        let fd = open()?;
+        // SAFETY: the nonblocking OwnedFd is moved into AsyncFd and its descriptor
+        // stays open and unchanged until deregistration and drop.
+        let socket = unsafe { AsyncFd::register_with_interest(fd, tokio::io::Interest::READABLE) }
+            .map_err(io::Error::other)?;
+        Ok(async move {
+            let mut buf = [0u8; 2048];
+            loop {
+                let mut ready = socket.readable().await?;
+                let result = ready.try_io(|fd| {
+                    // SAFETY: the descriptor is live and buf has space for the entire read.
+                    let n = unsafe {
+                        libc::recv(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0)
+                    };
+                    if n < 0 {
+                        Err(io::Error::last_os_error())
+                    } else {
+                        Ok(n as usize)
+                    }
+                });
+                let Ok(n) = result else { continue };
+                let n = n?;
+                if n == 0 {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                // No route payload becomes state. Even a truncated or multi-message
+                // datagram can only schedule a fresh snapshot after the burst settles.
+                if interesting(&buf[..n]) && tx.send(()).await.is_err() {
+                    return Ok(());
+                }
+            }
+        })
+    }
+
+    // Go v1.106.0 net/netmon/netmon_linux.go:59-81. No RTMGRP_LINK.
+    #[cfg(target_os = "linux")]
+    fn open() -> io::Result<OwnedFd> {
+        // SAFETY: socket takes only scalar arguments.
+        let fd = unsafe {
+            libc::socket(
+                libc::AF_NETLINK,
+                libc::SOCK_RAW | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                libc::NETLINK_ROUTE,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: this task takes sole ownership of the just-created descriptor.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        // SAFETY: the integer fields, including reserved padding, can all be zero.
+        let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+        addr.nl_family = libc::AF_NETLINK as _;
+        addr.nl_groups = (libc::RTMGRP_IPV4_IFADDR
+            | libc::RTMGRP_IPV6_IFADDR
+            | libc::RTMGRP_IPV4_ROUTE
+            | libc::RTMGRP_IPV6_ROUTE
+            | libc::RTMGRP_IPV4_RULE) as _;
+        // SAFETY: addr is a fully initialized sockaddr_nl, live for the call.
+        if unsafe {
+            libc::bind(
+                fd.as_raw_fd(),
+                (&raw const addr).cast(),
+                std::mem::size_of_val(&addr) as _,
+            )
+        } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(fd)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn interesting(buf: &[u8]) -> bool {
+        buf.len() >= size_of::<libc::nlmsghdr>()
+    }
+
+    // Go v1.106.0 net/netmon/netmon_darwin.go:34-43,60-119,150-165.
+    #[cfg(target_os = "macos")]
+    fn open() -> io::Result<OwnedFd> {
+        // SAFETY: socket takes only scalar arguments.
+        let fd = unsafe { libc::socket(libc::AF_ROUTE, libc::SOCK_RAW, 0) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: take sole ownership, including on a later fcntl failure.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        // SAFETY: both commands take an integer argument and the descriptor is live.
+        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0
+            || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(fd)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn interesting(buf: &[u8]) -> bool {
+        // One routing message per datagram. Never feed failed lookups (RTM_MISS)
+        // from the runtime's own probes back into the monitor.
+        matches!(buf, [_, _, 5, 1 | 2 | 3 | 0xc | 0xd | 0xe | 0x12, ..])
+    }
+
+    pub(super) async fn snapshot() -> io::Result<NetworkState> {
+        tokio::task::spawn_blocking(interfaces)
+            .await
+            .map_err(io::Error::other)?
+    }
+
+    fn interfaces() -> io::Result<NetworkState> {
+        let mut state = NetworkState::new(default_route()?);
+        let mut head = ptr::null_mut();
+        // SAFETY: getifaddrs initializes head on success. All pointers are borrowed
+        // only while walking this list and no borrow escapes into the snapshot.
+        if unsafe { libc::getifaddrs(&mut head) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut cur = head;
+        while !cur.is_null() {
+            // SAFETY: cur is a live node in the returned list.
+            let row = unsafe { &*cur };
+            cur = row.ifa_next;
+            if row.ifa_name.is_null() {
+                continue;
+            }
+            // SAFETY: the name is a C string owned by the list.
+            let name = unsafe { CStr::from_ptr(row.ifa_name) }.to_string_lossy();
+            let flags = row.ifa_flags as libc::c_int;
+            // SAFETY: address and mask, if non-null, are owned by this row.
+            let prefix = unsafe { prefix(row.ifa_addr, row.ifa_netmask) };
+            state.record(
+                &name,
+                flags & libc::IFF_UP != 0,
+                flags & libc::IFF_RUNNING != 0,
+                prefix,
+            );
+        }
+        // SAFETY: a single free of the head returned by getifaddrs.
+        unsafe { libc::freeifaddrs(head) };
+        Ok(state)
+    }
+
+    // SAFETY: addr and mask must come from the same live getifaddrs entry.
+    unsafe fn prefix(
+        addr: *const libc::sockaddr,
+        mask: *const libc::sockaddr,
+    ) -> Option<(IpAddr, u8)> {
+        if addr.is_null() || mask.is_null() {
+            return None;
+        }
+        // SAFETY: non-null sockaddr, with its concrete layout identified by sa_family.
+        let (offset, width) = match unsafe { (*addr).sa_family } as libc::c_int {
+            libc::AF_INET => (std::mem::offset_of!(libc::sockaddr_in, sin_addr), 4),
+            libc::AF_INET6 => (std::mem::offset_of!(libc::sockaddr_in6, sin6_addr), 16),
+            _ => return None,
+        };
+        // Darwin can omit trailing zero mask bytes. Do not form an aligned struct
+        // reference to a compact or unaligned sockaddr.
+        #[cfg(target_os = "macos")]
+        let mask_len = {
+            // SAFETY: both pointers are non-null and point at least to a length byte.
+            if usize::from(unsafe { (*addr).sa_len }) < offset + width {
+                return None;
+            }
+            usize::from(unsafe { (*mask).sa_len })
+                .saturating_sub(offset)
+                .min(width)
+        };
+        #[cfg(target_os = "linux")]
+        let mask_len = width;
+        // SAFETY: the IP bytes fit the address layout identified above. Read only
+        // present bytes of a compact mask, including no bytes for a /0.
+        let ip = unsafe { std::slice::from_raw_parts(addr.cast::<u8>().add(offset), width) };
+        let len = if mask_len == 0 {
+            0
+        } else {
+            let bytes =
+                unsafe { std::slice::from_raw_parts(mask.cast::<u8>().add(offset), mask_len) };
+            bytes.iter().map(|b| b.count_ones() as u8).sum()
+        };
+        let ip = match ip {
+            &[a, b, c, d] => IpAddr::from([a, b, c, d]),
+            _ => IpAddr::from(<[u8; 16]>::try_from(ip).ok()?),
+        };
+        Some((ip, len))
+    }
+
+    // Go v1.106.0 net/netmon/interfaces_linux.go:129-153,201-235. Also look for an
+    // IPv6-only default. Ignore the kernel's unreachable (::/0, lo, reject) sentinel.
+    #[cfg(target_os = "linux")]
+    fn default_route() -> io::Result<Option<String>> {
+        use std::{
+            fs::File,
+            io::{BufRead, BufReader},
+        };
+        for (path, v6) in [("/proc/net/route", false), ("/proc/net/ipv6_route", true)] {
+            let file = match File::open(path) {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            let mut best = None;
+            for line in BufReader::new(file).lines().take(1000) {
+                if let Some((metric, name)) = route_row(&line?, v6)
+                    && best.as_ref().is_none_or(|(old, _)| metric < *old)
+                {
+                    best = Some((metric, name.to_owned()));
+                }
+            }
+            if let Some((_, name)) = best {
+                return Ok(Some(name));
+            }
+        }
+        Ok(None)
+    }
+
+    #[cfg(any(test, target_os = "linux"))]
+    fn route_row(line: &str, v6: bool) -> Option<(u32, &str)> {
+        let fields: Vec<_> = line.split_ascii_whitespace().collect();
+        let (name, metric, flags) = match fields.as_slice() {
+            [
+                "00000000000000000000000000000000",
+                "00",
+                _,
+                _,
+                _,
+                metric,
+                _,
+                _,
+                flags,
+                name,
+            ] if v6 => (*name, u32::from_str_radix(metric, 16).ok()?, flags),
+            [name, "00000000", _, flags, _, _, metric, "00000000", ..] if !v6 => {
+                (*name, metric.parse().ok()?, flags)
+            }
+            _ => return None,
+        };
+        let flags = u32::from_str_radix(flags, 16).ok()?;
+        (flags & 0x201 == 1
+            && name != "lo"
+            && !name.starts_with("tailscale")
+            && !name.starts_with("wg"))
+        .then_some((metric, name))
+    }
+
+    // Go v1.106.0 net/netmon/defaultroute_darwin.go:44-76 and interfaces_bsd.go:24-65,112-148.
+    #[cfg(target_os = "macos")]
+    fn default_route() -> io::Result<Option<String>> {
+        let mut mib = [
+            libc::CTL_NET,
+            libc::PF_ROUTE,
+            0,
+            libc::AF_UNSPEC,
+            libc::NET_RT_DUMP2,
+            0,
+        ];
+        let mut len = 0;
+        // SAFETY: a read-only size query with a valid MIB and output length.
+        if unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as _,
+                ptr::null_mut(),
+                &mut len,
+                ptr::null_mut(),
+                0,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if len > 4 << 20 {
+            return Err(io::Error::other("routing table too large"));
+        }
+        len += len / 4;
+        if len == 0 {
+            return Ok(None);
+        }
+        let mut buf = vec![0u8; len];
+        // SAFETY: the buffer has len writable bytes. A growing table returns ENOMEM,
+        // which the monitor will retry without replacing its last good snapshot.
+        if unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as _,
+                buf.as_mut_ptr().cast(),
+                &mut len,
+                ptr::null_mut(),
+                0,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let Some(index) = route_index(buf.get(..len).ok_or(io::ErrorKind::InvalidData)?)? else {
+            return Ok(None);
+        };
+        let mut name = [0; libc::IF_NAMESIZE];
+        // SAFETY: the buffer has IF_NAMESIZE bytes and success writes a C string.
+        if unsafe { libc::if_indextoname(index.into(), name.as_mut_ptr()) }.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: if_indextoname succeeded above.
+        Ok(Some(
+            unsafe { CStr::from_ptr(name.as_ptr()) }
+                .to_string_lossy()
+                .into_owned(),
+        ))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn route_index(mut buf: &[u8]) -> io::Result<Option<u16>> {
+        const HEADER: usize = size_of::<libc::rt_msghdr2>();
+        let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+        while !buf.is_empty() {
+            let Some(&[a, b, 5, kind]) = buf.first_chunk::<4>() else {
+                return Err(invalid());
+            };
+            let len = usize::from(u16::from_ne_bytes([a, b]));
+            if len < HEADER || len > buf.len() {
+                return Err(invalid());
+            }
+            let (msg, rest) = buf.split_at(len);
+            buf = rest;
+            let flags = u32::from_ne_bytes(msg[8..12].try_into().map_err(|_| invalid())?);
+            let present = u32::from_ne_bytes(msg[12..16].try_into().map_err(|_| invalid())?);
+            // UP | GATEWAY, no RTF_IFSCOPE, DST/GATEWAY/NETMASK all present.
+            if kind != libc::RTM_GET2 as u8 || flags & 0x1000003 != 3 || present & 7 != 7 {
+                continue;
+            }
+            let mut tail = &msg[HEADER..];
+            let mut next = || {
+                let len = usize::from(*tail.first()?);
+                let addr = tail.get(..len)?;
+                tail = tail.get(len.max(1).next_multiple_of(4)..)?;
+                Some(addr)
+            };
+            let dst = next().ok_or_else(invalid)?;
+            let _gateway = next().ok_or_else(invalid)?;
+            let mask = next().ok_or_else(invalid)?;
+            let zero = match dst.get(1).copied().map(i32::from) {
+                Some(libc::AF_INET) => dst.get(4..8) == Some(&[0; 4]),
+                Some(libc::AF_INET6) => dst.get(8..24) == Some(&[0; 16]),
+                _ => false,
+            };
+            if zero && mask.iter().skip(2).all(|&b| b == 0) {
+                return Ok(Some(u16::from_ne_bytes([msg[4], msg[5]])));
+            }
+        }
+        Ok(None)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn getifaddrs_prefix_uses_network_byte_order_and_compact_masks() {
+            // SAFETY: sockaddr_in contains only integers and byte arrays.
+            let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+            addr.sin_family = libc::AF_INET as _;
+            addr.sin_addr.s_addr = u32::from_ne_bytes([192, 0, 2, 1]);
+            let mut mask = addr;
+            mask.sin_addr.s_addr = u32::from_ne_bytes([255, 255, 255, 0]);
+            #[cfg(target_os = "macos")]
+            {
+                addr.sin_len = size_of::<libc::sockaddr_in>() as u8;
+                mask.sin_len = 7;
+            }
+            // SAFETY: addr and mask are matching, live AF_INET structures.
+            let got = unsafe { prefix((&raw const addr).cast(), (&raw const mask).cast()) };
+            assert_eq!(got, Some(("192.0.2.1".parse().unwrap(), 24)));
+        }
+
+        #[test]
+        fn linux_default_rows() {
+            assert_eq!(
+                route_row("eth0 00000000 00000000 0001 0 0 20 00000000", false),
+                Some((20, "eth0"))
+            );
+            for line in [
+                "",
+                "short row",
+                "tailscale0 00000000 0 0003 0 0 1 00000000",
+                "eth0 00000000 0 0003 0 0 1 00ffffff",
+            ] {
+                assert_eq!(route_row(line, false), None);
+            }
+            let v6 = "00000000000000000000000000000000 00 0 00 0 000000ff 0 0 00000003 eth1";
+            assert_eq!(route_row(v6, true), Some((255, "eth1")));
+            assert_eq!(route_row(&v6.replace("00000003", "00200200"), true), None);
+        }
+
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn darwin_default_and_noise() {
+            assert!(!interesting(&[4, 0, 5, 7])); // RTM_MISS
+            assert!(!interesting(&[1]));
+            assert!(interesting(&[4, 0, 5, 0xc])); // RTM_NEWADDR
+            let hdr = size_of::<libc::rt_msghdr2>();
+            let mut msg = vec![0; hdr + 36];
+            let len = msg.len() as u16;
+            msg[..2].copy_from_slice(&len.to_ne_bytes());
+            msg[2..6].copy_from_slice(&[5, 0x14, 4, 0]);
+            msg[8..12].copy_from_slice(&3u32.to_ne_bytes());
+            msg[12..16].copy_from_slice(&7u32.to_ne_bytes());
+            msg[hdr..hdr + 2].copy_from_slice(&[16, 2]);
+            msg[hdr + 16..hdr + 18].copy_from_slice(&[16, 2]);
+            assert_eq!(route_index(&msg).unwrap(), Some(4));
+            msg[8..12].copy_from_slice(&0x1000003u32.to_ne_bytes());
+            assert_eq!(route_index(&msg).unwrap(), None);
+            assert!(route_index(&msg[..hdr]).is_err());
+        }
     }
 }

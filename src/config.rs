@@ -236,20 +236,14 @@ pub struct Config {
     /// dual-stack overlay bind simply fails and the node stays inert on IPv6 rather than panicking.
     pub enable_ipv6: bool,
 
-    /// Whether to run an internal OS network-link monitor that automatically re-binds the underlay
-    /// socket and re-probes connectivity (re-ping, re-STUN, re-netcheck) on a link change — a Wi-Fi
-    /// switch, sleep/wake, or default-route change. Defaults to `false`.
+    /// Watch Linux or macOS network changes. Defaults to `false`. Minor changes
+    /// refresh endpoints, while major changes with a usable route rebind the socket
+    /// and recheck connectivity. Poll if the OS notification source fails.
     ///
-    /// Off by default to preserve this fork's pure-engine posture (per `AGENTS.md` this is a pure
-    /// engine, not a daemon): the embedder normally owns OS network-monitoring and calls
-    /// [`Device::rebind`](crate::Device::rebind) itself. When `false`, the runtime starts **zero**
-    /// extra monitor threads or sockets and behaves byte-for-byte as before; the manual
-    /// `Device::rebind` path is always available regardless of this flag.
-    ///
-    /// Enabling it requires the crate to be built with the `network-monitor` feature; setting this
-    /// `true` without that feature is a hard error at device startup (never a silent no-op). In this
-    /// slice the monitor has no OS backend wired yet, so enabling it spawns the supervisor against a
-    /// no-op event source (the Linux/macOS backends land in later slices).
+    /// Enabling this without the `network-monitor` feature fails at startup.
+    /// On unsupported platforms the monitor logs a warning and remains inactive.
+    /// With monitoring off, no monitor tasks or sockets are created. Embedders
+    /// can always call [`Device::rebind`](crate::Device::rebind) directly.
     pub network_monitor: bool,
 
     /// The fixed UDP port magicsock binds for WireGuard + disco, or `None` for an OS-chosen
