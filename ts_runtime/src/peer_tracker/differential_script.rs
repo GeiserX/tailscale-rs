@@ -1265,7 +1265,7 @@ pub(super) struct Harness {
     /// The running folded map of the session.
     pub folded: Arc<FoldedMap>,
     seen: Arc<Mutex<Vec<Arc<PeerState>>>>,
-    watch_rx: watch::Receiver<Vec<crate::status::StatusNode>>,
+    pub(super) watch_rx: watch::Receiver<Vec<crate::status::StatusNode>>,
     parked: std::cell::RefCell<Vec<(&'static str, Parked)>>,
     /// Control ID of every `PeerId` a snapshot ever held.
     control_of: HashMap<PeerId, i64>,

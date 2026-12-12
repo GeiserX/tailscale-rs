@@ -30,7 +30,7 @@ mod peer_db;
 #[cfg(test)]
 pub(crate) mod tka_wire_tests;
 
-use node_backend::{Admission, AdmitCtx, MissingSelf, NodeBackend};
+use node_backend::{Admission, AdmitCtx, NodeBackend};
 use peer_db::{ControlRow, Upsert};
 pub use peer_db::{DiscoKeyMatch, PeerDb};
 
@@ -1358,7 +1358,7 @@ impl Message<Install> for PeerTracker {
         let sample = *self.control_time.borrow();
         let now = local_now();
         let Some((admission, locked, in_place)) = self.install_in_epoch(&msg, sample, now) else {
-            tracing::debug!("dropping a map of another control epoch");
+            tracing::debug!("dropping a stale map or a map without a self node");
             return;
         };
         // A map installed in place walks no set, and leaves disco state behind only for a row it
@@ -1387,10 +1387,15 @@ impl Message<Reset> for PeerTracker {
         if let Some(timer) = self.expiry_timer.take() {
             timer.abort();
         }
+        // The socket also needs a snapshot when the retiring self node was silent
+        // and there are no peer deletions to announce.
+        let was_silent = self.silent_disco();
+        self.self_node = None;
+        self.user_profiles.clear();
         self.endpoint_disco.clear();
         self.map_epoch = None;
         // The cache is not written for the empty map; its flush handle stays for shutdown.
-        if !deletions.is_empty() {
+        if was_silent || !deletions.is_empty() {
             self.peer_watch.send_replace(self.status_peers());
             self.publish_peer_state(HashSet::default(), deletions, "logout withdrew the peers")
                 .await;
@@ -1411,7 +1416,7 @@ impl PeerTracker {
     }
 
     /// The synchronous part of an install: `None` when the control runner has left the map's
-    /// epoch. Otherwise the pass, whether a lock is in force and whether the map went in place.
+    /// epoch or the map lacks a self node. Otherwise the pass, lock state and in-place flag.
     /// The epoch cell's read lock is held from the check until the rows are written, so a logout's
     /// move to a new epoch (`ControlRunner::enter_epoch`, a synchronous write to that cell) waits
     /// for a pass already past its check, and the pass is ordered wholly before the logout or
@@ -1429,6 +1434,10 @@ impl PeerTracker {
             return None;
         }
         let (map, legacy) = (&install.map, install.legacy);
+
+        // A metadata-only cache replay can still reach the other subscribers. Reject
+        // it here before changing the epoch, profiles, clock, timer or cache.
+        let self_node = map.self_node.as_deref()?;
 
         // The session's profile table. A continuing map whose table is the retained map's has none
         // to restate, and keeps it: the fold copies the table only for a frame that carries
@@ -1484,10 +1493,7 @@ impl PeerTracker {
             && legacy.rebuild_without_removal
             && !legacy.whole_netmap
             && self.expiry.clock_delta() == clock_before
-            && !map
-                .self_node
-                .as_deref()
-                .is_some_and(Node::delta_updates_disabled);
+            && !self_node.delta_updates_disabled();
 
         let authority = self.tka_authority_snapshot();
         let admit = AdmitCtx {
@@ -1502,11 +1508,10 @@ impl PeerTracker {
         let (admission, in_place) = match in_place {
             Some(admission) => (admission, true),
             None => {
-                let whole = self.node.install_with(map.clone(), &admit, &mut hook);
-                let whole = whole.unwrap_or_else(|MissingSelf| {
-                    tracing::debug!("a map without a self node is not installed");
-                    Admission::default()
-                });
+                let whole = self
+                    .node
+                    .install_with(map.clone(), &admit, &mut hook)
+                    .ok()?;
                 (whole, false)
             }
         };

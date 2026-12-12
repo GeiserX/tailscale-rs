@@ -15,7 +15,10 @@
 //! [`NodeBackend::update_delta`] installs the same set as `install_with` would, for a map that
 //! changed only what Go's node mutations carry, while the last whole admission's verdicts hold.
 
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use ts_control::{CLOCK_SKEW_EXPIRY_FLOOR_SECS, ExpiryManager, FoldedMap, Node, PeerMap};
@@ -99,6 +102,9 @@ pub(super) struct NodeBackend {
     verdicts: TkaVerdictMemo,
     /// The last whole install's record; `None` while a delta may not skip the whole admission.
     last_whole: Option<WholeRecord>,
+    /// Go's previouslyExpired (ipn/ipnlocal/expiry.go:100-114). Only for logging,
+    /// including rows filtered by the lock. Never stores or restores a peer view.
+    logged_expiry: HashMap<ts_control::NodeId, ts_control::StableNodeId>,
 }
 
 impl NodeBackend {
@@ -113,6 +119,11 @@ impl NodeBackend {
         if map.self_node.is_none() {
             return Err(MissingSelf);
         }
+        self.logged_expiry.retain(|id, stable| {
+            map.peers
+                .get(id)
+                .is_some_and(|row| row.stable_id == *stable)
+        });
         self.map = Some(map.clone());
         let admission = self.admit_wire_rows(&map, ctx, hook);
         let control_now = ctx.clock.control_now(ctx.local_now);
@@ -255,6 +266,7 @@ impl NodeBackend {
     /// Drop the map and every installed row (Go's `nb.SetNetMap(nil)`). The `PeerId`s are never
     /// handed out again.
     pub(super) fn reset(&mut self) -> Admission {
+        self.logged_expiry.clear();
         self.map = None;
         self.last_whole = None;
         let (_, gone) = self
@@ -329,10 +341,10 @@ impl NodeBackend {
             .map(
                 |row| match ctx.clock.expired_view(row.view(), ctx.local_now) {
                     Some(view) => {
-                        // Log the transition only: a peer first seen expired or installed live is logged; one
-                        // already installed expired is not logged again.
-                        if (self.peers.control_row(view.id))
-                            .is_none_or(|(_, held)| !held.view().expired)
+                        if self
+                            .logged_expiry
+                            .insert(view.id, view.stable_id.clone())
+                            .is_none()
                         {
                             tracing::info!(
                                 stable_id = ?view.stable_id,
@@ -342,7 +354,12 @@ impl NodeBackend {
                         }
                         row.with_view(view)
                     }
-                    None => row,
+                    None => {
+                        if !row.view().expired {
+                            self.logged_expiry.remove(&row.view().id);
+                        }
+                        row
+                    }
                 },
             )
             .collect::<Vec<_>>();
@@ -893,6 +910,29 @@ mod tests {
         );
         assert_eq!(again.unwrap().upserts, set([id]));
         assert_eq!((view(&nb, 1), id_of(&nb, 1)), (&x, id));
+    }
+
+    #[test]
+    fn expiry_logging_survives_filtering_and_stops_at_renewal_or_removal() {
+        let authority = Arc::new(authority_trusting(&SigningKey::from_bytes(&[42; 32])));
+        let clock = ExpiryManager::new();
+        let now = at(1_700_000_000);
+        let ctx = ctx(&clock, Some(&authority), now);
+        let expired = with_expiry(row(1, 1), Some(now));
+        let mut nb = NodeBackend::default();
+        for _ in 0..2 {
+            nb.install_with(map(vec![expired.clone()]), &ctx, &mut plain_hook)
+                .unwrap();
+            assert!(installed(&nb).is_empty());
+            assert_eq!(nb.logged_expiry.get(&1), Some(&expired.stable_id));
+        }
+        nb.install_with(map(vec![row(1, 1)]), &ctx, &mut plain_hook)
+            .unwrap();
+        assert!(nb.logged_expiry.is_empty());
+        nb.install_with(map(vec![expired]), &ctx, &mut plain_hook)
+            .unwrap();
+        nb.install_with(map(vec![]), &ctx, &mut plain_hook).unwrap();
+        assert!(nb.logged_expiry.is_empty());
     }
 
     /// Under a lock, B rotates A away. B's expiry on the timer removes B (its broken key

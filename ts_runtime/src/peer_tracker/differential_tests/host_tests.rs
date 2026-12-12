@@ -914,6 +914,44 @@ async fn reset_a_reset_deletes_stops_the_timer_and_leaves_the_cache() {
     assert!(o.states.is_empty() && o.installed.is_empty());
 }
 
+#[tokio::test]
+async fn reset_clears_silent_disco_even_without_peers() {
+    for peers in [vec![], vec![P::new(2, 2)]] {
+        let mut rig = Rig::new("reset-silent").await;
+        let frame = whole(&peers).replace(
+            r#""cache-network-maps": null"#,
+            r#""cache-network-maps": null, "silent-disco": null"#,
+        );
+        rig.fresh(frame).await;
+        assert_eq!(rig.probe().await.self_id, Some(1));
+        let reset = rig.step(Step::Logout).await;
+        assert_eq!(rig.probe().await.self_id, None);
+        assert_eq!(reset.states.len(), 1);
+        assert!(!reset.states[0].silent);
+        assert!(rig.step(Step::Logout).await.states.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_replay_without_self_cannot_claim_the_epoch_or_set_the_clock() {
+    let (mut tracker, _authority) =
+        PeerTracker::for_test(crate::peer_tracker::tka_tests::test_env(), None);
+    let now = after(0);
+    let install = Install {
+        epoch: Epoch::initial(),
+        open: SessionOpen::Fresh,
+        map: Arc::default(),
+        cache_ack: None,
+        legacy: LegacyBits {
+            control_time: Some(now + chrono::TimeDelta::hours(2)),
+            ..Default::default()
+        },
+    };
+    assert!(tracker.install_in_epoch(&install, None, now).is_none());
+    assert_eq!(tracker.map_epoch, None);
+    assert!(tracker.expiry.clock_delta().is_zero());
+}
+
 /// Reset: the disco state does not outlive the session: the host holds none after a logout, and a
 /// peer of the same control ID comes back with control's key only, not the TSMP key the old session
 /// learned.
@@ -2235,6 +2273,24 @@ async fn a_patch_frame_is_installed_in_place_and_publishes_the_changed_row_only(
         judged,
         "nothing was judged whole"
     );
+}
+
+/// Go patchifies a known peer before trying the incremental path
+/// (control/controlclient/map.go:210,277-355). The folded difference decides here.
+#[tokio::test]
+async fn a_liveness_only_replacement_updates_the_watch_in_place() {
+    let mut rig = Rig::new("delta-watch").await;
+    rig.fresh(whole(&[P::new(2, 2).online(true)])).await;
+    let judged = rig.probe().await.whole_sets;
+    rig.cont(changed(&[P::new(2, 2).online(false).last_seen(-60)]))
+        .await;
+    assert_eq!(rig.probe().await.whole_sets, judged);
+    let expected = &rig.0.folded.peers[&2];
+    let watch = rig.0.watch_rx.borrow();
+    assert_eq!(watch.len(), 1);
+    assert_eq!(watch[0].online, Some(false));
+    assert!(expected.last_seen.is_some());
+    assert_eq!(watch[0].last_seen, expected.last_seen);
 }
 
 /// A patch that changes no installed row is quiet: no `PeerState`, the watch refreshed and the
