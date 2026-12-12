@@ -3786,18 +3786,6 @@ mod key_commit_tests {
             srv
         }
 
-        /// Whether the device holds the cached peer once it has replayed its cache. The peer
-        /// tracker answers a `whois` only after its first netmap update, so the replay has run.
-        async fn holds_cached_peer(dev: &Device) -> bool {
-            let unknown = SocketAddr::from(([100, 64, 0, 99], 0));
-            let replayed = tokio::time::timeout(Duration::from_secs(10), dev.whois(unknown))
-                .await
-                .expect("the replay answered");
-            assert!(replayed.expect("a whois").is_none());
-            let route = std::net::IpAddr::from([100, 64, 0, 2]);
-            !dev.peers_with_route(route).await.unwrap().is_empty()
-        }
-
         /// The restart: a store holding K2 (the write committed) and a cache written under K2
         /// boots K2 and replays its peer. A store still holding K (the K2 write failed) with the
         /// same cache supplies no peer.
@@ -3818,7 +3806,12 @@ mod key_commit_tests {
                 std::fs::remove_dir_all(dir).ok();
                 write_cache(&dir.join(NETMAP_CACHE_DIR), k2.public).await;
 
-                let srv = offline(&store, dir);
+                // The runner publishes the replay before it connects for registration. A
+                // separate listener per boot lets us observe that boundary even when a key
+                // mismatch keeps whois and route queries waiting for the first live map.
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let mut srv = offline(&store, dir);
+                srv.control_url = Some(format!("http://{}", listener.local_addr().unwrap()));
                 let want = if committed {
                     k2.public
                 } else {
@@ -3831,11 +3824,18 @@ mod key_commit_tests {
                     "registration key"
                 );
                 let dev = srv.device().await.expect("the device starts offline");
-                assert_eq!(
-                    holds_cached_peer(dev).await,
-                    committed,
-                    "the cached peer replays only under the boot key"
-                );
+                let _registration =
+                    tokio::time::timeout(Duration::from_secs(10), listener.accept())
+                        .await
+                        .expect("registration started after replay")
+                        .unwrap();
+                // Ask the tracker for its snapshot after the replay was enqueued.
+                let peers = dev.watch_netmap().await.unwrap();
+                assert_eq!(peers.borrow().len(), usize::from(committed));
+                if committed {
+                    let route = std::net::IpAddr::from([100, 64, 0, 2]);
+                    assert!(!dev.peers_with_route(route).await.unwrap().is_empty());
+                }
                 assert!(srv.close(Some(Duration::from_secs(10))).await);
             }
         }

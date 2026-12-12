@@ -370,11 +370,11 @@ pub enum PeerRefresh {
     /// The peer's current row: the one with the snapshot's control node ID, else the one with its
     /// stable ID (the same node under a new control node ID).
     Current(Box<Node>),
-    /// A netmap (live, or replayed from the disk cache) has arrived and has no row with either ID:
+    /// A live map or a cache replay under the boot key has no row with either ID:
     /// control withdrew the peer, and may have given its old address to another node.
     Withdrawn,
-    /// No netmap has arrived yet, so the tracker cannot tell; the caller's snapshot is all there
-    /// is.
+    /// The peer set is still unknown, including after a replay under another node key.
+    /// The caller's snapshot is all there is.
     NoNetmap,
 }
 
@@ -1142,7 +1142,8 @@ mod msg_impl {
         ///
         /// With no row by either ID, [`PeerRefresh::Withdrawn`] after a netmap and
         /// [`PeerRefresh::NoNetmap`] before the first one. A netmap replayed from the on-disk cache
-        /// counts, as Go installs it through the same `setControlClientStatusLocked` as a live one
+        /// counts if its self key matches the boot key. Go installs the cached map through the
+        /// same `setControlClientStatusLocked` as a live one
         /// (`ipn/ipnlocal/local.go:3413-3428`). The Taildrop send path
         /// (`tailscale::Device::send_file`) refuses a withdrawn peer, whose old address may now
         /// belong to another node, and uses its snapshot before the first netmap.
@@ -1240,6 +1241,8 @@ pub(crate) struct PeerState {
 pub(crate) struct LegacyBits {
     /// The projection carried a peer set (`peer_update.is_some()`).
     pub(crate) peers: bool,
+    /// The cache's self key differed from the boot key, so the runner withheld its peers.
+    pub(crate) cached_key_mismatch: bool,
     /// The projection carried the self node (`node.is_some()`).
     pub(crate) node: bool,
     /// The projection carried something Go builds a whole netmap for
@@ -1260,6 +1263,7 @@ impl LegacyBits {
     pub(crate) fn of(update: &ts_control::StateUpdate) -> Self {
         Self {
             peers: update.peer_update.is_some(),
+            cached_key_mismatch: false,
             node: update.node.is_some(),
             whole_netmap: update.node.is_some()
                 || update.derp.is_some()
@@ -1559,13 +1563,14 @@ impl PeerTracker {
         let changed = !upserts.is_empty() || !deletions.is_empty();
 
         if !legacy.peers {
-            // No peer set this response, so the peers' expiries are unchanged. A response carrying
-            // the self node is a full netmap even without `Peers`: control omits the field when the
-            // peer list is empty (`omitempty`), so a node that may see no peers never gets a peer
-            // set at all. Its (empty) peer state is known now; don't keep peer queries waiting for
-            // a peer set that will never come.
+            // Control omits an empty `Peers` (Go tailcfg/tailcfg.go:2073-2080), so a first
+            // self-only map normally establishes an empty peer set.
             if legacy.node && first_map {
-                self.service_pending_requests();
+                // A replay under another key still advances the watch, but cannot answer
+                // lookups or establish that a peer was withdrawn. Wait for the first live map.
+                if !legacy.cached_key_mismatch {
+                    self.service_pending_requests();
+                }
                 self.peer_watch.send_replace(self.status_peers());
             }
             // The refreshed snapshot, if the pass changed the netmap, so watchers (and `GetStatus`)

@@ -112,6 +112,7 @@ impl Rig {
         change: impl FnOnce(&mut LegacyBits),
     ) {
         let mut legacy = LegacyBits {
+            cached_key_mismatch: false,
             peers: true,
             node: false,
             whole_netmap: false,

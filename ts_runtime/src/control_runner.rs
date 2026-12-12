@@ -1741,7 +1741,7 @@ async fn replay_netmap_cache(
     env: &crate::Env,
     home_region: &watch::Sender<Option<ts_derp::RegionId>>,
 ) -> Option<ts_derp::RegionId> {
-    let update = load_cached_netmap(cache, chain, env.keys.node_keys.public).await?;
+    let (update, legacy) = load_cached_netmap(cache, chain, env.keys.node_keys.public).await?;
 
     let peers = match update.peer_update.as_ref() {
         Some(ts_control::PeerUpdate::Full(peers)) => peers.len(),
@@ -1750,7 +1750,7 @@ async fn replay_netmap_cache(
     tracing::info!(peers, "replaying cached netmap on cold start");
 
     // The same vouched frame, as the map the peer tracker installs (Go's cached `setNetMapLocked`):
-    // withheld peers are an empty set, and the tracker still learns the self node and profiles.
+    // the tracker learns the self node and profiles even when a key mismatch withheld the peers.
     let install = Install {
         epoch: Epoch::initial(),
         open: SessionOpen::Fresh,
@@ -1774,7 +1774,7 @@ async fn replay_netmap_cache(
             ..ts_control::FoldedMap::default()
         }),
         cache_ack: None,
-        legacy: LegacyBits::of(&update),
+        legacy,
     };
 
     if !publish_map(env, Arc::new(update), install).await {
@@ -2219,12 +2219,13 @@ impl MapHold {
 /// engine a key only when its public half is the cached netmap's node key
 /// (`ipn/ipnlocal/local.go:6486-6497`, `netmapcache.go:270-281`), so a cache written under another
 /// key reaches no peer. Rust has no keyless engine, so the cached peers are withheld here; the self
-/// node, DERP map and home region still replay.
+/// node, DERP map and home region still replay. Tell the tracker why the peers are absent so
+/// it does not infer a withdrawal from a map cached under another key.
 pub(crate) async fn load_cached_netmap(
     cache: &ts_control::NetmapCache,
     chain: &ChainState,
     boot_key: ts_keys::NodePublicKey,
-) -> Option<StateUpdate> {
+) -> Option<(StateUpdate, LegacyBits)> {
     let chain_on_disk = !matches!(chain, ChainState::None);
     let authority = chain.verified().map(|synced| synced.authority.as_ref());
     let mut update = cache
@@ -2266,7 +2267,8 @@ pub(crate) async fn load_cached_netmap(
         }
     }
 
-    if let Some(cached) = update.node.as_ref().filter(|n| n.node_key != boot_key) {
+    let mismatched = update.node.as_ref().filter(|n| n.node_key != boot_key);
+    if let Some(cached) = mismatched {
         tracing::warn!(
             cached = %cached.node_key,
             boot = %boot_key,
@@ -2277,7 +2279,11 @@ pub(crate) async fn load_cached_netmap(
         update.peer_patches.clear();
     }
 
-    Some(update)
+    let legacy = LegacyBits {
+        cached_key_mismatch: mismatched.is_some(),
+        ..LegacyBits::of(&update)
+    };
+    Some((update, legacy))
 }
 
 /// The node key the replay tests boot under; their cached self nodes carry it as `"Key"`.
@@ -2288,7 +2294,9 @@ pub(crate) const BOOT_KEY: [u8; 32] = [1; 32];
 #[cfg(test)]
 pub(crate) async fn replay_from_disk(cache: &ts_control::NetmapCache) -> Option<StateUpdate> {
     let chain = crate::tka_chain::read_chain(cache).await;
-    load_cached_netmap(cache, &chain, BOOT_KEY.into()).await
+    load_cached_netmap(cache, &chain, BOOT_KEY.into())
+        .await
+        .map(|(update, _)| update)
 }
 
 /// Whether the cached peers were written with the lock off while a chain is stored: no lock judged
@@ -4172,6 +4180,12 @@ mod netmap_cache_cold_start_tests {
             .expect("subscribe the tap");
         let (home_tx, home_rx) = watch::channel(None);
 
+        // Put a query in the mailbox before the cache reaches the tracker.
+        let status = tracker
+            .ask(crate::peer_tracker::GetStatus)
+            .enqueue()
+            .await
+            .expect("queued");
         let restored = replay_netmap_cache(
             &ts_control::NetmapCache::new(&dir),
             &crate::tka_chain::ChainState::None,
@@ -4183,6 +4197,12 @@ mod netmap_cache_cold_start_tests {
             .await
             .expect("the tracker processed the replayed update")
             .expect("the tracker is alive");
+        let status = std::pin::pin!(async move { status.await.unwrap() });
+        assert_eq!(
+            futures::poll!(status).is_pending(),
+            self_key != env.keys.node_keys.public,
+            "only a cache under the boot key can answer the parked status query"
+        );
         std::fs::remove_dir_all(&dir).ok();
         let relay_home = *home_rx.borrow();
         ColdStart {
@@ -4234,8 +4254,8 @@ mod netmap_cache_cold_start_tests {
     /// The cache was written under another node key than the one this start boots with
     /// (a K2 the store never committed). Go zeroes the engine's key when it is not the netmap's
     /// (`local.go:6486-6497`); here the cached peers are withheld. The self node, its knob and the
-    /// home region still replay, and the engine stays on the boot key. The tracker has published
-    /// the replayed update's snapshot before the peers are counted.
+    /// home region still replay, and the engine stays on the boot key. The tracker's watch has
+    /// advanced for the replay before the peers are counted.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_cache_written_under_another_node_key_supplies_no_peers() {
@@ -4251,6 +4271,66 @@ mod netmap_cache_cold_start_tests {
             .expect("peer tracker is alive");
         assert!(peers.is_empty(), "no cached peer is installed: {peers:?}");
         assert_eq!(stack.engine_keys().await, [stack.startup; 4]);
+    }
+
+    /// A cached self node under another key tells us nothing about a retained peer. The
+    /// first live map answers both a parked lookup and Taildrop's immediate refresh.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_key_mismatch_leaves_peer_queries_waiting_for_the_first_live_map() {
+        use crate::peer_tracker::{PeerByName, PeerRefresh, RefreshPeer, tka_tests::peer_node};
+
+        for present in [true, false] {
+            let env = test_env();
+            let mut me = peer_node("self-1", [1; 32], vec![]);
+            me.node_key = env.keys.node_keys.public;
+            let other = ts_keys::NodeKeyPair::new().public;
+            let tracker = cold_start("mismatch-queries", env, Some(other))
+                .await
+                .tracker;
+            let mut peer = peer_node("peer-2", [2; 32], vec![]);
+            peer.id = 2;
+            let lookup = tracker
+                .ask(PeerByName {
+                    name: peer.hostname.clone(),
+                })
+                .enqueue()
+                .await
+                .expect("queued");
+            // The refresh runs behind the lookup in the mailbox.
+            let refresh = tracker.ask(RefreshPeer::from(&peer)).await.unwrap();
+            let mut lookup = std::pin::pin!(async move { lookup.await.unwrap() });
+            assert_eq!(
+                (futures::poll!(lookup.as_mut()), refresh),
+                (std::task::Poll::Pending, PeerRefresh::NoNetmap)
+            );
+
+            let mut map = ts_control::FoldedMap {
+                self_node: Some(Arc::new(me)),
+                ..Default::default()
+            };
+            if present {
+                Arc::make_mut(&mut map.peers).insert(peer.id, Arc::new(peer.clone()));
+            }
+            let (_, install) = super::map_messages(
+                &mut Default::default(),
+                ts_control::SessionOpen::Fresh,
+                Arc::new(map),
+                None,
+                ts_control::Epoch::initial(),
+            );
+            tracker.ask(install).await.unwrap();
+            let found = tokio::time::timeout(std::time::Duration::from_secs(5), lookup)
+                .await
+                .expect("the live map answers the lookup");
+            assert_eq!(found.as_ref(), present.then_some(&peer));
+            let refresh = tracker.ask(RefreshPeer::from(&peer)).await.unwrap();
+            if present {
+                assert_eq!(refresh, PeerRefresh::Current(Box::new(peer)));
+            } else {
+                assert_eq!(refresh, PeerRefresh::Withdrawn);
+            }
+        }
     }
 
     /// The same replay, read before publication: a mismatched cache has no peer rows and no patches
@@ -4280,7 +4360,7 @@ mod netmap_cache_cold_start_tests {
             .await;
 
         let none = crate::tka_chain::ChainState::None;
-        let mismatched = super::load_cached_netmap(&cache, &none, boot)
+        let (mismatched, _) = super::load_cached_netmap(&cache, &none, boot)
             .await
             .expect("the cache loads");
         assert!(mismatched.peer_update.is_none(), "no peer rows");
@@ -4288,7 +4368,7 @@ mod netmap_cache_cold_start_tests {
         assert_eq!(mismatched.node.map(|n| n.node_key), Some(other));
         assert!(mismatched.derp.is_some(), "the DERP map replays");
 
-        let matching = super::load_cached_netmap(&cache, &none, other)
+        let (matching, _) = super::load_cached_netmap(&cache, &none, other)
             .await
             .expect("the cache loads");
         assert!(matches!(
@@ -4337,7 +4417,7 @@ mod netmap_cache_cold_start_tests {
         let none = crate::tka_chain::ChainState::None;
         for (label, cached, patches) in [("match", boot, 1), ("mismatch", other, 0)] {
             let dir = patch_only_cache(label, cached);
-            let update =
+            let (update, _) =
                 super::load_cached_netmap(&ts_control::NetmapCache::new(&dir), &none, boot)
                     .await
                     .expect("the cache loads");
@@ -7136,7 +7216,7 @@ mod status_handoff_tests {
                 "&params.env.keys,",
                 "params.env.keys.clone(),",
                 "let keys = self.params.env.keys.clone();",
-                "let update = load_cached_netmap(cache, chain, env.keys.node_keys.public).await?;",
+                "let (update, legacy) = load_cached_netmap(cache, chain, env.keys.node_keys.public).await?;",
             ],
             "a new read of the start-up keys: use `self.handoff.keys()`"
         );
