@@ -9,7 +9,7 @@
 //! RST, so a query whose answer does not fit a datagram has no path at all.
 //!
 //! What is served: the same [`decide`](crate::magic_dns::decide) responder the UDP path uses,
-//! reached through [`answer_query`], so an authoritative answer, a split-DNS forward and a
+//! reached through [`overlay_resolver`], so an authoritative answer, a split-DNS forward and a
 //! recursive forward all behave identically on both transports. The one deliberate difference is
 //! the `TC` bit — see [`ClientTransport`].
 //!
@@ -20,22 +20,28 @@
 //! for a TCP client is the one case the forwarder's relay cap leaves whole.
 //!
 //! Framing is RFC 1035 §4.2.2: each message, in both directions, is preceded by a two-byte
-//! big-endian length; a query longer than [`MAX_REQ_SIZE_TCP`] closes the connection, as in Go. Queries
-//! on one connection are answered **in order**: RFC 7766 §6.2.1 permits
-//! a server to answer out of order but does not require it, and in-order keeps a connection to a
-//! single task with no reply-matching state. The connection is reused until the client closes it or
-//! [`IDLE_TIMEOUT`] elapses with no new query. A stalled reply closes it after [`WRITE_TIMEOUT`].
+//! big-endian length; a query longer than [`MAX_REQ_SIZE_TCP`] closes the connection, as in Go.
+//!
+//! Queries on one connection are **pipelined**, as in Go v1.106.0 net/dns/manager.go:715-821: the
+//! reader keeps taking queries while earlier ones wait on an upstream, and one writer sends each
+//! answer as soon as it is ready, so later queries can overtake a slow forward. RFC 7766
+//! §6.2.1.1 allows the answers to go out in a different order from the queries. An authoritative
+//! answer is written as soon as it is decided; a forward runs on its own task, and at most
+//! [`MAX_PENDING_QUERIES_PER_CONN`] of them wait at once before the reader stops reading
+//! (backpressure). The connection is reused until the client closes it or [`IDLE_TIMEOUT`] elapses
+//! with no query and no answer pending. A stalled reply closes it after [`WRITE_TIMEOUT`].
 //!
 //! Anti-leak: forwarding rides the overlay netstack channel handed to [`serve`], never a host
 //! socket — the same channel, and so the same property, as the UDP responder.
 
-use std::sync::Arc;
+use std::{future::Future, pin::Pin, sync::Arc};
 
 use netstack::{netcore::Channel, netsock::TcpListener};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    sync::{Semaphore, watch},
-    time::{Duration, timeout},
+    sync::watch,
+    task::JoinSet,
+    time::{Duration, Instant, sleep_until, timeout},
 };
 
 use crate::magic_dns::{
@@ -43,53 +49,70 @@ use crate::magic_dns::{
     forward_plan, forward_query,
 };
 
-/// Resolve one client query end to end and return the wire response, or `None` when the query is
-/// malformed (nothing parseable to answer with — the caller drops it).
-///
-/// This is [`decide`] plus, for a [`Decision::Forward`], the overlay round trip that
-/// [`forward_plan`] selected. Unlike the UDP serve loop — which hands the slow forward back to be
-/// spawned so one hung upstream cannot head-of-line-block the single datagram socket every client
-/// shares — this awaits inline, because a TCP client already has a task and a socket of its own.
+/// How a query is answered: at once, or by a forward that has to wait on an upstream.
+enum Answer {
+    /// The wire response, ready to write.
+    Ready(Vec<u8>),
+    /// A forward still in progress. It runs on its own task so it never blocks the connection.
+    Pending(Pin<Box<dyn Future<Output = Vec<u8>> + Send + 'static>>),
+}
+
+/// The resolver the shipped server uses: [`decide`] plus, for a [`Decision::Forward`], the overlay
+/// round trip that [`forward_plan`] selected. It returns `None` when the query is malformed
+/// (nothing parseable to answer with — the caller closes the connection).
 ///
 /// Anti-leak: every forward rides `channel` (the overlay netstack), never a host socket.
-async fn answer_query(view: &DnsView, channel: &Channel, query: &[u8]) -> Option<Vec<u8>> {
-    match decide(view, query)? {
-        // A TCP client has no datagram budget, so the size check is a no-op here — it is called
-        // anyway because upstream calls it on every answered path and lets the family guard decide
-        // (Go `Resolver.Query`), and because that keeps the guard in one place.
-        Decision::Reply(response) => Some(check_response_size_and_set_tc(
-            query,
-            response,
-            ClientTransport::Tcp,
-        )),
-        Decision::Forward {
-            upstreams,
-            query,
-            servfail,
-            recursive,
-        } => Some(match forward_plan(view, upstreams, recursive) {
-            RecursivePlan::Udp(upstreams) => {
-                forward_query(
-                    channel,
-                    &upstreams,
-                    &query,
-                    servfail,
-                    ClientTransport::Tcp,
-                    view.upstream_tcp_retry(),
-                )
-                .await
+fn overlay_resolver(
+    view_rx: watch::Receiver<Arc<DnsView>>,
+    channel: Channel,
+) -> impl FnMut(Vec<u8>) -> Option<Answer> {
+    move |query| {
+        // Read the view fresh per query, exactly as the UDP responder does. The forward owns its
+        // `Arc` clone, so no borrow guard on the watch outlives this call.
+        let view = view_rx.borrow().clone();
+        Some(match decide(&view, &query)? {
+            // A TCP client has no datagram budget, so the size check is a no-op here — it is called
+            // anyway because upstream calls it on every answered path and lets the family guard
+            // decide (Go `Resolver.Query`), and because that keeps the guard in one place.
+            Decision::Reply(response) => Answer::Ready(check_response_size_and_set_tc(
+                &query,
+                response,
+                ClientTransport::Tcp,
+            )),
+            Decision::Forward {
+                upstreams,
+                query,
+                servfail,
+                recursive,
+            } => {
+                let channel = channel.clone();
+                Answer::Pending(Box::pin(async move {
+                    match forward_plan(&view, upstreams, recursive) {
+                        RecursivePlan::Udp(upstreams) => {
+                            forward_query(
+                                &channel,
+                                &upstreams,
+                                &query,
+                                servfail,
+                                ClientTransport::Tcp,
+                                view.upstream_tcp_retry(),
+                            )
+                            .await
+                        }
+                        RecursivePlan::Doh(doh_addr) => {
+                            crate::peerapi_doh::forward_doh(
+                                &channel,
+                                doh_addr,
+                                &query,
+                                servfail,
+                                ClientTransport::Tcp,
+                            )
+                            .await
+                        }
+                    }
+                }))
             }
-            RecursivePlan::Doh(doh_addr) => {
-                crate::peerapi_doh::forward_doh(
-                    channel,
-                    doh_addr,
-                    &query,
-                    servfail,
-                    ClientTransport::Tcp,
-                )
-                .await
-            }
-        }),
+        })
     }
 }
 
@@ -97,13 +120,14 @@ async fn answer_query(view: &DnsView, channel: &Channel, query: &[u8]) -> Option
 /// prefix above it closes the connection before the body is read or allocated.
 const MAX_REQ_SIZE_TCP: usize = 4096;
 
-/// How long a connection may sit with no new query before we close it.
+/// How long a connection may sit with no new query and no answer pending before we close it.
 ///
 /// RFC 7766 §6.2.3 leaves the value to the implementation but requires *some* bound: a stub
 /// resolver that opens a connection, asks one question and then goes quiet otherwise pins a task
 /// and a netstack socket (with its eagerly-allocated send/receive buffers) indefinitely. Long
 /// enough that a resolver reusing its connection for a burst of queries does not pay a fresh
-/// handshake for each, short enough that an abandoned connection is reclaimed promptly.
+/// handshake for each, short enough that an abandoned connection is reclaimed promptly. It does not
+/// run while a forward is pending: the client is then waiting on us, not idle.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long to wait for the rest of a message once its length prefix has arrived.
@@ -120,10 +144,19 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(45);
 /// Cap on concurrently served DNS-over-TCP connections.
 ///
 /// Each accepted connection holds a task plus a netstack TCP socket. Bound them the same way
-/// [`crate::peerapi`] bounds its request handlers: take a permit before spawning and drop the
+/// [`crate::peerapi`] bounds its request handlers: check capacity before spawning and drop the
 /// connection fail-closed when saturated. Dropping a DNS connection is benign — the stub resolver
 /// retries — and the alternative is letting a local client open sockets without limit.
 const MAX_INFLIGHT_CONNS: usize = 64;
+
+/// Cap on forwards waiting on an upstream for one connection.
+///
+/// Go v1.106.0 starts a goroutine per query (net/dns/manager.go:795-800) and bounds them only by
+/// the manager-wide `maxActiveQueries = 256` (manager.go:60,663-667), which drops the query when
+/// full. Here 64 connections × 4 bounds TCP forwards separately from UDP. A full connection
+/// stops reading, so the next query waits in the socket buffer and TCP flow control slows the
+/// client.
+const MAX_PENDING_QUERIES_PER_CONN: usize = 4;
 
 /// Accept and serve DNS-over-TCP connections on `listener` until it goes away.
 ///
@@ -142,7 +175,9 @@ pub(crate) async fn serve(
 ) {
     tracing::debug!(addr = %listener.local_addr(), "magic dns tcp accepting");
 
-    let inflight = Arc::new(Semaphore::new(MAX_INFLIGHT_CONNS));
+    // Like Go's session context (manager.go:816), each connection lives at most as long as
+    // the server. Dropping the set aborts the connections and in turn their pending forwards.
+    let mut connections = JoinSet::new();
 
     loop {
         let stream = match listener.accept().await {
@@ -153,113 +188,246 @@ pub(crate) async fn serve(
             }
         };
 
-        let Ok(permit) = inflight.clone().try_acquire_owned() else {
+        // Reap on accept so we never have to cancel an outstanding netstack accept request.
+        while connections.try_join_next().is_some() {}
+        if connections.len() >= MAX_INFLIGHT_CONNS {
             tracing::warn!(
                 client = %stream.remote_addr(),
                 "magic dns tcp drop: at max in-flight connections ({MAX_INFLIGHT_CONNS})"
             );
             // Dropping `stream` closes the connection; the stub resolver retries.
             continue;
-        };
+        }
 
-        let view_rx = view_rx.clone();
-        let forward_channel = forward_channel.clone();
-        tokio::spawn(async move {
-            let _permit = permit;
-            serve_conn(stream, view_rx, forward_channel).await;
-        });
+        connections.spawn(serve_conn(stream, view_rx.clone(), forward_channel.clone()));
+    }
+}
+
+/// Serve length-prefixed DNS queries on one connection with the shipped [`overlay_resolver`].
+///
+/// Generic over the stream so the loop that actually ships — framing, pipelining, the
+/// malformed-query disposition — is the one exercised by tests, without standing up a netstack.
+async fn serve_conn<S>(stream: S, view_rx: watch::Receiver<Arc<DnsView>>, channel: Channel)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    serve_conn_with(stream, overlay_resolver(view_rx, channel)).await;
+}
+
+/// One step of [`FrameReader::read_step`].
+enum ReadStep {
+    /// Some bytes arrived; the message is not complete yet.
+    Progress,
+    /// The length prefix is complete and the body has started: [`MESSAGE_TIMEOUT`] now applies.
+    BodyStarted,
+    /// A whole message.
+    Frame(Vec<u8>),
+    /// The client half-closed between messages.
+    Eof,
+    /// The stream cannot be framed any more (bad length, error, or EOF inside a message).
+    Close,
+}
+
+/// Reads one length-prefixed message in pieces that survive cancellation.
+///
+/// The serve loop races this read against finished forwards, so the read future is dropped and
+/// rebuilt often. Each `AsyncReadExt::read` is cancel-safe and we record its result before the
+/// next await, so a dropped step never loses a byte of the frame.
+#[derive(Default)]
+struct FrameReader {
+    len_buf: [u8; 2],
+    len_filled: usize,
+    body: Vec<u8>,
+    body_filled: usize,
+}
+
+impl FrameReader {
+    async fn read_step<R: AsyncRead + Unpin>(&mut self, rd: &mut R) -> ReadStep {
+        if self.len_filled < 2 {
+            // The two-byte big-endian message length (RFC 1035 §4.2.2). EOF before its first byte
+            // is the ordinary end of a connection: the client sent its FIN.
+            let n = match rd.read(&mut self.len_buf[self.len_filled..]).await {
+                Ok(0) if self.len_filled == 0 => return ReadStep::Eof,
+                Ok(0) | Err(_) => return ReadStep::Close,
+                Ok(n) => n,
+            };
+            self.len_filled += n;
+            if self.len_filled < 2 {
+                return ReadStep::Progress;
+            }
+            let len = usize::from(u16::from_be_bytes(self.len_buf));
+            if len == 0 {
+                // A zero-length message cannot hold even a DNS header. Nothing to answer, and the
+                // stream is no longer trustworthy: close.
+                tracing::debug!("magic dns tcp: zero-length message; closing");
+                return ReadStep::Close;
+            }
+            if len > MAX_REQ_SIZE_TCP {
+                // Go `dnsTCPSession.handleReads`: "tcp request too large", and the connection
+                // closes.
+                tracing::debug!(len, "magic dns tcp: request too large; closing");
+                return ReadStep::Close;
+            }
+            self.body = vec![0u8; len];
+            self.body_filled = 0;
+            return ReadStep::BodyStarted;
+        }
+        if !self.fill_body(rd).await {
+            return ReadStep::Close;
+        }
+        self.len_filled = 0;
+        self.body_filled = 0;
+        ReadStep::Frame(std::mem::take(&mut self.body))
+    }
+
+    // Unlike read_exact, this can be interrupted by a completed forward or write. Keep the
+    // offset here and leave a completed body in place until read_step takes it.
+    async fn fill_body<R: AsyncRead + Unpin>(&mut self, rd: &mut R) -> bool {
+        while self.body_filled < self.body.len() {
+            match rd.read(&mut self.body[self.body_filled..]).await {
+                Ok(0) | Err(_) => return false,
+                Ok(n) => self.body_filled += n,
+            }
+        }
+        true
     }
 }
 
 /// Serve length-prefixed DNS queries on one connection until the client closes it, a timeout
-/// fires, or the framing goes wrong.
+/// fires, or the framing goes wrong, answering each with `resolve`.
 ///
-/// Generic over the stream so the loop that actually ships — framing, ordering, the malformed-query
-/// disposition — is the one exercised by tests, without standing up a netstack.
+/// This is Go's `dnsTCPSession` (net/dns/manager.go:715-821) in one task: the read branch is
+/// `handleReads`, each [`Answer::Pending`] runs on its own task like `go s.handleQuery(buf)`, and
+/// the single writer is `handleWrites`, so a framed answer is never interleaved with another.
 ///
 /// Every exit is a plain close, never a reply: a client that sent something we cannot frame or
-/// cannot parse gets nothing, matching the UDP responder's "malformed query => dropped" rule. There
-/// is no shared datagram socket to protect here, so [`answer_query`] is awaited inline — a slow
-/// upstream stalls only the connection that asked.
-async fn serve_conn<S>(mut stream: S, view_rx: watch::Receiver<Arc<DnsView>>, channel: Channel)
+/// cannot parse gets nothing, matching the UDP responder's "malformed query => dropped" rule.
+/// Returning drops `pending`, and dropping a `JoinSet` aborts its tasks, so a closed connection or a
+/// cancelled server (the caller drops this future) cancels every forward it started.
+///
+/// A client that half-closes after its last query still gets the answers already pending; nothing
+/// more is read. Go closes on that EOF (manager.go:730-731,761-775). TCP cannot distinguish
+/// a FIN from a client that has also stopped reading. A write error ends the drain.
+async fn serve_conn_with<S, R>(mut stream: S, mut resolve: R)
 where
     S: AsyncRead + AsyncWrite + Unpin,
+    R: FnMut(Vec<u8>) -> Option<Answer>,
 {
+    let mut reader = FrameReader::default();
+    let mut pending: JoinSet<Vec<u8>> = JoinSet::new();
+    let mut read_open = true;
+    let mut idle_deadline = Instant::now() + IDLE_TIMEOUT;
+    let mut body_deadline: Option<Instant> = None;
+
     loop {
-        // The two-byte big-endian message length (RFC 1035 §4.2.2). A read error here is the
-        // ordinary end of a connection: the client sent its FIN.
-        let mut len_buf = [0u8; 2];
-        match timeout(IDLE_TIMEOUT, stream.read_exact(&mut len_buf)).await {
-            Ok(Ok(_)) => {}
-            Ok(Err(_)) => return,
-            Err(_) => {
-                tracing::debug!("magic dns tcp: idle connection closed");
+        if !read_open && pending.is_empty() {
+            return;
+        }
+        // A message in progress is on the message clock. Between messages the idle clock runs,
+        // but only while nothing is pending: a client waiting on a slow forward is not idle.
+        let deadline = body_deadline.or((read_open && pending.is_empty()).then_some(idle_deadline));
+        let can_read = read_open && pending.len() < MAX_PENDING_QUERIES_PER_CONN;
+
+        tokio::select! {
+            biased;
+
+            Some(joined) = pending.join_next(), if !pending.is_empty() => {
+                // An `Err` is a forward task that panicked: close rather than guess an answer.
+                let Ok(response) = joined else { return };
+                if let Some(end) = body_deadline {
+                    // A blocked write must neither extend the body deadline nor make us miss a
+                    // body that arrived on time. Only finish this frame, never read ahead.
+                    let (mut rd, mut wr) = tokio::io::split(&mut stream);
+                    let write = write_framed(&mut wr, &response);
+                    tokio::pin!(write);
+                    tokio::select! {
+                        result = tokio::time::timeout_at(end, reader.fill_body(&mut rd)) => {
+                            if !matches!(result, Ok(true)) || !write.await {
+                                return;
+                            }
+                            body_deadline = None;
+                        }
+                        written = &mut write => if !written { return },
+                    }
+                } else if !write_framed(&mut stream, &response).await {
+                    return;
+                }
+                if pending.is_empty() {
+                    idle_deadline = Instant::now() + IDLE_TIMEOUT;
+                }
+            }
+
+            step = reader.read_step(&mut stream), if can_read => match step {
+                ReadStep::Progress => {}
+                ReadStep::BodyStarted => body_deadline = Some(Instant::now() + MESSAGE_TIMEOUT),
+                ReadStep::Eof => read_open = false,
+                ReadStep::Close => return,
+                ReadStep::Frame(query) => {
+                    body_deadline = None;
+                    match resolve(query) {
+                        None => {
+                            tracing::debug!("magic dns tcp: malformed query; closing");
+                            return;
+                        }
+                        Some(Answer::Ready(response)) => {
+                            if !write_framed(&mut stream, &response).await {
+                                return;
+                            }
+                            if pending.is_empty() {
+                                idle_deadline = Instant::now() + IDLE_TIMEOUT;
+                            }
+                        }
+                        Some(Answer::Pending(forward)) => {
+                            pending.spawn(forward);
+                        }
+                    }
+                }
+            },
+
+            () = sleep_until(deadline.unwrap_or(idle_deadline)), if deadline.is_some() => {
+                if body_deadline.is_some() {
+                    tracing::debug!("magic dns tcp: message body stalled; closing");
+                } else {
+                    tracing::debug!("magic dns tcp: idle connection closed");
+                }
                 return;
             }
         }
+    }
+}
 
-        let len = usize::from(u16::from_be_bytes(len_buf));
-        if len == 0 {
-            // A zero-length message cannot hold even a DNS header. Nothing to answer, and the
-            // stream is no longer trustworthy: close.
-            tracing::debug!("magic dns tcp: zero-length message; closing");
-            return;
-        }
-        if len > MAX_REQ_SIZE_TCP {
-            // Go `dnsTCPSession.handleReads`: "tcp request too large", and the connection closes.
-            tracing::debug!(len, "magic dns tcp: request too large; closing");
-            return;
-        }
-        let mut query = vec![0u8; len];
-        match timeout(MESSAGE_TIMEOUT, stream.read_exact(&mut query)).await {
-            Ok(Ok(_)) => {}
-            Ok(Err(_)) => return,
-            Err(_) => {
-                tracing::debug!(len, "magic dns tcp: message body stalled; closing");
-                return;
-            }
-        }
-
-        // Read the view fresh per query, exactly as the UDP responder does, and clone the `Arc` out
-        // of the watch so no borrow guard is held across the forward's `await`.
-        let view = view_rx.borrow().clone();
-        let Some(response) = answer_query(&view, &channel, &query).await else {
-            tracing::debug!("magic dns tcp: malformed query; closing");
-            return;
-        };
-
-        // A response that cannot carry a length prefix cannot be sent at all. `decide` builds
-        // authoritative answers well under this; a forwarded one is capped at
-        // `MAX_UPSTREAM_RESPONSE` unless it came over the upstream TCP hop, in which case it
-        // arrived under a `u16` prefix of its own and so still fits one; and a DoH-delegated one is
-        // capped at exactly 65,535 (`peerapi_doh::MAX_CLIENT_RESPONSE`). So this is unreachable —
-        // but truncating the *prefix* would frame the stream wrong for every later query, so close
-        // instead.
-        let Ok(response_len) = u16::try_from(response.len()) else {
-            tracing::warn!(
-                len = response.len(),
-                "magic dns tcp: response too long to frame"
-            );
-            return;
-        };
-        // One write for the prefix and the message together, not two: RFC 7766 §8 asks for exactly
-        // this, so the length does not go out as its own two-byte segment ahead of the body.
-        let mut framed = Vec::with_capacity(2 + response.len());
-        framed.extend_from_slice(&response_len.to_be_bytes());
-        framed.extend_from_slice(&response);
-        // A client that stops reading can hold a connection permit here. If the deadline
-        // expires, drop the stream since part of the frame may already have been sent.
-        let write = async {
-            stream.write_all(&framed).await?;
-            stream.flush().await
-        };
-        match timeout(WRITE_TIMEOUT, write).await {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => return,
-            Err(_) => {
-                tracing::debug!("magic dns tcp: response write stalled; closing");
-                return;
-            }
+/// Write one framed answer, or return `false` when the connection must close.
+async fn write_framed<W: AsyncWrite + Unpin>(stream: &mut W, response: &[u8]) -> bool {
+    // A response that cannot carry a length prefix cannot be sent at all. `decide` builds
+    // authoritative answers well under this; a forwarded one is capped at `MAX_UPSTREAM_RESPONSE`
+    // unless it came over the upstream TCP hop, in which case it arrived under a `u16` prefix of its
+    // own and so still fits one; and a DoH-delegated one is capped at exactly 65,535
+    // (`peerapi_doh::MAX_CLIENT_RESPONSE`). So this is unreachable — but truncating the *prefix*
+    // would frame the stream wrong for every later query, so close instead.
+    let Ok(response_len) = u16::try_from(response.len()) else {
+        tracing::warn!(
+            len = response.len(),
+            "magic dns tcp: response too long to frame"
+        );
+        return false;
+    };
+    // One write for the prefix and the message together, not two: RFC 7766 §8 asks for exactly
+    // this, so the length does not go out as its own two-byte segment ahead of the body.
+    let mut framed = Vec::with_capacity(2 + response.len());
+    framed.extend_from_slice(&response_len.to_be_bytes());
+    framed.extend_from_slice(response);
+    // A client that stops reading can hold a connection slot here. If the deadline
+    // expires, drop the stream since part of the frame may already have been sent.
+    let write = async {
+        stream.write_all(&framed).await?;
+        stream.flush().await
+    };
+    match timeout(WRITE_TIMEOUT, write).await {
+        Ok(Ok(())) => true,
+        Ok(Err(_)) => false,
+        Err(_) => {
+            tracing::debug!("magic dns tcp: response write stalled; closing");
+            false
         }
     }
 }
@@ -267,6 +435,7 @@ where
 #[cfg(test)]
 mod tests {
     use netstack::HasChannel;
+    use tokio::sync::{Semaphore, oneshot};
     use ts_control::{DnsConfig, Node, StableNodeId, TailnetAddress};
 
     use super::*;
@@ -557,7 +726,8 @@ mod tests {
     /// Go `net/dns/manager_tcp_test.go:TestDNSOverTCP_TooLarge`: a valid EDNS request, then one
     /// larger than 4096 bytes on the same connection. The second closes the connection unanswered.
     /// Go's test checks only that close. Here the first request is also answered before the close,
-    /// because this port answers in order; Go answers each query on its own goroutine.
+    /// because an authoritative answer is written as soon as it is decided, before the next read;
+    /// Go answers each query on its own goroutine.
     #[tokio::test]
     async fn a_request_over_4096_bytes_closes_the_connection() {
         let ok = with_edns_padding(&a_query(0x0005, "host.user.ts.net"), 0);
@@ -614,5 +784,447 @@ mod tests {
             .await
             .expect("the server's side is closed");
         assert!(rest.is_empty(), "no reply to an oversized request");
+    }
+
+    /// A stand-in answer for the injected resolvers below: the query with QR set, so it carries the
+    /// query's transaction id.
+    fn fake_answer(query: &[u8]) -> Vec<u8> {
+        let mut answer = query.to_vec();
+        answer[2] |= 0x80;
+        answer
+    }
+
+    /// The transaction id of a DNS message.
+    fn txid(msg: &[u8]) -> u16 {
+        u16::from_be_bytes([msg[0], msg[1]])
+    }
+
+    /// Read one framed message, or `None` once the server has closed its side.
+    async fn read_frame<R: AsyncRead + Unpin>(rd: &mut R) -> Option<Vec<u8>> {
+        timeout(Duration::from_secs(60), async {
+            let mut len = [0u8; 2];
+            if rd.read(&mut len[..1]).await.unwrap() == 0 {
+                return None;
+            }
+            rd.read_exact(&mut len[1..]).await.expect("whole prefix");
+            let mut body = vec![0u8; usize::from(u16::from_be_bytes(len))];
+            rd.read_exact(&mut body).await.expect("whole response");
+            Some(body)
+        })
+        .await
+        .expect("response or EOF")
+    }
+
+    /// Hold the first query until released. Later queries are ready immediately.
+    fn gate_first() -> (oneshot::Sender<()>, impl FnMut(Vec<u8>) -> Option<Answer>) {
+        let (release, wait) = oneshot::channel::<()>();
+        let mut wait = Some(wait);
+        let resolve = move |query: Vec<u8>| {
+            Some(match wait.take() {
+                Some(wait) => Answer::Pending(Box::pin(async move {
+                    wait.await.unwrap();
+                    fake_answer(&query)
+                })),
+                None => Answer::Ready(fake_answer(&query)),
+            })
+        };
+        (release, resolve)
+    }
+
+    /// The gap this module closes: Go v1.106.0 net/dns/manager.go:795-800 starts each query on its
+    /// own goroutine, so a query that waits on a slow upstream does not hold back the queries
+    /// behind it (RFC 7766 §6.2.1.1). The first query here waits until the test releases it; the
+    /// second is answered at once and must arrive first.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_forward_does_not_hold_back_a_later_query() {
+        let (release_tx, resolve) = gate_first();
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let served = tokio::spawn(serve_conn_with(server, resolve));
+        let (mut rd, mut wr) = tokio::io::split(client);
+        wr.write_all(&framed(&a_query(1, "slow.example")))
+            .await
+            .unwrap();
+        wr.write_all(&framed(&a_query(2, "host.user.ts.net")))
+            .await
+            .unwrap();
+
+        let first = timeout(Duration::from_secs(1), read_frame(&mut rd))
+            .await
+            .expect("the second query is answered while the first still waits on its upstream")
+            .expect("an answer");
+        assert_eq!(txid(&first), 2, "the ready answer goes out first");
+
+        release_tx.send(()).unwrap();
+        let second = read_frame(&mut rd).await.expect("the slow answer follows");
+        assert_eq!(txid(&second), 1);
+
+        wr.shutdown().await.unwrap();
+        assert!(read_frame(&mut rd).await.is_none());
+        served.await.expect("serve_conn must not panic");
+    }
+
+    /// Backpressure: at most [`MAX_PENDING_QUERIES_PER_CONN`] forwards wait at once on one
+    /// connection. Go bounds its query goroutines only manager-wide and drops the overflow
+    /// (manager.go:60,663-667); here a full connection stops reading, so the next query waits in
+    /// the socket and is answered once a slot frees, never dropped.
+    #[tokio::test(start_paused = true)]
+    async fn a_full_connection_stops_reading_until_a_forward_finishes() {
+        let gate = Arc::new(Semaphore::new(0));
+        let resolve = {
+            let gate = gate.clone();
+            move |query: Vec<u8>| {
+                let gate = gate.clone();
+                Some(Answer::Pending(Box::pin(async move {
+                    gate.acquire().await.expect("gate stays open").forget();
+                    fake_answer(&query)
+                })))
+            }
+        };
+        // Exactly one frame fits in the socket. A read of even one prefix byte while
+        // saturated would let the next write through.
+        let query = |id| framed(&a_query(id, "slow.example"));
+        let (mut client, server) = tokio::io::duplex(query(1).len());
+        let mut served = Box::pin(serve_conn_with(server, resolve));
+        for id in 1..=5 {
+            timeout(Duration::from_secs(1), client.write_all(&query(id)))
+                .await
+                .expect("four forwards and one buffered query fit")
+                .unwrap();
+            assert!(futures::poll!(&mut served).is_pending());
+        }
+        assert!(futures::poll!(std::pin::pin!(client.write(&[0]))).is_pending());
+
+        gate.add_permits(1);
+        let served = tokio::spawn(served);
+        let freed = read_frame(&mut client).await.expect("one answer");
+        timeout(Duration::from_secs(1), client.write_all(&query(6)))
+            .await
+            .expect("one slot freed")
+            .unwrap();
+        // The sixth query must stay buffered until another forward finishes.
+        assert!(
+            timeout(Duration::from_secs(1), client.write(&[0]))
+                .await
+                .is_err()
+        );
+
+        let (mut rd, mut wr) = tokio::io::split(client);
+        let total = 6;
+        gate.add_permits(total - 1);
+        let mut ids = vec![txid(&freed)];
+        for _ in 1..total {
+            ids.push(txid(
+                &read_frame(&mut rd).await.expect("every query is answered"),
+            ));
+        }
+        ids.sort_unstable();
+        let expected: Vec<u16> = (1..=u16::try_from(total).unwrap()).collect();
+        assert_eq!(ids, expected, "every query is answered exactly once");
+
+        wr.shutdown().await.unwrap();
+        assert!(read_frame(&mut rd).await.is_none());
+        served.await.expect("serve_conn must not panic");
+    }
+
+    /// The idle clock stops while a forward is pending, because the client is then waiting on us.
+    /// A forward slower than [`IDLE_TIMEOUT`] still reaches the client, and the idle clock starts
+    /// again once nothing is pending.
+    #[tokio::test(start_paused = true)]
+    async fn a_pending_forward_keeps_the_connection_past_the_idle_timeout() {
+        let (release, resolve) = gate_first();
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let mut served = Box::pin(serve_conn_with(server, resolve));
+        client
+            .write_all(&framed(&a_query(1, "slow.example")))
+            .await
+            .unwrap();
+
+        assert!(futures::poll!(&mut served).is_pending());
+        tokio::time::advance(Duration::from_secs(40)).await;
+        assert!(futures::poll!(&mut served).is_pending());
+        release.send(()).unwrap();
+        let served = tokio::spawn(served);
+        let answer = read_frame(&mut client)
+            .await
+            .expect("the slow answer arrives");
+        assert_eq!(txid(&answer), 1);
+
+        let answered = Instant::now();
+        assert!(
+            read_frame(&mut client).await.is_none(),
+            "then the idle close"
+        );
+        assert_eq!(answered.elapsed().as_secs(), 30);
+        served.await.expect("serve_conn must not panic");
+    }
+
+    /// A client that half-closes after its last query still gets the answers already pending, as
+    /// before pipelining. Go closes on that EOF instead (manager.go:730-731,761-775).
+    #[tokio::test(start_paused = true)]
+    async fn a_half_closed_client_still_gets_its_pending_answer() {
+        let (release, resolve) = gate_first();
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let mut served = Box::pin(serve_conn_with(server, resolve));
+        let (mut rd, mut wr) = tokio::io::split(client);
+        wr.write_all(&framed(&a_query(1, "slow.example")))
+            .await
+            .unwrap();
+        wr.shutdown().await.unwrap();
+        assert!(futures::poll!(&mut served).is_pending());
+        release.send(()).unwrap();
+        let served = tokio::spawn(served);
+
+        let answer = read_frame(&mut rd).await.expect("the pending answer");
+        assert_eq!(txid(&answer), 1);
+        assert!(read_frame(&mut rd).await.is_none(), "then the close");
+        served.await.expect("serve_conn must not panic");
+    }
+
+    /// Signal the first poll, then hold the sender until the forward is cancelled.
+    fn stuck_forward(started: oneshot::Sender<()>, alive: oneshot::Sender<()>) -> Answer {
+        Answer::Pending(Box::pin(async move {
+            let _alive = alive;
+            started.send(()).unwrap();
+            std::future::pending::<Vec<u8>>().await
+        }))
+    }
+
+    /// A failed write cancels pending forwards, as Go's writer cancels the session context
+    /// the query goroutines select on (manager.go:715-742,754-758).
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_write_cancels_the_pending_forwards() {
+        let (started, running) = oneshot::channel();
+        let (alive_tx, mut alive_rx) = oneshot::channel::<()>();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let mut stuck = Some((started, alive_tx));
+        let mut release_rx = Some(release_rx);
+        let resolve = move |query: Vec<u8>| {
+            if txid(&query) == 1 {
+                let (started, alive) = stuck.take().expect("one stuck query");
+                return Some(stuck_forward(started, alive));
+            }
+            let release = release_rx.take().expect("one released query");
+            Some(Answer::Pending(Box::pin(async move {
+                let _ = release.await;
+                fake_answer(&query)
+            })))
+        };
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let served = tokio::spawn(serve_conn_with(server, resolve));
+        client
+            .write_all(&framed(&a_query(1, "stuck.example")))
+            .await
+            .unwrap();
+        client
+            .write_all(&framed(&a_query(2, "slow.example")))
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(1), running)
+            .await
+            .expect("the stuck forward is running")
+            .unwrap();
+
+        drop(client);
+        release_tx.send(()).unwrap();
+        timeout(Duration::from_secs(1), served)
+            .await
+            .expect("the failed write closes the connection")
+            .expect("serve_conn must not panic");
+        let cancelled = timeout(Duration::from_secs(1), &mut alive_rx)
+            .await
+            .expect("the stuck forward is dropped promptly");
+        assert!(cancelled.is_err(), "it was cancelled, it did not finish");
+    }
+
+    /// Shutdown: the server is stopped by dropping its future, and the forwards a connection
+    /// started run on tasks of their own, so they must be cancelled with it. Go derives each
+    /// session's context from the manager's (manager.go:812-818), so `Down` cancels them too.
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_the_connection_cancels_its_pending_forwards() {
+        let (started, running) = oneshot::channel();
+        let (alive_tx, mut alive_rx) = oneshot::channel::<()>();
+        let mut stuck = Some((started, alive_tx));
+        let resolve = move |_query: Vec<u8>| {
+            let (started, alive) = stuck.take().expect("one query");
+            Some(stuck_forward(started, alive))
+        };
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let served = tokio::spawn(serve_conn_with(server, resolve));
+        client
+            .write_all(&framed(&a_query(1, "stuck.example")))
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(1), running)
+            .await
+            .expect("the stuck forward is running")
+            .unwrap();
+
+        served.abort();
+        assert!(served.await.unwrap_err().is_cancelled());
+        let cancelled = timeout(Duration::from_secs(1), &mut alive_rx)
+            .await
+            .expect("the stuck forward is dropped promptly");
+        assert!(cancelled.is_err(), "it was cancelled, it did not finish");
+        drop(client);
+    }
+
+    /// Aborting the listener must also stop accepted connections. The client and both
+    /// in-memory stacks stay alive so an unrelated socket close cannot pass this test.
+    #[tokio::test(start_paused = true)]
+    async fn stopping_the_listener_cancels_live_connections() {
+        use netstack::{CreateSocket, netcore::NetstackControl};
+
+        let (mut server, mut client) = netstack::piped_pair(Default::default());
+        let (srv, cli) = (server.command_channel(), client.command_channel());
+        let mut stacks = JoinSet::new();
+        stacks.spawn(async move { server.run_tokio().await });
+        stacks.spawn(async move { client.run_tokio().await });
+        let local = "192.0.2.1:53".parse::<std::net::SocketAddr>().unwrap();
+        let remote = "192.0.2.2:12345".parse::<std::net::SocketAddr>().unwrap();
+        srv.set_ips([local.ip()]).await.unwrap();
+        cli.set_ips([remote.ip()]).await.unwrap();
+        let listener = srv.tcp_listen(local).await.unwrap();
+        let (view_tx, view_rx) = watch::channel(Arc::new(forwardless_view()));
+        let served = tokio::spawn(serve(listener, view_rx, srv));
+        let mut stream = timeout(Duration::from_secs(5), cli.tcp_connect(remote, local))
+            .await
+            .expect("in-memory handshake")
+            .unwrap();
+        stream
+            .write_all(&framed(&a_query(1, "host.user.ts.net")))
+            .await
+            .unwrap();
+        assert_eq!(txid(&read_frame(&mut stream).await.unwrap()), 1);
+        assert_eq!(view_tx.receiver_count(), 2);
+
+        served.abort();
+        assert!(served.await.unwrap_err().is_cancelled());
+        timeout(Duration::from_secs(1), view_tx.closed())
+            .await
+            .expect("the accepted connection dropped its DNS view on shutdown");
+    }
+
+    /// A stalled response cannot suspend the five-second deadline on the next query.
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_write_does_not_extend_a_partial_body_deadline() {
+        let (release, wait) = oneshot::channel::<()>();
+        let mut wait = Some(wait);
+        let resolve = move |_: Vec<u8>| {
+            let wait = wait.take().unwrap();
+            Some(Answer::Pending(Box::pin(async move {
+                wait.await.unwrap();
+                vec![0; 256]
+            })))
+        };
+        let (mut client, server) = tokio::io::duplex(64);
+        client
+            .write_all(&framed(&a_query(1, "slow.example")))
+            .await
+            .unwrap();
+        client.write_all(&[0, 10, 1]).await.unwrap();
+        let served = serve_conn_with(server, resolve);
+        tokio::pin!(served);
+        assert!(futures::poll!(&mut served).is_pending());
+        release.send(()).unwrap();
+        let started = Instant::now();
+        timeout(Duration::from_secs(6), &mut served)
+            .await
+            .expect("a partial body times out even with a blocked writer");
+        assert!(started.elapsed() >= Duration::from_secs(5));
+        let mut prefix = [0; 2];
+        client.read_exact(&mut prefix).await.unwrap();
+        assert_eq!(u16::from_be_bytes(prefix), 256);
+    }
+
+    /// The second body arrives on time, but the client takes longer than MESSAGE_TIMEOUT
+    /// to read the first answer. The writer still has its own 45-second deadline.
+    #[tokio::test(start_paused = true)]
+    async fn a_complete_body_survives_a_stalled_write() {
+        let (release, resolve) = gate_first();
+        let first = with_edns_padding(&a_query(1, "slow.example"), 128);
+        let second = a_query(2, "host.user.ts.net");
+        let frame = framed(&second);
+        let (mut client, server) = tokio::io::duplex(64);
+        let mut served = Box::pin(serve_conn_with(server, resolve));
+        for chunk in framed(&first).chunks(64) {
+            client.write_all(chunk).await.unwrap();
+            assert!(futures::poll!(&mut served).is_pending());
+        }
+        client.write_all(&frame[..3]).await.unwrap();
+        assert!(futures::poll!(&mut served).is_pending());
+        release.send(()).unwrap();
+        let mut served = tokio::spawn(served);
+        let mut prefix = [0; 2];
+        timeout(Duration::from_secs(1), client.read_exact(&mut prefix))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(usize::from(u16::from_be_bytes(prefix)), first.len());
+        client.write_all(&frame[3..]).await.unwrap();
+        client.shutdown().await.unwrap();
+        assert!(timeout(Duration::from_secs(6), &mut served).await.is_err());
+        let mut body = vec![0; first.len()];
+        client.read_exact(&mut body).await.unwrap();
+        assert_eq!(body, fake_answer(&first));
+        assert_eq!(read_frame(&mut client).await, Some(fake_answer(&second)));
+        assert!(read_frame(&mut client).await.is_none());
+        served.await.unwrap();
+    }
+
+    /// Interrupt a read after just one length byte and again inside the body. The
+    /// completed forward must not consume or duplicate any part of the next message.
+    #[tokio::test(start_paused = true)]
+    async fn a_forward_can_finish_mid_prefix_or_mid_body() {
+        for split in [1, 7] {
+            let (release, resolve) = gate_first();
+            let (mut client, server) = tokio::io::duplex(256);
+            let first = a_query(1, "slow.example");
+            let second = a_query(2, "host.user.ts.net");
+            let frame = framed(&second);
+            client.write_all(&framed(&first)).await.unwrap();
+            client.write_all(&frame[..split]).await.unwrap();
+            let mut served = Box::pin(serve_conn_with(server, resolve));
+            assert!(futures::poll!(&mut served).is_pending());
+            release.send(()).unwrap();
+            let served = tokio::spawn(served);
+            assert_eq!(read_frame(&mut client).await, Some(fake_answer(&first)));
+            client.write_all(&frame[split..]).await.unwrap();
+            client.shutdown().await.unwrap();
+            assert_eq!(read_frame(&mut client).await, Some(fake_answer(&second)));
+            assert!(read_frame(&mut client).await.is_none());
+            served.await.unwrap();
+        }
+    }
+
+    /// EOF inside a prefix or body is a framing error, not a clean half-close.
+    #[tokio::test(start_paused = true)]
+    async fn truncated_frames_cancel_pending_forwards() {
+        for partial in [&[0][..], &[0, 10, 1]] {
+            let (started, running) = oneshot::channel();
+            let (alive, cancelled) = oneshot::channel();
+            let mut stuck = Some(stuck_forward(started, alive));
+            let (mut client, server) = tokio::io::duplex(256);
+            let served = tokio::spawn(serve_conn_with(server, move |_| stuck.take()));
+            client
+                .write_all(&framed(&a_query(1, "stuck.example")))
+                .await
+                .unwrap();
+            timeout(Duration::from_secs(1), running)
+                .await
+                .unwrap()
+                .unwrap();
+            client.write_all(partial).await.unwrap();
+            client.shutdown().await.unwrap();
+            timeout(Duration::from_secs(1), served)
+                .await
+                .expect("truncated frame closes immediately")
+                .unwrap();
+            assert!(
+                timeout(Duration::from_secs(1), cancelled)
+                    .await
+                    .expect("pending forward dropped")
+                    .is_err()
+            );
+        }
     }
 }
