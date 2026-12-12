@@ -120,6 +120,38 @@ Record breaking or significant changes here. All dates are UTC.
 * **tka:** keep Tailnet Lock syncing past AUM kinds from newer Tailscale versions ([#852](https://github.com/GeiserX/tailscale-rs/issues/852)) ([7c76802](https://github.com/GeiserX/tailscale-rs/commit/7c76802237fb7f6ef636d4a66ef4327231a28cc9))
 * **wire:** match Go's bytes for DNS replies, TSMP rejects and CallMeMaybe ([#854](https://github.com/GeiserX/tailscale-rs/issues/854)) ([7e9259b](https://github.com/GeiserX/tailscale-rs/commit/7e9259b0aab571e324b734189882c55dcd5aa15e))
 
+<!-- changelog.d -->
+### Change details
+
+* **packetfilter:** Overlapping source prefixes now preserve every matching rule. The ranges `1-65535` and `0-65534` keep the excluded port closed. ICMP follows the address family's rules regardless of the listed protocols: a matching source capability opens ICMP to any destination once the rule lists a destination of that family, even outside its prefixes, while a matching source prefix still needs the destination inside one. Other portless protocols require a source prefix and all ports. The filter rejects mixed-family queries and ignores rules under the reserved `*` update key. **bart:** Exact prefix lookups ignore host bits and longest-prefix lookups return the masked route.
+* **control:** c2n requests for POST /logtail/flush, POST /sockstats, the heap profiles and GET /tls-cert-status now get the answer Go gives when that feature has nothing behind it, instead of 400 unknown c2n path.
+* Control: a dial plan from control is no longer dropped when it arrives while another control dial is in flight.
+* **derp:** DERP now tries the next server after 1.5 s of waiting for DNS and TCP, limits setup through the key exchange to 10 s, and resets the retry delay after a working connection drops.
+* Home DERP selection now honors control’s region scores. Netcheck reports the preferred region after hysteresis and keeps measured latencies unchanged.
+* Control: dial-plan candidates without an IP now dial control by DNS, and ACE proxy candidates are dialed instead of skipped.
+  `DialMode` gained `Dns` and is now `#[non_exhaustive]`. Update external matches to handle `DialMode::Dns` and add a wildcard arm for future variants.
+* Outbound TCP dials now allocate an available source port and release cancelled connections. Low-level callers should match Connected { handle, local } or Connected { handle, .. } and handle ConnectPending and ReapCancelled in exhaustive command matches. High-level socket signatures are unchanged.
+* MagicDNS closes a TCP connection if a response takes longer than 45 seconds to write, freeing its slot for another client.
+* MagicDNS can answer later DNS-over-TCP queries while an earlier lookup waits on an upstream resolver.
+* Correct the status and parity docs that listed exit-node DNS, expiry reauthentication, SSH session recording and facade state persistence as missing.
+* Taildrop receivers can wait for incoming files without polling, and no file that lands during the wait is missed.
+* The application and forwarding netstacks now drop and count excess outbound packets when their 512-packet output queues fill, keeping incoming traffic moving.
+* Exit-node suggestions can now select the best permitted alternative when policy excludes the fastest node.
+* **funnel:** closing a `listen_funnel` listener (dropping its receiver) now withdraws the node's Funnel advertisement (`HostInfo.IngressEnabled`) and the `/v0/ingress` route, so Funnel can be turned off without dropping the device.
+* Stop Linux hosts from sending unrelated DNS queries to the tailnet link, keep tailnet short names working, and clear stale DNS settings on Linux and macOS when an empty configuration is applied.
+* Opt-in network monitoring detects Linux and macOS link changes, refreshes endpoints on minor changes and rebinds after major changes with a usable default route.
+* **magicsock** can probe direct paths again without waiting five seconds after a rebind and stops using paths the operating system reports as unreachable.
+* Userspace nodes now bind an explicitly configured PeerAPI port before advertising it. A zero or unavailable port prevents startup. Local Taildrop inboxes still work without a listener.
+* Registration now reports the rejection reason even when control also authorizes the machine or includes a login URL.
+* **runtime (breaking)** — `WhoIs::cap_map` now reports inbound grants from the looked-up node to this node. Embedders must stop using it for outbound authorization. Source attributes alone no longer match grants, and unsigned peers keep only Funnel ingress. `whois` also resolves self and IPv4-mapped IPv6 addresses and leaves user ID zero without a profile.
+* Tailscale SSH now follows check rules over Noise, shows approval instructions to keyboard-interactive clients and refuses malformed policy actions.
+  `ChannelServer` refuses nonzero session duration limits until it can enforce them. Omitted and zero durations remain unlimited.
+* Forwarded TCP connections now wait for the backend and report refused destinations as connection failures.
+* **tka:** Tailnet Lock keeps applying updates after signed messages of a newer kind. Bootstrap requires a checkpoint and accepts later checkpoints. Replay checks both state IDs, CBOR decoding enforces Go's array and map limits, and sync computes outgoing updates before applying incoming ones. **Breaking API** — handle `AumKind::Unknown(u8)` in matches, use `to_u8()` for wire values and expect `Cow<'static, str>` from `as_str()`.
+* IPv4 TUN devices now route the local service address even with DNS disabled. If the route cannot be installed, the TUN stays idle.
+* **wire:** Match Go when decoding compressed DNS questions, enforcing the 255-byte name limit, omitting QTYPE 0 questions on errors, sending TSMP rejects and reading partial CallMeMaybe lists and zero-key Pings.
+<!-- /changelog.d -->
+
 ## [0.65.0](https://github.com/GeiserX/tailscale-rs/compare/v0.64.0...v0.65.0) (2026-12-12)
 
 
