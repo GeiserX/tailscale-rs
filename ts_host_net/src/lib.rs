@@ -15,11 +15,10 @@ use core::net::Ipv4Addr;
 
 use ipnet::Ipv4Net;
 
-#[cfg(target_os = "macos")]
+// Compile both backends in unit tests. DNS tests inject command runners.
+#[cfg(any(target_os = "macos", test))]
 mod macos;
-// The Linux module is compiled everywhere so its pure argv builders and their
-// unit tests are exercised on the (macOS) dev box and in CI; only the
-// `Command`-using `LinuxHostNet` glue inside is `target_os = "linux"`-gated.
+// Linux also provides the route state shared by both platforms.
 mod linux;
 // Windows route/DNS programming is a future bead: `host_net()` returns
 // `Unsupported` on Windows rather than a silent no-op success.
@@ -42,7 +41,8 @@ pub struct HostDns {
     pub if_name: String,
     /// IPv4 nameservers (typically the MagicDNS address `100.100.100.100`).
     pub nameservers: Vec<Ipv4Addr>,
-    /// Domains for which queries are directed to `nameservers`.
+    /// Suffixes whose queries go to `nameservers`. Linux also uses them as
+    /// search domains, so bare names expand to them.
     pub match_domains: Vec<String>,
 }
 
@@ -76,7 +76,9 @@ pub trait HostNet: Send + Sync {
     /// installed before returning.
     fn apply_routes(&mut self, routes: &HostRoutes) -> Result<(), HostNetError>;
 
-    /// Program the system resolver for the TUN interface.
+    /// Replace the TUN interface's scoped resolver settings. Empty nameservers
+    /// or match domains withdraw this instance's DNS settings without changing
+    /// routes. An empty scope never requests a global resolver.
     ///
     /// On error the implementation MUST roll back any partial state it
     /// installed before returning.

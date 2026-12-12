@@ -1,12 +1,11 @@
 //! Linux implementation of [`HostNet`].
 //!
-//! Shells out to the `ip(8)` (iproute2) binary for routing and, when present,
+//! Shells out to the `ip(8)` (iproute2) binary for routing and
 //! `resolvectl(1)` (systemd-resolved) for DNS. No new crate dependencies: pure
 //! `std`. All argv construction is factored into pure free functions
 //! ([`route_replace_argv`], [`route_del_argv`], [`resolvectl_dns_argv`],
 //! [`resolvectl_domain_argv`], [`resolvectl_revert_argv`]) so they can be
-//! unit-tested without root and on any platform (they carry no `cfg` gate); only
-//! the `Command`-using glue is Linux-gated. `/0` split-default expansion lives in
+//! unit-tested without root and on any platform. `/0` split-default expansion lives in
 //! the crate root ([`crate::expand_routes`]) so macOS and Linux cannot drift.
 //!
 //! IPv4-only by construction: every `ip` invocation forces `-4` and the types
@@ -79,6 +78,12 @@ pub(crate) fn resolvectl_dns_argv(if_name: &str, ns: &[Ipv4Addr]) -> Vec<String>
 }
 
 /// Build the argv for `resolvectl domain <if_name> <dom...>`.
+///
+/// Each domain is installed without a `~`, so it is both a search domain and a
+/// routing domain. Bare names such as `myhost` keep expanding to the tailnet
+/// suffix. [`HostDns::match_domains`](crate::HostDns::match_domains) merges
+/// search domains and split-DNS suffixes, so this layer cannot mark only the
+/// split-DNS suffixes routing-only (Go `net/dns/resolved.go:298-321`).
 pub(crate) fn resolvectl_domain_argv(if_name: &str, domains: &[String]) -> Vec<String> {
     let mut argv = vec!["domain".to_owned(), if_name.to_owned()];
     argv.extend(domains.iter().cloned());
@@ -171,7 +176,7 @@ impl InstalledRoutes {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 mod imp {
     use std::process::Command;
 
@@ -205,6 +210,70 @@ mod imp {
                 dns_if: None,
             }
         }
+
+        pub(super) fn apply_dns_with(
+            &mut self,
+            dns: &HostDns,
+            mut run: impl FnMut(&[String]) -> Result<(), HostNetError>,
+        ) -> Result<(), HostNetError> {
+            // Go net/dns/manager.go:375-379. This backend only supports split DNS.
+            if dns.nameservers.is_empty() || dns.match_domains.is_empty() {
+                return self.clear_dns(run);
+            }
+            if let Some(iface) = &self.dns_if
+                && iface != &dns.if_name
+            {
+                return Err(HostNetError::Dns("DNS interface changed".into()));
+            }
+            if !valid_if_name(&dns.if_name) {
+                return Err(HostNetError::Dns(format!(
+                    "invalid interface name: {:?}",
+                    dns.if_name
+                )));
+            }
+            // Validate every control-supplied domain before it reaches the
+            // resolvectl argv: reject `~.` (the "route all DNS here" wildcard),
+            // leading `-` (option injection), and any non-DNS-name character.
+            for d in &dns.match_domains {
+                if !valid_dns_name(d) {
+                    return Err(HostNetError::Dns(format!("invalid match domain: {d:?}")));
+                }
+            }
+            // Go net/dns/resolved.go:298-321,347. Restrict the link before
+            // installing a server so it cannot briefly become a default.
+            let iface = &dns.if_name;
+            match run(&["default-route".into(), iface.clone(), "false".into()]) {
+                Ok(()) => {}
+                // systemd before 240 has no DefaultRoute setting, so there is
+                // nothing to restrict. Go ignores only that case too
+                // (net/dns/resolved.go:347-356, "unknown method").
+                Err(HostNetError::Dns(msg)) if is_unknown_verb(&msg) => {
+                    tracing::debug!("resolvectl has no default-route verb; skipping");
+                }
+                Err(e) => return Err(e),
+            }
+            self.dns_if = Some(iface.clone());
+            if let Err(error) = run(&resolvectl_domain_argv(iface, &dns.match_domains))
+                .and_then(|()| run(&resolvectl_dns_argv(iface, &dns.nameservers)))
+            {
+                if let Err(e) = self.clear_dns(run) {
+                    tracing::warn!(error = %e, "failed to roll back link DNS");
+                }
+                return Err(error);
+            }
+            Ok(())
+        }
+
+        fn clear_dns(
+            &mut self,
+            mut run: impl FnMut(&[String]) -> Result<(), HostNetError>,
+        ) -> Result<(), HostNetError> {
+            if let Some(iface) = &self.dns_if {
+                run(&resolvectl_revert_argv(iface))?;
+                self.dns_if = None;
+            }
+            Ok(())
+        }
     }
 
     /// Run `ip` with `argv`, returning `Err(Route)` on non-zero exit.
@@ -234,18 +303,24 @@ mod imp {
         })
     }
 
-    /// Run `resolvectl` with `argv`. Returns `Ok(false)` (graceful skip) if the
-    /// binary is absent (`ENOENT`); maps any other failure to `Err(Dns)`.
-    fn run_resolvectl(argv: &[String]) -> Result<bool, HostNetError> {
-        match Command::new(RESOLVECTL_BIN).args(argv).status() {
-            Ok(status) if status.success() => Ok(true),
-            Ok(status) => Err(HostNetError::Dns(format!(
-                "{RESOLVECTL_BIN} {} exited with {status}",
-                argv.join(" ")
-            ))),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(HostNetError::Io(e)),
+    fn run_resolvectl(argv: &[String]) -> Result<(), HostNetError> {
+        let output = Command::new(RESOLVECTL_BIN).args(argv).output()?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(HostNetError::Dns(format!(
+                "{RESOLVECTL_BIN} {} exited with {}: {}",
+                argv.join(" "),
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            )))
         }
+    }
+
+    /// Whether a failed resolvectl call means the verb itself is unknown, as
+    /// on systemd releases older than 240 for `default-route`.
+    fn is_unknown_verb(msg: &str) -> bool {
+        msg.contains("Unknown operation") || msg.contains("Unknown command verb")
     }
 
     impl HostNet for LinuxHostNet {
@@ -258,50 +333,13 @@ mod imp {
         }
 
         fn apply_dns(&mut self, dns: &HostDns) -> Result<(), HostNetError> {
-            // Fail-closed MVP: never point the resolver at a dead server.
-            if dns.nameservers.is_empty() {
-                return Ok(());
-            }
-            if !valid_if_name(&dns.if_name) {
-                return Err(HostNetError::Dns(format!(
-                    "invalid interface name: {:?}",
-                    dns.if_name
-                )));
-            }
-            // Validate every control-supplied domain before it reaches the
-            // resolvectl argv: reject `~.` (the "route all DNS here" wildcard),
-            // leading `-` (option injection), and any non-DNS-name character.
-            for d in &dns.match_domains {
-                if !valid_dns_name(d) {
-                    return Err(HostNetError::Dns(format!("invalid match domain: {d:?}")));
-                }
-            }
-            // Program nameservers. A missing resolvectl is a graceful no-op +
-            // warn: we never scribble /etc/resolv.conf (too easy to brick).
-            if !run_resolvectl(&resolvectl_dns_argv(&dns.if_name, &dns.nameservers))? {
-                tracing::warn!(
-                    if_name = %dns.if_name,
-                    "resolvectl not found; skipping DNS programming (resolv.conf write deferred)"
-                );
-                return Ok(());
-            }
-            // Record the interface NOW (before the domain step): the `dns` step
-            // already installed state, so teardown must revert it even if the
-            // following `domain` step fails. Otherwise DNS programming leaks on
-            // partial failure (a fail-open the trait contract forbids).
-            self.dns_if = Some(dns.if_name.clone());
-            if !dns.match_domains.is_empty() {
-                run_resolvectl(&resolvectl_domain_argv(&dns.if_name, &dns.match_domains))?;
-            }
-            Ok(())
+            self.apply_dns_with(dns, run_resolvectl)
         }
 
         fn teardown(&mut self) {
             self.installed_routes.teardown(delete_ip_route);
 
-            if let Some(if_name) = self.dns_if.take()
-                && let Err(e) = run_resolvectl(&resolvectl_revert_argv(&if_name))
-            {
+            if let Err(e) = self.clear_dns(run_resolvectl) {
                 tracing::debug!(error = %e, "ignoring resolvectl revert failure");
             }
         }
@@ -314,6 +352,193 @@ pub(crate) use imp::LinuxHostNet;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::HostDns;
+    use imp::LinuxHostNet;
+
+    fn scoped_dns() -> HostDns {
+        HostDns {
+            if_name: "tun0".into(),
+            nameservers: vec![Ipv4Addr::new(100, 100, 100, 100)],
+            match_domains: vec!["corp.example".into()],
+        }
+    }
+
+    // Go net/dns/resolved.go:298-330,347. Scope the link before making
+    // its resolver available, so even a partial install cannot be global.
+    // The domain stays a search domain: no `~`, so bare names still expand.
+    #[test]
+    fn split_dns_is_never_the_default() {
+        let mut host = LinuxHostNet::new();
+        let mut calls = Vec::new();
+        host.apply_dns_with(&scoped_dns(), |args| {
+            calls.push(args.join(" "));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            calls,
+            [
+                "default-route tun0 false",
+                "domain tun0 corp.example",
+                "dns tun0 100.100.100.100"
+            ]
+        );
+    }
+
+    // Go net/dns/manager.go:375-379. The empty config itself need not name a link.
+    #[test]
+    fn empty_dns_reverts_only_the_owned_link_once() {
+        check_withdrawal(HostDns::default());
+    }
+
+    #[test]
+    fn empty_scope_with_nameservers_withdraws_dns() {
+        check_withdrawal(HostDns {
+            match_domains: vec![],
+            ..scoped_dns()
+        });
+    }
+
+    fn check_withdrawal(empty: HostDns) {
+        let mut host = LinuxHostNet::new();
+        host.apply_dns_with(&scoped_dns(), |_| Ok(())).unwrap();
+        let mut calls = Vec::new();
+        for _ in 0..2 {
+            host.apply_dns_with(&empty, |args| {
+                calls.push(args.join(" "));
+                Ok(())
+            })
+            .unwrap();
+        }
+        assert_eq!(calls, ["revert tun0"]);
+    }
+
+    #[test]
+    fn cannot_lose_track_of_the_installed_link() {
+        let mut host = LinuxHostNet::new();
+        host.apply_dns_with(&scoped_dns(), |_| Ok(())).unwrap();
+        let other = HostDns {
+            if_name: "tun1".into(),
+            ..scoped_dns()
+        };
+        let mut calls = Vec::new();
+        let result = host.apply_dns_with(&other, |args| {
+            calls.push(args.join(" "));
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert!(calls.is_empty());
+        host.apply_dns_with(&HostDns::default(), |args| {
+            calls.push(args.join(" "));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls, ["revert tun0"]);
+    }
+
+    #[test]
+    fn invalid_scope_cannot_change_link_settings() {
+        let mut host = LinuxHostNet::new();
+        let mut dns = scoped_dns();
+        dns.match_domains.push("~.".into());
+        let result = host.apply_dns_with(&dns, |_| panic!("invalid domain reached resolvectl"));
+        assert!(matches!(result, Err(HostNetError::Dns(_))));
+    }
+
+    #[test]
+    fn missing_resolvectl_is_an_error() {
+        let mut host = LinuxHostNet::new();
+        let result = host.apply_dns_with(&scoped_dns(), |_| {
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound).into())
+        });
+        assert!(
+            matches!(result, Err(HostNetError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound)
+        );
+        host.apply_dns_with(&HostDns::default(), |_| panic!("nothing installed"))
+            .unwrap();
+    }
+
+    #[test]
+    fn missing_default_route_verb_still_installs_split_dns() {
+        // systemd < 240 lacks DefaultRoute; Go ignores only that failure
+        // (net/dns/resolved.go:347-356).
+        let mut host = LinuxHostNet::new();
+        let mut calls = Vec::new();
+        host.apply_dns_with(&scoped_dns(), |args| {
+            calls.push(args[0].clone());
+            if args[0] == "default-route" {
+                return Err(HostNetError::Dns(
+                    "resolvectl default-route tun0 false exited with 1: Unknown operation default-route".into(),
+                ));
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls, ["default-route", "domain", "dns"]);
+        let mut reverted = Vec::new();
+        host.apply_dns_with(&HostDns::default(), |args| {
+            reverted.push(args[0].clone());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(reverted, ["revert"]);
+    }
+
+    #[test]
+    fn other_default_route_failure_installs_nothing() {
+        let mut host = LinuxHostNet::new();
+        let mut calls = Vec::new();
+        let result = host.apply_dns_with(&scoped_dns(), |args| {
+            calls.push(args[0].clone());
+            Err(HostNetError::Dns(
+                "Failed to set default route: Access denied".into(),
+            ))
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, ["default-route"]);
+        host.apply_dns_with(&HostDns::default(), |_| panic!("nothing installed"))
+            .unwrap();
+    }
+
+    #[test]
+    fn failed_nameserver_install_reverts_scope_once() {
+        let mut host = LinuxHostNet::new();
+        let mut calls = Vec::new();
+        let result = host.apply_dns_with(&scoped_dns(), |args| {
+            calls.push(args[0].clone());
+            if args[0] == "dns" {
+                return Err(HostNetError::Dns("failed".into()));
+            }
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, ["default-route", "domain", "dns", "revert"]);
+        host.apply_dns_with(&HostDns::default(), |_| panic!("already reverted"))
+            .unwrap();
+    }
+
+    #[test]
+    fn failed_dns_step_rolls_back_and_retries_failed_revert() {
+        let mut host = LinuxHostNet::new();
+        let mut calls = Vec::new();
+        let result = host.apply_dns_with(&scoped_dns(), |args| {
+            calls.push(args.join(" "));
+            match args[0].as_str() {
+                "domain" | "revert" => Err(HostNetError::Dns(args[0].clone())),
+                _ => Ok(()),
+            }
+        });
+        assert!(matches!(result, Err(HostNetError::Dns(msg)) if msg == "domain"));
+        assert_eq!(calls.last().unwrap(), "revert tun0");
+        calls.clear();
+        host.apply_dns_with(&HostDns::default(), |args| {
+            calls.push(args.join(" "));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls, ["revert tun0"]);
+    }
 
     fn routes(routed: Vec<Ipv4Net>) -> HostRoutes {
         HostRoutes {

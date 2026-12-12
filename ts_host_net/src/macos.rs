@@ -13,7 +13,7 @@
 use core::net::Ipv4Addr;
 use std::{
     io::Write as _,
-    process::{Command, Stdio},
+    process::{Command, Output, Stdio},
 };
 
 use ipnet::Ipv4Net;
@@ -48,6 +48,27 @@ impl MacOsHostNet {
             installed_routes: InstalledRoutes::default(),
             dns_set: false,
         }
+    }
+
+    fn apply_dns_with(
+        &mut self,
+        dns: &HostDns,
+        run: impl FnOnce(&str) -> Result<Output, HostNetError>,
+    ) -> Result<(), HostNetError> {
+        // Go net/dns/manager_darwin.go:61-70,123. A dictionary with no
+        // SupplementalMatchDomains would turn this into a global resolver.
+        let remove = dns.nameservers.is_empty() || dns.match_domains.is_empty();
+        let script = if remove {
+            if !self.dns_set {
+                return Ok(());
+            }
+            scutil_teardown_script()
+        } else {
+            scutil_set_script(&dns.nameservers, &dns.match_domains)?
+        };
+        check_scutil(run(&script)?, remove)?;
+        self.dns_set = !remove;
+        Ok(())
     }
 }
 
@@ -90,9 +111,7 @@ pub(crate) fn route_del_argv(if_name: &str, net: &Ipv4Net) -> Vec<String> {
 ///
 /// # Panics
 ///
-/// Callers must never invoke this with empty `nameservers`: an empty
-/// nameserver set is a no-op at the [`HostNet::apply_dns`] layer (fail-closed —
-/// never point the resolver at a dead server), so a script must never be built.
+/// Empty `nameservers` require removing the dictionary instead of setting it.
 pub(crate) fn scutil_set_script(
     nameservers: &[Ipv4Addr],
     match_domains: &[String],
@@ -142,20 +161,36 @@ fn run_route(argv: &[String]) -> Result<(), HostNetError> {
     }
 }
 
-/// Feed `script` to `scutil` on stdin, mapping failures to `Err(Dns)`.
-fn run_scutil(script: &str) -> Result<(), HostNetError> {
-    let mut child = Command::new(SCUTIL_BIN).stdin(Stdio::piped()).spawn()?;
-    child
+/// Feed `script` to `scutil` and capture diagnostics on both output streams.
+fn run_scutil(script: &str) -> Result<Output, HostNetError> {
+    let mut child = Command::new(SCUTIL_BIN)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let write = child
         .stdin
         .take()
         .ok_or_else(|| HostNetError::Dns("scutil stdin unavailable".to_owned()))?
-        .write_all(script.as_bytes())?;
-    let status = child.wait()?;
-    if status.success() {
+        .write_all(script.as_bytes());
+    let output = child.wait_with_output()?;
+    write?;
+    Ok(output)
+}
+
+// scutil can report a failed verb on stdout with a successful exit.
+// Go net/dns/manager_darwin.go:159-166,176-180,191-198.
+fn check_scutil(output: Output, remove: bool) -> Result<(), HostNetError> {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let message = format!("{stdout}\n{stderr}");
+    let message = message.trim();
+    if output.status.success() && (message.is_empty() || (remove && message == "No such key")) {
         Ok(())
     } else {
         Err(HostNetError::Dns(format!(
-            "{SCUTIL_BIN} exited with {status}"
+            "{SCUTIL_BIN} exited with {}: {message}",
+            output.status
         )))
     }
 }
@@ -170,39 +205,15 @@ impl HostNet for MacOsHostNet {
     }
 
     fn apply_dns(&mut self, dns: &HostDns) -> Result<(), HostNetError> {
-        // Fail-closed MVP: never point the resolver at a dead server.
-        if dns.nameservers.is_empty() {
-            return Ok(());
-        }
-        // Never install a GLOBAL/primary resolver. A `scutil` service-DNS dict with
-        // `ServerAddresses` but no `SupplementalMatchDomains` is treated by macOS configd as the
-        // primary resolver — it would capture ALL host DNS, not just the tailnet suffixes. Go
-        // `manager_darwin.go` only ever writes per-suffix scoped `/etc/resolver/$SUFFIX` files and
-        // writes NOTHING when there are no match domains. Mirror that: with no suffixes to scope to,
-        // skip programming entirely (fail-closed, no global capture) rather than emit a catch-all
-        // dict. This is the host-side anti-leak invariant — the MagicDNS resolver is split-DNS only.
-        if dns.match_domains.is_empty() {
-            tracing::debug!(
-                "macOS host DNS: no match domains to scope to; not installing a resolver (avoiding \
-                 global capture, Go manager_darwin parity)"
-            );
-            return Ok(());
-        }
-        let script = scutil_set_script(&dns.nameservers, &dns.match_domains)?;
-        run_scutil(&script)?;
-        self.dns_set = true;
-        Ok(())
+        self.apply_dns_with(dns, run_scutil)
     }
 
     fn teardown(&mut self) {
         self.installed_routes
             .teardown(|iface, net| run_route(&route_del_argv(iface, net)));
 
-        if self.dns_set {
-            if let Err(e) = run_scutil(&scutil_teardown_script()) {
-                tracing::debug!(error = %e, "ignoring scutil DNS teardown failure");
-            }
-            self.dns_set = false;
+        if let Err(e) = self.apply_dns(&HostDns::default()) {
+            tracing::debug!(error = %e, "ignoring scutil DNS teardown failure");
         }
     }
 }
@@ -210,6 +221,76 @@ impl HostNet for MacOsHostNet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scoped_dns() -> HostDns {
+        HostDns {
+            if_name: "utun9".into(),
+            nameservers: vec![Ipv4Addr::new(100, 100, 100, 100)],
+            match_domains: vec!["corp.example".into()],
+        }
+    }
+
+    fn output(stdout: &str, stderr: &str) -> Output {
+        Output {
+            status: std::process::ExitStatus::default(),
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+        }
+    }
+
+    // Go net/dns/manager_darwin.go:61-70,123,176-180.
+    #[test]
+    fn empty_dns_removes_owned_key_once() {
+        check_withdrawal(HostDns::default());
+    }
+
+    #[test]
+    fn empty_scope_with_nameservers_withdraws_dns() {
+        check_withdrawal(HostDns {
+            match_domains: vec![],
+            ..scoped_dns()
+        });
+    }
+
+    fn check_withdrawal(empty: HostDns) {
+        let mut host = MacOsHostNet::new();
+        host.apply_dns_with(&scoped_dns(), |_| Ok(output("", "")))
+            .unwrap();
+        let mut calls = Vec::new();
+        for _ in 0..2 {
+            host.apply_dns_with(&empty, |script| {
+                calls.push(script.to_owned());
+                Ok(output("No such key\n", ""))
+            })
+            .unwrap();
+        }
+        assert_eq!(calls, [scutil_teardown_script()]);
+        assert!(!host.dns_set);
+    }
+
+    // Go net/dns/manager_darwin.go:159-166,191-198.
+    #[test]
+    fn scutil_errors_on_either_stream_fail_even_on_zero_exit() {
+        for result in [output("No such key", ""), output("", "Access denied")] {
+            let mut host = MacOsHostNet::new();
+            let err = host.apply_dns_with(&scoped_dns(), |_| Ok(result));
+            assert!(matches!(err, Err(HostNetError::Dns(_))));
+            assert!(!host.dns_set);
+        }
+    }
+
+    #[test]
+    fn scutil_failed_remove_can_be_retried() {
+        let mut host = MacOsHostNet::new();
+        host.apply_dns_with(&scoped_dns(), |_| Ok(output("", "")))
+            .unwrap();
+        let empty = HostDns::default();
+        let err = host.apply_dns_with(&empty, |_| Ok(output("Access denied", "")));
+        assert!(matches!(err, Err(HostNetError::Dns(_))));
+        assert!(host.dns_set);
+        host.apply_dns_with(&empty, |_| Ok(output("", ""))).unwrap();
+        assert!(!host.dns_set);
+    }
 
     #[test]
     fn route_add_argv_exact() {
@@ -314,7 +395,7 @@ mod tests {
             match_domains: vec![], // nothing to scope to
         };
         let mut host = MacOsHostNet::new();
-        host.apply_dns(&dns)
+        host.apply_dns_with(&dns, |_| panic!("no key to remove"))
             .expect("empty match domains is a clean no-op, not an error");
         assert!(
             !host.dns_set,
@@ -351,7 +432,10 @@ mod tests {
             match_domains: vec!["ts.net".to_owned()],
         };
         let mut net = MacOsHostNet::new();
-        assert!(net.apply_dns(&dns).is_ok());
+        assert!(
+            net.apply_dns_with(&dns, |_| panic!("no key to remove"))
+                .is_ok()
+        );
         assert!(!net.dns_set, "no DNS key should be installed on no-op");
     }
 }
