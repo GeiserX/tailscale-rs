@@ -2105,37 +2105,89 @@ async fn node_key_expired_register_is_taken_as_a_login() {
     );
 }
 
-/// Go `TestMapRequestNodeRemoved` (`controlclient_test.go:600-633`): control answers every map
-/// request with 404 or 500 and "node not found" (the fake's wire test
-/// `rejecting_map_requests_rejects_only_map_requests` pins each status, which this client does not
-/// tell apart). Go wraps `ErrNodeRemoved` around the 404 error, and not around the 500. This
-/// pins what the client does today, a gap still to close: both are the same plain poll error
-/// (`Error::Internal(Http, MapRequest)`), never `StatusError::NodeRemoved`, and after either the
-/// client registers again and polls again.
+/// Go control/controlclient/controlclient_test.go:600-633. Both responses
+/// say "node not found". Only a 404 signals removal, and both polls retry.
 #[tokio::test(start_paused = true)]
-async fn map_request_404_and_500_are_plain_poll_errors() {
-    for (name, status, go_node_removed) in [("404", 404, true), ("500", 500, false)] {
-        let mut client = start(move |_| FakeControl::rejecting_map_requests(status));
+async fn only_a_map_404_reports_node_removal_and_the_next_poll_can_recover() {
+    for status in [404, 500] {
+        let mut client = start(move |attempt| {
+            if attempt == 0 {
+                FakeControl::rejecting_map_requests(status)
+            } else {
+                FakeControl {
+                    stream_prefix: frames(&[r#"{"Node":{"ID":1,"StableID":"self"}}"#]),
+                    ..FakeControl::with_keep_alives()
+                }
+            }
+        });
         let streaming = |json: &serde_json::Value| json["Stream"] == true;
         client.next_request("/machine/map", streaming).await;
-        let err = loop {
-            if let Some(err) = client.next_status().await.err {
-                break err;
-            }
-        };
-        assert!(
-            matches!(
-                &err,
-                StatusError::Poll(e) if matches!(
-                    **e,
-                    Error::Internal(crate::InternalErrorKind::Http, crate::Operation::MapRequest)
-                )
+        let failure = client.next_status().await;
+        assert!(!failure.in_map_poll);
+        match (status, failure.err) {
+            (404, Some(StatusError::NodeRemoved)) => {}
+            (500, Some(StatusError::Poll(e))) => assert_eq!(
+                *e,
+                Error::Internal(crate::InternalErrorKind::Http, crate::Operation::MapRequest)
             ),
-            "{name}: Go node removed: {go_node_removed}; got {err:?}"
-        );
+            other => panic!("unexpected map poll outcome: {other:?}"),
+        }
         client.next_request("/machine/register", |_| true).await;
         client.next_request("/machine/map", streaming).await;
-        assert_eq!(client.attempts.load(Ordering::SeqCst), 2, "{name}");
+        let (_, map) = client.next_frame().await;
+        assert_eq!(map.self_node.as_ref().unwrap().id, 1);
+        assert_eq!(client.attempts.load(Ordering::SeqCst), 2);
+    }
+}
+
+/// A removed node must see a fresh self node before returning to Running. A generic
+/// failure can still resume the previous session and accept a delta without a self node.
+#[tokio::test(start_paused = true)]
+async fn only_removal_discards_the_pre_error_map_session() {
+    for status in [404, 500] {
+        let mut client = start(move |attempt| match attempt {
+            0 => FakeControl {
+                stream_prefix: frames(&[SELF_AND_PEER]),
+                stream_ends_after: Some(Duration::from_secs(1)),
+                ..Default::default()
+            },
+            1 => FakeControl::rejecting_map_requests(status),
+            2 => FakeControl {
+                stream_prefix: frames(&[
+                    r#"{"MapSessionHandle":"sess-1","Seq":2,"PeersRemoved":[2]}"#,
+                ]),
+                ..FakeControl::with_keep_alives()
+            },
+            _ => FakeControl {
+                stream_prefix: frames(&[r#"{"Node":{"ID":1,"StableID":"self-1"}}"#]),
+                ..FakeControl::with_keep_alives()
+            },
+        });
+        let streaming = |json: &serde_json::Value| json["Stream"] == true;
+        client.next_request("/machine/map", streaming).await;
+        let (initial, _) = client.next_frame().await;
+        let (resume, _) = client.next_request("/machine/map", streaming).await;
+        assert_eq!(resume["MapSessionHandle"], "sess-1");
+        let (next, _) = client.next_request("/machine/map", streaming).await;
+        if status == 404 {
+            assert!(next["MapSessionHandle"].is_null(), "{next}");
+            assert!(next["MapSessionSeq"].is_null(), "{next}");
+        } else {
+            assert_eq!(next["MapSessionHandle"], "sess-1");
+            assert_eq!(next["MapSessionSeq"], 1);
+        }
+        let (map, folded) = client.next_frame().await;
+        assert_eq!(folded.self_node.as_ref().unwrap().id, 1);
+        if status == 404 {
+            // The self-less delta was rejected. Only the fourth poll can recover.
+            assert_eq!(client.attempts.load(Ordering::SeqCst), 4);
+            assert_eq!(map.open(), SessionOpen::Fresh);
+            assert_ne!(map.cursor.session, initial.cursor.session);
+        } else {
+            assert_eq!(client.attempts.load(Ordering::SeqCst), 3);
+            assert_eq!(map.open(), SessionOpen::Resumed);
+            assert_eq!(map.cursor.session, initial.cursor.session);
+        }
     }
 }
 

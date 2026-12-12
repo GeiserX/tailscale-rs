@@ -1741,6 +1741,8 @@ impl Device {
     ///   **not permanent** (the runtime keeps retrying and reaches `Running` once the user
     ///   authorizes). Auth-key callers treat this as failure; interactive callers should ignore it
     ///   and drive the flow via [`watch_state`](Self::watch_state).
+    /// - [`NodeRemoved`](RegistrationError::NodeRemoved) — control removed the node.
+    ///   The runner keeps retrying. Watch for a new map via [`watch_state`](Self::watch_state).
     /// - [`NetworkUnreachable`](RegistrationError::NetworkUnreachable) — **transient** (retry).
     /// - [`Timeout`](RegistrationError::Timeout) — no settled state within `timeout` (`None` waits
     ///   indefinitely).

@@ -1589,7 +1589,21 @@ impl ClientLoop {
         match &outcome {
             Err(e) if !attempt.register_failed => {
                 let st = Status {
-                    err: Some(StatusError::Poll(Arc::new(e.clone()))),
+                    // Go control/controlclient/auto.go:625-645 reports removal
+                    // through the ordinary retrying poll loop.
+                    err: Some(match e {
+                        Error::Internal(
+                            crate::InternalErrorKind::NodeRemoved,
+                            crate::Operation::MapRequest,
+                        ) => {
+                            // Go starts a new map session on each poll (direct.go:1236).
+                            // After removal, resuming a delta could reuse the old self node
+                            // and report recovery without control sending a new one.
+                            self.m.map.session = MapSession::default();
+                            StatusError::NodeRemoved
+                        }
+                        _ => StatusError::Poll(Arc::new(e.clone())),
+                    }),
                     ..self.status()
                 };
                 self.outbox.push(st);

@@ -81,6 +81,9 @@ pub(crate) struct Backend {
     phase: Phase,
     /// The last login URL accepted for the current goal that no self node has superseded since.
     auth_url: Option<url::Url>,
+    /// Go ipn/ipnlocal/local.go:1954-1958,2002,7278-7284. A map 404 can
+    /// arrive before the first self node and survives registration retries.
+    node_removed: bool,
     /// The device state the last self node resolved to.
     verdict: Option<ReauthState>,
     /// Consecutive automatic re-auth attempts that have not recovered the node (see
@@ -100,6 +103,7 @@ impl Backend {
             rotated: false,
             phase: Phase::Registering(None),
             auth_url: None,
+            node_removed: false,
             verdict: None,
             reauth_attempts: 0,
         }
@@ -113,6 +117,10 @@ impl Backend {
             Phase::Registering(None) => DeviceState::Connecting,
             Phase::Registering(Some(Registering::Url(url))) => DeviceState::NeedsLogin(url.clone()),
             Phase::Registering(Some(Registering::Approval)) => DeviceState::NeedsMachineAuth,
+            Phase::Registered if self.node_removed => match &self.auth_url {
+                Some(url) => DeviceState::NeedsLogin(url.clone()),
+                None => DeviceState::NodeRemoved,
+            },
             Phase::Registered => match (self.verdict, &self.auth_url) {
                 // A URL does not override an automatic re-auth in flight: on a headless auth-key
                 // node nobody can visit it.
@@ -194,11 +202,26 @@ impl Backend {
         self.publish_if_modified();
     }
 
+    /// Only an accepted map-poll 404 signals removal. Repeating the same error
+    /// does not wake watchers, and other errors do not clear the warning.
+    /// Returns true on entry so the runner can request a full projection.
+    pub(crate) fn on_poll_error(&mut self, error: &ts_control::StatusError) -> bool {
+        if self.node_removed || !matches!(error, ts_control::StatusError::NodeRemoved) {
+            return false;
+        }
+        self.node_removed = true;
+        // Discard an old prompt, but let a new interactive login show its URL.
+        self.auth_url = None;
+        self.publish_if_modified();
+        true
+    }
+
     /// A self node whose expiry resolves to `action`. Runs one step of the bounded re-auth
     /// circuit breaker and publishes the result; returns whether to start the automatic re-auth
     /// now (only when the state changed into it), which the caller does with
     /// [`submit_login`](Self::submit_login) after this returns.
     pub(crate) fn on_self_node(&mut self, action: ExpiryAction) -> bool {
+        self.node_removed = false;
         let already_reauthing = self.verdict == Some(ReauthState::Reauthenticating);
         let step = reauth_circuit_step(action, already_reauthing, self.reauth_attempts);
         self.reauth_attempts = step.attempts;
@@ -440,6 +463,35 @@ mod tests {
         assert!(!b.accepts(&status(epoch, Some(LoginGen::next()))));
         assert!(!b.accepts(&status(epoch.next(), None)));
         assert_quiet(&mut rx, &b);
+    }
+
+    #[tokio::test]
+    async fn removal_survives_poll_errors_until_a_self_node_replaces_it() {
+        use ts_control::StatusError;
+        let (mut b, mut rx, _, _) = registered();
+        let poll = StatusError::Poll(std::sync::Arc::new(ts_control::Error::NetworkError(
+            ts_control::Operation::MapRequest,
+        )));
+        b.on_poll_error(&poll);
+        assert_quiet(&mut rx, &b);
+        b.on_poll_error(&StatusError::NodeRemoved);
+        assert_eq!(take(&mut rx), (DeviceState::NodeRemoved, true));
+        b.on_poll_error(&StatusError::NodeRemoved);
+        b.on_poll_error(&poll);
+        assert_quiet(&mut rx, &b);
+        assert_eq!(
+            crate::device_state::wait_for_running(rx.clone(), None).await,
+            Err(RegistrationError::NodeRemoved)
+        );
+        let login = url("https://login.example/recover");
+        b.on_auth_url(login.clone());
+        assert_eq!(take(&mut rx), (DeviceState::NeedsLogin(login), true));
+        assert!(!b.on_self_node(ExpiryAction::Running));
+        assert_eq!(take(&mut rx), (DeviceState::Running, true));
+        b.on_poll_error(&StatusError::NodeRemoved);
+        assert_eq!(take(&mut rx), (DeviceState::NodeRemoved, true));
+        assert!(!b.on_self_node(ExpiryAction::Expired));
+        assert_eq!(take(&mut rx), (DeviceState::Expired, true));
     }
 
     /// A login URL publishes `NeedsLogin`; the same URL again does not notify, a new one

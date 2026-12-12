@@ -1563,6 +1563,7 @@ impl Runtime {
     ///   the URL. An **auth-key** caller should treat this as a failure; an **interactive** caller
     ///   should ignore this return and instead drive the flow via [`watch_state`](Self::watch_state)
     ///   (this method returns the URL eagerly rather than blocking for the whole login).
+    /// - `NodeRemoved` — control removed the node. The runner keeps retrying.
     /// - `NetworkUnreachable` — control unreachable. **Transient** (retry).
     /// - `Timeout` — no settled state within `timeout`.
     ///
