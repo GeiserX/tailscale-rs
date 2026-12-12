@@ -1,4 +1,4 @@
-//! TCP accept → classify → dial → splice loop.
+//! TCP listener handoff for gated ingress and the channel-only accept/dial path.
 
 use std::{sync::Arc, time::Duration};
 
@@ -11,7 +11,7 @@ use crate::{class::RouteTable, dialer::RealDialer};
 ///
 /// A backend that accepts-then-stalls (or never completes the handshake) must not pin a task and
 /// its sockets indefinitely. On timeout the flow is dropped (fail-closed) — never direct-dialed.
-const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Max concurrent in-flight spliced TCP connections per port listener.
 ///
@@ -25,8 +25,9 @@ pub(crate) const MAX_INFLIGHT_SPLICES: usize = 512;
 /// Run a TCP forwarder for a single port.
 ///
 /// Listens on the wildcard address `0.0.0.0:port` of the forwarder's any-IP netstack, so it
-/// captures inbound flows to *any* destination IP on this port. Each accepted flow is
-/// classified against `routes`, dialed through `dialer`, and spliced.
+/// captures inbound flows to *any* destination IP on this port. With a SYN gate, the
+/// accepted stream returns to the matching dial task. Channel-only callers still
+/// classify and dial here, with the following limits.
 ///
 /// `global_inflight` is an optional process-wide flow semaphore shared across *all* port
 /// listeners of an all-port forwarder. When `Some`, each accepted flow must acquire a global
@@ -50,6 +51,17 @@ pub(crate) async fn run_tcp_port<D: RealDialer>(
     tracing::debug!(%port, "tcp forwarder listening");
     if let Some(ready) = ready {
         let _ = ready.send(());
+    }
+
+    // The all-port manager shares one dialer between TCP and UDP. Identify
+    // our private listener adapter once, before entering the accept loop.
+    if let Some(gated) =
+        (dialer.as_ref() as &dyn std::any::Any).downcast_ref::<crate::syn_gate::Listeners>()
+    {
+        gated.registered(port);
+        loop {
+            gated.accept(listener.accept().await?);
+        }
     }
 
     // Bounds concurrent spliced flows on this listener; saturated => drop new flows.
@@ -98,11 +110,7 @@ pub(crate) async fn run_tcp_port<D: RealDialer>(
 }
 
 /// Classify, dial, and bidirectionally splice a single accepted overlay flow.
-async fn splice_one<D: RealDialer>(
-    mut overlay: OverlayTcpStream,
-    routes: RouteTable,
-    dialer: Arc<D>,
-) {
+async fn splice_one<D: RealDialer>(overlay: OverlayTcpStream, routes: RouteTable, dialer: Arc<D>) {
     // The original packet destination, captured under any-IP acceptance. This is what the peer
     // intended to reach, and what we must dial.
     let dst = overlay.local_addr();
@@ -123,7 +131,7 @@ async fn splice_one<D: RealDialer>(
         }
     };
 
-    let mut real = match dialed {
+    let real = match dialed {
         Ok(s) => s,
         Err(e) => {
             tracing::warn!(%dst, %peer, ?class, error = %e, "tcp dial refused or failed");
@@ -131,6 +139,12 @@ async fn splice_one<D: RealDialer>(
         }
     };
 
+    splice(overlay, real).await;
+}
+
+pub(crate) async fn splice(mut overlay: OverlayTcpStream, mut real: tokio::net::TcpStream) {
+    let dst = overlay.local_addr();
+    let peer = overlay.remote_addr();
     let coalesce = crate::splice::enabled();
     overlay.set_coalesced_reads(coalesce);
     match crate::splice::copy(&mut overlay, &mut real, coalesce).await {
@@ -145,151 +159,141 @@ async fn splice_one<D: RealDialer>(
 
 #[cfg(test)]
 mod tests {
-    use core::{
-        net::{Ipv4Addr, SocketAddr},
-        sync::atomic::{AtomicUsize, Ordering},
-    };
-    use std::time::Duration;
+    use std::net::{Ipv4Addr, SocketAddr};
 
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use ts_netstack_smoltcp::{
-        CreateSocket, Netstack, WakingPipe, WakingPipeDev,
-        netcore::{self, Channel, HasChannel, NetstackControl, smoltcp},
+        Netstack, WakingPipe, WakingPipeDev,
+        netcore::{HasChannel, NetstackControl, smoltcp},
     };
 
     use super::*;
-    use crate::dialer::DirectDialer;
+    use crate::{
+        DirectDialer, PortSpec,
+        syn_gate::{Limits, Owner},
+    };
 
-    const PEER_IP: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 1);
+    /// Go wgengine/netstack/netstack.go:1721-1727 releases attempt slots at
+    /// establishment. Two established splices can share one attempt slot,
+    /// but their buffer reservations must still prevent a third splice.
+    #[tokio::test]
+    async fn global_cap_bounds_aggregate_inflight_across_two_ports() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            check_cross_port_cap(true).await;
+            check_cross_port_cap(false).await;
+        })
+        .await
+        .unwrap();
+    }
 
-    /// Piped peer/forwarder netstacks: the forwarder stack has any-IP acceptance (captures flows to
-    /// destinations it does not own); the peer stack owns `PEER_IP`. Mirrors the integration-test
-    /// harness so the cross-port global-cap test exercises the real accept→classify→dial path.
-    async fn spawn_pair() -> (Channel, Channel) {
-        let config = netcore::Config::default();
-        let (p1, p2) = WakingPipe::new(None);
-        let dev1 = WakingPipeDev {
-            pipe: p1,
-            mtu: 1500,
-            medium: smoltcp::phy::Medium::Ip,
+    async fn check_cross_port_cap(gated: bool) {
+        let peer_ip = Ipv4Addr::new(100, 64, 0, 1);
+        let (peer_pipe, mut from_peer) = WakingPipe::unbounded();
+        let (fwd_pipe, mut to_fwd) = WakingPipe::unbounded();
+        let stack = |pipe| {
+            Netstack::new(
+                WakingPipeDev {
+                    pipe,
+                    mtu: 1500,
+                    medium: smoltcp::phy::Medium::Ip,
+                },
+                Default::default(),
+            )
         };
-        let dev2 = WakingPipeDev {
-            pipe: p2,
-            mtu: 1500,
-            medium: smoltcp::phy::Medium::Ip,
-        };
-        let mut peer = Netstack::new(dev1, config.clone());
-        let mut fwd = Netstack::new(dev2, config);
+        let mut peer = stack(peer_pipe);
+        let mut fwd = stack(fwd_pipe);
         let peer_ch = peer.command_channel();
         let fwd_ch = fwd.command_channel();
         tokio::spawn(async move { peer.run_tokio().await });
         tokio::spawn(async move { fwd.run_tokio().await });
-        peer_ch.set_ips([PEER_IP.into()]).await.unwrap();
+        peer_ch.set_ips([peer_ip.into()]).await.unwrap();
         fwd_ch.set_any_ip(true).await.unwrap();
-        (peer_ch, fwd_ch)
-    }
 
-    /// A loopback TCP server that counts accepted connections and then HOLDS each open (never reads
-    /// to EOF, never replies), so every spliced flow stays in-flight and keeps holding its permits.
-    /// Returns `(addr, accept_count)`. The count is the number of flows that reached a real dial —
-    /// the quantity the global cap must bound across ports.
-    async fn spawn_holding_counting_sink() -> (SocketAddr, Arc<AtomicUsize>) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let count = Arc::new(AtomicUsize::new(0));
-        let count_for_task = count.clone();
-        tokio::spawn(async move {
-            let mut held = Vec::new();
-            loop {
-                let (sock, _) = listener.accept().await.unwrap();
-                count_for_task.fetch_add(1, Ordering::SeqCst);
-                held.push(sock); // hold the socket open so the splice never finishes
-            }
-        });
-        (addr, count)
-    }
-
-    /// End-to-end cross-port global cap: two `run_tcp_port` listeners (distinct ports) share ONE
-    /// small global semaphore sized BELOW `2 × MAX_INFLIGHT_SPLICES`. Many more flows than the
-    /// global cap are opened across BOTH ports and held; the real sink must accept at MOST the
-    /// global cap (the aggregate ceiling held across ports) yet at LEAST one (forwarding works).
-    /// This proves the shared semaphore caps aggregate concurrent flows across ports — the gap a
-    /// per-port-only cap leaves open.
-    #[tokio::test]
-    async fn global_cap_bounds_aggregate_inflight_across_two_ports() {
-        // A small global cap so the test is fast and the bound is unambiguous (and far below the
-        // 2×512 a per-port-only scheme would permit across two ports).
-        const GLOBAL: usize = 4;
-        // Sanity: the global cap is below what two ports could admit on per-port caps alone, so any
-        // ceiling at GLOBAL must come from the shared semaphore, not the per-port caps.
-        const { assert!(GLOBAL < 2 * MAX_INFLIGHT_SPLICES) };
-
-        let (sink_addr, accepts) = spawn_holding_counting_sink().await;
-        let (peer_ch, fwd_ch) = spawn_pair().await;
-
-        // 127.0.0.0/8 is a subnet route -> DirectDialer dials it (no exit-egress refusal).
+        let a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ports = [
+            a.local_addr().unwrap().port(),
+            b.local_addr().unwrap().port(),
+        ];
         let routes = RouteTable::new(["127.0.0.0/8".parse().unwrap()]);
-        let (routes_tx, routes_rx) = tokio::sync::watch::channel(routes);
-        let _routes_tx = routes_tx; // keep the watch channel open for the listeners' lifetime
+        let (_routes_tx, routes) = tokio::sync::watch::channel(routes);
         let dialer = Arc::new(DirectDialer);
-        let global = Arc::new(Semaphore::new(GLOBAL));
-
-        // Two listeners on DIFFERENT ports, both sharing the SAME global semaphore — exactly how
-        // the all-port manager wires every on-demand port to one shared cap.
-        let port_a = sink_addr.port();
-        let port_b = port_a.checked_add(1).expect("port + 1 fits u16");
-        for port in [port_a, port_b] {
-            let ch = fwd_ch.clone();
-            let rx = routes_rx.clone();
-            let d = dialer.clone();
-            let g = global.clone();
-            tokio::spawn(async move {
-                let _ = run_tcp_port(ch, port, rx, d, Some(g), None).await;
-            });
+        let owner = Owner::default();
+        let replies = from_peer.tx.clone();
+        let gate = gated.then(|| {
+            let mut limits = Limits::new(true);
+            limits.attempts = 1;
+            limits.per_client = 1;
+            limits.splices = 2;
+            owner.gate(
+                dialer.clone(),
+                routes.clone(),
+                &PortSpec::Ports(ports.to_vec()),
+                None,
+                to_fwd.tx.clone(),
+                Arc::new(move |p| assert!(replies.try_send(&p))),
+                limits,
+            )
+        });
+        let global = Arc::new(Semaphore::new(2));
+        for port in ports {
+            let (ready, registered) = tokio::sync::oneshot::channel();
+            if gated {
+                tokio::spawn(run_tcp_port(
+                    fwd_ch.clone(),
+                    port,
+                    routes.clone(),
+                    owner.listeners(dialer.clone()),
+                    None,
+                    Some(ready),
+                ));
+            } else {
+                tokio::spawn(run_tcp_port(
+                    fwd_ch.clone(),
+                    port,
+                    routes.clone(),
+                    dialer.clone(),
+                    Some(global.clone()),
+                    Some(ready),
+                ));
+            }
+            registered.await.unwrap();
         }
-
-        // Open many more flows than the global cap, split across the two ports, and HOLD them all
-        // open (drop nothing) so their permits stay held. The sink address is the same for both
-        // ports (the dst the peer targets); only the dst PORT differs, hitting the two listeners.
-        let mut clients = Vec::new();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-        for i in 0..(GLOBAL * 3) {
-            let port = if i % 2 == 0 { port_a } else { port_b };
-            let dst = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port);
-            // Each flow uses a distinct peer source port so they are independent overlay flows.
-            let local = SocketAddr::new(PEER_IP.into(), 20000 + i as u16);
-            loop {
-                match peer_ch.tcp_connect(local, dst).await {
-                    Ok(stream) => {
-                        clients.push(stream); // hold it open
-                        break;
-                    }
-                    Err(_) if tokio::time::Instant::now() < deadline => {
-                        tokio::time::sleep(Duration::from_millis(20)).await;
-                    }
-                    // Over the global cap the listener accepts the overlay flow but drops it before
-                    // dial; the overlay connect itself still succeeds (it is the splice that is
-                    // dropped), so a connect error here is only a not-yet-ready listener. Give up
-                    // this one flow past the deadline rather than hang the test.
-                    Err(_) => break,
+        tokio::spawn(async move {
+            while let Some(p) = from_peer.rx.recv_async().await {
+                if !gate.as_ref().is_some_and(|g| g.consume(&p)) {
+                    assert!(to_fwd.tx.try_send(&p));
                 }
             }
+        });
+        tokio::spawn(async move {
+            while let Some(p) = to_fwd.rx.recv_async().await {
+                assert!(from_peer.tx.try_send(&p));
+            }
+        });
+
+        let local = |port| SocketAddr::new(peer_ip.into(), port);
+        let mut held = Vec::new();
+        for (i, sink) in [&a, &b].into_iter().enumerate() {
+            let mut client = peer_ch
+                .tcp_connect(local(20000 + i as u16), sink.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (mut server, _) = sink.accept().await.unwrap();
+            // Wait for the splice itself before spending the next attempt.
+            client.write_u8(42).await.unwrap();
+            assert_eq!(server.read_u8().await.unwrap(), 42);
+            held.push((client, server));
         }
-
-        // Let every admitted flow reach its real dial (the sink increments on accept). A settle for
-        // a bounded assertion: the count can only rise toward the cap, never past it, so a generous
-        // wait cannot cause a spurious failure.
-        tokio::time::sleep(Duration::from_millis(800)).await;
-
-        let dialed = accepts.load(Ordering::SeqCst);
-        assert!(
-            dialed >= 1,
-            "forwarding must work: at least one flow should reach the real sink"
-        );
-        assert!(
-            dialed <= GLOBAL,
-            "global cap must bound AGGREGATE in-flight flows across both ports to <= {GLOBAL}, \
-             but the real sink accepted {dialed} (a per-port-only cap would allow up to {})",
-            2 * MAX_INFLIGHT_SPLICES
-        );
+        let extra = peer_ch
+            .tcp_connect(local(20002), a.local_addr().unwrap())
+            .await;
+        if gated {
+            assert!(extra.is_err(), "over-cap SYN must be reset");
+        } else {
+            // Channel-only API has no ingress hook. Preserve its splice bound.
+            assert_eq!(global.available_permits(), 0);
+            assert_eq!(extra.unwrap().read(&mut [0]).await.unwrap(), 0);
+        }
     }
 }
