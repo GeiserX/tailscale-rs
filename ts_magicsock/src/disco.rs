@@ -500,9 +500,8 @@ pub fn open(our_disco: &DiscoPrivateKey, buf: &mut [u8]) -> Result<Inbound, Disc
             })
         }
         Some(MessageType::CallMeMaybe) => {
-            // Lax parse (Go `parseCallMeMaybe`): take the whole 18-byte endpoints and ignore a
-            // trailing partial/extension tail, rather than dropping the entire message when the body
-            // isn't an exact multiple of the endpoint size. Still capped per message
+            // Go `parseCallMeMaybe`: never an error; a body that is not a whole multiple of the
+            // 18-byte endpoint size (or a future version) carries no endpoints. Still capped per message
             // (anti-amplification — [`MAX_INBOUND_CALLMEMAYBE_ENDPOINTS`]); keep the first N listed.
             let endpoints = plain
                 .call_me_maybe_endpoints()
@@ -784,12 +783,11 @@ mod tests {
         }
     }
 
-    /// Interop (Go `parseCallMeMaybe`): a `CallMeMaybe` whose body is NOT an exact multiple of the
-    /// 18-byte endpoint size must yield its whole leading endpoints (the trailing partial/extension
-    /// bytes ignored), not be dropped entirely. The pre-fix exact-multiple parse dropped the whole
-    /// message on any trailing bytes.
+    /// Interop (Go v1.106.0 `disco/disco.go:232-247` `parseCallMeMaybe`): a `CallMeMaybe` whose
+    /// body is NOT an exact multiple of the 18-byte endpoint size still opens as a CallMeMaybe, but
+    /// with no endpoints — Go returns an empty message, not the leading whole endpoints.
     #[test]
-    fn call_me_maybe_with_trailing_partial_endpoint_keeps_whole_ones() {
+    fn call_me_maybe_with_trailing_partial_endpoint_has_no_endpoints() {
         let (a_sk, _a_pk) = keypair();
         let (b_sk, b_pk) = keypair();
         let eps: Vec<SocketAddr> = vec![
@@ -803,9 +801,9 @@ mod tests {
         match open(&b_sk, &mut wire).unwrap() {
             Inbound::CallMeMaybe { sender, endpoints } => {
                 assert_eq!(sender, a_sk.public_key());
-                assert_eq!(
-                    endpoints, eps,
-                    "the two whole endpoints are parsed; the trailing partial is ignored"
+                assert!(
+                    endpoints.is_empty(),
+                    "a ragged body carries no endpoints, as in Go"
                 );
             }
             other => panic!("expected call-me-maybe, got {other:?}"),
