@@ -75,6 +75,99 @@ Record breaking or significant changes here. All dates are UTC.
 * **runtime:** the peer tracker no longer waits for netmap cache writes (#715). It hands each acknowledgement, with the peers it installed, to an ordered worker in the cache writer, which serializes the netmap outside the writer's state lock and writes it; with 20,000 peers that took about 32 ms per update on the tracker. A burst of queued writes serializes the netmap once. The removals on a withdrawn grant and a missed update are still performed before the tracker moves on, as Go performs them, and `Runtime::graceful_shutdown` waits for the queued writes within its timeout: a shutdown that times out can leave the older cache on disk. A write the worker reaches after a newer frame was folded removes the cache instead, until that frame's acknowledgement writes it. **API note:** `NetmapCacheAck` gains `submit_installed_with_peers` (async; it waits only for those removals), `submit_installed_peers_changed` and `flush`; they need a Tokio runtime. `ts_runtime::peer_tracker::FlushNetmapCache` is new.
 * **runtime:** install a map frame that only changes known peers' endpoints, home DERP region, online state or last-seen time in place, as Go's map session hands its backend node mutations instead of a whole netmap (`tryHandleIncrementally`, `control/controlclient/map.go:277-355`). Since #740 every such frame ran the whole admission again: expiry, the Tailnet-Lock verdicts and the rotation check over every peer. On the `map_frame` bench from #772, at 1,000 and 5,000 peers, a frame now costs 1.5x less with the lock off and 1.7-1.9x less with it on. Any other change in the frame, control's `disable-delta-updates` attribute, a new lock authority, a change of control's clock, a key that expired since the last admission, and a last admission made while the clock was below the expiry floor (where the expiry pass skips every peer, as Go's `flagExpiredPeers` does) still run the whole admission. A peer the lock kept out stays out, as Go skips a mutation for a peer its lock filtered (`ipn/ipnlocal/node_backend.go:1203-1214`).
 
+## [0.65.0](https://github.com/GeiserX/tailscale-rs/compare/v0.64.0...v0.65.0) (2026-12-12)
+
+
+### ⚠ BREAKING CHANGES
+
+* **runtime:** tell callers when control removes their node ([#798](https://github.com/GeiserX/tailscale-rs/issues/798))
+* **runtime:** install peers only through NodeBackend, from the runner’s ordered maps ([#796](https://github.com/GeiserX/tailscale-rs/issues/796))
+
+### Features
+
+* **config:** let plain Device callers save a rotated identity ([#823](https://github.com/GeiserX/tailscale-rs/issues/823)) ([6d42cb6](https://github.com/GeiserX/tailscale-rs/commit/6d42cb6febc2b581f4874e1f09646255289eb255))
+* **runtime, tsnet:** commit the node key control accepts, so a restart registers with it ([#821](https://github.com/GeiserX/tailscale-rs/issues/821)) ([30b76c9](https://github.com/GeiserX/tailscale-rs/commit/30b76c941e2de6d0430fd6d22a3eda3a301267d8))
+
+
+### Bug Fixes
+
+* **control:** give delayed addresses a chance on each reconnect ([#807](https://github.com/GeiserX/tailscale-rs/issues/807)) ([830cf1f](https://github.com/GeiserX/tailscale-rs/commit/830cf1f63845d9d5e68ff4f951c1c3296d67d617))
+* **derp:** reconnect when a relay stops sending complete frames ([#815](https://github.com/GeiserX/tailscale-rs/issues/815)) ([9e6baa9](https://github.com/GeiserX/tailscale-rs/commit/9e6baa9211c55b45f5bf484fcfae370b325a5b80))
+* **dns:** answer onion queries before upstream forwarding ([#808](https://github.com/GeiserX/tailscale-rs/issues/808)) ([90e122c](https://github.com/GeiserX/tailscale-rs/commit/90e122cbe21376df89ce44972ec84b2529435fa2))
+* **dns:** echo the original question spelling in MagicDNS responses ([#805](https://github.com/GeiserX/tailscale-rs/issues/805)) ([20da9eb](https://github.com/GeiserX/tailscale-rs/commit/20da9ebc6c30fa6058bbd7fe27235e757595e31c))
+* **magicsock:** keep late discovery replies from reviving stale routes ([#813](https://github.com/GeiserX/tailscale-rs/issues/813)) ([baba709](https://github.com/GeiserX/tailscale-rs/commit/baba709441a1d8fc23820eb62d1163ede89f5f27))
+* **magicsock:** let a slower relay replace an expired path ([#825](https://github.com/GeiserX/tailscale-rs/issues/825)) ([f4d43e0](https://github.com/GeiserX/tailscale-rs/commit/f4d43e0fe78d54d93b8c5aba6e236a092693ea3a))
+* **magicsock:** prevent late refresh replies from restoring expired relays ([#814](https://github.com/GeiserX/tailscale-rs/issues/814)) ([068a0bd](https://github.com/GeiserX/tailscale-rs/commit/068a0bd2dc24f2389a3b9103768f3e98fcc4059e))
+* **magicsock:** retire relay handshake probes on the first valid reply ([714ffd8](https://github.com/GeiserX/tailscale-rs/commit/714ffd84f02d3b0c3194927f10368e959e68e0fd))
+* **netcheck:** reject truncated relay latency responses ([#801](https://github.com/GeiserX/tailscale-rs/issues/801)) ([95d8528](https://github.com/GeiserX/tailscale-rs/commit/95d8528d3d1cd1603b2990851651e2f06e7112a7))
+* **netmon:** let shutdown interrupt blocked event delivery ([#803](https://github.com/GeiserX/tailscale-rs/issues/803)) ([8f9b23f](https://github.com/GeiserX/tailscale-rs/commit/8f9b23fa5a0397dcf7d5fe5be8de652d6d69d973))
+* **netstack:** allocate a usable local port for UDP dials ([#810](https://github.com/GeiserX/tailscale-rs/issues/810)) ([1da4174](https://github.com/GeiserX/tailscale-rs/commit/1da4174f607e3dc00c89fa5e676d7d2bc5814209))
+* **netstack:** return an available port for TCP listeners bound to zero ([#818](https://github.com/GeiserX/tailscale-rs/issues/818)) ([d38e602](https://github.com/GeiserX/tailscale-rs/commit/d38e602b3440ebdad3183b09656e0a2a983251dd))
+* **portmapper:** prevent delayed replies from extending mapping leases ([#827](https://github.com/GeiserX/tailscale-rs/issues/827)) ([14b88ee](https://github.com/GeiserX/tailscale-rs/commit/14b88ee345741195334fcbf55412b58a7c1dc7df))
+* **portmapper:** stop republishing expired port mappings ([#800](https://github.com/GeiserX/tailscale-rs/issues/800)) ([4fff55b](https://github.com/GeiserX/tailscale-rs/commit/4fff55bdd5552a4e2c06465449078cfe4cdf4d4e))
+* **release:** allow shell comments in fenced changelog examples ([f564012](https://github.com/GeiserX/tailscale-rs/commit/f56401293b2f9ed557739b55a69e53c735ca5d52))
+* **router:** avoid installing the same split route twice ([#811](https://github.com/GeiserX/tailscale-rs/issues/811)) ([20fc948](https://github.com/GeiserX/tailscale-rs/commit/20fc94876e0932932ca5b13b446e0c53a513bce2))
+* **router:** reinstall Linux routes removed outside the runtime ([a118933](https://github.com/GeiserX/tailscale-rs/commit/a118933b8d467479d0ab5fcaf39dc0e4042ce164))
+* **router:** retry failed route deletions without interrupting replacements ([#819](https://github.com/GeiserX/tailscale-rs/issues/819)) ([89c0baf](https://github.com/GeiserX/tailscale-rs/commit/89c0baf0595ae8a590742138b6e1920c876aa3b4))
+* **runtime:** rank measured exit regions ahead of missing samples ([#802](https://github.com/GeiserX/tailscale-rs/issues/802)) ([f6d1e07](https://github.com/GeiserX/tailscale-rs/commit/f6d1e07b73bb414b54c8b0fe5de6d58d2895b540))
+* **runtime:** release cancelled listeners and reject dots inside DNS labels ([9b7c0d7](https://github.com/GeiserX/tailscale-rs/commit/9b7c0d7a433178f657ed9224164f976a74492353))
+* **runtime:** stop slow IPN watchers before they consume stale updates ([#817](https://github.com/GeiserX/tailscale-rs/issues/817)) ([71b5cfc](https://github.com/GeiserX/tailscale-rs/commit/71b5cfc01cc3bc80543305a8cc83e4772b3d806a))
+* **runtime:** tell callers when control removes their node ([#798](https://github.com/GeiserX/tailscale-rs/issues/798)) ([c11abc5](https://github.com/GeiserX/tailscale-rs/commit/c11abc514fb33ba89ead2c1f1f234c7441ea8629))
+* **serve:** prevent empty mounts from handling unrelated requests ([#806](https://github.com/GeiserX/tailscale-rs/issues/806)) ([172ef7e](https://github.com/GeiserX/tailscale-rs/commit/172ef7e411966ef6092d92afd904ced6597084e9))
+* **taildrop:** preserve file names during concurrent uploads ([#812](https://github.com/GeiserX/tailscale-rs/issues/812)) ([cc9b633](https://github.com/GeiserX/tailscale-rs/commit/cc9b633124b3503c61fffb880c529df783a3fdf9))
+* **tsnet, portmapper:** keep rotations durable and retries active ([8abe5ae](https://github.com/GeiserX/tailscale-rs/commit/8abe5ae8fd130dca92de142b49e3a35b393ff872))
+* **tunnel:** avoid persistent keepalives just after authenticated traffic ([#826](https://github.com/GeiserX/tailscale-rs/issues/826)) ([189980e](https://github.com/GeiserX/tailscale-rs/commit/189980e483a3f4d605a0748ed45d050cab4787c6))
+* **tunnel:** retain queued packets through the last handshake retry ([#816](https://github.com/GeiserX/tailscale-rs/issues/816)) ([6260d83](https://github.com/GeiserX/tailscale-rs/commit/6260d8399a3b7bc5217ca270d9849676136d15b0))
+
+
+### Code Refactoring
+
+* **runtime:** install peers only through NodeBackend, from the runner’s ordered maps ([#796](https://github.com/GeiserX/tailscale-rs/issues/796)) ([8f116dc](https://github.com/GeiserX/tailscale-rs/commit/8f116dc3db12a74707d277855a854e0c6c4223ae))
+
+<!-- changelog.d -->
+### Change details
+
+* IPN watch overflow now discards queued notifications and ends the watch, so `next()` returns `None` and existing loops stop. Use `recv()` to distinguish overflow from shutdown. When the error’s `is_lagged()` returns true, resubscribe with an initial snapshot.
+* DERP connections can reconnect after 120 seconds without a complete incoming frame.
+* Control reconnects retry replacement addresses and wait for delayed direct candidates before falling back to DNS.
+* MagicDNS answers non-PTR queries below `.onion` locally with NXDOMAIN.
+* MagicDNS preserves question and answer capitalization. Use `Name::to_canon` for case-insensitive lookup of decoded labels.
+* Userspace UDP dials and packet listeners now receive an available port when binding to port zero and report their assigned address.
+* Exit-node suggestions rank measured DERP regions ahead of unmeasured regions even at the maximum representable latency.
+* **tunnel** Persistent keepalives now wait for a quiet interval in both directions. Receiving authenticated traffic, sending a reactive reply or exchanging rekey messages postpones the next persistent keepalive.
+* **runtime, tsnet:** persist the node key control accepts after an expiry re-auth, so a restart
+  registers with it instead of the key on disk, and replay a cached netmap's peers only when its self
+  node carries the key the node boots with (a cache with no self node already has its peers withheld). New, additive: `Device::watch_key_state()` (a
+  `tokio::sync::watch::Receiver<ts_keys::PersistState>`, the first value the start-up keys) and
+  `ts_runtime::Runtime::watch_key_state()`. `tsnet::Server` writes each value to its `store` (as
+  `STATE_KEY`) or atomically to `dir/STATE_FILE`. Unix files use mode `0600`. On Windows, use
+  a private directory because the file inherits permissions from its parent.
+  If a `Server::configure` hook replaces the machine, network-lock, node or ACME account key, persist that
+  identity explicitly with `Device::watch_key_state()`. Automatic writes to the original store stop.
+  `Server::close` waits, within its timeout, for the writer to handle the latest identity published
+  (intermediate rotations may be coalesced, and a failed write is only logged). A second server
+  in the same process using the same absolute path or shared store returns `WouldBlock` on
+  startup while the first writer drains. Retry after the pending writes finish. Plain `Device` users
+  of `Config::default_with_key_file` must write the values themselves. A cache whose self node has
+  another node key now supplies no peers until control's first netmap (its self node, DERP map and
+  home region still replay). The write is asynchronous, unlike Go's `SetPrefs`; see `PORTING.md`.
+* Port mappings now renew from the gateway’s grant time, avoiding late renewal or an expired endpoint when the public address reply is delayed.
+* Gateway probes and same-port socket rebinds no longer advertise expired port mappings.
+* DERP latency checks reject truncated HTTPS responses before the 8 KiB read limit.
+* Network monitor shutdown no longer waits for a full notification queue to drain.
+* Ignore direct discovery replies after five seconds so stale paths cannot displace working relays.
+* A delayed peer-relay refresh reply can no longer restore an expired path.
+* A timely reply from a slower peer relay can restore connectivity after the previous relay address expires.
+* Linux and macOS now install replacement TUN routes before removing old routes and retry failed route deletions.
+* Avoid duplicate TUN route installation and cleanup when subnets overlap a split default or differ only in host bits.
+* **config:** Plain `Device` callers can persist changes from `watch_key_state()` with
+  `config::save_key_file` using the same file format as `load_key_file`, without enabling `tsnet`.
+* Serve rejects empty mount points that would otherwise handle unrelated requests.
+* Taildrop preserves compound extensions and advances existing filename counters when concurrent uploads would overwrite a file.
+* Userspace TCP listeners can bind to port zero, report their assigned port and release cancelled reservations.
+* Allow the final WireGuard handshake retry so queued packets can reach a peer that recovers during the last retry window.
+<!-- /changelog.d -->
+
 ## [0.64.0](https://github.com/GeiserX/tailscale-rs/compare/v0.63.0...v0.64.0) (2026-12-11)
 
 
