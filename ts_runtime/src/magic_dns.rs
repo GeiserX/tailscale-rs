@@ -7,6 +7,7 @@
 //! ([`DnsView::subdomain_host_for`]). For names it is *not* authoritative for, it brings tsnet-style
 //! split-DNS and recursive resolution:
 //!
+//! - Non-PTR queries below `.onion` get a local NXDOMAIN before any record or route lookup.
 //! - **Split DNS** ([`DnsConfig::routes`]): the longest matching suffix route forwards the query
 //!   to one of that route's upstream resolvers. A route with an **empty** upstream list is a
 //!   negative route — names under it are `NXDOMAIN` (Go keeps them on the built-in resolver; for
@@ -595,6 +596,13 @@ pub(crate) fn decide(view: &DnsView, buf: &[u8]) -> Option<Decision> {
     }
 
     let canon = q.name.to_canon();
+
+    // Go v1.106.0 net/dns/resolver/tsdns.go:1513-1520 handles PTR separately. For every
+    // other type, resolveLocal rejects .onion before looking up hosts (lines 757-761,
+    // RFC 7686). The leading dot excludes bare "onion" (util/dnsname/dnsname.go:207-213).
+    if canon.ends_with(".onion") && !matches!(q.qtype, QType::Ptr) {
+        return Some(reply_negative(Rcode::NxDomain, &canon));
+    }
 
     // We only serve the internet (IN) class authoritatively. A non-IN class (CHAOS, HESIOD, the
     // ANY/255 class, ...) is NOT refused outright: Go's local resolver does no class check and
@@ -3253,6 +3261,42 @@ mod tests {
         DnsResolver {
             transport: ts_control::ResolverTransport::Udp(addr.parse().unwrap()),
             use_with_exit_node: false,
+        }
+    }
+
+    #[test]
+    fn onion_queries_are_rejected_before_local_records_or_forwarding() {
+        let mut view = view_with_peer();
+        view.cfg.resolvers = vec![udp("192.0.2.53:53")];
+        view.cfg.extra_records.push(ts_control::ExtraRecord {
+            name: "footest.onion".to_string(),
+            addr: "192.0.2.1".parse().unwrap(),
+        });
+
+        // Go net/dns/resolver/tsdns_test.go:395, plus other types and classes.
+        for (qtype, class) in [(1, 1), (28, 1), (65, 1), (16, 3)] {
+            let query = build_query(42, &["footest", "OnIoN"], qtype, class);
+            let response = answer(&view, &query).expect("local reply");
+            assert_eq!(parse_header(&response), (42, 3, 0));
+            assert_eq!(nscount(&response), 0, "no authoritative zone");
+        }
+    }
+
+    #[test]
+    fn onion_rule_only_applies_to_non_ptr_queries_below_the_suffix() {
+        let mut view = view_with_peer();
+        view.cfg.resolvers = vec![udp("192.0.2.53:53")];
+        for (labels, qtype) in [
+            (&["onion"][..], 1),
+            (&["notonion"][..], 1),
+            (&["foo", "onion", "example"][..], 1),
+            (&["foo", "onion"][..], 12),
+        ] {
+            let query = build_query(42, labels, qtype, 1);
+            assert!(matches!(
+                decide(&view, &query),
+                Some(Decision::Forward { .. })
+            ));
         }
     }
 
