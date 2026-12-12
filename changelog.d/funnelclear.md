@@ -1,0 +1,1 @@
+* **funnel:** closing a `listen_funnel` listener (dropping its receiver) now withdraws the node's Funnel advertisement (`HostInfo.IngressEnabled`) and the `/v0/ingress` route, so Funnel can be turned off without dropping the device.
