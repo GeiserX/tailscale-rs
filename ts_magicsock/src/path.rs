@@ -112,10 +112,8 @@ fn is_private(ip: std::net::IpAddr) -> bool {
     }
 }
 
-/// A ping with no pong after this long is presumed lost; its in-flight record is pruned so the
-/// `in_flight` map cannot grow unbounded for a peer whose paths never confirm (it would otherwise
-/// gain an entry per candidate every `PING_INTERVAL`, forever). Mirrors the STUN in-flight TTL
-/// discipline. Sized above any realistic RTT and the re-ping cadence.
+/// Go's `pingTimeoutDuration` (`wgengine/magicsock/magicsock.go:4322-4324`,
+/// `tsconst/ping.go:9-11`). Expire probes on both send and receipt of a matching pong.
 const PING_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Minimum time between *discovery* pings to a single candidate, matching Go magicsock's
@@ -758,11 +756,7 @@ impl PeerPaths {
 
     /// Record that we sent a ping with `tx_id` to `to` at time `sent`.
     ///
-    /// First prunes any in-flight probe older than `PING_TIMEOUT` (presumed lost — its pong will
-    /// never arrive, or arrived from the wrong source and was dropped). Without this the map grows
-    /// unbounded for a peer whose candidates never pong: it would gain an entry per candidate every
-    /// ping cycle, forever. A genuinely-late pong for a pruned tx_id is simply treated as
-    /// unsolicited (`note_pong` returns `None`), which is correct — we've already given up on it.
+    /// Prune timed-out probes to bound the map even when the peer never replies.
     pub fn note_ping_sent(&mut self, tx_id: TxId, to: SocketAddr, sent: Instant) {
         self.in_flight
             .retain(|_, inflight| sent.saturating_duration_since(inflight.sent) < PING_TIMEOUT);
@@ -774,7 +768,7 @@ impl PeerPaths {
     }
 
     /// Record a pong for `tx_id` received from `from`. Returns the measured latency if the tx id
-    /// was in flight (a matching, single-use transaction id).
+    /// was in flight (a matching, unexpired, single-use transaction id).
     ///
     /// We confirm the address we **pinged** (`to`), never the pong's UDP source `from` — mirroring
     /// Go magicsock `handlePongConnLocked`, which promotes the pinged `sentPing.to` and uses the
@@ -795,6 +789,12 @@ impl PeerPaths {
         let _ = from;
         let InFlight { to, sent } = self.in_flight.remove(&tx_id)?;
         let latency = now.saturating_duration_since(sent);
+        // Go's timer removes the transaction even if we never send another ping
+        // (wgengine/magicsock/endpoint.go:1411-1415, 1249-1264, 1293, 1962-1968).
+        // Enforce the same deadline here before a late pong can renew direct trust.
+        if latency >= PING_TIMEOUT {
+            return None;
+        }
 
         let cand = self.candidates.entry(to).or_default();
         cand.latency = Some(latency);
@@ -1208,6 +1208,24 @@ mod tests {
             None,
             "a pong for a pruned probe is unsolicited"
         );
+    }
+
+    #[test]
+    fn expired_disco_pong_cannot_refresh_trust_without_another_send() {
+        let mut paths = PeerPaths::default();
+        let addr = "203.0.113.1:41641".parse().unwrap();
+        paths.add_netmap_candidates([addr]);
+        let sent = Instant::now();
+        paths.note_ping_sent(tx(1), addr, sent);
+        paths.note_ping_sent(tx(2), addr, sent);
+
+        let rtt = PING_TIMEOUT - Duration::from_millis(1);
+        assert_eq!(paths.note_pong(tx(1), addr, sent + rtt), Some(rtt));
+        let deadline = sent + PING_TIMEOUT;
+        assert_eq!(paths.note_pong(tx(2), addr, deadline), None);
+        assert_eq!(paths.in_flight_len(), 0);
+        assert_eq!(paths.best_addr_and_latency(deadline), Some((addr, rtt)));
+        assert_eq!(paths.best_addr(deadline + TRUST_DURATION), None);
     }
 
     /// A pong that echoes a tx_id we have in flight but arrives from a *different* source address
