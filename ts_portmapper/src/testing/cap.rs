@@ -34,6 +34,8 @@ pub struct TestCap {
     gate: SendGate,
     inject_send_error: Mutex<Option<i32>>,
     inject_bind_error: Mutex<Option<i32>>,
+    #[cfg(test)]
+    pub(crate) after_first_reply: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     panic_next: std::sync::atomic::AtomicBool,
 }
 
@@ -92,6 +94,8 @@ impl TestCap {
             gate: SendGate::new(policy, None),
             inject_send_error: Mutex::new(None),
             inject_bind_error: Mutex::new(None),
+            #[cfg(test)]
+            after_first_reply: Mutex::new(None),
             panic_next: std::sync::atomic::AtomicBool::new(false),
         })
     }
@@ -191,6 +195,15 @@ impl PxpTransport for TestCap {
         }
         let expected = SocketAddrV4::new(self.gateway.gw, PXP_PORT);
         let present = |src| self.present(src);
+        #[cfg(test)]
+        let on_reply = &mut |b: &[u8]| {
+            let flow = on_reply(b);
+            let hook = self.after_first_reply.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+            flow
+        };
         exchange_on(
             &sock, &self.gate, self.to, expected, &present, reqs, deadline, on_reply, evidence,
         )

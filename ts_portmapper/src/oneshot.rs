@@ -437,31 +437,33 @@ pub async fn map<T: PxpTransport>(
     lifetime: NonZeroU32,
     prev: Option<&Mapping>,
 ) -> Result<Mapping, MapError> {
-    map_inner(t, rule, lifetime, prev, None).await
+    map_with_evidence(t, rule, lifetime, prev, None, &mut || {}).await
 }
 
+/// Record each matched grant in the reply handler. NAT-PMP may still be waiting
+/// for the public address, including when that request ultimately fails.
 pub(crate) async fn map_with_evidence<T: PxpTransport>(
     t: &T,
     rule: &Rule,
     lifetime: NonZeroU32,
     prev: Option<&Mapping>,
-    evidence: &crate::SendEvidence,
-) -> Result<Mapping, MapError> {
-    map_inner(t, rule, lifetime, prev, Some(evidence)).await
-}
-
-async fn map_inner<T: PxpTransport>(
-    t: &T,
-    rule: &Rule,
-    lifetime: NonZeroU32,
-    prev: Option<&Mapping>,
     evidence: Option<&crate::SendEvidence>,
+    on_grant: &mut (dyn FnMut() + Send),
 ) -> Result<Mapping, MapError> {
     let prev = prev.filter(|p| p.rule() == *rule);
     match rule {
-        Rule::Pmp { internal } => map_pmp(t, *internal, lifetime, prev, evidence).await,
+        Rule::Pmp { internal } => map_pmp(t, *internal, lifetime, prev, evidence, on_grant).await,
         Rule::Pcp { internal, nonce } => {
-            map_pcp(t, *internal, lifetime, prev, nonce.clone(), evidence).await
+            map_pcp(
+                t,
+                *internal,
+                lifetime,
+                prev,
+                nonce.clone(),
+                evidence,
+                on_grant,
+            )
+            .await
         }
     }
 }
@@ -472,6 +474,7 @@ async fn map_pmp<T: PxpTransport>(
     lifetime: NonZeroU32,
     prev: Option<&Mapping>,
     evidence: Option<&crate::SendEvidence>,
+    on_grant: &mut (dyn FnMut() + Send),
 ) -> Result<Mapping, MapError> {
     let suggested = prev.map_or(0, |p| p.external.port());
     let addr_req = pmp::public_address_request();
@@ -502,7 +505,11 @@ async fn map_pmp<T: PxpTransport>(
             }
             Some(&[pmp::VERSION, _]) => {
                 match pmp::parse_map_reply(b, internal, pmp::MapKind::Map) {
-                    Ok(r) => granted = Some(r),
+                    Ok(r) => {
+                        // Go v1.106.0 net/portmapper/portmapper.go:759-768,798-803.
+                        on_grant();
+                        granted = Some(r);
+                    }
                     Err(pmp::ReplyError::Router { code, epoch }) => {
                         map_refused = Some(MapError::Pmp { code, epoch });
                     }
@@ -557,6 +564,7 @@ async fn map_pcp<T: PxpTransport>(
     prev: Option<&Mapping>,
     nonce: pcp::Nonce,
     evidence: Option<&crate::SendEvidence>,
+    on_grant: &mut (dyn FnMut() + Send),
 ) -> Result<Mapping, MapError> {
     let suggested = prev.map_or(0, |p| p.external.port());
     let req = pcp::map_request(t.gateway().self_ip, internal, suggested, lifetime, &nonce);
@@ -564,7 +572,18 @@ async fn map_pcp<T: PxpTransport>(
     let mut fallback: Option<MapError> = None;
     let mut notes = Vec::new();
     let mut on_reply = |b: &[u8]| {
-        match pcp_seen(b, &nonce, internal, pcp::MapKind::Map, |r| r, &mut notes) {
+        match pcp_seen(
+            b,
+            &nonce,
+            internal,
+            pcp::MapKind::Map,
+            |r| {
+                // Go v1.106.0 net/portmapper/pcp.go:149-155.
+                on_grant();
+                r
+            },
+            &mut notes,
+        ) {
             PcpSeen::Answer(a) => outcome = Some(a),
             PcpSeen::Fallback(e) => {
                 fallback.get_or_insert(e);

@@ -430,6 +430,114 @@ async fn probe_does_not_republish_an_expired_mapping() {
     r.shutdown().await;
 }
 
+/// Go v1.106.0 net/portmapper/portmapper.go:759-768,798-803 dates the lease at
+/// MAP receipt even when the public address comes later. Advance only the lease clocks
+/// between those replies, keeping the transport deadline frozen.
+async fn delayed_map(r: &Rig, delay: Duration) -> Instant {
+    r.client.set_local_port(PORT).unwrap();
+    r.client.check_network().await;
+    let frozen = FrozenTime::new();
+    let received = r.clock.now();
+    let (id, ctx) = r
+        .client
+        .state()
+        .map_started(&r.client.inner.cfg, r.client.policy(), received)
+        .unwrap();
+    let rule_id = ctx.rule_id;
+    if ctx.rule.proto() == Proto::Pmp {
+        r.router.reorder_next();
+    }
+    let clock = r.clock.clone();
+    let router_clock = r.lease_clock.clone();
+    *ctx.cap.after_first_reply.lock().unwrap() = Some(Box::new(move || {
+        clock.advance(delay);
+        router_clock.advance(delay.as_secs());
+    }));
+    r.client.run_attempt(ctx).await;
+    r.client.state().map_finished(id, rule_id);
+    assert_eq!(r.clock.now(), received + delay);
+    assert_owned_invariant(&r.client);
+    drop(frozen);
+    received
+}
+
+#[tokio::test]
+async fn delayed_map_renews_from_receipt() {
+    let r = rig().await;
+    r.router.set_lifetime_override(Some(60));
+    let received = delayed_map(&r, secs(31)).await;
+    let schedule = r.client.schedule();
+    assert_eq!(schedule.renewal_due, Some(received + secs(30)));
+    assert_eq!(
+        r.state().advertised().unwrap().expires_at,
+        received + secs(60)
+    );
+    assert_eq!(
+        r.client.owned_snapshot()[0].router_expiry(),
+        received + secs(60)
+    );
+    let lease = r.client.state().mapping.as_ref().unwrap().lease;
+    assert_eq!(lease.committed_at, received + secs(31));
+    assert!(lease.renew_due(lease.committed_at));
+    r.shutdown().await;
+}
+
+#[tokio::test]
+async fn delayed_map_never_advertises_an_expired_grant() {
+    for pmp in [true, false] {
+        let r = rig_with(Opts {
+            protos: ProtoSet { pmp, pcp: !pmp },
+            ..Opts::default()
+        })
+        .await;
+        r.router.set_lifetime_override(Some(1));
+        delayed_map(&r, secs(1)).await;
+        assert!(r.router.mappings().is_empty());
+        assert_eq!(r.state().mapping, None);
+        assert!(!r.state().advertise);
+        assert!(!r.client.have_mapping());
+        assert!(r.client.schedule().retry_at.is_some());
+        r.client.cleanup().await;
+        assert!(r.client.owned_snapshot().is_empty());
+        assert_eq!(r.maps(), 1, "expired grant needs no delete");
+        r.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn delayed_map_expired_renewal_withdraws_previous_lease() {
+    let r = rig().await;
+    r.map().await.unwrap();
+    r.advance(secs(3601));
+    assert!(r.client.have_mapping());
+    r.router.set_lifetime_override(Some(1));
+    delayed_map(&r, secs(1)).await;
+    assert!(r.router.mappings().is_empty());
+    assert_eq!(r.state().mapping, None);
+    assert!(r.client.schedule().expires_at.is_none());
+    r.shutdown().await;
+}
+
+#[tokio::test]
+async fn delayed_map_address_error_preserves_grant_deadline() {
+    let r = rig().await;
+    r.router.set_lifetime_override(Some(60));
+    r.router.set_result(
+        RequestKind::PmpPublicAddr,
+        Some(ResultOverride {
+            code: 3,
+            lifetime: 0,
+        }),
+    );
+    let received = delayed_map(&r, secs(31)).await;
+    assert_eq!(r.state().mapping, None);
+    let owned = r.client.owned_snapshot();
+    assert_eq!(owned[0].router_expiry(), received + secs(60));
+    assert!(r.client.schedule().backing_off);
+    assert_eq!(r.client.cleanup().await, 1);
+    r.shutdown().await;
+}
+
 /// The granted lifetime may differ from the request; the schedule trusts at most 2 h and the
 /// ledger records the router's real bound.
 #[tokio::test]
