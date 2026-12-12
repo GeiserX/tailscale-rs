@@ -82,11 +82,37 @@ class ChangelogTests(unittest.TestCase):
         self.run_script("assemble", "0.65.0", "--previous", "0.65.0", success=False)
         self.run_script("notes", "0.64.0", success=False)
 
+    def test_shell_comments_in_fenced_examples(self):
+        for fence in ("```", "~~~~"):
+            with self.subTest(fence=fence):
+                entry = f"* Update the client\n\n  {fence}sh\n  # explanation\n  echo ok\n  {fence}"
+                self.add("example.md", entry)
+                self.assertEqual(self.run_script("preview"), entry + "\n")
+                log = self.run_script(*ASSEMBLE)
+                self.assertIn(entry, self.run_script("notes", "0.65.0", text=log))
+                self.add("example.md", entry + "\n  ## Real heading")
+                self.run_script("preview", success=False)
+
+    def test_fence_starting_on_the_bullet_line(self):
+        entry = "- ~~~sh\n  # example\n  ~~~"
+        self.add("example.md", entry)
+        self.assertEqual(self.run_script("preview"), entry + "\n")
+
+    def test_fence_requires_a_matching_close(self):
+        for close in ("```", "~~~~", "```` trailing"):
+            with self.subTest(close=close):
+                self.add("example.md", f"* Example\n  ````sh\n  echo ok\n  {close}")
+                self.run_script("preview", success=False)
+        self.add("example.md", "* Example\n  ````sh\n  ```\n  # comment\n  `````")
+        self.run_script("preview")
+
     def test_refuse_bad_fragments(self):
         for entry in ("", "plain text", "* One\n## [1.2.3]", "* <!-- changelog.d -->"):
             with self.subTest(entry=entry):
                 self.add("bad.md", entry)
                 self.run_script(*ASSEMBLE, success=False)
+        self.add("bad.md", "* Example\n  ~~~\n## [1.2.3]\n  ~~~")
+        self.run_script(*ASSEMBLE, success=False)
         (self.pending / "bad.md").unlink()
         (self.pending / "bad.md").symlink_to("README.md")
         self.run_script(*ASSEMBLE, success=False)
