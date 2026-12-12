@@ -1,0 +1,716 @@
+//! Hold a SYN outside smoltcp until the outbound dial succeeds. The listener hands
+//! the accepted overlay stream back to the task that owns the matching backend.
+//! Go wgengine/netstack/netstack.go:1683-1691,1821-1823,1853-1892.
+
+use std::{
+    collections::HashMap,
+    net::{IpAddr, SocketAddr},
+    pin::Pin,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use tokio::{
+    sync::{oneshot, watch},
+    task::JoinSet,
+    time::timeout,
+};
+use ts_netstack_smoltcp::{
+    WakingPipeSender,
+    netcore::smoltcp::{
+        phy::ChecksumCapabilities,
+        wire::{IpProtocol, Ipv4Packet, TcpPacket, TcpRepr},
+    },
+    netsock::TcpStream as Overlay,
+};
+
+use crate::{
+    Admit, DialError, DialedUdp, FlowClass, PortGate, PortSpec, RealDialer, RouteTable, tcp,
+};
+
+// Go wgengine/netstack/netstack.go:86-122. Only incomplete handshakes count.
+const ATTEMPTS: usize = if cfg!(any(target_os = "ios", target_os = "android")) {
+    1024
+} else if cfg!(target_os = "linux") {
+    8192
+} else {
+    2048
+};
+
+#[derive(Clone, Copy)]
+pub(crate) struct Limits {
+    pub(crate) attempts: usize,
+    pub(crate) per_client: usize,
+    per_port: usize,
+    pub(crate) splices: usize,
+    dial: Duration,
+    handshake: Duration,
+}
+
+impl Limits {
+    pub(crate) fn new(all: bool) -> Self {
+        Self {
+            attempts: ATTEMPTS,
+            per_client: ATTEMPTS * 2 / 3,
+            per_port: tcp::MAX_INFLIGHT_SPLICES,
+            // Match all_port::MAX_GLOBAL_TCP_SPLICES. Explicit port sets have no aggregate cap.
+            splices: if all { 2048 } else { usize::MAX },
+            dial: tcp::DIAL_TIMEOUT,
+            handshake: Duration::from_secs(30),
+        }
+    }
+}
+
+type Key = (SocketAddr, SocketAddr);
+struct Handoff {
+    expected_seq: u32,
+    send: oneshot::Sender<Overlay>,
+}
+
+#[derive(Default)]
+struct State {
+    // Some only between successful dial and accept. Keep the key during the
+    // splice too, so a late duplicate SYN cannot start a second backend dial.
+    flows: HashMap<Key, Option<Handoff>>,
+    // Explicit listeners start asynchronously. An immediate backend success
+    // must not race their registration. On-demand ports use PortGate instead.
+    ready: Option<HashMap<u16, watch::Sender<bool>>>,
+    ports: HashMap<u16, usize>,
+    clients: HashMap<IpAddr, usize>,
+    attempts: usize,
+}
+
+type Shared = Arc<Mutex<State>>;
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn release<K: Eq + std::hash::Hash>(counts: &mut HashMap<K, usize>, key: K) {
+    if let Some(n) = counts.get_mut(&key) {
+        *n -= 1;
+        if *n == 0 {
+            counts.remove(&key);
+        }
+    }
+}
+
+/// Own the reservation across dial, handshake and splice, including cancellation.
+struct Flow {
+    key: Key,
+    state: Shared,
+    attempting: bool,
+}
+
+impl Flow {
+    /// Return the connected backend and the receiver for precisely its peer.
+    /// Any failure here happens before release and must reset the original SYN.
+    async fn open<D: RealDialer>(
+        &self,
+        dialer: Arc<D>,
+        class: FlowClass,
+        ready: Option<watch::Receiver<bool>>,
+        limits: Limits,
+        gate: Option<PortGate>,
+        ingress: WakingPipeSender,
+        syn: Vec<u8>,
+        ack: u32,
+    ) -> Option<(tokio::net::TcpStream, oneshot::Receiver<Overlay>)> {
+        let (peer, dst) = self.key;
+        let real = match timeout(limits.dial, dialer.dial_tcp(class, dst)).await {
+            Ok(Ok(real)) => real,
+            Ok(Err(e)) => {
+                tracing::debug!(%peer, %dst, %e, "TCP backend dial failed");
+                return None;
+            }
+            Err(_) => {
+                tracing::debug!(%peer, %dst, "TCP backend dial timed out");
+                return None;
+            }
+        };
+        if let Some(mut ready) = ready {
+            let _registered = timeout(limits.handshake, ready.wait_for(|r| *r))
+                .await
+                .ok()?
+                .ok()?;
+        }
+        let (send, rx) = oneshot::channel();
+        lock(&self.state).flows.insert(
+            self.key,
+            Some(Handoff {
+                expected_seq: ack,
+                send,
+            }),
+        );
+        // Preserve all TCP options. This runs outside the ingress pump's
+        // batch, so the send must wake the stack itself.
+        let released = match gate {
+            Some(gate) => gate.ingress(&syn) != Admit::Dropped,
+            None => ingress.try_send(&syn),
+        };
+        released.then_some((real, rx))
+    }
+
+    // Go wgengine/netstack/netstack.go:1721-1727. The separate buffer limits
+    // stay reserved until the splice ends.
+    fn established(&mut self) {
+        let mut state = lock(&self.state);
+        state.attempts -= 1;
+        release(&mut state.clients, self.key.0.ip());
+        self.attempting = false;
+    }
+}
+
+impl Drop for Flow {
+    fn drop(&mut self) {
+        let mut state = lock(&self.state);
+        if self.attempting {
+            state.attempts -= 1;
+            release(&mut state.clients, self.key.0.ip());
+        }
+        state.flows.remove(&self.key);
+        release(&mut state.ports, self.key.1.port());
+    }
+}
+
+type AdmitSyn = dyn Fn(Key, u32, &[u8]) -> bool + Send + Sync;
+type Reply = Arc<dyn Fn(Vec<u8>) + Send + Sync>;
+
+/// TCP admission for a dedicated forwarder stack. Feed it every inbound IPv4
+/// packet before the port gate or stack. Dropping the forwarder stops new dials.
+pub struct SynGate {
+    state: Shared,
+    admit: Box<AdmitSyn>,
+}
+
+impl SynGate {
+    /// Returns true if consumed (held, refused or a retransmission). Pass all
+    /// other packets on through the normal ingress path.
+    pub fn consume(&self, packet: &[u8]) -> bool {
+        let Ok(ip) = Ipv4Packet::new_checked(packet) else {
+            return false;
+        };
+        if ip.version() != 4 || ip.next_header() != IpProtocol::Tcp || ip.frag_offset() != 0 {
+            return false;
+        }
+        if ip.more_frags() {
+            // An initial fragment cannot authenticate a complete SYN. Don't
+            // allow reassembly to initiate a handshake behind the gate.
+            return ip
+                .payload()
+                .get(13)
+                .is_none_or(|flags| flags & 0x12 == 0x02);
+        }
+        let Ok(tcp) = TcpPacket::new_checked(ip.payload()) else {
+            return false;
+        };
+        if !tcp.rst() && (!tcp.syn() || tcp.ack() || tcp.fin()) {
+            return false;
+        }
+        let (src, dst) = (ip.src_addr(), ip.dst_addr());
+        if !ip.verify_checksum()
+            || src.is_unspecified()
+            || src.is_multicast()
+            || src.is_broadcast()
+            || dst.is_unspecified()
+            || dst.is_multicast()
+            || dst.is_broadcast()
+            || TcpRepr::parse(
+                &tcp,
+                &src.into(),
+                &dst.into(),
+                &ChecksumCapabilities::default(),
+            )
+            .is_err()
+        {
+            return true;
+        }
+        let peer = SocketAddr::new(src.into(), tcp.src_port());
+        let dst = SocketAddr::new(dst.into(), tcp.dst_port());
+        let key = (peer, dst);
+        if tcp.rst() {
+            // If the peer abandoned connect, its stack can reset our
+            // SYN-ACK. Also pass the reset on to reclaim the half-open.
+            if let Some(slot) = lock(&self.state).flows.get_mut(&key)
+                && slot
+                    .as_ref()
+                    .is_some_and(|h| h.expected_seq == tcp.seq_number().0 as u32)
+            {
+                drop(slot.take());
+            }
+            return false;
+        }
+        let ack = (tcp.seq_number().0 as u32)
+            .wrapping_add(1)
+            .wrapping_add(tcp.payload().len() as u32);
+        (self.admit)(key, ack, &packet[..usize::from(ip.total_len())])
+    }
+}
+
+/// Owned only by the forwarder. Dropping the JoinSet aborts pending dials and
+/// reaps backends for peers that never finished their handshake.
+#[derive(Default)]
+pub(crate) struct Owner {
+    tasks: Arc<Mutex<JoinSet<()>>>,
+    state: Shared,
+}
+
+impl Owner {
+    pub(crate) fn gate<D: RealDialer>(
+        &self,
+        dialer: Arc<D>,
+        routes: watch::Receiver<RouteTable>,
+        ports: &PortSpec,
+        port_gate: Option<PortGate>,
+        ingress: WakingPipeSender,
+        reject: Reply,
+        limits: Limits,
+    ) -> SynGate {
+        if let PortSpec::Ports(ports) = ports
+            && port_gate.is_none()
+        {
+            lock(&self.state).ready = Some(
+                ports
+                    .iter()
+                    .map(|&p| (p, watch::channel(false).0))
+                    .collect(),
+            );
+        }
+        let tasks = Arc::downgrade(&self.tasks);
+        let state = self.state.clone();
+        let admit = move |key: Key, ack: u32, bytes: &[u8]| {
+            let (peer, dst) = key;
+            let reject = reject.clone();
+            let refuse = move || reject(crate::ipv6_reject::reset_syn(peer, dst, ack));
+            let Some(tasks) = tasks.upgrade() else {
+                refuse();
+                return true;
+            };
+            let mut tasks = lock(&tasks);
+            while tasks.try_join_next().is_some() {}
+            let mut s = lock(&state);
+            // Go wgengine/netstack/netstack.go:588-616 checks duplicates before caps.
+            if s.flows.contains_key(&key) {
+                return true;
+            }
+            let ready = if let Some(ports) = &s.ready {
+                let Some(port) = ports.get(&dst.port()) else {
+                    return false;
+                };
+                Some(port.subscribe())
+            } else {
+                None
+            };
+            let class = routes.borrow().classify(dst.ip());
+            let Some(class) = class.filter(|_| {
+                s.attempts < limits.attempts
+                    && s.flows.len() < limits.splices
+                    && port_gate
+                        .as_ref()
+                        .is_none_or(|gate| gate.can_open_tcp(dst.port()))
+                    && s.clients.get(&peer.ip()).copied().unwrap_or(0) < limits.per_client
+                    && s.ports.get(&dst.port()).copied().unwrap_or(0) < limits.per_port
+            }) else {
+                drop(s);
+                drop(tasks);
+                refuse();
+                return true;
+            };
+            s.attempts += 1;
+            *s.clients.entry(peer.ip()).or_default() += 1;
+            *s.ports.entry(dst.port()).or_default() += 1;
+            s.flows.insert(key, None);
+            drop(s);
+            let mut flow = Flow {
+                key,
+                state: state.clone(),
+                attempting: true,
+            };
+            let dialer = dialer.clone();
+            let gate = port_gate.clone();
+            let ingress = ingress.clone();
+            let syn = bytes.to_vec();
+            tasks.spawn(async move {
+                let Some((real, rx)) = flow
+                    .open(dialer, class, ready, limits, gate, ingress, syn, ack)
+                    .await
+                else {
+                    drop(flow);
+                    refuse();
+                    return;
+                };
+                drop(refuse);
+                if let Ok(Ok(overlay)) = timeout(limits.handshake, rx).await {
+                    flow.established();
+                    tcp::splice(overlay, real).await;
+                }
+            });
+            true
+        };
+        SynGate {
+            state: self.state.clone(),
+            admit: Box::new(admit),
+        }
+    }
+}
+
+// The port manager passes one RealDialer to both TCP and UDP listeners.
+// In gated mode only UDP may dial there. TCP can only return a stream to
+// the task waiting for this exact four-tuple, never fall back to dialing.
+type UdpFuture = Pin<Box<dyn Future<Output = Result<DialedUdp, DialError>> + Send>>;
+
+pub(crate) struct Listeners {
+    state: Shared,
+    udp: Box<dyn Fn(FlowClass, SocketAddr) -> UdpFuture + Send + Sync>,
+}
+
+impl Owner {
+    pub(crate) fn listeners<D: RealDialer>(&self, dialer: Arc<D>) -> Arc<Listeners> {
+        Arc::new(Listeners {
+            state: self.state.clone(),
+            udp: Box::new(move |class, dst| {
+                let dialer = dialer.clone();
+                Box::pin(async move { dialer.dial_udp(class, dst).await })
+            }),
+        })
+    }
+}
+
+impl Listeners {
+    pub(crate) fn registered(&self, port: u16) {
+        if let Some(ready) = lock(&self.state).ready.as_ref().and_then(|p| p.get(&port)) {
+            ready.send_replace(true);
+        }
+    }
+
+    pub(crate) fn accept(&self, overlay: Overlay) {
+        let key = (overlay.remote_addr(), overlay.local_addr());
+        let handoff = lock(&self.state).flows.get_mut(&key).and_then(Option::take);
+        if let Some(handoff) = handoff {
+            drop(handoff.send.send(overlay));
+        }
+    }
+}
+
+impl RealDialer for Listeners {
+    async fn dial_tcp(
+        &self,
+        _: FlowClass,
+        _: SocketAddr,
+    ) -> Result<tokio::net::TcpStream, DialError> {
+        Err(DialError::NotAdvertised)
+    }
+
+    async fn dial_udp(&self, class: FlowClass, dst: SocketAddr) -> Result<DialedUdp, DialError> {
+        (self.udp)(class, dst).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{net::SocketAddr, sync::Arc, time::Duration};
+
+    use super::{Limits, Owner, SynGate, lock};
+    use crate::{DialError, DialedUdp, FlowClass, PortSpec, RealDialer, RouteTable};
+    use tokio::{
+        net::TcpStream,
+        sync::{mpsc, oneshot},
+        time::timeout,
+    };
+    use ts_netstack_smoltcp::{
+        WakingPipe,
+        netcore::smoltcp::wire::{Ipv4Packet, TcpPacket},
+    };
+
+    type Reply = oneshot::Sender<Result<TcpStream, DialError>>;
+    struct Script(mpsc::UnboundedSender<Reply>);
+
+    impl RealDialer for Script {
+        async fn dial_tcp(&self, _: FlowClass, _: SocketAddr) -> Result<TcpStream, DialError> {
+            let (tx, rx) = oneshot::channel();
+            self.0.send(tx).unwrap();
+            rx.await.unwrap()
+        }
+        async fn dial_udp(&self, _: FlowClass, _: SocketAddr) -> Result<DialedUdp, DialError> {
+            unreachable!()
+        }
+    }
+
+    fn syn(port: u16) -> Vec<u8> {
+        packet([100, 64, 0, 1], port, 443)
+    }
+
+    fn packet(src: [u8; 4], port: u16, dst: u16) -> Vec<u8> {
+        let mut packet = Vec::new();
+        etherparse::PacketBuilder::ipv4(src, [192, 0, 2, 1], 64)
+            .tcp(port, dst, u32::MAX, 1000)
+            .syn()
+            .options(&[etherparse::TcpOptionElement::MaximumSegmentSize(1234)])
+            .unwrap()
+            .write(&mut packet, &[])
+            .unwrap();
+        packet
+    }
+
+    fn check_reset(packet: &[u8]) {
+        let ip = Ipv4Packet::new_checked(packet).unwrap();
+        assert!(ip.verify_checksum());
+        assert_eq!(ip.src_addr().octets(), [192, 0, 2, 1]);
+        assert_eq!(ip.dst_addr().octets(), [100, 64, 0, 1]);
+        let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+        assert!(tcp.verify_checksum(&ip.src_addr().into(), &ip.dst_addr().into()));
+        assert!(
+            tcp.rst() && tcp.ack() && !tcp.syn() && !tcp.fin(),
+            "expected RST|ACK, got {tcp}"
+        );
+        assert_eq!((tcp.src_port(), tcp.dst_port()), (443, 1234));
+        assert_eq!((tcp.seq_number().0, tcp.ack_number().0), (0, 0));
+    }
+
+    struct Harness {
+        owner: Owner,
+        gate: SynGate,
+        calls: mpsc::UnboundedReceiver<Reply>,
+        wire: WakingPipe,
+    }
+
+    impl Harness {
+        fn new(advertised: bool, limits: Limits) -> Self {
+            // Capture both possible outputs (a reset to the peer or the exact SYN
+            // released to the stack) on one in-memory pipe to assert their order.
+            let (pipe, wire) = WakingPipe::unbounded();
+            let routes = if advertised {
+                RouteTable::new(["192.0.2.0/24".parse().unwrap()])
+            } else {
+                RouteTable::default()
+            };
+            let (tx, calls) = mpsc::unbounded_channel();
+            let (_, routes) = tokio::sync::watch::channel(routes);
+            let owner = Owner::default();
+            let gate = owner.gate(
+                Arc::new(Script(tx)),
+                routes,
+                &PortSpec::Ports(vec![443, 80]),
+                None,
+                pipe.tx.clone(),
+                Arc::new(move |p| assert!(pipe.tx.try_send(&p))),
+                limits,
+            );
+            for ready in lock(&owner.state).ready.as_ref().unwrap().values() {
+                ready.send_replace(true);
+            }
+            Self {
+                owner,
+                gate,
+                calls,
+                wire,
+            }
+        }
+
+        fn first_syn(advertised: bool, capacity: usize) -> Self {
+            let h = Self::new(
+                advertised,
+                Limits {
+                    splices: capacity,
+                    ..Limits::new(true)
+                },
+            );
+            assert!(h.gate.consume(&syn(1234)));
+            h
+        }
+
+        fn empty(&self) {
+            let state = lock(&self.owner.state);
+            assert!(state.flows.is_empty() && state.clients.is_empty() && state.ports.is_empty());
+            assert_eq!(state.attempts, 0);
+        }
+    }
+
+    // Go wgengine/netstack/netstack.go:1853-1892 dials before CreateEndpoint can send SYN-ACK.
+    #[tokio::test]
+    async fn syn_gate_delay_and_cancellation() {
+        let Harness {
+            mut wire,
+            mut calls,
+            owner,
+            gate,
+        } = Harness::first_syn(true, 1);
+        assert!(gate.consume(&syn(1234)));
+        assert!(gate.consume(&syn(1234)));
+        let mut reply = tokio::select! {
+            reply = calls.recv() => reply.unwrap(),
+            _ = wire.rx.recv_async() => panic!("peer got a reply before dial"),
+        };
+        assert!(wire.rx.try_recv().is_none());
+        assert_eq!(lock(&owner.state).attempts, 1);
+        drop(owner);
+        timeout(Duration::from_secs(5), reply.closed())
+            .await
+            .unwrap();
+    }
+
+    // Go wgengine/netstack/netstack.go:1821-1823 calls Complete(true) on dial failure.
+    #[tokio::test]
+    async fn syn_gate_refusal() {
+        let mut h = Harness::first_syn(true, 1);
+        h.calls
+            .recv()
+            .await
+            .unwrap()
+            .send(Err(std::io::Error::from(
+                std::io::ErrorKind::ConnectionRefused,
+            )
+            .into()))
+            .unwrap();
+        check_reset(&h.wire.rx.recv_async().await.unwrap());
+        h.empty();
+    }
+
+    fn refused_without_dial(advertised: bool, capacity: usize) {
+        let mut h = Harness::first_syn(advertised, capacity);
+        check_reset(&h.wire.rx.try_recv().unwrap());
+        assert!(h.calls.try_recv().is_err());
+        h.empty();
+    }
+
+    #[tokio::test]
+    async fn syn_gate_unadvertised() {
+        refused_without_dial(false, 1);
+    }
+
+    #[tokio::test]
+    async fn syn_gate_at_capacity() {
+        refused_without_dial(true, 0);
+    }
+
+    #[tokio::test]
+    async fn syn_gate_timeout_cancels_dial() {
+        let mut h = Harness::new(
+            true,
+            Limits {
+                dial: Duration::ZERO,
+                ..Limits::new(true)
+            },
+        );
+        assert!(h.gate.consume(&syn(1234)));
+        let reply = h.calls.recv().await.unwrap();
+        check_reset(&h.wire.rx.recv_async().await.unwrap());
+        assert!(reply.is_closed());
+        h.empty();
+    }
+
+    #[tokio::test]
+    async fn syn_gate_reaps_abandoned_handshake() {
+        abandoned_handshake(true).await;
+        abandoned_handshake(false).await;
+    }
+
+    async fn abandoned_handshake(peer_reset: bool) {
+        use tokio::io::AsyncReadExt;
+        let mut limits = Limits::new(true);
+        if !peer_reset {
+            limits.handshake = Duration::ZERO;
+        }
+        let mut h = Harness::new(true, limits);
+        let original = syn(1234);
+        assert!(h.gate.consume(&original));
+        let reply = h.calls.recv().await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        assert!(h.gate.consume(&original));
+        reply.send(Ok(backend)).unwrap();
+        assert_eq!(&h.wire.rx.recv_async().await.unwrap()[..], &original);
+        if peer_reset {
+            let mut reset = Vec::new();
+            etherparse::PacketBuilder::ipv4([100, 64, 0, 1], [192, 0, 2, 1], 64)
+                .tcp(1234, 443, 0, 0)
+                .rst()
+                .write(&mut reset, &[])
+                .unwrap();
+            assert!(
+                !h.gate.consume(&reset),
+                "peer reset must also reach the stack"
+            );
+        }
+        assert_eq!(
+            timeout(Duration::from_secs(5), server.read(&mut [0]))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        assert!(h.calls.try_recv().is_err());
+        assert!(h.wire.rx.try_recv().is_none());
+        h.empty();
+    }
+
+    #[tokio::test]
+    async fn syn_gate_client_global_and_port_limits() {
+        let mut h = Harness::new(
+            true,
+            Limits {
+                attempts: 2,
+                per_client: 1,
+                per_port: 1,
+                ..Limits::new(true)
+            },
+        );
+        assert!(h.gate.consume(&packet([100, 64, 0, 1], 1235, 80)));
+        let first = h.calls.recv().await.unwrap();
+        assert!(h.gate.consume(&syn(1234)));
+        check_reset(&h.wire.rx.try_recv().unwrap()); // same client, different port
+        assert!(h.gate.consume(&packet([100, 64, 0, 2], 1235, 80)));
+        assert!(h.wire.rx.try_recv().is_some()); // same port, different client
+        assert!(h.gate.consume(&packet([100, 64, 0, 2], 1235, 443)));
+        let second = h.calls.recv().await.unwrap();
+        assert_eq!(lock(&h.owner.state).attempts, 2);
+        for reply in [first, second] {
+            reply.send(Err(DialError::ExitEgressRefused)).unwrap();
+            h.wire.rx.recv_async().await.unwrap();
+        }
+        h.empty();
+    }
+
+    #[tokio::test]
+    async fn syn_gate_only_dials_valid_initial_syn_to_configured_port() {
+        let mut h = Harness::new(true, Limits::new(false));
+        assert!(!h.gate.consume(&packet([100, 64, 0, 1], 1234, 53)));
+        let mut bytes = syn(1234);
+        bytes[36] ^= 1;
+        assert!(h.gate.consume(&bytes)); // corrupt TCP checksum
+        let mut tcp = TcpPacket::new_checked(&mut bytes[20..]).unwrap();
+        tcp.set_ack(true);
+        assert!(!h.gate.consume(&bytes)); // SYN-ACK
+        TcpPacket::new_checked(&mut bytes[20..])
+            .unwrap()
+            .set_syn(false);
+        assert!(!h.gate.consume(&bytes)); // ACK
+        assert!(h.calls.try_recv().is_err());
+        assert!(h.wire.rx.try_recv().is_none());
+        h.empty();
+    }
+
+    #[tokio::test]
+    async fn syn_gate_global_cap_across_ports() {
+        for limits in [
+            Limits {
+                attempts: 1,
+                ..Limits::new(true)
+            },
+            Limits {
+                splices: 1,
+                ..Limits::new(true)
+            },
+        ] {
+            let mut h = Harness::new(true, limits);
+            assert!(h.gate.consume(&packet([100, 64, 0, 1], 1235, 80)));
+            let _first = h.calls.recv().await.unwrap();
+            assert!(h.gate.consume(&syn(1234)));
+            check_reset(&h.wire.rx.try_recv().unwrap());
+            assert_eq!(lock(&h.owner.state).attempts, 1);
+        }
+    }
+}

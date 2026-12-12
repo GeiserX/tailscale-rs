@@ -17,7 +17,7 @@ use netstack::{
 use tokio::task::JoinSet;
 use ts_forwarder::{
     Admit, DirectDialer, ExitDnsDialer, Forwarder, HostExitDialer, PortGate, ProxyExitDialer,
-    RealDialer, RouteTable, RouteUpdater,
+    RealDialer, RouteTable, RouteUpdater, SynGate,
 };
 
 use crate::{
@@ -52,10 +52,11 @@ fn spawn_forwarder<D: RealDialer>(
     tcp_ports: Vec<u16>,
     udp_ports: Vec<u16>,
     ingress: netstack::WakingPipeSender,
-) -> (RouteUpdater, Option<PortGate>) {
-    let (forwarder, gate) = match forwarder_mode(all_ports) {
+    replies: OverlayToDataplane,
+) -> (RouteUpdater, SynGate, Option<PortGate>) {
+    let (mut forwarder, gate) = match forwarder_mode(all_ports) {
         ForwarderMode::AllPorts => {
-            let (f, g) = Forwarder::all_ports_gated(channel, routes, dialer, ingress);
+            let (f, g) = Forwarder::all_ports_gated(channel, routes, dialer, ingress.clone());
             (f, Some(g))
         }
         ForwarderMode::Ports => (
@@ -63,6 +64,17 @@ fn spawn_forwarder<D: RealDialer>(
             None,
         ),
     };
+    // These resets also skip the bounded netstack ingress, so cap their rate like the IPv6
+    // rejections. Over budget the SYN is still consumed, just not answered.
+    let budget = std::sync::Mutex::new(RejectBudget::new());
+    let syn_gate = forwarder.syn_gate(ingress, move |packet| {
+        if !budget.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            return;
+        }
+        if replies.send(vec![packet.into()]).is_err() {
+            tracing::debug!("dataplane gone; TCP rejection not sent");
+        }
+    });
     // Grab the live route-update handle BEFORE `run()` consumes the forwarder, so the actor can
     // push a new `RouteTable` (a runtime `set_advertise_routes`) onto the running forwarder. New
     // flows pick up the change; in-flight flows keep their classification.
@@ -72,10 +84,10 @@ fn spawn_forwarder<D: RealDialer>(
             tracing::error!(error = %e, "forwarder run loop exited");
         }
     });
-    (route_updater, gate)
+    (route_updater, syn_gate, gate)
 }
 
-/// Token bucket for IPv6 rejections (TCP RST / ICMPv6) the forwarder sends back to peers:
+/// Token bucket for rejections (TCP RST / ICMPv6) the forwarder sends back to peers:
 /// [`RejectBudget::PER_SEC`] per second, bursting to the same.
 struct RejectBudget {
     tokens: f64,
@@ -240,7 +252,7 @@ impl kameo::Actor for ForwarderActor {
         let n_udp_ports = udp_ports.len();
 
         let choice = dialer_choice(env.forward_exit_egress, env.exit_proxy.is_some());
-        let (route_updater, gate) = match choice {
+        let (route_updater, syn_gate, gate) = match choice {
             DialerChoice::Proxy => {
                 // `dialer_choice` returns `Proxy` only when `exit_proxy.is_some()`, so this clone
                 // is always present; expressed as an expect so a future gate change can't silently
@@ -258,6 +270,7 @@ impl kameo::Actor for ForwarderActor {
                     tcp_ports,
                     udp_ports,
                     netstack_down_tx.clone(),
+                    reject_up.clone(),
                 )
             }
             DialerChoice::HostExit if env.exit_node_dns.is_some() => spawn_forwarder(
@@ -269,6 +282,7 @@ impl kameo::Actor for ForwarderActor {
                 tcp_ports,
                 udp_ports,
                 netstack_down_tx.clone(),
+                reject_up.clone(),
             ),
             DialerChoice::HostExit => spawn_forwarder(
                 &mut joinset,
@@ -279,6 +293,7 @@ impl kameo::Actor for ForwarderActor {
                 tcp_ports,
                 udp_ports,
                 netstack_down_tx.clone(),
+                reject_up.clone(),
             ),
             DialerChoice::Direct => spawn_forwarder(
                 &mut joinset,
@@ -289,6 +304,7 @@ impl kameo::Actor for ForwarderActor {
                 tcp_ports,
                 udp_ports,
                 netstack_down_tx.clone(),
+                reject_up.clone(),
             ),
         };
 
@@ -319,6 +335,9 @@ impl kameo::Actor for ForwarderActor {
                     {
                         tracing::debug!("dataplane gone; IPv6 rejection not sent");
                     }
+                    return true;
+                }
+                if syn_gate.consume(b) {
                     return true;
                 }
                 match &gate {
