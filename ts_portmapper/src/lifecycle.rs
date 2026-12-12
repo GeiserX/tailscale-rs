@@ -316,13 +316,19 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
         &mut self,
         ctx: &AttemptCtx<T>,
         m: oneshot::Mapping,
+        granted_at: Instant,
         now: Instant,
     ) -> (bool, bool) {
         let mut need_cleanup = false;
         let mut publish = false;
         let stale = self.attempt_stale(ctx);
 
-        let lease = Lease::new(now, m.lifetime);
+        // Only reset ordering depends on commit time. Waiting for the second NAT-PMP
+        // reply or this lock must not extend the grant.
+        let lease = Lease {
+            committed_at: now,
+            ..Lease::new(granted_at, m.lifetime)
+        };
         if stale {
             self.data
                 .owned
@@ -335,7 +341,6 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
             );
             need_cleanup = true;
         } else {
-            self.data.owned.commit(ctx.rule_id, lease.router_expiry);
             let old = self.data.mapping.take();
             if let Some(old) = &old
                 && old.rule_id != ctx.rule_id
@@ -344,6 +349,15 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
                 self.data.owned.orphan(old.rule_id);
                 need_cleanup = true;
             }
+            if lease.expired(now) {
+                // A successful renewal supersedes even a longer previous lease.
+                self.data
+                    .owned
+                    .orphan_committed(ctx.rule_id, lease.router_expiry);
+                self.data.retry_wanted = true;
+                return (true, true);
+            }
+            self.data.owned.commit(ctx.rule_id, lease.router_expiry);
             match &old {
                 Some(o) if o.m.external == m.external => tracing::debug!(
                     proto = %m.proto,
@@ -382,7 +396,13 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
             || self.data.phase != Phase::Running
             || self.data.disabled.is_some()
     }
-    pub(super) fn map_refused(&mut self, ctx: &AttemptCtx<T>, e: MapError, now: Instant) -> bool {
+    pub(super) fn map_refused(
+        &mut self,
+        ctx: &AttemptCtx<T>,
+        e: MapError,
+        granted_at: Instant,
+        now: Instant,
+    ) -> bool {
         let mut need_cleanup = false;
         let stale = self.attempt_stale(ctx);
         // A renewal whose mapping is gone (expired meanwhile) settles like a create.
@@ -399,7 +419,7 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
                 MapError::PmpAddr { map: Some(r), .. } => self
                     .data
                     .owned
-                    .orphan_committed(ctx.rule_id, lease_deadline(now, r.lifetime)),
+                    .orphan_committed(ctx.rule_id, lease_deadline(granted_at, r.lifetime)),
                 e if ctx.existed || may_exist(e) => self.data.owned.orphan(ctx.rule_id),
                 _ => {
                     #[cfg(test)]
