@@ -2420,6 +2420,7 @@ dependencies = [
  "geiserx_ts_host_net",
  "geiserx_ts_keys",
  "geiserx_ts_magicsock",
+ "geiserx_ts_metrics",
  "geiserx_ts_netcheck",
  "geiserx_ts_netmon",
  "geiserx_ts_netstack_smoltcp",

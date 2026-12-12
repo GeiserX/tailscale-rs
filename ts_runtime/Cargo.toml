@@ -32,6 +32,8 @@ ts_dns_wire.workspace = true
 ts_forwarder.workspace = true
 ts_keys.workspace = true
 ts_magicsock.workspace = true
+# Export queue-full drops through the existing dataplane metrics registry.
+ts_metrics.workspace = true
 ts_netcheck.workspace = true
 # Optional: the OS link-change monitor core (trait + debouncer + synthetic/no-op monitors). Pulled
 # in ONLY behind the `network-monitor` feature so the default ring-only graph stays free of it (it
