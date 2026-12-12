@@ -260,6 +260,23 @@ mod test {
         assert_lookup(&mut trie, 79, [2]);
     }
 
+    /// A range one port short of all ports stores exactly its ports (Go `PortRange.Contains`,
+    /// filtertype.go): port 0 is outside `1..=65535` and port 65535 outside `0..=65534`.
+    #[test]
+    fn one_short_of_all_ports() {
+        let mut trie = PortTrie::EMPTY;
+        trie.modify(1..=u16::MAX, &mut |_| ts_bart::RouteModification::Insert(1));
+        trie.modify(0..=u16::MAX - 1, &mut |_| {
+            ts_bart::RouteModification::Insert(2)
+        });
+        trie.modify(0..=u16::MAX, &mut |_| ts_bart::RouteModification::Insert(3));
+
+        assert_lookup(&mut trie, 0, [2, 3]);
+        assert_lookup(&mut trie, 1, [1, 2, 3]);
+        assert_lookup(&mut trie, 32768, [1, 2, 3]);
+        assert_lookup(&mut trie, u16::MAX, [1, 3]);
+    }
+
     #[test]
     fn size() {
         std::println!("size_of::<PortTrie>(): {}B", size_of::<PortTrie<()>>());

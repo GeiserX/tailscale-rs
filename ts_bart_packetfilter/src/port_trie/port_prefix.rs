@@ -107,9 +107,11 @@ impl Iterator for PortPrefixIter {
 
         match self.start.cmp(&self.end) {
             Ordering::Less => {
-                let range = self.end.saturating_sub(self.start).saturating_add(1);
-
-                if range == u16::MAX {
+                // Only `0..=65535` itself is the whole range. The size of a range one port short
+                // of it (`1..=65535`, `0..=65534`) also saturates to `u16::MAX` below, and must not
+                // be widened to the /0 prefix: that would open port 0 (or 65535) and make the
+                // range count as "all ports" for portless protocols.
+                if self.start == 0 && self.end == u16::MAX {
                     // Done with iteration, we have the whole range
                     self.end = 0;
                     self.start = 1;
@@ -117,6 +119,7 @@ impl Iterator for PortPrefixIter {
                     return Some(PortPrefix::from_pfx(0, 0));
                 }
 
+                let range = self.end.saturating_sub(self.start).saturating_add(1);
                 let range_bits = 16u8
                     .saturating_sub(range.leading_zeros() as _)
                     .saturating_sub(1);
@@ -223,6 +226,18 @@ mod test {
     #[test]
     fn iter_0_2() {
         check_iter(0, 2);
+    }
+
+    /// The two ranges one port short of all ports have the same size, 65535, as the all-ports
+    /// range's saturated size; neither may be widened to it.
+    #[test]
+    fn iter_one_short_of_all_ports() {
+        check_iter(1, u16::MAX);
+        check_iter(0, u16::MAX - 1);
+        assert!(!pfxs(1..=u16::MAX).iter().any(|p| p.start() == 0));
+        assert!(!pfxs(0..=u16::MAX - 1).iter().any(|p| p.end() == u16::MAX));
+        check_iter(0, u16::MAX);
+        check_iter(u16::MAX, u16::MAX);
     }
 
     proptest::prop_compose! {
