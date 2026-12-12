@@ -100,6 +100,19 @@ impl PacketInfo {
         }
     }
 
+    /// Whether this packet is ICMP of its own address family: ICMPv4 on IPv4, ICMPv6 on IPv6.
+    ///
+    /// Only those reach Go's ICMP arms (`case ipproto.ICMPv4` in `runIn4`, `case ipproto.ICMPv6`
+    /// in `runIn6`, wgengine/filter/filter.go:511 and :573) and so its IPs-only rule match. The
+    /// other family's ICMP number is an ordinary portless protocol there, falling through to the
+    /// `default` arm.
+    pub fn is_family_icmp(&self) -> bool {
+        match self.dst {
+            IpAddr::V4(_) => self.ip_proto == IpProto::ICMP,
+            IpAddr::V6(_) => self.ip_proto == IpProto::ICMPV6,
+        }
+    }
+
     /// Go `packet.Parsed.IsEchoResponse`: an ICMPv4 Echo Reply or an ICMPv6 Echo Reply, in either
     /// case with a zero code. Together with [`Self::is_icmp_error`] this is the `q.IsEchoResponse()
     /// || q.IsError()` that opens Go's `case ipproto.ICMPv4` / `case ipproto.ICMPv6` arm with

@@ -43,6 +43,11 @@ pub struct BartFilter {
     dsts: DstMatchLookup,
     ip_protos: BTreeMap<IpProto, RuleBitset>,
 
+    /// Rules with at least one IPv4 (`[0]`) or IPv6 (`[1]`) destination prefix: Go's
+    /// `matchesFamily` split (wgengine/filter/filter.go:267), which a capability-sourced ICMP
+    /// match reads (match.go:74-82).
+    dst_families: [RuleBitset; 2],
+
     /// Lookup rule id -> ruleset name.
     rules_to_rulesets: Vec<Option<String>>,
 
@@ -51,6 +56,11 @@ pub struct BartFilter {
 
     /// Lookup for ruleset info by name.
     rulesets: BTreeMap<String, RulesetEntry>,
+}
+
+/// Index into [`BartFilter::dst_families`] for an address.
+fn family_index(addr: core::net::IpAddr) -> usize {
+    usize::from(addr.is_ipv6())
 }
 
 fn pop_freelist(b: &mut DynBitset) -> Option<usize> {
@@ -132,6 +142,9 @@ impl BartFilter {
             }
 
             for dstport in &rule.dst {
+                for pfx in &dstport.ips {
+                    self.dst_families[family_index(pfx.addr())].set(rule_id);
+                }
                 self.dsts.insert(rule_id, dstport.clone());
             }
         }
@@ -169,6 +182,10 @@ impl BartFilter {
                 self.dsts.remove(rule_id, dst);
             }
 
+            for family in &mut self.dst_families {
+                family.clear(rule_id);
+            }
+
             for cap in &rule.src.caps {
                 self.caps.remove(rule_id, cap);
             }
@@ -192,44 +209,74 @@ impl BartFilter {
     }
 
     fn lookup(&self, info: &PacketInfo, caps: CapIter) -> DynBitset {
-        let mut src_matches = self.caps.lookup(caps);
-
-        // src cap OR src ip
-        if let Some(ip_matches) = self.srcs.lookup(info.src) {
-            src_matches.union_inplace(ip_matches);
+        // As in Rule::matches, a synthetic check must stay within one family
+        // (Go wgengine/filter/filter.go:377-399, 267-289).
+        if info.src.is_ipv4() != info.dst.is_ipv4() {
+            return DynBitset::default();
         }
 
-        // must match src AND ipproto AND dest
-        let mut all_matches = src_matches;
-        if all_matches.is_empty() {
-            return all_matches;
-        }
+        let cap_matches = self.caps.lookup(caps);
+        // Every stored source prefix covering the address, not just the longest: rules are
+        // independent, so a rule whose source is `0.0.0.0/0` still matches a packet from inside
+        // another rule's `100.64.0.0/10` (Go `Match.SrcsContains` is per rule, match.go:43).
+        let ip_matches = self
+            .srcs
+            .lookup_all(info.src)
+            .fold(DynBitset::default(), |mut acc, x| {
+                acc.union_inplace(x);
+                acc
+            });
 
-        if let Some(proto_matches) = self.ip_protos.get(&info.ip_proto) {
-            all_matches.intersect_inplace(proto_matches);
+        // Go `runIn4`/`runIn6` (wgengine/filter/filter.go:502-560 and :564) pick one of three
+        // matchers by protocol. Keep this in lockstep with `Rule::matches`, the reference the
+        // map filters run: `CheckingFilter` runs both and flags any divergence.
+        if info.ip_proto.is_port_ful() {
+            // match.go:17 `match`: (src ip OR src cap) AND proto AND dst ip+port.
+            let mut all_matches = cap_matches;
+            all_matches.union_inplace(&ip_matches);
+            if all_matches.is_empty() {
+                return all_matches;
+            }
+            self.intersect_proto(&mut all_matches, info.ip_proto);
+            if !all_matches.is_empty() {
+                all_matches.intersect_inplace(&self.dsts.lookup(&info.dst, info.port));
+            }
+            all_matches
+        } else if info.is_family_icmp() {
+            // match.go:62 `matchIPsOnly`, which never consults the rule's protocols ("If any port
+            // is open to an IP, allow ICMP to it"): (src ip AND dst ip, any port) OR (src cap AND
+            // a dst of this family).
+            let mut all_matches = ip_matches;
+            if !all_matches.is_empty() {
+                all_matches.intersect_inplace(&self.dsts.lookup_ips_only(&info.dst));
+            }
+            let mut cap_matches = cap_matches;
+            if !cap_matches.is_empty() {
+                cap_matches.intersect_inplace(&self.dst_families[family_index(info.dst)]);
+                all_matches.union_inplace(&cap_matches);
+            }
+            all_matches
         } else {
-            all_matches.clear_all();
+            // match.go:89 `matchProtoAndIPsOnlyIfAllPorts`: src ip (capabilities are not
+            // consulted) AND proto AND an all-ports dst ip.
+            let mut all_matches = ip_matches;
+            if all_matches.is_empty() {
+                return all_matches;
+            }
+            self.intersect_proto(&mut all_matches, info.ip_proto);
+            if !all_matches.is_empty() {
+                all_matches.intersect_inplace(&self.dsts.lookup_all_ports_ips(&info.dst));
+            }
+            all_matches
         }
+    }
 
-        if all_matches.is_empty() {
-            return all_matches;
-        }
-
-        // Destination match, with the port test applied per-protocol exactly as the reference
-        // `Rule::matches`/`DstMatch::matches` path does (Go `runIn4`/`runIn6`): TCP/UDP/SCTP check
-        // the port; ICMP/ICMPv6 match IPs only; any other portless protocol matches IPs only but
-        // only against all-ports `DstMatch`es. Keeping this in lockstep with the map filter is
-        // required — `CheckingFilter` runs both and flags any divergence.
-        let dst_matches = if info.ip_proto.is_port_ful() {
-            self.dsts.lookup(&info.dst, info.port)
-        } else if info.ip_proto == IpProto::ICMP || info.ip_proto == IpProto::ICMPV6 {
-            self.dsts.lookup_ips_only(&info.dst)
+    fn intersect_proto(&self, matches: &mut DynBitset, proto: IpProto) {
+        if let Some(proto_matches) = self.ip_protos.get(&proto) {
+            matches.intersect_inplace(proto_matches);
         } else {
-            self.dsts.lookup_all_ports_ips(&info.dst)
-        };
-        all_matches.intersect_inplace(&dst_matches);
-
-        all_matches
+            matches.clear_all();
+        }
     }
 
     fn compact(&mut self) {
@@ -257,6 +304,7 @@ impl FilterStorage for BartFilter {
         self.srcs.clear();
         self.dsts.clear();
         self.ip_protos.clear();
+        self.dst_families = Default::default();
         self.rule_freelist.clear_all();
         self.rules_to_rulesets.clear();
         self.rulesets.clear();
@@ -479,15 +527,27 @@ mod test {
             assert_eq!(src_matches, ruleset_stored_rule_ids, "src <-> ruleset");
 
             assert!(!self.rule_freelist.intersects(&src_matches));
+
+            for family in &self.dst_families {
+                let mut live = family.clone();
+                live.intersect_inplace(&ruleset_stored_rule_ids);
+                assert_eq!(&live, family, "dst family bits name a dead rule");
+            }
         }
     }
 
-    /// A rule that grants the source `0.0.0.0/0` access to `dst_ip` on the given protos + port
+    /// A rule that grants any source of the same family access to `dst_ip` on the given protos + port
     /// range — the shape of a typical `tailscale up` ACL ("these peers may reach me on tcp/22").
     fn rule(protos: &[IpProto], dst_ip: &str, ports: core::ops::RangeInclusive<u16>) -> Rule {
+        let dst: ipnet::IpNet = dst_ip.parse().unwrap();
+        let src = if dst.addr().is_ipv6() {
+            "::/0"
+        } else {
+            "0.0.0.0/0"
+        };
         Rule {
             src: pf::SrcMatch {
-                pfxs: vec!["0.0.0.0/0".parse().unwrap()],
+                pfxs: vec![src.parse().unwrap()],
                 // An (empty-string) cap entry so every rule registers in BOTH the src-ip and cap
                 // bookkeeping — `BartFilter::verify_integrity` asserts `src <-> cap` parity, matching
                 // the convention of the other tests in this module.
@@ -496,15 +556,21 @@ mod test {
             protos: protos.to_vec(),
             dst: vec![pf::DstMatch {
                 ports,
-                ips: vec![dst_ip.parse().unwrap()],
+                ips: vec![dst],
             }],
         }
     }
 
     fn info(proto: IpProto, dst: &str, port: u16) -> PacketInfo {
+        let dst: core::net::IpAddr = dst.parse().unwrap();
+        let src = if dst.is_ipv6() {
+            "2001:db8::2"
+        } else {
+            "1.2.3.4"
+        };
         PacketInfo {
-            src: "1.2.3.4".parse().unwrap(),
-            dst: dst.parse().unwrap(),
+            src: src.parse().unwrap(),
+            dst,
             ip_proto: proto,
             port,
             l4: ts_packetfilter::L4Header::Unknown,
@@ -748,8 +814,9 @@ mod test {
                 let cap = rule.src.caps.iter().map(|cap| cap.as_str()).take(1).collect::<Vec<_>>();
 
                 let rules = filter.lookup(&packet_info, &mut cap.iter().copied());
-                prop_assert!(!rules.is_empty());
-                prop_assert!(filter.can_access(&packet_info, cap));
+                let same_family = packet_info.src.is_ipv4() == packet_info.dst.is_ipv4();
+                prop_assert_eq!(!rules.is_empty(), same_family);
+                prop_assert_eq!(filter.can_access(&packet_info, cap), same_family);
             }
 
             filter.remove(&name);
