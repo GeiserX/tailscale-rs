@@ -51,6 +51,26 @@ pub(crate) fn route_del_argv(if_name: &str, net: &Ipv4Net) -> Vec<String> {
     ]
 }
 
+/// Like Go v1.106.0 wgengine/router/osrouter/router_linux.go:1321-1361,
+/// verify the exact route after a failed delete. Only a successful empty
+/// lookup proves it is already gone. Preserve the delete error otherwise.
+#[cfg(any(target_os = "linux", test))]
+fn delete_route(
+    if_name: &str,
+    net: &Ipv4Net,
+    run: impl FnOnce(&[String]) -> Result<(), HostNetError>,
+    show: impl FnOnce(&[String]) -> Result<Vec<u8>, HostNetError>,
+) -> Result<(), HostNetError> {
+    let mut argv = route_del_argv(if_name, net);
+    if let Err(error) = run(&argv) {
+        argv[2] = "show".to_owned();
+        if !matches!(show(&argv), Ok(output) if output.is_empty()) {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
 /// Build the argv for `resolvectl dns <if_name> <ns...>`.
 pub(crate) fn resolvectl_dns_argv(if_name: &str, ns: &[Ipv4Addr]) -> Vec<String> {
     let mut argv = vec!["dns".to_owned(), if_name.to_owned()];
@@ -156,8 +176,8 @@ mod imp {
     use std::process::Command;
 
     use super::{
-        InstalledRoutes, resolvectl_dns_argv, resolvectl_domain_argv, resolvectl_revert_argv,
-        route_del_argv, route_replace_argv,
+        InstalledRoutes, delete_route, resolvectl_dns_argv, resolvectl_domain_argv,
+        resolvectl_revert_argv, route_replace_argv,
     };
     use crate::{HostDns, HostNet, HostNetError, HostRoutes, valid_dns_name, valid_if_name};
 
@@ -200,6 +220,20 @@ mod imp {
         }
     }
 
+    fn delete_ip_route(if_name: &str, net: &ipnet::Ipv4Net) -> Result<(), HostNetError> {
+        delete_route(if_name, net, run_ip, |argv| {
+            let output = Command::new(IP_BIN).args(argv).output()?;
+            if !output.status.success() {
+                return Err(HostNetError::Route(format!(
+                    "{IP_BIN} {} exited with {}",
+                    argv.join(" "),
+                    output.status
+                )));
+            }
+            Ok(output.stdout)
+        })
+    }
+
     /// Run `resolvectl` with `argv`. Returns `Ok(false)` (graceful skip) if the
     /// binary is absent (`ENOENT`); maps any other failure to `Err(Dns)`.
     fn run_resolvectl(argv: &[String]) -> Result<bool, HostNetError> {
@@ -219,7 +253,7 @@ mod imp {
             self.installed_routes.apply(
                 routes,
                 |iface, net| run_ip(&route_replace_argv(iface, net)),
-                |iface, net| run_ip(&route_del_argv(iface, net)),
+                delete_ip_route,
             )
         }
 
@@ -263,8 +297,7 @@ mod imp {
         }
 
         fn teardown(&mut self) {
-            self.installed_routes
-                .teardown(|iface, net| run_ip(&route_del_argv(iface, net)));
+            self.installed_routes.teardown(delete_ip_route);
 
             if let Some(if_name) = self.dns_if.take()
                 && let Err(e) = run_resolvectl(&resolvectl_revert_argv(&if_name))
@@ -382,6 +415,76 @@ mod tests {
         });
         assert_eq!(removed, [low, old, low]);
         assert!(installed.prefixes.is_empty());
+    }
+
+    #[test]
+    fn externally_removed_route_can_be_installed_again() {
+        let net = "192.0.2.0/24".parse().unwrap();
+        let mut installed = InstalledRoutes {
+            if_name: "tun0".into(),
+            prefixes: vec![net],
+        };
+        installed
+            .apply(
+                &routes(vec![]),
+                |_, _| unreachable!(),
+                |iface, prefix| {
+                    delete_route(
+                        iface,
+                        prefix,
+                        |args| {
+                            assert_eq!(args, route_del_argv("tun0", &net));
+                            Err(HostNetError::Route("gone".into()))
+                        },
+                        |args| {
+                            assert_eq!(
+                                args,
+                                ["-4", "route", "show", "192.0.2.0/24", "dev", "tun0"]
+                            );
+                            Ok(vec![])
+                        },
+                    )
+                },
+            )
+            .unwrap();
+        assert!(installed.prefixes.is_empty());
+        let mut added = Vec::new();
+        installed
+            .apply(
+                &routes(vec![net]),
+                |_, prefix| {
+                    added.push(*prefix);
+                    Ok(())
+                },
+                |_, _| unreachable!(),
+            )
+            .unwrap();
+        assert_eq!(added, [net]);
+    }
+
+    #[test]
+    fn only_confirmed_absence_overrides_a_delete_failure() {
+        let net = "192.0.2.0/24".parse().unwrap();
+        for result in [
+            Ok(b"192.0.2.0/24 dev tun0".to_vec()),
+            Err(HostNetError::Route("lookup failed".into())),
+        ] {
+            let error = delete_route(
+                "tun0",
+                &net,
+                |_| Err(HostNetError::Route("busy".into())),
+                |_| result,
+            )
+            .unwrap_err();
+            assert!(matches!(error, HostNetError::Route(msg) if msg == "busy"));
+        }
+        delete_route(
+            "tun0",
+            &net,
+            |_| Ok(()),
+            |_| panic!("successful deletion needs no query"),
+        )
+        .unwrap();
     }
 
     #[test]
