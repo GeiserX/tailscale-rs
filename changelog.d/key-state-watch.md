@@ -5,7 +5,7 @@
   `ts_runtime::Runtime::watch_key_state()`. `tsnet::Server` writes each value to its `store` (as
   `STATE_KEY`) or atomically to `dir/STATE_FILE`. Unix files use mode `0600`. On Windows, use
   a private directory because the file inherits permissions from its parent.
-  If a `Server::configure` hook replaces the machine, network-lock or node key, persist that
+  If a `Server::configure` hook replaces the machine, network-lock, node or ACME account key, persist that
   identity explicitly with `Device::watch_key_state()`. Automatic writes to the original store stop.
   `Server::close` waits, within its timeout, for the writer to handle the latest identity published
   (intermediate rotations may be coalesced, and a failed write is only logged). A second server

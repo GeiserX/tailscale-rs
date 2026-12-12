@@ -335,7 +335,8 @@ mod windows_acl {
 ///
 /// The data goes to a temporary file in the same directory, made owner-only (`0600` on Unix) before
 /// any byte is written, synced to disk, then renamed over `path`. A `path` that exists but is not a
-/// regular file is refused. On failure the temporary file is removed.
+/// regular file is refused. On Unix we sync the directory after renaming. If that sync fails,
+/// the replacement is already visible but its durability is uncertain.
 pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
     if let Ok(meta) = std::fs::metadata(path)
         && !meta.is_file()
@@ -346,12 +347,17 @@ pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
         )));
     }
 
+    #[cfg(unix)]
+    let dir = std::fs::File::open(parent_dir(path))?;
     let (tmp, file) = create_temp(path)?;
-    let result = fill_and_rename(file, &tmp, path, data);
-    if result.is_err() {
+    if let Err(err) = fill_and_rename(file, &tmp, path, data) {
         drop(std::fs::remove_file(&tmp));
+        return Err(err);
     }
-    result
+    // Syncing the data alone does not persist the new directory entry.
+    #[cfg(unix)]
+    dir.sync_all()?;
+    Ok(())
 }
 
 fn fill_and_rename(
@@ -371,6 +377,12 @@ fn fill_and_rename(
     std::fs::rename(tmp, path)
 }
 
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
 /// Create a new, empty temporary file next to `path`, named `<name>.tmp<random>` like Go's
 /// `os.CreateTemp(dir, name+".tmp")`. Exclusive creation, so it can never open a file or symlink
 /// that is already there.
@@ -381,10 +393,7 @@ fn create_temp(path: &Path) -> io::Result<(PathBuf, std::fs::File)> {
             format!("{} has no file name", path.display()),
         )
     })?;
-    let dir = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+    let dir = parent_dir(path);
 
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
