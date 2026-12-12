@@ -119,9 +119,37 @@ pub struct Client<Io> {
     rate_limiter: std::sync::Mutex<Option<RateLimiter>>,
 }
 
-/// Establish and upgrade a http connection to the derp region.
+/// The longest a DERP connect may take, from the first DNS lookup through TCP, TLS, the HTTP
+/// upgrade and the DERP key exchange. Go v1.106.0 `connectLocked` uses the same bound for the same
+/// steps (derp/derphttp/derphttp_client.go:414-419,505-527).
+pub const CONNECT_TIMEOUT: time::Duration = time::Duration::from_secs(10);
+
+async fn connect_step<T>(
+    deadline: Option<time::Instant>,
+    step: impl Future<Output = Result<T, Error>>,
+) -> Result<T, Error> {
+    let Some(deadline) = deadline else {
+        return step.await;
+    };
+    crate::dial::before_deadline(deadline, step)
+        .await
+        .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "derp connect timed out"))?
+}
+
+/// Establish and upgrade a http connection to the derp region, failing with
+/// [`io::ErrorKind::TimedOut`] at `deadline`.
+///
+/// Each server gets [`DIAL_NODE_TIMEOUT`](crate::dial::DIAL_NODE_TIMEOUT) to accept a TCP
+/// connection before the next one is tried.
 #[tracing::instrument(skip_all, err)]
-pub async fn connect<'c>(
+async fn connect_until<'c>(
+    region: impl IntoIterator<Item = &'c ServerConnInfo>,
+    deadline: time::Instant,
+) -> Result<Option<DefaultIo>, Error> {
+    connect_step(Some(deadline), connect_unbounded(region)).await
+}
+
+async fn connect_unbounded<'c>(
     region: impl IntoIterator<Item = &'c ServerConnInfo>,
 ) -> Result<Option<DefaultIo>, Error> {
     // A TLS-setup failure is a transient (`dial::Error::Io`); propagate it as `Err` so the caller's
@@ -154,17 +182,33 @@ where
     /// Perform a derp handshake over the given transport and return a [`Client`].
     #[tracing::instrument(skip_all)]
     pub async fn handshake(conn: Io, node_keypair: &NodeKeyPair) -> Result<Self, Error> {
+        Self::handshake_until(conn, node_keypair, None).await
+    }
+
+    /// [`handshake`](Self::handshake), with the server key read and the client info write failing
+    /// with [`io::ErrorKind::TimedOut`] at `deadline`. Go bounds the same two steps
+    /// (`derp.NewClient`'s `recvServerKey` and `sendClientKey`) by the connect timeout
+    /// (derp/derphttp/derphttp_client.go:505-527,640, derp/derp_client.go:165-174). The
+    /// `ServerInfo` read after them is Go's first `Recv`, under the 120 s read deadline.
+    async fn handshake_until(
+        conn: Io,
+        node_keypair: &NodeKeyPair,
+        deadline: Option<time::Instant>,
+    ) -> Result<Self, Error> {
         let (read_conn, write_conn) = tokio::io::split(conn);
 
         let mut fw = FramedWrite::new(write_conn, frame::Codec);
         let mut fr = FramedRead::new(read_conn, frame::Codec);
 
-        let frame = fr.next().await.ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "stream ended before server key",
-            )
-        })??;
+        let frame = connect_step(deadline, async {
+            Ok(fr.next().await.ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "stream ended before server key",
+                )
+            })??)
+        })
+        .await?;
         let (sk, _rest) = frame
             .get()
             .as_type::<ServerKey>()
@@ -180,10 +224,10 @@ where
         let (client_info, encrypted) = make_clientinfo(node_keypair, &sk.key)?;
         tracing::trace!(?client_info);
 
-        fw.send((
-            RawFrame::from_body(&client_info, encrypted.len())?,
-            encrypted.as_ref(),
-        ))
+        let client_info = RawFrame::from_body(&client_info, encrypted.len())?;
+        connect_step(deadline, async {
+            Ok(fw.send((client_info, encrypted.as_ref())).await?)
+        })
         .await?;
 
         tracing::trace!("sent client info");
@@ -403,14 +447,17 @@ impl Client<DefaultIo> {
         // `connect` returns `Ok(None)` when no server in the region was reachable. This method must
         // yield a `Client`, so a `None` is a (retryable) connection failure, not a success — surface
         // it as an `Err` for the caller's reconnect loop rather than `.unwrap()`-panicking.
-        let conn = connect(region).await?.ok_or_else(|| {
+        // One deadline for the dial, TLS, the HTTP upgrade and the key exchange, as Go's
+        // `connectLocked` has (derp/derphttp/derphttp_client.go:414-419).
+        let deadline = time::Instant::now() + CONNECT_TIMEOUT;
+        let conn = connect_until(region, deadline).await?.ok_or_else(|| {
             Error::IoFailure(std::io::Error::new(
                 std::io::ErrorKind::ConnectionRefused,
                 "no derp server in region was reachable",
             ))
         })?;
 
-        Client::handshake(conn, node_keypair).await
+        Client::handshake_until(conn, node_keypair, Some(deadline)).await
     }
 }
 
@@ -557,23 +604,136 @@ mod tests {
         client
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn recv_deadline_covers_server_info() {
-        let (client, mut server) = tokio::io::duplex(4096);
+    async fn send_server_key(server: &mut tokio::io::DuplexStream) {
         let key = ServerKey {
             magic: frame::Magic::MAGIC,
             key: ts_keys::DerpServerPublicKey::from([7; 32]),
         };
-        let mut writer = FramedWrite::new(&mut server, frame::Codec);
-        writer
+        FramedWrite::new(server, frame::Codec)
             .send(RawFrame::from_body(&key, 0).unwrap())
             .await
             .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recv_deadline_covers_server_info() {
+        let (client, mut server) = tokio::io::duplex(4096);
+        send_server_key(&mut server).await;
         let keys = NodeKeyPair::new();
-        let result = time::timeout(Duration::from_secs(121), Client::handshake(client, &keys))
-            .await
-            .expect("server stopped responding after the greeting");
+        let start = time::Instant::now();
+        let result = time::timeout(
+            Duration::from_secs(121),
+            Client::handshake_until(client, &keys, Some(start + CONNECT_TIMEOUT)),
+        )
+        .await
+        .expect("server stopped responding after the greeting");
+        assert_eq!(start.elapsed(), Duration::from_secs(120));
         assert!(matches!(result, Err(Error::IoFailure(e)) if e.kind() == io::ErrorKind::TimedOut));
+    }
+
+    /// A server that upgrades and then never sends its key fails the handshake at the connect
+    /// deadline, as Go's `recvServerKey` does under `connectLocked`'s 10 s context
+    /// (derp/derphttp/derphttp_client.go:414-419,505-527).
+    #[tokio::test(start_paused = true)]
+    async fn connect_deadline_covers_the_server_key() {
+        let (client, _server) = tokio::io::duplex(4096);
+        let keys = NodeKeyPair::new();
+        let start = time::Instant::now();
+        let result = time::timeout(
+            Duration::from_secs(60),
+            Client::handshake_until(client, &keys, Some(start + CONNECT_TIMEOUT)),
+        )
+        .await
+        .expect("a silent server must not hang the handshake");
+        assert!(matches!(result, Err(Error::IoFailure(e)) if e.kind() == io::ErrorKind::TimedOut));
+        assert_eq!(start.elapsed(), CONNECT_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connect_deadline_covers_a_blocked_client_info_write() {
+        // Enough space for ServerKey (45 bytes), too little for ClientInfo.
+        let (client, mut server) = tokio::io::duplex(48);
+        let keys = NodeKeyPair::new();
+        let start = time::Instant::now();
+        let deadline = start + CONNECT_TIMEOUT;
+        let mut handshake = Box::pin(Client::handshake_until(client, &keys, Some(deadline)));
+        assert!(futures::poll!(&mut handshake).is_pending());
+        time::advance(Duration::from_secs(9)).await;
+        send_server_key(&mut server).await;
+        let result = time::timeout(Duration::from_secs(20), handshake)
+            .await
+            .expect("a blocked write must time out");
+        assert!(matches!(result, Err(Error::IoFailure(e)) if e.kind() == io::ErrorKind::TimedOut));
+        assert_eq!(start.elapsed(), Duration::from_secs(10));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_buffered_server_key_cannot_revive_an_expired_connect() {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let keys = NodeKeyPair::new();
+        let deadline = time::Instant::now() + CONNECT_TIMEOUT;
+        let mut handshake = Box::pin(Client::handshake_until(client, &keys, Some(deadline)));
+        assert!(futures::poll!(&mut handshake).is_pending());
+        time::advance(CONNECT_TIMEOUT + Duration::from_secs(1)).await;
+        send_server_key(&mut server).await;
+        let result = time::timeout(Duration::from_secs(1), handshake)
+            .await
+            .expect("a late key must not start the 120 s ServerInfo wait");
+        assert!(matches!(result, Err(Error::IoFailure(e)) if e.kind() == io::ErrorKind::TimedOut));
+    }
+
+    /// A server that accepts TCP and never answers the TLS ClientHello (a captive portal, a broken
+    /// middlebox) fails the connect at its deadline instead of hanging the region. Go closes the
+    /// TCP connection when `connectLocked`'s context ends (derp/derphttp/derphttp_client.go:505-527).
+    /// Loopback only; a short deadline stands in for [`CONNECT_TIMEOUT`].
+    #[tokio::test]
+    async fn connect_deadline_covers_a_stalled_tls_handshake() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind((core::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut byte = [0u8; 1];
+            conn.read_exact(&mut byte).await.unwrap();
+            assert_eq!(byte[0], 0x16, "expected a TLS handshake record");
+            // Never answer. The timeout must close the socket and let us read EOF.
+            tokio::io::copy(&mut conn, &mut tokio::io::sink())
+                .await
+                .unwrap();
+        });
+        let region = [ServerConnInfo {
+            hostname: "derp.invalid".to_owned(),
+            ipv4: IpUsage::FixedAddr(core::net::Ipv4Addr::LOCALHOST),
+            ipv6: IpUsage::Disable,
+            tls_validation_config: TlsValidationConfig::CommonName {
+                common_name: "derp.invalid".to_owned(),
+            },
+            https_port: port,
+            stun_port: None,
+            stun_only: false,
+            supports_port_80: false,
+        }];
+
+        let deadline = time::Instant::now() + Duration::from_secs(1);
+        let result = time::timeout(
+            Duration::from_secs(30),
+            super::connect_until(&region, deadline),
+        )
+        .await
+        .expect("a stalled TLS handshake must not hang the connect");
+        assert!(
+            matches!(&result, Err(Error::IoFailure(e)) if e.kind() == io::ErrorKind::TimedOut),
+            "expected a timeout, got {:?}",
+            result.map(|_| ())
+        );
+        assert!(time::Instant::now() >= deadline);
+        time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("timed-out TLS client kept its socket open")
+            .unwrap();
     }
 
     #[tokio::test(start_paused = true)]
@@ -918,13 +1078,13 @@ mod tests {
         }]
     }
 
-    /// Regression for `tsr-u6i`: the free `connect` must report an unreachable region as `Ok(None)`,
+    /// Regression for `tsr-u6i`: the region connect must report an unreachable region as `Ok(None)`,
     /// never `.unwrap()`-panic. (The bug `.unwrap()`'d the `dial_region_tls` result, which panics on
     /// a TLS-setup `Err`; this also pins that the no-reachable-server path stays a clean `Ok(None)`.)
     #[tokio::test]
     async fn connect_unreachable_region_is_none_not_panic() {
         let region = unreachable_region();
-        let got = super::connect(&region).await;
+        let got = super::connect_until(&region, time::Instant::now() + CONNECT_TIMEOUT).await;
         assert!(
             matches!(got, Ok(None)),
             "an unreachable region must be Ok(None), got {got:?}"

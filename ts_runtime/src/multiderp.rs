@@ -42,8 +42,10 @@ use crate::{
 /// Reconnect backoff for a DERP region task, mirroring Go's `util/backoff` (the schedule magicsock
 /// uses for its DERP readers): the delay grows as `n²·10ms`, is capped at [`DERP_BACKOFF_MAX`], and
 /// is jittered to a uniform `[0.5×, 1.5×)` to avoid a thundering herd of clients reconnecting in
-/// lock-step. `n` increments on each consecutive failure and resets to 0 on a clean run, so a flaky
-/// or restarting region is retried with increasing spacing instead of the old flat 2 Hz storm.
+/// lock-step. `n` increments on each consecutive failure and resets to 0 once a connection works
+/// (its DERP handshake completed, Go `runDerpReader`'s reset on a received frame) or the run ends
+/// cleanly, so a flaky or restarting region is retried with increasing spacing instead of the old
+/// flat 2 Hz storm, and one that dropped after working is retried promptly.
 #[derive(Debug, Default)]
 struct DerpBackoff {
     n: u32,
@@ -53,8 +55,8 @@ struct DerpBackoff {
 const DERP_BACKOFF_MAX: Duration = Duration::from_secs(5);
 
 impl DerpBackoff {
-    /// Reset the backoff after a successful (non-error) region run, so the next failure starts from
-    /// the bottom of the schedule again.
+    /// Reset the backoff after a connection that worked, so the next failure starts from the
+    /// bottom of the schedule again.
     fn reset(&mut self) {
         self.n = 0;
     }
@@ -62,12 +64,13 @@ impl DerpBackoff {
     /// The next backoff delay, advancing the counter. `n²·10ms` capped at [`DERP_BACKOFF_MAX`], then
     /// scaled by a random factor in `[0.5, 1.5)` (matching Go's `rand.Float64()+0.5`).
     fn next_delay(&mut self, rng: &mut impl rand::RngExt) -> Duration {
+        // Go counts this failure before computing the delay (util/backoff/backoff.go:82-92).
+        self.n = self.n.saturating_add(1);
         // n² growth on a 10ms base, saturating so a long outage can't overflow the multiply.
         let base_ms = u64::from(self.n)
             .saturating_mul(u64::from(self.n))
             .saturating_mul(10);
         let capped = Duration::from_millis(base_ms).min(DERP_BACKOFF_MAX);
-        self.n = self.n.saturating_add(1);
         let factor = rng.random::<f64>() + 0.5;
         capped.mul_f64(factor)
     }
@@ -202,6 +205,7 @@ impl Multiderp {
                 down,
                 home_derp: home_derp_rx,
                 disco: disco_rx,
+                connected: false,
             },
             async move |region, keys, queues| {
                 run_derp_once(
@@ -212,6 +216,7 @@ impl Multiderp {
                     &mut queues.up,
                     &mut queues.home_derp,
                     &mut queues.disco,
+                    &mut queues.connected,
                     &peer_db,
                     &direct_sock,
                     &observed_routes,
@@ -296,6 +301,11 @@ struct RegionQueues {
     home_derp: watch::Receiver<bool>,
     /// Disco frames to relay through the region.
     disco: mpsc::Receiver<(NodePublicKey, Vec<u8>)>,
+    /// Whether the current run of `connect` completed a DERP handshake. The handshake ends with
+    /// the server's first frame (`ServerInfo`), and Go resets the reconnect backoff on every frame
+    /// it receives (`runDerpReader`, wgengine/magicsock/derp.go:599). `region_worker` clears it
+    /// before each run and resets the backoff when a failed run had set it.
+    connected: bool,
 }
 
 /// One region's task: runs `connect` (one connection's lifetime, [`run_derp_once`]) with the
@@ -369,6 +379,7 @@ async fn region_worker(
 
         let mut config = queues.config.clone();
         let mut shutdown = queues.shutdown.clone();
+        queues.connected = false;
         // A withdrawal or a change of servers takes effect before any traffic queued with it.
         let ret = tokio::select! {
             biased;
@@ -390,8 +401,12 @@ async fn region_worker(
             Ok(()) => backoff.reset(),
             // On error, wait a jittered, n²-growing delay (capped at 5s) before reconnecting — Go
             // magicsock's `util/backoff` schedule — rather than the old flat 500ms, which hammered
-            // a down/restarting region at a steady 2 Hz.
+            // a down/restarting region at a steady 2 Hz. A run whose connection worked before it
+            // failed starts that schedule again from the bottom, as Go does.
             Err(e) => {
+                if queues.connected {
+                    backoff.reset();
+                }
                 let delay = backoff.next_delay(&mut rand::rng());
                 tracing::error!(
                     error = %e,
@@ -725,6 +740,7 @@ async fn run_derp_once(
     from_dataplane: &mut UnderlayFromDataplane,
     home_derp_rx: &mut watch::Receiver<bool>,
     disco_rx: &mut mpsc::Receiver<(NodePublicKey, Vec<u8>)>,
+    connected: &mut bool,
     peer_db: &RwLock<Option<Arc<PeerDb>>>,
     direct_sock: &RwLock<Option<Arc<MagicSock>>>,
     observed_routes: &RwLock<HashMap<PeerId, RegionId>>,
@@ -746,6 +762,9 @@ async fn run_derp_once(
         // lookup (for dataplane traffic) and keep a raw handle for `send_one` (disco frames
         // addressed directly by node public key, bypassing the PeerId mapping).
         let client = Arc::new(ts_derp::DefaultClient::connect(&region.servers, keys).await?);
+        // The handshake read the server's first frame: this connection worked, so the next
+        // failure backs off from the bottom of the schedule (Go derp.go:599).
+        *connected = true;
         let transport = client.clone().with_key_lookup(PeerDbLookup(peer_db));
 
         if let Some(pending) = pending {
@@ -1317,6 +1336,7 @@ mod tests {
                     down,
                     home_derp: home_rx,
                     disco: disco_rx,
+                    connected: false,
                 },
                 async move |region: &DerpRegion, _keys: &NodeKeyPair, queues: &mut RegionQueues| {
                     let host = region.servers[0].hostname.clone();
@@ -2429,15 +2449,15 @@ mod tests {
         let mut bo = DerpBackoff::default();
         let mut rng = rand::rng();
         let mut last_base = Duration::ZERO;
-        for n in 0..40u64 {
+        for n in 1..=40u64 {
             let base_ms = n.saturating_mul(n).saturating_mul(10);
             let base = Duration::from_millis(base_ms).min(DERP_BACKOFF_MAX);
             // Draw several samples at this n by reconstructing the same n (fresh backoff each time)
             // so we isolate the jitter band for a known base.
             for _ in 0..16 {
-                let mut probe = DerpBackoff { n: n as u32 };
+                let mut probe = DerpBackoff { n: (n - 1) as u32 };
                 let d = probe.next_delay(&mut rng);
-                // Jitter is [0.5, 1.5): delay ∈ [0.5×base, 1.5×base]. (At base 0, all draws are 0.)
+                // Jitter is [0.5, 1.5): delay ∈ [0.5×base, 1.5×base].
                 assert!(
                     d >= base.mul_f64(0.5) && d <= base.mul_f64(1.5),
                     "n={n}: delay {d:?} outside [0.5,1.5)×base {base:?}"
@@ -2467,12 +2487,94 @@ mod tests {
             let _ = bo.next_delay(&mut rng);
         }
         bo.reset();
-        // After reset, the next delay is drawn at n=0 → exactly zero (0²·10ms × jitter = 0).
-        assert_eq!(
-            bo.next_delay(&mut rng),
-            Duration::ZERO,
-            "reset must return the schedule to its zero-delay floor"
+        // Go increments before computing the delay (util/backoff/backoff.go:82-92).
+        let delay = bo.next_delay(&mut rng);
+        assert!(
+            (Duration::from_millis(5)..=Duration::from_millis(15)).contains(&delay),
+            "the first failure after reset must use n=1, got {delay:?}"
         );
+    }
+
+    /// A connection that worked resets the reconnect backoff when it drops, as Go's
+    /// `runDerpReader` does on every frame it receives (wgengine/magicsock/derp.go:599,
+    /// util/backoff/backoff.go:72-76). Eight failed dials push the schedule to about 0.6 s; a
+    /// dial that then connects and drops restarts the schedule with n=1.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_that_worked_resets_the_reconnect_backoff() {
+        const FAILED_DIALS: usize = 8;
+        let (_config, config_rx) = watch::channel(RegionConfig {
+            region: Some(region_on(7, "derp.example.com")),
+            withdrawals: 0,
+            keys: Arc::new(NodeKeyPair::new()),
+        });
+        let (_home, home_rx) = watch::channel(true);
+        let (_shutdown, shutdown_rx) = watch::channel(false);
+        let activity = crate::dataplane::PeerActivity::default();
+        let (up, _route) = UnderlayFromDataplane::for_test(activity.clone());
+        let (down, _received) = UnderlayToDataplane::for_test(activity);
+        let (_disco, disco_rx) = mpsc::channel(8);
+        // When each run of `connect` started, and when each failed run ended.
+        let (starts_tx, mut starts) = mpsc::unbounded_channel::<tokio::time::Instant>();
+        let (ends_tx, mut ends) = mpsc::unbounded_channel::<tokio::time::Instant>();
+        let mut run = 0;
+        let task = tokio::spawn(region_worker(
+            region_id(7),
+            RegionQueues {
+                config: config_rx,
+                spawned_after: 0,
+                shutdown: shutdown_rx,
+                up,
+                down,
+                home_derp: home_rx,
+                disco: disco_rx,
+                connected: false,
+            },
+            async move |_region: &DerpRegion, _keys: &NodeKeyPair, queues: &mut RegionQueues| {
+                starts_tx.send(tokio::time::Instant::now()).ok();
+                run += 1;
+                if run == FAILED_DIALS + 1 {
+                    // This one connects, carries traffic for a while, then drops.
+                    queues.connected = true;
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                } else if run == FAILED_DIALS + 3 {
+                    std::future::pending::<()>().await;
+                }
+                ends_tx.send(tokio::time::Instant::now()).ok();
+                Err(ts_derp::Error::IoFailure(std::io::Error::other(
+                    "derp dropped",
+                )))
+            },
+        ));
+
+        async fn next(
+            rx: &mut mpsc::UnboundedReceiver<tokio::time::Instant>,
+        ) -> tokio::time::Instant {
+            tokio::time::timeout(Duration::from_secs(120), rx.recv())
+                .await
+                .expect("the region must keep redialing")
+                .unwrap()
+        }
+        // The gap between each failed run's end and the next run's start: the backoff it waited.
+        let mut waits = Vec::new();
+        next(&mut starts).await;
+        for _ in 0..FAILED_DIALS + 2 {
+            let end = next(&mut ends).await;
+            waits.push(next(&mut starts).await - end);
+        }
+        // The eighth failure waits at least 0.5 × 8² × 10 ms.
+        assert!(
+            waits[FAILED_DIALS - 1] >= Duration::from_millis(320),
+            "the failed dials must have grown the backoff, got {waits:?}"
+        );
+        // After reset the next two delays have bases of 10 ms and 40 ms, jittered by ±50%.
+        for (delay, base_ms) in [(waits[FAILED_DIALS], 10), (waits[FAILED_DIALS + 1], 40)] {
+            let base = Duration::from_millis(base_ms);
+            assert!(
+                (base / 2..=base * 3 / 2).contains(&delay),
+                "expected jitter around {base:?} after reset, got {waits:?}"
+            );
+        }
+        task.abort();
     }
 
     /// Go `Conn.SetPrivateKey`: the handler writes the key into every region's configuration,
@@ -2566,6 +2668,7 @@ mod tests {
                 down,
                 home_derp: home_rx,
                 disco: disco_rx,
+                connected: false,
             },
             {
                 let (gate, writer_gone) = (gate.clone(), writer_gone.clone());
@@ -2680,6 +2783,7 @@ mod tests {
                 down,
                 home_derp: home_rx,
                 disco: disco_rx,
+                connected: false,
             },
             async move |_region: &DerpRegion, keys: &NodeKeyPair, queues: &mut RegionQueues| {
                 let (packet, disco) =
@@ -2793,6 +2897,7 @@ mod tests {
                 down,
                 home_derp,
                 disco,
+                connected: false,
             },
             {
                 let gate = gate.clone();
