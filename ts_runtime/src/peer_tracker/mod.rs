@@ -507,7 +507,16 @@ impl PeerTracker {
 
     fn whois_opt(&self, addr: std::net::SocketAddr) -> Option<crate::status::WhoIs> {
         let ip = crate::status::whois_addr(addr);
-        let node = self.peer_by_tailnet_ip_opt(ip).cloned()?;
+        // Go indexes only host addresses, with peers winning ties against self
+        // (ipn/ipnlocal/node_backend.go:749-770). The peer index also matches covering
+        // prefixes, so check ownership before falling back to the installed map's self
+        // node. Reset drops that map on logout. Self never enters the peer db.
+        let owns_ip = |node: &&Node| crate::status::node_ips(node).any(|own| own == ip);
+        let node = self
+            .peer_by_tailnet_ip_opt(ip)
+            .filter(owns_ip)
+            .or_else(|| self.node.map()?.self_node.as_deref().filter(owns_ip))
+            .cloned()?;
         // Join the node's owning user id against the accumulated UserProfiles table. `None` when
         // control sent no profile for that user (e.g. tagged nodes with no human owner, or a
         // profile not yet delivered). The whole profile is handed over, not a flattened label:
@@ -531,8 +540,12 @@ impl PeerTracker {
         }
     }
 
-    /// Resolve a user id to its profile from the accumulated profile table.
+    /// Resolve a user id to its profile from the accumulated profile table. User id 0 is "no
+    /// owner" (a tagged node), never a profile key, as `ts_control/src/view.rs` treats it.
     fn resolve_user_profile(&self, user_id: UserId) -> Option<UserProfile> {
+        if user_id == 0 {
+            return None;
+        }
         self.user_profiles.get(&user_id).cloned()
     }
 
@@ -1166,14 +1179,13 @@ mod msg_impl {
 
         /// Resolve which node owns a tailnet source address.
         ///
-        /// Maps the source IP of `addr` to the owning node via the tailnet-IP index, returning a
-        /// [`WhoIs`](crate::WhoIs). The port is ignored (a tailnet IP uniquely identifies a node).
+        /// Maps the source IP of `addr` to the owning node, a peer or this node itself, returning
+        /// a [`WhoIs`](crate::WhoIs) with the owner's profile from the netmap's `UserProfiles`.
+        /// The port is ignored (a tailnet IP uniquely identifies a node), and an IPv4-mapped IPv6
+        /// address is unmapped first. The flow-scoped `cap_map` is left empty here:
+        /// [`Runtime::whois`](crate::Runtime::whois) fills it.
         ///
-        /// The resulting [`WhoIs`](crate::WhoIs) carries no user/login or capability data: this
-        /// fork's domain [`Node`] does not retain those wire fields. See the
-        /// [`status`](crate::status) module docs for the gap.
-        ///
-        /// Waits until we've received at least one peer update from control.
+        /// Waits for the first usable map, which may contain only this node.
         #[message(ctx)]
         pub fn whois(
             &mut self,
@@ -5652,6 +5664,230 @@ pub(crate) mod tka_tests {
             who.user_profile, None,
             "session B sent no profile for user 42"
         );
+    }
+
+    /// `node` holding exactly `addrs`, with `tailnet_address` projected as the wire decode does
+    /// (first prefix of each family, the unspecified placeholder for a missing family).
+    pub(crate) fn at_addresses(mut node: Node, addrs: &[&str]) -> Node {
+        node.addresses = addrs.iter().map(|a| a.parse().unwrap()).collect();
+        node.tailnet_address = TailnetAddress {
+            ipv4: (node.addresses.iter())
+                .find_map(|p| match p {
+                    ipnet::IpNet::V4(v4) => Some(*v4),
+                    ipnet::IpNet::V6(_) => None,
+                })
+                .unwrap_or_else(|| "0.0.0.0/32".parse().unwrap()),
+            ipv6: (node.addresses.iter())
+                .find_map(|p| match p {
+                    ipnet::IpNet::V6(v6) => Some(*v6),
+                    ipnet::IpNet::V4(_) => None,
+                })
+                .unwrap_or_else(|| "::/128".parse().unwrap()),
+        };
+        node
+    }
+
+    /// The self node of the self-lookup tests, owned by user 10.
+    fn self_at(addrs: &[&str]) -> Node {
+        let mut me = at_addresses(peer_node("self", [9u8; 32], vec![]), addrs);
+        me.id = 1000;
+        me.user_id = 10;
+        me
+    }
+
+    /// A folded map with `self_node`, `peers` and `profiles`, opened fresh through the production
+    /// projection, as the control runner installs it.
+    async fn install_fresh(
+        tracker: &ActorRef<PeerTracker>,
+        self_node: Node,
+        peers: Vec<Node>,
+        profiles: Vec<ts_control::UserProfile>,
+    ) {
+        let map = ts_control::FoldedMap {
+            self_node: Some(Arc::new(self_node)),
+            peers: Arc::new(peers.into_iter().map(|p| (p.id, Arc::new(p))).collect()),
+            user_profiles: Arc::new(profiles.into_iter().map(|p| (p.id, Arc::new(p))).collect()),
+            ..Default::default()
+        };
+        let mut projection = crate::compat::LegacyProjection::default();
+        let opening = projection.project(ts_control::SessionOpen::Fresh, &map);
+        tracker.ask(Arc::new(opening)).await.unwrap();
+    }
+
+    fn spawn_tracker() -> ActorRef<PeerTracker> {
+        use kameo::actor::Spawn as _;
+        let (_tka_tx, tka_rx) = watch::channel(None);
+        PeerTracker::spawn((test_env(), tka_rx, watch::channel(None).1, no_logout()))
+    }
+
+    async fn whois_of(tracker: &ActorRef<PeerTracker>, addr: &str) -> Option<crate::status::WhoIs> {
+        tracker
+            .ask(Whois {
+                addr: addr.parse().unwrap(),
+            })
+            .await
+            .unwrap()
+    }
+
+    /// Go indexes the self node's addresses next to the peers' (`updateNodeByAddrLocked`,
+    /// `ipn/ipnlocal/node_backend.go:749-770`), so `WhoIs` of this node's own address answers with
+    /// the self node and its owner (`local.go:1815-1855`) — what `tailscale whoami` asks
+    /// (`cmd/tailscale/cli/whoami.go:40-51`). On a self-only map, too, and for a query parked
+    /// before the first map. Self stays out of the peer set.
+    #[tokio::test]
+    async fn whois_answers_the_self_node_on_a_self_only_map() {
+        let tracker = spawn_tracker();
+        // Enqueue before the install so the actor handles the query first, even on a busy runner.
+        let parked = tracker
+            .ask(Whois {
+                addr: "100.64.0.1:0".parse().unwrap(),
+            })
+            .enqueue()
+            .await
+            .unwrap();
+
+        let me = self_at(&["100.64.0.1/32", "fd7a:115c:a1e0::1/128"]);
+        install_fresh(&tracker, me, vec![], vec![profile(10, "alice@example.com")]).await;
+
+        let parked = tokio::time::timeout(std::time::Duration::from_secs(5), parked)
+            .await
+            .expect("the parked whois is answered")
+            .unwrap()
+            .expect("the parked whois resolves the self node");
+        assert_eq!(parked.node.id, 1000);
+        assert_eq!(parked.user(), Some("alice@example.com".to_string()));
+
+        for addr in ["100.64.0.1:0", "[fd7a:115c:a1e0::1]:443"] {
+            let who = whois_of(&tracker, addr).await.expect(addr);
+            assert_eq!(who.node.id, 1000, "{addr}");
+            assert_eq!(who.user(), Some("alice@example.com".to_string()), "{addr}");
+        }
+        assert!(
+            tracker.ask(AllPeers).await.unwrap().is_empty(),
+            "self is not a peer"
+        );
+        assert!(tracker.ask(GetStatus).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn whois_matches_every_self_host_address_but_no_subnet_or_zero_user() {
+        let tracker = spawn_tracker();
+        let mut me = self_at(&["2001:db8::/64", "2001:db8::1/128", "2001:db8::2/128"]);
+        me.user_id = 0;
+        me.tags = vec!["tag:server".into()];
+        install_fresh(&tracker, me, vec![], vec![profile(0, "bogus@example.com")]).await;
+
+        for addr in ["[2001:db8::1]:0", "[2001:db8::2]:0"] {
+            let who = whois_of(&tracker, addr).await.expect(addr);
+            assert_eq!(who.node.id, 1000);
+            assert_eq!(who.node.tags, ["tag:server"]);
+            assert_eq!(who.user_profile, None);
+        }
+        for addr in ["[2001:db8::]:0", "[2001:db8::3]:0", "0.0.0.0:0"] {
+            assert_eq!(whois_of(&tracker, addr).await, None, "{addr}");
+        }
+    }
+
+    #[tokio::test]
+    async fn whois_prefers_an_exact_peer_address_but_ignores_a_covering_prefix() {
+        let tracker = spawn_tracker();
+        let me = self_at(&["100.64.0.1/32", "2001:db8::1/128"]);
+        let peer = at_addresses(
+            peer_node("p", [7u8; 32], vec![]),
+            &["100.64.0.0/24", "2001:db8::1/128"],
+        );
+        install_fresh(&tracker, me, vec![peer], vec![]).await;
+
+        let owner = whois_of(&tracker, "100.64.0.1:0").await.unwrap();
+        assert_eq!(owner.node.id, 1000);
+        assert_eq!(whois_of(&tracker, "100.64.0.3:0").await, None);
+        let owner = whois_of(&tracker, "[2001:db8::1]:0").await.unwrap();
+        assert_eq!(owner.node.id, 1);
+    }
+
+    /// Peers and self both resolve. A family self lacks leaves the unspecified
+    /// placeholder in `tailnet_address`, which is never an address (Go indexes only
+    /// `Addresses()`, `node_backend.go:757-761`). A logout drops the self node with the map.
+    #[tokio::test]
+    async fn whois_answers_peers_and_self_and_never_the_placeholder() {
+        let tracker = spawn_tracker();
+        let me = self_at(&["100.64.0.1/32"]);
+        let mut peer = at_addresses(peer_node("p", [7u8; 32], vec![]), &["100.64.0.2/32"]);
+        peer.id = 2;
+        peer.user_id = 20;
+        install_fresh(
+            &tracker,
+            me,
+            vec![peer],
+            vec![
+                profile(10, "alice@example.com"),
+                profile(20, "bob@example.com"),
+            ],
+        )
+        .await;
+
+        let who = whois_of(&tracker, "100.64.0.2:0").await.expect("the peer");
+        assert_eq!(
+            (who.node.id, who.user()),
+            (2, Some("bob@example.com".into()))
+        );
+        let who = whois_of(&tracker, "100.64.0.1:0").await.expect("self");
+        assert_eq!(
+            (who.node.id, who.user()),
+            (1000, Some("alice@example.com".into()))
+        );
+        for addr in ["0.0.0.0:0", "[::]:0"] {
+            assert_eq!(whois_of(&tracker, addr).await, None, "{addr}");
+        }
+
+        tracker
+            .ask(Reset {
+                epoch: ts_control::Epoch::initial().next(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(whois_of(&tracker, "100.64.0.1:0").await, None, "logged out");
+    }
+
+    /// Go unmaps an IPv4-mapped IPv6 query before the lookup (`ipn/ipnlocal/local.go:1800-1802`,
+    /// case `round1Peer2Mapped4in6` at `local_test.go:3512`): `[::ffff:100.64.0.2]` is the peer
+    /// at `100.64.0.2`, and `[::ffff:100.64.0.1]` is self.
+    #[tokio::test]
+    async fn whois_unmaps_ipv4_mapped_ipv6() {
+        let tracker = spawn_tracker();
+        let me = self_at(&["100.64.0.1/32", "fd7a:115c:a1e0::1/128"]);
+        let mut peer = at_addresses(
+            peer_node("p", [7u8; 32], vec![]),
+            &["100.64.0.2/32", "fd7a:115c:a1e0::2/128"],
+        );
+        peer.id = 2;
+        install_fresh(&tracker, me, vec![peer], vec![]).await;
+
+        let who = whois_of(&tracker, "[::ffff:100.64.0.2]:123").await;
+        assert_eq!(who.map(|w| w.node.id), Some(2));
+        let who = whois_of(&tracker, "[::ffff:100.64.0.1]:123").await;
+        assert_eq!(who.map(|w| w.node.id), Some(1000));
+    }
+
+    /// User id 0 is "no owner" (tagged nodes), never a key into the profile table, as
+    /// `ts_control/src/view.rs:66` and Go's `UserProfiles` builder treat it. A profile control sent
+    /// under id 0 must not name a tagged node's owner.
+    #[tokio::test]
+    async fn whois_of_a_tagged_node_has_no_owner_profile() {
+        let (mut tracker, _tka_tx) = PeerTracker::for_test(test_env(), None);
+        let mut peer = peer_node("p", NODE_KEY_BYTES, Vec::new());
+        peer.user_id = 0;
+        peer.tags = vec!["tag:server".into()];
+        tracker.apply_peer_update(&ts_control::PeerUpdate::Full(vec![peer]), local_now());
+        tracker
+            .user_profiles
+            .insert(0, profile(0, "bogus@example.com"));
+
+        let who = tracker
+            .whois_opt("192.0.2.1:0".parse().unwrap())
+            .expect("the tagged peer resolves");
+        assert_eq!(who.node.tags, ["tag:server"]);
+        assert_eq!(who.user_profile, None);
     }
 
     /// `UserProfile::best_label` prefers the login name, falling back to display name, else `None`.

@@ -321,11 +321,12 @@ pub struct WhoIs {
     /// [`Node`]'s `cap_map`, sorted by capability name. Distinct from
     /// [`cap_map`](Self::cap_map), which is the flow-scoped *peer-capability* grants.
     pub capabilities: Vec<(String, Vec<String>)>,
-    /// The **flow-scoped** peer-capability grants for the queried `src -> dst` flow — Go
-    /// `apitype.WhoIsResponse.CapMap` (`tailcfg.PeerCapMap`). The grants control's packet-filter
-    /// application rules authorize for traffic from this node to the queried address, keyed by
-    /// capability name with raw-JSON values. Empty when no grant matches the flow (or no scoped
-    /// query was made). Distinct from the node-level [`capabilities`](Self::capabilities).
+    /// The **flow-scoped** peer-capability grants — Go `apitype.WhoIsResponse.CapMap`
+    /// (`tailcfg.PeerCapMap`). The grants control's packet-filter application rules authorize for
+    /// traffic from the looked-up node to this node, keyed by capability name with raw-JSON
+    /// values. The first address of the looked-up node selects the source IP and family.
+    /// Only IP prefixes match the source. Empty when no grant applies or this node lacks
+    /// that family. Distinct from the node-level [`capabilities`](Self::capabilities).
     pub cap_map: BTreeMap<String, Vec<String>>,
 }
 
@@ -376,9 +377,60 @@ impl WhoIs {
     }
 }
 
-/// Resolve which node owns a tailnet source address, used by WhoIs.
+/// The IP a WhoIs lookup resolves: the query's address, with an IPv4-mapped IPv6 address
+/// (`::ffff:100.64.0.1`) unmapped to its IPv4 form so it matches the node's IPv4 address (Go
+/// `LocalBackend.WhoIs`, `ipn/ipnlocal/local.go:1800-1802`). The port is ignored.
 pub(crate) fn whois_addr(addr: SocketAddr) -> IpAddr {
-    addr.ip()
+    addr.ip().to_canonical()
+}
+
+/// The single-IP, specified addresses of `node`, in wire order: what Go indexes a node under
+/// (`nodeBackend.updateNodeByAddrLocked`, `ipn/ipnlocal/node_backend.go:757-761`). A node built
+/// without `addresses` falls back to its `tailnet_address`, whose unspecified placeholder for a
+/// missing family is never an address.
+pub(crate) fn node_ips(node: &Node) -> impl Iterator<Item = IpAddr> + '_ {
+    let projected = node.addresses.is_empty().then_some([
+        ipnet::IpNet::V4(node.tailnet_address.ipv4),
+        ipnet::IpNet::V6(node.tailnet_address.ipv6),
+    ]);
+    node.addresses
+        .iter()
+        .copied()
+        .chain(projected.into_iter().flatten())
+        .filter(is_single_ip)
+        .map(|prefix| prefix.addr())
+        .filter(|ip| !ip.is_unspecified())
+}
+
+/// The Tailscale Funnel ingress peer capability, the one capability an unsigned peer may hold (Go
+/// `tailcfg.PeerCapabilityIngress`, `tailcfg/peercap/peercap.go:40`).
+const PEER_CAPABILITY_INGRESS: &str = "https://tailscale.com/cap/ingress";
+
+/// The flow-scoped capability map of a WhoIs answer for `node`: what `node` may do to this node
+/// (`self_node`), Go `nodeBackend.peerCapsLocked` (`ipn/ipnlocal/node_backend.go:455-479`) as
+/// LocalAPI whois calls it (`ipn/localapi/localapi.go:601-620`, no `dst_ip` or `svc_name`).
+///
+/// Go takes the first wire address as the source, then selects the first single-IP self
+/// address of that family as the destination. An `UnsignedPeerAPIOnly` node keeps only the
+/// Funnel ingress capability (`capsAllowedForUnsignedPeer`, `node_backend.go:447-452`).
+pub(crate) fn whois_cap_map(
+    grants: &[ts_packetfilter_state::CapGrant],
+    node: &Node,
+    self_node: &Node,
+) -> BTreeMap<String, Vec<String>> {
+    let Some(src) = node.addresses.first().map(ipnet::IpNet::addr) else {
+        return BTreeMap::new();
+    };
+    let Some(dst) = node_ips(self_node).find(|ip| ip.is_ipv4() == src.is_ipv4()) else {
+        return BTreeMap::new();
+    };
+    // Go v1.106.0 capMatchesFunc drops SrcCaps. CapsWithValues checks source IP prefixes
+    // alone and ignores empty capability names (wgengine/filter/filter.go:292-311,410-434).
+    let mut caps = ts_packetfilter_state::caps_for(grants, src, dst, |_| false);
+    caps.retain(|cap, _| {
+        !cap.is_empty() && (!node.unsigned_peer_api_only || cap == PEER_CAPABILITY_INGRESS)
+    });
+    caps
 }
 
 /// A measured-latency entry for one DERP region in a [`NetcheckReport`].
@@ -638,8 +690,7 @@ mod tests {
     /// - the [`Status`] and its self [`StatusNode`] (what `Runtime::status` and the netmap watch
     ///   carry) do not contain the token;
     /// - a [`WhoIs`] for the self node (Go `WhoIs(self)`) lists `debug` but not the cap, and does
-    ///   not contain the token. `Runtime::whois` resolves peers only, so this is the builder it
-    ///   would use, not the actor call.
+    ///   not contain the token. This is the builder `Runtime::whois` uses for the self node.
     #[test]
     fn log_upload_auth_not_published_matches_go() {
         const TOK: &str = "super-secret-log-token";
@@ -1196,6 +1247,133 @@ mod tests {
         assert_eq!(report, NetcheckReport::default());
         assert_eq!(report.preferred_derp, None);
         assert!(report.region_latencies.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod whois_cap_map_tests {
+    use std::collections::BTreeMap;
+
+    use ts_control::Node;
+    use ts_packetfilter_state::CapGrant;
+
+    use super::whois_cap_map;
+    use crate::peer_tracker::tka_tests::{at_addresses, peer_node};
+
+    fn node_at(addrs: &[&str]) -> Node {
+        at_addresses(peer_node("n", [7; 32], vec![]), addrs)
+    }
+
+    fn grant(src: &[&str], src_caps: &[&str], dst: &[&str], cap: &str) -> CapGrant {
+        CapGrant {
+            src_pfxs: src.iter().map(|p| p.parse().unwrap()).collect(),
+            src_node_caps: src_caps.iter().map(|c| (*c).to_string()).collect(),
+            dst_pfxs: dst.iter().map(|p| p.parse().unwrap()).collect(),
+            caps: BTreeMap::from([(cap.to_string(), vec![r#"{"v":1}"#.to_string()])]),
+        }
+    }
+
+    const SELF_V4: &str = "100.64.0.1/32";
+    const SELF_V6: &str = "fd7a:115c:a1e0::1/128";
+    const PEER_V4: &str = "100.64.0.2/32";
+    const PEER_V6: &str = "fd7a:115c:a1e0::2/128";
+
+    /// Go `nodeBackend.peerCapsLocked` (`ipn/ipnlocal/node_backend.go:455-479`), reached from
+    /// LocalAPI whois (`ipn/localapi/localapi.go:601-620`) with `src` = the looked-up node's first
+    /// address: the cap map says what the **peer** may do to **this** node. A grant from the peer
+    /// to self shows; the reverse grant (self to the peer) does not.
+    #[test]
+    fn whois_cap_map_is_what_the_peer_may_do_to_self() {
+        let me = node_at(&[SELF_V4, SELF_V6]);
+        let peer = node_at(&[PEER_V4, PEER_V6]);
+        let grants = [
+            grant(&[PEER_V4], &[], &[SELF_V4], "example.com/cap/peer-to-self"),
+            grant(&[SELF_V4], &[], &[PEER_V4], "example.com/cap/self-to-peer"),
+        ];
+        let caps = whois_cap_map(&grants, &peer, &me);
+        assert_eq!(
+            caps.keys().collect::<Vec<_>>(),
+            ["example.com/cap/peer-to-self"],
+            "only the grant whose source is the peer and whose destination is self applies"
+        );
+    }
+
+    /// Go v1.106.0 drops SrcCaps in capMatchesFunc and tests only source prefixes in
+    /// CapsWithValues (wgengine/filter/filter.go:292-311,410-434).
+    #[test]
+    fn whois_cap_map_requires_an_ip_match_even_with_source_attributes() {
+        let mut me = node_at(&[SELF_V4]);
+        let mut peer = node_at(&[PEER_V4]);
+        let attrs = ["example.com/attr/x"];
+        me.cap_map.insert(attrs[0].into(), vec![]);
+        peer.cap_map.insert(attrs[0].into(), vec![]);
+        let grants = [
+            grant(&[], &attrs, &[SELF_V4], "by-attr"),
+            grant(&[SELF_V4], &attrs, &[SELF_V4], "wrong-ip"),
+            grant(&[PEER_V4], &attrs, &[SELF_V4], "by-ip"),
+            grant(&[PEER_V4], &[], &[SELF_V4], ""),
+        ];
+        assert_eq!(whois_cap_map(&grants, &peer, &me), grants[2].caps);
+    }
+
+    #[test]
+    fn whois_cap_map_uses_the_first_wire_address_and_same_family_self_ip() {
+        let me = node_at(&[SELF_V4, SELF_V6]);
+        let grants = [
+            grant(&[PEER_V4], &[], &[SELF_V4], "v4"),
+            grant(&[PEER_V6], &[], &[SELF_V6], "v6"),
+        ];
+        let peer = node_at(&[PEER_V6, PEER_V4]);
+        assert_eq!(whois_cap_map(&grants, &peer, &me), grants[1].caps);
+
+        // LocalAPI takes Addresses().At(0).Addr() even when that prefix is not a host route.
+        let peer = node_at(&["fd7a:115c:a1e0::2/64", PEER_V4]);
+        assert_eq!(whois_cap_map(&grants, &peer, &me), grants[1].caps);
+    }
+
+    /// Go `peerCapsLocked` matches the self address of the source's family and returns nil when
+    /// self has none (`node_backend.go:463-478`): the unspecified placeholder of a missing family
+    /// must never stand in as a destination.
+    #[test]
+    fn whois_cap_map_is_empty_when_self_lacks_the_source_family() {
+        let grants = [
+            grant(&["0.0.0.0/0"], &[], &["0.0.0.0/0"], "any-v4"),
+            grant(&["::/0"], &[], &["::/0"], "any-v6"),
+        ];
+        for (first, second, own) in [(PEER_V4, PEER_V6, SELF_V6), (PEER_V6, PEER_V4, SELF_V4)] {
+            let me = node_at(&[own]);
+            let peer = node_at(&[first, second]);
+            assert!(whois_cap_map(&grants, &peer, &me).is_empty());
+        }
+    }
+
+    /// Go keeps the exact Funnel ingress key and its values for an unsigned peer
+    /// (ipn/ipnlocal/node_backend.go:447-452, tailcfg/peercap/peercap.go:40).
+    #[test]
+    fn whois_cap_map_of_an_unsigned_peer_keeps_only_ingress() {
+        let me = node_at(&[SELF_V4, SELF_V6]);
+        let mut peer = node_at(&[PEER_V4, PEER_V6]);
+        peer.unsigned_peer_api_only = true;
+        let grants = [
+            grant(
+                &[PEER_V4],
+                &[],
+                &[SELF_V4],
+                "https://tailscale.com/cap/ingress",
+            ),
+            grant(&[PEER_V4], &[], &[SELF_V4], "tailscale.com/cap/ingress"),
+            grant(&[PEER_V4], &[], &[SELF_V4], "example.com/cap/other"),
+        ];
+        assert_eq!(whois_cap_map(&grants, &peer, &me), grants[0].caps);
+        assert!(whois_cap_map(&grants[1..], &peer, &me).is_empty());
+    }
+
+    /// Self lookup: Go's src is self's first address and dst the self address of that family.
+    #[test]
+    fn whois_cap_map_of_self_uses_self_as_both_ends() {
+        let me = node_at(&[SELF_V4, SELF_V6]);
+        let grants = [grant(&[SELF_V4], &[], &[SELF_V4], "example.com/cap/self")];
+        assert!(whois_cap_map(&grants, &me, &me).contains_key("example.com/cap/self"));
     }
 }
 
