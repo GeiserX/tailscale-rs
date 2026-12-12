@@ -52,9 +52,8 @@ pub(crate) const MAX_RELAY_ADDR_PORTS: usize = 8;
 /// defensive" — is the whole reason.
 const MAX_RELAY_PINGS_IN_FLIGHT: usize = 10;
 
-/// A relayed ping with no pong after this long is presumed lost and its record pruned, so the
-/// in-flight map cannot grow for an endpoint that never answers. Matches the direct path's
-/// equivalent bound.
+/// Go's refresh ping timeout (wgengine/magicsock/magicsock.go:4322-4324, tsconst/ping.go:11).
+/// Also bounds how long we keep outstanding probes when sending another ping.
 const RELAY_PING_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A relay endpoint a peer told us about (upstream `disco.UDPRelayEndpoint`, itself a mirror of
@@ -136,7 +135,7 @@ pub(crate) enum HandshakeState {
 /// it makes usable is `done.pongReceivedFrom` (`:735`), the challenger's by construction. Once
 /// the handshake is done the work is gone: later pongs are ordinary refresh pongs, which
 /// `endpoint.handlePongConnLocked` matches by transaction id alone
-/// (`wgengine/magicsock/endpoint.go:1917`).
+/// (`wgengine/magicsock/endpoint.go:1962-1968`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RelayBinding {
     /// No challenge has been answered yet, so no address is bound to this handshake: nothing
@@ -171,7 +170,7 @@ pub(crate) struct RelayPath {
     pub(crate) state: HandshakeState,
     /// Relayed pings awaiting a pong: transaction id → (address sent to, when).
     in_flight: HashMap<TxId, (SocketAddr, Instant)>,
-    /// The confirmed relay address, if a pong has come back and its trust has not lapsed.
+    /// The last confirmed relay address. It stays recorded for refresh probes after trust lapses.
     confirmed: Option<ConfirmedRelay>,
     /// The relay address we answered a challenge from, if we have. This is where a retry ping goes
     /// while the endpoint is handshook-but-unconfirmed: an endpoint may advertise several
@@ -256,7 +255,8 @@ impl RelayPath {
     /// round-trip latency when `tx_id` matched a ping we sent through this endpoint, and marks
     /// that address confirmed and trusted unless a better one is already held.
     ///
-    /// The transaction id is single-use (removed on match), so a replayed pong confirms nothing.
+    /// Refresh pongs must arrive before the ping times out. The transaction id is single-use
+    /// (removed on match), so a replayed pong confirms nothing.
     /// The address we sent to is what gets confirmed, because that is the address we must send
     /// through; the peer's own address never appears here.
     ///
@@ -272,6 +272,12 @@ impl RelayPath {
     ) -> Option<(SocketAddr, Duration)> {
         let (to, sent) = self.in_flight.remove(&tx_id)?;
         let latency = now.saturating_duration_since(sent);
+        // Go expires refresh probes even if no later send prunes them
+        // (wgengine/magicsock/endpoint.go:1411-1415, 1249-1264, 1293, 1962-1968).
+        // Initial handshake probes use a separate bind timer (relaymanager.go:928-933, 1010-1030).
+        if self.confirmed.is_some() && latency >= RELAY_PING_TIMEOUT {
+            return None;
+        }
         match self.confirmed {
             // A pong from a *different*, no-faster address of the same endpoint is a rival: it
             // neither takes over nor refreshes the address currently in use. (The direct path
@@ -585,6 +591,47 @@ mod tests {
             Some((b, Duration::from_millis(10)))
         );
         assert_eq!(path.usable(later + Duration::from_millis(10)), Some((b, 7)));
+    }
+
+    #[test]
+    fn initial_handshake_pong_can_arrive_after_the_refresh_timeout() {
+        let now = Instant::now();
+        let mut path = RelayPath::new(endpoint(1, 7, "192.0.2.10:41641"), 1);
+        let relay = path.endpoint.addr_ports[0];
+        path.note_answered(relay);
+        assert!(path.note_ping_sent([1; 12], relay, now));
+        let elapsed = RELAY_PING_TIMEOUT + Duration::from_secs(1);
+        assert!(elapsed < path.endpoint.bind_lifetime);
+        assert_eq!(
+            path.note_pong([1; 12], now + elapsed),
+            Some((relay, elapsed))
+        );
+        assert_eq!(path.usable(now + elapsed), Some((relay, 7)));
+    }
+
+    #[test]
+    fn refresh_pongs_expire_even_without_another_send() {
+        let now = Instant::now();
+        let mut path = RelayPath::new(endpoint(1, 7, "192.0.2.10:41641"), 1);
+        let relay = path.endpoint.addr_ports[0];
+        path.note_answered(relay);
+        assert!(path.note_ping_sent([1; 12], relay, now));
+        assert!(path.note_pong([1; 12], now).is_some());
+
+        // Both replies arrive after trust lapses. Only the second probe is still live.
+        let sent = now + TRUST_DURATION - Duration::from_secs(1);
+        let tick = Duration::from_millis(1);
+        assert!(path.note_ping_sent([2; 12], relay, sent));
+        assert!(path.note_ping_sent([3; 12], relay, sent + tick));
+        let deadline = sent + RELAY_PING_TIMEOUT;
+        assert_eq!(path.note_pong([2; 12], deadline), None);
+        assert_eq!(path.usable(deadline), None);
+        assert_eq!(path.latency(), Some(Duration::ZERO));
+        assert_eq!(
+            path.note_pong([3; 12], deadline),
+            Some((relay, RELAY_PING_TIMEOUT - tick))
+        );
+        assert_eq!(path.usable(deadline), Some((relay, 7)));
     }
 
     #[test]
