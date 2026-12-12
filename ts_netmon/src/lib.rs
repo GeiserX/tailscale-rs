@@ -1,5 +1,11 @@
 #![doc = include_str!("../README.md")]
 
+mod state;
+mod watcher;
+
+pub use state::NetworkState;
+pub use watcher::watch_changes;
+
 use std::io;
 use std::time::Duration;
 
@@ -25,22 +31,46 @@ pub const DEBOUNCE_SETTLE: Duration = Duration::from_millis(250);
 /// the trailing settle.
 pub const DEBOUNCE_MAX_WAIT: Duration = Duration::from_secs(1);
 
-/// A coalesced network link-change notification.
-///
-/// Deliberately **detail-free**: the runtime's reaction (re-bind the underlay socket, re-ping
-/// peers, re-STUN, re-netcheck) is identical regardless of *what* changed, so carrying a cause
-/// would be dead weight that every backend would have to synthesize and every consumer would have
-/// to ignore. Go v1.106.0 publishes a full `ChangeDelta` (`net/netmon/netmon.go:685-688`).
-/// `#[non_exhaustive]` so a future slice can add a cause field (should one
-/// ever earn its keep) without breaking downstream `LinkChangeEvent { .. }` / construction.
+/// A settled link change, classified against the previous network state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct LinkChangeEvent;
+pub struct LinkChangeEvent {
+    action: LinkAction,
+}
+
+impl LinkChangeEvent {
+    /// Return the recovery action for this change.
+    pub fn action(self) -> LinkAction {
+        self.action
+    }
+}
+
+impl From<LinkAction> for LinkChangeEvent {
+    fn from(action: LinkAction) -> Self {
+        Self { action }
+    }
+}
+
+/// The action warranted by one coalesced network change. See Go v1.106.0
+/// wgengine/userspace.go:1165-1178,1218-1234.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LinkAction {
+    /// No usable address on any up underlay interface. Cancel pending work.
+    Offline,
+    /// Refresh endpoints without replacing the socket.
+    Minor {
+        /// Whether a previously deferred rebind can still proceed.
+        viable: bool,
+    },
+    /// Rebind and refresh endpoints. Manual triggers always request this action.
+    Major,
+}
 
 /// A source of coalesced [`LinkChangeEvent`]s.
 ///
-/// Each backend ([`ManualLinkMonitor`] for tests/slice-(a), the OS netlink/PF_ROUTE backends in
-/// later slices, or [`NoopLinkMonitor`] when monitoring is off) implements this. The returned
+/// Each backend ([`ManualLinkMonitor`] for tests, a system source using [`watch_changes`],
+/// or [`NoopLinkMonitor`] when monitoring is off) implements this. The returned
 /// channel yields one event per debounced burst; the returned [`LinkMonitorHandle`] owns the
 /// background reader task and aborts it on drop, so a monitor never outlives the supervisor that
 /// created it.
@@ -147,6 +177,21 @@ async fn debounce_events(
         tokio::select! {
             biased;
 
+            // Let an expired cap win even if there is always another notification queued.
+            // Fires once a change is pending and the armed deadline (trailing settle, or the
+            // `max_wait` cap for a never-quiet stream) is reached. Gated by `pending` so the idle
+            // already-elapsed timer does not busy-spin.
+            _ = &mut timer, if pending => {
+                pending = false;
+                // Clear the burst marker so the next raw event starts a fresh `max_wait` window.
+                first_pending = None;
+                if out.send(LinkAction::Major.into()).await.is_err() {
+                    // Consumer (the supervisor) is gone; nothing more to do.
+                    tracing::trace!("link-change consumer gone; debouncer exiting");
+                    break;
+                }
+            }
+
             raw_event = raw.recv() => {
                 match raw_event {
                     Some(()) => {
@@ -164,7 +209,7 @@ async fn debounce_events(
                     None => {
                         // Raw stream closed (backend stopped). Flush a pending change so a burst
                         // that arrived just before close is not lost, then end.
-                        if pending && out.send(LinkChangeEvent).await.is_err() {
+                        if pending && out.send(LinkAction::Major.into()).await.is_err() {
                             tracing::trace!("link-change consumer gone at flush");
                         }
                         break;
@@ -172,19 +217,6 @@ async fn debounce_events(
                 }
             }
 
-            // Fires once a change is pending and the armed deadline (trailing settle, or the
-            // `max_wait` cap for a never-quiet stream) is reached. Gated by `pending` so the idle
-            // already-elapsed timer does not busy-spin.
-            _ = &mut timer, if pending => {
-                pending = false;
-                // Clear the burst marker so the next raw event starts a fresh `max_wait` window.
-                first_pending = None;
-                if out.send(LinkChangeEvent).await.is_err() {
-                    // Consumer (the supervisor) is gone; nothing more to do.
-                    tracing::trace!("link-change consumer gone; debouncer exiting");
-                    break;
-                }
-            }
         }
     }
 }
@@ -291,10 +323,8 @@ impl LinkMonitor for ManualLinkMonitor {
 
 /// A [`LinkMonitor`] that never reports a change.
 ///
-/// The default backend when network monitoring is off, or when the runtime is built without an OS
-/// backend (slice (a): no Linux/macOS backend exists yet). Its `watch` returns a receiver whose
-/// sender is dropped immediately, so the channel is closed and the supervisor's recv loop simply
-/// parks forever (until shutdown) — zero work, zero sockets, byte-for-byte today's behavior.
+/// Used after a watcher fails to start. Its channel closes immediately, so the reaction
+/// loop exits without doing work.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NoopLinkMonitor;
 
@@ -315,6 +345,28 @@ impl LinkMonitor for NoopLinkMonitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_cap_wins_over_a_ready_raw_queue() {
+        let (raw_tx, raw_rx) = mpsc::channel(4);
+        let (out_tx, mut out_rx) = mpsc::channel(4);
+        let (_stop, shutdown) = watch::channel(false);
+        let debounce = debounce(raw_rx, out_tx, DEBOUNCE_SETTLE, DEBOUNCE_MAX_WAIT, shutdown);
+        tokio::pin!(debounce);
+        raw_tx.try_send(()).unwrap();
+        tokio::select! {
+            () = &mut debounce => panic!("source closed"),
+            _ = tokio::time::sleep(Duration::from_millis(1)) => {}
+        }
+        tokio::time::advance(DEBOUNCE_MAX_WAIT).await;
+        // Poll once with both timer and raw queue ready. A new burst is pending
+        // after the expired burst has been delivered, so EOF must flush it too.
+        raw_tx.try_send(()).unwrap();
+        drop(raw_tx);
+        debounce.await;
+        assert_eq!(out_rx.len(), 2);
+        assert_eq!(out_rx.recv().await.unwrap().action(), LinkAction::Major);
+    }
 
     /// A burst of raw events arriving within one settle window collapses to exactly ONE coalesced
     /// `LinkChangeEvent`. This is the core coalescing contract (a Wi-Fi switch emits a flurry of
@@ -346,7 +398,7 @@ mod tests {
         // Exactly one coalesced event for the whole burst.
         assert_eq!(
             out_rx.recv().await,
-            Some(LinkChangeEvent),
+            Some(LinkAction::Major.into()),
             "the burst must coalesce to exactly one event"
         );
         assert!(
@@ -377,7 +429,7 @@ mod tests {
         tokio::time::sleep(settle + Duration::from_millis(50)).await;
         assert_eq!(
             out_rx.recv().await,
-            Some(LinkChangeEvent),
+            Some(LinkAction::Major.into()),
             "first burst -> first event"
         );
 
@@ -390,7 +442,7 @@ mod tests {
         tokio::time::sleep(settle + Duration::from_millis(50)).await;
         assert_eq!(
             out_rx.recv().await,
-            Some(LinkChangeEvent),
+            Some(LinkAction::Major.into()),
             "second burst -> second event"
         );
 
@@ -505,7 +557,7 @@ mod tests {
         // The flush-on-close path emits the pending event.
         assert_eq!(
             out_rx.recv().await,
-            Some(LinkChangeEvent),
+            Some(LinkAction::Major.into()),
             "a pending change must be flushed when the raw stream closes"
         );
         task.await.expect("debouncer task joins cleanly");
@@ -529,7 +581,7 @@ mod tests {
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
 
-        assert_eq!(out_rx.recv().await, Some(LinkChangeEvent));
+        assert_eq!(out_rx.recv().await, Some(LinkAction::Major.into()));
         assert!(out_rx.try_recv().is_err(), "one event for one burst");
     }
 
@@ -555,7 +607,7 @@ mod tests {
             let (out_tx, mut out_rx) = mpsc::channel(1);
             let (sd_tx, sd_rx) = watch::channel(false);
             // Leave the consumer alive but unable to accept another notification.
-            out_tx.try_send(LinkChangeEvent).unwrap();
+            out_tx.try_send(LinkAction::Major.into()).unwrap();
             raw_tx.try_send(()).unwrap();
             if flush_on_close {
                 drop(raw_tx);
@@ -576,7 +628,7 @@ mod tests {
                 .await
                 .expect("shutdown must not wait for output capacity")
                 .unwrap();
-            assert_eq!(out_rx.recv().await, Some(LinkChangeEvent));
+            assert_eq!(out_rx.recv().await, Some(LinkAction::Major.into()));
             assert_eq!(out_rx.recv().await, None);
         }
     }

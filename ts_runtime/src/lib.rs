@@ -612,19 +612,8 @@ impl Runtime {
         // rather than booting a node that silently won't auto-recover.
         #[cfg(feature = "network-monitor")]
         let netmon_supervisor = if env.network_monitor {
-            // Slice (a): no OS event-source backend is wired yet (the Linux netlink / macOS
-            // PF_ROUTE backends are later slices), so the supervisor runs against a `NoopLinkMonitor`
-            // — it is live and correctly shaped (it will react the moment a real backend feeds it),
-            // it just never sees a synthetic/OS event in this build. Production end-to-end reaction
-            // is proven in the integration test via a `ManualLinkMonitor`.
-            let monitor: std::sync::Arc<dyn ts_netmon::LinkMonitor> =
-                std::sync::Arc::new(ts_netmon::NoopLinkMonitor);
             Some(netmon::NetmonSupervisor::spawn(
-                netmon::NetmonSupervisorArgs {
-                    monitor,
-                    direct: direct.clone(),
-                    env: env.clone(),
-                },
+                netmon::NetmonSupervisorArgs::from((direct.clone(), env.clone())),
             ))
         } else {
             None
