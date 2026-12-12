@@ -447,7 +447,15 @@ pub(crate) mod tests {
             login_gen: ts_control::LoginGen::next(),
             kind: ts_control::AuthKind::Succeeded,
         });
-        assert!(status_map(&mut stack.handoff, &mut legacy, auth).is_none());
+        assert!(
+            status_map(
+                &mut stack.handoff,
+                &mut legacy,
+                ts_control::Epoch::initial(),
+                auth,
+            )
+            .is_none()
+        );
         assert_eq!(stack.handoff.keys().node_keys.public, old);
 
         // The map that carries K: RPC keys are K, and the map's self key is K, with the self node
@@ -455,6 +463,7 @@ pub(crate) mod tests {
         let m = status_map(
             &mut stack.handoff,
             &mut legacy,
+            ts_control::Epoch::initial(),
             map_status(Some(&persist(&new)), &node),
         )
         .unwrap();
@@ -466,6 +475,7 @@ pub(crate) mod tests {
         let m = status_map(
             &mut stack.handoff,
             &mut legacy,
+            ts_control::Epoch::initial(),
             map_status(Some(&persist(&new)), &node),
         )
         .unwrap();
@@ -480,6 +490,7 @@ pub(crate) mod tests {
         let m = status_map(
             &mut stack.handoff,
             &mut legacy,
+            ts_control::Epoch::initial(),
             map_status(Some(&persist(&other)), &node),
         )
         .unwrap();

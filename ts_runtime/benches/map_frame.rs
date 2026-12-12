@@ -28,6 +28,11 @@
 //! - `online`: an `OnlineChange` that flips the peer's online state;
 //! - `seen`: a `PeerSeenChange` that sets or clears the peer's last-seen time.
 //!
+//! A fourth frame, `cap`, is not run by default: a `PeersChangedPatch` that gives the peer a new
+//! `Cap` every frame (the other of two values than the peer's current one). A
+//! changed `Cap` is not a patch the tracker can apply in place, so each such frame is admitted as
+//! a whole peer set. `BENCH_FRAMES` picks the frames (default `endpoint,online,seen`).
+//!
 //! Three lock settings: `none` (no authority), `direct` (every peer carries a direct signature by
 //! the trusted key) and `rot10` (as `direct`, but every 10th peer carries a one-level rotation chain,
 //! two signature checks). The signatures are set on the folded rows after the first frame, in the
@@ -57,8 +62,10 @@
 //! BENCH_RUNS=20 BENCH_PEERS=1000,5000 cargo bench -p geiserx_ts_runtime --bench map_frame
 //! ```
 //!
-//! `BENCH_RUNS` (default 10) sets the runs per point and `BENCH_PEERS` (default `100,1000,5000`) the
-//! peer counts. Run it un-niced on a quiet machine. To compare two commits, build the bench on each
+//! `BENCH_RUNS` (default 10) sets the runs per point, `BENCH_PEERS` (default `100,1000,5000`) the
+//! peer counts and `BENCH_FRAMES` (default `endpoint,online,seen`; also `cap`) the frames. Run
+//! `cap` as a separate process: its first frames are admitted whole, which leaves the other frames'
+//! stride where they would not otherwise start. Run it un-niced on a quiet machine. To compare two commits, build the bench on each
 //! (`cargo bench --bench map_frame --no-run` prints the binary), then run the two binaries in turn
 //! several times (A, B, A, B, ...) with a few runs each and compare the pooled `sample` lines, so
 //! both see the same load.
@@ -152,6 +159,7 @@ enum Frame {
     Endpoint,
     Online,
     Seen,
+    Cap,
 }
 
 impl Frame {
@@ -160,7 +168,17 @@ impl Frame {
             Frame::Endpoint => "endpoint",
             Frame::Online => "online",
             Frame::Seen => "seen",
+            Frame::Cap => "cap",
         }
+    }
+
+    fn parse(name: &str) -> Result<Frame, String> {
+        [Frame::Endpoint, Frame::Online, Frame::Seen, Frame::Cap]
+            .into_iter()
+            .find(|f| f.name() == name.trim())
+            .ok_or_else(|| {
+                format!("BENCH_FRAMES: unknown frame {name:?}; the frames are endpoint, online, seen, cap")
+            })
     }
 }
 
@@ -306,6 +324,15 @@ impl Rig {
         .expect("an endpoint");
         let online = !self.online[i];
         let seen = !self.seen[i];
+        // The other of two values than the row has now, so the patch always changes the row,
+        // however often the stride returns to a peer.
+        let cap = match kind {
+            Frame::Cap => match u16::from(self.installed(i).await.cap) {
+                101 => 100,
+                _ => 101,
+            },
+            _ => 0,
+        };
         let bytes = match kind {
             Frame::Endpoint => {
                 format!(
@@ -314,6 +341,7 @@ impl Rig {
             }
             Frame::Online => format!(r#"{{"OnlineChange": {{"{id}": {online}}}}}"#),
             Frame::Seen => format!(r#"{{"PeerSeenChange": {{"{id}": {seen}}}}}"#),
+            Frame::Cap => format!(r#"{{"PeersChangedPatch": [{{"NodeID": {id}, "Cap": {cap}}}]}}"#),
         };
 
         // The fold replaces the held map before the install, as the client's run loop does, so the
@@ -340,6 +368,7 @@ impl Rig {
                 assert_eq!(row.last_seen.is_some(), seen, "last-seen time installed");
                 self.seen[i] = seen;
             }
+            Frame::Cap => assert_eq!(u16::from(row.cap), cap, "capability version installed"),
         }
         (t1 - t0, t2 - t1)
     }
@@ -426,7 +455,18 @@ async fn run(mode: Mode) {
         }
         Mode::Smoke => (1, vec![10], |_| 2),
     };
-    let kinds = [Frame::Endpoint, Frame::Online, Frame::Seen];
+    let kinds: Vec<Frame> = match mode {
+        Mode::Bench => std::env::var("BENCH_FRAMES")
+            .unwrap_or_else(|_| "endpoint,online,seen".into())
+            .split(',')
+            .map(Frame::parse)
+            .collect::<Result<_, _>>()
+            .unwrap_or_else(|e| {
+                eprintln!("{e}");
+                std::process::exit(2)
+            }),
+        Mode::Smoke => vec![Frame::Endpoint, Frame::Online, Frame::Seen, Frame::Cap],
+    };
 
     check_lock_enforced().await;
 
@@ -438,7 +478,7 @@ async fn run(mode: Mode) {
         }
     }
     for rig in &mut rigs {
-        for kind in kinds {
+        for &kind in &kinds {
             for _ in 0..3 {
                 rig.frame(kind).await;
             }
@@ -450,7 +490,7 @@ async fn run(mode: Mode) {
     let mut samples = vec![vec![Vec::<[u64; 3]>::new(); kinds.len()]; rigs.len()];
     for run in 0..runs {
         for (r, rig) in rigs.iter_mut().enumerate() {
-            for (k, kind) in kinds.into_iter().enumerate() {
+            for (k, &kind) in kinds.iter().enumerate() {
                 let frames = frames_per_run(rig.n);
                 let (mut fold, mut install) = (0, 0);
                 for _ in 0..frames {
@@ -485,11 +525,11 @@ async fn run(mode: Mode) {
         "peers", "frame", "lock", "median", "min-max", "fold", "install", "runs", "first map"
     );
     for (r, rig) in rigs.iter().enumerate() {
-        for (k, kind) in kinds.into_iter().enumerate() {
+        for (k, kind) in kinds.iter().enumerate() {
             let column = |c: usize| samples[r][k].iter().map(|s| s[c]).collect::<Vec<_>>();
             let (median, min, max) = median_min_max(column(0));
-            let (fold, _, _) = median_min_max(column(1));
-            let (install, _, _) = median_min_max(column(2));
+            let (fold, ..) = median_min_max(column(1));
+            let (install, ..) = median_min_max(column(2));
             println!(
                 "{:>6}  {:<8}  {:<6}  {:>9.3}  {:>19}  {:>9.3}  {:>9.3}  {:>4}  {:>9.1}",
                 rig.n,

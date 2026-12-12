@@ -432,6 +432,14 @@ pub struct Env {
     /// peers with traffic, as Go magicsock does.
     pub peer_activity: crate::dataplane::PeerActivity,
 
+    /// Orders the bus inputs the peer tracker takes against one another: a map's legacy
+    /// `StateUpdate` and its `Install` are published under it as a pair, and the TSMP and observed
+    /// disco keys one at a time, so no disco key lands between a map's two messages. The tracker
+    /// then meets a disco key on the same side of a map as the map's `StateUpdate`, the one bus
+    /// position the map had when the tracker installed from that update. See
+    /// [`Env::tracker_input_order`].
+    pub(crate) tracker_inputs: Arc<tokio::sync::Mutex<()>>,
+
     /// Whether the runtime is shutdown.
     ///
     /// This is provided so that actors can check whether a message send has failed because
@@ -575,6 +583,7 @@ impl Env {
             datapath_activity: crate::dataplane::DatapathActivity::new(),
             // No traffic with any peer yet.
             peer_activity: crate::dataplane::PeerActivity::default(),
+            tracker_inputs: Arc::default(),
         };
 
         (
@@ -611,6 +620,13 @@ impl Env {
             .with_actor_info(&self.bus)?;
 
         Ok(())
+    }
+
+    /// Hold while publishing a peer-tracker bus input (a map's two messages, a TSMP or observed
+    /// disco key), so the inputs reach the bus in an order no other such publisher splits; see
+    /// [`Env::tracker_inputs`]. Held only across bus sends, which never wait for a subscriber.
+    pub(crate) async fn tracker_input_order(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.tracker_inputs.lock().await
     }
 
     pub async fn publish<M>(&self, msg: M) -> Result<(), Error>

@@ -1,0 +1,1198 @@
+# The base's transcripts (commit d4449ed5, the tree before the install cutover), recorded as the module docs of `differential_tests.rs` describe ("Recording the base"): TRANSCRIPT_OUT=<file> cargo +1.95.0 test -p geiserx_ts_runtime --lib -- --ignored record_the_base_transcripts
+## a_backward_clock_step_does_not_restore_an_expired_peer
+### 0 fresh: A expires in an hour
+peer-state up=["2", "3"] del=[] silent=false rows=["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-"]
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-"]
+peer-ids ["2=new", "3=new"]
+watch changed=true peers=["node2", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+### 1 control's clock jumps two hours: A expires
+peer-state up=["2"] del=[] silent=false rows=["2:k=6da774d5,x=1,d=-,i=-,ep=0,home=0,on=-,seen=-,key=6da774d5d7740202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-"]
+installed ["2:k=6da774d5,x=1,d=-,i=-,ep=0,home=0,on=-,seen=-,key=6da774d5d7740202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-"]
+peer-ids ["2=same", "3=same"]
+watch changed=true peers=["node2!", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=true", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+### 2 control's clock steps back to the local one
+peer-state up=["2"] del=[] silent=false rows=["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-"]
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-"]
+peer-ids ["2=same", "3=same"]
+watch changed=true peers=["node2", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+### 3 the timer fires
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-"]
+peer-ids ["2=same", "3=same"]
+watch changed=false peers=["node2", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+### 4 the next map judges A again
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-"]
+peer-ids ["2=same", "3=same"]
+watch changed=true peers=["node2", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=Some(["dns6.example.ts.net"])
+## a_logout_deletes_every_installed_peer
+### 0 fresh: A and B
+peer-state up=["2", "3"] del=[] silent=false rows=["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-"]
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-"]
+peer-ids ["2=new", "3=new"]
+watch changed=true peers=["node2", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+### 1 logout
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-"]
+peer-ids ["2=same", "3=same"]
+watch changed=false peers=["node2", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+### 2 the lock turns on after the logout
+peer-state up=[] del=["2", "3"] silent=false rows=[]
+installed []
+peer-ids []
+watch changed=true peers=[]
+watch-detail []
+cache no peers dns=None
+### 3 the timer fires after the logout
+installed []
+peer-ids []
+watch changed=false peers=[]
+watch-detail []
+cache no peers dns=None
+### 4 republish
+peer-state up=[] del=[] silent=false rows=[]
+installed []
+peer-ids []
+watch changed=false peers=[]
+watch-detail []
+cache no peers dns=None
+### 5 the new session's first map: C
+peer-state up=[] del=[] silent=false rows=[]
+installed []
+peer-ids []
+watch changed=true peers=[]
+watch-detail []
+cache no peers dns=None
+## a_patch_of_a_filtered_peer_installs_nothing
+### 0 the lock is on
+installed []
+peer-ids []
+watch changed=false peers=[]
+watch-detail []
+cache absent
+### 1 fresh: A and its successor B
+peer-state up=["3"] del=[] silent=false rows=["3:k=04040404,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0404040404040404040404040404040404040404040404040404040404040404,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-"]
+installed ["3:k=04040404,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0404040404040404040404040404040404040404040404040404040404040404,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-"]
+peer-ids ["3=new"]
+watch changed=true peers=["node3"]
+watch-detail ["node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[3] dns=None
+### 2 the filtered A's endpoints are patched
+installed ["3:k=04040404,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0404040404040404040404040404040404040404040404040404040404040404,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-"]
+peer-ids ["3=same"]
+watch changed=true peers=["node3"]
+watch-detail ["node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[3] dns=None
+### 3 B's endpoints are patched
+peer-state up=["3"] del=[] silent=false rows=["3:k=04040404,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0404040404040404040404040404040404040404040404040404040404040404,disco=-,inactive=-,eps=[192.0.2.151:41641],own=-"]
+installed ["3:k=04040404,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0404040404040404040404040404040404040404040404040404040404040404,disco=-,inactive=-,eps=[192.0.2.151:41641],own=-"]
+peer-ids ["3=same"]
+watch changed=true peers=["node3"]
+watch-detail ["node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[3] dns=None
+### 4 A comes online
+installed ["3:k=04040404,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0404040404040404040404040404040404040404040404040404040404040404,disco=-,inactive=-,eps=[192.0.2.151:41641],own=-"]
+peer-ids ["3=same"]
+watch changed=true peers=["node3"]
+watch-detail ["node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[3] dns=None
+### 5 a DNS-only frame
+installed ["3:k=04040404,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0404040404040404040404040404040404040404040404040404040404040404,disco=-,inactive=-,eps=[192.0.2.151:41641],own=-"]
+peer-ids ["3=same"]
+watch changed=true peers=["node3"]
+watch-detail ["node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[3] dns=Some(["dns9.example.ts.net"])
+## a_restated_broken_key_is_the_wire_row_not_the_remembered_key
+### 0 fresh: A expires in an hour
+peer-state up=["2"] del=[] silent=false rows=["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-"]
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-"]
+peer-ids ["2=new"]
+watch changed=true peers=["node2"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false"]
+cache peers=[2] dns=None
+### 1 control's clock jumps two hours: A expires
+peer-state up=["2"] del=[] silent=false rows=["2:k=6da774d5,x=1,d=-,i=-,ep=0,home=0,on=-,seen=-,key=6da774d5d7740202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[],own=-"]
+installed ["2:k=6da774d5,x=1,d=-,i=-,ep=0,home=0,on=-,seen=-,key=6da774d5d7740202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[],own=-"]
+peer-ids ["2=same"]
+watch changed=true peers=["node2!"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=true"]
+cache peers=[2] dns=None
+### 2 control restates A with the marked form of its old key and a future expiry
+peer-state up=["2"] del=["2"] silent=false rows=["2:k=6da774d5,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=6da774d5d7740202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-"]
+installed ["2:k=6da774d5,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=6da774d5d7740202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-"]
+peer-ids ["2=new"]
+watch changed=true peers=["node2"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false"]
+cache peers=[2] dns=None
+### 3 a map that restates it again
+installed ["2:k=6da774d5,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=6da774d5d7740202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-"]
+peer-ids ["2=same"]
+watch changed=true peers=["node2"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false"]
+cache peers=[2] dns=None
+## a_tick_under_a_lock_does_not_bring_the_filtered_predecessor_back
+### 0 the lock is on
+installed []
+peer-ids []
+watch changed=false peers=[]
+watch-detail []
+cache absent
+### 1 fresh: A and its successor B
+peer-state up=["3"] del=[] silent=false rows=["3:k=04040404,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0404040404040404040404040404040404040404040404040404040404040404,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-"]
+installed ["3:k=04040404,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0404040404040404040404040404040404040404040404040404040404040404,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-"]
+peer-ids ["3=new"]
+watch changed=true peers=["node3"]
+watch-detail ["node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[3] dns=None
+### 2 control's clock jumps two hours: B expires
+peer-state up=["2"] del=["3"] silent=false rows=["2:k=fd172438,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-"]
+installed ["2:k=fd172438,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-"]
+peer-ids ["2=new"]
+watch changed=true peers=["node2"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false"]
+cache peers=[2] dns=None
+### 3 the timer fires
+installed ["2:k=fd172438,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-"]
+peer-ids ["2=same"]
+watch changed=false peers=["node2"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false"]
+cache peers=[2] dns=None
+### 4 a DNS-only map: the next map admits A
+installed ["2:k=fd172438,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-"]
+peer-ids ["2=same"]
+watch changed=true peers=["node2"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false"]
+cache peers=[2] dns=Some(["dns5.example.ts.net"])
+## an_expired_row_restated_with_another_past_expiry
+### 0 fresh: A expires in an hour
+peer-state up=["2"] del=[] silent=false rows=["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-"]
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-"]
+peer-ids ["2=new"]
+watch changed=true peers=["node2"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false"]
+cache peers=[2] dns=None
+### 1 control's clock jumps two hours: A expires
+peer-state up=["2"] del=[] silent=false rows=["2:k=6da774d5,x=1,d=-,i=-,ep=0,home=0,on=-,seen=-,key=6da774d5d7740202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[],own=-"]
+installed ["2:k=6da774d5,x=1,d=-,i=-,ep=0,home=0,on=-,seen=-,key=6da774d5d7740202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[],own=-"]
+peer-ids ["2=same"]
+watch changed=true peers=["node2!"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=true"]
+cache peers=[2] dns=None
+### 2 A restated with an expiry a second later, still past
+peer-state up=["2"] del=[] silent=false rows=["2:k=6da774d5,x=1,d=-,i=-,ep=0,home=0,on=-,seen=-,key=6da774d5d7740202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[],own=-"]
+installed ["2:k=6da774d5,x=1,d=-,i=-,ep=0,home=0,on=-,seen=-,key=6da774d5d7740202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[],own=-"]
+peer-ids ["2=same"]
+watch changed=true peers=["node2!"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=true"]
+cache peers=[2] dns=None
+### 3 A restated again, unchanged
+installed ["2:k=6da774d5,x=1,d=-,i=-,ep=0,home=0,on=-,seen=-,key=6da774d5d7740202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[],own=-"]
+peer-ids ["2=same"]
+watch changed=true peers=["node2!"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=true"]
+cache peers=[2] dns=None
+## an_expired_row_with_a_disco_key_restated_with_another_past_expiry
+### 0 fresh: A with a disco key, expires in an hour
+peer-state up=["2"] del=[] silent=false rows=["2:k=02020202,x=0,d=10,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1010101010101010101010101010101010101010101010101010101010101010,inactive=-,eps=[192.0.2.102:41641],own=2"]
+installed ["2:k=02020202,x=0,d=10,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1010101010101010101010101010101010101010101010101010101010101010,inactive=-,eps=[192.0.2.102:41641],own=2"]
+peer-ids ["2=new"]
+watch changed=true peers=["node2"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false"]
+cache peers=[2] dns=None
+### 1 control's clock jumps two hours: A expires
+peer-state up=["2"] del=[] silent=false rows=["2:k=6da774d5,x=1,d=10,i=-,ep=0,home=0,on=-,seen=-,key=6da774d5d7740202020202020202020202020202020202020202020202020202,disco=1010101010101010101010101010101010101010101010101010101010101010,inactive=-,eps=[],own=2"]
+installed ["2:k=6da774d5,x=1,d=10,i=-,ep=0,home=0,on=-,seen=-,key=6da774d5d7740202020202020202020202020202020202020202020202020202,disco=1010101010101010101010101010101010101010101010101010101010101010,inactive=-,eps=[],own=2"]
+peer-ids ["2=same"]
+watch changed=true peers=["node2!"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=true"]
+cache peers=[2] dns=None
+### 2 A restated with an expiry a second later, still past
+peer-state up=["2"] del=[] silent=false rows=["2:k=6da774d5,x=1,d=10,i=-,ep=0,home=0,on=-,seen=-,key=6da774d5d7740202020202020202020202020202020202020202020202020202,disco=1010101010101010101010101010101010101010101010101010101010101010,inactive=-,eps=[],own=2"]
+installed ["2:k=6da774d5,x=1,d=10,i=-,ep=0,home=0,on=-,seen=-,key=6da774d5d7740202020202020202020202020202020202020202020202020202,disco=1010101010101010101010101010101010101010101010101010101010101010,inactive=-,eps=[],own=2"]
+peer-ids ["2=same"]
+watch changed=true peers=["node2!"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=true"]
+cache peers=[2] dns=None
+### 3 A restated again, unchanged
+installed ["2:k=6da774d5,x=1,d=10,i=-,ep=0,home=0,on=-,seen=-,key=6da774d5d7740202020202020202020202020202020202020202020202020202,disco=1010101010101010101010101010101010101010101010101010101010101010,inactive=-,eps=[],own=2"]
+peer-ids ["2=same"]
+watch changed=true peers=["node2!"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=true"]
+cache peers=[2] dns=None
+## authority_enable_disable_with_a_rotation
+### 0 fresh, no lock: pivot, successor, signed, unsigned
+peer-state up=["2", "3", "5", "6"] del=[] silent=false rows=["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-", "5:k=fd172438,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618,disco=-,inactive=-,eps=[192.0.2.105:41641],own=-", "6:k=04040404,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0404040404040404040404040404040404040404040404040404040404040404,disco=-,inactive=-,eps=[192.0.2.106:41641],own=-"]
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-", "5:k=fd172438,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618,disco=-,inactive=-,eps=[192.0.2.105:41641],own=-", "6:k=04040404,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0404040404040404040404040404040404040404040404040404040404040404,disco=-,inactive=-,eps=[192.0.2.106:41641],own=-"]
+peer-ids ["2=new", "3=new", "5=new", "6=new"]
+watch changed=true peers=["node2", "node3", "node5", "node6"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false", "node5|node5.example.ts.net|[192.0.2.15, 2001:db8::5]|[192.0.2.15/32, 2001:db8::5/128]|expired=false", "node6|node6.example.ts.net|[192.0.2.16, 2001:db8::6]|[192.0.2.16/32, 2001:db8::6/128]|expired=false"]
+cache peers=[2, 3, 5, 6] dns=None
+### 1 the lock turns on
+peer-state up=[] del=["3", "5"] silent=false rows=["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-", "6:k=04040404,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0404040404040404040404040404040404040404040404040404040404040404,disco=-,inactive=-,eps=[192.0.2.106:41641],own=-"]
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-", "6:k=04040404,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0404040404040404040404040404040404040404040404040404040404040404,disco=-,inactive=-,eps=[192.0.2.106:41641],own=-"]
+peer-ids ["2=same", "6=same"]
+watch changed=true peers=["node2", "node6"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node6|node6.example.ts.net|[192.0.2.16, 2001:db8::6]|[192.0.2.16/32, 2001:db8::6/128]|expired=false"]
+cache peers=[2, 6] dns=None
+### 2 the same authority is written again
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-", "6:k=04040404,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0404040404040404040404040404040404040404040404040404040404040404,disco=-,inactive=-,eps=[192.0.2.106:41641],own=-"]
+peer-ids ["2=same", "6=same"]
+watch changed=false peers=["node2", "node6"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node6|node6.example.ts.net|[192.0.2.16, 2001:db8::6]|[192.0.2.16/32, 2001:db8::6/128]|expired=false"]
+cache peers=[2, 6] dns=None
+### 3 another authority that trusts neither signer's rows
+peer-state up=[] del=["2", "6"] silent=false rows=[]
+installed []
+peer-ids []
+watch changed=true peers=[]
+watch-detail []
+cache no peers dns=None
+### 4 the lock turns off
+peer-state up=["2", "3", "5", "6"] del=[] silent=false rows=["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-", "5:k=fd172438,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618,disco=-,inactive=-,eps=[192.0.2.105:41641],own=-", "6:k=04040404,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0404040404040404040404040404040404040404040404040404040404040404,disco=-,inactive=-,eps=[192.0.2.106:41641],own=-"]
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-", "5:k=fd172438,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618,disco=-,inactive=-,eps=[192.0.2.105:41641],own=-", "6:k=04040404,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0404040404040404040404040404040404040404040404040404040404040404,disco=-,inactive=-,eps=[192.0.2.106:41641],own=-"]
+peer-ids ["2=new", "3=new", "5=new", "6=new"]
+watch changed=true peers=["node2", "node3", "node5", "node6"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false", "node5|node5.example.ts.net|[192.0.2.15, 2001:db8::5]|[192.0.2.15/32, 2001:db8::5/128]|expired=false", "node6|node6.example.ts.net|[192.0.2.16, 2001:db8::6]|[192.0.2.16/32, 2001:db8::6/128]|expired=false"]
+cache peers=[2, 3, 5, 6] dns=None
+### 5 the lock turns on again
+peer-state up=[] del=["3", "5"] silent=false rows=["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-", "6:k=04040404,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0404040404040404040404040404040404040404040404040404040404040404,disco=-,inactive=-,eps=[192.0.2.106:41641],own=-"]
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-", "6:k=04040404,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0404040404040404040404040404040404040404040404040404040404040404,disco=-,inactive=-,eps=[192.0.2.106:41641],own=-"]
+peer-ids ["2=same", "6=same"]
+watch changed=true peers=["node2", "node6"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node6|node6.example.ts.net|[192.0.2.16, 2001:db8::6]|[192.0.2.16/32, 2001:db8::6/128]|expired=false"]
+cache peers=[2, 6] dns=None
+### 6 continuing: DNS only under the lock
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-", "6:k=04040404,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0404040404040404040404040404040404040404040404040404040404040404,disco=-,inactive=-,eps=[192.0.2.106:41641],own=-"]
+peer-ids ["2=same", "6=same"]
+watch changed=true peers=["node2", "node6"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node6|node6.example.ts.net|[192.0.2.16, 2001:db8::6]|[192.0.2.16/32, 2001:db8::6/128]|expired=false"]
+cache peers=[2, 6] dns=Some(["dns4.example.ts.net"])
+## disco_state_across_an_authority_readmission_and_a_retired_control_id
+### 0 fresh, no lock: A signed, B unsigned, both with control keys
+peer-state up=["2", "3"] del=[] silent=false rows=["2:k=02020202,x=0,d=10,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1010101010101010101010101010101010101010101010101010101010101010,inactive=-,eps=[192.0.2.102:41641],own=2", "3:k=03030303,x=0,d=13,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=1313131313131313131313131313131313131313131313131313131313131313,inactive=-,eps=[192.0.2.103:41641],own=3"]
+installed ["2:k=02020202,x=0,d=10,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1010101010101010101010101010101010101010101010101010101010101010,inactive=-,eps=[192.0.2.102:41641],own=2", "3:k=03030303,x=0,d=13,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=1313131313131313131313131313131313131313131313131313131313131313,inactive=-,eps=[192.0.2.103:41641],own=3"]
+peer-ids ["2=new", "3=new"]
+watch changed=true peers=["node2", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+### 1 TSMP: A advertises 0x11
+peer-state up=["2"] del=[] silent=false rows=["2:k=02020202,x=0,d=11,i=10,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1111111111111111111111111111111111111111111111111111111111111111,inactive=1010101010101010101010101010101010101010101010101010101010101010,eps=[192.0.2.102:41641],own=2", "3:k=03030303,x=0,d=13,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=1313131313131313131313131313131313131313131313131313131313131313,inactive=-,eps=[192.0.2.103:41641],own=3"]
+installed ["2:k=02020202,x=0,d=11,i=10,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1111111111111111111111111111111111111111111111111111111111111111,inactive=1010101010101010101010101010101010101010101010101010101010101010,eps=[192.0.2.102:41641],own=2", "3:k=03030303,x=0,d=13,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=1313131313131313131313131313131313131313131313131313131313131313,inactive=-,eps=[192.0.2.103:41641],own=3"]
+peer-ids ["2=same", "3=same"]
+watch changed=true peers=["node2", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+### 2 TSMP: B advertises 0x14
+peer-state up=["3"] del=[] silent=false rows=["2:k=02020202,x=0,d=11,i=10,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1111111111111111111111111111111111111111111111111111111111111111,inactive=1010101010101010101010101010101010101010101010101010101010101010,eps=[192.0.2.102:41641],own=2", "3:k=03030303,x=0,d=14,i=13,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=1414141414141414141414141414141414141414141414141414141414141414,inactive=1313131313131313131313131313131313131313131313131313131313131313,eps=[192.0.2.103:41641],own=3"]
+installed ["2:k=02020202,x=0,d=11,i=10,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1111111111111111111111111111111111111111111111111111111111111111,inactive=1010101010101010101010101010101010101010101010101010101010101010,eps=[192.0.2.102:41641],own=2", "3:k=03030303,x=0,d=14,i=13,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=1414141414141414141414141414141414141414141414141414141414141414,inactive=1313131313131313131313131313131313131313131313131313131313131313,eps=[192.0.2.103:41641],own=3"]
+peer-ids ["2=same", "3=same"]
+watch changed=true peers=["node2", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+### 3 the lock turns on: B leaves
+peer-state up=[] del=["3"] silent=false rows=["2:k=02020202,x=0,d=11,i=10,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1111111111111111111111111111111111111111111111111111111111111111,inactive=1010101010101010101010101010101010101010101010101010101010101010,eps=[192.0.2.102:41641],own=2"]
+installed ["2:k=02020202,x=0,d=11,i=10,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1111111111111111111111111111111111111111111111111111111111111111,inactive=1010101010101010101010101010101010101010101010101010101010101010,eps=[192.0.2.102:41641],own=2"]
+peer-ids ["2=same"]
+watch changed=true peers=["node2"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false"]
+cache peers=[2] dns=None
+### 4 TSMP: A advertises 0x12
+peer-state up=["2"] del=[] silent=false rows=["2:k=02020202,x=0,d=12,i=10,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1212121212121212121212121212121212121212121212121212121212121212,inactive=1010101010101010101010101010101010101010101010101010101010101010,eps=[192.0.2.102:41641],own=2"]
+installed ["2:k=02020202,x=0,d=12,i=10,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1212121212121212121212121212121212121212121212121212121212121212,inactive=1010101010101010101010101010101010101010101010101010101010101010,eps=[192.0.2.102:41641],own=2"]
+peer-ids ["2=same"]
+watch changed=true peers=["node2"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false"]
+cache peers=[2] dns=None
+### 5 the lock turns off: B is readmitted
+peer-state up=["3"] del=[] silent=false rows=["2:k=02020202,x=0,d=12,i=10,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1212121212121212121212121212121212121212121212121212121212121212,inactive=1010101010101010101010101010101010101010101010101010101010101010,eps=[192.0.2.102:41641],own=2", "3:k=03030303,x=0,d=13,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=1313131313131313131313131313131313131313131313131313131313131313,inactive=-,eps=[192.0.2.103:41641],own=3"]
+installed ["2:k=02020202,x=0,d=12,i=10,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1212121212121212121212121212121212121212121212121212121212121212,inactive=1010101010101010101010101010101010101010101010101010101010101010,eps=[192.0.2.102:41641],own=2", "3:k=03030303,x=0,d=13,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=1313131313131313131313131313131313131313131313131313131313131313,inactive=-,eps=[192.0.2.103:41641],own=3"]
+peer-ids ["2=same", "3=new"]
+watch changed=true peers=["node2", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+### 6 A's control ID is retired
+peer-state up=[] del=["2"] silent=false rows=["3:k=03030303,x=0,d=13,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=1313131313131313131313131313131313131313131313131313131313131313,inactive=-,eps=[192.0.2.103:41641],own=3"]
+installed ["3:k=03030303,x=0,d=13,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=1313131313131313131313131313131313131313131313131313131313131313,inactive=-,eps=[192.0.2.103:41641],own=3"]
+peer-ids ["3=same"]
+watch changed=true peers=["node3"]
+watch-detail ["node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[3] dns=None
+### 7 A is restated under the same control ID
+peer-state up=["2"] del=[] silent=false rows=["2:k=02020202,x=0,d=10,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1010101010101010101010101010101010101010101010101010101010101010,inactive=-,eps=[192.0.2.102:41641],own=2", "3:k=03030303,x=0,d=13,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=1313131313131313131313131313131313131313131313131313131313131313,inactive=-,eps=[192.0.2.103:41641],own=3"]
+installed ["2:k=02020202,x=0,d=10,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1010101010101010101010101010101010101010101010101010101010101010,inactive=-,eps=[192.0.2.102:41641],own=2", "3:k=03030303,x=0,d=13,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=1313131313131313131313131313131313131313131313131313131313131313,inactive=-,eps=[192.0.2.103:41641],own=3"]
+peer-ids ["2=new", "3=same"]
+watch changed=true peers=["node2", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+### 8 TSMP: the new A advertises 0x15
+peer-state up=["2"] del=[] silent=false rows=["2:k=02020202,x=0,d=15,i=10,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1515151515151515151515151515151515151515151515151515151515151515,inactive=1010101010101010101010101010101010101010101010101010101010101010,eps=[192.0.2.102:41641],own=2", "3:k=03030303,x=0,d=13,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=1313131313131313131313131313131313131313131313131313131313131313,inactive=-,eps=[192.0.2.103:41641],own=3"]
+installed ["2:k=02020202,x=0,d=15,i=10,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1515151515151515151515151515151515151515151515151515151515151515,inactive=1010101010101010101010101010101010101010101010101010101010101010,eps=[192.0.2.102:41641],own=2", "3:k=03030303,x=0,d=13,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=1313131313131313131313131313131313131313131313131313131313131313,inactive=-,eps=[192.0.2.103:41641],own=3"]
+peer-ids ["2=same", "3=same"]
+watch changed=true peers=["node2", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+## expired_rows_restated_with_other_past_expiries_after_disco_writes
+### 0 fresh: A and B (key already in the broken shape)
+peer-state up=["2", "3"] del=[] silent=false rows=["2:k=02020202,x=0,d=10,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1010101010101010101010101010101010101010101010101010101010101010,inactive=-,eps=[192.0.2.102:41641],own=2", "3:k=6da774d5,x=0,d=13,i=-,ep=1,home=3,on=-,seen=-,key=6da774d5d7740404040404040404040404040404040404040404040404040404,disco=1313131313131313131313131313131313131313131313131313131313131313,inactive=-,eps=[192.0.2.103:41641],own=3"]
+installed ["2:k=02020202,x=0,d=10,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1010101010101010101010101010101010101010101010101010101010101010,inactive=-,eps=[192.0.2.102:41641],own=2", "3:k=6da774d5,x=0,d=13,i=-,ep=1,home=3,on=-,seen=-,key=6da774d5d7740404040404040404040404040404040404040404040404040404,disco=1313131313131313131313131313131313131313131313131313131313131313,inactive=-,eps=[192.0.2.103:41641],own=3"]
+peer-ids ["2=new", "3=new"]
+watch changed=true peers=["node2", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+### 1 TSMP: A advertises 0x11
+peer-state up=["2"] del=[] silent=false rows=["2:k=02020202,x=0,d=11,i=10,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1111111111111111111111111111111111111111111111111111111111111111,inactive=1010101010101010101010101010101010101010101010101010101010101010,eps=[192.0.2.102:41641],own=2", "3:k=6da774d5,x=0,d=13,i=-,ep=1,home=3,on=-,seen=-,key=6da774d5d7740404040404040404040404040404040404040404040404040404,disco=1313131313131313131313131313131313131313131313131313131313131313,inactive=-,eps=[192.0.2.103:41641],own=3"]
+installed ["2:k=02020202,x=0,d=11,i=10,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1111111111111111111111111111111111111111111111111111111111111111,inactive=1010101010101010101010101010101010101010101010101010101010101010,eps=[192.0.2.102:41641],own=2", "3:k=6da774d5,x=0,d=13,i=-,ep=1,home=3,on=-,seen=-,key=6da774d5d7740404040404040404040404040404040404040404040404040404,disco=1313131313131313131313131313131313131313131313131313131313131313,inactive=-,eps=[192.0.2.103:41641],own=3"]
+peer-ids ["2=same", "3=same"]
+watch changed=true peers=["node2", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+### 2 TSMP: B advertises 0x14
+peer-state up=["3"] del=[] silent=false rows=["2:k=02020202,x=0,d=11,i=10,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1111111111111111111111111111111111111111111111111111111111111111,inactive=1010101010101010101010101010101010101010101010101010101010101010,eps=[192.0.2.102:41641],own=2", "3:k=6da774d5,x=0,d=14,i=13,ep=1,home=3,on=-,seen=-,key=6da774d5d7740404040404040404040404040404040404040404040404040404,disco=1414141414141414141414141414141414141414141414141414141414141414,inactive=1313131313131313131313131313131313131313131313131313131313131313,eps=[192.0.2.103:41641],own=3"]
+installed ["2:k=02020202,x=0,d=11,i=10,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1111111111111111111111111111111111111111111111111111111111111111,inactive=1010101010101010101010101010101010101010101010101010101010101010,eps=[192.0.2.102:41641],own=2", "3:k=6da774d5,x=0,d=14,i=13,ep=1,home=3,on=-,seen=-,key=6da774d5d7740404040404040404040404040404040404040404040404040404,disco=1414141414141414141414141414141414141414141414141414141414141414,inactive=1313131313131313131313131313131313131313131313131313131313131313,eps=[192.0.2.103:41641],own=3"]
+peer-ids ["2=same", "3=same"]
+watch changed=true peers=["node2", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+### 3 control's clock jumps two hours: both expire
+peer-state up=["2", "3"] del=[] silent=false rows=["2:k=6da774d5,x=1,d=10,i=-,ep=0,home=0,on=-,seen=-,key=6da774d5d7740202020202020202020202020202020202020202020202020202,disco=1010101010101010101010101010101010101010101010101010101010101010,inactive=-,eps=[],own=2", "3:k=6da774d5,x=1,d=14,i=13,ep=0,home=0,on=-,seen=-,key=6da774d5d7740404040404040404040404040404040404040404040404040404,disco=1414141414141414141414141414141414141414141414141414141414141414,inactive=1313131313131313131313131313131313131313131313131313131313131313,eps=[],own=3"]
+installed ["2:k=6da774d5,x=1,d=10,i=-,ep=0,home=0,on=-,seen=-,key=6da774d5d7740202020202020202020202020202020202020202020202020202,disco=1010101010101010101010101010101010101010101010101010101010101010,inactive=-,eps=[],own=2", "3:k=6da774d5,x=1,d=14,i=13,ep=0,home=0,on=-,seen=-,key=6da774d5d7740404040404040404040404040404040404040404040404040404,disco=1414141414141414141414141414141414141414141414141414141414141414,inactive=1313131313131313131313131313131313131313131313131313131313131313,eps=[],own=3"]
+peer-ids ["2=same", "3=same"]
+watch changed=true peers=["node2!", "node3!"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=true", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=true"]
+cache peers=[2, 3] dns=None
+### 4 disco observed from B under its inactive key
+peer-state up=["3"] del=[] silent=false rows=["2:k=6da774d5,x=1,d=10,i=-,ep=0,home=0,on=-,seen=-,key=6da774d5d7740202020202020202020202020202020202020202020202020202,disco=1010101010101010101010101010101010101010101010101010101010101010,inactive=-,eps=[],own=2", "3:k=6da774d5,x=1,d=13,i=14,ep=0,home=0,on=-,seen=-,key=6da774d5d7740404040404040404040404040404040404040404040404040404,disco=1313131313131313131313131313131313131313131313131313131313131313,inactive=1414141414141414141414141414141414141414141414141414141414141414,eps=[],own=3"]
+installed ["2:k=6da774d5,x=1,d=10,i=-,ep=0,home=0,on=-,seen=-,key=6da774d5d7740202020202020202020202020202020202020202020202020202,disco=1010101010101010101010101010101010101010101010101010101010101010,inactive=-,eps=[],own=2", "3:k=6da774d5,x=1,d=13,i=14,ep=0,home=0,on=-,seen=-,key=6da774d5d7740404040404040404040404040404040404040404040404040404,disco=1313131313131313131313131313131313131313131313131313131313131313,inactive=1414141414141414141414141414141414141414141414141414141414141414,eps=[],own=3"]
+peer-ids ["2=same", "3=same"]
+watch changed=true peers=["node2!", "node3!"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=true", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=true"]
+cache peers=[2, 3] dns=None
+### 5 both restated with other, still past, expiries
+peer-state up=["2", "3"] del=[] silent=false rows=["2:k=6da774d5,x=1,d=10,i=-,ep=0,home=0,on=-,seen=-,key=6da774d5d7740202020202020202020202020202020202020202020202020202,disco=1010101010101010101010101010101010101010101010101010101010101010,inactive=-,eps=[],own=2", "3:k=6da774d5,x=1,d=13,i=14,ep=0,home=0,on=-,seen=-,key=6da774d5d7740404040404040404040404040404040404040404040404040404,disco=1313131313131313131313131313131313131313131313131313131313131313,inactive=1414141414141414141414141414141414141414141414141414141414141414,eps=[],own=3"]
+installed ["2:k=6da774d5,x=1,d=10,i=-,ep=0,home=0,on=-,seen=-,key=6da774d5d7740202020202020202020202020202020202020202020202020202,disco=1010101010101010101010101010101010101010101010101010101010101010,inactive=-,eps=[],own=2", "3:k=6da774d5,x=1,d=13,i=14,ep=0,home=0,on=-,seen=-,key=6da774d5d7740404040404040404040404040404040404040404040404040404,disco=1313131313131313131313131313131313131313131313131313131313131313,inactive=1414141414141414141414141414141414141414141414141414141414141414,eps=[],own=3"]
+peer-ids ["2=same", "3=same"]
+watch changed=true peers=["node2!", "node3!"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=true", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=true"]
+cache peers=[2, 3] dns=None
+## expiry_breaks_the_key_and_the_disco_state_or_leaves_both
+### 0 fresh: A (live key) and B (key already in the broken shape), both expiring in an hour
+peer-state up=["2", "3"] del=[] silent=false rows=["2:k=02020202,x=0,d=10,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1010101010101010101010101010101010101010101010101010101010101010,inactive=-,eps=[192.0.2.102:41641],own=2", "3:k=6da774d5,x=0,d=13,i=-,ep=1,home=3,on=-,seen=-,key=6da774d5d7740404040404040404040404040404040404040404040404040404,disco=1313131313131313131313131313131313131313131313131313131313131313,inactive=-,eps=[192.0.2.103:41641],own=3"]
+installed ["2:k=02020202,x=0,d=10,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1010101010101010101010101010101010101010101010101010101010101010,inactive=-,eps=[192.0.2.102:41641],own=2", "3:k=6da774d5,x=0,d=13,i=-,ep=1,home=3,on=-,seen=-,key=6da774d5d7740404040404040404040404040404040404040404040404040404,disco=1313131313131313131313131313131313131313131313131313131313131313,inactive=-,eps=[192.0.2.103:41641],own=3"]
+peer-ids ["2=new", "3=new"]
+watch changed=true peers=["node2", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+### 1 TSMP: A advertises 0x11
+peer-state up=["2"] del=[] silent=false rows=["2:k=02020202,x=0,d=11,i=10,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1111111111111111111111111111111111111111111111111111111111111111,inactive=1010101010101010101010101010101010101010101010101010101010101010,eps=[192.0.2.102:41641],own=2", "3:k=6da774d5,x=0,d=13,i=-,ep=1,home=3,on=-,seen=-,key=6da774d5d7740404040404040404040404040404040404040404040404040404,disco=1313131313131313131313131313131313131313131313131313131313131313,inactive=-,eps=[192.0.2.103:41641],own=3"]
+installed ["2:k=02020202,x=0,d=11,i=10,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1111111111111111111111111111111111111111111111111111111111111111,inactive=1010101010101010101010101010101010101010101010101010101010101010,eps=[192.0.2.102:41641],own=2", "3:k=6da774d5,x=0,d=13,i=-,ep=1,home=3,on=-,seen=-,key=6da774d5d7740404040404040404040404040404040404040404040404040404,disco=1313131313131313131313131313131313131313131313131313131313131313,inactive=-,eps=[192.0.2.103:41641],own=3"]
+peer-ids ["2=same", "3=same"]
+watch changed=true peers=["node2", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+### 2 TSMP: B advertises 0x14
+peer-state up=["3"] del=[] silent=false rows=["2:k=02020202,x=0,d=11,i=10,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1111111111111111111111111111111111111111111111111111111111111111,inactive=1010101010101010101010101010101010101010101010101010101010101010,eps=[192.0.2.102:41641],own=2", "3:k=6da774d5,x=0,d=14,i=13,ep=1,home=3,on=-,seen=-,key=6da774d5d7740404040404040404040404040404040404040404040404040404,disco=1414141414141414141414141414141414141414141414141414141414141414,inactive=1313131313131313131313131313131313131313131313131313131313131313,eps=[192.0.2.103:41641],own=3"]
+installed ["2:k=02020202,x=0,d=11,i=10,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1111111111111111111111111111111111111111111111111111111111111111,inactive=1010101010101010101010101010101010101010101010101010101010101010,eps=[192.0.2.102:41641],own=2", "3:k=6da774d5,x=0,d=14,i=13,ep=1,home=3,on=-,seen=-,key=6da774d5d7740404040404040404040404040404040404040404040404040404,disco=1414141414141414141414141414141414141414141414141414141414141414,inactive=1313131313131313131313131313131313131313131313131313131313131313,eps=[192.0.2.103:41641],own=3"]
+peer-ids ["2=same", "3=same"]
+watch changed=true peers=["node2", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+### 3 control's clock jumps two hours: both expire
+peer-state up=["2", "3"] del=[] silent=false rows=["2:k=6da774d5,x=1,d=10,i=-,ep=0,home=0,on=-,seen=-,key=6da774d5d7740202020202020202020202020202020202020202020202020202,disco=1010101010101010101010101010101010101010101010101010101010101010,inactive=-,eps=[],own=2", "3:k=6da774d5,x=1,d=14,i=13,ep=0,home=0,on=-,seen=-,key=6da774d5d7740404040404040404040404040404040404040404040404040404,disco=1414141414141414141414141414141414141414141414141414141414141414,inactive=1313131313131313131313131313131313131313131313131313131313131313,eps=[],own=3"]
+installed ["2:k=6da774d5,x=1,d=10,i=-,ep=0,home=0,on=-,seen=-,key=6da774d5d7740202020202020202020202020202020202020202020202020202,disco=1010101010101010101010101010101010101010101010101010101010101010,inactive=-,eps=[],own=2", "3:k=6da774d5,x=1,d=14,i=13,ep=0,home=0,on=-,seen=-,key=6da774d5d7740404040404040404040404040404040404040404040404040404,disco=1414141414141414141414141414141414141414141414141414141414141414,inactive=1313131313131313131313131313131313131313131313131313131313131313,eps=[],own=3"]
+peer-ids ["2=same", "3=same"]
+watch changed=true peers=["node2!", "node3!"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=true", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=true"]
+cache peers=[2, 3] dns=None
+### 4 disco observed from B under its inactive key
+peer-state up=["3"] del=[] silent=false rows=["2:k=6da774d5,x=1,d=10,i=-,ep=0,home=0,on=-,seen=-,key=6da774d5d7740202020202020202020202020202020202020202020202020202,disco=1010101010101010101010101010101010101010101010101010101010101010,inactive=-,eps=[],own=2", "3:k=6da774d5,x=1,d=13,i=14,ep=0,home=0,on=-,seen=-,key=6da774d5d7740404040404040404040404040404040404040404040404040404,disco=1313131313131313131313131313131313131313131313131313131313131313,inactive=1414141414141414141414141414141414141414141414141414141414141414,eps=[],own=3"]
+installed ["2:k=6da774d5,x=1,d=10,i=-,ep=0,home=0,on=-,seen=-,key=6da774d5d7740202020202020202020202020202020202020202020202020202,disco=1010101010101010101010101010101010101010101010101010101010101010,inactive=-,eps=[],own=2", "3:k=6da774d5,x=1,d=13,i=14,ep=0,home=0,on=-,seen=-,key=6da774d5d7740404040404040404040404040404040404040404040404040404,disco=1313131313131313131313131313131313131313131313131313131313131313,inactive=1414141414141414141414141414141414141414141414141414141414141414,eps=[],own=3"]
+peer-ids ["2=same", "3=same"]
+watch changed=true peers=["node2!", "node3!"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=true", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=true"]
+cache peers=[2, 3] dns=None
+### 5 a map restating both: they are still expired
+installed ["2:k=6da774d5,x=1,d=10,i=-,ep=0,home=0,on=-,seen=-,key=6da774d5d7740202020202020202020202020202020202020202020202020202,disco=1010101010101010101010101010101010101010101010101010101010101010,inactive=-,eps=[],own=2", "3:k=6da774d5,x=1,d=13,i=14,ep=0,home=0,on=-,seen=-,key=6da774d5d7740404040404040404040404040404040404040404040404040404,disco=1313131313131313131313131313131313131313131313131313131313131313,inactive=1414141414141414141414141414141414141414141414141414141414141414,eps=[],own=3"]
+peer-ids ["2=same", "3=same"]
+watch changed=true peers=["node2!", "node3!"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=true", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=true"]
+cache peers=[2, 3] dns=None
+### 6 control extends A's key
+peer-state up=["2"] del=[] silent=false rows=["2:k=02020202,x=0,d=10,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1010101010101010101010101010101010101010101010101010101010101010,inactive=-,eps=[192.0.2.102:41641],own=2", "3:k=6da774d5,x=1,d=13,i=14,ep=0,home=0,on=-,seen=-,key=6da774d5d7740404040404040404040404040404040404040404040404040404,disco=1313131313131313131313131313131313131313131313131313131313131313,inactive=1414141414141414141414141414141414141414141414141414141414141414,eps=[],own=3"]
+installed ["2:k=02020202,x=0,d=10,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1010101010101010101010101010101010101010101010101010101010101010,inactive=-,eps=[192.0.2.102:41641],own=2", "3:k=6da774d5,x=1,d=13,i=14,ep=0,home=0,on=-,seen=-,key=6da774d5d7740404040404040404040404040404040404040404040404040404,disco=1313131313131313131313131313131313131313131313131313131313131313,inactive=1414141414141414141414141414141414141414141414141414141414141414,eps=[],own=3"]
+peer-ids ["2=same", "3=same"]
+watch changed=true peers=["node2", "node3!"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=true"]
+cache peers=[2, 3] dns=None
+## expiry_by_the_timer_and_by_a_clock_sample_unlocked
+### 0 fresh: A expires in two seconds, B in an hour, C never
+peer-state up=["2", "3", "4"] del=[] silent=false rows=["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-", "4:k=04040404,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0404040404040404040404040404040404040404040404040404040404040404,disco=-,inactive=-,eps=[192.0.2.104:41641],own=-"]
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-", "4:k=04040404,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0404040404040404040404040404040404040404040404040404040404040404,disco=-,inactive=-,eps=[192.0.2.104:41641],own=-"]
+peer-ids ["2=new", "3=new", "4=new"]
+watch changed=true peers=["node2", "node3", "node4"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false", "node4|node4.example.ts.net|[192.0.2.14, 2001:db8::4]|[192.0.2.14/32, 2001:db8::4/128]|expired=false"]
+cache peers=[2, 3, 4] dns=None
+### 1 the wall clock crosses A's expiry
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-", "4:k=04040404,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0404040404040404040404040404040404040404040404040404040404040404,disco=-,inactive=-,eps=[192.0.2.104:41641],own=-"]
+peer-ids ["2=same", "3=same", "4=same"]
+watch changed=false peers=["node2", "node3", "node4"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false", "node4|node4.example.ts.net|[192.0.2.14, 2001:db8::4]|[192.0.2.14/32, 2001:db8::4/128]|expired=false"]
+cache peers=[2, 3, 4] dns=None
+### 2 the timer fires: A expires
+peer-state up=["2"] del=[] silent=false rows=["2:k=6da774d5,x=1,d=-,i=-,ep=0,home=0,on=-,seen=-,key=6da774d5d7740202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-", "4:k=04040404,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0404040404040404040404040404040404040404040404040404040404040404,disco=-,inactive=-,eps=[192.0.2.104:41641],own=-"]
+installed ["2:k=6da774d5,x=1,d=-,i=-,ep=0,home=0,on=-,seen=-,key=6da774d5d7740202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-", "4:k=04040404,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0404040404040404040404040404040404040404040404040404040404040404,disco=-,inactive=-,eps=[192.0.2.104:41641],own=-"]
+peer-ids ["2=same", "3=same", "4=same"]
+watch changed=true peers=["node2!", "node3", "node4"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=true", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false", "node4|node4.example.ts.net|[192.0.2.14, 2001:db8::4]|[192.0.2.14/32, 2001:db8::4/128]|expired=false"]
+cache peers=[2, 3, 4] dns=None
+### 3 the timer fires again: nothing
+installed ["2:k=6da774d5,x=1,d=-,i=-,ep=0,home=0,on=-,seen=-,key=6da774d5d7740202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-", "4:k=04040404,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0404040404040404040404040404040404040404040404040404040404040404,disco=-,inactive=-,eps=[192.0.2.104:41641],own=-"]
+peer-ids ["2=same", "3=same", "4=same"]
+watch changed=false peers=["node2!", "node3", "node4"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=true", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false", "node4|node4.example.ts.net|[192.0.2.14, 2001:db8::4]|[192.0.2.14/32, 2001:db8::4/128]|expired=false"]
+cache peers=[2, 3, 4] dns=None
+### 4 control's clock jumps two hours: B expires
+peer-state up=["3"] del=[] silent=false rows=["2:k=6da774d5,x=1,d=-,i=-,ep=0,home=0,on=-,seen=-,key=6da774d5d7740202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[],own=-", "3:k=6da774d5,x=1,d=-,i=-,ep=0,home=0,on=-,seen=-,key=6da774d5d7740303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[],own=-", "4:k=04040404,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0404040404040404040404040404040404040404040404040404040404040404,disco=-,inactive=-,eps=[192.0.2.104:41641],own=-"]
+installed ["2:k=6da774d5,x=1,d=-,i=-,ep=0,home=0,on=-,seen=-,key=6da774d5d7740202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[],own=-", "3:k=6da774d5,x=1,d=-,i=-,ep=0,home=0,on=-,seen=-,key=6da774d5d7740303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[],own=-", "4:k=04040404,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0404040404040404040404040404040404040404040404040404040404040404,disco=-,inactive=-,eps=[192.0.2.104:41641],own=-"]
+peer-ids ["2=same", "3=same", "4=same"]
+watch changed=true peers=["node2!", "node3!", "node4"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=true", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=true", "node4|node4.example.ts.net|[192.0.2.14, 2001:db8::4]|[192.0.2.14/32, 2001:db8::4/128]|expired=false"]
+cache peers=[2, 3, 4] dns=None
+### 5 continuing: DNS only, after the expiries
+installed ["2:k=6da774d5,x=1,d=-,i=-,ep=0,home=0,on=-,seen=-,key=6da774d5d7740202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[],own=-", "3:k=6da774d5,x=1,d=-,i=-,ep=0,home=0,on=-,seen=-,key=6da774d5d7740303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[],own=-", "4:k=04040404,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0404040404040404040404040404040404040404040404040404040404040404,disco=-,inactive=-,eps=[192.0.2.104:41641],own=-"]
+peer-ids ["2=same", "3=same", "4=same"]
+watch changed=true peers=["node2!", "node3!", "node4"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=true", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=true", "node4|node4.example.ts.net|[192.0.2.14, 2001:db8::4]|[192.0.2.14/32, 2001:db8::4/128]|expired=false"]
+cache peers=[2, 3, 4] dns=Some(["dns3.example.ts.net"])
+### 6 continuing: A's key extended
+peer-state up=["2"] del=[] silent=false rows=["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-", "3:k=6da774d5,x=1,d=-,i=-,ep=0,home=0,on=-,seen=-,key=6da774d5d7740303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[],own=-", "4:k=04040404,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0404040404040404040404040404040404040404040404040404040404040404,disco=-,inactive=-,eps=[192.0.2.104:41641],own=-"]
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-", "3:k=6da774d5,x=1,d=-,i=-,ep=0,home=0,on=-,seen=-,key=6da774d5d7740303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[],own=-", "4:k=04040404,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0404040404040404040404040404040404040404040404040404040404040404,disco=-,inactive=-,eps=[192.0.2.104:41641],own=-"]
+peer-ids ["2=same", "3=same", "4=same"]
+watch changed=true peers=["node2", "node3!", "node4"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=true", "node4|node4.example.ts.net|[192.0.2.14, 2001:db8::4]|[192.0.2.14/32, 2001:db8::4/128]|expired=false"]
+cache peers=[2, 3, 4] dns=Some(["dns3.example.ts.net"])
+## fresh_continuing_add_remove_then_resumed_with_unchanged_self
+### 0 fresh: A and B
+peer-state up=["2", "3"] del=[] silent=false rows=["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-"]
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-"]
+peer-ids ["2=new", "3=new"]
+watch changed=true peers=["node2", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+### 1 continuing: add C
+peer-state up=["4"] del=[] silent=false rows=["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-", "4:k=04040404,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0404040404040404040404040404040404040404040404040404040404040404,disco=-,inactive=-,eps=[192.0.2.104:41641],own=-"]
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-", "4:k=04040404,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0404040404040404040404040404040404040404040404040404040404040404,disco=-,inactive=-,eps=[192.0.2.104:41641],own=-"]
+peer-ids ["2=same", "3=same", "4=new"]
+watch changed=true peers=["node2", "node3", "node4"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false", "node4|node4.example.ts.net|[192.0.2.14, 2001:db8::4]|[192.0.2.14/32, 2001:db8::4/128]|expired=false"]
+cache peers=[2, 3, 4] dns=None
+### 2 continuing: remove B
+peer-state up=[] del=["3"] silent=false rows=["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-", "4:k=04040404,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0404040404040404040404040404040404040404040404040404040404040404,disco=-,inactive=-,eps=[192.0.2.104:41641],own=-"]
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-", "4:k=04040404,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0404040404040404040404040404040404040404040404040404040404040404,disco=-,inactive=-,eps=[192.0.2.104:41641],own=-"]
+peer-ids ["2=same", "4=same"]
+watch changed=true peers=["node2", "node4"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node4|node4.example.ts.net|[192.0.2.14, 2001:db8::4]|[192.0.2.14/32, 2001:db8::4/128]|expired=false"]
+cache peers=[2, 4] dns=None
+### 3 continuing: change A's endpoint
+peer-state up=["2"] del=[] silent=false rows=["2:k=02020202,x=0,d=-,i=-,ep=0,home=0,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[],own=-", "4:k=04040404,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0404040404040404040404040404040404040404040404040404040404040404,disco=-,inactive=-,eps=[192.0.2.104:41641],own=-"]
+installed ["2:k=02020202,x=0,d=-,i=-,ep=0,home=0,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[],own=-", "4:k=04040404,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0404040404040404040404040404040404040404040404040404040404040404,disco=-,inactive=-,eps=[192.0.2.104:41641],own=-"]
+peer-ids ["2=same", "4=same"]
+watch changed=true peers=["node2", "node4"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node4|node4.example.ts.net|[192.0.2.14, 2001:db8::4]|[192.0.2.14/32, 2001:db8::4/128]|expired=false"]
+cache peers=[2, 4] dns=None
+### 4 resumed: self restated unchanged
+peer-state up=[] del=[] silent=false rows=["2:k=02020202,x=0,d=-,i=-,ep=0,home=0,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[],own=-", "4:k=04040404,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0404040404040404040404040404040404040404040404040404040404040404,disco=-,inactive=-,eps=[192.0.2.104:41641],own=-"]
+installed ["2:k=02020202,x=0,d=-,i=-,ep=0,home=0,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[],own=-", "4:k=04040404,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0404040404040404040404040404040404040404040404040404040404040404,disco=-,inactive=-,eps=[192.0.2.104:41641],own=-"]
+peer-ids ["2=same", "4=same"]
+watch changed=true peers=["node2", "node4"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node4|node4.example.ts.net|[192.0.2.14, 2001:db8::4]|[192.0.2.14/32, 2001:db8::4/128]|expired=false"]
+cache peers=[2, 4] dns=None
+### 5 fresh again: only C
+peer-state up=[] del=["2"] silent=false rows=["4:k=04040404,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0404040404040404040404040404040404040404040404040404040404040404,disco=-,inactive=-,eps=[192.0.2.104:41641],own=-"]
+installed ["4:k=04040404,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0404040404040404040404040404040404040404040404040404040404040404,disco=-,inactive=-,eps=[192.0.2.104:41641],own=-"]
+peer-ids ["4=same"]
+watch changed=true peers=["node4"]
+watch-detail ["node4|node4.example.ts.net|[192.0.2.14, 2001:db8::4]|[192.0.2.14/32, 2001:db8::4/128]|expired=false"]
+cache peers=[4] dns=None
+## masked_control_key_changes_and_quiet_refilters_keep_the_inactive_key
+### 0 fresh: A with control key 0x10
+peer-state up=["2"] del=[] silent=false rows=["2:k=02020202,x=0,d=10,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1010101010101010101010101010101010101010101010101010101010101010,inactive=-,eps=[192.0.2.102:41641],own=2"]
+installed ["2:k=02020202,x=0,d=10,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1010101010101010101010101010101010101010101010101010101010101010,inactive=-,eps=[192.0.2.102:41641],own=2"]
+peer-ids ["2=new"]
+watch changed=true peers=["node2"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false"]
+cache peers=[2] dns=None
+### 1 TSMP: A advertises 0x11 (active); control's 0x10 is inactive
+peer-state up=["2"] del=[] silent=false rows=["2:k=02020202,x=0,d=11,i=10,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1111111111111111111111111111111111111111111111111111111111111111,inactive=1010101010101010101010101010101010101010101010101010101010101010,eps=[192.0.2.102:41641],own=2"]
+installed ["2:k=02020202,x=0,d=11,i=10,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1111111111111111111111111111111111111111111111111111111111111111,inactive=1010101010101010101010101010101010101010101010101010101010101010,eps=[192.0.2.102:41641],own=2"]
+peer-ids ["2=same"]
+watch changed=true peers=["node2"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false"]
+cache peers=[2] dns=None
+### 2 control restates 0x10: quiet
+installed ["2:k=02020202,x=0,d=11,i=10,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1111111111111111111111111111111111111111111111111111111111111111,inactive=1010101010101010101010101010101010101010101010101010101010101010,eps=[192.0.2.102:41641],own=2"]
+peer-ids ["2=same"]
+watch changed=true peers=["node2"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false"]
+cache peers=[2] dns=None
+### 3 a clock sample that changes nothing
+installed ["2:k=02020202,x=0,d=11,i=10,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1111111111111111111111111111111111111111111111111111111111111111,inactive=1010101010101010101010101010101010101010101010101010101010101010,eps=[192.0.2.102:41641],own=2"]
+peer-ids ["2=same"]
+watch changed=false peers=["node2"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false"]
+cache peers=[2] dns=None
+### 4 the timer fires: a quiet refilter
+installed ["2:k=02020202,x=0,d=11,i=10,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1111111111111111111111111111111111111111111111111111111111111111,inactive=1010101010101010101010101010101010101010101010101010101010101010,eps=[192.0.2.102:41641],own=2"]
+peer-ids ["2=same"]
+watch changed=false peers=["node2"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false"]
+cache peers=[2] dns=None
+### 5 control moves to 0x12: only the inactive key changes
+peer-state up=["2"] del=[] silent=false rows=["2:k=02020202,x=0,d=11,i=12,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1111111111111111111111111111111111111111111111111111111111111111,inactive=1212121212121212121212121212121212121212121212121212121212121212,eps=[192.0.2.102:41641],own=2"]
+installed ["2:k=02020202,x=0,d=11,i=12,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1111111111111111111111111111111111111111111111111111111111111111,inactive=1212121212121212121212121212121212121212121212121212121212121212,eps=[192.0.2.102:41641],own=2"]
+peer-ids ["2=same"]
+watch changed=true peers=["node2"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false"]
+cache peers=[2] dns=None
+### 6 the timer fires again
+installed ["2:k=02020202,x=0,d=11,i=12,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1111111111111111111111111111111111111111111111111111111111111111,inactive=1212121212121212121212121212121212121212121212121212121212121212,eps=[192.0.2.102:41641],own=2"]
+peer-ids ["2=same"]
+watch changed=false peers=["node2"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false"]
+cache peers=[2] dns=None
+### 7 control restates 0x12: quiet
+installed ["2:k=02020202,x=0,d=11,i=12,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1111111111111111111111111111111111111111111111111111111111111111,inactive=1212121212121212121212121212121212121212121212121212121212121212,eps=[192.0.2.102:41641],own=2"]
+peer-ids ["2=same"]
+watch changed=true peers=["node2"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false"]
+cache peers=[2] dns=None
+### 8 TSMP: A advertises 0x12 (control's key)
+peer-state up=["2"] del=[] silent=false rows=["2:k=02020202,x=0,d=12,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1212121212121212121212121212121212121212121212121212121212121212,inactive=-,eps=[192.0.2.102:41641],own=2"]
+installed ["2:k=02020202,x=0,d=12,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1212121212121212121212121212121212121212121212121212121212121212,inactive=-,eps=[192.0.2.102:41641],own=2"]
+peer-ids ["2=same"]
+watch changed=true peers=["node2"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false"]
+cache peers=[2] dns=None
+## open_with_self_and_a_then_a_dns_only_frame
+### 0 park the first queries
+installed []
+peer-ids []
+watch changed=false peers=[]
+watch-detail []
+cache absent
+query status: pending
+query by-ip: pending
+query whois: pending
+### 1 open: self and A
+peer-state up=["2"] del=[] silent=false rows=["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-"]
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-"]
+peer-ids ["2=new"]
+watch changed=true peers=["node2"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false"]
+cache peers=[2] dns=None
+query status: answered with 1 peer(s) ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]"]
+query by-ip: answered, found=Some((2, "node2"))
+query whois: answered, Some((2, None))
+### 2 a DNS-only frame
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-"]
+peer-ids ["2=same"]
+watch changed=true peers=["node2"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false"]
+cache peers=[2] dns=Some(["dns1.example.ts.net"])
+### 3 a second DNS-only frame, no acknowledgement
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-"]
+peer-ids ["2=same"]
+watch changed=true peers=["node2"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false"]
+cache peers=[2] dns=Some(["dns1.example.ts.net"])
+## patches_after_a_clock_a_timer_and_an_authority_pass
+### 0 fresh: A expires in an hour, B is signed
+peer-state up=["2", "3"] del=[] silent=false rows=["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-"]
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-"]
+peer-ids ["2=new", "3=new"]
+watch changed=true peers=["node2", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+### 1 B's endpoints are patched
+peer-state up=["3"] del=[] silent=false rows=["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.150:41641],own=-"]
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.150:41641],own=-"]
+peer-ids ["2=same", "3=same"]
+watch changed=true peers=["node2", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+### 2 control's clock jumps two hours: A expires
+peer-state up=["2"] del=[] silent=false rows=["2:k=6da774d5,x=1,d=-,i=-,ep=0,home=0,on=-,seen=-,key=6da774d5d7740202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.150:41641],own=-"]
+installed ["2:k=6da774d5,x=1,d=-,i=-,ep=0,home=0,on=-,seen=-,key=6da774d5d7740202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.150:41641],own=-"]
+peer-ids ["2=same", "3=same"]
+watch changed=true peers=["node2!", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=true", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+### 3 the expired A's endpoints are patched
+installed ["2:k=6da774d5,x=1,d=-,i=-,ep=0,home=0,on=-,seen=-,key=6da774d5d7740202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.150:41641],own=-"]
+peer-ids ["2=same", "3=same"]
+watch changed=true peers=["node2!", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=true", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+### 4 the timer fires
+installed ["2:k=6da774d5,x=1,d=-,i=-,ep=0,home=0,on=-,seen=-,key=6da774d5d7740202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.150:41641],own=-"]
+peer-ids ["2=same", "3=same"]
+watch changed=false peers=["node2!", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=true", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+### 5 B is seen
+peer-state up=["3"] del=[] silent=false rows=["2:k=6da774d5,x=1,d=-,i=-,ep=0,home=0,on=-,seen=-,key=6da774d5d7740202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=3,on=-,seen=now,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.150:41641],own=-"]
+installed ["2:k=6da774d5,x=1,d=-,i=-,ep=0,home=0,on=-,seen=-,key=6da774d5d7740202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=3,on=-,seen=now,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.150:41641],own=-"]
+peer-ids ["2=same", "3=same"]
+watch changed=true peers=["node2!", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=true", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+### 6 the lock turns on: A is unsigned
+peer-state up=[] del=["2"] silent=false rows=["3:k=03030303,x=0,d=-,i=-,ep=1,home=3,on=-,seen=now,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.150:41641],own=-"]
+installed ["3:k=03030303,x=0,d=-,i=-,ep=1,home=3,on=-,seen=now,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.150:41641],own=-"]
+peer-ids ["3=same"]
+watch changed=true peers=["node3"]
+watch-detail ["node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[3] dns=None
+### 7 B's home DERP is patched
+peer-state up=["3"] del=[] silent=false rows=["3:k=03030303,x=0,d=-,i=-,ep=1,home=8,on=-,seen=now,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.150:41641],own=-"]
+installed ["3:k=03030303,x=0,d=-,i=-,ep=1,home=8,on=-,seen=now,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.150:41641],own=-"]
+peer-ids ["3=same"]
+watch changed=true peers=["node3"]
+watch-detail ["node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[3] dns=None
+### 8 another authority trusts nobody here
+peer-state up=[] del=["3"] silent=false rows=[]
+installed []
+peer-ids []
+watch changed=true peers=[]
+watch-detail []
+cache no peers dns=None
+### 9 B's endpoints are patched
+installed []
+peer-ids []
+watch changed=true peers=[]
+watch-detail []
+cache no peers dns=None
+### 10 the lock turns off
+peer-state up=["2", "3"] del=[] silent=false rows=["2:k=6da774d5,x=1,d=-,i=-,ep=0,home=0,on=-,seen=-,key=6da774d5d7740202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=8,on=-,seen=now,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.152:41641],own=-"]
+installed ["2:k=6da774d5,x=1,d=-,i=-,ep=0,home=0,on=-,seen=-,key=6da774d5d7740202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=8,on=-,seen=now,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.152:41641],own=-"]
+peer-ids ["2=new", "3=new"]
+watch changed=true peers=["node2!", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=true", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+### 11 A comes online
+peer-state up=["2"] del=[] silent=false rows=["2:k=6da774d5,x=1,d=-,i=-,ep=0,home=0,on=1,seen=-,key=6da774d5d7740202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=8,on=-,seen=now,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.152:41641],own=-"]
+installed ["2:k=6da774d5,x=1,d=-,i=-,ep=0,home=0,on=1,seen=-,key=6da774d5d7740202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=8,on=-,seen=now,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.152:41641],own=-"]
+peer-ids ["2=same", "3=same"]
+watch changed=true peers=["node2!", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=true", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+### 12 control's clock steps back to the local one
+peer-state up=["2"] del=[] silent=false rows=["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=1,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.151:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=8,on=-,seen=now,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.152:41641],own=-"]
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=1,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.151:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=8,on=-,seen=now,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.152:41641],own=-"]
+peer-ids ["2=same", "3=same"]
+watch changed=true peers=["node2", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+### 13 B goes online
+peer-state up=["3"] del=[] silent=false rows=["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=1,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.151:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=8,on=1,seen=now,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.152:41641],own=-"]
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=1,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.151:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=8,on=1,seen=now,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.152:41641],own=-"]
+peer-ids ["2=same", "3=same"]
+watch changed=true peers=["node2", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+## patches_of_installed_peers_under_a_lock
+### 0 the lock is on
+installed []
+peer-ids []
+watch changed=false peers=[]
+watch-detail []
+cache absent
+### 1 fresh: A and B
+peer-state up=["2", "3"] del=[] silent=false rows=["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-"]
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-"]
+peer-ids ["2=new", "3=new"]
+watch changed=true peers=["node2", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+### 2 A's endpoints are patched
+peer-state up=["2"] del=[] silent=false rows=["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.150:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-"]
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.150:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-"]
+peer-ids ["2=same", "3=same"]
+watch changed=true peers=["node2", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+### 3 B's home DERP is patched
+peer-state up=["3"] del=[] silent=false rows=["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.150:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=7,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-"]
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.150:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=7,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-"]
+peer-ids ["2=same", "3=same"]
+watch changed=true peers=["node2", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+### 4 A comes online
+peer-state up=["2"] del=[] silent=false rows=["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=1,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.150:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=7,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-"]
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=1,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.150:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=7,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-"]
+peer-ids ["2=same", "3=same"]
+watch changed=true peers=["node2", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+### 5 B is seen
+peer-state up=["3"] del=[] silent=false rows=["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=1,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.150:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=7,on=-,seen=now,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-"]
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=1,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.150:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=7,on=-,seen=now,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-"]
+peer-ids ["2=same", "3=same"]
+watch changed=true peers=["node2", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+### 6 A goes offline with a LastSeen the patch supplies
+peer-state up=["2"] del=[] silent=false rows=["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=0,seen=1717200000.000000000,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.150:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=7,on=-,seen=now,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-"]
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=0,seen=1717200000.000000000,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.150:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=7,on=-,seen=now,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-"]
+peer-ids ["2=same", "3=same"]
+watch changed=true peers=["node2", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+### 7 a patch of a peer that is not installed
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=0,seen=1717200000.000000000,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.150:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=7,on=-,seen=now,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-"]
+peer-ids ["2=same", "3=same"]
+watch changed=true peers=["node2", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+### 8 a patch that restates the installed values
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=0,seen=1717200000.000000000,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.150:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=7,on=-,seen=now,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-"]
+peer-ids ["2=same", "3=same"]
+watch changed=true peers=["node2", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+### 9 a patch and a changed row in one frame
+peer-state up=["2", "4"] del=[] silent=false rows=["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=0,seen=1717200000.000000000,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.151:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=7,on=-,seen=now,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-", "4:k=04040404,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0404040404040404040404040404040404040404040404040404040404040404,disco=-,inactive=-,eps=[192.0.2.104:41641],own=-"]
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=0,seen=1717200000.000000000,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.151:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=7,on=-,seen=now,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-", "4:k=04040404,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0404040404040404040404040404040404040404040404040404040404040404,disco=-,inactive=-,eps=[192.0.2.104:41641],own=-"]
+peer-ids ["2=same", "3=same", "4=new"]
+watch changed=true peers=["node2", "node3", "node4"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false", "node4|node4.example.ts.net|[192.0.2.14, 2001:db8::4]|[192.0.2.14/32, 2001:db8::4/128]|expired=false"]
+cache peers=[2, 3, 4] dns=None
+### 10 B is restated with its liveness
+peer-state up=["3"] del=[] silent=false rows=["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=0,seen=1717200000.000000000,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.151:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=3,on=1,seen=1717200000.000000000,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-", "4:k=04040404,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0404040404040404040404040404040404040404040404040404040404040404,disco=-,inactive=-,eps=[192.0.2.104:41641],own=-"]
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=0,seen=1717200000.000000000,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.151:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=3,on=1,seen=1717200000.000000000,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-", "4:k=04040404,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0404040404040404040404040404040404040404040404040404040404040404,disco=-,inactive=-,eps=[192.0.2.104:41641],own=-"]
+peer-ids ["2=same", "3=same", "4=same"]
+watch changed=true peers=["node2", "node3", "node4"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false", "node4|node4.example.ts.net|[192.0.2.14, 2001:db8::4]|[192.0.2.14/32, 2001:db8::4/128]|expired=false"]
+cache peers=[2, 3, 4] dns=None
+### 11 a DNS-only frame after the patches
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=0,seen=1717200000.000000000,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.151:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=3,on=1,seen=1717200000.000000000,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-", "4:k=04040404,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0404040404040404040404040404040404040404040404040404040404040404,disco=-,inactive=-,eps=[192.0.2.104:41641],own=-"]
+peer-ids ["2=same", "3=same", "4=same"]
+watch changed=true peers=["node2", "node3", "node4"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false", "node4|node4.example.ts.net|[192.0.2.14, 2001:db8::4]|[192.0.2.14/32, 2001:db8::4/128]|expired=false"]
+cache peers=[2, 3, 4] dns=Some(["dns8.example.ts.net"])
+## patches_of_installed_peers_with_no_lock
+### 0 fresh: A and B
+peer-state up=["2", "3"] del=[] silent=false rows=["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-"]
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-"]
+peer-ids ["2=new", "3=new"]
+watch changed=true peers=["node2", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+### 1 A's endpoints are patched
+peer-state up=["2"] del=[] silent=false rows=["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.150:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-"]
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.150:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-"]
+peer-ids ["2=same", "3=same"]
+watch changed=true peers=["node2", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+### 2 B's home DERP is patched
+peer-state up=["3"] del=[] silent=false rows=["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.150:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=7,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-"]
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.150:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=7,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-"]
+peer-ids ["2=same", "3=same"]
+watch changed=true peers=["node2", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+### 3 A comes online
+peer-state up=["2"] del=[] silent=false rows=["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=1,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.150:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=7,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-"]
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=1,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.150:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=7,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-"]
+peer-ids ["2=same", "3=same"]
+watch changed=true peers=["node2", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+### 4 B is seen
+peer-state up=["3"] del=[] silent=false rows=["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=1,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.150:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=7,on=-,seen=now,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-"]
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=1,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.150:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=7,on=-,seen=now,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-"]
+peer-ids ["2=same", "3=same"]
+watch changed=true peers=["node2", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+### 5 A goes offline with a LastSeen the patch supplies
+peer-state up=["2"] del=[] silent=false rows=["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=0,seen=1717200000.000000000,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.150:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=7,on=-,seen=now,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-"]
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=0,seen=1717200000.000000000,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.150:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=7,on=-,seen=now,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-"]
+peer-ids ["2=same", "3=same"]
+watch changed=true peers=["node2", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+### 6 a patch of a peer that is not installed
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=0,seen=1717200000.000000000,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.150:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=7,on=-,seen=now,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-"]
+peer-ids ["2=same", "3=same"]
+watch changed=true peers=["node2", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+### 7 a patch that restates the installed values
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=0,seen=1717200000.000000000,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.150:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=7,on=-,seen=now,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-"]
+peer-ids ["2=same", "3=same"]
+watch changed=true peers=["node2", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+### 8 a patch and a changed row in one frame
+peer-state up=["2", "4"] del=[] silent=false rows=["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=0,seen=1717200000.000000000,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.151:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=7,on=-,seen=now,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-", "4:k=04040404,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0404040404040404040404040404040404040404040404040404040404040404,disco=-,inactive=-,eps=[192.0.2.104:41641],own=-"]
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=0,seen=1717200000.000000000,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.151:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=7,on=-,seen=now,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-", "4:k=04040404,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0404040404040404040404040404040404040404040404040404040404040404,disco=-,inactive=-,eps=[192.0.2.104:41641],own=-"]
+peer-ids ["2=same", "3=same", "4=new"]
+watch changed=true peers=["node2", "node3", "node4"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false", "node4|node4.example.ts.net|[192.0.2.14, 2001:db8::4]|[192.0.2.14/32, 2001:db8::4/128]|expired=false"]
+cache peers=[2, 3, 4] dns=None
+### 9 B is restated with its liveness
+peer-state up=["3"] del=[] silent=false rows=["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=0,seen=1717200000.000000000,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.151:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=3,on=1,seen=1717200000.000000000,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-", "4:k=04040404,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0404040404040404040404040404040404040404040404040404040404040404,disco=-,inactive=-,eps=[192.0.2.104:41641],own=-"]
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=0,seen=1717200000.000000000,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.151:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=3,on=1,seen=1717200000.000000000,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-", "4:k=04040404,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0404040404040404040404040404040404040404040404040404040404040404,disco=-,inactive=-,eps=[192.0.2.104:41641],own=-"]
+peer-ids ["2=same", "3=same", "4=same"]
+watch changed=true peers=["node2", "node3", "node4"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false", "node4|node4.example.ts.net|[192.0.2.14, 2001:db8::4]|[192.0.2.14/32, 2001:db8::4/128]|expired=false"]
+cache peers=[2, 3, 4] dns=None
+### 10 a DNS-only frame after the patches
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=0,seen=1717200000.000000000,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.151:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=3,on=1,seen=1717200000.000000000,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-", "4:k=04040404,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0404040404040404040404040404040404040404040404040404040404040404,disco=-,inactive=-,eps=[192.0.2.104:41641],own=-"]
+peer-ids ["2=same", "3=same", "4=same"]
+watch changed=true peers=["node2", "node3", "node4"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false", "node4|node4.example.ts.net|[192.0.2.14, 2001:db8::4]|[192.0.2.14/32, 2001:db8::4/128]|expired=false"]
+cache peers=[2, 3, 4] dns=Some(["dns8.example.ts.net"])
+## pending_queries_are_released_by_a_self_only_first_map
+### 0 park the first queries
+installed []
+peer-ids []
+watch changed=false peers=[]
+watch-detail []
+cache absent
+query status: pending
+query by-ip: pending
+query whois: pending
+### 1 first map: self only, no Peers
+peer-state up=[] del=[] silent=false rows=[]
+installed []
+peer-ids []
+watch changed=true peers=[]
+watch-detail []
+cache no peers dns=None
+query status: answered with 0 peer(s) []
+query by-ip: answered, found=None
+query whois: answered, None
+### 2 continuing: A joins
+peer-state up=["2"] del=[] silent=false rows=["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-"]
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-"]
+peer-ids ["2=new"]
+watch changed=true peers=["node2"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false"]
+cache peers=[2] dns=None
+## quiet_continuing_map_watches_and_acks_without_a_peer_state
+### 0 fresh: A
+peer-state up=["2"] del=[] silent=false rows=["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-"]
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-"]
+peer-ids ["2=new"]
+watch changed=true peers=["node2"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false"]
+cache peers=[2] dns=None
+### 1 continuing: A restated unchanged
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-"]
+peer-ids ["2=same"]
+watch changed=true peers=["node2"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false"]
+cache peers=[2] dns=None
+### 2 continuing: nothing at all
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-"]
+peer-ids ["2=same"]
+watch changed=true peers=["node2"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false"]
+cache peers=[2] dns=None
+## replay_empty_peer_set_then_the_first_live_map
+### 0 park the first queries
+installed []
+peer-ids []
+watch changed=false peers=[]
+watch-detail []
+cache absent
+query status: pending
+query by-ip: pending
+query whois: pending
+### 1 replay: self, empty peers
+installed []
+peer-ids []
+watch changed=true peers=[]
+watch-detail []
+cache no peers dns=None
+query status: answered with 0 peer(s) []
+query by-ip: answered, found=None
+query whois: answered, None
+### 2 first live map: A
+peer-state up=["2"] del=[] silent=false rows=["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-"]
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-"]
+peer-ids ["2=new"]
+watch changed=true peers=["node2"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false"]
+cache peers=[2] dns=None
+## replay_metadata_only_then_the_first_live_map
+### 0 park the first queries
+installed []
+peer-ids []
+watch changed=false peers=[]
+watch-detail []
+cache absent
+query status: pending
+query by-ip: pending
+query whois: pending
+### 1 replay: self and a DERP map, no peers key
+installed []
+peer-ids []
+watch changed=true peers=[]
+watch-detail []
+cache no peers dns=None
+query status: answered with 0 peer(s) []
+query by-ip: answered, found=None
+query whois: answered, None
+### 2 first live map: A
+peer-state up=["2"] del=[] silent=false rows=["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-"]
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-"]
+peer-ids ["2=new"]
+watch changed=true peers=["node2"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false"]
+cache peers=[2] dns=None
+## replay_with_peers_then_the_first_live_map
+### 0 park the first queries
+installed []
+peer-ids []
+watch changed=false peers=[]
+watch-detail []
+cache absent
+query status: pending
+query by-ip: pending
+query whois: pending
+### 1 replay: self and A
+peer-state up=["2"] del=[] silent=false rows=["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-"]
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-"]
+peer-ids ["2=new"]
+watch changed=true peers=["node2"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false"]
+cache peers=[2] dns=None
+query status: answered with 1 peer(s) ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]"]
+query by-ip: answered, found=Some((2, "node2"))
+query whois: answered, Some((2, None))
+### 2 first live map: A and B
+peer-state up=["3"] del=[] silent=false rows=["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-"]
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-", "3:k=03030303,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=-,inactive=-,eps=[192.0.2.103:41641],own=-"]
+peer-ids ["2=same", "3=new"]
+watch changed=true peers=["node2", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+## replay_withheld_peers_then_the_first_live_map
+### 0 park the first queries
+installed []
+peer-ids []
+watch changed=false peers=[]
+watch-detail []
+cache absent
+query status: pending
+query by-ip: pending
+query whois: pending
+### 1 replay: lock-on frame, no chain, peers withheld
+installed []
+peer-ids []
+watch changed=true peers=[]
+watch-detail []
+cache peers=[2] dns=None
+query status: answered with 0 peer(s) []
+query by-ip: answered, found=None
+query whois: answered, None
+### 2 first live map: A
+peer-state up=["2"] del=[] silent=false rows=["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-"]
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-"]
+peer-ids ["2=new"]
+watch changed=true peers=["node2"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false"]
+cache peers=[2] dns=None
+## silent_disco_rides_the_published_snapshots
+### 0 fresh: self with silent-disco, and A
+peer-state up=["2"] del=[] silent=true rows=["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-"]
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-"]
+peer-ids ["2=new"]
+watch changed=true peers=["node2"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false"]
+cache peers=[2] dns=None
+### 1 a quiet map
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-"]
+peer-ids ["2=same"]
+watch changed=true peers=["node2"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false"]
+cache peers=[2] dns=None
+### 2 republish
+peer-state up=[] del=[] silent=true rows=["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-"]
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-"]
+peer-ids ["2=same"]
+watch changed=false peers=["node2"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false"]
+cache peers=[2] dns=None
+### 3 A changes: the snapshot still says silent
+peer-state up=["2"] del=[] silent=true rows=["2:k=02020202,x=0,d=10,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1010101010101010101010101010101010101010101010101010101010101010,inactive=-,eps=[192.0.2.102:41641],own=2"]
+installed ["2:k=02020202,x=0,d=10,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1010101010101010101010101010101010101010101010101010101010101010,inactive=-,eps=[192.0.2.102:41641],own=2"]
+peer-ids ["2=same"]
+watch changed=true peers=["node2"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false"]
+cache peers=[2] dns=None
+### 4 fresh: self without it
+peer-state up=[] del=[] silent=false rows=["2:k=02020202,x=0,d=10,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1010101010101010101010101010101010101010101010101010101010101010,inactive=-,eps=[192.0.2.102:41641],own=2"]
+installed ["2:k=02020202,x=0,d=10,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1010101010101010101010101010101010101010101010101010101010101010,inactive=-,eps=[192.0.2.102:41641],own=2"]
+peer-ids ["2=same"]
+watch changed=true peers=["node2"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false"]
+cache peers=[2] dns=None
+## tsmp_advert_then_a_restating_map
+### 0 fresh: A and B with control disco keys
+peer-state up=["2", "3"] del=[] silent=false rows=["2:k=02020202,x=0,d=10,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1010101010101010101010101010101010101010101010101010101010101010,inactive=-,eps=[192.0.2.102:41641],own=2", "3:k=03030303,x=0,d=13,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=1313131313131313131313131313131313131313131313131313131313131313,inactive=-,eps=[192.0.2.103:41641],own=3"]
+installed ["2:k=02020202,x=0,d=10,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1010101010101010101010101010101010101010101010101010101010101010,inactive=-,eps=[192.0.2.102:41641],own=2", "3:k=03030303,x=0,d=13,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=1313131313131313131313131313131313131313131313131313131313131313,inactive=-,eps=[192.0.2.103:41641],own=3"]
+peer-ids ["2=new", "3=new"]
+watch changed=true peers=["node2", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+### 1 TSMP: A advertises 0x11
+peer-state up=["2"] del=[] silent=false rows=["2:k=02020202,x=0,d=11,i=10,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1111111111111111111111111111111111111111111111111111111111111111,inactive=1010101010101010101010101010101010101010101010101010101010101010,eps=[192.0.2.102:41641],own=2", "3:k=03030303,x=0,d=13,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=1313131313131313131313131313131313131313131313131313131313131313,inactive=-,eps=[192.0.2.103:41641],own=3"]
+installed ["2:k=02020202,x=0,d=11,i=10,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1111111111111111111111111111111111111111111111111111111111111111,inactive=1010101010101010101010101010101010101010101010101010101010101010,eps=[192.0.2.102:41641],own=2", "3:k=03030303,x=0,d=13,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=1313131313131313131313131313131313131313131313131313131313131313,inactive=-,eps=[192.0.2.103:41641],own=3"]
+peer-ids ["2=same", "3=same"]
+watch changed=true peers=["node2", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+### 2 a map restating A's control key 0x10
+installed ["2:k=02020202,x=0,d=11,i=10,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1111111111111111111111111111111111111111111111111111111111111111,inactive=1010101010101010101010101010101010101010101010101010101010101010,eps=[192.0.2.102:41641],own=2", "3:k=03030303,x=0,d=13,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=1313131313131313131313131313131313131313131313131313131313131313,inactive=-,eps=[192.0.2.103:41641],own=3"]
+peer-ids ["2=same", "3=same"]
+watch changed=true peers=["node2", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+### 3 disco observed from A under 0x10
+peer-state up=["2"] del=[] silent=false rows=["2:k=02020202,x=0,d=10,i=11,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1010101010101010101010101010101010101010101010101010101010101010,inactive=1111111111111111111111111111111111111111111111111111111111111111,eps=[192.0.2.102:41641],own=2", "3:k=03030303,x=0,d=13,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=1313131313131313131313131313131313131313131313131313131313131313,inactive=-,eps=[192.0.2.103:41641],own=3"]
+installed ["2:k=02020202,x=0,d=10,i=11,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1010101010101010101010101010101010101010101010101010101010101010,inactive=1111111111111111111111111111111111111111111111111111111111111111,eps=[192.0.2.102:41641],own=2", "3:k=03030303,x=0,d=13,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=1313131313131313131313131313131313131313131313131313131313131313,inactive=-,eps=[192.0.2.103:41641],own=3"]
+peer-ids ["2=same", "3=same"]
+watch changed=true peers=["node2", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+### 4 a map restating control's 0x10 again
+installed ["2:k=02020202,x=0,d=10,i=11,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1010101010101010101010101010101010101010101010101010101010101010,inactive=1111111111111111111111111111111111111111111111111111111111111111,eps=[192.0.2.102:41641],own=2", "3:k=03030303,x=0,d=13,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=1313131313131313131313131313131313131313131313131313131313131313,inactive=-,eps=[192.0.2.103:41641],own=3"]
+peer-ids ["2=same", "3=same"]
+watch changed=true peers=["node2", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+### 5 control changes A's key to 0x12
+peer-state up=["2"] del=[] silent=false rows=["2:k=02020202,x=0,d=12,i=11,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1212121212121212121212121212121212121212121212121212121212121212,inactive=1111111111111111111111111111111111111111111111111111111111111111,eps=[192.0.2.102:41641],own=2", "3:k=03030303,x=0,d=13,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=1313131313131313131313131313131313131313131313131313131313131313,inactive=-,eps=[192.0.2.103:41641],own=3"]
+installed ["2:k=02020202,x=0,d=12,i=11,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1212121212121212121212121212121212121212121212121212121212121212,inactive=1111111111111111111111111111111111111111111111111111111111111111,eps=[192.0.2.102:41641],own=2", "3:k=03030303,x=0,d=13,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=1313131313131313131313131313131313131313131313131313131313131313,inactive=-,eps=[192.0.2.103:41641],own=3"]
+peer-ids ["2=same", "3=same"]
+watch changed=true peers=["node2", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+### 6 TSMP: B advertises the key control gave A (0x12)
+peer-state up=["3"] del=[] silent=false rows=["2:k=02020202,x=0,d=12,i=11,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1212121212121212121212121212121212121212121212121212121212121212,inactive=1111111111111111111111111111111111111111111111111111111111111111,eps=[192.0.2.102:41641],own=3", "3:k=03030303,x=0,d=12,i=13,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=1212121212121212121212121212121212121212121212121212121212121212,inactive=1313131313131313131313131313131313131313131313131313131313131313,eps=[192.0.2.103:41641],own=3"]
+installed ["2:k=02020202,x=0,d=12,i=11,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1212121212121212121212121212121212121212121212121212121212121212,inactive=1111111111111111111111111111111111111111111111111111111111111111,eps=[192.0.2.102:41641],own=3", "3:k=03030303,x=0,d=12,i=13,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=1212121212121212121212121212121212121212121212121212121212121212,inactive=1313131313131313131313131313131313131313131313131313131313131313,eps=[192.0.2.103:41641],own=3"]
+peer-ids ["2=same", "3=same"]
+watch changed=true peers=["node2", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+### 7 a whole map restating both
+peer-state up=[] del=[] silent=false rows=["2:k=02020202,x=0,d=12,i=11,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1212121212121212121212121212121212121212121212121212121212121212,inactive=1111111111111111111111111111111111111111111111111111111111111111,eps=[192.0.2.102:41641],own=3", "3:k=03030303,x=0,d=12,i=13,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=1212121212121212121212121212121212121212121212121212121212121212,inactive=1313131313131313131313131313131313131313131313131313131313131313,eps=[192.0.2.103:41641],own=3"]
+installed ["2:k=02020202,x=0,d=12,i=11,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1212121212121212121212121212121212121212121212121212121212121212,inactive=1111111111111111111111111111111111111111111111111111111111111111,eps=[192.0.2.102:41641],own=3", "3:k=03030303,x=0,d=12,i=13,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=1212121212121212121212121212121212121212121212121212121212121212,inactive=1313131313131313131313131313131313131313131313131313131313131313,eps=[192.0.2.103:41641],own=3"]
+peer-ids ["2=same", "3=same"]
+watch changed=true peers=["node2", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+### 8 republish
+peer-state up=[] del=[] silent=false rows=["2:k=02020202,x=0,d=12,i=11,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1212121212121212121212121212121212121212121212121212121212121212,inactive=1111111111111111111111111111111111111111111111111111111111111111,eps=[192.0.2.102:41641],own=3", "3:k=03030303,x=0,d=12,i=13,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=1212121212121212121212121212121212121212121212121212121212121212,inactive=1313131313131313131313131313131313131313131313131313131313131313,eps=[192.0.2.103:41641],own=3"]
+installed ["2:k=02020202,x=0,d=12,i=11,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1212121212121212121212121212121212121212121212121212121212121212,inactive=1111111111111111111111111111111111111111111111111111111111111111,eps=[192.0.2.102:41641],own=3", "3:k=03030303,x=0,d=12,i=13,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=1212121212121212121212121212121212121212121212121212121212121212,inactive=1313131313131313131313131313131313131313131313131313131313131313,eps=[192.0.2.103:41641],own=3"]
+peer-ids ["2=same", "3=same"]
+watch changed=false peers=["node2", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+## tsmp_key_that_control_gives_to_another_peer
+### 0 fresh: A with control key 0x10
+peer-state up=["2"] del=[] silent=false rows=["2:k=02020202,x=0,d=10,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1010101010101010101010101010101010101010101010101010101010101010,inactive=-,eps=[192.0.2.102:41641],own=2"]
+installed ["2:k=02020202,x=0,d=10,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1010101010101010101010101010101010101010101010101010101010101010,inactive=-,eps=[192.0.2.102:41641],own=2"]
+peer-ids ["2=new"]
+watch changed=true peers=["node2"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false"]
+cache peers=[2] dns=None
+### 1 TSMP: A advertises 0x11
+peer-state up=["2"] del=[] silent=false rows=["2:k=02020202,x=0,d=11,i=10,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1111111111111111111111111111111111111111111111111111111111111111,inactive=1010101010101010101010101010101010101010101010101010101010101010,eps=[192.0.2.102:41641],own=2"]
+installed ["2:k=02020202,x=0,d=11,i=10,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1111111111111111111111111111111111111111111111111111111111111111,inactive=1010101010101010101010101010101010101010101010101010101010101010,eps=[192.0.2.102:41641],own=2"]
+peer-ids ["2=same"]
+watch changed=true peers=["node2"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false"]
+cache peers=[2] dns=None
+### 2 control gives B the key A advertised (0x11)
+peer-state up=["3"] del=[] silent=false rows=["2:k=02020202,x=0,d=11,i=10,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1111111111111111111111111111111111111111111111111111111111111111,inactive=1010101010101010101010101010101010101010101010101010101010101010,eps=[192.0.2.102:41641],own=3", "3:k=03030303,x=0,d=11,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=1111111111111111111111111111111111111111111111111111111111111111,inactive=-,eps=[192.0.2.103:41641],own=3"]
+installed ["2:k=02020202,x=0,d=11,i=10,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1111111111111111111111111111111111111111111111111111111111111111,inactive=1010101010101010101010101010101010101010101010101010101010101010,eps=[192.0.2.102:41641],own=3", "3:k=03030303,x=0,d=11,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=1111111111111111111111111111111111111111111111111111111111111111,inactive=-,eps=[192.0.2.103:41641],own=3"]
+peer-ids ["2=same", "3=new"]
+watch changed=true peers=["node2", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+### 3 a whole map restating A and B
+peer-state up=[] del=[] silent=false rows=["2:k=02020202,x=0,d=11,i=10,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1111111111111111111111111111111111111111111111111111111111111111,inactive=1010101010101010101010101010101010101010101010101010101010101010,eps=[192.0.2.102:41641],own=3", "3:k=03030303,x=0,d=11,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=1111111111111111111111111111111111111111111111111111111111111111,inactive=-,eps=[192.0.2.103:41641],own=3"]
+installed ["2:k=02020202,x=0,d=11,i=10,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1111111111111111111111111111111111111111111111111111111111111111,inactive=1010101010101010101010101010101010101010101010101010101010101010,eps=[192.0.2.102:41641],own=3", "3:k=03030303,x=0,d=11,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=1111111111111111111111111111111111111111111111111111111111111111,inactive=-,eps=[192.0.2.103:41641],own=3"]
+peer-ids ["2=same", "3=same"]
+watch changed=true peers=["node2", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+### 4 disco observed from A under 0x10
+peer-state up=["2"] del=[] silent=false rows=["2:k=02020202,x=0,d=10,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1010101010101010101010101010101010101010101010101010101010101010,inactive=-,eps=[192.0.2.102:41641],own=2", "3:k=03030303,x=0,d=11,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=1111111111111111111111111111111111111111111111111111111111111111,inactive=-,eps=[192.0.2.103:41641],own=3"]
+installed ["2:k=02020202,x=0,d=10,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=1010101010101010101010101010101010101010101010101010101010101010,inactive=-,eps=[192.0.2.102:41641],own=2", "3:k=03030303,x=0,d=11,i=-,ep=1,home=3,on=-,seen=-,key=0303030303030303030303030303030303030303030303030303030303030303,disco=1111111111111111111111111111111111111111111111111111111111111111,inactive=-,eps=[192.0.2.103:41641],own=3"]
+peer-ids ["2=same", "3=same"]
+watch changed=true peers=["node2", "node3"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false", "node3|node3.example.ts.net|[192.0.2.13, 2001:db8::3]|[192.0.2.13/32, 2001:db8::3/128]|expired=false"]
+cache peers=[2, 3] dns=None
+## who_is_answers_carry_the_owner_groups
+### 0 park the first queries
+installed []
+peer-ids []
+watch changed=false peers=[]
+watch-detail []
+cache absent
+query status: pending
+query by-ip: pending
+query whois: pending
+### 1 first map: A owned by user 1, with its groups
+peer-state up=["2"] del=[] silent=false rows=["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-"]
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-"]
+peer-ids ["2=new"]
+watch changed=true peers=["node2"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false"]
+cache peers=[2] dns=None
+query status: answered with 1 peer(s) ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]"]
+query by-ip: answered, found=Some((2, "node2"))
+query whois: answered, Some((2, Some(("amelie@example.com", Some("Amelie"), ["group:eng", "eng@example.com"]))))
+### 2 ask again after the first map
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-"]
+peer-ids ["2=same"]
+watch changed=false peers=["node2"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false"]
+cache peers=[2] dns=None
+query status: answered with 1 peer(s) ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]"]
+query by-ip: answered, found=Some((2, "node2"))
+query whois: answered, Some((2, Some(("amelie@example.com", Some("Amelie"), ["group:eng", "eng@example.com"]))))
+### 3 a profile-only map: the groups change
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-"]
+peer-ids ["2=same"]
+watch changed=true peers=["node2"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false"]
+cache peers=[2] dns=None
+### 4 ask after the profile changed
+installed ["2:k=02020202,x=0,d=-,i=-,ep=1,home=3,on=-,seen=-,key=0202020202020202020202020202020202020202020202020202020202020202,disco=-,inactive=-,eps=[192.0.2.102:41641],own=-"]
+peer-ids ["2=same"]
+watch changed=false peers=["node2"]
+watch-detail ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]|[192.0.2.12/32, 2001:db8::2/128]|expired=false"]
+cache peers=[2] dns=None
+query status: answered with 1 peer(s) ["node2|node2.example.ts.net|[192.0.2.12, 2001:db8::2]"]
+query by-ip: answered, found=Some((2, "node2"))
+query whois: answered, Some((2, Some(("amelie@example.com", Some("Amelie"), ["group:ops"]))))
