@@ -326,6 +326,18 @@ impl RelayPath {
         (c.trust_until > now).then_some((c.addr, self.endpoint.vni))
     }
 
+    /// Stop sending on an unreachable relay, keeping the allocation for refresh
+    /// pings. Go wgengine/magicsock/endpoint.go:1887-1898 clears bestAddr for a
+    /// relay without touching the direct candidates.
+    pub(crate) fn note_bad_endpoint(&mut self, addr: SocketAddr, vni: u32, now: Instant) {
+        if let Some(c) = &mut self.confirmed
+            && c.addr == addr
+            && self.endpoint.vni == vni
+        {
+            c.trust_until = c.trust_until.min(now);
+        }
+    }
+
     /// Drop the confirmed address and every relayed ping still in flight, keeping the endpoint
     /// and its handshake. Called on a rebind: the relay server bound this node's old source, so
     /// the path carries data again only after a relayed pong over the new socket. The retry ping
@@ -581,6 +593,27 @@ mod tests {
             None,
             "an unrefreshed relay path must lapse back to DERP"
         );
+    }
+
+    // Go wgengine/magicsock/endpoint.go:1887-1898. Only the relay address and VNI that
+    // failed lose trust. The allocation stays so the refresh ping can win it back.
+    #[test]
+    fn an_unreachable_relay_loses_trust_only_for_its_own_address_and_vni() {
+        let now = Instant::now();
+        let relay: SocketAddr = "192.0.2.10:41641".parse().unwrap();
+        let other: SocketAddr = "192.0.2.11:41641".parse().unwrap();
+        let mut path = RelayPath::new(endpoint(1, 7, "192.0.2.10:41641"), 1);
+        assert!(path.note_ping_sent([1u8; 12], relay, now));
+        assert!(path.note_pong([1u8; 12], now).is_some());
+        let later = now + Duration::from_secs(1);
+
+        path.note_bad_endpoint(other, 7, later);
+        path.note_bad_endpoint(relay, 8, later);
+        assert_eq!(path.usable(later), Some((relay, 7)));
+
+        path.note_bad_endpoint(relay, 7, later);
+        assert_eq!(path.usable(later), None);
+        assert!(path.wants_ping(later, Duration::ZERO));
     }
 
     #[test]
