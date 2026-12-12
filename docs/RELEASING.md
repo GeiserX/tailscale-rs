@@ -12,7 +12,7 @@ release-please.yml ── maintains a standing "release PR" that:
         │              • bumps the single workspace version
         │                ([workspace.package].version — all 43 crates inherit it
         │                 via version.workspace = true)
-        │              • rewrites CHANGELOG.md
+        │              • collects pending fragments in the new CHANGELOG.md section
         ▼
 You merge the release PR
         │
@@ -30,6 +30,35 @@ release.yml ── publishes all 43 geiserx_* crates to crates.io via OIDC
 ```
 
 So the entire release action is: **merge the release PR.** Everything else is automatic.
+
+## Changelog fragments
+
+Each significant change has its own [Markdown fragment](../changelog.d/README.md).
+Run `python3 scripts/changelog.py preview` to read the pending details and
+`python3 scripts/test_changelog.py` to check assembly and release extraction.
+
+On the release PR, check that the new version has its generated summaries and a
+**Change details** section for the pending fragments. The workflow rebuilds that section
+from `main` and removes the consumed files in the same PR. The historical `## Unreleased`
+log stays above the version sections. To correct a fragment, change it on `main` through
+a PR and let the workflow refresh the release branch. Wait for that final head before merging.
+
+Release-please uses its PR description to detect new commits. Leave that description
+alone. After the tag is created and publishing is dispatched, the workflow copies the
+tagged version section to the GitHub Release when it includes fragments. A release
+without fragments keeps the generated notes. If the notes update fails, recover the
+same output from the tag, replacing the example tag with the release being repaired.
+
+```sh
+set -eo pipefail
+tag=v0.65.0
+notes=$(mktemp)
+git show "$tag:CHANGELOG.md" | python3 scripts/changelog.py notes "${tag#v}" > "$notes"
+if [ -s "$notes" ]; then
+    gh release edit "$tag" --notes-file "$notes"
+fi
+rm "$notes"
+```
 
 ## Version policy (pre-1.0)
 

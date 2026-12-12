@@ -183,30 +183,12 @@ $ nix flake check
 
 ## Releases
 
-We aim for a roughly monthly release schedule. Releases are time-based, not feature-based. We will
-make ad hoc patch releases as necessary.
+For significant or breaking changes, include a [changelog fragment](changelog.d/README.md)
+in your PR. Give it a unique name so concurrent PRs can land independently. Leave
+[CHANGELOG.md](CHANGELOG.md) and existing notes alone.
 
-Breaking or significant changes should be recorded in the [changelog](CHANGELOG.md) as part of the
-PR making the change.
+Use a Conventional Commit title such as `fix(control): handle a missing node`. Mark
+breaking changes with `!` and explain how to migrate in the fragment.
 
-Releases must be [tagged](https://github.com/GeiserX/tailscale-rs/tags) in `vX.Y.Z` format. Creating a release tag will trigger a GitHub
-Actions workflow that automatically builds and publishes packages to their respective package
-repositories (crates.io, PyPI, etc.).
-
-Prior to creating a release tag:
-- Verify that the changelog is up-to-date and the 'Unreleased' section header has been updated to
-the new release version.
-- Update all package versions to the correct release version, e.g. in `Cargo.toml`, `mix.exs`,
-`pyproject.toml`, etc.
-- Update all lockfiles to the correct release version with the appropriate tool, e.g.
-`cargo update --workspace`, `uv sync`, etc.
-- Disable the `Protect version tags (v*)` ruleset for the repository in GitHub. Under `Settings` →
-`Rulesets` → `Protect version tags (v*)` → `Enforcement Status`, change `Active` to `Disabled`.
-
-After creating a release tag:
-- Verify that the pipeline for the release tag completed successfully.
-- Verify that the publish jobs for each package repository (such as `elixir/publish` and
-`rust/publish`) all completed successfully and were not skipped.
-- Verify that each package repository shows the newly-released version.
-- Re-enable the `Protect version tags (v*)` ruleset for the repository in GitHub. Under `Settings` →
-`Rulesets` → `Protect version tags (v*)` → `Enforcement Status`, change `Disabled` to `Active`.
+[Release automation](docs/RELEASING.md) prepares the version bump, lockfile updates and
+changelog in one PR. After merging it, verify the tag, GitHub Release and publish jobs.
