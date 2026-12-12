@@ -439,6 +439,17 @@ mod tests {
         assert_eq!(replies[1][0..2], second[0..2], "second answer, second");
     }
 
+    #[tokio::test]
+    async fn onion_nxdomain_keeps_the_connection_open() {
+        let onion = framed(&a_query(1, "footest.onion"));
+        let peer = framed(&a_query(2, "host.user.ts.net"));
+        let replies = framed_exchange(forwardless_view(), &[onion, peer]).await;
+
+        assert_eq!(replies.len(), 2);
+        assert_eq!(response_rcode(&replies[0]), 3, "NXDOMAIN");
+        assert_eq!(response_rcode(&replies[1]), 0, "NOERROR");
+    }
+
     /// A message that announces a length and then holds bytes that are not a DNS query is dropped
     /// and the connection closed — the same disposition the UDP responder gives a malformed query,
     /// never a synthesized reply.
