@@ -1715,6 +1715,24 @@ impl Device {
         self.runtime.watch_state()
     }
 
+    /// Watch the node's identity as control last accepted it, for the embedder to persist.
+    ///
+    /// The initial value is the keys the device started with. Each time control accepts another node
+    /// key (a re-authentication after expiry), or clears the rotation anchor, the new
+    /// [`PersistState`](ts_keys::PersistState) is published, so a restart can register with the key control holds instead of
+    /// the one on disk. Await [`changed`](tokio::sync::watch::Receiver::changed), then write
+    /// [`borrow_and_update`](tokio::sync::watch::Receiver::borrow_and_update) without holding the
+    /// borrow across I/O. A rotation published before the first `changed` is not lost, and after
+    /// shutdown the last value is still delivered. The device never waits on the write.
+    ///
+    /// `tsnet::Server` (the `tsnet` feature) does this for its `dir` and `store`. A plain [`Device`]
+    /// built from [`Config::default_with_key_file`] must write the values itself, or it restarts on
+    /// its old key.
+    /// The value holds private keys: store it owner-only and never log it.
+    pub fn watch_key_state(&self) -> tokio::sync::watch::Receiver<ts_keys::PersistState> {
+        self.runtime.watch_key_state()
+    }
+
     /// Subscribe to the unified IPN notification bus (Go `ipn`'s `WatchIPNBus`).
     ///
     /// Returns an [`IpnBusWatcher`]; await [`next`](IpnBusWatcher::next) to receive [`Notify`]

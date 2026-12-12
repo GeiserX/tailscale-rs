@@ -637,6 +637,60 @@ pub struct Server {
     /// first [`Server::loopback`]/[`Server::local_client`] and torn down on [`Server::close`]
     /// (mirrors Go's `s.loopbackListener` living for the server's lifetime).
     loopback_rt: OnceCell<LoopbackRt>,
+
+    /// The task that commits each node key control accepts to `dir` or `store`, spawned with the
+    /// device. [`Server::close`] drains it.
+    key_writer: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+/// Where the identity is committed: resolved once, so the boot read and every later write use the
+/// same place even if the working directory changes.
+enum KeyDest {
+    Store(Arc<dyn StateStore>),
+    File(PathBuf),
+}
+
+impl KeyDest {
+    /// Write `state` in the format the boot path reads from this destination.
+    async fn write(&self, state: PersistState) -> Result<(), Error> {
+        match self {
+            KeyDest::File(path) => Ok(crate::config::save_key_file(path, state).await?),
+            KeyDest::Store(store) => {
+                let bytes = serde_json::to_vec(&state).map_err(Error::State)?;
+                let store = store.clone();
+                tokio::task::spawn_blocking(move || store.write_state(STATE_KEY, &bytes))
+                    .await
+                    .map_err(|e| Error::Store(std::io::Error::other(e)))?
+                    .map_err(Error::Store)
+            }
+        }
+    }
+
+    /// Commit each value of `keys` until its sender is gone, then the last unseen one. One task, so
+    /// an older value never lands after a newer one; a failed write is logged and the next value
+    /// retries, as Go only logs a failed `SetPrefs`.
+    fn spawn_writer(
+        self,
+        mut keys: tokio::sync::watch::Receiver<PersistState>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            while keys.changed().await.is_ok() {
+                let state = keys.borrow_and_update().clone();
+                if let Err(e) = self.write(state).await {
+                    // The kind only: a custom store's error text is its own and could carry the value.
+                    let kind = if let Error::Store(io) = &e {
+                        Some(io.kind())
+                    } else {
+                        None
+                    };
+                    tracing::warn!(
+                        ?kind,
+                        "committing the node key failed; the next change retries"
+                    );
+                }
+            }
+        })
+    }
 }
 
 impl Server {
@@ -676,11 +730,28 @@ impl Server {
     }
 
     /// Map the Go-`tsnet.Server`-parity fields onto a fresh [`Config`].
+    #[cfg(test)]
     async fn build_config(&self) -> Result<Config, Error> {
+        self.build_config_at(&self.key_dest()?).await
+    }
+
+    /// The identity destination: the store, else `dir/`[`STATE_FILE`] made absolute.
+    fn key_dest(&self) -> Result<Option<KeyDest>, Error> {
+        Ok(match (&self.store, &self.dir) {
+            (Some(store), _) => Some(KeyDest::Store(store.clone())),
+            (None, Some(dir)) => Some(KeyDest::File(
+                std::path::absolute(dir.join(STATE_FILE)).map_err(Error::Store)?,
+            )),
+            _ => None,
+        })
+    }
+
+    /// [`Server::build_config`] over the identity destination `dest`.
+    async fn build_config_at(&self, dest: &Option<KeyDest>) -> Result<Config, Error> {
         // Base: reuse the engine's own key-file load-or-init when a `dir` is set and no custom store
         // is in play; otherwise start from `Config::default` and overlay any resolved identity.
-        let mut config = match (&self.store, &self.dir) {
-            (None, Some(dir)) => Config::default_with_key_file(dir.join(STATE_FILE)).await?,
+        let mut config = match dest {
+            Some(KeyDest::File(path)) => Config::default_with_key_file(path).await?,
             _ => {
                 let mut c = Config::default();
                 if let Some(ks) = self.resolve_key_state().await? {
@@ -726,7 +797,8 @@ impl Server {
 
     /// Build + start the wrapped device from the current fields.
     async fn build_and_start(&self) -> Result<Arc<Device>, Error> {
-        let mut config = self.build_config().await?;
+        let dest = self.key_dest()?;
+        let mut config = self.build_config_at(&dest).await?;
 
         // Install this facade's LocalAPI as the target of control's c2n `/remoteapi/localapi/*`
         // proxy, so the route table the loopback listener serves is the one control reaches. The
@@ -740,6 +812,10 @@ impl Server {
 
         let device = Arc::new(Device::new(&config, self.auth_key.clone()).await?);
         c2n_local_api.attach(&device);
+        if let Some(dest) = dest {
+            let writer = dest.spawn_writer(device.watch_key_state());
+            *self.key_writer.lock().unwrap_or_else(|e| e.into_inner()) = Some(writer);
+        }
         Ok(device)
     }
 
@@ -1094,20 +1170,52 @@ impl Server {
     /// Tears down the loopback surface first (aborting the SOCKS5 and LocalAPI accept loops), then
     /// gracefully shuts the wrapped device down. The LocalAPI server holds only a [`Weak`] to the
     /// device, so this reclaims the sole strong reference for the graceful shutdown.
+    ///
+    /// The shutdown and the identity writer's drain share the one `timeout`. `true` means the device
+    /// shut down and the writer handled the latest identity the device published: intermediate
+    /// rotations may have been coalesced, and a write that failed was only logged. On `false` a write
+    /// still pending may finish later. Logout publishes no key, but a write from an earlier adoption
+    /// can still finish after it.
     pub async fn close(self, timeout: Option<Duration>) -> bool {
         // Abort the SOCKS5 + LocalAPI accept loops (and drop their `Weak` device refs) before
         // reclaiming the device by value.
         drop(self.loopback_rt);
-        match self.device.into_inner() {
-            None => true,
-            Some(arc) => match Arc::into_inner(arc) {
-                Some(dev) => dev.shutdown(timeout).await,
-                // A LocalAPI request raced `close` and briefly holds the last strong ref; it is
-                // released the instant that request returns, and the device tears down then — we
-                // just could not reclaim it by value for a graceful shutdown.
-                None => false,
-            },
-        }
+        let device = self.device.into_inner();
+        let shutdown = async move {
+            match device {
+                None => true,
+                Some(arc) => match Arc::into_inner(arc) {
+                    Some(dev) => dev.shutdown(timeout).await,
+                    // A LocalAPI request raced `close` and briefly holds the last strong ref; it is
+                    // released the instant that request returns, and the device tears down then — we
+                    // just could not reclaim it by value for a graceful shutdown.
+                    None => false,
+                },
+            }
+        };
+        let writer = self.key_writer.into_inner();
+        close_within(timeout, shutdown, writer.unwrap_or_else(|e| e.into_inner())).await
+    }
+}
+
+/// Run `shutdown`, then wait for the identity `writer` to drain, both within the one `timeout`
+/// measured from now. A writer is only waited for after a completed shutdown: the runner, and with
+/// it the last sender, is gone then, so the writer ends once it has handled the last unseen value.
+async fn close_within(
+    timeout: Option<Duration>,
+    shutdown: impl std::future::Future<Output = bool>,
+    writer: Option<tokio::task::JoinHandle<()>>,
+) -> bool {
+    let deadline = timeout.and_then(|t| tokio::time::Instant::now().checked_add(t));
+    let stopped = shutdown.await;
+    let Some(writer) = writer.filter(|_| stopped) else {
+        return stopped;
+    };
+    match deadline {
+        None => writer.await.is_ok(),
+        Some(at) => tokio::time::timeout_at(at, writer)
+            .await
+            .is_ok_and(|r| r.is_ok()),
     }
 }
 
@@ -2995,5 +3103,565 @@ mod tests {
         assert_ne!(cloned.proxy_cred, cloned.local_api_cred);
         assert_ne!(cloned.address, cloned.local_api_address);
         assert!(format!("{cloned:?}").contains("local_api_cred"));
+    }
+}
+
+/// The identity a node commits when control accepts another node key, and the restart that
+/// reads it back. No network: the writer is driven by a test-owned key-state channel, as the
+/// runner drives the device's.
+#[cfg(test)]
+mod key_commit_tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::sync::watch;
+    use ts_keys::NodeKeyPair;
+
+    use super::*;
+
+    /// A store that records every write attempt. The first `fail` attempts return an error; the
+    /// first attempt blocks until `gate` is signalled, when one is set.
+    #[derive(Default)]
+    struct RecordingStore {
+        inner: MemStore,
+        /// The node public key of each attempt, in order, failed ones included.
+        attempts: Mutex<Vec<ts_keys::NodePublicKey>>,
+        fail: AtomicUsize,
+        /// How many writes have started, counted before the gate is waited on.
+        entered: AtomicUsize,
+        gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl StateStore for RecordingStore {
+        fn read_state(&self, id: &str) -> std::io::Result<Option<Vec<u8>>> {
+            self.inner.read_state(id)
+        }
+
+        fn write_state(&self, id: &str, value: &[u8]) -> std::io::Result<()> {
+            let state: PersistState = serde_json::from_slice(value).expect("a PersistState");
+            self.entered.fetch_add(1, Ordering::SeqCst);
+            let gate = self.gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                gate.recv().ok();
+            }
+            self.attempts
+                .lock()
+                .unwrap()
+                .push(state.node_key.public_key());
+            if self
+                .fail
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return Err(std::io::Error::other("the store is down"));
+            }
+            self.inner.write_state(id, value)
+        }
+    }
+
+    impl RecordingStore {
+        fn attempts(&self) -> Vec<ts_keys::NodePublicKey> {
+            self.attempts.lock().unwrap().clone()
+        }
+    }
+
+    /// Whether two keys are equal, compared as serialized. An assertion on this never prints one.
+    fn same_key<K: serde::Serialize>(a: &K, b: &K) -> bool {
+        serde_json::to_vec(a).unwrap() == serde_json::to_vec(b).unwrap()
+    }
+
+    /// `boot` with `pair` as the node key and no anchor.
+    fn rotated(boot: &PersistState, pair: &NodeKeyPair) -> PersistState {
+        let mut state = boot.clone();
+        state.node_key = pair.private.clone();
+        state
+    }
+
+    fn server_on(store: &Arc<RecordingStore>) -> Server {
+        let mut srv = Server::new();
+        let store: Arc<dyn StateStore> = store.clone();
+        srv.store = Some(store);
+        srv
+    }
+
+    fn scratch(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tsnet-rs-key-commit-{}-{label}",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        dir
+    }
+
+    /// Wait until `cond` holds, or fail after 10 s.
+    async fn until(what: &str, cond: impl Fn() -> bool) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !cond() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+    }
+
+    /// A boot reads the stored identity and writes nothing; an empty store gets exactly one
+    /// write, the created identity. A writer with no published change writes nothing either.
+    #[tokio::test]
+    async fn boot_writes_only_to_create_the_identity() {
+        let store = Arc::new(RecordingStore::default());
+        let srv = server_on(&store);
+        let boot = srv.build_config().await.unwrap().key_state;
+        assert_eq!(store.attempts(), [boot.node_key.public_key()], "creation");
+        srv.build_config().await.unwrap();
+        assert_eq!(
+            store.attempts().len(),
+            1,
+            "a boot on a stored identity writes nothing"
+        );
+
+        let (tx, rx) = watch::channel(boot);
+        let writer = srv.key_dest().unwrap().unwrap().spawn_writer(rx);
+        drop(tx);
+        writer.await.unwrap();
+        assert_eq!(store.attempts().len(), 1, "nothing was published");
+    }
+
+    /// K2 is published before the writer subscribes and the sender drops
+    /// with no further map. The writer, on a clone of the untouched receiver, still commits it,
+    /// once, and a second `build_config` on the same store boots K2.
+    #[tokio::test]
+    async fn a_rotation_published_before_the_writer_subscribed_is_committed_and_reloaded() {
+        let store = Arc::new(RecordingStore::default());
+        let srv = server_on(&store);
+        let boot = srv.build_config().await.unwrap().key_state;
+        let k2 = NodeKeyPair::new();
+
+        let (tx, untouched) = watch::channel(boot.clone());
+        tx.send_replace(rotated(&boot, &k2));
+        let writer = srv
+            .key_dest()
+            .unwrap()
+            .unwrap()
+            .spawn_writer(untouched.clone());
+        drop(tx);
+        writer.await.unwrap();
+
+        assert_eq!(store.attempts()[1..], [k2.public], "exactly one write: K2");
+        let again = server_on(&store).build_config().await.unwrap();
+        assert_eq!(again.key_state.node_key.public_key(), k2.public);
+        assert!(
+            same_key(&again.key_state.machine_key, &boot.machine_key),
+            "the machine key is the boot one"
+        );
+    }
+
+    /// The key file at the resolved path holds K2 and the boot machine key, in
+    /// the format `load_key_file` reads, owner-only; a second `build_config` boots K2.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_rotation_is_committed_to_the_key_file_and_reloaded() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = scratch("dir");
+        let mut srv = Server::new();
+        srv.dir = Some(dir.clone());
+        let boot = srv.build_config().await.unwrap().key_state;
+        let k2 = NodeKeyPair::new();
+
+        let (tx, rx) = watch::channel(boot.clone());
+        let writer = srv.key_dest().unwrap().unwrap().spawn_writer(rx);
+        tx.send_replace(rotated(&boot, &k2));
+        drop(tx);
+        writer.await.unwrap();
+
+        let path = dir.join(STATE_FILE);
+        // Before the reader, which repairs a wrongly permissive file.
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "owner-only");
+        let on_disk = crate::config::load_key_file(&path, Default::default())
+            .await
+            .unwrap();
+        assert_eq!(on_disk.node_key.public_key(), k2.public);
+        assert!(same_key(&on_disk.machine_key, &boot.machine_key));
+        let again = srv.build_config().await.unwrap();
+        assert_eq!(again.key_state.node_key.public_key(), k2.public);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A relative `dir` resolves to one absolute file, the one the boot read and every later
+    /// write use, so a change of working directory cannot send K2 elsewhere.
+    #[test]
+    fn a_relative_dir_resolves_to_an_absolute_key_file() {
+        let mut srv = Server::new();
+        srv.dir = Some(PathBuf::from("relative-state"));
+        let Some(KeyDest::File(path)) = srv.key_dest().unwrap() else {
+            panic!("a dir gives a file destination");
+        };
+        assert!(path.is_absolute(), "{path:?}");
+        assert_eq!(
+            path,
+            std::env::current_dir()
+                .unwrap()
+                .join("relative-state")
+                .join(STATE_FILE)
+        );
+    }
+
+    /// K2 then K3 before the writer runs: only K3 is written.
+    #[tokio::test]
+    async fn only_the_latest_of_two_unseen_rotations_is_written() {
+        let store = Arc::new(RecordingStore::default());
+        let srv = server_on(&store);
+        let boot = srv.build_config().await.unwrap().key_state;
+        let (k2, k3) = (NodeKeyPair::new(), NodeKeyPair::new());
+        let (tx, rx) = watch::channel(boot.clone());
+        tx.send_replace(rotated(&boot, &k2));
+        tx.send_replace(rotated(&boot, &k3));
+        let writer = srv.key_dest().unwrap().unwrap().spawn_writer(rx);
+        drop(tx);
+        writer.await.unwrap();
+        assert_eq!(store.attempts()[1..], [k3.public]);
+    }
+
+    /// A failed write is logged and nothing is committed; the next value retries. The restart
+    /// after the failed K2 write boots the stored K.
+    #[tokio::test]
+    async fn a_failed_write_commits_nothing_and_the_next_value_lands() {
+        let store = Arc::new(RecordingStore::default());
+        let srv = server_on(&store);
+        let boot = srv.build_config().await.unwrap().key_state;
+        let (k2, k3) = (NodeKeyPair::new(), NodeKeyPair::new());
+        store.fail.store(1, Ordering::SeqCst);
+        let (tx, rx) = watch::channel(boot.clone());
+        let writer = srv.key_dest().unwrap().unwrap().spawn_writer(rx);
+        tx.send_replace(rotated(&boot, &k2));
+        until("the failed K2 attempt", || store.attempts().len() == 2).await;
+        let restart = server_on(&store).build_config().await.unwrap();
+        assert_eq!(
+            restart.key_state.node_key.public_key(),
+            boot.node_key.public_key(),
+            "the failed write left K stored"
+        );
+
+        tx.send_replace(rotated(&boot, &k3));
+        drop(tx);
+        writer.await.unwrap();
+        assert_eq!(store.attempts()[1..], [k2.public, k3.public]);
+        let restart = server_on(&store).build_config().await.unwrap();
+        assert_eq!(restart.key_state.node_key.public_key(), k3.public);
+    }
+
+    /// The shutdown and the writer's drain share one budget, on a paused clock: 5 s, a shutdown of
+    /// 3 s, and a writer that ends 6 s after the start. It misses the deadline, though it would fit
+    /// a fresh 5 s granted after the shutdown (until 8 s). No scheduling delay can move it.
+    #[tokio::test(start_paused = true)]
+    async fn the_writer_drain_uses_what_the_shutdown_left_of_the_budget() {
+        let writer = tokio::spawn(tokio::time::sleep(Duration::from_secs(6)));
+        let shutdown = async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            true
+        };
+        let budget = Some(Duration::from_secs(5));
+        assert!(!close_within(budget, shutdown, Some(writer)).await);
+    }
+
+    /// A budget too large for the clock means no deadline instead of a panic.
+    #[tokio::test]
+    async fn a_budget_that_overflows_the_clock_is_no_deadline() {
+        assert!(close_within(Some(Duration::MAX), async { true }, None).await);
+    }
+
+    /// A server with no device and a writer on `rx`, as `build_and_start` leaves one.
+    fn closing(store: &Arc<RecordingStore>, rx: watch::Receiver<PersistState>) -> Server {
+        let srv = server_on(store);
+        let writer = srv.key_dest().unwrap().unwrap().spawn_writer(rx);
+        *srv.key_writer.lock().unwrap() = Some(writer);
+        srv
+    }
+
+    /// Whether `close` is still pending after one poll.
+    async fn pending(close: &mut std::pin::Pin<Box<impl Future<Output = bool>>>) -> bool {
+        std::future::poll_fn(|cx| std::task::Poll::Ready(close.as_mut().poll(cx).is_pending()))
+            .await
+    }
+
+    /// K2 is blocked in the store and K3 is unseen when the runner (the sender) ends. An
+    /// unbounded `close` waits for K3 to be written and returns `true`.
+    #[tokio::test]
+    async fn close_waits_for_the_last_unseen_rotation() {
+        let store = Arc::new(RecordingStore::default());
+        let boot = server_on(&store).build_config().await.unwrap().key_state;
+        let (k2, k3) = (NodeKeyPair::new(), NodeKeyPair::new());
+        let (release, gate) = std::sync::mpsc::channel();
+        *store.gate.lock().unwrap() = Some(gate);
+        let entered = store.entered.load(Ordering::SeqCst);
+        let (tx, rx) = watch::channel(boot.clone());
+        let srv = closing(&store, rx);
+        tx.send_replace(rotated(&boot, &k2));
+        until("K2 to reach the store", || {
+            store.entered.load(Ordering::SeqCst) > entered
+        })
+        .await;
+        tx.send_replace(rotated(&boot, &k3));
+        drop(tx);
+
+        let mut close = Box::pin(srv.close(None));
+        assert!(
+            pending(&mut close).await,
+            "close waits for the blocked write"
+        );
+        release.send(()).unwrap();
+        assert!(close.await);
+        assert_eq!(store.attempts()[1..], [k2.public, k3.public]);
+    }
+
+    /// With a finite timeout the blocked write makes `close` return `false`; the pending write may
+    /// finish later.
+    #[tokio::test]
+    async fn close_returns_false_when_the_writer_misses_the_deadline() {
+        let store = Arc::new(RecordingStore::default());
+        let boot = server_on(&store).build_config().await.unwrap().key_state;
+        let k2 = NodeKeyPair::new();
+        let (release, gate) = std::sync::mpsc::channel();
+        *store.gate.lock().unwrap() = Some(gate);
+        let entered = store.entered.load(Ordering::SeqCst);
+        let (tx, rx) = watch::channel(boot.clone());
+        let srv = closing(&store, rx);
+        tx.send_replace(rotated(&boot, &k2));
+        until("K2 to reach the store", || {
+            store.entered.load(Ordering::SeqCst) > entered
+        })
+        .await;
+        drop(tx);
+        // An outer, real-time bound: a close that dropped the writer's deadline fails here
+        // instead of hanging the test.
+        let closed = tokio::time::timeout(
+            Duration::from_secs(10),
+            srv.close(Some(Duration::from_millis(100))),
+        )
+        .await;
+        release.send(()).ok();
+        assert_eq!(closed, Ok(false), "close returned within its budget");
+        until("the late write", || store.attempts().len() == 2).await;
+        assert_eq!(store.attempts()[1..], [k2.public]);
+    }
+
+    /// The cache the live node wrote: the self node under `self_key` and one peer.
+    async fn write_cache(dir: &std::path::Path, self_key: ts_keys::NodePublicKey) {
+        let writer = ts_control::NetmapCacheWriter::new(ts_control::NetmapCache::new(dir));
+        let frame = r#"{
+            "Node": {"ID": 1, "StableID": "self-1", "Addresses": ["100.64.0.1/32"],
+                     "Key": "SELF_KEY", "CapMap": {"cache-network-maps": null}},
+            "Peers": [{"ID": 2, "StableID": "peer-2", "Name": "peer-2.example.ts.net.",
+                       "Addresses": ["100.64.0.2/32"],
+                       "Key": "nodekey:0202020202020202020202020202020202020202020202020202020202020202"}],
+            "DERPMap": {"Regions": {"3": {"RegionID": 3, "RegionCode": "tst", "RegionName": "Test",
+                                          "Nodes": []}}}
+        }"#
+        .replace("SELF_KEY", &self_key.to_string());
+        writer
+            .fold(frame.as_bytes(), chrono::DateTime::UNIX_EPOCH)
+            .expect("an acknowledgement")
+            .installed()
+            .await;
+    }
+
+    /// Tests that start a real `Device`. The experiment opt-in is an environment variable, and
+    /// setting one in this shared test binary is unsound while other threads read the environment.
+    /// So `real_device_scenarios_run_in_their_own_process` re-runs the ignored
+    /// `real_device_scenarios` as a child whose environment is set before it starts, and nothing
+    /// here touches the parent's. The control URL is a loopback listener that accepts connections and
+    /// never answers, and the port mapper is off; the cached DERP map has no nodes, so nothing else is dialled.
+    mod real_device {
+        use super::*;
+
+        /// Printed by the child after its last scenario; the parent requires it.
+        const CHILD_DONE: &str = "real_device_scenarios: every scenario finished";
+
+        /// The environment variable naming the scratch directory the parent owns and removes.
+        const SCENARIO_DIR: &str = "TSNET_KEY_COMMIT_SCENARIO_DIR";
+
+        #[test]
+        fn real_device_scenarios_run_in_their_own_process() {
+            // Output goes to files, so a full pipe cannot stall the child, and is read back for
+            // the verdict. The child gets a deadline and is killed past it.
+            let dir = scratch("real-device-child");
+            std::fs::create_dir_all(&dir).unwrap();
+            /// Removes the directory on every path out of the test, a panic included.
+            struct Remove(PathBuf);
+            impl Drop for Remove {
+                fn drop(&mut self) {
+                    std::fs::remove_dir_all(&self.0).ok();
+                }
+            }
+            let _remove = Remove(dir.clone());
+            let file = |name| std::fs::File::create(dir.join(name)).unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "tsnet::key_commit_tests::real_device::real_device_scenarios",
+                    "--test-threads=1",
+                    "--nocapture",
+                ])
+                .env("TS_RS_EXPERIMENT", "this_is_unstable_software")
+                .env("TS_DISABLE_PORTMAPPER", "1")
+                .env(SCENARIO_DIR, dir.join("scenarios"))
+                .stdout(file("stdout"))
+                .stderr(file("stderr"))
+                .spawn()
+                .unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(120);
+            let status = loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    break Some(status);
+                }
+                if std::time::Instant::now() >= deadline {
+                    child.kill().ok();
+                    child.wait().ok();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            };
+            let read = |name| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
+            let (stdout, stderr) = (read("stdout"), read("stderr"));
+            let report = format!("{stdout}\n{stderr}");
+            let status = status.unwrap_or_else(|| panic!("the child ran past 120 s:\n{report}"));
+            assert!(status.success(), "{report}");
+            // Positive evidence that its one test ran its scenarios to the end: a renamed or
+            // filtered-out test would run nothing and still exit 0.
+            assert!(
+                stdout.contains("test result: ok. 1 passed; 0 failed"),
+                "{report}"
+            );
+            assert!(
+                stdout.contains(CHILD_DONE),
+                "the scenarios did not finish:\n{report}"
+            );
+        }
+
+        /// A loopback control URL whose server accepts connections and never answers, so a device
+        /// stays registering instead of failing and tearing itself down mid-test.
+        fn silent_control() -> String {
+            static URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            URL.get_or_init(|| {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let url = format!("http://{}", listener.local_addr().unwrap());
+                std::thread::spawn(move || {
+                    let held: Vec<_> = listener.incoming().flatten().collect();
+                    drop(held);
+                });
+                url
+            })
+            .clone()
+        }
+
+        /// A server on `store` with its cache under `dir`, control silent, the port mapper off.
+        fn offline(store: &Arc<RecordingStore>, dir: &std::path::Path) -> Server {
+            let mut srv = server_on(store);
+            srv.dir = Some(dir.to_path_buf());
+            srv.control_url = Some(silent_control());
+            srv.auth_key = Some("tskey-auth-test".into());
+            srv.configure(|c| c.disable_port_mapper = true);
+            srv
+        }
+
+        /// Whether the device holds the cached peer once it has replayed its cache. The peer
+        /// tracker answers a `whois` only after its first netmap update, so the replay has run.
+        async fn holds_cached_peer(dev: &Device) -> bool {
+            let unknown = SocketAddr::from(([100, 64, 0, 99], 0));
+            let replayed = tokio::time::timeout(Duration::from_secs(10), dev.whois(unknown))
+                .await
+                .expect("the replay answered");
+            assert!(replayed.expect("a whois").is_none());
+            let route = std::net::IpAddr::from([100, 64, 0, 2]);
+            !dev.peers_with_route(route).await.unwrap().is_empty()
+        }
+
+        /// The restart: a store holding K2 (the write committed) and a cache written under K2
+        /// boots K2 and replays its peer. A store still holding K (the K2 write failed) with the
+        /// same cache supplies no peer.
+        async fn restart_replays_a_cache_only_under_the_committed_key(dir: &std::path::Path) {
+            for committed in [true, false] {
+                let store = Arc::new(RecordingStore::default());
+                let boot = server_on(&store).build_config().await.unwrap().key_state;
+                let k2 = NodeKeyPair::new();
+                let stored = if committed {
+                    rotated(&boot, &k2)
+                } else {
+                    boot.clone()
+                };
+                store
+                    .inner
+                    .write_state(STATE_KEY, &serde_json::to_vec(&stored).unwrap())
+                    .unwrap();
+                std::fs::remove_dir_all(dir).ok();
+                write_cache(&dir.join(NETMAP_CACHE_DIR), k2.public).await;
+
+                let srv = offline(&store, dir);
+                let want = if committed {
+                    k2.public
+                } else {
+                    boot.node_key.public_key()
+                };
+                let config = srv.build_config().await.unwrap();
+                assert_eq!(
+                    config.key_state.node_key.public_key(),
+                    want,
+                    "registration key"
+                );
+                let dev = srv.device().await.expect("the device starts offline");
+                assert_eq!(
+                    holds_cached_peer(dev).await,
+                    committed,
+                    "the cached peer replays only under the boot key"
+                );
+                assert!(srv.close(Some(Duration::from_secs(10))).await);
+            }
+        }
+
+        /// The runner owns every sender of the key-state watch, so `close` ends the writer of a
+        /// started device and returns `true` with no key published.
+        async fn close_ends_the_writer_of_a_started_device(dir: &std::path::Path) {
+            let store = Arc::new(RecordingStore::default());
+            let srv = offline(&store, dir);
+            srv.start().await.expect("the device starts offline");
+            assert!(srv.key_writer.lock().unwrap().is_some(), "a writer runs");
+            assert!(srv.close(Some(Duration::from_secs(10))).await);
+            assert_eq!(store.attempts().len(), 1, "only the creation write");
+        }
+
+        /// A device that cannot be reclaimed (a retained handle) makes `close` return `false`
+        /// without waiting for its writer, even with no timeout.
+        async fn close_does_not_wait_when_the_device_cannot_be_reclaimed(dir: &std::path::Path) {
+            let store = Arc::new(RecordingStore::default());
+            let srv = offline(&store, dir);
+            let retained = srv
+                .started()
+                .await
+                .expect("the device starts offline")
+                .clone();
+            let closed = tokio::time::timeout(Duration::from_secs(10), srv.close(None))
+                .await
+                .expect("close returned");
+            assert!(!closed);
+            drop(retained);
+        }
+
+        #[test]
+        #[ignore = "run by its parent, in a process with the experiment opt-in"]
+        fn real_device_scenarios() {
+            let dir = PathBuf::from(std::env::var_os(SCENARIO_DIR).expect("run by its parent"));
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    restart_replays_a_cache_only_under_the_committed_key(&dir).await;
+                    close_ends_the_writer_of_a_started_device(&dir).await;
+                    close_does_not_wait_when_the_device_cannot_be_reclaimed(&dir).await;
+                });
+            println!("{CHILD_DONE}");
+        }
     }
 }
