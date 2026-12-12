@@ -1,1 +1,0 @@
-* IPN watch overflow now discards queued notifications and ends the watch, so `next()` returns `None` and existing loops stop. Use `recv()` to distinguish overflow from shutdown. When the error’s `is_lagged()` returns true, resubscribe with an initial snapshot.

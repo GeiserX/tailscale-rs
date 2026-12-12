@@ -124,6 +124,50 @@ Record breaking or significant changes here. All dates are UTC.
 
 * **runtime:** install peers only through NodeBackend, from the runner’s ordered maps ([#796](https://github.com/GeiserX/tailscale-rs/issues/796)) ([8f116dc](https://github.com/GeiserX/tailscale-rs/commit/8f116dc3db12a74707d277855a854e0c6c4223ae))
 
+<!-- changelog.d -->
+### Change details
+
+* IPN watch overflow now discards queued notifications and ends the watch, so `next()` returns `None` and existing loops stop. Use `recv()` to distinguish overflow from shutdown. When the error’s `is_lagged()` returns true, resubscribe with an initial snapshot.
+* DERP connections can reconnect after 120 seconds without a complete incoming frame.
+* Control reconnects retry replacement addresses and wait for delayed direct candidates before falling back to DNS.
+* MagicDNS answers non-PTR queries below `.onion` locally with NXDOMAIN.
+* MagicDNS preserves question and answer capitalization. Use `Name::to_canon` for case-insensitive lookup of decoded labels.
+* Userspace UDP dials and packet listeners now receive an available port when binding to port zero and report their assigned address.
+* Exit-node suggestions rank measured DERP regions ahead of unmeasured regions even at the maximum representable latency.
+* **tunnel** Persistent keepalives now wait for a quiet interval in both directions. Receiving authenticated traffic, sending a reactive reply or exchanging rekey messages postpones the next persistent keepalive.
+* **runtime, tsnet:** persist the node key control accepts after an expiry re-auth, so a restart
+  registers with it instead of the key on disk, and replay a cached netmap's peers only when its self
+  node carries the key the node boots with (a cache with no self node already has its peers withheld). New, additive: `Device::watch_key_state()` (a
+  `tokio::sync::watch::Receiver<ts_keys::PersistState>`, the first value the start-up keys) and
+  `ts_runtime::Runtime::watch_key_state()`. `tsnet::Server` writes each value to its `store` (as
+  `STATE_KEY`) or atomically to `dir/STATE_FILE`. Unix files use mode `0600`. On Windows, use
+  a private directory because the file inherits permissions from its parent.
+  If a `Server::configure` hook replaces the machine, network-lock, node or ACME account key, persist that
+  identity explicitly with `Device::watch_key_state()`. Automatic writes to the original store stop.
+  `Server::close` waits, within its timeout, for the writer to handle the latest identity published
+  (intermediate rotations may be coalesced, and a failed write is only logged). A second server
+  in the same process using the same absolute path or shared store returns `WouldBlock` on
+  startup while the first writer drains. Retry after the pending writes finish. Plain `Device` users
+  of `Config::default_with_key_file` must write the values themselves. A cache whose self node has
+  another node key now supplies no peers until control's first netmap (its self node, DERP map and
+  home region still replay). The write is asynchronous, unlike Go's `SetPrefs`; see `PORTING.md`.
+* Port mappings now renew from the gateway’s grant time, avoiding late renewal or an expired endpoint when the public address reply is delayed.
+* Gateway probes and same-port socket rebinds no longer advertise expired port mappings.
+* DERP latency checks reject truncated HTTPS responses before the 8 KiB read limit.
+* Network monitor shutdown no longer waits for a full notification queue to drain.
+* Ignore direct discovery replies after five seconds so stale paths cannot displace working relays.
+* A delayed peer-relay refresh reply can no longer restore an expired path.
+* A timely reply from a slower peer relay can restore connectivity after the previous relay address expires.
+* Linux and macOS now install replacement TUN routes before removing old routes and retry failed route deletions.
+* Avoid duplicate TUN route installation and cleanup when subnets overlap a split default or differ only in host bits.
+* **config:** Plain `Device` callers can persist changes from `watch_key_state()` with
+  `config::save_key_file` using the same file format as `load_key_file`, without enabling `tsnet`.
+* Serve rejects empty mount points that would otherwise handle unrelated requests.
+* Taildrop preserves compound extensions and advances existing filename counters when concurrent uploads would overwrite a file.
+* Userspace TCP listeners can bind to port zero, report their assigned port and release cancelled reservations.
+* Allow the final WireGuard handshake retry so queued packets can reach a peer that recovers during the last retry window.
+<!-- /changelog.d -->
+
 ## [0.64.0](https://github.com/GeiserX/tailscale-rs/compare/v0.63.0...v0.64.0) (2026-12-11)
 
 
