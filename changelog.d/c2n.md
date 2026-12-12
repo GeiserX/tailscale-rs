@@ -1,0 +1,1 @@
+* **control:** c2n requests for POST /logtail/flush, POST /sockstats, the heap profiles and GET /tls-cert-status now get the answer Go gives when that feature has nothing behind it, instead of 400 unknown c2n path.
