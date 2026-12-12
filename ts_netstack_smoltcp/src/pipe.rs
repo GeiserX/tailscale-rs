@@ -20,7 +20,7 @@ use netcore::{
 /// This is like [`netcore::Pipe`], except that it also implements
 /// [`AsyncWakeDevice`][netcore::AsyncWakeDevice], which needs a bit of fiddling to adapt.
 pub struct WakingPipe {
-    /// The send side of the pipe.
+    /// The receive side of the pipe.
     pub rx: WakingPipeReceiver,
     /// The transmit side of the pipe.
     pub tx: WakingPipeSender,
@@ -50,6 +50,10 @@ pub struct WakingPipeReceiver {
     /// The byte budget of this direction of the pipe, if it has one. Every packet taken out of
     /// `rx` gives its length back to it.
     budget: Option<Arc<ByteBudget>>,
+
+    /// The drop count of a lossy direction (see [`WakingPipe::ingress_bounded_lossy_egress`]),
+    /// shared with its sender.
+    drops: Option<Arc<EgressDrops>>,
 }
 
 /// A [`flume::Sender`] that wakes a remote [`WakingPipeReceiver`] when a message is sent.
@@ -75,6 +79,51 @@ pub struct WakingPipeSender {
     /// The byte budget of this direction of the pipe, if it has one. Every packet put into `tx`
     /// charges its length to it.
     budget: Option<Arc<ByteBudget>>,
+
+    /// On lossy egress, every send path drops and counts packets that do not fit.
+    lossy: Option<Arc<EgressDrops>>,
+}
+
+/// Limits for the device-to-caller (egress) direction of
+/// [`WakingPipe::ingress_bounded_lossy_egress`].
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub struct LossyEgress {
+    /// The most packets the egress queue holds.
+    pub max_packets: usize,
+    /// The most bytes the egress queue holds.
+    pub max_bytes: usize,
+    /// Called once for every packet dropped because the queue was full, as it is dropped. It
+    /// runs inside the netstack's poll loop, so it must be cheap and must not block.
+    pub on_drop: Option<fn()>,
+}
+
+impl LossyEgress {
+    /// Limit the queue by both packet count and payload bytes. Set [`on_drop`](Self::on_drop)
+    /// to report drops in addition to the per-pipe count.
+    pub const fn new(max_packets: usize, max_bytes: usize) -> Self {
+        Self {
+            max_packets,
+            max_bytes,
+            on_drop: None,
+        }
+    }
+}
+
+/// The packets dropped by one lossy egress direction.
+#[derive(Debug)]
+struct EgressDrops {
+    count: AtomicUsize,
+    on_drop: Option<fn()>,
+}
+
+impl EgressDrops {
+    fn record(&self) {
+        self.count.fetch_add(1, Ordering::Relaxed);
+        if let Some(on_drop) = self.on_drop {
+            on_drop();
+        }
+    }
 }
 
 /// A cap on the bytes queued in one direction of a [`WakingPipe`], shared by the sender and the
@@ -154,10 +203,24 @@ impl WakingPipe {
     /// shape of a NIC rx ring, which drops when full. The device-to-caller direction stays
     /// unbounded: smoltcp emits through [`TxToken::consume`](smoltcp::phy::TxToken::consume),
     /// which is synchronous and cannot wait, so a full egress queue would stall the stack's poll
-    /// loop rather than shed load.
+    /// loop rather than shed load. [`ingress_bounded_lossy_egress`](Self::ingress_bounded_lossy_egress)
+    /// bounds egress by dropping instead.
     pub fn ingress_bounded(max_packets: usize, max_bytes: usize) -> (Self, Self) {
-        let (to_device, device_rx) = flume::bounded(max_packets);
         let (device_tx, from_device) = flume::unbounded();
+        Self::with_bounded_ingress(max_packets, max_bytes, device_tx, from_device)
+    }
+
+    /// Build a pipe whose caller-to-device direction is bounded as [`ingress_bounded`] describes,
+    /// around the given device-to-caller channel.
+    ///
+    /// [`ingress_bounded`]: Self::ingress_bounded
+    fn with_bounded_ingress(
+        max_packets: usize,
+        max_bytes: usize,
+        device_tx: flume::Sender<Bytes>,
+        from_device: flume::Receiver<Bytes>,
+    ) -> (Self, Self) {
+        let (to_device, device_rx) = flume::bounded(max_packets);
 
         let budget = Arc::new(ByteBudget {
             queued: AtomicUsize::new(0),
@@ -180,6 +243,44 @@ impl WakingPipe {
         (device, caller)
     }
 
+    /// Like [`ingress_bounded`](Self::ingress_bounded), but the device-to-caller direction is
+    /// bounded too, and it sheds load instead of waiting.
+    ///
+    /// The egress queue holds at most `egress.max_packets` packets and `egress.max_bytes` bytes.
+    /// Both [`TxToken`](smoltcp::phy::TxToken) and direct sends on the device end drop and
+    /// count a packet that would exceed either limit (see [`WakingPipeReceiver::dropped_full`]).
+    /// Queued packets stay in order. The device stays ready to transmit while connected,
+    /// so a full egress queue never stops the netstack from receiving.
+    ///
+    /// This is Go's `linkEndpoint` outbound queue: `queue.Write` drops the new packet with
+    /// `ErrNoBufferSpace` rather than wait, because the reader that drains the queue can be the
+    /// one producing the reply (wgengine/netstack/link_endpoint.go:67-85), and `WritePackets`
+    /// counts each such drop (link_endpoint.go:408-419).
+    pub fn ingress_bounded_lossy_egress(
+        max_packets: usize,
+        max_bytes: usize,
+        egress: LossyEgress,
+    ) -> (Self, Self) {
+        let (device_tx, from_device) = flume::bounded(egress.max_packets);
+        let (mut device, mut caller) =
+            Self::with_bounded_ingress(max_packets, max_bytes, device_tx, from_device);
+
+        let budget = Arc::new(ByteBudget {
+            queued: AtomicUsize::new(0),
+            max: egress.max_bytes,
+        });
+        let drops = Arc::new(EgressDrops {
+            count: AtomicUsize::new(0),
+            on_drop: egress.on_drop,
+        });
+        device.tx.budget = Some(budget.clone());
+        device.tx.lossy = Some(drops.clone());
+        caller.rx.budget = Some(budget);
+        caller.rx.drops = Some(drops);
+
+        (device, caller)
+    }
+
     fn _new(pipe1: Pipe, pipe2: Pipe) -> (Self, Self) {
         let pipe1_rx_waker = Arc::new(AtomicWaker::new());
         let pipe2_rx_waker = Arc::new(AtomicWaker::new());
@@ -195,6 +296,7 @@ impl WakingPipe {
                     self_waker: pipe1_rx_waker.clone(),
                     remote_waker: pipe2_tx_waker.clone(),
                     budget: None,
+                    drops: None,
                 },
                 tx: WakingPipeSender {
                     bounded: pipe1.tx.capacity().is_some(),
@@ -202,6 +304,7 @@ impl WakingPipe {
                     remote_waker: pipe2_rx_waker.clone(),
                     self_waker: pipe1_tx_waker.clone(),
                     budget: None,
+                    lossy: None,
                 },
             },
             Self {
@@ -211,6 +314,7 @@ impl WakingPipe {
                     self_waker: pipe2_rx_waker,
                     remote_waker: pipe1_tx_waker,
                     budget: None,
+                    drops: None,
                 },
                 tx: WakingPipeSender {
                     bounded: pipe2.tx.capacity().is_some(),
@@ -218,6 +322,7 @@ impl WakingPipe {
                     remote_waker: pipe1_rx_waker,
                     self_waker: pipe2_tx_waker,
                     budget: None,
+                    lossy: None,
                 },
             },
         )
@@ -261,6 +366,17 @@ impl WakingPipeReceiver {
         ret
     }
 
+    /// How many packets the sender dropped because this direction was full.
+    ///
+    /// Only a pipe built by [`WakingPipe::ingress_bounded_lossy_egress`] drops packets, on its
+    /// egress direction; for every other direction this is always zero. A packet sent after the
+    /// receiver is gone is not counted. The count wraps at the native word size.
+    pub fn dropped_full(&self) -> u64 {
+        self.drops
+            .as_ref()
+            .map_or(0, |drops| drops.count.load(Ordering::Relaxed) as u64)
+    }
+
     /// Report whether there is a packet ready to be received.
     pub fn rx_ready(&self) -> bool {
         self.buffered_rx.is_some() || !self.rx.is_empty()
@@ -278,7 +394,13 @@ impl WakingPipeReceiver {
 
 impl WakingPipeSender {
     /// Send a packet, blocking until complete.
+    /// On lossy egress this drops and counts a packet that does not fit without waiting.
     pub fn send(&self, buf: &[u8]) {
+        if self.lossy.is_some() {
+            self.try_send(buf);
+            return;
+        }
+
         charge(&self.budget, buf.len());
         if let Err(_e) = self.tx.send(Bytes::copy_from_slice(buf)) {
             release(&self.budget, buf.len());
@@ -290,7 +412,13 @@ impl WakingPipeSender {
     }
 
     /// Send a packet asynchronously.
+    /// On lossy egress this drops and counts a packet that does not fit without waiting.
     pub async fn send_async(&self, buf: &[u8]) {
+        if self.lossy.is_some() {
+            self.try_send(buf);
+            return;
+        }
+
         charge(&self.budget, buf.len());
         if let Err(_e) = self.tx.send_async(Bytes::copy_from_slice(buf)).await {
             release(&self.budget, buf.len());
@@ -303,17 +431,16 @@ impl WakingPipeSender {
 
     /// Send a packet if it's possible to do so without blocking.
     ///
-    /// Returns whether the packet was actually sent. On a pipe built by
-    /// [`WakingPipe::ingress_bounded`], a packet that would take the queue past its byte budget is
-    /// refused the same way as one that finds the queue full.
+    /// Returns false if the packet would exceed the packet or byte limit. On lossy egress
+    /// this also counts the drop. A disconnected receiver is treated as ignoring the packet.
     pub fn try_send(&self, buf: &[u8]) -> bool {
-        self.try_send_inner(buf, true)
+        self.try_send_inner(buf.len(), || Bytes::copy_from_slice(buf), true)
     }
 
     /// Admit a packet without waking the device. Call `notify_receive` before yielding,
     /// returning or waiting, including when some of the batch's packets were refused.
     pub fn try_send_deferred(&self, buf: &[u8]) -> bool {
-        self.try_send_inner(buf, false)
+        self.try_send_inner(buf.len(), || Bytes::copy_from_slice(buf), false)
     }
 
     /// Publish receive readiness after synchronous batch admission.
@@ -321,14 +448,24 @@ impl WakingPipeSender {
         self.remote_waker.wake();
     }
 
-    fn try_send_inner(&self, buf: &[u8], wake: bool) -> bool {
+    // Defer copying borrowed input until the byte check passes. TX tokens already own
+    // their buffer and can freeze it directly. Only a successful enqueue transfers the
+    // charge to the receiver.
+    fn try_send_inner(&self, len: usize, packet: impl FnOnce() -> Bytes, wake: bool) -> bool {
         if let Some(budget) = &self.budget
-            && !budget.try_charge(buf.len())
+            && !budget.try_charge(len)
         {
+            if let Some(drops) = &self.lossy {
+                // No channel operation on this path to distinguish shutdown from overflow.
+                if self.tx.is_disconnected() {
+                    return true;
+                }
+                drops.record();
+            }
             return false;
         }
 
-        match self.tx.try_send(Bytes::copy_from_slice(buf)) {
+        match self.tx.try_send(packet()) {
             Ok(()) => {
                 if wake {
                     self.remote_waker.wake();
@@ -336,22 +473,28 @@ impl WakingPipeSender {
                 true
             }
             Err(flume::TrySendError::Full(..)) => {
-                release(&self.budget, buf.len());
+                release(&self.budget, len);
+                if let Some(drops) = &self.lossy {
+                    drops.record();
+                }
                 false
             }
             Err(flume::TrySendError::Disconnected(..)) => {
-                release(&self.budget, buf.len());
+                release(&self.budget, len);
                 tracing::warn!("send dropped: remote end of pipe is gone");
-
-                // Semantically, that the remote end was dropped can be thought of as deciding to
-                // ignore all of our messages
                 true
             }
         }
     }
 
     /// Report whether we can currently transmit.
+    ///
+    /// The async driver receives only when it can also transmit. A connected lossy
+    /// sender stays ready even at capacity so that a full queue cannot stall input.
     pub fn tx_ready(&self) -> bool {
+        if self.lossy.is_some() {
+            return !self.tx.is_disconnected();
+        }
         !self.bounded || !self.tx.is_full()
     }
 }
@@ -398,6 +541,11 @@ impl smoltcp::phy::TxToken for &mut WakingPipeSender {
         let mut b = BytesMut::zeroed(len);
 
         let ret = f(&mut b);
+        if self.lossy.is_some() {
+            self.try_send_inner(len, || b.freeze(), true);
+            return ret;
+        }
+
         charge(&self.budget, len);
         if self.tx.send(b.freeze()).is_err() {
             release(&self.budget, len);
@@ -533,6 +681,18 @@ mod tests {
     fn device_takes(dev: &mut WakingPipeDev) -> Option<usize> {
         let (rx, _tx) = dev.receive(Instant::from_millis(0))?;
         Some(rx.consume(|buf| buf.len()))
+    }
+
+    #[test]
+    fn disconnected_egress_refunds_a_charged_token() {
+        let (device, caller) =
+            WakingPipe::ingress_bounded_lossy_egress(1, 64, LossyEgress::new(1, 64));
+        let budget = device.tx.budget.as_ref().unwrap();
+        let token = device.tx.clone();
+        drop(caller);
+        assert_eq!(token.consume(64, |_| 7), 7);
+        assert_eq!(budget.queued.load(Ordering::Relaxed), 0);
+        assert_eq!(device.tx.lossy.unwrap().count.load(Ordering::Relaxed), 0);
     }
 
     /// The ingress direction refuses past its packet count, and taking a packet makes room again.
