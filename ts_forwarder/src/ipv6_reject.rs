@@ -82,13 +82,10 @@ pub fn reject_ipv6(bytes: &[u8]) -> Option<Vec<u8>> {
 /// RFC 9293 section 3.10.7.1, incoming SYN without ACK. The builder computes
 /// both checksums. Only called after the gate validates the IPv4/TCP headers.
 pub(crate) fn reset_syn(
-    peer: std::net::SocketAddr,
-    dst: std::net::SocketAddr,
+    peer: std::net::SocketAddrV4,
+    dst: std::net::SocketAddrV4,
     ack: u32,
 ) -> Vec<u8> {
-    let (std::net::SocketAddr::V4(peer), std::net::SocketAddr::V4(dst)) = (peer, dst) else {
-        unreachable!("SYN gate only processes IPv4")
-    };
     let builder = etherparse::PacketBuilder::ipv4(dst.ip().octets(), peer.ip().octets(), 64)
         .tcp(dst.port(), peer.port(), 0, 0)
         .rst()

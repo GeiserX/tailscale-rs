@@ -4,7 +4,7 @@
 
 use std::{
     collections::HashMap,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, SocketAddr, SocketAddrV4},
     pin::Pin,
     sync::{Arc, Mutex},
     time::Duration,
@@ -173,7 +173,7 @@ impl Drop for Flow {
     }
 }
 
-type AdmitSyn = dyn Fn(Key, u32, &[u8]) -> bool + Send + Sync;
+type AdmitSyn = dyn Fn(SocketAddrV4, SocketAddrV4, u32, &[u8]) -> bool + Send + Sync;
 type Reply = Arc<dyn Fn(Vec<u8>) + Send + Sync>;
 
 /// TCP admission for a dedicated forwarder stack. Feed it every inbound IPv4
@@ -225,9 +225,11 @@ impl SynGate {
         {
             return true;
         }
-        let peer = SocketAddr::new(src.into(), tcp.src_port());
-        let dst = SocketAddr::new(dst.into(), tcp.dst_port());
-        let key = (peer, dst);
+        let (peer4, dst4) = (
+            SocketAddrV4::new(src, tcp.src_port()),
+            SocketAddrV4::new(dst, tcp.dst_port()),
+        );
+        let key = (peer4.into(), dst4.into());
         if tcp.rst() {
             // If the peer abandoned connect, its stack can reset our
             // SYN-ACK. Also pass the reset on to reclaim the half-open.
@@ -243,7 +245,7 @@ impl SynGate {
         let ack = (tcp.seq_number().0 as u32)
             .wrapping_add(1)
             .wrapping_add(tcp.payload().len() as u32);
-        (self.admit)(key, ack, &packet[..usize::from(ip.total_len())])
+        (self.admit)(peer4, dst4, ack, &packet[..usize::from(ip.total_len())])
     }
 }
 
@@ -269,19 +271,22 @@ impl Owner {
         if let PortSpec::Ports(ports) = ports
             && port_gate.is_none()
         {
-            lock(&self.state).ready = Some(
+            // A repeat setup on the same forwarder must keep the senders that
+            // flows admitted by an earlier gate already wait on.
+            lock(&self.state).ready.get_or_insert_with(|| {
                 ports
                     .iter()
                     .map(|&p| (p, watch::channel(false).0))
-                    .collect(),
-            );
+                    .collect()
+            });
         }
         let tasks = Arc::downgrade(&self.tasks);
         let state = self.state.clone();
-        let admit = move |key: Key, ack: u32, bytes: &[u8]| {
+        let admit = move |peer4: SocketAddrV4, dst4: SocketAddrV4, ack: u32, bytes: &[u8]| {
+            let key: Key = (peer4.into(), dst4.into());
             let (peer, dst) = key;
             let reject = reject.clone();
-            let refuse = move || reject(crate::ipv6_reject::reset_syn(peer, dst, ack));
+            let refuse = move || reject(crate::ipv6_reject::reset_syn(peer4, dst4, ack));
             let Some(tasks) = tasks.upgrade() else {
                 refuse();
                 return true;
@@ -691,6 +696,38 @@ mod tests {
         assert!(h.calls.try_recv().is_err());
         assert!(h.wire.rx.try_recv().is_none());
         h.empty();
+    }
+
+    // A second setup on the same forwarder must not orphan readiness waiters
+    // from the first gate, or their SYN is refused once the listener registers.
+    #[tokio::test]
+    async fn syn_gate_repeat_setup_keeps_readiness() {
+        let owner = Owner::default();
+        let routes = tokio::sync::watch::channel(RouteTable::default()).1;
+        let setup = || {
+            let (pipe, _wire) = WakingPipe::unbounded();
+            owner.gate(
+                Arc::new(Script(mpsc::unbounded_channel().0)),
+                routes.clone(),
+                &PortSpec::Ports(vec![443]),
+                None,
+                pipe.tx.clone(),
+                Arc::new(|_| {}),
+                Limits::new(false),
+            )
+        };
+        let _first = setup();
+        let mut waiter = lock(&owner.state).ready.as_ref().unwrap()[&443].subscribe();
+        let _second = setup();
+        let (tx, _) = mpsc::unbounded_channel();
+        owner.listeners(Arc::new(Script(tx))).registered(443);
+        assert!(
+            timeout(Duration::from_secs(5), waiter.wait_for(|r| *r))
+                .await
+                .unwrap()
+                .is_ok(),
+            "the first gate's waiter must see the listener register"
+        );
     }
 
     #[tokio::test]
