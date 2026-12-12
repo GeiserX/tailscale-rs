@@ -71,6 +71,11 @@ jobs:
           cache: pip
           cache-dependency-path: docs/requirements-docs.txt
 
+      - name: Validate changelog fragments and release assembly
+        run: |
+          python -I scripts/changelog.py preview > /dev/null
+          python -I scripts/test_changelog.py
+
       - name: Install dependencies
         run: pip install -r docs/requirements-docs.txt
 
