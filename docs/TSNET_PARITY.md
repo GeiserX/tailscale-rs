@@ -55,7 +55,7 @@ These are the capabilities singled out for this audit. Full technical detail for
 | 1 | **Loopback dual-credential + in-process LocalAPI server** | **PARTIAL** | On `Device` the SOCKS5 half ships with **one** credential. The `tsnet::Server` facade adds the second credential (`Loopback.local_api_cred`, `src/tsnet.rs:469`) and an in-process LocalAPI server (`src/tsnet.rs:1326-1332`) that answers `GET /localapi/v0/status` only (`:1577-1590`). The rest of the LocalAPI, the HTTP-CONNECT half and SOCKS5 UDP ASSOCIATE/BIND are missing. | `tsr-ask7` |
 | 2 | **`LogtailWriter`** | **ABSENT** | No logtail uploader / support-log `io.Writer`. The whole logtail transport is absent; logging is local `tracing` only. | (under `tsr-reh3`) |
 | 3 | **`Dir` / `FileStore` state-root** | **PRESENT** (facade) | The `tsnet::Server` facade has a `StateStore` trait (`src/tsnet.rs:140`), `FileStore` (`:152`), `MemStore` (`:191`), `Server.dir` and `Server.store` (`:614`, `:618`), and a netmap cache under the dir (`:709`). One difference: with no dir and no store the identity is fresh every run while `ephemeral` defaults to false, so stale nodes pile up (2026-10-14 row R8). | (see §5.3) |
-| 4 | **`GetRootPath` / `Sys()`** | **ABSENT (by design)** | No state-root getter (there is no root path); `Sys()`'s subsystem handle is replaced by typed accessors (`self_node`/`status`/`watch_netmap`/`whois`/`netcheck`). | `tsr-reh3` |
+| 4 | **`GetRootPath` / `Sys()`** | **ABSENT (by design)** | No `GetRootPath` method; the caller sets `Server.dir` directly. `Sys()`'s subsystem handle is replaced by typed accessors (`self_node`/`status`/`watch_netmap`/`whois`/`netcheck`). | `tsr-reh3` |
 | 5 | **First-class `ListenSSH` / `LocalClient` handle** | `ListenSSH` **PRESENT** (superset); `LocalClient` handle **PRESENT** (facade) | `Device::listen_ssh` is a first-class turnkey method (+ `serve_ssh`/`serve_ssh_tui`/`authorize_ssh`), feature-gated `ssh`, login-shell PTY only. The `tsnet::Server` facade returns a `LocalClient` from `Server::local_client` (`src/tsnet.rs:945`); on `Device` the LocalClient methods (Status/WhoIs/Ping/…) live directly on `Device`. | `tsr-v5gw` (SSH exec/SFTP) |
 
 ---
@@ -217,11 +217,7 @@ crate. The only `logtail`-adjacent code is wire metadata sent to control (`Front
 in `ts_control_serde/src/host_info.rs:31,35`) and a capver note — no uploader. The paired `Logf`/`UserLogf`
 injectable loggers (§2a) are likewise absent. Grouped under `tsr-reh3` ("tsnet API knobs").
 
-### 5.3 `Dir` / `FileStore` state-root — **ABSENT** (design; keys-only persistence)
-
-*Corrected 2026-10-14: this was true of `Device` and `Config` when written. The `tsnet::Server` facade
-now has a `StateStore` trait, `FileStore`, `MemStore`, `dir` and `store`, and keeps a netmap cache under
-the dir (`src/tsnet.rs:140-191`, `:614-618`, `:709`).*
+### 5.3 `Dir` / `FileStore` state-root — **PRESENT** in the facade (identity-only persistence)
 
 **Go**: `Server.Dir` (tsnet.go:217) resolves to `rootPath` (defaulting to
 `os.UserConfigDir()/tsnet-<binary>`, tsnet.go:809–814); `Store` (:227), if nil, becomes a `FileStore`
@@ -229,17 +225,12 @@ at `Dir/tailscaled.state` (`store.New`, tsnet.go:917–920). Under `Dir` Go pers
 (`tailscaled.state`), the log policy (`tailscaled.log.conf`), and filch log buffers. A `*mem.Store` is
 allowed only for `Ephemeral` nodes (:802–807).
 
-**Rust**: there is **no state directory, no `StateStore`/`FileStore` trait, and no prefs/netmap
-persistence.** The only durable state is **node identity keys** — `Config.key_state: PersistState`
-(config.rs:22): `machine_key`, `node_key`, `old_node_key`, `network_lock_key`, `acme_account_key`
-(`ts_keys`). The mechanism is a **single JSON key file, loaded once at construction, not a callback**:
-`Config::default_with_key_file(path)` (config.rs:438) → `load_key_file` (config.rs:532) →
-`load_or_init` writes only on first-init / bad-format; `Device::new` then consumes the blob once
-(lib.rs:336). After `Config::rotate_node_key` (config.rs:517) the **caller** owns re-serialization and
-re-construction. The only directory-typed `Config` field, `taildrop_dir` (config.rs:396), stores
-Taildrop *payloads*, not node state. **Delta vs Go:** a directory state-root, a pluggable
-`StateStore`/`FileStore`, and continuous persistence of prefs + full node state. This is the one
-headline item that is a genuine unbuilt gap rather than a design substitution (no bead filed yet).
+**Rust**: `Device` and `Config` alone persist only node identity keys. The `tsnet::Server` facade adds
+`dir` and `store`, the pluggable `StateStore` trait, and its `FileStore` and `MemStore` implementations
+(`src/tsnet.rs:132-237`, `:637-644`). It writes accepted key rotations back to the selected store and
+roots a cold-start netmap cache under `dir` (`src/tsnet.rs:664-666`, `:886-918`). **Delta vs Go:** the
+store round-trips the identity blob, not prefs or full node state. With neither `dir` nor `store`, the
+facade uses a fresh in-memory identity on each run (`src/tsnet.rs:642-644`).
 
 ### 5.4 `GetRootPath` / `Sys()` — **ABSENT (by design)** (`tsr-reh3`)
 
@@ -247,7 +238,8 @@ headline item that is a genuine unbuilt gap rather than a design substitution (n
 (tsnet.go:2237) — an explicitly-unstable handle to the subsystem registry (netstack, magicsock, DNS
 manager, event bus, health tracker, store, logtail).
 
-**Rust** has **neither**. There is no root path to get (§5.3), and no `Sys`-style handle: the fork's
+**Rust** has no `GetRootPath` method; the caller sets the state root through `Server.dir` (§5.3). There
+is no `Sys`-style handle: the fork's
 own roadmap states *"`Sys()` internals — satisfied via typed accessors
 (`self_node`/`status`/`watch_netmap`/`whois`)"* (`PARITY_ROADMAP.md:120`). Concretely, the subsystem
 views Go reaches through `Sys()` are surfaced as flat, typed `Device` methods — `self_node` :845,
@@ -263,8 +255,8 @@ server; alongside it are `serve_ssh` (:124, bring-your-own handler), `serve_ssh_
 app), and `authorize_ssh` (:66, the SSH-policy check). It is **not** a `Config` flag — `Config` has
 zero SSH fields — but is enabled by *calling* the method behind the `ssh` cargo feature
 (`#[cfg(feature = "ssh")] pub mod ssh;`, lib.rs:197). The real gap here is narrower than "missing": the
-server is **login-shell PTY only** — no exec, SFTP, or port-forwarding, and no session-recording
-transport (`tsr-v5gw`; recorder is a separate engine-ask). This is the only sub-item with a functional
+server is **login-shell PTY only** — no exec, SFTP, or port-forwarding. Policy-driven session-recording
+transport is implemented (`src/ssh/recording.rs`; `src/ssh/shell.rs:25-27`, `:440-446`). This is the only sub-item with a functional
 delta.
 
 **(b) `LocalClient` handle — ABSENT (by design) on `Device`.** *Corrected 2026-10-14: the `tsnet::Server`
@@ -308,7 +300,7 @@ with the remaining API-surface gaps already tracked in `MIGRATION_STATUS.md` §3
 | ~~**`Dir` / `Store` / `FileStore` on-disk state-root**~~ | PRESENT in the facade (corrected 2026-10-14) | *(none needed)* |
 | **`GetRootPath`** | ABSENT | `tsr-reh3` |
 | **`Sys()` subsystem handle** | ABSENT (by design) | `tsr-reh3` |
-| **`ListenSSH`: exec / SFTP / port-forward / session-recording** (method itself PRESENT) | PARTIAL | `tsr-v5gw`, `tsr-0h2` |
+| **`ListenSSH`: exec / SFTP / port-forward** (method and session recording PRESENT) | PARTIAL | `tsr-v5gw`, `tsr-0h2` |
 | ~~**`LocalClient` typed handle**~~ | PRESENT in the facade (`src/tsnet.rs:945`, corrected 2026-10-14) | — |
 | `RunWebClient` embedded web client behavior (pref carried) | PARTIAL | `tsr-reh3` |
 | `Port` pin equivalence nuance | PARTIAL | `tsr-reh3` |
