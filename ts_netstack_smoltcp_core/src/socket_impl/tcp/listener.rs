@@ -7,7 +7,7 @@ use core::{
 use smoltcp::{iface::SocketHandle, socket::tcp, wire::IpListenEndpoint};
 
 use crate::{
-    Netstack,
+    Netstack, TcpBinding,
     command::{
         Error, Response,
         tcp::listen::{Command as TcpListenCommand, Response as TcpListenResponse},
@@ -102,8 +102,24 @@ impl TcpListenerState {
 }
 
 impl Netstack {
-    fn tcp_listen_available(&self, local: SocketAddr) -> bool {
+    pub(super) fn tcp_listen_available(&self, local: SocketAddr) -> bool {
         let port = local.port();
+        if local.ip().is_unspecified() {
+            let first = TcpBinding::new(([0; 4], port).into(), None);
+            if self
+                .tcp_bindings
+                .range(first..)
+                .next()
+                .is_some_and(|(key, _)| key.port == port && key.peer.is_none())
+            {
+                return false;
+            }
+        } else if self
+            .tcp_bindings
+            .contains_key(&TcpBinding::new(local, None))
+        {
+            return false;
+        }
         self.tcp_listeners
             .range(ListenerHandle { port, id: 0 }..)
             .take_while(|(handle, _)| handle.port == port)
@@ -138,7 +154,7 @@ impl Netstack {
 
     // Usually the cancellation command wakes the stack. A full bounded command queue
     // can drop that notification, so check again before reusing or reporting bindings.
-    fn reap_cancelled_listeners(&mut self) {
+    pub(super) fn reap_cancelled_listeners(&mut self) {
         let cancelled: alloc::vec::Vec<_> = self
             .tcp_listeners
             .iter()
@@ -322,10 +338,13 @@ impl Netstack {
                     // destination -- possibly an address the netstack doesn't own. A forwarder
                     // dials this to splice the flow to a real OS socket.
                     let local = sock.local_endpoint().unwrap();
+                    let remote = SocketAddr::new(remote.addr.into(), remote.port);
+                    let local = SocketAddr::new(local.addr.into(), local.port);
+                    self.register_tcp_binding(accept, TcpBinding::new(local, Some(remote)));
                     return TcpListenResponse::Accepted {
                         handle: accept,
-                        remote: SocketAddr::new(remote.addr.into(), remote.port),
-                        local: SocketAddr::new(local.addr.into(), local.port),
+                        remote,
+                        local,
                     }
                     .into();
                 }

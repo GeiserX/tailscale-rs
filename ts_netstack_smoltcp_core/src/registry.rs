@@ -1,4 +1,6 @@
 //! Socket metadata paired with SocketSet by the add/remove wrappers.
+use core::net::{IpAddr, SocketAddr};
+
 use smoltcp::socket::{AnySocket, icmp, raw, tcp, udp};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -25,9 +27,30 @@ register_kind!(udp::Socket<'static>, Udp);
 register_kind!(raw::Socket<'static>, Raw);
 register_kind!(icmp::Socket<'static>, Icmp);
 
+/// A dial owns its whole local endpoint. An accepted stream only excludes an
+/// identical flow after its listener closes. Order dial keys by port for wildcard binds.
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+pub(crate) struct TcpBinding {
+    pub port: u16,
+    pub peer: Option<SocketAddr>,
+    pub ip: IpAddr,
+}
+
+impl TcpBinding {
+    pub fn new(local: SocketAddr, peer: Option<SocketAddr>) -> Self {
+        Self {
+            port: local.port(),
+            peer,
+            ip: local.ip(),
+        }
+    }
+}
+
 pub(crate) struct SocketEntry {
     pub generation: u64,
     pub kind: SocketKind,
+    // smoltcp can clear the tuple before we remove the socket.
+    pub tcp_binding: Option<TcpBinding>,
 }
 
 #[cfg(test)]

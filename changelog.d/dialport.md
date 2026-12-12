@@ -1,0 +1,1 @@
+* Outbound TCP dials now allocate an available source port and release cancelled connections. Low-level callers should match Connected { handle, local } or Connected { handle, .. } and handle ConnectPending and ReapCancelled in exhaustive command matches. High-level socket signatures are unchanged.

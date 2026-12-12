@@ -151,10 +151,8 @@ impl OverlayDialer {
         addr: Ipv4Addr,
         port: u16,
     ) -> Result<crate::netstack::TcpStream, Error> {
-        // TODO(npry): collision checking (matches Device::tcp_connect).
-        let ephemeral_port = rand::random_range(49152..=u16::MAX);
         self.channel
-            .tcp_connect((self.self_ipv4, ephemeral_port).into(), (addr, port).into())
+            .tcp_connect((self.self_ipv4, 0).into(), (addr, port).into())
             .await
             .map_err(Into::into)
     }
