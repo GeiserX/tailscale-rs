@@ -165,19 +165,31 @@ pub(crate) fn any_cgnat_interface(ifaces: &[if_addrs::Interface], exclude_if_nam
 /// coming up at all. Instead `/0` is expanded to the classic VPN split-default
 /// pair `0.0.0.0/1` + `128.0.0.0/1`, which together cover the whole address
 /// space and win by longest-prefix-match over the real `/0` without deleting it
-/// — trivially reversible by removing the two halves. Any non-`/0` prefix passes
-/// through unchanged. Shared by both platform impls so the behavior cannot drift.
+/// — trivially reversible by removing the two halves.
+///
+/// Go reconciles sets and masks host bits for route commands (v1.106.0
+/// `wgengine/router/osrouter/router_linux.go:1863-1867,1923-1927` and
+/// `wgengine/router/osrouter/router_userspace_bsd.go:147-185`). Use each
+/// expanded network prefix once, in first-seen order. An explicit `/1` can
+/// otherwise duplicate half of a default, causing a second macOS add or
+/// tracking a Linux route twice for teardown.
 // Only the macOS and Linux implementations program routes and DNS, so on any other target
 // (Windows) this would be dead code. The unit tests below still run on every target.
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
 pub(crate) fn expand_routes(routed: &[Ipv4Net]) -> Vec<Ipv4Net> {
     let mut out = Vec::with_capacity(routed.len() + 1);
+    let mut seen = std::collections::HashSet::with_capacity(routed.len() + 1);
+    let mut push = |net: Ipv4Net| {
+        if seen.insert(net) {
+            out.push(net);
+        }
+    };
     for net in routed {
         if net.prefix_len() == 0 {
-            out.push(Ipv4Net::new(Ipv4Addr::new(0, 0, 0, 0), 1).expect("0.0.0.0/1 is valid"));
-            out.push(Ipv4Net::new(Ipv4Addr::new(128, 0, 0, 0), 1).expect("128.0.0.0/1 is valid"));
+            push(Ipv4Net::new(Ipv4Addr::new(0, 0, 0, 0), 1).expect("0.0.0.0/1 is valid"));
+            push(Ipv4Net::new(Ipv4Addr::new(128, 0, 0, 0), 1).expect("128.0.0.0/1 is valid"));
         } else {
-            out.push(*net);
+            push(net.trunc());
         }
     }
     out
@@ -452,6 +464,32 @@ mod tests {
         );
         // Never a literal /0 reaches the FIB (would clobber the host default / EEXIST on macOS).
         assert!(!split.iter().any(|n| n.prefix_len() == 0));
+    }
+
+    #[test]
+    fn expand_routes_deduplicates_after_splitting_default() {
+        let low: Ipv4Net = "0.0.0.0/1".parse().unwrap();
+        let high: Ipv4Net = "128.0.0.0/1".parse().unwrap();
+        let default: Ipv4Net = "0.0.0.0/0".parse().unwrap();
+
+        // A subnet route can coincide with either half of an exit route.
+        assert_eq!(expand_routes(&[default, low]), [low, high]);
+        assert_eq!(expand_routes(&[high, default]), [high, low]);
+        assert_eq!(expand_routes(&[default, default]), [low, high]);
+    }
+
+    #[test]
+    fn expand_routes_keys_routes_by_network_and_prefix_length() {
+        let subnet: Ipv4Net = "192.0.2.0/24".parse().unwrap();
+        let alias: Ipv4Net = "192.0.2.7/24".parse().unwrap();
+        let narrower: Ipv4Net = "192.0.2.0/25".parse().unwrap();
+        let host: Ipv4Net = "192.0.2.7/32".parse().unwrap();
+
+        assert_eq!(expand_routes(&[alias]), [subnet]);
+        assert_eq!(
+            expand_routes(&[alias, narrower, subnet, host, host]),
+            [subnet, narrower, host]
+        );
     }
 
     #[test]
