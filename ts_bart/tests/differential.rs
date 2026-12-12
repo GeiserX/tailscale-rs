@@ -226,8 +226,12 @@ fn check(table: &Table<u32>, reference: &Reference, pool: &Pool, keys: &[Key]) {
     assert_eq!(reference.size_family(true), table.size4(), "size4");
     assert_eq!(reference.size_family(false), table.size6(), "size6");
 
+    // Probe each distinct input once. Dirty (host bits set) and masked forms stay distinct, so
+    // canonicalization is still exercised.
     let mut nets = keys.iter().map(|k| k.resolve(pool)).collect::<Vec<_>>();
     nets.extend(reference.routes.keys().copied());
+    nets.sort_unstable();
+    nets.dedup();
 
     for &net in &nets {
         for ip in probes_for(net) {

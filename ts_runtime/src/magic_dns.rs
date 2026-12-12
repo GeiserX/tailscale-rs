@@ -86,7 +86,9 @@ use tokio::{
     time::timeout,
 };
 use ts_control::{DnsConfig, DnsResolver, Node};
-use ts_dns_wire::{Name, QType, RData, Rcode, SoaZone, decode_query, encode_response};
+use ts_dns_wire::{
+    Name, QType, RData, Rcode, SoaZone, decode_query, encode_response, same_question,
+};
 
 use crate::{
     Error,
@@ -1142,8 +1144,9 @@ const DNS_HEADER_LEN: usize = 12;
 
 /// Return the byte range of the first question section (QNAME + QTYPE + QCLASS) within `msg`,
 /// starting just after the 12-byte header. Returns [`None`] if the name is malformed, uses a
-/// compression pointer (illegal in a question), or runs past the buffer. Used to byte-compare a
-/// forwarded query's question against the upstream response's question.
+/// compression pointer, or runs past the buffer. Used to copy a response's question into its
+/// truncated form.
+#[cfg(feature = "tun")]
 fn question_range(msg: &[u8]) -> Option<std::ops::Range<usize>> {
     let mut off = DNS_HEADER_LEN;
     // Walk the QNAME label sequence to the terminating root label (0x00).
@@ -1171,7 +1174,8 @@ fn question_range(msg: &[u8]) -> Option<std::ops::Range<usize>> {
 }
 
 /// Whether `resp` is a plausible DNS response to `query`: same 16-bit transaction id, the QR
-/// (response) bit set, and a byte-identical question section (QNAME + QTYPE + QCLASS). Both buffers
+/// (response) bit set, and the same first question (QNAME without regard to ASCII case, QTYPE and
+/// QCLASS, compared after decoding, so a compressed question matches). Both buffers
 /// carry the DNS header in the first 12 bytes (id at [0..2], flags at [2..4], QR is the high bit of
 /// byte 2). Used to reject off-path/forged datagrams before relaying them back to the stub resolver
 /// as authoritative: matching only the id + QR lets an injector that guesses the id swap in an
@@ -1185,12 +1189,9 @@ fn response_matches_query(query: &[u8], resp: &[u8]) -> bool {
     if !id_matches || !is_response {
         return false;
     }
-    // The response must echo the exact question we asked. Parse both question sections and compare
-    // their bytes; a parse failure on either side is treated as a non-match (fail closed).
-    match (question_range(query), question_range(resp)) {
-        (Some(q), Some(r)) => query[q] == resp[r],
-        _ => false,
-    }
+    // The response must echo the question we asked. Both questions are decoded (pointers followed)
+    // and compared; a decode failure on either side is a non-match (fail closed).
+    same_question(query, resp)
 }
 
 /// SERVFAIL (RCODE 2): the upstream could not process the query. A *soft* error to a forwarder — the
@@ -5903,6 +5904,49 @@ mod tests {
         assert!(
             response_matches_query(&query, &good),
             "matching question accepted"
+        );
+    }
+
+    #[test]
+    fn response_matches_query_accepts_compressed_and_recased_question() {
+        // A query whose QNAME uses a forward compression pointer ("host" then a pointer to "ts"
+        // after QCLASS). `decode_query` accepts it as Go does, so it can reach the forwarder; the
+        // upstream's echo of it, or of the same question re-encoded uncompressed in another case,
+        // must match. Go matches by transaction id only (net/dns/resolver/forwarder.go getTxID).
+        let query: Vec<u8> = vec![
+            0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, b'h',
+            b'o', b's', b't', 0xC0, 0x17, 0x00, 0x01, 0x00, 0x01, 0x02, b't', b's', 0x00,
+        ];
+        assert!(
+            decode_query(&query).is_ok(),
+            "the query reaches the forwarder"
+        );
+
+        let mut echoed = query.clone();
+        echoed[2] |= 0x80;
+        assert!(
+            response_matches_query(&query, &echoed),
+            "a verbatim echo of a compressed question must match"
+        );
+
+        let mut recased = build_query(0x0001, &["HOST", "Ts"], 1, 1);
+        recased[2] |= 0x80;
+        assert!(
+            response_matches_query(&query, &recased),
+            "the same question, uncompressed and in another case, must match"
+        );
+
+        let mut other = build_query(0x0001, &["host", "tt"], 1, 1);
+        other[2] |= 0x80;
+        assert!(
+            !response_matches_query(&query, &other),
+            "a different name must still be rejected"
+        );
+        let mut other_class = build_query(0x0001, &["host", "ts"], 1, 3);
+        other_class[2] |= 0x80;
+        assert!(
+            !response_matches_query(&query, &other_class),
+            "a different QCLASS must still be rejected"
         );
     }
 

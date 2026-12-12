@@ -286,6 +286,38 @@ pub fn decode_query(buf: &[u8]) -> Result<Query, DecodeError> {
     })
 }
 
+/// Whether two DNS messages (queries or responses) ask the same first question: the same name,
+/// compared label by label without regard to ASCII case, the same QTYPE and the same QCLASS. Names
+/// are decoded as [`decode_query`] decodes them, so a compression pointer in either question is
+/// followed rather than rejected. Returns `false` when either message has no readable question
+/// (fail closed). The QR bit, the transaction id and every other header field are ignored.
+///
+/// Go's forwarder matches an upstream reply by transaction id alone (v1.106.0
+/// `net/dns/resolver/forwarder.go` `getTxID`, which stopped hashing the question because upstreams
+/// may change its case). Comparing the decoded question keeps the extra anti-forgery check without
+/// rejecting replies Go accepts.
+pub fn same_question(a: &[u8], b: &[u8]) -> bool {
+    fn first_question(buf: &[u8]) -> Option<(Vec<String>, u16, u16)> {
+        if buf.len() < HEADER_LEN || u16::from_be_bytes([buf[4], buf[5]]) == 0 {
+            return None;
+        }
+        let mut off = HEADER_LEN;
+        let name = decode_name(buf, &mut off).ok()?;
+        let qtype = read_u16(buf, &mut off).ok()?;
+        let qclass = read_u16(buf, &mut off).ok()?;
+        Some((name, qtype, qclass))
+    }
+    match (first_question(a), first_question(b)) {
+        (Some((an, at, ac)), Some((bn, bt, bc))) => {
+            at == bt
+                && ac == bc
+                && an.len() == bn.len()
+                && an.iter().zip(&bn).all(|(x, y)| x.eq_ignore_ascii_case(y))
+        }
+        _ => false,
+    }
+}
+
 /// Encode a single-question DNS query (the inverse of [`decode_query`]).
 ///
 /// Produces a standard recursion-desired query: a 12-byte header (`id`; flags `RD=1` with QR/opcode/
