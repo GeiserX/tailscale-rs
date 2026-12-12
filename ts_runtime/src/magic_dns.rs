@@ -2103,21 +2103,37 @@ impl kameo::Actor for MagicDnsActor {
         // `forward_exit_egress`, see `peerapi_doh`) and `/v0/put/<name>` to the Taildrop receive
         // handler when a store is configured (access-gated, fail-closed, see `peerapi`).
         if let Some(port) = env.peerapi_port {
-            let channel = channel.clone();
-            let view_rx = view_rx.clone();
-            let forward_exit_egress = env.forward_exit_egress;
-            let taildrop = env.taildrop_store.clone();
-            let funnel_ingress = env.funnel_ingress.clone();
-            joinset.spawn(crate::peerapi::serve(
-                channel,
-                port,
+            // Runtime::spawn awaits this actor before spawning control. Keep the bind inside
+            // that barrier so a failed listen cannot leave a dead service in Hostinfo.
+            let listener = crate::peerapi::bind(&channel, port).await.map_err(|e| {
+                tracing::error!(error = %e, port, "peerapi: overlay TCP listen failed");
+                Error {
+                    kind: crate::ErrorKind::ReplyErr,
+                    target_actor: Some((&slf).into()),
+                    message_ty: None,
+                }
+            })?;
+            let server = crate::peerapi::serve(
+                channel.clone(),
+                listener,
                 view_rx,
                 filter_rx,
-                forward_exit_egress,
+                env.forward_exit_egress,
                 env.exit_host_resolver(),
-                taildrop,
-                funnel_ingress,
-            ));
+                env.taildrop_store.clone(),
+                env.funnel_ingress.clone(),
+            );
+            // A terminal accept error must also reach the runtime's supervisor.
+            let actor = slf.downgrade();
+            let shutdown = env.shutdown.clone();
+            joinset.spawn(async move {
+                server.await;
+                if !*shutdown.borrow()
+                    && let Some(actor) = actor.upgrade()
+                {
+                    actor.kill();
+                }
+            });
         }
 
         Ok(Self {
