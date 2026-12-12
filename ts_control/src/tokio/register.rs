@@ -18,7 +18,7 @@ pub enum RegistrationError {
     MachineNotAuthorized(Option<Url>),
 
     /// Control rejected registration with a specific reason (the RegisterResponse `Error` field),
-    /// e.g. "invalid key: API key does not exist". No interactive auth URL was offered.
+    /// e.g. "invalid key: API key does not exist". This takes precedence over any auth URL.
     #[error("control rejected registration: {0}")]
     Rejected(String),
 
@@ -125,23 +125,18 @@ impl From<InternalErrorKind> for crate::InternalErrorKind {
 
 /// Classify a parsed [`RegisterResponse`] into success or a typed [`RegistrationError`].
 ///
-/// Pure and side-effect-free so it can be unit-tested directly (the network round-trip in
-/// [`register`] is not). When the machine is not authorized:
-/// - a non-empty `auth_url` means interactive auth is pending -> `MachineNotAuthorized(Some(url))`;
-/// - otherwise control gave a hard rejection. Surface its `error` reason verbatim if present
-///   (e.g. "invalid key: API key does not exist") instead of a generic error (tsr-kqj);
-/// - an empty `error` with no auth URL falls back to `MachineNotAuthorized(None)`.
+/// A nonempty `Error` overrides all other fields (Go v1.106.0,
+/// `control/controlclient/direct.go:857-859`). Otherwise, an unauthorized machine needs
+/// interactive login if control supplied an auth URL, or admin approval if it did not.
 fn classify_register_response(resp: &RegisterResponse) -> Result<(), RegistrationError> {
+    if !resp.error.is_empty() {
+        return Err(RegistrationError::Rejected(resp.error.to_string()));
+    }
     if !resp.machine_authorized {
         if !resp.auth_url.is_empty() {
             return Err(RegistrationError::MachineNotAuthorized(Some(
                 resp.auth_url.parse()?,
             )));
-        }
-        // No interactive auth URL — control gave a hard rejection. Surface its reason verbatim if
-        // present (e.g. "invalid key: API key does not exist") instead of a generic error.
-        if !resp.error.is_empty() {
-            return Err(RegistrationError::Rejected(resp.error.to_string()));
         }
         return Err(RegistrationError::MachineNotAuthorized(None));
     }
@@ -627,6 +622,79 @@ mod tests {
         );
     }
 
+    /// Go v1.106.0 returns Error before considering any other response field
+    /// (control/controlclient/direct.go:857-859).
+    #[test]
+    fn registration_error_takes_precedence() {
+        let go = GoResign::load();
+        let reason = "  rejected \"node\"\n";
+        for field in ["plain_response", "resign_response"] {
+            let mut wire: serde_json::Value = serde_json::from_str(go.text(field)).unwrap();
+            wire["Error"] = reason.into();
+            for authorized in [false, true] {
+                wire["MachineAuthorized"] = authorized.into();
+                for expired in [false, true] {
+                    wire["NodeKeyExpired"] = expired.into();
+                    for url in ["", "https://login.example.com/a/abc123", "bad url"] {
+                        wire["AuthURL"] = url.into();
+                        let body = wire.to_string();
+                        let resp: RegisterResponse = serde_json::from_str(&body).unwrap();
+                        assert_eq!(
+                            classify_register_response(&resp),
+                            Err(RegistrationError::Rejected(reason.to_owned())),
+                            "{field}, authorized={authorized}, expired={expired}, url={url:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn registration_error_stops_after_one_post() {
+        use crate::tokio::fake_control::{FakeControl, Rejection, connect_with};
+
+        let control = FakeControl {
+            reject: Some(std::sync::Arc::new(|_, _| {
+                Some(Rejection {
+                    status: 200,
+                    retry_after: None,
+                    body: r#"{
+                        "User":{"ID":1}, "Login":{"ID":2,"Provider":"","LoginName":""},
+                        "MachineAuthorized":true, "AuthURL":"bad url", "Error":" ",
+                        "NodeKeyExpired":true, "NodeKeySignature":"AQ=="
+                    }"#,
+                })
+            })),
+            ..Default::default()
+        };
+        let (client, mut received) = connect_with(control).await;
+        let result = register(
+            &crate::Config::default(),
+            &CarriedNodeState::default(),
+            &"https://control.example.com/".parse().unwrap(),
+            None,
+            None,
+            &ts_keys::NodeState::generate(),
+            &[],
+            &client,
+        )
+        .await;
+        assert_eq!(result, Err(RegistrationError::Rejected(" ".to_owned())));
+        assert_eq!(received.try_recv().unwrap().0, "/machine/register");
+        assert!(received.is_empty());
+    }
+
+    #[test]
+    fn malformed_auth_url_without_error_is_a_url_error_when_unauthorized() {
+        let body = register_response_json(false, "bad url", "");
+        let resp: RegisterResponse = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            classify_register_response(&resp),
+            Err(RegistrationError::Internal(InternalErrorKind::Url))
+        );
+    }
+
     /// A not-authorized response with neither an auth URL nor an `Error` falls back to
     /// `MachineNotAuthorized(None)`.
     #[test]
@@ -638,8 +706,7 @@ mod tests {
         assert_eq!(err, RegistrationError::MachineNotAuthorized(None));
     }
 
-    /// A not-authorized response with a non-empty `AuthURL` means interactive auth is pending and
-    /// yields `MachineNotAuthorized(Some(url))` (the auth URL takes precedence).
+    /// Without an `Error`, an unauthorized response with an `AuthURL` requests interactive login.
     #[test]
     fn rejection_with_auth_url_yields_machine_not_authorized_some() {
         let body = register_response_json(false, "https://login.example.com/a/abc123", "");
@@ -654,7 +721,7 @@ mod tests {
         );
     }
 
-    /// An authorized response classifies as success.
+    /// An authorized response with no error classifies as success.
     #[test]
     fn authorized_response_is_ok() {
         let body = register_response_json(true, "", "");
@@ -694,7 +761,7 @@ mod tests {
     }
 
     /// Regression: a hard `Rejected(msg)` (bad/expired/unknown key — what `classify_register_response`
-    /// returns for not-authorized WITH an error reason) maps to `crate::Error::Registration(msg)`,
+    /// returns for any nonempty `Error`) maps to `crate::Error::Registration(msg)`,
     /// which is DISTINCT from the transient `NeedsMachineAuth`. The runner routes `Registration` to
     /// its terminal `Failed` arm, so a genuine auth failure still terminates — tsr-dvu must NOT turn
     /// real rejections into infinite polls.
