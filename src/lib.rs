@@ -1724,8 +1724,9 @@ impl Device {
     /// [`watch_state`](Self::watch_state) and [`watch_netmap`](Self::watch_netmap) by hand. `mask`
     /// ([`NotifyWatchOpt`]) front-loads the current state as an initial snapshot on subscribe
     /// (`INITIAL_STATE` / `INITIAL_NETMAP`), mirroring Go's `NotifyInitialState` /
-    /// `NotifyInitialNetMap`. Delivery is best-effort (a slow consumer drops notifications rather
-    /// than stalling the runtime); the stream ends when the device shuts down.
+    /// `NotifyInitialNetMap`. A full queue ends the watch and discards stale notifications.
+    /// Use [`recv`](IpnBusWatcher::recv) to distinguish lag from shutdown. In either case,
+    /// [`next`](IpnBusWatcher::next) returns `None`.
     pub async fn watch_ipn_bus(&self, mask: NotifyWatchOpt) -> Result<IpnBusWatcher, Error> {
         self.runtime.watch_ipn_bus(mask).await.map_err(Into::into)
     }
