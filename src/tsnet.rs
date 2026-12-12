@@ -151,25 +151,37 @@ pub trait StateStore: Send + Sync {
 /// `FileStore`/custom [`StateStore`] only for a non-default location or a bespoke backend.
 pub struct FileStore {
     path: PathBuf,
+    resolved: std::sync::OnceLock<PathBuf>,
 }
 
 impl FileStore {
     /// A file store writing to `dir/`[`STATE_FILE`].
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self {
-            path: dir.into().join(STATE_FILE),
-        }
+        Self::at(dir.into().join(STATE_FILE))
     }
 
     /// A file store writing to an exact file path.
     pub fn at(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self {
+            path: path.into(),
+            resolved: std::sync::OnceLock::new(),
+        }
+    }
+
+    // Bind a relative path on first use, so the asynchronous writer always updates
+    // the same file the server read at boot, even if the working directory changes.
+    fn path(&self) -> std::io::Result<&std::path::Path> {
+        if let Some(path) = self.resolved.get() {
+            return Ok(path);
+        }
+        let path = std::path::absolute(&self.path)?;
+        Ok(self.resolved.get_or_init(|| path))
     }
 }
 
 impl StateStore for FileStore {
     fn read_state(&self, _id: &str) -> std::io::Result<Option<Vec<u8>>> {
-        match std::fs::read(&self.path) {
+        match std::fs::read(self.path()?) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
@@ -180,10 +192,11 @@ impl StateStore for FileStore {
     /// file is replaced atomically and owner-only (`atomicfile.WriteFile(path, bs, 0600)`), so a
     /// crash mid-write leaves the previous identity rather than a truncated one.
     fn write_state(&self, _id: &str, value: &[u8]) -> std::io::Result<()> {
-        if let Some(parent) = self.path.parent() {
+        let path = self.path()?;
+        if let Some(parent) = path.parent() {
             crate::state_file::mk_state_dir(parent)?;
         }
-        crate::state_file::write_atomic(&self.path, value)
+        crate::state_file::write_atomic(path, value)
     }
 }
 
@@ -3648,6 +3661,32 @@ mod key_commit_tests {
             drop(retained);
         }
 
+        /// Change the working directory only in this isolated child. A relative FileStore
+        /// must commit a rotation to the file it read at boot, even after a directory change.
+        async fn relative_file_store_keeps_its_boot_path(dir: &std::path::Path) {
+            let original = std::env::current_dir().unwrap();
+            let later = dir.join("later");
+            std::fs::create_dir_all(&later).unwrap();
+            std::env::set_current_dir(dir).unwrap();
+            let mut srv = Server::new();
+            srv.store = Some(Arc::new(FileStore::new("state")));
+            let boot = srv.build_config().await.unwrap().key_state;
+            let (tx, rx) = watch::channel(boot.clone());
+            let writer = srv.key_dest().unwrap().unwrap().spawn_writer(rx);
+            std::env::set_current_dir(&later).unwrap();
+            let k2 = NodeKeyPair::new();
+            tx.send_replace(rotated(&boot, &k2));
+            drop(tx);
+            writer.await.unwrap();
+            std::env::set_current_dir(original).unwrap();
+
+            assert!(!later.join("state").join(STATE_FILE).exists());
+            let mut restart = Server::new();
+            restart.store = Some(Arc::new(FileStore::new(dir.join("state"))));
+            let reloaded = restart.build_config().await.unwrap().key_state;
+            assert_eq!(reloaded.node_key.public_key(), k2.public);
+        }
+
         #[test]
         #[ignore = "run by its parent, in a process with the experiment opt-in"]
         fn real_device_scenarios() {
@@ -3657,6 +3696,7 @@ mod key_commit_tests {
                 .build()
                 .unwrap()
                 .block_on(async {
+                    relative_file_store_keeps_its_boot_path(&dir).await;
                     restart_replays_a_cache_only_under_the_committed_key(&dir).await;
                     close_ends_the_writer_of_a_started_device(&dir).await;
                     close_does_not_wait_when_the_device_cannot_be_reclaimed(&dir).await;
