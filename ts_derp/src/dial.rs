@@ -1,12 +1,17 @@
 //! Logic for connecting to a derp server.
 
-use core::net::{IpAddr, SocketAddr};
+use core::{
+    future::Future,
+    net::{IpAddr, SocketAddr},
+    time::Duration,
+};
 use std::io;
 
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
     task::JoinSet,
+    time,
 };
 use ts_tls_util::ServerName;
 
@@ -101,16 +106,55 @@ pub async fn dial_region_tls<'c>(
     Ok(Some((tls_conn, server, remote_addr)))
 }
 
+/// How long one server gets to accept a TCP connection before the next server is tried. This
+/// covers DNS (for [`IpUsage::UseDns`]) and the TCP connect of both address families.
+///
+/// Go v1.106.0 `dialNodeTimeout` (derp/derphttp/derphttp_client.go:804,835).
+pub const DIAL_NODE_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// Discard late results even if both the timer and the I/O are ready on the same poll.
+/// Tokio's `timeout_at` polls the inner future first.
+pub(crate) async fn before_deadline<F: Future>(
+    deadline: time::Instant,
+    step: F,
+) -> Option<F::Output> {
+    if time::Instant::now() >= deadline {
+        return None;
+    }
+    let result = time::timeout_at(deadline, step).await.ok()?;
+    (time::Instant::now() < deadline).then_some(result)
+}
+
 /// Attempt to establish a TCP connection to one of the listed servers.
 ///
 /// The servers are attempted serially; both IPv4 and IPv6 connections are concurrently
-/// attempted for each server (if respectively enabled in the [`ServerConnInfo`]).
+/// attempted for each server (if respectively enabled in the [`ServerConnInfo`]). Each server
+/// gets [`DIAL_NODE_TIMEOUT`]; a server that has not connected by then counts as failed and the
+/// next one is tried (Go `dialRegion`, derp/derphttp/derphttp_client.go:710-727).
 ///
 /// Returns `None` if no server could be dialed, whether due to encountered errors or
 /// because they were not configured to be reachable (both ipv4/ipv6 disabled or stun_only).
 pub async fn dial_region_tcp<'c>(
     servers: impl IntoIterator<Item = &'c ServerConnInfo>,
 ) -> Option<(TcpStream, &'c ServerConnInfo)> {
+    let (conn, server) = dial_region_with(servers, dial_server).await?;
+    tracing::trace!(
+        remote_addr = %conn.peer_addr().unwrap_or((core::net::Ipv4Addr::UNSPECIFIED, 0).into()),
+        %server.hostname,
+        "derp tcp dial ok",
+    );
+    Some((conn, server))
+}
+
+/// [`dial_region_tcp`] with the per-server dial supplied by the caller, so tests can stand in a
+/// server that never answers.
+async fn dial_region_with<'c, C, F>(
+    servers: impl IntoIterator<Item = &'c ServerConnInfo>,
+    mut dial: impl FnMut(&'c ServerConnInfo) -> F,
+) -> Option<(C, &'c ServerConnInfo)>
+where
+    F: Future<Output = Result<Option<C>, Error>>,
+{
     for server in servers {
         if server.stun_only {
             tracing::trace!(%server.hostname, "server is stun only, skip");
@@ -120,20 +164,22 @@ pub async fn dial_region_tcp<'c>(
         // SelfSigned is now supported via SHA-256 cert pinning in dial_region_tls.
         // InsecureForTests is allowed through -- TLS verification is skipped in dial_region_tls.
 
-        match dial_server(server).await {
-            Ok(Some(conn)) => {
-                tracing::trace!(
-                    remote_addr = %conn.peer_addr().unwrap_or((core::net::Ipv4Addr::UNSPECIFIED, 0).into()),
-                    %server.hostname,
-                    "derp tcp dial ok",
-                );
-                return Some((conn, server));
-            }
-            Ok(None) => {
+        let deadline = time::Instant::now() + DIAL_NODE_TIMEOUT;
+        match before_deadline(deadline, dial(server)).await {
+            Some(Ok(Some(conn))) => return Some((conn, server)),
+            Some(Ok(None)) => {
                 continue;
             }
-            Err(e) => {
+            Some(Err(e)) => {
                 tracing::error!(error = %e, %server.hostname, "failed tcp dialing server");
+                continue;
+            }
+            None => {
+                tracing::error!(
+                    %server.hostname,
+                    timeout_ms = DIAL_NODE_TIMEOUT.as_millis() as u64,
+                    "tcp dial of derp server timed out",
+                );
                 continue;
             }
         }
@@ -203,5 +249,89 @@ async fn dial_by_ipusage(
             TcpStream::connect((ip, port)).await.map(Some)
         }
         IpUsage::UseDns => TcpStream::connect((hostname, port)).await.map(Some),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::TlsValidationConfig;
+
+    fn server(hostname: &str) -> ServerConnInfo {
+        ServerConnInfo {
+            hostname: hostname.to_owned(),
+            ipv4: IpUsage::UseDns,
+            ipv6: IpUsage::Disable,
+            tls_validation_config: TlsValidationConfig::CommonName {
+                common_name: hostname.to_owned(),
+            },
+            https_port: 443,
+            stun_port: None,
+            stun_only: false,
+            supports_port_80: false,
+        }
+    }
+
+    /// A server that never answers the TCP dial is given up after Go's 1.5 s `dialNodeTimeout`,
+    /// and the next server in the region is dialed (derp/derphttp/derphttp_client.go:716-723,804).
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_server_is_skipped_after_the_node_timeout() {
+        let servers = [server("stalled.example"), server("next.example")];
+        let start = time::Instant::now();
+        let mut dialed = Vec::new();
+        let got = time::timeout(
+            Duration::from_secs(60),
+            dial_region_with(&servers, |server| {
+                dialed.push(server.hostname.clone());
+                let stalled = server.hostname == "stalled.example";
+                async move {
+                    if stalled {
+                        // Neither connects nor fails: a SYN into a black hole.
+                        std::future::pending::<()>().await;
+                    }
+                    Ok(Some(server.hostname.clone()))
+                }
+            }),
+        )
+        .await
+        .expect("a stalled server must not hang the region dial");
+
+        let (conn, server) = got.expect("the next server must be dialed");
+        assert_eq!(conn, "next.example");
+        assert_eq!(server.hostname, "next.example");
+        assert_eq!(dialed, ["stalled.example", "next.example"]);
+        assert_eq!(start.elapsed(), Duration::from_millis(1500));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_tcp_success_does_not_win_after_the_node_timeout() {
+        let servers = [server("late.example"), server("next.example")];
+        let mut dial = Box::pin(dial_region_with(&servers, async |server| {
+            if server.hostname == "late.example" {
+                time::sleep(Duration::from_secs(2)).await;
+            }
+            Ok(Some(()))
+        }));
+        assert!(futures::poll!(&mut dial).is_pending());
+        // The executor resumes after both the TCP result and its timeout are ready.
+        time::advance(Duration::from_secs(2)).await;
+        assert_eq!(dial.await.unwrap().1.hostname, "next.example");
+    }
+
+    /// Every server stalls: the region dial reports no server, one node timeout per server.
+    #[tokio::test(start_paused = true)]
+    async fn a_region_of_stalled_servers_gives_up() {
+        let servers = [server("a.example"), server("b.example")];
+        let start = time::Instant::now();
+        let got = time::timeout(
+            Duration::from_secs(60),
+            dial_region_with(&servers, async |_| {
+                std::future::pending::<Result<Option<()>, Error>>().await
+            }),
+        )
+        .await
+        .expect("stalled servers must not hang the region dial");
+        assert!(got.is_none());
+        assert_eq!(start.elapsed(), DIAL_NODE_TIMEOUT * 2);
     }
 }
