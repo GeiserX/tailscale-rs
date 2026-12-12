@@ -165,9 +165,9 @@ impl Netstack {
             }
             TcpListenCommand::Listen { local_endpoint }
             | TcpListenCommand::ListenPending { local_endpoint, .. } => {
-                if self.config.command_channel_capacity.is_some() {
-                    self.reap_cancelled_listeners();
-                }
+                // A listen can be queued ahead of the cancellation wakeup even when
+                // the channel is unbounded. Free abandoned reservations before allocation.
+                self.reap_cancelled_listeners();
                 let cancelled = match cmd {
                     TcpListenCommand::ListenPending { cancelled, .. } => Some(cancelled),
                     _ => None,

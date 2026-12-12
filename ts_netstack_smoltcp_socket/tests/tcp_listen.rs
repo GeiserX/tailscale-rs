@@ -157,3 +157,30 @@ fn dropping_listen_before_or_after_the_reply_releases_only_its_port() {
         });
     }
 }
+
+#[test]
+fn queued_listen_can_reuse_a_cancelled_reservation_before_the_reap_command() {
+    for capacity in [None, Some(1)] {
+        let mut stack = Netstack::new(
+            Config {
+                command_channel_capacity: capacity,
+                ..Config::default()
+            },
+            Instant::ZERO,
+        );
+        let ch = stack.command_channel();
+        let local = addr(12345);
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut first = Box::pin(ch.tcp_listen(local));
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        stack.process_cmds(); // The successful reply is buffered.
+        let mut next = pin!(ch.tcp_listen(local));
+        assert!(next.as_mut().poll(&mut cx).is_pending());
+        drop(first); // ReapCancelled goes behind the second listen or hits a full queue.
+        stack.process_cmds();
+
+        let listener = drive(&mut stack, next).unwrap();
+        assert_eq!(listener.local_addr(), local);
+        assert!(drive(&mut stack, ch.tcp_listen(local)).is_err());
+    }
+}

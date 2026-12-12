@@ -595,6 +595,18 @@ pub(crate) fn decide(view: &DnsView, buf: &[u8]) -> Option<Decision> {
         return Some(reply(Rcode::Refused, &[]));
     }
 
+    // A literal dot inside a wire label is not a suffix boundary. Before joining labels,
+    // follow x/net v0.62.0 dns/dnsmessage/message.go:2072-2078 and Go v1.106.0
+    // net/dns/resolver/tsdns.go:1233-1239,1252-1262,1487-1500. The question failed
+    // to parse, so FORMERR has no question section and never goes upstream.
+    if q.name.0.iter().any(|label| label.contains('.')) {
+        let mut header = vec![0; 12];
+        header[..2].copy_from_slice(&id.to_be_bytes());
+        header[2] = 0x84 | u8::from(rd); // QR, AA, RD
+        header[3] = if rd { 0x81 } else { 0x01 }; // RA mirrors RD, RCODE = FORMERR
+        return Some(Decision::Reply(header));
+    }
+
     let canon = q.name.to_canon();
 
     // Go v1.106.0 net/dns/resolver/tsdns.go:1513-1520 handles PTR separately. For every
@@ -3279,6 +3291,26 @@ mod tests {
             let response = answer(&view, &query).expect("local reply");
             assert_eq!(parse_header(&response), (42, 3, 0));
             assert_eq!(nscount(&response), 0, "no authoritative zone");
+        }
+    }
+
+    #[test]
+    fn literal_dots_in_wire_labels_are_format_errors_before_suffix_matching() {
+        let mut view = view_with_peer();
+        view.cfg.resolvers = vec![udp("192.0.2.53:53")];
+        for labels in [
+            &["foo.onion"][..],
+            &["host", "foo.onion"][..],
+            &["foo.bar", "example"][..],
+        ] {
+            let mut query = build_query(42, labels, 16, 1);
+            for rd in [false, true] {
+                query[2] = u8::from(rd);
+                let response = answer(&view, &query).expect("local format error");
+                assert_eq!(parse_header(&response), (42, 1, 0));
+                assert_eq!(&response[4..], &[0; 8]); // Empty sections, no question echoed.
+                assert_eq!(&response[2..4], if rd { &[0x85, 0x81] } else { &[0x84, 1] });
+            }
         }
     }
 
