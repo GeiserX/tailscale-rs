@@ -54,23 +54,24 @@
 //! Go's `Notify` has no packet-filter cap-grant field (caps are an internal `WhoIs` input, not an
 //! embedder notification), so the retained cap-grants cell is intentionally **not** surfaced here.
 //!
-//! # Lossy by design
+//! # Slow watchers
 //!
-//! Like Go's bus (a bounded 128-deep channel drained with a non-blocking `select { case ch<-n:
-//! default: drop }`), delivery is best-effort: the per-watcher [`mpsc`](tokio::sync::mpsc) channel
-//! is bounded at [`NOTIFY_BUFFER`](crate::ipn_bus::NOTIFY_BUFFER) and a notification for a watcher
-//! whose buffer is full is **dropped**, never
-//! blocking the producer. The underlying `watch` cells are themselves coalescing, so a slow consumer
-//! observes the latest state, not every intermediate — the right semantics for state/netmap
-//! snapshots (and the reason this bus is not used for any at-least-once delivery).
+//! Source `watch` cells can coalesce intermediate values before the bus reads them. Once a
+//! notification reaches the per-watcher queue, overflow ends that watch. As in Go's default
+//! mode (`ipn/ipnlocal/local.go:4409-4429,4451-4459`), the producer never waits for space.
+//! The consumer discards the backlog and receives [`WatchError::Lagged`] once, then
+//! [`WatchError::Closed`]. Subscribe again with an initial snapshot to recover.
+
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use tokio::sync::{mpsc, watch};
 
 use crate::{device_state::DeviceState, status::StatusNode};
 
-/// Per-watcher notification buffer depth. Matches Go's `ipn` bus channel size
-/// (`make(chan *ipn.Notify, 128)`): a bounded queue that the producer never blocks on — a full
-/// buffer drops the notification (see module docs).
+/// Per-watcher notification buffer depth (Go `ipn/ipnlocal/local.go:3972`).
 pub const NOTIFY_BUFFER: usize = 128;
 
 /// Selects which initial-state fields are front-loaded into the first [`Notify`] when a watcher
@@ -143,28 +144,92 @@ impl Notify {
     }
 }
 
-/// A handle to a live [IPN bus](self) subscription, mirroring Go's `IPNBusWatcher`. Await
-/// [`next`](Self::next) to receive [`Notify`] events; it returns `None` when the stream ends (the
-/// runtime shut down, or this watcher was dropped).
-#[derive(Debug)]
-pub struct IpnBusWatcher {
-    rx: mpsc::Receiver<Notify>,
+/// Why an [`IpnBusWatcher`] stopped delivering notifications.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum WatchError {
+    /// The runtime shut down, a source closed, or lag was already reported.
+    #[error("IPN bus watch closed")]
+    Closed,
+    /// The queue overflowed. Re-subscribe with a fresh snapshot.
+    // Go ipn/ipnlocal/local.go:3960,4454-4459.
+    #[error("IPN bus consumer fell behind; closing watch")]
+    Lagged,
 }
 
-impl IpnBusWatcher {
-    /// Await the next [`Notify`]. Returns `None` once the bus has terminated (runtime shutdown or
-    /// every source cell's sender dropped) — the clean end-of-stream signal, like Go's watcher
-    /// channel closing.
-    pub async fn next(&mut self) -> Option<Notify> {
-        self.rx.recv().await
+impl WatchError {
+    /// Whether this watch lost notifications because its queue overflowed.
+    pub fn is_lagged(&self) -> bool {
+        matches!(self, Self::Lagged)
     }
 }
 
-/// Spawn the bus task feeding `tx` and return the consumer handle. Reads cloned `watch` receivers
-/// (so it never contends with the runtime's own readers) and a `shutdown` receiver that terminates
-/// the task. The task self-terminates on shutdown, on any source sender dropping, or when the
-/// returned [`IpnBusWatcher`] is dropped (the `tx` send then reports the channel closed) — so it
-/// cannot leak past the runtime or a discarded watcher.
+/// A handle to a live [IPN bus](self) subscription, mirroring Go's `IPNBusWatcher`.
+/// Use [`recv`](Self::recv) to distinguish overflow from normal closure.
+#[derive(Debug)]
+pub struct IpnBusWatcher {
+    rx: Option<mpsc::Receiver<Notify>>,
+    lagged: Arc<AtomicBool>,
+}
+
+impl IpnBusWatcher {
+    /// Receive the next notification. Overflow discards the backlog and returns
+    /// [`WatchError::Lagged`] once. Every later call returns [`WatchError::Closed`].
+    /// On normal shutdown, queued notifications remain available before closure.
+    pub async fn recv(&mut self) -> Result<Notify, WatchError> {
+        let frame = self.rx.as_mut().ok_or(WatchError::Closed)?.recv().await;
+        // Check *after* waking: the queue can fill while this future is parked. The only
+        // sender stops on overflow, so dropping the receiver discards the entire stale queue.
+        if self.lagged.load(Ordering::Acquire) {
+            self.rx = None;
+            return Err(WatchError::Lagged);
+        }
+        frame.ok_or(WatchError::Closed)
+    }
+
+    /// Await the next [`Notify`]. Returns `None` on shutdown or lag.
+    pub async fn next(&mut self) -> Option<Notify> {
+        self.recv().await.ok()
+    }
+}
+
+struct BusSender {
+    tx: mpsc::Sender<Notify>,
+    lagged: Arc<AtomicBool>,
+}
+
+fn bus_channel() -> (BusSender, IpnBusWatcher) {
+    let (tx, rx) = mpsc::channel(NOTIFY_BUFFER);
+    let lagged = Arc::new(AtomicBool::new(false));
+    let sender = BusSender {
+        tx,
+        lagged: lagged.clone(),
+    };
+    (
+        sender,
+        IpnBusWatcher {
+            rx: Some(rx),
+            lagged,
+        },
+    )
+}
+
+impl BusSender {
+    /// Return true to stop the bus task on disconnect or the first failed enqueue.
+    fn deliver(&self, n: Notify) -> bool {
+        match self.tx.try_send(n) {
+            Ok(()) => false,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                // The queue has no room for a terminal error. Signal it out of band.
+                self.lagged.store(true, Ordering::Release);
+                true
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => true,
+        }
+    }
+}
+
+/// Spawn one bus task per watcher. Shutdown, source closure, consumer drop or lag ends it.
 pub(crate) fn spawn_watcher(
     mask: NotifyWatchOpt,
     state_rx: watch::Receiver<DeviceState>,
@@ -173,7 +238,7 @@ pub(crate) fn spawn_watcher(
     self_rx: watch::Receiver<Option<ts_control::Node>>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> IpnBusWatcher {
-    let (tx, rx) = mpsc::channel(NOTIFY_BUFFER);
+    let (sender, watcher) = bus_channel();
     tokio::spawn(run_bus(
         mask,
         state_rx,
@@ -181,22 +246,9 @@ pub(crate) fn spawn_watcher(
         browser_rx,
         self_rx,
         shutdown_rx,
-        tx,
+        sender,
     ));
-    IpnBusWatcher { rx }
-}
-
-/// Try to deliver `n`, returning `true` when the bus should stop (the consumer is gone).
-///
-/// Mirrors Go's non-blocking `select { case ch <- n: default: /* drop */ }`: a `Full` buffer drops
-/// the notification and keeps streaming (best-effort delivery, never block the producer); a `Closed`
-/// channel means the watcher was dropped, so the task is done.
-fn deliver(tx: &mpsc::Sender<Notify>, n: Notify) -> bool {
-    match tx.try_send(n) {
-        Ok(()) => false,
-        Err(mpsc::error::TrySendError::Full(_)) => false,
-        Err(mpsc::error::TrySendError::Closed(_)) => true,
-    }
+    watcher
 }
 
 /// The interactive-login URL implied by a device state: `Some` only for [`DeviceState::NeedsLogin`].
@@ -223,14 +275,14 @@ fn state_notify(state: DeviceState) -> Notify {
 /// snapshot, the `borrow_and_update` that prevents an initial-value busy-loop, the shutdown arm, and
 /// sender-drop termination — is unit-testable against plain `watch`/`mpsc` channels without standing
 /// up a runtime (mirrors [`device_state::wait_for_running`](crate::device_state::wait_for_running)).
-pub(crate) async fn run_bus(
+async fn run_bus(
     mask: NotifyWatchOpt,
     mut state_rx: watch::Receiver<DeviceState>,
     mut peer_rx: watch::Receiver<Vec<StatusNode>>,
     mut browser_rx: watch::Receiver<Option<url::Url>>,
     mut self_rx: watch::Receiver<Option<ts_control::Node>>,
     mut shutdown_rx: watch::Receiver<bool>,
-    tx: mpsc::Sender<Notify>,
+    sender: BusSender,
 ) {
     // If the runtime is already shutting down, end before doing anything. This also marks the
     // shutdown cell's initial `false` as *seen* so the `select!` arm below doesn't fire spuriously
@@ -269,7 +321,7 @@ pub(crate) async fn run_bus(
     // the streaming arm from ticking on the value present at subscribe time; comparing against it
     // keeps a repeated identical self node (control re-sending it unchanged) from ticking at all.
     let mut last_self = self_rx.borrow_and_update().clone();
-    if !initial.is_empty() && deliver(&tx, initial) {
+    if !initial.is_empty() && sender.deliver(initial) {
         return;
     }
 
@@ -287,13 +339,13 @@ pub(crate) async fn run_bus(
             // idle (quiet) device that next change might be far off, so without this arm a dropped
             // watcher would leave the task parked until shutdown. `Sender::closed()` resolves once
             // every receiver is gone.
-            _ = tx.closed() => return,
+            _ = sender.tx.closed() => return,
             changed = state_rx.changed() => {
                 if changed.is_err() {
                     return;
                 }
                 let state = state_rx.borrow_and_update().clone();
-                if deliver(&tx, state_notify(state)) {
+                if sender.deliver(state_notify(state)) {
                     return;
                 }
             }
@@ -307,7 +359,7 @@ pub(crate) async fn run_bus(
                     net_map: Some(peers),
                     browse_to_url: None,
                 };
-                if deliver(&tx, notify) {
+                if sender.deliver(notify) {
                     return;
                 }
             }
@@ -336,7 +388,7 @@ pub(crate) async fn run_bus(
                         net_map: Some(peers),
                         browse_to_url: None,
                     };
-                    if deliver(&tx, notify) {
+                    if sender.deliver(notify) {
                         return;
                     }
                 }
@@ -356,7 +408,7 @@ pub(crate) async fn run_bus(
                         net_map: None,
                         browse_to_url: Some(url),
                     };
-                    if deliver(&tx, notify) {
+                    if sender.deliver(notify) {
                         return;
                     }
                 }
@@ -369,7 +421,7 @@ pub(crate) async fn run_bus(
 mod tests {
     use core::time::Duration;
 
-    use tokio::sync::{mpsc, watch};
+    use tokio::sync::watch;
 
     use super::*;
 
@@ -405,24 +457,8 @@ mod tests {
         let (browser_tx, browser_rx) = watch::channel(None);
         let (self_tx, self_rx) = watch::channel(self_node);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let (tx, rx) = mpsc::channel(NOTIFY_BUFFER);
-        tokio::spawn(run_bus(
-            mask,
-            state_rx,
-            peer_rx,
-            browser_rx,
-            self_rx,
-            shutdown_rx,
-            tx,
-        ));
-        (
-            state_tx,
-            peer_tx,
-            browser_tx,
-            shutdown_tx,
-            self_tx,
-            IpnBusWatcher { rx },
-        )
+        let watcher = spawn_watcher(mask, state_rx, peer_rx, browser_rx, self_rx, shutdown_rx);
+        (state_tx, peer_tx, browser_tx, shutdown_tx, self_tx, watcher)
     }
 
     /// How long a test waits for a frame it expects. A missing frame then fails the test instead of
@@ -652,17 +688,14 @@ mod tests {
         let (browser_tx, browser_rx) = watch::channel(None);
         let (self_tx, self_rx) = watch::channel(None);
         let (_shutdown_tx, shutdown_rx) = watch::channel(true);
-        let (tx, rx) = mpsc::channel(NOTIFY_BUFFER);
-        tokio::spawn(run_bus(
+        let mut w = spawn_watcher(
             NotifyWatchOpt::INITIAL_STATE,
             state_rx,
             peer_rx,
             browser_rx,
             self_rx,
             shutdown_rx,
-            tx,
-        ));
-        let mut w = IpnBusWatcher { rx };
+        );
         assert_eq!(w.next().await, None, "already-shutdown must emit nothing");
         // Keep the source senders alive until after the assertion so termination is attributable to
         // the shutdown flag, not a sender drop.
@@ -763,34 +796,80 @@ mod tests {
         }
     }
 
-    /// "Lossy by design": when the consumer never drains, a flood of changes fills the bounded
-    /// buffer and excess notifications are DROPPED — the producer (`send_replace` on the source
-    /// cell + the bus task) must never block. If `deliver` were changed to a blocking `send().await`,
-    /// the bus task would wedge and the subsequent shutdown would never be observed → this test would
-    /// hang (caught by the suite timeout). Proves the non-blocking `try_send` contract.
+    fn full_queue() -> (BusSender, IpnBusWatcher) {
+        let (sender, watcher) = bus_channel();
+        for _ in 0..NOTIFY_BUFFER {
+            assert!(!sender.deliver(state_notify(DeviceState::Connecting)));
+        }
+        (sender, watcher)
+    }
+
+    /// A full queue alone is fine. Freeing a slot lets the next update through in FIFO order,
+    /// and ordinary shutdown preserves all queued frames.
     #[tokio::test]
-    async fn full_buffer_drops_and_never_blocks_producer() {
-        let (state_tx, _p, _b, shutdown_tx, _me, mut w) =
-            harness(NotifyWatchOpt::empty(), DeviceState::Connecting, Vec::new());
-        // Never call w.next(): the per-watcher mpsc fills to NOTIFY_BUFFER then drops the rest.
-        // Push well past the buffer depth; yield so the bus task runs each send.
-        for _ in 0..(NOTIFY_BUFFER * 2 + 16) {
-            state_tx.send_replace(DeviceState::Running);
-            state_tx.send_replace(DeviceState::Connecting);
-            tokio::task::yield_now().await;
+    async fn full_queue_without_overflow_drains_in_order() {
+        let (sender, mut watcher) = full_queue();
+        let connecting = state_notify(DeviceState::Connecting);
+        assert_eq!(watcher.recv().await, Ok(connecting.clone()));
+        let running = state_notify(DeviceState::Running);
+        assert!(!sender.deliver(running.clone()));
+        drop(sender);
+        for _ in 1..NOTIFY_BUFFER {
+            assert_eq!(watcher.recv().await, Ok(connecting.clone()));
         }
-        // The producer never blocked (we got here). The bus task is also not wedged: a shutdown is
-        // still observed promptly and ends the stream once the buffer drains.
-        shutdown_tx.send_replace(true);
-        // Drain whatever buffered (≤ NOTIFY_BUFFER) then the stream must terminate with None.
-        let mut drained = 0usize;
-        while let Some(_n) = w.next().await {
-            drained += 1;
-            assert!(
-                drained <= NOTIFY_BUFFER,
-                "buffer must be bounded at NOTIFY_BUFFER ({NOTIFY_BUFFER}), drained {drained}"
-            );
+        assert_eq!(watcher.recv().await, Ok(running));
+        assert_eq!(watcher.recv().await, Err(WatchError::Closed));
+    }
+
+    /// Poll the real bus once to subscribe and again with a self-only change. No scheduling
+    /// or source coalescing can mask the overflow, and waiting for capacity fails the second poll.
+    #[tokio::test]
+    async fn overflow_stops_bus_and_reports_lag_once_before_close() {
+        let (sender, mut watcher) = full_queue();
+        let (_state, state_rx) = watch::channel(DeviceState::Running);
+        let (_peers, peer_rx) = watch::channel(Vec::new());
+        let (_browser, browser_rx) = watch::channel(None);
+        let (me, self_rx) = watch::channel(None);
+        let (_shutdown, shutdown_rx) = watch::channel(false);
+        let mut bus = std::pin::pin!(run_bus(
+            NotifyWatchOpt::empty(),
+            state_rx,
+            peer_rx,
+            browser_rx,
+            self_rx,
+            shutdown_rx,
+            sender,
+        ));
+        assert!(futures::poll!(bus.as_mut()).is_pending());
+        me.send_replace(Some(self_node("me")));
+        assert!(futures::poll!(bus.as_mut()).is_ready());
+        assert_eq!(me.receiver_count(), 0);
+        let err = watcher.recv().await.unwrap_err();
+        assert_eq!(err, WatchError::Lagged);
+        assert!(err.is_lagged());
+        assert_eq!(
+            err.to_string(),
+            "IPN bus consumer fell behind; closing watch"
+        );
+        assert_eq!(watcher.recv().await, Err(WatchError::Closed));
+        assert_eq!(watcher.next().await, None);
+    }
+
+    #[tokio::test]
+    async fn parked_next_skips_stale_backlog_on_overflow() {
+        let (sender, mut watcher) = bus_channel();
+        {
+            let mut next = std::pin::pin!(watcher.next());
+            assert!(futures::poll!(next.as_mut()).is_pending());
+            // Overflow before the waiting consumer gets polled again. A lag check only
+            // before the await would return the first stale frame here.
+            for _ in 0..NOTIFY_BUFFER {
+                assert!(!sender.deliver(state_notify(DeviceState::Connecting)));
+            }
+            assert!(sender.deliver(state_notify(DeviceState::Running)));
+            assert_eq!(next.await, None);
         }
+        assert_eq!(watcher.recv().await, Err(WatchError::Closed));
     }
 
     /// Dropping the `IpnBusWatcher` reclaims the bus task PROMPTLY via the `tx.closed()` select arm —
@@ -857,17 +936,14 @@ mod tests {
         let (browser_tx, browser_rx) = watch::channel(Some(consent_url()));
         let (self_tx, self_rx) = watch::channel(None);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let (tx, rx) = mpsc::channel(NOTIFY_BUFFER);
-        tokio::spawn(run_bus(
+        let mut w = spawn_watcher(
             NotifyWatchOpt::INITIAL_STATE | NotifyWatchOpt::INITIAL_NETMAP,
             state_rx,
             peer_rx,
             browser_rx,
             self_rx,
             shutdown_rx,
-            tx,
-        ));
-        let mut w = IpnBusWatcher { rx };
+        );
         let snap = w.next().await.expect("initial snapshot");
         // The snapshot carries state + net_map (masked) but NOT the pre-existing browser URL.
         assert_eq!(snap.state, Some(DeviceState::Running));

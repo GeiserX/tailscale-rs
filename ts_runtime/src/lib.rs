@@ -1590,10 +1590,10 @@ impl Runtime {
     /// [`watch_netmap`](Self::watch_netmap), and `pop_browser_url` — one source of truth, so the
     /// merged feed cannot diverge from those narrow views. Besides the registration-time login URL
     /// (carried by `NeedsLogin`), `browse_to_url` also streams the mid-session
-    /// `MapResponse.PopBrowserURL` (re-auth / consent on an already-running node). Delivery is
-    /// best-effort/lossy (a bounded per-watcher buffer; a notification is dropped rather than
-    /// blocking the runtime if a slow consumer's buffer fills), matching Go's bus. The stream ends
-    /// (`next` returns `None`) on runtime shutdown or when the watcher is dropped.
+    /// `MapResponse.PopBrowserURL` (re-auth / consent on an already-running node). If the queue fills,
+    /// the watcher discards pending notifications and closes. [`recv`](IpnBusWatcher::recv)
+    /// reports lag once before closure. [`next`](IpnBusWatcher::next) returns `None` for
+    /// both overflow and shutdown.
     pub async fn watch_ipn_bus(&self, mask: NotifyWatchOpt) -> Result<IpnBusWatcher, Error> {
         // The peer-set cell lives on the peer-tracker actor; obtain a receiver the same way
         // `watch_netmap` does. State + shutdown cells are held here.
