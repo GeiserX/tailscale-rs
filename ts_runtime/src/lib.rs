@@ -1200,14 +1200,16 @@ impl Runtime {
 
     /// Resolve which node owns a tailnet source address.
     ///
-    /// Maps the destination IP of `addr` to its owning node. Mirrors tsnet's `LocalClient::WhoIs`.
-    /// Returns `None` if no peer holds that tailnet IP.
+    /// Maps the IP of `addr` to its owning node, a peer or this node itself. Mirrors tsnet's
+    /// `LocalClient::WhoIs`. Returns `None` if no node holds that tailnet IP.
     ///
     /// The returned [`WhoIs`] additionally carries the **flow-scoped** peer-capability grants
     /// ([`WhoIs::cap_map`], Go `apitype.WhoIsResponse.CapMap`): the caps control's packet-filter
-    /// application rules authorize for traffic from THIS node (the flow source) to `addr` (the
-    /// destination). Empty when no grant matches. (The node-level cap map rides
-    /// [`WhoIs::capabilities`].)
+    /// application rules authorize for traffic from the looked-up node (the flow source) to THIS
+    /// node (the destination), as Go's `PeerCaps` computes them. The first address of the
+    /// looked-up node determines the source IP, even for a query using its other address.
+    /// Empty when no grant matches, this node lacks that address family, shields are up, or
+    /// the packet filter was rejected. Node attributes are in [`WhoIs::capabilities`].
     pub async fn whois(&self, addr: core::net::SocketAddr) -> Result<Option<WhoIs>, Error> {
         let whois = self
             .peer_tracker
@@ -1224,22 +1226,14 @@ impl Runtime {
             return Ok(None);
         };
 
-        // Fill the flow-scoped cap map: src = this node's own tailnet IP (of the dst's family),
-        // dst = the queried address. A grant applies when its source matches the flow source — `src`
-        // ∈ its src prefixes OR this node holds one of its source node-caps — AND `dst` ∈ its dst
-        // prefixes (Go `Filter.CapsWithValues`). Resolve our own IP + cap map from the self node; if
-        // it isn't known yet, leave the map empty (no grants resolvable without a source).
-        let dst = addr.ip();
-        if let Some(self_node) = self.control.ask(control_runner::SelfNode).await? {
-            let src: core::net::IpAddr = if dst.is_ipv6() {
-                self_node.tailnet_address.ipv6.addr().into()
-            } else {
-                self_node.tailnet_address.ipv4.addr().into()
-            };
+        // The updater retains grants even when the active filter denies all. Go installs
+        // a filter with no grants in both cases (ipn/ipnlocal/local.go:3636-3639,3719-3726).
+        if !self.env.block_incoming
+            && let Some(self_node) = self.control.ask(control_runner::SelfNode).await?
+            && !*self.invalid_filter_rx.borrow()
+        {
             let grants = self.cap_grants_rx.borrow();
-            whois.cap_map = ts_packetfilter_state::caps_for(&grants, src, dst, |cap| {
-                self_node.has_node_attr(cap)
-            });
+            whois.cap_map = status::whois_cap_map(&grants, &whois.node, &self_node);
         }
 
         Ok(Some(whois))

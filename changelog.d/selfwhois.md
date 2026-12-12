@@ -1,0 +1,1 @@
+* **runtime (breaking)** — `WhoIs::cap_map` now reports inbound grants from the looked-up node to this node. Embedders must stop using it for outbound authorization. Source attributes alone no longer match grants, and unsigned peers keep only Funnel ingress. `whois` also resolves self and IPv4-mapped IPv6 addresses and leaves user ID zero without a profile.
