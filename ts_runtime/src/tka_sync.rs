@@ -117,7 +117,7 @@ pub(crate) fn tka_log_entries(
         .take(limit)
         .map(|aum| TkaLogEntry {
             aum_hash: aum.hash().0,
-            change: aum.message_kind.as_str().to_string(),
+            change: aum.message_kind.as_str().into_owned(),
             signer_key_ids: aum.signatures.iter().map(|s| s.key_id.clone()).collect(),
             raw: aum.serialize(),
         })
@@ -374,6 +374,12 @@ async fn bootstrap(control: &impl TkaControl) -> Result<Option<SyncedTka>, TkaSy
         return Ok(None);
     }
     let genesis = Aum::from_cbor(&resp.genesis_aum)?;
+    // Go `Bootstrap` (`tka/tka.go:545-550`) starts a chain only from a checkpoint that carries its
+    // state: "bootstrap AUMs must be checkpoint messages". A self-signed `AddKey` or `NoOp` would
+    // otherwise start a lock that no Go node holds, with no disablement value to turn it off.
+    if genesis.message_kind != ts_tka::AumKind::Checkpoint || genesis.state.is_none() {
+        return Err(ts_tka::TkaError::BadChain.into());
+    }
     let oldest = genesis.hash();
     let mut store = MemAumStore::new();
     store.insert(genesis);
@@ -396,8 +402,6 @@ async fn advance(
         mut store,
         oldest,
     } = current;
-    let mut authority = (*authority).clone();
-
     // Phase 2: offer → (decode + inform) → send. Mirror Go's order exactly.
     let local_offer = authority.sync_offer(&store, oldest)?;
     let offer_req = TkaSyncOfferRequest {
@@ -412,23 +416,30 @@ async fn advance(
     };
     let offer_resp = control.offer(offer_req).await?;
 
-    // Reconstruct control's offer from the response so we can compute what *control* is missing —
-    // BEFORE we Inform ourselves with control's AUMs (Go computes missing-to-send pre-Inform).
+    // Reconstruct control's offer from the response so we can compute what *control* is missing.
     let control_offer = parse_offer(&offer_resp.head, &offer_resp.ancestors)?;
+    if control_offer.head == local_offer.head {
+        // Up to date: Go returns here, with no Inform and no send (`tailnet-lock.go:461-464`).
+        return Ok(SyncedTka {
+            authority,
+            store,
+            oldest,
+        });
+    }
+
+    // What control is missing, computed BEFORE control's AUMs enter the store, as Go does "so we
+    // still submit AUMs to control even if they are not part of the active chain"
+    // (`tailnet-lock.go:466-472`). After they are in, the walk forward from the intersection
+    // resolves forks over control's AUMs too: where control's branch wins, it follows that branch
+    // instead of ours, and our own AUMs are never offered back.
+    let to_send = authority.missing_aums(&store, &control_offer, oldest)?;
 
     // Decode + insert the AUMs control sent, then rebuild (verify) the advanced Authority.
-    let received = decode_aums(&offer_resp.missing_aums)?;
-    for aum in &received {
-        store.insert(aum.clone());
+    for aum in decode_aums(&offer_resp.missing_aums)? {
+        store.insert(aum);
     }
-    // Compute what control is missing from the store as it stands (post-insert is fine: missing_aums
-    // is computed against control's offer, and the gather is from our head — inserting control's own
-    // AUMs cannot make us think it lacks them).
-    let to_send = authority
-        .missing_aums(&store, &control_offer, oldest)
-        .unwrap_or_default();
     // Advance our Authority over the grown store (the Inform analog) — through the trust boundary.
-    authority = rebuild_authority(&store, oldest)?;
+    let authority = rebuild_authority(&store, oldest)?;
 
     // Phase 3: send control the AUMs it lacks (best-effort; a failure here doesn't undo our advance).
     let send_req = TkaSyncSendRequest {
@@ -825,6 +836,8 @@ pub(crate) mod test_control {
         pub(crate) offer: Answer<TkaSyncOfferResponse>,
         /// How many offers were asked for.
         pub(crate) offers: AtomicUsize,
+        /// Every send request, in order.
+        pub(crate) sent: std::sync::Mutex<Vec<TkaSyncSendRequest>>,
     }
 
     impl StubControl {
@@ -848,6 +861,7 @@ pub(crate) mod test_control {
                 }),
                 offer: Box::new(offer),
                 offers: AtomicUsize::new(0),
+                sent: std::sync::Mutex::new(Vec::new()),
             }
         }
     }
@@ -870,8 +884,9 @@ pub(crate) mod test_control {
 
         fn send(
             &self,
-            _send: TkaSyncSendRequest,
+            send: TkaSyncSendRequest,
         ) -> impl Future<Output = Result<TkaSyncSendResponse, TkaSyncError>> + Send {
+            self.sent.lock().expect("sent lock").push(send);
             std::future::ready(Ok(TkaSyncSendResponse::default()))
         }
     }
@@ -1038,5 +1053,199 @@ mod first_sync_tests {
             Ok(None)
         ));
         assert_eq!(no_lock.offers.load(Ordering::SeqCst), 0);
+    }
+
+    /// An `AddKey` child of `parent`, signed by `signer`.
+    fn signed_child(parent: &Aum, signer: &SigningKey, key: ts_tka::AumKey) -> Aum {
+        let mut aum = Aum {
+            message_kind: ts_tka::AumKind::AddKey,
+            prev_aum_hash: Some(parent.hash()),
+            key: Some(key),
+            key_id: Vec::new(),
+            state: None,
+            votes: None,
+            meta: Vec::new(),
+            signatures: Vec::new(),
+        };
+        aum.sign(signer);
+        aum
+    }
+
+    fn aum_key(seed: u8) -> ts_tka::AumKey {
+        ts_tka::AumKey {
+            kind: ts_tka::KeyKind::Ed25519,
+            votes: 1,
+            public: SigningKey::from_bytes(&[seed; 32])
+                .verifying_key()
+                .to_bytes()
+                .to_vec(),
+            meta: Vec::new(),
+        }
+    }
+
+    /// Go `Bootstrap` takes only a checkpoint that carries its state ("bootstrap AUMs must be
+    /// checkpoint messages", `tka/tka.go:545-550`; `TestBootstrapWithInvalidAUMs`,
+    /// `tka/tka_test.go:386-418`). A self-signed `AddKey` genesis used to start a lock here that no
+    /// Go node holds and that no disablement secret can turn off.
+    #[tokio::test]
+    async fn only_a_checkpoint_bootstraps_a_lock() {
+        let signer = SigningKey::from_bytes(&[7u8; 32]);
+        let mut add_key = Aum {
+            message_kind: ts_tka::AumKind::AddKey,
+            prev_aum_hash: None,
+            key: Some(aum_key(7)),
+            key_id: Vec::new(),
+            state: None,
+            votes: None,
+            meta: Vec::new(),
+            signatures: Vec::new(),
+        };
+        add_key.sign(&signer);
+        let mut no_op = add_key.clone();
+        no_op.message_kind = ts_tka::AumKind::NoOp;
+        no_op.key = None;
+        let mut no_state = no_op.clone();
+        no_state.message_kind = ts_tka::AumKind::Checkpoint;
+        let mut empty_state = no_state.clone();
+        empty_state.state = Some(ts_tka::AumState::default());
+
+        for (name, genesis) in [
+            ("self-signed add-key", add_key),
+            ("invalid-message-kind", no_op),
+            ("missing-state", no_state),
+            ("no-disablement-secret", empty_state),
+        ] {
+            let control = StubControl::offer_fails_after(&genesis);
+            assert!(
+                matches!(
+                    sync_tka_with(&control, node_key(), None).await,
+                    Err(TkaSyncDriverError::Chain(_))
+                ),
+                "{name}: not a bootstrap"
+            );
+            assert_eq!(control.offers.load(Ordering::SeqCst), 0, "{name}");
+        }
+    }
+
+    /// Go `Bootstrap` also takes "a later checkpoint AUM" (`tka/tka.go:530-533`), one that names
+    /// a parent: it carries the whole state, so the chain starts there.
+    #[tokio::test]
+    async fn a_later_checkpoint_bootstraps_a_lock() {
+        let signer = SigningKey::from_bytes(&[7u8; 32]);
+        let mut later = signed_genesis(&signer);
+        later.prev_aum_hash = Some(AumHash([0x42; 32]));
+        later.signatures.clear();
+        later.sign(&signer);
+        let control = StubControl::offer_fails_after(&later);
+
+        let synced = sync_tka_with(&control, node_key(), None)
+            .await
+            .expect("a later checkpoint is a bootstrap")
+            .expect("control returned one");
+        assert_genesis_chain(&synced, &later, &signer);
+    }
+
+    /// With control at our head, Go stops after the offer: no `Inform`, no send
+    /// (`ipn/ipnlocal/tailnet-lock.go:461-464`).
+    #[tokio::test]
+    async fn an_up_to_date_sync_sends_nothing() {
+        let signer = SigningKey::from_bytes(&[7u8; 32]);
+        let genesis = signed_genesis(&signer);
+        let head = genesis.hash().to_base32();
+        let control = StubControl::offer_answers_after(&genesis, move || {
+            Ok(TkaSyncOfferResponse {
+                head: head.clone(),
+                ancestors: vec![head.clone()],
+                missing_aums: Vec::new(),
+            })
+        });
+
+        let synced = sync_tka_with(&control, node_key(), None)
+            .await
+            .expect("sync")
+            .expect("a lock");
+        assert!(synced.authority.head_matches(&genesis.hash()));
+        assert_eq!(control.offers.load(Ordering::SeqCst), 1);
+        assert!(
+            control.sent.lock().expect("sent lock").is_empty(),
+            "nothing to send"
+        );
+    }
+
+    /// Go stops when MissingAUMs finds no common ancestor (tka/sync.go:211-223,
+    /// ipn/ipnlocal/tailnet-lock.go:469-472).
+    #[tokio::test]
+    async fn disjoint_offers_stop_before_send() {
+        let genesis = signed_genesis(&SigningKey::from_bytes(&[7; 32]));
+        let other = signed_genesis(&SigningKey::from_bytes(&[8; 32]));
+        let control = StubControl::offer_answers_after(&genesis, move || {
+            Ok(TkaSyncOfferResponse {
+                head: other.hash().to_base32(),
+                ancestors: vec![other.hash().to_base32()],
+                missing_aums: Vec::new(),
+            })
+        });
+        let held = bootstrap(&control).await.expect("bootstrap").expect("lock");
+        assert!(matches!(
+            sync_tka_with(&control, node_key(), Some(held)).await,
+            Err(TkaSyncDriverError::Chain(ts_tka::TkaError::BadChain))
+        ));
+        assert!(control.sent.lock().expect("sent lock").is_empty());
+    }
+
+    /// Go works out what control is missing before control's AUMs enter storage, "so we still
+    /// submit AUMs to control even if they are not part of the active chain"
+    /// (`ipn/ipnlocal/tailnet-lock.go:466-472`). Here our chain and control's fork at the genesis
+    /// and control's branch wins: our AUM must still be sent.
+    #[tokio::test]
+    async fn our_aums_reach_control_even_when_its_branch_wins() {
+        let signer = SigningKey::from_bytes(&[7u8; 32]);
+        let genesis = signed_genesis(&signer);
+        let a = signed_child(&genesis, &signer, aum_key(8));
+        let b = signed_child(&genesis, &signer, aum_key(9));
+        // Equal weight, neither a RemoveKey: the lower hash wins (Go `pickNextAUM` rule 3).
+        let (theirs, ours) = if a.hash().0 < b.hash().0 {
+            (a, b)
+        } else {
+            (b, a)
+        };
+
+        let held = synced_from_encoded_chain(
+            &encode_chain(
+                &MemAumStore::from_aums([genesis.clone(), ours.clone()]),
+                genesis.hash(),
+            )
+            .expect("encode"),
+        )
+        .expect("our chain verifies");
+        assert!(held.authority.head_matches(&ours.hash()));
+
+        let head = theirs.hash().to_base32();
+        let ancestors = vec![genesis.hash().to_base32()];
+        let missing = theirs.serialize();
+        let control = StubControl::offer_answers_after(&genesis, move || {
+            Ok(TkaSyncOfferResponse {
+                head: head.clone(),
+                ancestors: ancestors.clone(),
+                missing_aums: vec![missing.clone()],
+            })
+        });
+
+        let synced = sync_tka_with(&control, node_key(), Some(held))
+            .await
+            .expect("sync")
+            .expect("a lock");
+        assert!(
+            synced.authority.head_matches(&theirs.hash()),
+            "the winning branch is adopted"
+        );
+        let sent = control.sent.lock().expect("sent lock");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].head, theirs.hash().to_base32());
+        assert_eq!(
+            sent[0].missing_aums,
+            vec![ours.serialize()],
+            "our AUM is offered to control"
+        );
     }
 }
