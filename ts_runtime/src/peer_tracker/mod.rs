@@ -1568,9 +1568,16 @@ impl PeerTracker {
             if legacy.node && first_map {
                 // A replay under another key still advances the watch, but cannot answer
                 // lookups or establish that a peer was withdrawn. Wait for the first live map.
-                if !legacy.cached_key_mismatch {
-                    self.service_pending_requests();
+                if legacy.cached_key_mismatch {
+                    // Go v1.106.0 ipn/ipnlocal/local.go:7828 applies the self node's
+                    // silent-disco knob independently of peer admission. Send the
+                    // snapshot without marking the peer set known.
+                    self.peer_watch.send_replace(self.status_peers());
+                    self.publish_peer_state(upserts, deletions, "publishing cached self settings")
+                        .await;
+                    return;
                 }
+                self.service_pending_requests();
                 self.peer_watch.send_replace(self.status_peers());
             }
             // The refreshed snapshot, if the pass changed the netmap, so watchers (and `GetStatus`)

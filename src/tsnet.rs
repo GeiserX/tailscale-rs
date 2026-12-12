@@ -792,6 +792,10 @@ impl Server {
     /// Register a hook to customize the derived [`Config`] just before the device is built — the
     /// escape hatch to fork capabilities that have no Go `tsnet` field. Ignored if the server has
     /// already started.
+    ///
+    /// If the hook replaces the machine, network-lock or node key, the server runs with
+    /// that identity but leaves subsequent rotations out of the original store or file.
+    /// Use [`Device::watch_key_state`] to persist a substituted identity explicitly.
     pub fn configure<F>(&mut self, f: F) -> &mut Self
     where
         F: Fn(&mut Config) + Send + Sync + 'static,
@@ -822,7 +826,7 @@ impl Server {
     /// Map the Go-`tsnet.Server`-parity fields onto a fresh [`Config`].
     #[cfg(test)]
     async fn build_config(&self) -> Result<Config, Error> {
-        self.build_config_at(&self.key_dest()?).await
+        Ok(self.build_config_at(self.key_dest()?).await?.0)
     }
 
     /// The identity destination: the store, else `dir/`[`STATE_FILE`] made absolute.
@@ -845,10 +849,13 @@ impl Server {
     }
 
     /// [`Server::build_config`] over the identity destination `dest`.
-    async fn build_config_at(&self, dest: &Option<KeyDest>) -> Result<Config, Error> {
+    async fn build_config_at(
+        &self,
+        mut dest: Option<KeyDest>,
+    ) -> Result<(Config, Option<KeyDest>), Error> {
         // Base: reuse the engine's own key-file load-or-init when a `dir` is set and no custom store
         // is in play; otherwise start from `Config::default` and overlay any resolved identity.
-        let mut config = match dest {
+        let mut config = match &dest {
             Some(KeyDest::File(path, lease)) => {
                 lease
                     .clone()
@@ -893,15 +900,27 @@ impl Server {
             config = config.use_tun(tun.name.clone(), tun.mtu);
         }
         if let Some(hook) = &self.configure {
+            // Write-back belongs to the identity loaded above. Compare public keys
+            // before starting the device, so genuine rotations after startup still persist.
+            let identity = |keys: &PersistState| {
+                (
+                    keys.machine_key.public_key(),
+                    keys.network_lock_key.public_key(),
+                    keys.node_key.public_key(),
+                )
+            };
+            let loaded = dest.as_ref().map(|_| identity(&config.key_state));
             hook(&mut config);
+            if loaded.is_some_and(|keys| keys != identity(&config.key_state)) {
+                dest = None;
+            }
         }
-        Ok(config)
+        Ok((config, dest))
     }
 
     /// Build + start the wrapped device from the current fields.
     async fn build_and_start(&self) -> Result<Arc<Device>, Error> {
-        let dest = self.key_dest()?;
-        let mut config = self.build_config_at(&dest).await?;
+        let (mut config, dest) = self.build_config_at(self.key_dest()?).await?;
 
         // Install this facade's LocalAPI as the target of control's c2n `/remoteapi/localapi/*`
         // proxy, so the route table the loopback listener serves is the one control reaches. The
@@ -3315,6 +3334,26 @@ mod key_commit_tests {
         .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
     }
 
+    #[tokio::test]
+    async fn only_a_hook_that_keeps_the_loaded_keys_preserves_write_back() {
+        let store = Arc::new(RecordingStore::default());
+        for which in ["machine", "lock", "node", "unrelated"] {
+            let mut srv = server_on(&store);
+            srv.configure(move |config| {
+                let other = PersistState::default();
+                match which {
+                    "machine" => config.key_state.machine_key = other.machine_key,
+                    "lock" => config.key_state.network_lock_key = other.network_lock_key,
+                    "node" => config.key_state.node_key = other.node_key,
+                    _ => config.accept_routes = true,
+                }
+            });
+            let (_, dest) = srv.build_config_at(srv.key_dest().unwrap()).await.unwrap();
+            assert_eq!(dest.is_some(), which == "unrelated", "{which}");
+        }
+        assert_eq!(store.attempts().len(), 1, "only the creation write");
+    }
+
     /// A boot reads the stored identity and writes nothing; an empty store gets exactly one
     /// write, the created identity. A writer with no published change writes nothing either.
     #[tokio::test]
@@ -3847,6 +3886,26 @@ mod key_commit_tests {
             }
         }
 
+        /// A configure hook may supply its own identity. A later rotation belongs to
+        /// that identity, never to the store from which the server originally booted.
+        async fn hook_identity_does_not_get_the_store_writer(dir: &std::path::Path) {
+            let store = Arc::new(RecordingStore::default());
+            let original = server_on(&store).build_config().await.unwrap().key_state;
+            let mut srv = offline(&store, dir);
+            srv.configure(|config| {
+                config.disable_port_mapper = true;
+                config.key_state = PersistState::default();
+            });
+            srv.start().await.expect("the hook identity starts offline");
+            assert!(
+                srv.key_writer.lock().unwrap().is_none(),
+                "no writer for the substituted identity"
+            );
+            let restored = server_on(&store).build_config().await.unwrap().key_state;
+            assert!(same_key(&restored, &original));
+            assert!(srv.close(Some(Duration::from_secs(10))).await);
+        }
+
         /// The runner owns every sender of the key-state watch, so `close` ends the writer of a
         /// started device and returns `true` with no key published.
         async fn close_ends_the_writer_of_a_started_device(dir: &std::path::Path) {
@@ -3913,6 +3972,7 @@ mod key_commit_tests {
                 .block_on(async {
                     relative_file_store_keeps_its_boot_path(&dir).await;
                     restart_replays_a_cache_only_under_the_committed_key(&dir).await;
+                    hook_identity_does_not_get_the_store_writer(&dir).await;
                     close_ends_the_writer_of_a_started_device(&dir).await;
                     close_does_not_wait_when_the_device_cannot_be_reclaimed(&dir).await;
                 });

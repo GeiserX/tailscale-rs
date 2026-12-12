@@ -4235,6 +4235,11 @@ mod netmap_cache_cold_start_tests {
             peers[0].stable_id.0, "peer-2",
             "the cached peer is installed"
         );
+        assert_cached_silent_disco(&start).await;
+    }
+
+    #[cfg(unix)]
+    async fn assert_cached_silent_disco(start: &ColdStart) {
         let knob = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
                 if let Some(knob) = start.knobs.lock().unwrap().last().copied() {
@@ -4270,6 +4275,7 @@ mod netmap_cache_cold_start_tests {
             .await
             .expect("peer tracker is alive");
         assert!(peers.is_empty(), "no cached peer is installed: {peers:?}");
+        assert_cached_silent_disco(&start).await;
         assert_eq!(stack.engine_keys().await, [stack.startup; 4]);
     }
 
