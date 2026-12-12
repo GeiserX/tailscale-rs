@@ -207,24 +207,16 @@ pub struct Config {
     /// netstacks.
     pub tcp_buffer_size: Option<usize>,
 
-    /// WireGuard persistent-keepalive interval applied to every peer, or `None` to disable
-    /// (`PersistentKeepalive`; this is the equivalent of Tailscale setting `PersistentKeepalive=25`
-    /// on a peer when control marks it `KeepAlive=true`).
+    /// WireGuard persistent keepalive for established peers. This fork defaults to 25 seconds.
+    /// Set to `None` to disable it. Go Tailscale leaves this WireGuard option unset.
     ///
-    /// When `Some(interval)` (the default, `Some(25s)`), each peer emits an empty authenticated
-    /// keepalive after `interval` of outbound silence, holding the path/NAT mapping warm. This is the
-    /// load-bearing fix for **idle DERP-relayed sessions wedging**: on a userspace-netstack node whose
-    /// only path to a peer is the relay, an idle session otherwise ages past expiry with no traffic to
-    /// keep it warm and no timer to refresh it, so the next dial rehandshakes over a cold path and
-    /// loops forever. The persistent keepalive re-arms unconditionally (unlike the reactive WireGuard
-    /// §6.5 keepalive, which is armed only by inbound traffic and dies ~10s after the last inbound
-    /// packet) and the empty packet deliberately does **not** advance the session's rotation/expiry
-    /// timers, so a genuinely dead peer is still detected and rekey still fires on schedule.
+    /// After a full interval without authenticated traffic in either direction, send an empty
+    /// packet to keep an idle path warm. Received keepalives, data and rekey messages postpone
+    /// the next send. A busy inbound path can therefore defer outbound keepalives indefinitely.
+    /// Only received data arms the separate reactive keepalive.
     ///
-    /// Set to `None` to opt out (e.g. an embedder that has its own keepalive strategy or only ever
-    /// runs over a direct, always-warm path). The default is on because this fork's primary
-    /// deployment is the relayed case the wedge bites. An interval above 65535 seconds, the most
-    /// WireGuard accepts, is capped at 65535 seconds.
+    /// A persistent keepalive cannot initiate a session. Intervals above 65535 seconds are
+    /// capped at 65535 seconds.
     pub persistent_keepalive_interval: Option<std::time::Duration>,
 
     /// Whether to enable IPv6 **on the tailnet overlay** (peer-to-peer reachability over the node's

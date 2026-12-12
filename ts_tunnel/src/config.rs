@@ -50,15 +50,12 @@ pub struct PeerConfig {
     pub key: NodePublicKey,
     /// The pre-shared key to use for the peer, for post-quantum resistance.
     pub psk: Psk,
-    /// How often to send an empty authenticated *persistent* keepalive to this peer when there has
-    /// been no other outgoing authenticated traffic, or `None` to disable persistent keepalives for
-    /// this peer.
+    /// Send an empty authenticated keepalive after this interval without authenticated traffic
+    /// in either direction. Set to `None` to disable persistent keepalives for this peer.
     ///
-    /// This is WireGuard's `PersistentKeepalive` (Tailscale sets it to 25s on a peer when control
-    /// marks the peer `KeepAlive=true`). Unlike the reactive WireGuard §6.5 keepalive — which is
-    /// armed only after *receiving* a packet and stops ~10s after the last inbound packet — the
-    /// persistent keepalive re-arms unconditionally as long as the session is alive, so a tunnel
-    /// that is idle in *both* directions still emits a packet every interval. That holds the
+    /// This is WireGuard's `PersistentKeepalive`. The reactive keepalive (WireGuard §6.5) is
+    /// armed only by received data. The persistent keepalive re-arms after each successful
+    /// send, so a fully idle tunnel still emits a packet every interval. That holds the
     /// NAT/relay (e.g. DERP) path mapping warm and keeps the session timers ticking on an otherwise
     /// silent tunnel; without it a relayed session ages past expiry and the path goes cold, so the
     /// next dial has to rehandshake over a dead path and wedges.
