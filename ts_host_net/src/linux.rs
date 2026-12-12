@@ -21,6 +21,9 @@ use core::net::Ipv4Addr;
 
 use ipnet::Ipv4Net;
 
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+use crate::{HostNetError, HostRoutes, expand_routes, valid_if_name};
+
 /// Build the argv for `ip` to idempotently install `net` via `if_name`.
 ///
 /// `route replace` converges: re-applying an existing route succeeds rather
@@ -67,19 +70,96 @@ pub(crate) fn resolvectl_revert_argv(if_name: &str) -> Vec<String> {
     vec!["revert".to_owned(), if_name.to_owned()]
 }
 
+/// Route state shared by Linux and macOS. Only the command runners differ.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+#[derive(Default)]
+pub(crate) struct InstalledRoutes {
+    if_name: String,
+    prefixes: Vec<Ipv4Net>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+impl InstalledRoutes {
+    /// As in Go wgengine/router/osrouter/router_linux.go:1869-1920, add
+    /// before deleting and forget a prefix only after a successful delete.
+    pub(crate) fn apply(
+        &mut self,
+        routes: &HostRoutes,
+        mut add: impl FnMut(&str, &Ipv4Net) -> Result<(), HostNetError>,
+        delete: impl FnMut(&str, &Ipv4Net) -> Result<(), HostNetError>,
+    ) -> Result<(), HostNetError> {
+        if !valid_if_name(&routes.if_name) {
+            return Err(HostNetError::Route(format!(
+                "invalid interface name: {:?}",
+                routes.if_name
+            )));
+        }
+        // The actor owns one device. Never retry cleanup on a different one.
+        if !self.prefixes.is_empty() && self.if_name != routes.if_name {
+            return Err(HostNetError::Route(format!(
+                "route interface changed from {} to {}",
+                self.if_name, routes.if_name
+            )));
+        }
+        self.if_name.clone_from(&routes.if_name);
+        let desired = expand_routes(&routes.routed);
+        let mut added = Vec::new();
+        for net in &desired {
+            if self.prefixes.contains(net) || added.contains(net) {
+                continue;
+            }
+            if let Err(e) = add(&self.if_name, net) {
+                // HostNet requires rollback of this call's additions. Keep
+                // failed rollbacks alongside the untouched old routes.
+                Self::remove_except(&self.if_name, &mut added, &[], delete);
+                self.prefixes.extend(added);
+                return Err(e);
+            }
+            added.push(*net);
+        }
+
+        Self::remove_except(&self.if_name, &mut self.prefixes, &desired, delete);
+        self.prefixes.extend(added);
+        Ok(())
+    }
+
+    fn remove_except(
+        if_name: &str,
+        installed: &mut Vec<Ipv4Net>,
+        desired: &[Ipv4Net],
+        mut delete: impl FnMut(&str, &Ipv4Net) -> Result<(), HostNetError>,
+    ) {
+        // Keep cleanup best-effort. Returning an apply error would drop the
+        // TUN actor's guard, preventing retries on subsequent updates.
+        installed.retain(|net| {
+            if desired.contains(net) {
+                return true;
+            }
+            if let Err(e) = delete(if_name, net) {
+                tracing::warn!(%if_name, %net, error = %e, "failed to delete host route");
+                return true;
+            }
+            false
+        });
+    }
+
+    pub(crate) fn teardown(
+        &mut self,
+        delete: impl FnMut(&str, &Ipv4Net) -> Result<(), HostNetError>,
+    ) {
+        Self::remove_except(&self.if_name, &mut self.prefixes, &[], delete);
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod imp {
     use std::process::Command;
 
-    use ipnet::Ipv4Net;
-
     use super::{
-        resolvectl_dns_argv, resolvectl_domain_argv, resolvectl_revert_argv, route_del_argv,
-        route_replace_argv,
+        InstalledRoutes, resolvectl_dns_argv, resolvectl_domain_argv, resolvectl_revert_argv,
+        route_del_argv, route_replace_argv,
     };
-    use crate::{
-        HostDns, HostNet, HostNetError, HostRoutes, expand_routes, valid_dns_name, valid_if_name,
-    };
+    use crate::{HostDns, HostNet, HostNetError, HostRoutes, valid_dns_name, valid_if_name};
 
     /// `ip(8)` binary (iproute2).
     const IP_BIN: &str = "ip";
@@ -92,20 +172,17 @@ mod imp {
     /// rollback-on-partial-failure) reverses precisely that and nothing else.
     pub(crate) struct LinuxHostNet {
         /// Expanded route prefixes currently installed in the host FIB.
-        installed_routes: Vec<Ipv4Net>,
+        installed_routes: InstalledRoutes,
         /// Interface a `resolvectl` DNS config was applied to, if any.
         dns_if: Option<String>,
-        /// Interface name of the most recent route apply (for teardown).
-        if_name: String,
     }
 
     impl LinuxHostNet {
         /// Construct an empty instance that has installed nothing yet.
         pub(crate) fn new() -> Self {
             Self {
-                installed_routes: Vec::new(),
+                installed_routes: InstalledRoutes::default(),
                 dns_if: None,
-                if_name: String::new(),
             }
         }
     }
@@ -120,13 +197,6 @@ mod imp {
                 "{IP_BIN} {} exited with {status}",
                 argv.join(" ")
             )))
-        }
-    }
-
-    /// Best-effort `ip route del`: ignore failures (used during rollback/teardown).
-    fn run_ip_ignore(argv: &[String]) {
-        if let Err(e) = run_ip(argv) {
-            tracing::debug!(error = %e, "ignoring ip route del failure");
         }
     }
 
@@ -146,61 +216,11 @@ mod imp {
 
     impl HostNet for LinuxHostNet {
         fn apply_routes(&mut self, routes: &HostRoutes) -> Result<(), HostNetError> {
-            if !valid_if_name(&routes.if_name) {
-                return Err(HostNetError::Route(format!(
-                    "invalid interface name: {:?}",
-                    routes.if_name
-                )));
-            }
-            // The device is built once per actor and never rebuilt, so the
-            // interface name is stable across applies; teardown deletes the kept
-            // set on the stored `if_name`. Pin the invariant.
-            debug_assert!(
-                self.if_name.is_empty() || self.if_name == routes.if_name,
-                "apply_routes if_name changed across applies: {} -> {}",
-                self.if_name,
-                routes.if_name
-            );
-
-            // `self_v4` is excluded: the TUN device builder owns the on-link
-            // prefix. Expand `/0` to the split-default pair before installing.
-            let desired = expand_routes(&routes.routed);
-
-            // Remove prefixes no longer wanted (best-effort, on the old iface).
-            for net in &self.installed_routes {
-                if !desired.contains(net) {
-                    run_ip_ignore(&route_del_argv(&self.if_name, net));
-                }
-            }
-            let mut kept: Vec<Ipv4Net> = self
-                .installed_routes
-                .iter()
-                .copied()
-                .filter(|n| desired.contains(n))
-                .collect();
-
-            // Add prefixes not already present; roll back THIS call on failure.
-            let mut added_this_call: Vec<Ipv4Net> = Vec::new();
-            for net in &desired {
-                if kept.contains(net) {
-                    continue;
-                }
-                if let Err(e) = run_ip(&route_replace_argv(&routes.if_name, net)) {
-                    // Fail closed: delete everything added in this call, error.
-                    for done in &added_this_call {
-                        run_ip_ignore(&route_del_argv(&routes.if_name, done));
-                    }
-                    self.installed_routes = kept;
-                    self.if_name = routes.if_name.clone();
-                    return Err(e);
-                }
-                added_this_call.push(*net);
-            }
-
-            kept.extend(added_this_call);
-            self.installed_routes = kept;
-            self.if_name = routes.if_name.clone();
-            Ok(())
+            self.installed_routes.apply(
+                routes,
+                |iface, net| run_ip(&route_replace_argv(iface, net)),
+                |iface, net| run_ip(&route_del_argv(iface, net)),
+            )
         }
 
         fn apply_dns(&mut self, dns: &HostDns) -> Result<(), HostNetError> {
@@ -243,10 +263,8 @@ mod imp {
         }
 
         fn teardown(&mut self) {
-            for net in &self.installed_routes {
-                run_ip_ignore(&route_del_argv(&self.if_name, net));
-            }
-            self.installed_routes.clear();
+            self.installed_routes
+                .teardown(|iface, net| run_ip(&route_del_argv(iface, net)));
 
             if let Some(if_name) = self.dns_if.take()
                 && let Err(e) = run_resolvectl(&resolvectl_revert_argv(&if_name))
@@ -263,6 +281,108 @@ pub(crate) use imp::LinuxHostNet;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn routes(routed: Vec<Ipv4Net>) -> HostRoutes {
+        HostRoutes {
+            if_name: "tun0".to_owned(),
+            routed,
+            ..HostRoutes::default()
+        }
+    }
+
+    #[test]
+    fn adds_before_deleting_and_retries_only_failed_deletes() {
+        use std::cell::RefCell;
+
+        let old = "192.0.2.1/32".parse().unwrap();
+        let other = "192.0.2.2/32".parse().unwrap();
+        let new = "192.0.2.0/24".parse().unwrap();
+        let mut installed = InstalledRoutes {
+            if_name: "tun0".to_owned(),
+            prefixes: vec![old, other],
+        };
+        let desired = routes(vec![new, new]);
+        let calls = RefCell::new(Vec::new());
+        installed
+            .apply(
+                &desired,
+                |_, net| {
+                    calls.borrow_mut().push(("add", *net));
+                    Ok(())
+                },
+                |_, net| {
+                    calls.borrow_mut().push(("del", *net));
+                    if *net == old {
+                        return Err(HostNetError::Route("busy".into()));
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            calls.into_inner(),
+            [("add", new), ("del", old), ("del", other)]
+        );
+
+        let mut retried = Vec::new();
+        installed
+            .apply(
+                &desired,
+                |_, _| panic!("replacement already installed"),
+                |iface, net| {
+                    assert_eq!(iface, "tun0");
+                    retried.push(*net);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(retried, [old]);
+        assert_eq!(installed.prefixes, [new]);
+    }
+
+    #[test]
+    fn failed_add_preserves_old_routes_and_failed_rollback_for_teardown() {
+        let old = "192.0.2.1/32".parse().unwrap();
+        let low = "0.0.0.0/1".parse().unwrap();
+        let high = "128.0.0.0/1".parse().unwrap();
+        let mut installed = InstalledRoutes {
+            if_name: "tun0".to_owned(),
+            prefixes: vec![old],
+        };
+        let mut removed = Vec::new();
+        let result = installed.apply(
+            &routes(vec!["0.0.0.0/0".parse().unwrap()]),
+            |_, net| {
+                if *net == high {
+                    return Err(HostNetError::Route("add failed".into()));
+                }
+                Ok(())
+            },
+            |_, net| {
+                removed.push(*net);
+                Err(HostNetError::Route("rollback failed".into()))
+            },
+        );
+        assert!(matches!(result, Err(HostNetError::Route(e)) if e == "add failed"));
+        assert_eq!(removed, [low]);
+
+        installed.teardown(|iface, net| {
+            assert_eq!(iface, "tun0");
+            if *net == low {
+                return Err(HostNetError::Route("still busy".into()));
+            }
+            removed.push(*net);
+            Ok(())
+        });
+        assert_eq!(removed, [low, old]);
+        assert_eq!(installed.prefixes, [low]);
+        installed.teardown(|_, net| {
+            removed.push(*net);
+            Ok(())
+        });
+        assert_eq!(removed, [low, old, low]);
+        assert!(installed.prefixes.is_empty());
+    }
 
     #[test]
     fn route_replace_argv_exact() {

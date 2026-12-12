@@ -18,9 +18,7 @@ use std::{
 
 use ipnet::Ipv4Net;
 
-use crate::{
-    HostDns, HostNet, HostNetError, HostRoutes, expand_routes, valid_dns_name, valid_if_name,
-};
+use crate::{HostDns, HostNet, HostNetError, HostRoutes, linux::InstalledRoutes, valid_dns_name};
 
 /// `route(8)` binary path. On macOS `route(8)` lives in `/sbin` (NOT `/usr/sbin`, which is the
 /// Linux/iproute2 location and does not exist here) — a wrong path makes `Command::new` fail with
@@ -38,20 +36,17 @@ const DNS_KEY: &str = "State:/Network/Service/tailscale-rs/DNS";
 /// rollback-on-partial-failure) reverses precisely that and nothing else.
 pub(crate) struct MacOsHostNet {
     /// Route prefixes currently installed in the host FIB by this instance.
-    installed_routes: Vec<Ipv4Net>,
+    installed_routes: InstalledRoutes,
     /// Whether a `scutil` DNS dictionary key is currently installed.
     dns_set: bool,
-    /// Interface name of the most recent apply (used for route teardown).
-    if_name: String,
 }
 
 impl MacOsHostNet {
     /// Construct an empty instance that has installed nothing yet.
     pub(crate) fn new() -> Self {
         Self {
-            installed_routes: Vec::new(),
+            installed_routes: InstalledRoutes::default(),
             dns_set: false,
-            if_name: String::new(),
         }
     }
 }
@@ -147,13 +142,6 @@ fn run_route(argv: &[String]) -> Result<(), HostNetError> {
     }
 }
 
-/// Best-effort `route delete`: ignore failures (used during rollback/converge).
-fn run_route_ignore(argv: &[String]) {
-    if let Err(e) = run_route(argv) {
-        tracing::debug!(error = %e, "ignoring route delete failure");
-    }
-}
-
 /// Feed `script` to `scutil` on stdin, mapping failures to `Err(Dns)`.
 fn run_scutil(script: &str) -> Result<(), HostNetError> {
     let mut child = Command::new(SCUTIL_BIN).stdin(Stdio::piped()).spawn()?;
@@ -174,66 +162,11 @@ fn run_scutil(script: &str) -> Result<(), HostNetError> {
 
 impl HostNet for MacOsHostNet {
     fn apply_routes(&mut self, routes: &HostRoutes) -> Result<(), HostNetError> {
-        if !valid_if_name(&routes.if_name) {
-            return Err(HostNetError::Route(format!(
-                "invalid interface name: {:?}",
-                routes.if_name
-            )));
-        }
-        // The device is built once per actor and never rebuilt, so the interface
-        // name is stable across applies. Teardown deletes `installed_routes` on
-        // the stored `if_name`; if that ever changed mid-life the kept set would
-        // be torn down on the wrong interface. Pin the invariant.
-        debug_assert!(
-            self.if_name.is_empty() || self.if_name == routes.if_name,
-            "apply_routes if_name changed across applies: {} -> {}",
-            self.if_name,
-            routes.if_name
-        );
-
-        // Converge to the desired set. `self_v4` is excluded upstream (the TUN
-        // device builder owns the on-link prefix); expand any `/0` to the
-        // reversible split-default pair (a verbatim macOS `route add` of an
-        // existing default returns EEXIST and would fail the exit-node TUN).
-        let desired = expand_routes(&routes.routed);
-        let desired = &desired;
-
-        // Remove prefixes no longer wanted (best-effort, on the old interface).
-        for net in &self.installed_routes {
-            if !desired.contains(net) {
-                run_route_ignore(&route_del_argv(&self.if_name, net));
-            }
-        }
-        let mut kept: Vec<Ipv4Net> = self
-            .installed_routes
-            .iter()
-            .copied()
-            .filter(|n| desired.contains(n))
-            .collect();
-
-        // Add prefixes not already present; roll back THIS call on any failure.
-        let mut added_this_call: Vec<Ipv4Net> = Vec::new();
-        for net in desired {
-            if kept.contains(net) {
-                continue;
-            }
-            if let Err(e) = run_route(&route_add_argv(&routes.if_name, net)) {
-                // Fail closed: delete everything added in this call, then error.
-                for done in &added_this_call {
-                    run_route_ignore(&route_del_argv(&routes.if_name, done));
-                }
-                // Persist only the surviving kept set under the new interface.
-                self.installed_routes = kept;
-                self.if_name = routes.if_name.clone();
-                return Err(e);
-            }
-            added_this_call.push(*net);
-        }
-
-        kept.extend(added_this_call);
-        self.installed_routes = kept;
-        self.if_name = routes.if_name.clone();
-        Ok(())
+        self.installed_routes.apply(
+            routes,
+            |iface, net| run_route(&route_add_argv(iface, net)),
+            |iface, net| run_route(&route_del_argv(iface, net)),
+        )
     }
 
     fn apply_dns(&mut self, dns: &HostDns) -> Result<(), HostNetError> {
@@ -262,10 +195,8 @@ impl HostNet for MacOsHostNet {
     }
 
     fn teardown(&mut self) {
-        for net in &self.installed_routes {
-            run_route_ignore(&route_del_argv(&self.if_name, net));
-        }
-        self.installed_routes.clear();
+        self.installed_routes
+            .teardown(|iface, net| run_route(&route_del_argv(iface, net)));
 
         if self.dns_set {
             if let Err(e) = run_scutil(&scutil_teardown_script()) {
