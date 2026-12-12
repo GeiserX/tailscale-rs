@@ -2896,14 +2896,7 @@ impl MagicSock {
             );
             return;
         }
-        // Take the match and the usability separately. Whether the pong was *solicited* is
-        // decided by `note_pong` alone — the transaction id matched a ping we sent through this
-        // endpoint — and folding `usable` into that match would silently reclassify a solicited
-        // pong as an unknown one whenever the endpoint happens to hold no trusted address.
-        let matched = path
-            .note_pong(tx_id, now)
-            .map(|(to, latency)| (to, latency, path.usable(now)));
-        let Some((to, latency, usable)) = matched else {
+        let Some((to, latency)) = path.note_pong(tx_id, now) else {
             return;
         };
         // Solicited: we sent this ping and this is its answer. Counted before anything is asked
@@ -2911,18 +2904,7 @@ impl MagicSock {
         // the direct-vs-relay-vs-DERP ratio, so a pong that arrives and matches must appear in it
         // whether or not it changes which address is in use.
         m.disco_pong_recv_solicited.inc();
-        let Some((addr, _)) = usable else {
-            // Matched, but the endpoint has no trusted address to attribute it to: the incumbent's
-            // trust lapsed and `note_pong` kept it anyway because this rival was no faster. The
-            // same rule as the losing rival below applies — the pong's source describes the
-            // rival's leg, which carries no data — and there is not even an incumbent mapping to
-            // leave alone, so nothing is written.
-            tracing::trace!(
-                rival = %to,
-                vni,
-                latency_ms = latency.as_millis(),
-                "relayed pong matched no trusted address; attribution unchanged"
-            );
+        let Some((addr, _)) = path.usable(now) else {
             return;
         };
         if to != addr {
@@ -7336,17 +7318,9 @@ mod tests {
         );
     }
 
-    /// A relayed pong whose transaction id matches is a *solicited* pong, and must be counted as
-    /// one even when the endpoint it belongs to holds no trusted address.
-    ///
-    /// `note_pong` decides a rival on latency alone: if the incumbent's trust has already lapsed
-    /// and a slower rival answers, the incumbent is kept, so `usable` still reports `None`. The
-    /// pong is nonetheless the answer to a ping we sent. Deriving "solicited" from `usable`
-    /// instead of from the match dropped that event out of `disco_pong_recv_solicited` — and out
-    /// of the trace — which is precisely the case an operator debugging a relay path that will
-    /// not come back needs to see: pongs are arriving and matching, they are just not winning.
+    /// A slower, solicited reply replaces an expired path and moves inbound attribution.
     #[tokio::test]
-    async fn a_matched_relayed_pong_is_counted_when_no_address_is_trusted() {
+    async fn a_slower_relay_pong_is_counted_and_replaces_an_expired_path() {
         // The counter is process-global, so serialize with the other counter tests and read it
         // tightly around the single operation under test. A concurrent bump could only ADD to the
         // delta, and the regression this pins is a delta of zero.
@@ -7354,33 +7328,19 @@ mod tests {
         let our_disco = DiscoPrivateKey::random();
         let fx = RelayFixture::new(53);
         let peer = fx.peer.public_key();
-        let (a, mut sends) = relay_client(&our_disco).await;
-        confirm_relay_path(&a, &fx, &our_disco, &mut sends).await;
+        let (a, _sends) = relay_client(&our_disco).await;
+        a.confirm_relay_path_for_test(peer, fx.addr, fx.vni);
+        lapse_relay(&a, &fx, 82);
 
         let rival: SocketAddr = "127.0.0.1:41643".parse().unwrap();
         let rival_src: SocketAddr = "127.0.0.1:50004".parse().unwrap();
         let rival_tx = [83u8; 12];
-        {
-            // Re-confirm the incumbent as of a moment more than a trust window ago, so its trust
-            // has lapsed by the time the rival's pong lands, and put a rival ping in flight that
-            // is deterministically slower (500ms against the incumbent's zero).
-            let stale = Instant::now() - crate::TRUST_DURATION - Duration::from_millis(500);
-            let stale_tx = [82u8; 12];
-            let mut relay = lock(&a.relay_paths);
-            let path = relay
-                .get_mut(&peer)
-                .expect("the handshake installed a path");
-            assert!(path.note_ping_sent(stale_tx, fx.addr, stale));
-            assert!(
-                path.note_pong(stale_tx, stale).is_some(),
-                "the incumbent must re-confirm, dated far enough back that its trust lapses"
-            );
-            assert!(path.note_ping_sent(
-                rival_tx,
-                rival,
-                Instant::now() - Duration::from_millis(500)
-            ));
-        }
+        // The incumbent had zero latency. The rival's 500ms probe is still live.
+        assert!(lock(&a.relay_paths).get_mut(&peer).unwrap().note_ping_sent(
+            rival_tx,
+            rival,
+            Instant::now() - Duration::from_millis(500)
+        ));
         assert_eq!(
             a.relay_path(&peer),
             None,
@@ -7400,19 +7360,13 @@ mod tests {
         );
         assert!(
             after.pong_recv_solicited - before.pong_recv_solicited >= 1,
-            "a relayed pong that matched an outstanding ping is solicited, whether or not it \
-             leaves the endpoint with a trusted address"
+            "a relayed pong that matched an outstanding ping is solicited"
         );
-        assert_eq!(
-            a.relay_path(&peer),
-            None,
-            "a slower rival still does not take the path over"
-        );
-        assert_eq!(
-            lock(&a.relay_paths).peer_for_addr(rival_src, fx.vni),
-            None,
-            "the source of a losing pong carries no data and must not be attributed"
-        );
+        assert_eq!(a.relay_path(&peer), Some((rival, fx.vni)));
+        let relay = lock(&a.relay_paths);
+        assert_eq!(relay.peer_for_addr(rival, fx.vni), Some(peer));
+        assert_eq!(relay.peer_for_addr(rival_src, fx.vni), Some(peer));
+        assert_eq!(relay.peer_for_addr(fx.addr, fx.vni), None);
     }
 
     /// Re-date the relay path's confirmation to `at`, so its trust runs `TRUST_DURATION` from there
