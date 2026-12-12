@@ -5,15 +5,16 @@ use futures::{SinkExt, StreamExt};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf},
     sync::Mutex,
+    time,
 };
-use tokio_util::codec::{FramedRead, FramedWrite};
+use tokio_util::codec::{Decoder, FramedRead, FramedWrite};
 use ts_http_util::Client as _;
 use ts_keys::{NodeKeyPair, NodePublicKey};
 use ts_packet::PacketMut;
 use ts_transport::{BatchRecvIter, BatchSendIter, UnderlayTransport};
 use url::Url;
 
-use std::time::Instant;
+use std::{io, time::Instant};
 
 use crate::{
     Error, ServerConnInfo, frame,
@@ -29,9 +30,72 @@ type DefaultIo = ts_http_util::Upgraded;
 /// Type alias for the default derp client over upgraded HTTP on a tokio executor.
 pub type DefaultClient = Client<DefaultIo>;
 
+type DecodedFrame = <frame::Codec as Decoder>::Item;
+
+// The public codec skips complete unknown frames internally. Surface that progress to
+// the deadline loop even if no known frame followed (Go derp/derp_client.go:644-646).
+struct ClientDecoder;
+
+impl Decoder for ClientDecoder {
+    type Item = Option<DecodedFrame>;
+    type Error = io::Error;
+
+    fn decode(&mut self, src: &mut bytes::BytesMut) -> io::Result<Option<Self::Item>> {
+        let before = src.len();
+        let frame = frame::Codec.decode(src)?;
+        // The codec never consumes a partial frame.
+        Ok((src.len() != before).then_some(frame))
+    }
+}
+
+struct Reader<Io> {
+    frames: FramedRead<ReadHalf<Io>, ClientDecoder>,
+    // Keep the deadline across cancellations by the region loop's outbound select arms.
+    deadline: Option<time::Instant>,
+    failed: Option<io::ErrorKind>,
+}
+
+impl<Io: AsyncRead + AsyncWrite> Reader<Io> {
+    fn new(frames: FramedRead<ReadHalf<Io>, frame::Codec>) -> Self {
+        Self {
+            frames: frames.map_decoder(|_| ClientDecoder),
+            deadline: None,
+            failed: None,
+        }
+    }
+
+    async fn next_frame(&mut self) -> io::Result<DecodedFrame> {
+        // Go v1.106.0 derp/derp_client.go:585-605,616-642. A read error is terminal.
+        // The deadline covers the whole frame, including both header and body.
+        const READ_TIMEOUT: time::Duration = time::Duration::from_secs(120);
+        if let Some(kind) = self.failed {
+            return Err(kind.into());
+        }
+        loop {
+            let deadline = *self
+                .deadline
+                .get_or_insert_with(|| time::Instant::now() + READ_TIMEOUT);
+            let error = match time::timeout_at(deadline, self.frames.next()).await {
+                Ok(Some(Ok(frame))) => {
+                    self.deadline = None;
+                    if let Some(frame) = frame {
+                        return Ok(frame);
+                    }
+                    continue;
+                }
+                Ok(Some(Err(e))) => e,
+                Ok(None) => io::Error::new(io::ErrorKind::UnexpectedEof, "derp stream ended"),
+                Err(_) => io::Error::new(io::ErrorKind::TimedOut, "DERP frame read timed out"),
+            };
+            self.failed = Some(error.kind());
+            return Err(error);
+        }
+    }
+}
+
 /// Single-region DERP client.
 pub struct Client<Io> {
-    read_conn: Mutex<FramedRead<ReadHalf<Io>, frame::Codec>>,
+    read_conn: Mutex<Reader<Io>>,
     write_conn: Mutex<FramedWrite<WriteHalf<Io>, frame::Codec>>,
     /// Send rate-limiter from the server's `ServerInfo` token-bucket advertisement, or `None` when
     /// the server advertised no limit. Gates the data-packet send path ([`send_one`](Self::send_one))
@@ -119,12 +183,9 @@ where
 
         tracing::trace!("sent client info");
 
-        let frame = fr.next().await.ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "stream ended before server info",
-            )
-        })??;
+        // ServerInfo is the first frame read by Go's Recv (derp/derp_client.go:647-663).
+        let mut fr = Reader::new(fr);
+        let frame = fr.next_frame().await?;
         let (si, payload) = frame
             .get()
             .as_type::<ServerInfo>()
@@ -209,19 +270,12 @@ where
 
     /// Waits for a single data packet from a peer to arrive via this DERP server and returns it.
     /// DERP control messages (KeepAlive, Ping, etc) are handled inline and are not returned.
+    ///
+    /// Each complete frame renews the 120-second read deadline. After a read error,
+    /// including a timeout, reconnect before receiving more packets.
     pub async fn recv_one(&self) -> Result<(NodePublicKey, PacketMut), Error> {
-        // DERP exchanges control messages (KeepAlives, Pings, etc) in-band with data messages
-        // (SendPacket, RecvPacket, etc). The caller only cares about the payloads of data
-        // messages, so we recv_one_raw() in a loop to handle any control messages while waiting
-        // for data messages.
-
         loop {
-            let frame = {
-                let mut r = self.read_conn.lock().await;
-                r.next().await.ok_or_else(|| {
-                    std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "derp stream ended")
-                })??
-            };
+            let frame = self.read_conn.lock().await.next_frame().await?;
             let frame = frame.get();
 
             match frame.header.typ {
@@ -229,8 +283,7 @@ where
                 // TODO (dylan): handle other data message types (ForwardPacket, etc)
                 #[allow(deprecated)]
                 FrameType::KeepAlive => {
-                    // TODO (dylan): do we need to do anything on KeepAlive other than reset a timer?
-                    // TODO (dylan): handle KeepAlive timer
+                    // Reading the frame renewed the deadline. No reply (derp_client.go:664-668).
                     tracing::trace!("received KeepAlive frame");
                 }
                 FrameType::Ping => {
@@ -328,9 +381,7 @@ where
                     // Go's DERP client (`recvTimeout` has a `default: continue`). Treating it as an
                     // error (the old behavior) tore down and reconnected the connection on benign
                     // control frames the server legitimately sends, flapping the home-DERP relay that
-                    // DERP-only peers depend on. (A *truly unknown* wire byte never reaches here: the
-                    // codec's `FrameType::try_from` rejects it at decode time — widening that to a
-                    // skip too would be a separate codec change.)
+                    // DERP-only peers depend on. Unknown types are skipped by the codec.
                     tracing::debug!(frame_type = ?t, "ignoring unhandled derp frame type");
                 }
             }
@@ -449,6 +500,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use tokio::io::AsyncWriteExt;
     use tokio_util::codec::{FramedRead, FramedWrite};
 
@@ -458,11 +511,23 @@ mod tests {
         frame::{self, Header, RawFrame},
     };
 
+    fn client_pair() -> (Client<tokio::io::DuplexStream>, tokio::io::DuplexStream) {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (read_conn, write_conn) = tokio::io::split(client_io);
+        let client = Client {
+            read_conn: Mutex::new(Reader::new(FramedRead::new(read_conn, frame::Codec))),
+            write_conn: Mutex::new(FramedWrite::new(write_conn, frame::Codec)),
+            // These recv/control-frame tests don't exercise the send rate-limit; no limiter.
+            rate_limiter: std::sync::Mutex::new(None),
+        };
+        (client, server_io)
+    }
+
     /// Build a `Client` over an in-memory duplex whose server side has already been fed `frames`
     /// (each `(FrameType, body)`), then closed. Lets `recv_one` be driven against synthetic
     /// server→client frames without a real DERP server.
     async fn client_fed(frames: &[(FrameType, &[u8])]) -> Client<tokio::io::DuplexStream> {
-        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let (client, mut server_io) = client_pair();
 
         // Encode each frame onto the server side using the wire Codec, then EOF. The body lives in
         // `raw_body`; pass it as the extra-payload tuple element (the `(RawFrame, &[u8])` encoder)
@@ -484,13 +549,88 @@ mod tests {
             .expect("flush");
         server_io.shutdown().await.expect("close server side");
 
-        let (read_conn, write_conn) = tokio::io::split(client_io);
-        Client {
-            read_conn: Mutex::new(FramedRead::new(read_conn, frame::Codec)),
-            write_conn: Mutex::new(FramedWrite::new(write_conn, frame::Codec)),
-            // These recv/control-frame tests don't exercise the send rate-limit; no limiter.
-            rate_limiter: std::sync::Mutex::new(None),
+        client
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recv_deadline_covers_server_info() {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let key = ServerKey {
+            magic: frame::Magic::MAGIC,
+            key: ts_keys::DerpServerPublicKey::from([7; 32]),
+        };
+        let mut writer = FramedWrite::new(&mut server, frame::Codec);
+        writer
+            .send(RawFrame::from_body(&key, 0).unwrap())
+            .await
+            .unwrap();
+        let keys = NodeKeyPair::new();
+        let result = time::timeout(Duration::from_secs(121), Client::handshake(client, &keys))
+            .await
+            .expect("server stopped responding after the greeting");
+        assert!(matches!(result, Err(Error::IoFailure(e)) if e.kind() == io::ErrorKind::TimedOut));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recv_deadline_disconnects_silent_relay() {
+        let (client, _server) = client_pair();
+        let start = time::Instant::now();
+        let result = time::timeout(Duration::from_secs(121), client.recv_one())
+            .await
+            .expect("read must time out");
+        assert!(matches!(result, Err(Error::IoFailure(e)) if e.kind() == io::ErrorKind::TimedOut));
+        assert!(start.elapsed() >= Duration::from_secs(120));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recv_deadline_survives_cancellation_and_partial_frames() {
+        let (client, mut server) = client_pair();
+        // The region loop cancels recv whenever an outgoing packet wins its select.
+        assert!(futures::poll!(Box::pin(client.recv_one())).is_pending());
+        time::advance(Duration::from_secs(90)).await;
+        server
+            .write_all(&[FrameType::RecvPacket as u8, 0, 0, 0, 32, 1])
+            .await
+            .unwrap();
+        let mut recv = Box::pin(client.recv_one());
+        assert!(futures::poll!(&mut recv).is_pending());
+        time::advance(Duration::from_secs(29)).await;
+        assert!(futures::poll!(&mut recv).is_pending());
+        let result = time::timeout(Duration::from_secs(2), recv)
+            .await
+            .expect("120s read deadline");
+        assert!(matches!(result, Err(Error::IoFailure(e)) if e.kind() == io::ErrorKind::TimedOut));
+
+        // A late completion cannot revive a connection that already timed out.
+        server.write_all(&[1; 31]).await.unwrap();
+        let retry = time::timeout(Duration::from_secs(1), client.recv_one())
+            .await
+            .unwrap();
+        assert!(matches!(retry, Err(Error::IoFailure(e)) if e.kind() == io::ErrorKind::TimedOut));
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[allow(deprecated)]
+    async fn recv_deadline_renews_on_keepalive_and_skipped_frames() {
+        let (client, mut server) = client_pair();
+        let mut recv = Box::pin(client.recv_one());
+        assert!(futures::poll!(&mut recv).is_pending());
+        for typ in [FrameType::KeepAlive as u8, 0x7f] {
+            time::advance(Duration::from_secs(90)).await;
+            assert!(futures::poll!(&mut recv).is_pending());
+            server.write_all(&[typ, 0, 0, 0, 0]).await.unwrap();
+            assert!(futures::poll!(&mut recv).is_pending());
         }
+        time::advance(Duration::from_secs(90)).await;
+        assert!(futures::poll!(&mut recv).is_pending());
+        server
+            .write_all(&[FrameType::RecvPacket as u8, 0, 0, 0, 33])
+            .await
+            .unwrap();
+        server.write_all(&[7; 33]).await.unwrap();
+        let (src, packet) = recv.await.expect("still receiving after 270 seconds");
+        assert_eq!(src, NodePublicKey::from([7; 32]));
+        assert_eq!(packet.as_ref(), &[7]);
     }
 
     /// Wiring guard for the server-advertised send rate-limit: `send_one` must DROP (silently, as
@@ -505,19 +645,13 @@ mod tests {
     async fn send_one_honors_server_rate_limit() {
         use crate::rate_limit::{RateLimiter, send_packet_wire_len};
 
-        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-        let (read_conn, write_conn) = tokio::io::split(client_io);
+        let (mut client, server_io) = client_pair();
 
         // A 4-byte payload's wire size, and a burst that admits exactly ONE such packet (rate 0 so
         // no refill within the test — `from_server_info` rejects rate 0, so build directly).
         let payload = [1u8, 2, 3, 4];
         let one_packet = send_packet_wire_len(payload.len());
-        let client = Client {
-            read_conn: Mutex::new(FramedRead::new(read_conn, frame::Codec)),
-            write_conn: Mutex::new(FramedWrite::new(write_conn, frame::Codec)),
-            // burst == one packet, rate 1 byte/s (negligible refill across the back-to-back sends).
-            rate_limiter: std::sync::Mutex::new(Some(RateLimiter::new(1, one_packet))),
-        };
+        client.rate_limiter = std::sync::Mutex::new(Some(RateLimiter::new(1, one_packet)));
 
         let dest = NodePublicKey::from([0x42u8; 32]);
         // First send fits the full burst → delivered. Second (same instant, bucket drained) → dropped.
@@ -558,13 +692,7 @@ mod tests {
         for len in [1348usize, 1196] {
             let msg: Vec<u8> = (0..len).map(|i| i as u8).collect();
 
-            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-            let (read_conn, write_conn) = tokio::io::split(client_io);
-            let client = Client {
-                read_conn: Mutex::new(FramedRead::new(read_conn, frame::Codec)),
-                write_conn: Mutex::new(FramedWrite::new(write_conn, frame::Codec)),
-                rate_limiter: std::sync::Mutex::new(None),
-            };
+            let (client, server_io) = client_pair();
             let dest = NodePublicKey::from([0x42u8; 32]);
             client.send_one(dest, &msg).await.expect("send");
             drop(client);
@@ -620,9 +748,7 @@ mod tests {
 
     /// Regression for the forward-compatible catch-all: a known-but-unhandled server frame type
     /// (here `Pong`, 0x13, which the client never special-cases) must hit the `t => skip` arm and be
-    /// ignored, not tear down the connection. (A *truly unknown* wire byte is rejected earlier by the
-    /// codec's `FrameType::try_from`, so it can't reach `recv_one`; a known-but-unhandled variant is
-    /// what actually exercises the catch-all — the arm most likely to silently regress.)
+    /// ignored. The codec skips unknown wire types before this match.
     #[tokio::test]
     async fn unhandled_known_frame_type_is_skipped_not_fatal() {
         let client = client_fed(&[(FrameType::Pong, &[0u8; 8])]).await;
