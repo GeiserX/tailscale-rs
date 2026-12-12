@@ -904,8 +904,25 @@ impl Runtime {
     /// Returns `Ok(None)` when no peer is an eligible candidate (Go's empty response), and
     /// `Err(`[`SuggestExitNodeError::NoPreferredDerp`]`)` when there is no netcheck report yet (Go's
     /// `ErrNoPreferredDERP`, "try again later").
+    ///
+    /// To restrict eligible peers by `AllowedSuggestedExitNodes`, use
+    /// [`suggest_exit_node_allowed`](Self::suggest_exit_node_allowed).
     pub async fn suggest_exit_node(
         &self,
+    ) -> Result<Result<Option<ExitNodeSuggestion>, SuggestExitNodeError>, Error> {
+        self.suggest_exit_node_allowed(None).await
+    }
+
+    /// Suggest an exit node using the stable IDs permitted by `AllowedSuggestedExitNodes`.
+    ///
+    /// `None` allows every eligible peer, as in [`suggest_exit_node`](Self::suggest_exit_node).
+    /// An empty set permits none. The picker filters candidates before ranking them and
+    /// considering the previous suggestion (Go v1.106.0 `ipn/ipnlocal/local.go:9353-9359`).
+    ///
+    /// Both methods share the previous suggestion. The policy applies only to this call.
+    pub async fn suggest_exit_node_allowed(
+        &self,
+        allowed: Option<&std::collections::HashSet<ts_control::StableNodeId>>,
     ) -> Result<Result<Option<ExitNodeSuggestion>, SuggestExitNodeError>, Error> {
         use ts_control::NODE_ATTR_SUGGEST_EXIT_NODE;
 
@@ -943,7 +960,7 @@ impl Runtime {
         // inside the pure function, so every peer is passed (self is naturally absent from the peer
         // set). `derp_region`/`online`/`cap_map`/`accepted_routes` map straight off the domain node;
         // the exit-route check is the fork's family-agnostic `prefix_len == 0` (IPv4-only parity —
-        // see `exit_node_suggest::suggest_exit_node`).
+        // see `exit_node_suggest::suggest_exit_node_allowed`).
         let candidates: Vec<exit_node_suggest::ExitNodeCandidate> = peers
             .iter()
             .map(|peer| exit_node_suggest::ExitNodeCandidate {
@@ -969,13 +986,14 @@ impl Runtime {
         // CLEARS it (a peer that dropped out of candidacy stops being preferred), and only an `Err`
         // (`NoPreferredDerp` — no netcheck yet) returns before the assignment and leaves it untouched.
         let prev = self.prev_suggestion.lock().unwrap().clone();
-        let outcome = exit_node_suggest::suggest_exit_node(
+        let outcome = exit_node_suggest::suggest_exit_node_allowed(
             report.preferred_derp,
             &region_latency,
             &candidates,
             prev.as_ref(),
             &exit_node_suggest::random_region,
             &exit_node_suggest::random_node,
+            allowed,
         );
         *self.prev_suggestion.lock().unwrap() = exit_node_suggest::next_sticky(prev, &outcome);
         Ok(outcome)
