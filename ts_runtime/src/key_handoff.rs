@@ -9,8 +9,9 @@
 use std::sync::Arc;
 
 use kameo::actor::ActorRef;
+use tokio::sync::watch;
 use ts_control::Persist;
-use ts_keys::{NodeKeyPair, NodePublicKey, NodeState};
+use ts_keys::{NodeKeyPair, NodePublicKey, NodeState, PersistState};
 
 use ts_magicsock::MagicSock;
 
@@ -30,6 +31,9 @@ pub(crate) struct KeyHandoff {
     sock: Option<Arc<MagicSock>>,
     derp: ActorRef<Multiderp>,
     dataplane: ActorRef<DataplaneActor>,
+    /// Where an adopted identity is published for the embedder to commit. Runner-owned, so it
+    /// closes with the runner and a receiver still reads the last value sent.
+    key_tx: watch::Sender<PersistState>,
     /// The handoff steps taken, in order, for a test.
     #[cfg(test)]
     pub(crate) steps: Arc<std::sync::Mutex<Vec<&'static str>>>,
@@ -41,6 +45,7 @@ impl KeyHandoff {
         sock: Option<Arc<MagicSock>>,
         derp: ActorRef<Multiderp>,
         dataplane: ActorRef<DataplaneActor>,
+        key_tx: watch::Sender<PersistState>,
     ) -> Self {
         Self {
             applied: keys.node_keys.public,
@@ -49,6 +54,7 @@ impl KeyHandoff {
             sock,
             derp,
             dataplane,
+            key_tx,
             #[cfg(test)]
             steps: Default::default(),
         }
@@ -62,6 +68,10 @@ impl KeyHandoff {
     /// Take the node key a status's `Persist` names for control RPCs, as Go stores `Persist` before
     /// anything else of the status runs. The rotation anchor follows the client's, which clears it
     /// once control accepts the key, so a `Persist` that only clears the anchor is taken too.
+    ///
+    /// A change is also published on the key-state watch, where Go calls `SetPrefs` (`local.go:2039-2043`,
+    /// `:2083`), and never waits on whoever commits it. The machine, network-lock and ACME keys are
+    /// those of the boot state.
     pub(crate) fn adopt(&mut self, persist: Option<&Persist>) {
         let Some(persist) = persist.filter(|p| {
             p.node_key() != self.keys.node_keys.public || p.old_node_key != self.keys.old_node_key
@@ -73,6 +83,7 @@ impl KeyHandoff {
         keys.old_node_key = persist.old_node_key;
         self.keys = Arc::new(keys);
         self.pair = persist.private().clone();
+        self.key_tx.send_replace(PersistState::from(&*self.keys));
     }
 
     /// Hand the engine the latest `Persist` key right after the bus took a map whose own self node
@@ -143,6 +154,9 @@ pub(crate) mod tests {
         /// The bus and the start-up keys every actor here was spawned with.
         pub(crate) env: crate::Env,
         sock: Arc<MagicSock>,
+        /// The key-state cell the handoff publishes to; the sender is also what a runner gets.
+        pub(crate) key_tx: watch::Sender<PersistState>,
+        pub(crate) key_rx: watch::Receiver<PersistState>,
         _home: watch::Sender<Option<ts_derp::RegionId>>,
         /// Kept so the DERP region workers stay up instead of taking the shutdown branch.
         _shutdown: watch::Sender<bool>,
@@ -151,7 +165,11 @@ pub(crate) mod tests {
     impl Stack {
         /// Regions 7 (live) and 8 (withdrawn) exist.
         pub(crate) async fn start() -> Self {
-            let (env, shutdown) = crate::peer_tracker::tka_tests::test_env_with_shutdown();
+            let (mut env, shutdown) = crate::peer_tracker::tka_tests::test_env_with_shutdown();
+            // A throwaway ACME account key, so a publication that dropped it would show.
+            let mut keys = (*env.keys).clone();
+            keys.acme_account_key = Some(vec![7u8; 32].into());
+            env.keys = Arc::new(keys);
             let dataplane = DataplaneActor::spawn(env.clone());
             let (home, home_rx) = watch::channel(None);
             let multiderp = Multiderp::spawn((env.clone(), dataplane.clone(), home_rx));
@@ -159,6 +177,7 @@ pub(crate) mod tests {
             multiderp.tell(derp_update(&[7, 8])).await.unwrap();
             multiderp.tell(derp_update(&[7])).await.unwrap();
             let sock = direct.ask(crate::direct::SockHandle).await.unwrap();
+            let (key_tx, key_rx) = watch::channel(PersistState::from(&*env.keys));
             let stack = Self {
                 startup: env.keys.node_keys.public,
                 handoff: KeyHandoff::new(
@@ -166,12 +185,15 @@ pub(crate) mod tests {
                     sock.clone(),
                     multiderp.clone(),
                     dataplane.clone(),
+                    key_tx.clone(),
                 ),
                 dataplane,
                 multiderp,
                 direct,
                 env,
                 sock: sock.expect("the underlay bound"),
+                key_tx,
+                key_rx,
                 _home: home,
                 _shutdown: shutdown,
             };
@@ -517,6 +539,62 @@ pub(crate) mod tests {
             "the anchor is cleared"
         );
         assert_eq!(stack.handoff.keys().node_keys.public, new.public);
+    }
+
+    /// The published identity with `node` and `old` as its node key and anchor, and every other key
+    /// the start-up one: compared as serialized (a private key has no equality).
+    fn is_boot_state_with(
+        stack: &Stack,
+        got: &PersistState,
+        node: &Arc<NodeKeyPair>,
+        old: Option<NodePublicKey>,
+    ) -> bool {
+        let mut want = PersistState::from(&*stack.env.keys);
+        want.node_key = node.private.clone();
+        want.old_node_key = old;
+        assert!(
+            want.acme_account_key.is_some(),
+            "the fixture seeds an ACME key"
+        );
+        serde_json::to_vec(got).unwrap() == serde_json::to_vec(&want).unwrap()
+    }
+
+    /// A `Persist` equal to the current keys, or no `Persist`, publishes nothing.
+    #[tokio::test]
+    async fn an_unchanged_persist_publishes_nothing() {
+        let mut stack = Stack::start().await;
+        let boot = Arc::new(stack.env.keys.node_keys.clone());
+        stack.handoff.adopt(None);
+        stack.handoff.adopt(Some(&persist(&boot)));
+        assert!(!stack.key_rx.has_changed().unwrap());
+    }
+
+    /// A rotation is published with the new node key, the anchor the `Persist` carries
+    /// and the start-up machine, network-lock and ACME keys; so is the same key with the anchor
+    /// cleared, and a repeat of either publishes nothing more.
+    #[tokio::test]
+    async fn an_adopted_rotation_is_published_and_the_anchor_clear_follows() {
+        let mut stack = Stack::start().await;
+        let old = stack.startup;
+        let new = Arc::new(NodeKeyPair::new());
+        let state = |stack: &mut Stack| stack.key_rx.borrow_and_update().clone();
+
+        stack
+            .handoff
+            .adopt(Some(&Persist::new(new.clone(), Some(old))));
+        assert!(stack.key_rx.has_changed().unwrap());
+        let got = state(&mut stack);
+        assert!(is_boot_state_with(&stack, &got, &new, Some(old)));
+
+        stack
+            .handoff
+            .adopt(Some(&Persist::new(new.clone(), Some(old))));
+        assert!(!stack.key_rx.has_changed().unwrap(), "a repeat");
+
+        stack.handoff.adopt(Some(&persist(&new)));
+        assert!(stack.key_rx.has_changed().unwrap(), "the anchor clear");
+        let got = state(&mut stack);
+        assert!(is_boot_state_with(&stack, &got, &new, None));
     }
 
     /// The packet filter that accepts everything, so the tunnel is all that can stop a packet.

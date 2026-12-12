@@ -305,13 +305,13 @@ fn taildrop_send_err(e: ts_runtime::taildrop_send::TaildropSendError) -> Error {
 /// address to another peer). The tracker decides this in one step, so the lookups and the netmap
 /// check cannot see two different netmaps.
 ///
-/// [`PeerRefresh::Withdrawn`] means a netmap (live or replayed from the disk cache) arrived without
-/// the peer: control withdrew it, and may have given its address to another node. The upload checks
+/// [`PeerRefresh::Withdrawn`] means a live map or a cache replay under the boot key arrived
+/// without the peer. Control may have given its address to another node. The upload checks
 /// neither node id nor node key, so dialing the snapshot could hand the file to that node; the send
 /// is refused with [`InternalErrorKind::NotFound`], as Go answers a send to a peer missing from its
-/// netmap with "node not found" (`feature/taildrop/localapi.go:108-117`). Before the first netmap
-/// ([`PeerRefresh::NoNetmap`]) the snapshot is all there is; using it keeps the pre-existing
-/// behaviour, and the CGNAT assertion still bounds where the send can go.
+/// netmap with "node not found" (`feature/taildrop/localapi.go:108-117`). A cache replay under
+/// another key leaves the peer set unknown ([`PeerRefresh::NoNetmap`]) until a live map arrives.
+/// In that case the snapshot is all there is, and the CGNAT assertion still bounds the send.
 fn taildrop_dst(snapshot: &NodeInfo, refresh: &PeerRefresh) -> Result<SocketAddr, Error> {
     let peer = match refresh {
         PeerRefresh::Current(current) => current.as_ref(),
@@ -1713,6 +1713,24 @@ impl Device {
     /// initial value is the current state.
     pub fn watch_state(&self) -> tokio::sync::watch::Receiver<DeviceState> {
         self.runtime.watch_state()
+    }
+
+    /// Watch the node's identity as control last accepted it, for the embedder to persist.
+    ///
+    /// The initial value is the keys the device started with. Each time control accepts another node
+    /// key (a re-authentication after expiry), or clears the rotation anchor, the new
+    /// [`PersistState`](ts_keys::PersistState) is published, so a restart can register with the key control holds instead of
+    /// the one on disk. Await [`changed`](tokio::sync::watch::Receiver::changed), then write
+    /// [`borrow_and_update`](tokio::sync::watch::Receiver::borrow_and_update) without holding the
+    /// borrow across I/O. A rotation published before the first `changed` is not lost, and after
+    /// shutdown the last value is still delivered. The device never waits on the write.
+    ///
+    /// `tsnet::Server` (the `tsnet` feature) does this for its `dir` and `store`. A plain [`Device`]
+    /// built from [`Config::default_with_key_file`] must write the values itself, or it restarts on
+    /// its old key.
+    /// The value holds private keys: store it owner-only and never log it.
+    pub fn watch_key_state(&self) -> tokio::sync::watch::Receiver<ts_keys::PersistState> {
+        self.runtime.watch_key_state()
     }
 
     /// Subscribe to the unified IPN notification bus (Go `ipn`'s `WatchIPNBus`).

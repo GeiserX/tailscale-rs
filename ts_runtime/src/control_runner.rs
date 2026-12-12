@@ -165,6 +165,11 @@ pub struct Params {
     /// the cell when `Params` drops.
     pub(crate) state_tx: watch::Sender<crate::DeviceState>,
 
+    /// Sender for the key-state cell ([`Runtime::watch_key_state`](crate::Runtime)), seeded with the
+    /// start-up keys. The handoff publishes each adopted `Persist` through a clone of it; this one is
+    /// never written, so every sender is runner-owned and the cell closes with the runner.
+    pub(crate) key_tx: watch::Sender<ts_keys::PersistState>,
+
     /// Sender for the TKA enforcement-authority cell the peer tracker reads (Go
     /// `tkaFilterNetmapLocked`). Created in [`Runtime::spawn`](crate::Runtime) and threaded into BOTH
     /// the peer tracker (the `Receiver`) and this runner (the `Sender`), so the runner is the sole
@@ -558,6 +563,7 @@ impl kameo::Actor for ControlRunner {
             sock,
             params.multiderp.clone(),
             params.dataplane.clone(),
+            params.key_tx.clone(),
         );
 
         Ok(Self {
@@ -1735,7 +1741,7 @@ async fn replay_netmap_cache(
     env: &crate::Env,
     home_region: &watch::Sender<Option<ts_derp::RegionId>>,
 ) -> Option<ts_derp::RegionId> {
-    let update = load_cached_netmap(cache, chain).await?;
+    let (update, legacy) = load_cached_netmap(cache, chain, env.keys.node_keys.public).await?;
 
     let peers = match update.peer_update.as_ref() {
         Some(ts_control::PeerUpdate::Full(peers)) => peers.len(),
@@ -1744,7 +1750,7 @@ async fn replay_netmap_cache(
     tracing::info!(peers, "replaying cached netmap on cold start");
 
     // The same vouched frame, as the map the peer tracker installs (Go's cached `setNetMapLocked`):
-    // withheld peers are an empty set, and the tracker still learns the self node and profiles.
+    // the tracker learns the self node and profiles even when a key mismatch withheld the peers.
     let install = Install {
         epoch: Epoch::initial(),
         open: SessionOpen::Fresh,
@@ -1768,7 +1774,7 @@ async fn replay_netmap_cache(
             ..ts_control::FoldedMap::default()
         }),
         cache_ack: None,
-        legacy: LegacyBits::of(&update),
+        legacy,
     };
 
     if !publish_map(env, Arc::new(update), install).await {
@@ -2208,10 +2214,18 @@ impl MapHold {
 ///
 /// The chain is safe to enforce with because it was re-verified from genesis when start-up opened
 /// it, and it is read out of the same directory the netmap is, vetted as private to this user.
+///
+/// `boot_key` is the node key the node starts under, the last identity committed. Go hands the
+/// engine a key only when its public half is the cached netmap's node key
+/// (`ipn/ipnlocal/local.go:6486-6497`, `netmapcache.go:270-281`), so a cache written under another
+/// key reaches no peer. Rust has no keyless engine, so the cached peers are withheld here; the self
+/// node, DERP map and home region still replay. Tell the tracker why the peers are absent so
+/// it does not infer a withdrawal from a map cached under another key.
 pub(crate) async fn load_cached_netmap(
     cache: &ts_control::NetmapCache,
     chain: &ChainState,
-) -> Option<StateUpdate> {
+    boot_key: ts_keys::NodePublicKey,
+) -> Option<(StateUpdate, LegacyBits)> {
     let chain_on_disk = !matches!(chain, ChainState::None);
     let authority = chain.verified().map(|synced| synced.authority.as_ref());
     let mut update = cache
@@ -2253,14 +2267,36 @@ pub(crate) async fn load_cached_netmap(
         }
     }
 
-    Some(update)
+    let mismatched = update.node.as_ref().filter(|n| n.node_key != boot_key);
+    if let Some(cached) = mismatched {
+        tracing::warn!(
+            cached = %cached.node_key,
+            boot = %boot_key,
+            "the cached netmap was written under another node key; withholding its peers until \
+             control's first netmap"
+        );
+        update.peer_update = None;
+        update.peer_patches.clear();
+    }
+
+    let legacy = LegacyBits {
+        cached_key_mismatch: mismatched.is_some(),
+        ..LegacyBits::of(&update)
+    };
+    Some((update, legacy))
 }
+
+/// The node key the replay tests boot under; their cached self nodes carry it as `"Key"`.
+#[cfg(test)]
+pub(crate) const BOOT_KEY: [u8; 32] = [1; 32];
 
 /// [`load_cached_netmap`] with the chain a start-up opens from `cache`'s directory.
 #[cfg(test)]
 pub(crate) async fn replay_from_disk(cache: &ts_control::NetmapCache) -> Option<StateUpdate> {
     let chain = crate::tka_chain::read_chain(cache).await;
-    load_cached_netmap(cache, &chain).await
+    load_cached_netmap(cache, &chain, BOOT_KEY.into())
+        .await
+        .map(|(update, _)| update)
 }
 
 /// Whether the cached peers were written with the lock off while a chain is stored: no lock judged
@@ -4076,38 +4112,49 @@ mod netmap_cache_cold_start_tests {
         ts_derp::RegionId(core::num::NonZeroU32::new(id).unwrap())
     }
 
-    /// Go `TestLoadCachedNetMap` starts the backend and checks the netmap it ends up with, and that
-    /// the knobs were set from the cached self node; here a cold start replays the cache onto a real
-    /// bus, the peer tracker installs the cached peer and publishes the self node's `silent-disco`
-    /// knob to its subscribers, and the relay's home region is the one the cached self node records
-    /// (Go `ForceSetNearestDERP(cachedHome)`). The cache is written by the cache writer, as a live
-    /// node writes it.
+    /// What a cold start's replay left: the tracker and bus it ran on, the home region it restored
+    /// (and the relay's), and the `silent_disco` values of the peer snapshots it published.
     #[cfg(unix)]
-    #[tokio::test]
-    async fn a_cold_start_installs_the_cached_netmap_and_home_region() {
+    struct ColdStart {
+        tracker: kameo::actor::ActorRef<PeerTracker>,
+        restored: Option<ts_derp::RegionId>,
+        relay_home: Option<ts_derp::RegionId>,
+        knobs: Arc<Mutex<Vec<bool>>>,
+    }
+
+    /// Cold-start from a cache written by the cache writer whose self node carries `cached_self`
+    /// (`None`: the key the node boots under) and one peer, against a real bus and tracker. Returns
+    /// once the tracker's netmap watch has advanced for the replayed update.
+    #[cfg(unix)]
+    async fn cold_start(
+        label: &str,
+        env: crate::Env,
+        cached_self: Option<ts_keys::NodePublicKey>,
+    ) -> ColdStart {
         let dir = std::env::temp_dir().join(format!(
-            "ts-rs-netmap-cache-cold-start-{}",
+            "ts-rs-netmap-cache-cold-start-{label}-{}",
             std::process::id()
         ));
         std::fs::remove_dir_all(&dir).ok();
         let cache = ts_control::NetmapCache::new(&dir);
         let writer = ts_control::NetmapCacheWriter::new(cache.clone());
         writer.restore_home_derp(3);
-        let frame = br#"{
+        let self_key = cached_self.unwrap_or(env.keys.node_keys.public);
+        let frame = r#"{
             "Node": {"ID": 1, "StableID": "self-1", "Addresses": ["100.64.0.1/32"],
-                     "CapMap": {"cache-network-maps": null, "silent-disco": null}},
+                     "Key": "SELF_KEY", "CapMap": {"cache-network-maps": null, "silent-disco": null}},
             "Peers": [{"ID": 2, "StableID": "peer-2", "Addresses": ["100.64.0.2/32"],
                        "Key": "nodekey:0202020202020202020202020202020202020202020202020202020202020202"}],
             "DERPMap": {"Regions": {"3": {"RegionID": 3, "RegionCode": "tst", "RegionName": "Test",
                                           "Nodes": []}}}
-        }"#;
+        }"#
+        .replace("SELF_KEY", &self_key.to_string());
         writer
-            .fold(frame, chrono::DateTime::UNIX_EPOCH)
+            .fold(frame.as_bytes(), chrono::DateTime::UNIX_EPOCH)
             .expect("an acknowledgement")
             .installed()
             .await;
 
-        let env = test_env();
         let (_tka_tx, tka_rx) = watch::channel(None);
         let tracker = PeerTracker::spawn((
             env.clone(),
@@ -4122,13 +4169,23 @@ mod netmap_cache_cold_start_tests {
                 .expect("peer tracker started")
                 .is_empty()
         );
-        let seen: Arc<Mutex<Vec<bool>>> = Arc::default();
-        let tap = KnobTap::spawn(seen.clone());
+        let mut watch = tracker
+            .ask(crate::peer_tracker::WatchNetmap)
+            .await
+            .expect("the netmap watch");
+        let knobs: Arc<Mutex<Vec<bool>>> = Arc::default();
+        let tap = KnobTap::spawn(knobs.clone());
         env.subscribe::<Arc<PeerState>>(&tap)
             .await
             .expect("subscribe the tap");
         let (home_tx, home_rx) = watch::channel(None);
 
+        // Put a query in the mailbox before the cache reaches the tracker.
+        let status = tracker
+            .ask(crate::peer_tracker::GetStatus)
+            .enqueue()
+            .await
+            .expect("queued");
         let restored = replay_netmap_cache(
             &ts_control::NetmapCache::new(&dir),
             &crate::tka_chain::ChainState::None,
@@ -4136,20 +4193,56 @@ mod netmap_cache_cold_start_tests {
             &home_tx,
         )
         .await;
-        assert_eq!(restored, Some(region(3)));
+        tokio::time::timeout(std::time::Duration::from_secs(10), watch.changed())
+            .await
+            .expect("the tracker processed the replayed update")
+            .expect("the tracker is alive");
+        let status = std::pin::pin!(async move { status.await.unwrap() });
         assert_eq!(
-            *home_rx.borrow(),
+            futures::poll!(status).is_pending(),
+            self_key != env.keys.node_keys.public,
+            "only a cache under the boot key can answer the parked status query"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+        let relay_home = *home_rx.borrow();
+        ColdStart {
+            tracker,
+            restored,
+            relay_home,
+            knobs,
+        }
+    }
+
+    /// Go `TestLoadCachedNetMap` starts the backend and checks the netmap it ends up with, and that
+    /// the knobs were set from the cached self node; here a cold start replays the cache onto a real
+    /// bus, the peer tracker installs the cached peer and publishes the self node's `silent-disco`
+    /// knob to its subscribers, and the relay's home region is the one the cached self node records
+    /// (Go `ForceSetNearestDERP(cachedHome)`). The cache is written by the cache writer, as a live
+    /// node writes it, under the key the node boots with (the positive control of the self-key
+    /// gate).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cold_start_installs_the_cached_netmap_and_home_region() {
+        let start = cold_start("match", test_env(), None).await;
+        assert_eq!(start.restored, Some(region(3)));
+        assert_eq!(
+            start.relay_home,
             Some(region(3)),
             "the relay's home is the cached one"
         );
-        let peers = await_peer_count(&tracker, 1).await;
+        let peers = await_peer_count(&start.tracker, 1).await;
         assert_eq!(
             peers[0].stable_id.0, "peer-2",
             "the cached peer is installed"
         );
+        assert_cached_silent_disco(&start).await;
+    }
+
+    #[cfg(unix)]
+    async fn assert_cached_silent_disco(start: &ColdStart) {
         let knob = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
-                if let Some(knob) = seen.lock().unwrap().last().copied() {
+                if let Some(knob) = start.knobs.lock().unwrap().last().copied() {
                     return knob;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -4161,7 +4254,183 @@ mod netmap_cache_cold_start_tests {
             knob,
             "the cached self node's silent-disco reaches the subscribers"
         );
+    }
+
+    /// The cache was written under another node key than the one this start boots with
+    /// (a K2 the store never committed). Go zeroes the engine's key when it is not the netmap's
+    /// (`local.go:6486-6497`); here the cached peers are withheld. The self node, its knob and the
+    /// home region still replay, and the engine stays on the boot key. The tracker's watch has
+    /// advanced for the replay before the peers are counted.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cache_written_under_another_node_key_supplies_no_peers() {
+        let stack = crate::key_handoff::tests::Stack::start().await;
+        let other = ts_keys::NodeKeyPair::new().public;
+        let start = cold_start("mismatch", stack.env.clone(), Some(other)).await;
+        assert_eq!(start.restored, Some(region(3)), "the home region replays");
+        assert_eq!(start.relay_home, Some(region(3)));
+        let peers = start
+            .tracker
+            .ask(crate::peer_tracker::AllPeers)
+            .await
+            .expect("peer tracker is alive");
+        assert!(peers.is_empty(), "no cached peer is installed: {peers:?}");
+        assert_cached_silent_disco(&start).await;
+        assert_eq!(stack.engine_keys().await, [stack.startup; 4]);
+    }
+
+    /// A cached self node under another key tells us nothing about a retained peer. The
+    /// first live map answers both a parked lookup and Taildrop's immediate refresh.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_key_mismatch_leaves_peer_queries_waiting_for_the_first_live_map() {
+        use crate::peer_tracker::{PeerByName, PeerRefresh, RefreshPeer, tka_tests::peer_node};
+
+        for present in [true, false] {
+            let env = test_env();
+            let mut me = peer_node("self-1", [1; 32], vec![]);
+            me.node_key = env.keys.node_keys.public;
+            let other = ts_keys::NodeKeyPair::new().public;
+            let tracker = cold_start("mismatch-queries", env, Some(other))
+                .await
+                .tracker;
+            let mut peer = peer_node("peer-2", [2; 32], vec![]);
+            peer.id = 2;
+            let lookup = tracker
+                .ask(PeerByName {
+                    name: peer.hostname.clone(),
+                })
+                .enqueue()
+                .await
+                .expect("queued");
+            // The refresh runs behind the lookup in the mailbox.
+            let refresh = tracker.ask(RefreshPeer::from(&peer)).await.unwrap();
+            let mut lookup = std::pin::pin!(async move { lookup.await.unwrap() });
+            assert_eq!(
+                (futures::poll!(lookup.as_mut()), refresh),
+                (std::task::Poll::Pending, PeerRefresh::NoNetmap)
+            );
+
+            let mut map = ts_control::FoldedMap {
+                self_node: Some(Arc::new(me)),
+                ..Default::default()
+            };
+            if present {
+                Arc::make_mut(&mut map.peers).insert(peer.id, Arc::new(peer.clone()));
+            }
+            let (_, install) = super::map_messages(
+                &mut Default::default(),
+                ts_control::SessionOpen::Fresh,
+                Arc::new(map),
+                None,
+                ts_control::Epoch::initial(),
+            );
+            tracker.ask(install).await.unwrap();
+            let found = tokio::time::timeout(std::time::Duration::from_secs(5), lookup)
+                .await
+                .expect("the live map answers the lookup");
+            assert_eq!(found.as_ref(), present.then_some(&peer));
+            let refresh = tracker.ask(RefreshPeer::from(&peer)).await.unwrap();
+            if present {
+                assert_eq!(refresh, PeerRefresh::Current(Box::new(peer)));
+            } else {
+                assert_eq!(refresh, PeerRefresh::Withdrawn);
+            }
+        }
+    }
+
+    /// The same replay, read before publication: a mismatched cache has no peer rows and no patches
+    /// but keeps its self node and DERP map; a matching one keeps its peers.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_self_key_gate_clears_rows_and_patches_only_on_a_mismatch() {
+        let boot = ts_keys::NodeKeyPair::new().public;
+        let other = ts_keys::NodeKeyPair::new().public;
+        let dir = std::env::temp_dir().join(format!("ts-rs-self-key-gate-{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
+        let cache = ts_control::NetmapCache::new(&dir);
+        let writer = ts_control::NetmapCacheWriter::new(cache.clone());
+        let frame = r#"{
+            "Node": {"ID": 1, "StableID": "self-1", "Addresses": ["100.64.0.1/32"],
+                     "Key": "SELF_KEY", "CapMap": {"cache-network-maps": null}},
+            "Peers": [{"ID": 2, "StableID": "peer-2", "Addresses": ["100.64.0.2/32"],
+                       "Key": "nodekey:0202020202020202020202020202020202020202020202020202020202020202"}],
+            "DERPMap": {"Regions": {"3": {"RegionID": 3, "RegionCode": "tst", "RegionName": "Test",
+                                          "Nodes": []}}}
+        }"#
+        .replace("SELF_KEY", &other.to_string());
+        writer
+            .fold(frame.as_bytes(), chrono::DateTime::UNIX_EPOCH)
+            .expect("an acknowledgement")
+            .installed()
+            .await;
+
+        let none = crate::tka_chain::ChainState::None;
+        let (mismatched, _) = super::load_cached_netmap(&cache, &none, boot)
+            .await
+            .expect("the cache loads");
+        assert!(mismatched.peer_update.is_none(), "no peer rows");
+        assert!(mismatched.peer_patches.is_empty(), "no patches");
+        assert_eq!(mismatched.node.map(|n| n.node_key), Some(other));
+        assert!(mismatched.derp.is_some(), "the DERP map replays");
+
+        let (matching, _) = super::load_cached_netmap(&cache, &none, other)
+            .await
+            .expect("the cache loads");
+        assert!(matches!(
+            matching.peer_update,
+            Some(ts_control::PeerUpdate::Full(ref peers)) if peers.len() == 1
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A cache file the cache writer never produces (it folds patches into the peers): a self node
+    /// under `self_key` and a patch for peer 2, with no `Peers`. The reader accepts it, and an
+    /// unlocked tailnet replays its patches whole.
+    #[cfg(unix)]
+    fn patch_only_cache(label: &str, self_key: ts_keys::NodePublicKey) -> std::path::PathBuf {
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+        let dir = std::env::temp_dir().join(format!(
+            "ts-rs-patch-only-cache-{label}-{}",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        let body = format!(
+            r#"{{"Node": {{"ID": 1, "StableID": "self-1", "Addresses": ["100.64.0.1/32"],
+                          "Key": "{self_key}", "CapMap": {{"cache-network-maps": null}}}},
+                "PeersChangedPatch": [{{"NodeID": 2, "Online": true}}]}}"#
+        );
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dir.join(ts_control::NETMAP_CACHE_FILE))
+            .expect("cache file");
+        std::io::Write::write_all(&mut file, body.as_bytes()).expect("write cached netmap");
+        dir
+    }
+
+    /// The gate clears the patches too: a patch-only cache keeps them under the boot key and loses
+    /// them, with its self node, under another.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_self_key_gate_clears_patches_of_a_patch_only_cache() {
+        let boot = ts_keys::NodeKeyPair::new().public;
+        let other = ts_keys::NodeKeyPair::new().public;
+        let none = crate::tka_chain::ChainState::None;
+        for (label, cached, patches) in [("match", boot, 1), ("mismatch", other, 0)] {
+            let dir = patch_only_cache(label, cached);
+            let (update, _) =
+                super::load_cached_netmap(&ts_control::NetmapCache::new(&dir), &none, boot)
+                    .await
+                    .expect("the cache loads");
+            std::fs::remove_dir_all(&dir).ok();
+            assert_eq!(update.peer_patches.len(), patches, "{label}");
+            assert_eq!(update.node.map(|n| n.node_key), Some(cached), "{label}");
+        }
     }
 
     /// Go `maybeSetNearestDERP`'s cases: connected, the selection wins; not connected with a home
@@ -4350,6 +4619,7 @@ mod cached_replay_tests {
                 "Node": {{
                     "ID": 1,
                     "StableID": "self-1",
+                    "Key": "nodekey:0101010101010101010101010101010101010101010101010101010101010101",
                     "Name": "self.example.ts.net.",
                     "Addresses": ["100.64.0.1/32"],
                     "CapMap": {{"cache-network-maps": null}}
@@ -4675,7 +4945,11 @@ mod cached_replay_tests {
             &crate::tka_sync::encode_chain(&store, go.genesis.hash()).expect("encode"),
         );
 
-        let env = crate::peer_tracker::tka_tests::test_env();
+        // Booted under the key the cached self node carries.
+        let mut env = crate::peer_tracker::tka_tests::test_env();
+        let mut keys = (*env.keys).clone();
+        keys.node_keys.public = super::BOOT_KEY.into();
+        env.keys = std::sync::Arc::new(keys);
         let (tka_tx, tka_rx) = tokio::sync::watch::channel(None);
         let tracker = PeerTracker::spawn((
             env.clone(),
@@ -4724,7 +4998,7 @@ mod cached_replay_tests {
         // Control's netmap that turns the lock on, as the map poll folds it.
         let frame = format!(
             r#"{{"Node": {{"ID": 1, "StableID": "self-1", "Addresses": ["100.64.0.1/32"],
-                          "CapMap": {{"cache-network-maps": null}}}},
+                          "Key": "nodekey:0101010101010101010101010101010101010101010101010101010101010101", "CapMap": {{"cache-network-maps": null}}}},
                 "TKAInfo": {{"Head": "{}", "Disabled": false}},
                 "Peers": [{UNSIGNED_CACHED_PEER}]}}"#,
             authority.head().to_base32()
@@ -4962,7 +5236,7 @@ mod locked_restart_tests {
             panic!("the stored chain verifies");
         };
         assert!(
-            super::load_cached_netmap(&cache, authority.chain())
+            super::load_cached_netmap(&cache, authority.chain(), super::BOOT_KEY.into())
                 .await
                 .is_none()
         );
@@ -5906,6 +6180,55 @@ mod first_sync_hold_tests {
         );
     }
 
+    /// Order: a map's `Persist` is published before the frame's tailnet-lock sync
+    /// starts, as Go stores it (`SetPrefs`) before `tkaSyncIfNeeded`. The sync's starter reads the
+    /// key-state watch when it runs.
+    #[tokio::test]
+    async fn the_identity_is_published_before_the_lock_sync_starts() {
+        let mut rt = Harness::start().await;
+        let mut stack = Stack::start().await;
+        let mut owner = TkaAuthority::open(TkaChainStore::memory()).await;
+        let (chain, _signer) = lock(1);
+        let on = lock_on(&chain);
+        let new = Arc::new(ts_keys::NodeKeyPair::new());
+        let node = Arc::new(tka_tests::peer_node(
+            "self",
+            new.public.to_bytes(),
+            Vec::new(),
+        ));
+        let mut legacy = Default::default();
+        let status = crate::key_handoff::tests::map_status(
+            Some(&crate::key_handoff::tests::persist(&new)),
+            &node,
+        );
+        let taken = super::status_map(
+            &mut stack.handoff,
+            &mut legacy,
+            ts_control::Epoch::initial(),
+            status,
+        )
+        .unwrap();
+
+        let at_start = Arc::new(Mutex::new(None));
+        let key_rx = stack.key_rx.clone();
+        let started = at_start.clone();
+        rt.hold
+            .take_map(
+                &mut owner,
+                None,
+                &rt.cell,
+                Some(&on),
+                map(&on, Vec::new()),
+                taken.self_key,
+                Some(&mut stack.handoff),
+                move |_: &mut TkaAuthority, _: SyncKind| {
+                    *started.lock().unwrap() = Some(key_rx.borrow().node_key.public_key());
+                },
+            )
+            .await;
+        assert_eq!(*at_start.lock().unwrap(), Some(new.public));
+    }
+
     /// The engine's node key follows the map hold: a map held for the lock's first sync hands its
     /// key off only when the sync ends and the map is sent, not while it is held.
     #[tokio::test]
@@ -6756,6 +7079,7 @@ mod status_handoff_tests {
                 auth_key: None,
                 env: stack.env.clone(),
                 state_tx,
+                key_tx: stack.key_tx.clone(),
                 tka_authority: watch::Sender::new(None),
                 home_region: watch::Sender::new(None),
                 control_time: watch::Sender::new(None),
@@ -6809,7 +7133,7 @@ mod status_handoff_tests {
     /// every DERP region and the tunnel. A status whose map names another key moves nothing.
     #[tokio::test]
     async fn a_status_the_runner_accepts_hands_its_persist_key_to_the_engine() {
-        let stack = Stack::start().await;
+        let mut stack = Stack::start().await;
         let (runner, _state) = runner(&stack).await;
         let new = Arc::new(NodeKeyPair::new());
         let node_of = |pair: &Arc<NodeKeyPair>| {
@@ -6827,6 +7151,24 @@ mod status_handoff_tests {
             .await
             .unwrap();
         assert_eq!(stack.engine_keys().await, [stack.startup; 4]);
+        // The identity is published as soon as the status is taken, while the engine
+        // still holds the old key; the other keys are the start-up ones.
+        assert!(stack.key_rx.has_changed().unwrap());
+        let published = stack.key_rx.borrow_and_update().clone();
+        assert_eq!(published.node_key.public_key(), new.public);
+        assert_eq!(published.old_node_key, None);
+        let boot = ts_keys::PersistState::from(&*stack.env.keys);
+        let bytes = |s: &ts_keys::PersistState| {
+            serde_json::to_vec(&(&s.machine_key, &s.network_lock_key, &s.acme_account_key)).unwrap()
+        };
+        assert!(
+            published.acme_account_key.is_some(),
+            "the ACME account key is kept"
+        );
+        assert!(
+            bytes(&published) == bytes(&boot),
+            "the machine, network-lock and ACME keys are the start-up ones"
+        );
 
         // The map whose self node is the new key.
         runner
@@ -6834,6 +7176,30 @@ mod status_handoff_tests {
             .await
             .unwrap();
         assert_eq!(stack.engine_keys().await, [new.public; 4]);
+    }
+
+    /// A status from another epoch is dropped before `adopt`, so nothing is published and
+    /// the RPC keys stay.
+    #[tokio::test]
+    async fn a_status_from_another_epoch_publishes_no_key() {
+        let stack = Stack::start().await;
+        let (runner, _state) = runner(&stack).await;
+        let new = Arc::new(NodeKeyPair::new());
+        let node = Arc::new(crate::peer_tracker::tka_tests::peer_node(
+            "self",
+            new.public.to_bytes(),
+            Vec::new(),
+        ));
+        let stale = Status {
+            epoch: Epoch::initial().next(),
+            ..map_status(Some(&persist(&new)), &node)
+        };
+        runner.ask(stale).await.unwrap();
+        // The next status of the right epoch runs after the stale one, so it has been handled.
+        runner.ask(map_status(None, &node)).await.unwrap();
+        assert!(!stack.key_rx.has_changed().unwrap(), "nothing published");
+        assert_eq!(stack.key_rx.borrow().node_key.public_key(), stack.startup);
+        assert_eq!(stack.engine_keys().await, [stack.startup; 4]);
     }
 
     /// After start-up the runner reads node keys only from its handoff, so every control RPC
@@ -6856,6 +7222,7 @@ mod status_handoff_tests {
                 "&params.env.keys,",
                 "params.env.keys.clone(),",
                 "let keys = self.params.env.keys.clone();",
+                "let (update, legacy) = load_cached_netmap(cache, chain, env.keys.node_keys.public).await?;",
             ],
             "a new read of the start-up keys: use `self.handoff.keys()`"
         );

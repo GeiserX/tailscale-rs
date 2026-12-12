@@ -1194,6 +1194,15 @@ where
     Ok(value)
 }
 
+#[cfg(feature = "tsnet")]
+/// Write `key_state` to `path` in the format [`load_key_file`] reads, atomically and owner-only.
+pub(crate) async fn save_key_file(
+    path: impl AsRef<Path>,
+    key_state: PersistState,
+) -> Result<(), crate::Error> {
+    try_write(path, &KeyFileNew { key_state }).await
+}
+
 async fn try_write(
     path: impl AsRef<Path>,
     value: &impl serde::Serialize,

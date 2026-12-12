@@ -35,7 +35,7 @@ use crate::{
     peer_tracker::{
         AllPeers, ExpiryTimerFired, FlushNetmapCache, GetStatus, PeerByTailnetIp, PeerDb,
         PeerState, PeerTracker, RepublishState, WatchNetmap, Whois,
-        tka_tests::{authority_trusting, test_env},
+        tka_tests::{authority_trusting, test_env_booted_as_the_cached_node},
     },
 };
 
@@ -1282,7 +1282,7 @@ pub(super) struct Harness {
 
 impl Harness {
     pub(super) async fn new(name: &str) -> Self {
-        Self::with_env(name, test_env()).await
+        Self::with_env(name, test_env_booted_as_the_cached_node()).await
     }
 
     /// A harness over `env` (a test that replaces the bus builds the environment itself).
