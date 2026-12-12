@@ -18,11 +18,13 @@ pub trait CreateSocket {
     ) -> impl Future<Output = Result<UdpSocket, netcore::Error>> + Send;
 
     /// Create a new [`TcpListener`] on the given endpoint.
+    /// Port zero requests an available port, reported by [`TcpListener::local_addr`].
     fn tcp_listen_blocking(
         &self,
         local_endpoint: SocketAddr,
     ) -> Result<TcpListener, netcore::Error>;
     /// Asynchronously create a new [`TcpListener`] on the given endpoint.
+    /// Port zero requests an available port, reported by [`TcpListener::local_addr`].
     fn tcp_listen(
         &self,
         local_endpoint: SocketAddr,
@@ -111,10 +113,12 @@ where
 
         netcore::try_response_as!(resp, tcp::listen::Response::Listening { handle });
 
+        let mut endpoint = local_endpoint;
+        endpoint.set_port(handle.port());
         Ok(TcpListener {
             sender: self.command_channel(),
             handle,
-            endpoint: local_endpoint,
+            endpoint,
         })
     }
 
@@ -125,10 +129,12 @@ where
 
         netcore::try_response_as!(resp, tcp::listen::Response::Listening { handle });
 
+        let mut endpoint = local_endpoint;
+        endpoint.set_port(handle.port());
         Ok(TcpListener {
             sender: self.command_channel(),
             handle,
-            endpoint: local_endpoint,
+            endpoint,
         })
     }
 

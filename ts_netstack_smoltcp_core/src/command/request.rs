@@ -99,9 +99,10 @@ pub fn request(
     async fn _request(
         command_tx: &flume::Sender<Request>,
         handle: Option<SocketHandle>,
-        command: Command,
+        mut command: Command,
     ) -> Result<Response, Error> {
         let (resp_tx, resp_rx) = flume::bounded(1);
+        let mut listen = crate::tcp::listen::PendingListen::prepare(command_tx, &mut command);
 
         command_tx
             .send_async(Request {
@@ -111,7 +112,11 @@ pub fn request(
             })
             .await?;
 
-        resp_rx.recv_async().await.map_err(Error::from)
+        let response = resp_rx.recv_async().await?;
+        if let Some(guard) = &mut listen {
+            guard.received = true;
+        }
+        Ok(response)
     }
 
     // impl Future and the returned async block below are required to do this bit of work upgrading
