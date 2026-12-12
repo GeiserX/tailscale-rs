@@ -194,15 +194,17 @@ impl core::error::Error for MarshalError {}
 /// (Go `packet.rejectFlagBitMaybeBroken`).
 const REJECT_FLAG_BIT_MAYBE_BROKEN: u8 = 0x1;
 
-/// Wire length of the rejected-connection body this node marshals: the type byte, the protocol
-/// byte, the reason byte, the two ports and the flags byte. Go `TailscaleRejectedHeader.Len` is
-/// this plus its IP header.
+/// Wire length of a rejected-connection body that carries the flags byte: the type byte, the
+/// protocol byte, the reason byte, the two ports and the flags byte. Go writes the flags byte only
+/// when a flag is set (`TailscaleRejectedHeader.hasFlags`, i.e. `MaybeBroken`), so this is the
+/// length of a `maybe_broken` reject; any other reject is [`REJECTED_CONN_MIN_LEN`] bytes. Go
+/// `TailscaleRejectedHeader.Len` is the body length plus its IP header.
 pub const REJECTED_CONN_LEN: usize = 8;
 
-/// Shortest rejected-connection body Go will parse (`AsTailscaleRejectedHeader`'s `len(p) < 7`).
-/// The flags byte was appended to the message after it first shipped, so a sender that predates it
-/// emits only seven bytes and its `MaybeBroken` reads as `false` — which is why parsing must accept
-/// seven and marshalling must still emit eight.
+/// Length of a rejected-connection body without the flags byte, and the shortest body Go will parse
+/// (`AsTailscaleRejectedHeader`'s `len(p) < 7`). The flags byte was appended to the message after
+/// it first shipped, and Go still omits it when no flag is set, so a seven-byte body is the common
+/// case on the wire and its `MaybeBroken` reads as `false`.
 pub const REJECTED_CONN_MIN_LEN: usize = 7;
 
 /// Why a peer refused a connection, as carried in a [`TailscaleRejectedHeader`]
@@ -250,7 +252,7 @@ impl fmt::Display for RejectReason {
         match *self {
             Self::ACLS => f.write_str("acl"),
             Self::SHIELDS_UP => f.write_str("shields"),
-            Self::IP_FORWARDING => f.write_str("host-ip-forwarding-disabled"),
+            Self::IP_FORWARDING => f.write_str("host-ip-forwarding-unavailable"),
             Self::HOST_FIREWALL => f.write_str("host-firewall"),
             Self::UNKNOWN_APP_CONNECTOR_TRANSIT_IP => {
                 f.write_str("app-connector-transit-ip-unknown")
@@ -263,11 +265,12 @@ impl fmt::Display for RejectReason {
 /// A peer telling us it refused a connection, or us telling a peer the same (Go
 /// [`packet.TailscaleRejectedHeader`], TSMP type `'!'`).
 ///
-/// On the wire, after the IP header, the body is [`REJECTED_CONN_LEN`] (8) bytes:
+/// On the wire, after the IP header, the body is [`REJECTED_CONN_MIN_LEN`] (7) bytes, or
+/// [`REJECTED_CONN_LEN`] (8) when `maybe_broken` adds the flags byte:
 ///
 /// ```text
-/// '!' | proto | reason | src port (BE) | dst port (BE) | flags
-///  0     1        2          3..5             5..7         7
+/// '!' | proto | reason | src port (BE) | dst port (BE) | [flags]
+///  0     1        2          3..5             5..7          7
 /// ```
 ///
 /// **The four-tuple is written from the *rejecter's* point of view and read back from the
@@ -308,8 +311,10 @@ impl TailscaleRejectedHeader {
     /// plaintext of a transport-data message.
     ///
     /// Go `packet.Generate(TailscaleRejectedHeader{…}, nil)`: an IPv4 or IPv6 base header (chosen by
-    /// the address family) carrying IP protocol [`IP_PROTO_TSMP`], then the
-    /// [`REJECTED_CONN_LEN`]-byte body. The IP header is the same `IP4Header.Marshal` /
+    /// the address family) carrying IP protocol [`IP_PROTO_TSMP`], then the body. The body is
+    /// [`REJECTED_CONN_LEN`] bytes when `maybe_broken` is set and [`REJECTED_CONN_MIN_LEN`] bytes
+    /// otherwise: Go's `Len` and `Marshal` add the flags byte only `if h.hasFlags()` (Go v1.106.0
+    /// `net/packet/tsmp.go:128-186`). The IP header is the same `IP4Header.Marshal` /
     /// `IP6Header.Marshal` a disco-key advertisement uses — TTL/hop-limit 64, IP ID 0, no options,
     /// no fragmentation, and (v4 only) an RFC 1071 header checksum.
     ///
@@ -336,16 +341,18 @@ impl TailscaleRejectedHeader {
         body[2] = self.reason.0;
         body[3..5].copy_from_slice(&self.src.port().to_be_bytes());
         body[5..7].copy_from_slice(&self.dst.port().to_be_bytes());
-        // Go builds the flags byte one bit at a time; `MaybeBroken` is the only bit defined.
-        body[7] = if self.maybe_broken {
-            REJECT_FLAG_BIT_MAYBE_BROKEN
+        // Go writes the flags byte only `if h.hasFlags()`, and `MaybeBroken` is the only flag, so a
+        // reject without it is seven bytes on the wire, not eight with a zero flags byte.
+        let body = if self.maybe_broken {
+            body[7] = REJECT_FLAG_BIT_MAYBE_BROKEN;
+            &body[..]
         } else {
-            0
+            &body[..REJECTED_CONN_MIN_LEN]
         };
 
         match (self.ip_src, self.ip_dst) {
-            (IpAddr::V4(src), IpAddr::V4(dst)) => Ok(generate4(src.octets(), dst.octets(), &body)),
-            (IpAddr::V6(src), IpAddr::V6(dst)) => Ok(generate6(src.octets(), dst.octets(), &body)),
+            (IpAddr::V4(src), IpAddr::V4(dst)) => Ok(generate4(src.octets(), dst.octets(), body)),
+            (IpAddr::V6(src), IpAddr::V6(dst)) => Ok(generate6(src.octets(), dst.octets(), body)),
             _ => Err(MarshalError::MixedAddressFamilies),
         }
     }
@@ -406,7 +413,7 @@ fn generate4(src: [u8; 4], dst: [u8; 4], payload: &[u8]) -> Vec<u8> {
 
     buf[0] = 0x40 | (IP4_HEADER_LEN >> 2) as u8;
     buf[1] = 0x00;
-    // `as u16` cannot truncate in practice: the only caller marshals a 53-byte advertisement, and
+    // `as u16` cannot truncate in practice: the callers marshal at most a 53-byte packet, and
     // the IP total-length field is a u16 by definition.
     let total_len = buf.len() as u16;
     buf[2..4].copy_from_slice(&total_len.to_be_bytes());
@@ -740,6 +747,38 @@ mod tests {
         );
     }
 
+    /// Go v1.106.0 `TSMPDiscoKeyAdvertisement.Marshal`, run against Go's own `net/packet`, for a
+    /// key whose bytes all differ (`0x10..=0x2f`), so a shifted or reversed key copy shows up.
+    #[test]
+    fn advertisements_match_go_for_an_asymmetric_key() {
+        let key: [u8; DISCO_KEY_LEN] = core::array::from_fn(|i| 0x10 + i as u8);
+        let v4 = DiscoKeyAdvertisement {
+            src: "100.64.0.1".parse().unwrap(),
+            dst: "100.64.0.2".parse().unwrap(),
+            key,
+        };
+        assert_eq!(
+            v4.marshal().expect("marshals"),
+            unhex(concat!(
+                "45000035000000004063b1e3644000016440000261",
+                "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f"
+            ))
+        );
+        let v6 = DiscoKeyAdvertisement {
+            src: "fd7a:115c:a1e0::1".parse().unwrap(),
+            dst: "fd7a:115c:a1e0::2".parse().unwrap(),
+            key,
+        };
+        assert_eq!(
+            v6.marshal().expect("marshals"),
+            unhex(concat!(
+                "6000000000216340fd7a115ca1e000000000000000000001",
+                "fd7a115ca1e00000000000000000000261",
+                "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f"
+            ))
+        );
+    }
+
     /// What we marshal is what we parse: a marshalled advertisement decodes back to the same
     /// addresses and key, over both families. This is the round trip Go's `Parsed.Decode` +
     /// `AsTSMPDiscoAdvertisement` does to a `Marshal`ed packet, and it is what makes the send side
@@ -1017,27 +1056,32 @@ mod tests {
     /// The **send** side, against pinned bytes: [`TailscaleRejectedHeader::marshal`] must emit
     /// exactly what Go's `packet.Generate(TailscaleRejectedHeader{…}, nil)` emits.
     ///
-    /// The IPv4 prefix `45 00 001c 0000 0000 40 63 <cksum>` is version 4 / IHL 5, DSCP+ECN 0, total
-    /// length 28 (20-byte header + 8-byte body), IP ID 0, no flags or fragment offset, TTL 64,
+    /// The IPv4 prefix `45 00 001b 0000 0000 40 63 <cksum>` is version 4 / IHL 5, DSCP+ECN 0, total
+    /// length 27 (20-byte header + 7-byte body), IP ID 0, no flags or fragment offset, TTL 64,
     /// proto 99 and the RFC 1071 checksum. The body that follows is Go's `Marshal` field for
-    /// field: `'!'`, the proto byte, the reason byte, both ports big-endian, then the flags byte.
+    /// field: `'!'`, the proto byte, the reason byte and both ports big-endian. There is no flags
+    /// byte, because no flag is set.
     #[test]
     fn marshals_the_reject_bytes_go_marshals() {
         let packet = acl_reject()
             .marshal()
             .expect("a v4 reject with a reason marshals");
 
-        let mut want = unhex("4500001c000000004063");
-        // Checksum from the independent RFC 1071 implementation this module carries, taken over
-        // the same header with a zeroed checksum field.
-        let sum = ref_ip4_checksum(&unhex("4500001c00000000406300006440000164400009"));
+        // Go v1.106.0 `packet.Generate(TailscaleRejectedHeader{…}, nil)` for this header, run
+        // against Go's own `net/packet`: 27 bytes, because Go writes no flags byte when
+        // `MaybeBroken` is false (`hasFlags`, net/packet/tsmp.go:128-145,174-186).
+        let go = unhex("4500001b000000004063b1f66440000164400009210641a1120016");
+        assert_eq!(packet, go, "marshalled reject must be Go's bytes");
+
+        // The same bytes from the pieces, with the independent RFC 1071 implementation.
+        let mut want = unhex("4500001b000000004063");
+        let sum = ref_ip4_checksum(&unhex("4500001b00000000406300006440000164400009"));
         want.extend_from_slice(&sum.to_be_bytes());
         want.extend_from_slice(&[100, 64, 0, 1]);
         want.extend_from_slice(&[100, 64, 0, 9]);
-        want.extend_from_slice(&rejected_body(6, b'A', 41234, 22, 0x00));
-
-        assert_eq!(packet, want, "marshalled reject must be Go's bytes");
-        assert_eq!(packet.len(), IP4_HEADER_LEN + REJECTED_CONN_LEN);
+        want.extend_from_slice(&rejected_body(6, b'A', 41234, 22, 0x00)[..REJECTED_CONN_MIN_LEN]);
+        assert_eq!(packet, want);
+        assert_eq!(packet.len(), IP4_HEADER_LEN + REJECTED_CONN_MIN_LEN);
         assert_eq!(packet[9], IP_PROTO_TSMP, "rides IP protocol 99");
     }
 
@@ -1058,24 +1102,39 @@ mod tests {
             "flags byte carries MaybeBroken"
         );
         assert_eq!(packet[IP4_HEADER_LEN + 2], b'F', "reason byte");
+        // Go v1.106.0 `packet.Generate` for the same header: the flags byte is present, so 28 bytes.
+        assert_eq!(
+            packet,
+            unhex("4500001c000000004063b1f56440000164400009210646a112001601")
+        );
+        assert_eq!(packet.len(), IP4_HEADER_LEN + REJECTED_CONN_LEN);
     }
 
     /// IPv6 marshals against Go's `IP6Header`: version 6, zero traffic class and flow label,
-    /// payload length 8, next header 99, hop limit 64 — `600000000008 63 40`.
+    /// payload length 7 (no flags byte), next header 99, hop limit 64 — `600000000007 63 40`. The
+    /// whole packet is Go v1.106.0 `packet.Generate` for the same header.
     #[test]
     fn marshals_an_ipv6_reject() {
         let packet = TailscaleRejectedHeader {
             ip_src: "fd7a:115c:a1e0::1".parse().unwrap(),
             ip_dst: "fd7a:115c:a1e0::9".parse().unwrap(),
             src: "[fd7a:115c:a1e0::9]:41234".parse().unwrap(),
-            dst: "[fd7a:115c:a1e0::1]:22".parse().unwrap(),
+            dst: "[fd7a:115c:a1e0::1]:443".parse().unwrap(),
+            reason: RejectReason::SHIELDS_UP,
             ..acl_reject()
         }
         .marshal()
         .expect("marshals");
 
-        assert_eq!(&packet[..8], &unhex("6000000000086340")[..]);
-        assert_eq!(packet.len(), IP6_HEADER_LEN + REJECTED_CONN_LEN);
+        assert_eq!(&packet[..8], &unhex("6000000000076340")[..]);
+        assert_eq!(
+            packet,
+            unhex(concat!(
+                "6000000000076340fd7a115ca1e000000000000000000001",
+                "fd7a115ca1e000000000000000000009210653a11201bb"
+            ))
+        );
+        assert_eq!(packet.len(), IP6_HEADER_LEN + REJECTED_CONN_MIN_LEN);
     }
 
     /// Go's own usage refusals, both of them. A header with no reason is refused
@@ -1120,6 +1179,51 @@ mod tests {
         assert_eq!(got.dst, "100.64.0.1:22".parse().unwrap());
         assert_eq!(got.reason, RejectReason::ACLS);
         assert!(!got.maybe_broken);
+    }
+
+    /// Property over every reason byte, both flag states and both families: the marshalled body is
+    /// seven bytes without `MaybeBroken` and eight with it (Go `hasFlags`), the IP length field
+    /// agrees with the buffer, and the packet parses back to the header that was sent.
+    #[test]
+    fn every_reject_marshals_to_gos_length_and_parses_back() {
+        let v6 = TailscaleRejectedHeader {
+            ip_src: "fd7a:115c:a1e0::1".parse().unwrap(),
+            ip_dst: "fd7a:115c:a1e0::9".parse().unwrap(),
+            src: "[fd7a:115c:a1e0::9]:41234".parse().unwrap(),
+            dst: "[fd7a:115c:a1e0::1]:443".parse().unwrap(),
+            ..acl_reject()
+        };
+        for base in [acl_reject(), v6] {
+            for reason in 1..=u8::MAX {
+                for maybe_broken in [false, true] {
+                    let sent = TailscaleRejectedHeader {
+                        reason: RejectReason(reason),
+                        maybe_broken,
+                        ..base
+                    };
+                    let wire = sent.marshal().expect("a reason is set");
+                    let (header_len, length_field) = if wire[0] >> 4 == 4 {
+                        (
+                            IP4_HEADER_LEN,
+                            usize::from(u16::from_be_bytes([wire[2], wire[3]])),
+                        )
+                    } else {
+                        (
+                            IP6_HEADER_LEN,
+                            IP6_HEADER_LEN + usize::from(u16::from_be_bytes([wire[4], wire[5]])),
+                        )
+                    };
+                    let body_len = if maybe_broken {
+                        REJECTED_CONN_LEN
+                    } else {
+                        REJECTED_CONN_MIN_LEN
+                    };
+                    assert_eq!(wire.len(), header_len + body_len);
+                    assert_eq!(length_field, wire.len());
+                    assert_eq!(TailscaleRejectedHeader::parse(&wire), Some(sent));
+                }
+            }
+        }
     }
 
     /// The app-connector reason is `'T'` on the wire, and reaches the caller as the named constant
@@ -1283,9 +1387,10 @@ mod tests {
 
         assert_eq!(RejectReason::ACLS.to_string(), "acl");
         assert_eq!(RejectReason::SHIELDS_UP.to_string(), "shields");
+        // Go v1.106.0 net/packet/tsmp.go:118-119.
         assert_eq!(
             RejectReason::IP_FORWARDING.to_string(),
-            "host-ip-forwarding-disabled"
+            "host-ip-forwarding-unavailable"
         );
         assert_eq!(RejectReason::HOST_FIREWALL.to_string(), "host-firewall");
         assert_eq!(

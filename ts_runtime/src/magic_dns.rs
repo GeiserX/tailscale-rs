@@ -778,7 +778,10 @@ fn forward_or_nxdomain(
 /// `dnsmessage.Header` has no field to carry it. The question is echoed and nothing else is added
 /// — no OPT record, as in Go.
 fn servfail_for_query(buf: &[u8], id: u16, q: &ts_dns_wire::Question) -> Vec<u8> {
-    let mut resp = encode_response(id, q, false, Rcode::ServFail, &[], None);
+    // Go's forwarder always writes the question back (forwarder.go `servfailResponse`), even for
+    // QTYPE 0, where the local resolver's error reply omits it. So start from the query encoding,
+    // which always carries the question, and set the response flags below.
+    let mut resp = ts_dns_wire::encode_query(id, &q.name, &q.qtype, q.qclass);
     if let ([_, _, hi, lo, ..], [_, _, query_hi, query_lo, ..]) = (resp.as_mut_slice(), buf) {
         // QR | opcode (0x78) | AA | TC and RD (0x03) as sent.
         *hi = 0x80 | (query_hi & 0x78) | 0x04 | (query_hi & 0x03);
@@ -4218,6 +4221,34 @@ mod tests {
                 );
             }
             Decision::Forward { .. } => panic!("must not forward when all upstreams are filtered"),
+        }
+    }
+
+    #[test]
+    fn a_synthesized_servfail_echoes_a_qtype_zero_question_as_go_does() {
+        // Go's forwarder `servfailResponse` always writes the question, QTYPE 0 included.
+        let mut buf = build_query(0x10B, &["example", "com"], 0, 1);
+        buf[2] = 0x01; // RD
+        let check = |resp: &[u8], what: &str| {
+            assert_eq!(&resp[..2], &buf[..2], "{what}: the query's id");
+            assert_eq!(resp[3] & 0x0F, RCODE_SERVFAIL, "{what}: RCODE = SERVFAIL");
+            assert_eq!(&resp[4..6], &[0, 1], "{what}: one question, echoed");
+            assert_eq!(&resp[6..12], &[0; 6], "{what}: no other records");
+            assert_eq!(&resp[12..], &buf[12..], "{what}: the question as asked");
+        };
+        let view = view_with_routes(std::collections::BTreeMap::new(), vec![], vec![]);
+        match decide(&view, &buf).expect("decides") {
+            Decision::Reply(resp) => check(&resp, "no upstream"),
+            Decision::Forward { .. } => panic!("must not forward with no resolvers"),
+        }
+        let view = view_with_routes(
+            std::collections::BTreeMap::new(),
+            vec![udp("192.0.2.53:53")],
+            vec![],
+        );
+        match decide(&view, &buf).expect("decides") {
+            Decision::Forward { servfail, .. } => check(&servfail, "forward fallback"),
+            Decision::Reply(_) => panic!("an off-tailnet name with a resolver is forwarded"),
         }
     }
 
