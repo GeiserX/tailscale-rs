@@ -24,7 +24,7 @@
 //! on one connection are answered **in order**: RFC 7766 §6.2.1 permits
 //! a server to answer out of order but does not require it, and in-order keeps a connection to a
 //! single task with no reply-matching state. The connection is reused until the client closes it or
-//! [`IDLE_TIMEOUT`] elapses with no new query.
+//! [`IDLE_TIMEOUT`] elapses with no new query. A stalled reply closes it after [`WRITE_TIMEOUT`].
 //!
 //! Anti-leak: forwarding rides the overlay netstack channel handed to [`serve`], never a host
 //! socket — the same channel, and so the same property, as the UDP responder.
@@ -112,6 +112,10 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// normal client behaviour, whereas announcing a length and then stalling mid-message is either a
 /// broken client or a cheap way to hold a connection open forever, and deserves the shorter leash.
 const MESSAGE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Go v1.106.0 net/dns/manager.go:682-686,715-717,733-742 sets one 45-second
+/// deadline for the response length and body, then closes on any write failure.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Cap on concurrently served DNS-over-TCP connections.
 ///
@@ -243,8 +247,19 @@ where
         let mut framed = Vec::with_capacity(2 + response.len());
         framed.extend_from_slice(&response_len.to_be_bytes());
         framed.extend_from_slice(&response);
-        if stream.write_all(&framed).await.is_err() || stream.flush().await.is_err() {
-            return;
+        // A client that stops reading can hold a connection permit here. If the deadline
+        // expires, drop the stream since part of the frame may already have been sent.
+        let write = async {
+            stream.write_all(&framed).await?;
+            stream.flush().await
+        };
+        match timeout(WRITE_TIMEOUT, write).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return,
+            Err(_) => {
+                tracing::debug!("magic dns tcp: response write stalled; closing");
+                return;
+            }
         }
     }
 }
@@ -425,6 +440,41 @@ mod tests {
             &[100, 64, 0, 1],
             "and it is the peer's tailnet IPv4"
         );
+    }
+
+    // A duplex that fits the query but only part of the larger answer stalls until the
+    // client reads. A small writer bypasses buffering and stalls in write_all, while a
+    // large one accepts the entire frame and stalls in flush.
+    async fn check_stalled_response(write_capacity: usize) {
+        let (netstack, _pipe) = netstack::piped(netstack::netcore::Config::default());
+        let (_view_tx, view_rx) = watch::channel(Arc::new(forwardless_view()));
+        let query = framed(&a_query(0x1234, "host.user.ts.net"));
+        let (mut client, server) = tokio::io::duplex(query.len());
+        let server = tokio::io::BufStream::with_capacity(1024, write_capacity, server);
+        client.write_all(&query).await.unwrap();
+
+        let started = tokio::time::Instant::now();
+        let served = serve_conn(server, view_rx, netstack.command_channel());
+        timeout(Duration::from_secs(46), served)
+            .await
+            .expect("a stalled response must close the connection");
+        assert!(started.elapsed() >= Duration::from_secs(45));
+
+        let mut partial = Vec::new();
+        client.read_to_end(&mut partial).await.unwrap();
+        assert_eq!(partial.len(), query.len(), "the reply filled the duplex");
+        let declared = u16::from_be_bytes([partial[0], partial[1]]);
+        assert!(usize::from(declared) > partial.len() - 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_response_write_closes_the_connection() {
+        check_stalled_response(1).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_response_flush_closes_the_connection() {
+        check_stalled_response(1024).await;
     }
 
     /// The connection is reused: two queries pipelined into one stream get two answers, in order.
