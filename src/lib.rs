@@ -268,6 +268,17 @@ fn taildrop_err(e: ts_runtime::taildrop::TaildropError) -> Error {
     }
 }
 
+// Go returns ErrNoTaildrop when the manager is unavailable (feature/taildrop/retrieve.go:65-68).
+async fn await_taildrop_files(
+    store: Option<&ts_runtime::taildrop::TaildropStore>,
+) -> Result<Vec<WaitingFile>, Error> {
+    store
+        .ok_or(Error::Internal(InternalErrorKind::BadRequest))?
+        .await_waiting_files()
+        .await
+        .map_err(|_| Error::Internal(InternalErrorKind::Actor))
+}
+
 /// Map a [`ts_runtime::taildrop_send::TaildropSendError`] (the Taildrop *sender*) to the
 /// device-facing [`Error`]. The send-side conflict/forbidden/unexpected-status cases all reduce to
 /// `BadRequest` (the peer refused the transfer for a request-level reason), a dial failure or
@@ -1152,6 +1163,22 @@ impl Device {
         store
             .waiting_files()
             .map_err(|_| Error::Internal(InternalErrorKind::Actor))
+    }
+
+    /// Wait until this device has at least one fully-received Taildrop file, then return the
+    /// waiting files, sorted by name (Go `AwaitWaitingFiles`, `feature/taildrop/ext.go:293-328`,
+    /// which serves LocalAPI `GET /localapi/v0/files/?waitsec=N`).
+    ///
+    /// Returns at once when a file is already waiting; otherwise it wakes when a transfer
+    /// completes. A partial (unfinished) transfer never ends the wait. There is no built-in
+    /// deadline: bound it by dropping the future, for example with `tokio::time::timeout` or in a
+    /// `select!` against a client disconnect. Dropping it at any point is safe.
+    ///
+    /// Returns [`InternalErrorKind::BadRequest`] at once when Taildrop is disabled
+    /// (`Config::taildrop_dir` unset or the store failed to initialize), and
+    /// [`InternalErrorKind::Actor`] for a filesystem error while listing.
+    pub async fn taildrop_await_waiting_files(&self) -> Result<Vec<WaitingFile>, Error> {
+        await_taildrop_files(self.runtime.taildrop_store().as_deref()).await
     }
 
     /// Open a received Taildrop file by name for reading, returning the handle and its size (Go
@@ -2225,6 +2252,16 @@ mod tests {
             none_secret.map(|s| s.expose_secret().to_string()),
             None::<String>
         );
+    }
+
+    #[test]
+    fn taildrop_wait_without_a_store_fails_on_first_poll() {
+        let wait = std::pin::pin!(await_taildrop_files(None));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(
+            wait.poll(&mut cx),
+            std::task::Poll::Ready(Err(Error::Internal(InternalErrorKind::BadRequest)))
+        ));
     }
 
     /// A minimal peer record with a usable IPv4 peerAPI — the shape [`Device::peer_by_name`] and
