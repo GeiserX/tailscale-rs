@@ -105,6 +105,9 @@ pub trait ChannelHandler: Sized {
 /// connection is refused **fail-closed** rather than silently run without the recording the
 /// policy demanded (see [`auth_none`]).
 ///
+/// A nonzero session duration is refused because handlers cannot guarantee
+/// termination at the deadline.
+///
 /// A "check" rule (`holdAndDelegate`) is held while control decides: the server fetches the next
 /// action from control with its [`SshActionFetcher`] and follows it (Go `clientAuth`). A server
 /// with no fetcher refuses such a connection fail-closed. When the hold carries a
@@ -127,7 +130,7 @@ pub struct ChannelServer<H> {
     /// How a "check" rule's `holdAndDelegate` URL reaches control. `None` refuses check rules.
     delegate: Option<Arc<dyn SshActionFetcher>>,
     local: Option<SocketAddr>,
-    closed: Option<tokio::sync::watch::Receiver<()>>,
+    held: Option<tokio::sync::watch::Sender<bool>>,
     pending: Option<PendingCheck>,
     _handler: PhantomSend<H>,
 }
@@ -430,15 +433,17 @@ impl PendingCheck {
 /// so it can be unit-tested without a live russh [`Session`]/[`Device`] (mirrors
 /// [`at_channel_cap`]).
 ///
-/// Returns `Some(message)` when the accepted session must be **refused**, which is either:
+/// Returns `Some(message)` when the accepted session must be **refused**:
 ///
+/// * a nonzero duration requires per-session termination (Go ssh/tailssh/tailssh.go:1464-1472).
+///   Dropping a channel handler cannot reliably stop its child processes;
 /// * the accept still carries a `holdAndDelegate` URL — a held decision that was never resolved
 ///   (resolution clears it, so this only trips when the server could not ask control); or
 /// * the rule demands session recording and `handler_records` is `false`, i.e. the configured
 ///   [`ChannelHandler`] does not stream its session anywhere. Running it would be exactly the
 ///   silent un-recorded session the policy forbade.
 ///
-/// A rule that demands recording with a recording-capable handler returns `None`: the session is
+/// An otherwise supported rule with a recording-capable handler returns `None`: the session is
 /// admitted here and the recorder is dialed by the handler, which then applies Go's
 /// `onRecordingFailure` semantics (fail-open unless `rejectSessionWithMessage` is set).
 ///
@@ -446,8 +451,9 @@ impl PendingCheck {
 /// [`recording_refusal_message`][crate::ssh::SshAccept::recording_refusal_message] when non-empty,
 /// else [`DEFAULT_UNSUPPORTED_REFUSAL`].
 fn unsupported_action_refusal(accept: &SshAccept, handler_records: bool) -> Option<String> {
-    let unsupported =
-        !accept.hold_and_delegate.is_empty() || (!accept.recorders.is_empty() && !handler_records);
+    let unsupported = accept.session_duration_nanos.unwrap_or_default() != 0
+        || !accept.hold_and_delegate.is_empty()
+        || (!accept.recorders.is_empty() && !handler_records);
     if !unsupported {
         return None;
     }
@@ -496,15 +502,15 @@ impl<H> TailnetServer for ChannelServer<H> {
             accepted: None,
             conn_id: crate::ssh::new_conn_id(crate::ssh::now_unix_secs()),
             local: None,
-            closed: None,
+            held: None,
             pending: None,
             _handler: PhantomSend(PhantomData),
         }
     }
 
-    fn set_transport(&mut self, local: SocketAddr, closed: tokio::sync::watch::Receiver<()>) {
+    fn set_transport(&mut self, local: SocketAddr, held: tokio::sync::watch::Sender<bool>) {
         self.local = Some(local);
-        self.closed = Some(closed);
+        self.held = Some(held);
     }
 }
 
@@ -535,13 +541,16 @@ impl<H: ChannelHandler> ChannelServer<H> {
         auth
     }
 
-    async fn poll_check(&mut self, ctx: &ChannelContext) -> Result<SshAccept, String> {
+    async fn poll_check(
+        &self,
+        ctx: &ChannelContext,
+        held: &tokio::sync::watch::Sender<bool>,
+    ) -> Result<SshAccept, String> {
         let fetcher = self.delegate.as_deref().ok_or("missing control fetcher")?;
         let src = ctx.src_node.as_ref().ok_or("missing source node")?;
-        let closed = self.closed.as_mut().ok_or("missing SSH transport")?;
         let me = tokio::select! {
             biased;
-            _ = closed.changed() => return Err("client disconnected before the check".to_owned()),
+            () = held.closed() => return Err("client disconnected before the check".to_owned()),
             node = self.dev.self_node() => node.map_err(|e| e.to_string())?,
         };
         let local = self.local.ok_or("missing local SSH endpoint")?;
@@ -553,33 +562,44 @@ impl<H: ChannelHandler> ChannelServer<H> {
             ssh_user: ctx.ssh_user.clone(),
             local_user: ctx.accept.local_user.clone(),
         };
-        resolve_hold(ctx.accept.clone(), &vars, fetcher, async {
-            let _ = closed.changed().await;
-        })
-        .await
+        resolve_hold(ctx.accept.clone(), &vars, fetcher, held.closed()).await
     }
 
-    async fn finish_auth(&mut self, mut ctx: ChannelContext, interactive: bool) -> Auth {
+    async fn finish_auth(
+        &mut self,
+        mut ctx: ChannelContext,
+        interactive: bool,
+    ) -> std::io::Result<Auth> {
         if !ctx.accept.hold_and_delegate.is_empty() {
-            match self.poll_check(&ctx).await {
+            let Some(held) = &self.held else {
+                return Ok(Auth::reject());
+            };
+            held.send_replace(true);
+            let result = self.poll_check(&ctx, held).await;
+            // On disconnect or overflow, stop russh instead of letting it
+            // process queued auth attempts (Go tailssh.go:1074-1085).
+            if held.send(false).is_err() {
+                return Err(std::io::ErrorKind::ConnectionAborted.into());
+            }
+            match result {
                 Ok(next) => ctx.accept = next,
                 Err(reason) => {
                     tracing::warn!(%reason, "ssh: check rule refused the connection");
-                    return Auth::reject();
+                    return Ok(Auth::reject());
                 }
             }
             if !ctx.accept.hold_and_delegate.is_empty() {
-                return self.offer_check(ctx, interactive);
+                return Ok(self.offer_check(ctx, interactive));
             }
         }
         // Gate the final action, including any recording obligation added by control.
         if let Some(message) = unsupported_action_refusal(&ctx.accept, H::RECORDS_SESSION) {
             tracing::warn!(%message, "ssh: policy requires an unsupported capability");
-            return Auth::reject();
+            return Ok(Auth::reject());
         }
         tracing::debug!(local_user = %ctx.accept.local_user, "ssh: policy accepted connection");
         self.accepted = Some(ctx);
-        Auth::Accept
+        Ok(Auth::Accept)
     }
 }
 
@@ -616,7 +636,7 @@ where
         {
             return Ok(self.offer_check(ctx, false));
         }
-        Ok(self.finish_auth(ctx, false).await)
+        Ok(self.finish_auth(ctx, false).await?)
     }
 
     async fn auth_keyboard_interactive<'a>(
@@ -635,7 +655,7 @@ where
             if answers.next().is_some() {
                 return Ok(Auth::reject());
             }
-            return Ok(self.finish_auth(check.context, true).await);
+            return Ok(self.finish_auth(check.context, true).await?);
         }
         Ok(self.offer_check(check.context, true))
     }
@@ -919,13 +939,11 @@ mod tests {
     async fn disconnect_while_russh_is_not_reading_ends_the_hold() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let (mut peer, conn) = tokio::io::duplex(1024);
-        let (tx, mut gone) = tokio::sync::watch::channel(());
-        let (mut stream, pump) = crate::ssh::read_ahead(conn, tx);
+        let (held_tx, rx) = tokio::sync::watch::channel(true);
+        let (mut stream, pump) = crate::ssh::read_ahead(conn, rx);
         let control = FakeControl::default();
         let vars = vars();
-        let hold = resolve_hold(held(FIRST), &vars, &control, async {
-            let _ = gone.changed().await;
-        });
+        let hold = resolve_hold(held(FIRST), &vars, &control, held_tx.closed());
         tokio::pin!(hold);
         tokio::select! {
             biased;
@@ -941,6 +959,31 @@ mod tests {
         stream.read_to_end(&mut data).await.unwrap();
         assert_eq!(data, b"queued");
         assert_eq!(control.targets().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn held_check_ends_when_read_ahead_overflows() {
+        use tokio::io::AsyncWriteExt as _;
+        let (mut peer, conn) = tokio::io::duplex(64 * 1024);
+        let (held_tx, rx) = tokio::sync::watch::channel(true);
+        let (_stream, pump) = crate::ssh::read_ahead(conn, rx);
+        let control = FakeControl::default();
+        let vars = vars();
+        let hold = resolve_hold(held(FIRST), &vars, &control, held_tx.closed());
+        let overflow = async {
+            peer.write_all(&[0; 64 * 1024]).await.unwrap();
+            drop(peer);
+            pump.await;
+        };
+        let start = tokio::time::Instant::now();
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            tokio::join!(biased; hold, overflow)
+        })
+        .await
+        .expect("a full buffer must not stall the hold");
+        assert!(result.unwrap_err().contains("client disconnected"));
+        assert_eq!(control.targets(), [FIRST_TARGET]);
+        assert_eq!(start.elapsed(), std::time::Duration::ZERO);
     }
 
     #[test]
@@ -1003,6 +1046,27 @@ mod tests {
         assert!(got.allow_agent_forwarding);
         assert_eq!(got.session_duration_nanos, Some(1000));
         assert_eq!(control.targets(), vec![FIRST_TARGET.to_string()]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delegated_session_limit_is_refused_unless_unlimited() {
+        for (body, limited) in [
+            (r#"{"accept":true,"sessionDuration":60000000000}"#, true),
+            (r#"{"accept":true,"sessionDuration":-1}"#, true),
+            (r#"{"accept":true,"sessionDuration":0}"#, false),
+            (r#"{"accept":true}"#, false),
+        ] {
+            let control = FakeControl::new(vec![ok(body)]);
+            let action = resolve_hold(held(FIRST), &vars(), &control, std::future::pending())
+                .await
+                .unwrap();
+            for records in [false, true] {
+                assert_eq!(
+                    unsupported_action_refusal(&action, records).is_some(),
+                    limited
+                );
+            }
+        }
     }
 
     /// Control rejects: the connection is refused with control's message.
@@ -1068,12 +1132,13 @@ mod tests {
                 body: b"bad gateway".to_vec(),
             }),
             ok("not json"),
+            ok("[]"),
             ok(r#"{"accept":true}"#),
         ]);
         resolve_hold(held(FIRST), &vars(), &control, std::future::pending())
             .await
             .expect("approved after retries");
-        assert_eq!(control.targets().len(), 4);
+        assert_eq!(control.targets().len(), 5);
     }
 
     /// The client leaving while held ends the hold at once (Go cancels the fetch through the

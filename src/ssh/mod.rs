@@ -176,10 +176,10 @@ pub trait TailnetServer {
     /// Construct a new handler.
     fn new_client(dev: Arc<crate::Device>, addr: SocketAddr) -> Self;
 
-    /// Called before authentication with the actual local endpoint and a
-    /// receiver that closes when the peer stops sending. Retain the receiver
-    /// to enable bounded read-ahead while an auth callback is pending.
-    fn set_transport(&mut self, _local: SocketAddr, _closed: tokio::sync::watch::Receiver<()>) {}
+    /// Retain the sender to enable bounded read-ahead. Set it to true only
+    /// while holding authentication for control. Its receiver closes on
+    /// EOF, a read error, or a read-ahead overflow during that hold.
+    fn set_transport(&mut self, _local: SocketAddr, _held: tokio::sync::watch::Sender<bool>) {}
 }
 
 // russh awaits auth callbacks inside its read loop. Keep reading a bounded
@@ -187,7 +187,7 @@ pub trait TailnetServer {
 // cancel a pending check. Writes still go straight to the original stream.
 fn read_ahead<T>(
     conn: T,
-    closed: tokio::sync::watch::Sender<()>,
+    mut held: tokio::sync::watch::Receiver<bool>,
 ) -> (
     impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     impl Future<Output = ()>,
@@ -195,13 +195,34 @@ fn read_ahead<T>(
 where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let (mut input, output) = tokio::io::split(conn);
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    let (input, output) = tokio::io::split(conn);
+    let mut input = BufReader::new(input);
     let (reader, mut writer) = tokio::io::duplex(16 * 1024);
     let pump = async move {
-        if let Err(error) = tokio::io::copy(&mut input, &mut writer).await {
-            tracing::debug!(%error, "ssh: read-ahead stopped");
+        loop {
+            let data = match input.fill_buf().await {
+                Ok([]) => break,
+                Ok(data) => data,
+                Err(error) => {
+                    tracing::debug!(%error, "ssh: read-ahead stopped");
+                    break;
+                }
+            };
+            // During a hold russh cannot drain the duplex. If a write
+            // blocks, cancel the check even if the hold began after the
+            // write stalled. Otherwise keep normal stream backpressure.
+            tokio::select! {
+                biased;
+                written = writer.write(data) => match written {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => input.consume(n),
+                },
+                Ok(_) = held.wait_for(|holding| *holding) => break,
+            }
         }
-        drop(closed);
+        drop(held);
     };
     (tokio::io::join(reader, output), pump)
 }
@@ -261,19 +282,19 @@ impl crate::Device {
             let conn = listener.accept().await?;
 
             let mut handler = H::new_client(self.clone(), conn.remote_addr());
-            let (closed, rx) = tokio::sync::watch::channel(());
-            handler.set_transport(conn.local_addr(), rx);
+            let (held, rx) = tokio::sync::watch::channel(false);
+            handler.set_transport(conn.local_addr(), held);
             let config = config.clone();
 
             sessions.spawn(async move {
                 // Hold the permit for the connection's lifetime; dropping it on task end frees the
                 // slot for the next accept.
                 let _permit = permit;
-                if closed.is_closed() {
+                if rx.has_changed().is_err() {
                     run_session(config, conn, handler).await;
                     return;
                 }
-                let (stream, pump) = read_ahead(conn, closed);
+                let (stream, pump) = read_ahead(conn, rx);
                 let session = run_session(config, stream, handler);
                 tokio::pin!(session);
                 // No detached pump. On EOF, let russh drain any queued bytes.
@@ -329,6 +350,29 @@ impl crate::Device {
 #[cfg(all(test, feature = "ssh"))]
 mod tests {
     use super::{basic_date_t_time, new_conn_id};
+
+    #[tokio::test(start_paused = true)]
+    async fn read_ahead_resumes_after_a_hold_without_losing_data() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let data = vec![42; 64 * 1024];
+        let (mut peer, conn) = tokio::io::duplex(data.len());
+        let (held, rx) = tokio::sync::watch::channel(true);
+        let (mut stream, pump) = super::read_ahead(conn, rx);
+        held.send(false).unwrap();
+        peer.write_all(&data).await.unwrap();
+        drop(peer);
+        tokio::pin!(pump);
+        tokio::select! {
+            biased;
+            () = &mut pump => panic!("must backpressure after authentication"),
+            () = std::future::ready(()) => {}
+        }
+        let mut received = Vec::new();
+        let ((), n) = tokio::join!(pump, stream.read_to_end(&mut received));
+        assert_eq!(n.unwrap(), data.len());
+        assert_eq!(received, data);
+    }
 
     /// The connection id's timestamp is ISO 8601 basic format in UTC, Go
     /// `tstime.BasicDateTTime`.
