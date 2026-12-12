@@ -227,8 +227,9 @@ allowed only for `Ephemeral` nodes (:802–807).
 
 **Rust**: `Device` and `Config` alone persist only node identity keys. The `tsnet::Server` facade adds
 `dir` and `store`, the pluggable `StateStore` trait, and its `FileStore` and `MemStore` implementations
-(`src/tsnet.rs:132-237`, `:637-644`). It writes accepted key rotations back to the selected store and
-roots a cold-start netmap cache under `dir` (`src/tsnet.rs:664-666`, `:886-918`). **Delta vs Go:** the
+(`src/tsnet.rs:132-237`, `:637-644`). It writes accepted key rotations back to the selected store, unless a `Server::configure` hook
+replaced the loaded identity keys: then write-back to that store is off, and `Device::watch_key_state`
+reports later rotations instead. It also roots a cold-start netmap cache under `dir` (`src/tsnet.rs:664-666`, `:886-918`). **Delta vs Go:** the
 store round-trips the identity blob, not prefs or full node state. With neither `dir` nor `store`, the
 facade uses a fresh in-memory identity on each run (`src/tsnet.rs:642-644`).
 

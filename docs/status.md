@@ -32,7 +32,8 @@ These are features that are currently implemented:
       default). The exit node can also be changed at runtime with `Device::set_exit_node` — the
       equivalent of Go `tsnet`'s `LocalClient.EditPrefs(ExitNodeID/ExitNodeIP)` — without recreating
       the device. Recursive DNS goes through the selected exit node's DoH endpoint; resolvers marked
-      `use_with_exit_node` stay local.
+      `use_with_exit_node` stay local. When the exit node has no peerAPI DNS endpoint, recursive DNS
+      uses the configured UDP upstreams instead.
     - Automatic node-key rotation and reauthentication on key expiry on unlocked tailnets when a
       usable auth key is retained (`reauth_on_expiry`, on by default).
     - Recursive MagicDNS forwarding in TUN mode (the `100.100.100.100:53` resolver now forwards
