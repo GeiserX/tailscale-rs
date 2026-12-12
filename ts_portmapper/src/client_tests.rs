@@ -383,6 +383,53 @@ async fn expiry_is_independent_of_activity() {
     r.shutdown().await;
 }
 
+/// A same-port rebind can finish before the driver's expiry timer gets to run.
+#[tokio::test]
+async fn revalidation_only_restores_a_mapping_before_expiry() {
+    let r = rig().await;
+    let ext = r.map().await.unwrap();
+    let expiry = r.state().mapping.unwrap().expires_at;
+    let frozen = FrozenTime::new();
+    let step = Duration::from_nanos(1);
+    r.client.note_rebind(Some(PORT));
+    tokio::time::advance(expiry - r.clock.now() - step).await;
+    assert_eq!(r.client.check_network().await, NetCheck::Changed);
+    assert_eq!(r.state().advertised().unwrap().external, ext);
+
+    r.client.note_rebind(Some(PORT));
+    tokio::time::advance(step).await;
+    assert_eq!(r.client.check_network().await, NetCheck::Changed);
+    assert_eq!(r.clock.now(), expiry);
+    assert!(!r.client.have_mapping());
+    assert_eq!(r.state().mapping, None);
+    assert!(!r.state().advertise);
+    drop(frozen);
+    r.shutdown().await;
+}
+
+/// A fresh probe publishes the service facets even if the old PCP lease expired meanwhile.
+#[tokio::test]
+async fn probe_does_not_republish_an_expired_mapping() {
+    let r = rig_with(Opts {
+        protos: ProtoSet {
+            pmp: false,
+            pcp: true,
+        },
+        ..Opts::default()
+    })
+    .await;
+    r.map().await.unwrap();
+    assert_eq!(r.state().advertised().unwrap().proto, Proto::Pcp);
+    let rx = r.client.subscribe();
+    r.advance(secs(7200));
+    r.client.probe().await.unwrap();
+    assert!(rx.has_changed().unwrap());
+    assert_eq!(r.state().facets.pcp, Some(true));
+    assert_eq!(r.state().mapping, None);
+    assert!(!r.state().advertise);
+    r.shutdown().await;
+}
+
 /// The granted lifetime may differ from the request; the schedule trusts at most 2 h and the
 /// ledger records the router's real bound.
 #[tokio::test]
