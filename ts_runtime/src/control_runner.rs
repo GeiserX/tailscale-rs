@@ -722,6 +722,41 @@ impl ControlRunner {
     }
 }
 
+// The actor must not keep polling after the SSH handler goes away (Go
+// ssh/tailssh/tailssh.go:537-547). A timeout drops the same receiver.
+async fn reply_to_ssh_check(
+    mut reply: tokio::sync::oneshot::Sender<std::io::Result<(u16, Vec<u8>)>>,
+    request: impl Future<Output = std::io::Result<(u16, Vec<u8>)>>,
+) {
+    tokio::select! {
+        biased;
+        () = reply.closed() => {}
+        result = request => drop(reply.send(result)),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropping_ssh_reply_cancels_in_flight_control_request() {
+    use tokio::sync::oneshot;
+
+    let (reply, result) = oneshot::channel();
+    let (started, start) = oneshot::channel();
+    let (live, dropped) = oneshot::channel::<()>();
+    let request = async move {
+        let _live = live;
+        started.send(()).unwrap();
+        std::future::pending().await
+    };
+    let task = tokio::spawn(reply_to_ssh_check(reply, request));
+    start.await.unwrap();
+    drop(result);
+    tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .expect("the actor must stop polling")
+        .unwrap();
+    assert!(dropped.await.is_err());
+}
+
 /// Apply Go's sticky `PopBrowserURL` semantics to the consent-URL `watch` cell.
 ///
 /// Control sends `MapResponse.PopBrowserURL` empty on nearly every netmap update, so the cell is
@@ -1100,6 +1135,22 @@ mod msg_impl {
         #[message]
         pub fn current_ssh_policy(&self) -> Option<SshPolicy> {
             self.ssh_policy.borrow().clone()
+        }
+
+        /// Start a check request outside the mailbox. Closing the reply channel
+        /// cancels the Noise request, including a pending connect or body read.
+        #[message]
+        pub fn fetch_ssh_action(
+            &self,
+            target: String,
+            reply: tokio::sync::oneshot::Sender<std::io::Result<(u16, Vec<u8>)>>,
+        ) {
+            let config = self.params.config.clone();
+            let keys = self.handoff.keys().clone();
+            tokio::spawn(async move {
+                let request = ts_control::fetch_ssh_action(&config, &keys, &target);
+                reply_to_ssh_check(reply, request).await;
+            });
         }
 
         /// Fetch the current Tailnet Lock status, if control has pushed one.

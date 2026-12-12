@@ -129,9 +129,10 @@ pub use crate::tokio::{
     NetmapCache, NetmapCacheAck, NetmapCacheWriter, PacketFilterRules, PeerMap, PeerUpdate,
     Persist, SessionId, SessionOpen, SetDnsError, SetDnsInternalErrorKind, Sideband, StateUpdate,
     Status, StatusError, StatusReceiver, StatusSource, SubmitError, TKA_CHAIN_CACHE_FILE,
-    TkaSyncError, TkaSyncInternalErrorKind, fetch_id_token, logout, netmap_caching_enabled,
-    resolve_peer_overlap, set_dns, tka_bootstrap, tka_disable, tka_init_begin, tka_init_finish,
-    tka_submit_signature, tka_sync_offer, tka_sync_send, wait_retry_after,
+    TkaSyncError, TkaSyncInternalErrorKind, fetch_id_token, fetch_ssh_action, logout,
+    netmap_caching_enabled, resolve_peer_overlap, set_dns, tka_bootstrap, tka_disable,
+    tka_init_begin, tka_init_finish, tka_submit_signature, tka_sync_offer, tka_sync_send,
+    wait_retry_after,
 };
 
 /// An error which occurred while connecting to the control server or control plane.
