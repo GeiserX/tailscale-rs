@@ -138,9 +138,10 @@ those fields enters a verdict, and a peer the lock kept out stays out. Any other
 authority, a change of control's clock, a key that expired since the last whole pass, and a timer
 or clock pass that changed the installed peers send the next map through the whole filter.
 
-A timer or clock pass judges the installed rows only, as Go's `handleNetmapExpiry` does
-(`ipn/ipnlocal/local.go:2255-2270`): it never re-offers the last peer set to the filter, so a peer
-the lock kept out stays out until a map or an authority change admits it. A whole admission
+With the same authority, a timer or clock pass judges only installed rows, as Go's
+`handleNetmapExpiry` does (`ipn/ipnlocal/local.go:2255-2270`). A pass that sees a new
+authority before its notification arrives applies the change to the whole retained map
+(`ipn/ipnlocal/local.go:2106-2131`), replacing peers in one snapshot. A whole admission
 made while control's clock reads before the expiry pass's hardcoded epoch (2023-01-10; such a
 pass flags nothing), or whose next expiry is the clock-skew floor and not a real expiry, grants
 no in-place eligibility: the next map is admitted whole.

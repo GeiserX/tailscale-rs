@@ -1288,11 +1288,12 @@ impl Harness {
     /// A harness over `env` (a test that replaces the bus builds the environment itself).
     pub(super) async fn with_env(name: &str, env: crate::Env) -> Self {
         let cache_dir = std::env::temp_dir().join(format!(
-            "ts-rs-peer-differential-{}-{}",
+            "ts-rs-peer-differential-{}-{name}-{:032x}",
             std::process::id(),
-            name
+            rand::random::<u128>()
         ));
-        std::fs::remove_dir_all(&cache_dir).ok();
+        // Parallel scripts can share a name and PID. Let the cache writer create
+        // this instance's private directory on first use.
         let (tka_tx, tka_rx) = watch::channel(None);
         let (time_tx, time_rx) = watch::channel(None);
         let (epoch_tx, epoch_rx) = watch::channel(Epoch::initial());

@@ -2809,25 +2809,16 @@ async fn publishing_a_map_reports_an_install_the_bus_did_not_take() {
         ],
     );
     let held = plug_bus(&env).await;
-    let publishing = tokio::spawn({
-        let env = env.clone();
-        async move { test_support::publish_map(&env, Arc::new(update), install).await }
-    });
-    // One plug leaves: the broker takes the next message into its mailbox, which is the update.
+    // Free exactly one mailbox slot. No other publisher runs, so polling the pair
+    // until pending with that slot taken proves the update went in and Install waits.
     held.gate.add_permits(1);
-    // The bus is plugged, so no barrier through it can complete: let the broker take the message.
-    for _ in 0..200 {
-        tokio::task::yield_now().await;
-    }
-    assert!(
-        !publishing.is_finished(),
-        "the Install still waits for the mailbox"
-    );
+    until("one mailbox slot available", || !bus_is_full(&env)).await;
+    let publishing = test_support::publish_map(&env, Arc::new(update), install);
+    tokio::pin!(publishing);
+    assert!(futures::poll!(&mut publishing).is_pending());
+    assert!(bus_is_full(&env), "the broker accepted StateUpdate");
     env.bus.kill();
-    assert!(
-        !publishing.await.expect("the task ran"),
-        "the Install was refused"
-    );
+    assert!(!publishing.await, "the Install was refused");
 }
 
 /// And a bus that takes both is reported true.

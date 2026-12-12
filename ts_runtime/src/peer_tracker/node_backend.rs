@@ -11,7 +11,7 @@
 //! map's other rows are the ones the lock filtered: `admit` projects each row of `R` for expiry at
 //! the context's time, then runs the lock filter (per-row verdict, then the rotation filter) over
 //! the projected set, and `R` is the map's rows as control sent them for [`NodeBackend::install_with`]
-//! and [`NodeBackend::readmit_with`], and the installed views for [`NodeBackend::refilter_expiry_with`].
+//! and [`NodeBackend::readmit_with`], and the installed views for an expiry pass under the same authority.
 //! [`NodeBackend::update_delta`] installs the same set as `install_with` would, for a map that
 //! changed only what Go's node mutations carry, while the last whole admission's verdicts hold.
 
@@ -216,7 +216,7 @@ impl NodeBackend {
         Some(admission)
     }
 
-    /// The timer's and a clock change's pass, over the installed rows only, as Go's
+    /// With an unchanged authority, the timer and clock judge only installed rows, as Go's
     /// `handleNetmapExpiry` reruns with `netMapWithPeers` (`local.go:2255-2270`): a row whose key
     /// expired is flagged, and under a lock leaves with its broken key. It never adds a row, and a
     /// flagged row stays flagged until a map or [`readmit_with`](Self::readmit_with) judges control's row.
@@ -230,18 +230,19 @@ impl NodeBackend {
         let Some(map) = self.map.clone() else {
             return Admission::default();
         };
+        // The cell can change before the actor receives TkaAuthorityChanged. The memo
+        // records every admission, even when no delta record survives. Apply that authority
+        // change now (local.go:2106-2131), so one snapshot replaces the old peers with the new.
+        if !same_authority(ctx.authority, self.verdicts.authority.as_ref()) {
+            return self.readmit_with(ctx, hook);
+        }
         let rows = map
             .peers
             .keys()
             .filter_map(|&id| Some(self.peers.control_row(id)?.1))
             .collect();
         let admission = self.admit(rows, &map, ctx, hook);
-        let unchanged = admission.upserts.is_empty() && admission.deletions.is_empty();
-        let same = self
-            .last_whole
-            .as_ref()
-            .is_some_and(|record| same_authority(ctx.authority, record.authority.as_ref()));
-        if !(unchanged && same) {
+        if !admission.upserts.is_empty() || !admission.deletions.is_empty() {
             self.last_whole = None;
         }
         admission
@@ -933,6 +934,35 @@ mod tests {
             .unwrap();
         nb.install_with(map(vec![]), &ctx, &mut plain_hook).unwrap();
         assert!(nb.logged_expiry.is_empty());
+    }
+
+    #[test]
+    fn expiry_before_authority_notification_replaces_peers_in_one_pass() {
+        let old = SigningKey::from_bytes(&[42; 32]);
+        let new = SigningKey::from_bytes(&[43; 32]);
+        let a = Arc::new(authority_trusting(&old));
+        let b = Arc::new(authority_trusting(&new));
+        let clock = ExpiryManager::new();
+        let now = at(1_700_000_000);
+        let mut first = row(1, 1);
+        first.key_signature = NodeKeySignature::sign_direct(&[1; 32], &old).serialize();
+        let mut second = row(2, 2);
+        second.key_signature = NodeKeySignature::sign_direct(&[2; 32], &new).serialize();
+        let mut nb = NodeBackend::default();
+        let before = ctx(&clock, Some(&a), now);
+        nb.install_with(map(vec![first, second]), &before, &mut plain_hook)
+            .unwrap();
+        assert_eq!(installed(&nb), BTreeSet::from([1]));
+        let retired = id_of(&nb, 1);
+        // Even after a readmission invalidates the delta record, the authority is known.
+        nb.readmit_with(&before, &mut plain_hook);
+        let after = ctx(&clock, Some(&b), now);
+        let tick = nb.refilter_expiry_with(&after, &mut plain_hook);
+        assert_eq!(installed(&nb), BTreeSet::from([2]));
+        assert_eq!(tick.deletions, set([retired]));
+        assert_eq!(tick.upserts, set([id_of(&nb, 2)]));
+        let notification = nb.readmit_with(&after, &mut plain_hook);
+        assert!(notification.deletions.is_empty() && notification.upserts.is_empty());
     }
 
     /// Under a lock, B rotates A away. B's expiry on the timer removes B (its broken key

@@ -1667,7 +1667,7 @@ impl PeerTracker {
         Some((admission, authority.is_some()))
     }
 
-    /// The pass the timer and a change of control's clock run over the installed rows only (Go
+    /// With no pending authority change, the timer and clock judge only installed rows (Go
     /// `handleNetmapExpiry`, `local.go:2255-2270`): a peer whose key expired is flagged, and under a
     /// lock leaves. It re-aims the timer at the next expiry after this one, whether or not anything
     /// changed: a timer that fired early (clock skew, or the slack) must not be the last one armed.
@@ -6165,7 +6165,7 @@ mod tsmp_disco_key_tests {
         assert!(tracker.learn_disco_key(peer, advertised));
         assert_eq!(effective_key(&tracker, peer), Some(advertised));
 
-        // Control polls again, still behind: a `Full` resync, then a `Delta` re-upsert, both
+        // Control polls again, still behind: a `Full` resync, then a folded rebuild, both
         // carrying the key control already sent.
         tracker.apply_peer_update(&control_full(Some(FROM_CONTROL)), local_now());
         assert_eq!(
@@ -6173,17 +6173,21 @@ mod tsmp_disco_key_tests {
             Some(advertised),
             "a Full restating control's stale key must not undo the TSMP-learned key"
         );
+        let mut restated = node_from_control(Some(FROM_CONTROL));
+        restated.online = Some(true);
         tracker.apply_peer_update(
-            &ts_control::PeerUpdate::Delta {
-                upsert: vec![node_from_control(Some(FROM_CONTROL))],
+            &ts_control::PeerUpdate::Rebuild {
+                all: PeerTracker::peer_map(std::slice::from_ref(&restated)),
+                upsert: vec![restated],
                 remove: vec![],
             },
             local_now(),
         );
+        assert_eq!(tracker.peer_db().get(&peer).unwrap().1.online, Some(true));
         assert_eq!(
             effective_key(&tracker, peer),
             Some(advertised),
-            "and neither must a Delta re-upsert of the same node"
+            "nor may a continuing map that changes liveness"
         );
         assert_eq!(
             tracker.peer_db().has(&advertised),
@@ -7351,24 +7355,24 @@ mod expiry_tests {
     /// When an update's own clock sample moves the offset, the peers it does not restate are
     /// judged again too. `ControlTimeChanged` then finds the offset already applied, and the timer
     /// skips a peer already past its expiry, so nothing else would flag them. Both shapes of
-    /// update that leave a peer in place: a self-only netmap and a delta.
+    /// update that leave a peer in place: a self-only netmap and a folded peer change.
     #[tokio::test]
     async fn a_clock_moved_by_an_update_judges_the_peers_it_keeps() {
         let now = local_now();
         let mut self_only = netmap_with_peers(vec![]);
         self_only.peer_update = None;
         self_only.node = Some(expiring_peer("sElF", 9, None));
-        let mut delta = netmap_with_peers(vec![]);
-        // Its own control id: a delta keys rows by control id (DS1), so a shared one would replace
-        // the kept peer.
+        let kept = expiring_peer("kEpT", 5, Some(now + TimeDelta::hours(1)));
+        let mut rebuild = netmap_with_peers(vec![]);
         let mut other = expiring_peer("oThEr", 8, None);
         other.id = 8;
-        delta.peer_update = Some(ts_control::PeerUpdate::Delta {
+        rebuild.peer_update = Some(ts_control::PeerUpdate::Rebuild {
+            all: PeerTracker::peer_map(&[kept.clone(), other.clone()]),
             upsert: vec![other],
             remove: Vec::new(),
         });
 
-        for (shape, mut update) in [("self-only", self_only), ("delta", delta)] {
+        for (shape, mut update) in [("self-only", self_only), ("rebuild", rebuild)] {
             let env = test_env();
             let (_tka_tx, tka_rx) = watch::channel(None);
             let (time_tx, time_rx) = watch::channel(None);
@@ -7381,7 +7385,6 @@ mod expiry_tests {
             assert!(tracker.ask(AllPeers).await.unwrap().is_empty());
 
             // An hour left by this host's clock, which control's agrees with so far.
-            let kept = expiring_peer("kEpT", 5, Some(now + TimeDelta::hours(1)));
             tracker
                 .tell(Arc::new(netmap_with_peers(vec![kept.clone()])))
                 .await
@@ -7400,25 +7403,15 @@ mod expiry_tests {
                 false
             });
             update.control_time = Some(control);
-            tracker.tell(Arc::new(update)).await.unwrap();
-
-            let flagged = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-                loop {
-                    let peers = tracker.ask(AllPeers).await.expect("peer tracker is alive");
-                    if peers
-                        .iter()
-                        .any(|p| p.stable_id == kept.stable_id && p.expired)
-                    {
-                        return;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                }
-            })
-            .await;
+            tracker.ask(Arc::new(update)).await.unwrap();
+            let peers = tracker.ask(AllPeers).await.unwrap();
             assert!(
-                flagged.is_ok(),
+                peers
+                    .iter()
+                    .any(|p| p.stable_id == kept.stable_id && p.expired),
                 "{shape}: the kept peer is judged against the new offset"
             );
+            assert_eq!(peers.iter().any(|p| p.id == 8), shape == "rebuild");
         }
     }
 

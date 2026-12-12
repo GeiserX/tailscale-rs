@@ -855,16 +855,10 @@ last one.
   only by `envknob.TKASkipSignatureCheck`), so declining the delta path also re-verifies **every**
   peer's node-key signature against the lock; the delta path gets the narrower
   `tkaFilterDeltaMutsLocked` instead, and upstream's comment says that exists precisely to match "the
-  full-netmap behavior of `tkaFilterNetmapLocked`". (**Closed** with the entry above: `rebuild_netmap_with_patches` is gone, and a map that is not applied in place runs the whole lock filter.) It re-installed every
-  retained peer through `upsert_from_control` without re-running the lock gate, so the only trust
-  check on this arm is the per-patched-node one inside `apply_peer_patches`. A peer that was admitted
-  earlier and whose signature has since stopped verifying is evicted by upstream on this path and
-  retained here. #442's `DECISIONS` section discloses the omission and gives a defensible reason —
-  this tree rewrites an expiry-flagged peer's node key via
-  `ts_keys::node_public_with_bad_old_prefix`, so a whole-database re-filter would evict it and lose
-  the diagnostic — which is why the audit filed this **minor** rather than as a security regression.
-  It is still a divergence on the arm #442 introduced, and the disclosed reason argues for a
-  *narrower* gate (exempt the expiry-flagged rewrite) rather than for no gate.
+  full-netmap behavior of `tkaFilterNetmapLocked`".
+  The old `rebuild_netmap_with_patches` reinstalled retained peers without checking their
+  signatures again. That path is gone. Every map declined by the in-place path now runs
+  the whole lock filter.
 
 #### Read at this revision
 
@@ -1848,17 +1842,14 @@ revision does not re-derive them.
   A `KeyExpiry` of Go's zero time (`0001-01-01T00:00:00Z`, which control servers on an older
   `tailcfg` send instead of omitting it) decodes to "no expiry", as Go's `IsZero()` check reads it
   (`expiry.go:104`); a `PeersChangedPatch` carrying it clears the peer's expiry (#787).
-  **Timer and clock passes.** The expiry timer re-judges only the installed peers, as Go's `handleNetmapExpiry` reinstalls `netMapWithPeers` (`local.go:2255-2270`, `nb.go:646-660`). This runtime already ran an immediate pass when control's clock changed, where Go only records the sample (`expiry.go:56-74`); that trigger stays, and what changes is its input: it too re-judges only the installed peers. A peer the lock filtered comes back only with the next map or an authority change. A local clock that steps back no longer restores a peer
+  **Timer and clock passes.** Under an unchanged authority, the expiry timer re-judges only the installed peers, as Go's `handleNetmapExpiry` reinstalls `netMapWithPeers` (`local.go:2255-2270`, `nb.go:646-660`). This runtime already ran an immediate pass when control's clock changed, where Go only records the sample (`expiry.go:56-74`); that trigger stays, and what changes is its input: it too re-judges only the installed peers. A peer the lock filtered comes back only with the next map or an authority change. If a pass sees a new authority before its notification arrives, it applies the change to the entire retained map in that pass (`local.go:2106-2131`). A local clock that steps back no longer restores a peer
   the pass expired (Go's `flagExpiredPeers` has no memo either): it stays expired until the next map or a Tailnet Lock authority change judges the map again. A logout
   withdraws every installed peer, and no pass judges the old map once the epoch has moved.
-  Two fork-local consequences were found and fixed in #410 rather than left to be rediscovered, and
-  both are worth keeping in view because they are consequences of this tree's shape, not Go's. Upstream
-  re-derives its netmap from `controlclient`'s pristine peer store on every pass, so a peer whose key
-  control later extends comes back with its endpoints and DERP home restated; **here the peer db *is*
-  the store**, so flagging destroyed the only copy and a recovered peer came back unroutable. The memo
-  this fork already kept for the pristine node key (`previously_expired`, Go's `previouslyExpired` set)
-  now keeps the endpoints and DERP region alongside it, and the restore is non-clobbering, so an update
-  that extends the expiry *and* restates endpoints keeps control's word. Separately, `Device::send_file`
+  **Restoration.** The tracker retains the folded map as control sent it. `expired_view`
+  changes only the installed view. A whole admission after renewal takes the key, endpoints
+  and DERP home from the wire row, including any changes control made with the renewal.
+  The runtime uses its expiry memo only to suppress duplicate log messages.
+  Separately, before #410, `Device::send_file`
   read `expired` and `peerapi_addr` off a caller-supplied `NodeInfo` snapshot that could be arbitrarily
   old; it now re-reads the live record at the decision point. When the peer tracker has no row for the
   peer after a netmap (live or cached) arrived, the send is refused with `NotFound` rather than dialing
