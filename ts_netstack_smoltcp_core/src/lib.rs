@@ -111,6 +111,7 @@ pub struct Netstack {
     /// Live UDP endpoints by port. A wildcard (None) covers both address families.
     udp_bindings: BTreeSet<(u16, Option<IpAddr>)>,
     next_udp_port: u16,
+    pending_udp_binds: BTreeMap<SocketHandle, udp::BindState>,
 
     /// Active TCP listeners.
     ///
@@ -172,6 +173,7 @@ impl Netstack {
             pending_tcp_closes: Default::default(),
             connecting_tcp_sockets: Default::default(),
             udp_bindings: BTreeSet::new(),
+            pending_udp_binds: BTreeMap::new(),
             next_udp_port: socket_impl::udp::FIRST_EPHEMERAL,
             tcp_listeners: Default::default(),
             next_tcp_listener_id: 0,
@@ -224,6 +226,7 @@ impl Netstack {
         self.pending_tcp_closes.remove(&handle);
         self.connecting_tcp_sockets.remove(&handle);
         if let smoltcp::socket::Socket::Udp(sock) = self.socket_set.remove(handle) {
+            self.pending_udp_binds.remove(&handle);
             let local = sock.endpoint();
             self.udp_bindings
                 .remove(&(local.port, local.addr.map(Into::into)));
@@ -355,6 +358,11 @@ impl Netstack {
 
     /// Process a single command.
     pub fn process_one_cmd(&mut self, req: Request) {
+        // A full bounded queue may lose the cancellation wakeup. In that case
+        // the already queued command provides the opportunity to clean up.
+        if self.config.command_channel_capacity.is_some() && !self.pending_udp_binds.is_empty() {
+            self.reap_udp_binds();
+        }
         self.execute_cmd(req);
     }
 

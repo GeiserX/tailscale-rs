@@ -46,6 +46,63 @@ impl crate::Netstack {
         None
     }
 
+    pub(crate) fn reap_udp_binds(&mut self) {
+        let mut cancelled = vec![];
+        self.pending_udp_binds
+            .retain(|&handle, state| match state.received() {
+                None => true,
+                Some(true) => false,
+                Some(false) => {
+                    cancelled.push(handle);
+                    false
+                }
+            });
+        for handle in cancelled {
+            self.remove_socket(handle);
+        }
+    }
+
+    fn bind_udp(
+        &mut self,
+        mut endpoint: SocketAddr,
+        pending: Option<crate::udp::BindState>,
+    ) -> Response {
+        // A new bind may already be in the queue ahead of a cancellation wakeup.
+        self.reap_udp_binds();
+        // Go v1.106.0 wgengine/netstack/netstack.go:1046-1065 and tsnet/tsnet.go:1454-1465:
+        // bind an available port and return the actual endpoint. The stack processes one
+        // command at a time, so selection and registration cannot race another bind.
+        let addr = (!endpoint.ip().is_unspecified()).then_some(endpoint.ip());
+        if endpoint.port() == 0 {
+            let Some(port) = self.udp_ephemeral_port(addr) else {
+                return Error::unaddressable().into();
+            };
+            endpoint.set_port(port);
+        } else if !self.udp_port_available(endpoint.port(), addr) {
+            return Error::unaddressable().into();
+        }
+
+        let mut sock = udp::Socket::new(self.udp_buffer(), self.udp_buffer());
+        let listen = IpListenEndpoint {
+            addr: addr.map(Into::into),
+            port: endpoint.port(),
+        };
+        if let Err(e) = sock.bind(listen) {
+            return Error::from(e).into();
+        }
+        let handle = self.add_socket(sock);
+        self.udp_bindings.insert((endpoint.port(), addr));
+        if let Some(state) = pending {
+            self.pending_udp_binds.insert(handle, state);
+        }
+
+        UdpResponse::Bound {
+            local: endpoint,
+            handle,
+        }
+        .into()
+    }
+
     /// Process a UDP socket command.
     #[tracing::instrument(skip_all, fields(?handle, ?cmd), level = "debug")]
     pub(crate) fn process_udp(
@@ -54,37 +111,12 @@ impl crate::Netstack {
         handle: Option<SocketHandle>,
     ) -> Response {
         match cmd {
-            UdpCommand::Bind { mut endpoint } => {
-                // Go v1.106.0 wgengine/netstack/netstack.go:1046-1065 and tsnet/tsnet.go:1454-1465:
-                // bind an available port and return the actual endpoint. The stack processes one
-                // command at a time, so selection and registration cannot race another bind.
-                let addr = (!endpoint.ip().is_unspecified()).then_some(endpoint.ip());
-                if endpoint.port() == 0 {
-                    let Some(port) = self.udp_ephemeral_port(addr) else {
-                        return Error::unaddressable().into();
-                    };
-                    endpoint.set_port(port);
-                } else if !self.udp_port_available(endpoint.port(), addr) {
-                    return Error::unaddressable().into();
-                }
-
-                let mut sock = udp::Socket::new(self.udp_buffer(), self.udp_buffer());
-                let listen = IpListenEndpoint {
-                    addr: addr.map(Into::into),
-                    port: endpoint.port(),
-                };
-                if let Err(e) = sock.bind(listen) {
-                    return Error::from(e).into();
-                }
-                let handle = self.add_socket(sock);
-                self.udp_bindings.insert((endpoint.port(), addr));
-
-                UdpResponse::Bound {
-                    local: endpoint,
-                    handle,
-                }
-                .into()
+            UdpCommand::ReapCancelled => {
+                self.reap_udp_binds();
+                Response::Ok
             }
+            UdpCommand::BindPending { endpoint, state } => self.bind_udp(endpoint, Some(state)),
+            UdpCommand::Bind { endpoint } => self.bind_udp(endpoint, None),
             UdpCommand::Send {
                 endpoint,
                 local,

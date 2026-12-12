@@ -121,7 +121,13 @@ pub fn request(
 
     async move {
         let ch = ch?;
-        _request(&ch, handle, command).await
+        let Command::Udp(crate::udp::Command::Bind { endpoint }) = command else {
+            return _request(&ch, handle, command).await;
+        };
+        let (bind, guard) = crate::udp::PendingBind::new(&ch, endpoint);
+        let response = _request(&ch, handle, bind.into()).await?;
+        guard.received();
+        Ok(response)
     }
 }
 

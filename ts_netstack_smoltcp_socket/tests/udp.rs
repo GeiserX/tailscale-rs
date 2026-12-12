@@ -112,3 +112,48 @@ fn blocking_wildcard_reports_port_and_releases_it_on_drop() {
     }
     client.join().unwrap();
 }
+
+#[test]
+fn dropping_bind_with_a_buffered_reply_releases_only_its_port() {
+    use std::task::{Context, Poll, Waker};
+
+    use ts_netstack_smoltcp_socket::netcore::{Config, tcp};
+
+    for full_queue in [false, true] {
+        let mut stack = Netstack::new(
+            Config {
+                command_channel_capacity: full_queue.then_some(1),
+                ..Config::default()
+            },
+            Instant::ZERO,
+        );
+        let ch = stack.command_channel();
+        let addr = "192.0.2.1:12345".parse().unwrap();
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut abandoned = Box::pin(ch.udp_bind(addr));
+        assert!(abandoned.as_mut().poll(&mut cx).is_pending());
+        stack.process_cmds();
+        if full_queue {
+            ch.request_nonblocking(None, tcp::listen::Command::BoundPorts)
+                .unwrap();
+        }
+        drop(abandoned);
+        stack.process_cmds();
+
+        let mut retry = Box::pin(ch.udp_bind(addr));
+        assert!(retry.as_mut().poll(&mut cx).is_pending());
+        stack.process_cmds();
+        let Poll::Ready(result) = retry.as_mut().poll(&mut cx) else {
+            panic!("no bind reply");
+        };
+        let live = result.unwrap();
+        assert_eq!(live.local_addr(), addr);
+        let mut collision = Box::pin(ch.udp_bind(addr));
+        assert!(collision.as_mut().poll(&mut cx).is_pending());
+        stack.process_cmds();
+        assert!(matches!(
+            collision.as_mut().poll(&mut cx),
+            Poll::Ready(Err(_))
+        ));
+    }
+}
