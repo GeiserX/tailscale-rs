@@ -330,8 +330,12 @@ impl RelayPath {
     /// the path carries data again only after a relayed pong over the new socket. The retry ping
     /// goes to the address that answered the challenge (see [`wants_ping`](Self::wants_ping)).
     pub(crate) fn invalidate_trust(&mut self) {
-        self.confirmed = None;
-        self.handshake_started = Instant::now();
+        // Only a previously confirmed path starts a new validation window. A socket
+        // change does not renew the timer of an outstanding bind (Go v1.106.0
+        // wgengine/magicsock/relaymanager.go:928-933,1028-1031).
+        if self.confirmed.take().is_some() {
+            self.handshake_started = Instant::now();
+        }
         self.in_flight.clear();
     }
 
@@ -395,10 +399,15 @@ impl RelayPaths {
         server_disco: &DiscoPublicKey,
         vni: u32,
     ) -> Option<DiscoPublicKey> {
+        // Go retires this lookup on timeout (relaymanager.go:709-731). Keep the
+        // allocation's Lamport ID for ordering, but never answer a late challenge.
+        let now = Instant::now();
         self.by_peer
             .iter()
             .find(|(_, path)| {
-                path.endpoint.server_disco == *server_disco && path.endpoint.vni == vni
+                path.endpoint.server_disco == *server_disco
+                    && path.endpoint.vni == vni
+                    && !path.handshake_expired(now)
             })
             .map(|(peer, _)| *peer)
     }
@@ -644,6 +653,56 @@ mod tests {
             assert!(!path.wants_ping(deadline, Duration::ZERO));
             assert!(!path.note_ping_sent([2; 12], relay, deadline));
         }
+    }
+
+    #[test]
+    fn a_rebind_does_not_extend_an_unconfirmed_handshake() {
+        let mut path = RelayPath::new(endpoint(1, 7, "192.0.2.10:41641"), 1);
+        let relay = path.endpoint.addr_ports[0];
+        let now = Instant::now();
+        path.handshake_started = now - Duration::from_secs(20);
+        let deadline = path.handshake_started + path.endpoint.bind_lifetime;
+        path.note_answered(relay);
+        assert!(path.note_ping_sent([1; 12], relay, now));
+
+        path.invalidate_trust();
+        assert_eq!(path.note_pong([1; 12], now), None);
+        assert!(path.note_ping_sent([2; 12], relay, now));
+        assert_eq!(path.note_pong([2; 12], deadline), None);
+        assert!(!path.wants_ping(deadline, Duration::ZERO));
+    }
+
+    #[test]
+    fn a_rebind_cannot_revive_an_expired_bind() {
+        let mut paths = RelayPaths::default();
+        let peer = key(2);
+        assert!(paths.insert(peer, endpoint(1, 7, "192.0.2.10:41641"), 1));
+        let path = paths.get_mut(&peer).unwrap();
+        path.handshake_started = Instant::now() - path.endpoint.bind_lifetime;
+        assert_eq!(paths.peer_for_server(&key(9), 7), None);
+        paths.invalidate_trust();
+        assert_eq!(paths.peer_for_server(&key(9), 7), None);
+        assert!(paths.insert(peer, endpoint(2, 7, "192.0.2.10:41641"), 2));
+        assert_eq!(paths.peer_for_server(&key(9), 7), Some(peer));
+    }
+
+    #[test]
+    fn a_confirmed_path_can_revalidate_after_its_initial_bind_deadline() {
+        let mut path = RelayPath::new(endpoint(1, 7, "192.0.2.10:41641"), 1);
+        let relay = path.endpoint.addr_ports[0];
+        let now = Instant::now();
+        let start = now - path.endpoint.bind_lifetime;
+        path.handshake_started = start;
+        path.note_answered(relay);
+        assert!(path.note_ping_sent([1; 12], relay, start));
+        assert!(path.note_pong([1; 12], start).is_some());
+
+        path.invalidate_trust();
+        let retry = Instant::now();
+        assert!(path.wants_ping(retry, Duration::ZERO));
+        assert!(path.note_ping_sent([2; 12], relay, retry));
+        assert!(path.note_pong([2; 12], retry).is_some());
+        assert_eq!(path.usable(retry), Some((relay, 7)));
     }
 
     #[test]
