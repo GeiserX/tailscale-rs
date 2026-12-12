@@ -377,6 +377,11 @@ impl SshAction {
         // escapes first so Go's escaped ampersands in query strings can
         // be borrowed from the decoded string even when absent verbatim.
         let json: serde_json::Value = serde_json::from_slice(body)?;
+        // serde also accepts positional arrays for structs. Go decodes into
+        // a named SSHAction and retries invalid bodies (tailssh.go:1365-1373).
+        if !json.is_object() {
+            return Err(serde::de::Error::custom("expected an SSHAction object"));
+        }
         let wire: ts_control_serde::SSHAction<'_> = serde::Deserialize::deserialize(&json)?;
         Ok(Self::from_serde(&wire))
     }
@@ -991,6 +996,13 @@ mod tests {
                 message: MALFORMED_ACTION.to_string()
             })
         );
+    }
+
+    #[test]
+    fn from_json_rejects_non_object_actions() {
+        for body in ["[]", "[true]", "null", "false", "42", r#""action""#] {
+            assert!(SshAction::from_json(body.as_bytes()).is_err(), "{body}");
+        }
     }
 
     // Go encoding/json escapes '&' in a query as \u0026 by default.
