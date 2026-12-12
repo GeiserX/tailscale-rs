@@ -25,7 +25,7 @@ use crate::oneshot::lease_deadline;
 pub const REQUESTED_LIFETIME: u32 = 7200;
 /// The longest lease trusted locally, whatever the router grants.
 pub const MAX_TRUSTED: Duration = Duration::from_secs(7200);
-/// Bounds on the renewal point, as a delay after the commit.
+/// Bounds on the renewal point, as a delay after MAP receipt.
 pub const MIN_RENEW_DELAY: Duration = Duration::from_secs(10);
 /// See [`MIN_RENEW_DELAY`].
 pub const MAX_RENEW_DELAY: Duration = Duration::from_secs(3600);
@@ -52,11 +52,11 @@ pub struct Lease {
     pub granted: u32,
     /// `min(granted, MAX_TRUSTED)`.
     pub trusted: Duration,
-    /// When to renew: `committed_at + clamp(trusted / 2, 10 s, 3600 s)`.
+    /// When to renew: `MAP receipt + clamp(trusted / 2, 10 s, 3600 s)`, capped at expiry.
     pub renew_after: Instant,
-    /// When local trust ends: `committed_at + trusted`.
+    /// When local trust ends: `MAP receipt + trusted`.
     pub expires_at: Instant,
-    /// When the router's grant ends: `committed_at + granted` (the full wire lifetime).
+    /// When the router's grant ends: `MAP receipt + granted` (the full wire lifetime).
     pub router_expiry: Instant,
 }
 

@@ -881,25 +881,28 @@ impl<T: PxpTransport + 'static> Client<T> {
     /// Run one attempt's I/O and commit (or reject) its result. Returns whether orphaned rules
     /// are waiting for a cleanup.
     async fn run_attempt(&self, ctx: AttemptCtx<T>) -> bool {
+        let mut granted_at = None;
         let res = oneshot::map_with_evidence(
             &*ctx.cap,
             &ctx.rule,
             self.inner.cfg.lifetime,
             ctx.prev.as_ref(),
-            &ctx.evidence,
+            Some(&ctx.evidence),
+            &mut || granted_at = Some(self.now()),
         )
         .await;
-        let now = self.now();
         let mut st = self.state();
+        let now = self.now();
+        let granted_at = granted_at.unwrap_or(now);
         match res {
             Ok(m) => {
-                let (publish, cleanup) = st.map_success(&ctx, m, now);
+                let (publish, cleanup) = st.map_success(&ctx, m, granted_at, now);
                 if publish {
                     self.publish(&mut st);
                 }
                 cleanup
             }
-            Err(e) => st.map_refused(&ctx, e, now),
+            Err(e) => st.map_refused(&ctx, e, granted_at, now),
         }
     }
 
