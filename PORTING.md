@@ -138,7 +138,7 @@ cut with its eyes open. Items already tracked in
   Android's system `dnsproxyd` cache (`86b3cd5aa`), and a `net/netmon` interface-getter fallback plus
   an Android CA-root path for binaries that have no `/etc/resolv.conf`, no bionic libc and no
   `NETLINK_ROUTE` (`60d9c54b6`). `ts_host_net` has Linux and macOS backends only, and
-  `ts_netmon` has no OS backend at all yet, so neither has a target here.
+  the opt-in link monitor also targets Linux and macOS only.
 - `net/connreject`, `feature/connreject` — the opt-in, LRU-bounded aggregator of recent
   connection-rejection events (TSMP rejects received and sent, and pendopen timeouts) behind
   `nodecap.ConnReject` and the `GET /debug/rejects` c2n endpoint, added at `85c1efb46` — the commit
@@ -2303,9 +2303,8 @@ will otherwise go looking for them:
   trailing dot could miss (and `is_tailnet_name` trims one anyway), and no background renewal to
   de-duplicate. Re-read them if a cert cache is ever added; the trailing-dot rule is an SNI fact
   (RFC 6066 §3) that will apply the moment there is a keyed store.
-- **`net/netmon`: skip `RTM_MISS` route messages on darwin** (`2767100bc`) — **not applicable**, for
-  the same structural reason as `5927c1864` in the older list: `ts_netmon` ships `ManualLinkMonitor`
-  and `NoopLinkMonitor` and no OS backend, so there is no PF_ROUTE reader to filter messages in.
+- **`net/netmon`: skip `RTM_MISS` route messages on darwin** (`2767100bc`) — the opt-in
+  macOS monitor ignores these messages before scheduling an interface snapshot.
 
 #### Not applicable, from older commits read at previous revisions
 
