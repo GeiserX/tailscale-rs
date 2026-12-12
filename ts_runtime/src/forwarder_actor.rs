@@ -53,6 +53,7 @@ fn spawn_forwarder<D: RealDialer>(
     udp_ports: Vec<u16>,
     ingress: netstack::WakingPipeSender,
     replies: OverlayToDataplane,
+    budget: SharedRejectBudget,
 ) -> (RouteUpdater, SynGate, Option<PortGate>) {
     let (mut forwarder, gate) = match forwarder_mode(all_ports) {
         ForwarderMode::AllPorts => {
@@ -64,11 +65,10 @@ fn spawn_forwarder<D: RealDialer>(
             None,
         ),
     };
-    // These resets also skip the bounded netstack ingress, so cap their rate like the IPv6
-    // rejections. Over budget the SYN is still consumed, just not answered.
-    let budget = std::sync::Mutex::new(RejectBudget::new());
+    // These resets also skip the bounded netstack ingress, so they draw from the same budget as
+    // the IPv6 rejections. Over budget the SYN is still consumed, just not answered.
     let syn_gate = forwarder.syn_gate(ingress, move |packet| {
-        if !budget.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if !budget.take() {
             return;
         }
         if replies.send(vec![packet.into()]).is_err() {
@@ -115,6 +115,23 @@ impl RejectBudget {
         } else {
             false
         }
+    }
+}
+
+/// One [`RejectBudget`] shared by every rejection path of a forwarder (IPv4 SYN resets and IPv6
+/// rejections), so mixed traffic cannot double the allowance.
+#[derive(Clone)]
+struct SharedRejectBudget(std::sync::Arc<std::sync::Mutex<RejectBudget>>);
+
+impl SharedRejectBudget {
+    fn new() -> Self {
+        Self(std::sync::Arc::new(std::sync::Mutex::new(
+            RejectBudget::new(),
+        )))
+    }
+
+    fn take(&self) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 }
 
@@ -252,6 +269,7 @@ impl kameo::Actor for ForwarderActor {
         let n_udp_ports = udp_ports.len();
 
         let choice = dialer_choice(env.forward_exit_egress, env.exit_proxy.is_some());
+        let reject_budget = SharedRejectBudget::new();
         let (route_updater, syn_gate, gate) = match choice {
             DialerChoice::Proxy => {
                 // `dialer_choice` returns `Proxy` only when `exit_proxy.is_some()`, so this clone
@@ -271,6 +289,7 @@ impl kameo::Actor for ForwarderActor {
                     udp_ports,
                     netstack_down_tx.clone(),
                     reject_up.clone(),
+                    reject_budget.clone(),
                 )
             }
             DialerChoice::HostExit if env.exit_node_dns.is_some() => spawn_forwarder(
@@ -283,6 +302,7 @@ impl kameo::Actor for ForwarderActor {
                 udp_ports,
                 netstack_down_tx.clone(),
                 reject_up.clone(),
+                reject_budget.clone(),
             ),
             DialerChoice::HostExit => spawn_forwarder(
                 &mut joinset,
@@ -294,6 +314,7 @@ impl kameo::Actor for ForwarderActor {
                 udp_ports,
                 netstack_down_tx.clone(),
                 reject_up.clone(),
+                reject_budget.clone(),
             ),
             DialerChoice::Direct => spawn_forwarder(
                 &mut joinset,
@@ -305,6 +326,7 @@ impl kameo::Actor for ForwarderActor {
                 udp_ports,
                 netstack_down_tx.clone(),
                 reject_up.clone(),
+                reject_budget.clone(),
             ),
         };
 
@@ -314,7 +336,6 @@ impl kameo::Actor for ForwarderActor {
         // it can't be answered safely) and never reaches the netstack, whose wildcard listeners
         // would otherwise accept it. IPv4 goes through the port gate in all-port mode.
         joinset.spawn(async move {
-            let mut reject_budget = RejectBudget::new();
             let batching = ts_netstack_smoltcp::netcore::experiment::enabled(
                 ts_netstack_smoltcp::netcore::experiment::RX_BATCH,
             );
@@ -412,6 +433,18 @@ mod tests {
     fn reject_budget_caps_burst() {
         let mut b = super::RejectBudget::new();
         let allowed = (0..3000).filter(|_| b.take()).count();
+        assert!((1000..1010).contains(&allowed), "allowed {allowed}");
+    }
+
+    /// Clones share one bucket: the IPv4 SYN-reset path and the IPv6 path together get one burst.
+    #[test]
+    fn shared_reject_budget_is_one_bucket() {
+        let syn = super::SharedRejectBudget::new();
+        let ipv6 = syn.clone();
+        let allowed = (0..1500)
+            .filter(|_| syn.take())
+            .chain((0..1500).filter(|_| ipv6.take()))
+            .count();
         assert!((1000..1010).contains(&allowed), "allowed {allowed}");
     }
 

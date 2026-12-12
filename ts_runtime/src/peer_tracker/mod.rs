@@ -510,11 +510,13 @@ impl PeerTracker {
         // Go indexes only host addresses, with peers winning ties against self
         // (ipn/ipnlocal/node_backend.go:749-770). The peer index also matches covering
         // prefixes, so check ownership before falling back to the installed map's self
-        // node. Reset drops that map on logout. Self never enters the peer db.
+        // node. The index keeps one address per family, so scan every peer host address
+        // before self. Reset drops that map on logout. Self never enters the peer db.
         let owns_ip = |node: &&Node| crate::status::node_ips(node).any(|own| own == ip);
         let node = self
             .peer_by_tailnet_ip_opt(ip)
             .filter(owns_ip)
+            .or_else(|| self.node.peers().peers().values().find(owns_ip))
             .or_else(|| self.node.map()?.self_node.as_deref().filter(owns_ip))
             .cloned()?;
         // Join the node's owning user id against the accumulated UserProfiles table. `None` when
@@ -5867,6 +5869,26 @@ pub(crate) mod tka_tests {
         assert_eq!(who.map(|w| w.node.id), Some(2));
         let who = whois_of(&tracker, "[::ffff:100.64.0.1]:123").await;
         assert_eq!(who.map(|w| w.node.id), Some(1000));
+    }
+
+    /// Go indexes every host address of every peer after self, so a peer wins an address it
+    /// lists second (`ipn/ipnlocal/node_backend.go:749-770`). The peer index keeps only the
+    /// first address per family, so this also covers a peer's secondary address.
+    #[tokio::test]
+    async fn whois_matches_a_peer_secondary_address_before_self() {
+        let tracker = spawn_tracker();
+        let me = self_at(&["100.64.0.9/32"]);
+        let mut peer = at_addresses(
+            peer_node("p", [7u8; 32], vec![]),
+            &["100.64.0.2/32", "100.64.0.9/32", "100.64.0.7/32"],
+        );
+        peer.id = 2;
+        install_fresh(&tracker, me, vec![peer], vec![]).await;
+
+        for addr in ["100.64.0.9:0", "100.64.0.7:0"] {
+            let who = whois_of(&tracker, addr).await;
+            assert_eq!(who.map(|w| w.node.id), Some(2), "{addr}");
+        }
     }
 
     /// User id 0 is "no owner" (tagged nodes), never a key into the profile table, as
