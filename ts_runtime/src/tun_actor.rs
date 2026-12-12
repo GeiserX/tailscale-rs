@@ -132,16 +132,8 @@ pub struct TunActor {
     /// + peer fold) without a fresh `StateUpdate`. `None` until the device is built.
     self_node: Option<Arc<ts_control::Node>>,
 
-    /// The built device's interface name. Stored so the [`PeerState`] re-apply path re-applies
-    /// routes under the SAME `if_name` the device was built with (the host-net `apply_routes`
-    /// `debug_assert`s a stable interface name across applies). `None` until the device is built.
+    /// Reapply peer routes on the same interface used at device creation.
     if_name: Option<String>,
-
-    /// Whether MagicDNS was enabled (`--accept-dns` AND the control DNS config's `magic_dns`) as of
-    /// the last build/StateUpdate. Stored so the [`PeerState`] re-apply path keeps the
-    /// `100.100.100.100/32` route present/absent consistently with the resolver programming, without
-    /// a fresh `StateUpdate`. `false` until the first StateUpdate sets it.
-    last_magic_dns: bool,
 
     /// The latest MagicDNS view, shared with the UP pump's in-datapath responder. Built here from
     /// the same control `StateUpdate` / peer `PeerState` the actor already subscribes to, mirroring
@@ -163,13 +155,8 @@ pub struct TunActor {
 struct HostGuard(Box<dyn ts_host_net::HostNet>);
 
 impl HostGuard {
-    /// Re-program the host FIB to `routes` against the already-built device, delegating to the inner
-    /// [`HostNet::apply_routes`]. `apply_routes` is an idempotent add-new/remove-gone diff with
-    /// per-call rollback, so re-applying with a fresh set is safe, non-flapping, and fail-closed; it
-    /// `debug_assert`s the interface name is stable across applies, so callers MUST re-apply under
-    /// the same `if_name` the device was built with. Used by the [`PeerState`] handler to re-steer
-    /// the host routing table when the peer set (or a runtime accept-routes / exit-node toggle)
-    /// changes, without rebuilding the device. RAII teardown ([`Drop`]) is unaffected.
+    /// Reapply routes on the built device even for identical peer snapshots. The backend
+    /// may need to retry a previous deletion. Dropping this guard still tears down host state.
     fn apply_routes(
         &mut self,
         routes: &ts_host_net::HostRoutes,
@@ -313,9 +300,8 @@ fn one_cgnat_route_for(self_node: &ts_control::Node, tun_if_name: &str) -> bool 
 ///
 /// * the self `/32` is never in the routed set at all — `host_routes_from_node`'s `push_v4` drops
 ///   it, because the TUN device builder owns the on-link prefix;
-/// * the MagicDNS `/32` `100.100.100.100` is inside the CGNAT range, but it is this node's own
-///   service IP, is installed on the MagicDNS gate rather than on any peer, and must stay a
-///   distinct entry — folding it would make the quad-100 route come and go with the peer count.
+/// * `100.100.100.100/32` is the local service route. It must stay distinct regardless of
+///   the number of peers or the host resolver settings.
 fn is_collapsible_cgnat_route(net: ipnet::Ipv4Net) -> bool {
     net.prefix_len() == 32 && CGNAT_RANGE.contains(&net.addr()) && net.addr() != MAGIC_DNS_IP
 }
@@ -381,8 +367,7 @@ fn collapse_cgnat_routes(routed: &mut Vec<ipnet::Ipv4Net>, threshold: usize) {
 /// self-node-`/0` asymmetry (the self node's `accepted_routes` may echo a `/0`, but only the
 /// selected exit peer's `/0` belongs in the host FIB). The self node still contributes its own
 /// non-`/0` accepted routes (subnet routes gated on `accept_routes`); its `/0` is never installed
-/// here (only a peer's, and only the exit peer's). The Linux impl expands `/0` into the
-/// split-default pair; macOS installs `/0` directly.
+/// here (only a peer's, and only the exit peer's).
 ///
 /// `accept_routes` and `exit_id` are read live by the caller (from [`Env`]) on every apply — both
 /// the build path and the [`PeerState`] re-apply path — so a runtime `set_accept_routes` /
@@ -406,7 +391,6 @@ pub(crate) fn host_routes_from_node(
     if_name: String,
     accept_routes: bool,
     exit_id: Option<&ts_control::StableNodeId>,
-    magic_dns: bool,
     one_cgnat_route: bool,
 ) -> ts_host_net::HostRoutes {
     let self_v4 = node.tailnet_address.ipv4;
@@ -451,18 +435,12 @@ pub(crate) fn host_routes_from_node(
         }
     }
 
-    // Steer the MagicDNS service IP `100.100.100.100/32` into the TUN so the host's quad-100 DNS
-    // queries enter the datapath where the UP pump intercepts them ([`plan_intercept`]). Added
-    // unconditionally when MagicDNS is enabled — it's the device's own service IP, always
-    // routed-to-self — unless control somehow advertised it as the self `/32` (it never is).
-    if magic_dns {
-        let magic_dns_net = ipnet::Ipv4Net::new(MAGIC_DNS_IP, 32).expect("/32 is a valid prefix");
-        push_v4(&mut routed, magic_dns_net);
-    }
+    // Go v1.106.0 ipn/ipnlocal/local.go:7003-7012 adds the service route for each local
+    // address family. This TUN always has IPv4, even when the host opts out of DNS.
+    let service = ipnet::Ipv4Net::new(MAGIC_DNS_IP, 32).expect("/32 is a valid prefix");
+    push_v4(&mut routed, service);
 
-    // CGNAT COLLAPSE. Fold the per-peer `/32`s into the single `100.64.0.0/10` once there are more
-    // of them than the resolved one-CGNAT decision selects. Last, so it sees the whole set — and
-    // after the MagicDNS push, whose `/32` it deliberately leaves alone.
+    // Only peer host routes count toward the threshold or fold into the /10.
     collapse_cgnat_routes(&mut routed, cgnat_threshold(one_cgnat_route));
 
     ts_host_net::HostRoutes {
@@ -1503,7 +1481,6 @@ impl kameo::Actor for TunActor {
             peers: None,
             self_node: None,
             if_name: None,
-            last_magic_dns: false,
             dns_view,
             channel,
         })
@@ -1571,12 +1548,8 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
                 return;
             }
         };
-        // Whether MagicDNS is enabled AND accepted drives both the `100.100.100.100/32` route (so
-        // quad-100 queries enter the TUN) and pointing the host resolver at the MagicDNS IP. With
-        // `--accept-dns` off, the node ignores the tailnet DNS config: neither is programmed (the
-        // responder would `REFUSED` every query anyway), mirroring Go's empty-config behavior.
+        // DNS acceptance only controls resolver programming here.
         let accept_dns = self.env.accept_dns();
-        let magic_dns = accept_dns && msg.dns_config.as_ref().is_some_and(|d| d.magic_dns);
 
         // Host-route gating read LIVE from `Env` (not a frozen spawn-time snapshot): subnet routes
         // are gated on `--accept-routes`, and the host `/0` comes only from the selected exit peer.
@@ -1603,7 +1576,6 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
             if_name.clone(),
             accept_routes,
             exit_id.as_ref(),
-            magic_dns,
             one_cgnat_route,
         );
         if let Err(e) = host.apply_routes(&routes) {
@@ -1611,11 +1583,9 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
             host.teardown();
             return; // device drops here -> interface torn down; overlay halves already taken -> idle.
         }
-        // Store the bits the `PeerState` re-apply path needs to rebuild the route set without a
-        // fresh `StateUpdate`: the self node, the (stable) interface name, and the MagicDNS bool.
+        // Retain the device identity for route updates on every `PeerState`.
         self.self_node = Some(Arc::new(self_node.clone()));
         self.if_name = Some(if_name.clone());
-        self.last_magic_dns = magic_dns;
         if let Err(e) = host.apply_dns(&host_dns_from_dns_config(
             msg.dns_config.as_ref(),
             if_name,
@@ -1717,10 +1687,7 @@ impl Message<Arc<PeerState>> for TunActor {
             self.self_node.as_ref(),
             self.if_name.as_ref(),
         ) {
-            // `apply_routes` is an idempotent add-new/remove-gone diff with per-call rollback, so
-            // re-applying a fresh set is safe and non-flapping; re-apply under the SAME `if_name` the
-            // device was built with (the host-net `debug_assert`). `accept_routes` is read live.
-            //
+            // Even an unchanged snapshot can retry a failed route deletion on this interface.
             // The one-CGNAT decision is re-resolved on every apply rather than carried over from
             // the build path, like Go's per-reconfig `shouldUseOneCGNATRoute`: the attribute can
             // change under a new netmap, and another CGNAT interface may have come or gone since
@@ -1732,7 +1699,6 @@ impl Message<Arc<PeerState>> for TunActor {
                 if_name.clone(),
                 self.env.accept_routes(),
                 exit_id.as_ref(),
-                self.last_magic_dns,
                 one_cgnat_route,
             );
             if let Err(e) = guard.apply_routes(&routes) {
@@ -2029,9 +1995,7 @@ mod tests {
     #[test]
     fn host_routes_includes_self_subnet_excludes_self_and_self_default() {
         let node = fixture_node();
-        // No peers, no exit node: only the self node's own non-`/0` routes contribute.
-        let routes =
-            host_routes_from_node(&node, None, "utun9".to_owned(), true, None, false, false);
+        let routes = host_routes_from_node(&node, None, "utun9".to_owned(), true, None, false);
 
         assert_eq!(routes.if_name, "utun9");
         assert_eq!(routes.self_v4, "100.64.0.1/32".parse::<Ipv4Net>().unwrap());
@@ -2056,15 +2020,8 @@ mod tests {
         let node = fixture_node();
         let peer = tailnet_peer("p", 2, "100.64.0.2", &["10.0.0.0/24"]);
         let db = peer_db_from(&[&peer]);
-        let routes = host_routes_from_node(
-            &node,
-            Some(&db),
-            "utun9".to_owned(),
-            false,
-            None,
-            false,
-            false,
-        );
+        let routes =
+            host_routes_from_node(&node, Some(&db), "utun9".to_owned(), false, None, false);
         assert!(
             !routes.routed.contains(&"192.168.1.0/24".parse().unwrap()),
             "self subnet /24 must be excluded when accept_routes is false"
@@ -2088,22 +2045,15 @@ mod tests {
         // `HostRoutes.routed` is `Vec<Ipv4Net>`, so v6 cannot even be represented; assert
         // behaviorally that a v6 subnet route — on the self node OR on a peer — leaves the v4-only
         // routed set unchanged.
-        let baseline = host_routes_from_node(
-            &fixture_node(),
-            None,
-            "utun9".to_owned(),
-            true,
-            None,
-            false,
-            false,
-        );
+        let baseline =
+            host_routes_from_node(&fixture_node(), None, "utun9".to_owned(), true, None, false);
 
         let mut node_v6 = fixture_node();
         node_v6
             .accepted_routes
             .push("2001:db8::/32".parse().unwrap());
         let routes_v6 =
-            host_routes_from_node(&node_v6, None, "utun9".to_owned(), true, None, false, false);
+            host_routes_from_node(&node_v6, None, "utun9".to_owned(), true, None, false);
         assert_eq!(
             routes_v6.routed, baseline.routed,
             "adding a v6 subnet to the self node must not change the v4-only routed set"
@@ -2121,7 +2071,6 @@ mod tests {
             "utun9".to_owned(),
             true,
             None,
-            false,
             false,
         );
         assert!(
@@ -2142,7 +2091,7 @@ mod tests {
     /// PEER FOLD (the core regression guard for the consumer-blocking bug + the per-peer anti-leak
     /// `/0` gate): with a self node and a `PeerDb` of multiple peers, the routed set contains EACH
     /// peer's `/32` (so the OS can route to every peer), an advertised peer subnet ONLY when
-    /// `accept_routes`, the self `/32` excluded, the MagicDNS `/32` present when `magic_dns`, and a
+    /// `accept_routes`, the self `/32` excluded, the local service `/32` present, and a
     /// peer `/0` ONLY when that peer is the resolved `exit_id` (never otherwise).
     #[test]
     fn host_routes_folds_peer_allowed_ips_and_gates_default_on_exit() {
@@ -2161,16 +2110,8 @@ mod tests {
         let default: Ipv4Net = "0.0.0.0/0".parse().unwrap();
         let magic: Ipv4Net = "100.100.100.100/32".parse().unwrap();
 
-        // accept_routes = true, NO exit node selected, MagicDNS on.
-        let routes = host_routes_from_node(
-            &node,
-            Some(&db),
-            "utun9".to_owned(),
-            true,
-            None,
-            true,
-            false,
-        );
+        // accept_routes = true, NO exit node selected.
+        let routes = host_routes_from_node(&node, Some(&db), "utun9".to_owned(), true, None, false);
         // Every peer's /32 is present (the bug fix: the OS now has a route to each peer).
         assert!(routes.routed.contains(&p1_32), "peer p1 /32 must be routed");
         assert!(routes.routed.contains(&p2_32), "peer p2 /32 must be routed");
@@ -2185,11 +2126,7 @@ mod tests {
         );
         // The self /32 is never re-routed.
         assert!(!routes.routed.contains(&"100.64.0.1/32".parse().unwrap()));
-        // MagicDNS /32 present.
-        assert!(
-            routes.routed.contains(&magic),
-            "MagicDNS /32 must be present when magic_dns"
-        );
+        assert!(routes.routed.contains(&magic), "missing local service /32");
         // No exit selected ⇒ NO /0 at all (fail-closed; the exit peer's /0 is gated out).
         assert!(
             !routes.routed.contains(&default),
@@ -2197,15 +2134,8 @@ mod tests {
         );
 
         // accept_routes = false ⇒ the advertised subnet drops, but every peer /32 stays.
-        let no_accept = host_routes_from_node(
-            &node,
-            Some(&db),
-            "utun9".to_owned(),
-            false,
-            None,
-            true,
-            false,
-        );
+        let no_accept =
+            host_routes_from_node(&node, Some(&db), "utun9".to_owned(), false, None, false);
         assert!(no_accept.routed.contains(&p1_32));
         assert!(no_accept.routed.contains(&p2_32));
         assert!(no_accept.routed.contains(&exit_32));
@@ -2222,7 +2152,6 @@ mod tests {
             "utun9".to_owned(),
             true,
             Some(&exit_id),
-            true,
             false,
         );
         assert!(
@@ -2243,7 +2172,6 @@ mod tests {
             "utun9".to_owned(),
             true,
             Some(&p1_id),
-            true,
             false,
         );
         assert!(
@@ -2263,7 +2191,6 @@ mod tests {
             "utun9".to_owned(),
             true,
             Some(&p2_id),
-            true,
             false,
         );
         assert!(
@@ -2285,15 +2212,7 @@ mod tests {
         let b = tailnet_peer("b", 3, "100.64.0.3", &["10.9.0.0/24", "192.168.1.0/24"]);
         let db = peer_db_from(&[&a, &b]);
 
-        let routes = host_routes_from_node(
-            &node,
-            Some(&db),
-            "utun9".to_owned(),
-            true,
-            None,
-            false,
-            false,
-        );
+        let routes = host_routes_from_node(&node, Some(&db), "utun9".to_owned(), true, None, false);
 
         let shared: Ipv4Net = "10.9.0.0/24".parse().unwrap();
         let self_subnet: Ipv4Net = "192.168.1.0/24".parse().unwrap();
@@ -2360,7 +2279,6 @@ mod tests {
             "utun9".to_owned(),
             true,
             None,
-            true,
             one_cgnat_route_on_linux(&node),
         );
 
@@ -2405,7 +2323,6 @@ mod tests {
             "utun9".to_owned(),
             true,
             None,
-            true,
             one_cgnat_route,
         );
         assert!(
@@ -2450,7 +2367,6 @@ mod tests {
             "utun9".to_owned(),
             true,
             Some(&exit_id),
-            true,
             one_cgnat_route_on_linux(&node),
         );
 
@@ -2513,7 +2429,6 @@ mod tests {
             "utun9".to_owned(),
             true,
             None,
-            true,
             one_cgnat_route_on_linux(&node),
         );
 
@@ -2550,7 +2465,6 @@ mod tests {
                 "utun9".to_owned(),
                 true,
                 None,
-                true,
                 one_cgnat_route_on_linux(&node),
             );
             assert!(
@@ -2600,7 +2514,6 @@ mod tests {
             "utun9".to_owned(),
             true,
             None,
-            true,
             one_cgnat_route,
         );
         assert!(
@@ -2754,7 +2667,6 @@ mod tests {
             "utun9".to_owned(),
             true,
             None,
-            true,
             should_use_one_cgnat_route(node.one_cgnat(), "macos", || Ok(false)),
         );
         assert!(
@@ -2774,7 +2686,6 @@ mod tests {
             "utun9".to_owned(),
             true,
             None,
-            true,
             one_cgnat_route_on_linux(&node),
         );
         assert!(
@@ -2818,7 +2729,6 @@ mod tests {
             "utun9".to_owned(),
             true,
             None,
-            true,
             one_cgnat_route_for(&forced, "utun9"),
         );
         assert!(
@@ -2836,7 +2746,6 @@ mod tests {
             "utun9".to_owned(),
             true,
             None,
-            true,
             one_cgnat_route_for(&declined, "utun9"),
         );
         assert!(
@@ -2855,7 +2764,6 @@ mod tests {
             "utun9".to_owned(),
             true,
             None,
-            true,
             one_cgnat_route_for(&declined, "utun9"),
         );
         assert!(
@@ -3022,25 +2930,57 @@ mod tests {
         assert_eq!(host.match_domains, vec!["corp.ts.net".to_owned()]);
     }
 
-    /// The MagicDNS service IP `100.100.100.100/32` is steered into the TUN exactly when MagicDNS is
-    /// enabled (so the host's quad-100 queries enter the datapath), and never when it is disabled.
     #[test]
-    fn host_routes_includes_magic_dns_when_enabled() {
+    fn host_routes_keep_service_ip_with_dns_disabled() {
         let node = fixture_node();
-        let magic_dns_net: Ipv4Net = "100.100.100.100/32".parse().unwrap();
+        let routes = host_routes_from_node(&node, None, "utun9".to_owned(), false, None, false);
+        let service: Ipv4Net = "100.100.100.100/32".parse().unwrap();
+        assert_eq!(routes.routed, [service]);
 
-        let with = host_routes_from_node(&node, None, "utun9".to_owned(), true, None, true, false);
-        assert!(
-            with.routed.contains(&magic_dns_net),
-            "100.100.100.100/32 must be routed when MagicDNS is enabled"
-        );
+        // Either DNS opt-out leaves the resolver alone while the service stays reachable.
+        for (accept_dns, magic_dns) in [(false, true), (true, false)] {
+            let config = ts_control::DnsConfig {
+                magic_dns,
+                search_domains: vec!["user.ts.net".to_owned()],
+                ..Default::default()
+            };
+            let dns = host_dns_from_dns_config(Some(&config), routes.if_name.clone(), accept_dns);
+            assert!(dns.nameservers.is_empty());
+            assert!(dns.match_domains.is_empty());
+        }
+    }
 
-        let without =
-            host_routes_from_node(&node, None, "utun9".to_owned(), true, None, false, false);
-        assert!(
-            !without.routed.contains(&magic_dns_net),
-            "100.100.100.100/32 must not be routed when MagicDNS is disabled"
-        );
+    #[test]
+    fn host_routes_keep_one_service_route_across_peer_collapse_and_withdrawal() {
+        let node = fixture_node();
+        let a = tailnet_peer("a", 2, "100.64.0.2", &["100.100.100.100/32"]);
+        let b = tailnet_peer("b", 3, "100.64.0.3", &[]);
+        let service: Ipv4Net = "100.100.100.100/32".parse().unwrap();
+        let cgnat: Ipv4Net = "100.64.0.0/10".parse().unwrap();
+        let routes = |db: &PeerDb| {
+            host_routes_from_node(&node, Some(db), "utun9".to_owned(), true, None, true).routed
+        };
+
+        // The duplicate service advertisement cannot push one peer past the threshold.
+        let mut db = PeerDb::default();
+        let a_id = db.upsert(&a);
+        let subnet: Ipv4Net = "192.168.1.0/24".parse().unwrap();
+        assert_eq!(routes(&db), [subnet, a.tailnet_address.ipv4, service]);
+        let b_id = db.upsert(&b);
+        assert_eq!(routes(&db), [subnet, cgnat, service]);
+
+        // Withdraw the advertising peer, then the last peer. Only peer routes go away.
+        db.remove_peer(a_id).unwrap();
+        assert_eq!(routes(&db), [subnet, b.tailnet_address.ipv4, service]);
+        db.remove_peer(b_id).unwrap();
+        assert_eq!(routes(&db), [subnet, service]);
+    }
+
+    #[test]
+    fn host_routes_exclude_service_ip_when_already_on_link() {
+        let node = tailnet_peer("self", 1, "100.100.100.100", &[]);
+        let routes = host_routes_from_node(&node, None, "utun9".to_owned(), true, None, false);
+        assert!(routes.routed.is_empty());
     }
 
     /// `classify_service_ip` extracts the DNS payload + source endpoint from a quad-100/UDP/53
@@ -4125,24 +4065,27 @@ mod tests {
         // `Intercept::NotIntercepted` is the one and only arm on which the pump calls `up.send`.
         let update = dns_update(vec![udp_resolver("8.8.8.8:53")]);
         let env = test_env(None);
-        let view = build_dns_view(&env, &update, None, true);
-        let forwarded: Vec<PacketMut> = probes
-            .iter()
-            .filter(|pkt| matches!(plan_intercept(&view, pkt), Intercept::NotIntercepted))
-            .cloned()
-            .map(PacketMut::from)
-            .collect();
-        assert!(
-            forwarded.is_empty(),
-            "no quad-100 packet may reach the overlay: {} of {} were still forwarded",
-            forwarded.len(),
-            probes.len()
-        );
-        assert_eq!(
-            router.route(forwarded),
-            ts_overlay_router::outbound::Result::default(),
-            "with the absorb in place the exit peer receives nothing addressed to the service IP"
-        );
+        let mut view = build_dns_view(&env, &update, None, true);
+        for accept_dns in [true, false] {
+            view.accept_dns = accept_dns;
+            let forwarded: Vec<PacketMut> = probes
+                .iter()
+                .filter(|pkt| matches!(plan_intercept(&view, pkt), Intercept::NotIntercepted))
+                .cloned()
+                .map(PacketMut::from)
+                .collect();
+            assert!(
+                forwarded.is_empty(),
+                "no quad-100 packet may reach the overlay: {} of {} were still forwarded",
+                forwarded.len(),
+                probes.len()
+            );
+            assert_eq!(
+                router.route(forwarded),
+                ts_overlay_router::outbound::Result::default(),
+                "service traffic reached the exit peer with accept_dns={accept_dns}"
+            );
+        }
     }
 
     /// The two transports must agree that the service IP is local. The netstack transport gets it

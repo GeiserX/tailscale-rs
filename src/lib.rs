@@ -1576,9 +1576,9 @@ impl Device {
     /// (the config is only gated at the read site, never destroyed), so the OFF→ON restore is
     /// automatic.
     ///
-    /// In TUN transport mode the in-datapath responder honors the toggle immediately, but the host
-    /// resolver/route programming (which points the host at `100.100.100.100`) is applied once at
-    /// device build and is not re-steered until the device is rebuilt.
+    /// In TUN mode the in-datapath responder honors this setting immediately. The host
+    /// resolver uses the setting from device creation until the device is rebuilt.
+    /// The IPv4 service route to `100.100.100.100/32` stays in place either way.
     pub async fn set_accept_dns(&self, accept: bool) -> Result<(), Error> {
         self.runtime
             .set_accept_dns(accept)
