@@ -10,6 +10,9 @@ use smoltcp::iface::SocketHandle;
 
 use crate::command;
 
+#[doc(hidden)]
+pub use crate::command::request::ReplyState as ConnectState;
+
 /// The connection was reset or closed.
 #[derive(thiserror::Error, Debug, Copy, Clone, PartialEq, Eq)]
 #[error("connection reset or closed")]
@@ -26,13 +29,25 @@ impl From<ConnectionResetOrClosed> for std::io::Error {
 pub enum Command {
     /// Connect from the given local endpoint to the given remote endpoint.
     ///
-    /// Neither endpoint may use an unspecified (zero) port.
+    /// A wildcard local IP selects the first configured address of the remote family.
+    /// Local port zero requests an available port. The remote IP and port must be specified.
     Connect {
         /// The local endpoint to connect from.
         local_endpoint: SocketAddr,
         /// The remote endpoint to connect to.
         remote_endpoint: SocketAddr,
     },
+
+    /// Internal form until an async connect has registered its socket.
+    #[doc(hidden)]
+    ConnectPending {
+        local_endpoint: SocketAddr,
+        remote_endpoint: SocketAddr,
+        state: ConnectState,
+    },
+    /// Wake the stack when an async dial is abandoned.
+    #[doc(hidden)]
+    ReapCancelled,
 
     /// Receive data incoming on the socket.
     ///
@@ -84,7 +99,13 @@ pub enum Command {
 impl Debug for Command {
     fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::Connect {
+            Self::ReapCancelled => f.write_str("ReapCancelled"),
+            Self::ConnectPending {
+                local_endpoint,
+                remote_endpoint,
+                ..
+            }
+            | Self::Connect {
                 local_endpoint,
                 remote_endpoint,
             } => f
@@ -116,6 +137,8 @@ pub enum Response {
     Connected {
         /// Handle for the newly created socket.
         handle: SocketHandle,
+        /// Actual source IP and port selected for the connection.
+        local: SocketAddr,
     },
 
     /// Sent `n` bytes over the connection
@@ -146,9 +169,11 @@ impl From<Response> for command::Response {
 impl Debug for Response {
     fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::Connected { handle } => {
-                f.debug_struct("Connected").field("handle", handle).finish()
-            }
+            Self::Connected { handle, local } => f
+                .debug_struct("Connected")
+                .field("handle", handle)
+                .field("local", local)
+                .finish(),
             Self::Sent { n } => f.debug_struct("Sent").field("n", n).finish(),
             Self::Recv { buf } => f.debug_struct("Recv").field("buf_len", &buf.len()).finish(),
             Self::Finished => f.write_str("Finished"),

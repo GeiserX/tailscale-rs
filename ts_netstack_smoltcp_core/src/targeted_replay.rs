@@ -249,10 +249,12 @@ impl Netstack {
             // Brief 13 reclaims rx-empty reset connects before their next global replay.
             // Readiness may arrive earlier; preserve missing_socket instead of changing the
             // public result to ConnectionReset simply because this experiment is enabled.
+            // An aborted dial queued for close still needs its egress pass to send the RST.
             let completed = if matches!(
                 req.command,
                 Command::TcpStream(crate::tcp::stream::Command::Connect { .. })
-            ) && self.socket_matches::<tcp::Socket>(key.0)
+            ) && !self.pending_tcp_closes.contains(&key.0)
+                && self.socket_matches::<tcp::Socket>(key.0)
                 && {
                     let sock = self.socket_set.get::<tcp::Socket>(key.0);
                     sock.state() == tcp::State::Closed && !sock.can_recv()
@@ -420,7 +422,7 @@ mod tests {
         assert_eq!(stack.targeted_replay.as_ref().unwrap().queues.len(), 1);
         pump(&mut stack, &mut dev, Instant::ZERO);
         let client = match connect.try_recv().unwrap() {
-            Response::TcpStream(stream::Response::Connected { handle }) => handle,
+            Response::TcpStream(stream::Response::Connected { handle, .. }) => handle,
             r => panic!("{r:?}"),
         };
         let server = match accept.try_recv().unwrap() {
@@ -435,6 +437,257 @@ mod tests {
         match rx.try_recv().unwrap() {
             Response::TcpStream(stream::Response::Recv { buf }) => assert_eq!(&buf[..], bytes),
             r => panic!("{r:?}"),
+        }
+    }
+
+    #[test]
+    fn dial_port_zero_reaches_the_peer() {
+        let mut stack = stack();
+        let mut dev = dev();
+        let listen = request(
+            &mut stack,
+            None,
+            listen::Command::Listen {
+                local_endpoint: endpoint(80),
+            },
+        );
+        let Response::TcpListen(listen::Response::Listening { handle }) =
+            listen.try_recv().unwrap()
+        else {
+            panic!("listen failed");
+        };
+        let connect = request(
+            &mut stack,
+            None,
+            stream::Command::Connect {
+                local_endpoint: endpoint(0),
+                remote_endpoint: endpoint(80),
+            },
+        );
+        pump(&mut stack, &mut dev, Instant::ZERO);
+        let Response::TcpStream(stream::Response::Connected { local, .. }) =
+            connect.try_recv().unwrap()
+        else {
+            panic!("port-zero dial failed");
+        };
+        let accept = request(&mut stack, None, listen::Command::Accept { handle });
+        let Response::TcpListen(listen::Response::Accepted { remote, .. }) =
+            accept.try_recv().unwrap()
+        else {
+            panic!("connection did not reach listener");
+        };
+        assert_ne!(remote.port(), 0);
+        assert_eq!(remote, local);
+        assert!(matches!(
+            stack.process_tcp_listen(listen::Command::Close { handle }, None),
+            Response::Ok
+        ));
+        // An accepted stream outlives the listener. Only its exact flow is occupied.
+        assert!(matches!(
+            stack.process_tcp_stream(
+                stream::Command::Connect {
+                    local_endpoint: endpoint(80),
+                    remote_endpoint: remote,
+                },
+                None,
+            ),
+            Response::Error(e) if e == Error::unaddressable()
+        ));
+        assert!(matches!(
+            stack.process_tcp_listen(
+                listen::Command::Listen {
+                    local_endpoint: endpoint(80)
+                },
+                None
+            ),
+            Response::TcpListen(listen::Response::Listening { .. })
+        ));
+    }
+
+    #[test]
+    fn dial_keeps_source_across_half_close_and_time_wait() {
+        let (mut stack, mut dev, client, server) = pair();
+        let dial = || stream::Command::Connect {
+            local_endpoint: endpoint(50000),
+            remote_endpoint: endpoint(80),
+        };
+        stack.process_tcp_stream(stream::Command::ShutdownWrite, Some(client));
+        pump(&mut stack, &mut dev, Instant::ZERO);
+        assert!(matches!(
+            stack.process_tcp_stream(dial(), None),
+            Response::Error(e) if e == Error::unaddressable()
+        ));
+        stack.process_tcp_stream(stream::Command::Close, Some(client));
+        stack.process_tcp_stream(stream::Command::Close, Some(server));
+        pump(&mut stack, &mut dev, Instant::from_millis(100));
+        assert_eq!(
+            stack.socket_set.get::<tcp::Socket>(client).state(),
+            tcp::State::TimeWait
+        );
+        assert!(matches!(
+            stack.process_tcp_stream(dial(), None),
+            Response::Error(e) if e == Error::unaddressable()
+        ));
+        pump(&mut stack, &mut dev, Instant::from_millis(240_000));
+        assert!(stack.tcp_bindings.is_empty());
+        assert!(matches!(
+            stack.process_tcp_stream(dial(), None),
+            Response::WouldBlock { .. }
+        ));
+    }
+
+    #[test]
+    fn cancelled_dial_before_dispatch_or_during_silent_syn() {
+        use core::task::Context;
+
+        use crate::HasChannel;
+
+        for targeted in [false, true] {
+            for before_dispatch in [false, true] {
+                let mut stack = stack();
+                if !targeted {
+                    stack.targeted_replay = None;
+                }
+                let (pipe, peer) = Pipe::unbounded();
+                let mut dev = PipeDev {
+                    pipe,
+                    medium: smoltcp::phy::Medium::Ip,
+                    mtu: 1500,
+                };
+                let channel = stack.command_channel();
+                let mut dial = alloc::boxed::Box::pin(channel.request(
+                    None,
+                    stream::Command::Connect {
+                        local_endpoint: endpoint(0),
+                        remote_endpoint: endpoint(80),
+                    },
+                ));
+                assert!(
+                    dial.as_mut()
+                        .poll(&mut Context::from_waker(Waker::noop()))
+                        .is_pending()
+                );
+                if !before_dispatch {
+                    stack.process_cmds();
+                    pump(&mut stack, &mut dev, Instant::ZERO);
+                    assert!(peer.rx.try_recv().is_ok());
+                    assert_eq!(stack.pending_tcp_connects.len(), 1);
+                }
+                drop(dial);
+                stack.process_cmds();
+                pump(&mut stack, &mut dev, Instant::ZERO);
+                assert!(stack.socket_registry.is_empty());
+                assert!(stack.blocked_commands.is_empty());
+                assert!(
+                    stack
+                        .targeted_replay
+                        .as_ref()
+                        .is_none_or(|r| r.pending_queues == 0)
+                );
+                assert!(stack.tcp_bindings.is_empty());
+                assert!(stack.pending_tcp_connects.is_empty());
+                if before_dispatch {
+                    assert!(peer.rx.is_empty());
+                } else {
+                    use smoltcp::wire::{Ipv4Packet, TcpPacket};
+                    let rst = peer.rx.try_recv().expect("cancelled SYN must send a reset");
+                    let ip = Ipv4Packet::new_checked(&rst[..]).unwrap();
+                    assert!(TcpPacket::new_checked(ip.payload()).unwrap().rst());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dial_cancel_after_buffered_success() {
+        use core::task::Context;
+
+        use crate::HasChannel;
+
+        for targeted in [false, true] {
+            for capacity in [None, Some(1)] {
+                let mut stack = Netstack::new(
+                    Config {
+                        loopback: true,
+                        command_channel_capacity: capacity,
+                        ..Config::default()
+                    },
+                    Instant::ZERO,
+                );
+                stack.targeted_replay = targeted.then(|| TargetedReplay::new(Instant::ZERO));
+                let mut dev = dev();
+                let listen = request(
+                    &mut stack,
+                    None,
+                    listen::Command::Listen {
+                        local_endpoint: endpoint(80),
+                    },
+                );
+                assert!(matches!(
+                    listen.try_recv().unwrap(),
+                    Response::TcpListen(listen::Response::Listening { .. })
+                ));
+                let channel = stack.command_channel();
+                let mut dial = alloc::boxed::Box::pin(channel.request(
+                    None,
+                    stream::Command::Connect {
+                        local_endpoint: endpoint(50000),
+                        remote_endpoint: endpoint(80),
+                    },
+                ));
+                let mut cx = Context::from_waker(Waker::noop());
+                assert!(dial.as_mut().poll(&mut cx).is_pending());
+                stack.process_cmds();
+                let client = *stack.connecting_tcp_sockets.first().unwrap();
+                pump(&mut stack, &mut dev, Instant::ZERO);
+                assert_eq!(
+                    stack.socket_set.get::<tcp::Socket>(client).state(),
+                    tcp::State::Established
+                );
+                assert!(stack.blocked_commands.is_empty());
+                assert!(
+                    stack
+                        .targeted_replay
+                        .as_ref()
+                        .is_none_or(|r| r.pending_queues == 0)
+                );
+                if capacity.is_some() {
+                    channel
+                        .request_nonblocking(None, listen::Command::BoundPorts)
+                        .unwrap();
+                }
+                drop(dial);
+                // Delay the wake (or the command that filled the queue) past slot reuse.
+                let delayed = stack.command_rx.try_recv().unwrap();
+                pump(&mut stack, &mut dev, Instant::ZERO);
+                assert!(
+                    stack.handle_gen(client).is_none(),
+                    "unclaimed connection leaked"
+                );
+                assert!(stack.pending_tcp_connects.is_empty());
+                assert!(stack.tcp_bindings.is_empty());
+                let mut next = core::pin::pin!(channel.request(
+                    None,
+                    stream::Command::Connect {
+                        local_endpoint: endpoint(50000),
+                        remote_endpoint: endpoint(80),
+                    },
+                ));
+                assert!(next.as_mut().poll(&mut cx).is_pending());
+                stack.process_cmds();
+                assert!(stack.connecting_tcp_sockets.contains(&client));
+                stack.process_one_cmd(delayed);
+                pump(&mut stack, &mut dev, Instant::ZERO);
+                assert!(matches!(
+                    next.as_mut().poll(&mut cx),
+                    core::task::Poll::Ready(Ok(Response::TcpStream(
+                        stream::Response::Connected { handle, .. }
+                    ))) if handle == client
+                ));
+                pump(&mut stack, &mut dev, Instant::ZERO);
+                assert!(stack.pending_tcp_connects.is_empty());
+                assert!(stack.socket_set.get::<tcp::Socket>(client).can_send());
+            }
         }
     }
 
