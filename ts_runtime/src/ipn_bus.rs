@@ -59,8 +59,10 @@
 //! Source `watch` cells can coalesce intermediate values before the bus reads them. Once a
 //! notification reaches the per-watcher queue, overflow ends that watch. As in Go's default
 //! mode (`ipn/ipnlocal/local.go:4409-4429,4451-4459`), the producer never waits for space.
-//! The consumer discards the backlog and receives [`WatchError::Lagged`] once, then
-//! [`WatchError::Closed`]. Subscribe again with an initial snapshot to recover.
+//! The consumer discards the backlog and receives
+//! [`WatchError::Lagged`](crate::ipn_bus::WatchError::Lagged) once, then
+//! [`WatchError::Closed`](crate::ipn_bus::WatchError::Closed). Subscribe again with an initial
+//! snapshot to recover.
 
 use std::sync::{
     Arc,
