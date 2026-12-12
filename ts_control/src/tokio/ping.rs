@@ -46,18 +46,15 @@ macro_rules! go_http_error {
         )
     };
 }
+/// The c2n routes beyond `/echo`, `GET /vip-services` and the remote-config prefix, with the list
+/// of Go routes this engine leaves out and why. Declared after `go_http_error!` so it can use it.
+#[path = "c2n/mod.rs"]
+mod c2n;
 /// HTTP 400 Bad Request response sent for all unimplemented C2N methods/paths: Go `handleC2N`'s
 /// `http.Error(w, "unknown c2n path", http.StatusBadRequest)` (`ipn/ipnlocal/c2n.go:154`).
 const C2N_PATH_UNKNOWN: &str = go_http_error!("400 Bad Request", "unknown c2n path");
-/// HTTP 405 Method Not Allowed response sent when a path this node *does* serve is requested with
-/// a method that path does not serve.
-///
-/// Go `handleC2N` (`ipn/ipnlocal/c2n.go`) keeps `c2nHandlerPaths` — every registered path with its
-/// method dropped — purely to split its final refusal in two: a path in that set answers
-/// `http.Error(w, "bad method", http.StatusMethodNotAllowed)`, and only a path outside it gets
-/// [`C2N_PATH_UNKNOWN`]. The distinction is the useful half of the answer, because it tells control
-/// "this build has the feature, retry it correctly" rather than "this build does not have it".
-/// (`ipn/ipnlocal/c2n.go:152`.)
+/// Go's bad-method response for a path in its method-checking set
+/// (`ipn/ipnlocal/c2n.go:127-131,151-155`). See [`build_c2n_response`] for the VIP exception.
 const C2N_BAD_METHOD: &str = go_http_error!("405 Method Not Allowed", "bad method");
 /// HTTP 403 Forbidden response sent when control invokes the `/remoteapi/localapi/*` proxy but the
 /// local machine has not opted in via [`crate::Config::remote_config`] (Go
@@ -102,22 +99,13 @@ fn build_vip_services_response(config: &crate::Config) -> String {
 /// This mirrors Go's `handleC2N` (`ipn/ipnlocal/c2n.go`), including its dispatch *order*: exact
 /// method-and-path matches are tried first, then exact path matches for the routes registered
 /// without a method, then the prefix handlers registered with `ipnlocal.RegisterC2NPrefix`. Only
-/// then does Go refuse, and it refuses in one of two ways — `405 bad method` if the path is one it
-/// serves under some other method, `400 unknown c2n path` otherwise. Only the routes listed below
-/// are registered here; both refusals are the contract for everything else, so they are asserted by
-/// test rather than left implicit.
+/// then does Go check its snapshot of paths for a 405. The snapshot in
+/// `ipn/ipnlocal/c2n.go:127-131` predates the GET registrations in `cert.go:81` and `serve.go:71`.
+/// Go therefore returns 400 on other methods for both. We follow this for `/tls-cert-status`
+/// and preserve this crate's existing 405 for `/vip-services`.
 ///
-/// The method half of a route is part of the port, not decoration. Upstream registers `/echo` with
-/// no method (its `req()` helper's documented "fallback" form, matching any method) but
-/// `/vip-services` as `GET` only, so this node answers an `/echo` of any method and refuses a
-/// non-`GET` `/vip-services` with `405`. The refusals are not interchangeable: a `400` would tell
-/// control this build has no VIP-services support at all, which would be a lie, and a `200` would
-/// tell it a write-shaped request had been accepted.
-///
-/// Go's 405 set is every path in its route table, including the many handlers this tree does not
-/// implement (`/update`, `/sockstats`, `/posture/identity`, …). Those paths are deliberately *not*
-/// in the set here: this node has no handler for them under any method, so `400 unknown c2n path` is
-/// the honest answer and a `405` would claim a feature that is absent.
+/// The `c2n` module handles the remaining exact paths and lists the omitted Go routes.
+/// A request to an omitted route gets `400 unknown c2n path` under any method.
 ///
 /// The one prefix route is [`C2N_PREFIX_REMOTE_API`] — the LocalAPI proxy — and it exists only when
 /// a [`LocalApi`](crate::LocalApi) is installed on the config, mirroring upstream's
@@ -170,6 +158,10 @@ async fn build_c2n_response(request: &Request<String>, config: &crate::Config) -
         }
         _ => {}
     }
+    // The remaining exact-path routes (`c2n` module), with the same method rules.
+    if let Some(response) = c2n::answer(request) {
+        return response;
+    }
     // Then prefix handlers, exactly as Go walks `c2nPrefixHandlers` after both exact-match lookups
     // miss. Registered only when this node has a LocalAPI to proxy into (see the fn docs).
     if let Some(local_api) = &config.local_api
@@ -181,11 +173,8 @@ async fn build_c2n_response(request: &Request<String>, config: &crate::Config) -
         );
         return handle_c2n_remote_api(request, local_api.as_ref(), config.remote_config).await;
     }
-    // Last, Go's split refusal: a path this node serves, reached with a method it does not serve, is
-    // a 405 rather than a 400. The set to check against is this node's *own* route table with the
-    // methods dropped (Go's `c2nHandlerPaths`), which here is `/echo` and `/vip-services` — and
-    // `/echo` serves every method, so only `/vip-services` can land on this branch.
-    if c2n_request_path == C2N_PATH_VIP_SERVICES {
+    // Preserve the existing VIP refusal alongside Go's method-checking set.
+    if c2n_request_path == C2N_PATH_VIP_SERVICES || c2n::in_bad_method_set(c2n_request_path) {
         tracing::debug!(
             c2n_request_path,
             %c2n_request_method,
@@ -300,11 +289,14 @@ fn parse_c2n_ping(payload: &str) -> Result<Request<String>, PingError> {
 
 /// Handles [`ts_control_serde::PingRequest`]s from the control plane to this Tailscale node.
 /// Handles Control-to-Node (C2N) `/echo` (echo back the body, any method, as upstream registers it),
-/// `GET /vip-services` (report the VIP services this node hosts, from `config`) and — when a
+/// `GET /vip-services` (report the VIP services this node hosts, from `config`), the routes Go
+/// answers from state this engine does not have (`POST /logtail/flush`, `POST /sockstats`, the heap
+/// profiles, `GET /tls-cert-status`), each with Go's own answer for that case, and — when a
 /// [`LocalApi`](crate::LocalApi) is installed on `config` — the `/remoteapi/localapi/*` prefix that
 /// proxies into this node's LocalAPI; non-C2N requests are skipped with a warning, while C2N
-/// requests for an unhandled path return a "400 Bad Request" to the control plane and a handled path
-/// requested with a method it does not serve returns a "405 Method Not Allowed".
+/// requests for an unhandled path return a "400 Bad Request" to the control plane.
+/// Unsupported methods on the POST routes and `/vip-services` get 405. Other methods on
+/// `/tls-cert-status` get 400, as in Go.
 ///
 /// ## C2N Mechanism
 ///
@@ -319,10 +311,6 @@ fn parse_c2n_ping(payload: &str) -> Result<Request<String>, PingError> {
 /// "POST /netfilter-kind ..." changes the netfilter implementation the client uses (on Linux only).
 /// The handler must return a full HTTP response to the request containing the requested data and/or
 /// status - for example, "HTTP/1.1 200 OK <body>" or "HTTP/1.1 400 Bad Request".
-///
-/// `tailscale-rs` returns an HTTP 400 Bad Request status with an error message to the control
-/// plane for any unimplemented C2N path, and — as upstream does — an HTTP 405 Method Not Allowed
-/// for a path it does implement under a different method.
 pub async fn handle_ping(
     ping_request: &PingRequest,
     control_url: &Url,
@@ -673,7 +661,7 @@ mod tests {
         );
     }
 
-    /// The two paths this node *does* serve still route through the same dispatcher, so the
+    /// The original echo and VIP paths still route through the same dispatcher, so the
     /// fallthrough above is proven to be a real routing decision and not a blanket 400.
     /// Go's `handleC2NEcho` writes the request body back verbatim with a bare 200.
     #[tokio::test]
@@ -700,12 +688,8 @@ mod tests {
         assert_eq!(json["VIPServices"][0]["Name"].as_str().unwrap(), "svc:web");
     }
 
-    /// `/vip-services` is registered upstream as `req("GET /vip-services")` — method-specific — so
-    /// any other method on it takes `handleC2N`'s other refusal:
-    /// `http.Error(w, "bad method", http.StatusMethodNotAllowed)`, reached because the path *is* in
-    /// `c2nHandlerPaths`. Answering a `POST` with the GET body would report this node's services as
-    /// though a write-shaped request had been accepted, and answering it with the `400` would
-    /// instead tell control this build has no VIP-services support at all.
+    /// Preserve this crate's 405 for non-GET `/vip-services` requests. Go v1.106.0 actually
+    /// returns 400 because `serve.go:71` runs after the snapshot in `c2n.go:127-131`.
     ///
     /// A config with services advertised is used on purpose: a node with nothing to report would
     /// make a wrongly-routed 200 harder to tell apart from a refusal.
@@ -764,19 +748,16 @@ mod tests {
         }
     }
 
-    /// A path this node does not serve keeps the `400`, whatever the method — the 405 branch is
-    /// scoped to this node's own route table, not to upstream's. Go would answer `405` for some of
-    /// these (`/update`, `/sockstats` and `/netfilter-kind` are all in its `c2nHandlerPaths`), but
-    /// here there is no handler for them under any method, so claiming "bad method" would claim a
-    /// feature that is absent; `unknown c2n path` is the true answer.
+    /// Omitted paths keep the 400 under every method. Go tsnet also omits `/update`.
+    /// On Linux with OS routing, Go registers `POST /netfilter-kind` and returns 405 for GET.
     #[tokio::test]
     async fn c2n_unknown_path_keeps_400_for_every_method() {
         let config = crate::Config::default();
         for raw in [
             "POST /update HTTP/1.1\r\nHost: c2n\r\n\r\n",
             "GET /update HTTP/1.1\r\nHost: c2n\r\n\r\n",
-            "POST /sockstats HTTP/1.1\r\nHost: c2n\r\n\r\n",
             "POST /netfilter-kind HTTP/1.1\r\nHost: c2n\r\n\r\n",
+            "GET /netfilter-kind HTTP/1.1\r\nHost: c2n\r\n\r\n",
             "PUT /vip-services-other HTTP/1.1\r\nHost: c2n\r\n\r\n",
         ] {
             let resp = build_c2n_response(&c2n_request(raw), &config).await;
@@ -784,6 +765,366 @@ mod tests {
                 resp, GO_UNKNOWN_C2N_PATH,
                 "{raw} has no handler here under any method"
             );
+        }
+    }
+
+    /// Go `http.Error(w, message, status)` as `answerC2NPing` posts it, byte for byte (written out
+    /// here rather than taken from the macro under test).
+    fn go_error(status: &str, message: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\n\
+             X-Content-Type-Options: nosniff\r\n\r\n{message}\n"
+        )
+    }
+
+    /// Go `writeJSON` (or a handler that sets `application/json` and writes the body itself) as
+    /// `answerC2NPing` posts it: no length, so `Connection: close`.
+    fn go_json(body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{body}"
+        )
+    }
+
+    /// `POST /logtail/flush` (Go `handleC2NLogtailFlush`, `ipn/ipnlocal/c2n.go:48` and `:170`).
+    /// `tsnet` wires a flusher only when it uploads logs (`tsnet/tsnet.go:1017-1020`); this engine
+    /// uploads none, so it gives Go's answer for a backend with no flusher: `500 no log flusher
+    /// wired up`. The route is `POST` only, so any other method is `405 bad method`. Bytes from
+    /// Go v1.106.0's `handleC2N` run through `httprec` and `Response.Write`.
+    #[tokio::test]
+    async fn c2n_logtail_flush_answers_like_go_without_a_flusher() {
+        let config = crate::Config::default();
+        for raw in [
+            "POST /logtail/flush HTTP/1.1\r\nHost: c2n\r\n\r\n",
+            "POST /logtail/flush?now=1 HTTP/1.1\r\nHost: c2n\r\nContent-Length: 2\r\n\r\n{}",
+        ] {
+            let resp = build_c2n_response(&c2n_request(raw), &config).await;
+            assert_eq!(
+                resp,
+                go_error("500 Internal Server Error", "no log flusher wired up"),
+                "{raw}"
+            );
+        }
+        for method in ["GET", "HEAD", "PUT", "DELETE"] {
+            let raw = format!("{method} /logtail/flush HTTP/1.1\r\nHost: c2n\r\n\r\n");
+            let resp = build_c2n_response(&c2n_request(&raw), &config).await;
+            assert_eq!(
+                resp,
+                go_error("405 Method Not Allowed", "bad method"),
+                "{raw}"
+            );
+        }
+    }
+
+    /// `POST /sockstats` (Go `handleC2NSockStats`, `ipn/ipnlocal/c2n.go:51` and `:320`). This engine
+    /// has no sockstat logger, so it gives Go's answer for a nil `sockstatLogger`:
+    /// `500 no sockstatLogger`. `http.Error` replaces the `text/plain` the handler set first.
+    #[tokio::test]
+    async fn c2n_sockstats_answers_like_go_without_a_sockstat_logger() {
+        let config = crate::Config::default();
+        let resp = build_c2n_response(
+            &c2n_request("POST /sockstats HTTP/1.1\r\nHost: c2n\r\n\r\n"),
+            &config,
+        )
+        .await;
+        assert_eq!(
+            resp,
+            go_error("500 Internal Server Error", "no sockstatLogger")
+        );
+        for method in ["GET", "HEAD", "PUT"] {
+            let raw = format!("{method} /sockstats HTTP/1.1\r\nHost: c2n\r\n\r\n");
+            let resp = build_c2n_response(&c2n_request(&raw), &config).await;
+            assert_eq!(
+                resp,
+                go_error("405 Method Not Allowed", "bad method"),
+                "{raw}"
+            );
+        }
+    }
+
+    /// `/debug/pprof/heap`, `/debug/pprof/allocs` and `/debug/logheap` (Go `handleC2NPprof` and
+    /// `handleC2NDebugLogHeap`, `ipn/ipnlocal/c2n.go:55-62` and `:296-318`). They are registered
+    /// for every method. A Go build without `c2n_pprof.go` (js, wasm) answers
+    /// `501 not implemented`; this engine has no Go heap profile either, so it answers the same.
+    /// Other pprof profiles are not registered by Go at all, so they stay `400`.
+    #[tokio::test]
+    async fn c2n_heap_profiles_answer_not_implemented_like_go() {
+        let config = crate::Config::default();
+        for path in ["/debug/pprof/heap", "/debug/pprof/allocs", "/debug/logheap"] {
+            for method in ["GET", "HEAD", "POST", "DELETE"] {
+                for query in ["", "?gc=1", "?debug=1"] {
+                    let raw = format!("{method} {path}{query} HTTP/1.1\r\nHost: c2n\r\n\r\n");
+                    let resp = build_c2n_response(&c2n_request(&raw), &config).await;
+                    assert_eq!(
+                        resp,
+                        go_error("501 Not Implemented", "not implemented"),
+                        "{raw}"
+                    );
+                }
+            }
+        }
+        for raw in [
+            "GET /debug/pprof/goroutine HTTP/1.1\r\nHost: c2n\r\n\r\n",
+            "GET /debug/pprof/ HTTP/1.1\r\nHost: c2n\r\n\r\n",
+            "GET /debug/pprof/heap/ HTTP/1.1\r\nHost: c2n\r\n\r\n",
+        ] {
+            let resp = build_c2n_response(&c2n_request(raw), &config).await;
+            assert_eq!(resp, GO_UNKNOWN_C2N_PATH, "{raw}");
+        }
+    }
+
+    /// `GET /tls-cert-status` without the `acme` feature: Go `ipn/ipnlocal/cert.go:80-89` with no
+    /// `HookHandleC2NTLSCertStatus` (a `ts_omit_acme` build) writes `{"Missing":true}` with no
+    /// trailing newline, whatever the query.
+    #[cfg(not(feature = "acme"))]
+    #[tokio::test]
+    async fn c2n_tls_cert_status_without_acme_reports_missing() {
+        let config = crate::Config::default();
+        for query in ["", "?domain=node.tail1.ts.net", "?domain=nodot"] {
+            let raw = format!("GET /tls-cert-status{query} HTTP/1.1\r\nHost: c2n\r\n\r\n");
+            let resp = build_c2n_response(&c2n_request(&raw), &config).await;
+            assert_eq!(resp, go_json("{\"Missing\":true}"), "{raw}");
+        }
+    }
+
+    /// `GET /tls-cert-status` with the `acme` feature: Go `feature/acme/c2n.go`
+    /// (`handleC2NTLSCertStatus`) over a cert store that holds nothing, which is this engine: it
+    /// keeps no certificate cache. Every case is Go v1.106.0's output for the same request line,
+    /// including `FormValue`'s query rules (first value wins, a pair with `;` or a bad escape is
+    /// dropped, `+` is a space), `validLookingCertDomain`, the `%q` quoting in the error and
+    /// `encoding/json`'s HTML escaping.
+    #[cfg(feature = "acme")]
+    #[tokio::test]
+    async fn c2n_tls_cert_status_with_acme_answers_like_go() {
+        const NO_DOMAIN: &str = "";
+        let config = crate::Config::default();
+        let cases: &[(&str, &str)] = &[
+            ("", NO_DOMAIN),
+            ("?domain=", NO_DOMAIN),
+            ("?other=1", NO_DOMAIN),
+            (
+                "?domain=node.tail1.ts.net",
+                "{\"Error\":\"no certificate\",\"Missing\":true}\n",
+            ),
+            (
+                "?domain=*.node.tail1.ts.net",
+                "{\"Error\":\"no certificate\",\"Missing\":true}\n",
+            ),
+            (
+                "?domain=nodot",
+                "{\"Error\":\"invalid domain \\\"nodot\\\"\"}\n",
+            ),
+            (
+                "?domain=a..b",
+                "{\"Error\":\"invalid domain \\\"a..b\\\"\"}\n",
+            ),
+            (
+                "?domain=a.b%2Fc",
+                "{\"Error\":\"invalid domain \\\"a.b/c\\\"\"}\n",
+            ),
+            (
+                "?domain=%22%3C%3E%26.x",
+                "{\"Error\":\"no certificate\",\"Missing\":true}\n",
+            ),
+            (
+                "?domain=%ff.x%3A",
+                "{\"Error\":\"invalid domain \\\"\\\\xff.x:\\\"\"}\n",
+            ),
+            ("?domain=a;b.c", NO_DOMAIN),
+            (
+                "?domain=a%zz.b&domain=c.d",
+                "{\"Error\":\"no certificate\",\"Missing\":true}\n",
+            ),
+            (
+                "?domain=x.y&domain=nodot",
+                "{\"Error\":\"no certificate\",\"Missing\":true}\n",
+            ),
+            (
+                "?domain=%E2%80%A8.x:",
+                "{\"Error\":\"invalid domain \\\"\\\\u2028.x:\\\"\"}\n",
+            ),
+            (
+                "?domain=caf%C3%A9:x",
+                "{\"Error\":\"invalid domain \\\"café:x\\\"\"}\n",
+            ),
+            (
+                "?domain=a+b.c",
+                "{\"Error\":\"no certificate\",\"Missing\":true}\n",
+            ),
+            (
+                "?domain=*.x",
+                "{\"Error\":\"invalid domain \\\"*.x\\\"\"}\n",
+            ),
+            (
+                "?domain=a.*.c",
+                "{\"Error\":\"invalid domain \\\"a.*.c\\\"\"}\n",
+            ),
+            (
+                "?domain=%00.x",
+                "{\"Error\":\"invalid domain \\\"\\\\x00.x\\\"\"}\n",
+            ),
+            (
+                "?domain=a%5Cb.c",
+                "{\"Error\":\"invalid domain \\\"a\\\\\\\\b.c\\\"\"}\n",
+            ),
+            (
+                "?domain=%09.x:",
+                "{\"Error\":\"invalid domain \\\"\\\\t.x:\\\"\"}\n",
+            ),
+            (
+                "?domain=%3C%3E%26%22",
+                "{\"Error\":\"invalid domain \\\"\\u003c\\u003e\\u0026\\\\\\\"\\\"\"}\n",
+            ),
+            ("?domain=a.b%4", NO_DOMAIN),
+            (
+                "?domain=a.b%41",
+                "{\"Error\":\"no certificate\",\"Missing\":true}\n",
+            ),
+            (
+                "?domain=%7F.x%2F",
+                "{\"Error\":\"invalid domain \\\"\\\\x7f.x/\\\"\"}\n",
+            ),
+            (
+                "?domain=x%F0%9F%98%80",
+                "{\"Error\":\"invalid domain \\\"x😀\\\"\"}\n",
+            ),
+            (
+                "?domain=%C2%AD.x:",
+                "{\"Error\":\"invalid domain \\\"\\\\u00ad.x:\\\"\"}\n",
+            ),
+            (
+                "?domain=%EE%80%80:.x",
+                "{\"Error\":\"invalid domain \\\"\\\\ue000:.x\\\"\"}\n",
+            ),
+            (
+                "?domain=%E2%80%8B.b/",
+                "{\"Error\":\"invalid domain \\\"\\\\u200b.b/\\\"\"}\n",
+            ),
+            (
+                "?domain=a%C2%A0b:",
+                "{\"Error\":\"invalid domain \\\"a\\\\u00a0b:\\\"\"}\n",
+            ),
+            (
+                "?&domain=a.b",
+                "{\"Error\":\"no certificate\",\"Missing\":true}\n",
+            ),
+            (
+                "?=x&domain=a.b",
+                "{\"Error\":\"no certificate\",\"Missing\":true}\n",
+            ),
+            ("?domain&domain=a.b", NO_DOMAIN),
+            ("?Domain=a.b", NO_DOMAIN),
+            (
+                "?domain=a.b%3B:",
+                "{\"Error\":\"invalid domain \\\"a.b;:\\\"\"}\n",
+            ),
+            (
+                "?domain=%2A.b.c",
+                "{\"Error\":\"no certificate\",\"Missing\":true}\n",
+            ),
+            (
+                "?domain=*.b.c*",
+                "{\"Error\":\"invalid domain \\\"*.b.c*\\\"\"}\n",
+            ),
+            ("?domain=..", "{\"Error\":\"invalid domain \\\"..\\\"\"}\n"),
+            (
+                "?domain=%07%08%0B%0C%0D%0A.x:",
+                "{\"Error\":\"invalid domain \\\"\\\\a\\\\b\\\\v\\\\f\\\\r\\\\n.x:\\\"\"}\n",
+            ),
+            (
+                "?domain=%5C%22.c:",
+                "{\"Error\":\"invalid domain \\\"\\\\\\\\\\\\\\\".c:\\\"\"}\n",
+            ),
+        ];
+        for (query, body) in cases {
+            let raw = format!("GET /tls-cert-status{query} HTTP/1.1\r\nHost: c2n\r\n\r\n");
+            let resp = build_c2n_response(&c2n_request(&raw), &config).await;
+            let want = if body.is_empty() {
+                go_error("400 Bad Request", "no 'domain'")
+            } else {
+                go_json(body)
+            };
+            assert_eq!(resp, want, "{raw}");
+        }
+
+        // Go's `url.ParseQuery` gives up on a query with more than 10000 parameters
+        // (`net/url` `defaultMaxParams`), so `FormValue` sees no `domain` at all.
+        for (ampersands, want) in [
+            (
+                9999,
+                go_json("{\"Error\":\"no certificate\",\"Missing\":true}\n"),
+            ),
+            (10000, go_error("400 Bad Request", "no 'domain'")),
+        ] {
+            let raw = format!(
+                "GET /tls-cert-status?{}domain=a.b HTTP/1.1\r\n\r\n",
+                "&".repeat(ampersands)
+            );
+            let resp = build_c2n_response(&c2n_request(&raw), &config).await;
+            assert_eq!(resp, want, "{ampersands} empty pairs before domain");
+        }
+    }
+
+    /// Go builds its 405 set in `ipn/ipnlocal/c2n.go:127-131`, before `cert.go:81` registers
+    /// this GET route. Other methods miss both the handler and the set (`c2n.go:151-155`).
+    #[tokio::test]
+    async fn c2n_tls_cert_status_refuses_other_methods() {
+        let config = crate::Config::default();
+        for method in ["HEAD", "POST", "PUT", "DELETE"] {
+            let raw = format!("{method} /tls-cert-status?domain=a.b HTTP/1.1\r\nHost: c2n\r\n\r\n");
+            let resp = build_c2n_response(&c2n_request(&raw), &config).await;
+            assert_eq!(resp, GO_UNKNOWN_C2N_PATH, "{raw}");
+        }
+    }
+
+    /// One request per Go v1.106.0 registration, including optional packages. Pin the full
+    /// response for this engine's default config. See the `c2n` module for omissions.
+    #[tokio::test]
+    async fn c2n_every_go_route_has_a_decided_answer() {
+        let config = crate::Config::default();
+        let unknown = GO_UNKNOWN_C2N_PATH;
+        let echo = "HTTP/1.1 200 OK\r\n\r\n";
+        let flush = go_error("500 Internal Server Error", "no log flusher wired up");
+        let stats = go_error("500 Internal Server Error", "no sockstatLogger");
+        let heap = go_error("501 Not Implemented", "not implemented");
+        let vip = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n",
+            r#"{"VIPServices":[],"ServicesHash":""}"#
+        );
+        #[cfg(feature = "acme")]
+        let tls = go_error("400 Bad Request", "no 'domain'");
+        #[cfg(not(feature = "acme"))]
+        let tls = go_json("{\"Missing\":true}");
+        let census: &[(&str, &str)] = &[
+            ("GET /echo", echo),                            // ipn/ipnlocal/c2n.go:45
+            ("POST /logtail/flush", &flush),                // c2n.go:48
+            ("POST /sockstats", &stats),                    // c2n.go:51
+            ("GET /debug/pprof/heap", &heap),               // c2n.go:55
+            ("GET /debug/pprof/allocs", &heap),             // c2n.go:56
+            ("GET /debug/goroutines", unknown),             // c2n.go:58
+            ("GET /debug/prefs", unknown),                  // c2n.go:59
+            ("GET /debug/metrics", unknown),                // c2n.go:60
+            ("GET /debug/component-logging", unknown),      // c2n.go:61
+            ("GET /debug/logheap", &heap),                  // c2n.go:62
+            ("GET /debug/netmap", unknown),                 // c2n.go:63
+            ("GET /debug/health", unknown),                 // c2n.go:64
+            ("POST /netfilter-kind", unknown),              // c2n.go:67
+            ("GET /tls-cert-status", &tls),                 // ipn/ipnlocal/cert.go:81
+            ("GET /vip-services", vip),                     // ipn/ipnlocal/serve.go:71
+            ("GET /ssh/usernames", unknown),                // ssh/tailssh/tailssh.go:142
+            ("GET /posture/identity", unknown),             // feature/posture/posture.go:31
+            ("GET /conn25/state", unknown),                 // feature/conn25/conn25.go:93
+            ("GET /appconnector/routes", unknown), // feature/appconnectors/appconnectors.go:20
+            ("GET /debug/rejects", unknown),       // feature/connreject/connreject.go:41
+            ("GET /debug/tka/log", unknown),       // feature/tailnetlock/tailnetlock.go:24
+            ("POST /wol", unknown),                // feature/wakeonlan/wakeonlan.go:31
+            ("GET /update", unknown),              // feature/clientupdate/clientupdate.go:45
+            ("POST /update", unknown),             // feature/clientupdate/clientupdate.go:46
+            ("GET /remoteapi/localapi/v0/status", unknown), // feature/remoteconfig, no LocalAPI here
+        ];
+        for (line, expected) in census {
+            let raw = format!("{line} HTTP/1.1\r\nHost: c2n\r\n\r\n");
+            let resp = build_c2n_response(&c2n_request(&raw), &config).await;
+            assert_eq!(resp, *expected, "{line}");
         }
     }
 
