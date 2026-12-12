@@ -75,6 +75,37 @@ Record breaking or significant changes here. All dates are UTC.
 * **runtime:** the peer tracker no longer waits for netmap cache writes (#715). It hands each acknowledgement, with the peers it installed, to an ordered worker in the cache writer, which serializes the netmap outside the writer's state lock and writes it; with 20,000 peers that took about 32 ms per update on the tracker. A burst of queued writes serializes the netmap once. The removals on a withdrawn grant and a missed update are still performed before the tracker moves on, as Go performs them, and `Runtime::graceful_shutdown` waits for the queued writes within its timeout: a shutdown that times out can leave the older cache on disk. A write the worker reaches after a newer frame was folded removes the cache instead, until that frame's acknowledgement writes it. **API note:** `NetmapCacheAck` gains `submit_installed_with_peers` (async; it waits only for those removals), `submit_installed_peers_changed` and `flush`; they need a Tokio runtime. `ts_runtime::peer_tracker::FlushNetmapCache` is new.
 * **runtime:** install a map frame that only changes known peers' endpoints, home DERP region, online state or last-seen time in place, as Go's map session hands its backend node mutations instead of a whole netmap (`tryHandleIncrementally`, `control/controlclient/map.go:277-355`). Since #740 every such frame ran the whole admission again: expiry, the Tailnet-Lock verdicts and the rotation check over every peer. On the `map_frame` bench from #772, at 1,000 and 5,000 peers, a frame now costs 1.5x less with the lock off and 1.7-1.9x less with it on. Any other change in the frame, control's `disable-delta-updates` attribute, a new lock authority, a change of control's clock, a key that expired since the last admission, and a last admission made while the clock was below the expiry floor (where the expiry pass skips every peer, as Go's `flagExpiredPeers` does) still run the whole admission. A peer the lock kept out stays out, as Go skips a mutation for a peer its lock filtered (`ipn/ipnlocal/node_backend.go:1203-1214`).
 
+## [0.66.0](https://github.com/GeiserX/tailscale-rs/compare/v0.65.0...v0.66.0) (2026-12-12)
+
+
+### ⚠ BREAKING CHANGES
+
+* **runtime:** resolve self for whoami and report inbound WhoIs grants ([#840](https://github.com/GeiserX/tailscale-rs/issues/840))
+* **netstack:** reserve available TCP source ports and reclaim cancelled dials ([#832](https://github.com/GeiserX/tailscale-rs/issues/832))
+
+### Features
+
+* **taildrop:** let receivers wait for incoming files without polling ([#838](https://github.com/GeiserX/tailscale-rs/issues/838)) ([81829b9](https://github.com/GeiserX/tailscale-rs/commit/81829b9cf03ac31bec12877bb69137ca4acc4de5))
+
+
+### Bug Fixes
+
+* **control:** honor registration errors before accepting a node or requesting login ([#830](https://github.com/GeiserX/tailscale-rs/issues/830)) ([0d6cc1f](https://github.com/GeiserX/tailscale-rs/commit/0d6cc1fe5f93d70f51c9efe917bf0b1739d25d8c))
+* **control:** keep a new dial plan that arrives while a control dial is in flight ([#843](https://github.com/GeiserX/tailscale-rs/issues/843)) ([3baaa84](https://github.com/GeiserX/tailscale-rs/commit/3baaa84bc846f47742aad23ae192d072bb343689))
+* **dns:** let later DNS-over-TCP queries pass a slow forward ([#837](https://github.com/GeiserX/tailscale-rs/issues/837)) ([7f7c28e](https://github.com/GeiserX/tailscale-rs/commit/7f7c28eff5e002afa544c4d3c131e598297ca20e))
+* **forwarder:** keep SYN gate readiness and reset budgets correct, and let peers win WhoIs ([d6f5e54](https://github.com/GeiserX/tailscale-rs/commit/d6f5e54ecb088ec5f92214a6f3492c9eea2aa0bb))
+* **forwarder:** stop reporting refused TCP destinations as open ([#841](https://github.com/GeiserX/tailscale-rs/issues/841)) ([523db03](https://github.com/GeiserX/tailscale-rs/commit/523db034aabc73bcff84e956be9219c066d2007d))
+* **host-net:** stop Linux sending every DNS query to the tailnet, and clear stale DNS settings ([#836](https://github.com/GeiserX/tailscale-rs/issues/836)) ([1984c98](https://github.com/GeiserX/tailscale-rs/commit/1984c9893a0c4726ce1ea617935adc27e7e9fee7))
+* **netmon:** recover from link changes when monitoring is enabled ([#833](https://github.com/GeiserX/tailscale-rs/issues/833)) ([74888b0](https://github.com/GeiserX/tailscale-rs/commit/74888b0c36f0be803ae92abadd35a99cef880ddd))
+* **netstack:** keep slow readers from exhausting output queue memory ([#842](https://github.com/GeiserX/tailscale-rs/issues/842)) ([8cb332d](https://github.com/GeiserX/tailscale-rs/commit/8cb332da3d5c59503ae70e7e8feabd2472ce2e82))
+* **netstack:** reserve available TCP source ports and reclaim cancelled dials ([#832](https://github.com/GeiserX/tailscale-rs/issues/832)) ([f762e88](https://github.com/GeiserX/tailscale-rs/commit/f762e887dbaceece1443779700089a368b45f4b5))
+* **runtime:** align netcheck with the selected home DERP region ([#834](https://github.com/GeiserX/tailscale-rs/issues/834)) ([e249c1d](https://github.com/GeiserX/tailscale-rs/commit/e249c1dd95edb816ab2333f120704ca202e9cea4))
+* **runtime:** keep link recovery safe when sockets or DNS installs fail ([cf6c767](https://github.com/GeiserX/tailscale-rs/commit/cf6c7676fda80cb5ba290361ae326ebf3106dd5b))
+* **runtime:** keep the IPv4 TUN service reachable with DNS disabled ([#831](https://github.com/GeiserX/tailscale-rs/issues/831)) ([17e86a1](https://github.com/GeiserX/tailscale-rs/commit/17e86a1125a8ed117e9f5be4ce88e2f11b7bb258))
+* **runtime:** prevent userspace nodes from advertising an unbound PeerAPI port ([#829](https://github.com/GeiserX/tailscale-rs/issues/829)) ([617c2eb](https://github.com/GeiserX/tailscale-rs/commit/617c2eb53b4cb150c1a8ccbc15c4a00f47246619))
+* **runtime:** release MagicDNS TCP connections when clients stop reading ([#828](https://github.com/GeiserX/tailscale-rs/issues/828)) ([fda007d](https://github.com/GeiserX/tailscale-rs/commit/fda007d11e1e8ecb120f2fbb31a51f26f7bdd676))
+* **runtime:** resolve self for whoami and report inbound WhoIs grants ([#840](https://github.com/GeiserX/tailscale-rs/issues/840)) ([5fdd486](https://github.com/GeiserX/tailscale-rs/commit/5fdd4865afef2d768a0f9bde66766f4f100cc4f0))
+
 ## [0.65.0](https://github.com/GeiserX/tailscale-rs/compare/v0.64.0...v0.65.0) (2026-12-12)
 
 
