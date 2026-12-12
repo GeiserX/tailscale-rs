@@ -1,4 +1,11 @@
-use std::{collections::HashMap, marker::PhantomData, net::SocketAddr, sync::Arc};
+use std::{
+    collections::HashMap,
+    marker::PhantomData,
+    net::{IpAddr, SocketAddr},
+    pin::Pin,
+    sync::Arc,
+    time::Duration,
+};
 
 use russh::{
     Channel, ChannelId, ChannelOpenFailure, Pty, Sig,
@@ -9,9 +16,11 @@ use tokio::{
     task::JoinSet,
 };
 
+use ts_control::SshAction;
+
 use crate::{
     Device,
-    ssh::{SshAccept, TailnetServer},
+    ssh::{SshAccept, SshDecision, TailnetServer},
 };
 
 type Request = (ChannelId, ChannelEvent);
@@ -92,10 +101,16 @@ pub trait ChannelHandler: Sized {
 ///
 /// A rule that **demands** session recording (non-empty `recorders`) is honored by handlers that
 /// declare [`ChannelHandler::RECORDS_SESSION`] — [`ShellHandler`][crate::ssh::ShellHandler] streams
-/// the session to the recorders and applies `onRecordingFailure`. For any other handler, and for a
-/// rule carrying `holdAndDelegate` (no delegate round-trip exists), the connection is refused
-/// **fail-closed** rather than silently run without the capability the policy demanded (see
-/// [`auth_none`]).
+/// the session to the recorders and applies `onRecordingFailure`. For any other handler the
+/// connection is refused **fail-closed** rather than silently run without the recording the
+/// policy demanded (see [`auth_none`]).
+///
+/// A "check" rule (`holdAndDelegate`) is held while control decides: the server fetches the next
+/// action from control with its [`SshActionFetcher`] and follows it (Go `clientAuth`). A server
+/// with no fetcher refuses such a connection fail-closed. When the hold carries a
+/// message, clients must support keyboard-interactive authentication. russh 0.65
+/// cannot send an auth banner from inside a hold, so the server uses instructions
+/// with zero prompts. Holds without a message can complete with none authentication.
 ///
 /// [`auth_none`]: russh::server::Handler::auth_none
 pub struct ChannelServer<H> {
@@ -109,6 +124,11 @@ pub struct ChannelServer<H> {
     accepted: Option<ChannelContext>,
     /// Identifier for this connection, shared by every session multiplexed on it.
     conn_id: String,
+    /// How a "check" rule's `holdAndDelegate` URL reaches control. `None` refuses check rules.
+    delegate: Option<Arc<dyn SshActionFetcher>>,
+    local: Option<SocketAddr>,
+    closed: Option<tokio::sync::watch::Receiver<()>>,
+    pending: Option<PendingCheck>,
     _handler: PhantomSend<H>,
 }
 
@@ -133,14 +153,287 @@ fn at_channel_cap(open_channels: usize) -> bool {
 const DEFAULT_UNSUPPORTED_REFUSAL: &str =
     "policy requires a capability this SSH server cannot provide";
 
+/// One delegate fetch's HTTP response from control.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshActionResponse {
+    /// The HTTP status code.
+    pub status: u16,
+    /// The response body: a JSON `tailcfg.SSHAction` when the status is 200.
+    pub body: Vec<u8>,
+}
+
+/// Sends a "check" rule's delegate request to control over the Noise channel, Go
+/// `LocalBackend.DoNoiseRequest` as used by `fetchSSHAction` (ssh/tailssh/tailssh.go:1339-1351).
+///
+/// The server calls [`get`](Self::get) once per attempt and does the retries, the backoff, the
+/// timeout and the JSON decoding itself.
+pub trait SshActionFetcher: Send + Sync {
+    /// The configured control server, used to validate the delegate authority.
+    fn control_url(&self) -> &url::Url {
+        &ts_control::DEFAULT_CONTROL_SERVER
+    }
+
+    /// One `GET` of `target`, a control-relative path and query such as
+    /// `/machine/ssh/action/...?...`, on the control Noise channel. The request is a long poll:
+    /// control may answer only once the user has approved or denied the connection. A transport
+    /// failure is an `Err`; any HTTP answer, whatever its status, is an `Ok`. Implementations
+    /// should cap the body size.
+    fn get<'a>(
+        &'a self,
+        target: &'a str,
+    ) -> Pin<Box<dyn Future<Output = std::io::Result<SshActionResponse>> + Send + 'a>>;
+}
+
+impl SshActionFetcher for Device {
+    fn control_url(&self) -> &url::Url {
+        &self.control_server_url
+    }
+
+    fn get<'a>(
+        &'a self,
+        target: &'a str,
+    ) -> Pin<Box<dyn Future<Output = std::io::Result<SshActionResponse>> + Send + 'a>> {
+        Box::pin(async move {
+            let (status, body) = self.runtime.fetch_ssh_action(target).await?;
+            Ok(SshActionResponse { status, body })
+        })
+    }
+}
+
+/// One delegate fetch, retries included, may take this long (Go `delegateFetchTimeout`,
+/// ssh/tailssh/tailssh.go:972-973). Each hold in a chain gets its own budget, as in Go.
+const DELEGATE_FETCH_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// Go `backoff.NewBackoff("fetch-ssh-action", logf, 10*time.Second)`: n² × 10 ms, capped at 10 s,
+/// jittered 0.5-1.5× (util/backoff/backoff.go).
+const DELEGATE_BACKOFF_INITIAL: Duration = Duration::from_millis(10);
+const DELEGATE_BACKOFF_MAX: Duration = Duration::from_secs(10);
+/// Go logs at most this much of a non-200 delegate response body (ssh/tailssh/tailssh.go:1359).
+const DELEGATE_LOG_BODY_MAX: usize = 1 << 10;
+
+/// The connection facts a `holdAndDelegate` URL may name, Go `expandDelegateURLLocked`
+/// (ssh/tailssh/tailssh.go:891-907).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DelegateUrlVars {
+    /// `$SRC_NODE_IP`: the connecting peer's tailnet address.
+    src_node_ip: IpAddr,
+    /// `$SRC_NODE_ID`: the connecting peer's integer node id.
+    src_node_id: i64,
+    /// `$DST_NODE_IP`: this node's tailnet address.
+    dst_node_ip: IpAddr,
+    /// `$DST_NODE_ID`: this node's integer node id.
+    dst_node_id: i64,
+    /// `$SSH_USER`: the username the client requested.
+    ssh_user: String,
+    /// `$LOCAL_USER`: the local user the policy mapped it to.
+    local_user: String,
+}
+
+/// Expand the `$VARIABLES` in a `holdAndDelegate` URL, Go `expandDelegateURLLocked`
+/// (ssh/tailssh/tailssh.go:891-907): one left-to-right pass (Go `strings.NewReplacer`; no key is a
+/// prefix of another), IPs and user names query-escaped, node ids as decimal integers.
+fn expand_delegate_url(url: &str, vars: &DelegateUrlVars) -> String {
+    let pairs: [(&str, String); 6] = [
+        ("$SRC_NODE_IP", query_escape(&vars.src_node_ip.to_string())),
+        ("$SRC_NODE_ID", vars.src_node_id.to_string()),
+        ("$DST_NODE_IP", query_escape(&vars.dst_node_ip.to_string())),
+        ("$DST_NODE_ID", vars.dst_node_id.to_string()),
+        ("$SSH_USER", query_escape(&vars.ssh_user)),
+        ("$LOCAL_USER", query_escape(&vars.local_user)),
+    ];
+    let mut out = String::with_capacity(url.len());
+    let mut rest = url;
+    'next: while let Some(ch) = rest.chars().next() {
+        for (key, value) in &pairs {
+            if let Some(tail) = rest.strip_prefix(key) {
+                out.push_str(value);
+                rest = tail;
+                continue 'next;
+            }
+        }
+        out.push(ch);
+        rest = &rest[ch.len_utf8()..];
+    }
+    out
+}
+
+/// Go `url.QueryEscape`: keep ASCII letters, digits and `-_.~`, turn a space into `+`, and
+/// percent-encode every other byte in upper-case hex.
+fn query_escape(s: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(char::from(b))
+            }
+            b' ' => out.push('+'),
+            _ => {
+                out.push('%');
+                out.push(char::from(HEX[usize::from(b >> 4)]));
+                out.push(char::from(HEX[usize::from(b & 0xf)]));
+            }
+        }
+    }
+    out
+}
+
+/// The control-relative request target (path and query) of an expanded `holdAndDelegate` URL.
+///
+/// Go's Noise dial goes to control (control/ts2021/client.go:192-194).
+/// Accept only that authority or Go's literal "unused" placeholder
+/// (ssh/tailssh/tailssh_test.go:1226). Never dial the URL's host.
+fn delegate_target(url: &str, control: &url::Url) -> Result<String, String> {
+    let invalid = || "invalid holdAndDelegate URL".to_owned();
+    if url.contains('\\') || url.chars().any(char::is_control) {
+        return Err(invalid());
+    }
+    let (scheme, rest) = url.split_once("://").ok_or_else(invalid)?;
+    if !scheme.eq_ignore_ascii_case("https") || rest.starts_with('/') {
+        return Err(invalid());
+    }
+    let parsed = url::Url::parse(url).map_err(|_| invalid())?;
+    let placeholder = parsed.host_str() == Some("unused") && parsed.port().is_none();
+    let configured = parsed.host() == control.host()
+        && parsed.port_or_known_default() == control.port_or_known_default();
+    if !(configured || placeholder)
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.path().starts_with("//")
+    {
+        return Err(invalid());
+    }
+    Ok(parsed[url::Position::BeforePath..url::Position::AfterQuery].to_owned())
+}
+
+/// Go backoff delay after `failures` consecutive failures (util/backoff/backoff.go).
+fn delegate_backoff(failures: u32) -> Duration {
+    let base = DELEGATE_BACKOFF_INITIAL
+        .saturating_mul(failures.saturating_mul(failures))
+        .min(DELEGATE_BACKOFF_MAX);
+    base.mul_f64(0.5 + rand::random::<f64>())
+}
+
+/// Fetch the next action from `target` until control serves one, Go `fetchSSHAction`
+/// (ssh/tailssh/tailssh.go:1339-1374): a transport error, a non-200 status or a body that is not
+/// an `SSHAction` is logged and retried after a backoff. The caller bounds the whole loop.
+async fn fetch_delegated_action(fetcher: &dyn SshActionFetcher, target: &str) -> SshAction {
+    let mut failures: u32 = 0;
+    loop {
+        let error = match fetcher.get(target).await {
+            Ok(res) if res.status == 200 => match SshAction::from_json(&res.body) {
+                Ok(action) => return action,
+                Err(e) => format!("invalid next SSHAction JSON: {e}"),
+            },
+            Ok(res) => {
+                let shown = &res.body[..res.body.len().min(DELEGATE_LOG_BODY_MAX)];
+                format!(
+                    "unexpected status {}: {}",
+                    res.status,
+                    String::from_utf8_lossy(shown)
+                )
+            }
+            Err(e) => e.to_string(),
+        };
+        tracing::warn!(error = %error, "ssh: fetching the delegated action; retrying");
+        failures = failures.saturating_add(1);
+        tokio::time::sleep(delegate_backoff(failures)).await;
+    }
+}
+
+/// Fetch until there is a terminal action or new instructions to show.
+/// Each hop gets its own deadline, as in Go ssh/tailssh/tailssh.go:510-553.
+async fn resolve_hold(
+    mut held: SshAccept,
+    vars: &DelegateUrlVars,
+    fetcher: &dyn SshActionFetcher,
+    client_gone: impl Future<Output = ()>,
+) -> Result<SshAccept, String> {
+    tokio::pin!(client_gone);
+    loop {
+        let url = expand_delegate_url(&held.hold_and_delegate, vars);
+        let target = delegate_target(&url, fetcher.control_url())
+            .map_err(|e| format!("failed to fetch next SSH action: {e}"))?;
+        let fetched = tokio::select! {
+            biased;
+            () = &mut client_gone => {
+                return Err("client disconnected while the connection was held".to_string());
+            }
+            fetched = tokio::time::timeout(
+                DELEGATE_FETCH_TIMEOUT,
+                fetch_delegated_action(fetcher, &target),
+            ) => fetched,
+        };
+        let action = fetched.map_err(|_| {
+            format!(
+                "failed to fetch next SSH action: no answer from control within {} minutes",
+                DELEGATE_FETCH_TIMEOUT.as_secs() / 60
+            )
+        })?;
+        match held.after_delegate(&action) {
+            SshDecision::Accept(next)
+                if next.hold_and_delegate.is_empty()
+                    || !next.recording_refusal_message.is_empty() =>
+            {
+                return Ok(next);
+            }
+            SshDecision::Accept(next) => held = next,
+            SshDecision::Deny(reason) => {
+                return Err(format!("control denied the connection: {reason:?}"));
+            }
+        }
+    }
+}
+
+// russh 0.65 sends its one-shot banner before it knows the user, and
+// only keyboard-interactive can send instructions during authentication.
+// Ask for no input. The empty reply only resumes polling, never admits a user.
+fn check_instructions(message: String) -> Auth {
+    Auth::Partial {
+        name: "".into(),
+        instructions: message.into(),
+        prompts: Vec::new().into(),
+    }
+}
+
+struct PendingCheck {
+    context: ChannelContext,
+    awaiting_reply: bool,
+}
+
+impl PendingCheck {
+    fn matches(&self, user: &str, reply: bool) -> bool {
+        self.context.ssh_user == user && self.awaiting_reply == reply
+    }
+
+    fn offer(context: ChannelContext, interactive: bool) -> (Self, Auth) {
+        let auth = if interactive {
+            check_instructions(context.accept.recording_refusal_message.clone())
+        } else {
+            let mut methods = russh::MethodSet::empty();
+            methods.push(russh::MethodKind::KeyboardInteractive);
+            Auth::Reject {
+                proceed_with_methods: Some(methods),
+                partial_success: false,
+            }
+        };
+        (
+            Self {
+                context,
+                awaiting_reply: interactive,
+            },
+            auth,
+        )
+    }
+}
+
 /// The fail-closed gate for policy actions this server cannot honor, extracted as a pure predicate
 /// so it can be unit-tested without a live russh [`Session`]/[`Device`] (mirrors
 /// [`at_channel_cap`]).
 ///
 /// Returns `Some(message)` when the accepted session must be **refused**, which is either:
 ///
-/// * the rule carries a `holdAndDelegate` URL — there is no delegate round-trip, so the decision
-///   the policy wanted deferred to control can never be made; or
+/// * the accept still carries a `holdAndDelegate` URL — a held decision that was never resolved
+///   (resolution clears it, so this only trips when the server could not ask control); or
 /// * the rule demands session recording and `handler_records` is `false`, i.e. the configured
 ///   [`ChannelHandler`] does not stream its session anywhere. Running it would be exactly the
 ///   silent un-recorded session the policy forbade.
@@ -197,12 +490,21 @@ impl<H> TailnetServer for ChannelServer<H> {
     fn new_client(dev: Arc<Device>, addr: SocketAddr) -> Self {
         Self {
             channel_state: Default::default(),
+            delegate: Some(dev.clone()),
             dev,
             remote: addr,
             accepted: None,
             conn_id: crate::ssh::new_conn_id(crate::ssh::now_unix_secs()),
+            local: None,
+            closed: None,
+            pending: None,
             _handler: PhantomSend(PhantomData),
         }
+    }
+
+    fn set_transport(&mut self, local: SocketAddr, closed: tokio::sync::watch::Receiver<()>) {
+        self.local = Some(local);
+        self.closed = Some(closed);
     }
 }
 
@@ -226,6 +528,61 @@ pub enum ChannelEvent {
     Eof,
 }
 
+impl<H: ChannelHandler> ChannelServer<H> {
+    fn offer_check(&mut self, ctx: ChannelContext, interactive: bool) -> Auth {
+        let (pending, auth) = PendingCheck::offer(ctx, interactive);
+        self.pending = Some(pending);
+        auth
+    }
+
+    async fn poll_check(&mut self, ctx: &ChannelContext) -> Result<SshAccept, String> {
+        let fetcher = self.delegate.as_deref().ok_or("missing control fetcher")?;
+        let src = ctx.src_node.as_ref().ok_or("missing source node")?;
+        let closed = self.closed.as_mut().ok_or("missing SSH transport")?;
+        let me = tokio::select! {
+            biased;
+            _ = closed.changed() => return Err("client disconnected before the check".to_owned()),
+            node = self.dev.self_node() => node.map_err(|e| e.to_string())?,
+        };
+        let local = self.local.ok_or("missing local SSH endpoint")?;
+        let vars = DelegateUrlVars {
+            src_node_ip: ctx.remote.ip(),
+            src_node_id: src.id,
+            dst_node_ip: local.ip(),
+            dst_node_id: me.id,
+            ssh_user: ctx.ssh_user.clone(),
+            local_user: ctx.accept.local_user.clone(),
+        };
+        resolve_hold(ctx.accept.clone(), &vars, fetcher, async {
+            let _ = closed.changed().await;
+        })
+        .await
+    }
+
+    async fn finish_auth(&mut self, mut ctx: ChannelContext, interactive: bool) -> Auth {
+        if !ctx.accept.hold_and_delegate.is_empty() {
+            match self.poll_check(&ctx).await {
+                Ok(next) => ctx.accept = next,
+                Err(reason) => {
+                    tracing::warn!(%reason, "ssh: check rule refused the connection");
+                    return Auth::reject();
+                }
+            }
+            if !ctx.accept.hold_and_delegate.is_empty() {
+                return self.offer_check(ctx, interactive);
+            }
+        }
+        // Gate the final action, including any recording obligation added by control.
+        if let Some(message) = unsupported_action_refusal(&ctx.accept, H::RECORDS_SESSION) {
+            tracing::warn!(%message, "ssh: policy requires an unsupported capability");
+            return Auth::reject();
+        }
+        tracing::debug!(local_user = %ctx.accept.local_user, "ssh: policy accepted connection");
+        self.accepted = Some(ctx);
+        Auth::Accept
+    }
+}
+
 impl<H> russh::server::Handler for ChannelServer<H>
 where
     H: ChannelHandler + Send,
@@ -235,62 +592,52 @@ where
 
     #[tracing::instrument(skip_all, fields(user = %user, remote = ?self.remote))]
     async fn auth_none(&mut self, user: &str) -> Result<Auth, Self::Error> {
-        // Enforce the control-pushed Tailscale SSH policy. Fail-closed: an unknown source, an
-        // absent policy, a non-matching policy, or any lookup error all reject the connection.
-        match self.dev.authorize_ssh(self.remote, user).await {
-            Ok(crate::ssh::SshDecision::Accept(accept)) => {
-                // SECURITY: a matched rule may demand a capability the configured handler cannot
-                // provide — a `holdAndDelegate` decision (no delegate round-trip exists), or
-                // session recording with a handler that does not record. Refuse the session
-                // (fail-closed) rather than silently downgrade it to a plain accept.
-                // `Auth::reject()` (the SSH `none`-method rejection) carries no client-visible
-                // message, so the policy's refusal message is surfaced in the warning log.
-                if let Some(msg) = unsupported_action_refusal(&accept, H::RECORDS_SESSION) {
-                    tracing::warn!(
-                        local_user = %accept.local_user,
-                        recorders = ?accept.recorders,
-                        message = %msg,
-                        "ssh: session refused: policy requires a capability this server cannot provide"
-                    );
-                    return Ok(Auth::reject());
-                }
-                tracing::debug!(
-                    local_user = %accept.local_user,
-                    recorders = ?accept.recorders,
-                    "ssh: policy accepted connection"
-                );
-                // The connecting peer, for the session recording's cast header. `authorize_ssh`
-                // already proved the source resolves to a known peer, so this is a re-read of the
-                // same peer table, never a second authorization decision.
-                let src_node = self
-                    .dev
-                    .peer_by_tailnet_ip(self.remote.ip())
-                    .await
-                    .unwrap_or_else(|e| {
-                        tracing::debug!(error = %e, "ssh: re-reading the connecting peer");
-                        None
-                    });
-                // Stash the accepted identity so the per-channel handler runs as the
-                // policy-mapped local user. This is the single fail-closed authorization point;
-                // the handler never re-evaluates policy.
-                self.accepted = Some(ChannelContext {
-                    accept,
-                    ssh_user: user.to_string(),
-                    remote: self.remote,
-                    src_node,
-                    conn_id: self.conn_id.clone(),
-                });
-                Ok(Auth::Accept)
-            }
-            Ok(crate::ssh::SshDecision::Deny(reason)) => {
+        self.pending = None;
+        let (accept, src_node) = match self.dev.ssh_decision(self.remote, user).await {
+            Ok((SshDecision::Accept(accept), src)) => (accept, src),
+            Ok((SshDecision::Deny(reason), _)) => {
                 tracing::warn!(?reason, "ssh: policy denied connection");
-                Ok(Auth::reject())
+                return Ok(Auth::reject());
             }
-            Err(e) => {
-                tracing::error!(error = %e, "ssh: authorization failed; rejecting");
-                Ok(Auth::reject())
+            Err(error) => {
+                tracing::error!(%error, "ssh: authorization failed; rejecting");
+                return Ok(Auth::reject());
             }
+        };
+        let ctx = ChannelContext {
+            accept,
+            ssh_user: user.to_string(),
+            remote: self.remote,
+            src_node,
+            conn_id: self.conn_id.clone(),
+        };
+        if !ctx.accept.hold_and_delegate.is_empty()
+            && !ctx.accept.recording_refusal_message.is_empty()
+        {
+            return Ok(self.offer_check(ctx, false));
         }
+        Ok(self.finish_auth(ctx, false).await)
+    }
+
+    async fn auth_keyboard_interactive<'a>(
+        &'a mut self,
+        user: &str,
+        _submethods: &str,
+        response: Option<russh::server::Response<'a>>,
+    ) -> Result<Auth, Self::Error> {
+        let Some(check) = self.pending.take() else {
+            return Ok(Auth::reject());
+        };
+        if !check.matches(user, response.is_some()) {
+            return Ok(Auth::reject());
+        }
+        if let Some(mut answers) = response {
+            if answers.next().is_some() {
+                return Ok(Auth::reject());
+            }
+            return Ok(self.finish_auth(check.context, true).await);
+        }
+        Ok(self.offer_check(check.context, true))
     }
 
     async fn channel_open_session(
@@ -484,11 +831,356 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::{collections::VecDeque, future::Future, net::IpAddr, pin::Pin, sync::Mutex};
+
     use super::{
-        DEFAULT_UNSUPPORTED_REFUSAL, MAX_CHANNELS_PER_CONN, at_channel_cap,
-        unsupported_action_refusal,
+        DEFAULT_UNSUPPORTED_REFUSAL, DELEGATE_FETCH_TIMEOUT, DelegateUrlVars,
+        MAX_CHANNELS_PER_CONN, SshActionFetcher, SshActionResponse, at_channel_cap,
+        delegate_target, expand_delegate_url, resolve_hold, unsupported_action_refusal,
     };
     use crate::ssh::SshAccept;
+
+    /// A fake control: each `get` takes the next scripted answer; once the script is empty it
+    /// never answers, as a long poll that control has not decided yet.
+    #[derive(Default)]
+    struct FakeControl {
+        script: Mutex<VecDeque<std::io::Result<SshActionResponse>>>,
+        targets: Mutex<Vec<String>>,
+    }
+
+    impl FakeControl {
+        fn new(script: Vec<std::io::Result<SshActionResponse>>) -> Self {
+            Self {
+                script: Mutex::new(script.into()),
+                targets: Mutex::default(),
+            }
+        }
+
+        fn targets(&self) -> Vec<String> {
+            self.targets.lock().unwrap().clone()
+        }
+    }
+
+    impl SshActionFetcher for FakeControl {
+        fn get<'a>(
+            &'a self,
+            target: &'a str,
+        ) -> Pin<Box<dyn Future<Output = std::io::Result<SshActionResponse>> + Send + 'a>> {
+            self.targets.lock().unwrap().push(target.to_string());
+            let next = self.script.lock().unwrap().pop_front();
+            Box::pin(async move {
+                match next {
+                    Some(answer) => answer,
+                    None => std::future::pending().await,
+                }
+            })
+        }
+    }
+
+    fn ok(body: &str) -> std::io::Result<SshActionResponse> {
+        Ok(SshActionResponse {
+            status: 200,
+            body: body.as_bytes().to_vec(),
+        })
+    }
+
+    fn vars() -> DelegateUrlVars {
+        DelegateUrlVars {
+            src_node_ip: "100.64.0.1".parse().unwrap(),
+            src_node_id: 7,
+            dst_node_ip: "100.64.0.2".parse().unwrap(),
+            dst_node_id: 9,
+            ssh_user: "alice".to_string(),
+            local_user: "ubuntu".to_string(),
+        }
+    }
+
+    /// A check rule's held accept, as policy evaluation produces it.
+    fn held(url: &str) -> SshAccept {
+        SshAccept {
+            hold_and_delegate: url.to_string(),
+            recording_refusal_message: "visit the check URL".to_string(),
+            local_user: "ubuntu".to_string(),
+            ..accept(&[], "", "")
+        }
+    }
+
+    const FIRST: &str = "https://unused/machine/ssh/action/from/$SRC_NODE_ID/to/$DST_NODE_ID?ssh_user=$SSH_USER&local_user=$LOCAL_USER&src=$SRC_NODE_IP";
+    const FIRST_TARGET: &str =
+        "/machine/ssh/action/from/7/to/9?ssh_user=alice&local_user=ubuntu&src=100.64.0.1";
+
+    #[test]
+    fn device_can_fetch_ssh_actions() {
+        fn assert_fetcher<T: SshActionFetcher>() {}
+        assert_fetcher::<crate::Device>();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disconnect_while_russh_is_not_reading_ends_the_hold() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let (mut peer, conn) = tokio::io::duplex(1024);
+        let (tx, mut gone) = tokio::sync::watch::channel(());
+        let (mut stream, pump) = crate::ssh::read_ahead(conn, tx);
+        let control = FakeControl::default();
+        let vars = vars();
+        let hold = resolve_hold(held(FIRST), &vars, &control, async {
+            let _ = gone.changed().await;
+        });
+        tokio::pin!(hold);
+        tokio::select! {
+            biased;
+            result = &mut hold => panic!("unexpected early result: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(control.targets(), [FIRST_TARGET]);
+        peer.write_all(b"queued").await.unwrap();
+        drop(peer);
+        let ((), result) = tokio::join!(pump, hold);
+        assert!(result.unwrap_err().contains("client disconnected"));
+        let mut data = Vec::new();
+        stream.read_to_end(&mut data).await.unwrap();
+        assert_eq!(data, b"queued");
+        assert_eq!(control.targets().len(), 1);
+    }
+
+    #[test]
+    fn approval_instructions_do_not_prompt_for_input() {
+        let message = "# Tailscale SSH requires an additional check.\nhttps://example.org/approve";
+        let russh::server::Auth::Partial {
+            instructions,
+            prompts,
+            ..
+        } = super::check_instructions(message.to_owned())
+        else {
+            panic!("missing instructions")
+        };
+        assert_eq!(instructions, message);
+        assert!(prompts.is_empty());
+    }
+
+    #[test]
+    fn check_is_bound_to_the_authorized_user_and_expected_round() {
+        use super::{Auth, ChannelContext, PendingCheck};
+
+        let ctx = ChannelContext {
+            accept: held(FIRST),
+            ssh_user: "alice".to_owned(),
+            remote: "192.0.2.1:1234".parse().unwrap(),
+            src_node: None,
+            conn_id: String::new(),
+        };
+        let (check, auth) = PendingCheck::offer(ctx, false);
+        let Auth::Reject {
+            proceed_with_methods: Some(methods),
+            partial_success: false,
+        } = auth
+        else {
+            panic!("none must offer keyboard-interactive");
+        };
+        assert_eq!(&*methods, &[russh::MethodKind::KeyboardInteractive]);
+        assert!(check.matches("alice", false));
+        assert!(!check.matches("bob", false));
+        assert!(!check.matches("alice", true));
+        let (check, auth) = PendingCheck::offer(check.context, true);
+        assert!(matches!(auth, Auth::Partial { .. }));
+        assert!(check.matches("alice", true));
+        assert!(!check.matches("bob", true));
+        assert!(!check.matches("alice", false));
+    }
+
+    /// Control approves: the hold ends in an accept built from the delegated action, and the
+    /// request went to control's path with the URL's variables expanded.
+    #[tokio::test(start_paused = true)]
+    async fn check_approve_accepts_with_the_delegated_action() {
+        let control = FakeControl::new(vec![ok(
+            r#"{"accept":true,"allowAgentForwarding":true,"sessionDuration":1000}"#,
+        )]);
+        let got = resolve_hold(held(FIRST), &vars(), &control, std::future::pending())
+            .await
+            .expect("approved");
+        assert_eq!(got.local_user, "ubuntu");
+        assert!(got.hold_and_delegate.is_empty());
+        assert!(got.allow_agent_forwarding);
+        assert_eq!(got.session_duration_nanos, Some(1000));
+        assert_eq!(control.targets(), vec![FIRST_TARGET.to_string()]);
+    }
+
+    /// Control rejects: the connection is refused with control's message.
+    #[tokio::test(start_paused = true)]
+    async fn check_reject_refuses() {
+        let control = FakeControl::new(vec![ok(r#"{"reject":true,"message":"denied by admin"}"#)]);
+        let err = resolve_hold(held(FIRST), &vars(), &control, std::future::pending())
+            .await
+            .expect_err("rejected");
+        assert!(err.contains("denied by admin"), "{err}");
+    }
+
+    /// Control answers with another hold: the server fetches the next URL (expanded again) and
+    /// follows that answer. Go loops until Accept, Reject or a malformed action.
+    #[tokio::test(start_paused = true)]
+    async fn check_chained_hold_follows_the_next_url() {
+        let control = FakeControl::new(vec![
+            ok(
+                r#"{"holdAndDelegate":"https://unused/machine/ssh/action/2/$LOCAL_USER","message":"still waiting"}"#,
+            ),
+            ok(r#"{"accept":true}"#),
+        ]);
+        let next = resolve_hold(held(FIRST), &vars(), &control, std::future::pending())
+            .await
+            .expect("second hold has instructions");
+        assert_eq!(next.recording_refusal_message, "still waiting");
+        assert_eq!(control.targets(), [FIRST_TARGET]);
+        let got = resolve_hold(next, &vars(), &control, std::future::pending())
+            .await
+            .expect("approved on the second hold");
+        assert!(got.hold_and_delegate.is_empty());
+        assert_eq!(
+            control.targets(),
+            vec![
+                FIRST_TARGET.to_string(),
+                "/machine/ssh/action/2/ubuntu".to_string()
+            ]
+        );
+    }
+
+    /// An action with neither accept, reject nor hold ends the hold refused (Go
+    /// ssh/tailssh/tailssh.go:550-552).
+    #[tokio::test(start_paused = true)]
+    async fn check_malformed_action_refuses() {
+        let control = FakeControl::new(vec![ok(r#"{"message":"hi"}"#)]);
+        let err = resolve_hold(held(FIRST), &vars(), &control, std::future::pending())
+            .await
+            .expect_err("malformed");
+        assert!(
+            err.contains("neither Accept, Reject, nor HoldAndDelegate"),
+            "{err}"
+        );
+    }
+
+    /// A transport error, a non-200 status and a body that is not an action are retried, as Go's
+    /// `fetchSSHAction` does, until control serves an action.
+    #[tokio::test(start_paused = true)]
+    async fn check_fetch_failures_are_retried() {
+        let control = FakeControl::new(vec![
+            Err(std::io::Error::other("noise channel down")),
+            Ok(SshActionResponse {
+                status: 502,
+                body: b"bad gateway".to_vec(),
+            }),
+            ok("not json"),
+            ok(r#"{"accept":true}"#),
+        ]);
+        resolve_hold(held(FIRST), &vars(), &control, std::future::pending())
+            .await
+            .expect("approved after retries");
+        assert_eq!(control.targets().len(), 4);
+    }
+
+    /// The client leaving while held ends the hold at once (Go cancels the fetch through the
+    /// connection's `preAuthCtx`, ssh/tailssh/tailssh.go:541-551).
+    #[tokio::test(start_paused = true)]
+    async fn check_client_cancellation_ends_the_hold() {
+        let control = FakeControl::new(vec![]);
+        let (gone_tx, gone_rx) = tokio::sync::oneshot::channel::<()>();
+        let start = tokio::time::Instant::now();
+        let vars = vars();
+        let hold = resolve_hold(held(FIRST), &vars, &control, async {
+            let _ = gone_rx.await;
+        });
+        tokio::pin!(hold);
+        // Still held after a minute of waiting on control.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(60), &mut hold)
+                .await
+                .is_err()
+        );
+        drop(gone_tx);
+        let err = hold.await.expect_err("client went away");
+        assert!(err.contains("client disconnected"), "{err}");
+        assert!(start.elapsed() < DELEGATE_FETCH_TIMEOUT);
+    }
+
+    /// Control never answers: the hold ends refused after Go's 30-minute fetch timeout.
+    #[tokio::test(start_paused = true)]
+    async fn check_times_out_after_the_fetch_timeout() {
+        let control = FakeControl::new(vec![]);
+        let start = tokio::time::Instant::now();
+        let err = resolve_hold(held(FIRST), &vars(), &control, std::future::pending())
+            .await
+            .expect_err("timed out");
+        assert!(err.contains("no answer from control"), "{err}");
+        assert_eq!(start.elapsed(), DELEGATE_FETCH_TIMEOUT);
+    }
+
+    /// Only `https` URLs are followed, and only their path and query go to control. Anything else
+    /// is refused before any request is made.
+    #[tokio::test(start_paused = true)]
+    async fn check_bad_url_is_refused_without_a_request() {
+        for bad in [
+            "http://unused/machine/ssh/action/1",
+            "/machine/ssh/action/1",
+            "not a url",
+            "file:///etc/passwd",
+            "https://evil.example/machine/ssh/action",
+            "https://unused:8443/x",
+            "https:unused/x",
+            "https:///unused/x",
+            "https://user@unused/x",
+            "https://unused//other.example/x",
+        ] {
+            let control = FakeControl::new(vec![ok(r#"{"accept":true}"#)]);
+            let err = resolve_hold(held(bad), &vars(), &control, std::future::pending())
+                .await
+                .expect_err(bad);
+            assert!(
+                err.starts_with("failed to fetch next SSH action"),
+                "{bad}: {err}"
+            );
+            assert!(control.targets().is_empty(), "{bad} must not be fetched");
+        }
+        // A bad URL served by control in a chained hold is refused the same way.
+        let control = FakeControl::new(vec![ok(r#"{"holdAndDelegate":"https://evil.example/x"}"#)]);
+        resolve_hold(held(FIRST), &vars(), &control, std::future::pending())
+            .await
+            .expect_err("chained foreign URL");
+        assert_eq!(control.targets().len(), 1);
+    }
+
+    #[test]
+    fn delegate_target_keeps_only_control_path_and_query() {
+        let control = url::Url::parse("https://control.example:8443/").unwrap();
+        assert_eq!(
+            delegate_target("https://control.example:8443/machine/x?a=1#frag", &control).unwrap(),
+            "/machine/x?a=1"
+        );
+        assert!(delegate_target("https://control.example/machine/x", &control).is_err());
+        assert!(delegate_target("https://elsewhere.example:8443/x", &control).is_err());
+        assert_eq!(
+            delegate_target("https://unused/machine/x", &control).unwrap(),
+            "/machine/x"
+        );
+    }
+
+    /// Go `expandDelegateURLLocked` + `url.QueryEscape`: IPv6 colons and odd user names are
+    /// escaped, node ids are decimal, and an expanded value is never expanded again.
+    #[test]
+    fn expand_delegate_url_matches_go() {
+        let v = DelegateUrlVars {
+            src_node_ip: "fd7a:115c:a1e0::1".parse::<IpAddr>().unwrap(),
+            src_node_id: -3,
+            dst_node_ip: "100.64.0.2".parse().unwrap(),
+            dst_node_id: 9,
+            ssh_user: "a b+$LOCAL_USER~é".to_string(),
+            local_user: "root".to_string(),
+        };
+        assert_eq!(
+            expand_delegate_url(
+                "https://unused/x?s=$SRC_NODE_IP&i=$SRC_NODE_ID&d=$DST_NODE_IP&n=$DST_NODE_ID&u=$SSH_USER&l=$LOCAL_USER&$OTHER",
+                &v
+            ),
+            "https://unused/x?s=fd7a%3A115c%3Aa1e0%3A%3A1&i=-3&d=100.64.0.2&n=9&u=a+b%2B%24LOCAL_USER~%C3%A9&l=root&$OTHER"
+        );
+    }
 
     /// The per-connection channel cap (fork-bomb guard) refuses at and beyond `MAX_CHANNELS_PER_CONN`
     /// and allows below it. Pins the exact boundary: a `>=`→`>` flip would let `MAX_CHANNELS_PER_CONN`
@@ -542,7 +1234,8 @@ mod tests {
         );
     }
 
-    /// `holdAndDelegate` has no transport at all, so it is refused whatever the handler can do.
+    /// An accept that still carries `holdAndDelegate` was never resolved with control (the server
+    /// has no delegate fetcher), so it is refused whatever the handler can do.
     #[test]
     fn hold_and_delegate_is_refused_for_every_handler() {
         let a = accept(&[], "https://control.example/ssh/action/xyz", "");
