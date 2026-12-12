@@ -2243,3 +2243,37 @@ async fn map_statuses_carry_the_private_half_of_the_registered_node_key() {
     assert_eq!(derived(&persist), new, "its secret derives that key");
     assert_eq!(persist.old_node_key, None, "control accepted it");
 }
+
+/// Go stores every dial plan a map response carries (`controlclient/direct.go:1332-1336`) and
+/// each control dial loads the current one (`direct.go:1728-1730`,
+/// `controlhttp/client.go:104-109`). A dial in flight, such as the logout's while the map poll
+/// runs, must not make the client drop a plan that arrives meanwhile.
+#[tokio::test(start_paused = true)]
+async fn dial_plan_from_control_lands_while_a_dial_is_in_flight() {
+    use crate::{DialCandidate, DialMode};
+    let plan = |last: u8, delay: u64| {
+        DialPlan::Plan(vec![DialCandidate {
+            mode: DialMode::Ip(std::net::Ipv4Addr::new(192, 0, 2, last).into()),
+            priority: 1,
+            start_delay_sec: Duration::from_secs(delay),
+            timeout: Duration::from_secs(10),
+        }])
+    };
+    let connector = Connector::Dial {
+        plan: Arc::default(),
+        control_url: "http://control.example".parse().unwrap(),
+        machine_keys: ts_keys::NodeState::generate().machine_keys,
+        allow_http_key_fetch: false,
+    };
+    // The only candidate waits an hour, so the dial stays in flight and opens no socket.
+    connector.update_dial_plan(&plan(1, 3600));
+    {
+        let mut dial = core::pin::pin!(connector.connect());
+        assert!(
+            futures_util::FutureExt::now_or_never(dial.as_mut()).is_none(),
+            "the dial waits"
+        );
+        connector.update_dial_plan(&plan(2, 0));
+    }
+    assert_eq!(connector.dial_plan(), plan(2, 0), "the new plan was kept");
+}
