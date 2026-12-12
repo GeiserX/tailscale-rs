@@ -397,39 +397,45 @@ pub struct RegionLatency {
 /// Go's `netcheck.Report` also carries UDP/IPv4/IPv6 reachability, port-mapping support
 /// (UPnP/PMP/PCP), `MappingVariesByDestIP`, global-address discovery, etc. This fork's net-report
 /// path measures only **DERP-region latency** (the data that drives home-region selection), so the
-/// report carries exactly that — the preferred (lowest-latency) region and the per-region latency
-/// map — rather than inventing fields we never probe. Empty before the first measurement.
+/// report carries the preferred region and the per-region latency map. Empty before the first
+/// measurement.
 #[derive(Debug, Clone, PartialEq, Eq, Default, kameo::Reply)]
 pub struct NetcheckReport {
-    /// The id of the preferred DERP region — the lowest-latency region this node measured, the one it
-    /// homes to (Go `Report.PreferredDERP`). `None` before the first measurement / when no region
-    /// was reachable.
+    /// The preferred DERP region after scoring and hysteresis (Go `Report.PreferredDERP`).
+    /// `None` before the first measurement or when no region was reachable.
     pub preferred_derp: Option<u32>,
-    /// Per-region measured latencies, sorted by latency ascending (Go `Report.RegionLatency`, here as
-    /// an ordered list). The first entry, when present, is the [`preferred_derp`](Self::preferred_derp)
-    /// region.
+    /// Raw measurements in ascending latency order (Go `Report.RegionLatency`). The fastest
+    /// probe can belong to a different region than [`preferred_derp`](Self::preferred_derp).
     pub region_latencies: Vec<RegionLatency>,
 }
 
 impl NetcheckReport {
-    /// Build a report from the latest DERP-region measurements (the `RegionResult` set the latency
-    /// measurer produces). `results` is expected sorted by latency ascending (the measurer's
-    /// `RegionResult` `Ord` sorts on latency first), so the first entry is the preferred region; we
-    /// do not re-sort beyond trusting that contract for `preferred_derp`, but the list is emitted in
-    /// the order given. An empty `results` yields the default (no preferred region, empty list).
-    pub(crate) fn from_region_results(results: &[ts_netcheck::RegionResult]) -> NetcheckReport {
-        let region_latencies: Vec<RegionLatency> = results
+    /// A first measurement without prior history or region scores.
+    pub(crate) fn from_region_results(results: &[ts_netcheck::RegionResult]) -> Self {
+        Self::select_home(None, results, &HashMap::new(), None).1
+    }
+
+    /// Return the same choice for the runner and the report (Go net/netcheck/netcheck.go:1518-1522).
+    /// The selected sample and the list both retain the raw latency.
+    pub(crate) fn select_home<'a>(
+        current: Option<ts_derp::RegionId>,
+        results: &'a [ts_netcheck::RegionResult],
+        best_recent: &HashMap<ts_derp::RegionId, std::time::Duration>,
+        map: Option<&ts_control::FoldedDerpMap>,
+    ) -> (Option<&'a ts_netcheck::RegionResult>, Self) {
+        let selected = crate::derp_latency::select_home_region(current, results, best_recent, map);
+        let region_latencies = results
             .iter()
             .map(|r| RegionLatency {
-                // `ts_derp::RegionId` is a `NonZeroU32` newtype (its `.0` is the public inner).
                 region_id: r.id.0.get(),
                 latency: r.latency,
             })
             .collect();
-        NetcheckReport {
-            preferred_derp: region_latencies.first().map(|r| r.region_id),
+        let report = Self {
+            preferred_derp: selected.map(|r| r.id.0.get()),
             region_latencies,
-        }
+        };
+        (selected, report)
     }
 }
 
@@ -507,6 +513,8 @@ pub(crate) const CONTROL_STATUS_BEHIND: &str = "Processing of coordination-serve
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use ts_control::{Node, StableNodeId, TailnetAddress};
 
     use super::*;
@@ -1151,17 +1159,98 @@ mod tests {
 
     fn region_result(id: u32, latency_ms: u64) -> ts_netcheck::RegionResult {
         ts_netcheck::RegionResult {
-            latency: std::time::Duration::from_millis(latency_ms),
+            latency: Duration::from_millis(latency_ms),
             id: ts_derp::RegionId(std::num::NonZeroU32::new(id).unwrap()),
             latency_map_key: format!("{id}-v4"),
             connected_remote: "1.2.3.4:443".parse().unwrap(),
         }
     }
 
+    fn scored_map(id: ts_derp::RegionId, score: f64) -> ts_control::FoldedDerpMap {
+        ts_control::FoldedDerpMap {
+            home_params: Some(ts_control::DerpHomeParams {
+                region_score: Some(BTreeMap::from([(id, score)])),
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// Go net/netcheck/netcheck_test.go:342-350. Only 3 ms separate the regions.
     #[test]
-    fn netcheck_report_preferred_is_first_region() {
-        // The measurer hands results sorted by latency ascending, so the first is the preferred
-        // (home) region and every region is surfaced.
+    fn netcheck_report_keeps_home_after_jitter() {
+        let first = [region_result(1, 4), region_result(2, 5)];
+        let second = [region_result(2, 1), region_result(1, 4)];
+        let (home, initial) = NetcheckReport::select_home(None, &first, &HashMap::new(), None);
+        assert_eq!(initial.preferred_derp, Some(1));
+        let recent = second.iter().map(|m| (m.id, m.latency)).collect();
+        let (selected, report) =
+            NetcheckReport::select_home(home.map(|r| r.id), &second, &recent, None);
+        assert_eq!(selected, Some(&second[1]));
+        assert_eq!(report.preferred_derp, Some(1));
+        assert_eq!(report.region_latencies[0].region_id, 2);
+    }
+
+    /// Go net/netcheck/netcheck_test.go:360-377. Region 1 wins at 10 s × 2/3.
+    #[test]
+    fn netcheck_report_uses_region_score_and_preserves_raw_latency() {
+        let results = [region_result(2, 8_000), region_result(1, 10_000)];
+        let map = scored_map(results[1].id, 2.0 / 3.0);
+        let recent = results.iter().map(|m| (m.id, m.latency)).collect();
+        let (selected, report) = NetcheckReport::select_home(None, &results, &recent, Some(&map));
+        assert_eq!(selected, Some(&results[1]));
+        assert_eq!(report.preferred_derp, Some(1));
+        assert_eq!(report.region_latencies[0].region_id, 2);
+        assert_eq!(report.region_latencies[0].latency, Duration::from_secs(8));
+        assert_eq!(report.region_latencies[1].latency, Duration::from_secs(10));
+    }
+
+    /// Go net/netcheck/netcheck.go:1442-1467,1503-1517. Reuse the same raw history
+    /// across score updates. The old region's current RTT and the candidate's recent
+    /// minimum both matter at the two-thirds boundary.
+    #[test]
+    fn netcheck_report_rescores_history_and_current_home() {
+        let results = [region_result(2, 70), region_result(1, 100)];
+        let old = results[1].id;
+        let recent = HashMap::from([
+            (old, Duration::from_millis(90)),
+            (results[0].id, Duration::from_millis(38)),
+        ]);
+        let preferred = |map: &ts_control::FoldedMap| {
+            let (_, report) =
+                NetcheckReport::select_home(Some(old), &results, &recent, map.derp_map.as_deref());
+            report.preferred_derp
+        };
+        let scored = ts_control::FoldedMap::default()
+            .with_response(br#"{"DERPMap":{"HomeParams":{"RegionScore":{"1":0.5}}}}"#)
+            .unwrap();
+        // 38 ms beats 45 ms, but does not beat two thirds of the current 50 ms.
+        assert_eq!(preferred(&scored), Some(1));
+        let changed = scored
+            .with_response(br#"{"DERPMap":{"HomeParams":{"RegionScore":{"1":0.5,"2":0.8}}}}"#)
+            .unwrap();
+        // 30.4 ms beats two thirds of 50 ms, but would not beat two thirds of 45 ms.
+        assert_eq!(preferred(&changed), Some(2));
+        let cleared = scored
+            .with_response(br#"{"DERPMap":{"HomeParams":{"RegionScore":{}}}}"#)
+            .unwrap();
+        assert_eq!(preferred(&cleared), Some(2));
+    }
+
+    /// Go net/netcheck/netcheck_test.go:378-405. A preference cannot make up an
+    /// arbitrary gap, and zero or negative scores are ignored.
+    #[test]
+    fn netcheck_report_ignores_nonpositive_scores_and_allows_a_faster_region() {
+        let results = [region_result(2, 10_000), region_result(1, 100_000)];
+        for score in [2.0 / 3.0, 0.0, -1.0] {
+            let map = scored_map(results[1].id, score);
+            let (_, report) =
+                NetcheckReport::select_home(None, &results, &HashMap::new(), Some(&map));
+            assert_eq!(report.preferred_derp, Some(2), "score = {score}");
+        }
+    }
+
+    #[test]
+    fn netcheck_report_first_unscored_measurement_prefers_fastest() {
         let results = [
             region_result(5, 12),
             region_result(9, 40),
@@ -1177,7 +1266,7 @@ mod tests {
         assert_eq!(report.region_latencies[0].region_id, 5);
         assert_eq!(
             report.region_latencies[0].latency,
-            std::time::Duration::from_millis(12)
+            Duration::from_millis(12)
         );
         // Order is preserved as given (latency-ascending from the measurer).
         let ids: Vec<u32> = report
