@@ -207,7 +207,7 @@ fn a_retry_keeps_the_responder_keypair_receivable() {
 }
 
 /// Row 4 (D3). An initiation that promotion keeps in flight keeps its give-up count with its
-/// retransmit, so the attempt still gives up after `MAX_TIMER_HANDSHAKES` retries in all
+/// retransmit, so the attempt still gives up after 19 retries in all
 /// (`expiredRetransmitHandshake`, `device/timers.go:87-116`). Go's `timersHandshakeComplete`
 /// resets the count because it also deletes the retransmit (`device/timers.go:205-212`).
 #[test]
@@ -217,11 +217,11 @@ fn a_kept_retry_at_the_limit_still_gives_up() {
     let init = send(&mut b, b"confirming data");
     let confirm = peer_out(b.recv(peer_out(a.recv(init))));
     assert!(is_initiation(&only(fire(&mut a, 6))), "retried");
-    a.peers.get_mut(&ID).unwrap().handshake_attempts = MAX_TIMER_HANDSHAKES;
+    a.peers.get_mut(&ID).unwrap().handshake_attempts = MAX_TIMER_HANDSHAKES + 1;
 
     assert_eq!(a.recv(confirm).sessions_established, [ID]);
     assert!(a.peers[&ID].handshake.is_active(), "the retry is kept");
-    assert_eq!(a.peers[&ID].handshake_attempts, MAX_TIMER_HANDSHAKES);
+    assert_eq!(a.peers[&ID].handshake_attempts, MAX_TIMER_HANDSHAKES + 1);
 
     assert!(fire(&mut a, 6).is_empty(), "gave up");
     assert!(!a.peers[&ID].handshake.is_active());
@@ -277,7 +277,7 @@ fn giving_up_keeps_young_keypairs() {
     // Nothing authenticated came back: the new-handshake timer starts a handshake that is never
     // answered.
     assert!(is_initiation(&only(fire(&mut a, 16))));
-    for _ in 0..MAX_TIMER_HANDSHAKES {
+    for _ in 0..=MAX_TIMER_HANDSHAKES {
         assert!(is_initiation(&only(fire(&mut a, 6))));
     }
     assert!(fire(&mut a, 6).is_empty(), "gave up");
@@ -852,7 +852,7 @@ fn expired_keypairs_are_retired_when_nothing_can_send() {
     assert!(is_transport(&only(send(&mut a, b"unanswered"))));
     assert!(is_initiation(&only(fire(&mut a, 16))));
     seam::backdate_current(&mut a, Duration::from_secs(200));
-    for _ in 0..MAX_TIMER_HANDSHAKES {
+    for _ in 0..=MAX_TIMER_HANDSHAKES {
         assert!(is_initiation(&only(fire(&mut a, 6))));
     }
     assert!(fire(&mut a, 6).is_empty(), "gave up");
@@ -1118,7 +1118,7 @@ fn a_refused_receive_rekey_is_not_used_up() {
     let received = a.recv(send(&mut b, b"while pending"));
     assert_eq!(local(&received), [pad16(b"while pending")]);
     assert!(initiations(&peer_out(received)).is_empty(), "refused");
-    for _ in 0..MAX_TIMER_HANDSHAKES {
+    for _ in 0..=MAX_TIMER_HANDSHAKES {
         assert_eq!(initiations(&fire(&mut a, 6)).len(), 1);
     }
     assert!(initiations(&fire(&mut a, 6)).is_empty(), "gave up");
@@ -1135,13 +1135,32 @@ fn a_refused_receive_rekey_is_not_used_up() {
     seam::check(&a);
 }
 
+/// wireguard-go a8c4fbf2 gives the peer a final chance to answer after 18 retries
+/// (`device/constants.go:18-20`, `device/timers.go:87-115`). Its response completes the
+/// handshake and releases the original packet (`device/receive.go:424-427`, `device/send.go:85-107`).
+#[test]
+fn the_nineteenth_retry_can_still_deliver_the_staged_packet() {
+    let (mut a, mut b) = pair();
+    assert!(is_initiation(&only(send(&mut a, b"queued"))));
+    for _ in 0..18 {
+        assert!(is_initiation(&only(fire(&mut a, 6))));
+    }
+
+    // The path recovers just in time for Go's last retry.
+    let retry = fire(&mut a, 6);
+    assert_eq!(initiations(&retry).len(), 1, "missing final retry");
+    let data = peer_out(a.recv(peer_out(b.recv(retry))));
+    assert_eq!(local(&b.recv(data)), [pad16(b"queued")]);
+    assert!(!a.peers[&ID].timers.is_pending(TimerKind::Retransmit));
+}
+
 /// Row 8: give-up drops the staged packets (Go `FlushStagedPackets`, `device/timers.go:96-98`).
 /// A packet staged before the give-up is not sent once a later handshake completes.
 #[test]
 fn giving_up_drops_the_staged_packets() {
     let (mut a, mut b) = pair();
     assert!(is_initiation(&only(send(&mut a, b"dropped")))); // never answered
-    for _ in 0..MAX_TIMER_HANDSHAKES {
+    for _ in 0..=MAX_TIMER_HANDSHAKES {
         assert!(is_initiation(&only(fire(&mut a, 6))));
     }
     assert!(fire(&mut a, 6).is_empty(), "gave up");

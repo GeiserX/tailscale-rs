@@ -222,7 +222,7 @@ fn a_key_change_retries_the_retired_initiation_at_its_own_deadline() {
 fn a_kept_retransmit_gives_up_after_the_usual_attempts() {
     let (mut a, _b) = pair();
     assert_eq!(initiations(&send(&mut a, b"queued")).len(), 1);
-    a.peers.get_mut(&ID).unwrap().handshake_attempts = MAX_TIMER_HANDSHAKES - 1;
+    a.peers.get_mut(&ID).unwrap().handshake_attempts = MAX_TIMER_HANDSHAKES;
     drop(rekey(&mut a, NodeKeyPair::new()));
 
     assert_eq!(initiations(&fire(&mut a, 6)).len(), 1, "the last retry");
@@ -241,7 +241,7 @@ fn a_kept_retransmit_gives_up_after_the_usual_attempts() {
 fn a_kept_retransmit_with_no_retries_left_gives_up_at_its_deadline() {
     let (mut a, _b) = pair();
     assert_eq!(initiations(&send(&mut a, b"queued")).len(), 1);
-    a.peers.get_mut(&ID).unwrap().handshake_attempts = MAX_TIMER_HANDSHAKES;
+    a.peers.get_mut(&ID).unwrap().handshake_attempts = MAX_TIMER_HANDSHAKES + 1;
     drop(rekey(&mut a, NodeKeyPair::new()));
     assert!(a.peers[&ID].retry_owed);
 
