@@ -25,7 +25,7 @@ mod std_clock;
 #[cfg(feature = "tun")]
 mod tun_rs_device;
 
-pub use pipe::{WakingPipe, WakingPipeDev, WakingPipeReceiver, WakingPipeSender};
+pub use pipe::{LossyEgress, WakingPipe, WakingPipeDev, WakingPipeReceiver, WakingPipeSender};
 pub use run::{run, run_blocking};
 #[cfg(feature = "tun")]
 pub use tun_rs_device::{TunRsDevice, TunRsDeviceAsync};
@@ -66,7 +66,7 @@ pub fn piped(config: netcore::Config) -> (Netstack<WakingPipeDev>, WakingPipe) {
 /// packets and `max_bytes` bytes; see [`WakingPipe::ingress_bounded`].
 ///
 /// Feed it with [`WakingPipeSender::try_send`] and drop what it refuses. The netstack's own output
-/// is not bounded.
+/// is not bounded; [`piped_ingress_bounded_lossy_egress`] bounds it too.
 #[cfg(feature = "std")]
 pub fn piped_ingress_bounded(
     config: netcore::Config,
@@ -74,6 +74,30 @@ pub fn piped_ingress_bounded(
     max_bytes: usize,
 ) -> (Netstack<WakingPipeDev>, WakingPipe) {
     let (pipe1, pipe2) = WakingPipe::ingress_bounded(max_packets, max_bytes);
+
+    let dev = WakingPipeDev {
+        pipe: pipe1,
+        mtu: config.mtu,
+        medium: smoltcp::phy::Medium::Ip,
+    };
+
+    (Netstack::<WakingPipeDev>::new(dev, config), pipe2)
+}
+
+/// Like [`piped_ingress_bounded`], but the netstack's output is bounded too and sheds load: a
+/// packet the netstack emits while its output queue is full is dropped and counted rather than
+/// queued; see [`WakingPipe::ingress_bounded_lossy_egress`].
+///
+/// Read the output from the returned end's [`rx`](WakingPipe::rx), and the count of dropped
+/// packets from [`WakingPipeReceiver::dropped_full`].
+#[cfg(feature = "std")]
+pub fn piped_ingress_bounded_lossy_egress(
+    config: netcore::Config,
+    max_packets: usize,
+    max_bytes: usize,
+    egress: LossyEgress,
+) -> (Netstack<WakingPipeDev>, WakingPipe) {
+    let (pipe1, pipe2) = WakingPipe::ingress_bounded_lossy_egress(max_packets, max_bytes, egress);
 
     let dev = WakingPipeDev {
         pipe: pipe1,
