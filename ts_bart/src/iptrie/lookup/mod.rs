@@ -15,6 +15,9 @@ pub fn lookup_prefix_exact<N>(mut node: &N, prefix: ipnet::IpNet) -> Option<&N::
 where
     N: StrideOps,
 {
+    // Canonicalise like insert and remove do (gaissmai/bart `Get` masks its argument): a leaf
+    // stores the masked prefix, so an unmasked query would never compare equal to it.
+    let prefix = prefix.trunc();
     let (last_octet_plus_one, last_bits) = util::stride_count_and_overflow(&prefix);
 
     for (depth, &octet) in util::ip_octets(&prefix.addr()).iter().enumerate() {
@@ -196,7 +199,11 @@ where
                     break;
                 }
 
-                let fringe_prefix = ipnet::IpNet::new_assert(prefix.addr(), fringe_prefix_len as _);
+                // Masked like every reported LPM prefix (gaissmai/bart `LookupPrefixLPM` returns
+                // `ip.Prefix(bits)`): the query's host bits below the route's length are not
+                // part of the route.
+                let fringe_prefix =
+                    ipnet::IpNet::new_assert(prefix.addr(), fringe_prefix_len as _).trunc();
                 return Some((fringe_prefix, val));
             }
         }
@@ -217,7 +224,7 @@ where
             continue;
         };
 
-        let lpm_prefix = ipnet::IpNet::new_assert(prefix.addr(), top.prefix_bits(depth));
+        let lpm_prefix = ipnet::IpNet::new_assert(prefix.addr(), top.prefix_bits(depth)).trunc();
         return Some((lpm_prefix, val));
     }
 
