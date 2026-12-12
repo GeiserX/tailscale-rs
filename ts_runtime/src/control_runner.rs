@@ -1958,6 +1958,8 @@ pub(crate) async fn take_task_result(
 pub(crate) struct MapHold {
     env: crate::Env,
     held: Vec<HeldMap>,
+    /// Scores become effective only when both halves of their map reach the bus.
+    derp_map: Option<Arc<ts_control::FoldedDerpMap>>,
     /// How many maps the held entries stand for, for the log.
     held_maps: usize,
 }
@@ -1990,6 +1992,7 @@ impl MapHold {
             env,
             held: Vec::new(),
             held_maps: 0,
+            derp_map: None,
         }
     }
 
@@ -2086,6 +2089,7 @@ impl MapHold {
         }
         self.held.clear();
         self.held_maps = 0;
+        self.derp_map = None;
     }
 
     /// Hold `map` after the held ones, merged into the last of them when it can be: both halves
@@ -2165,7 +2169,7 @@ impl MapHold {
     /// map the bus took in full hands its self key to the engine, at once, in the order the maps
     /// are sent. Whether the broker took both halves.
     async fn send(
-        &self,
+        &mut self,
         HeldMap {
             update,
             install,
@@ -2173,11 +2177,27 @@ impl MapHold {
         }: HeldMap,
         engine: Option<&mut crate::key_handoff::KeyHandoff>,
     ) -> bool {
-        let sent = publish_map(&self.env, update, install).await;
-        if sent && let Some(engine) = engine {
+        let next = install.map.derp_map.clone();
+        // Region changes already trigger a probe. A score-only update is absent
+        // from the legacy projection but can still change the preferred region.
+        fn scores(
+            map: &ts_control::FoldedDerpMap,
+        ) -> Option<&std::collections::BTreeMap<ts_derp::RegionId, f64>> {
+            map.home_params.as_ref()?.region_score.as_ref()
+        }
+        let refresh = update.derp.is_none()
+            && self.derp_map.as_deref().and_then(scores) != next.as_deref().and_then(scores);
+        if !publish_map(&self.env, update, install).await {
+            return false;
+        }
+        self.derp_map = next;
+        if let Some(engine) = engine {
             engine.apply(self_key).await;
         }
-        sent
+        if refresh && let Err(e) = self.env.publish(crate::derp_latency::MeasureNow).await {
+            tracing::warn!(error = %e, "requesting DERP measurement after score change");
+        }
+        true
     }
 }
 
@@ -2705,15 +2725,11 @@ impl Message<DerpLatencyMeasurement> for ControlRunner {
     async fn handle(&mut self, msg: DerpLatencyMeasurement, _ctx: &mut Context<Self, Self::Reply>) {
         let measurements = msg.measurement.as_ref().clone();
 
-        // Publish the net-report snapshot for `Device::netcheck` (the daemon's `tnet netcheck`) from
-        // the same measurements, before the home-region short-circuit below — an empty set still
-        // yields a (default/empty) report rather than a stale one.
-        self.netcheck
-            .send_replace(crate::status::NetcheckReport::from_region_results(
-                &measurements,
-            ));
-
         if measurements.is_empty() {
+            self.netcheck
+                .send_replace(crate::status::NetcheckReport::from_region_results(
+                    &measurements,
+                ));
             tracing::debug!("derp latency measurements empty");
             return;
         };
@@ -2728,24 +2744,14 @@ impl Message<DerpLatencyMeasurement> for ControlRunner {
             .retain(|(stamp, _)| now.saturating_duration_since(*stamp) <= DERP_HISTORY_MAX_AGE);
         let best_recent = best_recent(&self.derp_report_history, now, DERP_HISTORY_MAX_AGE);
 
-        // Apply selection hysteresis (the pure decision lives in `select_home_region` for testability)
-        // so jitter between near-equal regions does not flap the home relay. Go's asymmetric
-        // smoothed-best vs raw-old comparison lives in `select_home_region`; here we just resolve the
-        // chosen id back to its current-cycle latency for the home-region record + control update.
-        let selected_id = select_home_region(
+        let selected = publish_home_report(
+            &self.netcheck,
             self.home_region.map(|(id, _)| id),
             &measurements,
             &best_recent,
-        )
-        .expect("non-empty measurements always yield a selection");
-        // `select_home_region` only ever returns an id drawn from `measurements`, so this lookup
-        // always succeeds (same invariant the prior impl relied on when it returned the result by
-        // reference). We record the current-cycle (raw) latency for the chosen region.
-        let selected_latency = measurements
-            .iter()
-            .find(|m| m.id == selected_id)
-            .expect("the selected region id is always one of the measurements")
-            .latency;
+            self.map_hold.derp_map.as_deref(),
+        );
+        let (selected_id, selected_latency) = (selected.id, selected.latency);
 
         let iter = measurements.iter().map(|result| {
             (
@@ -2864,67 +2870,28 @@ fn best_recent(
     best
 }
 
-/// Choose the DERP home region id, applying Go's selection hysteresis
-/// (`netcheck.addReportHistoryAndSetPreferredDERP`). Pure so the decision is unit-testable.
-///
-/// `measurements` is the current cycle sorted by latency ascending (so `measurements[0]` is the
-/// raw-current best). `best_recent` is each region's smoothed (5-min-min) latency. Matching Go's
-/// **asymmetric** comparison exactly: the new best candidate is chosen by the *smoothed* `best_recent`
-/// latency (`bestAny`), while the old/home region is compared using its *current-cycle* (raw)
-/// latency (`oldRegionCurLatency`). Smoothing the best damps oscillation of the best region across
-/// the switch boundary that the raw-vs-raw comparison (the prior impl) would still flap on.
-///
-/// Keeps the `current` home region unless the new best is *meaningfully* lower-latency — switching
-/// only when BOTH the current region's raw latency exceeds the smoothed-best by at least
-/// `PREFERRED_DERP_ABSOLUTE_DIFF` (10ms) AND the smoothed-best is at most two-thirds of the current
-/// region's raw latency (a >~33% improvement). On the first selection (`current` is `None`), when the
-/// smoothed-best already IS the current region, or when the current region dropped out of the
-/// measurements, returns the best directly. `None` only if `measurements` is empty.
+/// Commit the netcheck decision before applying the separate disconnected relay hold.
+/// Control and the latency history always receive unweighted samples.
+fn publish_home_report<'a>(
+    watch: &watch::Sender<crate::status::NetcheckReport>,
+    current: Option<ts_derp::RegionId>,
+    measurements: &'a [ts_netcheck::RegionResult],
+    best_recent: &HashMap<ts_derp::RegionId, Duration>,
+    map: Option<&ts_control::FoldedDerpMap>,
+) -> &'a ts_netcheck::RegionResult {
+    let (selected, report) =
+        crate::status::NetcheckReport::select_home(current, measurements, best_recent, map);
+    watch.send_replace(report);
+    selected.expect("non-empty measurements always yield a selection")
+}
+
+#[cfg(test)]
 fn select_home_region(
     current: Option<ts_derp::RegionId>,
     measurements: &[ts_netcheck::RegionResult],
     best_recent: &HashMap<ts_derp::RegionId, Duration>,
 ) -> Option<ts_derp::RegionId> {
-    /// Go `netcheck.preferredDERPAbsoluteDiff`.
-    const PREFERRED_DERP_ABSOLUTE_DIFF: Duration = Duration::from_millis(10);
-
-    // The smoothed latency for a region: its `best_recent` if present, else its current sample (a
-    // region seen only this cycle has a 1-sample history, so its min == its current latency anyway).
-    let smoothed = |m: &ts_netcheck::RegionResult| -> Duration {
-        best_recent.get(&m.id).copied().unwrap_or(m.latency)
-    };
-
-    // Pick the best candidate by SMOOTHED latency (Go `bestAny = min over regions of bestRecent`).
-    // `measurements` is sorted by raw latency, but smoothing can reorder, so scan for the smoothed
-    // minimum explicitly rather than trusting `measurements[0]`.
-    let best = measurements.iter().min_by_key(|m| smoothed(m))?;
-    let best_any = smoothed(best);
-
-    let Some(old_id) = current.filter(|id| *id != best.id) else {
-        // First selection, or the smoothed-best already is the current home region.
-        return Some(best.id);
-    };
-
-    // Compare against the old region's CURRENT (raw) latency this cycle, if it is still present —
-    // Go's `oldRegionCurLatency`, deliberately unsmoothed (the asymmetry).
-    match measurements.iter().find(|m| m.id == old_id) {
-        Some(old) => {
-            // Byte-faithful to Go: `oldRegionCurLatency - bestAny < 10ms || bestAny >
-            // oldRegionCurLatency/3*2`. `saturating_sub` matches Go's signed subtraction for the
-            // `< 10ms` test (when `old < best_any` Go is negative → `< 10ms` true; saturating_sub
-            // floors to 0 → also true). The two-thirds rule uses INTEGER `Duration` division
-            // `(old/3)*2` — NOT float `* 2.0/3.0`: Go computes the threshold in integer nanoseconds
-            // (`oldNs/3` truncates), and float arithmetic diverges from it at the exact 2/3 boundary
-            // with whole-millisecond inputs (e.g. old=36ms, best=24ms: Go's `24ms > 24ms` is false →
-            // switch, but float `0.024 > 0.0239999997` is true → keep). `Duration / u32` truncates
-            // nanos exactly like Go and `* u32` is exact, reproducing `oldRegionCurLatency/3*2`.
-            let keep_old = old.latency.saturating_sub(best_any) < PREFERRED_DERP_ABSOLUTE_DIFF
-                || best_any > (old.latency / 3) * 2;
-            Some(if keep_old { old.id } else { best.id })
-        }
-        // The current region is no longer reachable this cycle: take the new best.
-        None => Some(best.id),
-    }
+    crate::derp_latency::select_home_region(current, measurements, best_recent, None).map(|m| m.id)
 }
 
 /// The wire form of our endpoints, in the advertised (priority) order.
@@ -3431,6 +3398,18 @@ mod home_region_hysteresis_tests {
     /// hysteresis these tests pin. (The smoothing-specific tests below pass a populated map.)
     fn sel(current: Option<RegionId>, m: &[RegionResult]) -> Option<RegionId> {
         select_home_region(current, m, &HashMap::new())
+    }
+
+    #[test]
+    fn runner_reports_the_home_it_keeps_after_a_second_cycle() {
+        let (tx, rx) = tokio::sync::watch::channel(crate::status::NetcheckReport::default());
+        let first = [region(1, 4), region(2, 5)];
+        let home = super::publish_home_report(&tx, None, &first, &HashMap::new(), None);
+        let second = [region(2, 1), region(1, 4)];
+        let choice = super::publish_home_report(&tx, Some(home.id), &second, &HashMap::new(), None);
+        assert_eq!(choice.id, rid(1));
+        assert_eq!(rx.borrow().preferred_derp, Some(1));
+        assert_eq!(rx.borrow().region_latencies[0].region_id, 2);
     }
 
     /// Empty measurements yield no selection.
@@ -5165,6 +5144,7 @@ mod first_sync_hold_tests {
     #[derive(Default)]
     struct Seen {
         updates: usize,
+        remeasurements: usize,
         peers: BTreeSet<String>,
         /// The self node key each update carries.
         self_keys: Vec<Option<ts_keys::NodePublicKey>>,
@@ -5177,6 +5157,17 @@ mod first_sync_hold_tests {
         type Error = crate::Error;
         async fn on_start(seen: Self::Args, _: ActorRef<Self>) -> Result<Self, Self::Error> {
             Ok(Self(seen))
+        }
+    }
+
+    impl Message<crate::derp_latency::MeasureNow> for Tap {
+        type Reply = ();
+        async fn handle(
+            &mut self,
+            _: crate::derp_latency::MeasureNow,
+            _: &mut Context<Self, Self::Reply>,
+        ) {
+            self.0.lock().unwrap().remeasurements += 1;
         }
     }
 
@@ -5208,6 +5199,57 @@ mod first_sync_hold_tests {
         }
     }
 
+    #[tokio::test]
+    async fn score_only_updates_trigger_measurement_only_after_publication() {
+        let mut harness = Harness::start().await;
+        let mut projection = crate::compat::LegacyProjection::default();
+        let regions = Arc::new(ts_control::DerpMap::default());
+        let mut frame = |open, score: Option<f64>| {
+            let derp_map = ts_control::FoldedDerpMap {
+                regions: Some(regions.clone()),
+                home_params: Some(ts_control::DerpHomeParams {
+                    region_score: score.map(|s| {
+                        [(ts_derp::RegionId(std::num::NonZeroU32::new(1).unwrap()), s)].into()
+                    }),
+                }),
+                ..Default::default()
+            };
+            let map = ts_control::FoldedMap {
+                derp_map: Some(Arc::new(derp_map)),
+                ..Default::default()
+            };
+            let (update, install) = super::map_messages(
+                &mut projection,
+                open,
+                Arc::new(map),
+                None,
+                ts_control::Epoch::initial(),
+            );
+            HeldMap::from((Arc::new(update), install))
+        };
+        use ts_control::SessionOpen::{Continuing, Fresh};
+        let first = frame(Fresh, Some(0.75));
+        assert!(first.update.derp.is_some());
+        assert!(harness.hold.send(first, None).await);
+        let later = frame(Continuing, Some(0.5));
+        assert!(later.update.derp.is_none());
+        let expected = later.install.map.derp_map.clone();
+        harness.hold.hold(later);
+        harness.seen().await;
+        assert_eq!(harness.seen.lock().unwrap().remeasurements, 0);
+        assert_ne!(harness.hold.derp_map, expected);
+        harness.hold.release(None).await;
+        assert_eq!(harness.hold.derp_map, expected);
+        harness.seen().await;
+        assert_eq!(harness.seen.lock().unwrap().remeasurements, 1);
+        assert!(harness.hold.send(frame(Continuing, Some(0.5)), None).await);
+        harness.seen().await;
+        assert_eq!(harness.seen.lock().unwrap().remeasurements, 1);
+        assert!(harness.hold.send(frame(Continuing, None), None).await);
+        harness.seen().await;
+        assert_eq!(harness.seen.lock().unwrap().remeasurements, 2);
+    }
+
     /// A runtime's bus with a live peer tracker reading `cell`, the runner's map hold, and a tap.
     struct Harness {
         env: crate::Env,
@@ -5235,6 +5277,9 @@ mod first_sync_hold_tests {
             env.subscribe::<Arc<StateUpdate>>(&tap).await.unwrap();
             env.subscribe::<Arc<PeerState>>(&tap).await.unwrap();
             env.subscribe::<Barrier>(&tap).await.unwrap();
+            env.subscribe::<crate::derp_latency::MeasureNow>(&tap)
+                .await
+                .unwrap();
             Self {
                 hold: MapHold::new(env.clone()),
                 env,
