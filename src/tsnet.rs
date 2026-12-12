@@ -142,6 +142,12 @@ pub trait StateStore: Send + Sync {
     fn read_state(&self, id: &str) -> std::io::Result<Option<Vec<u8>>>;
     /// Durably write `value` for `id`.
     fn write_state(&self, id: &str, value: &[u8]) -> std::io::Result<()>;
+
+    /// The fixed absolute identity path for a file-backed store. By default the server
+    /// identifies a store by its shared `Arc` allocation.
+    fn identity_path(&self) -> std::io::Result<Option<&std::path::Path>> {
+        Ok(None)
+    }
 }
 
 /// An on-disk JSON [`StateStore`] rooted at a single file (Go `store.FileStore`).
@@ -180,6 +186,10 @@ impl FileStore {
 }
 
 impl StateStore for FileStore {
+    fn identity_path(&self) -> std::io::Result<Option<&std::path::Path>> {
+        self.path().map(Some)
+    }
+
     fn read_state(&self, _id: &str) -> std::io::Result<Option<Vec<u8>>> {
         match std::fs::read(self.path()?) {
             Ok(bytes) => Ok(Some(bytes)),
@@ -188,9 +198,8 @@ impl StateStore for FileStore {
         }
     }
 
-    /// Go `FileStore.WriteState`: the directory is created owner-only (`paths.MkStateDir`) and the
-    /// file is replaced atomically and owner-only (`atomicfile.WriteFile(path, bs, 0600)`), so a
-    /// crash mid-write leaves the previous identity rather than a truncated one.
+    /// Replace the file atomically as in Go's `FileStore.WriteState`. Unix files use mode
+    /// `0600`. On Windows the file inherits access permissions from its parent directory.
     fn write_state(&self, _id: &str, value: &[u8]) -> std::io::Result<()> {
         let path = self.path()?;
         if let Some(parent) = path.parent() {
@@ -627,6 +636,7 @@ pub struct Server {
 
     /// State directory (Go `Dir`). Persists node **identity keys** to `dir/`[`STATE_FILE`] via the
     /// engine's key-file format. Absent `store`, this is the standard on-disk identity.
+    /// Use a private directory. On Windows the key file inherits the directory's permissions.
     pub dir: Option<PathBuf>,
 
     /// A pluggable state store (Go `Store`). Takes precedence over [`Server::dir`]. `None` + no
@@ -656,25 +666,92 @@ pub struct Server {
     key_writer: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
+// Go v1.106.0 tsnet/tsnet.go:241-250 requires distinct state directories. Its
+// ipn/store/stores.go:200-226 locks a single FileStore. Here a timed-out close can
+// leave an independent writer behind, so reserve the destination before the boot read.
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
+enum KeyId {
+    File(PathBuf),
+    Store(usize),
+}
+
+static OWNED_KEYS: std::sync::Mutex<std::collections::BTreeSet<KeyId>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+struct KeyLease(KeyId);
+
+impl KeyLease {
+    fn acquire(id: KeyId) -> Result<Arc<Self>, Error> {
+        let mut owned = OWNED_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+        if !owned.insert(id.clone()) {
+            return Err(Error::Store(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "another tsnet server still owns this identity",
+            )));
+        }
+        Ok(Arc::new(Self(id)))
+    }
+
+    // Both load (creation/migration) and save can start blocking writes inside config.
+    // Drive them independently of the caller's task, even if its runtime shuts down.
+    // Waiting on the same blocking pool here could deadlock a single-threaded pool.
+    async fn file_io<T: Send + 'static>(
+        self: Arc<Self>,
+        op: impl Future<Output = Result<T, crate::Error>> + Send + 'static,
+    ) -> Result<T, Error> {
+        let runtime = tokio::runtime::Handle::current();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .spawn(move || {
+                let result = runtime.block_on(op);
+                drop(self);
+                drop(tx.send(result));
+            })
+            .map_err(Error::Store)?;
+        Ok(rx
+            .await
+            .map_err(|e| Error::Store(std::io::Error::other(e)))??)
+    }
+}
+
+impl Drop for KeyLease {
+    fn drop(&mut self) {
+        OWNED_KEYS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
+}
+
 /// Where the identity is committed: resolved once, so the boot read and every later write use the
 /// same place even if the working directory changes.
 enum KeyDest {
-    Store(Arc<dyn StateStore>),
-    File(PathBuf),
+    Store(Arc<dyn StateStore>, Arc<KeyLease>),
+    File(PathBuf, Arc<KeyLease>),
 }
 
 impl KeyDest {
     /// Write `state` in the format the boot path reads from this destination.
     async fn write(&self, state: PersistState) -> Result<(), Error> {
         match self {
-            KeyDest::File(path) => Ok(crate::config::save_key_file(path, state).await?),
-            KeyDest::Store(store) => {
+            KeyDest::File(path, lease) => {
+                lease
+                    .clone()
+                    .file_io(crate::config::save_key_file(path.clone(), state))
+                    .await
+            }
+            KeyDest::Store(store, lease) => {
                 let bytes = serde_json::to_vec(&state).map_err(Error::State)?;
                 let store = store.clone();
-                tokio::task::spawn_blocking(move || store.write_state(STATE_KEY, &bytes))
-                    .await
-                    .map_err(|e| Error::Store(std::io::Error::other(e)))?
-                    .map_err(Error::Store)
+                let lease = lease.clone();
+                tokio::task::spawn_blocking(move || {
+                    // Aborting the async writer cannot cancel an admitted blocking write.
+                    let _lease = lease;
+                    store.write_state(STATE_KEY, &bytes)
+                })
+                .await
+                .map_err(|e| Error::Store(std::io::Error::other(e)))?
+                .map_err(Error::Store)
             }
         }
     }
@@ -751,10 +828,18 @@ impl Server {
     /// The identity destination: the store, else `dir/`[`STATE_FILE`] made absolute.
     fn key_dest(&self) -> Result<Option<KeyDest>, Error> {
         Ok(match (&self.store, &self.dir) {
-            (Some(store), _) => Some(KeyDest::Store(store.clone())),
-            (None, Some(dir)) => Some(KeyDest::File(
-                std::path::absolute(dir.join(STATE_FILE)).map_err(Error::Store)?,
-            )),
+            (Some(store), _) => {
+                let id = match store.identity_path().map_err(Error::Store)? {
+                    Some(path) => KeyId::File(path.to_owned()),
+                    None => KeyId::Store(Arc::as_ptr(store).cast::<()>() as usize),
+                };
+                Some(KeyDest::Store(store.clone(), KeyLease::acquire(id)?))
+            }
+            (None, Some(dir)) => {
+                let path = std::path::absolute(dir.join(STATE_FILE)).map_err(Error::Store)?;
+                let lease = KeyLease::acquire(KeyId::File(path.clone()))?;
+                Some(KeyDest::File(path, lease))
+            }
             _ => None,
         })
     }
@@ -764,7 +849,12 @@ impl Server {
         // Base: reuse the engine's own key-file load-or-init when a `dir` is set and no custom store
         // is in play; otherwise start from `Config::default` and overlay any resolved identity.
         let mut config = match dest {
-            Some(KeyDest::File(path)) => Config::default_with_key_file(path).await?,
+            Some(KeyDest::File(path, lease)) => {
+                lease
+                    .clone()
+                    .file_io(Config::default_with_key_file(path.clone()))
+                    .await?
+            }
             _ => {
                 let mut c = Config::default();
                 if let Some(ks) = self.resolve_key_state().await? {
@@ -839,6 +929,12 @@ impl Server {
     }
 
     /// Connect to the tailnet (Go `Start`). Idempotent — subsequent calls are no-ops.
+    ///
+    /// A server reserves its identity before reading it. While another server or draining
+    /// writer owns it, startup returns [`Error::Store`] with [`std::io::ErrorKind::WouldBlock`].
+    /// Retry once the old writer finishes. This covers equal absolute paths (`dir` and
+    /// [`FileStore`]) and clones of one custom store `Arc` in this process. Callers must
+    /// coordinate filesystem aliases, separate store wrappers and other processes.
     pub async fn start(&self) -> Result<(), Error> {
         self.started().await.map(|_| ())
     }
@@ -1187,8 +1283,8 @@ impl Server {
     /// The shutdown and the identity writer's drain share the one `timeout`. `true` means the device
     /// shut down and the writer handled the latest identity the device published: intermediate
     /// rotations may have been coalesced, and a write that failed was only logged. On `false` a write
-    /// still pending may finish later. Logout publishes no key, but a write from an earlier adoption
-    /// can still finish after it.
+    /// still pending may finish later. The writer keeps the identity reserved until it drains
+    /// (see [`Server::start`]). Logout publishes no key, but an earlier write can still finish.
     pub async fn close(self, timeout: Option<Duration>) -> bool {
         // Abort the SOCKS5 + LocalAPI accept loops (and drop their `Weak` device refs) before
         // reclaiming the device by value.
@@ -3140,6 +3236,7 @@ mod key_commit_tests {
         /// The node public key of each attempt, in order, failed ones included.
         attempts: Mutex<Vec<ts_keys::NodePublicKey>>,
         fail: AtomicUsize,
+        reads: AtomicUsize,
         /// How many writes have started, counted before the gate is waited on.
         entered: AtomicUsize,
         gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
@@ -3147,6 +3244,7 @@ mod key_commit_tests {
 
     impl StateStore for RecordingStore {
         fn read_state(&self, id: &str) -> std::io::Result<Option<Vec<u8>>> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
             self.inner.read_state(id)
         }
 
@@ -3269,7 +3367,7 @@ mod key_commit_tests {
     }
 
     /// The key file at the resolved path holds K2 and the boot machine key, in
-    /// the format `load_key_file` reads, owner-only; a second `build_config` boots K2.
+    /// the format `load_key_file` reads, with mode `0600` on Unix. A second `build_config` boots K2.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_rotation_is_committed_to_the_key_file_and_reloaded() {
@@ -3307,7 +3405,7 @@ mod key_commit_tests {
     fn a_relative_dir_resolves_to_an_absolute_key_file() {
         let mut srv = Server::new();
         srv.dir = Some(PathBuf::from("relative-state"));
-        let Some(KeyDest::File(path)) = srv.key_dest().unwrap() else {
+        let Some(KeyDest::File(path, _lease)) = srv.key_dest().unwrap() else {
             panic!("a dir gives a file destination");
         };
         assert!(path.is_absolute(), "{path:?}");
@@ -3337,7 +3435,7 @@ mod key_commit_tests {
     }
 
     /// A failed write is logged and nothing is committed; the next value retries. The restart
-    /// after the failed K2 write boots the stored K.
+    /// after the successful K3 write boots K3.
     #[tokio::test]
     async fn a_failed_write_commits_nothing_and_the_next_value_lands() {
         let store = Arc::new(RecordingStore::default());
@@ -3349,9 +3447,10 @@ mod key_commit_tests {
         let writer = srv.key_dest().unwrap().unwrap().spawn_writer(rx);
         tx.send_replace(rotated(&boot, &k2));
         until("the failed K2 attempt", || store.attempts().len() == 2).await;
-        let restart = server_on(&store).build_config().await.unwrap();
+        let saved = store.read_state(STATE_KEY).unwrap().unwrap();
+        let saved: PersistState = serde_json::from_slice(&saved).unwrap();
         assert_eq!(
-            restart.key_state.node_key.public_key(),
+            saved.node_key.public_key(),
             boot.node_key.public_key(),
             "the failed write left K stored"
         );
@@ -3428,18 +3527,24 @@ mod key_commit_tests {
         assert_eq!(store.attempts()[1..], [k2.public, k3.public]);
     }
 
-    /// With a finite timeout the blocked write makes `close` return `false`; the pending write may
-    /// finish later.
+    /// A timed-out K2 must finish before a replacement boots and commits K3.
     #[tokio::test]
     async fn close_returns_false_when_the_writer_misses_the_deadline() {
         let store = Arc::new(RecordingStore::default());
         let boot = server_on(&store).build_config().await.unwrap().key_state;
-        let k2 = NodeKeyPair::new();
+        let (k2, k3) = (NodeKeyPair::new(), NodeKeyPair::new());
         let (release, gate) = std::sync::mpsc::channel();
         *store.gate.lock().unwrap() = Some(gate);
         let entered = store.entered.load(Ordering::SeqCst);
         let (tx, rx) = watch::channel(boot.clone());
         let srv = closing(&store, rx);
+        let old = srv
+            .key_writer
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .abort_handle();
         tx.send_replace(rotated(&boot, &k2));
         until("K2 to reach the store", || {
             store.entered.load(Ordering::SeqCst) > entered
@@ -3453,10 +3558,112 @@ mod key_commit_tests {
             srv.close(Some(Duration::from_millis(100))),
         )
         .await;
-        release.send(()).ok();
         assert_eq!(closed, Ok(false), "close returned within its budget");
-        until("the late write", || store.attempts().len() == 2).await;
+
+        // A stale boot could commit K3 before the detached writer resumes and overwrites it.
+        let mut replacement = server_on(&store);
+        replacement.control_url = Some("invalid".into()); // keep a regression offline
+        assert!(
+            matches!(replacement.start().await, Err(Error::Store(e)) if e.kind() == std::io::ErrorKind::WouldBlock)
+        );
+        assert_eq!(store.reads.load(Ordering::SeqCst), 1, "no stale boot read");
+        server_on(&Arc::new(RecordingStore::default()))
+            .build_config()
+            .await
+            .unwrap();
+        release.send(()).unwrap();
+        until("the detached writer", || old.is_finished()).await;
         assert_eq!(store.attempts()[1..], [k2.public]);
+
+        replacement.control_url = None;
+        let restart = replacement.build_config().await.unwrap().key_state;
+        assert_eq!(restart.node_key.public_key(), k2.public);
+        let (tx, rx) = watch::channel(restart.clone());
+        let writer = replacement.key_dest().unwrap().unwrap().spawn_writer(rx);
+        tx.send_replace(rotated(&restart, &k3));
+        drop(tx);
+        writer.await.unwrap();
+        let saved = server_on(&store).build_config().await.unwrap().key_state;
+        assert_eq!(saved.node_key.public_key(), k3.public);
+    }
+
+    #[tokio::test]
+    async fn aborting_the_writer_does_not_release_a_blocked_store() {
+        let store = Arc::new(RecordingStore::default());
+        let srv = server_on(&store);
+        let boot = srv.build_config().await.unwrap().key_state;
+        let (release, gate) = std::sync::mpsc::channel();
+        *store.gate.lock().unwrap() = Some(gate);
+        let (tx, rx) = watch::channel(boot.clone());
+        let writer = srv.key_dest().unwrap().unwrap().spawn_writer(rx);
+        tx.send_replace(rotated(&boot, &NodeKeyPair::new()));
+        until("the blocked write", || {
+            store.entered.load(Ordering::SeqCst) == 2
+        })
+        .await;
+        writer.abort();
+        assert!(writer.await.unwrap_err().is_cancelled());
+        assert!(
+            matches!(srv.key_dest(), Err(Error::Store(e)) if e.kind() == std::io::ErrorKind::WouldBlock)
+        );
+        release.send(()).unwrap();
+        until("the blocking write to release ownership", || {
+            srv.key_dest().is_ok()
+        })
+        .await;
+        assert_eq!(store.attempts().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn cancelled_file_io_keeps_the_path_until_the_blocking_call_returns() {
+        let mut srv = Server::new();
+        srv.dir = Some("cancelled-io".into());
+        let Some(KeyDest::File(_, lease)) = srv.key_dest().unwrap() else {
+            panic!("expected file destination");
+        };
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        let task = tokio::spawn(lease.file_io(async move {
+            tokio::task::spawn_blocking(move || {
+                entered.send(()).unwrap();
+                gate.recv().ok();
+            })
+            .await
+            .unwrap();
+            Ok(())
+        }));
+        started.await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(
+            matches!(srv.key_dest(), Err(Error::Store(e)) if e.kind() == std::io::ErrorKind::WouldBlock)
+        );
+        release.send(()).unwrap();
+        until("file I/O to release ownership", || srv.key_dest().is_ok()).await;
+    }
+
+    #[test]
+    fn dir_and_file_stores_reserve_the_same_absolute_path() {
+        let dir = PathBuf::from("shared-state");
+        let mut srv = Server::new();
+        srv.dir = Some(dir.clone());
+        let mut file = Server::new();
+        file.store = Some(Arc::new(FileStore::new(&dir)));
+        let mut exact = Server::new();
+        exact.store = Some(Arc::new(FileStore::at(
+            std::path::absolute(dir.join(STATE_FILE)).unwrap(),
+        )));
+        let owner = srv.key_dest().unwrap().unwrap();
+        for other in [&srv, &file, &exact] {
+            assert!(
+                matches!(other.key_dest(), Err(Error::Store(e)) if e.kind() == std::io::ErrorKind::WouldBlock)
+            );
+        }
+        drop(owner);
+        let _owner = file.key_dest().unwrap().unwrap();
+        assert!(
+            matches!(exact.key_dest(), Err(Error::Store(e)) if e.kind() == std::io::ErrorKind::WouldBlock)
+        );
     }
 
     /// The cache the live node wrote: the self node under `self_key` and one peer.
