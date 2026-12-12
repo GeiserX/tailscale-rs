@@ -168,6 +168,8 @@ pub(crate) struct RelayPath {
     pub(crate) generation: u32,
     /// How far the handshake has got.
     pub(crate) state: HandshakeState,
+    /// Initial probes share one bind deadline, including retries.
+    handshake_started: Instant,
     /// Relayed pings awaiting a pong: transaction id → (address sent to, when).
     in_flight: HashMap<TxId, (SocketAddr, Instant)>,
     /// The last confirmed relay address. It stays recorded for refresh probes after trust lapses.
@@ -186,6 +188,7 @@ impl RelayPath {
             endpoint,
             generation,
             state: HandshakeState::BindSent,
+            handshake_started: Instant::now(),
             in_flight: HashMap::new(),
             confirmed: None,
             answered_addr: None,
@@ -235,6 +238,13 @@ impl RelayPath {
         }
     }
 
+    // Go v1.106.0 wgengine/magicsock/relaymanager.go:928-933,1010-1030.
+    // The bind timer starts with the handshake, not with each individual ping.
+    fn handshake_expired(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.handshake_started)
+            >= self.endpoint.bind_lifetime.min(Duration::from_secs(30))
+    }
+
     /// Record a relayed ping we just sent, so its pong is recognized as solicited.
     ///
     /// Returns `false` (and records nothing) when [`MAX_RELAY_PINGS_IN_FLIGHT`] pings are already
@@ -242,8 +252,13 @@ impl RelayPath {
     /// *new* ping rather than evicting an old one is the fail-safe choice: it keeps a ping-storm
     /// bounded without invalidating a probe that may still be answered.
     pub(crate) fn note_ping_sent(&mut self, tx_id: TxId, to: SocketAddr, now: Instant) -> bool {
-        self.in_flight
-            .retain(|_, (_, sent)| now.duration_since(*sent) < RELAY_PING_TIMEOUT);
+        if self.confirmed.is_some() {
+            self.in_flight
+                .retain(|_, (_, sent)| now.duration_since(*sent) < RELAY_PING_TIMEOUT);
+        } else if self.handshake_expired(now) {
+            self.in_flight.clear();
+            return false;
+        }
         if self.in_flight.len() >= MAX_RELAY_PINGS_IN_FLIGHT {
             return false;
         }
@@ -275,7 +290,11 @@ impl RelayPath {
         // Go expires refresh probes even if no later send prunes them
         // (wgengine/magicsock/endpoint.go:1411-1415, 1249-1264, 1293, 1962-1968).
         // Initial handshake probes use a separate bind timer (relaymanager.go:928-933, 1010-1030).
-        if self.confirmed.is_some() && latency >= RELAY_PING_TIMEOUT {
+        let expired = match self.confirmed {
+            Some(_) => latency >= RELAY_PING_TIMEOUT,
+            None => self.handshake_expired(now),
+        };
+        if expired {
             return None;
         }
         match self.confirmed {
@@ -312,6 +331,7 @@ impl RelayPath {
     /// goes to the address that answered the challenge (see [`wants_ping`](Self::wants_ping)).
     pub(crate) fn invalidate_trust(&mut self) {
         self.confirmed = None;
+        self.handshake_started = Instant::now();
         self.in_flight.clear();
     }
 
@@ -328,7 +348,7 @@ impl RelayPath {
     pub(crate) fn wants_ping(&self, now: Instant, refresh_lead: Duration) -> bool {
         match self.confirmed {
             Some(c) => c.trust_until.saturating_duration_since(now) <= refresh_lead,
-            None => self.state == HandshakeState::AnswerSent,
+            None => self.state == HandshakeState::AnswerSent && !self.handshake_expired(now),
         }
     }
 }
@@ -602,11 +622,28 @@ mod tests {
         assert!(path.note_ping_sent([1; 12], relay, now));
         let elapsed = RELAY_PING_TIMEOUT + Duration::from_secs(1);
         assert!(elapsed < path.endpoint.bind_lifetime);
+        assert!(path.note_ping_sent([2; 12], relay, now + RELAY_PING_TIMEOUT));
         assert_eq!(
             path.note_pong([1; 12], now + elapsed),
             Some((relay, elapsed))
         );
         assert_eq!(path.usable(now + elapsed), Some((relay, 7)));
+    }
+
+    #[test]
+    fn handshake_retries_do_not_extend_the_bind_deadline() {
+        for (advertised, limit) in [(60, 30), (3, 3)] {
+            let mut ep = endpoint(1, 7, "192.0.2.10:41641");
+            ep.bind_lifetime = Duration::from_secs(advertised);
+            let mut path = RelayPath::new(ep, 1);
+            let relay = path.endpoint.addr_ports[0];
+            let deadline = path.handshake_started + Duration::from_secs(limit);
+            path.note_answered(relay);
+            assert!(path.note_ping_sent([1; 12], relay, deadline - Duration::from_secs(1)));
+            assert_eq!(path.note_pong([1; 12], deadline), None);
+            assert!(!path.wants_ping(deadline, Duration::ZERO));
+            assert!(!path.note_ping_sent([2; 12], relay, deadline));
+        }
     }
 
     #[test]
@@ -656,10 +693,13 @@ mod tests {
     }
 
     #[test]
-    fn in_flight_pings_are_capped_and_pruned() {
+    fn in_flight_refresh_pings_are_capped_and_pruned() {
         let now = Instant::now();
         let mut path = RelayPath::new(endpoint(1, 7, "192.0.2.10:41641"), 1);
         let relay: SocketAddr = "192.0.2.10:41641".parse().unwrap();
+        path.note_answered(relay);
+        assert!(path.note_ping_sent([255; 12], relay, now));
+        assert!(path.note_pong([255; 12], now).is_some());
         for i in 0..MAX_RELAY_PINGS_IN_FLIGHT {
             assert!(path.note_ping_sent([i as u8; 12], relay, now));
         }
