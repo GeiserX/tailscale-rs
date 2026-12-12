@@ -372,6 +372,108 @@ fn a_retransmit_that_outlives_its_initiation_does_nothing() {
     assert_eq!(p.a.peers[&ID].handshake_attempts, 0);
 }
 
+/// A verified transport packet resets the persistent timer even when it carries no data
+/// (wireguard-go a8c4fbf2, device/receive.go:478-505,557-564). Detach the old event to
+/// distinguish a replacement from the original without sleeping or comparing clock ticks.
+#[test]
+fn persistent_keepalive_moves_on_received_keepalive_but_not_replay() {
+    let interval = Duration::from_secs(20);
+    let mut p = Pair::new(Some(interval));
+    p.handshake();
+    let old = p.detach_one(TimerKind::PersistentKeepalive);
+    let reply = p.b.dispatch_events(Instant::now() + ALL_DUE);
+    assert_eq!(lens(&reply), [KEEPALIVE_LEN]);
+    let keepalive = packets(reply.to_peers);
+
+    let before = Instant::now();
+    p.a.recv(keepalive.clone());
+    assert!(fire(&mut p.a, &old).to_peers.is_empty());
+    assert!(!pending(&p.a, TimerKind::Keepalive));
+    let deadline = p.a.next_event().unwrap().end();
+    assert!((before + interval..=Instant::now() + interval).contains(&deadline));
+
+    let fresh = p.detach_one(TimerKind::PersistentKeepalive);
+    p.a.recv(keepalive);
+    let mut invalid = p.b_sends();
+    *invalid[0].as_mut().last_mut().unwrap() ^= 1;
+    p.a.recv(invalid);
+    assert_eq!(lens(&fire(&mut p.a, &fresh)), [KEEPALIVE_LEN]);
+}
+
+#[test]
+fn persistent_keepalive_moves_on_received_data() {
+    let mut p = Pair::new(keepalive_for(TimerKind::PersistentKeepalive));
+    p.handshake();
+    let old = p.detach_one(TimerKind::PersistentKeepalive);
+    p.arm(TimerKind::Keepalive); // Receive data from B.
+    assert!(fire(&mut p.a, &old).to_peers.is_empty());
+    assert!(pending(&p.a, TimerKind::PersistentKeepalive));
+    assert!(pending(&p.a, TimerKind::Keepalive));
+}
+
+/// The reactive reply is itself authenticated outbound traffic (device/send.go:775).
+#[test]
+fn persistent_keepalive_moves_on_sending_a_reactive_keepalive() {
+    let mut p = Pair::new(keepalive_for(TimerKind::PersistentKeepalive));
+    p.handshake();
+    p.arm(TimerKind::Keepalive);
+    let due = detach(&mut p.a, Instant::now() + ALL_DUE);
+    let event = |kind| due.iter().find(|d| target(d) == (ID, kind)).unwrap();
+    let reply = fire(&mut p.a, event(TimerKind::Keepalive));
+    assert_eq!(lens(&reply), [KEEPALIVE_LEN]);
+    assert!(!pending(&p.a, TimerKind::Keepalive));
+    let old = event(TimerKind::PersistentKeepalive);
+    assert!(fire(&mut p.a, old).to_peers.is_empty());
+    assert!(pending(&p.a, TimerKind::PersistentKeepalive));
+}
+
+#[test]
+fn persistent_keepalive_stays_off_on_received_data_and_reactive_reply() {
+    for disabled in [None, Some(Duration::ZERO)] {
+        let mut p = Pair::new(disabled);
+        p.handshake();
+        p.arm(TimerKind::Keepalive);
+        assert!(!pending(&p.a, TimerKind::PersistentKeepalive));
+        let reply = p.a.dispatch_events(Instant::now() + ALL_DUE);
+        assert_eq!(lens(&reply), [KEEPALIVE_LEN]);
+        assert!(p.a.next_event().is_none());
+    }
+}
+
+/// Persistent keepalives only run once a session is established in this port.
+#[test]
+fn persistent_keepalive_waits_for_initial_confirmation_as_responder() {
+    let mut p = Pair::new(keepalive_for(TimerKind::PersistentKeepalive));
+    let init = p.b_sends();
+    let response = packets(p.a.recv(init).to_peers);
+    assert!(!pending(&p.a, TimerKind::PersistentKeepalive));
+    let data = packets(p.b.recv(response).to_peers);
+    assert!(!p.a.recv(data).to_local.is_empty());
+    assert!(pending(&p.a, TimerKind::PersistentKeepalive));
+}
+
+/// A rekey counts before it completes, on either side of the exchange
+/// (device/send.go:219,283 and device/receive.go:354).
+#[test]
+fn persistent_keepalive_moves_on_initiating_and_answering_a_rekey() {
+    let mut p = Pair::new(keepalive_for(TimerKind::PersistentKeepalive));
+    p.handshake();
+    let old = p.detach_one(TimerKind::PersistentKeepalive);
+    p.arm(TimerKind::Retransmit);
+    assert!(fire(&mut p.a, &old).to_peers.is_empty());
+
+    let next = p.detach_one(TimerKind::PersistentKeepalive);
+    let mut out = SendResult::default();
+    let b = &mut p.b;
+    b.peers
+        .get_mut(&ID)
+        .unwrap()
+        .start_handshake(&mut b.state, &mut out);
+    assert!(!p.a.recv(packets(out.to_peers)).to_peers.is_empty());
+    assert!(fire(&mut p.a, &next).to_peers.is_empty());
+    assert!(pending(&p.a, TimerKind::PersistentKeepalive));
+}
+
 /// A persistent keepalive turned off after its event was taken out does not run or re-arm.
 #[test]
 fn a_persistent_keepalive_turned_off_does_not_run() {

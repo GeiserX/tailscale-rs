@@ -244,16 +244,15 @@ impl Peer {
     /// (Re)arm the persistent-keepalive timer for this peer's configured interval, cancelling any
     /// previously-scheduled persistent keepalive.
     ///
-    /// Called both when a session becomes active and after every *outgoing authenticated* packet, so
-    /// the timer always measures the time since the last outbound traffic — a persistent keepalive
-    /// only fires once the tunnel has been silent (outbound) for a full interval. No-op when the peer
-    /// has no persistent keepalive configured. Note this is independent of the reactive `keepalive`
-    /// timer (WireGuard §6.5), which is armed only by *inbound* traffic.
+    /// Count authenticated traffic in either direction, including empty keepalives and
+    /// handshakes (wireguard-go a8c4fbf2, device/timers.go:229-233, device/receive.go:354,407,559
+    /// and device/send.go:219,283,775). Only received data arms the separate reactive timer.
     fn arm_persistent_keepalive(&mut self, scheduler: &mut Scheduler<Event>) {
-        // `effective_persistent_keepalive` normalizes a `Some(ZERO)` / sub-minimum interval to
-        // `None` (WireGuard treats `PersistentKeepalive = 0` as "off"; a near-zero interval would
-        // otherwise re-arm every tick — a send-flood). Reading it here is the single chokepoint that
-        // arms the timer, so the guard applies everywhere the keepalive is (re)armed.
+        // A rekey refreshes the timer, but on the initial handshake wait for a current keypair.
+        // Our persistent keepalive cannot start a session (see send_persistent_keepalive).
+        if !self.keypairs.has_current() {
+            return;
+        }
         let Some(interval) = self.config.effective_persistent_keepalive() else {
             return;
         };
@@ -264,7 +263,7 @@ impl Peer {
         // which the 25s default sits under) expiring before the refresh — so, unlike the one-shot
         // reactive keepalive (WireGuard §6.5, which jitters ±1s around its deadline), a recurring
         // persistent keepalive must not jitter upward. Each peer's timer is anchored to its own
-        // last-send instant, so peers are naturally desynchronized without added jitter.
+        // last authenticated packet, so peers are naturally desynchronized without added jitter.
         let now = Instant::now();
         // `effective_persistent_keepalive` caps the interval at wireguard-go's 65535 seconds, so
         // this cannot overflow `Instant`.
@@ -564,6 +563,7 @@ impl Peer {
         // reachable on this path, so cancel the "stopped hearing back" re-initiate timer (Go
         // `timersAnyAuthenticatedPacketReceived`).
         self.cancel_new_handshake();
+        self.arm_persistent_keepalive(&mut endpoint.scheduler);
         // A keepalive decrypts to an empty payload but is still retained here (AEAD verified,
         // header+tag stripped). Distinguish *data* packets from keepalives: only a real data packet
         // arms the reactive keepalive, mirroring wireguard-go's `dataPacketReceived` gate
@@ -613,13 +613,11 @@ impl Peer {
                 self.handshake_attempts = 0;
                 self.retry_owed = false;
             }
-            // A fresh send session is live: start the persistent-keepalive clock, report the
-            // session (wireguard-go calls `peer.SendPriorityMessage()` here, `device/receive.go`)
+            // Report the session (wireguard-go calls `peer.SendPriorityMessage()` here)
             // and send what is staged (`SendStagedPackets`). A `next` the key change expired
             // cannot send, so it is not reported: Go's `SendPriorityMessage` returns before it
             // asks for the message when the current keypair cannot send (`device/send.go:
             // 113-126`).
-            self.arm_persistent_keepalive(&mut endpoint.scheduler);
             if self.keypairs.sendable(now).is_some() {
                 out.note_session_established(self.id);
             }
@@ -704,6 +702,8 @@ impl Peer {
         // packet confirms the keypair, it is dropped then.
         self.initiation_superseded = self.handshake.is_active();
         self.keypairs.install_responder(&mut endpoint.ids, keypair);
+        // The accepted initiation and our response share one timer reset.
+        self.arm_persistent_keepalive(&mut endpoint.scheduler);
         out.queue_to_peer(self.id).push(packet);
     }
 
@@ -806,6 +806,7 @@ impl Peer {
     /// does not come here ([`Self::send_persistent_keepalive`]).
     fn keepalive(&mut self, endpoint: &mut EndpointState, out: &mut EventResult) -> bool {
         if let Some(packet) = self.encrypt_keepalive() {
+            self.arm_persistent_keepalive(&mut endpoint.scheduler);
             out.queue_to_peer(self.id).push(packet);
             return true;
         }
@@ -946,6 +947,7 @@ impl Peer {
 
         tracing::debug!(peer_id = ?self.id, ?session_id, "enqueue handshake start");
 
+        self.arm_persistent_keepalive(&mut endpoint.scheduler);
         out.queue_to_peer(self.id).push(packet);
         // Arm the retransmit timer at REKEY_TIMEOUT + upward jitter (wireguard-go
         // `timersHandshakeInitiated`). The range is anchored at the jittered target and only extends
@@ -2472,7 +2474,7 @@ mod tests {
     }
 
     /// The persistent keepalive fires on a fully idle tunnel and **re-arms unconditionally** — the
-    /// load-bearing fix. After the configured interval of outbound silence, an idle endpoint emits
+    /// load-bearing fix. After the configured interval of silence, an idle endpoint emits
     /// exactly one empty keepalive to the peer; after another interval it emits another, with no
     /// inbound traffic in between (contrast the reactive §6.5 keepalive, which only re-arms on
     /// inbound traffic). This is what holds an idle DERP-relayed path warm.
@@ -2521,7 +2523,7 @@ mod tests {
     }
 
     /// Outgoing authenticated traffic resets the persistent-keepalive timer: a keepalive only fires
-    /// after a full interval of *outbound silence*, so a tunnel with steady outbound traffic never
+    /// after a full interval of silence, so a tunnel with steady outbound traffic never
     /// emits a redundant keepalive.
     #[test]
     fn outgoing_data_resets_persistent_keepalive() {
