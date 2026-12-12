@@ -1726,8 +1726,8 @@ impl Device {
     /// shutdown the last value is still delivered. The device never waits on the write.
     ///
     /// `tsnet::Server` (the `tsnet` feature) does this for its `dir` and `store`. A plain [`Device`]
-    /// built from [`Config::default_with_key_file`] must write the values itself, or it restarts on
-    /// its old key.
+    /// built from [`Config::default_with_key_file`] should persist changes with
+    /// [`config::save_key_file`] so it restarts with the latest identity.
     /// The value holds private keys: store it owner-only and never log it.
     pub fn watch_key_state(&self) -> tokio::sync::watch::Receiver<ts_keys::PersistState> {
         self.runtime.watch_key_state()
