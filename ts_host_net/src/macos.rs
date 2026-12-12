@@ -53,7 +53,7 @@ impl MacOsHostNet {
     fn apply_dns_with(
         &mut self,
         dns: &HostDns,
-        run: impl FnOnce(&str) -> Result<Output, HostNetError>,
+        mut run: impl FnMut(&str) -> Result<Output, HostNetError>,
     ) -> Result<(), HostNetError> {
         // Go net/dns/manager_darwin.go:61-70,123. A dictionary with no
         // SupplementalMatchDomains would turn this into a global resolver.
@@ -66,9 +66,24 @@ impl MacOsHostNet {
         } else {
             scutil_set_script(&dns.nameservers, &dns.match_domains)?
         };
-        check_scutil(run(&script)?, remove)?;
-        self.dns_set = !remove;
-        Ok(())
+        match run(&script).and_then(|out| check_scutil(out, remove)) {
+            Ok(()) => {
+                self.dns_set = !remove;
+                Ok(())
+            }
+            // A failed removal may have left the key: keep ownership so a retry removes it.
+            Err(e) if remove => Err(e),
+            Err(e) => {
+                // scutil keeps going past a rejected verb, so a failed install can still have
+                // set the key, possibly without its SupplementalMatchDomains (a global
+                // resolver). Remove it now. If that fails too, keep ownership so withdrawal or
+                // teardown retries the removal instead of leaving the key untracked.
+                self.dns_set = run(&scutil_teardown_script())
+                    .and_then(|out| check_scutil(out, true))
+                    .is_err();
+                Err(e)
+            }
+        }
     }
 }
 
@@ -271,12 +286,54 @@ mod tests {
     // Go net/dns/manager_darwin.go:159-166,191-198.
     #[test]
     fn scutil_errors_on_either_stream_fail_even_on_zero_exit() {
-        for result in [output("No such key", ""), output("", "Access denied")] {
+        for (stdout, stderr) in [("No such key", ""), ("", "Access denied")] {
             let mut host = MacOsHostNet::new();
-            let err = host.apply_dns_with(&scoped_dns(), |_| Ok(result));
+            let mut calls = Vec::new();
+            let err = host.apply_dns_with(&scoped_dns(), |script| {
+                calls.push(script.to_owned());
+                Ok(if calls.len() == 1 {
+                    output(stdout, stderr)
+                } else {
+                    output("", "")
+                })
+            });
             assert!(matches!(err, Err(HostNetError::Dns(_))));
+            // The failed install is rolled back, and only a clean rollback drops ownership.
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[1], scutil_teardown_script());
             assert!(!host.dns_set);
         }
+    }
+
+    // scutil rejects a verb (e.g. more than 99 SupplementalMatchDomains values) yet still runs
+    // `set` and exits 0. If the rollback fails too, the key may be installed: keep ownership so
+    // withdrawal and teardown still remove it.
+    #[test]
+    fn failed_install_with_failed_rollback_keeps_ownership() {
+        let mut host = MacOsHostNet::new();
+        let err = host.apply_dns_with(&scoped_dns(), |_| Ok(output("d.add: too many values", "")));
+        assert!(matches!(err, Err(HostNetError::Dns(_))));
+        assert!(host.dns_set);
+
+        let mut calls = Vec::new();
+        host.apply_dns_with(&HostDns::default(), |script| {
+            calls.push(script.to_owned());
+            Ok(output("", ""))
+        })
+        .unwrap();
+        assert_eq!(calls, [scutil_teardown_script()]);
+        assert!(!host.dns_set);
+    }
+
+    // A spawn failure before scutil ran is also rolled back; a failed rollback keeps ownership.
+    #[test]
+    fn failed_spawn_with_failed_rollback_keeps_ownership() {
+        let mut host = MacOsHostNet::new();
+        let err = host.apply_dns_with(&scoped_dns(), |_| {
+            Err(HostNetError::Dns("scutil stdin unavailable".into()))
+        });
+        assert!(matches!(err, Err(HostNetError::Dns(_))));
+        assert!(host.dns_set);
     }
 
     #[test]

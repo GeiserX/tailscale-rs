@@ -14,6 +14,11 @@ const POLL: Duration = Duration::from_secs(10);
 /// The subscription future forwards hints, never actions. If it cannot open or stops,
 /// use the same state reader on a timer. The initial snapshot is silent, including after
 /// a transient startup read error. Dropping the handle cancels the entire pipeline.
+///
+/// # Panics
+///
+/// Panics when called outside a Tokio runtime, because it spawns the watcher task. The
+/// runtime must also have its time driver enabled, or the watcher's timers panic.
 pub fn watch_changes<R, S>(
     mut shutdown: watch::Receiver<bool>,
     subscribe: impl FnOnce(mpsc::Sender<()>) -> io::Result<R>,

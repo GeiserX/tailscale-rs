@@ -510,7 +510,8 @@ impl DirectManager {
     /// Lighter than [`rebind`](Self::rebind)/[`rebind_and_reprobe`](Self::rebind_and_reprobe): use it
     /// when our public endpoint may have changed (e.g. a NAT rebinding) but the socket itself is
     /// fine. A no-op (`Ok`) when the underlay bind failed at startup (DERP-only inert mode — no
-    /// socket to probe from). Best-effort and gated exactly like the periodic prober (skipped while
+    /// socket to probe from), and the sweep is skipped while a failed rebind left nothing bound.
+    /// Best-effort and gated exactly like the periodic prober (skipped while
     /// there are no peers — Go's `len(peerSet)==0` stop): a stale derp/multiderp or empty server list
     /// simply skips this round.
     #[message]
@@ -551,7 +552,7 @@ impl DirectManager {
     /// re-ping) and [`re_stun`](Self::re_stun) (on its own, no rebind), so the gate + server fetch +
     /// per-server fan-out live in one place.
     async fn stun_sweep_once(&self, sock: &MagicSock) {
-        if stun_probe_should_run(&self.peer_db) {
+        if stun_sweep_should_run(sock.is_bound(), &self.peer_db) {
             // Go's `ReSTUN` re-runs `determineEndpoints`, the only place its endpoint tracker
             // expires anything (`wgengine/magicsock/magicsock.go:1405`, `:3695`).
             sock.expire_reflexive();
@@ -927,6 +928,15 @@ const SESSION_ACTIVE_TIMEOUT: Duration = Duration::from_secs(45);
 fn stun_probe_should_run(peer_db: &RwLock<Option<Arc<PeerDb>>>) -> bool {
     let db = poisoned_read(peer_db);
     db.as_ref().is_some_and(|db| !db.peers().is_empty())
+}
+
+/// Whether an on-demand sweep ([`DirectManager::stun_sweep_once`]) runs: the peer gate of
+/// [`stun_probe_should_run`], and a bound socket. After a rebind that bound nothing, a STUN send
+/// waits for the next socket, which would hold the actor handler and so block the rebind that
+/// could publish one. Go drops writes on its unbound placeholder conn instead of waiting
+/// (`wgengine/magicsock/blockforever_conn.go:32-35`).
+fn stun_sweep_should_run(bound: bool, peer_db: &RwLock<Option<Arc<PeerDb>>>) -> bool {
+    bound && stun_probe_should_run(peer_db)
 }
 
 /// Whether the **periodic** STUN sweep should run this round — the fork's
@@ -3066,6 +3076,19 @@ mod tests {
             stun_probe_should_run(&with_peer),
             "with a peer present the prober resumes STUN"
         );
+    }
+
+    /// After a rebind that bound nothing, an on-demand sweep (a minor link change's `ReStun`) must
+    /// skip instead of waiting in the actor handler for a socket, which would block the next rebind.
+    #[test]
+    fn on_demand_stun_sweep_skips_without_a_bound_socket() {
+        let disco = DiscoPrivateKey::random().public_key();
+        let node_key = NodePrivateKey::random().public_key();
+        let with_peer = db_with(node_with_keys(disco, node_key, "n1"));
+        assert!(stun_sweep_should_run(true, &with_peer));
+        assert!(!stun_sweep_should_run(false, &with_peer));
+        let empty: Arc<RwLock<Option<Arc<PeerDb>>>> = Default::default();
+        assert!(!stun_sweep_should_run(true, &empty));
     }
 
     /// `re_stun` (Go `Conn.ReSTUN`) is the STUN sweep WITHOUT a rebind: its body is exactly the
