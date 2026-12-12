@@ -53,8 +53,8 @@ jobs:
   # Self-hosted Linux/X64 build/test/lint lane (runs on the maintainer's own runner, not paid
   # GitHub-hosted minutes). The inherited `build_test`/`arch_independent` matrices target OTHER
   # self-hosted labels (`linux-x86_64-16cpu`, etc.) that don't exist here and stay owner-gated, so
-  # this lane is the real green signal for the `rust` workflow. It builds and lints with default
-  # features (no `ssh`/`acme`/`tun`) and runs the tests twice: once with default features and once
+  # this lane is the real green signal for the rust workflow. It also lints the SSH server
+  # and runs the tests twice, once with default features and once
   # with every feature on. The musl paths are covered by `musl_static`.
   hosted_test:
     name: hosted test (self-hosted Linux)
@@ -137,6 +137,10 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Lint lib targets (cargo clippy)
         run: cargo clippy $COMMON_FLAGS --no-deps --lib -- -D warnings
+      - name: Lint the SSH server and its tests
+        run: |
+          cargo clippy -p geiserx_tailscale --features ssh --no-deps --lib -- -D warnings
+          cargo clippy -p geiserx_tailscale --features ssh --no-deps --bins --tests --benches --examples -- -D warnings -A missing_docs
       - name: Lint other targets (cargo clippy)
         run: cargo clippy $COMMON_FLAGS --no-deps --bins --tests --benches --examples -- -D warnings -A missing_docs
       # Build the rustdoc. The workspace denies broken and private intra-doc links, but the only
