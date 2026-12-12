@@ -152,6 +152,12 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+// Go wgengine/magicsock/endpoint_default.go:20-22 and endpoint.go:1153-1158.
+// Other send errors say nothing about the usability of this particular path.
+fn is_bad_endpoint_error(error: &Error) -> bool {
+    matches!(error, Error::Io(e) if e.kind() == std::io::ErrorKind::HostUnreachable)
+}
+
 /// Bind a fresh underlay UDP socket for [`MagicSock::rebind`], preferring `prefer_port` (so the
 /// advertised endpoint stays stable across a link change) and falling back to an ephemeral port if
 /// it's taken. Honors the same family rule as the original bind: IPv4-only `0.0.0.0` by default
@@ -2048,6 +2054,11 @@ impl MagicSock {
                 // upstream drops too.
                 Ok(false) => Ok(()),
                 Err(e) => {
+                    if is_bad_endpoint_error(&e)
+                        && let Some(path) = lock(&self.paths).get_mut(peer)
+                    {
+                        path.note_bad_endpoint(addr);
+                    }
                     m.send_udp_error.inc();
                     Err(e)
                 }
@@ -2069,6 +2080,11 @@ impl MagicSock {
             // refusal). Same silent shape as the direct leg above.
             Ok(false) => Ok(()),
             Err(e) => {
+                if is_bad_endpoint_error(&e)
+                    && let Some(path) = lock(&self.relay_paths).get_mut(peer)
+                {
+                    path.note_bad_endpoint(addr, vni, Instant::now());
+                }
                 m.send_udp_error.inc();
                 Err(e)
             }
@@ -7428,6 +7444,68 @@ mod tests {
 
         lapse_relay(&a, &fx, 93);
         assert!(!a.has_send_path(&peer), "both lapsed");
+    }
+
+    // Go wgengine/magicsock/endpoint.go:1153-1158,1887-1898 and endpoint_default.go:20-22.
+    #[tokio::test]
+    async fn path_recovery_host_unreachable_reprobes_only_the_failed_direct_path() {
+        let _guard = counter_test_guard().await;
+        let (sock, _sends) = relay_client(&DiscoPrivateKey::random()).await;
+        let peer = DiscoPrivateKey::random().public_key();
+        let addr = "127.0.0.1:51822".parse().unwrap();
+        let other = "127.0.0.1:51823".parse().unwrap();
+        sock.confirm_direct_path_for_test(peer, addr);
+        let now = Instant::now();
+        lock(&sock.paths)
+            .get_mut(&peer)
+            .unwrap()
+            .note_ping_sent([1; 12], other, now);
+        lock(&sock.unreachable).insert(addr);
+
+        assert!(matches!(
+            sock.send_wireguard(&peer, b"data").await,
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::HostUnreachable
+        ));
+        assert_eq!(sock.best_addr(&peer), None);
+        assert_eq!(
+            lock(&sock.paths)
+                .get_mut(&peer)
+                .unwrap()
+                .candidates_to_ping(now),
+            [addr]
+        );
+    }
+
+    // Go wgengine/magicsock/endpoint_default.go:20-22 checks EHOSTUNREACH only.
+    #[test]
+    fn only_host_unreachable_marks_an_endpoint_bad() {
+        assert!(is_bad_endpoint_error(&host_unreachable()));
+        for kind in [
+            std::io::ErrorKind::NetworkUnreachable,
+            std::io::ErrorKind::ConnectionRefused,
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::BrokenPipe,
+        ] {
+            assert!(!is_bad_endpoint_error(&Error::Io(kind.into())), "{kind:?}");
+        }
+        assert!(!is_bad_endpoint_error(&Error::NoPath));
+    }
+
+    // Go endpoint.go:1887-1898 clears bestAddr even for a relay (VNI set).
+    #[tokio::test]
+    async fn path_recovery_host_unreachable_drops_relay_trust() {
+        let _guard = counter_test_guard().await;
+        let (sock, _sends) = relay_client(&DiscoPrivateKey::random()).await;
+        let peer = DiscoPrivateKey::random().public_key();
+        let addr = "127.0.0.1:41641".parse().unwrap();
+        sock.confirm_relay_path_for_test(peer, addr, 7);
+        lock(&sock.unreachable).insert(addr);
+
+        assert!(matches!(
+            sock.send_wireguard(&peer, b"data").await,
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::HostUnreachable
+        ));
+        assert!(!sock.has_send_path(&peer));
     }
 
     /// The test-util seeds leave the state the real reads act on: a seeded relay path is what
