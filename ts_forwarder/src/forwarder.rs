@@ -9,6 +9,7 @@ use crate::{
     class::RouteTable,
     dialer::RealDialer,
     port_gate::{OpenRequests, PortGate},
+    syn_gate::{Limits, Owner, SynGate},
     tcp::run_tcp_port,
     udp::run_udp_port,
 };
@@ -53,6 +54,7 @@ pub struct Forwarder<D: RealDialer> {
     udp: PortSpec,
     /// Gated all-port mode: open requests from the [`PortGate`] in front of the netstack ingress.
     gated: Option<(PortGate, OpenRequests)>,
+    syn_owner: Option<Owner>,
 }
 
 impl<D: RealDialer> Forwarder<D> {
@@ -109,6 +111,7 @@ impl<D: RealDialer> Forwarder<D> {
             tcp,
             udp,
             gated: None,
+            syn_owner: None,
         }
     }
 
@@ -137,6 +140,36 @@ impl<D: RealDialer> Forwarder<D> {
         (fwd, gate)
     }
 
+    /// Enable dial-before-accept for IPv4 TCP on this forwarder. Pass every
+    /// inbound IPv4 packet to [`SynGate::consume`] first, then send unconsumed
+    /// packets to the usual port gate or ingress. `reject` sends a reset back
+    /// to the peer and must not block. Use [`Self::all_ports_gated`] for
+    /// on-demand listeners, so the first released SYN reaches a ready socket.
+    pub fn syn_gate(
+        &mut self,
+        ingress: WakingPipeSender,
+        reject: impl Fn(Vec<u8>) + Send + Sync + 'static,
+    ) -> SynGate {
+        if matches!(self.tcp, PortSpec::All) {
+            // A raw observer depends on a SYN retransmit. The SYN gate
+            // suppresses duplicates, so use on-demand TCP listeners instead.
+            self.gated = Some(PortGate::new(ingress.clone(), crate::all_port::MAX_PORTS));
+            self.tcp = PortSpec::Ports(vec![]);
+        }
+        let owner = self.syn_owner.get_or_insert_with(Owner::default);
+        let gate = self.gated.as_ref().map(|(gate, _)| gate.clone());
+        let all = gate.is_some();
+        owner.gate(
+            self.dialer.clone(),
+            self.routes_rx.clone(),
+            &self.tcp,
+            gate,
+            ingress,
+            Arc::new(reject),
+            Limits::new(all),
+        )
+    }
+
     /// A handle for updating the advertised route table while the forwarder runs.
     ///
     /// In-flight flows keep the dialer they were already classified for; only new flows see the
@@ -156,12 +189,25 @@ impl<D: RealDialer> Forwarder<D> {
     /// Returns when any spawned task exits (which only happens if the netstack channel closes),
     /// propagating its error.
     pub async fn run(self) -> Result<(), ts_netstack_smoltcp::netcore::Error> {
+        if let Some(owner) = &self.syn_owner {
+            let listeners = owner.listeners(self.dialer.clone());
+            self.run_ports(listeners).await
+        } else {
+            let dialer = self.dialer.clone();
+            self.run_ports(dialer).await
+        }
+    }
+
+    async fn run_ports<L: RealDialer>(
+        self,
+        dialer: Arc<L>,
+    ) -> Result<(), ts_netstack_smoltcp::netcore::Error> {
         let mut tasks = tokio::task::JoinSet::new();
 
         if let Some((gate, requests)) = self.gated {
             let channel = self.channel.clone();
             let routes = self.routes_rx.clone();
-            let dialer = self.dialer.clone();
+            let dialer = dialer.clone();
             tasks.spawn(async move {
                 run_gated_all_ports(channel, routes, dialer, gate, requests).await
             });
@@ -172,7 +218,7 @@ impl<D: RealDialer> Forwarder<D> {
                 for port in ports {
                     let channel = self.channel.clone();
                     let routes = self.routes_rx.clone();
-                    let dialer = self.dialer.clone();
+                    let dialer = dialer.clone();
                     // Explicit-port mode: no global cap. The port set is operator-configured and
                     // bounded, so the per-port caps suffice; a global cap could wrongly throttle a
                     // legitimately busy multi-port config. (All-port mode passes `Some(..)`.)
@@ -184,7 +230,7 @@ impl<D: RealDialer> Forwarder<D> {
             PortSpec::All => {
                 let channel = self.channel.clone();
                 let routes = self.routes_rx.clone();
-                let dialer = self.dialer.clone();
+                let dialer = dialer.clone();
                 tasks.spawn(async move { run_tcp_all_ports(channel, routes, dialer).await });
             }
         }
@@ -194,7 +240,7 @@ impl<D: RealDialer> Forwarder<D> {
                 for port in ports {
                     let channel = self.channel.clone();
                     let routes = self.routes_rx.clone();
-                    let dialer = self.dialer.clone();
+                    let dialer = dialer.clone();
                     // Explicit-port mode: no global cap (bounded, operator-chosen port set; the
                     // per-port caps suffice). All-port mode passes `Some(..)`.
                     tasks.spawn(async move {
@@ -205,7 +251,7 @@ impl<D: RealDialer> Forwarder<D> {
             PortSpec::All => {
                 let channel = self.channel.clone();
                 let routes = self.routes_rx.clone();
-                let dialer = self.dialer.clone();
+                let dialer = dialer.clone();
                 tasks.spawn(async move { run_udp_all_ports(channel, routes, dialer).await });
             }
         }

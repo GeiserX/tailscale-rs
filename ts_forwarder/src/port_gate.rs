@@ -20,7 +20,7 @@
 //! flow this netstack doesn't know).
 //!
 //! The gate never dials anything and does not classify routes; every flow still goes through the
-//! per-port listener's classify → [`RealDialer`](crate::RealDialer) chokepoint.
+//! [`RealDialer`](crate::RealDialer), upstream for SYN-gated TCP and in the listener otherwise.
 
 use std::{
     collections::HashMap,
@@ -146,6 +146,13 @@ impl PortGate {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Avoid dialing a new TCP port we already know cannot get a listener.
+    /// Ingress rechecks under the lock after the asynchronous dial.
+    pub(crate) fn can_open_tcp(&self, port: u16) -> bool {
+        let inner = self.lock();
+        inner.active < inner.max_active || inner.tcp[port as usize].state != State::Closed
     }
 
     /// Offer one inbound packet to the forwarder netstack.

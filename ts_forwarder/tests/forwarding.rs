@@ -500,6 +500,31 @@ async fn exit_node_flow_is_dropped_under_direct_dialer() {
     );
 }
 
+/// The same flow with the SYN gate in front (the runtime's wiring): the peer's connect
+/// is reset before any handshake and the real destination is never dialed.
+#[tokio::test]
+async fn exit_node_flow_is_reset_before_handshake_under_direct_dialer() {
+    let (sink_addr, dial_count) = spawn_counting_sink().await;
+    let routes = RouteTable::new(["0.0.0.0/0".parse().unwrap()]);
+    let (peer_ch, _task) =
+        spawn_with_ingress(routes, DirectDialer, Some(vec![sink_addr.port()]), true).await;
+    let peer_local = SocketAddr::new(PEER_IP.into(), PEER_PORT);
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            peer_ch.tcp_connect(peer_local, sink_addr)
+        )
+        .await
+        .unwrap()
+        .is_err()
+    );
+    assert_eq!(
+        dial_count.load(Ordering::SeqCst),
+        0,
+        "DirectDialer must never egress an exit-node flow (anti-leak)"
+    );
+}
+
 /// Stands in for the internet in tests: classifies every flow as `Subnet` before handing it to
 /// [`HostExitDialer`], so the loopback test server is reachable while the socket path is unchanged.
 /// (`HostExitDialer` itself refuses loopback for exit-node flows.)
@@ -592,6 +617,31 @@ async fn exit_node_flow_to_loopback_is_refused_under_host_exit_dialer() {
     );
 }
 
+/// The same flow with the SYN gate in front (the runtime's wiring): the peer's connect
+/// is reset before any handshake and the real destination is never dialed.
+#[tokio::test]
+async fn exit_node_flow_to_loopback_is_reset_under_host_exit_dialer() {
+    let (sink_addr, dial_count) = spawn_counting_sink().await;
+    let routes = RouteTable::new(["0.0.0.0/0".parse().unwrap()]);
+    let (peer_ch, _task) =
+        spawn_with_ingress(routes, HostExitDialer, Some(vec![sink_addr.port()]), true).await;
+    let peer_local = SocketAddr::new(PEER_IP.into(), PEER_PORT);
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            peer_ch.tcp_connect(peer_local, sink_addr)
+        )
+        .await
+        .unwrap()
+        .is_err()
+    );
+    assert_eq!(
+        dial_count.load(Ordering::SeqCst),
+        0,
+        "an exit-node flow must never reach this host's loopback"
+    );
+}
+
 /// All-port mode: a flow to a destination port that is **not** in any explicit forward list is
 /// still forwarded for an advertised subnet route. `spawn_echo` binds an OS-assigned random
 /// port; the forwarder is built with `PortSpec::All` (no explicit port list at all), proving the
@@ -664,6 +714,30 @@ async fn all_ports_still_drops_exit_node_flow_under_direct_dialer() {
     // fail (the count can only stay 0 or rise). So this is a settle, not a race.
     tokio::time::sleep(Duration::from_millis(300)).await;
 
+    assert_eq!(
+        dial_count.load(Ordering::SeqCst),
+        0,
+        "all-port mode must still refuse an exit-node flow under DirectDialer (anti-leak)"
+    );
+}
+
+/// The same flow with the SYN gate in front (the runtime's wiring): the peer's connect
+/// is reset before any handshake and the real destination is never dialed.
+#[tokio::test]
+async fn all_ports_resets_exit_node_flow_under_direct_dialer() {
+    let (sink_addr, dial_count) = spawn_counting_sink().await;
+    let routes = RouteTable::new(["0.0.0.0/0".parse().unwrap()]);
+    let (peer_ch, _task) = spawn_with_ingress(routes, DirectDialer, None, true).await;
+    let peer_local = SocketAddr::new(PEER_IP.into(), PEER_PORT);
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            peer_ch.tcp_connect(peer_local, sink_addr)
+        )
+        .await
+        .unwrap()
+        .is_err()
+    );
     assert_eq!(
         dial_count.load(Ordering::SeqCst),
         0,
@@ -821,6 +895,23 @@ async fn spawn_gated_forwarder_with_handle<D: RealDialer>(
     routes: RouteTable,
     dialer: D,
 ) -> (Channel, tokio::task::JoinHandle<()>) {
+    spawn_with_ingress(routes, dialer, None, true).await
+}
+
+/// A gated all-port forwarder with only the [`ts_forwarder::PortGate`] in front (no SYN gate).
+async fn spawn_port_gated_forwarder_with_handle<D: RealDialer>(
+    routes: RouteTable,
+    dialer: D,
+) -> (Channel, tokio::task::JoinHandle<()>) {
+    spawn_with_ingress(routes, dialer, None, false).await
+}
+
+async fn spawn_with_ingress<D: RealDialer>(
+    routes: RouteTable,
+    dialer: D,
+    ports: Option<Vec<u16>>,
+    syn_gate: bool,
+) -> (Channel, tokio::task::JoinHandle<()>) {
     let config = netcore::Config::default();
     let (peer_pipe, mut from_peer) = WakingPipe::new(None);
     let (mut to_fwd, fwd_pipe) = WakingPipe::new(None);
@@ -840,7 +931,20 @@ async fn spawn_gated_forwarder_with_handle<D: RealDialer>(
     peer_ch.set_ips([PEER_IP.into()]).await.unwrap();
     fwd_ch.set_any_ip(true).await.unwrap();
 
-    let (forwarder, gate) = Forwarder::all_ports_gated(fwd_ch, routes, dialer, to_fwd.tx.clone());
+    let (mut forwarder, gate) = match ports {
+        Some(ports) => (Forwarder::new(fwd_ch, routes, dialer, ports, vec![]), None),
+        None => {
+            let (forwarder, gate) =
+                Forwarder::all_ports_gated(fwd_ch, routes, dialer, to_fwd.tx.clone());
+            (forwarder, Some(gate))
+        }
+    };
+    let reply = from_peer.tx.clone();
+    let syn = syn_gate.then(|| {
+        forwarder.syn_gate(to_fwd.tx.clone(), move |packet| {
+            assert!(reply.try_send(&packet))
+        })
+    });
     let task = tokio::spawn(async move {
         let _ = forwarder.run().await;
     });
@@ -850,19 +954,34 @@ async fn spawn_gated_forwarder_with_handle<D: RealDialer>(
         let batching = ts_netstack_smoltcp::netcore::experiment::enabled(
             ts_netstack_smoltcp::netcore::experiment::RX_BATCH,
         );
+        let admit = |p: &[u8]| {
+            if syn.as_ref().is_some_and(|syn| syn.consume(p)) {
+                return;
+            }
+            let pass = |p: &[u8]| {
+                if batching {
+                    to_fwd.tx.try_send_deferred(p)
+                } else {
+                    to_fwd.tx.try_send(p)
+                }
+            };
+            if let Some(gate) = &gate {
+                gate.ingress_with(p, pass);
+            } else {
+                pass(p);
+            }
+        };
         while let Some(p) = from_peer.rx.recv_async().await {
+            admit(&p);
             if batching {
-                gate.ingress_with(&p, |p| to_fwd.tx.try_send_deferred(p));
                 for _ in 1..64 {
                     let Some(p) = from_peer.rx.try_recv() else {
                         break;
                     };
-                    gate.ingress_with(&p, |p| to_fwd.tx.try_send_deferred(p));
+                    admit(&p);
                 }
                 to_fwd.tx.notify_receive();
                 tokio::task::yield_now().await;
-            } else {
-                gate.ingress(&p);
             }
         }
     });
@@ -947,7 +1066,7 @@ async fn gated_all_ports_still_drops_exit_node_flow_under_direct_dialer() {
     use tokio::io::AsyncWriteExt;
 
     let (sink_addr, dial_count) = spawn_counting_sink().await;
-    let peer_ch = spawn_gated_forwarder(
+    let (peer_ch, _task) = spawn_port_gated_forwarder_with_handle(
         RouteTable::new(["0.0.0.0/0".parse().unwrap()]),
         DirectDialer,
     )
@@ -960,12 +1079,110 @@ async fn gated_all_ports_still_drops_exit_node_flow_under_direct_dialer() {
     assert_eq!(dial_count.load(Ordering::SeqCst), 0);
 }
 
+type BackendReply = tokio::sync::oneshot::Sender<tokio::net::TcpStream>;
+struct WaitingDialer(tokio::sync::mpsc::UnboundedSender<BackendReply>);
+
+impl RealDialer for WaitingDialer {
+    async fn dial_tcp(
+        &self,
+        _: FlowClass,
+        _: SocketAddr,
+    ) -> Result<tokio::net::TcpStream, DialError> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.0.send(tx).unwrap();
+        Ok(rx.await.unwrap())
+    }
+
+    async fn dial_udp(&self, _: FlowClass, _: SocketAddr) -> Result<DialedUdp, DialError> {
+        unreachable!()
+    }
+}
+
+/// Go wgengine/netstack/netstack.go:1853-1892. Start two connects to the
+/// same destination, then complete the backend dials in reverse order.
+#[tokio::test]
+async fn explicit_ports_wait_for_the_matching_backend() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (peer, _task) = spawn_with_ingress(
+            RouteTable::new(["192.0.2.0/24".parse().unwrap()]),
+            WaitingDialer(tx),
+            Some(vec![443]),
+            true,
+        )
+        .await;
+        let connect = |port| {
+            let peer = peer.clone();
+            tokio::spawn(async move {
+                let local = SocketAddr::new(PEER_IP.into(), port);
+                peer.tcp_connect(local, "192.0.2.1:443".parse().unwrap())
+                    .await
+                    .unwrap()
+            })
+        };
+        let first = connect(1234);
+        let a = rx.recv().await.unwrap();
+        let second = connect(1235);
+        let b = rx.recv().await.unwrap();
+        assert!(!first.is_finished() && !second.is_finished());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        b.send(tokio::net::TcpStream::connect(addr).await.unwrap())
+            .unwrap();
+        let (mut server_b, _) = listener.accept().await.unwrap();
+        let mut second = second.await.unwrap();
+        assert!(!first.is_finished(), "the first SYN must still be held");
+        a.send(tokio::net::TcpStream::connect(addr).await.unwrap())
+            .unwrap();
+        let (mut server_a, _) = listener.accept().await.unwrap();
+        let mut first = first.await.unwrap();
+
+        first.write_all(b"a").await.unwrap();
+        second.write_all(b"b").await.unwrap();
+        assert_eq!(server_a.read_u8().await.unwrap(), b'a');
+        assert_eq!(server_b.read_u8().await.unwrap(), b'b');
+        server_a.write_all(b"A").await.unwrap();
+        server_b.write_all(b"B").await.unwrap();
+        assert_eq!(first.read_u8().await.unwrap(), b'A');
+        assert_eq!(second.read_u8().await.unwrap(), b'B');
+        assert!(rx.try_recv().is_err());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn gated_all_ports_shutdown_cancels_pending_dial() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (peer, task) = spawn_gated_forwarder_with_handle(
+        RouteTable::new(["192.0.2.0/24".parse().unwrap()]),
+        WaitingDialer(tx),
+    )
+    .await;
+    let local = SocketAddr::new(PEER_IP.into(), PEER_PORT);
+    let dst = "192.0.2.1:443".parse().unwrap();
+    let connect = tokio::spawn(async move { peer.tcp_connect(local, dst).await });
+    let mut dial = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    tokio::time::timeout(Duration::from_secs(5), dial.closed())
+        .await
+        .expect("dial outlived the forwarder");
+    connect.abort();
+}
+
 /// Cancelling a gated forwarder stops its on-demand listeners too: a port it had opened no
 /// longer accepts new connections afterwards (review finding: listener tasks were detached).
 #[tokio::test]
 async fn cancelling_gated_forwarder_stops_its_listeners() {
     let echo_addr = spawn_echo().await;
-    let (peer_ch, task) = spawn_gated_forwarder_with_handle(
+    let (peer_ch, task) = spawn_port_gated_forwarder_with_handle(
         RouteTable::new(["127.0.0.0/8".parse().unwrap()]),
         DirectDialer,
     )
