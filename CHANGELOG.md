@@ -106,6 +106,25 @@ Record breaking or significant changes here. All dates are UTC.
 * **runtime:** release MagicDNS TCP connections when clients stop reading ([#828](https://github.com/GeiserX/tailscale-rs/issues/828)) ([fda007d](https://github.com/GeiserX/tailscale-rs/commit/fda007d11e1e8ecb120f2fbb31a51f26f7bdd676))
 * **runtime:** resolve self for whoami and report inbound WhoIs grants ([#840](https://github.com/GeiserX/tailscale-rs/issues/840)) ([5fdd486](https://github.com/GeiserX/tailscale-rs/commit/5fdd4865afef2d768a0f9bde66766f4f100cc4f0))
 
+<!-- changelog.d -->
+### Change details
+
+* Control: a dial plan from control is no longer dropped when it arrives while another control dial is in flight.
+* Home DERP selection now honors control’s region scores. Netcheck reports the preferred region after hysteresis and keeps measured latencies unchanged.
+* Outbound TCP dials now allocate an available source port and release cancelled connections. Low-level callers should match Connected { handle, local } or Connected { handle, .. } and handle ConnectPending and ReapCancelled in exhaustive command matches. High-level socket signatures are unchanged.
+* MagicDNS closes a TCP connection if a response takes longer than 45 seconds to write, freeing its slot for another client.
+* MagicDNS can answer later DNS-over-TCP queries while an earlier lookup waits on an upstream resolver.
+* Taildrop receivers can wait for incoming files without polling, and no file that lands during the wait is missed.
+* The application and forwarding netstacks now drop and count excess outbound packets when their 512-packet output queues fill, keeping incoming traffic moving.
+* Stop Linux hosts from sending unrelated DNS queries to the tailnet link, keep tailnet short names working, and clear stale DNS settings on Linux and macOS when an empty configuration is applied.
+* Opt-in network monitoring detects Linux and macOS link changes, refreshes endpoints on minor changes and rebinds after major changes with a usable default route.
+* Userspace nodes now bind an explicitly configured PeerAPI port before advertising it. A zero or unavailable port prevents startup. Local Taildrop inboxes still work without a listener.
+* Registration now reports the rejection reason even when control also authorizes the machine or includes a login URL.
+* **runtime (breaking)** — `WhoIs::cap_map` now reports inbound grants from the looked-up node to this node. Embedders must stop using it for outbound authorization. Source attributes alone no longer match grants, and unsigned peers keep only Funnel ingress. `whois` also resolves self and IPv4-mapped IPv6 addresses and leaves user ID zero without a profile.
+* Forwarded TCP connections now wait for the backend and report refused destinations as connection failures.
+* IPv4 TUN devices now route the local service address even with DNS disabled. If the route cannot be installed, the TUN stays idle.
+<!-- /changelog.d -->
+
 ## [0.65.0](https://github.com/GeiserX/tailscale-rs/compare/v0.64.0...v0.65.0) (2026-12-12)
 
 
