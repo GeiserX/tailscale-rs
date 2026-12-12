@@ -52,6 +52,9 @@ pub enum DeviceState {
     /// The node key has expired (control reported the self-node's key expiry is in the past). The
     /// node must re-authenticate to continue. Surfaced from the netmap self-node, not registration.
     Expired,
+    /// Control removed this node (HTTP 404 on the map poll). The runner keeps
+    /// retrying. A new netmap with a self node supersedes the removal.
+    NodeRemoved,
     /// Registration hard-failed with a permanent reason (e.g. a bad/expired/unknown auth key). The
     /// control runner stops; this carries the typed reason. Not retried.
     Failed(RegistrationError),
@@ -64,7 +67,12 @@ pub enum DeviceState {
 /// replacing the previous "poll `ipv4_addr` until a deadline and report a generic timeout" workaround
 /// with an actionable reason.
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RegistrationError {
+    /// Control removed the node. The runner can recover on a later map.
+    #[error("node removed from the tailnet")]
+    NodeRemoved,
+
     /// Control rejected registration with a permanent reason — typically a bad, expired, or unknown
     /// auth key. The string is control's verbatim reason. **Permanent**: re-pairing (a new auth
     /// key) is required; retrying with the same key will not succeed.
@@ -98,9 +106,8 @@ pub enum RegistrationError {
 impl RegistrationError {
     /// Whether this outcome is **permanent** — re-pairing / new credentials are required and
     /// retrying as-is will not succeed (`AuthRejected`, `KeyExpired`). Everything else is not
-    /// permanent: `NetworkUnreachable`/`Timeout` are transient (retry may succeed), and `NeedsLogin`
-    /// is actionable-but-recoverable (the runtime keeps retrying and reaches `Running` once the user
-    /// authorizes the offered URL — so it is *not* permanent).
+    /// permanent. A retry may succeed after `NetworkUnreachable` or `Timeout`. A new map can
+    /// clear `NodeRemoved`, and authorizing the offered URL can resolve `NeedsLogin`.
     pub fn is_permanent(&self) -> bool {
         matches!(
             self,
@@ -119,6 +126,11 @@ impl From<&ts_control::Error> for RegistrationError {
                 RegistrationError::AuthRejected(reason.clone())
             }
             ts_control::Error::NetworkError(_) => RegistrationError::NetworkUnreachable,
+            // Keep the public conversion consistent with the map poll and the waiter.
+            ts_control::Error::Internal(
+                ts_control::InternalErrorKind::NodeRemoved,
+                ts_control::Operation::MapRequest,
+            ) => RegistrationError::NodeRemoved,
             // A 429 rate-limit is **transient** — control is asking us to wait, not rejecting us —
             // so it must NOT become a permanent `AuthRejected`. The control runner's `check_auth`
             // loop already intercepts `RateLimited` and sleeps the server delay before this mapping
@@ -157,6 +169,7 @@ pub(crate) async fn wait_for_running(
             let settled = match &*rx.borrow_and_update() {
                 DeviceState::Running => Some(Ok(())),
                 DeviceState::Failed(e) => Some(Err(e.clone())),
+                DeviceState::NodeRemoved => Some(Err(RegistrationError::NodeRemoved)),
                 DeviceState::Expired => Some(Err(RegistrationError::KeyExpired)),
                 DeviceState::NeedsLogin(u) => Some(Err(RegistrationError::NeedsLogin(u.clone()))),
                 // Transient, like `Connecting`: keep waiting rather than settling. `Reauthenticating`
@@ -205,6 +218,7 @@ mod tests {
             !RegistrationError::NeedsLogin("https://login.example/x".parse().unwrap())
                 .is_permanent()
         );
+        assert!(!RegistrationError::NodeRemoved.is_permanent());
         assert!(!RegistrationError::NetworkUnreachable.is_permanent());
         assert!(!RegistrationError::Timeout.is_permanent());
     }
@@ -225,6 +239,13 @@ mod tests {
                 ts_control::Operation::Registration
             )),
             RegistrationError::NetworkUnreachable
+        );
+        assert_eq!(
+            RegistrationError::from(&ts_control::Error::Internal(
+                ts_control::InternalErrorKind::NodeRemoved,
+                ts_control::Operation::MapRequest,
+            )),
+            RegistrationError::NodeRemoved
         );
         // A 429 rate-limit is TRANSIENT and must map to a non-permanent state, never the
         // `AuthRejected` catch-all (which would wrongly stop the runtime). This pins the explicit
@@ -286,6 +307,7 @@ mod tests {
                 DeviceState::Failed(RegistrationError::AuthRejected("bad".into())),
                 RegistrationError::AuthRejected("bad".into()),
             ),
+            (DeviceState::NodeRemoved, RegistrationError::NodeRemoved),
             (DeviceState::Expired, RegistrationError::KeyExpired),
             (
                 DeviceState::NeedsLogin("https://login.example/x".parse().unwrap()),

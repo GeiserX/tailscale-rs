@@ -2663,6 +2663,11 @@ impl Message<Status> for ControlRunner {
         }
         if let Some(err) = &st.err {
             tracing::warn!(error = %err, "control map poll");
+            if self.backend.on_poll_error(err) {
+                // Recovery needs a self-node verdict even when a resumed map
+                // carries the same self node as the last successful poll.
+                self.legacy.reset();
+            }
         }
         let epoch = self.backend.epoch();
         if let Some(m) = status_map(&mut self.handoff, &mut self.legacy, epoch, st) {
@@ -6734,7 +6739,10 @@ mod status_handoff_tests {
     use crate::key_handoff::tests::{Stack, map_status, persist};
 
     /// A runner over `stack`'s actors and bus, past registration.
-    async fn runner(stack: &Stack) -> ActorRef<ControlRunner> {
+    async fn runner(
+        stack: &Stack,
+    ) -> (ActorRef<ControlRunner>, watch::Receiver<crate::DeviceState>) {
+        let (state_tx, state_rx) = watch::channel(crate::DeviceState::Connecting);
         let config = ts_control::Config::default();
         let registered = AsyncControlClient::unstarted_for_test(
             &config,
@@ -6747,7 +6755,7 @@ mod status_handoff_tests {
                 config,
                 auth_key: None,
                 env: stack.env.clone(),
-                state_tx: watch::Sender::new(crate::DeviceState::Connecting),
+                state_tx,
                 tka_authority: watch::Sender::new(None),
                 home_region: watch::Sender::new(None),
                 control_time: watch::Sender::new(None),
@@ -6762,7 +6770,38 @@ mod status_handoff_tests {
         );
         runner.wait_for_startup().await;
         assert!(runner.is_alive(), "the runner starts");
-        runner
+        (runner, state_rx)
+    }
+
+    #[tokio::test]
+    async fn only_a_current_removal_changes_state_and_an_unchanged_self_recovers() {
+        use crate::DeviceState;
+        let stack = Stack::start().await;
+        let (runner, state) = runner(&stack).await;
+        let node = Arc::new(crate::peer_tracker::tka_tests::peer_node(
+            "self",
+            stack.startup.to_bytes(),
+            Vec::new(),
+        ));
+        let map = map_status(None, &node);
+        runner.ask(map.clone()).await.unwrap();
+        let mut failure = Status {
+            epoch: Epoch::initial().next(),
+            err: Some(ts_control::StatusError::NodeRemoved),
+            in_map_poll: false,
+            map: None,
+            ..map.clone()
+        };
+        runner.ask(failure.clone()).await.unwrap();
+        assert_eq!(*state.borrow(), DeviceState::Running);
+        failure.epoch = Epoch::initial();
+        runner.ask(failure.clone()).await.unwrap();
+        assert_eq!(*state.borrow(), DeviceState::NodeRemoved);
+        failure.err = None;
+        runner.ask(failure).await.unwrap();
+        assert_eq!(*state.borrow(), DeviceState::NodeRemoved);
+        runner.ask(map).await.unwrap();
+        assert_eq!(*state.borrow(), DeviceState::Running);
     }
 
     /// A map-bearing status sent to the runner hands the engine its `Persist` key once the map's
@@ -6771,7 +6810,7 @@ mod status_handoff_tests {
     #[tokio::test]
     async fn a_status_the_runner_accepts_hands_its_persist_key_to_the_engine() {
         let stack = Stack::start().await;
-        let runner = runner(&stack).await;
+        let (runner, _state) = runner(&stack).await;
         let new = Arc::new(NodeKeyPair::new());
         let node_of = |pair: &Arc<NodeKeyPair>| {
             Arc::new(crate::peer_tracker::tka_tests::peer_node(
