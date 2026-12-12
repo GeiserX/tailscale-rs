@@ -40,7 +40,11 @@
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
-use netstack::{netcore::Channel, netsock::TcpStream};
+use netstack::{
+    CreateSocket,
+    netcore::Channel,
+    netsock::{TcpListener, TcpStream},
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     sync::{Semaphore, watch},
@@ -74,13 +78,29 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 /// past this with no header terminator is `400` and the connection closed.
 const MAX_HEADERS: usize = 16 * 1024;
 
-/// Run the single peerAPI server on `channel`, accepting on `0.0.0.0:port` of the overlay netstack
-/// and dispatching each request by path. Returns on bind/accept failure — fail-closed: no server
-/// means peers can't use this node's peerAPI at all.
-///
-/// Binding the unspecified overlay address (rather than this node's specific tailnet IPv4) avoids a
-/// startup dependency on the self IP, which isn't known until the first netmap; the interface owns
-/// the node's tailnet address, so a peer dialing `<our-tailnet-ipv4>:port` is accepted here. IPv4-only.
+/// Bind before control can advertise the service. Go v1.106.0 ipn/ipnlocal/peerapi.go:122-150
+/// and local.go:6852-6888,6026-6035 derive the advertised port from a successful listen.
+/// Here control advertises a fixed port, so we cannot substitute an ephemeral one. Binding
+/// the overlay wildcard works before the first netmap assigns our address.
+pub(crate) async fn bind(channel: &Channel, port: u16) -> std::io::Result<TcpListener> {
+    if port == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "peerAPI requires a nonzero port",
+        ));
+    }
+    let addr = SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, port));
+    let listener = channel
+        .tcp_listen(addr)
+        .await
+        .map_err(std::io::Error::other)?;
+    if listener.local_addr().port() != port {
+        return Err(std::io::Error::other("peerAPI listener port mismatch"));
+    }
+    Ok(listener)
+}
+
+/// Serve on the listener acquired during startup. Returns on terminal accept failure.
 ///
 /// `view_rx` is the live [`DnsView`] shared with the MagicDNS responder (same control/peer state);
 /// the DoH handler resolves queries against it and the Taildrop handler reads the self-node cap and
@@ -95,7 +115,7 @@ const MAX_HEADERS: usize = 16 * 1024;
 /// `101 Switching Protocols`, and pushed to the sink when one is present, else `404` (fail-closed).
 pub(crate) async fn serve(
     channel: Channel,
-    port: u16,
+    listener: TcpListener,
     view_rx: watch::Receiver<Arc<DnsView>>,
     filter_rx: LiveFilterRx,
     forward_exit_egress: bool,
@@ -103,19 +123,7 @@ pub(crate) async fn serve(
     taildrop: Option<Arc<TaildropStore>>,
     funnel_ingress: FunnelIngressSlot,
 ) {
-    use std::net::Ipv4Addr;
-
-    use netstack::CreateSocket;
-
-    let addr = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port);
-    let listener = match channel.tcp_listen(addr).await {
-        Ok(l) => l,
-        Err(e) => {
-            tracing::error!(error = %e, %addr, "peerapi: tcp listen failed; server inert");
-            return;
-        }
-    };
-    tracing::debug!(%addr, taildrop = taildrop.is_some(), "peerapi server accepting");
+    tracing::debug!(addr = %listener.local_addr(), taildrop = taildrop.is_some(), "peerapi server accepting");
 
     let inflight = Arc::new(Semaphore::new(MAX_INFLIGHT));
 
@@ -745,7 +753,134 @@ impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for BodyReader<S> {
 mod tests {
     use std::net::{IpAddr, Ipv4Addr};
 
+    use kameo::actor::{ActorRef, Spawn};
+    use netstack::HasChannel;
+
     use super::*;
+    use crate::{Env, env::ForwarderConfig, magic_dns::MagicDnsActor, security::SecurityGuard};
+
+    fn start(
+        config: &ts_control::Config,
+        channel: Channel,
+    ) -> (SecurityGuard, ActorRef<MagicDnsActor>, Env) {
+        let (shutdown, rx) = watch::channel(false);
+        let env = Env::new(
+            ts_keys::NodeState::generate(),
+            rx,
+            ForwarderConfig::from_control_config(config),
+        );
+        let mut guard = SecurityGuard::new(shutdown);
+        guard.watch(&env.bus);
+        let actor = MagicDnsActor::spawn((env.clone(), channel, watch::channel(None).1));
+        guard.watch(&actor);
+        (guard, actor, env)
+    }
+
+    #[tokio::test]
+    async fn startup_waits_for_the_advertised_listener() {
+        use netstack::netcore::{Command, Request, smoltcp::time::Instant, tcp::listen};
+
+        async fn next_tcp(stack: &mut netstack::CoreStack) -> Request {
+            loop {
+                let request = stack.wait_for_cmd().await.unwrap();
+                if matches!(request.command, Command::TcpListen(_)) {
+                    return request;
+                }
+                stack.process_one_cmd(request);
+            }
+        }
+
+        let config = ts_control::Config {
+            peerapi_port: Some(43210),
+            accept_dns: false,
+            ..Default::default()
+        };
+        let mut stack = netstack::CoreStack::new(Default::default(), Instant::ZERO);
+        let (guard, actor, mut env) = start(&config, stack.command_channel());
+        // Drive the overlay one command at a time. Withhold the TCP bind acknowledgement
+        // and check the same startup barrier Runtime::spawn awaits before starting control.
+        timeout(Duration::from_secs(5), async {
+            let ready = guard.ready(&actor);
+            tokio::pin!(ready);
+            let bind = next_tcp(&mut stack).await;
+            assert!(futures::poll!(&mut ready).is_pending());
+            stack.process_one_cmd(bind);
+            ready.await.unwrap();
+
+            let accept = next_tcp(&mut stack).await;
+            let Command::TcpListen(listen::Command::Accept { handle }) = accept.command else {
+                panic!("expected accept on the original listener");
+            };
+            assert_eq!(handle.port(), config.advertised_services()[0].port);
+            // Lose the listener after startup. The watched actor must stop with it.
+            drop(accept.resp);
+            drop(env.shutdown.wait_for(|stopping| *stopping).await.unwrap());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn startup_rejects_an_occupied_overlay_port() {
+        let (mut stack, _pipe) = netstack::piped(Default::default());
+        let channel = stack.command_channel();
+        let task = tokio::spawn(async move { stack.run_tokio().await });
+        let occupied = channel
+            .tcp_listen("100.64.0.1:43210".parse().unwrap())
+            .await
+            .unwrap();
+        let config = ts_control::Config {
+            peerapi_port: Some(occupied.local_addr().port()),
+            ..Default::default()
+        };
+        let (guard, actor, env) = start(&config, channel);
+        assert!(guard.ready(&actor).await.is_err());
+        assert!(*env.shutdown.borrow());
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn startup_rejects_zero_before_control() {
+        let config = ts_control::Config {
+            server_url: "http://127.0.0.1:0".parse().unwrap(),
+            disable_port_mapper: true,
+            peerapi_port: Some(0),
+            ..Default::default()
+        };
+        let err = crate::Runtime::spawn(config, None, ts_keys::NodeState::generate())
+            .await
+            .err()
+            .expect("a zero peerAPI port must stop runtime startup");
+        assert_eq!(
+            err.target_actor.unwrap().ty,
+            std::any::type_name::<MagicDnsActor>()
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_keeps_default_and_inbox_only_off_the_network() {
+        let (mut stack, _pipe) = netstack::piped(Default::default());
+        let channel = stack.command_channel();
+        let task = tokio::spawn(async move { stack.run_tokio().await });
+        let (root, _store) = tmp_store();
+        std::fs::write(root.join("received"), b"abc").unwrap();
+        for taildrop_dir in [None, Some(root.clone())] {
+            let config = ts_control::Config {
+                taildrop_dir,
+                ..Default::default()
+            };
+            let (guard, actor, env) = start(&config, channel.clone());
+            guard.ready(&actor).await.unwrap();
+            assert!(config.advertised_services().is_empty());
+            assert!(channel.bound_tcp_ports().await.unwrap().is_empty());
+            assert_eq!(env.taildrop_store.is_some(), config.taildrop_dir.is_some());
+            if let Some(store) = env.taildrop_store {
+                assert_eq!(store.open_file("received").unwrap().1, 3);
+            }
+        }
+        task.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     fn req_with<'a>(
         buf: &'a [u8],
