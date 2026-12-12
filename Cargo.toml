@@ -126,7 +126,8 @@ smallvec = "1.15"
 static_assertions = "1.1"
 smoltcp = { version = "0.14", default-features = false }
 thiserror = { version = "2", default-features = false }
-tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros"] }
+# 1.53.3 adds AsyncFd::register_with_interest (ts_runtime network monitor).
+tokio = { version = "1.53.3", default-features = false, features = ["rt-multi-thread", "macros"] }
 tokio-util = { version = "0.7", default-features = false }
 # The standalone `Service` trait crate (NOT full `tower`) — used only by the facade's optional
 # `hyper` feature so the tailnet HTTP connector can implement `Service<Uri>` (hyper-util's sealed

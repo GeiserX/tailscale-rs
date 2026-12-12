@@ -943,40 +943,50 @@ mod system {
     // IPv6-only default. Ignore the kernel's unreachable (::/0, lo, reject) sentinel.
     #[cfg(target_os = "linux")]
     fn default_route() -> io::Result<Option<String>> {
-        use std::{
-            fs::File,
-            io::{BufRead, BufReader},
-        };
+        use std::{fs::File, io::BufReader};
         for (path, v6) in [("/proc/net/route", false), ("/proc/net/ipv6_route", true)] {
             let file = match File::open(path) {
                 Ok(file) => file,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e),
             };
-            let mut best = None;
-            for line in BufReader::new(file).lines().take(1000) {
-                if let Some((metric, name)) = route_row(&line?, v6)
-                    && best.as_ref().is_none_or(|(old, _)| metric < *old)
-                {
-                    best = Some((metric, name.to_owned()));
-                }
-            }
-            if let Some((_, name)) = best {
+            if let Some(name) = best_default(BufReader::new(file), v6)? {
                 return Ok(Some(name));
             }
         }
         Ok(None)
     }
 
+    /// The lowest-metric default row of one route table. Rows are read as bytes: Linux allows
+    /// interface names that are not UTF-8, and one on an unrelated row must not fail the scan.
+    /// Names convert lossily, the same way the getifaddrs snapshot converts them.
+    #[cfg(any(test, target_os = "linux"))]
+    fn best_default(table: impl std::io::BufRead, v6: bool) -> io::Result<Option<String>> {
+        let mut best: Option<(u32, String)> = None;
+        for line in table.split(b'\n').take(1000) {
+            let line = line?;
+            let line = String::from_utf8_lossy(&line);
+            if let Some((metric, name)) = route_row(&line, v6)
+                && best.as_ref().is_none_or(|(old, _)| metric < *old)
+            {
+                best = Some((metric, name.to_owned()));
+            }
+        }
+        Ok(best.map(|(_, name)| name))
+    }
+
     #[cfg(any(test, target_os = "linux"))]
     fn route_row(line: &str, v6: bool) -> Option<(u32, &str)> {
         let fields: Vec<_> = line.split_ascii_whitespace().collect();
         let (name, metric, flags) = match fields.as_slice() {
+            // Destination ::/0 with a zero-length source prefix. A source-specific default
+            // applies only to that source, so it is not the general default
+            // (Linux net/ipv6/ip6_fib.c, subtrees).
             [
                 "00000000000000000000000000000000",
                 "00",
                 _,
-                _,
+                "00",
                 _,
                 metric,
                 _,
@@ -1143,6 +1153,27 @@ mod system {
             let v6 = "00000000000000000000000000000000 00 0 00 0 000000ff 0 0 00000003 eth1";
             assert_eq!(route_row(v6, true), Some((255, "eth1")));
             assert_eq!(route_row(&v6.replace("00000003", "00200200"), true), None);
+            // A source-specific ::/0 (source prefix length 0x40) is not the general default.
+            let sourced = "00000000000000000000000000000000 00 20010db8000000000000000000000000 40 \
+                           0 00000001 0 0 00000003 eth2";
+            assert_eq!(route_row(sourced, true), None);
+            let table = format!("{sourced}\n{v6}\n");
+            assert_eq!(
+                best_default(table.as_bytes(), true).unwrap().as_deref(),
+                Some("eth1")
+            );
+        }
+
+        #[test]
+        fn non_utf8_interface_names_do_not_fail_the_route_scan() {
+            let table: &[u8] = b"Iface Destination Gateway Flags RefCnt Use Metric Mask\n\
+                eth0 00000000 0100A8C0 0003 0 0 100 00000000\n\
+                \xffbad 0000A8C0 00000000 0001 0 0 0 00FFFFFF\n";
+            assert_eq!(best_default(table, false).unwrap().as_deref(), Some("eth0"));
+            // A non-UTF-8 default keeps the lossy name the getifaddrs snapshot records.
+            let table: &[u8] = b"w\xfflan0 00000000 0100A8C0 0003 0 0 5 00000000\n";
+            let lossy = c"w\xfflan0".to_string_lossy().into_owned();
+            assert_eq!(best_default(table, false).unwrap(), Some(lossy));
         }
 
         #[cfg(target_os = "macos")]
