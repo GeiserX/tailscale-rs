@@ -45,8 +45,7 @@ use ts_derp::RegionId;
 /// The lowest latency seen for each DERP region across the retained measurement history — the Rust
 /// analog of the map Go's `netcheck.Client.RecentRegionLatency()` returns, and the input
 /// `suggest_exit_node` ranks candidate regions on. A region absent from the map has no recent
-/// measurement (Go's missing map key), which `min_latency_derp_region` sorts as the largest
-/// possible latency.
+/// measurement and ranks after every measured region.
 pub type RegionLatencies = HashMap<RegionId, core::time::Duration>;
 
 /// A peer being considered as an exit-node suggestion, carrying exactly the inputs the suggestion
@@ -283,34 +282,22 @@ pub(crate) fn suggest_exit_node(
 /// The region with the lowest recent latency in `region_latency`, tiebroken by the lowest region id;
 /// `None` when the winner has no usable latency. Pure port of Go `minLatencyDERPRegion`.
 ///
-/// Mirrors Go's `slices.MinFunc` semantics exactly: a region missing from the latency map is treated
-/// as the maximum latency (so a region with *any* measurement always beats one with none), ties on
-/// latency break to the lower region id, and if the winning region's latency is missing *or* exactly
-/// zero the function returns `None` (Go returns `0`) — signalling the caller to fall back to a
-/// uniform region pick. `regions` is the candidate region set and is never empty when called.
+/// Go v1.106.0 `net/netcheck/netcheck.go:206-214` ranks defined entries first, then latency,
+/// then region ID. Since an unmeasured winner triggers fallback anyway, we can skip missing
+/// entries. Keep zero in the ranking until after selection (`ipn/ipnlocal/local.go:9604-9612`).
 fn min_latency_derp_region(
     regions: &[RegionId],
     region_latency: &RegionLatencies,
 ) -> Option<RegionId> {
-    // Go's `regionLatency[region]` map access, keyed by region id.
-    let latency_of =
-        |region: RegionId| -> Option<core::time::Duration> { region_latency.get(&region).copied() };
-
-    // `slices.MinFunc`: a missing latency sorts as the largest possible value; ties break to the
-    // lower region id. Using `Duration::MAX` as the "missing" sentinel matches Go's
-    // `largeDuration = math.MaxInt64` semantics (any real measurement is smaller).
-    let max_duration = core::time::Duration::MAX;
-    let min = regions.iter().copied().min_by(|&i, &j| {
-        let il = latency_of(i).unwrap_or(max_duration);
-        let jl = latency_of(j).unwrap_or(max_duration);
-        il.cmp(&jl).then_with(|| i.0.get().cmp(&j.0.get()))
-    })?;
-
-    // Go: if the winner's latency is missing or 0, return 0 (⇒ caller does a uniform pick).
-    match latency_of(min) {
-        Some(latency) if !latency.is_zero() => Some(min),
-        _ => None,
-    }
+    let (latency, region) = regions
+        .iter()
+        .filter_map(|&region| {
+            region_latency
+                .get(&region)
+                .map(|&latency| (latency, region))
+        })
+        .min()?;
+    (!latency.is_zero()).then_some(region)
 }
 
 /// A uniformly-random region from `regions` — the production [`SelectRegion`](crate::exit_node_suggest::SelectRegion).
@@ -603,18 +590,20 @@ mod tests {
         assert_eq!(got.name, "peer2");
     }
 
-    /// A region missing from the latency map is treated as max latency, so a region WITH a
-    /// measurement always wins — even a higher id beats a missing one only when... no: lower latency
-    /// wins. Here region 3 has 10ms, region 1 is missing ⇒ region 3 wins despite the higher id.
+    /// Even the largest representable latency ranks ahead of a missing measurement.
     #[test]
     fn missing_latency_loses_to_measured_region() {
-        let r = latencies(&[(3, 10)]); // region 1 absent from the map
+        use core::time::Duration;
+
         let cands = [candidate(1, Some(1)), candidate(3, Some(3))];
         let select_node = pick_node(vec!["stable3"], None, "stable3");
-        let got = suggest_exit_node(Some(3), &r, &cands, None, &unused_region(), &select_node)
-            .expect("ok")
-            .expect("some");
-        assert_eq!(got.id, StableNodeId("stable3".into()));
+        for latency in [Duration::from_millis(10), Duration::MAX] {
+            let r = RegionLatencies::from([(region(3), latency)]);
+            let got = suggest_exit_node(Some(3), &r, &cands, None, &unused_region(), &select_node)
+                .expect("ok")
+                .expect("some");
+            assert_eq!(got.id, StableNodeId("stable3".into()));
+        }
     }
 
     /// Candidate predicate — a peer WITHOUT the suggest-exit-node cap is excluded. With only one
@@ -741,6 +730,12 @@ mod tests {
         assert_eq!(
             min_latency_derp_region(&[region(1), region(2)], &req),
             Some(region(1))
+        );
+        // Zero wins over a positive latency, then triggers the fallback (local.go:9605-9608).
+        let mixed = latencies(&[(1, 10), (2, 0)]);
+        assert_eq!(
+            min_latency_derp_region(&[region(1), region(2)], &mixed),
+            None
         );
         // All zero ⇒ None (caller falls back to select_region).
         let rz = latencies(&[(1, 0), (2, 0)]);
