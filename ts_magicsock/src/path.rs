@@ -493,7 +493,7 @@ impl PeerPaths {
     /// sweep probe every candidate, including the one we just heartbeated. Keep the
     /// outstanding transactions since a pong can still reach the rebound port, but mark them as
     /// sent before the rebind: their pongs confirm a path and nothing more
-    /// ([`probe_predates_rebind`](Self::probe_predates_rebind)).
+    /// (`probe_predates_rebind`).
     /// Go wgengine/magicsock/endpoint.go:1903-1912,1962-1968.
     pub fn invalidate_best(&mut self) {
         self.best = None;
