@@ -297,6 +297,11 @@ impl RelayPath {
         if expired {
             return None;
         }
+        if self.confirmed.is_none() {
+            // The first valid pong ends the handshake. Discard its other probes so
+            // their replies cannot refresh trust (Go v1.106.0 relaymanager.go:709-730, 1010-1023).
+            self.in_flight.clear();
+        }
         match self.confirmed {
             // A pong from a *different*, no-faster address of the same endpoint is a rival: it
             // neither takes over nor refreshes the address currently in use. (The direct path
@@ -637,6 +642,16 @@ mod tests {
             Some((relay, elapsed))
         );
         assert_eq!(path.usable(now + elapsed), Some((relay, 7)));
+
+        // The retry was sent before confirmation. Its reply cannot refresh this path,
+        // even if it arrives within the normal refresh timeout.
+        let confirmed = now + elapsed;
+        assert_eq!(
+            path.note_pong([2; 12], confirmed + Duration::from_secs(3)),
+            None
+        );
+        assert_eq!(path.latency(), Some(elapsed));
+        assert_eq!(path.usable(confirmed + TRUST_DURATION), None);
     }
 
     #[test]
