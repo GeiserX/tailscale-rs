@@ -205,7 +205,7 @@ pub(crate) async fn serve(
 /// Serve length-prefixed DNS queries on one connection with the shipped [`overlay_resolver`].
 ///
 /// Generic over the stream so the loop that actually ships — framing, pipelining, the
-/// malformed-query disposition — is the one exercised by tests, without standing up a netstack.
+/// unanswered-query disposition — is the one exercised by tests, without standing up a netstack.
 async fn serve_conn<S>(stream: S, view_rx: watch::Receiver<Arc<DnsView>>, channel: Channel)
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -675,11 +675,12 @@ mod tests {
         assert_eq!(response_rcode(&replies[1]), 0, "NOERROR");
     }
 
-    /// A message that announces a length and then holds bytes that are not a DNS query is dropped
-    /// and the connection closed — the same disposition the UDP responder gives a malformed query,
-    /// never a synthesized reply.
+    /// A message too short to carry a DNS header gets no reply, the same disposition the UDP
+    /// responder gives it. The connection stays open for later queries
+    /// (`c22_failed_query_keeps_connection_open_for_later_queries`); here the client's half-close
+    /// ends it.
     #[tokio::test]
-    async fn malformed_query_closes_without_answering() {
+    async fn headerless_query_gets_no_reply() {
         let replies = framed_exchange(forwardless_view(), &[framed(&[0u8; 3])]).await;
         assert!(
             replies.is_empty(),
