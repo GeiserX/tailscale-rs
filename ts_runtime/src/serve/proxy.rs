@@ -424,9 +424,81 @@ where
     }
 }
 
+/// The backend's answer to an upgrade request, after any interim 1xx heads were relayed.
+enum Answer {
+    /// A final head that parsed: the head bytes, its status, and for 101 whether the `Upgrade`
+    /// protocol matches the request.
+    Final(Vec<u8>, u16, bool),
+    /// A head that does not parse as an HTTP/1 response.
+    Malformed,
+}
+
+/// Read one response head from `backend`, starting with the bytes already in `pending`. Returns
+/// the head through its blank line and leaves any bytes after it in `pending`.
+async fn read_response_head<S>(backend: &mut S, pending: &mut Vec<u8>) -> io::Result<Vec<u8>>
+where
+    S: AsyncRead + Unpin,
+{
+    let mut tmp = [0u8; 1024];
+    loop {
+        if let Some(end) = crate::peerapi_doh::find_header_end(pending) {
+            let rest = pending.split_off(end);
+            return Ok(std::mem::replace(pending, rest));
+        }
+        let limit = tmp
+            .len()
+            .min(super::MAX_HTTP_HEAD.saturating_sub(pending.len()));
+        if limit == 0 {
+            return Err(invalid("response head too large"));
+        }
+        let n = backend.read(&mut tmp[..limit]).await?;
+        if n == 0 {
+            return Err(invalid("no response head"));
+        }
+        pending.extend_from_slice(&tmp[..n]);
+    }
+}
+
+/// Relay interim 1xx heads (103 Early Hints, 100 Continue) to the client in order and return the
+/// final answer. Go's transport treats every 1xx except 101 as interim and the reverse proxy
+/// relays each one (net/http transport.go:2711-2729, httputil/reverseproxy.go:546-560).
+async fn read_answer<S, W>(
+    backend: &mut S,
+    pending: &mut Vec<u8>,
+    writer: &mut W,
+    requested: &str,
+) -> io::Result<Answer>
+where
+    S: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    loop {
+        let head = read_response_head(backend, pending).await?;
+        let mut headers = [httparse::EMPTY_HEADER; super::MAX_HTTP_HEADERS];
+        let mut parsed = httparse::Response::new(&mut headers);
+        let code = match (parsed.parse(&head), parsed.code) {
+            (Ok(httparse::Status::Complete(_)), Some(code)) => code,
+            _ => return Ok(Answer::Malformed),
+        };
+        if (100..200).contains(&code) && code != 101 {
+            writer.write_all(&head).await?;
+            writer.flush().await?;
+            continue;
+        }
+        let matched = code == 101
+            && upgrade_type(parsed.headers)
+                .is_some_and(|proto| proto.eq_ignore_ascii_case(requested.as_bytes()));
+        return Ok(Answer::Final(head, code, matched));
+    }
+}
+
 /// Go's ReverseProxy splices both directions only after the backend answers 101 with a matching
 /// `Upgrade` protocol (net/http/httputil/reverseproxy.go:822-832 handleUpgradeResponse). Until
 /// then no client byte reaches the backend.
+///
+/// While it waits for the answer, Go's server reads one byte ahead from the client and cancels
+/// the request if the client closes (net/http server.go:741-776, 809-817). Do the same: a client
+/// that goes away ends the wait, and a byte it sends is kept and forwarded after 101.
 async fn upgrade<R, W>(
     head: &[u8],
     requested: &str,
@@ -439,19 +511,32 @@ where
     W: AsyncWrite + Unpin,
 {
     backend.write_all(head).await?;
-    let (response, end) = super::read_http_head(backend)
-        .await
-        .ok_or_else(|| invalid("no response head"))?;
-    let mut headers = [httparse::EMPTY_HEADER; super::MAX_HTTP_HEADERS];
-    let mut parsed = httparse::Response::new(&mut headers);
-    let is_101 = matches!(
-        parsed.parse(&response[..end]),
-        Ok(httparse::Status::Complete(_))
-    ) && parsed.code == Some(101);
-    if is_101 {
-        let matched = upgrade_type(parsed.headers)
-            .is_some_and(|proto| proto.eq_ignore_ascii_case(requested.as_bytes()));
-        if !matched {
+    let mut pending = Vec::new();
+    let mut early = Vec::new();
+    let answer = {
+        let answer = read_answer(backend, &mut pending, &mut writer, requested);
+        tokio::pin!(answer);
+        let mut byte = [0u8; 1];
+        loop {
+            if !early.is_empty() {
+                break (&mut answer).await?;
+            }
+            tokio::select! {
+                result = &mut answer => break result?,
+                n = reader.read(&mut byte) => {
+                    if n? == 0 {
+                        return Err(io::ErrorKind::UnexpectedEof.into());
+                    }
+                    early.push(byte[0]);
+                }
+            }
+        }
+    };
+    let (response, code, matched) = match answer {
+        Answer::Final(response, code, matched) if code != 101 || matched => {
+            (response, code, matched)
+        }
+        Answer::Final(..) | Answer::Malformed => {
             writer
                 .write_all(
                     b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -459,18 +544,20 @@ where
                 .await?;
             drop(writer.flush().await);
             drop(writer.shutdown().await);
-            return Err(invalid("backend upgrade protocol mismatch"));
+            return Err(invalid("backend upgrade response refused"));
         }
-    }
+    };
     writer.write_all(&response).await?;
+    writer.write_all(&pending).await?;
+    writer.flush().await?;
     let (mut from_backend, mut to_backend) = backend.split();
     let download = async {
         tokio::io::copy(&mut from_backend, &mut writer).await?;
         writer.shutdown().await
     };
-    if is_101 {
+    if code == 101 && matched {
         let upload = async {
-            tokio::io::copy(&mut reader, &mut to_backend).await?;
+            tokio::io::copy(&mut early.as_slice().chain(reader), &mut to_backend).await?;
             to_backend.shutdown().await
         };
         tokio::try_join!(download, upload)?;
