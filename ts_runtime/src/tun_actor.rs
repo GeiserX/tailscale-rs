@@ -5244,11 +5244,13 @@ mod tests {
                 .await
                 .unwrap();
 
-            // DNS-only StateUpdate (node: None) changes domain A -> B.
+            // DNS-only StateUpdate (node: None) changes domain A -> B, and is applied by the
+            // StateUpdate itself, not by a later PeerState.
             actor
                 .ask(state_update(None, Some(dns_cfg(&["b.ts.net"]))))
                 .await
                 .unwrap();
+            assert_eq!(log.lock().unwrap().dns_calls.len(), 2);
             // Repeated identical StateUpdate and PeerState must not re-apply.
             actor
                 .ask(state_update(None, Some(dns_cfg(&["b.ts.net"]))))
