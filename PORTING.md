@@ -1869,14 +1869,12 @@ revision does not re-derive them.
   tracker stamps every snapshot `withdrawn`; the dataplane then removes every tunnel peer and
   empties its outbound tables, and recovers only from a snapshot that is not withdrawn and names
   the key the tunnel runs. The differences below are deliberate, each with the test that holds it.
-  - **Host routes and DNS are not emptied while blocked.** Go empties the router and DNS config when it
-    blocks (`enterStateLocked`, `local.go:7199-7205`); here only the tunnel is withdrawn, and the host's routes and
-    resolver keep following the peer set. Tailnet routes may stay installed, but traffic to a tailnet address is dropped at the tunnel only while a TUN route still covers that address;
-    once an accepted map removes the selected exit peer, the host routes drop the split-default
-    routes and internet-bound exit traffic follows the host's default route. Go
-    reaches the same end state by emptying the router config (`local.go:7204`). A follow-up
-    (#859) makes a block also clear the host routes and DNS, and restore them on recovery, as Go
-    does (`local.go:7199-7204`).
+  - **Host routes and DNS are emptied while blocked, as in Go** (`local.go:7199-7204`). On a withdrawn
+    snapshot the TUN actor applies no route into the TUN (tailnet, subnet, exit, LAN and quad-100
+    routes all go) and no host DNS, and the next snapshot that is not withdrawn restores both
+    (`a_withdrawn_tunnel_clears_host_routes_and_dns_until_recovery`). Host traffic follows the
+    host's own routes meanwhile, as in Go. One difference: the interface keeps its own address,
+    where Go's empty `router.Config` also drops it; that address routes nothing else into the TUN.
   - **A removal blocks whatever `WantRunning` is.** Go blocks only a node that wants to run
     (`local.go:7277-7279`); here a removed node's tunnel is withdrawn either way
     (`a_removed_node_is_withdrawn_once_and_only_a_map_lifts_it`).
