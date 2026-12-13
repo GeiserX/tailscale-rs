@@ -693,6 +693,11 @@ fn apply_peer_deltas(
 /// Patchable fields (`Key`, `KeyExpiry`, `KeySignature`, `DiscoKey`, `Endpoints`, `HomeDERP`,
 /// `Cap`, `CapMap`, `Online`, `LastSeen`) and fields `peerChangeDiff` ignores
 /// (`DataPlaneAuditLogID`, `StableTailnetID`, `Capabilities`) may differ.
+///
+/// The comparison runs on the decoded [`Node`], which keeps only the plaintext exit-node DNS
+/// resolvers (`Resolver::from_serde`): a row whose only change is an
+/// encrypted resolver's address or a `BootstrapResolution` list reads as patchable and keeps
+/// `Cap`, where Go replaces it.
 pub(crate) fn can_patch_peer(was: &Node, next: &Node) -> bool {
     was.id == next.id
         && was.stable_id == next.stable_id

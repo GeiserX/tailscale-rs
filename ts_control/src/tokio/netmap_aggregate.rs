@@ -68,12 +68,12 @@ pub(crate) enum FoldOutcome {
     Update,
 }
 
-/// A peer, as control last described it, alongside its decoded row for shared restatement
-/// eligibility (`fold::preserve_cap_on_restatement`) and user-profile tracking.
+/// A peer, as control last described it, with the two ids the user-profile list follows.
 #[derive(Debug, Clone)]
 struct Peer {
     raw: Box<RawValue>,
-    node: crate::Node,
+    user: UserId,
+    sharer: UserId,
 }
 
 /// The self node, as control last sent it (without the log-upload token).
@@ -570,7 +570,8 @@ impl NetmapAggregate {
     ) -> Result<(), NetmapAggregateError> {
         let peer = |node: &ts_control_serde::Node<'_>, raw: &RawValue| Peer {
             raw: raw.to_owned(),
-            node: crate::Node::from(node),
+            user: node.user,
+            sharer: node.sharer,
         };
 
         if let Some(peers) = typed.peers.as_ref().filter(|p| !p.is_empty()) {
@@ -599,16 +600,22 @@ impl NetmapAggregate {
                 .flatten()
                 .zip(raw.peers_changed.iter().flatten())
             {
-                let mut node = crate::Node::from(wire);
-                let mut raw = (*raw).to_owned();
-                if !removed_ids.remove(&node.id)
-                    && let Some(prev) = self.peers.get(&node.id)
-                    && super::fold::preserve_cap_on_restatement(&prev.node, &mut node)
+                let mut row = peer(wire, raw);
+                // Only a restated known peer needs its decoded rows, decoded from the row this
+                // aggregate holds (which carries every patch so far), so the decision is the
+                // fold's, made on the same fields.
+                if !removed_ids.remove(&wire.id)
+                    && let Some(prev) = self.peers.get(&wire.id)
                 {
-                    let cap = serde_json::value::to_raw_value(&node.cap)?;
-                    raw = set_members(&raw, [("Cap", Some(cap))])?;
+                    let was: ts_control_serde::Node<'_> = serde_json::from_str(prev.raw.get())?;
+                    let mut node = crate::Node::from(wire);
+                    if super::fold::preserve_cap_on_restatement(&crate::Node::from(&was), &mut node)
+                    {
+                        let cap = serde_json::value::to_raw_value(&node.cap)?;
+                        row.raw = set_members(&row.raw, [("Cap", Some(cap))])?;
+                    }
                 }
-                self.peers.insert(node.id, Peer { raw, node });
+                self.peers.insert(wire.id, row);
             }
 
             for (id, seen) in &typed.peer_seen_change {
@@ -619,14 +626,12 @@ impl NetmapAggregate {
                         None
                     };
                     peer.raw = set_members(&peer.raw, [("LastSeen", last_seen)])?;
-                    peer.node.last_seen = seen.then_some(now);
                 }
             }
             for (id, online) in &typed.online_change {
                 if let Some(peer) = self.peers.get_mut(id) {
-                    let online_raw = serde_json::value::to_raw_value(online)?;
-                    peer.raw = set_members(&peer.raw, [("Online", Some(online_raw))])?;
-                    peer.node.online = Some(*online);
+                    let online = serde_json::value::to_raw_value(online)?;
+                    peer.raw = set_members(&peer.raw, [("Online", Some(online))])?;
                 }
             }
         }
@@ -644,8 +649,7 @@ impl NetmapAggregate {
             let Some(patch_members) = raw_object(raw_patch)? else {
                 continue;
             };
-            let pc = crate::PeerChange::from(patch);
-            let carried = patch_fields(&pc);
+            let carried = patch_fields(&crate::PeerChange::from(patch));
             let updates = carried
                 .into_iter()
                 .filter(|(_, _, carried)| *carried)
@@ -653,7 +657,6 @@ impl NetmapAggregate {
                     member(&patch_members, from).map(|value| (to, Some(value.to_owned())))
                 });
             peer.raw = set_members(&peer.raw, updates)?;
-            pc.apply_to(&mut peer.node);
         }
         Ok(())
     }
@@ -869,10 +872,7 @@ impl NetmapAggregate {
             );
         }
         let users: BTreeSet<UserId> = core::iter::once(node.user)
-            .chain(
-                kept.iter()
-                    .flat_map(|p| [p.node.user_id, p.node.extra.sharer]),
-            )
+            .chain(kept.iter().flat_map(|p| [p.user, p.sharer]))
             .filter(|id| *id != 0)
             .collect();
         let profiles: Vec<&RawValue> = users
@@ -3350,5 +3350,97 @@ pub(super) mod tests {
             "StableID": "p1", "Name": "p1.example.ts.net.", "Addresses": ["100.64.0.2/32"]}]}"#;
         let rows = assert_installed_and_replayed_peers_match(&[init, removed_and_changed]);
         assert_eq!(rows[0].cap, CapabilityVersion::ZERO);
+    }
+
+    /// Every field of Go `tailcfg.Node`, changed alone in a restatement that omits `Cap`, against
+    /// Go `peerChangeDiff` (`control/controlclient/map.go:758-972`): a field Go patches keeps the
+    /// peer's `Cap`, a field Go compares forces a replacement and the omitted `Cap` reads as zero,
+    /// and a field Go skips (`map.go:779-783`) changes nothing. The base row sets every compared
+    /// field to a non-default value, so each case changes exactly one; a liveness change before
+    /// the restatement checks the aggregate decides on the row it holds, patches included.
+    #[test]
+    fn peer_cap_restatement_follows_go_field_by_field() {
+        use serde_json::{Value, json};
+        use ts_capabilityversion::CapabilityVersion;
+
+        let base = json!({
+            "ID": 1, "StableID": "p1", "Name": "p1.example.ts.net.", "User": 10, "Sharer": 20,
+            "Key": key_a("nodekey"), "KeyExpiry": "2030-01-01T00:00:00Z", "KeySignature": "AQID",
+            "Machine": key_a("mkey"), "DiscoKey": key_a("discokey"),
+            "Addresses": ["100.64.0.2/32"], "AllowedIPs": ["100.64.0.2/32", "10.0.0.0/24"],
+            "Endpoints": ["192.0.2.4:41641"], "HomeDERP": 1, "Hostinfo": {"OS": "linux"},
+            "Created": "2024-01-01T00:00:00Z", "Tags": ["tag:a"],
+            "PrimaryRoutes": ["10.0.0.0/24"], "LastSeen": "2024-01-02T00:00:00Z",
+            "Online": false, "MachineAuthorized": true,
+            "CapMap": {"https://tailscale.com/cap/a": [true]},
+            "SelfNodeV4MasqAddrForThisPeer": "100.64.0.9",
+            "SelfNodeV6MasqAddrForThisPeer": "fd7a:115c:a1e0::9",
+            "ExitNodeDNSResolvers": [{"Addr": "192.0.2.53"}],
+        });
+        let mut init_peer = base.clone();
+        init_peer["Cap"] = json!(152);
+        let init =
+            json!({"Node": {"ID": 100, "Name": "self.example.ts.net."}, "Peers": [init_peer]})
+                .to_string();
+        let liveness = r#"{"OnlineChange": {"1": true}, "PeerSeenChange": {"1": true}}"#;
+
+        let patched: &[(&str, Value)] = &[
+            ("Key", json!(format!("nodekey:{}", "22".repeat(32)))),
+            ("KeyExpiry", json!("2031-01-01T00:00:00Z")),
+            ("KeySignature", json!("BAUG")),
+            ("DiscoKey", json!(format!("discokey:{}", "33".repeat(32)))),
+            ("Endpoints", json!(["192.0.2.5:41641"])),
+            ("HomeDERP", json!(2)),
+            ("CapMap", json!({"https://tailscale.com/cap/b": [true]})),
+            ("Online", json!(true)),
+            ("LastSeen", json!("2024-01-03T00:00:00Z")),
+            ("DataPlaneAuditLogID", json!("audit")),
+            ("StableTailnetID", json!("tailnet")),
+            ("Capabilities", json!(["https://tailscale.com/cap/c"])),
+        ];
+        let replaced: &[(&str, Value)] = &[
+            ("StableID", json!("p1b")),
+            ("Name", json!("p1b.example.ts.net.")),
+            ("User", json!(11)),
+            ("Sharer", json!(21)),
+            ("Machine", json!(format!("mkey:{}", "44".repeat(32)))),
+            ("Addresses", json!(["100.64.0.3/32"])),
+            ("AllowedIPs", json!(["100.64.0.2/32"])),
+            ("Hostinfo", json!({"OS": "macos"})),
+            ("Created", json!("2025-01-01T00:00:00Z")),
+            ("Tags", json!(["tag:b"])),
+            ("PrimaryRoutes", json!([])),
+            ("MachineAuthorized", json!(false)),
+            ("UnsignedPeerAPIOnly", json!(true)),
+            ("IsWireGuardOnly", json!(true)),
+            ("IsJailed", json!(true)),
+            ("Expired", json!(true)),
+            ("SelfNodeV4MasqAddrForThisPeer", json!("100.64.0.10")),
+            ("SelfNodeV6MasqAddrForThisPeer", Value::Null),
+            ("ExitNodeDNSResolvers", json!([{"Addr": "192.0.2.54"}])),
+        ];
+        let cases = patched
+            .iter()
+            .map(|case| (case, CapabilityVersion::V152))
+            .chain(replaced.iter().map(|case| (case, CapabilityVersion::ZERO)));
+        for ((member, value), want) in cases {
+            let mut row = base.clone();
+            row[*member] = value.clone();
+            let restate = json!({"PeersChanged": [row]}).to_string();
+            for frames in [&[&*init, &*restate][..], &[&*init, liveness, &*restate][..]] {
+                let rows = assert_installed_and_replayed_peers_match(frames);
+                assert_eq!(
+                    rows[0].cap,
+                    want,
+                    "{member} changed, {} frames",
+                    frames.len()
+                );
+            }
+        }
+
+        // Positive control: the base row restated unchanged keeps Cap.
+        let restate = json!({"PeersChanged": [base]}).to_string();
+        let rows = assert_installed_and_replayed_peers_match(&[&init, &restate]);
+        assert_eq!(rows[0].cap, CapabilityVersion::V152);
     }
 }
