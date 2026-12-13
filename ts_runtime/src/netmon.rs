@@ -158,6 +158,11 @@ async fn reactions<A>(
         if let Err(e) = env.publish(MeasureNow).await {
             tracing::warn!(error = %e, "publishing MeasureNow on link change");
         }
+        // (3) Re-apply host DNS (Go v1.106.0 wgengine/userspace.go:1183-1215): NetworkManager
+        //     and suspend/resume can wipe per-link resolver settings. Best-effort.
+        if let Err(e) = env.publish(crate::MajorLinkChange).await {
+            tracing::warn!(error = %e, "publishing MajorLinkChange on link change");
+        }
         done
     }
 
