@@ -64,6 +64,7 @@ fi
 
 # Leaf-first publish order (topologically sorted; facade at #41, bindings last).
 CRATES=(
+  geiserx_ts_netns
   geiserx_ts_portmapper
   geiserx_ts_bitset
   geiserx_ts_capabilityversion
