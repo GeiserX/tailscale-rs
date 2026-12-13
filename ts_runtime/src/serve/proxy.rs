@@ -85,8 +85,43 @@ enum Body {
     Length(u64),
     /// Decoded and re-encoded chunk by chunk, so the request ends at the last chunk.
     Chunked,
-    /// No body. Client bytes reach the backend only after it answers 101 Switching Protocols.
-    Upgrade,
+    /// No body. Client bytes reach the backend only after it answers 101 Switching Protocols
+    /// with a matching `Upgrade` protocol (Go net/http/httputil handleUpgradeResponse).
+    Upgrade(String),
+}
+
+/// True for HTTP-family upgrade tokens (`h2c`, `h2`, `HTTP/1.1`, `HTTP/2.0`, etc.). Switching to
+/// an HTTP protocol and splicing raw bytes would let later requests carry forged identity headers.
+fn is_http_upgrade_protocol(token: &[u8]) -> bool {
+    let name = token
+        .split(|&b| b == b'/')
+        .next()
+        .unwrap_or_default()
+        .trim_ascii();
+    name.eq_ignore_ascii_case(b"h2c")
+        || name.eq_ignore_ascii_case(b"h2")
+        || name.eq_ignore_ascii_case(b"http")
+}
+
+/// True when `headers` carries a `Connection` header naming `token` (case-insensitive).
+fn connection_has_token(headers: &[httparse::Header<'_>], token: &str) -> bool {
+    headers
+        .iter()
+        .filter(|h| h.name.eq_ignore_ascii_case("connection"))
+        .flat_map(|h| h.value.split(|&b| b == b','))
+        .any(|t| t.trim_ascii().eq_ignore_ascii_case(token.as_bytes()))
+}
+
+/// Go's `httputil.upgradeType` (net/http/httputil/reverseproxy.go:815-820): returns the first
+/// `Upgrade` header value only when `Connection` names `upgrade`.
+fn upgrade_type<'a>(headers: &'a [httparse::Header<'a>]) -> Option<&'a [u8]> {
+    if !connection_has_token(headers, "upgrade") {
+        return None;
+    }
+    headers
+        .iter()
+        .find(|h| h.name.eq_ignore_ascii_case("upgrade"))
+        .map(|h| h.value.trim_ascii())
 }
 
 /// Longest chunk-size or trailer line accepted in a chunked upload.
@@ -117,8 +152,9 @@ fn rewrite(head: &[u8], caller: &Caller) -> Option<(Vec<u8>, Body)> {
         .map(|t| String::from_utf8_lossy(t.trim_ascii()).to_ascii_lowercase())
         .filter(|t| !t.is_empty())
         .collect();
+    let version = req.version?;
     let mut out = Vec::with_capacity(head.len() + 256);
-    write!(out, "{method} {} HTTP/1.{}\r\n", req.path?, req.version?).ok()?;
+    write!(out, "{method} {} HTTP/1.{version}\r\n", req.path?).ok()?;
     let mut host = None;
     let mut length = None;
     let mut chunked = false;
@@ -183,21 +219,26 @@ fn rewrite(head: &[u8], caller: &Caller) -> Option<(Vec<u8>, Body)> {
         out.extend_from_slice(h.value);
         out.extend_from_slice(b"\r\n");
     }
-    if chunked && length.is_some() {
+    // Go's server ignores Transfer-Encoding on HTTP/1.0 (net/http/transfer.go:646-649), so
+    // forwarding chunked on HTTP/1.0 would desync framing. RFC 9110 §7.8 limits Upgrade to 1.1.
+    if chunked && (length.is_some() || version != 1) {
         return None;
     }
     // Go switches protocols only when Connection names upgrade; otherwise Upgrade is dropped.
-    let upgrade = upgrade.filter(|_| nominated.iter().any(|t| t == "upgrade"));
+    let upgrade = upgrade
+        .filter(|_| nominated.iter().any(|t| t == "upgrade"))
+        .map(|p| p.trim_ascii());
     if let Some(protocol) = upgrade {
-        // After 101 the client stream is spliced unparsed. A switch to h2c would let later
-        // requests on it carry their own identity headers, so only opaque protocols pass.
-        if chunked
+        // After 101 the client stream is spliced unparsed. A switch to an HTTP protocol would let
+        // later requests on it carry their own identity headers, so only opaque protocols pass.
+        if version != 1
+            || chunked
             || length.unwrap_or_default() != 0
             || protocol.is_empty()
             || !protocol.iter().all(|b| (b' '..=b'~').contains(b))
             || protocol
                 .split(|&b| b == b',')
-                .any(|p| p.trim_ascii().eq_ignore_ascii_case(b"h2c"))
+                .any(|p| is_http_upgrade_protocol(p.trim_ascii()))
         {
             return None;
         }
@@ -240,7 +281,7 @@ fn rewrite(head: &[u8], caller: &Caller) -> Option<(Vec<u8>, Body)> {
         out.extend_from_slice(b"Connection: Upgrade\r\nUpgrade: ");
         out.extend_from_slice(protocol);
         out.extend_from_slice(b"\r\n\r\n");
-        Body::Upgrade
+        Body::Upgrade(String::from_utf8(protocol.to_vec()).ok()?)
     } else if chunked {
         out.extend_from_slice(b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
         Body::Chunked
@@ -326,7 +367,7 @@ pub(super) async fn forward<S>(
     let (reader, writer) = tokio::io::split(tls);
     let reader = buffered.chain(reader);
     let result = match body {
-        Body::Upgrade => upgrade(&head, reader, writer, &mut backend).await,
+        Body::Upgrade(protocol) => upgrade(&head, &protocol, reader, writer, &mut backend).await,
         body => exchange(&head, body, reader, writer, &mut backend).await,
     };
     if let Err(e) = result {
@@ -367,7 +408,7 @@ where
                 copy_chunked(&mut body, &mut request).await?;
                 tokio::io::copy(&mut body, &mut sink).await?;
             }
-            Body::Upgrade => return Err(invalid("upgrade has no body")),
+            Body::Upgrade(_) => return Err(invalid("upgrade has no body")),
         }
         Ok::<_, io::Error>(())
     };
@@ -382,10 +423,12 @@ where
     }
 }
 
-/// Go's ReverseProxy splices both directions only after the backend answers 101
-/// (net/http/httputil handleUpgradeResponse). Until then no client byte reaches the backend.
+/// Go's ReverseProxy splices both directions only after the backend answers 101 with a matching
+/// `Upgrade` protocol (net/http/httputil/reverseproxy.go:822-832 handleUpgradeResponse). Until
+/// then no client byte reaches the backend.
 async fn upgrade<R, W>(
     head: &[u8],
+    requested: &str,
     mut reader: R,
     mut writer: W,
     backend: &mut tokio::net::TcpStream,
@@ -400,17 +443,31 @@ where
         .ok_or_else(|| invalid("no response head"))?;
     let mut headers = [httparse::EMPTY_HEADER; super::MAX_HTTP_HEADERS];
     let mut parsed = httparse::Response::new(&mut headers);
-    let switched = matches!(
+    let is_101 = matches!(
         parsed.parse(&response[..end]),
         Ok(httparse::Status::Complete(_))
     ) && parsed.code == Some(101);
+    if is_101 {
+        let matched = upgrade_type(parsed.headers)
+            .is_some_and(|proto| proto.eq_ignore_ascii_case(requested.as_bytes()));
+        if !matched {
+            writer
+                .write_all(
+                    b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await?;
+            drop(writer.flush().await);
+            drop(writer.shutdown().await);
+            return Err(invalid("backend upgrade protocol mismatch"));
+        }
+    }
     writer.write_all(&response).await?;
     let (mut from_backend, mut to_backend) = backend.split();
     let download = async {
         tokio::io::copy(&mut from_backend, &mut writer).await?;
         writer.shutdown().await
     };
-    if switched {
+    if is_101 {
         let upload = async {
             tokio::io::copy(&mut reader, &mut to_backend).await?;
             to_backend.shutdown().await

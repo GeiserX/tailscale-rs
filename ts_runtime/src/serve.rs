@@ -392,10 +392,12 @@ where
 
     let mut buf = Vec::with_capacity(1024);
     let mut tmp = [0u8; 1024];
+    let mut scan_from = 0;
     loop {
-        if let Some(end) = crate::peerapi_doh::find_header_end(&buf) {
-            return Some((buf, end));
+        if let Some(rel) = crate::peerapi_doh::find_header_end(&buf[scan_from..]) {
+            return Some((buf, scan_from + rel));
         }
+        scan_from = buf.len().saturating_sub(3);
         let limit = tmp.len().min(MAX_HTTP_HEAD - buf.len());
         if limit == 0 {
             return None;
@@ -1608,10 +1610,17 @@ mod tests {
         for request in [
             "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
             "GET / HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n",
+            "GET / HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: h2c/1\r\n\r\n",
+            "GET / HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: h2\r\n\r\n",
+            "GET / HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: HTTP/1.1\r\n\r\n",
+            "GET / HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: HTTP/2.0\r\n\r\n",
+            "GET / HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: websocket, HTTP/1.1\r\n\r\n",
+            "GET / HTTP/1.0\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
             "GET / HTTP/1.1\r\nConnection: upgrade\r\nUpgrade: websocket\r\nContent-Length: 1\r\n\r\n",
             "GET / HTTP/1.1\r\nTailscale-User-Login : forged\r\n\r\n",
             // obs-fold continuation line
             "GET / HTTP/1.1\r\nX-A: a\r\n Tailscale-User-Login: forged\r\n\r\n",
+            "POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n",
             "POST / HTTP/1.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n",
             "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n",
             "POST / HTTP/1.1\r\nTransfer_Encoding: chunked\r\n\r\n",
@@ -1729,6 +1738,77 @@ mod tests {
             let mut rest = Vec::new();
             backend.read_to_end(&mut rest).await.unwrap();
             assert!(rest.is_empty(), "{:?}", String::from_utf8_lossy(&rest));
+            task.await.unwrap();
+        }
+    }
+
+    // Go's httputil.ReverseProxy (handleUpgradeResponse) splices only when the 101 response
+    // carries Connection: upgrade and an Upgrade header matching the requested protocol.
+    #[tokio::test]
+    async fn proxy_refuses_101_with_mismatched_or_missing_upgrade_header() {
+        for bad_101 in [
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n"
+                .as_slice(),
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n".as_slice(),
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\r\n".as_slice(),
+        ] {
+            for nested in [false, true] {
+                let (client, mut backend, task) = spawn_proxy(UPGRADE, nested).await;
+                let (buf, end) = read_http_head(&mut backend).await.unwrap();
+                assert_eq!(buf.len(), end);
+                backend.write_all(bad_101).await.unwrap();
+                backend.shutdown().await.unwrap();
+                let got = drain_to_string(client).await;
+                assert!(
+                    got.starts_with("HTTP/1.1 502 "),
+                    "{:?}: {got:?}",
+                    String::from_utf8_lossy(bad_101)
+                );
+                let mut rest = Vec::new();
+                backend.read_to_end(&mut rest).await.unwrap();
+                assert!(
+                    rest.is_empty(),
+                    "client bytes spliced on bad 101: {:?}",
+                    String::from_utf8_lossy(&rest)
+                );
+                task.await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_rejects_malformed_chunked_bodies() {
+        let oversized = format!("1;{}\r\na\r\n0\r\n\r\n", "x".repeat(4096));
+        for bad_body in [
+            // Bare LF on chunk-size line
+            "4\nbody\r\n0\r\n\r\n",
+            // Bare LF after chunk data
+            "4\r\nbody\n0\r\n\r\n",
+            // Chunk size > 16 hex digits (overflow)
+            "10000000000000000\r\na\r\n0\r\n\r\n",
+            // Leading whitespace on chunk size
+            " 4\r\nbody\r\n0\r\n\r\n",
+            // Oversized chunk-size line (> MAX_CHUNK_LINE)
+            oversized.as_str(),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let target = proxy_target(&listener.local_addr().unwrap().to_string(), false);
+            let (mut client, server) = tokio::io::duplex(8192);
+            let req = format!(
+                "POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n{bad_body}"
+            );
+            client.write_all(req.as_bytes()).await.unwrap();
+            let task = tokio::spawn(async move {
+                serve_http(443, server, &target, async { anonymous() }).await;
+            });
+            let (mut backend, _) = listener.accept().await.unwrap();
+            let (buf, end) = read_http_head(&mut backend).await.unwrap();
+            let mut body = buf[end..].to_vec();
+            backend.read_to_end(&mut body).await.unwrap();
+            assert!(
+                !body.ends_with(b"0\r\n\r\n"),
+                "malformed chunked body reached final chunk: {bad_body:?} -> {body:?}"
+            );
             task.await.unwrap();
         }
     }
