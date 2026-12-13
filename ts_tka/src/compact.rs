@@ -404,11 +404,8 @@ mod tests {
     }
 
     fn noop_aum(prev: AumHash, signer: &SigningKey, salt: u8) -> Aum {
-        // Use a distinct meta byte via AddKey/NoOp? NoOp has no meta, so vary a secondary
-        // UpdateKey/NoOp or vary votes/meta on AddKey; for pure graph tests we can use UpdateKey or
-        // distinct key seeds. Here we use a distinct `meta` via `AddKey` or `NoOp` with distinct
-        // parent; when two siblings share a parent, `salt` gives them distinct hashes via
-        // `key_id` (only for graph-shape tests where we don't replay).
+        // A non-zero `salt` sets `key_id` so sibling forks of one parent get distinct hashes (Go
+        // `hashSeed`). Use it only in graph-shape tests that never replay the chain.
         let mut aum = Aum {
             message_kind: AumKind::NoOp,
             prev_aum_hash: Some(prev),
@@ -454,7 +451,7 @@ mod tests {
     /// ```text
     /// A -> B -> C -> C2 -> D -> E -> F -> G -> H
     ///                |  -> F1 -> F2       | -> G2
-    ///           | -> OLD
+    ///                |  -> OLD
     /// ```
     ///
     /// `{A, B, C, D}` are checkpoints; `F1` is young; `MinChain = 2`, `MinAge = 1h`.
@@ -476,7 +473,7 @@ mod tests {
 
         let f1 = noop_aum(c2.hash(), &signer, 1);
         let f2 = noop_aum(f1.hash(), &signer, 0);
-        let old = noop_aum(c.hash(), &signer, 2);
+        let old = noop_aum(c2.hash(), &signer, 2);
         let g2 = noop_aum(g.hash(), &signer, 3);
 
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
