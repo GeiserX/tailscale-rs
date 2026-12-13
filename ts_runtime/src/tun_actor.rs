@@ -452,23 +452,26 @@ fn collapse_cgnat_routes(routed: &mut Vec<ipnet::Ipv4Net>, threshold: usize) {
 /// PEER FOLD (the fix for the consumer-blocking bug: a TUN node reached MagicDNS but not its peers
 /// because the OS had no route to any peer). Go's `tailscaled` feeds the host router
 /// `Config.Routes = union of every peer's AllowedIPs`; we mirror that by extending the routed set
-/// with, for every peer, `peer.routes_to_install(accept_routes, exit_id)` — the SAME Go-faithful
+/// with, for every peer, `peer.routes_to_install(accept_routes, None)` — the SAME Go-faithful
 /// per-peer filter the netstack [`RouteUpdater`](crate::route_updater) already uses for the overlay
-/// route table and the source filter. It yields the peer's own host `/32` always, advertised subnet
-/// routes gated on `accept_routes`, and the peer's `/0` ONLY when that peer is the selected
-/// `exit_id`. Using the same filter keeps the host FIB coupled to the overlay route table + source
-/// filter (the anti-leak cryptokey-routing coupling — we do NOT hand-roll a different filter).
+/// route table and the source filter. It yields the peer's own host `/32` always and advertised
+/// subnet routes gated on `accept_routes`, while excluding every peer's `/0`.
 ///
-/// The host `/0` is therefore now keyed on the **selected exit peer** (per-peer, via
-/// `routes_to_install`), not a standalone `exit_node_configured` bool — eliminating the former
-/// self-node-`/0` asymmetry (the self node's `accepted_routes` may echo a `/0`, but only the
-/// selected exit peer's `/0` belongs in the host FIB). The self node still contributes its own
-/// non-`/0` accepted routes (subnet routes gated on `accept_routes`); its `/0` is never installed
-/// here (only a peer's, and only the exit peer's).
+/// EXIT-NODE DEFAULT ROUTE (Go v1.106.0 `ipn/ipnlocal/local.go:6953-6977`, `ipn/prefs.go:1194-1201`,
+/// wireguard-go `device/send.go:432-457`). Whenever an exit node is configured
+/// (`exit_node_configured == true`, i.e. [`Env::exit_node`](crate::env::Env::exit_node) is `Some`),
+/// the host FIB gets `0.0.0.0/0` unconditionally — even before any peer list arrives, when the
+/// selector matches no peer (including `auto:any` / `UnresolvedExitNodeID`), when the exit peer is
+/// offline, expired, or removed, or when the matched peer advertises no `/0`. The overlay outbound
+/// router ([`RouteUpdater`](crate::route_updater)) still installs `0.0.0.0/0` ONLY for the single
+/// resolved, non-expired exit peer that advertises it; in every other state, packets steered into
+/// the TUN by the host default route find no overlay route and are dropped rather than leaking out
+/// the host's local network. When `exit_node_configured` is `false`, no `/0` is installed (neither
+/// from peers nor from a self-node echo).
 ///
-/// `accept_routes` and `exit_id` are read live by the caller (from [`Env`]) on every apply — both
-/// the build path and the [`PeerState`] re-apply path — so a runtime `set_accept_routes` /
-/// `set_exit_node` toggle re-steers the host FIB on the next peer republish.
+/// `accept_routes` and `exit_node_configured` are read live by the caller (from [`Env`]) on every
+/// apply — both the build path and the [`PeerState`] re-apply path — so a runtime
+/// `set_accept_routes` / `set_exit_node` toggle re-steers the host FIB on the next peer republish.
 ///
 /// CGNAT COLLAPSE (Go `net/routemanager`). One host route per peer does not scale, so the peer
 /// `/32`s out of `100.64.0.0/10` are folded into that single prefix once there are more than
@@ -487,7 +490,7 @@ pub(crate) fn host_routes_from_node(
     peers: Option<&crate::peer_tracker::PeerDb>,
     if_name: String,
     accept_routes: bool,
-    exit_id: Option<&ts_control::StableNodeId>,
+    exit_node_configured: bool,
     one_cgnat_route: bool,
 ) -> ts_host_net::HostRoutes {
     let self_v4 = node.tailnet_address.ipv4;
@@ -503,8 +506,8 @@ pub(crate) fn host_routes_from_node(
 
     // Self-node fold: its own non-`/0` accepted routes. Subnet routes are gated on
     // `--accept-routes`; non-self host routes (e.g. additional tailnet addrs) are always installed.
-    // Mirrors `routes_to_install`. A self-node `/0` is NOT installed here — only the selected exit
-    // peer's `/0` is (in the peer fold below), so the host default route is keyed on the exit peer.
+    // Mirrors `routes_to_install`. A self-node `/0` is NOT installed here — the host default route
+    // is governed strictly by `exit_node_configured` below.
     let mut routed: Vec<ipnet::Ipv4Net> = Vec::new();
     for route in &node.accepted_routes {
         // IPv4-only by construction: drop every v6 prefix unconditionally.
@@ -519,17 +522,28 @@ pub(crate) fn host_routes_from_node(
         }
     }
 
-    // Peer fold: the union of every peer's AllowedIPs, filtered by the SAME per-peer
-    // `routes_to_install` the overlay route table + source filter use (anti-leak coupling). v4-only;
-    // dedup via `push_v4`. The peer's `/0` lands ONLY when it is the selected `exit_id`.
+    // Peer fold: the union of every peer's non-`/0` AllowedIPs, filtered by `routes_to_install`
+    // (the peer's `/32` always, subnets gated on `accept_routes`, expired peers excluded). v4-only;
+    // dedup via `push_v4`.
     if let Some(peers) = peers {
         for peer in peers.peers().values() {
-            for route in peer.routes_to_install(accept_routes, exit_id) {
+            for route in peer.routes_to_install(accept_routes, None) {
                 if let ipnet::IpNet::V4(v4) = route {
                     push_v4(&mut routed, *v4);
                 }
             }
         }
+    }
+
+    // Go v1.106.0 ipn/ipnlocal/local.go:6953-6977: whenever an exit node is configured, install
+    // `0.0.0.0/0` into the TUN even if no peer matches yet, the exit peer is offline/expired, or
+    // the peer advertises no default route. The overlay router drops packets with no matching peer
+    // route (wireguard-go device/send.go:432-457) so traffic blackholes instead of leaking out the
+    // host's local network.
+    if exit_node_configured {
+        let default_v4 =
+            ipnet::Ipv4Net::new(Ipv4Addr::UNSPECIFIED, 0).expect("0.0.0.0/0 is a valid prefix");
+        push_v4(&mut routed, default_v4);
     }
 
     // Go v1.106.0 ipn/ipnlocal/local.go:7003-7012 adds the service route for each local
@@ -1815,18 +1829,12 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
         };
 
         // Host-route gating read LIVE from `Env` (not a frozen spawn-time snapshot): subnet routes
-        // are gated on `--accept-routes`, and the host `/0` comes only from the selected exit peer.
-        // The exit-node selector is resolved against the live peer set to a stable id, exactly as
-        // the route updater does (`route_updater.rs:219-222`) and the `build_dns_view`/`PeerState`
-        // exit_doh resolution above — so the host FIB picks the SAME exit peer as the overlay route
-        // table + source filter (anti-leak coupling). `None` (no exit node, or an unmatched
-        // selector) ⇒ no peer receives a host `/0` (fail-closed).
+        // are gated on `--accept-routes`, and the host `/0` is installed whenever an exit node is
+        // configured (Go v1.106.0 ipn/ipnlocal/local.go:6953-6977), even before any peer list
+        // arrives or when the selector matches no peer yet, so traffic blackholes in the overlay
+        // router instead of leaking out the host's local network.
         let accept_routes = self.env.accept_routes();
-        let exit_id = self.env.exit_node().as_ref().and_then(|sel| {
-            self.peers
-                .as_ref()
-                .and_then(|peers| sel.resolve(peers.peers().values()))
-        });
+        let exit_node_configured = self.env.exit_node().is_some();
         // One `/10` instead of per-peer `/32`s: control's attribute, else the platform default
         // (macOS/Android look for another interface already using the CGNAT range). Go
         // `shouldUseOneCGNATRoute`. The interface probe is deliberately not cached: it runs once
@@ -1838,7 +1846,7 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
             self.peers.as_deref(),
             if_name.clone(),
             accept_routes,
-            exit_id.as_ref(),
+            exit_node_configured,
             one_cgnat_route,
         );
         if let Err(e) = host.apply_routes(&routes) {
@@ -1896,15 +1904,11 @@ impl Message<Arc<PeerState>> for TunActor {
         // device build (if the device isn't up yet) and on this re-apply path (if it is).
         self.peers = Some(state.peers.clone());
 
-        // Resolve the configured exit node to a stable id ONCE against this peer set, reused for both
-        // the `exit_doh` (MagicDNS) and the host `/0` (route fold) below so they can't disagree within
-        // one handler — mirroring `route_updater.rs:219-222`'s single per-rebuild resolution. The
-        // netstack path learns the active exit node from a separate route-updater-published
-        // `ActiveExitNode` message; the TunActor has no such subscription, so it resolves the selector
-        // against the peer db here (and on every StateUpdate). Fail-closed `None` if unmatched.
-        let exit_id = self
-            .env
-            .exit_node()
+        // Snapshot the live exit-node preference once for this handler so MagicDNS DoH resolution
+        // and the host-FIB default-route decision see the same configuration.
+        let exit_node = self.env.exit_node();
+        let exit_node_configured = exit_node.is_some();
+        let exit_id = exit_node
             .as_ref()
             .and_then(|sel| sel.resolve(state.peers.peers().values()));
 
@@ -1947,7 +1951,7 @@ impl Message<Arc<PeerState>> for TunActor {
                 Some(&state.peers),
                 if_name,
                 self.env.accept_routes(),
-                exit_id.as_ref(),
+                exit_node_configured,
                 one_cgnat_route,
             );
             let route_err = self
@@ -2369,7 +2373,7 @@ mod tests {
     #[test]
     fn host_routes_includes_self_subnet_excludes_self_and_self_default() {
         let node = fixture_node();
-        let routes = host_routes_from_node(&node, None, "utun9".to_owned(), true, None, false);
+        let routes = host_routes_from_node(&node, None, "utun9".to_owned(), true, false, false);
 
         assert_eq!(routes.if_name, "utun9");
         assert_eq!(routes.self_v4, "100.64.0.1/32".parse::<Ipv4Net>().unwrap());
@@ -2379,7 +2383,7 @@ mod tests {
         );
         assert!(
             !routes.routed.contains(&"0.0.0.0/0".parse().unwrap()),
-            "the self node's own /0 echo must NOT be installed (host /0 is per-exit-peer)"
+            "the self node's own /0 echo must NOT be installed when no exit node is configured"
         );
         assert!(
             !routes.routed.contains(&"100.64.0.1/32".parse().unwrap()),
@@ -2395,7 +2399,7 @@ mod tests {
         let peer = tailnet_peer("p", 2, "100.64.0.2", &["10.0.0.0/24"]);
         let db = peer_db_from(&[&peer]);
         let routes =
-            host_routes_from_node(&node, Some(&db), "utun9".to_owned(), false, None, false);
+            host_routes_from_node(&node, Some(&db), "utun9".to_owned(), false, false, false);
         assert!(
             !routes.routed.contains(&"192.168.1.0/24".parse().unwrap()),
             "self subnet /24 must be excluded when accept_routes is false"
@@ -2419,15 +2423,21 @@ mod tests {
         // `HostRoutes.routed` is `Vec<Ipv4Net>`, so v6 cannot even be represented; assert
         // behaviorally that a v6 subnet route — on the self node OR on a peer — leaves the v4-only
         // routed set unchanged.
-        let baseline =
-            host_routes_from_node(&fixture_node(), None, "utun9".to_owned(), true, None, false);
+        let baseline = host_routes_from_node(
+            &fixture_node(),
+            None,
+            "utun9".to_owned(),
+            true,
+            false,
+            false,
+        );
 
         let mut node_v6 = fixture_node();
         node_v6
             .accepted_routes
             .push("2001:db8::/32".parse().unwrap());
         let routes_v6 =
-            host_routes_from_node(&node_v6, None, "utun9".to_owned(), true, None, false);
+            host_routes_from_node(&node_v6, None, "utun9".to_owned(), true, false, false);
         assert_eq!(
             routes_v6.routed, baseline.routed,
             "adding a v6 subnet to the self node must not change the v4-only routed set"
@@ -2444,7 +2454,7 @@ mod tests {
             Some(&db),
             "utun9".to_owned(),
             true,
-            None,
+            false,
             false,
         );
         assert!(
@@ -2462,15 +2472,13 @@ mod tests {
         );
     }
 
-    /// PEER FOLD (the core regression guard for the consumer-blocking bug + the per-peer anti-leak
-    /// `/0` gate): with a self node and a `PeerDb` of multiple peers, the routed set contains EACH
-    /// peer's `/32` (so the OS can route to every peer), an advertised peer subnet ONLY when
-    /// `accept_routes`, the self `/32` excluded, the local service `/32` present, and a
-    /// peer `/0` ONLY when that peer is the resolved `exit_id` (never otherwise).
+    /// PEER FOLD + EXIT-NODE DEFAULT ROUTE (Go v1.106.0 `ipn/ipnlocal/local.go:6953-6977`): with a
+    /// self node and a `PeerDb` of multiple peers, the routed set contains EACH peer's `/32` (so
+    /// the OS can route to every peer), an advertised peer subnet ONLY when `accept_routes`, the
+    /// self `/32` excluded, the local service `/32` present, and `0.0.0.0/0` whenever an exit node
+    /// is configured — even before peers arrive or when no peer advertises `/0`.
     #[test]
     fn host_routes_folds_peer_allowed_ips_and_gates_default_on_exit() {
-        use ts_control::StableNodeId;
-
         let node = fixture_node();
         let p1 = tailnet_peer("p1", 2, "100.64.0.2", &[]); // plain peer, /32 only
         let p2 = tailnet_peer("p2", 3, "100.64.0.3", &["10.1.0.0/24"]); // advertises a subnet
@@ -2484,8 +2492,9 @@ mod tests {
         let default: Ipv4Net = "0.0.0.0/0".parse().unwrap();
         let magic: Ipv4Net = "100.100.100.100/32".parse().unwrap();
 
-        // accept_routes = true, NO exit node selected.
-        let routes = host_routes_from_node(&node, Some(&db), "utun9".to_owned(), true, None, false);
+        // accept_routes = true, NO exit node configured.
+        let routes =
+            host_routes_from_node(&node, Some(&db), "utun9".to_owned(), true, false, false);
         // Every peer's /32 is present (the bug fix: the OS now has a route to each peer).
         assert!(routes.routed.contains(&p1_32), "peer p1 /32 must be routed");
         assert!(routes.routed.contains(&p2_32), "peer p2 /32 must be routed");
@@ -2501,15 +2510,15 @@ mod tests {
         // The self /32 is never re-routed.
         assert!(!routes.routed.contains(&"100.64.0.1/32".parse().unwrap()));
         assert!(routes.routed.contains(&magic), "missing local service /32");
-        // No exit selected ⇒ NO /0 at all (fail-closed; the exit peer's /0 is gated out).
+        // No exit configured ⇒ NO /0 at all (the exit peer's /0 is gated out).
         assert!(
             !routes.routed.contains(&default),
-            "no /0 may appear when no exit peer is selected (anti-leak)"
+            "no /0 may appear when no exit node is configured"
         );
 
         // accept_routes = false ⇒ the advertised subnet drops, but every peer /32 stays.
         let no_accept =
-            host_routes_from_node(&node, Some(&db), "utun9".to_owned(), false, None, false);
+            host_routes_from_node(&node, Some(&db), "utun9".to_owned(), false, false, false);
         assert!(no_accept.routed.contains(&p1_32));
         assert!(no_accept.routed.contains(&p2_32));
         assert!(no_accept.routed.contains(&exit_32));
@@ -2518,63 +2527,56 @@ mod tests {
             "peer subnet must drop when accept_routes is false"
         );
 
-        // Select `exit` as the exit node ⇒ ITS /0 (and only its) appears.
-        let exit_id = StableNodeId("exit".to_owned());
-        let with_exit = host_routes_from_node(
-            &node,
-            Some(&db),
-            "utun9".to_owned(),
-            true,
-            Some(&exit_id),
-            false,
-        );
-        assert!(
-            with_exit.routed.contains(&default),
-            "the selected exit peer's /0 must be installed"
+        // Exit node configured with peers present ⇒ 0.0.0.0/0 installed exactly once.
+        let with_exit =
+            host_routes_from_node(&node, Some(&db), "utun9".to_owned(), true, true, false);
+        assert_eq!(
+            with_exit.routed.iter().filter(|n| **n == default).count(),
+            1,
+            "configured exit node must install 0.0.0.0/0 once"
         );
         assert!(
             with_exit.routed.contains(&exit_32),
             "the exit peer's /32 stays routed"
         );
 
-        // Select a NON-exit-advertising peer (p1, which has no /0) as the exit ⇒ still no /0 (it
-        // advertises none), proving the /0 comes strictly from the chosen peer's AllowedIPs.
-        let p1_id = StableNodeId("p1".to_owned());
-        let wrong_exit = host_routes_from_node(
-            &node,
-            Some(&db),
-            "utun9".to_owned(),
-            true,
-            Some(&p1_id),
-            false,
-        );
-        assert!(
-            !wrong_exit.routed.contains(&default),
-            "a selected peer that advertises no /0 contributes no host /0"
+        // Exit node configured before any peer list arrives (`peers = None`) ⇒ 0.0.0.0/0 is STILL
+        // installed so traffic blackholes instead of leaking out the local network
+        // (Go v1.106.0 ipn/ipnlocal/local.go:6953-6977).
+        let before_peers =
+            host_routes_from_node(&node, None, "utun9".to_owned(), true, true, false);
+        assert_eq!(
+            before_peers
+                .routed
+                .iter()
+                .filter(|n| **n == default)
+                .count(),
+            1,
+            "configured exit node with no peers yet must still install 0.0.0.0/0"
         );
 
-        // The load-bearing anti-leak gate: the `/0`-advertising peer (`exit`) IS in the db, but a
-        // DIFFERENT peer (`p2`) is the selected exit. `exit`'s advertised `/0` must be gated out —
-        // the host default route is keyed on WHICH peer is selected, never on "some peer advertises
-        // /0 and an exit is configured". A regression here would route all internet traffic through
-        // a non-selected peer = a real egress leak.
-        let p2_id = StableNodeId("p2".to_owned());
-        let other_exit = host_routes_from_node(
+        // Exit node configured when no peer advertises /0 ⇒ 0.0.0.0/0 is STILL installed in the
+        // host FIB (overlay router drops the packets rather than forwarding them).
+        let no_exit_db = peer_db_from(&[&p1, &p2]);
+        let unmatched_exit = host_routes_from_node(
             &node,
-            Some(&db),
+            Some(&no_exit_db),
             "utun9".to_owned(),
             true,
-            Some(&p2_id),
+            true,
             false,
         );
-        assert!(
-            !other_exit.routed.contains(&default),
-            "the /0 advertised by `exit` must NOT be installed when a different peer (p2) is the \
-             selected exit — the default route is keyed on the selected peer only (anti-leak)"
+        assert_eq!(
+            unmatched_exit
+                .routed
+                .iter()
+                .filter(|n| **n == default)
+                .count(),
+            1,
+            "configured exit node with no /0-advertising peer must still install host 0.0.0.0/0"
         );
-        // p2 (the selected exit) advertises no /0, so still none; its own /32 + subnet stay.
-        assert!(other_exit.routed.contains(&p2_32));
-        assert!(other_exit.routed.contains(&p2_subnet));
+        assert!(unmatched_exit.routed.contains(&p2_32));
+        assert!(unmatched_exit.routed.contains(&p2_subnet));
     }
 
     /// DEDUP: two peers advertising the SAME subnet (and a subnet also advertised by the self node)
@@ -2586,7 +2588,8 @@ mod tests {
         let b = tailnet_peer("b", 3, "100.64.0.3", &["10.9.0.0/24", "192.168.1.0/24"]);
         let db = peer_db_from(&[&a, &b]);
 
-        let routes = host_routes_from_node(&node, Some(&db), "utun9".to_owned(), true, None, false);
+        let routes =
+            host_routes_from_node(&node, Some(&db), "utun9".to_owned(), true, false, false);
 
         let shared: Ipv4Net = "10.9.0.0/24".parse().unwrap();
         let self_subnet: Ipv4Net = "192.168.1.0/24".parse().unwrap();
@@ -2652,7 +2655,7 @@ mod tests {
             Some(&db),
             "utun9".to_owned(),
             true,
-            None,
+            false,
             one_cgnat_route_on_linux(&node),
         );
 
@@ -2696,7 +2699,7 @@ mod tests {
             Some(&db),
             "utun9".to_owned(),
             true,
-            None,
+            false,
             one_cgnat_route,
         );
         assert!(
@@ -2726,21 +2729,18 @@ mod tests {
     /// prefix, so the `/10` does not cover it) and the selected exit peer's `/0`.
     #[test]
     fn host_routes_collapse_to_one_cgnat_when_control_asks() {
-        use ts_control::StableNodeId;
-
         let node = node_with_one_cgnat(Some(true));
         let p1 = tailnet_peer("p1", 2, "100.64.0.2", &[]);
         let p2 = tailnet_peer("p2", 3, "100.64.0.3", &["10.1.0.0/24"]);
         let exit = tailnet_peer("exit", 4, "100.64.0.4", &["0.0.0.0/0"]);
         let db = peer_db_from(&[&p1, &p2, &exit]);
-        let exit_id = StableNodeId("exit".to_owned());
 
         let routes = host_routes_from_node(
             &node,
             Some(&db),
             "utun9".to_owned(),
             true,
-            Some(&exit_id),
+            true,
             one_cgnat_route_on_linux(&node),
         );
 
@@ -2802,7 +2802,7 @@ mod tests {
             Some(&db),
             "utun9".to_owned(),
             true,
-            None,
+            false,
             one_cgnat_route_on_linux(&node),
         );
 
@@ -2838,7 +2838,7 @@ mod tests {
                 Some(&db),
                 "utun9".to_owned(),
                 true,
-                None,
+                false,
                 one_cgnat_route_on_linux(&node),
             );
             assert!(
@@ -2887,7 +2887,7 @@ mod tests {
             Some(&db),
             "utun9".to_owned(),
             true,
-            None,
+            false,
             one_cgnat_route,
         );
         assert!(
@@ -3040,7 +3040,7 @@ mod tests {
             Some(&db),
             "utun9".to_owned(),
             true,
-            None,
+            false,
             should_use_one_cgnat_route(node.one_cgnat(), "macos", || Ok(false)),
         );
         assert!(
@@ -3059,7 +3059,7 @@ mod tests {
             Some(&db),
             "utun9".to_owned(),
             true,
-            None,
+            false,
             one_cgnat_route_on_linux(&node),
         );
         assert!(
@@ -3102,7 +3102,7 @@ mod tests {
             Some(&two_db),
             "utun9".to_owned(),
             true,
-            None,
+            false,
             one_cgnat_route_for(&forced, "utun9"),
         );
         assert!(
@@ -3119,7 +3119,7 @@ mod tests {
             Some(&many_db),
             "utun9".to_owned(),
             true,
-            None,
+            false,
             one_cgnat_route_for(&declined, "utun9"),
         );
         assert!(
@@ -3137,7 +3137,7 @@ mod tests {
             Some(&two_db),
             "utun9".to_owned(),
             true,
-            None,
+            false,
             one_cgnat_route_for(&declined, "utun9"),
         );
         assert!(
@@ -3397,7 +3397,7 @@ mod tests {
     #[test]
     fn host_routes_keep_service_ip_with_dns_disabled() {
         let node = fixture_node();
-        let routes = host_routes_from_node(&node, None, "utun9".to_owned(), false, None, false);
+        let routes = host_routes_from_node(&node, None, "utun9".to_owned(), false, false, false);
         let service: Ipv4Net = "100.100.100.100/32".parse().unwrap();
         assert_eq!(routes.routed, [service]);
 
@@ -3422,7 +3422,7 @@ mod tests {
         let service: Ipv4Net = "100.100.100.100/32".parse().unwrap();
         let cgnat: Ipv4Net = "100.64.0.0/10".parse().unwrap();
         let routes = |db: &PeerDb| {
-            host_routes_from_node(&node, Some(db), "utun9".to_owned(), true, None, true).routed
+            host_routes_from_node(&node, Some(db), "utun9".to_owned(), true, false, true).routed
         };
 
         // The duplicate service advertisement cannot push one peer past the threshold.
@@ -3443,7 +3443,7 @@ mod tests {
     #[test]
     fn host_routes_exclude_service_ip_when_already_on_link() {
         let node = tailnet_peer("self", 1, "100.100.100.100", &[]);
-        let routes = host_routes_from_node(&node, None, "utun9".to_owned(), true, None, false);
+        let routes = host_routes_from_node(&node, None, "utun9".to_owned(), true, false, false);
         assert!(routes.routed.is_empty());
     }
 
@@ -5717,6 +5717,242 @@ mod tests {
             actor.kill();
             actor.wait_for_shutdown().await;
             assert_eq!(log.lock().unwrap().teardowns, 1);
+        }
+
+        fn peer_state_with(peers: &[&ts_control::Node]) -> Arc<PeerState> {
+            Arc::new(PeerState {
+                peers: Arc::new(super::peer_db_from(peers)),
+                upserts: Default::default(),
+                deletions: Default::default(),
+                silent_disco: false,
+                withdrawn: false,
+                self_key: None,
+            })
+        }
+
+        fn internet_udp_packet() -> ts_packet::PacketMut {
+            let builder =
+                etherparse::PacketBuilder::ipv4([100, 64, 0, 1], [1, 1, 1, 1], 64).udp(40000, 443);
+            let mut buf = Vec::with_capacity(builder.size(4));
+            builder.write(&mut buf, b"ping").unwrap();
+            ts_packet::PacketMut::from(buf)
+        }
+
+        // Go v1.106.0 ipn/ipnlocal/local.go:6953-6977, ipn/prefs.go:1194-1201,
+        // wireguard-go device/send.go:432-457:
+        // A configured-but-unmatched exit node (including the `auto:any` unresolved placeholder)
+        // installs the host default route into TUN so OS traffic does not leak to the LAN, while
+        // the overlay router drops internet packets (even if another peer advertises 0.0.0.0/0).
+        // Clearing the exit node removes the host default route.
+        #[tokio::test]
+        async fn unmatched_exit_node_installs_default_route_and_drops_outbound_until_cleared() {
+            let default: ipnet::Ipv4Net = "0.0.0.0/0".parse().unwrap();
+            let (actor, _env, prefs, _dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let (host, log) = FakeHostNet::pair();
+
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+
+            let other_exit = super::tailnet_peer("other-exit", 2, "100.64.0.2", &["0.0.0.0/0"]);
+            let peers_with_other = super::peer_db_from(&[&other_exit]);
+
+            for selector in [
+                ts_control::ExitNodeSelector::StableId(ts_control::StableNodeId(
+                    "auto:any".to_owned(),
+                )),
+                ts_control::ExitNodeSelector::Name("missing-exit".to_owned()),
+            ] {
+                prefs.exit_node.send_replace(Some(selector.clone()));
+
+                // Unmatched with empty peer set.
+                actor.ask(empty_peer_state()).await.unwrap();
+                {
+                    let calls = &log.lock().unwrap().route_calls;
+                    let last = calls.last().expect("apply_routes called");
+                    assert_eq!(
+                        last.routed.iter().filter(|n| **n == default).count(),
+                        1,
+                        "unmatched selector {selector:?} with no peers must install 0.0.0.0/0"
+                    );
+                }
+
+                // Unmatched with another peer advertising 0.0.0.0/0: host still installs 0.0.0.0/0,
+                // and overlay router drops outbound internet traffic rather than forwarding it.
+                actor.ask(peer_state_with(&[&other_exit])).await.unwrap();
+                {
+                    let calls = &log.lock().unwrap().route_calls;
+                    let last = calls.last().expect("apply_routes called");
+                    assert_eq!(
+                        last.routed.iter().filter(|n| **n == default).count(),
+                        1,
+                        "unmatched selector {selector:?} must keep 0.0.0.0/0 in host FIB"
+                    );
+                }
+
+                let resolved = selector.resolve(peers_with_other.peers().values());
+                assert_eq!(
+                    resolved, None,
+                    "selector {selector:?} must not match other-exit"
+                );
+                let (out_table, has_default) = crate::route_updater::overlay_routes(
+                    &peers_with_other,
+                    false,
+                    resolved.as_ref(),
+                );
+                assert!(
+                    !has_default,
+                    "overlay table must carry no /0 for unmatched exit"
+                );
+                let mut router = ts_overlay_router::outbound::Router::default();
+                router.swap(out_table);
+                let routed = router.route([internet_udp_packet()]);
+                assert!(
+                    routed.to_wireguard.is_empty() && routed.loopback.is_empty(),
+                    "unmatched exit must drop internet traffic instead of forwarding"
+                );
+            }
+
+            // Clearing the exit node removes 0.0.0.0/0 from the host FIB.
+            prefs.exit_node.send_replace(None);
+            actor.ask(peer_state_with(&[&other_exit])).await.unwrap();
+            let calls = &log.lock().unwrap().route_calls;
+            let cleared = calls.last().expect("apply_routes called on clear");
+            assert!(
+                !cleared.routed.contains(&default),
+                "clearing the exit node must remove 0.0.0.0/0 from the host FIB"
+            );
+        }
+
+        // Go v1.106.0 ipn/ipnlocal/local.go:6953-6977, wireguard-go device/send.go:432-457:
+        // An offline, expired, or removed exit peer keeps 0.0.0.0/0 installed in TUN and does not
+        // forward internet packets to the underlay; clearing the exit node removes 0.0.0.0/0.
+        #[tokio::test]
+        async fn offline_exit_node_keeps_default_route_and_drops_outbound_until_cleared() {
+            let default: ipnet::Ipv4Net = "0.0.0.0/0".parse().unwrap();
+            let (actor, _env, prefs, _dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let (host, log) = FakeHostNet::pair();
+
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+
+            let selector =
+                ts_control::ExitNodeSelector::StableId(ts_control::StableNodeId("exit".to_owned()));
+            prefs.exit_node.send_replace(Some(selector.clone()));
+
+            // 1. Exit peer online and advertising 0.0.0.0/0.
+            let mut exit_peer = super::tailnet_peer("exit", 2, "100.64.0.2", &["0.0.0.0/0"]);
+            exit_peer.online = Some(true);
+            actor.ask(peer_state_with(&[&exit_peer])).await.unwrap();
+            assert!(
+                log.lock()
+                    .unwrap()
+                    .route_calls
+                    .last()
+                    .unwrap()
+                    .routed
+                    .contains(&default),
+                "online exit peer installs 0.0.0.0/0"
+            );
+
+            // 2. Exit peer goes offline (`online = Some(false)`): host keeps 0.0.0.0/0, and with no
+            // underlay route the dataplane forwards nothing to the underlay.
+            exit_peer.online = Some(false);
+            actor.ask(peer_state_with(&[&exit_peer])).await.unwrap();
+            assert!(
+                log.lock()
+                    .unwrap()
+                    .route_calls
+                    .last()
+                    .unwrap()
+                    .routed
+                    .contains(&default),
+                "offline exit peer keeps 0.0.0.0/0 in host FIB"
+            );
+            {
+                let offline_db = super::peer_db_from(&[&exit_peer]);
+                let resolved = selector.resolve(offline_db.peers().values());
+                let (out_table, _) =
+                    crate::route_updater::overlay_routes(&offline_db, false, resolved.as_ref());
+                let mut dp = ts_dataplane::DataPlane::new(ts_keys::NodeKeyPair::new());
+                dp.or_out.swap(out_table);
+                // No underlay route installed for the offline peer => nothing reaches the underlay.
+                let out = dp.process_outbound(vec![internet_udp_packet()]);
+                assert!(
+                    out.to_peers.is_empty() && out.loopback.is_empty(),
+                    "offline exit peer with no underlay path must not forward to the underlay"
+                );
+            }
+
+            // 3. Offline exit peer's /0 is withdrawn, or its key expires, or it leaves the netmap:
+            // host still keeps 0.0.0.0/0 and the overlay router drops internet packets.
+            let mut no_default = exit_peer.clone();
+            no_default.accepted_routes = vec![no_default.tailnet_address.ipv4.into()];
+            let mut expired = exit_peer.clone();
+            expired.expired = true;
+
+            for (label, peers) in [
+                ("withdrawn /0", vec![no_default]),
+                ("expired", vec![expired]),
+                ("removed from netmap", vec![]),
+            ] {
+                let refs: Vec<&ts_control::Node> = peers.iter().collect();
+                actor.ask(peer_state_with(&refs)).await.unwrap();
+                assert_eq!(
+                    log.lock()
+                        .unwrap()
+                        .route_calls
+                        .last()
+                        .unwrap()
+                        .routed
+                        .iter()
+                        .filter(|n| **n == default)
+                        .count(),
+                    1,
+                    "exit peer ({label}) must keep 0.0.0.0/0 in host FIB"
+                );
+
+                let db = super::peer_db_from(&refs);
+                let resolved = selector.resolve(db.peers().values());
+                let (out_table, has_default) =
+                    crate::route_updater::overlay_routes(&db, false, resolved.as_ref());
+                assert!(
+                    !has_default,
+                    "overlay table must drop /0 when exit peer is {label}"
+                );
+                let mut router = ts_overlay_router::outbound::Router::default();
+                router.swap(out_table);
+                let routed = router.route([internet_udp_packet()]);
+                assert!(
+                    routed.to_wireguard.is_empty() && routed.loopback.is_empty(),
+                    "internet traffic must be dropped when exit peer is {label}"
+                );
+            }
+
+            // 4. Clearing the exit node removes 0.0.0.0/0.
+            prefs.exit_node.send_replace(None);
+            actor.ask(empty_peer_state()).await.unwrap();
+            assert!(
+                !log.lock()
+                    .unwrap()
+                    .route_calls
+                    .last()
+                    .unwrap()
+                    .routed
+                    .contains(&default),
+                "clearing the exit node must remove 0.0.0.0/0"
+            );
         }
     }
 }
