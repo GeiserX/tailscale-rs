@@ -740,13 +740,18 @@ fn forward_or_nxdomain(
         return Decision::Reply(nxdomain(canon));
     }
 
-    // Go v1.106.0 net/dns/resolver/forwarder.go:1366-1382: answer Bonjour browse queries locally
-    // with NXDOMAIN before looking up upstream resolvers so they never leak upstream.
-    if has_rdns_bonjour_prefix(canon) {
+    let route = view.route_for(canon);
+
+    // Go v1.106.0 net/dns/resolver/forwarder.go:1366-1382: the forwarder answers a Bonjour browse
+    // query with NXDOMAIN before it looks for an upstream, so the name never leaves the node, not
+    // even to an exit node's DoH proxy. A name under a negative route is the exception: Go's
+    // `resolveLocal` answers a name under a local domain itself (tsdns.go:803-810, the
+    // authoritative NXDOMAIN with SOA below), so it never reaches the forwarder.
+    if has_rdns_bonjour_prefix(canon) && !matches!(route, Upstreams::Block) {
         return Decision::Reply(nxdomain_for_query(buf, id, q));
     }
 
-    let (resolvers, recursive) = match view.route_for(canon) {
+    let (resolvers, recursive) = match route {
         Upstreams::Route(resolvers) => (resolvers, false),
         Upstreams::Recursive(resolvers) => (resolvers, true),
         // A negative split-DNS route is authoritative-absent (Go answers it from Hosts): NXDOMAIN.
@@ -6513,6 +6518,57 @@ mod tests {
             3,
             "NXDOMAIN (not SERVFAIL) before upstream lookup, matching Go forwarder.go:1370-1399"
         );
+    }
+
+    /// A Bonjour name under a negative split-DNS route is answered by Go's `resolveLocal`
+    /// (net/dns/resolver/tsdns.go:803-810) before the forwarder's Bonjour drop: an authoritative
+    /// NXDOMAIN with the zone's SOA. A Bonjour PTR skips `resolveLocalReverse` instead
+    /// (tsdns.go:1446-1450), so it still gets the forwarder's bare NXDOMAIN.
+    #[test]
+    fn bonjour_name_under_a_negative_route_is_answered_by_the_local_zone() {
+        let mut routes = std::collections::BTreeMap::new();
+        routes.insert("corp.example".to_string(), vec![]);
+        let view = view_with_routes(routes, vec![udp("192.0.2.54:53")], vec![]);
+
+        let a = build_query(0x720, &["b", "_dns-sd", "_udp", "corp", "example"], 1, 1);
+        let Decision::Reply(resp) = decide(&view, &a).expect("decides") else {
+            panic!("a name under a negative route must not forward");
+        };
+        assert_eq!(parse_header(&resp).1, 3, "NXDOMAIN");
+        assert_ne!(resp[2] & 0x04, 0, "AA: answered by the local zone");
+        assert_eq!(nscount(&resp), 1, "with the zone's SOA");
+
+        let ptr = build_query(0x721, &["b", "_dns-sd", "_udp", "corp", "example"], 12, 1);
+        let Decision::Reply(resp) = decide(&view, &ptr).expect("decides") else {
+            panic!("a Bonjour PTR must not forward");
+        };
+        assert_eq!(parse_header(&resp).1, 3, "NXDOMAIN");
+        assert_eq!(resp[2] & 0x04, 0, "AA clear: the forwarder's reply");
+        assert_eq!(nscount(&resp), 0, "no SOA");
+    }
+
+    /// Go's forwarder matches the lowercased name (forwarder.go:1622-1623 `rawNameToLower`), takes
+    /// the root domain too (`b._dns-sd._udp.`, tsdns.go:1335-1346), ignores the class, and echoes
+    /// the question exactly as sent (forwarder.go:1646-1647).
+    #[test]
+    fn bonjour_match_is_case_blind_covers_the_root_and_echoes_the_question() {
+        let view = view_with_routes(
+            std::collections::BTreeMap::new(),
+            vec![udp("192.0.2.54:53")],
+            vec![],
+        );
+        for (labels, qclass) in [
+            (&["DB", "_DNS-SD", "_UDP", "Example", "ORG"][..], 1),
+            (&["b", "_dns-sd", "_udp"][..], 1),
+            (&["lb", "_dns-sd", "_udp", "example", "org"][..], 255),
+        ] {
+            let query = build_query(0x722, labels, 12, qclass);
+            let Decision::Reply(resp) = decide(&view, &query).expect("decides") else {
+                panic!("Bonjour name {labels:?} class {qclass} must not forward");
+            };
+            assert_eq!(parse_header(&resp).1, 3, "NXDOMAIN for {labels:?}");
+            assert_eq!(resp[12..], query[12..], "question echoed byte for byte");
+        }
     }
 
     #[test]
