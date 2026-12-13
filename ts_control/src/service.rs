@@ -149,6 +149,18 @@ pub fn resolve_service_listen(
     Ok(core::net::SocketAddr::new(*vip, mode.port()))
 }
 
+/// The fully-qualified DNS name of VIP service `name` in this node's tailnet: the label after
+/// `svc:` plus the MagicDNS suffix, e.g. `samba.tail1.ts.net` for `svc:samba` (Go
+/// `ServiceListener.FQDN`, `tsnet/tsnet.go:2001`). It is the service's name, not the host's.
+/// Without a known tailnet suffix it is the bare label.
+pub fn service_fqdn(node: &Node, name: &str) -> String {
+    let label = name.strip_prefix("svc:").unwrap_or(name);
+    match &node.tailnet {
+        Some(suffix) => alloc::format!("{label}.{suffix}"),
+        None => label.into(),
+    }
+}
+
 /// Advertise `(name, mode.port())` in `hosted`, then wait until control assigns the service a
 /// VIP on this node, and return the address to bind with the advertisement held.
 ///
@@ -580,6 +592,17 @@ mod tests {
         // Re-registering the same port succeeds after close.
         let _g3 = hosted.register("svc:web", 443).unwrap();
         assert_eq!(hosted.snapshot()["svc:web"].len(), 1);
+    }
+
+    #[test]
+    fn service_fqdn_is_the_service_label_in_the_tailnet() {
+        let n = node(&["tag:samba"], "svc:samba", vec![vip4()]);
+        assert_eq!(service_fqdn(&n, "svc:samba"), "samba.tail1.ts.net");
+        let no_tailnet = Node {
+            tailnet: None,
+            ..n.clone()
+        };
+        assert_eq!(service_fqdn(&no_tailnet, "svc:samba"), "samba");
     }
 
     #[cfg(feature = "async_tokio")]
