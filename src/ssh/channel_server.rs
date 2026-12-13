@@ -501,30 +501,29 @@ fn dur_shorter(fresh: Option<i64>, old: Option<i64>) -> bool {
     fresh < old
 }
 
-/// Simple `*`/`?` glob matcher for `acceptEnv` patterns (Go `matchAcceptEnvPattern`).
+/// `*`/`?` glob matcher for `acceptEnv` patterns, Go `matchAcceptEnvPattern`
+/// (ssh/tailssh/accept_env.go:142-178): byte-wise, and a `*` is a backtrack point even where the
+/// target holds a literal `*`.
 fn match_accept_env_pattern(pattern: &str, name: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let s: Vec<char> = name.chars().collect();
+    let (p, s) = (pattern.as_bytes(), name.as_bytes());
     let (mut pi, mut si) = (0usize, 0usize);
-    let mut star_pi: Option<usize> = None;
-    let mut star_si = 0usize;
+    let mut star: Option<(usize, usize)> = None;
     while si < s.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == s[si]) {
+        if pi < p.len() && p[pi] == b'*' {
+            star = Some((pi, si));
+            pi += 1;
+        } else if pi < p.len() && (p[pi] == b'?' || p[pi] == s[si]) {
             pi += 1;
             si += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star_pi = Some(pi);
-            pi += 1;
-            star_si = si;
-        } else if let Some(sp) = star_pi {
+        } else if let Some((sp, st)) = star {
             pi = sp + 1;
-            star_si += 1;
-            si = star_si;
+            si = st + 1;
+            star = Some((sp, st + 1));
         } else {
             return false;
         }
     }
-    while pi < p.len() && p[pi] == '*' {
+    while pi < p.len() && p[pi] == b'*' {
         pi += 1;
     }
     pi == p.len()
@@ -915,20 +914,22 @@ where
         };
 
         // Re-evaluate the current SSH policy before opening a new session on this connection
-        // (Go `recheckPolicy`, `ssh/tailssh/tailssh.go:1107-1146`). If the grant was revoked or
-        // narrowed, drop the latched identity and refuse the channel.
+        // (Go `handleSessionPostSSHAuth`, ssh/tailssh/tailssh.go:850-861). A revoked or narrowed
+        // grant revokes the whole connection, as Go `revokeConn` does (tailssh.go:1090-1105):
+        // refuse the channel, then end the connection with an error. Dropping this server hands
+        // every open channel's handler a close, so no session outlives the revoked grant.
         if let Err(reason) = self.recheck_policy(initial_action, &ctx).await {
             tracing::warn!(
                 channel = ?channel.id(),
                 %reason,
-                "ssh: policy no longer permits session; refusing channel"
+                "ssh: session no longer valid per new SSH policy; closing connection"
             );
             self.accepted = None;
             self.initial_action = None;
             reply
                 .reject(ChannelOpenFailure::AdministrativelyProhibited)
                 .await;
-            return Ok(());
+            return Err(format!("access revoked: {reason}").into());
         }
 
         // Bound the number of concurrent channels (each opens a session/handler — e.g. a login
@@ -1666,6 +1667,23 @@ mod tests {
             material_policy_change(&cap_60, &cap_60, &SshDecision::Accept(base.clone())),
             None
         );
+    }
+
+    /// Go `matchAcceptEnvPattern` cases (ssh/tailssh/accept_env.go:142-178).
+    #[test]
+    fn accept_env_pattern_matches_go() {
+        use super::match_accept_env_pattern as m;
+        assert!(m("FOO_*", "FOO_1"));
+        assert!(m("*", ""));
+        assert!(m("F?O", "FOO"));
+        assert!(!m("F?O", "FO"));
+        assert!(
+            m("*a", "*ba"),
+            "a '*' is a backtrack point even over a literal '*'"
+        );
+        assert!(m("a*b*c", "aXbYbZc"));
+        assert!(!m("a*b", "aXc"));
+        assert!(!m("?", "\u{e9}"), "'?' matches one byte, as in Go");
     }
 
     #[test]
