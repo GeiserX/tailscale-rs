@@ -2347,6 +2347,8 @@ mod tests {
             multiderp
                 .tell(Arc::new(PeerState {
                     upserts: Default::default(),
+                    withdrawn: false,
+                    self_key: None,
                     deletions: Default::default(),
                     peers: Arc::new(db.clone()),
                     silent_disco: false,

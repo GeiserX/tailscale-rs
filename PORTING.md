@@ -1857,6 +1857,66 @@ revision does not re-derive them.
   (`feature/taildrop/localapi.go:108-117`). Go also refuses every send before it is `Running`
   (`feature/taildrop/ext.go:354-356`); here a send before the first netmap still uses the snapshot.
 
+- **The tunnel is withdrawn while the key is expired, while re-authenticating, and while the node is removed**
+  (`ipn/ipnlocal/local.go`: the `NeedsLogin` rules in `nextStateLocked`, `:7251`, `:7277-7284`,
+  `:7311-7314`; `enterStateLocked`, `:7144`, which makes the empty `Reconfig` at `:7199-7205`; the
+  blocked return of `authReconfigLocked` at `:6431-6434`) — **ported**. The runner publishes one `Block` when
+  the backend becomes blocked (an `Expired` or `Reauthenticating` verdict, or a removal) and the
+  tracker stamps every snapshot `withdrawn`; the dataplane then removes every tunnel peer and
+  empties its outbound tables, and recovers only from a snapshot that is not withdrawn and names
+  the key the tunnel runs. The differences below are deliberate, each with the test that holds it.
+  - **Host routes and DNS are not emptied while blocked.** Go empties the router and DNS config when it
+    blocks (`enterStateLocked`, `local.go:7199-7205`); here only the tunnel is withdrawn, and the host's routes and
+    resolver keep following the peer set. Tailnet routes may stay installed, but traffic to a tailnet address is dropped at the tunnel only while a TUN route still covers that address;
+    once an accepted map removes the selected exit peer, the host routes drop the split-default
+    routes and internet-bound exit traffic follows the host's default route. Go
+    reaches the same end state by emptying the router config (`local.go:7204`). A follow-up
+    (#859) makes a block also clear the host routes and DNS, and restore them on recovery, as Go
+    does (`local.go:7199-7204`).
+  - **A removal blocks whatever `WantRunning` is.** Go blocks only a node that wants to run
+    (`local.go:7277-7279`); here a removed node's tunnel is withdrawn either way
+    (`a_removed_node_is_withdrawn_once_and_only_a_map_lifts_it`).
+  - **Only a control map clears a removal.** Go's expiry timer reruns the netmap and can clear the
+    flag (`local.go:2264-2270`, `:2002`); here the timer's verdict judges the self key only and
+    leaves the removal and a shown login URL alone (`the_self_timer_does_not_clear_a_removal`,
+    `a_timer_verdict_keeps_the_removal_and_the_url`).
+  - **A login result does not unblock.** Go unblocks when a login succeeds (`local.go:2010-2017`),
+    which would expose the old peers under the old netmap; here the tunnel stays withdrawn until a
+    map decides (`a_login_result_alone_keeps_the_tunnel_withdrawn`).
+  - **Recovery follows the map's self key.** When the persisted key and the map's self key differ,
+    the tunnel recovers once it runs the key the map names, not the persisted one. Go's engine
+    config is keyless when the persisted key and the netmap's self key disagree
+    (`authReconfigLocked`, `local.go:6486-6489`) and stays so until they agree; here the snapshot
+    is kept until the tunnel's key is the map's, then every live row claims
+    (`a_rotation_with_a_stalled_derp_step_recovers_at_the_tunnel_step`,
+    `recovery_waits_for_the_tunnel_key_and_judges_the_claims_when_it_comes`).
+  - **A new claim is judged against the snapshot's row.** Before a tunnel peer takes a key it did
+    not hold, the dataplane judges the row's `KeyExpiry` at control's time (the local clock and the
+    tracker's offset) when the snapshot is applied; Go reads its peer config at apply time with no
+    queue, so a snapshot cannot wait behind a stalled actor there
+    (`a_new_claim_is_refused_once_its_deadline_has_passed`,
+    `a_queued_claim_is_judged_at_apply_time_and_claims_again_after_a_backward_correction`,
+    `a_queued_claim_is_admitted_when_control_is_behind`). A refused row is kept to claim again with
+    the next snapshot or when control's clock is corrected backwards
+    (`a_refused_claim_claims_again_when_its_key_is_live`,
+    `a_contested_loser_claims_through_the_winners_removal_under_a_correction`,
+    `a_backward_step_an_install_consumed_publishes_a_snapshot_too`). A key the tunnel already holds
+    is kept until the expiry timer's snapshot removes it, as in Go. While withdrawn, the tunnel
+    opens no session and decrypts nothing, and old ciphertext and old initiations stay dead after a
+    recovery under a new key
+    (`a_withdrawn_tunnel_decrypts_and_answers_nothing_and_the_old_key_stays_dead`); an
+    initiation queued across a withdrawal receives a handshake response only after recovery (a cookie reply under load is allowed)
+    (`a_queued_initiation_is_answered_only_under_the_recovered_authority`).
+  - **A held map's self node is judged on arrival, not at release.** A map waiting for a Tailnet
+    Lock sync blocks the tunnel at once when its self node is expired, and the release is stamped
+    with the verdict at release (`a_block_is_not_held_with_the_map_that_causes_it`,
+    `a_held_map_released_after_a_removal_does_not_lift_it`).
+  - **Routes are not judged by the claim check.** The route updater knows nothing of a refused
+    claim and the dataplane installs its tables as given. A route to a refused row can stay until
+    the tracker's expiry snapshot withdraws the row; the tunnel has no peer for it, so its packets
+    are dropped. The latest route update is kept while withdrawn and installed on recovery
+    (`recovery_installs_the_latest_route_update_not_an_earlier_one`).
+
 - **A REFUSED or SERVFAIL from the first upstream ends the forward**
   (`net/dns/resolver/forwarder.go`: `0b4c0f208`) — **already covered**, *changed from "needs port"*:
   #406. Upstream treats both response codes as *soft* while a query is outstanding against more than

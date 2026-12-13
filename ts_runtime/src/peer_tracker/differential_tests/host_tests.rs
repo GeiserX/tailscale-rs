@@ -248,10 +248,10 @@ async fn a_backward_clock_step_leaves_an_expired_peer_expired_until_the_next_ins
             row(&o[step], 2).contains(",x=1,"),
             "step {step}: A stays expired"
         );
-        assert!(
-            o[step].states.is_empty(),
-            "step {step}: nothing is published"
-        );
+        // The step back publishes one snapshot with no change, for the dataplane to judge its
+        // refused claims again; the timer publishes nothing.
+        assert_eq!(o[step].states.len(), 3 - step, "step {step}");
+        assert!(up(&o[step]).is_empty() && del(&o[step]).is_empty());
         assert_eq!(o[step].watched, ["node2!", "node3"]);
     }
     assert_eq!(up(&o[4]), ["2"]);
@@ -274,7 +274,12 @@ async fn a_patch_after_a_backward_step_restores_the_expired_peer_in_its_own_publ
         "A stays flagged: {:?}",
         o[12].installed
     );
-    assert!(o[12].states.is_empty(), "the step back publishes nothing");
+    assert_eq!(
+        o[12].states.len(),
+        1,
+        "the step back publishes one empty snapshot"
+    );
+    assert!(up(&o[12]).is_empty() && del(&o[12]).is_empty());
     assert_eq!(o[12].watched, ["node2!", "node3"]);
     assert_eq!(o[13].states.len(), 1, "one publication carries both");
     assert_eq!(up(&o[13]), ["2", "3"]);
@@ -940,6 +945,7 @@ async fn a_replay_without_self_cannot_claim_the_epoch_or_set_the_clock() {
     let install = Install {
         epoch: Epoch::initial(),
         open: SessionOpen::Fresh,
+        blocked: false,
         map: Arc::default(),
         cache_ack: None,
         legacy: LegacyBits {
@@ -984,7 +990,10 @@ async fn reset_a_sample_of_the_ended_epoch_is_not_applied_after_a_reset() {
     let epoch = rig.0.epoch;
     rig.0
         .env
-        .publish(Reset { epoch })
+        .publish(Reset {
+            epoch,
+            blocked: false,
+        })
         .await
         .expect("the bus is alive");
     // The tracker has handled the `Reset` before the sample exists, and handles the sample's
@@ -1034,7 +1043,10 @@ async fn reset_a_sample_between_the_epoch_move_and_the_reset_leaves_no_offset() 
         .expect("the tracker is alive");
     rig.0
         .env
-        .publish(Reset { epoch: moved })
+        .publish(Reset {
+            epoch: moved,
+            blocked: false,
+        })
         .await
         .expect("the bus is alive");
     rig.0.write_time(None).await;
@@ -2249,6 +2261,7 @@ fn patch_install(
     Install {
         epoch,
         open: SessionOpen::Continuing,
+        blocked: false,
         map: Arc::new(map),
         cache_ack: ack,
         legacy: in_place_bits(),
@@ -2577,6 +2590,7 @@ async fn a_replayed_maps_own_control_time_is_applied_before_its_peers_are_judged
     let install = Install {
         epoch: rig.0.epoch,
         open: SessionOpen::Fresh,
+        blocked: false,
         map: Arc::new(folded),
         cache_ack: None,
         legacy: LegacyBits {

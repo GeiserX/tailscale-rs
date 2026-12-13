@@ -1459,6 +1459,8 @@ impl Harness {
             upserts: Default::default(),
             peers: Arc::new(PeerDb::default()),
             silent_disco: false,
+            withdrawn: false,
+            self_key: None,
         });
         self.env
             .publish(marker.clone())
