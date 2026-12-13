@@ -35,7 +35,7 @@
 use std::{
     collections::{BTreeMap, HashMap},
     future::Future,
-    net::{Ipv4Addr, SocketAddr},
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     pin::Pin,
     sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
@@ -45,7 +45,10 @@ use netstack::{
     CreateSocket,
     netcore::{
         Channel,
-        smoltcp::wire::{IpProtocol, Ipv4Packet, TcpPacket},
+        smoltcp::{
+            phy::ChecksumCapabilities,
+            wire::{IpProtocol, Ipv4Packet, Ipv4Repr, TcpControl, TcpPacket, TcpRepr, TcpSeqNumber},
+        },
     },
     netsock::TcpStream,
 };
@@ -57,6 +60,13 @@ use tokio::sync::Semaphore;
 /// permanently materialize that many tasks + netstack sockets (remote FD/memory-exhaustion DoS).
 /// Over the cap, SYNs to *new* ports are dropped (no listener spawned) until a port is evicted.
 const MAX_PORTS: usize = 1024;
+
+/// Max pre-dispatched flows waiting for their on-demand listener to accept the retransmitted SYN.
+const MAX_PENDING: usize = 1024;
+
+/// How long a pre-dispatched flow stays pending before it is expired if the peer never completes
+/// the handshake.
+const PENDING_TTL: Duration = Duration::from_secs(30);
 
 /// How long an on-demand per-port listener may go without any observed inbound packet before it is
 /// reaped (its task aborted and the port freed so a later packet can re-trigger it).
@@ -203,19 +213,25 @@ impl Drop for FallbackTcpHandle {
     }
 }
 
-/// Observe inbound SYNs via a raw socket and lazily start a per-port any-IP listener for each new
-/// destination port that is not already served by an explicit listener.
+/// Pre-dispatched connection handlers awaiting accept on a newly started on-demand port listener.
+type PendingHandlers = Arc<Mutex<HashMap<(SocketAddr, SocketAddr), (FallbackConnHandler, Instant)>>>;
+
+/// Observe inbound SYNs via a raw socket, consult registered fallback handlers before opening a
+/// listener, and either RST rejected/declined SYNs immediately (matching Go
+/// `wgengine/netstack/netstack.go:1765-1772`) or lazily start a per-port any-IP listener for
+/// accepted flows.
 async fn run_observer(
     channel: Channel,
     inner: Weak<Mutex<Inner>>,
 ) -> Result<(), netstack::netcore::Error> {
-    // The raw observer both suppresses the unmatched-SYN RST and reveals each SYN's dst port.
+    // The raw observer both suppresses the unmatched-SYN RST and reveals each SYN's 4-tuple.
     let raw = channel.raw_open(true, IpProtocol::Tcp).await?;
 
     // A per-port listener task sends its port back when it exits so the observer removes it from
     // the active set (so a retransmit re-triggers it).
     let (exit_tx, mut exit_rx) = tokio::sync::mpsc::unbounded_channel::<u16>();
     let mut ports: HashMap<u16, PortEntry> = HashMap::new();
+    let pending: PendingHandlers = Arc::new(Mutex::new(HashMap::new()));
     let mut reap = tokio::time::interval(PORT_REAP_INTERVAL);
     reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -223,15 +239,12 @@ async fn run_observer(
         tokio::select! {
             packet = raw.recv_bytes() => {
                 let packet = packet?;
-                let Some(port) = syn_dst_port(&packet) else {
+                let Some(syn) = parse_syn(&packet) else {
                     continue;
                 };
+                let port = syn.dst.port();
                 if let Some(entry) = ports.get_mut(&port) {
                     entry.last = Instant::now();
-                    continue;
-                }
-                if ports.len() >= MAX_PORTS {
-                    tracing::warn!(%port, "fallback-tcp: at max active ports ({MAX_PORTS}); dropping new port");
                     continue;
                 }
                 // Cold path only: skip ports an explicit listener already owns so a fallback
@@ -248,11 +261,50 @@ async fn run_observer(
                     // Manager dropped; nothing left to serve.
                     return Ok(());
                 };
+                // Consult registered handlers before opening a listener or completing the TCP
+                // handshake (Go wgengine/netstack/netstack.go:1765-1772 calls r.Complete(true)
+                // to RST rejected/unclaimed SYNs).
+                let handlers: Vec<Handler> = {
+                    let g = inner.lock().unwrap_or_else(|e| e.into_inner());
+                    g.handlers.values().cloned().collect()
+                };
+                let src = SocketAddr::V4(syn.src);
+                let dst = SocketAddr::V4(syn.dst);
+                let Some(conn_handler) = dispatch(&handlers, src, dst) else {
+                    let rst = reset_syn(syn.src, syn.dst, syn.ack);
+                    if let Err(e) = raw.send(&rst).await {
+                        tracing::debug!(%src, %dst, error = %e, "fallback-tcp: failed to send RST for rejected SYN");
+                    }
+                    continue;
+                };
+                if ports.len() >= MAX_PORTS {
+                    tracing::warn!(%port, "fallback-tcp: at max active ports ({MAX_PORTS}); resetting new port");
+                    let rst = reset_syn(syn.src, syn.dst, syn.ack);
+                    let _ = raw.send(&rst).await;
+                    continue;
+                }
+                let stashed = {
+                    let mut p = pending.lock().unwrap_or_else(|e| e.into_inner());
+                    p.retain(|_, (_, ts)| ts.elapsed() < PENDING_TTL);
+                    if p.len() >= MAX_PENDING {
+                        false
+                    } else {
+                        p.insert((src, dst), (conn_handler, Instant::now()));
+                        true
+                    }
+                };
+                if !stashed {
+                    tracing::warn!(%port, "fallback-tcp: at max pending flows ({MAX_PENDING}); resetting");
+                    let rst = reset_syn(syn.src, syn.dst, syn.ack);
+                    let _ = raw.send(&rst).await;
+                    continue;
+                }
                 tracing::debug!(%port, "fallback-tcp: starting listener on demand");
                 let channel = channel.clone();
                 let exit_tx = exit_tx.clone();
+                let pending = pending.clone();
                 let handle = tokio::spawn(async move {
-                    if let Err(e) = run_port(channel, port, inner).await {
+                    if let Err(e) = run_port(channel, port, inner, pending).await {
                         tracing::warn!(%port, error = %e, "fallback-tcp listener exited");
                     }
                     let _ = exit_tx.send(port);
@@ -270,6 +322,10 @@ async fn run_observer(
                 if reaped > 0 {
                     tracing::debug!(reaped, "fallback-tcp: reaped idle listeners");
                 }
+                pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|_, (_, ts)| ts.elapsed() < PENDING_TTL);
             }
         }
     }
@@ -281,6 +337,7 @@ async fn run_port(
     channel: Channel,
     port: u16,
     inner: Arc<Mutex<Inner>>,
+    pending: PendingHandlers,
 ) -> Result<(), netstack::netcore::Error> {
     let listen_addr = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port);
     let listener = channel.tcp_listen(listen_addr).await?;
@@ -300,16 +357,30 @@ async fn run_port(
             continue;
         };
 
-        // Snapshot the callbacks under the lock, then release it before invoking them.
-        let handlers: Vec<Handler> = {
-            let g = inner.lock().unwrap_or_else(|e| e.into_inner());
-            g.handlers.values().cloned().collect()
-        };
-
         let src = overlay.remote_addr();
         let dst = overlay.local_addr();
 
-        match dispatch(&handlers, src, dst) {
+        // Reuse the handler already chosen when the initial SYN opened this port so callbacks are
+        // not consulted twice for the same flow.
+        let pre_dispatched = pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(src, dst))
+            .map(|(h, _)| h);
+
+        let chosen = match pre_dispatched {
+            Some(h) => Some(h),
+            None => {
+                // Snapshot the callbacks under the lock, then release it before invoking them.
+                let handlers: Vec<Handler> = {
+                    let g = inner.lock().unwrap_or_else(|e| e.into_inner());
+                    g.handlers.values().cloned().collect()
+                };
+                dispatch(&handlers, src, dst)
+            }
+        };
+
+        match chosen {
             Some(conn_handler) => {
                 tokio::spawn(async move {
                     let _permit = permit; // released when the handler future completes
@@ -342,8 +413,97 @@ fn dispatch(handlers: &[Handler], src: SocketAddr, dst: SocketAddr) -> Option<Fa
     None
 }
 
+/// Parsed connection-initiating IPv4 TCP SYN.
+struct SynInfo {
+    src: SocketAddrV4,
+    dst: SocketAddrV4,
+    ack: u32,
+}
+
+/// Parse a raw IPv4 packet and return its 4-tuple and RFC 9293 §3.10.7.1 reset ACK iff it is a
+/// valid, unfragmented connection-initiating SYN (SYN set, ACK/FIN/RST clear) with valid
+/// checksums and unicast endpoints.
+fn parse_syn(packet: &[u8]) -> Option<SynInfo> {
+    let ip = Ipv4Packet::new_checked(packet).ok()?;
+    if ip.version() != 4
+        || ip.next_header() != IpProtocol::Tcp
+        || ip.frag_offset() != 0
+        || ip.more_frags()
+        || !ip.verify_checksum()
+    {
+        return None;
+    }
+    let src_ip = ip.src_addr();
+    let dst_ip = ip.dst_addr();
+    if src_ip.is_unspecified()
+        || src_ip.is_multicast()
+        || src_ip.is_broadcast()
+        || dst_ip.is_unspecified()
+        || dst_ip.is_multicast()
+        || dst_ip.is_broadcast()
+    {
+        return None;
+    }
+    let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
+    if !tcp.syn() || tcp.ack() || tcp.fin() || tcp.rst() {
+        return None;
+    }
+    TcpRepr::parse(
+        &tcp,
+        &src_ip.into(),
+        &dst_ip.into(),
+        &ChecksumCapabilities::default(),
+    )
+    .ok()?;
+    let ack = (tcp.seq_number().0 as u32)
+        .wrapping_add(1)
+        .wrapping_add(tcp.payload().len() as u32);
+    Some(SynInfo {
+        src: SocketAddrV4::new(src_ip, tcp.src_port()),
+        dst: SocketAddrV4::new(dst_ip, tcp.dst_port()),
+        ack,
+    })
+}
+
+/// Build an IPv4 TCP `RST|ACK` segment answering an incoming SYN (RFC 9293 §3.10.7.1).
+fn reset_syn(peer: SocketAddrV4, dst: SocketAddrV4, ack: u32) -> Vec<u8> {
+    let tcp_repr = TcpRepr {
+        src_port: dst.port(),
+        dst_port: peer.port(),
+        control: TcpControl::Rst,
+        seq_number: TcpSeqNumber(0),
+        ack_number: Some(TcpSeqNumber(ack as i32)),
+        window_len: 0,
+        window_scale: None,
+        max_seg_size: None,
+        sack_permitted: false,
+        sack_ranges: [None, None, None],
+        timestamp: None,
+        payload: &[],
+    };
+    let ip_repr = Ipv4Repr {
+        src_addr: *dst.ip(),
+        dst_addr: *peer.ip(),
+        next_header: IpProtocol::Tcp,
+        payload_len: tcp_repr.buffer_len(),
+        hop_limit: 64,
+    };
+    let mut buf = vec![0u8; ip_repr.buffer_len() + tcp_repr.buffer_len()];
+    let mut ip_pkt = Ipv4Packet::new_unchecked(&mut buf);
+    ip_repr.emit(&mut ip_pkt, &ChecksumCapabilities::default());
+    let mut tcp_pkt = TcpPacket::new_unchecked(ip_pkt.payload_mut());
+    tcp_repr.emit(
+        &mut tcp_pkt,
+        &(*dst.ip()).into(),
+        &(*peer.ip()).into(),
+        &ChecksumCapabilities::default(),
+    );
+    buf
+}
+
 /// Parse a raw IPv4 packet and return its TCP destination port iff it is a connection-initiating
 /// SYN (SYN set, ACK clear). Non-TCP, malformed, or non-SYN packets yield `None`.
+#[cfg(test)]
 fn syn_dst_port(packet: &[u8]) -> Option<u16> {
     let ip = Ipv4Packet::new_checked(packet).ok()?;
     if ip.next_header() != IpProtocol::Tcp {
@@ -480,5 +640,211 @@ mod tests {
             }),
         ];
         assert!(dispatch(&handlers, addr(1), addr(8443)).is_some());
+    }
+
+    #[tokio::test]
+    async fn fallback_reject_resets_syn_without_completing_handshake() {
+        use netstack::{
+            Netstack, WakingPipe, WakingPipeDev,
+            netcore::{HasChannel, NetstackControl, smoltcp},
+        };
+
+        let peer_ip = Ipv4Addr::new(100, 64, 0, 1);
+        let app_ip = Ipv4Addr::new(100, 64, 0, 2);
+        let (peer_pipe, mut from_peer) = WakingPipe::unbounded();
+        let (app_pipe, mut to_app) = WakingPipe::unbounded();
+        let stack = |pipe| {
+            Netstack::new(
+                WakingPipeDev {
+                    pipe,
+                    mtu: 1500,
+                    medium: smoltcp::phy::Medium::Ip,
+                },
+                Default::default(),
+            )
+        };
+        let mut peer = stack(peer_pipe);
+        let mut app = stack(app_pipe);
+        let peer_ch = peer.command_channel();
+        let app_ch = app.command_channel();
+        tokio::spawn(async move { peer.run_tokio().await });
+        tokio::spawn(async move { app.run_tokio().await });
+        peer_ch.set_ips([peer_ip.into()]).await.unwrap();
+        app_ch.set_ips([app_ip.into()]).await.unwrap();
+
+        tokio::spawn(async move {
+            while let Some(p) = from_peer.rx.recv_async().await {
+                assert!(to_app.tx.try_send(&p));
+            }
+        });
+        tokio::spawn(async move {
+            while let Some(p) = to_app.rx.recv_async().await {
+                assert!(from_peer.tx.try_send(&p));
+            }
+        });
+
+        let mgr = FallbackTcpManager::new(app_ch);
+        let _handle = mgr.register(Arc::new(|_src, _dst| (None, true)));
+        // Let the raw SYN observer register on the app netstack.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let res = tokio::time::timeout(
+            Duration::from_secs(5),
+            peer_ch.tcp_connect(
+                SocketAddr::new(peer_ip.into(), 23456),
+                SocketAddr::new(app_ip.into(), 9443),
+            ),
+        )
+        .await
+        .expect("connect must not hang");
+        assert!(
+            res.is_err(),
+            "rejected fallback flow must RST the SYN instead of completing the handshake"
+        );
+    }
+
+    #[tokio::test]
+    async fn fallback_decline_resets_syn_without_completing_handshake() {
+        use netstack::{
+            Netstack, WakingPipe, WakingPipeDev,
+            netcore::{HasChannel, NetstackControl, smoltcp},
+        };
+
+        let peer_ip = Ipv4Addr::new(100, 64, 0, 1);
+        let app_ip = Ipv4Addr::new(100, 64, 0, 2);
+        let (peer_pipe, mut from_peer) = WakingPipe::unbounded();
+        let (app_pipe, mut to_app) = WakingPipe::unbounded();
+        let stack = |pipe| {
+            Netstack::new(
+                WakingPipeDev {
+                    pipe,
+                    mtu: 1500,
+                    medium: smoltcp::phy::Medium::Ip,
+                },
+                Default::default(),
+            )
+        };
+        let mut peer = stack(peer_pipe);
+        let mut app = stack(app_pipe);
+        let peer_ch = peer.command_channel();
+        let app_ch = app.command_channel();
+        tokio::spawn(async move { peer.run_tokio().await });
+        tokio::spawn(async move { app.run_tokio().await });
+        peer_ch.set_ips([peer_ip.into()]).await.unwrap();
+        app_ch.set_ips([app_ip.into()]).await.unwrap();
+
+        tokio::spawn(async move {
+            while let Some(p) = from_peer.rx.recv_async().await {
+                assert!(to_app.tx.try_send(&p));
+            }
+        });
+        tokio::spawn(async move {
+            while let Some(p) = to_app.rx.recv_async().await {
+                assert!(from_peer.tx.try_send(&p));
+            }
+        });
+
+        let mgr = FallbackTcpManager::new(app_ch);
+        let _handle = mgr.register(Arc::new(|_src, _dst| (None, false)));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let res = tokio::time::timeout(
+            Duration::from_secs(5),
+            peer_ch.tcp_connect(
+                SocketAddr::new(peer_ip.into(), 23457),
+                SocketAddr::new(app_ip.into(), 9444),
+            ),
+        )
+        .await
+        .expect("connect must not hang");
+        assert!(
+            res.is_err(),
+            "declined fallback flow must RST the SYN instead of completing the handshake"
+        );
+    }
+
+    #[tokio::test]
+    async fn fallback_accept_invokes_handler_once_and_echoes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use netstack::{
+            Netstack, WakingPipe, WakingPipeDev,
+            netcore::{HasChannel, NetstackControl, smoltcp},
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let peer_ip = Ipv4Addr::new(100, 64, 0, 1);
+        let app_ip = Ipv4Addr::new(100, 64, 0, 2);
+        let (peer_pipe, mut from_peer) = WakingPipe::unbounded();
+        let (app_pipe, mut to_app) = WakingPipe::unbounded();
+        let stack = |pipe| {
+            Netstack::new(
+                WakingPipeDev {
+                    pipe,
+                    mtu: 1500,
+                    medium: smoltcp::phy::Medium::Ip,
+                },
+                Default::default(),
+            )
+        };
+        let mut peer = stack(peer_pipe);
+        let mut app = stack(app_pipe);
+        let peer_ch = peer.command_channel();
+        let app_ch = app.command_channel();
+        tokio::spawn(async move { peer.run_tokio().await });
+        tokio::spawn(async move { app.run_tokio().await });
+        peer_ch.set_ips([peer_ip.into()]).await.unwrap();
+        app_ch.set_ips([app_ip.into()]).await.unwrap();
+
+        tokio::spawn(async move {
+            while let Some(p) = from_peer.rx.recv_async().await {
+                assert!(to_app.tx.try_send(&p));
+            }
+        });
+        tokio::spawn(async move {
+            while let Some(p) = to_app.rx.recv_async().await {
+                assert!(from_peer.tx.try_send(&p));
+            }
+        });
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = calls.clone();
+        let mgr = FallbackTcpManager::new(app_ch);
+        let _handle = mgr.register(Arc::new(move |_src, _dst| {
+            calls_cb.fetch_add(1, Ordering::SeqCst);
+            let h: FallbackConnHandler = Box::new(|mut stream| {
+                Box::pin(async move {
+                    let mut buf = [0u8; 32];
+                    if let Ok(n) = stream.read(&mut buf).await {
+                        drop(stream.write_all(&buf[..n]).await);
+                    }
+                })
+            });
+            (Some(h), true)
+        }));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let mut client = tokio::time::timeout(
+            Duration::from_secs(10),
+            peer_ch.tcp_connect(
+                SocketAddr::new(peer_ip.into(), 23458),
+                SocketAddr::new(app_ip.into(), 9445),
+            ),
+        )
+        .await
+        .expect("connect timed out")
+        .expect("accepted fallback flow must connect");
+        client.write_all(b"hi-fallback").await.unwrap();
+        let mut buf = [0u8; 32];
+        let n = tokio::time::timeout(Duration::from_secs(5), client.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"hi-fallback");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "fallback callback must be invoked once per flow, not on both SYN and accept"
+        );
     }
 }
