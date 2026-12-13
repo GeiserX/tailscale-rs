@@ -176,21 +176,28 @@ impl Drop for Flow {
 type AdmitSyn = dyn Fn(SocketAddrV4, SocketAddrV4, u32, &[u8]) -> bool + Send + Sync;
 type Reply = Arc<dyn Fn(Vec<u8>) + Send + Sync>;
 
-/// TCP admission for a dedicated forwarder stack. Feed it every inbound IPv4
-/// packet before the port gate or stack. Dropping the forwarder stops new dials.
+/// TCP and subnet-ICMP admission for a dedicated forwarder stack. Feed it every inbound IPv4
+/// packet before the port gate or stack. Dropping the forwarder stops new dials and pings.
 pub struct SynGate {
     state: Shared,
     admit: Box<AdmitSyn>,
+    icmp: crate::icmp_ping::PingRelay,
 }
 
 impl SynGate {
-    /// Returns true if consumed (held, refused or a retransmission). Pass all
-    /// other packets on through the normal ingress path.
+    /// Returns true if consumed (held, refused, relayed as a subnet ping, or a retransmission).
+    /// Pass all other packets on through the normal ingress path.
     pub fn consume(&self, packet: &[u8]) -> bool {
         let Ok(ip) = Ipv4Packet::new_checked(packet) else {
             return false;
         };
-        if ip.version() != 4 || ip.next_header() != IpProtocol::Tcp || ip.frag_offset() != 0 {
+        if ip.version() != 4 || ip.frag_offset() != 0 {
+            return false;
+        }
+        if ip.next_header() == IpProtocol::Icmp {
+            return self.icmp.consume(packet);
+        }
+        if ip.next_header() != IpProtocol::Tcp {
             return false;
         }
         if ip.more_frags() {
@@ -280,6 +287,12 @@ impl Owner {
                     .collect()
             });
         }
+        let icmp = crate::icmp_ping::PingRelay::new(
+            routes.clone(),
+            Arc::downgrade(&self.tasks),
+            reject.clone(),
+            crate::icmp_ping::system_ping_fn(),
+        );
         let tasks = Arc::downgrade(&self.tasks);
         let state = self.state.clone();
         let admit = move |peer4: SocketAddrV4, dst4: SocketAddrV4, ack: u32, bytes: &[u8]| {
@@ -355,6 +368,7 @@ impl Owner {
         SynGate {
             state: self.state.clone(),
             admit: Box::new(admit),
+            icmp,
         }
     }
 }
@@ -749,5 +763,19 @@ mod tests {
             check_reset(&h.wire.rx.try_recv().unwrap());
             assert_eq!(lock(&h.owner.state).attempts, 1);
         }
+    }
+
+    #[tokio::test]
+    async fn syn_gate_consumes_subnet_icmp_echo_request() {
+        let mut echo = Vec::new();
+        etherparse::PacketBuilder::ipv4([100, 64, 0, 1], [192, 0, 2, 1], 64)
+            .icmpv4_echo_request(0x1234, 7)
+            .write(&mut echo, b"ping-payload")
+            .unwrap();
+        let h = Harness::new(true, Limits::new(true));
+        assert!(
+            h.gate.consume(&echo),
+            "subnet ICMP echo request must be consumed by the ping relay, not passed to smoltcp"
+        );
     }
 }
