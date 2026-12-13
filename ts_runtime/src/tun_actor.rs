@@ -151,6 +151,11 @@ pub struct TunActor {
     /// `None` on the next successful apply or clean withdrawal.
     dns_health_tx: watch::Sender<Option<String>>,
 
+    /// Health-warning cell for host route apply failures (Go v1.106.0
+    /// `wgengine/userspace.go:916-918`, `e.health.SetRouterHealth(routerErr)`). `Some(msg)` while
+    /// the last route apply failed; cleared to `None` on the next successful apply.
+    router_health_tx: watch::Sender<Option<String>>,
+
     /// The timer that reconciles host DNS when the self key expires with no event to carry it
     /// (`SelfKeyExpiryWake`). Replaced (and so aborted) whenever the self node changes.
     self_expiry_wake: Option<AbortOnDrop>,
@@ -209,11 +214,17 @@ impl HostGuard {
 
     /// Reapply routes on the built device even for identical peer snapshots. The backend
     /// may need to retry a previous deletion. Dropping this guard still tears down host state.
+    ///
+    /// Records the outcome as router health, as Go does after every `router.Set` (v1.106.0
+    /// `wgengine/userspace.go:916-918`): the error while it lasts, `None` once an apply succeeds.
     fn apply_routes(
         &mut self,
         routes: &ts_host_net::HostRoutes,
+        router_health_tx: &watch::Sender<Option<String>>,
     ) -> Result<(), ts_host_net::HostNetError> {
-        self.host.apply_routes(routes)
+        let result = self.host.apply_routes(routes);
+        set_router_health(router_health_tx, result.as_ref().err());
+        result
     }
 
     /// Reconcile host DNS toward `desired`. Applies only when `desired` differs from the last
@@ -280,6 +291,16 @@ impl Drop for HostGuard {
     fn drop(&mut self) {
         self.host.teardown();
     }
+}
+
+/// Record a host route apply outcome as router health. The warning is the bare error: Go's legacy
+/// `router` warnable (code `"router"`, no title) shows the error itself as its text (v1.106.0
+/// `health/health.go:182-194,561-569,682-689`).
+fn set_router_health(
+    router_health_tx: &watch::Sender<Option<String>>,
+    error: Option<&ts_host_net::HostNetError>,
+) {
+    router_health_tx.send_replace(error.map(ToString::to_string));
 }
 
 /// Build the device config from the control-supplied [`ts_control::TunConfig`] plus the
@@ -1861,7 +1882,11 @@ impl TunActor {
         } else {
             routes
         };
-        Some(self.host_guard.as_mut()?.apply_routes(&routes))
+        Some(
+            self.host_guard
+                .as_mut()?
+                .apply_routes(&routes, &self.router_health_tx),
+        )
     }
 }
 
@@ -1876,11 +1901,21 @@ impl kameo::Actor for TunActor {
         Channel,
         // Health-warning cell for host DNS apply failures (Go `osConfigurationSetWarnable`).
         watch::Sender<Option<String>>,
+        // Health-warning cell for host route apply failures (Go `SetRouterHealth`).
+        watch::Sender<Option<String>>,
     );
     type Error = Error;
 
     async fn on_start(
-        (env, tun_config, overlay_to_dataplane, overlay_from_dataplane, channel, dns_health_tx): Self::Args,
+        (
+            env,
+            tun_config,
+            overlay_to_dataplane,
+            overlay_from_dataplane,
+            channel,
+            dns_health_tx,
+            router_health_tx,
+        ): Self::Args,
         slf: ActorRef<Self>,
     ) -> Result<Self, Self::Error> {
         // We need the tailnet /32 prefix to build the device, which control only assigns at
@@ -1916,6 +1951,7 @@ impl kameo::Actor for TunActor {
             dns_config: None,
             if_name: None,
             dns_health_tx,
+            router_health_tx,
             self_expiry_wake: None,
             withdrawn: false,
             dns_view,
@@ -2041,7 +2077,9 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
         } else {
             routes
         };
-        if let Err(e) = host.apply_routes(&routes) {
+        let applied = host.apply_routes(&routes);
+        set_router_health(&self.router_health_tx, applied.as_ref().err());
+        if let Err(e) = applied {
             tracing::error!(
                 error = %e,
                 "host route programming failed; TUN torn down, host traffic stays on existing routes"
@@ -2192,8 +2230,9 @@ impl Message<crate::MajorLinkChange> for TunActor {
 /// an exit node with LAN access is set (Go v1.106.0 `ipn/ipnlocal/local.go:1258-1262`).
 ///
 /// Go does the same: a failed `router.Set` is logged and recorded as router health, and the
-/// engine keeps its router (v1.106.0 `wgengine/userspace.go:913-921`). The build path still
-/// tears down, because nothing was routed before it.
+/// engine keeps its router (v1.106.0 `wgengine/userspace.go:913-921`). `HostGuard::apply_routes`
+/// has already recorded the error in `Status::health`; the next successful apply clears it. The
+/// build path still tears down, because nothing was routed before it.
 fn log_resteer_failure(error: &ts_host_net::HostNetError) {
     tracing::error!(
         %error,
@@ -5540,6 +5579,23 @@ mod tests {
             watch::Receiver<Option<String>>,
             watch::Sender<bool>,
         ) {
+            let (actor, env, prefs, dns_health_rx, _router_health_rx, shutdown_tx) =
+                spawn_tun_actor_with_health(accept_dns).await;
+            (actor, env, prefs, dns_health_rx, shutdown_tx)
+        }
+
+        /// [`spawn_tun_actor`] that also returns the router health receiver.
+        #[allow(clippy::type_complexity)]
+        async fn spawn_tun_actor_with_health(
+            accept_dns: bool,
+        ) -> (
+            ActorRef<TunActor>,
+            Env,
+            RuntimePrefCells,
+            watch::Receiver<Option<String>>,
+            watch::Receiver<Option<String>>,
+            watch::Sender<bool>,
+        ) {
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
             let (env, prefs) = Env::new_with_runtime_txs(
                 ts_keys::NodeState::generate(),
@@ -5571,6 +5627,7 @@ mod tests {
             let (ns, _pipe) = netstack::piped(netstack::netcore::Config::default());
             let channel = ns.command_channel();
             let (dns_health_tx, dns_health_rx) = watch::channel(None);
+            let (router_health_tx, router_health_rx) = watch::channel(None);
             let actor = TunActor::spawn((
                 env.clone(),
                 TunConfig {
@@ -5581,10 +5638,18 @@ mod tests {
                 down,
                 channel,
                 dns_health_tx,
+                router_health_tx,
             ));
             // Wait for on_start subscriptions to complete.
             actor.wait_for_startup().await;
-            (actor, env, prefs, dns_health_rx, shutdown_tx)
+            (
+                actor,
+                env,
+                prefs,
+                dns_health_rx,
+                router_health_rx,
+                shutdown_tx,
+            )
         }
 
         // Go v1.106.0 ipn/ipnlocal/node_backend.go:1515-1517,1587-1589.
@@ -6515,7 +6580,8 @@ mod tests {
         #[tokio::test]
         async fn failed_resteer_keeps_the_exit_routes_and_retries() {
             let lan: ipnet::Ipv4Net = "192.168.77.0/24".parse().unwrap();
-            let (actor, _env, prefs, _dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let (actor, _env, prefs, _dns_health_rx, router_health_rx, _shutdown) =
+                spawn_tun_actor_with_health(true).await;
             let (host, log) = FakeHostNet::pair();
             actor
                 .ask(AttachHostForTest {
@@ -6537,17 +6603,33 @@ mod tests {
                 .unwrap();
             let exit_peer = super::tailnet_peer("exit", 2, "100.64.0.2", &["0.0.0.0/0"]);
             actor.ask(peer_state_with(&[&exit_peer])).await.unwrap();
+            assert!(router_health_rx.borrow().is_none());
 
             log.lock()
                 .unwrap()
                 .route_results
                 .push_back(Err("route busy".into()));
             actor.ask(peer_state_with(&[&exit_peer])).await.unwrap();
+            // Go v1.106.0 wgengine/userspace.go:916-918: the router error is router health, the
+            // bare error as Go's legacy `router` warnable shows it.
+            assert_eq!(
+                router_health_rx.borrow().as_deref(),
+                Some("route program command failed: route busy")
+            );
+            actor.ask(peer_state_with(&[&exit_peer])).await.unwrap();
+            assert!(
+                router_health_rx.borrow().is_none(),
+                "a successful apply clears the router warning"
+            );
             log.lock()
                 .unwrap()
                 .route_results
                 .push_back(Err("route busy".into()));
             actor.ask(MajorLinkChange).await.unwrap();
+            assert_eq!(
+                router_health_rx.borrow().as_deref(),
+                Some("route program command failed: route busy")
+            );
             assert_eq!(
                 log.lock().unwrap().teardowns,
                 0,
@@ -6556,19 +6638,20 @@ mod tests {
 
             actor.ask(peer_state_with(&[&exit_peer])).await.unwrap();
             actor.ask(MajorLinkChange).await.unwrap();
+            assert!(router_health_rx.borrow().is_none());
             let l = log.lock().unwrap();
             assert_eq!(
                 l.route_calls.len(),
-                5,
+                6,
                 "every later update applies the routes again"
             );
             assert!(
-                l.route_calls[4]
+                l.route_calls[5]
                     .routed
                     .contains(&"0.0.0.0/0".parse().unwrap())
             );
             assert!(
-                l.route_calls[4]
+                l.route_calls[5]
                     .routed_v6
                     .contains(&"::/0".parse().unwrap())
             );
