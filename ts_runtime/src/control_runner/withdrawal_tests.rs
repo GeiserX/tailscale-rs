@@ -1,0 +1,1867 @@
+//! The tunnel's withdrawal, through the real control runner, peer tracker and dataplane: the runner
+//! takes statuses as the control client would send them, and the tests read what the dataplane
+//! holds (a tunnel peer and the outbound tables, per peer). No control server is involved; the
+//! tailnet-lock sync of the held-map tests talks to a loopback listener that never answers.
+
+use std::{sync::Arc, time::Duration};
+
+use chrono::{DateTime, TimeDelta, Utc};
+use kameo::{
+    actor::{ActorRef, Spawn as _},
+    message::{Context, Message},
+};
+use tokio::sync::watch;
+use ts_control::{
+    AuthKind, AuthOutcome, ControlTimeSample, Epoch, FoldedMap, LoginGen, MapChange, MapUpdate,
+    Node, SessionOpen, Status, StatusError, StatusSource, TkaStatus,
+};
+use ts_keys::{NodeKeyPair, NodePublicKey};
+use ts_transport::PeerId;
+
+use super::{ControlRunner, Params, SelfExpiryWake, TkaChainStore};
+use crate::{
+    DeviceState,
+    control_runner::Logout,
+    dataplane::{
+        DataplaneActor,
+        test_support::{Park, Probe, Probed, TunnelKey},
+    },
+    direct::DirectManager,
+    key_handoff::tests::persist,
+    multiderp::Multiderp,
+    peer_tracker::{
+        AllPeers, Block, PeerState, PeerTracker, Reset, local_now, test_clock,
+        tka_tests::{peer_node, test_env_with_shutdown},
+    },
+    route_updater::{PeerRouteUpdate, PeerRoutesInner},
+};
+
+/// A clock well above the expiry manager's floor.
+const BASE: i64 = 1_800_000_000;
+
+fn at(secs: i64) -> DateTime<Utc> {
+    DateTime::from_timestamp(BASE + secs, 0).unwrap()
+}
+
+/// What the tests read off the bus: the tracker's snapshots, its [`Block`]s, and marks that order
+/// them against everything published before.
+#[derive(Clone)]
+struct Mark(u32);
+
+struct Gate {
+    resets: Arc<std::sync::Mutex<Vec<bool>>>,
+    states: Arc<std::sync::Mutex<Vec<Arc<PeerState>>>>,
+    blocks: Arc<std::sync::atomic::AtomicUsize>,
+    marks: watch::Sender<u32>,
+}
+
+type GateArgs = (
+    Arc<std::sync::Mutex<Vec<bool>>>,
+    Arc<std::sync::Mutex<Vec<Arc<PeerState>>>>,
+    Arc<std::sync::atomic::AtomicUsize>,
+    watch::Sender<u32>,
+);
+
+impl kameo::Actor for Gate {
+    type Args = GateArgs;
+    type Error = crate::Error;
+    async fn on_start(
+        (resets, states, blocks, marks): Self::Args,
+        _: ActorRef<Self>,
+    ) -> Result<Self, Self::Error> {
+        Ok(Self {
+            resets,
+            states,
+            blocks,
+            marks,
+        })
+    }
+}
+
+impl Message<Arc<PeerState>> for Gate {
+    type Reply = ();
+    async fn handle(&mut self, state: Arc<PeerState>, _: &mut Context<Self, ()>) {
+        self.states.lock().unwrap().push(state);
+    }
+}
+
+impl Message<Reset> for Gate {
+    type Reply = ();
+    async fn handle(&mut self, reset: Reset, _: &mut Context<Self, ()>) {
+        self.resets.lock().unwrap().push(reset.blocked);
+    }
+}
+
+impl Message<Block> for Gate {
+    type Reply = ();
+    async fn handle(&mut self, _: Block, _: &mut Context<Self, ()>) {
+        self.blocks
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Message<Mark> for Gate {
+    type Reply = ();
+    async fn handle(&mut self, mark: Mark, _: &mut Context<Self, ()>) {
+        self.marks.send_replace(mark.0);
+    }
+}
+
+/// Keeps the DERP actor busy, so the tunnel step of a key handoff waits behind it.
+struct ParkDerp(tokio::sync::oneshot::Receiver<()>);
+
+impl Message<ParkDerp> for Multiderp {
+    type Reply = ();
+    async fn handle(&mut self, park: ParkDerp, _: &mut Context<Self, ()>) {
+        park.0.await.ok();
+    }
+}
+
+/// Reads the self-expiry timer's `(epoch, generation, armed instant)`.
+struct TimerState;
+
+impl Message<TimerState> for ControlRunner {
+    type Reply = (Epoch, u64, Option<DateTime<Utc>>);
+    async fn handle(&mut self, _: TimerState, _: &mut Context<Self, Self::Reply>) -> Self::Reply {
+        (
+            self.backend.epoch(),
+            self.self_expiry.generation,
+            self.self_expiry.armed.as_ref().map(|(_, at)| *at),
+        )
+    }
+}
+
+/// Reads the login goal the runner accepts results for.
+struct CurrentLogin;
+
+#[derive(kameo::Reply)]
+struct Goal(LoginGen);
+
+impl Message<CurrentLogin> for ControlRunner {
+    type Reply = Goal;
+    async fn handle(&mut self, _: CurrentLogin, _: &mut Context<Self, Self::Reply>) -> Self::Reply {
+        Goal(self.backend.current_login().expect("registered"))
+    }
+}
+
+struct Rig {
+    runner: ActorRef<ControlRunner>,
+    dataplane: ActorRef<DataplaneActor>,
+    multiderp: ActorRef<Multiderp>,
+    tracker: ActorRef<PeerTracker>,
+    _gate: ActorRef<Gate>,
+    env: crate::Env,
+    state: watch::Receiver<DeviceState>,
+    resets: Arc<std::sync::Mutex<Vec<bool>>>,
+    states: Arc<std::sync::Mutex<Vec<Arc<PeerState>>>>,
+    blocks: Arc<std::sync::atomic::AtomicUsize>,
+    marks: watch::Sender<u32>,
+    control_time: watch::Sender<Option<ControlTimeSample>>,
+    /// The key the node started with: the tunnel's, and the self key of the maps below.
+    own: NodePublicKey,
+    login: LoginGen,
+    _shutdown: watch::Sender<bool>,
+    _tka_server: Option<tokio::net::TcpListener>,
+    /// The cache directory the runner replayed, removed with the rig.
+    cache_dir: Option<std::path::PathBuf>,
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        if let Some(dir) = &self.cache_dir {
+            std::fs::remove_dir_all(dir).ok();
+        }
+    }
+}
+
+#[derive(Default)]
+struct Setup {
+    /// Writes a cached netmap to replay at start-up, given the node key the runtime boots with (a
+    /// cache under another key is not replayed), and returns its directory.
+    cache: Option<Box<dyn FnOnce(NodePublicKey) -> std::path::PathBuf>>,
+    /// Report a tailnet lock whose sync waits on a loopback listener.
+    hanging_lock: bool,
+    /// Retain an auth key, so an expired self key re-authenticates once control confirms it.
+    auth_key: bool,
+    /// Hold the registration until the test sends: `true` lets it finish, `false` fails the
+    /// start-up. The rig then does not wait for the runner to start.
+    hold: Option<(
+        tokio::sync::oneshot::Receiver<bool>,
+        tokio::sync::oneshot::Sender<()>,
+    )>,
+}
+
+impl Rig {
+    async fn start() -> Self {
+        Self::with(Setup::default()).await
+    }
+
+    async fn with(setup: Setup) -> Self {
+        let (env, shutdown) = test_env_with_shutdown();
+        let dataplane = DataplaneActor::spawn(env.clone());
+        let (home, home_rx) = watch::channel(None);
+        let multiderp = Multiderp::spawn((env.clone(), dataplane.clone(), home_rx));
+        let direct = DirectManager::spawn((env.clone(), dataplane.clone(), multiderp.clone()));
+        direct
+            .ask(crate::direct::SockHandle)
+            .await
+            .unwrap()
+            .expect("the underlay bound");
+
+        let epoch = watch::Sender::new(Epoch::initial());
+        let control_time = watch::Sender::new(None);
+        let tka_authority = watch::Sender::new(None);
+        let tracker = PeerTracker::spawn((
+            env.clone(),
+            tka_authority.subscribe(),
+            control_time.subscribe(),
+            epoch.subscribe(),
+        ));
+        // The tracker subscribes to `Install` as it starts, as the runtime's startup barrier
+        // ensures before any publisher runs; the runner's replay is such a publisher.
+        tracker.wait_for_startup().await;
+        let states: Arc<std::sync::Mutex<Vec<Arc<PeerState>>>> = Default::default();
+        let blocks: Arc<std::sync::atomic::AtomicUsize> = Default::default();
+        let marks = watch::Sender::new(0u32);
+        let resets: Arc<std::sync::Mutex<Vec<bool>>> = Default::default();
+        let gate = Gate::spawn((
+            resets.clone(),
+            states.clone(),
+            blocks.clone(),
+            marks.clone(),
+        ));
+        env.subscribe::<Reset>(&gate).await.unwrap();
+        env.subscribe::<Arc<PeerState>>(&gate).await.unwrap();
+        env.subscribe::<Block>(&gate).await.unwrap();
+        env.subscribe::<Mark>(&gate).await.unwrap();
+
+        // Nothing here may reach a real control server: a lock sync dials this listener, which
+        // takes the connection and never answers, and anything else dials a closed loopback port.
+        let listener = if setup.hanging_lock {
+            Some(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap())
+        } else {
+            None
+        };
+        let server = match &listener {
+            Some(listener) => format!("http://{}/", listener.local_addr().unwrap()),
+            None => "http://127.0.0.1:1/".to_owned(),
+        };
+        let cache_dir = setup.cache.map(|write| write(env.keys.node_keys.public));
+        let config = ts_control::Config {
+            server_url: server.parse().unwrap(),
+            netmap_cache_dir: cache_dir.clone(),
+            ..ts_control::Config::default()
+        };
+        let unused = LoginGen::next();
+        let held = setup.hold.is_some();
+        let registered = ts_control::AsyncControlClient::unstarted_for_test(
+            &config,
+            &env.keys,
+            Epoch::initial(),
+            unused,
+        );
+        let (state_tx, state) = watch::channel(DeviceState::Connecting);
+        let runner = ControlRunner::spawn_with_mailbox(
+            Params {
+                config,
+                auth_key: setup.auth_key.then(|| "tskey-auth-test".to_owned()),
+                env: env.clone(),
+                state_tx,
+                tka_authority,
+                home_region: home,
+                control_time: control_time.clone(),
+                epoch,
+                tka_store: TkaChainStore::memory(),
+                direct,
+                multiderp: multiderp.clone(),
+                dataplane: dataplane.clone(),
+                registered: Some((registered.0, registered.1, registered.2, setup.hold)),
+                key_tx: watch::Sender::new(ts_keys::PersistState::from(&*env.keys)),
+            },
+            kameo::mailbox::unbounded(),
+        );
+        let own = env.keys.node_keys.public;
+        let login = if held {
+            unused
+        } else {
+            runner.wait_for_startup().await;
+            assert!(runner.is_alive(), "the runner starts");
+            runner.ask(CurrentLogin).await.unwrap().0
+        };
+        let rig = Self {
+            runner,
+            dataplane,
+            multiderp,
+            tracker,
+            _gate: gate,
+            env,
+            state,
+            resets,
+            states,
+            blocks,
+            marks,
+            control_time,
+            own,
+            login,
+            _shutdown: shutdown,
+            _tka_server: listener,
+            cache_dir,
+        };
+        rig.settle().await;
+        rig
+    }
+
+    /// Everything published so far has been delivered, through the tracker, to the dataplane.
+    async fn settle(&self) {
+        self.settle_bus().await;
+        self.dataplane.ask(TunnelKey).await.unwrap();
+    }
+
+    /// Everything published so far has reached every subscriber's mailbox, the dataplane's too.
+    async fn settle_bus(&self) {
+        let mark = async |rig: &Self| {
+            let n = *rig.marks.borrow() + 1;
+            rig.env.publish(Mark(n)).await.unwrap();
+            rig.marks
+                .subscribe()
+                .wait_for(|seen| *seen >= n)
+                .await
+                .unwrap();
+        };
+        mark(self).await;
+        self.tracker.ask(AllPeers).await.unwrap();
+        mark(self).await;
+    }
+
+    /// The blocks the runner has published, once everything published so far has been delivered.
+    async fn blocks(&self) -> usize {
+        self.settle_bus().await;
+        self.blocks.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Control's clock reads `offset` seconds ahead of ours from now on: the sample the client
+    /// would write, taken up by the tracker.
+    async fn correct_clock(&self, offset: i64) {
+        let now = local_now();
+        self.control_time.send_replace(Some(ControlTimeSample {
+            epoch: E0,
+            control: now + TimeDelta::seconds(offset),
+            local_at_receive: now,
+        }));
+        let want = TimeDelta::seconds(offset);
+        self.env
+            .clock_offset
+            .subscribe()
+            .wait_for(|held| *held == want)
+            .await
+            .unwrap();
+    }
+
+    /// The peer tracker's own id for the row `stable`, from the latest snapshot.
+    fn peer(&self, stable: &str) -> PeerId {
+        let states = self.states.lock().unwrap();
+        let state = states.last().expect("a snapshot");
+        *state
+            .peers
+            .peers()
+            .iter()
+            .find(|(_, node)| node.stable_id.0 == stable)
+            .unwrap_or_else(|| panic!("no row {stable}"))
+            .0
+    }
+
+    fn last(&self) -> Arc<PeerState> {
+        self.states
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("a snapshot")
+    }
+
+    /// What the dataplane holds for peer `stable`, whose address is `100.64.0.<octet>`.
+    async fn held(&self, stable: &str, octet: u8) -> Probed {
+        self.settle().await;
+        self.held_id(self.peer(stable), octet).await
+    }
+
+    async fn held_id(&self, peer: PeerId, octet: u8) -> Probed {
+        self.settle().await;
+        self.dataplane
+            .ask(Probe {
+                peer,
+                dst: [100, 64, 0, octet].into(),
+            })
+            .await
+            .unwrap()
+    }
+
+    /// Whether the tunnel has `stable` with its key and its outbound routes.
+    async fn up(&self, stable: &str, octet: u8, key: u8) -> bool {
+        let held = self.held(stable, octet).await;
+        held.key == Some([key; 32].into())
+            && held.overlay == Some(self.peer(stable))
+            && held.underlay
+            && held.derp
+    }
+
+    /// Whether the tunnel has neither the peer nor any route to it.
+    async fn down(&self, stable: &str, octet: u8) -> bool {
+        let held = self.held(stable, octet).await;
+        held.key.is_none() && held.overlay.is_none() && !held.underlay && !held.derp
+    }
+
+    /// The route updater's output for these peers (`(stable, octet)`), as it would publish it.
+    async fn routes(&self, peers: &[(&str, u8)]) {
+        self.settle().await;
+        let mut overlay = ts_bart::Table::default();
+        let mut underlay_routes = std::collections::HashMap::new();
+        let mut derp_routes = std::collections::HashMap::new();
+        for &(stable, octet) in peers {
+            let peer = self.peer(stable);
+            ts_bart::RoutingTable::insert(
+                &mut overlay,
+                format!("100.64.0.{octet}/32").parse().unwrap(),
+                ts_overlay_router::outbound::RouteAction::Wireguard(peer),
+            );
+            underlay_routes.insert(peer, ts_transport::UnderlayTransportId(1));
+            derp_routes.insert(peer, ts_transport::UnderlayTransportId(2));
+        }
+        let inner = PeerRoutesInner {
+            underlay_routes,
+            derp_routes,
+            overlay_out_routes: overlay,
+        };
+        self.env
+            .publish(PeerRouteUpdate {
+                inner: Arc::new(inner),
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn status(&self, status: Status) {
+        self.runner.ask(status).await.unwrap();
+    }
+
+    /// A map of epoch `epoch` whose self node expires at `expiry` and whose peers are `peers`.
+    async fn map(&self, epoch: Epoch, expiry: Option<DateTime<Utc>>, peers: &[Node]) {
+        self.status(map_status(
+            epoch,
+            self.self_node(self.own, expiry),
+            peers,
+            None,
+        ))
+        .await;
+    }
+
+    fn self_node(&self, key: NodePublicKey, expiry: Option<DateTime<Utc>>) -> Node {
+        Node {
+            node_key_expiry: expiry,
+            ..peer_node("self", key.to_bytes(), Vec::new())
+        }
+    }
+
+    async fn state(&self, want: DeviceState) {
+        let mut state = self.state.clone();
+        tokio::time::timeout(Duration::from_secs(5), state.wait_for(|s| *s == want))
+            .await
+            .unwrap_or_else(|_| panic!("never {want:?}: {:?}", self.state.borrow()))
+            .unwrap();
+    }
+
+    /// A map poll that failed.
+    fn poll_failure(&self, epoch: Epoch, err: StatusError) -> Status {
+        Status {
+            err: Some(err),
+            in_map_poll: false,
+            map: None,
+            ..map_status(epoch, self.self_node(self.own, None), &[], None)
+        }
+    }
+
+    fn removed(&self) -> Status {
+        self.poll_failure(E0, StatusError::NodeRemoved)
+    }
+
+    fn server_error(&self) -> Status {
+        self.poll_failure(
+            E0,
+            StatusError::Poll(Arc::new(ts_control::Error::NetworkError(
+                ts_control::Operation::MapRequest,
+            ))),
+        )
+    }
+
+    fn login_result(&self, kind: AuthKind) -> Status {
+        Status {
+            auth: Some(AuthOutcome {
+                login_gen: self.login,
+                kind,
+            }),
+            map: None,
+            ..map_status(Epoch::initial(), self.self_node(self.own, None), &[], None)
+        }
+    }
+}
+
+fn row(stable: &str, id: i64, key: u8) -> Node {
+    Node {
+        id,
+        addresses: vec![format!("100.64.0.{id}/32").parse().unwrap()],
+        ..peer_node(stable, [key; 32], Vec::new())
+    }
+}
+
+/// A status carrying a session-opening map, as the control client sends it.
+fn map_status(epoch: Epoch, self_node: Node, peers: &[Node], lock: Option<TkaStatus>) -> Status {
+    Status {
+        source: StatusSource::Client,
+        epoch,
+        auth: None,
+        err: None,
+        logged_in: true,
+        auth_cant_continue: false,
+        in_map_poll: true,
+        map: Some(MapUpdate {
+            cursor: Default::default(),
+            change: MapChange::Rebuild {
+                open: SessionOpen::Fresh,
+                map: Arc::new(FoldedMap {
+                    self_node: Some(Arc::new(self_node)),
+                    peers: Arc::new(
+                        peers
+                            .iter()
+                            .map(|node| (node.id, Arc::new(node.clone())))
+                            .collect(),
+                    ),
+                    tka: lock,
+                    ..FoldedMap::default()
+                }),
+            },
+            cache_ack: None,
+        }),
+        persist: None,
+    }
+}
+
+const E0: Epoch = Epoch::initial();
+
+/// Go's `ExpireKey` then `ExtendKey` (`ipn/ipnlocal/state_test.go:1041-1080`) and
+/// `TestEngineReconfigOnStateChange` `Expire` (`:1456`, `:1533`), on the tunnel; and the runtime
+/// half of `TestOneNodeExpiredKey` (`tstest/integration/integration_test.go:123-155`): a map with an
+/// expired self node and no auth key is `Expired` and the tunnel holds no peer and no route; an
+/// extension of the key brings the peers back, and their routes, with no further peer or route
+/// update.
+#[tokio::test]
+async fn an_expired_self_withdraws_the_tunnel_and_an_extension_restores_it() {
+    let rig = Rig::start().await;
+    let peers = [row("a", 2, 2), row("b", 3, 3)];
+    rig.map(E0, Some(local_now() + TimeDelta::hours(1)), &peers)
+        .await;
+    rig.state(DeviceState::Running).await;
+    rig.routes(&[("a", 2), ("b", 3)]).await;
+    assert!(rig.up("a", 2, 2).await && rig.up("b", 3, 3).await);
+    assert_eq!(rig.blocks().await, 0);
+
+    // `ExpireKey`: the self key's expiry is a minute past.
+    rig.map(E0, Some(local_now() - TimeDelta::minutes(1)), &peers)
+        .await;
+    rig.state(DeviceState::Expired).await;
+    assert!(rig.down("a", 2).await && rig.down("b", 3).await);
+    assert_eq!(rig.blocks().await, 1, "one block, at once");
+    assert!(rig.last().withdrawn);
+
+    // `ExtendKey`.
+    rig.map(E0, Some(local_now() + TimeDelta::minutes(1)), &peers)
+        .await;
+    rig.state(DeviceState::Running).await;
+    assert!(rig.up("a", 2, 2).await && rig.up("b", 3, 3).await);
+    assert!(!rig.last().withdrawn);
+    assert_eq!(rig.blocks().await, 1);
+}
+
+/// Peers and routes that change while blocked are installed in the tracker and not in the tunnel;
+/// recovery shows only the later set, the peers and the latest route update.
+#[tokio::test]
+async fn changes_while_blocked_reach_the_tunnel_only_as_the_later_set() {
+    let rig = Rig::start().await;
+    let live = Some(local_now() + TimeDelta::hours(1));
+    let past = Some(local_now() - TimeDelta::hours(1));
+    rig.map(E0, live, &[row("a", 2, 2), row("b", 3, 3)]).await;
+    rig.routes(&[("a", 2), ("b", 3)]).await;
+    assert!(rig.up("a", 2, 2).await);
+    let a = rig.peer("a");
+
+    rig.map(E0, past, &[row("a", 2, 2), row("b", 3, 3)]).await;
+    // While blocked: a leaves, c joins, and the routes follow.
+    rig.map(E0, past, &[row("b", 3, 3), row("c", 4, 4)]).await;
+    rig.routes(&[("b", 3), ("c", 4)]).await;
+    assert!(rig.down("b", 3).await && rig.down("c", 4).await);
+
+    rig.map(E0, live, &[row("b", 3, 3), row("c", 4, 4)]).await;
+    assert!(rig.up("b", 3, 3).await && rig.up("c", 4, 4).await);
+    assert!(rig.held_id(a, 2).await.overlay.is_none(), "a never returns");
+}
+
+/// Control's clock is two minutes ahead of ours and the self key expires in a minute
+/// by ours. No map arrives. The runner's own timer judges the self node on the local clock, ten
+/// seconds after the expiry (the slack the peer timer adds), and withdraws.
+#[tokio::test(start_paused = true)]
+async fn the_self_timer_withdraws_the_tunnel_with_no_map() {
+    let _clock = test_clock::install(at(0));
+    let rig = Rig::start().await;
+    rig.control_time.send_replace(Some(ControlTimeSample {
+        epoch: E0,
+        control: at(120),
+        local_at_receive: at(0),
+    }));
+    rig.map(E0, Some(at(60)), &[row("a", 2, 2)]).await;
+    rig.routes(&[("a", 2)]).await;
+    rig.state(DeviceState::Running).await;
+    assert!(rig.up("a", 2, 2).await);
+
+    tokio::time::advance(Duration::from_secs(69)).await;
+    assert!(
+        rig.up("a", 2, 2).await,
+        "ten seconds of slack after the expiry"
+    );
+    assert_eq!(*rig.state.borrow(), DeviceState::Running);
+
+    tokio::time::advance(Duration::from_secs(2)).await;
+    rig.state(DeviceState::Expired).await;
+    assert!(rig.down("a", 2).await);
+    assert_eq!(rig.blocks().await, 1);
+}
+
+/// The predicate is strict and in whole seconds, as the map path's: a self key that expires this
+/// second is live, so it is armed rather than judged expired.
+#[tokio::test(start_paused = true)]
+async fn a_self_key_expiring_this_second_is_armed() {
+    let _clock = test_clock::install(at(0));
+    let rig = Rig::start().await;
+    rig.map(E0, Some(at(0)), &[row("a", 2, 2)]).await;
+    assert_eq!(*rig.state.borrow(), DeviceState::Running);
+    assert_eq!(rig.runner.ask(TimerState).await.unwrap().2, Some(at(10)));
+    tokio::time::advance(Duration::from_secs(11)).await;
+    rig.state(DeviceState::Expired).await;
+}
+
+/// The wake's three fences. An early wake of the current timer re-arms and changes nothing, a login
+/// URL's `NeedsLogin` included; a wake of another epoch or another generation does nothing even when
+/// the armed instant has passed; the current wake then judges, and the URL stays shown.
+#[tokio::test(start_paused = true)]
+async fn a_wake_judges_only_when_current_and_due() {
+    let _clock = test_clock::install(at(0));
+    let rig = Rig::start().await;
+    rig.map(E0, Some(at(60)), &[row("a", 2, 2)]).await;
+    let url: url::Url = "https://login.example/a".parse().unwrap();
+    rig.status(rig.login_result(AuthKind::Url(url.clone())))
+        .await;
+    rig.state(DeviceState::NeedsLogin(url.clone())).await;
+    let (epoch, generation, armed) = rig.runner.ask(TimerState).await.unwrap();
+    assert_eq!(armed, Some(at(70)));
+
+    // The clock is at 30 s when the early wake arrives, so the replacement sleep is 40 s long and
+    // fires well before the original one (70 s): only the replacement can be what fires below.
+    let _clock = test_clock::install(at(30));
+    let wake = |epoch, generation| SelfExpiryWake { epoch, generation };
+    rig.runner.ask(wake(epoch, generation)).await.unwrap();
+    assert_eq!(
+        *rig.state.borrow(),
+        DeviceState::NeedsLogin(url.clone()),
+        "early"
+    );
+    assert_eq!(
+        rig.runner.ask(TimerState).await.unwrap().2,
+        armed,
+        "re-armed"
+    );
+    assert!(rig.up("a", 2, 2).await || rig.held("a", 2).await.key.is_some());
+
+    // The local clock passes the instant, and wakes of another epoch and generation arrive.
+    let _clock = test_clock::install(at(71));
+    rig.runner
+        .ask(wake(epoch.next(), generation))
+        .await
+        .unwrap();
+    rig.runner.ask(wake(epoch, generation - 1)).await.unwrap();
+    assert!(
+        rig.held("a", 2).await.key.is_some(),
+        "another epoch or generation"
+    );
+    assert_eq!(rig.blocks().await, 0);
+
+    // The sleep the early wake started fires on its own, and the current wake judges.
+    tokio::time::advance(Duration::from_secs(41)).await;
+    rig.settle().await;
+    assert_eq!(rig.blocks().await, 1);
+    assert!(rig.down("a", 2).await);
+    assert_eq!(
+        *rig.state.borrow(),
+        DeviceState::NeedsLogin(url),
+        "the URL is still what the device shows"
+    );
+}
+
+/// A wake queued behind a logout does nothing: the logout cancels the timer and moves the epoch.
+#[tokio::test(start_paused = true)]
+async fn a_wake_queued_behind_a_logout_does_nothing() {
+    let _clock = test_clock::install(at(0));
+    let rig = Rig::start().await;
+    rig.map(E0, Some(at(60)), &[row("a", 2, 2)]).await;
+    let (epoch, generation, _) = rig.runner.ask(TimerState).await.unwrap();
+    let _ = rig.runner.ask(Logout).await;
+    let (now_epoch, now_generation, armed) = rig.runner.ask(TimerState).await.unwrap();
+    assert_eq!((now_epoch, armed), (epoch.next(), None));
+    assert_ne!(now_generation, generation);
+
+    let _clock = test_clock::install(at(80));
+    rig.runner
+        .ask(SelfExpiryWake { epoch, generation })
+        .await
+        .unwrap();
+    rig.runner
+        .ask(SelfExpiryWake {
+            epoch: now_epoch,
+            generation,
+        })
+        .await
+        .unwrap();
+    assert_eq!(rig.blocks().await, 0);
+    assert_eq!(*rig.state.borrow(), DeviceState::Running);
+}
+
+/// A map that restates the self node re-arms the timer, a later key replaces an earlier one, and a
+/// key that never expires arms nothing.
+#[tokio::test(start_paused = true)]
+async fn each_self_node_a_map_restates_replaces_the_armed_timer() {
+    let _clock = test_clock::install(at(0));
+    let rig = Rig::start().await;
+    let armed = async || rig.runner.ask(TimerState).await.unwrap().2;
+    rig.map(E0, Some(at(60)), &[]).await;
+    assert_eq!(armed().await, Some(at(70)));
+    rig.map(E0, Some(at(600)), &[]).await;
+    assert_eq!(armed().await, Some(at(610)), "an extension");
+    rig.map(E0, None, &[]).await;
+    assert_eq!(armed().await, None, "a tagged node never expires");
+    rig.map(E0, Some(at(-5)), &[]).await;
+    assert_eq!(armed().await, None, "an expired key is judged, not armed");
+    assert_eq!(*rig.state.borrow(), DeviceState::Expired);
+}
+
+/// A map that was held for a tailnet-lock sync: its expired self blocks at once, and a live
+/// extension merged into it does not lift the block until the held map is published.
+#[tokio::test]
+async fn a_block_is_not_held_with_the_map_that_causes_it() {
+    let rig = Rig::with(Setup {
+        hanging_lock: true,
+        ..Setup::default()
+    })
+    .await;
+    let lock = Some(TkaStatus {
+        head: "ahead".into(),
+        disabled: false,
+    });
+    let peers = [row("a", 2, 2)];
+    let (live, past) = (
+        local_now() + TimeDelta::hours(1),
+        local_now() - TimeDelta::hours(1),
+    );
+    // The unlocked map first, so the tunnel is up.
+    rig.status(map_status(
+        E0,
+        rig.self_node(rig.own, Some(live)),
+        &peers,
+        None,
+    ))
+    .await;
+    rig.routes(&[("a", 2)]).await;
+    assert!(rig.up("a", 2, 2).await);
+
+    // The lock turns on and the self key is expired: the map waits for the sync, the block does not.
+    rig.status(map_status(
+        E0,
+        rig.self_node(rig.own, Some(past)),
+        &peers,
+        lock.clone(),
+    ))
+    .await;
+    rig.state(DeviceState::Expired).await;
+    assert!(rig.down("a", 2).await, "withdrawn during the hold");
+    assert_eq!(rig.blocks().await, 1);
+
+    // The extension merges into the held map; the tracker has not seen either yet.
+    rig.status(map_status(
+        E0,
+        rig.self_node(rig.own, Some(live)),
+        &peers,
+        lock,
+    ))
+    .await;
+    rig.state(DeviceState::Running).await;
+    assert!(rig.down("a", 2).await, "still withdrawn during the hold");
+    assert!(rig.last().withdrawn);
+
+    // The sync ends; the held map, extension merged in, is released with the verdict then.
+    rig.runner.ask(tka_synced_without_a_chain()).await.unwrap();
+    rig.settle().await;
+    assert!(!rig.last().withdrawn);
+    assert!(rig.up("a", 2, 2).await, "recovered at the release");
+}
+
+/// While blocked, a live recovery map removes a peer and waits for its tailnet-lock sync. The
+/// tunnel holds neither peer during the wait, and the first tunnel after the release has only the
+/// peer that stayed: the removed one never comes back, from the tunnel or from any snapshot.
+#[tokio::test]
+async fn a_recovery_map_that_removes_a_peer_while_held_never_brings_it_back() {
+    let rig = Rig::with(Setup {
+        hanging_lock: true,
+        ..Setup::default()
+    })
+    .await;
+    let lock = Some(TkaStatus {
+        head: "ahead".into(),
+        disabled: false,
+    });
+    let (live, past) = (
+        local_now() + TimeDelta::hours(1),
+        local_now() - TimeDelta::hours(1),
+    );
+    let both = [row("a", 2, 2), row("p", 3, 3)];
+    rig.map(E0, Some(live), &both).await;
+    rig.routes(&[("a", 2), ("p", 3)]).await;
+    assert!(rig.up("a", 2, 2).await && rig.up("p", 3, 3).await);
+    let p = rig.peer("p");
+    async fn gone(rig: &Rig, p: PeerId) -> bool {
+        let held = rig.held_id(p, 3).await;
+        held.key.is_none() && held.overlay.is_none() && !held.underlay && !held.derp
+    }
+
+    // The key expires: withdrawn, with both peers still in the tracker's map.
+    rig.map(E0, Some(past), &both).await;
+    rig.state(DeviceState::Expired).await;
+    assert!(rig.down("a", 2).await && gone(&rig, p).await);
+    let blocked_at = rig.states.lock().unwrap().len();
+
+    // The recovery map has a live key and no P, and waits for the sync.
+    rig.status(map_status(
+        E0,
+        rig.self_node(rig.own, Some(live)),
+        &[row("a", 2, 2)],
+        lock,
+    ))
+    .await;
+    rig.state(DeviceState::Running).await;
+    rig.settle().await;
+    assert!(
+        rig.down("a", 2).await && gone(&rig, p).await,
+        "withdrawn during the hold"
+    );
+    assert!(rig.last().withdrawn);
+
+    rig.runner.ask(tka_synced_without_a_chain()).await.unwrap();
+    rig.settle().await;
+    assert!(!rig.last().withdrawn);
+    assert!(
+        rig.held_id(p, 3).await.key.is_none(),
+        "the removed peer has no tunnel peer at the first restored tunnel"
+    );
+    // The route updater then publishes the routes of the peers that remain.
+    rig.routes(&[("a", 2)]).await;
+    assert!(rig.up("a", 2, 2).await, "the peer that stayed is restored");
+    assert!(gone(&rig, p).await, "the removed peer is not");
+    let states = rig.states.lock().unwrap();
+    assert!(
+        states[blocked_at..]
+            .iter()
+            .all(|state| state.peers.get(&p).is_none() || state.withdrawn),
+        "no restored snapshot names the removed peer"
+    );
+}
+
+/// Go's `TestEngineReconfigOnStateChange` `InitReauth` and `InitReauth/Login`
+/// (`ipn/ipnlocal/state_test.go:1473`, `:1502`): a login URL on a live key leaves everything up.
+#[tokio::test]
+async fn a_url_on_a_live_key_leaves_the_tunnel_up() {
+    let rig = Rig::start().await;
+    rig.map(
+        E0,
+        Some(local_now() + TimeDelta::hours(1)),
+        &[row("a", 2, 2)],
+    )
+    .await;
+    rig.routes(&[("a", 2)]).await;
+    let url: url::Url = "https://login.example/b".parse().unwrap();
+    rig.status(rig.login_result(AuthKind::Url(url.clone())))
+        .await;
+    rig.state(DeviceState::NeedsLogin(url)).await;
+    assert!(rig.up("a", 2, 2).await);
+    rig.status(rig.login_result(AuthKind::Succeeded)).await;
+    assert!(rig.up("a", 2, 2).await);
+    assert_eq!(rig.blocks().await, 0);
+}
+
+/// A login result with no map does not lift a block (the old map is still the map; Go unblocks at
+/// `LoggedIn`, which would expose the old peers under the key): the tunnel stays empty.
+#[tokio::test]
+async fn a_login_result_alone_keeps_the_tunnel_withdrawn() {
+    let rig = Rig::start().await;
+    let past = Some(local_now() - TimeDelta::hours(1));
+    rig.map(E0, past, &[row("a", 2, 2)]).await;
+    rig.routes(&[("a", 2)]).await;
+    rig.status(rig.login_result(AuthKind::Succeeded)).await;
+    assert!(rig.down("a", 2).await);
+    let url: url::Url = "https://login.example/c".parse().unwrap();
+    rig.status(rig.login_result(AuthKind::Url(url.clone())))
+        .await;
+    rig.state(DeviceState::NeedsLogin(url)).await;
+    assert!(rig.down("a", 2).await);
+    assert!(rig.last().withdrawn);
+}
+
+/// A logout never lifts a block: the tunnel stays withdrawn until a map decides. Then a map under a
+/// fresh key unblocks, and the peers come back once the tunnel runs that key.
+#[tokio::test]
+async fn a_logout_while_blocked_keeps_the_tunnel_withdrawn_until_a_map_decides() {
+    let rig = Rig::start().await;
+    rig.map(
+        E0,
+        Some(local_now() - TimeDelta::hours(1)),
+        &[row("a", 2, 2)],
+    )
+    .await;
+    rig.routes(&[("a", 2)]).await;
+    let _ = rig.runner.ask(Logout).await;
+    rig.settle().await;
+    assert!(rig.last().withdrawn && rig.last().self_key.is_none());
+
+    // A fresh login: its map names the fresh key, which the handoff gives the tunnel; the row and the
+    // route updater's output (delivered before the key) wait for it.
+    let next = E0.next();
+    let fresh = Arc::new(NodeKeyPair::new());
+    rig.status(Status {
+        persist: Some(persist(&fresh)),
+        ..map_status(
+            next,
+            rig.self_node(fresh.public, Some(local_now() + TimeDelta::hours(1))),
+            &[row("a", 2, 2)],
+            None,
+        )
+    })
+    .await;
+    rig.state(DeviceState::Running).await;
+    rig.routes(&[("a", 2)]).await;
+    assert_eq!(
+        rig.dataplane.ask(TunnelKey).await.unwrap(),
+        Some(fresh.public)
+    );
+    assert!(
+        rig.up("a", 2, 2).await,
+        "the tunnel runs the fresh key, and the peer is back"
+    );
+}
+
+/// A rotation after an expiry: the DERP step of the handoff stalls and the route update
+/// arrives before the key. The tunnel has no peer until the tunnel step, then the peer is reachable
+/// with no further map or route update.
+#[tokio::test]
+async fn a_rotation_with_a_stalled_derp_step_recovers_at_the_tunnel_step() {
+    let rig = Rig::start().await;
+    let past = Some(local_now() - TimeDelta::hours(1));
+    rig.map(E0, past, &[row("a", 2, 2)]).await;
+    rig.routes(&[("a", 2)]).await;
+    assert!(rig.down("a", 2).await);
+
+    let fresh = Arc::new(NodeKeyPair::new());
+    let (unpark, parked) = tokio::sync::oneshot::channel();
+    rig.multiderp.tell(ParkDerp(parked)).await.unwrap();
+    let live = Some(local_now() + TimeDelta::hours(1));
+    let status = Status {
+        persist: Some(persist(&fresh)),
+        ..map_status(
+            E0,
+            rig.self_node(fresh.public, live),
+            &[row("a", 2, 2)],
+            None,
+        )
+    };
+    let runner = rig.runner.clone();
+    let delivered = tokio::spawn(async move { runner.ask(status).await });
+    // The map is published (the tracker unblocks, under the new self key) before the engine steps.
+    rig.state(DeviceState::Running).await;
+    rig.routes(&[("a", 2)]).await;
+    rig.settle().await;
+    assert!(!rig.last().withdrawn);
+    assert_eq!(rig.last().self_key, Some(fresh.public));
+    assert!(rig.down("a", 2).await, "no peer under the old key");
+    assert_eq!(rig.dataplane.ask(TunnelKey).await.unwrap(), Some(rig.own));
+
+    unpark.send(()).unwrap();
+    delivered.await.unwrap().unwrap();
+    assert_eq!(
+        rig.dataplane.ask(TunnelKey).await.unwrap(),
+        Some(fresh.public)
+    );
+    assert!(rig.up("a", 2, 2).await, "recovered at the tunnel step");
+}
+
+/// Go's `TestEngineReconfigOnStateChange` `NodeRemoved` (`ipn/ipnlocal/state_test.go`, the 404 on
+/// the map poll): the node is `NodeRemoved`, the tunnel is withdrawn at once and with one block; a
+/// repeated 404 and a server error change nothing; a registration success does not lift it.
+#[tokio::test]
+async fn a_removed_node_is_withdrawn_once_and_only_a_map_lifts_it() {
+    let rig = Rig::start().await;
+    let live = Some(local_now() + TimeDelta::hours(1));
+    rig.map(E0, live, &[row("a", 2, 2)]).await;
+    rig.routes(&[("a", 2)]).await;
+    assert!(rig.up("a", 2, 2).await);
+
+    rig.status(rig.removed()).await;
+    rig.state(DeviceState::NodeRemoved).await;
+    assert!(rig.down("a", 2).await);
+    assert_eq!(rig.blocks().await, 1);
+    assert!(rig.last().withdrawn);
+
+    rig.status(rig.removed()).await;
+    rig.status(rig.server_error()).await;
+    rig.status(rig.login_result(AuthKind::Succeeded)).await;
+    rig.settle().await;
+    assert_eq!(rig.blocks().await, 1, "one block per entry");
+    assert_eq!(*rig.state.borrow(), DeviceState::NodeRemoved);
+    assert!(rig.down("a", 2).await);
+
+    // `NodeRemoved/Login` (`:1581-1593`): control sends the node's map again, its self node as it
+    // was; that is the recovery, and the peers come back with it.
+    rig.map(E0, live, &[row("a", 2, 2)]).await;
+    rig.state(DeviceState::Running).await;
+    assert!(rig.up("a", 2, 2).await);
+    assert_eq!(rig.blocks().await, 1);
+}
+
+/// A 404 before any map blocks too: there is nothing to withdraw yet, and the first map's peers
+/// are installed once it arrives.
+#[tokio::test]
+async fn a_removal_before_any_map_blocks_the_first_map_s_decision() {
+    let rig = Rig::start().await;
+    rig.status(rig.removed()).await;
+    rig.state(DeviceState::NodeRemoved).await;
+    assert_eq!(rig.blocks().await, 1);
+    rig.map(
+        E0,
+        Some(local_now() + TimeDelta::hours(1)),
+        &[row("a", 2, 2)],
+    )
+    .await;
+    rig.state(DeviceState::Running).await;
+    rig.routes(&[("a", 2)]).await;
+    assert!(rig.up("a", 2, 2).await);
+}
+
+/// A 404 on a key that is already expired adds no block of its own, and a login URL shows
+/// `NeedsLogin` without lifting the withdrawal.
+#[tokio::test]
+async fn a_removal_of_an_expired_node_adds_no_block_and_a_url_does_not_lift_it() {
+    let rig = Rig::start().await;
+    rig.map(
+        E0,
+        Some(local_now() - TimeDelta::hours(1)),
+        &[row("a", 2, 2)],
+    )
+    .await;
+    rig.state(DeviceState::Expired).await;
+    assert_eq!(rig.blocks().await, 1);
+    rig.status(rig.removed()).await;
+    rig.settle().await;
+    assert_eq!(rig.blocks().await, 1);
+
+    let url: url::Url = "https://login.example/d".parse().unwrap();
+    rig.status(rig.login_result(AuthKind::Url(url.clone())))
+        .await;
+    rig.state(DeviceState::NeedsLogin(url)).await;
+    assert!(rig.last().withdrawn);
+}
+
+/// A 404 from an earlier epoch is dropped, as every status of one.
+#[tokio::test]
+async fn a_removal_of_an_earlier_epoch_does_nothing() {
+    let rig = Rig::start().await;
+    rig.map(
+        E0,
+        Some(local_now() + TimeDelta::hours(1)),
+        &[row("a", 2, 2)],
+    )
+    .await;
+    rig.routes(&[("a", 2)]).await;
+    let _ = rig.runner.ask(Logout).await;
+    let (epoch, ..) = rig.runner.ask(TimerState).await.unwrap();
+    assert_ne!(epoch, E0);
+    let before = rig.blocks().await;
+    rig.status(rig.removed()).await;
+    rig.settle().await;
+    assert_eq!(rig.blocks().await, before);
+    assert_ne!(*rig.state.borrow(), DeviceState::NodeRemoved);
+}
+
+/// The block of a 404 is not held with a map waiting for a tailnet-lock sync: the tunnel is
+/// withdrawn at once, and the held map's release changes nothing about it.
+#[tokio::test]
+async fn a_removal_during_a_held_map_withdraws_at_once() {
+    let rig = Rig::with(Setup {
+        hanging_lock: true,
+        ..Setup::default()
+    })
+    .await;
+    let live = Some(local_now() + TimeDelta::hours(1));
+    let peers = [row("a", 2, 2)];
+    rig.map(E0, live, &peers).await;
+    rig.routes(&[("a", 2)]).await;
+    assert!(rig.up("a", 2, 2).await);
+
+    let lock = Some(TkaStatus {
+        head: "ahead".into(),
+        disabled: false,
+    });
+    rig.status(map_status(E0, rig.self_node(rig.own, live), &peers, lock))
+        .await;
+    rig.status(rig.removed()).await;
+    rig.state(DeviceState::NodeRemoved).await;
+    assert!(rig.down("a", 2).await);
+    assert_eq!(rig.blocks().await, 1);
+}
+
+/// A logout after a removal keeps the tunnel withdrawn until a map with a self node says
+/// otherwise.
+#[tokio::test]
+async fn a_logout_after_a_removal_stays_blocked_until_a_map_decides() {
+    let rig = Rig::start().await;
+    let live = Some(local_now() + TimeDelta::hours(1));
+    rig.map(E0, live, &[row("a", 2, 2)]).await;
+    rig.routes(&[("a", 2)]).await;
+    let a = rig.peer("a");
+    rig.status(rig.removed()).await;
+    let _ = rig.runner.ask(Logout).await;
+    rig.settle().await;
+    assert!(rig.last().withdrawn);
+    assert!(rig.held_id(a, 2).await.overlay.is_none());
+
+    let (epoch, ..) = rig.runner.ask(TimerState).await.unwrap();
+    rig.status(map_status(
+        epoch,
+        rig.self_node(rig.own, live),
+        &[row("a", 2, 2)],
+        None,
+    ))
+    .await;
+    rig.state(DeviceState::Running).await;
+    rig.routes(&[("a", 2)]).await;
+    assert!(rig.up("a", 2, 2).await);
+}
+
+/// Only a control map clears a removal: the self-expiry timer's verdict, though it judges the
+/// self node again, does not (Go's expiry timer can rerun the netmap and clear it,
+/// `ipn/ipnlocal/local.go:2264-2270`).
+#[tokio::test(start_paused = true)]
+async fn the_self_timer_does_not_clear_a_removal() {
+    let _clock = test_clock::install(at(0));
+    let rig = Rig::start().await;
+    rig.map(E0, Some(at(60)), &[row("a", 2, 2)]).await;
+    rig.status(rig.removed()).await;
+    rig.state(DeviceState::NodeRemoved).await;
+    assert_eq!(rig.blocks().await, 1);
+
+    tokio::time::advance(Duration::from_secs(71)).await;
+    rig.settle().await;
+    assert_eq!(
+        *rig.state.borrow(),
+        DeviceState::NodeRemoved,
+        "the timer fired and left it"
+    );
+    assert_eq!(rig.blocks().await, 1, "no block of its own");
+}
+
+/// A cached netmap is replayed under the local clock: a self key that is already expired
+/// withdraws what the cache holds, with registration still to come; and a self key that expires
+/// after start-up arms the timer, so with nothing but keep-alives after it the tunnel is withdrawn.
+#[cfg(unix)]
+mod replay {
+    use super::*;
+
+    pub(super) fn cache_with(label: &str, node: &str, peers: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+        let dir = std::env::temp_dir().join(format!(
+            "ts-rs-withdrawal-replay-{}-{label}",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        let body = format!(r#"{{ {node} "Peers": [{peers}], "DERPMap": {{ "Regions": {{}} }} }}"#);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dir.join(ts_control::NETMAP_CACHE_FILE))
+            .expect("cache file");
+        std::io::Write::write_all(&mut file, body.as_bytes()).expect("write");
+        dir
+    }
+
+    pub(super) fn self_json(expiry: &str, key: NodePublicKey) -> String {
+        format!(
+            r#""Node": {{ "ID": 1, "StableID": "self-1", "Name": "self.example.ts.net.",
+                "Addresses": ["100.64.0.1/32"], "Key": "nodekey:{}",
+                "KeyExpiry": "{expiry}", "CapMap": {{"cache-network-maps": null}} }},"#,
+            key.to_bytes()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        )
+    }
+
+    pub(super) const PEER: &str = r#"{ "ID": 2, "StableID": "p", "Name": "p.example.ts.net.",
+        "Addresses": ["100.64.0.2/32"], "Key": "nodekey:0909090909090909090909090909090909090909090909090909090909090909",
+        "Endpoints": ["192.0.2.7:41641"] }"#;
+
+    pub(super) fn rfc3339(secs: i64) -> String {
+        serde_json::to_value(at(secs))
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    /// An expired cached self withdraws the cache's peers before any map: the snapshot the tracker
+    /// publishes is stamped, and the tunnel holds no peer.
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_cached_self_withdraws_the_replayed_peers() {
+        let _clock = test_clock::install(at(0));
+        let rig = Rig::with(Setup {
+            cache: Some(Box::new(|key| {
+                cache_with("expired", &self_json(&rfc3339(-60), key), PEER)
+            })),
+            ..Setup::default()
+        })
+        .await;
+        assert!(rig.last().withdrawn);
+        assert!(rig.down("p", 2).await);
+    }
+
+    /// An expired cached self takes its verdict before the node shows as registered: with no auth
+    /// key the device is `Expired`, never `Running` over a withdrawn tunnel. Go judges a self key
+    /// the same way whichever netmap carries it (`keyExpired`, `ipn/ipnlocal/local.go:1995-2002`).
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_cached_self_is_expired_not_running() {
+        let _clock = test_clock::install(at(0));
+        let rig = Rig::with(Setup {
+            cache: Some(Box::new(|key| {
+                cache_with("expired-state", &self_json(&rfc3339(-60), key), PEER)
+            })),
+            ..Setup::default()
+        })
+        .await;
+        assert_eq!(*rig.state.borrow(), DeviceState::Expired);
+        assert!(rig.last().withdrawn);
+        assert_eq!(rig.runner.ask(TimerState).await.unwrap().2, None);
+    }
+
+    /// A cached self under another key keeps its metadata and judges nothing: with its key expired
+    /// or about to expire, no block, no timer and no `Expired` for this identity.
+    #[tokio::test(start_paused = true)]
+    async fn a_cached_self_under_another_key_arms_nothing() {
+        for expiry in [-60, 60] {
+            let _clock = test_clock::install(at(0));
+            let rig = Rig::with(Setup {
+                cache: Some(Box::new(move |_| {
+                    let other = NodeKeyPair::new().public;
+                    cache_with("other", &self_json(&rfc3339(expiry), other), PEER)
+                })),
+                ..Setup::default()
+            })
+            .await;
+            assert_eq!(rig.runner.ask(TimerState).await.unwrap().2, None);
+            tokio::time::advance(Duration::from_secs(200)).await;
+            rig.settle().await;
+            assert_eq!(rig.blocks().await, 0);
+            assert!(
+                rig.states.lock().unwrap().iter().all(|s| !s.withdrawn),
+                "expiry {expiry}: nothing withdrawn"
+            );
+            assert_ne!(*rig.state.borrow(), DeviceState::Expired);
+        }
+    }
+
+    /// An expired cached self with an auth key is `Expired` at start-up and rotates nothing until
+    /// a live map from control confirms the expiry. Go regenerates the node key only from the
+    /// expiry of a map control sent this run (`control/controlclient/direct.go:653`, set at
+    /// `:1260`); a cached netmap sets `keyExpired` (`ipn/ipnlocal/local.go:3414-3428`) but not
+    /// that expiry.
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_cached_self_waits_for_control_before_it_rotates() {
+        let _clock = test_clock::install(at(0));
+        let rig = Rig::with(Setup {
+            cache: Some(Box::new(|key| {
+                cache_with("expired-authkey", &self_json(&rfc3339(-60), key), PEER)
+            })),
+            auth_key: true,
+            ..Setup::default()
+        })
+        .await;
+        assert_eq!(*rig.state.borrow(), DeviceState::Expired, "no rotation yet");
+        assert!(rig.last().withdrawn);
+
+        rig.map(E0, Some(at(-60)), &[]).await;
+        rig.state(DeviceState::Reauthenticating).await;
+    }
+
+    /// The mirror: a cached self that expires on the timer before any map is `Expired`, and the
+    /// first live map that confirms the expiry starts the re-authentication.
+    #[tokio::test(start_paused = true)]
+    async fn a_cached_self_expiring_before_any_map_waits_for_control_before_it_rotates() {
+        let _clock = test_clock::install(at(0));
+        let rig = Rig::with(Setup {
+            cache: Some(Box::new(|key| {
+                cache_with("later-authkey", &self_json(&rfc3339(60), key), PEER)
+            })),
+            auth_key: true,
+            ..Setup::default()
+        })
+        .await;
+        tokio::time::advance(Duration::from_secs(71)).await;
+        rig.settle().await;
+        assert_eq!(rig.blocks().await, 1);
+        assert_eq!(*rig.state.borrow(), DeviceState::Expired, "no rotation yet");
+
+        rig.map(E0, Some(at(60)), &[]).await;
+        rig.state(DeviceState::Reauthenticating).await;
+    }
+
+    /// A cache without a self node says nothing about the key: nothing is stamped.
+    #[tokio::test(start_paused = true)]
+    async fn a_cache_with_no_self_node_is_not_stamped() {
+        let _clock = test_clock::install(at(0));
+        let rig = Rig::with(Setup {
+            cache: Some(Box::new(|_| cache_with("selfless", "", PEER))),
+            ..Setup::default()
+        })
+        .await;
+        assert!(
+            rig.states
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|state| !state.withdrawn)
+        );
+    }
+
+    /// A cached self that is live at start-up arms the timer; it expires with no map, and the
+    /// tunnel is withdrawn.
+    #[tokio::test(start_paused = true)]
+    async fn a_cached_self_that_expires_after_start_up_withdraws() {
+        let _clock = test_clock::install(at(0));
+        let rig = Rig::with(Setup {
+            cache: Some(Box::new(|key| {
+                cache_with("later", &self_json(&rfc3339(60), key), PEER)
+            })),
+            ..Setup::default()
+        })
+        .await;
+        assert_eq!(rig.runner.ask(TimerState).await.unwrap().2, Some(at(70)));
+        assert_eq!(rig.blocks().await, 0);
+        tokio::time::advance(Duration::from_secs(71)).await;
+        rig.settle().await;
+        assert_eq!(rig.blocks().await, 1);
+        assert!(rig.last().withdrawn);
+    }
+}
+
+/// A logout hands the tracker the runner's verdict with its `Reset`, whatever the block already
+/// told it: blocked while the key is expired or the node removed, and not otherwise.
+#[tokio::test]
+async fn a_logout_tells_the_tracker_whether_the_runner_is_blocked() {
+    let rig = Rig::start().await;
+    rig.map(
+        E0,
+        Some(local_now() - TimeDelta::hours(1)),
+        &[row("a", 2, 2)],
+    )
+    .await;
+    let _ = rig.runner.ask(Logout).await;
+    rig.settle().await;
+    assert_eq!(*rig.resets.lock().unwrap(), [true]);
+
+    let rig = Rig::start().await;
+    rig.map(
+        E0,
+        Some(local_now() + TimeDelta::hours(1)),
+        &[row("a", 2, 2)],
+    )
+    .await;
+    let _ = rig.runner.ask(Logout).await;
+    rig.settle().await;
+    assert_eq!(*rig.resets.lock().unwrap(), [false]);
+}
+
+/// A map held for a lock sync is stamped with the verdict when the sync ends, not when the map
+/// arrived: the node is removed while the sync runs, and the released map, whose self node is
+/// live, does not lift the withdrawal.
+#[tokio::test]
+async fn a_held_map_released_after_a_removal_does_not_lift_it() {
+    let rig = Rig::with(Setup {
+        hanging_lock: true,
+        ..Setup::default()
+    })
+    .await;
+    let live = Some(local_now() + TimeDelta::hours(1));
+    let peers = [row("a", 2, 2)];
+    rig.map(E0, live, &peers).await;
+    rig.routes(&[("a", 2)]).await;
+    let lock = Some(TkaStatus {
+        head: "ahead".into(),
+        disabled: false,
+    });
+    // The held map has a row of its own: it can only appear once the map is released.
+    let held_peers = [row("a", 2, 2), row("b", 3, 3)];
+    rig.status(map_status(
+        E0,
+        rig.self_node(rig.own, live),
+        &held_peers,
+        lock,
+    ))
+    .await;
+    rig.status(rig.removed()).await;
+    rig.state(DeviceState::NodeRemoved).await;
+    assert!(rig.down("a", 2).await);
+    let before = rig.states.lock().unwrap().len();
+
+    // The sync ends without a chain (control did not answer); the held map is released.
+    rig.runner.ask(tka_synced_without_a_chain()).await.unwrap();
+    rig.settle().await;
+    let released = rig.last();
+    assert!(rig.states.lock().unwrap().len() > before, "a new snapshot");
+    assert!(released.withdrawn, "the release is stamped blocked");
+    assert!(
+        (released.peers.peers().values()).any(|node| node.stable_id.0 == "b"),
+        "the held map's row is in it"
+    );
+    assert!(rig.down("a", 2).await);
+    assert!(rig.held_id(rig.peer("b"), 3).await.key.is_none());
+}
+
+/// The end of the first lock sync, which control did not answer.
+fn tka_synced_without_a_chain() -> super::TkaSynced {
+    super::TkaSynced {
+        result: Err(crate::tka_sync::TkaSyncDriverError::Rpc(
+            ts_control::TkaSyncError::NetworkError,
+        )),
+        generation: 0,
+    }
+}
+
+/// The verdict and the arming of the timer read the clock once. With a clock that moves a second
+/// on with every reading, a key that expires this second is live to the verdict; a second reading
+/// for the arming would find it expired and leave a live verdict with nothing armed.
+#[tokio::test(start_paused = true)]
+async fn the_verdict_and_the_arming_read_the_clock_once() {
+    let _clock = test_clock::install(at(0));
+    let rig = Rig::start().await;
+    test_clock::tick(TimeDelta::seconds(1));
+    rig.map(E0, Some(at(0)), &[]).await;
+    rig.state(DeviceState::Running).await;
+    assert_eq!(rig.runner.ask(TimerState).await.unwrap().2, Some(at(10)));
+}
+
+/// A replayed self node keeps the deadline its replay found, however long registration takes: the
+/// timer is armed from the replay's own verdict, not from a later reading that would find the key
+/// expired and arm nothing.
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn a_replay_deadline_survives_the_time_before_the_runner_starts() {
+    let _clock = test_clock::install(at(0));
+    test_clock::tick(TimeDelta::seconds(1));
+    let rig = Rig::with(Setup {
+        cache: Some(Box::new(|key| {
+            replay::cache_with("deadline", &replay::self_json(&replay::rfc3339(0), key), "")
+        })),
+        ..Setup::default()
+    })
+    .await;
+    assert_eq!(rig.runner.ask(TimerState).await.unwrap().2, Some(at(10)));
+    tokio::time::advance(Duration::from_secs(11)).await;
+    rig.settle().await;
+    assert_eq!(rig.blocks().await, 1);
+}
+
+/// A recovery map held for its lock sync, discarded by a logout, leaves the tunnel withdrawn, and
+/// a map of a fresh key installs no peer before the tunnel runs that key: the withdrawal is the
+/// tracker's and the dataplane's, not the held map's.
+/// The logout waits for the sync's request timeout, which the paused clock runs out at once.
+#[tokio::test(start_paused = true)]
+async fn a_held_recovery_discarded_by_a_logout_leaves_the_tunnel_withdrawn_until_the_key_handoff() {
+    let rig = Rig::with(Setup {
+        hanging_lock: true,
+        ..Setup::default()
+    })
+    .await;
+    let live = Some(local_now() + TimeDelta::hours(1));
+    let peers = [row("a", 2, 2)];
+    rig.map(E0, live, &peers).await;
+    rig.routes(&[("a", 2)]).await;
+    rig.status(rig.removed()).await;
+    rig.state(DeviceState::NodeRemoved).await;
+
+    let lock = Some(TkaStatus {
+        head: "ahead".into(),
+        disabled: false,
+    });
+    rig.status(map_status(E0, rig.self_node(rig.own, live), &peers, lock))
+        .await;
+    let _ = rig.runner.ask(Logout).await;
+    rig.settle().await;
+    assert!(rig.last().withdrawn, "the held recovery was dropped");
+    let (epoch, ..) = rig.runner.ask(TimerState).await.unwrap();
+
+    // The fresh key's map is accepted; the tunnel's key handoff waits behind a stalled DERP step.
+    let fresh = Arc::new(NodeKeyPair::new());
+    let (unpark, parked) = tokio::sync::oneshot::channel();
+    rig.multiderp.tell(ParkDerp(parked)).await.unwrap();
+    let status = Status {
+        persist: Some(persist(&fresh)),
+        ..map_status(
+            epoch,
+            rig.self_node(fresh.public, live),
+            &[row("a", 2, 2)],
+            None,
+        )
+    };
+    let runner = rig.runner.clone();
+    let delivered = tokio::spawn(async move { runner.ask(status).await });
+    // The fresh map's own publication: a snapshot that names the fresh key.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !(rig.states.lock().unwrap().iter()).any(|s| s.self_key == Some(fresh.public)) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the fresh map is published");
+    rig.settle_bus().await;
+    assert!(!rig.last().withdrawn);
+    assert_eq!(rig.last().self_key, Some(fresh.public));
+    assert_eq!(rig.dataplane.ask(TunnelKey).await.unwrap(), Some(rig.own));
+    assert!(
+        rig.held("a", 2).await.key.is_none(),
+        "no peer before the key"
+    );
+
+    unpark.send(()).unwrap();
+    delivered.await.unwrap().unwrap();
+    rig.routes(&[("a", 2)]).await;
+    assert!(rig.up("a", 2, 2).await, "recovered at the tunnel step");
+}
+
+/// A snapshot that waits behind a stalled dataplane is judged when it is applied, on control's
+/// clock as the tracker measured it. A key freed by a removal, expiring at 125 s: a correction of
+/// +120 s at 1 s puts control's time at 126 s when the snapshot is applied at 6 s, so the claim is
+/// refused; and when a correction backwards then makes the key live, the refused row claims again
+/// with no change of its own.
+#[tokio::test(start_paused = true)]
+async fn a_queued_claim_is_judged_at_apply_time_and_claims_again_after_a_backward_correction() {
+    let _clock = test_clock::install(at(0));
+    let rig = Rig::start().await;
+    let b_row = Node {
+        node_key_expiry: Some(at(125)),
+        ..row("b", 3, 7)
+    };
+    rig.map(E0, Some(at(100_000)), &[row("a", 2, 7)]).await;
+    assert!(rig.held("a", 2).await.key.is_some());
+
+    let (unpark, parked) = tokio::sync::oneshot::channel();
+    rig.dataplane.tell(Park(parked)).await.unwrap();
+    // A is removed and B takes its key: the snapshot is in the dataplane's mailbox, behind the park,
+    // before the clock and the offset move.
+    rig.map(E0, Some(at(100_000)), std::slice::from_ref(&b_row))
+        .await;
+    rig.settle_bus().await;
+    let b = rig.peer("b");
+
+    tokio::time::advance(Duration::from_secs(1)).await;
+    rig.correct_clock(120).await;
+    tokio::time::advance(Duration::from_secs(5)).await;
+    unpark.send(()).unwrap();
+    assert!(
+        rig.held_id(b, 3).await.key.is_none(),
+        "refused at 6 s, control at 126 s"
+    );
+
+    tokio::time::advance(Duration::from_secs(1)).await;
+    rig.correct_clock(-120).await;
+    // The dataplane hears of the correction from the cell and judges its refused row again.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while rig.held_id(b, 3).await.key.is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("claimed once it is live");
+}
+
+/// The loser of a contested key claims it through the winner's removal with no upsert of its own,
+/// and is judged at apply time like any claim: refused under a correction of +120 s, claiming
+/// again once a correction backwards makes its key live.
+#[tokio::test(start_paused = true)]
+async fn a_contested_loser_claims_through_the_winners_removal_under_a_correction() {
+    let _clock = test_clock::install(at(0));
+    let rig = Rig::start().await;
+    let b_row = Node {
+        node_key_expiry: Some(at(125)),
+        ..row("b", 2, 7)
+    };
+    rig.map(E0, Some(at(100_000)), &[row("a", 3, 7), b_row.clone()])
+        .await;
+    assert!(rig.held("a", 3).await.key.is_some());
+    let b = rig.peer("b");
+    assert!(rig.held_id(b, 2).await.key.is_none(), "B lost the key");
+
+    let (unpark, parked) = tokio::sync::oneshot::channel();
+    rig.dataplane.tell(Park(parked)).await.unwrap();
+    // A is removed; B's row is unchanged, so the snapshot has no upsert for it.
+    rig.map(E0, Some(at(100_000)), std::slice::from_ref(&b_row))
+        .await;
+    rig.settle_bus().await;
+
+    tokio::time::advance(Duration::from_secs(1)).await;
+    rig.correct_clock(120).await;
+    tokio::time::advance(Duration::from_secs(5)).await;
+    unpark.send(()).unwrap();
+    assert!(
+        rig.held_id(b, 2).await.key.is_none(),
+        "refused at 6 s, control at 126 s"
+    );
+
+    tokio::time::advance(Duration::from_secs(1)).await;
+    rig.correct_clock(-120).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while rig.held_id(b, 2).await.key.is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("claimed once it is live");
+}
+
+/// The other direction: a correction of -120 s at 1 s keeps the claim live when the snapshot is
+/// applied at 126 s, past the key's 125 s on the local clock alone.
+#[tokio::test(start_paused = true)]
+async fn a_queued_claim_is_admitted_when_control_is_behind() {
+    let _clock = test_clock::install(at(0));
+    let rig = Rig::start().await;
+    let b_row = Node {
+        node_key_expiry: Some(at(125)),
+        ..row("b", 3, 7)
+    };
+    rig.map(E0, Some(at(100_000)), &[row("a", 2, 7)]).await;
+    let (unpark, parked) = tokio::sync::oneshot::channel();
+    rig.dataplane.tell(Park(parked)).await.unwrap();
+    rig.map(E0, Some(at(100_000)), std::slice::from_ref(&b_row))
+        .await;
+    rig.settle_bus().await;
+    let b = rig.peer("b");
+
+    tokio::time::advance(Duration::from_secs(1)).await;
+    rig.correct_clock(-120).await;
+    tokio::time::advance(Duration::from_secs(125)).await;
+    unpark.send(()).unwrap();
+    assert!(rig.held_id(b, 3).await.key.is_some(), "control is at 6 s");
+}
+
+/// The timer's sleeping task holds a weak reference to the runner; a stopped runner takes the
+/// task with it instead of leaving it asleep until the key expires. The references left once the
+/// runner has stopped are the same with a timer armed as without.
+#[tokio::test(start_paused = true)]
+async fn a_stopped_runner_takes_its_timer_task_with_it() {
+    async fn weak_after_stop(arm: bool) -> usize {
+        let _clock = test_clock::install(at(0));
+        let rig = Rig::start().await;
+        if arm {
+            rig.map(E0, Some(at(100_000)), &[]).await;
+            assert!(rig.runner.ask(TimerState).await.unwrap().2.is_some());
+        }
+        rig.runner.stop_gracefully().await.unwrap();
+        rig.runner.wait_for_shutdown().await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        rig.runner.weak_count()
+    }
+    assert_eq!(weak_after_stop(true).await, weak_after_stop(false).await);
+}
+
+/// Registration held while a replayed self key runs out.
+#[cfg(unix)]
+mod held {
+    use super::replay::{PEER, cache_with, rfc3339, self_json};
+    use super::*;
+
+    /// A replayed self key that is live at start-up and expires while registration is still
+    /// waiting withdraws the cached peers then, not when registration finishes.
+    #[tokio::test(start_paused = true)]
+    async fn a_replayed_self_that_expires_while_registration_waits_withdraws() {
+        let _clock = test_clock::install(at(0));
+        let (_release, hold) = tokio::sync::oneshot::channel();
+        let rig = held_rig("held", hold).await;
+        assert!(!rig.last().withdrawn);
+        assert_eq!(rig.blocks().await, 0);
+        tokio::time::advance(Duration::from_secs(71)).await;
+        rig.settle().await;
+        assert_eq!(rig.blocks().await, 1);
+        assert!(rig.last().withdrawn);
+        assert!(rig.down("p", 2).await);
+    }
+
+    /// Registration that ends after the deadline has already withdrawn the tunnel adds no second
+    /// block, and the runner still takes the self node's verdict.
+    #[tokio::test(start_paused = true)]
+    async fn a_registration_that_ends_after_the_deadline_adds_no_second_block() {
+        let _clock = test_clock::install(at(0));
+        let (release, hold) = tokio::sync::oneshot::channel();
+        let rig = held_rig("late", hold).await;
+        tokio::time::advance(Duration::from_secs(71)).await;
+        rig.settle().await;
+        assert_eq!(rig.blocks().await, 1);
+        release.send(true).unwrap();
+        rig.runner.wait_for_startup().await;
+        rig.settle().await;
+        assert_eq!(rig.blocks().await, 1, "no second block");
+        assert_eq!(*rig.state.borrow(), DeviceState::Expired);
+        assert!(rig.last().withdrawn);
+    }
+
+    /// A start-up that fails leaves nothing behind: the deadline passing afterwards publishes nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_start_up_ends_the_replay_deadline() {
+        let _clock = test_clock::install(at(0));
+        let (release, hold) = tokio::sync::oneshot::channel();
+        let rig = held_rig("failed", hold).await;
+        release.send(false).unwrap();
+        rig.runner.wait_for_shutdown().await;
+        tokio::time::advance(Duration::from_secs(71)).await;
+        rig.settle().await;
+        assert_eq!(rig.blocks().await, 0);
+        assert!(!rig.last().withdrawn);
+    }
+
+    /// A start-up that succeeds before the deadline hands it to the runner's own timer: one block.
+    #[tokio::test(start_paused = true)]
+    async fn a_started_runner_takes_over_the_replay_deadline() {
+        let _clock = test_clock::install(at(0));
+        let (release, hold) = tokio::sync::oneshot::channel();
+        let rig = held_rig("started", hold).await;
+        release.send(true).unwrap();
+        rig.runner.wait_for_startup().await;
+        tokio::time::advance(Duration::from_secs(71)).await;
+        rig.settle().await;
+        assert_eq!(rig.blocks().await, 1);
+        assert!(rig.last().withdrawn);
+    }
+
+    /// The wall clock decides: a monotonic sleep that ends while the wall clock has stepped back
+    /// publishes nothing, and the block comes when the wall clock reaches the deadline.
+    #[tokio::test(start_paused = true)]
+    async fn a_wall_clock_step_back_moves_the_replay_deadline() {
+        let _clock = test_clock::install(at(0));
+        let (_release, hold) = tokio::sync::oneshot::channel();
+        let rig = held_rig("stepped", hold).await;
+        let _stepped = test_clock::install(at(-50));
+        tokio::time::advance(Duration::from_secs(71)).await;
+        rig.settle().await;
+        assert_eq!(rig.blocks().await, 0, "the wall clock is at 21 s of 70");
+        tokio::time::advance(Duration::from_secs(50)).await;
+        rig.settle().await;
+        assert_eq!(rig.blocks().await, 1);
+        assert!(rig.last().withdrawn);
+    }
+
+    /// The start-up block is not lifted by the wall clock: after it, a clock stepped back before
+    /// registration ends leaves the verdict `Expired`, with no second block.
+    #[tokio::test(start_paused = true)]
+    async fn a_wall_clock_step_back_after_the_start_up_block_keeps_it() {
+        let _clock = test_clock::install(at(0));
+        let (release, hold) = tokio::sync::oneshot::channel();
+        let rig = held_rig("rolled", hold).await;
+        tokio::time::advance(Duration::from_secs(71)).await;
+        rig.settle().await;
+        assert_eq!(rig.blocks().await, 1);
+        let _stepped = test_clock::install(at(-500));
+        release.send(true).unwrap();
+        rig.runner.wait_for_startup().await;
+        rig.settle().await;
+        assert_eq!(*rig.state.borrow(), DeviceState::Expired);
+        assert_eq!(rig.blocks().await, 1, "no second block");
+        assert!(rig.last().withdrawn);
+    }
+
+    /// Registration released in the instant the deadline elapses does not win: the node is never
+    /// running, and the block is published once.
+    #[tokio::test(start_paused = true)]
+    async fn registration_ready_with_the_deadline_is_never_running() {
+        let _clock = test_clock::install(at(0));
+        let (release, hold) = tokio::sync::oneshot::channel();
+        let rig = held_rig("tied", hold).await;
+        let mut seen = rig.state.clone();
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorder = {
+            let log = log.clone();
+            tokio::spawn(async move {
+                while seen.changed().await.is_ok() {
+                    log.lock().unwrap().push(seen.borrow_and_update().clone());
+                }
+            })
+        };
+        release.send(true).unwrap();
+        tokio::time::advance(Duration::from_secs(71)).await;
+        rig.runner.wait_for_startup().await;
+        rig.settle().await;
+        recorder.abort();
+        assert_eq!(rig.blocks().await, 1);
+        assert_eq!(*rig.state.borrow(), DeviceState::Expired);
+        assert!(!log.lock().unwrap().contains(&DeviceState::Running));
+    }
+
+    /// A rig whose registration is held, with a cached self expiring in 60 s and its peer replayed.
+    async fn held_rig(label: &'static str, hold: tokio::sync::oneshot::Receiver<bool>) -> Rig {
+        let (entered, ready) = tokio::sync::oneshot::channel();
+        let rig = Rig::with(Setup {
+            cache: Some(Box::new(move |key| {
+                cache_with(label, &self_json(&rfc3339(60), key), PEER)
+            })),
+            hold: Some((hold, entered)),
+            ..Setup::default()
+        })
+        .await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while rig.states.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the cache is replayed");
+        // Registration waits on the hold: the start-up deadline is armed by now.
+        ready.await.expect("registration is entered");
+        rig.settle().await;
+        rig
+    }
+}
+
+/// An expiry too far out for the timer's slack has no timer, and does not panic.
+#[test]
+fn an_unrepresentable_expiry_has_no_deadline() {
+    let node = |expiry| {
+        Arc::new(Node {
+            node_key_expiry: Some(expiry),
+            ..row("a", 2, 2)
+        })
+    };
+    let now = at(0);
+    let far = chrono::DateTime::<chrono::Utc>::MAX_UTC;
+    assert!(super::expiry_deadline(node(far), now).is_none());
+    assert!(super::expiry_deadline(node(at(60)), now).is_some());
+}
