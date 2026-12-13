@@ -178,27 +178,27 @@ pub struct RebindRequest {
 /// wgengine/magicsock/magicsock_notplan9.go:17-33; `neterror.IsClosedPipeError`,
 /// net/neterror/neterror_unix.go:22-32).
 fn should_rebind_on_write_error(err: &std::io::Error) -> Option<&'static str> {
-    if matches!(
-        err.kind(),
-        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::NotConnected
-    ) {
-        return Some("broken-pipe");
+    use std::io::ErrorKind;
+    match err.raw_os_error() {
+        // An OS error: match the exact codes Go matches, never a whole `ErrorKind`. On Windows
+        // `PermissionDenied` is WSAEACCES (a refused broadcast or a firewall), and Go never
+        // rebinds there: its `syscall.EPERM` and `ENOTCONN` are invented values no Winsock call
+        // returns. Its Windows closed-pipe code is ERROR_NO_DATA (net/neterror/neterror_windows.go:22-28).
+        #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+        Some(code) if code == libc::EPIPE || code == libc::ENOTCONN => Some("broken-pipe"),
+        #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+        Some(code) if code == libc::EPERM => Some("operation-not-permitted"),
+        #[cfg(target_os = "windows")]
+        Some(232) => Some("broken-pipe"),
+        Some(_) => None,
+        // A library error with no OS code: Go's `fs.ErrClosed` / `io.ErrClosedPipe` arm, plus the
+        // kinds the offline tests inject.
+        None => match err.kind() {
+            ErrorKind::BrokenPipe | ErrorKind::NotConnected => Some("broken-pipe"),
+            ErrorKind::PermissionDenied => Some("operation-not-permitted"),
+            _ => None,
+        },
     }
-    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
-    {
-        if err.raw_os_error() == Some(libc::EPERM)
-            || (err.raw_os_error().is_none() && err.kind() == std::io::ErrorKind::PermissionDenied)
-        {
-            return Some("operation-not-permitted");
-        }
-    }
-    #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
-    {
-        if err.kind() == std::io::ErrorKind::PermissionDenied {
-            return Some("operation-not-permitted");
-        }
-    }
-    None
 }
 
 /// Classify a UDP read error for error-driven rebind (Go v1.106.0 `maybeRebindOnReadError`,
@@ -778,7 +778,7 @@ impl MagicSock {
         self.rebind_wanted.subscribe()
     }
 
-    /// Test-only: inject a synthetic write error on [`send_udp`](Self::send_udp) so offline tests
+    /// Test-only: inject a synthetic write error on the private `send_udp` so offline tests
     /// can drive error-driven rebind classification and throttling without real OS faults.
     #[cfg(any(test, feature = "test-util"))]
     pub fn set_injected_write_error_for_test(&self, err: Option<std::io::ErrorKind>) {
@@ -11830,6 +11830,12 @@ mod tests {
                 should_rebind_on_write_error(&std::io::Error::from_raw_os_error(libc::EPERM)),
                 Some("operation-not-permitted")
             );
+            for code in [libc::EPIPE, libc::ENOTCONN] {
+                assert_eq!(
+                    should_rebind_on_write_error(&std::io::Error::from_raw_os_error(code)),
+                    Some("broken-pipe")
+                );
+            }
             assert_eq!(
                 should_rebind_on_write_error(&std::io::Error::from_raw_os_error(libc::EACCES)),
                 None,
