@@ -1131,12 +1131,16 @@ mod tests {
         }
     }
 
-    /// Non-blocking overlay sends (used by TUN input and inline rejections) distinguish a full
-    /// queue from a closed dataplane: neither waits on congestion, `send` drops rather than
-    /// terminating the caller when full, and activity is recorded only when a batch is admitted
-    /// (Go `net/tstun/wrap.go:535-547`).
+    /// The two ways into the bounded dataplane input. `try_send` (inline rejections) reports a
+    /// full queue without waiting and a closed dataplane apart from it (Go `TryInjectOutbound`,
+    /// `net/tstun/wrap.go:1524-1538,535-547`). `send_async` (the netstack, forwarder and TUN
+    /// pumps) waits for room instead of dropping (Go `InjectOutboundContext`,
+    /// `net/tstun/wrap.go:494-523`), and waiting senders are admitted in arrival order, so no pump
+    /// starves another. Activity is recorded only when a batch is admitted.
     #[tokio::test]
-    async fn nonblocking_overlay_send_drops_when_full_and_errors_only_when_closed() {
+    async fn overlay_input_waits_in_order_drops_only_best_effort_and_reports_closed() {
+        use futures::FutureExt as _;
+
         let activity =
             crate::dataplane::DatapathActivity::idle_for(std::time::Duration::from_secs(60));
         let (up, mut rx) = crate::dataplane::OverlayToDataplane::for_test(activity.clone());
@@ -1149,21 +1153,50 @@ mod tests {
             "admitted batch records datapath activity"
         );
 
-        // `try_send` reports `Full` without waiting.
+        // A best-effort reply is refused at once while the queue is full.
         assert!(matches!(
             up.try_send(pkt(2)),
             Err(tokio::sync::mpsc::error::TrySendError::Full(_))
         ));
 
-        // `send` (the TUN uplink path) drops without waiting and returns `Ok(())` so congestion
-        // never terminates the TUN pump.
-        assert!(up.send(pkt(3)).is_ok());
-        assert_eq!(rx.len(), 1);
-        let got = rx.recv().await.expect("filler kept in order");
-        assert_eq!(got[0].as_ref()[0], 1);
+        // Two pumps wait for room; neither is dropped and neither resolves while the slot is held.
+        let a = tokio::spawn({
+            let up = up.clone();
+            async move { up.send_async(pkt(10)).await.is_ok() }
+        });
+        tokio::task::yield_now().await;
+        let b = tokio::spawn({
+            let up = up.clone();
+            async move { up.send_async(pkt(20)).await.is_ok() }
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(rx.len(), 1, "waiting senders do not grow the queue");
+        // Each freed slot goes to the oldest waiter; a best-effort reply cannot take it first.
+        let mut order = Vec::new();
+        for waiters_left in [2, 1] {
+            let got = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+                .await
+                .expect("a waiting sender is admitted once the slot frees")
+                .expect("receiver open");
+            order.push(got[0].as_ref()[0]);
+            assert!(
+                matches!(
+                    up.try_send(pkt(99)),
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(_))
+                ),
+                "the freed slot belongs to a waiting sender ({waiters_left} left)"
+            );
+        }
+        let got = rx.recv().await.expect("receiver open");
+        order.push(got[0].as_ref()[0]);
+        assert_eq!(
+            order,
+            [1, 10, 20],
+            "waiters are admitted in arrival order, none dropped"
+        );
+        assert!(a.await.unwrap() && b.await.unwrap());
 
-        // Once the dataplane receiver is gone, both `try_send` and `send` report `Closed`, and
-        // `send_async` fails without recording activity.
+        // Once the dataplane receiver is gone, both ways report it, without recording activity.
         let closed_activity =
             crate::dataplane::DatapathActivity::idle_for(std::time::Duration::from_secs(60));
         let (closed_up, closed_rx) =
@@ -1173,8 +1206,10 @@ mod tests {
             closed_up.try_send(pkt(4)),
             Err(tokio::sync::mpsc::error::TrySendError::Closed(_))
         ));
-        assert!(closed_up.send(pkt(5)).is_err());
-        assert!(closed_up.send_async(pkt(6)).await.is_err());
+        assert!(matches!(
+            closed_up.send_async(pkt(6)).now_or_never(),
+            Some(Err(_))
+        ));
         assert!(
             closed_activity.idle_duration() >= std::time::Duration::from_secs(60),
             "failed send must not record datapath activity"

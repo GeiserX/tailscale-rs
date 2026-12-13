@@ -1200,6 +1200,13 @@ async fn up_pump(
         // is held across the intercept's `await` (the iterator is not `Send`; `PacketMut`
         // is). Then process the batch, peeling off MagicDNS queries.
         let batch: Vec<_> = dev_up.recv().await.into_iter().collect();
+        // Packets bound for the overlay, handed to the dataplane in batches of at most
+        // `EGRESS_BATCH`. The handoff waits for room in the bounded dataplane input, as Go's TUN
+        // read waits for wireguard-go to ask for packets (`net/tstun/wrap.go:868-876`): a stalled
+        // dataplane stops this pump reading the device, and the kernel queue sheds the overflow.
+        // Never a non-blocking send that drops on full: one device read carries many packets, and
+        // only the first would fit the one-batch queue.
+        let mut overlay = Vec::new();
         for pkt in batch {
             match pkt {
                 Ok(p) => {
@@ -1213,7 +1220,10 @@ async fn up_pump(
                     let plan = plan_intercept(&dns_view_rx.borrow(), p.as_ref());
                     match plan {
                         Intercept::NotIntercepted => {
-                            if up.send(vec![p]).is_err() {
+                            overlay.push(p);
+                            if overlay.len() >= crate::netstack_actor::EGRESS_BATCH
+                                && up.send_async(std::mem::take(&mut overlay)).await.is_err()
+                            {
                                 return;
                             }
                         }
@@ -1279,6 +1289,9 @@ async fn up_pump(
                 }
                 Err(e) => tracing::warn!(error = %e, "tun recv error"),
             }
+        }
+        if !overlay.is_empty() && up.send_async(overlay).await.is_err() {
+            return;
         }
         // Reap finished forward tasks without blocking (mirrors `magic_dns.rs:632`).
         while forwards.try_join_next().is_some() {}

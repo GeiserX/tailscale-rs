@@ -29,9 +29,10 @@ use crate::{
 /// Go measures idleness at its single TUN device, which every path — the OS stack in TUN mode, the
 /// userspace netstack in netstack mode, and forwarded exit/subnet flows — passes through. This tree
 /// has no single device, but it does have a single *seam*: every overlay transport writes to the
-/// dataplane through [`OverlayToDataplane::send`], and that is where the timestamp is taken. So the
-/// application netstack, the TUN pump and the forwarder netstack all feed one clock, exactly as they
-/// would all feed one `tstun.Wrapper` upstream.
+/// dataplane through [`OverlayToDataplane::send_async`] or [`OverlayToDataplane::try_send`], and
+/// that is where the timestamp is taken, once the batch is admitted. So the application netstack,
+/// the TUN pump and the forwarder netstack all feed one clock, exactly as they would all feed one
+/// `tstun.Wrapper` upstream.
 ///
 /// Only the **send** direction is recorded, which is what the consumer needs: the periodic STUN
 /// sweep exists to keep this node's NAT mapping open so peers can reach *us*, and it is our own
@@ -123,7 +124,7 @@ pub struct OverlayToDataplane {
 impl OverlayToDataplane {
     /// Hand a batch of packets to the dataplane, waiting for room in the bounded queue.
     ///
-    /// Only the dedicated netstack/forwarder egress pumps should await admission (Go
+    /// The netstack and forwarder egress pumps and the TUN uplink pump await admission (Go
     /// `wgengine/netstack/netstack.go:1088-1111`, `net/tstun/wrap.go:313,494-523`). Activity is
     /// recorded only after the batch is admitted into the queue, never on shutdown or cancellation
     /// while waiting.
@@ -140,9 +141,10 @@ impl OverlayToDataplane {
 
     /// Try to hand a batch of packets to the dataplane without waiting.
     ///
-    /// Distinguishes a full queue (`TrySendError::Full`) from a closed dataplane
-    /// (`TrySendError::Closed`), matching Go's `tryInjectOutbound` (`net/tstun/wrap.go:535-547`).
-    /// Activity is recorded only on `Ok(())`.
+    /// For best-effort replies made while handling packets (inline TCP and IPv6 rejections), which
+    /// must not wait behind the queue's reader. Distinguishes a full queue (`TrySendError::Full`)
+    /// from a closed dataplane (`TrySendError::Closed`), matching Go's `TryInjectOutbound`
+    /// (`net/tstun/wrap.go:1524-1538,535-547`). Activity is recorded only on `Ok(())`.
     pub fn try_send(
         &self,
         packets: Vec<PacketMut>,
@@ -152,28 +154,6 @@ impl OverlayToDataplane {
             self.activity.note_send();
         }
         sent
-    }
-
-    /// Hand a batch of packets to the dataplane without waiting, noting datapath activity when
-    /// admitted.
-    ///
-    /// Returns `Err` only when the dataplane is closed (shutdown). When the bounded queue is full,
-    /// the batch is dropped without waiting and `Ok(())` is returned so non-blocking callers (such
-    /// as the TUN uplink pump) do not wait or terminate on transient congestion (Go
-    /// `net/tstun/wrap.go:535-547`).
-    #[cfg(any(feature = "tun", test))]
-    pub fn send(
-        &self,
-        packets: Vec<PacketMut>,
-    ) -> Result<(), mpsc::error::SendError<Vec<PacketMut>>> {
-        match self.try_send(packets) {
-            Ok(()) => Ok(()),
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                tracing::debug!("dataplane overlay input queue full; dropping batch");
-                Ok(())
-            }
-            Err(mpsc::error::TrySendError::Closed(packets)) => Err(mpsc::error::SendError(packets)),
-        }
     }
 
     /// Remaining free batch slots in the bounded queue, for test assertions without sleeps.
@@ -316,7 +296,7 @@ pub struct UnderlayToDataplane {
 
 impl UnderlayToDataplane {
     /// Hand packets received from `peer` to the dataplane, noting the peer's traffic. As with
-    /// [`OverlayToDataplane::send`], nothing is noted when the dataplane has gone away.
+    /// [`OverlayToDataplane::send_async`], nothing is noted when the dataplane has gone away.
     pub fn send(
         &self,
         (peer, packets): (PeerId, Vec<PacketMut>),
