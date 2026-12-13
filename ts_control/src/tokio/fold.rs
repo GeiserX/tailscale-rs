@@ -13,6 +13,7 @@
 use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};
 
 use chrono::{DateTime, Utc};
+use ts_capabilityversion::CapabilityVersion;
 use ts_control_serde::{MapResponse, NodeId, UserId};
 use ts_packetfilter as pf;
 use ts_packetfilter_state::{self as pf_state, CapGrant};
@@ -641,14 +642,22 @@ fn apply_peer_deltas(
         .flatten()
         .map(Node::from)
         .collect();
+    let mut removed_ids: alloc::collections::BTreeSet<NodeId> =
+        resp.peers_removed.iter().flatten().copied().collect();
     for id in resolve_peer_overlap(
-        resp.peers_removed.iter().flatten().copied(),
+        removed_ids.iter().copied(),
         changed.iter().map(|node| node.id),
     ) {
         peers.remove(&id);
     }
-    for node in changed {
-        let row = keep_if_equal(peers.remove(&node.id), node);
+    for mut node in changed {
+        let prev = peers.remove(&node.id);
+        if !removed_ids.remove(&node.id)
+            && let Some(was) = prev.as_deref()
+        {
+            preserve_cap_on_restatement(was, &mut node);
+        }
+        let row = keep_if_equal(prev, node);
         peers.insert(row.id, row);
     }
     let mut edit = |id: &NodeId, f: &dyn Fn(&mut Node)| {
@@ -669,6 +678,63 @@ fn apply_peer_deltas(
     for patch in resp.peers_changed_patch.iter().flatten() {
         let patch = PeerChange::from(patch);
         edit(&patch.id, &|n| patch.apply_to(n));
+    }
+}
+
+/// Whether `next` can be applied to an existing peer `was` as a patch rather than a whole-row
+/// replacement, matching Go `peerChangeDiff` (`control/controlclient/map.go:758-972`).
+///
+/// Every non-patchable field of `tailcfg.Node` must match: `ID`, `StableID`, `Name`, `User`,
+/// `Sharer`, `Machine`, `Addresses`, `AllowedIPs` (clamped as `upgradeNode` does into
+/// [`Node::accepted_routes`]), `Hostinfo`, `Created`, `Tags`, `PrimaryRoutes`,
+/// `MachineAuthorized`, `UnsignedPeerAPIOnly`, `IsWireGuardOnly`, `IsJailed`, `Expired`,
+/// `SelfNodeV4MasqAddrForThisPeer`, `SelfNodeV6MasqAddrForThisPeer`, and `ExitNodeDNSResolvers`.
+///
+/// Patchable fields (`Key`, `KeyExpiry`, `KeySignature`, `DiscoKey`, `Endpoints`, `HomeDERP`,
+/// `Cap`, `CapMap`, `Online`, `LastSeen`) and fields `peerChangeDiff` ignores
+/// (`DataPlaneAuditLogID`, `StableTailnetID`, `Capabilities`) may differ.
+pub(crate) fn can_patch_peer(was: &Node, next: &Node) -> bool {
+    was.id == next.id
+        && was.stable_id == next.stable_id
+        && was.extra.name == next.extra.name
+        && was.user_id == next.user_id
+        && was.extra.sharer == next.extra.sharer
+        && was.machine_key == next.machine_key
+        && was.addresses == next.addresses
+        && was.accepted_routes == next.accepted_routes
+        && was.extra.hostinfo == next.extra.hostinfo
+        && was.extra.created == next.extra.created
+        && was.tags == next.tags
+        && was.extra.primary_routes == next.extra.primary_routes
+        && was.extra.machine_authorized == next.extra.machine_authorized
+        && was.unsigned_peer_api_only == next.unsigned_peer_api_only
+        && was.is_wireguard_only == next.is_wireguard_only
+        && was.extra.is_jailed == next.extra.is_jailed
+        && was.expired == next.expired
+        && was.extra.self_node_v4_masq_addr_for_this_peer
+            == next.extra.self_node_v4_masq_addr_for_this_peer
+        && was.extra.self_node_v6_masq_addr_for_this_peer
+            == next.extra.self_node_v6_masq_addr_for_this_peer
+        && was.exit_node_dns_resolvers == next.exit_node_dns_resolvers
+}
+
+/// Go `patchifyPeersChanged` + `updatePeersStateFromResponse`
+/// (`control/controlclient/map.go:210-214, 621-666, 694-752, 758-972`;
+/// `tailcfg/tailcfg.go:3067-3071`): when `next` is a patch-eligible `PeersChanged` restatement of
+/// an existing peer `was` and omits `Cap` (or sends `0`/`null`, which decode to
+/// [`CapabilityVersion::ZERO`]), keep `was.cap` instead of dropping it to zero.
+///
+/// Shared between the live fold and [`NetmapAggregate`](super::NetmapAggregate) so installed and
+/// cold-replayed peer rows always agree. Returns `true` when `next.cap` was updated.
+pub(crate) fn preserve_cap_on_restatement(was: &Node, next: &mut Node) -> bool {
+    if next.cap == CapabilityVersion::ZERO
+        && was.cap != CapabilityVersion::ZERO
+        && can_patch_peer(was, next)
+    {
+        next.cap = was.cap;
+        true
+    } else {
+        false
     }
 }
 
@@ -1368,5 +1434,65 @@ pub(super) mod tests {
             cleared.display_messages_with_health().is_empty(),
             "empty clears"
         );
+    }
+
+    /// `can_patch_peer` matches Go `peerChangeDiff` (`control/controlclient/map.go:758-972`):
+    /// patchable fields (including `Key` and `DiscoKey`) may change, non-patchable fields force
+    /// replacement, and a no-op restatement with omitted `Cap` preserves `Arc` sharing.
+    #[test]
+    fn can_patch_peer_matches_go_peer_change_diff() {
+        let at = DateTime::<Utc>::UNIX_EPOCH;
+        let k1 = format!("nodekey:{}", "11".repeat(32));
+        let k2 = format!("nodekey:{}", "22".repeat(32));
+        let d1 = format!("discokey:{}", "aa".repeat(32));
+        let d2 = format!("discokey:{}", "bb".repeat(32));
+        let init = format!(
+            r#"{{"Node": {{"ID": 100}}, "Peers": [{{"ID": 1, "StableID": "p1",
+                "Name": "p1.example.ts.net.", "User": 10, "Sharer": 20,
+                "Key": "{k1}", "DiscoKey": "{d1}",
+                "Addresses": ["100.64.0.2/32"], "AllowedIPs": ["100.64.0.2/32"],
+                "Hostinfo": {{"OS": "linux"}}, "Tags": ["tag:a"],
+                "Cap": 152}}]}}"#
+        );
+        let base = folded(&[&init], at);
+
+        // Restating the same peer with Cap omitted preserves Cap 152 and keeps the Arc.
+        let same_without_cap = format!(
+            r#"{{"PeersChanged": [{{"ID": 1, "StableID": "p1",
+                "Name": "p1.example.ts.net.", "User": 10, "Sharer": 20,
+                "Key": "{k1}", "DiscoKey": "{d1}",
+                "Addresses": ["100.64.0.2/32"], "AllowedIPs": ["100.64.0.2/32"],
+                "Hostinfo": {{"OS": "linux"}}, "Tags": ["tag:a"]}}]}}"#
+        );
+        let restated = base.with_response(same_without_cap.as_bytes()).unwrap();
+        assert_eq!(restated.peers[&1].cap, CapabilityVersion::V152);
+        assert!(
+            Arc::ptr_eq(&restated.peers[&1], &base.peers[&1]),
+            "unchanged restatement with preserved Cap must reuse Arc"
+        );
+
+        // Changing Key and DiscoKey is still patchable (map.go:808-811, 825-828).
+        let mut rotated = (*base.peers[&1]).clone();
+        rotated.node_key = k2.parse().unwrap();
+        rotated.disco_key = Some(d2.parse().unwrap());
+        rotated.cap = CapabilityVersion::ZERO;
+        assert!(can_patch_peer(&base.peers[&1], &rotated));
+
+        // Changing non-patchable fields forces replacement.
+        let mut renamed = (*base.peers[&1]).clone();
+        renamed.extra.name = "p1-renamed.example.ts.net.".into();
+        assert!(!can_patch_peer(&base.peers[&1], &renamed));
+
+        let mut retagged = (*base.peers[&1]).clone();
+        retagged.tags = vec!["tag:b".into()];
+        assert!(!can_patch_peer(&base.peers[&1], &retagged));
+
+        let mut new_hostinfo = (*base.peers[&1]).clone();
+        new_hostinfo.extra.hostinfo = Some(r#"{"OS":"macos"}"#.into());
+        assert!(!can_patch_peer(&base.peers[&1], &new_hostinfo));
+
+        let mut expired = (*base.peers[&1]).clone();
+        expired.expired = true;
+        assert!(!can_patch_peer(&base.peers[&1], &expired));
     }
 }
