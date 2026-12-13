@@ -260,6 +260,27 @@ pub(crate) fn overlay_addresses(self_node: &ts_control::Node, enable_ipv6: bool)
     addrs
 }
 
+/// Assemble the node's own tailnet addresses eligible as automatic outbound dial sources.
+///
+/// Mirrors Go `tsnet.Server.TailscaleIPs` (`tsnet/tsnet.go:972-995`): excludes the MagicDNS
+/// service IP (`100.100.100.100`), VIP service addresses, and unspecified placeholders so an
+/// IPv6-only (or IPv4-only) node never dials out from a service address.
+pub(crate) fn node_dial_sources(self_node: &ts_control::Node, enable_ipv6: bool) -> Vec<IpAddr> {
+    let tailnet_address = &self_node.tailnet_address;
+    let mut sources = Vec::new();
+    let v4 = tailnet_address.ipv4.addr();
+    if !v4.is_unspecified() {
+        sources.push(v4.into());
+    }
+    if enable_ipv6 {
+        let v6 = tailnet_address.ipv6.addr();
+        if !v6.is_unspecified() {
+            sources.push(v6.into());
+        }
+    }
+    sources
+}
+
 impl kameo::Actor for NetstackActor {
     type Args = (
         Env,
@@ -370,8 +391,13 @@ impl Message<Arc<ts_control::StateUpdate>> for NetstackActor {
         tracing::debug!(new_tailnet_ips = ?self_node.tailnet_address, self.enable_ipv6);
 
         let ips = overlay_addresses(self_node, self.enable_ipv6);
+        let dial_sources = node_dial_sources(self_node, self.enable_ipv6);
 
-        if let Err(e) = self.channel.set_ips(ips).await {
+        if let Err(e) = self
+            .channel
+            .set_ips_with_dial_sources(ips, dial_sources)
+            .await
+        {
             tracing::error!(error = %e, "setting netstack ips");
         }
     }
@@ -545,6 +571,78 @@ mod tests {
         let node = self_node(vec![vip6]);
         let ips = overlay_addresses(&node, true);
         assert!(ips.contains(&vip6));
+    }
+
+    // Go v1.106.0 tsnet/tsnet.go:972-995: dial sources include only the node's own
+    // non-unspecified TailscaleIPs, never 100.100.100.100 or hosted VIP service addresses.
+    #[test]
+    fn node_dial_sources_excludes_service_and_unspecified_ips() {
+        let vip4 = IpAddr::V4(Ipv4Addr::new(100, 65, 32, 1));
+        let vip6: IpAddr = "fd7a:115c:a1e0::1234".parse().unwrap();
+
+        let mut v6_only = self_node(vec![vip4, vip6]);
+        v6_only.tailnet_address.ipv4 = Ipv4Net::new(Ipv4Addr::UNSPECIFIED, 32).unwrap();
+        assert_eq!(
+            super::node_dial_sources(&v6_only, true),
+            vec![IpAddr::V6(v6_only.tailnet_address.ipv6.addr())]
+        );
+
+        let mut v4_only = self_node(vec![vip4, vip6]);
+        v4_only.tailnet_address.ipv6 = Ipv6Net::new(core::net::Ipv6Addr::UNSPECIFIED, 128).unwrap();
+        assert_eq!(
+            super::node_dial_sources(&v4_only, true),
+            vec![IpAddr::V4(v4_only.tailnet_address.ipv4.addr())]
+        );
+        assert_eq!(
+            super::node_dial_sources(&v4_only, false),
+            vec![IpAddr::V4(v4_only.tailnet_address.ipv4.addr())]
+        );
+    }
+
+    // End-to-end actor wiring check: an IPv6-only node configured with overlay_addresses +
+    // node_dial_sources rejects both IPv4 TCP dials and wildcard IPv4 UDP sends immediately
+    // with unaddressable instead of picking 100.100.100.100 or a hosted IPv4 VIP.
+    #[tokio::test]
+    async fn ipv6_only_actor_netstack_rejects_ipv4_tcp_and_udp_dials() {
+        use netstack::{
+            CreateSocket, HasChannel,
+            netcore::{Error, NetstackControl},
+        };
+
+        let vip4 = IpAddr::V4(Ipv4Addr::new(100, 65, 32, 1));
+        let mut node = self_node(vec![vip4]);
+        node.tailnet_address.ipv4 = Ipv4Net::new(Ipv4Addr::UNSPECIFIED, 32).unwrap();
+
+        let (mut stack, _pipe) = super::piped_ingress_bounded(netstack::netcore::Config::default());
+        let ch = stack.command_channel();
+        let driver = tokio::spawn(async move { stack.run_tokio().await });
+
+        ch.set_ips_with_dial_sources(
+            overlay_addresses(&node, true),
+            super::node_dial_sources(&node, true),
+        )
+        .await
+        .unwrap();
+
+        let tcp_err = ch
+            .tcp_connect(
+                "0.0.0.0:0".parse().unwrap(),
+                "100.64.0.2:80".parse().unwrap(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(tcp_err, Error::unaddressable());
+
+        let udp = ch.udp_bind("0.0.0.0:0".parse().unwrap()).await.unwrap();
+        let udp_err = udp
+            .send_to("100.64.0.2:53".parse().unwrap(), b"query")
+            .await
+            .unwrap_err();
+        assert_eq!(udp_err, Error::unaddressable());
+
+        drop(udp);
+        drop(ch);
+        driver.abort();
     }
 
     /// A dataplane feeding a netstack that is not draining: the pump keeps the ring's worth and

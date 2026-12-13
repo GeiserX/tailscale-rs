@@ -39,6 +39,48 @@ pub trait NetstackControl: HasChannel {
         }
     }
 
+    /// Set the interface IPs and the subset of node-owned addresses eligible as automatic outbound
+    /// dial sources.
+    fn set_ips_with_dial_sources_blocking(
+        &self,
+        ips: impl IntoIterator<Item = IpAddr>,
+        dial_sources: impl IntoIterator<Item = IpAddr>,
+    ) -> Result<(), Error> {
+        self.request_blocking(
+            None,
+            stack_control::Command::SetIpsWithDialSources {
+                new_ips: ips.into_iter().collect(),
+                dial_sources: dial_sources.into_iter().collect(),
+            },
+        )?
+        .to_ok()
+    }
+
+    /// Set the interface IPs and the subset of node-owned addresses eligible as automatic outbound
+    /// dial sources.
+    fn set_ips_with_dial_sources(
+        &self,
+        ips: impl IntoIterator<Item = IpAddr>,
+        dial_sources: impl IntoIterator<Item = IpAddr>,
+    ) -> impl Future<Output = Result<(), Error>> + Send {
+        let channel = self.command_channel();
+        let new_ips = ips.into_iter().collect();
+        let dial_sources = dial_sources.into_iter().collect();
+
+        async move {
+            crate::request(
+                channel,
+                None,
+                stack_control::Command::SetIpsWithDialSources {
+                    new_ips,
+                    dial_sources,
+                },
+            )
+            .await?
+            .to_ok()
+        }
+    }
+
     /// Enable or disable "any-IP" acceptance on the netstack interface.
     ///
     /// See [`stack_control::Command::SetAnyIp`] for the safety constraints: this must only be
@@ -71,6 +113,24 @@ impl Netstack {
         match command {
             stack_control::Command::SetIps { new_ips } => {
                 if !self.direct_set_ips(new_ips.iter().copied()) {
+                    tracing::error!(
+                        ?new_ips,
+                        "not enough address storage space configured in smoltcp"
+                    );
+
+                    return Error::buffer_full().into();
+                }
+
+                Response::Ok
+            }
+            stack_control::Command::SetIpsWithDialSources {
+                new_ips,
+                dial_sources,
+            } => {
+                if !self.direct_set_ips_with_dial_sources(
+                    new_ips.iter().copied(),
+                    dial_sources.iter().copied(),
+                ) {
                     tracing::error!(
                         ?new_ips,
                         "not enough address storage space configured in smoltcp"

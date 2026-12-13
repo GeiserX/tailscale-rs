@@ -21,6 +21,20 @@ pub enum Command {
         new_ips: Vec<IpAddr>,
     },
 
+    /// Set the network interface's IPs and the subset of node-owned addresses eligible as
+    /// automatic outbound dial sources.
+    ///
+    /// Addresses present in `new_ips` but absent from `dial_sources` (such as the MagicDNS
+    /// service IP `100.100.100.100` or hosted VIP service addresses) remain reachable on the
+    /// interface and can still be bound explicitly, but are never chosen automatically when
+    /// dialing from an unspecified local address.
+    SetIpsWithDialSources {
+        /// IPs to assign to the netstack's interface.
+        new_ips: Vec<IpAddr>,
+        /// Node-owned IPs eligible for automatic outbound source selection.
+        dial_sources: Vec<IpAddr>,
+    },
+
     /// Enable or disable "any-IP" acceptance on the interface.
     ///
     /// When enabled, the interface accepts inbound packets addressed to destinations it does
