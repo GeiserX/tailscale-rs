@@ -87,7 +87,8 @@ use tokio::{
 };
 use ts_control::{DnsConfig, DnsResolver, Node};
 use ts_dns_wire::{
-    Name, QType, RData, Rcode, SoaZone, decode_query, encode_response, same_question,
+    Name, QType, Question, RData, Rcode, SoaZone, decode_query, encode_response_with_query_flags,
+    same_question,
 };
 
 use crate::{
@@ -561,27 +562,52 @@ fn soa_serial() -> u32 {
 /// reads no state but `view` and the wall clock (the SOA SERIAL of a negative answer, which nothing
 /// consumes — see [`soa_serial`]). It never panics and fails closed: an unknown, unroutable, or
 /// tailnet-suffix name resolves to NXDOMAIN rather than leaking to an upstream resolver.
+/// Build a 12-byte FORMERR header (no question section) echoing `id` and `query_flags` as Go
+/// v1.106.0 `net/dns/resolver/tsdns.go:1233-1275,1488-1510` (`marshalResponse` with `Question.Type
+/// == 0` and `RCode == RCodeFormatError`) does.
+fn encode_formerr_header(query_flags: u16, id: u16) -> Vec<u8> {
+    let empty_q = Question {
+        name: Name(Vec::new()),
+        qtype: QType::Other(0),
+        qclass: 0,
+    };
+    encode_response_with_query_flags(query_flags, id, &empty_q, Rcode::FormErr, &[], None)
+}
+
 pub(crate) fn decide(view: &DnsView, buf: &[u8]) -> Option<Decision> {
-    // Malformed / non-query input is dropped: we never answer something we can't parse.
-    let query = decode_query(buf).ok()?;
+    // Shorter than a 12-byte DNS header: no header ID or flags to echo, so drop silently.
+    if buf.len() < DNS_HEADER_LEN {
+        return None;
+    }
+    let id = u16::from_be_bytes([buf[0], buf[1]]);
+    let query_flags = u16::from_be_bytes([buf[2], buf[3]]);
+    // Any packet with a 12-byte header whose question fails to parse (QR=1, QDCOUNT=0, truncated
+    // question, bad name/pointer) gets a 12-byte FORMERR echoing the header ID and flags with no
+    // question section, matching Go v1.106.0 net/dns/resolver/tsdns.go:1050-1063,1233-1275,1488-1501.
+    let Ok(query) = decode_query(buf) else {
+        return Some(Decision::Reply(encode_formerr_header(query_flags, id)));
+    };
     let q = &query.question;
-    let id = query.id;
-    // Echo the query's RD bit (and set RA when set) on the response — Go derives the response header
-    // from the query header.
-    let rd = query.recursion_desired;
 
     let reply = |rcode, answers: &[RData]| {
-        Decision::Reply(encode_response(id, q, rd, rcode, answers, None))
+        Decision::Reply(encode_response_with_query_flags(
+            query_flags,
+            id,
+            q,
+            rcode,
+            answers,
+            None,
+        ))
     };
     // A negative answer (NXDOMAIN, or NODATA) for a name inside a zone we serve carries that zone's
     // SOA in the authority section, which bounds how long a downstream resolver may cache the
     // nonexistence (RFC 2308). `soa_for` returns `None` when we are not authoritative for the name,
     // in which case this is exactly `reply`.
     let reply_negative = |rcode, canon: &str| {
-        Decision::Reply(encode_response(
+        Decision::Reply(encode_response_with_query_flags(
+            query_flags,
             id,
             q,
-            rd,
             rcode,
             &[],
             soa_for(view, &q.name, canon).as_ref(),
@@ -602,11 +628,7 @@ pub(crate) fn decide(view: &DnsView, buf: &[u8]) -> Option<Decision> {
     // net/dns/resolver/tsdns.go:1233-1239,1252-1262,1487-1500. The question failed
     // to parse, so FORMERR has no question section and never goes upstream.
     if q.name.0.iter().any(|label| label.contains('.')) {
-        let mut header = vec![0; 12];
-        header[..2].copy_from_slice(&id.to_be_bytes());
-        header[2] = 0x84 | u8::from(rd); // QR, AA, RD
-        header[3] = if rd { 0x81 } else { 0x01 }; // RA mirrors RD, RCODE = FORMERR
-        return Some(Decision::Reply(header));
+        return Some(Decision::Reply(encode_formerr_header(query_flags, id)));
     }
 
     let canon = q.name.to_canon();
@@ -625,14 +647,14 @@ pub(crate) fn decide(view: &DnsView, buf: &[u8]) -> Option<Decision> {
     // diagnostic or a `qclass=ANY` probe reaches upstream instead of getting REFUSED.
     const CLASS_IN: u16 = 1;
     if q.qclass != CLASS_IN {
-        return Some(forward_or_nodata(view, &canon, buf, id, q, rd));
+        return Some(forward_or_nodata(view, &canon, buf, id, q, query_flags));
     }
 
     Some(match &q.qtype {
         QType::A => match view.resolve_addr(&canon, true) {
             Some(IpAddr::V4(v4)) => reply(Rcode::NoError, &[RData::A(v4.octets())]),
             // No overlay/extra-record answer: try split-DNS / recursive upstreams.
-            _ => forward_or_nxdomain(view, &canon, buf, id, q, rd),
+            _ => forward_or_nxdomain(view, &canon, buf, id, q, query_flags),
         },
         QType::Aaaa => match view.resolve_addr(&canon, false) {
             // A tailnet/overlay/self (or extra-record) AAAA match. Gate on IPv6: with IPv6 OFF
@@ -650,7 +672,7 @@ pub(crate) fn decide(view: &DnsView, buf: &[u8]) -> Option<Decision> {
             Some(IpAddr::V6(_)) => reply_negative(Rcode::NoError, &canon),
             // No overlay/extra-record answer: split-DNS / recursive upstreams (off-tailnet names);
             // tailnet names fail closed to NXDOMAIN inside `forward_or_nxdomain`.
-            _ => forward_or_nxdomain(view, &canon, buf, id, q, rd),
+            _ => forward_or_nxdomain(view, &canon, buf, id, q, query_flags),
         },
         QType::Ptr => match q.name.ptr_to_ipv4() {
             Some(octets) => {
@@ -667,7 +689,7 @@ pub(crate) fn decide(view: &DnsView, buf: &[u8]) -> Option<Decision> {
                     // closed to NXDOMAIN rather than leaking the probed tailnet IP upstream. Only
                     // genuinely off-tailnet reverse queries are forwarded.
                     None if is_tailnet_cgnat(v4) => reply_negative(Rcode::NxDomain, &canon),
-                    None => forward_or_nxdomain(view, &canon, buf, id, q, rd),
+                    None => forward_or_nxdomain(view, &canon, buf, id, q, query_flags),
                 }
             }
             // Anti-leak / IPv4-only-tailnet: an IPv6 reverse (`ip6.arpa`) PTR must never be
@@ -676,7 +698,7 @@ pub(crate) fn decide(view: &DnsView, buf: &[u8]) -> Option<Decision> {
             // this blanket refusal is anti-leak, not a claim to serve `ip6.arpa` (see
             // [`authoritative_zone_for`]).
             None if is_ip6_arpa(&canon) => reply(Rcode::NxDomain, &[]),
-            None => forward_or_nxdomain(view, &canon, buf, id, q, rd),
+            None => forward_or_nxdomain(view, &canon, buf, id, q, query_flags),
         },
         // Anything else (TXT, SRV, MX, HTTPS/SVCB, CNAME, ...): we hold no authoritative record of
         // that type, so — like Go's resolver — forward it to upstream for an off-tailnet name and
@@ -684,7 +706,7 @@ pub(crate) fn decide(view: &DnsView, buf: &[u8]) -> Option<Decision> {
         // REFUSED as "this server won't serve me" and abandons the resolver, which would break
         // ordinary client lookups (notably HTTPS/SVCB type 65, issued routinely by browsers for
         // HTTP/3 + ECH) for the same off-tailnet names whose A/AAAA already forward.
-        QType::Other(_) => forward_or_nodata(view, &canon, buf, id, q, rd),
+        QType::Other(_) => forward_or_nodata(view, &canon, buf, id, q, query_flags),
     })
 }
 
@@ -712,17 +734,17 @@ fn forward_or_nxdomain(
     buf: &[u8],
     id: u16,
     q: &ts_dns_wire::Question,
-    rd: bool,
+    query_flags: u16,
 ) -> Decision {
     // NXDOMAIN for authoritative-absent names; SERVFAIL for an off-tailnet name we can't forward.
     // An authoritative NXDOMAIN carries the zone's SOA so a downstream cache bounds how long it
     // remembers the nonexistence (RFC 2308); a SERVFAIL never does — it asserts nothing to cache,
     // and we are not authoritative for the name we failed to forward.
     let nxdomain = |canon: &str| {
-        encode_response(
+        encode_response_with_query_flags(
+            query_flags,
             id,
             q,
-            rd,
             Rcode::NxDomain,
             &[],
             soa_for(view, &q.name, canon).as_ref(),
@@ -824,7 +846,7 @@ fn forward_or_nodata(
     buf: &[u8],
     id: u16,
     q: &ts_dns_wire::Question,
-    rd: bool,
+    query_flags: u16,
 ) -> Decision {
     // Authoritative tailnet name. For most unsupported types we answer NODATA (empty NOERROR) — the
     // name exists, we just hold no record of that type. But a small set of types Go's resolver
@@ -842,7 +864,14 @@ fn forward_or_nodata(
         };
         // No SOA. Go sets `SOAZone` on a no-data answer only for an A/AAAA/ALL question; a TXT or
         // SRV miss on a name we serve — and the NOTIMP types — go back bare, as they do upstream.
-        return Decision::Reply(encode_response(id, q, rd, rcode, &[], None));
+        return Decision::Reply(encode_response_with_query_flags(
+            query_flags,
+            id,
+            q,
+            rcode,
+            &[],
+            None,
+        ));
     }
     // Anti-leak parity with the `QType::Ptr` arm: a reverse query for a tailnet CGNAT IPv4
     // (100.64.0.0/10) or ANY `ip6.arpa` name must NEVER egress to an upstream resolver, regardless
@@ -852,17 +881,24 @@ fn forward_or_nodata(
     // the forward path below. Fail closed to NXDOMAIN, matching the PTR arm's disposition.
     if is_ip6_arpa(canon) {
         // No SOA: see the matching guard in [`decide`]'s PTR arm.
-        return Decision::Reply(encode_response(id, q, rd, Rcode::NxDomain, &[], None));
+        return Decision::Reply(encode_response_with_query_flags(
+            query_flags,
+            id,
+            q,
+            Rcode::NxDomain,
+            &[],
+            None,
+        ));
     }
     if let Some(octets) = q.name.ptr_to_ipv4()
         && is_tailnet_cgnat(octets.into())
     {
         // Authoritative for the CGNAT reverse zone, so this NXDOMAIN carries its SOA — same
         // disposition as the PTR arm, whatever the qtype or class that got us here.
-        return Decision::Reply(encode_response(
+        return Decision::Reply(encode_response_with_query_flags(
+            query_flags,
             id,
             q,
-            rd,
             Rcode::NxDomain,
             &[],
             soa_for(view, &q.name, canon).as_ref(),
@@ -872,7 +908,7 @@ fn forward_or_nodata(
     // non-tailnet names and soft-fails (SERVFAIL) when no upstream is configured/routable; reuse it
     // (the tailnet branch above is already handled, so its tailnet→NXDOMAIN and negative-route paths
     // are unreachable here — this only exercises its off-tailnet forward / SERVFAIL dispositions).
-    forward_or_nxdomain(view, canon, buf, id, q, rd)
+    forward_or_nxdomain(view, canon, buf, id, q, query_flags)
 }
 
 /// Client-side plan for a *recursive* forward: keep resolving over local UDP upstreams, or delegate
@@ -1076,9 +1112,13 @@ pub(crate) fn truncated_response(resp: &[u8]) -> Vec<u8> {
     out[..header_len].copy_from_slice(&resp[..header_len]);
     out[2] |= 0x02;
     out[4..12].fill(0);
-    if let Some(question) = question_range(resp) {
+    // Decode the question (following compression pointers safely) and re-encode it uncompressed so
+    // any pointer into the stripped answer/additional sections cannot dangle in the truncated copy.
+    if let Some(question) = ts_dns_wire::decode_first_question(resp) {
         out[4..6].copy_from_slice(&1u16.to_be_bytes());
-        out.extend_from_slice(&resp[question]);
+        let encoded =
+            ts_dns_wire::encode_query(0, &question.name, &question.qtype, question.qclass);
+        out.extend_from_slice(&encoded[DNS_HEADER_LEN..]);
     }
     out
 }
@@ -1141,37 +1181,6 @@ fn find_opt_record(packet: &[u8]) -> Option<u16> {
 
 /// The byte length of a fixed DNS header.
 const DNS_HEADER_LEN: usize = 12;
-
-/// Return the byte range of the first question section (QNAME + QTYPE + QCLASS) within `msg`,
-/// starting just after the 12-byte header. Returns [`None`] if the name is malformed, uses a
-/// compression pointer, or runs past the buffer. Used to copy a response's question into its
-/// truncated form.
-#[cfg(feature = "tun")]
-fn question_range(msg: &[u8]) -> Option<std::ops::Range<usize>> {
-    let mut off = DNS_HEADER_LEN;
-    // Walk the QNAME label sequence to the terminating root label (0x00).
-    loop {
-        let len = *msg.get(off)? as usize;
-        // A compression pointer (top two bits set) is not valid in a question section.
-        if len & 0xC0 != 0 {
-            return None;
-        }
-        off += 1;
-        if len == 0 {
-            break; // root label: QNAME complete.
-        }
-        off = off.checked_add(len)?;
-        if off > msg.len() {
-            return None;
-        }
-    }
-    // QTYPE (2) + QCLASS (2) follow the name.
-    let end = off.checked_add(4)?;
-    if end > msg.len() {
-        return None;
-    }
-    Some(DNS_HEADER_LEN..end)
-}
 
 /// Whether `resp` is a plausible DNS response to `query`: same 16-bit transaction id, the QR
 /// (response) bit set, and the same first question (QNAME without regard to ASCII case, QTYPE and
@@ -2709,11 +2718,18 @@ mod tests {
     }
 
     #[test]
-    fn malformed_query_is_dropped() {
-        // A response (QR bit set) is not a query; we drop it (no answer).
+    fn malformed_query_with_header_answers_formerr_and_short_packet_is_dropped() {
+        // A response (QR bit set) has a 12-byte header: Go v1.106.0 tsdns.go:1058-1060,1488-1501
+        // answers FORMERR echoing the header ID with no question section.
         let mut buf = build_query(0x1, &["host"], 1, 1);
         buf[2] = 0x80; // set QR bit
-        assert!(answer(&view_with_peer(), &buf).is_none());
+        let resp = answer(&view_with_peer(), &buf).expect("FORMERR");
+        assert_eq!(resp.len(), 12);
+        assert_eq!(parse_header(&resp), (0x1, 1, 0));
+        assert_eq!(u16::from_be_bytes([resp[4], resp[5]]), 0, "QDCOUNT=0");
+
+        // Shorter than a 12-byte DNS header: no header to echo, so dropped.
+        assert!(answer(&view_with_peer(), &[0x00, 0x01]).is_none());
     }
 
     #[test]
@@ -6343,12 +6359,12 @@ mod tests {
         );
     }
 
-    /// When the zone is so long that its SOA no longer fits under the 512-byte cap, the SOA is
-    /// dropped rather than the answer being truncated: the NXDOMAIN goes back complete, with an
-    /// empty authority section, TC clear, and still within a client's UDP limit. Losing the SOA
-    /// only means a resolver falls back to its own negative-cache policy.
+    /// When the zone is so long that the NXDOMAIN + SOA exceeds 512 bytes, `decide` keeps the SOA
+    /// (Go v1.106.0 `marshalResponse` does not truncate local answers at 512 bytes). A TCP client
+    /// receives the full reply with TC clear, while a UDP client without EDNS gets TC set by
+    /// `check_response_size_and_set_tc` so it retries over TCP.
     #[test]
-    fn an_soa_that_will_not_fit_is_dropped_and_the_nxdomain_still_answers() {
+    fn an_soa_over_512_is_kept_for_tcp_and_marked_tc_for_udp() {
         let long = "a".repeat(63);
         let zone = [long.as_str(), long.as_str(), long.as_str()].join(".");
         let mut view = view_with_peer();
@@ -6358,13 +6374,22 @@ mod tests {
         let resp = answer(&view, &buf).expect("answers");
 
         assert_eq!(parse_header(&resp).1, 3, "NXDOMAIN");
-        assert_eq!(nscount(&resp), 0, "the SOA did not fit and was dropped");
-        assert!(resp.len() <= 512, "response stays within the UDP limit");
-        let marked = check_response_size_and_set_tc(&buf, resp.clone(), ClientTransport::Udp);
+        assert_eq!(nscount(&resp), 1, "SOA is kept in the un-capped reply");
+        assert!(
+            resp.len() > 512,
+            "response exceeds classic 512-byte UDP limit"
+        );
+        let tcp = check_response_size_and_set_tc(&buf, resp.clone(), ClientTransport::Tcp);
         assert_eq!(
-            u16::from_be_bytes([marked[2], marked[3]]) & 0x0200,
+            u16::from_be_bytes([tcp[2], tcp[3]]) & 0x0200,
             0,
-            "a dropped SOA must not set TC: the fork cannot serve the TCP retry it would ask for"
+            "TCP client gets full NXDOMAIN+SOA with TC clear"
+        );
+        let udp = check_response_size_and_set_tc(&buf, resp, ClientTransport::Udp);
+        assert_ne!(
+            u16::from_be_bytes([udp[2], udp[3]]) & 0x0200,
+            0,
+            "UDP client without EDNS gets TC set to retry over TCP"
         );
     }
 
@@ -6397,5 +6422,139 @@ mod tests {
         let (_, rcode, ancount) = parse_header(&resp);
         assert_eq!((rcode, ancount), (0, 0), "NODATA");
         assert_eq!(nscount(&resp), 0, "no zone contains a single-label name");
+    }
+
+    // ---- C22: header flag echo, un-capped local answers, FORMERR, compressed truncated QNAME ----
+
+    #[test]
+    fn c22_decide_echoes_query_header_flags_like_go() {
+        let view = view_with_peer();
+        // Query with OPCODE=2 (0x1000), RD=1 (0x0100), Z=1 (0x0040), AD=1 (0x0020), CD=1 (0x0010).
+        let mut buf = build_query(0x901, &["host", "user", "ts", "net"], 1, 1);
+        buf[2] = 0x11; // OPCODE=2, RD=1
+        buf[3] = 0x70; // Z=1, AD=1, CD=1
+
+        let resp = answer(&view, &buf).expect("answers");
+        let flags = u16::from_be_bytes([resp[2], resp[3]]);
+        // Go tsdns.go:1233-1240: QR=1, AA=1, RA=1 (from RD), OPCODE/RD/AD/CD echoed, Z dropped.
+        assert_eq!(
+            flags, 0x95B0,
+            "expected QR|OPCODE=2|AA|RD|RA|AD|CD, Z clear"
+        );
+    }
+
+    #[test]
+    fn c22_long_local_answer_is_not_truncated_at_512_for_tcp() {
+        // A long name (~230+ wire bytes) whose A record pushes the reply past 512 bytes when
+        // combined with a long zone SOA: Go does not cap local answers at 512 bytes in
+        // marshalResponse; check_response_size_and_set_tc sets TC only for UDP.
+        let long = "a".repeat(63);
+        let zone = [long.as_str(), long.as_str(), long.as_str()].join(".");
+        let mut view = view_with_peer();
+        view.cfg.search_domains = vec![zone];
+
+        let buf = build_query(0x902, &["x", &long, &long, &long], 1, 1);
+        let resp = answer(&view, &buf).expect("answers");
+        assert_eq!(parse_header(&resp).1, 3, "NXDOMAIN");
+        assert_eq!(
+            nscount(&resp),
+            1,
+            "SOA must not be dropped by a 512-byte cap"
+        );
+        assert!(resp.len() > 512, "reply exceeds 512 bytes");
+
+        let tcp = check_response_size_and_set_tc(&buf, resp.clone(), ClientTransport::Tcp);
+        assert_eq!(
+            u16::from_be_bytes([tcp[2], tcp[3]]) & 0x0200,
+            0,
+            "TCP client gets full reply without TC"
+        );
+        let udp = check_response_size_and_set_tc(&buf, resp, ClientTransport::Udp);
+        assert_ne!(
+            u16::from_be_bytes([udp[2], udp[3]]) & 0x0200,
+            0,
+            "UDP client without EDNS gets TC set"
+        );
+    }
+
+    #[test]
+    fn c22_malformed_query_with_header_returns_formerr_with_id_and_no_question() {
+        let view = view_with_peer();
+
+        // 1. QDCOUNT == 0
+        let mut no_q = vec![0u8; 12];
+        no_q[0..2].copy_from_slice(&0x1234u16.to_be_bytes());
+        no_q[2] = 0x01; // RD=1
+        no_q[3] = 0x20; // AD=1
+        let resp = answer(&view, &no_q).expect("QDCOUNT=0 must answer FORMERR");
+        assert_eq!(resp.len(), 12, "no question section");
+        assert_eq!(u16::from_be_bytes([resp[0], resp[1]]), 0x1234);
+        assert_eq!(u16::from_be_bytes([resp[2], resp[3]]), 0x85A1); // QR|AA|RD|RA|AD|FORMERR
+        assert_eq!(u16::from_be_bytes([resp[4], resp[5]]), 0, "QDCOUNT=0");
+
+        // 2. Truncated QNAME (header present, label length exceeds buffer)
+        let mut trunc = no_q.clone();
+        trunc[0..2].copy_from_slice(&0x5678u16.to_be_bytes());
+        trunc[5] = 1; // QDCOUNT=1
+        trunc.extend_from_slice(&[10, b'a', b'b']);
+        let resp = answer(&view, &trunc).expect("truncated QNAME must answer FORMERR");
+        assert_eq!(resp.len(), 12);
+        assert_eq!(u16::from_be_bytes([resp[0], resp[1]]), 0x5678);
+        assert_eq!(parse_header(&resp).1, 1, "FORMERR");
+        assert_eq!(u16::from_be_bytes([resp[4], resp[5]]), 0, "QDCOUNT=0");
+
+        // 3. QR=1 (not a query) with valid header
+        let mut not_q = build_query(0x9ABC, &["host"], 1, 1);
+        not_q[2] = 0x81; // QR=1, RD=1
+        let resp = answer(&view, &not_q).expect("QR=1 must answer FORMERR");
+        assert_eq!(resp.len(), 12);
+        assert_eq!(u16::from_be_bytes([resp[0], resp[1]]), 0x9ABC);
+        assert_eq!(parse_header(&resp).1, 1, "FORMERR");
+        assert_eq!(u16::from_be_bytes([resp[4], resp[5]]), 0, "QDCOUNT=0");
+
+        // 4. Literal dot in label also echoes AD/CD flags on FORMERR
+        let mut dot_q = build_query(0xDEF0, &["a.b", "example", "com"], 1, 1);
+        dot_q[2] = 0x01; // RD=1
+        dot_q[3] = 0x30; // AD=1, CD=1
+        let resp = answer(&view, &dot_q).expect("dot in label must answer FORMERR");
+        assert_eq!(resp.len(), 12);
+        assert_eq!(u16::from_be_bytes([resp[2], resp[3]]), 0x85B1); // QR|AA|RD|RA|AD|CD|FORMERR
+
+        // 5. Shorter than a 12-byte DNS header: dropped (None)
+        assert!(answer(&view, &[0xFF, 0x00]).is_none());
+    }
+
+    #[cfg(feature = "tun")]
+    #[test]
+    fn c22_truncated_response_preserves_compressed_question_uncompressed() {
+        // Build a DNS response whose QNAME at offset 12 is a compression pointer to offset 20
+        // (inside the answer/trailing bytes).
+        let mut resp = Vec::new();
+        resp.extend_from_slice(&0x4321u16.to_be_bytes()); // ID
+        resp.extend_from_slice(&0x8180u16.to_be_bytes()); // QR|RD|RA
+        resp.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+        resp.extend_from_slice(&1u16.to_be_bytes()); // ANCOUNT=1
+        resp.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT=0
+        resp.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT=0
+        // Question at offset 12: pointer to offset 18 (0xC0 0x12), QTYPE=1 (A), QCLASS=1 (IN)
+        resp.extend_from_slice(&[0xC0, 0x12, 0x00, 0x01, 0x00, 0x01]);
+        // At offset 18: uncompressed "host.example.com."
+        resp.extend_from_slice(&[
+            4, b'h', b'o', b's', b't', 7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o',
+            b'm', 0,
+        ]);
+
+        let trunc = truncated_response(&resp);
+        assert_eq!(
+            u16::from_be_bytes([trunc[4], trunc[5]]),
+            1,
+            "compressed question must be preserved, not dropped"
+        );
+        assert_ne!(trunc[2] & 0x02, 0, "TC bit set");
+        assert_eq!(u16::from_be_bytes([trunc[6], trunc[7]]), 0, "ANCOUNT=0");
+        assert!(
+            same_question(&resp, &trunc),
+            "truncated response must decode to the same question without dangling pointers"
+        );
     }
 }
