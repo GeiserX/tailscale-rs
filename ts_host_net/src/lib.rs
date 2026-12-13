@@ -57,6 +57,10 @@ pub struct HostRoutes {
     /// `main`, so each one becomes a `throw` route there (Go
     /// `wgengine/router/osrouter/router_linux.go:470-474,1219-1238`). Elsewhere the on-link
     /// route is more specific than the split default and wins by itself.
+    ///
+    /// A prefix that is also in `routed` or `lan_routes` is routed into the interface and gets
+    /// no throw route, which is where Go's `RouteReplace` leaves the kernel when both lists
+    /// hold it (`router_linux.go:470-480,1208-1212,1229-1233`).
     pub local_routes: Vec<Ipv4Net>,
     /// IPv6 prefixes that must stay on the host network. Same rules as `local_routes`.
     pub local_routes_v6: Vec<Ipv6Net>,
