@@ -185,7 +185,7 @@ pub enum Error {
 }
 
 impl Error {
-    fn io_error(err: std::io::Error, op: Operation) -> Self {
+    pub(crate) fn io_error(err: std::io::Error, op: Operation) -> Self {
         if crate::is_network_error(&err) {
             Error::NetworkError(op)
         } else {
