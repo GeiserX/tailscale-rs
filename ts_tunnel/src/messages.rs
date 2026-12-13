@@ -488,6 +488,8 @@ mod tests {
                 is_retry(&pkt[..4]),
                 "type {ty}: the retry bit beside another bit"
             );
+            pkt[3] = 0x01;
+            assert!(!is_retry(&pkt[..4]), "type {ty}: non-retry bit in byte 3");
         }
     }
 

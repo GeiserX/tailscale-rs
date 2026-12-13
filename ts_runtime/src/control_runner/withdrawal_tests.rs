@@ -1183,6 +1183,11 @@ async fn the_self_timer_does_not_clear_a_removal() {
 
     tokio::time::advance(Duration::from_secs(71)).await;
     rig.settle().await;
+    let (_, _, armed) = rig.runner.ask(TimerState).await.unwrap();
+    assert!(
+        armed.is_none(),
+        "self-expiry timer should be disarmed after firing"
+    );
     assert_eq!(
         *rig.state.borrow(),
         DeviceState::NodeRemoved,

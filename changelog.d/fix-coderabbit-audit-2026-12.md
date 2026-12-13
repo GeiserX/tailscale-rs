@@ -1,0 +1,1 @@
+* **control / tunnel / runtime:** Parse `Retry-After` headers immediately with a bounded body read timeout, sample `Instant::now()` after authentication in `recv_transport_data`, add `ExpiryManager::is_expired` to avoid cloning `Node` in the dataplane, add 1,000- and 5,000-peer netmap decode benchmark fixtures, and tighten retry-bit and self-expiry timer test assertions.

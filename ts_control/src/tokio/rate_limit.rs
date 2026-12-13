@@ -15,6 +15,10 @@ const RETRY_AFTER: &str = "retry-after";
 /// becomes the random 5 to 10 s fallback, as in Go `parseRateLimitError`.
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(60 * 60);
 
+/// Maximum time to wait for a rate-limited response body after headers arrive so a slow or stalled
+/// body cannot drop the `Retry-After` cooldown.
+const RATE_LIMIT_BODY_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Whether a non-200 control response is a rate limit rather than a failure for the local backoff:
 /// 429 always, and 503 only when it carries a non-empty `Retry-After`. Go `isRateLimitedResponse`.
 pub(crate) fn is_rate_limited_response<B>(res: &Response<B>) -> bool {
@@ -36,16 +40,21 @@ pub(crate) async fn parse_rate_limit_error<B>(res: Response<B>) -> RateLimitErro
 where
     Response<B>: ResponseExt,
 {
+    let now = SystemTime::now();
     let retry_after = res
         .headers()
         .get(RETRY_AFTER)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
-    let body = res
-        .collect_bytes_limited(crate::MAX_CONTROL_RESPONSE)
-        .await
-        .unwrap_or_default();
-    rate_limit_error(&body, retry_after.as_deref(), SystemTime::now())
+    let body = tokio::time::timeout(
+        RATE_LIMIT_BODY_TIMEOUT,
+        res.collect_bytes_limited(crate::MAX_CONTROL_RESPONSE),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .unwrap_or_default();
+    rate_limit_error(&body, retry_after.as_deref(), now)
 }
 
 /// [`parse_rate_limit_error`] on a body and `Retry-After` value already read, with `now` given so
