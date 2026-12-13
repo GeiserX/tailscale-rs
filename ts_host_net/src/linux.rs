@@ -579,6 +579,10 @@ mod imp {
         installed_routes: InstalledRoutes,
         /// `throw` routes in table 52 for `HostRoutes::local_routes`.
         throw_routes: InstalledRoutes,
+        /// Displaced throw routes whose rollback restore failed and that must stay retryable
+        /// across applies until restored or no longer needed by a successful apply (Go retries
+        /// every missing LocalRoute in `cidrDiff`, `wgengine/router/osrouter/router_linux.go:470-474,1882-1892`).
+        pending_throw_restores: Vec<IpNet>,
         /// Whether the kernel has policy routing, probed on the first route apply.
         policy_routing: Option<bool>,
         /// Whether the kernel has IPv6 policy routing, probed the first time IPv6 is usable.
@@ -600,6 +604,7 @@ mod imp {
             Self {
                 installed_routes: InstalledRoutes::default(),
                 throw_routes: InstalledRoutes::default(),
+                pending_throw_restores: Vec::new(),
                 policy_routing: None,
                 policy_routing_v6: None,
                 families: Vec::new(),
@@ -756,6 +761,9 @@ mod imp {
             // previous LAN exceptions next to the previous routes.
             let previous_throws = self.throw_routes.installed().to_vec();
             if policy_routing {
+                // Retry any displaced throw whose rollback restore failed while it remains
+                // desired, without clearing ordinary best-effort LAN refusals.
+                self.throw_routes.allow_retry(&self.pending_throw_restores);
                 // A throw may replace a TUN route for the same prefix in table 52 before the
                 // TUN update deletes it, as Go's `RouteReplace` does (router_linux.go:1229-1233),
                 // so the prefix never goes without a route in between. A failed update puts the
@@ -817,6 +825,7 @@ mod imp {
                     // tracking the TUN route.
                     self.installed_routes.forget(self.throw_routes.installed());
                     self.throw_routes.teardown(|_, net| ops.throw_del(net));
+                    self.pending_throw_restores.clear();
                     Err(e)
                 }
                 result => {
@@ -886,11 +895,25 @@ mod imp {
                             |_, net| ops.throw_add(net),
                             |_, net| ops.throw_del(net),
                         );
-                        if !routes_in {
+                        if routes_in {
+                            self.pending_throw_restores.retain(|net| {
+                                keep.contains(net) && !self.throw_routes.installed().contains(net)
+                            });
+                        } else {
                             // A displaced throw whose rollback restore failed must stay retryable
-                            // on the next update (Go retries every missing LocalRoute in cidrDiff,
+                            // across later applies until it is restored or a successful apply no
+                            // longer needs it (Go retries every missing LocalRoute in cidrDiff,
                             // router_linux.go:470-474,1882-1892).
-                            self.throw_routes.allow_retry(&replaced_throws);
+                            self.pending_throw_restores
+                                .retain(|net| !self.throw_routes.installed().contains(net));
+                            for net in &replaced_throws {
+                                if keep.contains(net)
+                                    && !self.throw_routes.installed().contains(net)
+                                    && !self.pending_throw_restores.contains(net)
+                                {
+                                    self.pending_throw_restores.push(*net);
+                                }
+                            }
                         }
                         // Go joins LocalRoutes and Routes errors (`router_linux.go:470-480,1901-1918`).
                         // When the required TUN routes went in, propagate or combine throw cleanup
@@ -1018,6 +1041,7 @@ mod imp {
             self.installed_routes
                 .teardown(|iface, net| ops.route_del(iface, net, table));
             self.throw_routes.teardown(|_, net| ops.throw_del(net));
+            self.pending_throw_restores.clear();
             if self.installed_routes.is_empty()
                 && self.throw_routes.is_empty()
                 && !self.any_rule_installed()
@@ -3327,6 +3351,74 @@ mod tests {
             "must not overwrite surviving TUN route: {log:?}"
         );
         assert_eq!(fake.kernel_entry(p), Some("unicast"));
+    }
+
+    /// A displaced throw whose rollback restore failed must stay retryable across multiple
+    /// applies while the exception remains desired, without changing ordinary best-effort LAN
+    /// refusal caching. Once the throw is installed or a successful apply no longer needs it, the
+    /// restoration obligation clears.
+    #[test]
+    fn failed_rollback_throw_restore_retries_across_multiple_applies() {
+        let p = "192.168.1.0/24";
+        let mut fake = FakeIp::default();
+        let mut host = LinuxHostNet::new();
+
+        let mut lan_local = exit_routes();
+        lan_local.local_routes = vec![p.parse().unwrap()];
+        fake.apply(&mut host, &lan_local, true).unwrap();
+        assert_eq!(fake.kernel_entry(p), Some("throw"));
+        fake.take();
+
+        // Displace throw P with a required TUN route, then fail a later required add so rollback
+        // deletes TUN P and fails to restore throw P.
+        fake.fail_route = Some("10.9.0.0/16");
+        fake.fail_throw = Some(p);
+        let mut failing_tun = exit_routes();
+        failing_tun.routed.push(p.parse().unwrap());
+        failing_tun.routed.push("10.9.0.0/16".parse().unwrap());
+        assert!(fake.apply(&mut host, &failing_tun, true).is_err());
+        assert_eq!(fake.kernel_entry(p), None);
+        fake.take();
+
+        // Next apply wants P while throw-add P still fails. Required routes succeed, so the apply
+        // returns Ok(()), and P is retried and fails again.
+        fake.fail_route = None;
+        fake.apply(&mut host, &lan_local, true).unwrap();
+        assert_eq!(fake.take(), [format!("throw-add {p}")]);
+        assert_eq!(fake.kernel_entry(p), None);
+
+        // Once the transient throw error clears, an identical apply must still retry and restore P.
+        fake.fail_throw = None;
+        fake.apply(&mut host, &lan_local, true).unwrap();
+        assert_eq!(fake.take(), [format!("throw-add {p}")]);
+        assert_eq!(fake.kernel_entry(p), Some("throw"));
+
+        // Trigger another failed rollback restore for P, then run a successful apply that no
+        // longer needs P. That clears P's restoration obligation.
+        fake.fail_route = Some("10.9.0.0/16");
+        fake.fail_throw = Some(p);
+        assert!(fake.apply(&mut host, &failing_tun, true).is_err());
+        assert_eq!(fake.kernel_entry(p), None);
+        fake.take();
+
+        fake.fail_route = None;
+        fake.apply(&mut host, &exit_routes(), true).unwrap();
+        fake.take();
+
+        // Re-adding P now when throw-add fails is an ordinary best-effort refusal, not a rollback
+        // restore, so it is cached and not retried on an identical apply even after errors clear.
+        fake.apply(&mut host, &lan_local, true).unwrap();
+        assert_eq!(fake.take(), [format!("throw-add {p}")]);
+        assert_eq!(fake.kernel_entry(p), None);
+
+        fake.fail_throw = None;
+        fake.apply(&mut host, &lan_local, true).unwrap();
+        assert!(
+            fake.take().is_empty(),
+            "ordinary refusal after obligation cleared must not retry while desired"
+        );
+        assert_eq!(fake.kernel_entry(p), None);
+        fake.teardown(&mut host);
     }
 
     /// When a stale throw route is NOT replaced by a TUN route and its delete fails, `apply`
