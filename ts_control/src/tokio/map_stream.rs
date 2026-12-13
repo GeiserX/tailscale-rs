@@ -404,42 +404,33 @@ const DEBUG_SLEEP_REARM_INTERVAL: core::time::Duration =
 
 /// Minimal projection of a `MapResponse` frame for reading `Debug.SleepSeconds` before delivering
 /// the frame (Go `control/controlclient/direct.go:1340-1343`, `1415-1419`; `map.go:168-172`).
+/// `Debug` is the same type the full decode uses, so both read `SleepSeconds` the same way.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct DebugSleepHeader {
     #[serde(default)]
     keep_alive: Option<bool>,
     #[serde(default)]
-    debug: Option<DebugSleep>,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct DebugSleep {
-    #[serde(default)]
-    sleep_seconds: f64,
+    debug: Option<ts_control_serde::Debug>,
 }
 
 /// Extract control's requested `Debug.SleepSeconds` pause from a decoded `MapResponse` frame.
 ///
 /// Returns `Some((duration, capped))` when the frame is a non-`KeepAlive` response with
 /// `Debug.SleepSeconds > 0`, clamping durations above [`MAX_DEBUG_SLEEP`] to [`MAX_DEBUG_SLEEP`].
-/// Keep-alive frames, non-positive values, and `NaN` return `None`.
+/// Keep-alive frames and non-positive values return `None`.
 fn debug_sleep_duration(decoded: &[u8]) -> Option<(core::time::Duration, bool)> {
     let header: DebugSleepHeader = serde_json::from_slice(decoded).ok()?;
     if header.keep_alive.unwrap_or(false) {
         return None;
     }
-    let secs = header.debug?.sleep_seconds;
-    if secs.is_nan() || secs <= 0.0 {
-        return None;
-    }
-    let max_secs = MAX_DEBUG_SLEEP.as_secs_f64();
-    if secs > max_secs {
+    let d = header.debug?.sleep_seconds;
+    if d.is_zero() {
+        None
+    } else if d > MAX_DEBUG_SLEEP {
         Some((MAX_DEBUG_SLEEP, true))
     } else {
-        let d = core::time::Duration::try_from_secs_f64(secs).ok()?;
-        (!d.is_zero()).then_some((d, false))
+        Some((d, false))
     }
 }
 
@@ -462,14 +453,18 @@ async fn sleep_as_requested(
         );
     }
 
+    // Go stops the watchdog once a message is decoded and restarts it at the next read
+    // (`direct.go:1272-1288`), so the sleep never counts against it. Rearm before every chunk,
+    // the first included: the deadline still runs from the previous delivered response, which
+    // can be close to 120s old by the time this frame finished arriving.
     let mut remaining = d;
     while !remaining.is_zero() {
-        let chunk = remaining.min(DEBUG_SLEEP_REARM_INTERVAL);
-        tokio::time::sleep(chunk).await;
-        remaining = remaining.saturating_sub(chunk);
         if let Some(wd) = watchdog {
             wd.rearm();
         }
+        let chunk = remaining.min(DEBUG_SLEEP_REARM_INTERVAL);
+        tokio::time::sleep(chunk).await;
+        remaining = remaining.saturating_sub(chunk);
     }
 }
 
@@ -2055,6 +2050,58 @@ mod tests {
             debug_sleep_duration(br#"{"Seq":1,"Debug":{"SleepSeconds":301}}"#),
             Some((MAX_DEBUG_SLEEP, true))
         );
+        assert_eq!(
+            debug_sleep_duration(br#"{"Seq":1,"Debug":{"SleepSeconds":1e300}}"#),
+            Some((MAX_DEBUG_SLEEP, true))
+        );
+        assert_eq!(
+            debug_sleep_duration(br#"{"Seq":1,"Debug":{"SleepSeconds":null}}"#),
+            None
+        );
         assert_eq!(debug_sleep_duration(b"not json"), None);
+    }
+
+    /// The watchdog deadline runs from the previous delivered response. A sleep that starts when
+    /// that response is already 100s old must rearm at once, not after its first 60s chunk, or the
+    /// run loop's 120s watchdog kills a poll that is sleeping on control's own instruction.
+    #[tokio::test(start_paused = true)]
+    async fn debug_sleep_rearms_watchdog_before_first_chunk() {
+        let buf = frame(&[r#"{"Seq":5,"Debug":{"SleepSeconds":90}}"#]);
+        let (connected_tx, _connected_rx) = tokio::sync::watch::channel(true);
+        let watchdog = MapPollWatchdog::new(connected_tx);
+        // The last response was 100s ago when this frame arrives.
+        tokio::time::advance(core::time::Duration::from_secs(100)).await;
+        let start = tokio::time::Instant::now();
+        let mut stream = core::pin::pin!(map_stream_with_watchdog(&buf[..], watchdog.clone()));
+
+        let mut deadline = Box::pin(tokio::time::sleep_until(watchdog.deadline()));
+        let frame_bytes = core::future::poll_fn(|cx| {
+            let polled = stream.as_mut().poll_next(cx);
+            let current = watchdog.deadline();
+            if deadline.deadline() != current {
+                deadline.as_mut().reset(current);
+            }
+            assert!(
+                deadline.as_mut().poll(cx).is_pending(),
+                "watchdog must not expire while sleeping on Debug.SleepSeconds"
+            );
+            polled
+        })
+        .await
+        .expect("stream must yield the frame")
+        .expect("frame must succeed");
+
+        assert_eq!(start.elapsed(), core::time::Duration::from_secs(90));
+        let update = state_update_from_frame(&frame_bytes).expect("decodable MapResponse");
+        assert_eq!(update.seq, 5);
+    }
+
+    /// Go ignores a negative `SleepSeconds` (`direct.go:1415`). It must not fail the decode of the
+    /// whole frame, which would end the poll and reconnect.
+    #[test]
+    fn negative_debug_sleep_does_not_reject_the_frame() {
+        let update = state_update_from_frame(br#"{"Seq":7,"Debug":{"SleepSeconds":-5}}"#)
+            .expect("a negative SleepSeconds decodes");
+        assert_eq!(update.seq, 7);
     }
 }
