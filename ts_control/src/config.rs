@@ -1202,6 +1202,9 @@ mod tests {
         // `vipServicesFromPrefsLocked` (`ipn/ipnlocal/serve.go:541-558`) leaves `Ports` nil
         // (`"Ports":null`) for `Prefs.AdvertiseServices` entries and sorts by `Name`.
         //
+        // Every value below was computed with Go v1.106.0's own `tailcfg.VIPService` and
+        // `json.NewEncoder(sha256.New()).Encode(services)`.
+        //
         // KAT 1: `[{"Name":"svc:samba","Ports":null,"Active":true}]\n`
         let cfg = Config {
             advertise_services: vec!["svc:samba".to_owned()],
@@ -1238,6 +1241,45 @@ mod tests {
         assert_eq!(
             services_hash(&with_port),
             "b3948d106a676095000b3b6ec50f488780ffa6285e3732ea194fb7d0206b2681"
+        );
+
+        // KAT 4: the all-ports range `[{"Name":"svc:web","Ports":["*"],"Active":true}]\n`, which
+        // is what this node hashed before it matched Go's nil `Ports`.
+        let all_ports = vec![ts_control_serde::VipServiceOwned {
+            name: "svc:web".to_owned(),
+            ports: vec![ts_control_serde::ProtoPortRange {
+                proto: 0,
+                first: 0,
+                last: 65535,
+            }],
+            active: true,
+        }];
+        assert_eq!(
+            services_hash(&all_ports),
+            "a17c3dcb697d63312f9f345dfb6c0642014e5c3ac38eaf49b48e990fe12c5409"
+        );
+
+        // KAT 5: two ranges, inactive (a served but not advertised service in Go):
+        // `[{"Name":"svc:web","Ports":["tcp:80","tcp:8000-8100"],"Active":false}]\n`
+        let ranges = vec![ts_control_serde::VipServiceOwned {
+            name: "svc:web".to_owned(),
+            ports: vec![
+                ts_control_serde::ProtoPortRange {
+                    proto: 6,
+                    first: 80,
+                    last: 80,
+                },
+                ts_control_serde::ProtoPortRange {
+                    proto: 6,
+                    first: 8000,
+                    last: 8100,
+                },
+            ],
+            active: false,
+        }];
+        assert_eq!(
+            services_hash(&ranges),
+            "da148e3c34d8beec888343fb485afb2de8dbb78d54da854bfc81e13039e6e873"
         );
     }
 
