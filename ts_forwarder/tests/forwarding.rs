@@ -1207,3 +1207,112 @@ async fn cancelling_gated_forwarder_stops_its_listeners() {
         "a cancelled forwarder's listener still accepted a connection"
     );
 }
+
+/// Calling `Forwarder::syn_gate` on an ungated `Forwarder::all_ports` converts TCP from the
+/// raw-observer path (which relies on SYN retransmits that `SynGate` suppresses) to an internal
+/// gated on-demand listener, while keeping `PortSpec::All` UDP working.
+#[tokio::test]
+async fn all_ports_syn_gate_converts_tcp_to_gated_on_demand_and_resets_refused() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let config = netcore::Config::default();
+    let (peer_pipe, mut from_peer) = WakingPipe::new(None);
+    let (mut to_fwd, fwd_pipe) = WakingPipe::new(None);
+    let dev = |pipe| WakingPipeDev {
+        pipe,
+        mtu: 1500,
+        medium: smoltcp::phy::Medium::Ip,
+    };
+    let mut peer = Netstack::new(dev(peer_pipe), config.clone());
+    let mut fwd = Netstack::new(dev(fwd_pipe), config);
+    batch_experiments(&mut peer);
+    batch_experiments(&mut fwd);
+    let peer_ch = peer.command_channel();
+    let fwd_ch = fwd.command_channel();
+    tokio::spawn(async move { peer.run_tokio().await });
+    tokio::spawn(async move { fwd.run_tokio().await });
+    peer_ch.set_ips([PEER_IP.into()]).await.unwrap();
+    fwd_ch.set_any_ip(true).await.unwrap();
+
+    let routes = RouteTable::new(["127.0.0.0/8".parse().unwrap()]);
+    let mut forwarder = Forwarder::all_ports(fwd_ch, routes, DirectDialer);
+    let reply = from_peer.tx.clone();
+    let syn = forwarder.syn_gate(to_fwd.tx.clone(), move |packet| {
+        assert!(reply.try_send(&packet));
+    });
+    tokio::spawn(async move {
+        let _ = forwarder.run().await;
+    });
+
+    tokio::spawn(async move {
+        while let Some(p) = from_peer.rx.recv_async().await {
+            if !syn.consume(&p) {
+                assert!(to_fwd.tx.try_send(&p));
+            }
+        }
+    });
+    let to_peer = from_peer.tx.clone();
+    tokio::spawn(async move {
+        while let Some(p) = to_fwd.rx.recv_async().await {
+            to_peer.send_async(&p).await;
+        }
+    });
+
+    // 1. Live TCP port: first SYN succeeds without waiting for a retransmit.
+    let echo_addr = spawn_echo().await;
+    let start = std::time::Instant::now();
+    let mut client = tokio::time::timeout(
+        Duration::from_secs(10),
+        peer_ch.tcp_connect(SocketAddr::new(PEER_IP.into(), PEER_PORT), echo_addr),
+    )
+    .await
+    .expect("connect timed out")
+    .expect("all_ports + syn_gate must accept the first SYN to an open port");
+    assert!(
+        start.elapsed() < Duration::from_millis(500),
+        "first SYN was delayed ({:?}); PortSpec::All conversion did not hold the SYN",
+        start.elapsed()
+    );
+    client.write_all(b"all-ports-syn-gate").await.unwrap();
+    let mut buf = [0u8; 64];
+    let n = tokio::time::timeout(Duration::from_secs(10), client.read(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf[..n], b"all-ports-syn-gate");
+
+    // 2. Closed TCP port: SYN is reset before handshake.
+    let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_addr = closed_listener.local_addr().unwrap();
+    drop(closed_listener);
+    let refused = tokio::time::timeout(
+        Duration::from_secs(5),
+        peer_ch.tcp_connect(SocketAddr::new(PEER_IP.into(), PEER_PORT + 1), closed_addr),
+    )
+    .await
+    .expect("refused connect timed out");
+    assert!(refused.is_err(), "closed port must be reset before handshake");
+
+    // 3. UDP on PortSpec::All still forwards alongside the converted TCP gate.
+    let udp_echo = spawn_udp_echo().await;
+    let peer_udp = peer_ch
+        .udp_bind(SocketAddr::new(PEER_IP.into(), PEER_PORT + 2))
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut ubuf = [0u8; 64];
+    loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "UDP did not round-trip alongside all_ports + syn_gate"
+        );
+        peer_udp.send_to(udp_echo, b"udp-ok").await.unwrap();
+        if let Ok(Ok((from, n))) =
+            tokio::time::timeout(Duration::from_millis(200), peer_udp.recv_from(&mut ubuf)).await
+        {
+            assert_eq!(&ubuf[..n], b"udp-ok");
+            assert_eq!(from, udp_echo);
+            break;
+        }
+    }
+}
