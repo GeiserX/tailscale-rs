@@ -9,7 +9,10 @@
 use alloc::{string::String, vec::Vec};
 use core::fmt;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
+use base64::{
+    Engine as _, alphabet,
+    engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig},
+};
 
 use crate::{
     NodeKeySignature, SigKind, TkaError, decode_node_key_signature, node_key_binary,
@@ -20,6 +23,28 @@ use crate::{
 /// (Go `tka.DecodeWrappedAuthkey`, `tka/sig.go:468`; `TailnetLockWrapPreauthKey`,
 /// `ipn/ipnlocal/tailnet-lock.go:1257`).
 const WRAPPED_AUTHKEY_PREFIX: &str = "--TL";
+
+/// Go `base64.RawStdEncoding` (`tka/sig.go:479,484`; `tkaSuffixEncoder`,
+/// `ipn/ipnlocal/tailnet-lock.go:1225`): the standard alphabet, no padding written, any `=`
+/// refused, and non-zero trailing bits accepted (Go's encodings are not `Strict`). Go's decoder also
+/// skips `\r` and `\n` anywhere in the input; [`go_raw_std_decode`] does that before decoding.
+const GO_RAW_STD: GeneralPurpose = GeneralPurpose::new(
+    &alphabet::STANDARD,
+    GeneralPurposeConfig::new()
+        .with_encode_padding(false)
+        .with_decode_padding_mode(DecodePaddingMode::RequireNone)
+        .with_decode_allow_trailing_bits(true),
+);
+
+/// Decode `s` as Go `base64.RawStdEncoding.DecodeString` does, including its skipping of `\r` and
+/// `\n` (Go `encoding/base64` `decodeQuantum`). The filtered copy is wiped after use, since the
+/// private-key half is secret.
+fn go_raw_std_decode(s: &str) -> Result<Vec<u8>, base64::DecodeError> {
+    let mut filtered: Vec<u8> = s.bytes().filter(|b| !matches!(b, b'\r' | b'\n')).collect();
+    let out = GO_RAW_STD.decode(&filtered);
+    filtered.fill(0);
+    out
+}
 
 /// The unwrapped components of a Tailnet Lock pre-signed auth key
 /// (`<authkey>--TL<base64(cbor(SigCredential))>-<base64(ed25519_priv64)>`).
@@ -53,18 +78,36 @@ pub enum WrappedAuthkeyError {
     /// The `--TL` suffix did not contain the `-` delimiter separating signature and private key.
     #[error("decoding wrapped auth-key: did not find delimiter")]
     MissingDelimiter,
-    /// The signature portion was not valid unpadded standard base64 (`base64.RawStdEncoding`).
+    /// The signature portion was not valid Go `base64.RawStdEncoding`.
     #[error("decoding wrapped auth-key: signature base64 decode failed")]
     SignatureBase64,
-    /// The private-key portion was not valid unpadded standard base64 (`base64.RawStdEncoding`).
+    /// The private-key portion was not valid Go `base64.RawStdEncoding`.
     #[error("decoding wrapped auth-key: private key base64 decode failed")]
     PrivateKeyBase64,
     /// The signature CBOR failed to decode into a [`NodeKeySignature`].
     #[error("decoding wrapped auth-key: signature decode failed: {0}")]
     SignatureDecode(TkaError),
     /// The private key was not a valid 64-byte Go `ed25519.PrivateKey` (`seed || pubkey`).
+    ///
+    /// Go does not check this when decoding: it hands the bytes to `ed25519.Sign` in
+    /// `SignByCredential`, which panics on a wrong length (so Go never registers), and signs with
+    /// the given public half when it does not match the seed (so Go sends a signature no peer can
+    /// verify). We refuse both before contacting control. See [`Self::falls_back_to_raw`].
     #[error("decoding wrapped auth-key: invalid Ed25519 private key")]
     InvalidPrivateKey,
+}
+
+impl WrappedAuthkeyError {
+    /// Whether Go treats this failure as "not a wrapped key" and sends the original string to
+    /// control unchanged (Go `tka.DecodeWrappedAuthkey` returns `isWrapped = false` for a missing
+    /// delimiter, bad base64 and a bad signature, `tka/sig.go:473-494`).
+    ///
+    /// `false` means Go would have treated the key as wrapped and failed when signing (Go
+    /// `doLogin`, `control/controlclient/direct.go:746-753`): the caller must refuse to register
+    /// instead of sending the suffix, which holds the credential's private key, to control.
+    pub fn falls_back_to_raw(&self) -> bool {
+        !matches!(self, Self::InvalidPrivateKey)
+    }
 }
 
 /// Separate Tailnet Lock wrapping information from an auth key, if present (Go
@@ -74,8 +117,8 @@ pub enum WrappedAuthkeyError {
 /// - Returns `Ok(Some(WrappedAuthkey))` if the suffix decoded into a [`NodeKeySignature`] and a
 ///   valid 64-byte Ed25519 private key (`seed || pubkey`, matching Go `crypto/ed25519.PrivateKey`).
 /// - Returns `Err(WrappedAuthkeyError)` if `--TL` was present but the suffix could not be decoded.
-///   Callers matching Go's `doLogin` log the error and fall back to sending the original auth key
-///   unchanged.
+///   When [`WrappedAuthkeyError::falls_back_to_raw`] holds, callers matching Go's `doLogin` log the
+///   error and send the original auth key unchanged; otherwise they must refuse to register.
 pub fn decode_wrapped_authkey(
     wrapped_auth_key: &str,
 ) -> Result<Option<WrappedAuthkey<'_>>, WrappedAuthkeyError> {
@@ -86,12 +129,9 @@ pub fn decode_wrapped_authkey(
         return Err(WrappedAuthkeyError::MissingDelimiter);
     };
 
-    let raw_sig = STANDARD_NO_PAD
-        .decode(sig_b64)
-        .map_err(|_| WrappedAuthkeyError::SignatureBase64)?;
-    let mut raw_priv = STANDARD_NO_PAD
-        .decode(priv_b64)
-        .map_err(|_| WrappedAuthkeyError::PrivateKeyBase64)?;
+    let raw_sig = go_raw_std_decode(sig_b64).map_err(|_| WrappedAuthkeyError::SignatureBase64)?;
+    let mut raw_priv =
+        go_raw_std_decode(priv_b64).map_err(|_| WrappedAuthkeyError::PrivateKeyBase64)?;
 
     let sig = decode_node_key_signature(&raw_sig).map_err(WrappedAuthkeyError::SignatureDecode)?;
 
@@ -173,8 +213,8 @@ pub fn encode_wrapped_authkey(
     let mut keypair = credential_key.to_keypair_bytes();
     let encoded = alloc::format!(
         "{preauth_key}{WRAPPED_AUTHKEY_PREFIX}{}-{}",
-        STANDARD_NO_PAD.encode(sig.serialize()),
-        STANDARD_NO_PAD.encode(keypair),
+        GO_RAW_STD.encode(sig.serialize()),
+        GO_RAW_STD.encode(keypair),
     );
     keypair.fill(0);
     encoded
@@ -325,8 +365,8 @@ mod tests {
         let sig = NodeKeySignature::sign_credential(&tka_key, &cred_key.verifying_key().to_bytes());
         let short_priv = alloc::format!(
             "tskey-auth-abc--TL{}-{}",
-            STANDARD_NO_PAD.encode(sig.serialize()),
-            STANDARD_NO_PAD.encode(cred_key.to_bytes()),
+            GO_RAW_STD.encode(sig.serialize()),
+            GO_RAW_STD.encode(cred_key.to_bytes()),
         );
         assert_eq!(
             decode_wrapped_authkey(&short_priv).unwrap_err(),
@@ -338,13 +378,118 @@ mod tests {
         bad_keypair[63] ^= 0xFF;
         let mismatched_priv = alloc::format!(
             "tskey-auth-abc--TL{}-{}",
-            STANDARD_NO_PAD.encode(sig.serialize()),
-            STANDARD_NO_PAD.encode(bad_keypair),
+            GO_RAW_STD.encode(sig.serialize()),
+            GO_RAW_STD.encode(bad_keypair),
         );
         assert_eq!(
             decode_wrapped_authkey(&mismatched_priv).unwrap_err(),
             WrappedAuthkeyError::InvalidPrivateKey
         );
+    }
+
+    /// `SignByCredential` output for node key `0x90 x32` from Go's own wrapped vector, made by Go
+    /// v1.106.0 `tka.DecodeWrappedAuthkey` + `tka.SignByCredential` (`tka/sig.go:442-498`).
+    /// Ed25519 is deterministic, so the bytes must match exactly.
+    const GO_VEC_SIGN_0X90: &str = "a401020258226e7090909090909090909090909090909090909090909090909090909090909090900458400dd912dc63345db0be43ec0d587146c2952ee0066237823bca56faf511c2c9c61b51053b58787a06aee19b8fd6d25c55ce614888ec248716bf857ee830c3e80805a401030358209d7bb0e3f7d69cd594c1ca0e8cb7a684ebe69758ee325e6584b998e6c054b23f0458401f2f681d783f60f150f0e6d81cc428871a511bebb0605360e5173640a62e0b85e2c9ada03ea588d3182855869673d62ca204f0fe536ab10d001b337f96158d04065820c6656a1b9dc7bb4460f8a9872453255217e0ce8f8040febe2a4f46cef2493ace";
+
+    /// Go v1.106.0 `TailnetLockWrapPreauthKey`'s format (`ipn/ipnlocal/tailnet-lock.go:1240-1257`)
+    /// with fixed keys instead of a random credential key: tailnet-lock key seed `0x11 x32`,
+    /// credential key seed `0x22 x32`, pre-auth key `tskey-auth-abc123`.
+    const GO_FIXED_WRAPPED: &str = "tskey-auth-abc123--TLpAEDA1gg0EqyMnQrtKs6E2i9RhXk5tAiSrcaAWuvhSCjMsl3hzcEWECUTYr3zgDjHQ1awUAgdBhGkdAj/ysgbJJAqx8QsNHEYrIOZbSvIMyBECQ+BGqeuR4ymCewuIcN76aq13qxwdMDBlggoJql9HpnWYAv+VX43C0qFKXJnSO+l/hkEn/5ODRVpPA-IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiKgmqX0emdZgC/5VfjcLSoUpcmdI76X+GQSf/k4NFWk8A";
+
+    /// Go `SignByCredential` of [`GO_FIXED_WRAPPED`] for node key `0x33 x32`.
+    const GO_FIXED_SIGN_0X33: &str = "a401020258226e703333333333333333333333333333333333333333333333333333333333333333045840a60db25f2c3148951eee355c5e059bdf785498171f024172593f3c28b57029f1291e3427b9bd8779d9304d233b207da5f994d9d59690538b01d8fcd8ed5d9e0f05a40103035820d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737045840944d8af7ce00e31d0d5ac1402074184691d023ff2b206c9240ab1f10b0d1c462b20e65b4af20cc8110243e046a9eb91e329827b0b8870defa6aad77ab1c1d303065820a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0";
+
+    fn hex(bytes: &[u8]) -> String {
+        use core::fmt::Write as _;
+        bytes.iter().fold(String::new(), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        })
+    }
+
+    /// The signature a joining node sends, and the wrapped key a signing node makes, are the
+    /// bytes Go makes from the same inputs (Go `tka/sig.go:442-460`,
+    /// `ipn/ipnlocal/tailnet-lock.go:1240-1257`).
+    #[test]
+    fn sign_and_encode_match_go_bytes() {
+        let wrapped = decode_wrapped_authkey(GO_WRAPPED_AUTH_KEY)
+            .unwrap()
+            .unwrap();
+        let sig = sign_by_credential(&wrapped.signing_key, &wrapped.sig, &[0x90; 32]).unwrap();
+        assert_eq!(hex(&sig), GO_VEC_SIGN_0X90);
+
+        let tka_key = SigningKey::from_bytes(&[0x11u8; 32]);
+        let cred_key = SigningKey::from_bytes(&[0x22u8; 32]);
+        assert_eq!(
+            encode_wrapped_authkey("tskey-auth-abc123", &tka_key, &cred_key),
+            GO_FIXED_WRAPPED
+        );
+        let wrapped = decode_wrapped_authkey(GO_FIXED_WRAPPED).unwrap().unwrap();
+        assert_eq!(wrapped.auth_key, "tskey-auth-abc123");
+        let sig = sign_by_credential(&wrapped.signing_key, &wrapped.sig, &[0x33; 32]).unwrap();
+        assert_eq!(hex(&sig), GO_FIXED_SIGN_0X33);
+    }
+
+    /// Each input below was run through Go v1.106.0 `tka.DecodeWrappedAuthkey` and
+    /// `SignByCredential`. Go reads base64 with `RawStdEncoding`, which skips `\r`/`\n` and accepts
+    /// non-zero trailing bits, so those keys are wrapped keys there and must be here. Go gives up
+    /// (and sends the string unchanged) on a missing delimiter, padding, a second `--TL` that
+    /// breaks the base64, and bad CBOR. Go panics on a short or empty private key and signs with a
+    /// mismatched public half; we refuse those (`falls_back_to_raw() == false`) so the suffix,
+    /// which holds the private key, is never sent to control.
+    #[test]
+    fn decode_matches_go_on_edge_inputs() {
+        let tka_key = SigningKey::from_bytes(&[0x11u8; 32]);
+        let cred_key = SigningKey::from_bytes(&[0x22u8; 32]);
+        let sig = NodeKeySignature::sign_credential(&tka_key, &cred_key.verifying_key().to_bytes());
+        let sig_b64 = GO_RAW_STD.encode(sig.serialize());
+        let priv_b64 = GO_RAW_STD.encode(cred_key.to_keypair_bytes());
+        let key = |s: &str, p: &str| alloc::format!("tskey-auth-abc--TL{s}-{p}");
+
+        // Go: wrapped, signs. The last of the 86 chars carries 2 data bits and 4 trailing bits;
+        // `A` -> `B` sets a trailing bit only, which Go's non-strict decoder ignores.
+        let mut trailing_bits = priv_b64.clone();
+        assert_eq!(trailing_bits.pop(), Some('A'));
+        trailing_bits.push('B');
+        for wrapped in [
+            key(&sig_b64, &alloc::format!("{priv_b64}\n")),
+            key(
+                &alloc::format!("{}\r\n{}", &sig_b64[..8], &sig_b64[8..]),
+                &priv_b64,
+            ),
+            key(&sig_b64, &trailing_bits),
+        ] {
+            let got = decode_wrapped_authkey(&wrapped)
+                .unwrap_or_else(|e| panic!("{wrapped:?}: {e}"))
+                .expect("wrapped");
+            assert_eq!(got.auth_key, "tskey-auth-abc");
+            assert_eq!(got.signing_key.to_bytes(), cred_key.to_bytes());
+        }
+
+        // Go: not wrapped, the string goes to control unchanged.
+        for raw in [
+            "tskey-auth-abc--TLnodelimiter".to_owned(),
+            "tskey-auth-abc--TLAA==-AAAA".to_owned(),
+            "tskey-auth-abc--TLAAAA-AAAA".to_owned(),
+            alloc::format!("tskey-a--TLx--TL{sig_b64}-{priv_b64}"),
+        ] {
+            let err = decode_wrapped_authkey(&raw).unwrap_err();
+            assert!(err.falls_back_to_raw(), "{raw:?}: {err}");
+        }
+
+        // Go: wrapped, then fails (panic) or signs with a key no peer can verify; we refuse.
+        let mut bad_pub = cred_key.to_keypair_bytes();
+        bad_pub[63] ^= 0xFF;
+        for refused in [
+            key(&sig_b64, &GO_RAW_STD.encode(cred_key.to_bytes())),
+            key(&sig_b64, ""),
+            key(&sig_b64, &GO_RAW_STD.encode(bad_pub)),
+        ] {
+            let err = decode_wrapped_authkey(&refused).unwrap_err();
+            assert_eq!(err, WrappedAuthkeyError::InvalidPrivateKey, "{refused:?}");
+            assert!(!err.falls_back_to_raw());
+        }
     }
 
     /// `WrappedAuthkey`'s `Debug` implementation must redact both the auth key and signing key.

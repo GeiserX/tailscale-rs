@@ -238,8 +238,10 @@ pub async fn register(
     let client_name = config.format_client_name();
 
     // Unwrap a Tailnet Lock pre-signed auth key (`<key>--TL<sig>-<priv>`, Go `doLogin`,
-    // `control/controlclient/direct.go:650,742-754,782-786`). If decoding fails, log and send the
-    // original auth key as-is, matching Go `tka.DecodeWrappedAuthkey` (`tka/sig.go:467-498`).
+    // `control/controlclient/direct.go:650,742-754,782-786`). Where Go `tka.DecodeWrappedAuthkey`
+    // gives up (no delimiter, bad base64, bad signature; `tka/sig.go:473-494`) we log and send the
+    // original auth key as-is, as Go does. A private key Go would fail to sign with (it panics in
+    // `ed25519.Sign`) is refused here, before anything reaches control.
     let (effective_auth_key, wrapped) = match auth_key {
         Some(raw) => match ts_tka::decode_wrapped_authkey(raw) {
             Ok(Some(wrapped)) => (
@@ -247,12 +249,16 @@ pub async fn register(
                 Some(wrapped),
             ),
             Ok(None) => (Some(raw), None),
-            Err(error) => {
+            Err(error) if error.falls_back_to_raw() => {
                 tracing::warn!(
                     %error,
                     "decoding wrapped auth-key failed; sending auth key unchanged"
                 );
                 (Some(raw), None)
+            }
+            Err(error) => {
+                tracing::error!(%error, "wrapped auth-key carries an unusable credential key");
+                return Err(RegistrationError::Internal(InternalErrorKind::Tka));
             }
         },
         None => (None, None),
@@ -304,11 +310,24 @@ pub async fn register(
     };
 
     let register_url = control_url.join("machine/register")?;
-    tracing::trace!(
-        url = %register_url.as_str(),
-        %body,
-        "sending registration request"
-    );
+    if tracing::enabled!(tracing::Level::TRACE) {
+        // The auth key is a secret (and a malformed wrapped one still carries the credential's
+        // private key), so the traced copy of the body names it only as redacted. Go logs no
+        // part of it (`direct.go:777-779`).
+        let redacted = RegisterRequest {
+            auth: register_req
+                .auth
+                .as_ref()
+                .map(|_| RegisterAuth::from("<redacted>")),
+            ..register_req.clone()
+        };
+        let body = serde_json::to_string(&redacted)?;
+        tracing::trace!(
+            url = %register_url.as_str(),
+            %body,
+            "sending registration request"
+        );
+    }
 
     let response = http2_conn
         .post(
@@ -823,6 +842,9 @@ mod tests {
         );
     }
 
+    /// Literal wrapped auth key from Go `tka/sig_test.go:479`.
+    const GO_WRAPPED_AUTH_KEY: &str = "tskey-auth-k7UagY1CNTRL-ZZZZZ--TLpAEDA1ggnXuw4/fWnNWUwcoOjLemhOvml1juMl5lhLmY5sBUsj8EWEAfL2gdeD9g8VDw5tgcxCiHGlEb67BgU2DlFzZApi4LheLJraA+pYjTGChVhpZz1iyiBPD+U2qxDQAbM3+WFY0EBlggxmVqG53Hu0Rg+KmHJFMlUhfgzo+AQP6+Kk9GzvJJOs4-k36RdoSFqaoARfQo0UncHAV0t3YTqrkD5r/z2jTrE43GZWobnce7RGD4qYckUyVSF+DOj4BA/r4qT0bO8kk6zg";
+
     /// Go `tka/sig_test.go:479` wrapped pre-auth key vector: `register()` must strip the `--TL...`
     /// suffix from `Auth.AuthKey` before sending it to control and attach a `NodeKeySignature`
     /// signed by the embedded credential key that verifies under a Tailnet Lock authority trusting
@@ -830,9 +852,6 @@ mod tests {
     #[tokio::test]
     async fn register_unwraps_presigned_auth_key_and_signs_node_key() {
         use crate::tokio::fake_control::{FakeControl, connect_loopback_with};
-
-        // Literal wrapped auth key from Go `tka/sig_test.go:479`.
-        const GO_WRAPPED_AUTH_KEY: &str = "tskey-auth-k7UagY1CNTRL-ZZZZZ--TLpAEDA1ggnXuw4/fWnNWUwcoOjLemhOvml1juMl5lhLmY5sBUsj8EWEAfL2gdeD9g8VDw5tgcxCiHGlEb67BgU2DlFzZApi4LheLJraA+pYjTGChVhpZz1iyiBPD+U2qxDQAbM3+WFY0EBlggxmVqG53Hu0Rg+KmHJFMlUhfgzo+AQP6+Kk9GzvJJOs4-k36RdoSFqaoARfQo0UncHAV0t3YTqrkD5r/z2jTrE43GZWobnce7RGD4qYckUyVSF+DOj4BA/r4qT0bO8kk6zg";
 
         let node_keys = ts_keys::NodeState::generate();
         let mut received = {
@@ -895,8 +914,6 @@ mod tests {
     #[tokio::test]
     async fn register_explicit_nks_overrides_wrapped_auth_key_but_still_unwraps() {
         use crate::tokio::fake_control::{FakeControl, connect_loopback_with};
-
-        const GO_WRAPPED_AUTH_KEY: &str = "tskey-auth-k7UagY1CNTRL-ZZZZZ--TLpAEDA1ggnXuw4/fWnNWUwcoOjLemhOvml1juMl5lhLmY5sBUsj8EWEAfL2gdeD9g8VDw5tgcxCiHGlEb67BgU2DlFzZApi4LheLJraA+pYjTGChVhpZz1iyiBPD+U2qxDQAbM3+WFY0EBlggxmVqG53Hu0Rg+KmHJFMlUhfgzo+AQP6+Kk9GzvJJOs4-k36RdoSFqaoARfQo0UncHAV0t3YTqrkD5r/z2jTrE43GZWobnce7RGD4qYckUyVSF+DOj4BA/r4qT0bO8kk6zg";
 
         let explicit_nks = [0xDEu8, 0xAD, 0xBE, 0xEF];
         let mut received = {
@@ -971,6 +988,77 @@ mod tests {
         assert!(
             req_json.get("NodeKeySignature").is_none(),
             "malformed wrapped key must not attach NodeKeySignature: {req_json}"
+        );
+    }
+
+    /// A wrapped key whose private half Go could not sign with (Go panics in `ed25519.Sign` on a
+    /// short key, `tka/sig.go:458`) is refused locally: nothing is sent, so the suffix that holds
+    /// the credential's private key never reaches control.
+    #[tokio::test]
+    async fn register_refuses_unusable_credential_key_without_request() {
+        use crate::tokio::fake_control::{FakeControl, connect_loopback_with};
+
+        // Go's vector with the 64-byte private key cut to its first 43 base64 chars (32 bytes).
+        let (head, priv_b64) = GO_WRAPPED_AUTH_KEY.rsplit_once('-').unwrap();
+        let short = format!("{head}-{}", &priv_b64[..43]);
+
+        let (h2_client, mut received) = connect_loopback_with(FakeControl::default()).await;
+        let err = register(
+            &crate::Config::default(),
+            &CarriedNodeState::default(),
+            &"http://127.0.0.1/".parse().unwrap(),
+            Some(&short),
+            None,
+            &ts_keys::NodeState::generate(),
+            &[],
+            &h2_client,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, RegistrationError::Internal(InternalErrorKind::Tka));
+        assert!(
+            received.try_recv().is_err(),
+            "an unusable credential key must not send a register request"
+        );
+    }
+
+    /// The traced register body names the auth key only as redacted: neither the plain key nor a
+    /// wrapped key's suffix (which holds the credential's private key) reaches the logs. Go logs
+    /// no part of the key (`direct.go:777-779`).
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn register_trace_never_logs_the_auth_key() {
+        use crate::tokio::fake_control::{FakeControl, connect_loopback_with};
+
+        let (_, priv_b64) = GO_WRAPPED_AUTH_KEY.rsplit_once('-').unwrap();
+        let (h2_client, _received) = connect_loopback_with(FakeControl::default()).await;
+        for auth_key in [
+            GO_WRAPPED_AUTH_KEY,
+            "tskey-auth-k7UagY1CNTRL-ZZZZZ--TLnodelimiter",
+        ] {
+            register(
+                &crate::Config::default(),
+                &CarriedNodeState::default(),
+                &"http://127.0.0.1/".parse().unwrap(),
+                Some(auth_key),
+                None,
+                &ts_keys::NodeState::generate(),
+                &[],
+                &h2_client,
+            )
+            .await
+            .unwrap();
+        }
+        assert!(logs_contain("sending registration request"));
+        assert!(logs_contain("<redacted>"));
+        assert!(!logs_contain("k7UagY1CNTRL"), "the auth key was logged");
+        assert!(
+            !logs_contain(&priv_b64[..16]),
+            "the credential key was logged"
+        );
+        assert!(
+            !logs_contain("nodelimiter"),
+            "a malformed suffix was logged"
         );
     }
 
