@@ -1984,10 +1984,17 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
         // Refresh the MagicDNS view from this control update (DNS config + self node), preserving
         // the peer db and the IPv6 gate. Read by the UP pump's in-datapath responder. Done on EVERY
         // update, including ones with no node (so a DNS-config-only update still lands). The exit
-        // node is re-resolved against the (preserved) peer db so `exit_doh` tracks the active exit.
+        // node is re-resolved against the (preserved) peer db so `exit_doh` tracks the active exit,
+        // except while withdrawn (Go v1.106.0 ipn/ipnlocal/local.go:7199-7204 reconfigures DNS with
+        // an empty `dns.Config{}`).
         let env = &self.env;
+        let withdrawn = self.withdrawn;
         self.dns_view.send_modify(|view| {
-            *view = Arc::new(rebuild_dns_view(env, &msg, view));
+            let mut next = rebuild_dns_view(env, &msg, view);
+            if withdrawn {
+                next.exit_doh = None;
+            }
+            *view = Arc::new(next);
         });
 
         // Retain the latest DNS config across deltas, even before the first self node arrives.
@@ -2157,21 +2164,28 @@ impl Message<Arc<PeerState>> for TunActor {
         // and the host-FIB default-route decision see the same configuration.
         let exit_node = self.env.exit_node();
         let exit_node_configured = exit_node.is_some();
-        let exit_id = exit_node
-            .as_ref()
-            .and_then(|sel| sel.resolve(state.peers.peers().values()));
 
         // Feed the peer database into the MagicDNS view so the in-datapath responder resolves peer
         // names authoritatively. Mirrors `MagicDnsActor`'s `PeerState` handler. `exit_doh` is the
-        // resolved exit peer's peerAPI DoH endpoint (fail-closed `None` if it can't proxy DNS).
-        let exit_doh = exit_id.as_ref().and_then(|id| {
-            state
-                .peers
-                .peers()
-                .values()
-                .find(|peer| &peer.stable_id == id)
-                .and_then(|n| n.peerapi_doh_addr())
-        });
+        // resolved exit peer's peerAPI DoH endpoint (fail-closed `None` if it can't proxy DNS, or
+        // while withdrawn: Go v1.106.0 ipn/ipnlocal/local.go:7199-7204, wgengine/userspace.go:947
+        // reconfigures DNS with an empty `dns.Config{}` on withdrawal, so retained peer rows must
+        // not drive exit-node DoH while withdrawn).
+        let exit_doh = if state.withdrawn {
+            None
+        } else {
+            let exit_id = exit_node
+                .as_ref()
+                .and_then(|sel| sel.resolve(state.peers.peers().values()));
+            exit_id.as_ref().and_then(|id| {
+                state
+                    .peers
+                    .peers()
+                    .values()
+                    .find(|peer| &peer.stable_id == id)
+                    .and_then(|n| n.peerapi_doh_addr())
+            })
+        };
         // Re-read the live accept-dns cell on this rebuild (it is runtime-settable): a
         // `Device::set_accept_dns` republish lands here, re-applying the in-datapath `decide` gate.
         let accept_dns = self.env.accept_dns();
@@ -2381,6 +2395,22 @@ impl Message<SetLanSubnetsForTest> for TunActor {
 
     async fn handle(&mut self, msg: SetLanSubnetsForTest, _ctx: &mut Context<Self, Self::Reply>) {
         self.lan_subnets_override = Some(Ok(msg.0));
+    }
+}
+
+#[cfg(test)]
+struct DnsViewForTest;
+
+#[cfg(test)]
+impl Message<DnsViewForTest> for TunActor {
+    type Reply = Arc<DnsView>;
+
+    async fn handle(
+        &mut self,
+        _msg: DnsViewForTest,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        self.dns_view.borrow().clone()
     }
 }
 
@@ -6186,6 +6216,75 @@ mod tests {
             assert!(routes.routed.contains(&default_v4));
             assert!(routes.routed.contains(&peer_v4));
             assert_eq!(l.dns_calls.last().unwrap().nameservers, vec![MAGIC_DNS_IP]);
+        }
+
+        // Go v1.106.0 ipn/ipnlocal/local.go:7199-7204, wgengine/userspace.go:947: on withdrawal,
+        // Go reconfigures DNS with an empty dns.Config{}, so no exit-node DoH is active even when
+        // the withdrawn PeerState retains peer rows for status. Neither the withdrawn PeerState nor
+        // a StateUpdate arriving while withdrawn may populate `exit_doh` or plan a DoH forward.
+        #[tokio::test]
+        async fn a_withdrawn_tunnel_clears_exit_doh_until_recovery() {
+            let (actor, _env, prefs, _dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let update = state_update(None, Some(dns_cfg(&["tailnet.ts.net"])));
+            actor.ask(update.clone()).await.unwrap();
+            prefs
+                .exit_node
+                .send_replace(Some(ts_control::ExitNodeSelector::StableId(
+                    ts_control::StableNodeId("exit".to_owned()),
+                )));
+            let exit = super::exit_peer("exit", "100.64.0.9", 1080);
+            let expected_doh = exit.peerapi_doh_addr().expect("exit peer has DoH");
+            let live = peer_state_with(&[&exit]);
+            let withdrawn = Arc::new(PeerState {
+                withdrawn: true,
+                ..(*live).clone()
+            });
+            let query = super::build_query(0x1234, &["example", "com"]);
+            let pkt = super::quad100_query_packet("100.64.0.1:53000".parse().unwrap(), &query);
+
+            // Live snapshot: exit_doh is populated and an external query plans a DoH forward.
+            actor.ask(live.clone()).await.unwrap();
+            let live_view = actor.ask(super::super::DnsViewForTest).await.unwrap();
+            assert_eq!(live_view.exit_doh, Some(expected_doh));
+            assert!(
+                matches!(
+                    super::super::plan_intercept(&live_view, &pkt),
+                    super::super::Intercept::Forward {
+                        plan: crate::magic_dns::RecursivePlan::Doh(addr),
+                        ..
+                    } if addr == expected_doh
+                ),
+                "live exit peer plans a DoH forward"
+            );
+
+            // Withdrawn snapshot retaining the exit peer row: exit_doh is cleared and no DoH
+            // forward is planned.
+            actor.ask(withdrawn).await.unwrap();
+            let withdrawn_view = actor.ask(super::super::DnsViewForTest).await.unwrap();
+            assert_eq!(
+                withdrawn_view.exit_doh, None,
+                "withdrawn PeerState must not populate exit_doh"
+            );
+            assert!(
+                matches!(
+                    super::super::plan_intercept(&withdrawn_view, &pkt),
+                    super::super::Intercept::Reply { .. }
+                ),
+                "withdrawn tunnel must not plan an exit-node DoH forward"
+            );
+
+            // A StateUpdate arriving while still withdrawn must not re-populate exit_doh.
+            actor.ask(update).await.unwrap();
+            let after_update_view = actor.ask(super::super::DnsViewForTest).await.unwrap();
+            assert_eq!(
+                after_update_view.exit_doh, None,
+                "StateUpdate while withdrawn must not re-populate exit_doh"
+            );
+
+            // Recovery: a live snapshot restores exit_doh.
+            actor.ask(live).await.unwrap();
+            let recovered_view = actor.ask(super::super::DnsViewForTest).await.unwrap();
+            assert_eq!(recovered_view.exit_doh, Some(expected_doh));
         }
 
         // A failed recovery keeps the withdrawn routes (the rollback of HostNet::apply_routes), so
