@@ -534,10 +534,48 @@ async fn a_backward_correction_publishes_a_snapshot_for_the_refused_claims() {
     assert!(published[0].upserts.is_empty() && published[0].deletions.is_empty());
 }
 
+/// Holds the tracker's mailbox: says when the tracker has taken it, then waits for the release.
+struct Park {
+    entered: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+}
+
+impl Message<Park> for PeerTracker {
+    type Reply = ();
+    async fn handle(&mut self, park: Park, _: &mut Context<Self, ()>) {
+        park.entered.send(()).ok();
+        park.release.await.ok();
+    }
+}
+
+impl Rig {
+    /// Queue a [`Park`] on the tracker; the returned pair waits for it to be taken and releases it.
+    async fn park(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered, taken) = tokio::sync::oneshot::channel();
+        let (release, held) = tokio::sync::oneshot::channel();
+        self.tracker
+            .tell(Park {
+                entered,
+                release: held,
+            })
+            .await
+            .unwrap();
+        (taken, release)
+    }
+}
+
 /// The install consumes a backward step before `ControlTimeChanged` runs, and the unchanged map it
-/// carries publishes nothing of its own: the step still reaches the dataplane, once.
+/// carries publishes nothing of its own: the install publishes the step's one snapshot, and the
+/// notification that follows finds it applied. The notification is queued behind the install and
+/// held there, so the snapshot seen before it runs is the install's.
 #[tokio::test]
 async fn a_backward_step_an_install_consumed_publishes_a_snapshot_too() {
+    let acks = super::test_acks::install();
     let rig = Rig::start().await;
     let sample = |ahead: i64| {
         let now = local_now();
@@ -562,15 +600,31 @@ async fn a_backward_step_an_install_consumed_publishes_a_snapshot_too() {
         ..install(Epoch::initial(), false, &[node("a", 2, 2)])
     };
 
+    let sent = acks.time.count();
     rig.time.send_replace(sample(120));
     rig.tracker.ask(map()).await.unwrap();
+    acks.time.after(sent).await;
+    rig.tracker.ask(RepublishState).await.unwrap();
     rig.drain().await;
 
+    // The mailbox: park, the install, park, then the notification of the backward step.
+    let (first_taken, first_release) = rig.park().await;
+    first_taken.await.unwrap();
+    rig.tracker.tell(map()).await.unwrap();
+    let (second_taken, second_release) = rig.park().await;
+    let sent = acks.time.count();
     rig.time.send_replace(sample(-120));
-    rig.tracker.ask(map()).await.unwrap();
+    acks.time.after(sent).await;
+    first_release.send(()).unwrap();
+    second_taken.await.unwrap();
     let published = rig.drain().await;
-    assert_eq!(published.len(), 1, "backwards: one snapshot");
-    rig.tracker.ask(ControlTimeChanged).await.unwrap();
+    assert_eq!(published.len(), 1, "backwards: the install's snapshot");
+    assert!(published[0].upserts.is_empty() && published[0].deletions.is_empty());
+
+    second_release.send(()).unwrap();
+    let (third_taken, third_release) = rig.park().await;
+    third_taken.await.unwrap();
+    third_release.send(()).unwrap();
     assert!(
         rig.drain().await.is_empty(),
         "the notification finds it applied"
