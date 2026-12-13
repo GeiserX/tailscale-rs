@@ -2056,9 +2056,13 @@ impl Message<FlushNetmapCache> for PeerTracker {
 pub struct RepublishState;
 
 impl Message<RepublishState> for PeerTracker {
-    type Reply = ();
+    type Reply = Result<(), crate::Error>;
 
-    async fn handle(&mut self, _msg: RepublishState, _ctx: &mut Context<Self, Self::Reply>) {
+    async fn handle(
+        &mut self,
+        _msg: RepublishState,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) -> Self::Reply {
         // An empty upsert/deletion set: this is a re-broadcast of the unchanged peer set, not a
         // delta. Subscribers recompute their routes/filters against the current peers and the
         // (just-updated) runtime preferences (exit-node selector, accept-routes flag).
@@ -2070,7 +2074,9 @@ impl Message<RepublishState> for PeerTracker {
             .await
         {
             tracing::error!(error = %e, "re-publishing peer state after a runtime preference change");
+            return Err(e);
         }
+        Ok(())
     }
 }
 

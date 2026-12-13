@@ -1045,7 +1045,10 @@ mod imp {
     /// Run `ip rule add`, ignoring a duplicate rule (`File exists`, Go
     /// `wgengine/router/osrouter/router_linux.go:1688`).
     fn run_ip_rule_add(argv: &[String]) -> Result<(), HostNetError> {
-        let output = Command::new(IP_BIN).args(argv).output()?;
+        let output = Command::new(IP_BIN)
+            .env("LC_ALL", "C")
+            .args(argv)
+            .output()?;
         if output.status.success() {
             return Ok(());
         }
@@ -2440,6 +2443,46 @@ mod tests {
         for argv in v6_rules("del") {
             assert!(log.contains(&argv), "{log:?}");
         }
+    }
+
+    /// A partial failure while adding late IPv6 rules rolls back only the IPv6 rules, keeps
+    /// IPv4 untouched and IPv6 routes out, and retries on the next apply.
+    #[test]
+    fn late_ipv6_rule_failure_keeps_ipv4_and_retries() {
+        let mut host = LinuxHostNet::new();
+        let ok = FakeIp {
+            policy_v6: true,
+            ..FakeIp::default()
+        };
+        ok.policy.set(true);
+        host.apply_routes_with(&exit_routes(), false, &ok).unwrap();
+        ok.take();
+
+        let failing = FakeIp {
+            policy_v6: true,
+            fail_rule_pref: Some("5250"),
+            ..FakeIp::default()
+        };
+        failing.policy.set(true);
+        host.apply_routes_with(&exit_routes(), true, &failing)
+            .unwrap();
+        let log = failing.take();
+        assert!(
+            !log.iter().any(|c| c.starts_with("-4") || c.contains("::")),
+            "IPv4 rules must stay untouched and IPv6 routes must stay out: {log:?}"
+        );
+        assert!(log.contains(&"-6 rule del pref 5230 table default".to_owned()));
+        assert!(log.contains(&"-6 rule del pref 5210 table main".to_owned()));
+
+        // Next apply retries and installs IPv6 rules + routes without re-probing.
+        host.apply_routes_with(&exit_routes(), true, &ok).unwrap();
+        let log = ok.take();
+        let mut want = vec!["inspect -6".to_owned()];
+        want.extend(v6_rules("del"));
+        want.extend(v6_rules("add"));
+        want.push("route-add tun0 ::/1 table 52".to_owned());
+        want.push("route-add tun0 8000::/1 table 52".to_owned());
+        assert_eq!(log, want);
     }
 
     /// A route update that fails keeps the LAN exceptions that went with the previous routes:

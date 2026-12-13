@@ -630,3 +630,18 @@ async fn a_backward_step_an_install_consumed_publishes_a_snapshot_too() {
         "the notification finds it applied"
     );
 }
+
+#[tokio::test]
+async fn republish_state_propagates_bus_publish_failure() {
+    let rig = Rig::start().await;
+    rig.tracker.ask(RepublishState).await.unwrap();
+    rig.env.bus.stop_gracefully().await.unwrap();
+    rig.env.bus.wait_for_shutdown().await;
+    let err = rig
+        .tracker
+        .ask(RepublishState)
+        .await
+        .expect_err("RepublishState must return Err when bus publication fails");
+    let runtime_err: crate::Error = err.into();
+    assert_eq!(runtime_err.kind, crate::ErrorKind::ReplyErr);
+}

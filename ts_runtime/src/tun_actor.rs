@@ -1766,6 +1766,9 @@ impl TunActor {
         exit_node_configured: bool,
     ) -> Vec<ipnet::IpNet> {
         if !exit_node_configured {
+            // Clear the cache when the exit node is turned off so a failed scan after
+            // re-enabling on a different network cannot resurrect an old LAN subnet.
+            self.last_lan_subnets.clear();
             return Vec::new();
         }
         #[cfg(test)]
@@ -6281,6 +6284,36 @@ mod tests {
                     .local_routes
                     .is_empty(),
                 "a successful empty scan removes the exception"
+            );
+
+            // Re-seed the cache, clear the exit node, then re-enable with a failing scan:
+            // the cache must have been cleared when the exit node turned off, so the old LAN
+            // is not resurrected on a potentially different network.
+            actor
+                .ask(super::super::SetLanSubnetsForTest(vec![ipnet::IpNet::V4(
+                    lan,
+                )]))
+                .await
+                .unwrap();
+            actor.ask(peer_state_with(&[&exit_peer])).await.unwrap();
+            prefs.exit_node.send_replace(None);
+            actor.ask(peer_state_with(&[&exit_peer])).await.unwrap();
+            actor.ask(super::super::FailLanScanForTest).await.unwrap();
+            prefs
+                .exit_node
+                .send_replace(Some(ts_control::ExitNodeSelector::StableId(
+                    ts_control::StableNodeId("exit".to_owned()),
+                )));
+            actor.ask(peer_state_with(&[&exit_peer])).await.unwrap();
+            assert!(
+                log.lock()
+                    .unwrap()
+                    .route_calls
+                    .last()
+                    .unwrap()
+                    .local_routes
+                    .is_empty(),
+                "clearing the exit node must clear cached LAN subnets"
             );
         }
 
