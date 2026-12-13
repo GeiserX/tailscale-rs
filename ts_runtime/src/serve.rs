@@ -35,8 +35,11 @@
 //! `ServeTarget::TcpForward` backend dial is a **local host socket** to the embedder's own backend
 //! (exactly like Go's reverse-proxy to `127.0.0.1` and like [`crate::Runtime`]'s loopback proxy) —
 //! it is intentionally NOT routed through the `ts_forwarder` exit-egress path, so the exit-node
-//! anti-leak chokepoint is untouched. A backend dial failure drops the connection (fail-closed,
-//! logged); it never falls back to anything.
+//! anti-leak chokepoint is untouched. A failed dial returns 502 for HTTP or drops the raw TCP
+//! connection. Neither path falls back to a different backend.
+//!
+//! HTTP proxies handle one HTTP/1 request per connection. They accept a fixed-length body and
+//! refuse transfer encodings and upgrades. Only raw TCP forwards splice the entire connection.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -50,6 +53,10 @@ use tokio::{
     sync::{Semaphore, mpsc},
 };
 use ts_control::{ServeState, ServeTarget, tls::TlsAcceptor};
+
+mod proxy;
+
+type Tracker = kameo::actor::WeakActorRef<crate::peer_tracker::PeerTracker>;
 
 /// Max concurrent in-flight connections served per bound port. Bounds the per-port spawn fan-out so
 /// a flood of accepts on one serve port cannot grow tasks (and overlay sockets) without limit;
@@ -117,6 +124,7 @@ pub struct ServeManager {
     inner: Arc<Mutex<Inner>>,
     channel: Channel,
     self_ipv4: Ipv4Addr,
+    tracker: Option<Tracker>,
 }
 
 impl ServeManager {
@@ -131,7 +139,15 @@ impl ServeManager {
             })),
             channel,
             self_ipv4,
+            tracker: None,
         }
+    }
+
+    /// Resolve HTTP proxy callers using this device's WhoIs peer tracker. Without a tracker,
+    /// the proxy still strips all incoming identity headers and leaves user identity unset.
+    pub fn with_whois(mut self, runtime: &crate::Runtime) -> Self {
+        self.tracker = Some(runtime.peer_tracker.clone());
+        self
     }
 
     /// The currently-stored config (Go `GetServeConfig`); empty default if none was ever set.
@@ -166,9 +182,10 @@ impl ServeManager {
         for (port, rp) in resolved {
             let channel = self.channel.clone();
             let self_ipv4 = self.self_ipv4;
+            let tracker = self.tracker.clone();
             let accept_tx = accept_tx.clone();
             let handle = tokio::spawn(async move {
-                if let Err(e) = run_port(channel, self_ipv4, port, rp, accept_tx).await {
+                if let Err(e) = run_port(channel, self_ipv4, port, rp, accept_tx, tracker).await {
                     tracing::warn!(%port, error = %e, "serve listener exited");
                 }
             })
@@ -228,6 +245,7 @@ async fn run_port(
     port: u16,
     rp: ResolvedPort,
     accept_tx: mpsc::Sender<ServeAccepted>,
+    tracker: Option<Tracker>,
 ) -> Result<(), netstack::netcore::Error> {
     // Anti-leak: bind the OVERLAY netstack on this node's own tailnet IPv4, never a host socket.
     let listen_addr = SocketAddr::new(self_ipv4.into(), port);
@@ -245,10 +263,11 @@ async fn run_port(
         let overlay = listener.accept().await?;
 
         let rp = rp.clone();
+        let tracker = tracker.clone();
         let accept_tx = accept_tx.clone();
         tokio::spawn(async move {
             let _permit = permit; // released when this connection finishes
-            dispatch_conn(port, overlay, rp, accept_tx).await;
+            dispatch_conn(port, overlay, rp, accept_tx, tracker).await;
         });
     }
 }
@@ -260,6 +279,7 @@ async fn dispatch_conn(
     overlay: OverlayStream,
     rp: Arc<ResolvedPort>,
     accept_tx: mpsc::Sender<ServeAccepted>,
+    tracker: Option<Tracker>,
 ) {
     match &rp.target {
         // Raw passthrough: NO TLS. Splice the raw overlay stream to the local backend.
@@ -274,6 +294,7 @@ async fn dispatch_conn(
                 tracing::warn!(%port, "serve: missing TLS acceptor for TLS port; dropping conn");
                 return;
             };
+            let src = overlay.remote_addr();
             let tls = match acceptor.accept(overlay).await {
                 Ok(s) => s,
                 Err(e) => {
@@ -292,19 +313,15 @@ async fn dispatch_conn(
                         tracing::debug!(%port, "serve: accept receiver dropped; closing conn");
                     }
                 }
-                // Reached DIRECTLY (no request head consumed off `tls`): a plain splice with no
-                // prefix replay — the backend sees the client's bytes verbatim.
-                ServeTarget::Proxy { to } => {
-                    proxy_to_backend(port, tls, to).await;
+                ServeTarget::Proxy { .. } | ServeTarget::Path { .. } => {
+                    let caller = proxy::Caller::lookup(src, tracker.as_ref());
+                    serve_http(port, tls, &rp.target, caller).await;
                 }
                 ServeTarget::Text { body } => {
                     write_text(port, tls, body).await;
                 }
                 ServeTarget::Redirect { to, status } => {
                     serve_redirect(port, tls, to, *status).await;
-                }
-                ServeTarget::Path { handlers } => {
-                    serve_path(port, tls, handlers).await;
                 }
                 // `TcpForward` is handled in the non-TLS arm above; nothing else terminates TLS.
                 // The wildcard covers `#[non_exhaustive]` future raw (non-TLS) variants: if one is
@@ -319,49 +336,6 @@ async fn dispatch_conn(
                 }
             }
         }
-    }
-}
-
-/// Reverse-proxy a TLS-terminated stream to a local host backend (Go `Proxy` handler). The backend
-/// dial is a LOCAL host socket to the embedder's own backend — never the forwarder egress path.
-///
-/// Reached DIRECTLY from [`dispatch_conn`] (no request head has been consumed off `tls`), so no
-/// prefix replay is needed — the backend sees the client's bytes verbatim via the bidirectional
-/// splice. The `Path`-nested case (where a head WAS consumed) uses [`proxy_to_backend_with_prefix`]
-/// instead.
-async fn proxy_to_backend<S>(port: u16, tls: S, to: &str)
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    proxy_to_backend_with_prefix(port, tls, to, &[]).await;
-}
-
-/// Reverse-proxy a TLS-terminated stream to a local host backend, writing `prefix` to the backend
-/// FIRST (before the bidirectional splice). This replays an HTTP request head already consumed off
-/// `tls` (e.g. by [`serve_path`]'s [`read_http_head`]) so the backend sees the complete request: the
-/// consumed request line + headers, then the rest of the body/stream via the splice. An empty
-/// `prefix` is equivalent to a plain splice ([`proxy_to_backend`]). The backend dial is a LOCAL host
-/// socket — never the forwarder egress path; any failure (dial or prefix write) drops the conn
-/// fail-closed.
-async fn proxy_to_backend_with_prefix<S>(port: u16, mut tls: S, to: &str, prefix: &[u8])
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let mut backend = match tokio::net::TcpStream::connect(to).await {
-        Ok(b) => b,
-        Err(e) => {
-            tracing::debug!(%port, %to, error = %e, "serve proxy: backend dial failed; dropping conn");
-            return;
-        }
-    };
-    if !prefix.is_empty()
-        && let Err(e) = backend.write_all(prefix).await
-    {
-        tracing::debug!(%port, %to, error = %e, "serve proxy: prefix replay failed; dropping conn");
-        return;
-    }
-    if let Err(e) = tokio::io::copy_bidirectional(&mut tls, &mut backend).await {
-        tracing::debug!(%port, %to, error = %e, "serve proxy: splice ended");
     }
 }
 
@@ -397,7 +371,7 @@ where
 
 /// Max bytes of an HTTP request head (request line + headers) we will buffer before giving up. A
 /// peer that never sends `\r\n\r\n` within this exact bound is dropped fail-closed (no unbounded
-/// read); the buffer is bound-checked AFTER each read, so it never exceeds this cap.
+/// read). Each read is limited to the remaining space.
 const MAX_HTTP_HEAD: usize = 8 * 1024;
 
 /// Read the HTTP request head (up to and including `\r\n\r\n`) from a TLS-terminated stream into a
@@ -416,21 +390,15 @@ where
         if let Some(end) = crate::peerapi_doh::find_header_end(&buf) {
             return Some((buf, end));
         }
-        match stream.read(&mut tmp).await {
-            Ok(0) => return None,
-            Ok(n) => {
-                buf.extend_from_slice(&tmp[..n]);
-                // Bound-check AFTER extending so the buffer never exceeds MAX_HTTP_HEAD. The
-                // terminator is re-checked at the top of the loop, so a head whose terminator lands
-                // exactly at the bound still succeeds; only a head with no terminator within
-                // MAX_HTTP_HEAD is dropped fail-closed.
-                if crate::peerapi_doh::find_header_end(&buf).is_none() && buf.len() >= MAX_HTTP_HEAD
-                {
-                    return None;
-                }
-            }
-            Err(_) => return None,
+        let limit = tmp.len().min(MAX_HTTP_HEAD - buf.len());
+        if limit == 0 {
+            return None;
         }
+        let n = stream.read(&mut tmp[..limit]).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&tmp[..n]);
     }
 }
 
@@ -773,7 +741,7 @@ fn mount_claims_path(mount: &str, path: &str) -> bool {
 /// with any scheme, authority and query already stripped, and not yet cleaned.
 ///
 /// Pure and total over `(handlers, path)` — the whole routing decision, with no I/O — so it is
-/// testable directly instead of only through a TLS-terminated socket. [`serve_path`] calls this; it
+/// testable directly instead of only through a TLS-terminated socket. [`serve_http`] calls this; it
 /// is the single definition of the rule, and a test that re-implemented it would be testing its own
 /// copy rather than what dispatch does.
 ///
@@ -826,37 +794,38 @@ fn match_path_handler<'h>(
         .map(|(_, target)| target)
 }
 
-/// Serve a [`ServeTarget::Path`] mux on a TLS-terminated stream: read the request head, pick the
-/// longest-matching mount in `handlers` (via [`match_path_handler`]), and dispatch the matched
-/// nested target on the already-decrypted stream. Fail-closed: a malformed head, no matching mount,
-/// or an un-dispatchable nested target ⇒ 404/drop. For a matched nested `Proxy`, the request head consumed
-/// here is replayed to the backend first (via [`proxy_to_backend_with_prefix`]) so the backend sees
-/// the complete request. Backend dial failures inside a nested `Proxy` drop the conn. Nested `Path`
-/// is rejected by target validation, so it is not expected here; it is dropped fail-closed if it
-/// ever reaches dispatch.
-async fn serve_path<S>(port: u16, mut tls: S, handlers: &BTreeMap<String, ServeTarget>)
-where
+/// Both direct proxies and path muxes must parse the request before dialing any backend.
+/// Only resolve the overlay caller if the selected handler needs an identity.
+async fn serve_http<S>(
+    port: u16,
+    mut tls: S,
+    target: &ServeTarget,
+    caller: impl Future<Output = proxy::Caller>,
+) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let Some((buf, _end)) = read_http_head(&mut tls).await else {
-        tracing::debug!(%port, "serve path: incomplete/oversized request head; dropping conn");
+    let Some((buf, end)) = read_http_head(&mut tls).await else {
+        tracing::debug!(%port, "serve: incomplete/oversized request head; dropping conn");
         return;
     };
-    let Some(path) = request_path(&buf) else {
-        write_http_status(port, tls, "400 Bad Request").await;
-        return;
+    let (head, buffered) = buf.split_at(end);
+    let target = if let ServeTarget::Path { handlers } = target {
+        let Some(path) = request_path(head) else {
+            write_http_status(port, tls, "400 Bad Request").await;
+            return;
+        };
+        let Some(target) = match_path_handler(handlers, &path) else {
+            write_http_status(port, tls, "404 Not Found").await;
+            return;
+        };
+        target
+    } else {
+        target
     };
-
-    let Some(target) = match_path_handler(handlers, &path) else {
-        write_http_status(port, tls, "404 Not Found").await;
-        return;
-    };
-
     match target {
-        // The request head was already consumed off `tls` by `read_http_head`; replay it (`buf`) to
-        // the backend FIRST so the backend sees the complete request (head + remaining body/stream),
-        // not a request with its first request-line+headers missing.
-        ServeTarget::Proxy { to } => proxy_to_backend_with_prefix(port, tls, to, &buf).await,
+        ServeTarget::Proxy { to } => {
+            proxy::forward(port, tls, to, head, buffered, caller.await).await
+        }
         ServeTarget::Text { body } => write_text(port, tls, body).await,
         ServeTarget::Redirect { to, status } => serve_redirect(port, tls, to, *status).await,
         // Accept (no hand-back channel here), TcpForward (raw, not on a TLS path), nested Path
@@ -872,6 +841,21 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn anonymous() -> proxy::Caller {
+        proxy::Caller::Tailnet("192.0.2.1:7777".parse().unwrap(), None)
+    }
+
+    async fn serve_path(
+        port: u16,
+        tls: tokio::io::DuplexStream,
+        handlers: &BTreeMap<String, ServeTarget>,
+    ) {
+        let target = ServeTarget::Path {
+            handlers: handlers.clone(),
+        };
+        serve_http(port, tls, &target, async { anonymous() }).await;
+    }
 
     fn proxy(to: &str) -> ServeTarget {
         ServeTarget::Proxy { to: to.into() }
@@ -1464,76 +1448,203 @@ mod tests {
         assert!(buf.len() <= MAX_HTTP_HEAD);
     }
 
-    #[tokio::test]
-    async fn proxy_with_prefix_writes_prefix_before_bidi_copy() {
-        // Fix 1 regression guard: the consumed request head MUST hit the backend FIRST, before the
-        // bidirectional splice forwards the rest of the client stream. The backend is a real
-        // loopback TcpListener (the helper dials `to` via tokio TcpStream).
+    const PROXY_REQUEST: &[u8] = b"POST / HTTP/1.1\r\nHost: h\r\n\
+        Tailscale-User-Login: forged\r\ntailscale_USER-login: forged\r\n\
+        Tailscale-User-Name: forged\r\nTailscale-User-Profile-Pic: forged\r\n\
+        Tailscale-Headers-Info: forged\r\nTailscale-Funnel-Request: forged\r\n\
+        Tailscale-App-Capabilities: forged\r\nTailscale_App-Capabilities: forged\r\n\
+        X-Forwarded-For: forged\r\nX_Forwarded_Host: forged\r\nX-Forwarded-Proto: forged\r\n\
+        X-Other: keep\r\nContent-Length: 4\r\n\r\nbody";
+
+    fn proxy_target(to: &str, nested: bool) -> ServeTarget {
+        if nested {
+            ServeTarget::Path {
+                handlers: BTreeMap::from([("/".into(), proxy(to))]),
+            }
+        } else {
+            proxy(to)
+        }
+    }
+
+    const RESPONSE: &[u8] = b"HTTP/1.1 204 No Content\r\n\r\n";
+
+    // Complete the four-byte upload, answer as a Connection: close backend, then check
+    // everything else the proxy sent, including any bytes already read with the head.
+    async fn finish_upload(mut backend: tokio::net::TcpStream, buffered: &[u8]) {
+        let mut body = buffered.to_vec();
+        let have = body.len();
+        assert!(have <= 4);
+        body.resize(4, 0);
+        backend.read_exact(&mut body[have..]).await.unwrap();
+        backend.write_all(RESPONSE).await.unwrap();
+        backend.shutdown().await.unwrap();
+        backend.read_to_end(&mut body).await.unwrap();
+        assert_eq!(body, b"body");
+    }
+
+    async fn capture_request(
+        nested: bool,
+        caller: proxy::Caller,
+        server: impl AsyncReadWrite + 'static,
+    ) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let backend_addr = listener.local_addr().unwrap();
-
-        let prefix = b"GET /api HTTP/1.1\r\nHost: h\r\n\r\n";
-        let body = b"trailing-body-bytes";
-        let backend = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let mut head = vec![0u8; prefix.len()];
-            sock.read_exact(&mut head).await.unwrap();
-            let mut rest = vec![0u8; body.len()];
-            sock.read_exact(&mut rest).await.unwrap();
-            (head, rest)
+        let target = proxy_target(&listener.local_addr().unwrap().to_string(), nested);
+        let mut task = tokio::spawn(async move {
+            serve_http(443, server, &target, std::future::ready(caller)).await;
         });
+        let (mut backend, _) = tokio::select! {
+            result = listener.accept() => result.unwrap(),
+            result = &mut task => panic!("proxy exited before dialing: {result:?}"),
+        };
+        let (buf, end) = read_http_head(&mut backend).await.unwrap();
+        finish_upload(backend, &buf[end..]).await;
+        task.await.unwrap();
+        let sent = String::from_utf8(buf[..end].to_vec()).unwrap();
+        assert!(!sent.contains("forged"), "{sent}");
+        assert!(sent.contains("X-Other: keep\r\n"));
+        assert!(sent.contains("X-Forwarded-Host: h\r\n"));
+        assert!(sent.contains("X-Forwarded-Proto: https\r\n"));
+        assert!(sent.contains("Connection: close\r\n"));
+        sent
+    }
 
-        // Client side of the duplex stands in for the TLS-terminated stream the helper splices.
-        let (mut client, server) = tokio::io::duplex(4096);
-        let to = backend_addr.to_string();
-        let proxy_task = tokio::spawn(async move {
-            proxy_to_backend_with_prefix(443, server, &to, prefix).await;
-        });
-
-        // Feed the rest of the request body through the splice, then close.
-        client.write_all(body).await.unwrap();
-        drop(client);
-
-        let (head, rest) = backend.await.unwrap();
-        proxy_task.await.unwrap();
-        assert_eq!(
-            head, prefix,
-            "prefix (consumed head) replayed to backend first"
-        );
-        assert_eq!(rest, body, "remaining stream spliced after the prefix");
+    // Go v1.106.0 ipn/ipnlocal/serve.go:1010-1012,1159-1209,1226-1233.
+    #[tokio::test]
+    async fn proxy_strips_caller_identity() {
+        for nested in [false, true] {
+            let (mut client, server) = tokio::io::duplex(4096);
+            client.write_all(PROXY_REQUEST).await.unwrap();
+            // The second head is already in the same read as the first.
+            client.write_all(PROXY_REQUEST).await.unwrap();
+            let sent = capture_request(nested, anonymous(), server).await;
+            assert!(!sent.to_ascii_lowercase().contains("tailscale"));
+            assert!(sent.contains("X-Forwarded-For: 192.0.2.1\r\n"));
+        }
     }
 
     #[tokio::test]
-    async fn serve_path_proxy_replays_consumed_head_to_backend() {
-        // End-to-end longest-prefix selection routing to a nested Proxy: the head consumed by
-        // `read_http_head` must reach the backend, proving the request is not dropped (the bug).
+    async fn proxy_uses_only_the_untagged_overlay_callers_whois_profile() {
+        use crate::peer_tracker::{
+            PeerTracker,
+            tka_tests::{no_logout, peer_node, test_env},
+        };
+        use kameo::actor::Spawn;
+        use tokio::sync::watch;
+
+        let tracker = PeerTracker::spawn((
+            test_env(),
+            watch::channel(None).1,
+            watch::channel(None).1,
+            no_logout(),
+        ));
+        let mut peer = peer_node("peer", [7; 32], vec![]);
+        peer.user_id = 42;
+        let user = ts_control::UserProfile {
+            id: 42,
+            login_name: "alice@example.com".into(),
+            display_name: Some("Zoë A".into()),
+            groups: vec![],
+        };
+        for tagged in [false, true] {
+            if tagged {
+                peer.tags.push("tag:server".into());
+            }
+            let map = ts_control::FoldedMap {
+                peers: Arc::new([(peer.id, Arc::new(peer.clone()))].into_iter().collect()),
+                user_profiles: Arc::new([(user.id, Arc::new(user.clone()))].into_iter().collect()),
+                ..Default::default()
+            };
+            let opening = crate::compat::LegacyProjection::default()
+                .project(ts_control::SessionOpen::Fresh, &map);
+            tracker.ask(Arc::new(opening)).await.unwrap();
+            let addr = "192.0.2.1:7777".parse().unwrap();
+            let caller = proxy::Caller::lookup(addr, Some(&tracker.downgrade())).await;
+            let (mut client, server) = tokio::io::duplex(4096);
+            client.write_all(PROXY_REQUEST).await.unwrap();
+            let sent = capture_request(true, caller, server).await;
+            if tagged {
+                assert!(!sent.to_ascii_lowercase().contains("tailscale"));
+            } else {
+                assert!(sent.contains("Tailscale-User-Login: alice@example.com\r\n"));
+                assert!(sent.contains("Tailscale-User-Name: =?utf-8?q?Zo=C3=AB_A?=\r\n"));
+                assert!(sent.contains("Tailscale-User-Profile-Pic: \r\n"));
+                assert!(
+                    sent.contains(
+                        "Tailscale-Headers-Info: https://tailscale.com/s/serve-headers\r\n"
+                    )
+                );
+                assert!(!sent.contains("Tailscale-Funnel-Request"));
+                assert!(!sent.contains("Tailscale-App-Capabilities"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_marks_funnel_without_user_identity() {
+        for nested in [false, true] {
+            let (mut client, server) = tokio::io::duplex(4096);
+            client.write_all(PROXY_REQUEST).await.unwrap();
+            let conn = crate::funnel::FunnelAccepted {
+                src: "192.0.2.1:7777".into(),
+                target: "host:443".into(),
+                stream: Box::new(server),
+            };
+            let sent = capture_request(nested, (&conn).into(), conn.stream).await;
+            assert!(sent.contains("Tailscale-Funnel-Request: ?1\r\n"));
+            assert_eq!(sent.to_ascii_lowercase().matches("tailscale").count(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_refuses_unframed_or_unsupported_requests_before_dialing() {
+        // The Serve TLS acceptor advertises no h2. Never splice a prior-knowledge preface or upgrade.
+        for request in [
+            "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
+            "GET / HTTP/1.1\r\nUpgrade: h2c\r\n\r\n",
+            "GET / HTTP/1.1\r\nTailscale-User-Login : forged\r\n\r\n",
+            "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n",
+            "POST / HTTP/1.1\r\nContent-Length: +1\r\n\r\n",
+        ] {
+            for nested in [false, true] {
+                let (mut client, server) = tokio::io::duplex(4096);
+                client.write_all(request.as_bytes()).await.unwrap();
+                let target = proxy_target("invalid", nested);
+                serve_http(443, server, &target, async { anonymous() }).await;
+                let response = drain_to_string(client).await;
+                assert!(
+                    response.starts_with("HTTP/1.1 400 "),
+                    "{request:?}: {response:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn serve_path_proxy_routes_the_complete_request_to_the_longest_match() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let backend_addr = listener.local_addr().unwrap();
-        let request = b"GET /api/v2/x HTTP/1.1\r\nHost: h\r\n\r\n";
-        let backend = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let mut head = vec![0u8; request.len()];
-            sock.read_exact(&mut head).await.unwrap();
-            head
-        });
-
-        let mut handlers: BTreeMap<String, ServeTarget> = BTreeMap::new();
-        handlers.insert("/".to_string(), proxy("127.0.0.1:1")); // shorter prefix (not selected)
-        handlers.insert("/api/v2".to_string(), proxy(&backend_addr.to_string())); // longest match
-
+        let to = listener.local_addr().unwrap().to_string();
+        let handlers = BTreeMap::from([
+            ("/".into(), proxy("127.0.0.1:1")),
+            ("/api/v2".into(), proxy(&to)),
+        ]);
         let (mut client, server) = tokio::io::duplex(4096);
-        let path_task = tokio::spawn(async move {
-            serve_path(443, server, &handlers).await;
-        });
-        client.write_all(request).await.unwrap();
-        drop(client);
-
-        let head = backend.await.unwrap();
-        path_task.await.unwrap();
-        assert_eq!(
-            head, request,
-            "serve_path routed to the longest-prefix Proxy and replayed the consumed head"
-        );
+        let task = tokio::spawn(async move { serve_path(443, server, &handlers).await });
+        client
+            .write_all(b"POST /api/v2/x HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n\r\nb")
+            .await
+            .unwrap();
+        // The backend gets the head and buffered byte before the rest of the upload arrives.
+        let (mut backend, _) = listener.accept().await.unwrap();
+        let (buf, end) = read_http_head(&mut backend).await.unwrap();
+        assert!(buf.starts_with(b"POST /api/v2/x HTTP/1.1\r\nHost: h\r\n"));
+        client
+            .write_all(b"odyGET / HTTP/1.1\r\nTailscale-User-Login: forged\r\n\r\n")
+            .await
+            .unwrap();
+        finish_upload(backend, &buf[end..]).await;
+        assert_eq!(drain_to_string(client).await.as_bytes(), RESPONSE);
+        task.await.unwrap();
     }
 
     #[tokio::test]
