@@ -514,7 +514,12 @@ fn row(stable: &str, id: i64, key: u8) -> Node {
 }
 
 /// A status carrying a session-opening map, as the control client sends it.
-fn map_status(epoch: Epoch, self_node: Node, peers: &[Node], lock: Option<TkaStatus>) -> Status {
+fn map_status(
+    epoch: Epoch,
+    self_node: impl Into<Arc<Node>>,
+    peers: &[Node],
+    lock: Option<TkaStatus>,
+) -> Status {
     Status {
         source: StatusSource::Client,
         epoch,
@@ -528,7 +533,7 @@ fn map_status(epoch: Epoch, self_node: Node, peers: &[Node], lock: Option<TkaSta
             change: MapChange::Rebuild {
                 open: SessionOpen::Fresh,
                 map: Arc::new(FoldedMap {
-                    self_node: Some(Arc::new(self_node)),
+                    self_node: Some(self_node.into()),
                     peers: Arc::new(
                         peers
                             .iter()
@@ -1169,15 +1174,58 @@ async fn the_self_timer_does_not_clear_a_removal() {
     rig.status(rig.removed()).await;
     rig.state(DeviceState::NodeRemoved).await;
     assert_eq!(rig.blocks().await, 1);
+    assert_eq!(
+        rig.runner.ask(TimerState).await.unwrap().2,
+        Some(at(70)),
+        "the removal left the timer armed"
+    );
 
     tokio::time::advance(Duration::from_secs(71)).await;
     rig.settle().await;
+    assert_eq!(
+        rig.runner.ask(TimerState).await.unwrap().2,
+        None,
+        "the due wake was handled"
+    );
     assert_eq!(
         *rig.state.borrow(),
         DeviceState::NodeRemoved,
         "the timer fired and left it"
     );
     assert_eq!(rig.blocks().await, 1, "no block of its own");
+}
+
+/// Go judges the self key on every netmap, not only on one that restates the self node
+/// (`ipn/ipnlocal/local.go:1995-2000`). After the wall clock steps past the expiry, a map that
+/// changes only the peers withdraws the tunnel, though the timer's monotonic sleep has not ended.
+#[tokio::test(start_paused = true)]
+async fn a_map_without_the_self_node_judges_it_after_a_forward_wall_step() {
+    let _clock = test_clock::install(at(0));
+    let rig = Rig::start().await;
+    let me = Arc::new(rig.self_node(rig.own, Some(at(3600))));
+    rig.status(map_status(E0, me.clone(), &[row("a", 2, 2)], None))
+        .await;
+    rig.state(DeviceState::Running).await;
+    rig.routes(&[("a", 2)]).await;
+    assert!(rig.up("a", 2, 2).await);
+    assert_eq!(rig.blocks().await, 0);
+
+    // The wall clock is past the expiry; tokio's clock, which the timer sleeps on, is not.
+    let _stepped = test_clock::install(at(7200));
+    let mut next = map_status(E0, me, &[row("a", 2, 2), row("b", 3, 3)], None);
+    if let Some(MapUpdate {
+        change: MapChange::Rebuild { open, .. },
+        ..
+    }) = next.map.as_mut()
+    {
+        // The same session, so the projection leaves the unchanged self node out.
+        *open = SessionOpen::Continuing;
+    }
+    rig.status(next).await;
+    rig.state(DeviceState::Expired).await;
+    assert_eq!(rig.blocks().await, 1);
+    assert_eq!(rig.runner.ask(TimerState).await.unwrap().2, None);
+    assert!(rig.down("a", 2).await && rig.down("b", 3).await);
 }
 
 /// A cached netmap is replayed under the local clock: a self key that is already expired
