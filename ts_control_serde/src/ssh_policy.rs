@@ -128,8 +128,11 @@ pub struct SSHAction<'a> {
 
     /// If non-empty, the connection is held and the named URL is consulted to delegate the final
     /// action decision.
+    ///
+    /// `Cow` because Go's `encoding/json` writes `&` as `\u0026`, and a check URL's query always
+    /// has one: a borrowed `&str` would fail the decode of the whole netmap.
     #[serde(default, borrow, rename = "holdAndDelegate")]
-    pub hold_and_delegate: &'a str,
+    pub hold_and_delegate: Cow<'a, str>,
 
     /// Whether to allow local port forwarding for the session.
     #[serde(default, rename = "allowLocalPortForwarding")]
@@ -346,6 +349,16 @@ mod test {
         let principal = serde_json::from_str::<SSHPrincipal>(r#"{ "any": true, "pubKeys": null }"#)
             .expect("SSHPrincipal with null pubKeys must decode");
         assert!(principal.unused_pub_keys.is_empty());
+    }
+
+    /// Go `encoding/json` escapes `&` as `\u0026`, so a check rule's URL arrives escaped inside
+    /// the netmap. It must decode, or the whole map response is refused.
+    #[test]
+    fn ssh_action_hold_url_with_go_escaped_ampersand_decodes() {
+        const TEST: &str = r#"{ "holdAndDelegate": "https://unused/x?a=$SSH_USER\u0026b=2" }"#;
+        let action = serde_json::from_str::<SSHAction>(TEST)
+            .expect("SSHAction with an escaped check URL must decode");
+        assert_eq!(action.hold_and_delegate, "https://unused/x?a=$SSH_USER&b=2");
     }
 
     /// `SSHAction::message` is admin-authored prose typed `Cow<'a, str>`, so a message containing
