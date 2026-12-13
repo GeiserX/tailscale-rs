@@ -599,8 +599,9 @@ pub type ConfigureHook = Box<dyn Fn(&mut Config) + Send + Sync>;
 /// engine surface with [`Server::device`].
 #[derive(Default)]
 pub struct Server {
-    /// Hostname to present to control (Go `Hostname`) → [`Config::requested_hostname`]. Empty ⇒
-    /// engine default.
+    /// Hostname to present to control (Go `Hostname`) → [`Config::requested_hostname`]. When
+    /// `None` or empty, defaults to the lowercased executable basename with any trailing `.exe`
+    /// stripped (Go `tsnet/tsnet.go:844-872`).
     pub hostname: Option<String>,
 
     /// Auth key to register with (Go `AuthKey`) → [`Config::auth_key`] and the `auth_key` arg of
@@ -783,6 +784,38 @@ impl KeyDest {
     }
 }
 
+/// Derive the Go `tsnet` default program name from an executable path
+/// (`strings.TrimSuffix(strings.ToLower(filepath.Base(exe)), ".exe")`, Go `tsnet/tsnet.go:867`).
+fn prog_name_from_exe(exe: &std::path::Path) -> String {
+    let base = exe
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_else(|| "tsnet".to_owned());
+    let stripped = base.strip_suffix(".exe").unwrap_or(&base);
+    if stripped.is_empty() {
+        "tsnet".to_owned()
+    } else {
+        stripped.to_owned()
+    }
+}
+
+/// Resolve the default program name for an unset [`Server::hostname`] (Go `tsnet/tsnet.go:844-868`).
+fn default_prog_name() -> Result<String, Error> {
+    match std::env::current_exe() {
+        Ok(exe) => Ok(prog_name_from_exe(&exe)),
+        Err(_)
+            if cfg!(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_family = "wasm"
+            )) =>
+        {
+            Ok("tsnet".to_owned())
+        }
+        Err(err) => Err(Error::Store(err)),
+    }
+}
+
 impl Server {
     /// A new server with Go-default fields (not ephemeral, default control server, no persistence).
     pub fn new() -> Self {
@@ -873,7 +906,11 @@ impl Server {
 
         // Ephemeral defaults to Go's `false` here even though bare `Config::default` is `true`.
         config.ephemeral = self.ephemeral;
-        config.requested_hostname = self.hostname.clone();
+        // Empty hostname defaults to the lowercased executable basename (Go `tsnet/tsnet.go:844-872`).
+        config.requested_hostname = match self.hostname.as_deref().filter(|h| !h.is_empty()) {
+            Some(h) => Some(h.to_owned()),
+            None => Some(default_prog_name()?),
+        };
         config.requested_tags = self.advertise_tags.clone();
         config.wireguard_listen_port = self.port;
         config.run_web_client = self.run_web_client;
@@ -2397,7 +2434,11 @@ mod tests {
         // direction of the §5 table — never a stale or invented value. (`ephemeral` has its own
         // Go-parity override, asserted separately in `build_config_forces_go_default_ephemeral`.)
         let cfg = Server::new().build_config().await.unwrap();
-        assert!(cfg.requested_hostname.is_none(), "unset hostname ⇒ None");
+        assert_eq!(
+            cfg.requested_hostname.as_deref(),
+            Some(default_prog_name().unwrap().as_str()),
+            "unset hostname defaults to program name (Go tsnet/tsnet.go:844-872)"
+        );
         assert!(cfg.requested_tags.is_empty(), "no advertise_tags ⇒ empty");
         assert!(cfg.wireguard_listen_port.is_none(), "unset port ⇒ None");
         assert!(!cfg.run_web_client, "run_web_client defaults off");
@@ -2412,6 +2453,54 @@ mod tests {
         );
         // No `tun` requested ⇒ the default userspace netstack transport.
         assert_eq!(cfg.transport_mode, crate::TransportMode::Netstack);
+    }
+
+    #[tokio::test]
+    async fn build_config_defaults_empty_hostname_to_program_name() {
+        let exe = std::env::current_exe().unwrap();
+        let expected = exe
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap()
+            .to_lowercase();
+        let expected = expected.strip_suffix(".exe").unwrap_or(&expected);
+
+        let cfg = Server::new().build_config().await.unwrap();
+        assert_eq!(
+            cfg.requested_hostname.as_deref(),
+            Some(expected),
+            "unset hostname must default to program name (Go tsnet/tsnet.go:844-872)"
+        );
+
+        let mut empty = Server::new();
+        empty.hostname = Some(String::new());
+        let cfg = empty.build_config().await.unwrap();
+        assert_eq!(
+            cfg.requested_hostname.as_deref(),
+            Some(expected),
+            "empty hostname must also default to program name"
+        );
+    }
+
+    #[test]
+    fn prog_name_from_exe_lowercases_and_strips_exe_suffix() {
+        assert_eq!(
+            prog_name_from_exe(std::path::Path::new("/usr/local/bin/MyApp")),
+            "myapp"
+        );
+        assert_eq!(
+            prog_name_from_exe(std::path::Path::new("/opt/MyService.EXE")),
+            "myservice"
+        );
+        assert_eq!(
+            prog_name_from_exe(std::path::Path::new("/opt/tool.exe")),
+            "tool"
+        );
+        assert_eq!(
+            prog_name_from_exe(std::path::Path::new("/opt/.exe")),
+            "tsnet"
+        );
+        assert_eq!(prog_name_from_exe(std::path::Path::new("")), "tsnet");
     }
 
     #[tokio::test]
