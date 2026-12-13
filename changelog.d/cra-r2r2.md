@@ -1,1 +1,1 @@
-* **host_net:** Restore an overwritten Linux throw route when a required route update fails and rolls back.
+* **host_net:** Restore an overwritten Linux throw route when a required route update fails and rolls back. If the rollback cannot delete the TUN route that replaced it, the throw comes back on a later update once that route is gone.
