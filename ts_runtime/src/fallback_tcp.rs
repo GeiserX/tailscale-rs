@@ -47,7 +47,9 @@ use netstack::{
         Channel,
         smoltcp::{
             phy::ChecksumCapabilities,
-            wire::{IpProtocol, Ipv4Packet, Ipv4Repr, TcpControl, TcpPacket, TcpRepr, TcpSeqNumber},
+            wire::{
+                IpProtocol, Ipv4Packet, Ipv4Repr, TcpControl, TcpPacket, TcpRepr, TcpSeqNumber,
+            },
         },
     },
     netsock::TcpStream,
@@ -214,12 +216,18 @@ impl Drop for FallbackTcpHandle {
 }
 
 /// Pre-dispatched connection handlers awaiting accept on a newly started on-demand port listener.
-type PendingHandlers = Arc<Mutex<HashMap<(SocketAddr, SocketAddr), (FallbackConnHandler, Instant)>>>;
+type PendingHandlers =
+    Arc<Mutex<HashMap<(SocketAddr, SocketAddr), (FallbackConnHandler, Instant)>>>;
 
 /// Observe inbound SYNs via a raw socket, consult registered fallback handlers before opening a
 /// listener, and either RST rejected/declined SYNs immediately (matching Go
 /// `wgengine/netstack/netstack.go:1765-1772`) or lazily start a per-port any-IP listener for
 /// accepted flows.
+///
+/// Only a SYN to a port with no live listener is answered before the handshake. A listener, once
+/// started, completes the handshake for every later flow to its port before [`run_port`] asks the
+/// callbacks, so a flow they refuse there is closed after the handshake. smoltcp has no hook to
+/// refuse a SYN that a listening socket matches.
 async fn run_observer(
     channel: Channel,
     inner: Weak<Mutex<Inner>>,
@@ -501,28 +509,16 @@ fn reset_syn(peer: SocketAddrV4, dst: SocketAddrV4, ack: u32) -> Vec<u8> {
     buf
 }
 
-/// Parse a raw IPv4 packet and return its TCP destination port iff it is a connection-initiating
-/// SYN (SYN set, ACK clear). Non-TCP, malformed, or non-SYN packets yield `None`.
-#[cfg(test)]
-fn syn_dst_port(packet: &[u8]) -> Option<u16> {
-    let ip = Ipv4Packet::new_checked(packet).ok()?;
-    if ip.next_header() != IpProtocol::Tcp {
-        return None;
-    }
-    let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
-    if tcp.syn() && !tcp.ack() {
-        Some(tcp.dst_port())
-    } else {
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use netstack::netcore::smoltcp::wire::Ipv4Address;
 
     use super::*;
 
+    const SRC: Ipv4Address = Ipv4Address::new(10, 0, 0, 1);
+    const DST: Ipv4Address = Ipv4Address::new(10, 0, 0, 2);
+
+    /// An IPv4 packet from `SRC` to `DST` with a valid header checksum.
     fn ipv4(proto: IpProtocol, payload: &[u8]) -> Vec<u8> {
         const IHL: usize = 20;
         let total = IHL + payload.len();
@@ -533,40 +529,79 @@ mod tests {
         ip.set_total_len(total as u16);
         ip.set_hop_limit(64);
         ip.set_next_header(proto);
-        ip.set_src_addr(Ipv4Address::new(10, 0, 0, 1));
-        ip.set_dst_addr(Ipv4Address::new(10, 0, 0, 2));
+        ip.set_src_addr(SRC);
+        ip.set_dst_addr(DST);
         ip.payload_mut().copy_from_slice(payload);
+        ip.fill_checksum();
         buf
     }
 
-    fn tcp_segment(dst_port: u16, syn: bool, ack: bool) -> Vec<u8> {
-        let mut seg = vec![0u8; 20];
+    /// A TCP segment from `SRC:12345` to `DST:dst_port` with a valid checksum.
+    fn tcp_segment(dst_port: u16, flags: &str, seq: u32, payload: &[u8]) -> Vec<u8> {
+        let mut seg = vec![0u8; 20 + payload.len()];
         let mut tcp = TcpPacket::new_unchecked(&mut seg);
         tcp.set_src_port(12345);
         tcp.set_dst_port(dst_port);
+        tcp.set_seq_number(TcpSeqNumber(seq as i32));
         tcp.set_header_len(20);
-        tcp.set_syn(syn);
-        tcp.set_ack(ack);
+        tcp.set_syn(flags.contains('S'));
+        tcp.set_ack(flags.contains('A'));
+        tcp.set_fin(flags.contains('F'));
+        tcp.set_rst(flags.contains('R'));
+        tcp.set_window_len(64240);
+        tcp.payload_mut().copy_from_slice(payload);
+        tcp.fill_checksum(&SRC.into(), &DST.into());
         seg
     }
 
     #[test]
-    fn syn_dst_port_reads_connection_initiating_syn() {
-        let pkt = ipv4(IpProtocol::Tcp, &tcp_segment(8443, true, false));
-        assert_eq!(syn_dst_port(&pkt), Some(8443));
+    fn parse_syn_reads_connection_initiating_syn() {
+        let pkt = ipv4(IpProtocol::Tcp, &tcp_segment(8443, "S", 1000, b""));
+        let syn = parse_syn(&pkt).expect("a valid SYN");
+        assert_eq!(syn.src, SocketAddrV4::new(SRC, 12345));
+        assert_eq!(syn.dst, SocketAddrV4::new(DST, 8443));
+        // RFC 9293 3.10.7.1: ACK = SEG.SEQ + SEG.LEN, and the SYN flag counts as one.
+        assert_eq!(syn.ack, 1001);
+        // SYN data (TCP Fast Open) counts too, and the sequence number wraps.
+        let tfo = ipv4(IpProtocol::Tcp, &tcp_segment(8443, "S", u32::MAX, b"abc"));
+        assert_eq!(parse_syn(&tfo).unwrap().ack, 3);
     }
 
     #[test]
-    fn syn_dst_port_ignores_syn_ack_and_non_syn() {
-        let synack = ipv4(IpProtocol::Tcp, &tcp_segment(8443, true, true));
-        assert_eq!(syn_dst_port(&synack), None);
-        let ack = ipv4(IpProtocol::Tcp, &tcp_segment(8443, false, true));
-        assert_eq!(syn_dst_port(&ack), None);
+    fn parse_syn_ignores_everything_but_a_valid_initiating_syn() {
+        for flags in ["SA", "A", "SR", "SF", "R", ""] {
+            let pkt = ipv4(IpProtocol::Tcp, &tcp_segment(8443, flags, 1, b""));
+            assert!(parse_syn(&pkt).is_none(), "flags {flags:?} parsed as a SYN");
+        }
+        let mut bad_tcp_sum = ipv4(IpProtocol::Tcp, &tcp_segment(8443, "S", 1, b""));
+        *bad_tcp_sum.last_mut().unwrap() ^= 0xff;
+        assert!(parse_syn(&bad_tcp_sum).is_none());
+        let mut fragment = ipv4(IpProtocol::Tcp, &tcp_segment(8443, "S", 1, b""));
+        let mut ip = Ipv4Packet::new_unchecked(&mut fragment);
+        ip.set_more_frags(true);
+        ip.fill_checksum();
+        assert!(parse_syn(&fragment).is_none());
+        let udp = ipv4(IpProtocol::Udp, &[0u8; 8]);
+        assert!(parse_syn(&udp).is_none());
+        assert!(parse_syn(&[0u8; 4]).is_none());
     }
 
+    /// RFC 9293 3.10.7.1, a segment without ACK in CLOSED: `<SEQ=0><ACK=SEG.SEQ+SEG.LEN><CTL=RST,ACK>`.
     #[test]
-    fn syn_dst_port_ignores_malformed() {
-        assert_eq!(syn_dst_port(&[0u8; 4]), None);
+    fn reset_syn_is_an_rfc_9293_reset_for_the_syn() {
+        let pkt = ipv4(IpProtocol::Tcp, &tcp_segment(8443, "S", 4242, b"hi"));
+        let syn = parse_syn(&pkt).unwrap();
+        let rst = reset_syn(syn.src, syn.dst, syn.ack);
+        let ip = Ipv4Packet::new_checked(&rst[..]).unwrap();
+        assert!(ip.verify_checksum());
+        assert_eq!((ip.src_addr(), ip.dst_addr()), (DST, SRC));
+        let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+        assert!(tcp.verify_checksum(&DST.into(), &SRC.into()));
+        assert!(tcp.rst() && tcp.ack() && !tcp.syn() && !tcp.fin());
+        assert_eq!((tcp.src_port(), tcp.dst_port()), (8443, 12345));
+        assert_eq!(tcp.seq_number(), TcpSeqNumber(0));
+        assert_eq!(tcp.ack_number(), TcpSeqNumber(4242 + 1 + 2));
+        assert!(tcp.payload().is_empty());
     }
 
     #[test]
@@ -642,8 +677,8 @@ mod tests {
         assert!(dispatch(&handlers, addr(1), addr(8443)).is_some());
     }
 
-    #[tokio::test]
-    async fn fallback_reject_resets_syn_without_completing_handshake() {
+    /// A peer netstack wired to an application netstack. Returns both IPs and channels.
+    async fn linked_app_stacks() -> (Ipv4Addr, Ipv4Addr, Channel, Channel) {
         use netstack::{
             Netstack, WakingPipe, WakingPipeDev,
             netcore::{HasChannel, NetstackControl, smoltcp},
@@ -682,9 +717,20 @@ mod tests {
                 assert!(from_peer.tx.try_send(&p));
             }
         });
+        (peer_ip, app_ip, peer_ch, app_ch)
+    }
 
+    #[tokio::test]
+    async fn fallback_reject_resets_syn_without_completing_handshake() {
+        let (peer_ip, app_ip, peer_ch, app_ch) = linked_app_stacks().await;
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_cb = calls.clone();
         let mgr = FallbackTcpManager::new(app_ch);
-        let _handle = mgr.register(Arc::new(|_src, _dst| (None, true)));
+        let _handle = mgr.register(Arc::new(move |_src, _dst| {
+            calls_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            (None, true)
+        }));
         // Let the raw SYN observer register on the app netstack.
         tokio::time::sleep(Duration::from_millis(50)).await;
 
@@ -701,51 +747,21 @@ mod tests {
             res.is_err(),
             "rejected fallback flow must RST the SYN instead of completing the handshake"
         );
+        // The reset came from the callback's answer, not from a stack with no observer yet.
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
     async fn fallback_decline_resets_syn_without_completing_handshake() {
-        use netstack::{
-            Netstack, WakingPipe, WakingPipeDev,
-            netcore::{HasChannel, NetstackControl, smoltcp},
-        };
+        let (peer_ip, app_ip, peer_ch, app_ch) = linked_app_stacks().await;
 
-        let peer_ip = Ipv4Addr::new(100, 64, 0, 1);
-        let app_ip = Ipv4Addr::new(100, 64, 0, 2);
-        let (peer_pipe, mut from_peer) = WakingPipe::unbounded();
-        let (app_pipe, mut to_app) = WakingPipe::unbounded();
-        let stack = |pipe| {
-            Netstack::new(
-                WakingPipeDev {
-                    pipe,
-                    mtu: 1500,
-                    medium: smoltcp::phy::Medium::Ip,
-                },
-                Default::default(),
-            )
-        };
-        let mut peer = stack(peer_pipe);
-        let mut app = stack(app_pipe);
-        let peer_ch = peer.command_channel();
-        let app_ch = app.command_channel();
-        tokio::spawn(async move { peer.run_tokio().await });
-        tokio::spawn(async move { app.run_tokio().await });
-        peer_ch.set_ips([peer_ip.into()]).await.unwrap();
-        app_ch.set_ips([app_ip.into()]).await.unwrap();
-
-        tokio::spawn(async move {
-            while let Some(p) = from_peer.rx.recv_async().await {
-                assert!(to_app.tx.try_send(&p));
-            }
-        });
-        tokio::spawn(async move {
-            while let Some(p) = to_app.rx.recv_async().await {
-                assert!(from_peer.tx.try_send(&p));
-            }
-        });
-
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_cb = calls.clone();
         let mgr = FallbackTcpManager::new(app_ch);
-        let _handle = mgr.register(Arc::new(|_src, _dst| (None, false)));
+        let _handle = mgr.register(Arc::new(move |_src, _dst| {
+            calls_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            (None, false)
+        }));
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         let res = tokio::time::timeout(
@@ -761,51 +777,17 @@ mod tests {
             res.is_err(),
             "declined fallback flow must RST the SYN instead of completing the handshake"
         );
+        // The reset came from the callback's answer, not from a stack with no observer yet.
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
     async fn fallback_accept_invokes_handler_once_and_echoes() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        use netstack::{
-            Netstack, WakingPipe, WakingPipeDev,
-            netcore::{HasChannel, NetstackControl, smoltcp},
-        };
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let peer_ip = Ipv4Addr::new(100, 64, 0, 1);
-        let app_ip = Ipv4Addr::new(100, 64, 0, 2);
-        let (peer_pipe, mut from_peer) = WakingPipe::unbounded();
-        let (app_pipe, mut to_app) = WakingPipe::unbounded();
-        let stack = |pipe| {
-            Netstack::new(
-                WakingPipeDev {
-                    pipe,
-                    mtu: 1500,
-                    medium: smoltcp::phy::Medium::Ip,
-                },
-                Default::default(),
-            )
-        };
-        let mut peer = stack(peer_pipe);
-        let mut app = stack(app_pipe);
-        let peer_ch = peer.command_channel();
-        let app_ch = app.command_channel();
-        tokio::spawn(async move { peer.run_tokio().await });
-        tokio::spawn(async move { app.run_tokio().await });
-        peer_ch.set_ips([peer_ip.into()]).await.unwrap();
-        app_ch.set_ips([app_ip.into()]).await.unwrap();
-
-        tokio::spawn(async move {
-            while let Some(p) = from_peer.rx.recv_async().await {
-                assert!(to_app.tx.try_send(&p));
-            }
-        });
-        tokio::spawn(async move {
-            while let Some(p) = to_app.rx.recv_async().await {
-                assert!(from_peer.tx.try_send(&p));
-            }
-        });
+        let (peer_ip, app_ip, peer_ch, app_ch) = linked_app_stacks().await;
 
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_cb = calls.clone();
