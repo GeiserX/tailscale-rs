@@ -66,6 +66,9 @@ pub struct Netstack {
     config: Config,
 
     iface: smoltcp::iface::Interface,
+    /// Optional explicit allowlist of node-owned addresses for automatic outbound source selection.
+    /// `None` means fall back to `iface.ip_addrs()` (legacy `set_ips` callers).
+    dial_sources: Option<alloc::vec::Vec<IpAddr>>,
     socket_set: smoltcp::iface::SocketSet<'static>,
 
     command_rx: flume::Receiver<Request>,
@@ -166,6 +169,7 @@ impl Netstack {
             metrics: Metrics::new(),
             targeted_replay: targeted_replay::TargetedReplay::from_env(now),
             iface,
+            dial_sources: None,
             socket_set: smoltcp::iface::SocketSet::new(vec![]),
             command_tx: tx,
             command_rx: rx,
@@ -349,6 +353,7 @@ impl Netstack {
             if is_ipv4 { 32 } else { 128 }
         }
 
+        self.dial_sources = None;
         let mut ok = true;
 
         self.iface.update_ip_addrs(|stored_ips| {
@@ -369,6 +374,54 @@ impl Netstack {
         });
 
         ok
+    }
+
+    /// Set the IP addresses for this interface and restrict automatic outbound dial source
+    /// selection to `dial_sources`.
+    ///
+    /// Addresses installed on the interface that are not in `dial_sources` (such as service IPs
+    /// like `100.100.100.100` or hosted VIPs) remain reachable and explicitly bindable, but are
+    /// never picked when dialing from an unspecified local address.
+    ///
+    /// Returns `false` when the addresses do not all fit in smoltcp's storage, as
+    /// [`Self::direct_set_ips`] does. The dial sources are recorded either way.
+    pub fn direct_set_ips_with_dial_sources(
+        &mut self,
+        ips: impl IntoIterator<Item = IpAddr>,
+        dial_sources: impl IntoIterator<Item = IpAddr>,
+    ) -> bool {
+        // Record the dial sources even when the address list overflows: `direct_set_ips` keeps
+        // the addresses that fit, and dropping the allowlist would let a dial pick a service IP.
+        let ok = self.direct_set_ips(ips);
+        let installed = self.iface.ip_addrs();
+        let filtered = dial_sources
+            .into_iter()
+            .filter(|ip| {
+                !ip.is_unspecified()
+                    && installed
+                        .iter()
+                        .any(|cidr| IpAddr::from(cidr.address()) == *ip)
+            })
+            .collect();
+        self.dial_sources = Some(filtered);
+        ok
+    }
+
+    // Go v1.106.0 tsnet/tsnet.go:972-995 selects only the node's own TailscaleIPs for outbound
+    // TCP and UDP dials, never falling back to service IPs (100.100.100.100) or VIP aliases.
+    pub(crate) fn dial_source_ip(&self, is_ipv4: bool) -> Option<IpAddr> {
+        if let Some(sources) = &self.dial_sources {
+            sources
+                .iter()
+                .copied()
+                .find(|ip| ip.is_ipv4() == is_ipv4 && !ip.is_unspecified())
+        } else {
+            self.iface
+                .ip_addrs()
+                .iter()
+                .map(|cidr| IpAddr::from(cidr.address()))
+                .find(|ip| ip.is_ipv4() == is_ipv4 && !ip.is_unspecified())
+        }
     }
 
     /// Process a single command.
