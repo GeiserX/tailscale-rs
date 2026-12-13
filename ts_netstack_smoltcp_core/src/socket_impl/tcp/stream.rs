@@ -1,4 +1,4 @@
-use core::net::{IpAddr, SocketAddr};
+use core::net::SocketAddr;
 
 use bytes::{Bytes, BytesMut};
 use smoltcp::{iface::SocketHandle, socket::tcp};
@@ -23,12 +23,10 @@ impl Netstack {
             return Err(Error::unaddressable());
         }
         let ip = if local.ip().is_unspecified() {
-            // The application stack installs node addresses before service IPs and aliases.
-            self.iface
-                .ip_addrs()
-                .iter()
-                .map(|cidr| IpAddr::from(cidr.address()))
-                .find(|ip| ip.is_ipv4() == remote.is_ipv4() && !ip.is_unspecified())
+            // Go v1.106.0 tsnet/tsnet.go:972-982, wgengine/netstack/netstack.go:1009-1027:
+            // select only the node's own address in the destination family, never a service IP
+            // or VIP alias.
+            self.dial_source_ip(remote.is_ipv4())
                 .ok_or_else(Error::unaddressable)?
         } else if local.is_ipv4() != remote.is_ipv4() {
             return Err(Error::wrong_ip_version());
@@ -1339,5 +1337,73 @@ mod reap_tests {
         assert!(stack.tcp_bindings.is_empty());
         assert_eq!(stack.metrics.counts().orphan_sweeps, 0);
         assert_eq!(stack.metrics.counts().orphan_socket_visits, 0);
+    }
+
+    // Go v1.106.0 tsnet/tsnet.go:972-982, wgengine/netstack/netstack.go:1009-1027:
+    // an IPv6-only node must fail immediately with unaddressable when dialing IPv4
+    // from an unspecified source rather than picking 100.100.100.100 or a VIP.
+    #[test]
+    fn ipv6_only_node_does_not_dial_ipv4_from_service_or_vip_ip() {
+        use core::net::IpAddr;
+
+        let mut stack = Netstack::new(Config::default(), Instant::ZERO);
+        let node_v6: IpAddr = "fd7a:115c:a1e0::1".parse().unwrap();
+        let quad100: IpAddr = "100.100.100.100".parse().unwrap();
+        let vip_v4: IpAddr = "100.65.32.1".parse().unwrap();
+        assert!(stack.direct_set_ips_with_dial_sources(
+            [
+                IpAddr::V4(core::net::Ipv4Addr::UNSPECIFIED),
+                node_v6,
+                quad100,
+                vip_v4,
+            ],
+            [node_v6],
+        ));
+        // Unspecified local dialing IPv4 must fail instead of selecting quad-100 or the VIP.
+        let err = stack
+            .tcp_dial_addr(
+                "0.0.0.0:0".parse().unwrap(),
+                "100.64.0.2:80".parse().unwrap(),
+            )
+            .unwrap_err();
+        assert_eq!(err, Error::unaddressable());
+
+        // Unspecified local dialing IPv6 selects the node's own IPv6 address.
+        let v6_local = stack
+            .tcp_dial_addr(
+                "[::]:0".parse().unwrap(),
+                "[fd7a:115c:a1e0::2]:80".parse().unwrap(),
+            )
+            .unwrap();
+        assert_eq!(v6_local.ip(), node_v6);
+        assert_ne!(v6_local.port(), 0);
+
+        // Explicit local bind to a service/VIP IP remains permitted.
+        let explicit = stack
+            .tcp_dial_addr(
+                "100.65.32.1:0".parse().unwrap(),
+                "100.64.0.2:80".parse().unwrap(),
+            )
+            .unwrap();
+        assert_eq!(explicit.ip(), vip_v4);
+
+        // Symmetric case: IPv4-only node hosting an IPv6 VIP must not dial IPv6 from the VIP.
+        let node_v4: IpAddr = "100.64.0.1".parse().unwrap();
+        let vip_v6: IpAddr = "fd7a:115c:a1e0::99".parse().unwrap();
+        assert!(stack.direct_set_ips_with_dial_sources([node_v4, quad100, vip_v6], [node_v4]));
+        let err = stack
+            .tcp_dial_addr(
+                "[::]:0".parse().unwrap(),
+                "[fd7a:115c:a1e0::2]:80".parse().unwrap(),
+            )
+            .unwrap_err();
+        assert_eq!(err, Error::unaddressable());
+        let v4_local = stack
+            .tcp_dial_addr(
+                "0.0.0.0:0".parse().unwrap(),
+                "100.64.0.2:80".parse().unwrap(),
+            )
+            .unwrap();
+        assert_eq!(v4_local.ip(), node_v4);
     }
 }
