@@ -216,8 +216,8 @@ mod imp {
             dns: &HostDns,
             mut run: impl FnMut(&[String]) -> Result<(), HostNetError>,
         ) -> Result<(), HostNetError> {
-            // Go net/dns/manager.go:375-379. This backend only supports split DNS.
-            if dns.nameservers.is_empty() || dns.match_domains.is_empty() {
+            // Go v1.106.0 net/dns/manager.go:375-379: empty nameservers clear all DNS settings.
+            if dns.nameservers.is_empty() {
                 return self.clear_dns(run);
             }
             if let Some(iface) = &self.dns_if
@@ -239,13 +239,22 @@ mod imp {
                     return Err(HostNetError::Dns(format!("invalid match domain: {d:?}")));
                 }
             }
-            // Go net/dns/resolved.go:298-321,347. Restrict the link before
-            // installing a server so it cannot briefly become a default.
+            // Go v1.106.0 net/dns/resolved.go:298-330,347:
+            // - Split DNS (non-empty match_domains): default-route false, domain <match_domains...>.
+            //   Restrict the link before installing a server so it cannot briefly become a default.
+            // - Primary resolver (empty match_domains): default-route true, routing-only root `~.`
+            //   (Go `Domain: ".", RoutingOnly: true`).
+            let primary = dns.match_domains.is_empty();
             let iface = &dns.if_name;
-            match run(&["default-route".into(), iface.clone(), "false".into()]) {
+            let default_route_val = if primary { "true" } else { "false" };
+            match run(&[
+                "default-route".into(),
+                iface.clone(),
+                default_route_val.into(),
+            ]) {
                 Ok(()) => {}
                 // systemd before 240 has no DefaultRoute setting, so there is
-                // nothing to restrict. Go ignores only that case too
+                // nothing to set. Go ignores only that case too
                 // (net/dns/resolved.go:347-356, "unknown method").
                 Err(HostNetError::Dns(msg)) if is_unknown_verb(&msg) => {
                     tracing::debug!("resolvectl has no default-route verb; skipping");
@@ -253,8 +262,13 @@ mod imp {
                 Err(e) => return Err(e),
             }
             self.dns_if = Some(iface.clone());
-            if let Err(error) = run(&resolvectl_domain_argv(iface, &dns.match_domains))
-                .and_then(|()| run(&resolvectl_dns_argv(iface, &dns.nameservers)))
+            let domain_argv = if primary {
+                vec!["domain".to_owned(), iface.clone(), "~.".to_owned()]
+            } else {
+                resolvectl_domain_argv(iface, &dns.match_domains)
+            };
+            if let Err(error) =
+                run(&domain_argv).and_then(|()| run(&resolvectl_dns_argv(iface, &dns.nameservers)))
             {
                 if let Err(e) = self.clear_dns(run) {
                     tracing::warn!(error = %e, "failed to roll back link DNS");
@@ -392,12 +406,83 @@ mod tests {
         check_withdrawal(HostDns::default());
     }
 
+    // Go v1.106.0 net/dns/resolved.go:322-329,347. Empty match_domains with
+    // non-empty nameservers requests a primary resolver: default-route true and
+    // routing-only root domain `~.`.
     #[test]
-    fn empty_scope_with_nameservers_withdraws_dns() {
-        check_withdrawal(HostDns {
+    fn primary_dns_sets_default_route_true_and_routing_root() {
+        let mut host = LinuxHostNet::new();
+        let primary = HostDns {
             match_domains: vec![],
             ..scoped_dns()
-        });
+        };
+        let mut calls = Vec::new();
+        host.apply_dns_with(&primary, |args| {
+            calls.push(args.join(" "));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            calls,
+            [
+                "default-route tun0 true",
+                "domain tun0 ~.",
+                "dns tun0 100.100.100.100"
+            ]
+        );
+
+        // Transitioning back to split DNS replaces `~.` and clears default-route.
+        calls.clear();
+        host.apply_dns_with(&scoped_dns(), |args| {
+            calls.push(args.join(" "));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            calls,
+            [
+                "default-route tun0 false",
+                "domain tun0 corp.example",
+                "dns tun0 100.100.100.100"
+            ]
+        );
+
+        // Empty nameservers withdraws DNS cleanly.
+        calls.clear();
+        host.apply_dns_with(&HostDns::default(), |args| {
+            calls.push(args.join(" "));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls, ["revert tun0"]);
+    }
+
+    #[test]
+    fn primary_dns_tolerates_missing_default_route_verb() {
+        let mut host = LinuxHostNet::new();
+        let primary = HostDns {
+            match_domains: vec![],
+            ..scoped_dns()
+        };
+        let mut calls = Vec::new();
+        host.apply_dns_with(&primary, |args| {
+            calls.push(args.join(" "));
+            if args[0] == "default-route" {
+                return Err(HostNetError::Dns(
+                    "resolvectl default-route tun0 true exited with 1: Unknown operation default-route".into(),
+                ));
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            calls,
+            [
+                "default-route tun0 true",
+                "domain tun0 ~.",
+                "dns tun0 100.100.100.100"
+            ]
+        );
     }
 
     fn check_withdrawal(empty: HostDns) {

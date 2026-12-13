@@ -1,0 +1,1 @@
+* **host-net, runtime:** Install quad-100 as the primary host resolver on Linux (`default-route true` and `~.`) and macOS (`SearchOrder # 100000` and empty `SupplementalMatchDomains`) when control sends global DNS resolvers or an exit node handles DNS.

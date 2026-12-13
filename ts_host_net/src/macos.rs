@@ -55,9 +55,11 @@ impl MacOsHostNet {
         dns: &HostDns,
         mut run: impl FnMut(&str) -> Result<Output, HostNetError>,
     ) -> Result<(), HostNetError> {
-        // Go net/dns/manager_darwin.go:61-70,123. A dictionary with no
-        // SupplementalMatchDomains would turn this into a global resolver.
-        let remove = dns.nameservers.is_empty() || dns.match_domains.is_empty();
+        // Go v1.106.0 net/dns/manager_darwin.go:61-70,123,135-158:
+        // - empty nameservers withdraws the DNS key;
+        // - non-empty nameservers with empty match_domains installs the primary resolver;
+        // - non-empty nameservers with non-empty match_domains installs split DNS.
+        let remove = dns.nameservers.is_empty();
         let script = if remove {
             if !self.dns_set {
                 return Ok(());
@@ -143,13 +145,19 @@ pub(crate) fn scutil_set_script(
     let mut script = String::new();
     script.push_str("open\n");
     script.push_str("d.init\n");
-    script.push_str(&format!("d.add ServerAddresses * {servers}\n"));
-    if !match_domains.is_empty() {
+    if match_domains.is_empty() {
+        // Go v1.106.0 net/dns/manager_darwin.go:135-158: primary/global resolver.
+        script.push_str("d.add SearchOrder # 100000\n");
+        script.push_str(&format!("d.add ServerAddresses * {servers}\n"));
+        // An empty SupplementalMatchDomains entry makes this a default resolver.
+        script.push_str("d.add SupplementalMatchDomains * \"\"\n");
+    } else {
         for d in match_domains {
             if !valid_dns_name(d) {
                 return Err(HostNetError::Dns(format!("invalid match domain: {d:?}")));
             }
         }
+        script.push_str(&format!("d.add ServerAddresses * {servers}\n"));
         let domains = match_domains.join(" ");
         script.push_str(&format!("d.add SupplementalMatchDomains * {domains}\n"));
     }
@@ -259,12 +267,60 @@ mod tests {
         check_withdrawal(HostDns::default());
     }
 
+    // Go v1.106.0 net/dns/manager_darwin.go:62-67,135-158. Empty match_domains
+    // with non-empty nameservers installs the primary resolver with SearchOrder
+    // 100000 and an empty SupplementalMatchDomains entry.
     #[test]
-    fn empty_scope_with_nameservers_withdraws_dns() {
-        check_withdrawal(HostDns {
+    fn primary_dns_installs_global_resolver_and_transitions_to_split_and_clear() {
+        let mut host = MacOsHostNet::new();
+        let primary = HostDns {
             match_domains: vec![],
             ..scoped_dns()
-        });
+        };
+        let mut calls = Vec::new();
+        host.apply_dns_with(&primary, |script| {
+            calls.push(script.to_owned());
+            Ok(output("", ""))
+        })
+        .unwrap();
+        assert!(host.dns_set);
+        assert_eq!(
+            calls,
+            ["open\n\
+                 d.init\n\
+                 d.add SearchOrder # 100000\n\
+                 d.add ServerAddresses * 100.100.100.100\n\
+                 d.add SupplementalMatchDomains * \"\"\n\
+                 set State:/Network/Service/tailscale-rs/DNS\n\
+                 quit\n"]
+        );
+
+        // Transitioning back to split DNS replaces the dictionary with scoped match domains.
+        calls.clear();
+        host.apply_dns_with(&scoped_dns(), |script| {
+            calls.push(script.to_owned());
+            Ok(output("", ""))
+        })
+        .unwrap();
+        assert_eq!(
+            calls,
+            ["open\n\
+                 d.init\n\
+                 d.add ServerAddresses * 100.100.100.100\n\
+                 d.add SupplementalMatchDomains * corp.example\n\
+                 set State:/Network/Service/tailscale-rs/DNS\n\
+                 quit\n"]
+        );
+
+        // Empty nameservers removes the key.
+        calls.clear();
+        host.apply_dns_with(&HostDns::default(), |script| {
+            calls.push(script.to_owned());
+            Ok(output("", ""))
+        })
+        .unwrap();
+        assert_eq!(calls, [scutil_teardown_script()]);
+        assert!(!host.dns_set);
     }
 
     fn check_withdrawal(empty: HostDns) {
@@ -413,14 +469,11 @@ mod tests {
         );
     }
 
-    /// The script `scutil_set_script` produces with NO match domains is a `ServerAddresses`-only
-    /// dict — which macOS configd treats as the PRIMARY/GLOBAL resolver (it captures all host DNS).
-    /// `scutil_set_script` still produces it (it is a pure builder), but `apply_dns` now refuses to
-    /// CALL it with empty match domains (see `apply_dns_skips_when_no_match_domains`), so this global
-    /// shape is never installed in production. The test pins the shape so the hazard is documented
-    /// and a future caller that bypasses the guard is reminded what it would emit.
+    /// With empty `match_domains`, `scutil_set_script` produces the primary/global
+    /// resolver dictionary matching Go v1.106.0 `net/dns/manager_darwin.go:135-158`:
+    /// `SearchOrder # 100000` and `SupplementalMatchDomains * ""`.
     #[test]
-    fn scutil_set_script_no_match_domains_omits_line() {
+    fn scutil_set_script_no_match_domains_builds_primary_resolver() {
         let script = scutil_set_script(
             &[Ipv4Addr::new(100, 100, 100, 100), Ipv4Addr::new(8, 8, 8, 8)],
             &[],
@@ -430,33 +483,11 @@ mod tests {
             script,
             "open\n\
              d.init\n\
+             d.add SearchOrder # 100000\n\
              d.add ServerAddresses * 100.100.100.100 8.8.8.8\n\
+             d.add SupplementalMatchDomains * \"\"\n\
              set State:/Network/Service/tailscale-rs/DNS\n\
              quit\n"
-        );
-        assert!(!script.contains("SupplementalMatchDomains"));
-    }
-
-    /// `apply_dns` must NOT install a resolver when there are no match domains: a `ServerAddresses`-
-    /// only dict would be the global/primary resolver (all host DNS captured), so with nothing to
-    /// scope to we install nothing (Go `manager_darwin.go` writes zero resolver files). This is the
-    /// host-side anti-leak invariant — the MagicDNS resolver is split-DNS only. We assert the
-    /// early-return: `dns_set` stays false and no `scutil` is run (the call returns `Ok` without
-    /// touching the system). With nameservers present but match domains empty, `apply_dns` returns
-    /// `Ok(())` and leaves `dns_set == false`.
-    #[test]
-    fn apply_dns_skips_when_no_match_domains() {
-        let dns = HostDns {
-            if_name: "utun9".to_owned(),
-            nameservers: vec![Ipv4Addr::new(100, 100, 100, 100)],
-            match_domains: vec![], // nothing to scope to
-        };
-        let mut host = MacOsHostNet::new();
-        host.apply_dns_with(&dns, |_| panic!("no key to remove"))
-            .expect("empty match domains is a clean no-op, not an error");
-        assert!(
-            !host.dns_set,
-            "no resolver installed when there is nothing to scope to (no global capture)"
         );
     }
 

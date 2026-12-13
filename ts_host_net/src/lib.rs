@@ -41,8 +41,11 @@ pub struct HostDns {
     pub if_name: String,
     /// IPv4 nameservers (typically the MagicDNS address `100.100.100.100`).
     pub nameservers: Vec<Ipv4Addr>,
-    /// Suffixes whose queries go to `nameservers`. Linux also uses them as
-    /// search domains, so bare names expand to them.
+    /// Suffixes whose queries go to `nameservers`. When non-empty, DNS is scoped
+    /// to these suffixes (split DNS; Linux also uses them as search domains).
+    /// When empty and `nameservers` is non-empty, `nameservers` is installed as
+    /// the host's primary resolver for all queries (Go `net/dns/manager.go:394-400`,
+    /// `resolved.go:322-329,347`, `manager_darwin.go:62-67,135-158`).
     pub match_domains: Vec<String>,
 }
 
@@ -76,9 +79,11 @@ pub trait HostNet: Send + Sync {
     /// installed before returning.
     fn apply_routes(&mut self, routes: &HostRoutes) -> Result<(), HostNetError>;
 
-    /// Replace the TUN interface's scoped resolver settings. Empty nameservers
-    /// or match domains withdraw this instance's DNS settings without changing
-    /// routes. An empty scope never requests a global resolver.
+    /// Replace the TUN interface's resolver settings. Empty `nameservers`
+    /// withdraws this instance's DNS settings without changing routes. Non-empty
+    /// `nameservers` with non-empty `match_domains` installs split DNS; non-empty
+    /// `nameservers` with empty `match_domains` installs a primary resolver for
+    /// all queries (matching Go's `OSConfig` convention).
     ///
     /// On error the implementation MUST roll back any partial state it
     /// installed before returning.
