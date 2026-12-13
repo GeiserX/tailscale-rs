@@ -208,6 +208,10 @@ pub struct Params {
     pub(crate) multiderp: ActorRef<crate::multiderp::Multiderp>,
     pub(crate) dataplane: ActorRef<crate::dataplane::DataplaneActor>,
 
+    /// Shared non-blocking health tracker updated on registration, map-poll transitions,
+    /// status-consumer backpressure, and node removal.
+    pub(crate) health: crate::health::HealthTracker,
+
     /// Test only: a client that stands for a finished registration, so a test runs this actor
     /// with no control behind it. Start-up then skips registration and uses this client, once the
     /// optional hold says so (`false` fails the start-up).
@@ -291,7 +295,11 @@ impl kameo::Actor for ControlRunner {
         // senders; the ones in `params` are never written and keep the cells open until `params`
         // drops. The device-state cell closes there, as it always did; the epoch cell, which its
         // readers only borrow, closes there too rather than after the later fields.
-        let mut backend = Backend::new(params.state_tx.clone(), params.epoch.clone());
+        let mut backend = Backend::new(
+            params.state_tx.clone(),
+            params.epoch.clone(),
+            params.health.clone(),
+        );
         // Everything the start-up waits on runs under the runtime's shutdown, since the runner
         // holds the profile's lease from here on (design F2a-3): the chain and the cached netmap
         // are read from disk, then registration and the session bring-up wait on control.
@@ -586,6 +594,7 @@ impl kameo::Actor for ControlRunner {
         // current (and flips to `Expired` if the self-node's key lapses). The epoch is published
         // after the state.
         backend.on_registered(epoch, login_gen);
+        params.health.attach_control_handle(client.handle().clone());
 
         // Statuses reach the actor one at a time (the pump waits for each turn), so a slow turn
         // makes the client hold, then pause, rather than grow a mailbox. The sideband values go
@@ -2918,6 +2927,10 @@ impl Message<Status> for ControlRunner {
             tracing::debug!("dropping a control status from an earlier epoch or login goal");
             return;
         }
+        self.params.health.set_in_map_poll(st.in_map_poll);
+        self.params
+            .health
+            .set_control_status_behind(self.client.handle().status_consumer_behind());
         if let Some(auth) = &st.auth {
             self.on_auth(auth.kind.clone());
         }
@@ -7453,6 +7466,7 @@ mod status_handoff_tests {
                 direct: stack.direct.clone(),
                 multiderp: stack.multiderp.clone(),
                 dataplane: stack.dataplane.clone(),
+                health: crate::health::HealthTracker::new(),
                 registered: Some((registered.0, registered.1, registered.2, None)),
             },
             kameo::mailbox::unbounded(),
@@ -7491,6 +7505,124 @@ mod status_handoff_tests {
         assert_eq!(*state.borrow(), DeviceState::NodeRemoved);
         runner.ask(map).await.unwrap();
         assert_eq!(*state.borrow(), DeviceState::Running);
+    }
+
+    /// Health reads must never block on `ControlRunner::on_start`: while the runner is held in
+    /// startup registration (so an actor `ask` cannot complete), `HealthTracker::current_state`
+    /// and `strings` return immediately and surface packet-filter and DNS warnings.
+    #[tokio::test]
+    async fn health_read_is_non_blocking_while_control_runner_is_held_in_on_start() {
+        tokio::time::pause();
+        let stack = Stack::start().await;
+        let clock = Arc::new(crate::health::test_clock::ManualClock::new());
+        let health = crate::health::HealthTracker::with_clock(clock.clone());
+        let (invalid_filter_tx, invalid_filter_rx) = watch::channel(false);
+        let (dns_health_tx, dns_health_rx) = watch::channel(None);
+        health.attach_invalid_filter(invalid_filter_rx);
+        health.attach_dns_health(dns_health_rx);
+
+        let (hold_tx, hold_rx) = tokio::sync::oneshot::channel();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (state_tx, _state_rx) = watch::channel(crate::DeviceState::Connecting);
+        let config = ts_control::Config::default();
+        let registered = AsyncControlClient::unstarted_for_test(
+            &config,
+            &stack.env.keys,
+            Epoch::initial(),
+            LoginGen::next(),
+        );
+        let runner = ControlRunner::spawn_with_mailbox(
+            Params {
+                config,
+                auth_key: None,
+                env: stack.env.clone(),
+                state_tx,
+                key_tx: stack.key_tx.clone(),
+                tka_authority: watch::Sender::new(None),
+                home_region: watch::Sender::new(None),
+                control_time: watch::Sender::new(None),
+                epoch: watch::Sender::new(Epoch::initial()),
+                tka_store: TkaChainStore::memory(),
+                direct: stack.direct.clone(),
+                multiderp: stack.multiderp.clone(),
+                dataplane: stack.dataplane.clone(),
+                health: health.clone(),
+                registered: Some((
+                    registered.0,
+                    registered.1,
+                    registered.2,
+                    Some((hold_rx, entered_tx)),
+                )),
+            },
+            kameo::mailbox::unbounded(),
+        );
+
+        // Wait until `ControlRunner` is parked inside `on_start`.
+        entered_rx.await.unwrap();
+
+        // Confirm an actor round-trip would block while `on_start` is held.
+        let ask_timed_out =
+            tokio::time::timeout(Duration::from_millis(50), runner.ask(ControlConnected))
+                .await
+                .is_err();
+        assert!(
+            ask_timed_out,
+            "ControlRunner must still be blocked in on_start"
+        );
+
+        // Synchronous, non-blocking health reads answer immediately with zero wait.
+        assert!(health.current_state().warnings.is_empty());
+        assert!(health.strings().is_empty());
+
+        invalid_filter_tx.send_replace(true);
+        dns_health_tx.send_replace(Some("resolv.conf failed".to_string()));
+        let state = health.current_state();
+        assert!(
+            state
+                .warnings
+                .contains_key(crate::health::codes::INVALID_PACKET_FILTER)
+        );
+        assert!(state.warnings.contains_key(crate::health::codes::DNS));
+        assert_eq!(health.strings().len(), 2);
+
+        // Release startup and verify map-poll disconnect observes the 10 s + 8 min grace delay.
+        hold_tx.send(true).expect("runner waiting on hold");
+        runner.wait_for_startup().await;
+        invalid_filter_tx.send_replace(false);
+        dns_health_tx.send_replace(None);
+
+        let node = Arc::new(crate::peer_tracker::tka_tests::peer_node(
+            "self",
+            stack.startup.to_bytes(),
+            Vec::new(),
+        ));
+        let map = map_status(None, &node);
+        runner.ask(map.clone()).await.unwrap();
+        assert!(health.strings().is_empty());
+
+        let disconnected = Status {
+            in_map_poll: false,
+            map: None,
+            ..map.clone()
+        };
+        runner.ask(disconnected).await.unwrap();
+        clock.advance(Duration::from_secs(10 + 7 * 60 + 59));
+        assert!(
+            health.strings().is_empty(),
+            "not-in-map-poll must stay hidden before 10s + 8m"
+        );
+        clock.advance(Duration::from_secs(1));
+        assert!(
+            health
+                .current_state()
+                .warnings
+                .contains_key(crate::health::codes::NOT_IN_MAP_POLL),
+            "not-in-map-poll must become visible at 10s + 8m"
+        );
+
+        // Reconnect clears it.
+        runner.ask(map).await.unwrap();
+        assert!(health.strings().is_empty());
     }
 
     /// A map-bearing status sent to the runner hands the engine its `Persist` key once the map's

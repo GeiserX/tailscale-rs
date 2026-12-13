@@ -89,12 +89,19 @@ pub(crate) struct Backend {
     /// Consecutive automatic re-auth attempts that have not recovered the node (see
     /// [`reauth_circuit_step`]).
     reauth_attempts: u32,
+    /// Structured health tracker updated on node removal and recovery
+    /// (Go `ipn/ipnlocal/local.go:1924-1934`).
+    health: crate::health::HealthTracker,
 }
 
 impl Backend {
     /// A backend in its start-up phase. `state` must hold [`DeviceState::Connecting`], the value
     /// [`project`](Self::project) gives before anything happened; nothing is published here.
-    pub(crate) fn new(state: watch::Sender<DeviceState>, epoch_cell: watch::Sender<Epoch>) -> Self {
+    pub(crate) fn new(
+        state: watch::Sender<DeviceState>,
+        epoch_cell: watch::Sender<Epoch>,
+        health: crate::health::HealthTracker,
+    ) -> Self {
         Self {
             state,
             epoch_cell,
@@ -106,6 +113,7 @@ impl Backend {
             node_removed: false,
             verdict: None,
             reauth_attempts: 0,
+            health,
         }
     }
 
@@ -226,6 +234,7 @@ impl Backend {
             return false;
         }
         self.node_removed = true;
+        self.health.set_node_removed(true);
         // Discard an old prompt, but let a new interactive login show its URL.
         self.auth_url = None;
         self.publish_if_modified();
@@ -238,6 +247,7 @@ impl Backend {
     /// [`submit_login`](Self::submit_login) after this returns.
     pub(crate) fn on_self_node(&mut self, action: ExpiryAction) -> bool {
         self.node_removed = false;
+        self.health.set_node_removed(false);
         self.auth_url = None;
         self.judge_self(action)
     }
@@ -346,7 +356,11 @@ mod tests {
     ) {
         let (state, state_rx) = watch::channel(DeviceState::Connecting);
         let (epoch, epoch_rx) = watch::channel(Epoch::initial());
-        (Backend::new(state, epoch), state_rx, epoch_rx)
+        (
+            Backend::new(state, epoch, crate::health::HealthTracker::new()),
+            state_rx,
+            epoch_rx,
+        )
     }
 
     /// A registered backend whose cells' current values are marked seen.
@@ -518,6 +532,49 @@ mod tests {
         assert_eq!(take(&mut rx), (DeviceState::NodeRemoved, true));
         assert!(!b.on_self_node(ExpiryAction::Expired));
         assert_eq!(take(&mut rx), (DeviceState::Expired, true));
+    }
+
+    /// `node-removed` stays unhealthy in the health tracker even when `DeviceState` transitions
+    /// from `NodeRemoved` to `NeedsLogin(url)` (Go `ipn/ipnlocal/local.go:1912-1934,2002`), and
+    /// clears only on a subsequent self node.
+    #[test]
+    fn node_removed_health_survives_auth_url_and_clears_on_self_node() {
+        let (state, mut rx) = watch::channel(DeviceState::Connecting);
+        let (epoch, _) = watch::channel(Epoch::initial());
+        let health = crate::health::HealthTracker::new();
+        let mut b = Backend::new(state, epoch, health.clone());
+        b.on_registered(Epoch::initial(), LoginGen::next());
+        rx.mark_unchanged();
+
+        assert!(!health.is_unhealthy(crate::health::codes::NODE_REMOVED));
+        b.on_poll_error(&StatusError::NodeRemoved);
+        assert_eq!(take(&mut rx), (DeviceState::NodeRemoved, true));
+        assert!(health.is_unhealthy(crate::health::codes::NODE_REMOVED));
+        assert!(
+            health
+                .current_state()
+                .warnings
+                .contains_key(crate::health::codes::NODE_REMOVED)
+        );
+
+        let login = url("https://login.example/recover");
+        b.on_auth_url(login.clone());
+        assert_eq!(take(&mut rx), (DeviceState::NeedsLogin(login), true));
+        assert!(
+            health.is_unhealthy(crate::health::codes::NODE_REMOVED),
+            "node-removed warning must survive NeedsLogin(url)"
+        );
+        assert!(
+            health
+                .current_state()
+                .warnings
+                .contains_key(crate::health::codes::NODE_REMOVED)
+        );
+
+        assert!(!b.on_self_node(ExpiryAction::Running));
+        assert_eq!(take(&mut rx), (DeviceState::Running, true));
+        assert!(!health.is_unhealthy(crate::health::codes::NODE_REMOVED));
+        assert!(health.current_state().warnings.is_empty());
     }
 
     /// A login URL publishes `NeedsLogin`; the same URL again does not notify, a new one
@@ -747,7 +804,7 @@ mod tests {
         ] {
             let (state, mut rx) = watch::channel(DeviceState::Connecting);
             let (epoch, _) = watch::channel(Epoch::initial());
-            let mut b = Backend::new(state.clone(), epoch);
+            let mut b = Backend::new(state.clone(), epoch, crate::health::HealthTracker::new());
             state.send_replace(alien.clone());
             rx.mark_unchanged();
             match event {
@@ -764,7 +821,7 @@ mod tests {
     fn decisions_do_not_read_the_cell() {
         let (state, mut rx) = watch::channel(DeviceState::Connecting);
         let (epoch, _) = watch::channel(Epoch::initial());
-        let mut b = Backend::new(state.clone(), epoch);
+        let mut b = Backend::new(state.clone(), epoch, crate::health::HealthTracker::new());
         b.on_registered(Epoch::initial(), LoginGen::next());
         assert!(b.on_self_node(ExpiryAction::Reauthenticate));
 

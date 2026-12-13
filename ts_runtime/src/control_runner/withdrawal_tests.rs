@@ -277,6 +277,7 @@ impl Rig {
                 dataplane: dataplane.clone(),
                 registered: Some((registered.0, registered.1, registered.2, setup.hold)),
                 key_tx: watch::Sender::new(ts_keys::PersistState::from(&*env.keys)),
+                health: crate::health::HealthTracker::new(),
             },
             kameo::mailbox::unbounded(),
         );

@@ -44,6 +44,8 @@ pub mod fallback_tcp;
 mod forwarder_actor;
 /// Client-side Funnel ingress termination (`tsnet`'s `ListenFunnel` data path).
 pub mod funnel;
+/// Structured, non-blocking health tracker (Go `health.Tracker`).
+pub mod health;
 /// Unified IPN notification bus ([`Notify`] / [`watch_ipn_bus`](Runtime::watch_ipn_bus)), mirroring
 /// Go `ipn` `LocalBackend.WatchNotifications` / the `WatchIPNBus` LocalAPI.
 pub mod ipn_bus;
@@ -88,6 +90,9 @@ pub use device_state::{DeviceState, RegistrationError};
 pub(crate) use env::Env;
 pub use error::{Error, ErrorKind};
 pub use exit_node_suggest::{ExitNodeSuggestion, SuggestExitNodeError};
+pub use health::{
+    HealthState, HealthTracker, Severity, UnhealthyState, UnhealthyStateAction, WarnableCode,
+};
 pub use ipn_bus::{IpnBusWatcher, Notify, NotifyWatchOpt};
 pub use status::{
     FileTarget, NetcheckReport, RegionLatency, Status, StatusNode, TailnetStatus, WhoIs,
@@ -193,12 +198,11 @@ pub struct Runtime {
     /// [`Runtime::whois`] to resolve the flow-scoped cap map (Go `apitype.WhoIsResponse.CapMap`).
     cap_grants_rx: watch::Receiver<packetfilter::CapGrants>,
     /// Receiver for the invalid-packet-filter health flag, fed by the packet-filter updater. Read by
-    /// [`Runtime::status`] to fill [`Status::health`].
+    /// [`Runtime::whois`] and sampled by [`health`](Self::health).
     invalid_filter_rx: packetfilter::InvalidPacketFilterRx,
-    /// Receiver for the host-DNS apply health warning, fed by `TunActor` (Go v1.106.0
-    /// `net/dns/manager.go:325-333`, `wgengine/userspace.go:947-948`). `None` when healthy or in
-    /// netstack mode. Read by [`Runtime::status`] to fill [`Status::health`].
-    dns_health_rx: watch::Receiver<Option<String>>,
+    /// Structured, non-blocking health tracker (Go `health.Tracker`). Read by [`Runtime::health`],
+    /// [`Runtime::health_state`], [`Runtime::is_node_removed`], and [`Runtime::status`].
+    health: health::HealthTracker,
     /// Live advertised-route preference (explicit subnet routes + the exit-node flag), seeded from
     /// the startup config. [`Runtime::set_advertise_routes`] and [`set_advertise_exit_node`] each
     /// mutate their part under this lock then re-send the composed set, so the two compose.
@@ -594,6 +598,10 @@ impl Runtime {
         // Control self-messages (stream pump and TKA sync results), so keep its mailbox
         // unbounded too. Publishers never wait for broker handling or subscriber capacity.
         // A stalled handler can accumulate inputs; supervision covers death, not stalls.
+        let health = health::HealthTracker::new();
+        health.attach_invalid_filter(invalid_filter_rx.clone());
+        health.attach_dns_health(dns_health_rx);
+
         let control = ControlRunner::spawn_with_mailbox(
             control_runner::Params {
                 config,
@@ -609,6 +617,7 @@ impl Runtime {
                 direct: direct.clone(),
                 multiderp: multiderp.clone(),
                 dataplane: dataplane.clone(),
+                health: health.clone(),
                 #[cfg(test)]
                 registered: None,
             },
@@ -675,7 +684,7 @@ impl Runtime {
             key_rx,
             cap_grants_rx,
             invalid_filter_rx,
-            dns_health_rx,
+            health,
             advertise,
             prev_suggestion: std::sync::Mutex::new(None),
             taildrop_reaper,
@@ -880,21 +889,11 @@ impl Runtime {
 
         let peers = peer_path_state(&self.direct, &self.multiderp, peers_with_ids).await;
 
-        let control_connected = self.control.ask(control_runner::ControlConnected).await?;
-        let status_behind = self
-            .control
-            .ask(control_runner::ControlStatusBehind)
-            .await?;
         Ok(Status::from_parts(
             self_node_domain.as_ref(),
             peers,
             self.active_exit_node(),
-            status::health_warnings(
-                *self.invalid_filter_rx.borrow(),
-                control_connected,
-                status_behind,
-                self.dns_health_rx.borrow().as_deref(),
-            ),
+            self.health.strings(),
         ))
     }
 
@@ -1580,6 +1579,32 @@ impl Runtime {
     /// The current device connection-[`DeviceState`].
     pub fn device_state(&self) -> DeviceState {
         self.state_rx.borrow().clone()
+    }
+
+    /// Visible health warning texts (Go `health.Tracker.Strings`, `health/health.go:999-1046`).
+    ///
+    /// Non-blocking: reads the shared [`HealthTracker`] directly without awaiting any actor
+    /// mailbox, so it can be called in every [`DeviceState`] including during startup registration.
+    pub fn health(&self) -> Vec<String> {
+        self.health.strings()
+    }
+
+    /// Structured snapshot of all visible, non-dependency-suppressed health warnings
+    /// (Go `health.Tracker.CurrentState`, `health/state.go:123-170`).
+    ///
+    /// Non-blocking: reads the shared [`HealthTracker`] directly without awaiting any actor
+    /// mailbox.
+    pub fn health_state(&self) -> health::HealthState {
+        self.health.current_state()
+    }
+
+    /// Whether control has reported this node as removed and no subsequent netmap has cleared it
+    /// (Go `ipn/ipnlocal/local.go:1912-1934,1954-1958,2002`).
+    ///
+    /// Non-blocking. Remains `true` even while [`device_state`](Self::device_state) transitions to
+    /// [`DeviceState::NeedsLogin`] with a fresh interactive login URL.
+    pub fn is_node_removed(&self) -> bool {
+        self.health.is_unhealthy(health::codes::NODE_REMOVED)
     }
 
     /// Watch the device connection-[`DeviceState`] (`Connecting` → `Running` / `NeedsLogin` /
