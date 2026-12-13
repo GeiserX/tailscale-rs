@@ -125,6 +125,10 @@ pub struct ChannelServer<H> {
     /// run as the policy-mapped user. `None` until a successful `auth_none`; a channel open with
     /// `None` here fails closed.
     accepted: Option<ChannelContext>,
+    /// The initial rule's `SshAccept` (`action0`), latched before any `holdAndDelegate` hop so
+    /// policy re-evaluation can compare against the original rule (Go `conn.action0`,
+    /// `ssh/tailssh/tailssh.go:487,1219-1238`).
+    initial_action: Option<SshAccept>,
     /// Identifier for this connection, shared by every session multiplexed on it.
     conn_id: String,
     /// How a "check" rule's `holdAndDelegate` URL reaches control. `None` refuses check rules.
@@ -400,6 +404,7 @@ fn check_instructions(message: String) -> Auth {
 
 struct PendingCheck {
     context: ChannelContext,
+    initial_action: SshAccept,
     awaiting_reply: bool,
 }
 
@@ -408,7 +413,11 @@ impl PendingCheck {
         self.context.ssh_user == user && self.awaiting_reply == reply
     }
 
-    fn offer(context: ChannelContext, interactive: bool) -> (Self, Auth) {
+    fn offer(
+        context: ChannelContext,
+        initial_action: SshAccept,
+        interactive: bool,
+    ) -> (Self, Auth) {
         let auth = if interactive {
             check_instructions(context.accept.recording_refusal_message.clone())
         } else {
@@ -422,11 +431,181 @@ impl PendingCheck {
         (
             Self {
                 context,
+                initial_action,
                 awaiting_reply: interactive,
             },
             auth,
         )
     }
+}
+
+/// Effective recording configuration for a connection (Go `recordingConfig`,
+/// `ssh/tailssh/tailssh.go:1638-1644`).
+fn effective_recording<'a>(
+    initial: &'a SshAccept,
+    final_accept: &'a SshAccept,
+) -> (
+    &'a [SocketAddr],
+    Option<&'a ts_control::SshRecorderFailureAction>,
+) {
+    if !final_accept.recorders.is_empty() {
+        (
+            &final_accept.recorders,
+            final_accept.on_recording_failure.as_ref(),
+        )
+    } else {
+        (&initial.recorders, initial.on_recording_failure.as_ref())
+    }
+}
+
+/// Multiset comparison of recorder lists (order-independent, duplicate-count-preserving),
+/// matching Go `recordersChanged` (`ssh/tailssh/tailssh.go:1260-1275`).
+fn recorders_changed(old: &[SocketAddr], fresh: &[SocketAddr]) -> bool {
+    if old.len() != fresh.len() {
+        return true;
+    }
+    let mut counts: HashMap<SocketAddr, usize> = HashMap::with_capacity(old.len());
+    for &r in old {
+        *counts.entry(r).or_insert(0) += 1;
+    }
+    for &r in fresh {
+        match counts.get_mut(&r) {
+            Some(c) if *c > 0 => *c -= 1,
+            _ => return true,
+        }
+    }
+    false
+}
+
+/// Compare recording-failure actions in both directions; `None` is equivalent to an empty action
+/// (Go `recFailureChanged`, `ssh/tailssh/tailssh.go:1288-1297`).
+fn rec_failure_changed(
+    old: Option<&ts_control::SshRecorderFailureAction>,
+    fresh: Option<&ts_control::SshRecorderFailureAction>,
+) -> bool {
+    let empty = ts_control::SshRecorderFailureAction::default();
+    old.unwrap_or(&empty) != fresh.unwrap_or(&empty)
+}
+
+/// Report whether `fresh` is a shorter session duration cap than `old`. Zero/absent means
+/// uncapped (the maximum). Mirrors Go `durShorter` (`ssh/tailssh/tailssh.go:1301-1309`).
+fn dur_shorter(fresh: Option<i64>, old: Option<i64>) -> bool {
+    let fresh = fresh.unwrap_or(0);
+    let old = old.unwrap_or(0);
+    if fresh == 0 {
+        return false;
+    }
+    if old == 0 {
+        return true;
+    }
+    fresh < old
+}
+
+/// Simple `*`/`?` glob matcher for `acceptEnv` patterns (Go `matchAcceptEnvPattern`).
+fn match_accept_env_pattern(pattern: &str, name: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let s: Vec<char> = name.chars().collect();
+    let (mut pi, mut si) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_si = 0usize;
+    while si < s.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == s[si]) {
+            pi += 1;
+            si += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_si = si;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_si += 1;
+            si = star_si;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Report whether `fresh` accepts strictly fewer env var patterns than `old` (Go
+/// `acceptEnvNarrowed`, `ssh/tailssh/tailssh.go:1317-1337`).
+fn accept_env_narrowed(old: &[String], fresh: &[String]) -> bool {
+    for o in old {
+        if fresh.iter().any(|f| f == o) {
+            continue;
+        }
+        if o == "*" || o.contains(['*', '?']) {
+            return true;
+        }
+        if !fresh.iter().any(|f| match_accept_env_pattern(f, o)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Report whether re-evaluating the current SSH policy revokes or narrows the latched grant
+/// (Go `materialPolicyChange`, `ssh/tailssh/tailssh.go:1148-1255`).
+///
+/// Returns `Some(reason)` when the connection or channel must be refused, and `None` when the
+/// grant remains valid.
+fn material_policy_change(
+    initial: &SshAccept,
+    final_accept: &SshAccept,
+    fresh: &SshDecision,
+) -> Option<String> {
+    let fresh = match fresh {
+        SshDecision::Accept(a) => a,
+        SshDecision::Deny(reason) => {
+            return Some(format!("policy evaluation denied: {reason:?}"));
+        }
+    };
+    if fresh.local_user != final_accept.local_user {
+        return Some(format!(
+            "local user changed from {:?} to {:?}",
+            final_accept.local_user, fresh.local_user
+        ));
+    }
+    if accept_env_narrowed(&final_accept.accept_env, &fresh.accept_env) {
+        return Some("accept-env pattern removed".to_owned());
+    }
+    let (old_recs, old_fail) = effective_recording(initial, final_accept);
+    let (fresh_recs, fresh_fail) = if !fresh.hold_and_delegate.is_empty() {
+        if initial.hold_and_delegate.is_empty() {
+            return Some("rule changed from Accept to HoldAndDelegate".to_owned());
+        }
+        effective_recording(fresh, final_accept)
+    } else {
+        effective_recording(fresh, fresh)
+    };
+    if recorders_changed(old_recs, fresh_recs) {
+        return Some("session recording obligation changed".to_owned());
+    }
+    if rec_failure_changed(old_fail, fresh_fail) {
+        return Some("recording-failure policy changed".to_owned());
+    }
+    if !fresh.hold_and_delegate.is_empty() {
+        return None;
+    }
+    if final_accept.allow_local_port_forwarding && !fresh.allow_local_port_forwarding {
+        return Some("local port forwarding revoked".to_owned());
+    }
+    if final_accept.allow_remote_port_forwarding && !fresh.allow_remote_port_forwarding {
+        return Some("remote port forwarding revoked".to_owned());
+    }
+    if final_accept.allow_agent_forwarding && !fresh.allow_agent_forwarding {
+        return Some("agent forwarding revoked".to_owned());
+    }
+    if dur_shorter(
+        fresh.session_duration_nanos,
+        final_accept.session_duration_nanos,
+    ) {
+        return Some("session duration cap shortened".to_owned());
+    }
+    None
 }
 
 /// The fail-closed gate for policy actions this server cannot honor, extracted as a pure predicate
@@ -500,6 +679,7 @@ impl<H> TailnetServer for ChannelServer<H> {
             dev,
             remote: addr,
             accepted: None,
+            initial_action: None,
             conn_id: crate::ssh::new_conn_id(crate::ssh::now_unix_secs()),
             local: None,
             held: None,
@@ -535,8 +715,13 @@ pub enum ChannelEvent {
 }
 
 impl<H: ChannelHandler> ChannelServer<H> {
-    fn offer_check(&mut self, ctx: ChannelContext, interactive: bool) -> Auth {
-        let (pending, auth) = PendingCheck::offer(ctx, interactive);
+    fn offer_check(
+        &mut self,
+        ctx: ChannelContext,
+        initial_action: SshAccept,
+        interactive: bool,
+    ) -> Auth {
+        let (pending, auth) = PendingCheck::offer(ctx, initial_action, interactive);
         self.pending = Some(pending);
         auth
     }
@@ -565,12 +750,33 @@ impl<H: ChannelHandler> ChannelServer<H> {
         resolve_hold(ctx.accept.clone(), &vars, fetcher, held.closed()).await
     }
 
+    /// Re-evaluate the current SSH policy against the latched grant (Go `recheckPolicy`,
+    /// `ssh/tailssh/tailssh.go:573-579,1107-1146`). Fails closed on lookup error or material
+    /// policy narrowing/revocation.
+    async fn recheck_policy(
+        &self,
+        initial: &SshAccept,
+        ctx: &ChannelContext,
+    ) -> Result<(), String> {
+        let (fresh, _) = self
+            .dev
+            .ssh_decision(self.remote, &ctx.ssh_user)
+            .await
+            .map_err(|e| format!("policy lookup failed: {e}"))?;
+        if let Some(reason) = material_policy_change(initial, &ctx.accept, &fresh) {
+            return Err(reason);
+        }
+        Ok(())
+    }
+
     async fn finish_auth(
         &mut self,
         mut ctx: ChannelContext,
+        initial_action: SshAccept,
         interactive: bool,
     ) -> std::io::Result<Auth> {
-        if !ctx.accept.hold_and_delegate.is_empty() {
+        let was_held = !ctx.accept.hold_and_delegate.is_empty();
+        if was_held {
             let Some(held) = &self.held else {
                 return Ok(Auth::reject());
             };
@@ -589,8 +795,14 @@ impl<H: ChannelHandler> ChannelServer<H> {
                 }
             }
             if !ctx.accept.hold_and_delegate.is_empty() {
-                return Ok(self.offer_check(ctx, interactive));
+                return Ok(self.offer_check(ctx, initial_action, interactive));
             }
+        }
+        // Cover policy changes that arrived while the connection was held (Go
+        // `ssh/tailssh/tailssh.go:573-579`).
+        if was_held && let Err(reason) = self.recheck_policy(&initial_action, &ctx).await {
+            tracing::warn!(%reason, "ssh: policy changed during held check; refusing");
+            return Ok(Auth::reject());
         }
         // Gate the final action, including any recording obligation added by control.
         if let Some(message) = unsupported_action_refusal(&ctx.accept, H::RECORDS_SESSION) {
@@ -598,6 +810,7 @@ impl<H: ChannelHandler> ChannelServer<H> {
             return Ok(Auth::reject());
         }
         tracing::debug!(local_user = %ctx.accept.local_user, "ssh: policy accepted connection");
+        self.initial_action = Some(initial_action);
         self.accepted = Some(ctx);
         Ok(Auth::Accept)
     }
@@ -624,6 +837,7 @@ where
                 return Ok(Auth::reject());
             }
         };
+        let initial_action = accept.clone();
         let ctx = ChannelContext {
             accept,
             ssh_user: user.to_string(),
@@ -634,9 +848,9 @@ where
         if !ctx.accept.hold_and_delegate.is_empty()
             && !ctx.accept.recording_refusal_message.is_empty()
         {
-            return Ok(self.offer_check(ctx, false));
+            return Ok(self.offer_check(ctx, initial_action, false));
         }
-        Ok(self.finish_auth(ctx, false).await?)
+        Ok(self.finish_auth(ctx, initial_action, false).await?)
     }
 
     async fn auth_keyboard_interactive<'a>(
@@ -655,9 +869,11 @@ where
             if answers.next().is_some() {
                 return Ok(Auth::reject());
             }
-            return Ok(self.finish_auth(check.context, true).await?);
+            return Ok(self
+                .finish_auth(check.context, check.initial_action, true)
+                .await?);
         }
-        Ok(self.offer_check(check.context, true))
+        Ok(self.offer_check(check.context, check.initial_action, true))
     }
 
     async fn channel_open_session(
@@ -671,7 +887,9 @@ where
         // Fail closed: a channel open must be preceded by a successful `auth_none` that stashed
         // the accepted identity. If it is somehow absent, refuse to open the channel rather than
         // run a handler with no authorized user.
-        let Some(ctx) = self.accepted.clone() else {
+        let (Some(ctx), Some(initial_action)) =
+            (self.accepted.clone(), self.initial_action.as_ref())
+        else {
             tracing::error!(
                 channel = ?channel.id(),
                 "ssh: channel open with no accepted identity; refusing"
@@ -681,6 +899,23 @@ where
                 .await;
             return Ok(());
         };
+
+        // Re-evaluate the current SSH policy before opening a new session on this connection
+        // (Go `recheckPolicy`, `ssh/tailssh/tailssh.go:1107-1146`). If the grant was revoked or
+        // narrowed, drop the latched identity and refuse the channel.
+        if let Err(reason) = self.recheck_policy(initial_action, &ctx).await {
+            tracing::warn!(
+                channel = ?channel.id(),
+                %reason,
+                "ssh: policy no longer permits session; refusing channel"
+            );
+            self.accepted = None;
+            self.initial_action = None;
+            reply
+                .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        }
 
         // Bound the number of concurrent channels (each opens a session/handler — e.g. a login
         // shell). Without this an authorized-but-hostile peer could open unbounded channels on one
@@ -1012,7 +1247,8 @@ mod tests {
             src_node: None,
             conn_id: String::new(),
         };
-        let (check, auth) = PendingCheck::offer(ctx, false);
+        let initial = ctx.accept.clone();
+        let (check, auth) = PendingCheck::offer(ctx, initial, false);
         let Auth::Reject {
             proceed_with_methods: Some(methods),
             partial_success: false,
@@ -1024,7 +1260,7 @@ mod tests {
         assert!(check.matches("alice", false));
         assert!(!check.matches("bob", false));
         assert!(!check.matches("alice", true));
-        let (check, auth) = PendingCheck::offer(check.context, true);
+        let (check, auth) = PendingCheck::offer(check.context, check.initial_action, true);
         assert!(matches!(auth, Auth::Partial { .. }));
         assert!(check.matches("alice", true));
         assert!(!check.matches("bob", true));
@@ -1325,6 +1561,147 @@ mod tests {
         assert_eq!(
             unsupported_action_refusal(&accept(&[], "", "ignored"), false),
             None
+        );
+    }
+
+    #[test]
+    fn material_policy_change_detects_revocation_and_narrowing() {
+        use super::{SshDecision, material_policy_change};
+        use crate::ssh::SshDenyReason;
+
+        let base = accept(&[], "", "");
+        assert_eq!(
+            material_policy_change(&base, &base, &SshDecision::Accept(base.clone())),
+            None
+        );
+
+        // Policy denied -> material.
+        assert!(
+            material_policy_change(
+                &base,
+                &base,
+                &SshDecision::Deny(SshDenyReason::NoRuleMatched)
+            )
+            .is_some()
+        );
+
+        // Local user changed -> material.
+        let mut other_user = base.clone();
+        other_user.local_user = "ubuntu".to_string();
+        assert!(material_policy_change(&base, &base, &SshDecision::Accept(other_user)).is_some());
+
+        // Accept changed to HoldAndDelegate -> material.
+        let fresh_hold = accept(&[], "https://unused/check", "");
+        assert!(material_policy_change(&base, &base, &SshDecision::Accept(fresh_hold)).is_some());
+
+        // Forwarding revoked -> material; newly granted -> non-material.
+        let mut with_fwd = base.clone();
+        with_fwd.allow_agent_forwarding = true;
+        assert!(
+            material_policy_change(&with_fwd, &with_fwd, &SshDecision::Accept(base.clone()))
+                .is_some()
+        );
+        assert_eq!(
+            material_policy_change(&base, &base, &SshDecision::Accept(with_fwd)),
+            None
+        );
+
+        // Session duration shortened or newly capped -> material; lengthened or uncapped -> ok.
+        let mut cap_60 = base.clone();
+        cap_60.session_duration_nanos = Some(60_000_000_000);
+        let mut cap_30 = base.clone();
+        cap_30.session_duration_nanos = Some(30_000_000_000);
+        assert!(
+            material_policy_change(&base, &base, &SshDecision::Accept(cap_60.clone())).is_some()
+        );
+        assert!(material_policy_change(&cap_60, &cap_60, &SshDecision::Accept(cap_30)).is_some());
+        assert_eq!(
+            material_policy_change(&cap_60, &cap_60, &SshDecision::Accept(base.clone())),
+            None
+        );
+    }
+
+    #[test]
+    fn material_policy_change_checks_accept_env_and_recording_multiset() {
+        use super::{SshDecision, material_policy_change};
+
+        // acceptEnv widening (FOO_1 -> FOO_*) is non-material; removing a literal or wildcard is
+        // material (Go ssh/tailssh/tailssh.go:1317-1337).
+        let mut old_env = accept(&[], "", "");
+        old_env.accept_env = vec!["FOO_1".to_string()];
+        let mut widened_env = accept(&[], "", "");
+        widened_env.accept_env = vec!["FOO_*".to_string()];
+        assert_eq!(
+            material_policy_change(
+                &old_env,
+                &old_env,
+                &SshDecision::Accept(widened_env.clone())
+            ),
+            None
+        );
+        // Removing a wildcard pattern is material even if a literal remains.
+        assert!(
+            material_policy_change(
+                &widened_env,
+                &widened_env,
+                &SshDecision::Accept(old_env.clone())
+            )
+            .is_some()
+        );
+
+        // Reordered recorder list is non-material; changed count or failure action is material
+        // (Go ssh/tailssh/tailssh.go:1260-1297).
+        let rec_ab = accept(&["192.0.2.10:80", "192.0.2.11:80"], "", "");
+        let rec_ba = accept(&["192.0.2.11:80", "192.0.2.10:80"], "", "");
+        let rec_aa = accept(&["192.0.2.10:80", "192.0.2.10:80"], "", "");
+        assert_eq!(
+            material_policy_change(&rec_ab, &rec_ab, &SshDecision::Accept(rec_ba)),
+            None
+        );
+        assert!(material_policy_change(&rec_ab, &rec_ab, &SshDecision::Accept(rec_aa)).is_some());
+
+        // None and empty default SSHRecorderFailureAction are equivalent.
+        let mut rec_empty_fail = rec_ab.clone();
+        rec_empty_fail.on_recording_failure = Some(ts_control::SshRecorderFailureAction::default());
+        assert_eq!(
+            material_policy_change(&rec_ab, &rec_ab, &SshDecision::Accept(rec_empty_fail)),
+            None
+        );
+        let mut rec_reject_fail = rec_ab.clone();
+        rec_reject_fail.on_recording_failure = Some(ts_control::SshRecorderFailureAction {
+            reject_session_with_message: "must record".to_string(),
+            ..Default::default()
+        });
+        assert!(
+            material_policy_change(&rec_ab, &rec_ab, &SshDecision::Accept(rec_reject_fail))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn material_policy_change_preserves_delegated_hold_grant_unless_recording_changes() {
+        use super::{SshDecision, material_policy_change};
+
+        let initial_hold = accept(&["192.0.2.10:80"], "https://unused/check", "");
+        let final_accept = accept(&[], "", "");
+        let same_hold = accept(&["192.0.2.10:80"], "https://unused/check", "");
+        assert_eq!(
+            material_policy_change(
+                &initial_hold,
+                &final_accept,
+                &SshDecision::Accept(same_hold)
+            ),
+            None
+        );
+
+        let changed_hold = accept(&["192.0.2.99:80"], "https://unused/check", "");
+        assert!(
+            material_policy_change(
+                &initial_hold,
+                &final_accept,
+                &SshDecision::Accept(changed_hold)
+            )
+            .is_some()
         );
     }
 }
