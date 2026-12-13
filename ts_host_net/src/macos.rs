@@ -18,7 +18,10 @@ use std::{
 
 use ipnet::Ipv4Net;
 
-use crate::{HostDns, HostNet, HostNetError, HostRoutes, linux::InstalledRoutes, valid_dns_name};
+use crate::{
+    HostDns, HostNet, HostNetError, HostRoutes, linux::InstalledRoutes, primary_and_domains,
+    valid_dns_name,
+};
 
 /// `route(8)` binary path. On macOS `route(8)` lives in `/sbin` (NOT `/usr/sbin`, which is the
 /// Linux/iproute2 location and does not exist here) — a wrong path makes `Command::new` fail with
@@ -55,8 +58,8 @@ impl MacOsHostNet {
         dns: &HostDns,
         mut run: impl FnMut(&str) -> Result<Output, HostNetError>,
     ) -> Result<(), HostNetError> {
-        // Go net/dns/manager_darwin.go:61-70,123. A dictionary with no
-        // SupplementalMatchDomains would turn this into a global resolver.
+        // Go net/dns/manager_darwin.go:61-70,123. An empty scope withdraws:
+        // only an explicit root entry installs a primary resolver.
         let remove = dns.nameservers.is_empty() || dns.match_domains.is_empty();
         let script = if remove {
             if !self.dns_set {
@@ -143,15 +146,28 @@ pub(crate) fn scutil_set_script(
     let mut script = String::new();
     script.push_str("open\n");
     script.push_str("d.init\n");
-    script.push_str(&format!("d.add ServerAddresses * {servers}\n"));
-    if !match_domains.is_empty() {
-        for d in match_domains {
-            if !valid_dns_name(d) {
-                return Err(HostNetError::Dns(format!("invalid match domain: {d:?}")));
-            }
+    let (primary, domains) = primary_and_domains(match_domains);
+    for d in &domains {
+        if !valid_dns_name(d) {
+            return Err(HostNetError::Dns(format!("invalid match domain: {d:?}")));
         }
-        let domains = match_domains.join(" ");
-        script.push_str(&format!("d.add SupplementalMatchDomains * {domains}\n"));
+    }
+    let domains = domains.join(" ");
+    if primary {
+        // Go v1.106.0 net/dns/manager_darwin.go:135-158: a default resolver
+        // with the search domains kept.
+        script.push_str("d.add SearchOrder # 100000\n");
+        script.push_str(&format!("d.add ServerAddresses * {servers}\n"));
+        // An empty SupplementalMatchDomains entry makes this a default resolver.
+        script.push_str("d.add SupplementalMatchDomains * \"\"\n");
+        if !domains.is_empty() {
+            script.push_str(&format!("d.add SearchDomains * {domains}\n"));
+        }
+    } else {
+        script.push_str(&format!("d.add ServerAddresses * {servers}\n"));
+        if !domains.is_empty() {
+            script.push_str(&format!("d.add SupplementalMatchDomains * {domains}\n"));
+        }
     }
     script.push_str(&format!("set {DNS_KEY}\n"));
     script.push_str("quit\n");
@@ -265,6 +281,49 @@ mod tests {
             match_domains: vec![],
             ..scoped_dns()
         });
+    }
+
+    // Go v1.106.0 net/dns/manager_darwin.go:61-67,135-158. The root entry
+    // installs a default resolver that keeps the search domains; split DNS
+    // replaces it, and an empty config removes the key.
+    #[test]
+    fn primary_dns_installs_default_resolver_with_search_domains() {
+        let primary = HostDns {
+            match_domains: vec!["corp.example".into(), crate::PRIMARY_RESOLVER_DOMAIN.into()],
+            ..scoped_dns()
+        };
+        let mut host = MacOsHostNet::new();
+        let mut calls = Vec::new();
+        for dns in [&primary, &scoped_dns(), &HostDns::default()] {
+            host.apply_dns_with(dns, |script| {
+                calls.push(script.to_owned());
+                Ok(output("", ""))
+            })
+            .unwrap();
+        }
+        assert_eq!(
+            calls,
+            [
+                "open\n\
+                 d.init\n\
+                 d.add SearchOrder # 100000\n\
+                 d.add ServerAddresses * 100.100.100.100\n\
+                 d.add SupplementalMatchDomains * \"\"\n\
+                 d.add SearchDomains * corp.example\n\
+                 set State:/Network/Service/tailscale-rs/DNS\n\
+                 quit\n"
+                    .to_owned(),
+                "open\n\
+                 d.init\n\
+                 d.add ServerAddresses * 100.100.100.100\n\
+                 d.add SupplementalMatchDomains * corp.example\n\
+                 set State:/Network/Service/tailscale-rs/DNS\n\
+                 quit\n"
+                    .to_owned(),
+                scutil_teardown_script(),
+            ]
+        );
+        assert!(!host.dns_set);
     }
 
     fn check_withdrawal(empty: HostDns) {
@@ -416,9 +475,11 @@ mod tests {
     /// The script `scutil_set_script` produces with NO match domains is a `ServerAddresses`-only
     /// dict — which macOS configd treats as the PRIMARY/GLOBAL resolver (it captures all host DNS).
     /// `scutil_set_script` still produces it (it is a pure builder), but `apply_dns` now refuses to
-    /// CALL it with empty match domains (see `apply_dns_skips_when_no_match_domains`), so this global
-    /// shape is never installed in production. The test pins the shape so the hazard is documented
-    /// and a future caller that bypasses the guard is reminded what it would emit.
+    /// CALL it with empty match domains (see `apply_dns_skips_when_no_match_domains`). A primary
+    /// resolver is only ever installed through the explicit root entry, in Go's shape (see
+    /// `primary_dns_installs_default_resolver_with_search_domains`). The test pins the shape so the
+    /// hazard is documented and a future caller that bypasses the guard is reminded what it would
+    /// emit.
     #[test]
     fn scutil_set_script_no_match_domains_omits_line() {
         let script = scutil_set_script(
