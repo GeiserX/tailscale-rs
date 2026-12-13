@@ -437,6 +437,27 @@ async fn the_loop_ends_with_its_handles_or_its_receiver() {
         .unwrap();
 }
 
+/// A reserved login slot keeps the loop running after the last handle is gone, as the command
+/// queue always did: the link cell closing with the handles does not end it. The loop ends once
+/// the slot is used and the queue is drained.
+#[tokio::test(start_paused = true)]
+async fn a_reserved_login_outlives_the_handles() {
+    let mut client = start(|_| FakeControl::with_keep_alives());
+    client.next_update().await;
+    let permit = client.handle.try_reserve_login().expect("room for a login");
+    drop(client.handle);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(
+        !client.task.is_finished(),
+        "the reserved slot keeps the loop"
+    );
+    permit.send(LoginGen::next(), LoginFlags::default());
+    tokio::time::timeout(Duration::from_secs(1), client.task)
+        .await
+        .expect("the loop ended")
+        .unwrap();
+}
+
 /// Take the loop's status receiver, leaving a closed one in its place.
 fn take_statuses(client: &mut Loop) -> StatusReceiver {
     core::mem::replace(&mut client.statuses, StatusReceiver(mpsc::channel(1).1))

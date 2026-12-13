@@ -1251,6 +1251,9 @@ pub(super) struct ClientLoop {
     link: watch::Receiver<LinkLevel>,
     link_paused: bool,
     outages_seen: u64,
+    /// Whether a handle still holds the link cell. Its end does not end the loop: a reserved login
+    /// slot keeps the command queue open after the last handle, and the queue decides the end.
+    link_open: bool,
     control_time: watch::Sender<Option<ControlTimeSample>>,
     consent_urls: mpsc::Sender<(Epoch, Url)>,
     last_consent_url: Option<Url>,
@@ -1331,6 +1334,7 @@ impl ClientLoop {
             link,
             link_paused: false,
             outages_seen: 0,
+            link_open: true,
             control_time,
             consent_urls,
             last_consent_url: None,
@@ -1394,10 +1398,10 @@ impl ClientLoop {
             let wake = tokio::select! {
                 biased;
                 () = self.status_tx.closed() => Wake::Closed,
-                changed = self.link.changed() => match changed {
-                    Ok(()) => Wake::Link,
-                    Err(_) => Wake::Closed,
-                },
+                changed = self.link.changed(), if self.link_open => {
+                    self.link_open = changed.is_ok();
+                    Wake::Link
+                }
                 work = self.m.next() => Wake::Work(work),
                 command = self.cmd_rx.recv(), if self.cmd_peek.is_none() => Wake::Command(command),
                 permit = self.status_tx.reserve(), if pending => match permit {
