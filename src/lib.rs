@@ -1548,8 +1548,8 @@ impl Device {
     ///
     /// `Ok` means the preference is stored and handed to the runtime; an error means the runtime
     /// could not take it. It does not confirm the host routes: in TUN mode they are applied
-    /// right after, and a host that refuses them leaves the TUN unrouted (fail-closed) with the
-    /// error logged, as for every other route change.
+    /// right after. If the host refuses them, the error is logged, the previous host routes stay,
+    /// and the next update tries again, as for every other route change.
     pub async fn set_exit_node_allow_lan_access(&self, allow: bool) -> Result<(), Error> {
         self.runtime
             .set_exit_node_allow_lan_access(allow)

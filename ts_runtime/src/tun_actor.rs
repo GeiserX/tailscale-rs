@@ -2093,20 +2093,7 @@ impl Message<Arc<PeerState>> for TunActor {
             self.reconcile_host_dns();
 
             if let Some(e) = route_err {
-                // FAIL-CLOSED, exactly like the build path: drop the host guard so its `Drop`
-                // reverses all host route/DNS state (no half-configured FIB can leak or black-hole);
-                // the actor stays up but the TUN is now unrouted — idle. A subsequent peer/control
-                // update will not re-program (the guard is gone), so this is a terminal idle, the
-                // host-side analogue of the build path's `teardown(); return`.
-                //
-                // Unlike the build path (which returns before the pumps are spawned, so the device
-                // Arc drops and the interface goes fully down), here the pump tasks keep the
-                // interface UP with only its on-link self `/32`. That is still fail-closed: with
-                // every peer/exit/subnet route removed from the host FIB, the OS steers no
-                // peer/internet traffic into the TUN — the surviving on-link `/32` is just the
-                // node's own address. Routes torn down ⟹ no leak, even though the iface lingers.
-                tracing::error!(error = %e, "host route re-steer failed; tearing down host FIB (fail-closed)");
-                self.host_guard = None;
+                log_resteer_failure(&e);
             }
         }
     }
@@ -2137,12 +2124,28 @@ impl Message<crate::MajorLinkChange> for TunActor {
             // (`ipn/ipnlocal/local.go:6978-6986`).
             self.last_lan_subnets.clear();
             if let Some(Err(e)) = self.apply_host_routes(true) {
-                // Fail-closed, as on the peer-state path.
-                tracing::error!(error = %e, "host route re-steer failed; tearing down host FIB (fail-closed)");
-                self.host_guard = None;
+                log_resteer_failure(&e);
             }
         }
     }
+}
+
+/// A live route update failed on a device whose routes were already in place.
+///
+/// The guard and its routes stay. `HostNet::apply_routes` rolls back its own partial state on
+/// error, so the host keeps the routes of the last successful apply. If that apply had an exit
+/// node, its default routes keep internet traffic in the TUN. Dropping the guard instead would remove them,
+/// and host traffic would follow the uplink's default route around the exit node. It would also
+/// stop every later retry. The next peer-state update or link change applies the routes again.
+///
+/// Go does the same: a failed `router.Set` is logged and recorded as router health, and the
+/// engine keeps its router (v1.106.0 `wgengine/userspace.go:913-921`). The build path still
+/// tears down, because nothing was routed before it.
+fn log_resteer_failure(error: &ts_host_net::HostNetError) {
+    tracing::error!(
+        %error,
+        "host route re-steer failed; keeping the previous host routes and retrying on the next update"
+    );
 }
 
 /// The self key's expiry passed: reconcile host DNS, as Go's netmap expiry timer reruns the
@@ -5776,7 +5779,10 @@ mod tests {
                 l.dns_calls[1].nameservers.is_empty(),
                 "withdrawal must still run after a route failure"
             );
-            assert_eq!(l.teardowns, 1, "fail-closed route error still tears down");
+            assert_eq!(
+                l.teardowns, 0,
+                "a live route error keeps the previous routes"
+            );
             assert!(
                 dns_health_rx
                     .borrow()
@@ -6380,6 +6386,68 @@ mod tests {
             prefs.exit_node_allow_lan_access.send_replace(false);
             actor.ask(MajorLinkChange).await.unwrap();
             assert_eq!(log.lock().unwrap().route_calls.len(), 3);
+        }
+
+        // Go v1.106.0 wgengine/userspace.go:913-921: a failed router.Set is logged and the engine
+        // keeps its router. A failed live re-steer (peer state or link change) must not tear down
+        // the exit node's routes, or host traffic follows the uplink around the exit node; the
+        // next update applies the routes again.
+        #[tokio::test]
+        async fn failed_resteer_keeps_the_exit_routes_and_retries() {
+            let lan: ipnet::Ipv4Net = "192.168.77.0/24".parse().unwrap();
+            let (actor, _env, prefs, _dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let (host, log) = FakeHostNet::pair();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            let selector =
+                ts_control::ExitNodeSelector::StableId(ts_control::StableNodeId("exit".to_owned()));
+            prefs.exit_node.send_replace(Some(selector));
+            prefs.exit_node_allow_lan_access.send_replace(true);
+            actor
+                .ask(super::super::SetLanSubnetsForTest(vec![ipnet::IpNet::V4(
+                    lan,
+                )]))
+                .await
+                .unwrap();
+            let exit_peer = super::tailnet_peer("exit", 2, "100.64.0.2", &["0.0.0.0/0"]);
+            actor.ask(peer_state_with(&[&exit_peer])).await.unwrap();
+
+            log.lock()
+                .unwrap()
+                .route_results
+                .push_back(Err("route busy".into()));
+            actor.ask(peer_state_with(&[&exit_peer])).await.unwrap();
+            log.lock()
+                .unwrap()
+                .route_results
+                .push_back(Err("route busy".into()));
+            actor.ask(MajorLinkChange).await.unwrap();
+            assert_eq!(
+                log.lock().unwrap().teardowns,
+                0,
+                "a failed live re-steer must keep the exit routes"
+            );
+
+            actor.ask(peer_state_with(&[&exit_peer])).await.unwrap();
+            actor.ask(MajorLinkChange).await.unwrap();
+            let l = log.lock().unwrap();
+            assert_eq!(
+                l.route_calls.len(),
+                5,
+                "every later update applies the routes again"
+            );
+            assert!(
+                l.route_calls[4]
+                    .routed
+                    .contains(&"0.0.0.0/0".parse().unwrap())
+            );
+            assert_eq!(l.teardowns, 0);
         }
 
         // Go v1.106.0 ipn/ipnlocal/local.go:6972-6997:

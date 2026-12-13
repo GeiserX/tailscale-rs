@@ -1476,8 +1476,9 @@ impl Runtime {
     ///
     /// `Ok` means the preference is stored and the peer state was republished to the actors
     /// that apply it; an error means the republish did not happen. It does not confirm the host
-    /// routes: in TUN mode the TUN actor applies them afterwards, logs a failure, and keeps the
-    /// TUN unrouted (fail-closed) when the host refuses them, as on every other route change.
+    /// routes: in TUN mode the TUN actor applies them afterwards. If the host refuses them, it
+    /// logs the error, keeps the previous host routes, and tries again on the next update, as on
+    /// every other route change.
     pub async fn set_exit_node_allow_lan_access(&self, allow: bool) -> Result<(), Error> {
         self.exit_node_allow_lan_access_tx.send_replace(allow);
         self.peer_tracker
