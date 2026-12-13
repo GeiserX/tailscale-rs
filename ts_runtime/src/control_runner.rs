@@ -321,8 +321,7 @@ impl kameo::Actor for ControlRunner {
             let registration = async {
                 #[cfg(test)]
                 if let Some((client, statuses, sideband)) = registered {
-                    params.env.subscribe::<DerpLatencyMeasurement>(&slf).await?;
-                    params.env.subscribe::<EndpointAdvertisement>(&slf).await?;
+                    subscribe_inputs(&params.env, &slf).await?;
                     return Ok((
                         client,
                         statuses,
@@ -447,8 +446,7 @@ impl kameo::Actor for ControlRunner {
                         )
                         .await?;
 
-                        params.env.subscribe::<DerpLatencyMeasurement>(&slf).await?;
-                        params.env.subscribe::<EndpointAdvertisement>(&slf).await?;
+                        subscribe_inputs(&params.env, &slf).await?;
                         Ok::<_, ControlRunnerError>(started)
                     };
 
@@ -2994,6 +2992,37 @@ pub(crate) fn wire_endpoints(eps: &[ts_magicsock::SelfEndpoint]) -> Vec<Endpoint
             },
         })
         .collect()
+}
+
+/// Subscribe the runner to the bus messages it acts on. Both start-up paths call this, once the
+/// control client exists.
+async fn subscribe_inputs(
+    env: &crate::Env,
+    slf: &ActorRef<ControlRunner>,
+) -> Result<(), crate::Error> {
+    env.subscribe::<DerpLatencyMeasurement>(slf).await?;
+    env.subscribe::<EndpointAdvertisement>(slf).await?;
+    env.subscribe::<LinkState>(slf).await
+}
+
+/// Published when the host's network link goes down or comes back (the opt-in network monitor's
+/// `Offline` and every other action). The runner pauses the control client while it is down
+/// (Go `LocalBackend.pauseOrResumeControlClientLocked`, `ipn/ipnlocal/local.go:1159-1165`).
+///
+/// The bus has no replay: a change before the runner subscribes is not seen.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LinkState {
+    /// Whether any usable network path is up.
+    pub up: bool,
+}
+
+impl Message<LinkState> for ControlRunner {
+    type Reply = ();
+
+    async fn handle(&mut self, msg: LinkState, _ctx: &mut Context<Self, Self::Reply>) {
+        tracing::debug!(up = msg.up, "host link state");
+        self.client.handle().set_paused(!msg.up);
+    }
 }
 
 impl Message<EndpointAdvertisement> for ControlRunner {
@@ -7324,6 +7353,9 @@ mod status_handoff_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod link_pause_tests;
 
 #[cfg(test)]
 pub(crate) mod test_support {

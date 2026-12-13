@@ -220,9 +220,9 @@ fn held_maps(n: usize) -> Vec<&'static str> {
 // ---- Go `auto_test.go` and the run loop's machines ----
 
 /// Go `TestMapRoutineBackoffCanBePaused`: while the map routine waits to reconnect, the client
-/// still takes its next instruction at once. Go pauses it; this client has no pause yet, so the
-/// instruction is a login, which ends the wait (Go's `Login` cancels the `mapCtx` the wait is on),
-/// while a node-state change during the wait leaves it running and rides on the next poll.
+/// still takes its next instruction at once. Here the instruction is a login, which ends the wait
+/// (Go's `Login` cancels the `mapCtx` the wait is on), while a node-state change during the wait
+/// leaves it running and rides on the next poll. The pause itself is `pause_in_backoff_resumes_at_once`.
 #[tokio::test(start_paused = true)]
 async fn reconnect_wait_serves_a_login_at_once() {
     let mut client = start(|attempt| match attempt {
@@ -734,9 +734,10 @@ async fn rate_limited_update_waits_then_sends_the_latest_state() {
     }
 }
 
-/// The update wait outlives the map poll, however the poll ends (the watchdog on a silent poll,
-/// control closing it, a failed reconnect): the next poll holds its post-connect update back
-/// until the wait is over and then sends the latest state. Go's `updateRoutine` waits on a
+/// The update wait outlives the map poll, however the poll ends on its own (the watchdog on a silent
+/// poll, control closing it, a failed reconnect): the next poll holds its post-connect update back
+/// until the wait is over and then sends the latest state. A login or a host link going down ends
+/// it. Go's `updateRoutine` waits on a
 /// context a failed map poll does not cancel (`auto.go:76,98`).
 #[tokio::test(start_paused = true)]
 async fn rate_limited_update_wait_outlives_the_poll() {
@@ -1656,6 +1657,7 @@ async fn a_dropped_login_permit_submits_nothing() {
         carried: watch::Sender::new(CarriedNodeState::default()),
         connected: watch::channel(false).1,
         pauses: Arc::default(),
+        link: watch::Sender::new(LinkLevel::default()),
     };
     let permit = handle.try_reserve_login().unwrap();
     assert_eq!(handle.try_reserve_login().unwrap_err(), SubmitError::Busy);
@@ -1683,6 +1685,7 @@ async fn a_logout_on_a_full_queue_is_not_submitted() {
         carried: watch::Sender::new(CarriedNodeState::default()),
         connected: watch::channel(false).1,
         pauses: Arc::default(),
+        link: watch::Sender::new(LinkLevel::default()),
     };
     handle
         .try_reserve_login()
@@ -2276,4 +2279,451 @@ async fn dial_plan_from_control_lands_while_a_dial_is_in_flight() {
         connector.update_dial_plan(&plan(2, 0));
     }
     assert_eq!(connector.dial_plan(), plan(2, 0), "the new plan was kept");
+}
+
+// ---- The host link: `ControlHandle::set_paused` (Go `Auto.SetPaused`) ----
+
+/// The paths of the requests control received since the last call.
+fn drain(client: &mut Loop) -> Vec<String> {
+    let mut paths = Vec::new();
+    while let Ok((path, json, _)) = client.received.try_recv() {
+        let kind = match (path.as_str(), &json["Expiry"], &json["Stream"]) {
+            ("/machine/register", expiry, _) if !expiry.is_null() => "expiry",
+            ("/machine/map", _, serde_json::Value::Bool(true)) => "map poll",
+            ("/machine/map", ..) => "update",
+            _ => path.as_str(),
+        };
+        paths.push(kind.to_owned());
+    }
+    paths
+}
+
+/// A control server whose poll opens with a self node and a peer, then stays up on keep-alives.
+fn polling() -> FakeControl {
+    FakeControl {
+        stream_prefix: frames(&[SELF_AND_PEER]),
+        ..FakeControl::with_keep_alives()
+    }
+}
+
+fn map_poll(json: &serde_json::Value) -> bool {
+    json["Stream"] == true
+}
+
+/// A control server that answers every map poll of its attempt with `status` and no delay.
+fn failing_polls() -> FakeControl {
+    rejecting(|path, json| {
+        (path == "/machine/map" && map_poll(json)).then_some(Rejection {
+            status: 500,
+            retry_after: None,
+            body: "down",
+        })
+    })
+}
+
+async fn wait_connected(client: &Loop) {
+    for _ in 0..3600 {
+        if client.handle.is_connected() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    panic!("the poll did not connect");
+}
+
+/// Go `TestMapRoutineBackoffCanBePaused` (`auto_test.go:17-66`), for the open poll: pausing ends
+/// the poll at once, with a stopped status if it was in a map poll, and nothing is requested for
+/// as long as the pause lasts, however long the watchdog and keep-alive periods; unpausing opens
+/// a new poll, whose watchdog starts fresh.
+#[tokio::test(start_paused = true)]
+async fn pause_cancels_the_open_poll() {
+    for (case, map_in_poll) in [("a map poll", true), ("keep-alives only", false)] {
+        let mut client = start(move |_| {
+            if map_in_poll {
+                polling()
+            } else {
+                FakeControl::with_keep_alives()
+            }
+        });
+        wait_connected(&client).await;
+        drain(&mut client);
+        client.handle.set_paused(true);
+        assert!(client.handle.link_paused());
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert!(!client.handle.is_connected(), "{case}");
+        if !map_in_poll {
+            assert!(
+                client.statuses.0.try_recv().is_err(),
+                "{case}: no poll to report as stopped"
+            );
+        }
+        if map_in_poll {
+            let stopped = loop {
+                let st = client.next_status().await;
+                if client.statuses.0.is_empty() {
+                    break st;
+                }
+            };
+            assert!(
+                !stopped.in_map_poll && stopped.map.is_none(),
+                "{case}: {stopped:?}"
+            );
+        }
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        assert_eq!(drain(&mut client), Vec::<String>::new(), "{case}");
+        assert_eq!(client.attempts.load(Ordering::SeqCst), 1, "{case}");
+
+        client.handle.set_paused(false);
+        client.next_request("/machine/map", map_poll).await;
+        assert_eq!(client.attempts.load(Ordering::SeqCst), 2, "{case}");
+        tokio::time::sleep(Duration::from_secs(100)).await;
+        assert_eq!(
+            client.attempts.load(Ordering::SeqCst),
+            2,
+            "{case}: the new poll's watchdog is fresh"
+        );
+    }
+}
+
+/// The same test, in the reconnect wait: a pause during a `Retry-After` wait ends it, nothing is
+/// requested while paused, and the poll restarts when the link returns, not when the wait would
+/// have ended.
+#[tokio::test(start_paused = true)]
+async fn pause_in_backoff_resumes_at_once() {
+    let mut client = start(|attempt| match attempt {
+        0 => rejecting(|path, json| {
+            (path == "/machine/map" && map_poll(json))
+                .then(|| slow_down(429, "300"))
+                .flatten()
+        }),
+        _ => FakeControl::with_keep_alives(),
+    });
+    let (_, rejected_at) = client.next_request("/machine/map", map_poll).await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    client.handle.set_paused(true);
+    tokio::time::sleep(Duration::from_secs(100)).await;
+    assert_eq!(drain(&mut client), Vec::<String>::new());
+    assert_eq!(client.attempts.load(Ordering::SeqCst), 1);
+    client.handle.set_paused(false);
+    let (_, at) = client.next_request("/machine/map", map_poll).await;
+    assert_eq!(at - rejected_at, Duration::from_secs(110));
+}
+
+/// Go resets the map backoff when a poll ends paused (`auto.go:635-637`): after an outage the
+/// first failure is retried at once, where an unreset schedule would still be at its tenth step.
+#[tokio::test(start_paused = true)]
+async fn pause_resets_the_backoff() {
+    let mut client = start(|attempt| {
+        if attempt < 11 {
+            failing_polls()
+        } else {
+            FakeControl::with_keep_alives()
+        }
+    });
+    for _ in 0..10 {
+        client.next_request("/machine/map", map_poll).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    client.handle.set_paused(true);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(drain(&mut client), Vec::<String>::new());
+    client.handle.set_paused(false);
+    let (_, first) = client.next_request("/machine/map", map_poll).await;
+    let (_, second) = client.next_request("/machine/map", map_poll).await;
+    assert_eq!(second - first, Duration::ZERO, "the backoff starts over");
+}
+
+/// A pause while a registration is held cancels it: no outcome, no map poll after it, and one new
+/// registration when the link returns.
+#[tokio::test(start_paused = true)]
+async fn pause_in_registration() {
+    let mut client = start(|attempt| FakeControl {
+        register_delay: (attempt == 0).then_some(Duration::from_secs(60)),
+        ..FakeControl::with_keep_alives()
+    });
+    client.next_request("/machine/register", |_| true).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    client.handle.set_paused(true);
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    assert_eq!(drain(&mut client), Vec::<String>::new());
+    assert!(client.statuses.0.try_recv().is_err(), "no outcome");
+    client.handle.set_paused(false);
+    client.next_request("/machine/register", |_| true).await;
+    client.next_update().await;
+    assert_eq!(client.attempts.load(Ordering::SeqCst), 2);
+}
+
+/// A login goal held in its registration survives a pause: the resumed registration proposes the
+/// same key and reports one success under the goal (a goal dropped by the pause would report none).
+#[tokio::test(start_paused = true)]
+async fn a_paused_login_goal_resumes() {
+    let mut client = start(|attempt| FakeControl {
+        register_delay: (attempt == 1).then_some(Duration::from_secs(60)),
+        ..FakeControl::with_keep_alives()
+    });
+    client.next_update().await;
+    let goal = client.login(LoginFlags { new_node_key: true });
+    let (first, _) = client.next_request("/machine/register", |_| true).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    client.handle.set_paused(true);
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    while let Ok(st) = client.statuses.0.try_recv() {
+        assert!(st.auth.is_none(), "no outcome while paused: {st:?}");
+    }
+    client.handle.set_paused(false);
+    let (second, _) = client.next_request("/machine/register", |_| true).await;
+    assert_eq!(second["NodeKey"], first["NodeKey"], "the proposed key");
+    let auth = loop {
+        if let Some(auth) = client.next_status().await.auth {
+            break auth;
+        }
+    };
+    assert_eq!(auth.login_gen, goal);
+    assert!(matches!(auth.kind, AuthKind::Succeeded), "{auth:?}");
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    while let Ok(st) = client.statuses.0.try_recv() {
+        assert!(st.auth.is_none(), "one outcome: {st:?}");
+    }
+}
+
+/// Login and logout are served while paused, but only a logout's own request goes out: a login
+/// waits for the link, and then for the logout's expiry request as it does unpaused; a logout alone
+/// leaves the client idle after the link returns.
+#[tokio::test(start_paused = true)]
+async fn login_and_logout_while_paused() {
+    // A client that starts paused makes no attempt; a login does not start one.
+    let mut client = start(|_| FakeControl::with_keep_alives());
+    client.handle.set_paused(true);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let goal = client.login(LoginFlags::default());
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    assert_eq!(client.attempts.load(Ordering::SeqCst), 0);
+    client.handle.set_paused(false);
+    client.next_request("/machine/register", |_| true).await;
+    let auth = loop {
+        if let Some(auth) = client.next_status().await.auth {
+            break auth;
+        }
+    };
+    assert_eq!(auth.login_gen, goal);
+
+    for early in [false, true] {
+        let mut client = start(|_| FakeControl {
+            logout_delay: Some(Duration::from_secs(5)),
+            ..FakeControl::with_keep_alives()
+        });
+        client.next_update().await;
+        client.handle.set_paused(true);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        drain(&mut client);
+        let logged_out = client
+            .handle
+            .submit_logout(Epoch::initial().next())
+            .unwrap();
+        client.login(LoginFlags::default());
+        let (_, expiry_at) = client
+            .next_request("/machine/register", |json| !json["Expiry"].is_null())
+            .await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        if early {
+            client.handle.set_paused(false);
+        } else {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            assert_eq!(drain(&mut client), Vec::<String>::new(), "still paused");
+            client.handle.set_paused(false);
+        }
+        let (register, at) = client.next_request("/machine/register", |_| true).await;
+        assert!(register["Expiry"].is_null(), "{register}");
+        assert!(at - expiry_at >= Duration::from_secs(5), "early {early}");
+        assert_eq!(logged_out.await, Ok(()), "early {early}");
+    }
+
+    let mut client = start(|_| FakeControl::with_keep_alives());
+    client.next_update().await;
+    client.handle.set_paused(true);
+    let logged_out = client
+        .handle
+        .submit_logout(Epoch::initial().next())
+        .unwrap();
+    assert_eq!(logged_out.await, Ok(()));
+    client.handle.set_paused(false);
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    assert_eq!(client.attempts.load(Ordering::SeqCst), 2, "logged out");
+}
+
+/// A pause and an unpause the loop never sees as a level change still cancel what existed, as Go
+/// cancels its contexts on the down edge itself: an open poll is replaced, and a reconnect wait
+/// ends.
+#[tokio::test(start_paused = true)]
+async fn an_unseen_outage_still_cancels() {
+    let mut client = start(|_| polling());
+    client.next_request("/machine/map", map_poll).await;
+    wait_connected(&client).await;
+    client.handle.set_paused(true);
+    client.handle.set_paused(false);
+    client.next_request("/machine/map", map_poll).await;
+    assert_eq!(client.attempts.load(Ordering::SeqCst), 2, "the poll");
+
+    let mut client = start(|attempt| match attempt {
+        0 => rejecting(|path, json| {
+            (path == "/machine/map" && map_poll(json))
+                .then(|| slow_down(429, "300"))
+                .flatten()
+        }),
+        _ => FakeControl::with_keep_alives(),
+    });
+    let (_, rejected_at) = client.next_request("/machine/map", map_poll).await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    client.handle.set_paused(true);
+    client.handle.set_paused(false);
+    let (_, at) = client.next_request("/machine/map", map_poll).await;
+    assert_eq!(at - rejected_at, Duration::from_secs(10), "the wait");
+}
+
+/// The level cannot be lost behind a full command queue: with every slot reserved, a pause and
+/// an unpause still take effect.
+#[tokio::test(start_paused = true)]
+async fn pause_survives_a_full_command_queue() {
+    let mut client = start(|_| polling());
+    wait_connected(&client).await;
+    let permits: Vec<_> = (0..COMMAND_QUEUE)
+        .map(|_| client.handle.try_reserve_login().expect("a free slot"))
+        .collect();
+    assert_eq!(
+        client.handle.try_reserve_login().unwrap_err(),
+        SubmitError::Busy
+    );
+    drain(&mut client);
+    client.handle.set_paused(true);
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    assert!(!client.handle.is_connected());
+    assert_eq!(drain(&mut client), Vec::<String>::new());
+    client.handle.set_paused(false);
+    client.next_request("/machine/map", map_poll).await;
+    assert_eq!(client.attempts.load(Ordering::SeqCst), 2);
+    drop(permits);
+}
+
+/// The non-streaming update goes with the attempt that carries it: a change made while paused is
+/// sent by the resumed poll, a stalled update does not outlive the pause, and a rate-limited update
+/// wait ends with it (Go's update routine waits on the context a pause cancels, `auto.go:76,91-101`).
+#[tokio::test(start_paused = true)]
+async fn lite_work_stops_with_the_poll() {
+    let mut client = start(|_| polling());
+    client.next_update().await;
+    drain(&mut client);
+    client.handle.set_paused(true);
+    client.handle.set_hostname("while-paused".to_owned());
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    assert_eq!(drain(&mut client), Vec::<String>::new());
+    client.handle.set_paused(false);
+    let (update, _) = client.next_update().await;
+    assert_eq!(update["Hostinfo"]["Hostname"], "while-paused");
+
+    let mut client = start(|attempt| FakeControl {
+        update_delay: (attempt == 0).then_some(Duration::from_secs(600)),
+        ..FakeControl::with_keep_alives()
+    });
+    let (_, sent_at) = client.next_update().await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    client.handle.set_paused(true);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    client.handle.set_paused(false);
+    let (_, at) = client.next_update().await;
+    assert_eq!(at - sent_at, Duration::from_secs(15), "the stalled update");
+
+    let mut client = start(|attempt| match attempt {
+        0 => rejecting(|path, json| {
+            is_update(path, json)
+                .then(|| slow_down(503, "600"))
+                .flatten()
+        }),
+        _ => FakeControl::with_keep_alives(),
+    });
+    let (_, rejected_at) = client.next_update().await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    client.handle.set_paused(true);
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    client.handle.set_paused(false);
+    let (_, at) = client.next_update().await;
+    assert_eq!(at - rejected_at, Duration::from_secs(20), "the retry wait");
+}
+
+/// The link pause and the status-consumer bound are separate: an attempt starts only when both are
+/// clear, whichever clears first.
+#[tokio::test(start_paused = true)]
+async fn pause_and_status_bound_overlap() {
+    let bodies = held_maps(300);
+    let mut client = start(move |attempt| FakeControl {
+        stream_prefix: if attempt < 2 {
+            frames(&bodies)
+        } else {
+            bytes::Bytes::new()
+        },
+        ..FakeControl::with_keep_alives()
+    });
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(client.handle.status_pauses(), 1);
+    // The link goes down at the bound; the consumer catches up while it is down.
+    client.handle.set_paused(true);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    while let Ok(Some(_)) =
+        tokio::time::timeout(Duration::from_secs(1), client.statuses.recv()).await
+    {}
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(client.attempts.load(Ordering::SeqCst), 1, "still paused");
+    drain(&mut client);
+    client.handle.set_paused(false);
+    client.next_request("/machine/map", map_poll).await;
+    assert_eq!(client.attempts.load(Ordering::SeqCst), 2);
+
+    // The link returns while the consumer is still behind.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(client.handle.status_pauses(), 2);
+    drain(&mut client);
+    client.handle.set_paused(true);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    client.handle.set_paused(false);
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(client.attempts.load(Ordering::SeqCst), 2, "still behind");
+    while let Ok(Some(_)) =
+        tokio::time::timeout(Duration::from_secs(1), client.statuses.recv()).await
+    {}
+    client.next_request("/machine/map", map_poll).await;
+    assert_eq!(client.attempts.load(Ordering::SeqCst), 3);
+}
+
+/// The status a cancelled map poll leaves can itself take the outbox to its bound: a down-and-up
+/// the loop never saw as a level change then starts no new attempt until the consumer reads.
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_poll_that_reaches_the_status_bound_holds_the_next() {
+    // One status per failed attempt, then a poll with a map: the channel is full and the outbox
+    // holds one less than its bound.
+    let failures = STATUS_CHANNEL + crate::tokio::status::OUTBOX_BOUND - 2;
+    let mut client = start(move |attempt| {
+        if attempt < failures {
+            failing_polls()
+        } else {
+            polling()
+        }
+    });
+    wait_connected(&client).await;
+    assert_eq!(client.attempts.load(Ordering::SeqCst), failures + 1);
+    assert_eq!(client.handle.status_pauses(), 0, "the bound is not reached");
+    drain(&mut client);
+    client.handle.set_paused(true);
+    client.handle.set_paused(false);
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(
+        client.handle.status_pauses(),
+        1,
+        "the stopped status fills it"
+    );
+    assert_eq!(client.attempts.load(Ordering::SeqCst), failures + 1);
+    assert_eq!(drain(&mut client), Vec::<String>::new());
+    while let Ok(Some(_)) =
+        tokio::time::timeout(Duration::from_secs(1), client.statuses.recv()).await
+    {}
+    client.next_request("/machine/map", map_poll).await;
+    assert_eq!(client.attempts.load(Ordering::SeqCst), failures + 2);
 }
