@@ -20,6 +20,7 @@ use url::Url;
 
 use crate::{
     ControlDialer, DialPlan, Error, RateLimitError,
+    control_dialer::ControlKeyCache,
     map_request_builder::MapRequestBuilder,
     tokio::{
         fold::MapSessionFold,
@@ -268,12 +269,8 @@ impl AsyncControlClient {
         login_gen: LoginGen,
     ) -> Result<(Self, StatusReceiver, Sideband), Error> {
         let control_url = &config.server_url;
-        let h2_client = crate::tokio::connect(
-            control_url,
-            &node_keys.machine_keys,
-            config.allow_http_key_fetch,
-        )
-        .await?;
+        let connector = Connector::dial(config, node_keys);
+        let h2_client = connector.connect().await?;
         tracing::info!("connected to control, registering");
         crate::tokio::register(
             config,
@@ -294,7 +291,6 @@ impl AsyncControlClient {
             .netmap_cache_dir
             .as_ref()
             .map(|dir| NetmapCacheWriter::new(NetmapCache::new(dir)));
-        let connector = Connector::dial(config, node_keys);
         let (client_loop, handle, statuses, sideband) = ClientLoop::new(LoopParams {
             config: config.clone(),
             keys: node_keys.clone(),
@@ -837,6 +833,9 @@ pub(super) enum Connector {
         control_url: Url,
         machine_keys: ts_keys::MachineKeyPair,
         allow_http_key_fetch: bool,
+        /// Control server public key cached across reconnects and concurrent dials, matching
+        /// Go's `Direct.serverNoiseKey` (`control/controlclient/direct.go:682-699,1719-1740`).
+        control_key: Arc<ControlKeyCache>,
     },
     #[cfg(test)]
     Fake(Arc<dyn Fn() -> BoxFuture<'static, Result<Http2<BytesBody>, Error>> + Send + Sync>),
@@ -849,6 +848,7 @@ impl Connector {
             control_url: config.server_url.clone(),
             machine_keys: node_keys.machine_keys.clone(),
             allow_http_key_fetch: config.allow_http_key_fetch,
+            control_key: Arc::default(),
         }
     }
 
@@ -859,9 +859,10 @@ impl Connector {
                 control_url,
                 machine_keys,
                 allow_http_key_fetch,
+                control_key,
             } => {
                 let plan = plan.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                let mut dialer = ControlDialer::default();
+                let mut dialer = ControlDialer::with_key_cache(Arc::clone(control_key));
                 dialer.update_dial_plan(&plan);
                 dialer
                     .full_connect_next(control_url, machine_keys, *allow_http_key_fetch)
@@ -3592,5 +3593,105 @@ mod nodeattr_inert_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod connector_key_cache_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn connector_caches_control_key_across_reconnects_and_clones() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let control_url = Url::parse(&format!("http://{addr}/")).unwrap();
+        let key_fetches = Arc::new(AtomicUsize::new(0));
+        let upgrade_requests = Arc::new(AtomicUsize::new(0));
+        let pub_key = ts_keys::MachinePrivateKey::random().public_key();
+        let key_body = format!(r#"{{"legacyPublicKey":"{pub_key}","publicKey":"{pub_key}"}}"#);
+
+        let kf = Arc::clone(&key_fetches);
+        let ur = Arc::clone(&upgrade_requests);
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let kf = Arc::clone(&kf);
+                let ur = Arc::clone(&ur);
+                let key_body = key_body.clone();
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(stream);
+                    let mut request_line = String::new();
+                    if reader.read_line(&mut request_line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    loop {
+                        let mut line = String::new();
+                        match reader.read_line(&mut line).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(_) if line == "\r\n" || line == "\n" => break,
+                            Ok(_) => {}
+                        }
+                    }
+                    let mut stream = reader.into_inner();
+                    if request_line.starts_with("GET ") && request_line.contains("/key") {
+                        let n = kf.fetch_add(1, Ordering::SeqCst);
+                        if n > 0 {
+                            drop(
+                                stream
+                                    .write_all(
+                                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n",
+                                    )
+                                    .await,
+                            );
+                        } else {
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                key_body.len(),
+                                key_body
+                            );
+                            drop(stream.write_all(resp.as_bytes()).await);
+                        }
+                    } else if request_line.starts_with("POST ") && request_line.contains("/ts2021")
+                    {
+                        ur.fetch_add(1, Ordering::SeqCst);
+                        drop(
+                            stream
+                                .write_all(
+                                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n",
+                                )
+                                .await,
+                        );
+                    }
+                    drop(stream.shutdown().await);
+                });
+            }
+        });
+
+        let config = crate::Config {
+            server_url: control_url,
+            allow_http_key_fetch: true,
+            ..crate::Config::default()
+        };
+        let node_keys = ts_keys::NodeState::generate();
+        let connector = Connector::dial(&config, &node_keys);
+        let cloned = connector.clone();
+
+        drop(
+            connector
+                .connect()
+                .await
+                .expect_err("503 upgrade must fail"),
+        );
+        drop(cloned.connect().await.expect_err("503 upgrade must fail"));
+
+        assert_eq!(
+            key_fetches.load(Ordering::SeqCst),
+            1,
+            "Connector::Dial and its clones must share the cached control key across reconnects"
+        );
+        assert_eq!(upgrade_requests.load(Ordering::SeqCst), 2);
+        server.abort();
     }
 }

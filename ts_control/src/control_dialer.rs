@@ -1,35 +1,104 @@
 use core::fmt::{Debug, Formatter};
-use std::net::IpAddr;
+use std::{net::IpAddr, sync::Arc};
 
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
-    sync::OnceCell,
+    sync::Mutex,
     time::{Instant, sleep},
 };
 use tokio_util::future::FutureExt;
 use ts_bitset::BitsetDyn;
 use ts_capabilityversion::CapabilityVersion;
 use ts_http_util::{BytesBody, Http2};
+use ts_keys::MachinePublicKey;
 use url::Url;
 
 use crate::{DialCandidate, DialMode, DialPlan, Error, InternalErrorKind, Operation};
+
+/// Caches the control server's Noise public key across connect races, as Go's `Direct`
+/// caches `serverNoiseKey` (`control/controlclient/direct.go:682-699,1719-1740`).
+///
+/// Concurrent dial-plan candidates share a single in-flight `/key` fetch, and subsequent
+/// reconnects reuse the cached key without requiring direct reachability to `/key` (needed
+/// on ACE-only networks once the key is known). Keyed by `(control_url, allow_http_key_fetch)`
+/// so a key fetched over insecure HTTP is never reused when HTTPS is required.
+#[derive(Default)]
+pub(crate) struct ControlKeyCache {
+    cached: Mutex<Option<(Url, bool, MachinePublicKey)>>,
+}
+
+impl ControlKeyCache {
+    #[cfg(test)]
+    fn new_with(url: Url, allow_http_key_fetch: bool, key: MachinePublicKey) -> Self {
+        Self {
+            cached: Mutex::new(Some((url, allow_http_key_fetch, key))),
+        }
+    }
+
+    async fn get_or_try_init<F, Fut, E>(
+        &self,
+        url: &Url,
+        allow_http_key_fetch: bool,
+        fetch: F,
+    ) -> Result<MachinePublicKey, E>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<MachinePublicKey, E>>,
+    {
+        let mut guard = self.cached.lock().await;
+        if let Some((cached_url, cached_http, key)) = guard.as_ref()
+            && cached_url == url
+            && *cached_http == allow_http_key_fetch
+        {
+            return Ok(*key);
+        }
+        let key = fetch().await?;
+        *guard = Some((url.clone(), allow_http_key_fetch, key));
+        Ok(key)
+    }
+
+    async fn get_or_fetch(
+        &self,
+        url: &Url,
+        allow_http_key_fetch: bool,
+    ) -> Result<MachinePublicKey, Error> {
+        self.get_or_try_init(url, allow_http_key_fetch, async || {
+            crate::tokio::fetch_control_key(url, allow_http_key_fetch)
+                .await
+                .map_err(Error::from)
+        })
+        .await
+    }
+
+    /// Drop the cached key if it still matches `(url, allow_http_key_fetch, key)`.
+    ///
+    /// Called on a Noise handshake mismatch so the next connect re-fetches `/key`, without
+    /// evicting a newer key fetched by another attempt.
+    async fn invalidate(&self, url: &Url, allow_http_key_fetch: bool, key: &MachinePublicKey) {
+        let mut guard = self.cached.lock().await;
+        if let Some((cached_url, cached_http, cached_key)) = guard.as_ref()
+            && cached_url == url
+            && *cached_http == allow_http_key_fetch
+            && cached_key == key
+        {
+            *guard = None;
+        }
+    }
+}
 
 /// Manages state for control dial plan and handles selection of successive dial candidates.
 pub struct ControlDialer {
     plan: DialPlan,
     timestamp: Instant,
     attempted_candidates: ts_dynbitset::DynBitset,
+    control_key: Arc<ControlKeyCache>,
 }
 
 impl Default for ControlDialer {
     fn default() -> Self {
-        Self {
-            plan: DialPlan::default(),
-            timestamp: Instant::now(),
-            attempted_candidates: Default::default(),
-        }
+        Self::with_key_cache(Arc::default())
     }
 }
 
@@ -118,6 +187,17 @@ impl TcpDialer for ControlTcpDialer<'_> {
 }
 
 impl ControlDialer {
+    /// Construct a dialer that shares `control_key` with other dialers (e.g., across
+    /// reconnects in `Connector::Dial`).
+    pub(crate) fn with_key_cache(control_key: Arc<ControlKeyCache>) -> Self {
+        Self {
+            plan: DialPlan::default(),
+            timestamp: Instant::now(),
+            attempted_candidates: Default::default(),
+            control_key,
+        }
+    }
+
     /// Update the stored dial plan with the new `plan`.
     ///
     /// Returns whether the dial plan changed. Resubmission of the same dial plan is
@@ -257,9 +337,10 @@ impl ControlDialer {
             .port_or_known_default()
             .ok_or_else(|| Error::InvalidUrl(url.clone()))?;
 
-        // All candidates use the same control hostname. Share a successful /key
-        // bootstrap within this race only, so concurrent handshakes need one fetch.
-        let control_key = OnceCell::new();
+        // All candidates use the same control hostname. Reuse the cached /key across races
+        // and share any in-flight fetch among concurrent candidates, matching Go's client-wide
+        // `serverNoiseKey` (`control/controlclient/direct.go:682-699,1719-1740`).
+        let control_key = &self.control_key;
         self.dial_with(async |mode| {
             let io_error = |e: tokio::io::Error| {
                 tracing::debug!(error = %e, %host, port, ?mode, "dialing control");
@@ -279,7 +360,7 @@ impl ControlDialer {
                         machine_keys,
                         stream,
                         allow_http_key_fetch,
-                        &control_key,
+                        control_key,
                     )
                     .await;
                 }
@@ -294,7 +375,7 @@ impl ControlDialer {
                 machine_keys,
                 conn,
                 allow_http_key_fetch,
-                &control_key,
+                control_key,
             )
             .await
         })
@@ -465,7 +546,7 @@ where
         machine_keys,
         stream,
         allow_http_key_fetch,
-        &OnceCell::new(),
+        &ControlKeyCache::default(),
     )
     .await
 }
@@ -478,7 +559,7 @@ async fn complete_with_key<Io>(
     machine_keys: &ts_keys::MachineKeyPair,
     stream: Io,
     allow_http_key_fetch: bool,
-    control_key: &OnceCell<ts_keys::MachinePublicKey>,
+    control_key: &ControlKeyCache,
 ) -> Result<Http2<BytesBody>, Error>
 where
     Io: AsyncRead + AsyncWrite + Send + Unpin + 'static,
@@ -503,18 +584,29 @@ where
             return Err(Error::InvalidUrl(upgrade_url.clone()));
         }
     };
-    let control_public_key = control_key
-        .get_or_try_init(|| crate::tokio::fetch_control_key(url, allow_http_key_fetch))
-        .await?;
+    let control_public_key = control_key.get_or_fetch(url, allow_http_key_fetch).await?;
 
     let (handshake, init_msg) = ts_control_noise::Handshake::initialize(
         &crate::tokio::CONTROL_PROTOCOL_VERSION,
         &machine_keys.private,
-        control_public_key,
+        &control_public_key,
         CapabilityVersion::CURRENT,
     );
 
-    let conn = crate::tokio::upgrade_ts2021(upgrade_url, &init_msg, handshake, h1_client).await?;
+    let conn = match crate::tokio::upgrade_ts2021(upgrade_url, &init_msg, handshake, h1_client)
+        .await
+        .map_err(Error::from)
+    {
+        Ok(conn) => conn,
+        Err(err) => {
+            if matches!(err, Error::Internal(InternalErrorKind::NoiseHandshake, _)) {
+                control_key
+                    .invalidate(url, allow_http_key_fetch, &control_public_key)
+                    .await;
+            }
+            return Err(err);
+        }
+    };
     let conn = crate::tokio::read_challenge_packet(conn).await?;
 
     let h2_conn = ts_http_util::http2::connect(conn).await?;
@@ -779,8 +871,11 @@ mod tests {
         let control = url("https://user:sample@control.example/private?query=value");
         let upgrade = ace_upgrade_url(&control).unwrap();
         let keys = ts_keys::MachineKeyPair::new();
-        let control_key =
-            OnceCell::new_with(Some(ts_keys::MachinePrivateKey::random().public_key()));
+        let control_key = ControlKeyCache::new_with(
+            control.clone(),
+            false,
+            ts_keys::MachinePrivateKey::random().public_key(),
+        );
         let (client, proxy) = tokio::io::duplex(4096);
         let request = async move {
             let mut lines = BufReader::new(proxy).lines();
@@ -930,5 +1025,242 @@ mod tests {
             .await
             .expect_err("endless head must fail");
         assert!(err.to_string().contains("too large"), "{err}");
+    }
+
+    async fn spawn_key_counting_control(
+        fail_after_first_key: bool,
+        send_bad_noise_response: bool,
+    ) -> (
+        Url,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let control_url = Url::parse(&format!("http://{addr}/")).unwrap();
+        let key_fetches = Arc::new(AtomicUsize::new(0));
+        let upgrade_requests = Arc::new(AtomicUsize::new(0));
+        let pub_key = ts_keys::MachinePrivateKey::random().public_key();
+        let key_body = format!(r#"{{"legacyPublicKey":"{pub_key}","publicKey":"{pub_key}"}}"#);
+
+        let kf = Arc::clone(&key_fetches);
+        let ur = Arc::clone(&upgrade_requests);
+        let handle = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let kf = Arc::clone(&kf);
+                let ur = Arc::clone(&ur);
+                let key_body = key_body.clone();
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(stream);
+                    let mut request_line = String::new();
+                    if reader.read_line(&mut request_line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    loop {
+                        let mut line = String::new();
+                        match reader.read_line(&mut line).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(_) if line == "\r\n" || line == "\n" => break,
+                            Ok(_) => {}
+                        }
+                    }
+                    let mut stream = reader.into_inner();
+                    if request_line.starts_with("GET /key") {
+                        let n = kf.fetch_add(1, Ordering::SeqCst);
+                        if fail_after_first_key && n > 0 {
+                            drop(
+                                stream
+                                    .write_all(
+                                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n",
+                                    )
+                                    .await,
+                            );
+                        } else {
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                key_body.len(),
+                                key_body
+                            );
+                            drop(stream.write_all(resp.as_bytes()).await);
+                        }
+                    } else if request_line.starts_with("POST ") && request_line.contains("/ts2021")
+                    {
+                        ur.fetch_add(1, Ordering::SeqCst);
+                        if send_bad_noise_response {
+                            // 101 upgrade followed by a Noise Response frame (type 2, len 48)
+                            // filled with zeros so AEAD verification fails with NoiseHandshake.
+                            let mut resp = b"HTTP/1.1 101 Switching Protocols\r\n\
+                                Upgrade: tailscale-control-protocol\r\n\
+                                Connection: upgrade\r\n\r\n"
+                                .to_vec();
+                            resp.extend_from_slice(&[0x02, 0x00, 48]);
+                            resp.extend_from_slice(&[0u8; 48]);
+                            drop(stream.write_all(&resp).await);
+                        } else {
+                            drop(
+                                stream
+                                    .write_all(
+                                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n",
+                                    )
+                                    .await,
+                            );
+                        }
+                    }
+                    drop(stream.shutdown().await);
+                });
+            }
+        });
+
+        (control_url, key_fetches, upgrade_requests, handle)
+    }
+
+    // Go caches the control server's public key on the client across reconnects
+    // (`control/controlclient/direct.go:682-699,1719-1740`), so subsequent reconnects (including
+    // ACE-only networks where direct `/key` is blocked) do not need another `/key` fetch.
+    #[tokio::test]
+    async fn full_connect_next_caches_control_key_across_reconnects() {
+        use std::sync::atomic::Ordering;
+
+        let (control_url, key_fetches, upgrade_requests, server) =
+            spawn_key_counting_control(true, false).await;
+        let keys = ts_keys::MachineKeyPair::new();
+        let mut dialer = ControlDialer::default();
+
+        drop(
+            dialer
+                .full_connect_next(&control_url, &keys, true)
+                .await
+                .expect_err("503 upgrade must fail"),
+        );
+        drop(
+            dialer
+                .full_connect_next(&control_url, &keys, true)
+                .await
+                .expect_err("503 upgrade must fail"),
+        );
+
+        assert_eq!(
+            key_fetches.load(Ordering::SeqCst),
+            1,
+            "reconnect must reuse the cached control key instead of fetching /key again"
+        );
+        assert_eq!(
+            upgrade_requests.load(Ordering::SeqCst),
+            2,
+            "both connect attempts must reach /ts2021 using the cached key"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn noise_handshake_error_invalidates_cached_control_key() {
+        use std::sync::atomic::Ordering;
+
+        let (control_url, key_fetches, upgrade_requests, server) =
+            spawn_key_counting_control(false, true).await;
+        let keys = ts_keys::MachineKeyPair::new();
+        let mut dialer = ControlDialer::default();
+
+        let err1 = dialer
+            .full_connect_next(&control_url, &keys, true)
+            .await
+            .expect_err("bad Noise response must fail");
+        assert!(
+            matches!(
+                err1,
+                Error::Internal(
+                    InternalErrorKind::NoiseHandshake,
+                    Operation::ConnectToControlServer
+                )
+            ),
+            "expected NoiseHandshake, got {err1:?}"
+        );
+
+        let err2 = dialer
+            .full_connect_next(&control_url, &keys, true)
+            .await
+            .expect_err("bad Noise response must fail");
+        assert!(
+            matches!(
+                err2,
+                Error::Internal(
+                    InternalErrorKind::NoiseHandshake,
+                    Operation::ConnectToControlServer
+                )
+            ),
+            "expected NoiseHandshake, got {err2:?}"
+        );
+
+        assert_eq!(
+            key_fetches.load(Ordering::SeqCst),
+            2,
+            "NoiseHandshake error must invalidate the cached key so the next connect re-fetches /key"
+        );
+        assert_eq!(upgrade_requests.load(Ordering::SeqCst), 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn control_key_cache_isolates_url_and_policy_and_ignores_stale_invalidation() {
+        let cache = ControlKeyCache::default();
+        let url_a = url("http://control-a.example/");
+        let url_b = url("http://control-b.example/");
+        let key1 = ts_keys::MachinePrivateKey::random().public_key();
+        let key2 = ts_keys::MachinePrivateKey::random().public_key();
+        let key3 = ts_keys::MachinePrivateKey::random().public_key();
+
+        let got = cache
+            .get_or_try_init(&url_a, true, async || Ok::<_, ()>(key1))
+            .await
+            .unwrap();
+        assert_eq!(got, key1);
+
+        // Same URL and policy hits cache without calling fetch.
+        let got = cache
+            .get_or_try_init(&url_a, true, async || -> Result<MachinePublicKey, ()> {
+                panic!("cached key should have been returned")
+            })
+            .await
+            .unwrap();
+        assert_eq!(got, key1);
+
+        // Switching allow_http_key_fetch from true to false must not reuse the HTTP-fetched key.
+        let got = cache
+            .get_or_try_init(&url_a, false, async || Ok::<_, ()>(key2))
+            .await
+            .unwrap();
+        assert_eq!(got, key2);
+
+        // Invalidating with an older key must not clear the newer cached key.
+        cache.invalidate(&url_a, false, &key1).await;
+        let got = cache
+            .get_or_try_init(&url_a, false, async || -> Result<MachinePublicKey, ()> {
+                panic!("stale invalidation must not evict newer key")
+            })
+            .await
+            .unwrap();
+        assert_eq!(got, key2);
+
+        // Different URL fetches its own key.
+        let got = cache
+            .get_or_try_init(&url_b, false, async || Ok::<_, ()>(key3))
+            .await
+            .unwrap();
+        assert_eq!(got, key3);
+
+        // Matching invalidation clears the cached key.
+        cache.invalidate(&url_b, false, &key3).await;
+        let got = cache
+            .get_or_try_init(&url_b, false, async || Ok::<_, ()>(key1))
+            .await
+            .unwrap();
+        assert_eq!(got, key1);
     }
 }

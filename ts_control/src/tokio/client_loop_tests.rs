@@ -2264,6 +2264,7 @@ async fn dial_plan_from_control_lands_while_a_dial_is_in_flight() {
         control_url: "http://control.example".parse().unwrap(),
         machine_keys: ts_keys::NodeState::generate().machine_keys,
         allow_http_key_fetch: false,
+        control_key: Arc::default(),
     };
     // The only candidate waits an hour, so the dial stays in flight and opens no socket.
     connector.update_dial_plan(&plan(1, 3600));
