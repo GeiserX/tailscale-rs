@@ -244,6 +244,11 @@ fn delete_route(
 ) -> Result<(), HostNetError> {
     if let Err(error) = run(&argv) {
         argv[2] = "show".to_owned();
+        // `ip route show` takes a route type only after `type`; a bare `throw` there is read
+        // as the prefix and the lookup fails (iproute2 `ip/iproute.c`, `iproute_list_flush_or_save`).
+        if argv[3] == "throw" {
+            argv.insert(3, "type".to_owned());
+        }
         if !matches!(show(&argv), Ok(output) if output.is_empty()) {
             return Err(error);
         }
@@ -1589,6 +1594,72 @@ mod tests {
             )
             .unwrap();
         assert_eq!(added, [net]);
+    }
+
+    /// A throw route that is already gone must be confirmed absent with a lookup `ip` accepts,
+    /// or a re-enabled LAN exception is never put back.
+    #[test]
+    fn missing_throw_route_is_confirmed_with_a_valid_lookup() {
+        let net: IpNet = "192.0.2.0/24".parse().unwrap();
+        let mut throws = InstalledRoutes::default();
+        throws
+            .apply_sets("tun0", &[], &[net], |_, _| Ok(()), |_, _| unreachable!())
+            .unwrap();
+        // The throw has disappeared from table 52; the delete fails and the lookup is empty.
+        throws
+            .apply_sets(
+                "tun0",
+                &[],
+                &[],
+                |_, _| unreachable!(),
+                |_, prefix| {
+                    delete_route(
+                        throw_del_argv(prefix),
+                        |_| Err(HostNetError::Route("No such process".into())),
+                        |args| {
+                            // `ip -4 route show throw ...` exits 1 with `inet prefix is expected
+                            // rather than "throw"`.
+                            if args[3] == "throw" {
+                                return Err(HostNetError::Route("bad lookup".into()));
+                            }
+                            assert_eq!(
+                                args,
+                                [
+                                    "-4",
+                                    "route",
+                                    "show",
+                                    "type",
+                                    "throw",
+                                    "192.0.2.0/24",
+                                    "table",
+                                    "52",
+                                    "proto",
+                                    "82"
+                                ]
+                            );
+                            Ok(vec![])
+                        },
+                    )
+                },
+            )
+            .unwrap();
+        assert!(throws.installed().is_empty());
+        // Turning LAN access back on installs the throw again.
+        let mut added = Vec::new();
+        throws
+            .apply_sets(
+                "tun0",
+                &[],
+                &[net],
+                |_, prefix| {
+                    added.push(*prefix);
+                    Ok(())
+                },
+                |_, _| unreachable!(),
+            )
+            .unwrap();
+        assert_eq!(added, [net]);
+        assert_eq!(throws.installed(), [net]);
     }
 
     #[test]

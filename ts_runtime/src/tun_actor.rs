@@ -2131,13 +2131,16 @@ impl Message<crate::MajorLinkChange> for TunActor {
         // A new network can bring new LAN subnets. With an exit node and LAN access, re-scan
         // and re-apply the routes so the new LAN gets its exception and the old one loses it
         // (Go v1.106.0 `ipn/ipnlocal/local.go:1258-1279`, `linkChange` -> `authReconfig`).
-        if self.env.exit_node().is_some()
-            && self.env.exit_node_allow_lan_access()
-            && let Some(Err(e)) = self.apply_host_routes(true)
-        {
-            // Fail-closed, as on the peer-state path.
-            tracing::error!(error = %e, "host route re-steer failed; tearing down host FIB (fail-closed)");
-            self.host_guard = None;
+        if self.env.exit_node().is_some() && self.env.exit_node_allow_lan_access() {
+            // The last scan found the old network's subnets. If the scan on the new network
+            // fails, give it no LAN exception, as Go does when its scan fails
+            // (`ipn/ipnlocal/local.go:6978-6986`).
+            self.last_lan_subnets.clear();
+            if let Some(Err(e)) = self.apply_host_routes(true) {
+                // Fail-closed, as on the peer-state path.
+                tracing::error!(error = %e, "host route re-steer failed; tearing down host FIB (fail-closed)");
+                self.host_guard = None;
+            }
         }
     }
 }
@@ -6361,9 +6364,22 @@ mod tests {
                 assert!(calls[1].routed.contains(&"0.0.0.0/0".parse().unwrap()));
             }
 
+            // A failed scan after a link change must not carry the old network's LAN over.
+            actor.ask(super::super::FailLanScanForTest).await.unwrap();
+            actor.ask(MajorLinkChange).await.unwrap();
+            {
+                let calls = &log.lock().unwrap().route_calls;
+                assert_eq!(calls.len(), 3);
+                assert!(
+                    calls[2].local_routes.is_empty(),
+                    "a failed scan on a new network must give no LAN exception"
+                );
+                assert!(calls[2].routed.contains(&"0.0.0.0/0".parse().unwrap()));
+            }
+
             prefs.exit_node_allow_lan_access.send_replace(false);
             actor.ask(MajorLinkChange).await.unwrap();
-            assert_eq!(log.lock().unwrap().route_calls.len(), 2);
+            assert_eq!(log.lock().unwrap().route_calls.len(), 3);
         }
 
         // Go v1.106.0 ipn/ipnlocal/local.go:6972-6997:
