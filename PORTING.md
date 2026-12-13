@@ -1867,10 +1867,12 @@ revision does not re-derive them.
   the key the tunnel runs. The differences below are deliberate, each with the test that holds it.
   - **Host routes and DNS are not emptied while blocked.** Go empties the router and DNS config when it
     blocks (`enterStateLocked`, `local.go:7199-7205`); here only the tunnel is withdrawn, and the host's routes and
-    resolver keep following the peer set. Tailnet routes may stay installed, and traffic to the tailnet is dropped at the tunnel;
+    resolver keep following the peer set. Tailnet routes may stay installed, but traffic to a tailnet address is dropped at the tunnel only while a TUN route still covers that address;
     once an accepted map removes the selected exit peer, the host routes drop the split-default
     routes and internet-bound exit traffic follows the host's default route. Go
-    reaches the same end state by emptying the router config (`local.go:7204`).
+    reaches the same end state by emptying the router config (`local.go:7204`). A follow-up
+    (#859) makes a block also clear the host routes and DNS, and restore them on recovery, as Go
+    does (`local.go:7199-7204`).
   - **A removal blocks whatever `WantRunning` is.** Go blocks only a node that wants to run
     (`local.go:7277-7279`); here a removed node's tunnel is withdrawn either way
     (`a_removed_node_is_withdrawn_once_and_only_a_map_lifts_it`).
