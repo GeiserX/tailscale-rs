@@ -156,6 +156,9 @@ fn tls_cert_status(
                 crate::cert_cache::CachedCertStatus::Expired => {
                     String::from("{\"Error\":\"cert expired\",\"Expired\":true}\n")
                 }
+                crate::cert_cache::CachedCertStatus::NotYetValid => {
+                    String::from("{\"Error\":\"cert not yet valid\"}\n")
+                }
                 crate::cert_cache::CachedCertStatus::Valid {
                     not_before,
                     not_after,
@@ -470,5 +473,60 @@ mod tests {
         assert!(answer(&get("/debug/pprof/goroutine"), None).is_none());
         assert!(!in_bad_method_set("/debug/pprof/goroutine"));
         assert!(!in_bad_method_set("/echo"), "the caller owns /echo");
+    }
+
+    #[cfg(feature = "acme")]
+    #[test]
+    fn tls_cert_status_reports_not_yet_valid_without_valid_or_expired() {
+        use std::sync::Arc;
+
+        use chrono::{DateTime, TimeDelta, TimeZone as _, Utc};
+
+        use crate::cert_cache::{CertBundle, CertCache, CertClock};
+
+        #[derive(Debug)]
+        struct FixedClock(DateTime<Utc>);
+        impl CertClock for FixedClock {
+            fn now(&self) -> DateTime<Utc> {
+                self.0
+            }
+        }
+
+        let domain = "node.tail1.ts.net";
+        let not_before = Utc.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap();
+        let not_after = not_before + TimeDelta::days(90);
+        let mut params = rcgen::CertificateParams::new(vec![domain.to_string()]).unwrap();
+        let epoch = rcgen::date_time_ymd(1970, 1, 1);
+        params.not_before = epoch + std::time::Duration::from_secs(not_before.timestamp() as u64);
+        params.not_after = epoch + std::time::Duration::from_secs(not_after.timestamp() as u64);
+        let key_pair = rcgen::KeyPair::generate().unwrap();
+        let cert_chain_pem = params.self_signed(&key_pair).unwrap().pem();
+        let key_pem = key_pair.serialize_pem();
+        let certified = Arc::new(
+            crate::cert::certified_key_from_pem(cert_chain_pem.as_bytes(), key_pem.as_bytes())
+                .unwrap(),
+        );
+        let bundle = CertBundle {
+            certified,
+            cert_chain_pem,
+            key_pem,
+        };
+
+        // Clock is 1 hour before `not_before`.
+        let cache = CertCache::with_clock(Arc::new(FixedClock(not_before - TimeDelta::hours(1))));
+        cache.insert(domain, bundle).unwrap();
+
+        let req = ts_http_util::http1::parse_request(
+            format!("GET /tls-cert-status?domain={domain} HTTP/1.1\r\nHost: c2n\r\n\r\n")
+                .as_bytes(),
+        )
+        .unwrap();
+        let resp = tls_cert_status(&req, Some(&cache));
+        assert!(
+            resp.ends_with("\r\n\r\n{\"Error\":\"cert not yet valid\"}\n"),
+            "{resp}"
+        );
+        assert!(!resp.contains("\"Valid\""));
+        assert!(!resp.contains("\"Expired\""));
     }
 }

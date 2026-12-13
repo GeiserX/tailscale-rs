@@ -37,7 +37,8 @@ use std::{
 };
 
 use chrono::{DateTime, TimeDelta, TimeZone as _, Utc};
-use tokio::sync::Notify;
+use futures_util::stream::{self, StreamExt as _};
+use tokio::{sync::Notify, task::JoinSet};
 use tokio_rustls::rustls::{
     server::{ClientHello, ResolvesServerCert},
     sign::CertifiedKey,
@@ -58,6 +59,13 @@ pub const INITIAL_RETRY_BACKOFF: Duration = Duration::from_secs(60);
 /// Maximum retry delay after repeated background renewal failures (1 hour, matching
 /// [`CERT_REFRESH_INTERVAL`]).
 pub const MAX_RETRY_BACKOFF: Duration = CERT_REFRESH_INTERVAL;
+
+/// Maximum number of domains renewed concurrently by the background loop or a sweep.
+pub const MAX_CONCURRENT_RENEWALS: usize = 4;
+
+/// Overall deadline for a single background certificate renewal attempt (5 minutes), covering
+/// ACME order polling and `Retry-After` waits so a slow issuance cannot stall other domains.
+pub const RENEWAL_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// Compute the exponential retry backoff for `consecutive_failures` (1-indexed).
 ///
@@ -84,7 +92,7 @@ pub trait CertClock: Send + Sync + core::fmt::Debug {
     fn now(&self) -> DateTime<Utc>;
 }
 
-/// Production [`CertClock`] backed by [`Utc::now`].
+/// Production [`CertClock`] backed by [`std::time::SystemTime::now`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemClock;
 
@@ -368,7 +376,9 @@ pub enum CachedCertStatus {
     Missing,
     /// A certificate is cached, but `now > not_after`.
     Expired,
-    /// A certificate is cached and unexpired at `now`.
+    /// A certificate is cached, but `now < not_before`.
+    NotYetValid,
+    /// A certificate is cached and currently valid (`not_before <= now <= not_after`).
     Valid {
         /// Leaf certificate `notBefore` (UTC).
         not_before: DateTime<Utc>,
@@ -377,17 +387,46 @@ pub enum CachedCertStatus {
     },
 }
 
+/// Deadline for the next retry after a renewal failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetryDeadline {
+    /// Retry is eligible at or after this UTC instant.
+    At(DateTime<Utc>),
+    /// Computing `now + backoff` overflowed `DateTime<Utc>::MAX_UTC`; never immediately due.
+    Overflow,
+}
+
+impl RetryDeadline {
+    fn is_ready(self, now: DateTime<Utc>) -> bool {
+        match self {
+            Self::At(t) => now >= t,
+            Self::Overflow => false,
+        }
+    }
+}
+
+/// Per-domain retry backoff state, stored independently of cached certificates so a watched domain
+/// whose first issuance fails still backs off.
+#[derive(Debug, Clone, Copy)]
+struct RetryState {
+    consecutive_failures: u32,
+    next_retry_at: RetryDeadline,
+}
+
 struct DomainEntry {
     bundle: CertBundle,
     validity: CertValidity,
     renew_at: DateTime<Utc>,
-    consecutive_failures: u32,
-    next_retry_at: Option<DateTime<Utc>>,
+    /// Monotonic generation bumped on every replacement so a lookup that saw an older entry cannot
+    /// re-queue renewal after the entry was already replaced.
+    generation: u64,
 }
 
 #[derive(Default)]
 struct CacheState {
     entries: BTreeMap<String, DomainEntry>,
+    /// Exponential retry backoff state per domain, independent of `entries`.
+    retries: BTreeMap<String, RetryState>,
     /// Domains currently running an async renewal (Go `e.renewingCertDomains`,
     /// `feature/acme/cert.go:213-232`).
     renewing: BTreeSet<String>,
@@ -397,6 +436,8 @@ struct CacheState {
     /// background loop renews them once (Go starts an async renewal on any such lookup,
     /// `feature/acme/cert.go:139-153`). Cleared when a new certificate is stored.
     requested: BTreeSet<String>,
+    /// Monotonic counter for [`DomainEntry::generation`].
+    next_generation: u64,
 }
 
 impl CacheState {
@@ -427,6 +468,10 @@ pub struct CertCache {
     /// Wakes the background renewal loop when a domain is registered or a handshake observes a
     /// certificate past its renewal threshold.
     wake: Notify,
+    /// Maximum number of concurrent background renewals.
+    max_concurrent_renewals: usize,
+    /// Overall deadline for a single background renewal attempt.
+    renewal_timeout: Duration,
 }
 
 impl core::fmt::Debug for CertCache {
@@ -439,6 +484,8 @@ impl core::fmt::Debug for CertCache {
         f.debug_struct("CertCache")
             .field("clock", &self.clock)
             .field("cached_domains", &count)
+            .field("max_concurrent_renewals", &self.max_concurrent_renewals)
+            .field("renewal_timeout", &self.renewal_timeout)
             .finish()
     }
 }
@@ -462,7 +509,21 @@ impl CertCache {
             state: RwLock::new(CacheState::default()),
             domain_locks: Mutex::new(BTreeMap::new()),
             wake: Notify::new(),
+            max_concurrent_renewals: MAX_CONCURRENT_RENEWALS,
+            renewal_timeout: RENEWAL_ATTEMPT_TIMEOUT,
         }
+    }
+
+    /// Override the maximum number of concurrent background renewals (clamped to at least 1).
+    pub fn with_max_concurrent_renewals(mut self, max: usize) -> Self {
+        self.max_concurrent_renewals = max.max(1);
+        self
+    }
+
+    /// Override the overall deadline for a single background renewal attempt.
+    pub fn with_renewal_timeout(mut self, timeout: Duration) -> Self {
+        self.renewal_timeout = timeout;
+        self
     }
 
     /// Read-only status of the cached certificate for `domain` at the current clock time.
@@ -478,6 +539,8 @@ impl CertCache {
         };
         if entry.validity.is_expired_at(now) {
             CachedCertStatus::Expired
+        } else if now < entry.validity.not_before {
+            CachedCertStatus::NotYetValid
         } else {
             CachedCertStatus::Valid {
                 not_before: entry.validity.not_before,
@@ -510,9 +573,9 @@ impl CertCache {
         }
 
         let now = self.clock.now();
-        if let Some((bundle, wake_bg)) = self.lookup_usable(domain, now, min_validity)? {
-            if wake_bg {
-                self.request_renewal(domain);
+        if let Some((bundle, renewal_gen)) = self.lookup_usable(domain, now, min_validity)? {
+            if let Some(generation) = renewal_gen {
+                self.request_renewal_if_generation(domain, generation);
             }
             return Ok(bundle);
         }
@@ -523,26 +586,41 @@ impl CertCache {
         let _guard = lock.lock().await;
 
         let now = self.clock.now();
-        if let Some((bundle, wake_bg)) = self.lookup_usable(domain, now, min_validity)? {
-            if wake_bg {
-                self.request_renewal(domain);
+        if let Some((bundle, renewal_gen)) = self.lookup_usable(domain, now, min_validity)? {
+            if let Some(generation) = renewal_gen {
+                self.request_renewal_if_generation(domain, generation);
             }
             return Ok(bundle);
         }
 
         let bundle = issuer.issue(domain).await?;
-        self.store_bundle(domain, bundle.clone())?;
+        self.store_bundle(domain, bundle.clone(), true)?;
         Ok(bundle)
     }
 
-    /// Ask the background loop to renew `domain`, even when no listener watches it.
-    fn request_renewal(&self, domain: &str) {
-        self.state
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .requested
-            .insert(domain.to_string());
-        self.wake.notify_one();
+    /// Ask the background loop to renew `domain` if the cached entry is still at `expected_gen`.
+    ///
+    /// Checking the generation under the write lock prevents a lookup that observed a stale
+    /// certificate from re-queuing renewal after a concurrent background renewal already replaced
+    /// it. Recording demand even during backoff or while an attempt is in flight ensures the demand
+    /// survives if the last listener closes or the in-flight attempt fails.
+    fn request_renewal_if_generation(&self, domain: &str, expected_gen: u64) {
+        let inserted = {
+            let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+            if state
+                .entries
+                .get(domain)
+                .is_some_and(|e| e.generation == expected_gen)
+            {
+                state.requested.insert(domain.to_string());
+                true
+            } else {
+                false
+            }
+        };
+        if inserted {
+            self.wake.notify_one();
+        }
     }
 
     /// Create a dynamic [`DomainCertResolver`] for `domain` that reads the latest certificate from
@@ -561,8 +639,11 @@ impl CertCache {
         })
     }
 
-    /// Run one renewal sweep over all watched domains that are due for renewal at the current
-    /// clock time and not in retry backoff.
+    /// Run one renewal sweep over all watched or requested domains that are due for renewal at the
+    /// current clock time and not in retry backoff.
+    ///
+    /// Renewals run concurrently up to `max_concurrent_renewals` with a per-attempt deadline so a
+    /// slow issuance cannot block other domains.
     ///
     /// On success, atomically replaces the cached certificate and resets retry backoff.
     /// On failure, **keeps the existing cached certificate intact**, increments the failure count,
@@ -572,18 +653,16 @@ impl CertCache {
         issuer: &dyn CertIssuer,
     ) -> Vec<(String, Result<(), CertError>)> {
         let due = self.collect_due_domains();
-        let mut results = Vec::with_capacity(due.len());
-
-        for domain in due {
-            if !self.begin_async_renewal(&domain) {
-                continue;
-            }
-            let res = self.renew_one_domain(&domain, issuer).await;
-            self.end_async_renewal(&domain);
-            results.push((domain, res));
-        }
-
-        results
+        stream::iter(due)
+            .map(async |domain| {
+                let _guard = self.begin_async_renewal(&domain)?;
+                let res = self.renew_one_domain(&domain, issuer).await;
+                Some((domain, res))
+            })
+            .buffer_unordered(self.max_concurrent_renewals)
+            .filter_map(async |item| item)
+            .collect()
+            .await
     }
 
     /// Time until the background loop should next wake up, capped at [`CERT_REFRESH_INTERVAL`].
@@ -597,47 +676,62 @@ impl CertCache {
             return None;
         }
 
-        let mut earliest: Option<DateTime<Utc>> = None;
+        let mut earliest: Option<Duration> = None;
         for domain in state.tracked() {
             if state.renewing.contains(domain) {
                 continue;
             }
-            let target = match state.entries.get(domain) {
-                None => now,
-                Some(entry) => {
-                    if let Some(retry_at) = entry.next_retry_at {
-                        retry_at
-                    } else if entry.validity.is_expired_at(now) || now > entry.renew_at {
-                        now
-                    } else {
-                        // Wake just after `renew_at` (Go checks `now.After(renewAt)`).
-                        entry.renew_at + TimeDelta::seconds(1)
+            let retry_deadline = state.retries.get(domain).map(|r| r.next_retry_at);
+            let domain_delay = match retry_deadline {
+                Some(RetryDeadline::Overflow) => CERT_REFRESH_INTERVAL,
+                other => {
+                    let due_at = match state.entries.get(domain) {
+                        None => Some(now),
+                        Some(entry) => {
+                            if entry.validity.is_expired_at(now) || now > entry.renew_at {
+                                Some(now)
+                            } else {
+                                // Wake just after `renew_at` (Go checks `now.After(renewAt)`).
+                                entry.renew_at.checked_add_signed(TimeDelta::seconds(1))
+                            }
+                        }
+                    };
+                    match due_at {
+                        None => CERT_REFRESH_INTERVAL,
+                        Some(due_at) => {
+                            let target = match other {
+                                Some(RetryDeadline::At(retry_at)) => retry_at.max(due_at),
+                                _ => due_at,
+                            };
+                            let delta = target.signed_duration_since(now);
+                            if delta <= TimeDelta::zero() {
+                                Duration::ZERO
+                            } else {
+                                delta
+                                    .to_std()
+                                    .unwrap_or(CERT_REFRESH_INTERVAL)
+                                    .min(CERT_REFRESH_INTERVAL)
+                            }
+                        }
                     }
                 }
             };
             earliest = Some(match earliest {
-                Some(prev) => prev.min(target),
-                None => target,
+                Some(prev) => prev.min(domain_delay),
+                None => domain_delay,
             });
         }
 
-        let Some(target) = earliest else {
-            return Some(CERT_REFRESH_INTERVAL);
-        };
-        let delta = target.signed_duration_since(now);
-        if delta <= TimeDelta::zero() {
-            Some(Duration::ZERO)
-        } else {
-            let std_dur = delta.to_std().unwrap_or(CERT_REFRESH_INTERVAL);
-            Some(std_dur.min(CERT_REFRESH_INTERVAL))
-        }
+        Some(earliest.unwrap_or(CERT_REFRESH_INTERVAL))
     }
 
     /// Spawn the background certificate renewal task for this cache.
     ///
-    /// The task sleeps only while at least one [`DomainCertResolver`] is active, wakes immediately
-    /// on registration or handshake-detected renewal need, and exits cleanly when the returned
-    /// [`CertRenewalHandle`] is cancelled or dropped.
+    /// The task sleeps only while at least one [`DomainCertResolver`] is active (or a lookup
+    /// requested a listener-free renewal), wakes immediately on registration or handshake-detected
+    /// renewal need, runs due renewals independently with bounded concurrency so a slow issuance
+    /// cannot block other domains, and exits cleanly when the returned [`CertRenewalHandle`] is
+    /// cancelled or dropped.
     pub fn spawn_renewal_loop(self: &Arc<Self>, issuer: Arc<dyn CertIssuer>) -> CertRenewalHandle {
         let cache = Arc::clone(self);
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -646,26 +740,71 @@ impl CertCache {
         let cancel_wait = Arc::clone(&cancel_notify);
 
         let task = tokio::spawn(async move {
+            let mut in_flight: JoinSet<()> = JoinSet::new();
             loop {
                 if cancel_flag.load(Ordering::Acquire) {
+                    in_flight.abort_all();
                     break;
                 }
-                cache.renew_due_domains(issuer.as_ref()).await;
+
+                // Start any due domains up to the concurrency cap without blocking on slow ones.
+                if in_flight.len() < cache.max_concurrent_renewals {
+                    for domain in cache.collect_due_domains() {
+                        if in_flight.len() >= cache.max_concurrent_renewals {
+                            break;
+                        }
+                        let Some(guard) = cache.begin_owned_async_renewal(&domain) else {
+                            continue;
+                        };
+                        let task_cache = Arc::clone(&cache);
+                        let task_issuer = Arc::clone(&issuer);
+                        in_flight.spawn(async move {
+                            let _guard = guard;
+                            drop(
+                                task_cache
+                                    .renew_one_domain(&domain, task_issuer.as_ref())
+                                    .await,
+                            );
+                        });
+                    }
+                }
+
                 if cancel_flag.load(Ordering::Acquire) {
+                    in_flight.abort_all();
                     break;
+                }
+
+                // At concurrency capacity, wait for a running renewal to finish or for cancellation.
+                if in_flight.len() >= cache.max_concurrent_renewals {
+                    tokio::select! {
+                        _ = cancel_wait.notified() => {
+                            in_flight.abort_all();
+                            break;
+                        }
+                        _ = in_flight.join_next() => {}
+                    }
+                    continue;
                 }
 
                 match cache.next_wakeup_delay() {
                     Some(delay) => {
                         tokio::select! {
-                            _ = cancel_wait.notified() => break,
+                            _ = cancel_wait.notified() => {
+                                in_flight.abort_all();
+                                break;
+                            }
+                            Some(_) = in_flight.join_next(), if !in_flight.is_empty() => {}
                             _ = cache.wake.notified() => {}
                             _ = tokio::time::sleep(delay) => {}
                         }
                     }
                     None => {
                         tokio::select! {
-                            _ = cancel_wait.notified() => break,
+                            _ = cancel_wait.notified() => {
+                                in_flight.abort_all();
+                                break;
+                            }
+                            Some(_) = in_flight.join_next(), if !in_flight.is_empty() => {}
                             _ = cache.wake.notified() => {}
                         }
                     }
@@ -686,7 +825,7 @@ impl CertCache {
         if !is_tailnet_name(domain) {
             return Err(CertError::NotTailnetName(domain.to_string()));
         }
-        self.store_bundle(domain, bundle)
+        self.store_bundle(domain, bundle, false)
     }
 
     /// Number of consecutive renewal failures recorded for `domain` (0 if healthy or absent).
@@ -695,9 +834,9 @@ impl CertCache {
         self.state
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .entries
+            .retries
             .get(domain)
-            .map_or(0, |e| e.consecutive_failures)
+            .map_or(0, |r| r.consecutive_failures)
     }
 
     /// Resolve the current [`CertifiedKey`] for a TLS handshake on `domain`, waking the background
@@ -708,7 +847,10 @@ impl CertCache {
             let state = self.state.read().unwrap_or_else(|e| e.into_inner());
             let entry = state.entries.get(domain)?;
             let needs_renewal = entry.validity.is_expired_at(now) || now > entry.renew_at;
-            let retry_ready = entry.next_retry_at.is_none_or(|t| now >= t);
+            let retry_ready = state
+                .retries
+                .get(domain)
+                .is_none_or(|r| r.next_retry_at.is_ready(now));
             let not_renewing = !state.renewing.contains(domain);
             (
                 Arc::clone(&entry.bundle.certified),
@@ -723,15 +865,15 @@ impl CertCache {
 
     /// Look up a usable cached bundle at `now`.
     ///
-    /// Returns `Ok(Some((bundle, wake_bg)))` if a valid cached cert can be returned immediately
-    /// (with `wake_bg = true` when an async background renewal should be triggered), or `Ok(None)`
-    /// when a synchronous issuance is required.
+    /// Returns `Ok(Some((bundle, renewal_gen)))` if a valid cached cert can be returned immediately
+    /// (with `renewal_gen = Some(generation)` when renewal demand should be recorded for that entry
+    /// generation), or `Ok(None)` when a synchronous issuance is required.
     fn lookup_usable(
         &self,
         domain: &str,
         now: DateTime<Utc>,
         min_validity: Option<Duration>,
-    ) -> Result<Option<(CertBundle, bool)>, CertError> {
+    ) -> Result<Option<(CertBundle, Option<u64>)>, CertError> {
         let state = self.state.read().unwrap_or_else(|e| e.into_inner());
         let Some(entry) = state.entries.get(domain) else {
             return Ok(None);
@@ -741,14 +883,12 @@ impl CertCache {
         }
         let should_renew = entry.validity.should_renew_at(now, min_validity)?;
         if !should_renew {
-            return Ok(Some((entry.bundle.clone(), false)));
+            return Ok(Some((entry.bundle.clone(), None)));
         }
         // Go `feature/acme/cert.go:139-156`: if minValidity == 0, return the still-valid cert and
-        // renew in the background; if minValidity > 0, renew synchronously.
+        // record background renewal demand even if the domain is currently in backoff or renewing.
         if min_validity.is_none_or(|d| d.is_zero()) {
-            let retry_ready = entry.next_retry_at.is_none_or(|t| now >= t);
-            let wake_bg = retry_ready && !state.renewing.contains(domain);
-            return Ok(Some((entry.bundle.clone(), wake_bg)));
+            return Ok(Some((entry.bundle.clone(), Some(entry.generation))));
         }
         Ok(None)
     }
@@ -761,13 +901,16 @@ impl CertCache {
             if state.renewing.contains(domain) {
                 continue;
             }
+            let retry_ready = state
+                .retries
+                .get(domain)
+                .is_none_or(|r| r.next_retry_at.is_ready(now));
+            if !retry_ready {
+                continue;
+            }
             let is_due = match state.entries.get(domain) {
                 None => true,
-                Some(entry) => {
-                    let past_threshold = entry.validity.is_expired_at(now) || now > entry.renew_at;
-                    let retry_ready = entry.next_retry_at.is_none_or(|t| now >= t);
-                    past_threshold && retry_ready
-                }
+                Some(entry) => entry.validity.is_expired_at(now) || now > entry.renew_at,
             };
             if is_due {
                 due.push(domain.clone());
@@ -784,22 +927,36 @@ impl CertCache {
         let lock = self.domain_lock(domain);
         let _guard = lock.lock().await;
 
-        // Re-check under the domain lock in case a concurrent synchronous call already renewed it.
+        // Re-check under the domain lock in case a concurrent synchronous call already renewed it
+        // or recorded a backoff.
         let now = self.clock.now();
         {
             let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+            let retry_ready = state
+                .retries
+                .get(domain)
+                .is_none_or(|r| r.next_retry_at.is_ready(now));
+            if !retry_ready {
+                return Ok(());
+            }
             if let Some(entry) = state.entries.get(domain) {
                 let past_threshold = entry.validity.is_expired_at(now) || now > entry.renew_at;
-                let retry_ready = entry.next_retry_at.is_none_or(|t| now >= t);
-                if !past_threshold || !retry_ready {
+                if !past_threshold {
                     return Ok(());
                 }
             }
         }
 
-        match issuer.issue(domain).await {
-            Ok(bundle) => {
-                self.store_bundle(domain, bundle)?;
+        let result = match tokio::time::timeout(self.renewal_timeout, issuer.issue(domain)).await {
+            Ok(Ok(bundle)) => self.store_bundle(domain, bundle, true),
+            Ok(Err(err)) => Err(err),
+            Err(_) => Err(CertError::Acme(format!(
+                "certificate renewal timed out after {}s",
+                self.renewal_timeout.as_secs()
+            ))),
+        };
+        match result {
+            Ok(()) => {
                 tracing::info!(domain = %domain, "renewed TLS certificate");
                 Ok(())
             }
@@ -817,7 +974,12 @@ impl CertCache {
         }
     }
 
-    fn store_bundle(&self, domain: &str, bundle: CertBundle) -> Result<(), CertError> {
+    fn store_bundle(
+        &self,
+        domain: &str,
+        bundle: CertBundle,
+        require_currently_valid: bool,
+    ) -> Result<(), CertError> {
         let leaf = bundle
             .certified
             .cert
@@ -825,18 +987,35 @@ impl CertCache {
             .ok_or_else(|| CertError::Acme("certificate chain is empty".into()))?;
         let validity = parse_cert_validity(leaf.as_ref())?;
         let renew_at = validity.renewal_time()?;
+        if require_currently_valid {
+            let now = self.clock.now();
+            if now < validity.not_before {
+                return Err(CertError::Acme(format!(
+                    "issued certificate for {domain} is not yet valid (notBefore {})",
+                    validity.not_before
+                )));
+            }
+            if validity.is_expired_at(now) {
+                return Err(CertError::Acme(format!(
+                    "issued certificate for {domain} is already expired (notAfter {})",
+                    validity.not_after
+                )));
+            }
+        }
 
         let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        state.next_generation = state.next_generation.wrapping_add(1);
+        let generation = state.next_generation;
         state.entries.insert(
             domain.to_string(),
             DomainEntry {
                 bundle,
                 validity,
                 renew_at,
-                consecutive_failures: 0,
-                next_retry_at: None,
+                generation,
             },
         );
+        state.retries.remove(domain);
         state.requested.remove(domain);
         Ok(())
     }
@@ -844,23 +1023,53 @@ impl CertCache {
     fn record_renewal_failure(&self, domain: &str) -> (u32, Duration) {
         let now = self.clock.now();
         let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = state.entries.get_mut(domain) {
-            entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
-            let backoff = retry_backoff_delay(entry.consecutive_failures);
-            let delta = TimeDelta::from_std(backoff).unwrap_or_else(|_| TimeDelta::hours(1));
-            entry.next_retry_at = Some(now + delta);
-            (entry.consecutive_failures, backoff)
+        let failures = state
+            .retries
+            .get(domain)
+            .map_or(0, |r| r.consecutive_failures)
+            .saturating_add(1);
+        let backoff = retry_backoff_delay(failures);
+        let delta = TimeDelta::from_std(backoff).unwrap_or_else(|_| TimeDelta::hours(1));
+        let next_retry_at = now
+            .checked_add_signed(delta)
+            .map_or(RetryDeadline::Overflow, RetryDeadline::At);
+        state.retries.insert(
+            domain.to_string(),
+            RetryState {
+                consecutive_failures: failures,
+                next_retry_at,
+            },
+        );
+        (failures, backoff)
+    }
+
+    /// Mark `domain` as having an async renewal in flight, returning an RAII guard that clears the
+    /// marker on completion or cancellation.
+    ///
+    /// Mirrors Go `beginAsyncRenewal` / `endAsyncRenewal` (`feature/acme/cert.go:213-232`).
+    fn begin_async_renewal(&self, domain: &str) -> Option<AsyncRenewalGuard<'_>> {
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        if state.renewing.insert(domain.to_string()) {
+            Some(AsyncRenewalGuard {
+                cache: self,
+                domain: domain.to_string(),
+            })
         } else {
-            (1, INITIAL_RETRY_BACKOFF)
+            None
         }
     }
 
-    /// Mark `domain` as having an async renewal in flight.
-    ///
-    /// Mirrors Go `beginAsyncRenewal` (`feature/acme/cert.go:213-222`).
-    fn begin_async_renewal(&self, domain: &str) -> bool {
+    /// Owned variant of [`Self::begin_async_renewal`] for spawned renewal tasks.
+    fn begin_owned_async_renewal(self: &Arc<Self>, domain: &str) -> Option<OwnedAsyncRenewalGuard> {
         let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-        state.renewing.insert(domain.to_string())
+        if state.renewing.insert(domain.to_string()) {
+            Some(OwnedAsyncRenewalGuard {
+                cache: Arc::clone(self),
+                domain: domain.to_string(),
+            })
+        } else {
+            None
+        }
     }
 
     /// Clear the in-flight renewal marker for `domain`.
@@ -888,6 +1097,31 @@ impl CertCache {
                 state.watched.remove(domain);
             }
         }
+    }
+}
+
+/// RAII guard clearing [`CacheState::renewing`] when a sweep renewal finishes or is cancelled.
+struct AsyncRenewalGuard<'a> {
+    cache: &'a CertCache,
+    domain: String,
+}
+
+impl Drop for AsyncRenewalGuard<'_> {
+    fn drop(&mut self) {
+        self.cache.end_async_renewal(&self.domain);
+    }
+}
+
+/// Owned RAII guard clearing [`CacheState::renewing`] when a spawned renewal task finishes or is
+/// aborted.
+struct OwnedAsyncRenewalGuard {
+    cache: Arc<CertCache>,
+    domain: String,
+}
+
+impl Drop for OwnedAsyncRenewalGuard {
+    fn drop(&mut self) {
+        self.cache.end_async_renewal(&self.domain);
     }
 }
 
@@ -1519,5 +1753,433 @@ mod tests {
         assert_ne!(cert2_der, cert1_der);
 
         handle.cancel();
+    }
+
+    #[test]
+    fn status_reports_not_yet_valid_when_clock_is_before_not_before() {
+        let domain = "node.tail.ts.net";
+        let start = Utc.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap();
+        let clock = Arc::new(FakeClock::new(start));
+        let cache = CertCache::with_clock(Arc::clone(&clock) as Arc<dyn CertClock>);
+
+        let bundle = make_bundle(domain, start, start + TimeDelta::days(90), 1);
+        cache.insert(domain, bundle).unwrap();
+        assert!(matches!(
+            cache.status(domain),
+            CachedCertStatus::Valid { .. }
+        ));
+
+        // Clock moves back before `not_before`: must report NotYetValid, not Valid or Expired.
+        clock.advance(TimeDelta::hours(-1));
+        assert_eq!(cache.status(domain), CachedCertStatus::NotYetValid);
+    }
+
+    #[tokio::test]
+    async fn stale_lookup_does_not_requeue_renewal_after_replacement() {
+        let domain = "node.tail.ts.net";
+        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let clock = Arc::new(FakeClock::new(start));
+        let issuer = FakeIssuer::new(Arc::clone(&clock), TimeDelta::days(90));
+        let cache = CertCache::with_clock(Arc::clone(&clock) as Arc<dyn CertClock>);
+
+        cache.get_or_issue(domain, None, &issuer).await.unwrap();
+        clock.advance(TimeDelta::days(60) + TimeDelta::seconds(1));
+
+        // Simulate lookup observing the due entry's generation before a concurrent replacement.
+        let (_, seen_gen) = cache
+            .lookup_usable(domain, clock.now(), None)
+            .unwrap()
+            .unwrap();
+        let seen_gen = seen_gen.expect("due cert should return generation");
+
+        // Background renewal replaces the cert and clears `requested`.
+        let replacement = make_bundle(domain, clock.now(), clock.now() + TimeDelta::days(90), 2);
+        cache.store_bundle(domain, replacement, true).unwrap();
+        assert_eq!(cache.next_wakeup_delay(), None);
+
+        // Delayed request from the stale lookup must not re-queue renewal.
+        cache.request_renewal_if_generation(domain, seen_gen);
+        assert_eq!(cache.next_wakeup_delay(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_issuance_does_not_block_other_domains_in_background_loop() {
+        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let clock = Arc::new(FakeClock::new(start));
+
+        struct PerDomainGateIssuer {
+            clock: Arc<FakeClock>,
+            slow_domain: String,
+            slow_entered: Arc<tokio::sync::Notify>,
+            slow_release: Arc<tokio::sync::Notify>,
+            fast_calls: AtomicUsize,
+        }
+
+        impl CertIssuer for PerDomainGateIssuer {
+            fn issue(
+                &self,
+                domain: &str,
+            ) -> Pin<Box<dyn Future<Output = Result<CertBundle, CertError>> + Send + '_>>
+            {
+                let domain = domain.to_string();
+                Box::pin(async move {
+                    if domain == self.slow_domain {
+                        self.slow_entered.notify_one();
+                        self.slow_release.notified().await;
+                    } else {
+                        self.fast_calls.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let nb = self.clock.now();
+                    Ok(make_bundle(&domain, nb, nb + TimeDelta::days(90), 10))
+                })
+            }
+        }
+
+        let slow_entered = Arc::new(tokio::sync::Notify::new());
+        let slow_release = Arc::new(tokio::sync::Notify::new());
+        let issuer = Arc::new(PerDomainGateIssuer {
+            clock: Arc::clone(&clock),
+            slow_domain: "slow.tail.ts.net".into(),
+            slow_entered: Arc::clone(&slow_entered),
+            slow_release: Arc::clone(&slow_release),
+            fast_calls: AtomicUsize::new(0),
+        });
+        let cache = Arc::new(CertCache::with_clock(
+            Arc::clone(&clock) as Arc<dyn CertClock>
+        ));
+
+        let _r_slow = cache.resolver_for("slow.tail.ts.net");
+        let mut handle = cache.spawn_renewal_loop(Arc::clone(&issuer) as Arc<dyn CertIssuer>);
+
+        // Wait until `slow` is actively blocked inside the issuer.
+        slow_entered.notified().await;
+
+        // Now watch `fast`; it must renew immediately even though `slow` is still blocked.
+        let _r_fast = cache.resolver_for("fast.tail.ts.net");
+        for _ in 0..32 {
+            if matches!(
+                cache.status("fast.tail.ts.net"),
+                CachedCertStatus::Valid { .. }
+            ) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(matches!(
+            cache.status("fast.tail.ts.net"),
+            CachedCertStatus::Valid { .. }
+        ));
+        assert_eq!(issuer.fast_calls.load(Ordering::SeqCst), 1);
+
+        slow_release.notify_waiters();
+        handle.cancel();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn renewal_attempt_times_out_and_applies_backoff() {
+        struct HangingIssuer;
+        impl CertIssuer for HangingIssuer {
+            fn issue(
+                &self,
+                _domain: &str,
+            ) -> Pin<Box<dyn Future<Output = Result<CertBundle, CertError>> + Send + '_>>
+            {
+                Box::pin(std::future::pending())
+            }
+        }
+
+        let domain = "node.tail.ts.net";
+        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let clock = Arc::new(FakeClock::new(start));
+        let cache = Arc::new(
+            CertCache::with_clock(Arc::clone(&clock) as Arc<dyn CertClock>)
+                .with_renewal_timeout(Duration::from_secs(5)),
+        );
+        let _r = cache.resolver_for(domain);
+
+        let sweep = cache.renew_due_domains(&HangingIssuer).await;
+        assert_eq!(sweep.len(), 1);
+        assert!(sweep[0].1.is_err());
+        assert_eq!(cache.consecutive_failures(domain), 1);
+        assert_eq!(cache.next_wakeup_delay(), Some(INITIAL_RETRY_BACKOFF));
+    }
+
+    #[tokio::test]
+    async fn cancelling_renewal_clears_in_flight_marker() {
+        let domain = "node.tail.ts.net";
+        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let clock = Arc::new(FakeClock::new(start));
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let gated_issuer = Arc::new(FakeIssuer {
+            clock: Arc::clone(&clock),
+            lifetime: TimeDelta::days(90),
+            calls: AtomicUsize::new(0),
+            fail: AtomicBool::new(false),
+            gate: Some(Arc::clone(&gate)),
+        });
+        let cache = Arc::new(CertCache::with_clock(
+            Arc::clone(&clock) as Arc<dyn CertClock>
+        ));
+        let _r = cache.resolver_for(domain);
+
+        let mut handle = cache.spawn_renewal_loop(Arc::clone(&gated_issuer) as Arc<dyn CertIssuer>);
+        while gated_issuer.calls() == 0 {
+            tokio::task::yield_now().await;
+        }
+
+        // Cancel while renewal is pending; yield so aborted task drops its RAII guard.
+        handle.cancel();
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+
+        // A replacement sweep using the same cache must be able to renew the domain immediately.
+        let fast_issuer = FakeIssuer::new(Arc::clone(&clock), TimeDelta::days(90));
+        let sweep = cache.renew_due_domains(&fast_issuer).await;
+        assert_eq!(sweep.len(), 1);
+        assert!(sweep[0].1.is_ok());
+        assert_eq!(fast_issuer.calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn backward_clock_jump_does_not_schedule_retry_before_renew_at() {
+        let domain = "node.tail.ts.net";
+        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let clock = Arc::new(FakeClock::new(start));
+        let issuer = FakeIssuer::new(Arc::clone(&clock), TimeDelta::days(90));
+        let cache = Arc::new(CertCache::with_clock(
+            Arc::clone(&clock) as Arc<dyn CertClock>
+        ));
+
+        cache.get_or_issue(domain, None, &issuer).await.unwrap();
+        let _r = cache.resolver_for(domain);
+
+        // Move just past renew_at (60 days + 1s), then fail once (retry_at = +60s).
+        clock.advance(TimeDelta::days(60) + TimeDelta::seconds(1));
+        issuer.set_fail(true);
+        let sweep = cache.renew_due_domains(&issuer).await;
+        assert_eq!(sweep.len(), 1);
+        assert!(sweep[0].1.is_err());
+
+        // Now move the wall clock back by 2 hours, then fail isn't re-run; even if retry_at were
+        // earlier than renew_at (e.g. clock moved back during the attempt), simulate a retry_at
+        // before renew_at by moving clock back 1h, failing, then advancing 2 minutes.
+        // Here we directly test the exact scenario: clock jumps back 1h before record_renewal_failure.
+        clock.advance(TimeDelta::hours(-1));
+        cache.record_renewal_failure(domain); // next_retry_at = (renew_at - 1h + 1s) + 120s < renew_at
+        clock.advance(TimeDelta::minutes(5)); // now > next_retry_at, but now < renew_at!
+
+        // Sweep must not renew yet, AND next_wakeup_delay must be positive (waiting for renew_at),
+        // not Duration::ZERO (which would busy-spin).
+        assert!(cache.renew_due_domains(&issuer).await.is_empty());
+        let delay = cache.next_wakeup_delay().unwrap();
+        assert!(
+            delay > Duration::from_secs(30 * 60),
+            "expected wait until renew_at, got {delay:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn listener_free_lookup_records_demand_during_backoff() {
+        let domain = "node.tail.ts.net";
+        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let clock = Arc::new(FakeClock::new(start));
+        let issuer = FakeIssuer::new(Arc::clone(&clock), TimeDelta::days(90));
+        let cache = Arc::new(CertCache::with_clock(
+            Arc::clone(&clock) as Arc<dyn CertClock>
+        ));
+
+        let c1 = cache.get_or_issue(domain, None, &issuer).await.unwrap();
+        let resolver = cache.resolver_for(domain);
+
+        // Cross threshold and fail once (60s backoff).
+        clock.advance(TimeDelta::days(60) + TimeDelta::seconds(1));
+        issuer.set_fail(true);
+        assert!(cache.renew_due_domains(&issuer).await[0].1.is_err());
+        assert_eq!(cache.consecutive_failures(domain), 1);
+
+        // Last listener closes.
+        drop(resolver);
+        assert_eq!(cache.next_wakeup_delay(), None);
+
+        // 30s into backoff, a listener-free lookup returns the old cert AND records demand.
+        clock.advance(TimeDelta::seconds(30));
+        let c_old = cache.get_or_issue(domain, None, &issuer).await.unwrap();
+        assert_eq!(c_old.cert_chain_pem, c1.cert_chain_pem);
+        assert_eq!(cache.next_wakeup_delay(), Some(Duration::from_secs(30)));
+
+        // Once backoff expires and CA recovers, the sweep renews the domain.
+        issuer.set_fail(false);
+        clock.advance(TimeDelta::seconds(30));
+        let sweep = cache.renew_due_domains(&issuer).await;
+        assert_eq!(sweep.len(), 1);
+        assert!(sweep[0].1.is_ok());
+        assert_eq!(cache.next_wakeup_delay(), None);
+    }
+
+    #[tokio::test]
+    async fn empty_chain_from_issuer_applies_backoff_and_keeps_old_cert() {
+        struct EmptyChainIssuer;
+        impl CertIssuer for EmptyChainIssuer {
+            fn issue(
+                &self,
+                _domain: &str,
+            ) -> Pin<Box<dyn Future<Output = Result<CertBundle, CertError>> + Send + '_>>
+            {
+                Box::pin(async move {
+                    let key_pair = rcgen::KeyPair::generate().unwrap();
+                    let key_pem = key_pair.serialize_pem();
+                    let der = rustls_pemfile::private_key(&mut key_pem.as_bytes())
+                        .unwrap()
+                        .unwrap();
+                    let signing_key =
+                        tokio_rustls::rustls::crypto::ring::sign::any_supported_type(&der).unwrap();
+                    Ok(CertBundle {
+                        certified: Arc::new(CertifiedKey::new(Vec::new(), signing_key)),
+                        cert_chain_pem: String::new(),
+                        key_pem,
+                    })
+                })
+            }
+        }
+
+        let domain = "node.tail.ts.net";
+        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let clock = Arc::new(FakeClock::new(start));
+        let good_issuer = FakeIssuer::new(Arc::clone(&clock), TimeDelta::days(90));
+        let cache = Arc::new(CertCache::with_clock(
+            Arc::clone(&clock) as Arc<dyn CertClock>
+        ));
+
+        let initial = cache
+            .get_or_issue(domain, None, &good_issuer)
+            .await
+            .unwrap();
+        let _r = cache.resolver_for(domain);
+        clock.advance(TimeDelta::days(60) + TimeDelta::seconds(1));
+
+        let sweep = cache.renew_due_domains(&EmptyChainIssuer).await;
+        assert_eq!(sweep.len(), 1);
+        assert!(sweep[0].1.is_err());
+        assert_eq!(cache.consecutive_failures(domain), 1);
+        assert_eq!(cache.next_wakeup_delay(), Some(INITIAL_RETRY_BACKOFF));
+        assert!(cache.renew_due_domains(&EmptyChainIssuer).await.is_empty());
+        // Old cert is still served.
+        assert_eq!(
+            cache.resolve_for_handshake(domain).unwrap().cert[0],
+            initial.certified.cert[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn not_yet_valid_replacement_is_rejected_and_old_cert_kept() {
+        struct FutureIssuer {
+            clock: Arc<FakeClock>,
+        }
+        impl CertIssuer for FutureIssuer {
+            fn issue(
+                &self,
+                domain: &str,
+            ) -> Pin<Box<dyn Future<Output = Result<CertBundle, CertError>> + Send + '_>>
+            {
+                let domain = domain.to_string();
+                Box::pin(async move {
+                    let nb = self.clock.now() + TimeDelta::hours(1);
+                    Ok(make_bundle(&domain, nb, nb + TimeDelta::days(90), 99))
+                })
+            }
+        }
+
+        let domain = "node.tail.ts.net";
+        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let clock = Arc::new(FakeClock::new(start));
+        let future_issuer = FutureIssuer {
+            clock: Arc::clone(&clock),
+        };
+        let cache = Arc::new(CertCache::with_clock(
+            Arc::clone(&clock) as Arc<dyn CertClock>
+        ));
+
+        // Initial issuance of a not-yet-valid cert is rejected and not cached.
+        assert!(
+            cache
+                .get_or_issue(domain, None, &future_issuer)
+                .await
+                .is_err()
+        );
+        assert_eq!(cache.status(domain), CachedCertStatus::Missing);
+
+        // During background renewal, a not-yet-valid replacement keeps the old cert and backs off.
+        let good_issuer = FakeIssuer::new(Arc::clone(&clock), TimeDelta::days(90));
+        let initial = cache
+            .get_or_issue(domain, None, &good_issuer)
+            .await
+            .unwrap();
+        let _r = cache.resolver_for(domain);
+        clock.advance(TimeDelta::days(60) + TimeDelta::seconds(1));
+
+        let sweep = cache.renew_due_domains(&future_issuer).await;
+        assert_eq!(sweep.len(), 1);
+        assert!(sweep[0].1.is_err());
+        assert_eq!(cache.consecutive_failures(domain), 1);
+        assert_eq!(cache.next_wakeup_delay(), Some(INITIAL_RETRY_BACKOFF));
+        assert_eq!(
+            cache.resolve_for_handshake(domain).unwrap().cert[0],
+            initial.certified.cert[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn max_utc_clock_failure_does_not_panic_or_mark_immediately_due() {
+        let domain = "node.tail.ts.net";
+        let clock = Arc::new(FakeClock::new(DateTime::<Utc>::MAX_UTC));
+        let issuer = FakeIssuer::new(Arc::clone(&clock), TimeDelta::days(90));
+        issuer.set_fail(true);
+        let cache = Arc::new(CertCache::with_clock(
+            Arc::clone(&clock) as Arc<dyn CertClock>
+        ));
+        let _r = cache.resolver_for(domain);
+
+        let sweep = cache.renew_due_domains(&issuer).await;
+        assert_eq!(sweep.len(), 1);
+        assert!(sweep[0].1.is_err());
+        assert_eq!(cache.consecutive_failures(domain), 1);
+        assert_eq!(cache.next_wakeup_delay(), Some(CERT_REFRESH_INTERVAL));
+        assert!(cache.renew_due_domains(&issuer).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn watched_domain_without_cert_persists_retry_backoff() {
+        let domain = "node.tail.ts.net";
+        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let clock = Arc::new(FakeClock::new(start));
+        let issuer = FakeIssuer::new(Arc::clone(&clock), TimeDelta::days(90));
+        issuer.set_fail(true);
+        let cache = Arc::new(CertCache::with_clock(
+            Arc::clone(&clock) as Arc<dyn CertClock>
+        ));
+
+        // Watch a domain that has no cached certificate yet.
+        let _r = cache.resolver_for(domain);
+        let sweep = cache.renew_due_domains(&issuer).await;
+        assert_eq!(sweep.len(), 1);
+        assert!(sweep[0].1.is_err());
+        assert_eq!(issuer.calls(), 1);
+        assert_eq!(cache.consecutive_failures(domain), 1);
+        assert_eq!(cache.next_wakeup_delay(), Some(INITIAL_RETRY_BACKOFF));
+
+        // Must not retry before backoff elapses.
+        clock.advance(TimeDelta::seconds(59));
+        assert!(cache.renew_due_domains(&issuer).await.is_empty());
+        assert_eq!(issuer.calls(), 1);
+
+        // At 60s, retries and succeeds when CA recovers.
+        issuer.set_fail(false);
+        clock.advance(TimeDelta::seconds(1));
+        let sweep = cache.renew_due_domains(&issuer).await;
+        assert_eq!(sweep.len(), 1);
+        assert!(sweep[0].1.is_ok());
+        assert_eq!(issuer.calls(), 2);
+        assert_eq!(cache.consecutive_failures(domain), 0);
     }
 }
