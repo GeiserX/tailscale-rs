@@ -187,17 +187,36 @@ pub(crate) fn scutil_teardown_script() -> String {
     format!("open\nremove {DNS_KEY}\nquit\n")
 }
 
-/// Run `route(8)` with `argv`, returning `Err(Route)` on non-zero exit.
+/// Run `route(8)` with `argv`; see [`check_route`].
 fn run_route(argv: &[String]) -> Result<(), HostNetError> {
-    let status = Command::new(ROUTE_BIN).args(argv).status()?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(HostNetError::Route(format!(
-            "{ROUTE_BIN} {} exited with {status}",
-            argv.join(" ")
-        )))
+    let output = Command::new(ROUTE_BIN).args(argv).output()?;
+    check_route(
+        argv,
+        output.status.success(),
+        &String::from_utf8_lossy(&output.stderr),
+    )
+}
+
+/// Decide whether a `route(8)` call did what it asked.
+///
+/// `route` exits 0 even when the routing socket refuses the change. It only prints
+/// `route: writing to routing socket: <error>` to stderr (macOS 26.6: a duplicate `add` prints
+/// `File exists`, a `delete` of a missing route prints `not in table`, both with exit 0). Go
+/// reads only the exit status (`wgengine/router/osrouter/router_userspace_bsd.go:177-195`), so
+/// a refused add is recorded as installed, and the later `delete -interface utunN` removes the
+/// route that was there first, on whatever interface owns it. A `delete` that finds nothing
+/// already has the outcome it wanted.
+fn check_route(argv: &[String], success: bool, stderr: &str) -> Result<(), HostNetError> {
+    let refused = stderr.contains("writing to routing socket");
+    let deleting = argv.iter().any(|a| a == "delete");
+    if success && (!refused || (deleting && stderr.contains("not in table"))) {
+        return Ok(());
     }
+    Err(HostNetError::Route(format!(
+        "{ROUTE_BIN} {} failed: {}",
+        argv.join(" "),
+        stderr.trim()
+    )))
 }
 
 /// Feed `script` to `scutil` and capture diagnostics on both output streams.
@@ -261,6 +280,32 @@ impl HostNet for MacOsHostNet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `route` exits 0 when the routing socket refuses an add, so the error text decides.
+    /// Output as printed by macOS 26.6.
+    #[test]
+    fn route_refusal_is_read_from_stderr() {
+        let net: IpNet = "192.168.1.0/24".parse().unwrap();
+        let add = route_add_argv("utun9", &net);
+        let del = route_del_argv("utun9", &net);
+        let exists = "route: writing to routing socket: File exists\n";
+        let missing = "route: writing to routing socket: not in table\n";
+
+        assert!(check_route(&add, true, "").is_ok());
+        assert!(check_route(&add, true, exists).is_err());
+        assert!(check_route(&add, false, "").is_err());
+        assert!(check_route(&del, true, "").is_ok());
+        assert!(check_route(&del, true, missing).is_ok());
+        assert!(
+            check_route(
+                &del,
+                true,
+                "route: writing to routing socket: Operation not permitted\n"
+            )
+            .is_err()
+        );
+        assert!(check_route(&add, true, missing).is_err());
+    }
 
     fn scoped_dns() -> HostDns {
         HostDns {
