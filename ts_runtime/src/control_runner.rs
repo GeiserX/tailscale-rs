@@ -124,6 +124,10 @@ pub struct ControlRunner {
     /// The keys control RPCs use, and the node key the engine runs under (see
     /// [`KeyHandoff`](crate::key_handoff::KeyHandoff)).
     handoff: crate::key_handoff::KeyHandoff,
+    /// The expired self node key that triggered an in-flight automatic re-auth rotation. While
+    /// set, repeated expired maps for this same old key keep the tunnel blocked without advancing
+    /// the re-auth circuit breaker or replacing the pending trial key's login goal.
+    pending_reauth_key: Option<ts_keys::NodePublicKey>,
 }
 
 /// The number of consecutive failed automatic-reauth attempts after which the runner gives up
@@ -637,6 +641,7 @@ impl kameo::Actor for ControlRunner {
             map_hold,
             self_expiry: SelfExpiryTimer::default(),
             handoff,
+            pending_reauth_key: None,
         };
         // A cached self node is judged on the deadline the replay left, however long registration
         // took. When start-up already published the block for it, its verdict is already taken.
@@ -2719,17 +2724,18 @@ impl ControlRunner {
         self.params.control_time.send_replace(None);
         // The bus subscribers hold the old epoch's netmap; the next map restates everything.
         self.legacy.reset();
+        self.pending_reauth_key = None;
     }
 
     /// Submit a login goal (Go `Auto.Login`) through [`Backend::submit_login`], with the
     /// client's reserved command slot.
-    fn prepare_and_send_login(&mut self, flags: LoginFlags) {
+    fn prepare_and_send_login(&mut self, flags: LoginFlags) -> bool {
         let reserve = self
             .client
             .handle()
             .try_reserve_login()
             .map(|permit| move |login_gen, flags| permit.send(login_gen, flags));
-        self.backend.submit_login(reserve, flags);
+        self.backend.submit_login(reserve, flags)
     }
 
     /// A login result for the current goal.
@@ -2739,11 +2745,18 @@ impl ControlRunner {
                 tracing::info!(auth_url = %url, "control asks to authorize this machine again");
                 self.backend.on_auth_url(url);
             }
-            AuthKind::Succeeded => tracing::info!("login finished"),
+            AuthKind::Succeeded => {
+                self.pending_reauth_key = None;
+                tracing::info!("login finished");
+            }
             AuthKind::NeedsMachineApproval => {
+                self.pending_reauth_key = None;
                 tracing::info!("machine awaiting admin approval to join the tailnet");
             }
-            AuthKind::Rejected(reason) => tracing::warn!(%reason, "control rejected the login"),
+            AuthKind::Rejected(reason) => {
+                self.pending_reauth_key = None;
+                tracing::warn!(%reason, "control rejected the login");
+            }
             AuthKind::Failed(failure) => tracing::warn!(
                 error = %failure.error,
                 "login attempt failed; the client retries"
@@ -2765,6 +2778,25 @@ impl ControlRunner {
             self.params.config.reauth_on_expiry,
             self.tka_authority.borrow().is_some(),
         );
+        // While an automatic rotation from expired key A to a trial key B is still pending
+        // (for example, B is waiting for authorization while the committed-key poll for A keeps
+        // running), repeated expired maps for A must keep the tunnel blocked without advancing the
+        // re-auth counter or replacing B's login goal. Once B commits (or A itself recovers),
+        // judging resumes normally.
+        if self.pending_reauth_key == Some(node.node_key) && action == ExpiryAction::Reauthenticate
+        {
+            if from_map {
+                self.backend.on_old_key_expired_map();
+            }
+            return;
+        }
+        if action == ExpiryAction::Running
+            || self
+                .pending_reauth_key
+                .is_some_and(|key| key != node.node_key)
+        {
+            self.pending_reauth_key = None;
+        }
         let reauth = match from_map {
             true => self.backend.on_self_node(action),
             false => self.backend.on_self_expiry(action),
@@ -2774,7 +2806,9 @@ impl ControlRunner {
                 "self node-key expired; starting automatic re-auth (rotate node key + \
                  re-register with stored auth key)"
             );
-            self.prepare_and_send_login(LoginFlags { new_node_key: true });
+            if self.prepare_and_send_login(LoginFlags { new_node_key: true }) {
+                self.pending_reauth_key = Some(node.node_key);
+            }
         }
     }
 

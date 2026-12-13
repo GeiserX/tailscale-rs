@@ -2270,11 +2270,14 @@ async fn next_followup(client: &mut Loop, committed: &str) -> Reg {
     registration(client, Some(committed)).await
 }
 
-/// The next logout's expiry request.
+/// The next logout's expiry request. Takes the very next `/machine/register` request and asserts
+/// that it carries `Expiry`, so an early login retry before logout fails the test.
 async fn next_expiry(client: &mut Loop) -> Reg {
-    let (json, _) = client
-        .next_request("/machine/register", |json| !json["Expiry"].is_null())
-        .await;
+    let (json, _) = client.next_request("/machine/register", |_| true).await;
+    assert!(
+        !json["Expiry"].is_null(),
+        "expected logout expiry request before any other registration, got {json}"
+    );
     as_reg(&json)
 }
 
@@ -3129,6 +3132,91 @@ async fn rate_limited_trial_is_kept() {
             );
         }
     }
+}
+
+/// When control returns HTTP 410 Gone for a submitted follow-up URL (auth path consumed or
+/// expired), clear only the follow-up URL and retry with the same trial key. Ordinary HTTP/
+/// transport failures keep the follow-up URL unchanged.
+#[tokio::test(start_paused = true)]
+async fn followup_410_clears_url_and_keeps_trial_while_500_keeps_url() {
+    let keys = ts_keys::NodeState::generate();
+    let a = keys.node_keys.public.to_string();
+    let step = Arc::new(AtomicUsize::new(0));
+    let mut client = start_with(
+        Setup {
+            keys,
+            ..Default::default()
+        },
+        move |attempt| {
+            let step_reject = step.clone();
+            let step_script = step.clone();
+            FakeControl {
+                reject: (attempt >= 1).then(|| -> crate::tokio::fake_control::Reject {
+                    Arc::new(move |path, json| {
+                        if path != "/machine/register" || !json["Expiry"].is_null() {
+                            return None;
+                        }
+                        if json["Followup"].is_null() {
+                            return None;
+                        }
+                        match step_reject.fetch_add(1, Ordering::SeqCst) {
+                            0 => Some(Rejection {
+                                status: 500,
+                                retry_after: None,
+                                body: "transient server error",
+                            }),
+                            1 => Some(Rejection {
+                                status: 410,
+                                retry_after: None,
+                                body: "auth path not found",
+                            }),
+                            _ => None,
+                        }
+                    })
+                }),
+                register_script: (attempt >= 1).then(
+                    || -> crate::tokio::fake_control::RegisterScript {
+                        Arc::new(move |json: &serde_json::Value| {
+                            let body = if json["Followup"].is_null()
+                                && step_script.load(Ordering::SeqCst) == 0
+                            {
+                                at_url(false)
+                            } else {
+                                ok()
+                            };
+                            Some((body, None))
+                        })
+                    },
+                ),
+                ..FakeControl::with_keep_alives()
+            }
+        },
+    );
+    client.next_update().await;
+    drain_requests(&mut client);
+
+    client.login(FLAGGED);
+    let first = next_reg(&mut client).await;
+    assert_eq!(first.old.as_deref(), Some(a.as_str()));
+    assert_eq!(
+        next_auth(&mut client).await,
+        AuthKind::Url("https://login.example/a".parse().unwrap())
+    );
+
+    // First follow-up hits HTTP 500: URL is preserved on the next retry.
+    let fup1 = next_followup(&mut client, &a).await;
+    assert_eq!(fup1, first, "same trial key B");
+    assert!(matches!(next_auth(&mut client).await, AuthKind::Failed(_)));
+
+    // Second follow-up still carries the URL and hits HTTP 410 Gone.
+    let fup2 = next_followup(&mut client, &a).await;
+    assert_eq!(fup2, first, "same trial key B with URL kept after 500");
+    assert!(matches!(next_auth(&mut client).await, AuthKind::Failed(_)));
+
+    // After 410, the next retry clears Followup and keeps the same trial key B.
+    let retry = next_reg(&mut client).await;
+    assert_eq!(retry, first, "same trial key B without Followup after 410");
+    assert_eq!(next_auth(&mut client).await, AuthKind::Succeeded);
 }
 
 /// Go control/controlclient/controlclient_test.go:600-633. Both responses

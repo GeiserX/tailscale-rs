@@ -346,6 +346,42 @@ impl AsyncControlClient {
         )
     }
 
+    /// Like [`unstarted_for_test`](Self::unstarted_for_test), but keeps the unpolled `ClientLoop`
+    /// alive in `_tasks` so command submissions (such as `try_reserve_login`) succeed instead of
+    /// returning `SubmitError::Closed`.
+    #[doc(hidden)]
+    pub fn unstarted_with_open_commands_for_test(
+        config: &crate::Config,
+        node_keys: &ts_keys::NodeState,
+        epoch: Epoch,
+        login_gen: LoginGen,
+    ) -> (Self, StatusReceiver, Sideband) {
+        let (client_loop, handle, statuses, sideband) = ClientLoop::new(LoopParams {
+            config: config.clone(),
+            keys: node_keys.clone(),
+            auth_key: None,
+            epoch,
+            login_gen,
+            connector: Connector::dial(config, node_keys),
+            netmap_cache: None,
+        });
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async move {
+            let _keep_alive = client_loop;
+            core::future::pending::<()>().await;
+        });
+        (
+            Self {
+                base_url: config.server_url.clone(),
+                handle,
+                netmap_cache: None,
+                _tasks: tasks,
+            },
+            statuses,
+            sideband,
+        )
+    }
+
     /// Connects to the control plane, registers this Tailscale node, and starts handling the
     /// message stream from control.
     ///
@@ -1727,6 +1763,12 @@ impl ClientLoop {
                 } else {
                     Err(RegistrationError::MachineNotAuthorized(None))
                 }
+            }
+            Err(RegistrationError::FollowupGone) => {
+                // Control consumed or expired the follow-up URL (HTTP 410): clear only the URL
+                // and retry with the same trial key, keeping the URL on ordinary transport errors.
+                goal.url = None;
+                Err(RegistrationError::FollowupGone)
             }
             Err(e) => Err(e),
         };

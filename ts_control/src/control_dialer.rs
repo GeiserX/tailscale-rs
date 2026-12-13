@@ -18,7 +18,7 @@ use ts_http_util::{BytesBody, Http2};
 use ts_keys::MachinePublicKey;
 use url::Url;
 
-use crate::{DialCandidate, DialMode, DialPlan, Error, InternalErrorKind, Operation};
+use crate::{DialCandidate, DialMode, DialPlan, Error, Operation};
 
 /// Caches the control server's Noise public key across connect races, as Go's `Direct`
 /// caches `serverNoiseKey` (`control/controlclient/direct.go:682-699,1719-1740`).
@@ -340,7 +340,7 @@ impl ControlDialer {
         self.dial_with(async |mode| {
             let io_error = |e: tokio::io::Error| {
                 tracing::debug!(error = %e, %host, port, ?mode, "dialing control");
-                Error::Internal(InternalErrorKind::Io, Operation::ConnectToControlServer)
+                Error::io_error(e, Operation::ConnectToControlServer)
             };
             let conn = match &mode {
                 Some(DialMode::Ip(ip)) => ts_netns::connect_tcp(SocketAddr::new(*ip, port)).await,
@@ -602,6 +602,7 @@ where
 
 #[cfg(test)]
 mod tests {
+    use crate::InternalErrorKind;
     use std::{cell::RefCell, future::pending, time::Duration};
 
     use super::*;
@@ -1223,6 +1224,23 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(got, key1);
+    }
+
+    #[tokio::test]
+    async fn full_connect_next_classifies_tcp_refusal_as_network_error() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let url = Url::parse(&format!("http://{addr}")).unwrap();
+        let machine_keys = ts_keys::MachineKeyPair::new();
+        let mut dialer = ControlDialer::with_key_cache(Arc::new(ControlKeyCache::default()));
+
+        let err = dialer
+            .full_connect_next(&url, &machine_keys, true)
+            .await
+            .unwrap_err();
+        assert_eq!(err, Error::NetworkError(Operation::ConnectToControlServer));
     }
 }
 

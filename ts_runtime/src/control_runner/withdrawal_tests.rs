@@ -183,6 +183,8 @@ struct Setup {
     hanging_lock: bool,
     /// Retain an auth key, so an expired self key re-authenticates once control confirms it.
     auth_key: bool,
+    /// Keep the test control client's command channel open so login submissions succeed.
+    open_commands: bool,
     /// Hold the registration until the test sends: `true` lets it finish, `false` fails the
     /// start-up. The rig then does not wait for the runner to start.
     hold: Option<(
@@ -254,12 +256,21 @@ impl Rig {
         };
         let unused = LoginGen::next();
         let held = setup.hold.is_some();
-        let registered = ts_control::AsyncControlClient::unstarted_for_test(
-            &config,
-            &env.keys,
-            Epoch::initial(),
-            unused,
-        );
+        let registered = if setup.open_commands {
+            ts_control::AsyncControlClient::unstarted_with_open_commands_for_test(
+                &config,
+                &env.keys,
+                Epoch::initial(),
+                unused,
+            )
+        } else {
+            ts_control::AsyncControlClient::unstarted_for_test(
+                &config,
+                &env.keys,
+                Epoch::initial(),
+                unused,
+            )
+        };
         let (state_tx, state) = watch::channel(DeviceState::Connecting);
         let runner = ControlRunner::spawn_with_mailbox(
             Params {
@@ -1335,6 +1346,60 @@ mod replay {
 
         rig.map(E0, Some(at(60)), &[]).await;
         rig.state(DeviceState::Reauthenticating).await;
+    }
+
+    /// Repeated expired maps for the old key A while an automatic rotation to trial key B is still
+    /// pending must keep the tunnel blocked without advancing the re-auth circuit breaker or
+    /// replacing B; once B commits, B's own maps are judged normally.
+    #[tokio::test(start_paused = true)]
+    async fn old_key_expired_maps_do_not_exhaust_pending_rotation() {
+        let _clock = test_clock::install(at(0));
+        let rig = Rig::with(Setup {
+            auth_key: true,
+            open_commands: true,
+            ..Setup::default()
+        })
+        .await;
+        let peers = [row("a", 2, 2)];
+        rig.map(E0, Some(at(600)), &peers).await;
+        rig.state(DeviceState::Running).await;
+        let login_before = rig.runner.ask(CurrentLogin).await.unwrap().0;
+
+        // First expired map for A starts automatic reauth (attempt 1) and blocks the tunnel.
+        rig.map(E0, Some(at(-60)), &peers).await;
+        rig.state(DeviceState::Reauthenticating).await;
+        assert!(rig.last().withdrawn);
+        let login_b = rig.runner.ask(CurrentLogin).await.unwrap().0;
+        assert_ne!(login_b, login_before, "automatic reauth submitted goal B");
+
+        // Repeated expired maps for the same old key A (e.g. committed-key poll reconnects while
+        // B waits for authorization) must keep the tunnel blocked without advancing the re-auth
+        // counter or replacing B's login goal.
+        for _ in 0..(crate::control_runner::MAX_REAUTH_ATTEMPTS + 2) {
+            rig.map(E0, Some(at(-60)), &peers).await;
+            rig.settle().await;
+            assert_eq!(*rig.state.borrow(), DeviceState::Reauthenticating);
+            assert_eq!(
+                rig.runner.ask(CurrentLogin).await.unwrap().0,
+                login_b,
+                "pending goal B must not be replaced by old-key maps"
+            );
+            assert!(rig.last().withdrawn);
+        }
+
+        // Once the new key B commits and delivers a map, B is judged normally: if B itself is
+        // still expired, the remaining attempts trip the breaker to Expired.
+        let key_b = ts_keys::NodeKeyPair::new().public;
+        for _ in 1..crate::control_runner::MAX_REAUTH_ATTEMPTS {
+            rig.status(map_status(
+                E0,
+                rig.self_node(key_b, Some(at(-60))),
+                &peers,
+                None,
+            ))
+            .await;
+        }
+        rig.state(DeviceState::Expired).await;
     }
 
     /// A cache without a self node says nothing about the key: nothing is stamped.

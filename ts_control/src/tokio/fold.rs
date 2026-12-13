@@ -389,7 +389,10 @@ impl FoldedMap {
     #[doc(hidden)]
     pub fn with_response(&self, frame: &[u8]) -> Option<Self> {
         let resp: MapResponse = serde_json::from_slice(frame).ok()?;
-        let mut fold = MapSessionFold { map: self.clone() };
+        let mut fold = MapSessionFold {
+            map: self.clone(),
+            peer_exit_dns_resolvers: BTreeMap::new(),
+        };
         if !resp.keep_alive.unwrap_or(false) {
             fold.fold(&resp, frame, super::netmap_cache_writer::now());
         }
@@ -440,16 +443,72 @@ impl FoldedMap {
     }
 }
 
+/// Wire-level representation of one `tailcfg.Node.ExitNodeDNSResolvers` entry, kept for
+/// [`can_patch_peer`] eligibility checking so changes to encrypted resolvers or
+/// `BootstrapResolution` lists are detected just like Go's `peerChangeDiff`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WireExitDnsResolver {
+    addr: WireExitDnsResolverAddr,
+    bootstrap_resolution: Vec<core::net::IpAddr>,
+    use_with_exit_node: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WireExitDnsResolverAddr {
+    Plaintext(core::net::SocketAddr),
+    Https(String),
+    HttpWireguard(String),
+    Tls(String),
+}
+
+impl WireExitDnsResolver {
+    fn from_serde(r: &ts_control_serde::DnsResolver<'_>) -> Self {
+        let addr = match r.addr {
+            ts_control_serde::DnsResolverAddr::Plaintext(addr) => {
+                WireExitDnsResolverAddr::Plaintext(addr)
+            }
+            ts_control_serde::DnsResolverAddr::Https(url) => {
+                WireExitDnsResolverAddr::Https(url.to_owned())
+            }
+            ts_control_serde::DnsResolverAddr::HttpWireguard(url) => {
+                WireExitDnsResolverAddr::HttpWireguard(url.to_owned())
+            }
+            ts_control_serde::DnsResolverAddr::Tls(url) => {
+                WireExitDnsResolverAddr::Tls(url.to_owned())
+            }
+        };
+        Self {
+            addr,
+            bootstrap_resolution: r.bootstrap_resolution.clone(),
+            use_with_exit_node: r.use_with_exit_node,
+        }
+    }
+}
+
+pub(crate) fn wire_exit_dns_resolvers(
+    resolvers: &[ts_control_serde::DnsResolver<'_>],
+) -> Vec<WireExitDnsResolver> {
+    resolvers
+        .iter()
+        .map(WireExitDnsResolver::from_serde)
+        .collect()
+}
+
 /// Go `mapSession`: the folded map of one map session, owned by the client's run loop.
 #[derive(Debug, Default)]
 pub(crate) struct MapSessionFold {
     map: FoldedMap,
+    /// Wire-level `ExitNodeDNSResolvers` for peers that carried a non-empty list, so
+    /// [`can_patch_peer`] sees encrypted resolvers and `BootstrapResolution` entries that
+    /// [`Node::exit_node_dns_resolvers`] omits.
+    peer_exit_dns_resolvers: BTreeMap<NodeId, Vec<WireExitDnsResolver>>,
 }
 
 impl MapSessionFold {
     /// Start a new map session: nothing of the previous one is kept.
     pub(crate) fn reset(&mut self) {
         self.map = FoldedMap::default();
+        self.peer_exit_dns_resolvers.clear();
     }
 
     /// The folded map as of the last response.
@@ -476,7 +535,7 @@ impl MapSessionFold {
     /// `frame` is the response's bytes, which the packet filter's rules are kept from as sent.
     pub(crate) fn fold(&mut self, resp: &MapResponse<'_>, frame: &[u8], now: DateTime<Utc>) {
         let m = &mut self.map;
-        fold_peers(&mut m.peers, resp, now);
+        fold_peers(&mut m.peers, &mut self.peer_exit_dns_resolvers, resp, now);
         if let Some(node) = &resp.node {
             let node = Node::from_self(node);
             m.knobs = ControlKnobs::from_cap_map(&node.cap_map);
@@ -600,7 +659,12 @@ fn touches_peers(resp: &MapResponse<'_>) -> bool {
 /// Go `updatePeersStateFromResponse` (`map.go:550-672`): a non-empty `Peers` replaces every peer
 /// and precludes the frame's other peer fields; otherwise removals, then upserts, then
 /// `PeerSeenChange`, `OnlineChange` and the patches, each only for a known peer.
-fn fold_peers(peers: &mut PeerMap, resp: &MapResponse<'_>, now: DateTime<Utc>) {
+fn fold_peers(
+    peers: &mut PeerMap,
+    peer_exit_dns_resolvers: &mut BTreeMap<NodeId, Vec<WireExitDnsResolver>>,
+    resp: &MapResponse<'_>,
+    now: DateTime<Utc>,
+) {
     if !touches_peers(resp) {
         return;
     }
@@ -608,8 +672,13 @@ fn fold_peers(peers: &mut PeerMap, resp: &MapResponse<'_>, now: DateTime<Utc>) {
         // A new index, borrowing the old one's rows: an unchanged row stays the same `Arc`.
         let old = &**peers;
         let mut new = BTreeMap::new();
-        for node in full {
-            let node = Node::from(node);
+        peer_exit_dns_resolvers.clear();
+        for wire in full {
+            let node = Node::from(wire);
+            let wire_resolvers = wire_exit_dns_resolvers(&wire.exit_node_dns_resolvers);
+            if !wire_resolvers.is_empty() {
+                peer_exit_dns_resolvers.insert(node.id, wire_resolvers);
+            }
             let row = keep_if_equal(old.get(&node.id).cloned(), node);
             new.insert(row.id, row);
         }
@@ -617,7 +686,7 @@ fn fold_peers(peers: &mut PeerMap, resp: &MapResponse<'_>, now: DateTime<Utc>) {
         return;
     }
     let before = peers.clone();
-    apply_peer_deltas(Arc::make_mut(peers), resp, now);
+    apply_peer_deltas(Arc::make_mut(peers), peer_exit_dns_resolvers, resp, now);
     // A frame whose operations changed nothing (an unknown id, a restated value) keeps the index
     // its snapshots already share.
     if before.len() == peers.len()
@@ -633,29 +702,40 @@ fn fold_peers(peers: &mut PeerMap, resp: &MapResponse<'_>, now: DateTime<Utc>) {
 /// The delta half of [`fold_peers`], over an index this fold owns.
 fn apply_peer_deltas(
     peers: &mut BTreeMap<NodeId, Arc<Node>>,
+    peer_exit_dns_resolvers: &mut BTreeMap<NodeId, Vec<WireExitDnsResolver>>,
     resp: &MapResponse<'_>,
     now: DateTime<Utc>,
 ) {
-    let changed: Vec<Node> = resp
+    let changed: Vec<(Node, Vec<WireExitDnsResolver>)> = resp
         .peers_changed
         .iter()
         .flatten()
-        .map(Node::from)
+        .map(|wire| {
+            (
+                Node::from(wire),
+                wire_exit_dns_resolvers(&wire.exit_node_dns_resolvers),
+            )
+        })
         .collect();
     let mut removed_ids: alloc::collections::BTreeSet<NodeId> =
         resp.peers_removed.iter().flatten().copied().collect();
     for id in resolve_peer_overlap(
         removed_ids.iter().copied(),
-        changed.iter().map(|node| node.id),
+        changed.iter().map(|(node, _)| node.id),
     ) {
         peers.remove(&id);
+        peer_exit_dns_resolvers.remove(&id);
     }
-    for mut node in changed {
+    for (mut node, next_resolvers) in changed {
         let prev = peers.remove(&node.id);
+        let prev_resolvers = peer_exit_dns_resolvers.remove(&node.id).unwrap_or_default();
         if !removed_ids.remove(&node.id)
             && let Some(was) = prev.as_deref()
         {
-            preserve_cap_on_restatement(was, &mut node);
+            preserve_cap_on_restatement(was, &prev_resolvers, &mut node, &next_resolvers);
+        }
+        if !next_resolvers.is_empty() {
+            peer_exit_dns_resolvers.insert(node.id, next_resolvers);
         }
         let row = keep_if_equal(prev, node);
         peers.insert(row.id, row);
@@ -694,11 +774,15 @@ fn apply_peer_deltas(
 /// `Cap`, `CapMap`, `Online`, `LastSeen`) and fields `peerChangeDiff` ignores
 /// (`DataPlaneAuditLogID`, `StableTailnetID`, `Capabilities`) may differ.
 ///
-/// The comparison runs on the decoded [`Node`], which keeps only the plaintext exit-node DNS
-/// resolvers (`Resolver::from_serde`): a row whose only change is an
-/// encrypted resolver's address or a `BootstrapResolution` list reads as patchable and keeps
-/// `Cap`, where Go replaces it.
-pub(crate) fn can_patch_peer(was: &Node, next: &Node) -> bool {
+/// `was_exit_resolvers` and `next_exit_resolvers` carry the wire-level `ExitNodeDNSResolvers`
+/// lists so changes to encrypted resolvers or `BootstrapResolution` entries are detected even
+/// though [`Node::exit_node_dns_resolvers`] projects only plaintext resolvers.
+pub(crate) fn can_patch_peer(
+    was: &Node,
+    was_exit_resolvers: &[WireExitDnsResolver],
+    next: &Node,
+    next_exit_resolvers: &[WireExitDnsResolver],
+) -> bool {
     was.id == next.id
         && was.stable_id == next.stable_id
         && was.extra.name == next.extra.name
@@ -720,7 +804,7 @@ pub(crate) fn can_patch_peer(was: &Node, next: &Node) -> bool {
             == next.extra.self_node_v4_masq_addr_for_this_peer
         && was.extra.self_node_v6_masq_addr_for_this_peer
             == next.extra.self_node_v6_masq_addr_for_this_peer
-        && was.exit_node_dns_resolvers == next.exit_node_dns_resolvers
+        && was_exit_resolvers == next_exit_resolvers
 }
 
 /// Go `patchifyPeersChanged` + `updatePeersStateFromResponse`
@@ -731,10 +815,15 @@ pub(crate) fn can_patch_peer(was: &Node, next: &Node) -> bool {
 ///
 /// Shared between the live fold and [`NetmapAggregate`](super::NetmapAggregate) so installed and
 /// cold-replayed peer rows always agree. Returns `true` when `next.cap` was updated.
-pub(crate) fn preserve_cap_on_restatement(was: &Node, next: &mut Node) -> bool {
+pub(crate) fn preserve_cap_on_restatement(
+    was: &Node,
+    was_exit_resolvers: &[WireExitDnsResolver],
+    next: &mut Node,
+    next_exit_resolvers: &[WireExitDnsResolver],
+) -> bool {
     if next.cap == CapabilityVersion::ZERO
         && was.cap != CapabilityVersion::ZERO
-        && can_patch_peer(was, next)
+        && can_patch_peer(was, was_exit_resolvers, next, next_exit_resolvers)
     {
         next.cap = was.cap;
         true
@@ -1481,23 +1570,23 @@ pub(super) mod tests {
         rotated.node_key = k2.parse().unwrap();
         rotated.disco_key = Some(d2.parse().unwrap());
         rotated.cap = CapabilityVersion::ZERO;
-        assert!(can_patch_peer(&base.peers[&1], &rotated));
+        assert!(can_patch_peer(&base.peers[&1], &[], &rotated, &[]));
 
         // Changing non-patchable fields forces replacement.
         let mut renamed = (*base.peers[&1]).clone();
         renamed.extra.name = "p1-renamed.example.ts.net.".into();
-        assert!(!can_patch_peer(&base.peers[&1], &renamed));
+        assert!(!can_patch_peer(&base.peers[&1], &[], &renamed, &[]));
 
         let mut retagged = (*base.peers[&1]).clone();
         retagged.tags = vec!["tag:b".into()];
-        assert!(!can_patch_peer(&base.peers[&1], &retagged));
+        assert!(!can_patch_peer(&base.peers[&1], &[], &retagged, &[]));
 
         let mut new_hostinfo = (*base.peers[&1]).clone();
         new_hostinfo.extra.hostinfo = Some(r#"{"OS":"macos"}"#.into());
-        assert!(!can_patch_peer(&base.peers[&1], &new_hostinfo));
+        assert!(!can_patch_peer(&base.peers[&1], &[], &new_hostinfo, &[]));
 
         let mut expired = (*base.peers[&1]).clone();
         expired.expired = true;
-        assert!(!can_patch_peer(&base.peers[&1], &expired));
+        assert!(!can_patch_peer(&base.peers[&1], &[], &expired, &[]));
     }
 }

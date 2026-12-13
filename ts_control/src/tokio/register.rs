@@ -28,6 +28,11 @@ pub enum RegistrationError {
     #[error("node registration rate limited; will retry after {:?}", .0.retry_after)]
     RateLimited(crate::RateLimitError),
 
+    /// Control returned HTTP 410 Gone for a follow-up authorization URL (consumed or expired).
+    /// The caller clears only the follow-up URL and retries with the same trial key.
+    #[error("follow-up authorization URL is gone (HTTP 410)")]
+    FollowupGone,
+
     #[error("Network error")]
     NetworkError,
 
@@ -104,6 +109,10 @@ impl From<RegistrationError> for crate::Error {
             RegistrationError::MachineNotAuthorized(None) => crate::Error::NeedsMachineAuth,
             RegistrationError::Rejected(msg) => crate::Error::Registration(msg),
             RegistrationError::RateLimited(rle) => crate::Error::RateLimited(rle),
+            RegistrationError::FollowupGone => crate::Error::Internal(
+                crate::InternalErrorKind::Http,
+                crate::Operation::Registration,
+            ),
             RegistrationError::Internal(k) => {
                 crate::Error::Internal(k.into(), crate::Operation::Registration)
             }
@@ -383,6 +392,14 @@ async fn register_with<T>(
             .unwrap_or_default();
         body.truncate(512);
         let body = core::str::from_utf8(&body).unwrap_or("<invalid utf8>");
+        if followup.is_some() && status.as_u16() == 410 {
+            tracing::info!(
+                %body,
+                %status,
+                "follow-up auth path gone (approved or expired); clearing URL to retry"
+            );
+            return Err(RegistrationError::FollowupGone);
+        }
         tracing::error!(%body, %status, "registration failed");
 
         return Err(RegistrationError::Internal(InternalErrorKind::Http));

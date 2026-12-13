@@ -242,6 +242,14 @@ impl Backend {
         self.judge_self(action)
     }
 
+    /// A map for the expired old key arrived while an automatic rotation to a trial key is still
+    /// pending. Clear any prior `node_removed` marker (the map proves the node still exists)
+    /// without advancing `reauth_attempts`, clearing `auth_url`, or replacing the pending rotation.
+    pub(crate) fn on_old_key_expired_map(&mut self) {
+        self.node_removed = false;
+        self.publish_if_modified();
+    }
+
     /// The self node's expiry has come due with no new map: judge it as [`on_self_node`] does, but
     /// only a control map says the node exists, so a removal stays, and a login URL stays too.
     pub(crate) fn on_self_expiry(&mut self, action: ExpiryAction) -> bool {
@@ -272,8 +280,12 @@ impl Backend {
     /// Submit a login goal (Go `Auto.Login`), prepare-and-send: `reserve` is the client's
     /// reserved command slot, or why there is none. With a slot, allocate the goal's generation,
     /// record it as the one whose results are accepted, then send; no result can arrive before
-    /// its goal is recorded. Without one the current goal stays.
-    pub(crate) fn submit_login<S>(&mut self, reserve: Result<S, SubmitError>, flags: LoginFlags)
+    /// its goal is recorded. Without one the current goal stays. Returns whether a goal was sent.
+    pub(crate) fn submit_login<S>(
+        &mut self,
+        reserve: Result<S, SubmitError>,
+        flags: LoginFlags,
+    ) -> bool
     where
         S: FnOnce(LoginGen, LoginFlags),
     {
@@ -283,15 +295,18 @@ impl Backend {
                 self.current_login = Some(login_gen);
                 self.rotated |= flags.new_node_key;
                 send(login_gen, flags);
+                true
             }
             Err(SubmitError::Busy) => {
                 tracing::warn!(
                     target: LOG_TARGET,
                     "control client command queue full; the current login goal stays"
                 );
+                false
             }
             Err(SubmitError::Closed) => {
                 tracing::debug!(target: LOG_TARGET, "control client stopped; not logging in");
+                false
             }
         }
     }

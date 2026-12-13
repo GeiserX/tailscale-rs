@@ -609,8 +609,16 @@ impl NetmapAggregate {
                 {
                     let was: ts_control_serde::Node<'_> = serde_json::from_str(prev.raw.get())?;
                     let mut node = crate::Node::from(wire);
-                    if super::fold::preserve_cap_on_restatement(&crate::Node::from(&was), &mut node)
-                    {
+                    let was_resolvers =
+                        super::fold::wire_exit_dns_resolvers(&was.exit_node_dns_resolvers);
+                    let next_resolvers =
+                        super::fold::wire_exit_dns_resolvers(&wire.exit_node_dns_resolvers);
+                    if super::fold::preserve_cap_on_restatement(
+                        &crate::Node::from(&was),
+                        &was_resolvers,
+                        &mut node,
+                        &next_resolvers,
+                    ) {
                         let cap = serde_json::value::to_raw_value(&node.cap)?;
                         row.raw = set_members(&row.raw, [("Cap", Some(cap))])?;
                     }
@@ -3418,6 +3426,19 @@ pub(super) mod tests {
             ("SelfNodeV4MasqAddrForThisPeer", json!("100.64.0.10")),
             ("SelfNodeV6MasqAddrForThisPeer", Value::Null),
             ("ExitNodeDNSResolvers", json!([{"Addr": "192.0.2.54"}])),
+            (
+                "ExitNodeDNSResolvers",
+                json!([
+                    {"Addr": "192.0.2.53"},
+                    {"Addr": "https://dns.example/dns-query"}
+                ]),
+            ),
+            (
+                "ExitNodeDNSResolvers",
+                json!([
+                    {"Addr": "192.0.2.53", "BootstrapResolution": ["192.0.2.54"]}
+                ]),
+            ),
         ];
         let cases = patched
             .iter()
