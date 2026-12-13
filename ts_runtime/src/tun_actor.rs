@@ -1956,16 +1956,21 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
 
         let if_name = device.name();
 
-        // FAIL-CLOSED host integration: program routes/DNS before any packet flows. If host
-        // programming is unsupported or fails, tear down and stay idle — never pump on an
-        // unrouted TUN (a half-configured host could leak or black-hole). `apply_*`/`teardown` are
-        // synchronous (they shell out via `std::process`); called directly here rather than via
-        // `block_in_place` because the commands are fast (device creation above is likewise
-        // effectively blocking) and `block_in_place` would panic under a current-thread runtime.
+        // Program host routes/DNS before any packet flows. If host programming is unsupported or
+        // fails, tear down and leave the TUN idle rather than pumping on a half-configured
+        // interface. Tearing down the TUN does not block host traffic (it is not fail-closed for
+        // the host): once TUN routes are removed, host traffic stays on the host's existing
+        // routes. `apply_*`/`teardown` are synchronous (they shell out via `std::process`); called
+        // directly here rather than via `block_in_place` because the commands are fast (device
+        // creation above is likewise effectively blocking) and `block_in_place` would panic under
+        // a current-thread runtime.
         let mut host = match ts_host_net::host_net() {
             Ok(h) => h,
             Err(e) => {
-                tracing::error!(error = %e, "host net unsupported; TUN idle (fail-closed)");
+                tracing::error!(
+                    error = %e,
+                    "host net unsupported; TUN idle, host traffic stays on existing routes"
+                );
                 return;
             }
         };
@@ -1997,7 +2002,10 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
             one_cgnat_route,
         );
         if let Err(e) = host.apply_routes(&routes) {
-            tracing::error!(error = %e, "host route programming failed; TUN idle (fail-closed)");
+            tracing::error!(
+                error = %e,
+                "host route programming failed; TUN torn down, host traffic stays on existing routes"
+            );
             host.teardown();
             return; // device drops here -> interface torn down; overlay halves already taken -> idle.
         }
@@ -6446,6 +6454,11 @@ mod tests {
                 l.route_calls[4]
                     .routed
                     .contains(&"0.0.0.0/0".parse().unwrap())
+            );
+            assert!(
+                l.route_calls[4]
+                    .routed_v6
+                    .contains(&"::/0".parse().unwrap())
             );
             assert_eq!(l.teardowns, 0);
         }
