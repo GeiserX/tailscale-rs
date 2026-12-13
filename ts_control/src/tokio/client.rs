@@ -20,6 +20,7 @@ use url::Url;
 
 use crate::{
     ControlDialer, DialPlan, Error, RateLimitError,
+    control_dialer::ControlKeyCache,
     map_request_builder::MapRequestBuilder,
     tokio::{
         fold::MapSessionFold,
@@ -268,12 +269,8 @@ impl AsyncControlClient {
         login_gen: LoginGen,
     ) -> Result<(Self, StatusReceiver, Sideband), Error> {
         let control_url = &config.server_url;
-        let h2_client = crate::tokio::connect(
-            control_url,
-            &node_keys.machine_keys,
-            config.allow_http_key_fetch,
-        )
-        .await?;
+        let connector = Connector::dial(config, node_keys);
+        let h2_client = connector.connect().await?;
         tracing::info!("connected to control, registering");
         crate::tokio::register(
             config,
@@ -294,7 +291,6 @@ impl AsyncControlClient {
             .netmap_cache_dir
             .as_ref()
             .map(|dir| NetmapCacheWriter::new(NetmapCache::new(dir)));
-        let connector = Connector::dial(config, node_keys);
         let (client_loop, handle, statuses, sideband) = ClientLoop::new(LoopParams {
             config: config.clone(),
             keys: node_keys.clone(),
@@ -883,6 +879,9 @@ pub(super) enum Connector {
         control_url: Url,
         machine_keys: ts_keys::MachineKeyPair,
         allow_http_key_fetch: bool,
+        /// Control server public key cached across reconnects and concurrent dials, matching
+        /// Go's `Direct.serverNoiseKey` (`control/controlclient/direct.go:682-699,1719-1740`).
+        control_key: Arc<ControlKeyCache>,
     },
     #[cfg(test)]
     Fake(Arc<dyn Fn() -> BoxFuture<'static, Result<Http2<BytesBody>, Error>> + Send + Sync>),
@@ -895,6 +894,7 @@ impl Connector {
             control_url: config.server_url.clone(),
             machine_keys: node_keys.machine_keys.clone(),
             allow_http_key_fetch: config.allow_http_key_fetch,
+            control_key: Arc::default(),
         }
     }
 
@@ -905,9 +905,10 @@ impl Connector {
                 control_url,
                 machine_keys,
                 allow_http_key_fetch,
+                control_key,
             } => {
                 let plan = plan.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                let mut dialer = ControlDialer::default();
+                let mut dialer = ControlDialer::with_key_cache(Arc::clone(control_key));
                 dialer.update_dial_plan(&plan);
                 dialer
                     .full_connect_next(control_url, machine_keys, *allow_http_key_fetch)
@@ -3851,5 +3852,41 @@ mod nodeattr_inert_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod connector_key_cache_tests {
+    use super::*;
+    use crate::control_dialer::key_test_server;
+
+    // The run loop's reconnects (and the logout's dial, through a clone) share one cached
+    // control key, as Go's `Direct.serverNoiseKey` is shared by every noise dial of one client
+    // (`control/controlclient/direct.go:682-699,1719-1740`).
+    #[tokio::test]
+    async fn connector_caches_control_key_across_reconnects_and_clones() {
+        let server = key_test_server::spawn(key_test_server::Upgrade::Refuse).await;
+        let config = crate::Config {
+            server_url: server.url.clone(),
+            allow_http_key_fetch: true,
+            ..crate::Config::default()
+        };
+        let connector = Connector::dial(&config, &ts_keys::NodeState::generate());
+        let cloned = connector.clone();
+
+        drop(
+            connector
+                .connect()
+                .await
+                .expect_err("503 upgrade must fail"),
+        );
+        drop(cloned.connect().await.expect_err("503 upgrade must fail"));
+
+        assert_eq!(
+            server.key_fetches(),
+            1,
+            "Connector::Dial and its clones must share the cached control key"
+        );
+        assert_eq!(server.upgrades(), 2);
     }
 }
