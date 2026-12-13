@@ -37,8 +37,13 @@ use blake2::{Blake2s256, Digest};
 
 pub mod cbor;
 mod compact;
+mod wrapped_authkey;
 
 pub use compact::{CompactableAumStore, CompactionOptions, compact, compact_at};
+pub use wrapped_authkey::{
+    WrappedAuthkey, WrappedAuthkeyError, decode_wrapped_authkey, encode_wrapped_authkey,
+    sign_by_credential,
+};
 
 use cbor::Value;
 
