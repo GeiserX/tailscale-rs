@@ -1075,9 +1075,9 @@ const OPT_FIXED_BYTES: usize = 11;
 /// It runs on every path that returns an answer to a client, exactly as upstream does: the UDP and
 /// DoH forwards (via [`cap_response`] / `forward_doh`, Go's `forwarder.send`) **and** the answers
 /// this node builds itself (Go calls it in `Resolver.Query` right after `respond` succeeds). The
-/// local path is not exempt: `ts_dns_wire` caps an authoritative response at 512 bytes, which only
-/// bounds it below a *default* client limit — a client that advertised less than that can still be
-/// overflowed by an answer we composed.
+/// local path is not exempt: like Go's `marshalResponse`, [`decide`] does not cap the answers it
+/// builds at 512 bytes, so a long name with a long zone's SOA, or a client that advertised a smaller
+/// buffer, is told to retry over TCP here.
 pub(crate) fn check_response_size_and_set_tc(
     query: &[u8],
     mut resp: Vec<u8>,
@@ -1936,8 +1936,10 @@ async fn serve(
             Some(Decision::Reply(resp)) => {
                 // Upstream runs the same size check on a locally-composed answer as on a forwarded
                 // one (Go `Resolver.Query` calls `checkResponseSizeAndSetTC` right after `respond`).
-                // An authoritative answer is capped at 512 bytes, but a client that advertised less
-                // than that is still owed the `TC` bit.
+                // A local answer is not capped (Go `marshalResponse`), so one larger than the
+                // client's limit goes out whole with `TC` set, as Go sends it. It stays below
+                // the overlay MTU: one question plus one answer or one SOA, names <= 255 bytes, so
+                // at most about 1,070 bytes.
                 let resp = check_response_size_and_set_tc(&buf, resp, ClientTransport::Udp);
                 if let Err(e) = socket.send_to(src, &resp).await {
                     tracing::warn!(error = %e, %src, "magic dns response send failed");
@@ -5865,9 +5867,8 @@ mod tests {
     }
 
     /// Upstream runs the size check on answers the resolver builds itself, not only on forwarded
-    /// ones (`Resolver.Query` calls `checkResponseSizeAndSetTC` right after `respond` succeeds). An
-    /// authoritative answer is capped at 512 bytes, which says nothing about a client that
-    /// advertised less than that.
+    /// ones (`Resolver.Query` calls `checkResponseSizeAndSetTC` right after `respond` succeeds), so a
+    /// client that advertised less than the answer's size is owed `TC`.
     #[test]
     fn an_authoritative_answer_over_the_advertised_size_is_marked() {
         let view = view_with_peer();
