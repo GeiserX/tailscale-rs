@@ -112,6 +112,14 @@ pub(crate) fn spawn_key_file_writer(
     })
 }
 
+/// The configuration [`ts_init_from_key_file`] boots with: `path`'s full identity, refusing a file
+/// it cannot parse, and the same `ts_ffi` client name the [`ts_init`] path reports.
+async fn key_file_config(path: &std::path::Path) -> Result<tailscale::Config, tailscale::Error> {
+    let mut config = tailscale::Config::default_with_key_file(path).await?;
+    config.client_name = Some("ts_ffi".to_owned());
+    Ok(config)
+}
+
 /// Run `shutdown`, then drain `writer` within the shared `timeout`.
 ///
 /// The writer is only awaited after a completed shutdown so the runtime's key sender is already
@@ -239,7 +247,7 @@ pub unsafe extern "C" fn ts_init_from_key_file(
         };
 
         TOKIO_RUNTIME.block_on(async move {
-            let config = match tailscale::Config::default_with_key_file(&path).await {
+            let config = match key_file_config(&path).await {
                 Ok(cfg) => cfg,
                 Err(e) => {
                     tracing::error!(err = %e, "ts_init_from_key_file: loading key file failed");
@@ -858,6 +866,35 @@ mod key_writer_tests {
         assert!(!stopped);
 
         drop(tx);
+    }
+
+    #[tokio::test]
+    async fn key_file_config_keeps_the_ffi_client_name_and_the_whole_identity() {
+        let dir = unique_temp_dir("config");
+        drop(std::fs::remove_dir_all(&dir));
+        let path = dir.join("keys.json");
+
+        let created = tailscale::config::load_key_file(&path, Default::default())
+            .await
+            .expect("create fresh key file");
+        let config = key_file_config(&path).await.expect("load key file config");
+        // The `ts_init` path names the client `ts_ffi` by default; the key-file path must too.
+        assert_eq!(config.client_name.as_deref(), Some("ts_ffi"));
+        assert_eq!(
+            config.key_state.node_key.public_key(),
+            created.node_key.public_key()
+        );
+        assert_eq!(
+            config.key_state.machine_key.public_key(),
+            created.machine_key.public_key()
+        );
+
+        // A file that does not parse is refused, never replaced with fresh keys.
+        std::fs::write(&path, b"not json").unwrap();
+        assert!(key_file_config(&path).await.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"not json");
+
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     #[test]
