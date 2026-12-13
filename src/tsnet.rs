@@ -784,35 +784,27 @@ impl KeyDest {
     }
 }
 
-/// Derive the Go `tsnet` default program name from an executable path
-/// (`strings.TrimSuffix(strings.ToLower(filepath.Base(exe)), ".exe")`, Go `tsnet/tsnet.go:867`).
-fn prog_name_from_exe(exe: &std::path::Path) -> String {
-    let base = exe
-        .file_name()
-        .map(|n| n.to_string_lossy().to_lowercase())
-        .unwrap_or_else(|| "tsnet".to_owned());
-    let stripped = base.strip_suffix(".exe").unwrap_or(&base);
-    if stripped.is_empty() {
-        "tsnet".to_owned()
-    } else {
-        stripped.to_owned()
-    }
+/// Derive the Go `tsnet` default program name from an executable path:
+/// `strings.TrimSuffix(strings.ToLower(filepath.Base(exe)), ".exe")` (Go `tsnet/tsnet.go:867`).
+///
+/// `None` when nothing is left (a bare `.exe`, or a path with no file name). Go would then send an
+/// empty hostname and let the backend use the OS hostname; `None` gives the same result here.
+fn prog_name_from_exe(exe: &std::path::Path) -> Option<String> {
+    let base = exe.file_name()?.to_string_lossy().to_lowercase();
+    let prog = base.strip_suffix(".exe").unwrap_or(&base);
+    (!prog.is_empty()).then(|| prog.to_owned())
 }
 
-/// Resolve the default program name for an unset [`Server::hostname`] (Go `tsnet/tsnet.go:844-868`).
-fn default_prog_name() -> Result<String, Error> {
+/// The hostname for an unset or empty [`Server::hostname`] (Go `tsnet/tsnet.go:844-872`).
+///
+/// Go falls back to `"tsnet"` when `os.Executable` fails on js, wasip1, iOS and macOS, and fails
+/// `Start` on other systems, because it also needs the path for its default state directory. This
+/// facade has no default state directory (no [`Server::dir`] means no persistence), so the path is
+/// only a hostname hint here: it falls back to `"tsnet"` everywhere instead of refusing to start.
+fn default_prog_name() -> Option<String> {
     match std::env::current_exe() {
-        Ok(exe) => Ok(prog_name_from_exe(&exe)),
-        Err(_)
-            if cfg!(any(
-                target_os = "macos",
-                target_os = "ios",
-                target_family = "wasm"
-            )) =>
-        {
-            Ok("tsnet".to_owned())
-        }
-        Err(err) => Err(Error::Store(err)),
+        Ok(exe) => prog_name_from_exe(&exe),
+        Err(_) => Some("tsnet".to_owned()),
     }
 }
 
@@ -909,7 +901,7 @@ impl Server {
         // Empty hostname defaults to the lowercased executable basename (Go `tsnet/tsnet.go:844-872`).
         config.requested_hostname = match self.hostname.as_deref().filter(|h| !h.is_empty()) {
             Some(h) => Some(h.to_owned()),
-            None => Some(default_prog_name()?),
+            None => default_prog_name(),
         };
         config.requested_tags = self.advertise_tags.clone();
         config.wireguard_listen_port = self.port;
@@ -2436,7 +2428,7 @@ mod tests {
         let cfg = Server::new().build_config().await.unwrap();
         assert_eq!(
             cfg.requested_hostname.as_deref(),
-            Some(default_prog_name().unwrap().as_str()),
+            default_prog_name().as_deref(),
             "unset hostname defaults to program name (Go tsnet/tsnet.go:844-872)"
         );
         assert!(cfg.requested_tags.is_empty(), "no advertise_tags ⇒ empty");
@@ -2484,23 +2476,19 @@ mod tests {
 
     #[test]
     fn prog_name_from_exe_lowercases_and_strips_exe_suffix() {
-        assert_eq!(
-            prog_name_from_exe(std::path::Path::new("/usr/local/bin/MyApp")),
-            "myapp"
-        );
-        assert_eq!(
-            prog_name_from_exe(std::path::Path::new("/opt/MyService.EXE")),
-            "myservice"
-        );
-        assert_eq!(
-            prog_name_from_exe(std::path::Path::new("/opt/tool.exe")),
-            "tool"
-        );
-        assert_eq!(
-            prog_name_from_exe(std::path::Path::new("/opt/.exe")),
-            "tsnet"
-        );
-        assert_eq!(prog_name_from_exe(std::path::Path::new("")), "tsnet");
+        let prog = |p: &str| prog_name_from_exe(std::path::Path::new(p));
+        assert_eq!(prog("/usr/local/bin/MyApp").as_deref(), Some("myapp"));
+        // Go lowercases first, then trims, so an upper-case `.EXE` goes too.
+        assert_eq!(prog("/opt/MyService.EXE").as_deref(), Some("myservice"));
+        assert_eq!(prog("/opt/tool.exe").as_deref(), Some("tool"));
+        // Only one trailing `.exe` goes, and only at the end (Go `strings.TrimSuffix`).
+        assert_eq!(prog("/opt/a.exe.exe").as_deref(), Some("a.exe"));
+        assert_eq!(prog("/opt/exe.sh").as_deref(), Some("exe.sh"));
+        // Go sends the name as is: no client-side sanitizing.
+        assert_eq!(prog("/opt/my_tool-1.2").as_deref(), Some("my_tool-1.2"));
+        // Nothing left: no hostname, so the engine uses the OS hostname as Go's backend does.
+        assert_eq!(prog("/opt/.exe"), None);
+        assert_eq!(prog(""), None);
     }
 
     #[tokio::test]
