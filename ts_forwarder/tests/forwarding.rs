@@ -1291,7 +1291,10 @@ async fn all_ports_syn_gate_converts_tcp_to_gated_on_demand_and_resets_refused()
     )
     .await
     .expect("refused connect timed out");
-    assert!(refused.is_err(), "closed port must be reset before handshake");
+    assert!(
+        refused.is_err(),
+        "closed port must be reset before handshake"
+    );
 
     // 3. UDP on PortSpec::All still forwards alongside the converted TCP gate.
     let udp_echo = spawn_udp_echo().await;
