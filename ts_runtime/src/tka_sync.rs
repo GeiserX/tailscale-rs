@@ -480,12 +480,25 @@ async fn advance_at(
     // `store`, refusing the whole batch on any failure (Go `tkaSyncLocked` -> `Authority.Inform`,
     // `ipn/ipnlocal/tailnet-lock.go:479-490`, `tka/tka.go:584-665`). When control sent no missing
     // AUMs (we are ahead of control), keep `authority` as-is and proceed to `send`.
-    let authority = if !offer_resp.missing_aums.is_empty() {
+    let informed = !offer_resp.missing_aums.is_empty();
+    let authority = if informed {
         let updates = decode_aums(&offer_resp.missing_aums)?;
         Arc::new(authority.inform_at(&mut store, oldest, &updates, now)?)
     } else {
         authority
     };
+
+    // Compact old AUMs so the stored chain stays bounded below `MAX_SYNC_ITER` (Go
+    // `ipn/ipnlocal/tailnet-lock.go:427-433`). Go compacts after the send; compacting first changes
+    // nothing control receives (`to_send` is already built) and lets the next check see the chain
+    // that will be stored.
+    let oldest = compact_after_sync(&authority, &mut store, oldest, now);
+    // Go commits each AUM to its storage as it informs (`tka/tka.go:640`); this store is written as
+    // one walk from `oldest`, which stops at `MAX_SYNC_ITER`. Refuse the batch before the send if
+    // that walk cannot reach the new head, so control is never told a head this node cannot keep.
+    if informed {
+        store.linear_chain_from(oldest)?;
+    }
 
     // Phase 3: send control the AUMs it lacks (best-effort; a failure here doesn't undo our advance).
     let send_req = TkaSyncSendRequest {
@@ -515,10 +528,6 @@ async fn advance_at(
             tracing::warn!(error = ?e, "TKA sync/send failed (local Authority already advanced)");
         }
     }
-
-    // Compact old AUMs after sync so the stored chain stays bounded below `MAX_SYNC_ITER`
-    // (Go `ipn/ipnlocal/tailnet-lock.go:427-433`).
-    let oldest = compact_after_sync(&authority, &mut store, oldest, now);
 
     Ok(SyncedTka {
         authority,
@@ -1434,6 +1443,55 @@ mod first_sync_tests {
         let log = tka_log_entries(&synced.store, synced.oldest, 10);
         assert_eq!(log.len(), 10);
         assert_eq!(log[0].aum_hash, chain[2099].hash().0);
+    }
+
+    /// CodeRabbit on #911: when every AUM is too young to compact and the batch would take the
+    /// stored chain past `MAX_SYNC_ITER`, the store cannot be written from `oldest`. The sync is
+    /// refused before the send, so control is never told a head this node cannot keep.
+    #[tokio::test]
+    async fn an_unstorable_batch_is_refused_before_the_send() {
+        let signer = SigningKey::from_bytes(&[7u8; 32]);
+        let chain = build_long_signed_chain(&signer, 2100, 50);
+        let genesis = &chain[0];
+        let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        let offer_for = |end: usize| {
+            let batch: Vec<Vec<u8>> = chain[1..end].iter().map(Aum::serialize).collect();
+            let head = chain[end - 1].hash().to_base32();
+            let ancestors = vec![genesis.hash().to_base32()];
+            StubControl::offer_answers_after(genesis, move || {
+                Ok(TkaSyncOfferResponse {
+                    head: head.clone(),
+                    ancestors: ancestors.clone(),
+                    missing_aums: batch.clone(),
+                })
+            })
+        };
+        let boot = StubControl::offer_fails_after(genesis);
+        let held = sync_tka_at(&boot, node_key(), None, now)
+            .await
+            .expect("bootstrap verifies")
+            .expect("lock enabled");
+
+        // Inside the walk limit, the batch is stored and sent.
+        let control = offer_for(1900);
+        let synced = sync_tka_at(&control, node_key(), Some(held.clone()), now)
+            .await
+            .expect("a storable batch syncs")
+            .expect("lock stays enabled");
+        assert!(encode_chain(&synced.store, synced.oldest).is_some());
+        assert_eq!(control.sent.lock().unwrap().len(), 1);
+
+        // Past it, nothing is sent and the sync fails, so the held chain stays.
+        let control = offer_for(2100);
+        let refused = sync_tka_at(&control, node_key(), Some(held), now).await;
+        assert!(
+            matches!(refused, Err(TkaSyncDriverError::Chain(_))),
+            "an unstorable batch is refused"
+        );
+        assert!(
+            control.sent.lock().unwrap().is_empty(),
+            "control is not told the new head"
+        );
     }
 
     /// Port of Go `TestTKASyncTriggersCompact` (`ipn/ipnlocal/tailnet-lock_test.go:454`):
