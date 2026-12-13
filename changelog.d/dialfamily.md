@@ -1,0 +1,1 @@
+* **dial:** Select IPv4 or IPv6 addresses by network family when dialing named peers, ignore unspecified placeholders (`0.0.0.0` / `::`), unmap IPv4-mapped IPv6 literals, and enforce `enable_ipv6` and assigned source IPs in `tcp_connect`, `dial`, `dial_udp`, and `listen_packet`.
