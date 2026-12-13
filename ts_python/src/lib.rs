@@ -263,12 +263,41 @@ impl Drop for Device {
             writer,
             Some(SHUTDOWN_TIMEOUT),
         );
-        if tokio::runtime::Handle::try_current().is_ok() {
-            tokio::spawn(drain);
-        } else {
-            pyo3_async_runtimes::tokio::get_runtime().block_on(drain);
+        // In a `Mutex` so the wait below can borrow it while detached from Python.
+        let done = Mutex::new(spawn_drain(
+            pyo3_async_runtimes::tokio::get_runtime(),
+            drain,
+        ));
+        // A drop on a runtime thread (a future released the last handle) must not block it.
+        if tokio::runtime::Handle::try_current().is_err() {
+            // Python drops objects with the GIL held. Release it while waiting, so runtime tasks
+            // that complete Python futures can still take it. While the interpreter shuts down it
+            // cannot be attached to (and `attach` would panic here); the wait is bounded anyway.
+            let wait = || wait_drained(&done.lock().unwrap_or_else(|e| e.into_inner()));
+            if Python::try_attach(|py| py.detach(wait)).is_none() {
+                wait();
+            }
         }
     }
+}
+
+/// Run `drain` on `runtime` and report its result on the returned channel.
+fn spawn_drain(
+    runtime: &tokio::runtime::Runtime,
+    drain: impl std::future::Future<Output = bool> + Send + 'static,
+) -> std::sync::mpsc::Receiver<bool> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    runtime.spawn(async move {
+        let _ = tx.send(drain.await);
+    });
+    rx
+}
+
+/// Wait for a [`spawn_drain`] result, at most a little past [`SHUTDOWN_TIMEOUT`] of wall-clock
+/// time, so a runtime that cannot run its timers cannot hang the caller.
+fn wait_drained(done: &std::sync::mpsc::Receiver<bool>) -> bool {
+    done.recv_timeout(SHUTDOWN_TIMEOUT + Duration::from_secs(1))
+        .unwrap_or(false)
 }
 
 #[pymethods]
@@ -989,6 +1018,39 @@ mod tests {
     #[test]
     fn whois_addr_rejects_garbage() {
         assert!(parse_whois_addr("not-an-ip").is_err());
+    }
+
+    #[test]
+    fn drop_wait_is_bounded_when_the_drain_never_finishes() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let started = std::time::Instant::now();
+        let done = spawn_drain(&rt, std::future::pending());
+        assert!(!wait_drained(&done));
+        let waited = started.elapsed();
+        assert!(
+            waited >= SHUTDOWN_TIMEOUT,
+            "returned early after {waited:?}"
+        );
+        assert!(
+            waited < SHUTDOWN_TIMEOUT + Duration::from_secs(5),
+            "waited {waited:?}"
+        );
+        rt.shutdown_background();
+    }
+
+    #[test]
+    fn drop_wait_returns_the_drain_result() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        assert!(wait_drained(&spawn_drain(&rt, async { true })));
+        assert!(!wait_drained(&spawn_drain(&rt, async { false })));
     }
 
     #[test]
