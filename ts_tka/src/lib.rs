@@ -36,6 +36,9 @@ use alloc::{string::String, vec::Vec};
 use blake2::{Blake2s256, Digest};
 
 pub mod cbor;
+mod compact;
+
+pub use compact::{CompactableAumStore, CompactionOptions, compact, compact_at};
 
 use cbor::Value;
 
@@ -1927,6 +1930,12 @@ pub struct MemAumStore {
     /// parent hash → child hashes (the forward index). A genesis AUM (no parent) contributes no
     /// entry here; it is found only via `by_hash`.
     children: alloc::collections::BTreeMap<AumHash, Vec<AumHash>>,
+    /// Wall-clock time each AUM was committed (Go `Mem.commitTimes`, `tka/tailchonk.go:197`), used
+    /// by [`compact`] to retain AUMs younger than `min_age`.
+    commit_times: alloc::collections::BTreeMap<AumHash, std::time::SystemTime>,
+    /// Oldest active ancestor recorded by [`compact`] (Go `Mem.lastActiveAncestor`,
+    /// `tka/tailchonk.go:1044`).
+    last_active_ancestor: Option<AumHash>,
 }
 
 impl MemAumStore {
@@ -1936,9 +1945,21 @@ impl MemAumStore {
     }
 
     /// Insert an AUM, indexing it by its own hash and (if it has a parent) under its parent's child
-    /// list. Idempotent: re-inserting the same AUM hash replaces it and does not duplicate the child
-    /// edge. Returns the inserted AUM's hash.
+    /// list. Idempotent: re-inserting the same AUM hash replaces it, preserves its first commit
+    /// time, and does not duplicate the child edge. Returns the inserted AUM's hash.
     pub fn insert(&mut self, aum: Aum) -> AumHash {
+        let hash = aum.hash();
+        let committed_at = self
+            .commit_times
+            .get(&hash)
+            .copied()
+            .unwrap_or_else(std::time::SystemTime::now);
+        self.insert_at(aum, committed_at)
+    }
+
+    /// Insert an AUM with an explicit commit timestamp (Go `Mem.CommitVerifiedAUMs` with an
+    /// overridden clock, `tka/tailchonk.go:197`), for deterministic compaction tests.
+    pub fn insert_at(&mut self, aum: Aum, committed_at: std::time::SystemTime) -> AumHash {
         let hash = aum.hash();
         if let Some(parent) = aum.prev_aum_hash {
             let kids = self.children.entry(parent).or_default();
@@ -1947,7 +1968,20 @@ impl MemAumStore {
             }
         }
         self.by_hash.insert(hash, aum);
+        self.commit_times.insert(hash, committed_at);
         hash
+    }
+
+    /// Override the recorded commit time of an existing AUM. No-op if `hash` is not stored.
+    pub fn set_commit_time(&mut self, hash: &AumHash, committed_at: std::time::SystemTime) {
+        if self.by_hash.contains_key(hash) {
+            self.commit_times.insert(*hash, committed_at);
+        }
+    }
+
+    /// The last active ancestor recorded by [`compact`], if any.
+    pub fn last_active_ancestor(&self) -> Option<AumHash> {
+        self.last_active_ancestor
     }
 
     /// Build a store from an iterator of AUMs (e.g. a chain or a sync batch).
@@ -2034,6 +2068,38 @@ impl AumStore for MemAumStore {
                     .collect()
             })
             .unwrap_or_default()
+    }
+}
+
+impl CompactableAumStore for MemAumStore {
+    fn all_aums(&self) -> Vec<AumHash> {
+        self.by_hash.keys().copied().collect()
+    }
+
+    fn commit_time(&self, hash: &AumHash) -> Option<std::time::SystemTime> {
+        self.commit_times.get(hash).copied()
+    }
+
+    fn set_last_active_ancestor(&mut self, hash: AumHash) {
+        self.last_active_ancestor = Some(hash);
+    }
+
+    fn purge_aums(&mut self, hashes: &[AumHash]) {
+        // Mirrors Go `Mem.PurgeAUMs` (`tka/tailchonk.go:258-285`): remove each purged AUM from its
+        // parent's child list, while leaving `self.children[h]` intact so any retained descendants
+        // remain discoverable.
+        for h in hashes {
+            if let Some(aum) = self.by_hash.remove(h)
+                && let Some(parent) = aum.prev_aum_hash
+                && let Some(kids) = self.children.get_mut(&parent)
+            {
+                kids.retain(|other| other != h);
+                if kids.is_empty() {
+                    self.children.remove(&parent);
+                }
+            }
+            self.commit_times.remove(h);
+        }
     }
 }
 
