@@ -127,6 +127,10 @@ pub struct TunActor {
     /// until the first [`PeerState`].
     peers: Option<Arc<crate::peer_tracker::PeerDb>>,
 
+    /// The host's external LAN subnets from the last scan that succeeded. A failed scan reuses
+    /// them, so a transient error does not drop the LAN routes or exceptions that are in place.
+    last_lan_subnets: Vec<ipnet::IpNet>,
+
     /// The self node from the most recent control `StateUpdate` that carried one. Stored once the
     /// device is built (and updated on every subsequent `StateUpdate` that carries a node) so both
     /// the [`PeerState`] route re-apply path and host DNS reconciliation (which checks self-key
@@ -164,9 +168,9 @@ pub struct TunActor {
     /// socket per query, never a host socket). Cloned into the UP pump when the device is built.
     channel: Channel,
 
-    /// Optional deterministic LAN-subnet override for unit tests, bypassing `getifaddrs`.
+    /// Optional deterministic LAN-subnet scan result for unit tests, bypassing `getifaddrs`.
     #[cfg(test)]
-    lan_subnets_override: Option<Vec<ipnet::IpNet>>,
+    lan_subnets_override: Option<Result<Vec<ipnet::IpNet>, String>>,
 }
 
 /// RAII wrapper that reverses host route/DNS programming when the actor dies. Held in
@@ -485,21 +489,6 @@ pub(crate) struct ExitNodeHostRoutes<'a> {
     /// Host external (non-loopback, non-Tailscale) LAN subnets discovered via
     /// [`ts_host_net::external_lan_subnets`].
     pub lan_subnets: &'a [ipnet::IpNet],
-}
-
-/// Discover the host's external LAN subnets when an exit node is configured, logging and returning
-/// an empty list on error (Go v1.106.0 `ipn/ipnlocal/local.go:6978-6981`).
-fn lan_subnets_for(if_name: &str, exit_node_configured: bool) -> Vec<ipnet::IpNet> {
-    if !exit_node_configured {
-        return Vec::new();
-    }
-    match ts_host_net::external_lan_subnets(if_name) {
-        Ok(subnets) => subnets,
-        Err(e) => {
-            tracing::warn!(%if_name, error = %e, "failed to discover external LAN subnets");
-            Vec::new()
-        }
-    }
 }
 
 /// Translate the self-node's accepted routes **and the union of every peer's AllowedIPs** into the
@@ -1765,8 +1754,14 @@ impl TunActor {
         }
     }
 
+    /// Discover the host's external LAN subnets when an exit node is configured.
+    ///
+    /// Go logs a failed scan and goes on with none (v1.106.0 `ipn/ipnlocal/local.go:6978-6981`),
+    /// which removes the LAN routes or exceptions in place until the next reconfig. We reuse the
+    /// last successful scan instead, and scan again on the next apply. A successful scan that
+    /// finds nothing still clears them.
     fn lan_subnets_for_apply(
-        &self,
+        &mut self,
         if_name: &str,
         exit_node_configured: bool,
     ) -> Vec<ipnet::IpNet> {
@@ -1774,10 +1769,62 @@ impl TunActor {
             return Vec::new();
         }
         #[cfg(test)]
-        if let Some(ref overridden) = self.lan_subnets_override {
-            return overridden.clone();
+        let scan = match &self.lan_subnets_override {
+            Some(overridden) => overridden.clone().map_err(ts_host_net::HostNetError::Route),
+            None => ts_host_net::external_lan_subnets(if_name),
+        };
+        #[cfg(not(test))]
+        let scan = ts_host_net::external_lan_subnets(if_name);
+        match scan {
+            Ok(subnets) => {
+                self.last_lan_subnets.clone_from(&subnets);
+                subnets
+            }
+            Err(e) => {
+                tracing::warn!(
+                    %if_name,
+                    error = %e,
+                    "failed to discover external LAN subnets; keeping the last ones found"
+                );
+                self.last_lan_subnets.clone()
+            }
         }
-        lan_subnets_for(if_name, true)
+    }
+
+    /// Recompute the host routes from the live preferences and the retained peers, and apply
+    /// them on the built device. `None` before the device is built.
+    ///
+    /// `exit_node_configured` is the caller's snapshot of the exit-node preference, so a handler
+    /// that also feeds DNS sees one configuration.
+    fn apply_host_routes(
+        &mut self,
+        exit_node_configured: bool,
+    ) -> Option<Result<(), ts_host_net::HostNetError>> {
+        let (Some(self_node), Some(if_name)) = (self.self_node.clone(), self.if_name.clone())
+        else {
+            return None;
+        };
+        self.host_guard.as_ref()?;
+        // Even an unchanged snapshot can retry a failed route deletion on this interface.
+        // The one-CGNAT decision is re-resolved on every apply rather than carried over from
+        // the build path, like Go's per-reconfig `shouldUseOneCGNATRoute`: the attribute can
+        // change under a new netmap, and another CGNAT interface may have come or gone since
+        // the device was built.
+        let one_cgnat_route = one_cgnat_route_for(&self_node, &if_name);
+        let lan_subnets = self.lan_subnets_for_apply(&if_name, exit_node_configured);
+        let exit_routes = exit_node_configured.then_some(ExitNodeHostRoutes {
+            allow_lan_access: self.env.exit_node_allow_lan_access(),
+            lan_subnets: &lan_subnets,
+        });
+        let routes = host_routes_from_node(
+            &self_node,
+            self.peers.as_deref(),
+            if_name,
+            self.env.accept_routes(),
+            exit_routes,
+            one_cgnat_route,
+        );
+        Some(self.host_guard.as_mut()?.apply_routes(&routes))
     }
 }
 
@@ -1827,6 +1874,7 @@ impl kameo::Actor for TunActor {
             overlay_from_dataplane: Some(overlay_from_dataplane),
             host_guard: None,
             peers: None,
+            last_lan_subnets: Vec::new(),
             self_node: None,
             dns_config: None,
             if_name: None,
@@ -2033,34 +2081,8 @@ impl Message<Arc<PeerState>> for TunActor {
         // Re-steer the host FIB and reconcile host DNS to reflect the new peer set or a runtime
         // `set_accept_routes` / `set_accept_dns` / `set_exit_node` toggle. Only when the device is
         // already built — before that, the build path will fold the now-stored peers and DNS itself.
-        if let (Some(self_node), Some(if_name)) = (self.self_node.clone(), self.if_name.clone())
-            && self.host_guard.is_some()
-        {
-            // Even an unchanged snapshot can retry a failed route deletion on this interface.
-            // The one-CGNAT decision is re-resolved on every apply rather than carried over from
-            // the build path, like Go's per-reconfig `shouldUseOneCGNATRoute`: the attribute can
-            // change under a new netmap, and another CGNAT interface may have come or gone since
-            // the device was built.
-            let one_cgnat_route = one_cgnat_route_for(&self_node, &if_name);
-            let lan_subnets = self.lan_subnets_for_apply(&if_name, exit_node_configured);
-            let exit_routes = exit_node_configured.then_some(ExitNodeHostRoutes {
-                allow_lan_access: self.env.exit_node_allow_lan_access(),
-                lan_subnets: &lan_subnets,
-            });
-            let routes = host_routes_from_node(
-                &self_node,
-                Some(&state.peers),
-                if_name,
-                self.env.accept_routes(),
-                exit_routes,
-                one_cgnat_route,
-            );
-            let route_err = self
-                .host_guard
-                .as_mut()
-                .expect("checked is_some above")
-                .apply_routes(&routes)
-                .err();
+        if let Some(result) = self.apply_host_routes(exit_node_configured) {
+            let route_err = result.err();
 
             // Reconcile host DNS even after a route error (Go v1.106.0
             // wgengine/userspace.go:913-951), so a route failure never suppresses a DNS
@@ -2101,6 +2123,18 @@ impl Message<crate::MajorLinkChange> for TunActor {
             is_self_expired(self.self_node.as_deref(), now_unix_secs()) || !self.env.accept_dns();
         if let Some(guard) = self.host_guard.as_mut() {
             guard.reapply_dns(withdraw, &self.dns_health_tx);
+        }
+
+        // A new network can bring new LAN subnets. With an exit node and LAN access, re-scan
+        // and re-apply the routes so the new LAN gets its exception and the old one loses it
+        // (Go v1.106.0 `ipn/ipnlocal/local.go:1258-1279`, `linkChange` -> `authReconfig`).
+        if self.env.exit_node().is_some()
+            && self.env.exit_node_allow_lan_access()
+            && let Some(Err(e)) = self.apply_host_routes(true)
+        {
+            // Fail-closed, as on the peer-state path.
+            tracing::error!(error = %e, "host route re-steer failed; tearing down host FIB (fail-closed)");
+            self.host_guard = None;
         }
     }
 }
@@ -2208,7 +2242,20 @@ impl Message<SetLanSubnetsForTest> for TunActor {
     type Reply = ();
 
     async fn handle(&mut self, msg: SetLanSubnetsForTest, _ctx: &mut Context<Self, Self::Reply>) {
-        self.lan_subnets_override = Some(msg.0);
+        self.lan_subnets_override = Some(Ok(msg.0));
+    }
+}
+
+/// Make the next LAN-subnet scans fail.
+#[cfg(test)]
+struct FailLanScanForTest;
+
+#[cfg(test)]
+impl Message<FailLanScanForTest> for TunActor {
+    type Reply = ();
+
+    async fn handle(&mut self, _msg: FailLanScanForTest, _ctx: &mut Context<Self, Self::Reply>) {
+        self.lan_subnets_override = Some(Err("interface scan failed".to_owned()));
     }
 }
 
@@ -6054,11 +6101,11 @@ mod tests {
             );
         }
 
-        // Go v1.106.0 ipn/ipnlocal/local.go:6953-6977, wireguard-go device/send.go:432-457:
-        // An offline, expired, or removed exit peer keeps 0.0.0.0/0 installed in TUN and does not
-        // forward internet packets to the underlay; clearing the exit node removes 0.0.0.0/0.
+        // Go v1.106.0 ipn/ipnlocal/local.go:6953-6977: an offline, expired, or removed exit peer
+        // keeps 0.0.0.0/0 installed in TUN; an expired, removed or withdrawn-default exit drops
+        // internet packets in the overlay router; clearing the exit node removes 0.0.0.0/0.
         #[tokio::test]
-        async fn offline_exit_node_keeps_default_route_and_drops_outbound_until_cleared() {
+        async fn offline_exit_node_keeps_default_route_until_cleared() {
             let default: ipnet::Ipv4Net = "0.0.0.0/0".parse().unwrap();
             let (actor, _env, prefs, _dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
             let (host, log) = FakeHostNet::pair();
@@ -6091,8 +6138,9 @@ mod tests {
                 "online exit peer installs 0.0.0.0/0"
             );
 
-            // 2. Exit peer goes offline (`online = Some(false)`): host keeps 0.0.0.0/0, and with no
-            // underlay route the dataplane forwards nothing to the underlay.
+            // 2. Exit peer goes offline (`online = Some(false)`): host keeps 0.0.0.0/0. Whether
+            // packets still reach the offline peer is the dataplane's business, not the host
+            // routes'; the overlay rejection cases are in step 3.
             exit_peer.online = Some(false);
             actor.ask(peer_state_with(&[&exit_peer])).await.unwrap();
             assert!(
@@ -6105,20 +6153,6 @@ mod tests {
                     .contains(&default),
                 "offline exit peer keeps 0.0.0.0/0 in host FIB"
             );
-            {
-                let offline_db = super::peer_db_from(&[&exit_peer]);
-                let resolved = selector.resolve(offline_db.peers().values());
-                let (out_table, _) =
-                    crate::route_updater::overlay_routes(&offline_db, false, resolved.as_ref());
-                let mut dp = ts_dataplane::DataPlane::new(ts_keys::NodeKeyPair::new());
-                dp.or_out.swap(out_table);
-                // No underlay route installed for the offline peer => nothing reaches the underlay.
-                let out = dp.process_outbound(vec![internet_udp_packet()]);
-                assert!(
-                    out.to_peers.is_empty() && out.loopback.is_empty(),
-                    "offline exit peer with no underlay path must not forward to the underlay"
-                );
-            }
 
             // 3. Offline exit peer's /0 is withdrawn, or its key expires, or it leaves the netmap:
             // host still keeps 0.0.0.0/0 and the overlay router drops internet packets.
@@ -6191,6 +6225,112 @@ mod tests {
                     "clearing the exit node must remove ::/0"
                 );
             }
+        }
+
+        // A failed LAN scan keeps the last subnets found instead of dropping the LAN exception;
+        // a successful empty scan still removes it.
+        #[tokio::test]
+        async fn failed_lan_scan_keeps_the_last_lan_subnets() {
+            let lan: ipnet::Ipv4Net = "192.168.77.0/24".parse().unwrap();
+            let (actor, _env, prefs, _dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let (host, log) = FakeHostNet::pair();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            let selector =
+                ts_control::ExitNodeSelector::StableId(ts_control::StableNodeId("exit".to_owned()));
+            prefs.exit_node.send_replace(Some(selector));
+            prefs.exit_node_allow_lan_access.send_replace(true);
+            let exit_peer = super::tailnet_peer("exit", 2, "100.64.0.2", &["0.0.0.0/0"]);
+
+            actor
+                .ask(super::super::SetLanSubnetsForTest(vec![ipnet::IpNet::V4(
+                    lan,
+                )]))
+                .await
+                .unwrap();
+            actor.ask(peer_state_with(&[&exit_peer])).await.unwrap();
+            actor.ask(super::super::FailLanScanForTest).await.unwrap();
+            actor.ask(peer_state_with(&[&exit_peer])).await.unwrap();
+            {
+                let calls = &log.lock().unwrap().route_calls;
+                assert_eq!(calls[calls.len() - 2].local_routes, vec![lan]);
+                assert_eq!(
+                    calls.last().unwrap().local_routes,
+                    vec![lan],
+                    "a failed scan must not drop the LAN exception"
+                );
+            }
+
+            actor
+                .ask(super::super::SetLanSubnetsForTest(vec![]))
+                .await
+                .unwrap();
+            actor.ask(peer_state_with(&[&exit_peer])).await.unwrap();
+            assert!(
+                log.lock()
+                    .unwrap()
+                    .route_calls
+                    .last()
+                    .unwrap()
+                    .local_routes
+                    .is_empty(),
+                "a successful empty scan removes the exception"
+            );
+        }
+
+        // Go v1.106.0 ipn/ipnlocal/local.go:1258-1279: with an exit node and LAN access, a link
+        // change re-scans the LAN and moves the exception to the new network without waiting
+        // for a peer update. Without LAN access the routes are left alone, as in Go.
+        #[tokio::test]
+        async fn link_change_moves_the_lan_exception_to_the_new_network() {
+            let lan_a: ipnet::Ipv4Net = "192.168.77.0/24".parse().unwrap();
+            let lan_b: ipnet::Ipv4Net = "10.20.30.0/24".parse().unwrap();
+            let (actor, _env, prefs, _dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let (host, log) = FakeHostNet::pair();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            let selector =
+                ts_control::ExitNodeSelector::StableId(ts_control::StableNodeId("exit".to_owned()));
+            prefs.exit_node.send_replace(Some(selector));
+            prefs.exit_node_allow_lan_access.send_replace(true);
+            let exit_peer = super::tailnet_peer("exit", 2, "100.64.0.2", &["0.0.0.0/0"]);
+            actor
+                .ask(super::super::SetLanSubnetsForTest(vec![ipnet::IpNet::V4(
+                    lan_a,
+                )]))
+                .await
+                .unwrap();
+            actor.ask(peer_state_with(&[&exit_peer])).await.unwrap();
+
+            actor
+                .ask(super::super::SetLanSubnetsForTest(vec![ipnet::IpNet::V4(
+                    lan_b,
+                )]))
+                .await
+                .unwrap();
+            actor.ask(MajorLinkChange).await.unwrap();
+            {
+                let calls = &log.lock().unwrap().route_calls;
+                assert_eq!(calls.len(), 2);
+                assert_eq!(calls[1].local_routes, vec![lan_b]);
+                assert!(calls[1].routed.contains(&"0.0.0.0/0".parse().unwrap()));
+            }
+
+            prefs.exit_node_allow_lan_access.send_replace(false);
+            actor.ask(MajorLinkChange).await.unwrap();
+            assert_eq!(log.lock().unwrap().route_calls.len(), 2);
         }
 
         // Go v1.106.0 ipn/ipnlocal/local.go:6972-6997:

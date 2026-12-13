@@ -356,9 +356,11 @@ impl Runtime {
         // userspace-networking mode: there are no host routes to bypass, and a root netstack
         // process must not mark or interface-bind its sockets. The setting is process-wide, and a
         // TUN runtime started earlier in this process keeps it on. Decide before any underlay
-        // socket (magicsock, DERP) is created below.
+        // socket (magicsock, DERP) is created below. A TUN start in a build without the `tun`
+        // feature fails with `TunUnavailable` below, so it must not latch the bypass on for
+        // later netstack runtimes.
         configure_underlay_bypass(
-            matches!(config.transport_mode, ts_control::TransportMode::Tun(_)),
+            wants_underlay_bypass(&config.transport_mode),
             &NETNS_TUN_SEEN,
             ts_netns::set_enabled,
         );
@@ -1470,6 +1472,11 @@ impl Runtime {
     /// Toggle whether local LAN subnets stay reachable directly while an exit node is configured
     /// (`--exit-node-allow-lan-access` / Go `Prefs.ExitNodeAllowLANAccess`,
     /// `ipn/ipnlocal/local.go:6978-6997`), without recreating the device.
+    ///
+    /// `Ok` means the preference is stored and the peer state was republished to the actors
+    /// that apply it; an error means the republish did not happen. It does not confirm the host
+    /// routes: in TUN mode the TUN actor applies them afterwards, logs a failure, and keeps the
+    /// TUN unrouted (fail-closed) when the host refuses them, as on every other route change.
     pub async fn set_exit_node_allow_lan_access(&self, allow: bool) -> Result<(), Error> {
         self.exit_node_allow_lan_access_tx.send_replace(allow);
         self.peer_tracker
@@ -1484,7 +1491,8 @@ impl Runtime {
             .map_err(Into::into)
     }
 
-    /// Whether local LAN subnets remain directly reachable while an exit node is configured.
+    /// The LAN-access preference last set (see [`Self::set_exit_node_allow_lan_access`]). It
+    /// reports the preference, not whether the host routes currently match it.
     pub fn exit_node_allow_lan_access(&self) -> bool {
         self.env.exit_node_allow_lan_access()
     }
@@ -1852,6 +1860,11 @@ const _: () = assert!(
     "inner overlay MTU + WireGuard(32) + UDP(8) + outer-IP(20) must fit a 1500-byte physical path"
 );
 
+/// Whether `mode` starts a TUN that this build can run, so underlay sockets need the bypass.
+fn wants_underlay_bypass(mode: &ts_control::TransportMode) -> bool {
+    cfg!(feature = "tun") && matches!(mode, ts_control::TransportMode::Tun(_))
+}
+
 /// Set once a TUN-mode runtime has started in this process; see [`configure_underlay_bypass`].
 /// The mutex also serializes the decision with the [`ts_netns::set_enabled`] call it makes.
 static NETNS_TUN_SEEN: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
@@ -2115,6 +2128,18 @@ mod tests {
         configure_underlay_bypass(true, &seen, |on| calls.push(on));
         configure_underlay_bypass(false, &seen, |on| calls.push(on));
         assert_eq!(calls, [false, true]);
+    }
+
+    /// A TUN start in a build without the `tun` feature fails with `TunUnavailable`, so it must
+    /// not latch the bypass on for netstack runtimes started after it.
+    #[test]
+    fn tun_start_without_tun_support_does_not_want_the_bypass() {
+        let tun = ts_control::TransportMode::Tun(ts_control::TunConfig {
+            name: None,
+            mtu: None,
+        });
+        assert_eq!(wants_underlay_bypass(&tun), cfg!(feature = "tun"));
+        assert!(!wants_underlay_bypass(&ts_control::TransportMode::Netstack));
     }
 
     /// A netstack start that has decided "off" but not yet applied it must not land after a
