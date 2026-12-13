@@ -528,10 +528,12 @@ where
         tokio::pin!(answer);
         let mut tmp = [0u8; 1024];
         loop {
-            let room = tmp.len().min(MAX_EARLY_BYTES - early.len());
-            if room == 0 {
+            // Read at most one byte past the limit: exactly MAX_EARLY_BYTES is allowed, and only
+            // a byte beyond it ends the request.
+            if early.len() > MAX_EARLY_BYTES {
                 return Err(invalid("client sent too much before the upgrade answer"));
             }
+            let room = tmp.len().min(MAX_EARLY_BYTES + 1 - early.len());
             tokio::select! {
                 result = &mut answer => break result?,
                 n = reader.read(&mut tmp[..room]) => {

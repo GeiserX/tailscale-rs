@@ -1908,6 +1908,37 @@ mod tests {
         }
     }
 
+    // Exactly MAX_EARLY_BYTES before the answer is within the limit: the request keeps waiting,
+    // and after 101 every one of those bytes reaches the backend.
+    #[tokio::test]
+    async fn proxy_upgrade_read_ahead_allows_exactly_the_limit() {
+        const BARE: &[u8] = b"GET /ws HTTP/1.1\r\nHost: h\r\nConnection: Upgrade\r\n\
+            Upgrade: websocket\r\n\r\n";
+        const SWITCHED: &[u8] =
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+        for nested in [false, true] {
+            let (mut client, mut backend, task) = spawn_proxy(BARE, nested).await;
+            let (buf, end) = read_http_head(&mut backend).await.unwrap();
+            assert_eq!(buf.len(), end, "client bytes arrived before 101");
+            client.write_all(&vec![b'x'; MAX_HTTP_HEAD]).await.unwrap();
+            // Let the proxy drain the last buffered bytes before the backend answers.
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            assert!(!task.is_finished(), "exactly the limit ended the request");
+            backend.write_all(SWITCHED).await.unwrap();
+            let mut early = vec![0; MAX_HTTP_HEAD];
+            backend.read_exact(&mut early).await.unwrap();
+            assert!(early.iter().all(|&b| b == b'x'));
+            backend.shutdown().await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut rest = Vec::new();
+            backend.read_to_end(&mut rest).await.unwrap();
+            assert!(rest.is_empty());
+            let got = drain_to_string(client).await;
+            assert_eq!(got.as_bytes(), SWITCHED);
+            task.await.unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn proxy_rejects_malformed_chunked_bodies() {
         let oversized = format!("1;{}\r\na\r\n0\r\n\r\n", "x".repeat(4096));
