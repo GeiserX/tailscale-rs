@@ -2004,8 +2004,9 @@ impl Device {
         // now, under the lock that the store happens under.
         let stored = slot.as_ref().map(|mgr| mgr.get()).unwrap_or_default();
         ts_control::validate_serve_config_update(&stored, &state).map_err(refuse)?;
-        let mgr =
-            slot.get_or_insert_with(|| ts_runtime::serve::ServeManager::new(channel, self_ipv4));
+        let mgr = slot.get_or_insert_with(|| {
+            ts_runtime::serve::ServeManager::new(channel, self_ipv4).with_whois(&self.runtime)
+        });
         Ok(mgr.set(state, resolved))
     }
 
