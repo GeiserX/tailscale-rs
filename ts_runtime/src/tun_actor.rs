@@ -128,12 +128,24 @@ pub struct TunActor {
     peers: Option<Arc<crate::peer_tracker::PeerDb>>,
 
     /// The self node from the most recent control `StateUpdate` that carried one. Stored once the
-    /// device is built so the [`PeerState`] re-apply path can rebuild the host route set (self fold
-    /// + peer fold) without a fresh `StateUpdate`. `None` until the device is built.
+    /// device is built (and updated on every subsequent `StateUpdate` that carries a node) so both
+    /// the [`PeerState`] route re-apply path and host DNS reconciliation (which checks self-key
+    /// expiry per Go `ipn/ipnlocal/node_backend.go:1515-1517`) see live self state. `None` until
+    /// the first `StateUpdate` with a node.
     self_node: Option<Arc<ts_control::Node>>,
 
-    /// Reapply peer routes on the same interface used at device creation.
+    /// The latest control-pushed DNS config, retained across deltas even if it arrives before the
+    /// first self node (mirrors Go `ms.lastDNSConfig` and `rebuild_dns_view`). Used to compute the
+    /// desired [`ts_host_net::HostDns`] on every state update and preference change.
+    dns_config: Option<ts_control::DnsConfig>,
+
+    /// Reapply peer routes and host DNS on the same interface used at device creation.
     if_name: Option<String>,
+
+    /// Health-warning cell for host DNS apply failures (Go v1.106.0 `net/dns/manager.go:325-333`,
+    /// `wgengine/userspace.go:947-948`). `Some(msg)` while the last `apply_dns` failed; cleared to
+    /// `None` on the next successful apply or clean withdrawal.
+    dns_health_tx: watch::Sender<Option<String>>,
 
     /// The latest MagicDNS view, shared with the UP pump's in-datapath responder. Built here from
     /// the same control `StateUpdate` / peer `PeerState` the actor already subscribes to, mirroring
@@ -152,22 +164,93 @@ pub struct TunActor {
 /// RAII wrapper that reverses host route/DNS programming when the actor dies. Held in
 /// [`TunActor::host_guard`] alongside the device pump tasks in `_joinset`, so when the actor is
 /// dropped the interface is torn down and its host-FIB/resolver state is reversed together.
-struct HostGuard(Box<dyn ts_host_net::HostNet>);
+///
+/// Tracks the last successfully applied and last desired [`ts_host_net::HostDns`] so unchanged
+/// configs are skipped (Go v1.106.0 `wgengine/userspace.go:858`), failed applies are retried on
+/// the next update and surfaced as a health warning (`userspace.go:947-948`,
+/// `net/dns/manager.go:325-333`), and major link changes re-apply the last desired config
+/// (`userspace.go:1183-1215`).
+struct HostGuard {
+    host: Box<dyn ts_host_net::HostNet>,
+    /// The last [`ts_host_net::HostDns`] that `apply_dns` applied without error. Cleared to `None`
+    /// on any apply error so the next update retries even if desired returns to a prior value.
+    last_applied_dns: Option<ts_host_net::HostDns>,
+    /// The last desired [`ts_host_net::HostDns`] handed to [`Self::reconcile_dns`], kept so a
+    /// major link change can re-apply it unconditionally (Go `e.lastDNSConfig`).
+    last_desired_dns: Option<ts_host_net::HostDns>,
+}
 
 impl HostGuard {
+    fn new(host: Box<dyn ts_host_net::HostNet>) -> Self {
+        Self {
+            host,
+            last_applied_dns: None,
+            last_desired_dns: None,
+        }
+    }
+
     /// Reapply routes on the built device even for identical peer snapshots. The backend
     /// may need to retry a previous deletion. Dropping this guard still tears down host state.
     fn apply_routes(
         &mut self,
         routes: &ts_host_net::HostRoutes,
     ) -> Result<(), ts_host_net::HostNetError> {
-        self.0.apply_routes(routes)
+        self.host.apply_routes(routes)
+    }
+
+    /// Reconcile host DNS toward `desired`. Applies only when `desired` differs from the last
+    /// successful apply (Go v1.106.0 `wgengine/userspace.go:858`). Passing an empty config
+    /// withdraws host DNS.
+    fn reconcile_dns(
+        &mut self,
+        desired: ts_host_net::HostDns,
+        dns_health_tx: &watch::Sender<Option<String>>,
+    ) {
+        self.last_desired_dns = Some(desired.clone());
+        if self.last_applied_dns.as_ref() == Some(&desired) {
+            return;
+        }
+        self.apply_dns_now(desired, dns_health_tx);
+    }
+
+    /// Unconditionally re-apply the last desired host DNS config after a major link change
+    /// (Go v1.106.0 `wgengine/userspace.go:1183-1215`), in case NetworkManager or suspend/resume
+    /// wiped per-link resolver state.
+    fn reapply_dns(&mut self, dns_health_tx: &watch::Sender<Option<String>>) {
+        let Some(desired) = self.last_desired_dns.clone() else {
+            return;
+        };
+        self.apply_dns_now(desired, dns_health_tx);
+    }
+
+    fn apply_dns_now(
+        &mut self,
+        desired: ts_host_net::HostDns,
+        dns_health_tx: &watch::Sender<Option<String>>,
+    ) {
+        match self.host.apply_dns(&desired) {
+            Ok(()) => {
+                self.last_applied_dns = Some(desired);
+                dns_health_tx.send_replace(None);
+            }
+            Err(e) => {
+                // Backend rolled back on error; drop last_applied_dns so the next event retries
+                // even if desired reverts to a previously applied config.
+                self.last_applied_dns = None;
+                tracing::warn!(error = %e, "host dns programming failed (continuing; routes are up)");
+                // Mirrors Go v1.106.0 net/dns/manager.go:325-333 (osConfigurationSetWarnable) and
+                // wgengine/userspace.go:947-948 (e.health.SetDNSHealth(dnsErr)).
+                dns_health_tx.send_replace(Some(format!(
+                    "Tailscale failed to set the DNS configuration of your device: {e}"
+                )));
+            }
+        }
     }
 }
 
 impl Drop for HostGuard {
     fn drop(&mut self) {
-        self.0.teardown();
+        self.host.teardown();
     }
 }
 
@@ -516,6 +599,39 @@ pub(crate) fn host_dns_from_dns_config(
         },
         match_domains,
     }
+}
+
+/// Compute the desired [`ts_host_net::HostDns`] for the current control DNS config, `accept_dns`
+/// preference, and self-node expiry state.
+///
+/// Mirrors Go v1.106.0 `ipn/ipnlocal/node_backend.go:1515-1517` (an expired self key yields an
+/// empty DNS config so a Tailscale-only resolver cannot break connectivity) and `:1587-1589`
+/// (`!CorpDNS` yields no OS DNS settings).
+pub(crate) fn desired_host_dns(
+    dns: Option<&ts_control::DnsConfig>,
+    if_name: String,
+    accept_dns: bool,
+    self_expired: bool,
+) -> ts_host_net::HostDns {
+    if self_expired {
+        return ts_host_net::HostDns {
+            if_name,
+            nameservers: vec![],
+            match_domains: vec![],
+        };
+    }
+    host_dns_from_dns_config(dns, if_name, accept_dns)
+}
+
+/// Whether `self_node`'s key is expired either by control's flag or by its expiry timestamp.
+fn is_self_expired(self_node: Option<&ts_control::Node>, now_unix_secs: i64) -> bool {
+    self_node.is_some_and(|n| n.expired || n.key_expired_at_unix(now_unix_secs))
+}
+
+fn now_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
 }
 
 /// A MagicDNS query peeled off the TUN datapath: the inner DNS payload plus the original query's
@@ -1438,6 +1554,39 @@ async fn spawn_dns_tcp_netstack(
     (up_tx, down_rx)
 }
 
+impl TunActor {
+    /// Compute the desired [`ts_host_net::HostDns`] from the retained DNS config, live
+    /// `accept_dns` preference, and self-node expiry state, and reconcile the host resolver.
+    ///
+    /// Mirrors Go v1.106.0 `ipn/ipnlocal/local.go:6455,6539` and
+    /// `wgengine/userspace.go:858,913-951`.
+    fn reconcile_host_dns(&mut self) {
+        let Some(if_name) = self.if_name.clone() else {
+            return;
+        };
+        let self_expired = is_self_expired(self.self_node.as_deref(), now_unix_secs());
+        let desired = desired_host_dns(
+            self.dns_config.as_ref(),
+            if_name,
+            self.env.accept_dns(),
+            self_expired,
+        );
+        self.reconcile_host_dns_with(desired);
+    }
+
+    /// Reconcile the host resolver toward an explicit `desired` [`ts_host_net::HostDns`].
+    ///
+    /// Passing `HostDns::default()` withdraws host DNS and records the empty config as the last
+    /// desired config (so a subsequent major link change does not resurrect stale settings).
+    /// This is also the hook point for future key-expiry / node-removal engine-block withdrawal
+    /// (Go v1.106.0 `ipn/ipnlocal/local.go:7199-7204`).
+    fn reconcile_host_dns_with(&mut self, desired: ts_host_net::HostDns) {
+        if let Some(guard) = self.host_guard.as_mut() {
+            guard.reconcile_dns(desired, &self.dns_health_tx);
+        }
+    }
+}
+
 impl kameo::Actor for TunActor {
     type Args = (
         Env,
@@ -1447,11 +1596,13 @@ impl kameo::Actor for TunActor {
         // The overlay netstack `Channel` (the forwarder netstack's, reused) used by
         // `plan_intercept`/`run_forward` to forward recursive / split-DNS queries over the overlay.
         Channel,
+        // Health-warning cell for host DNS apply failures (Go `osConfigurationSetWarnable`).
+        watch::Sender<Option<String>>,
     );
     type Error = Error;
 
     async fn on_start(
-        (env, tun_config, overlay_to_dataplane, overlay_from_dataplane, channel): Self::Args,
+        (env, tun_config, overlay_to_dataplane, overlay_from_dataplane, channel, dns_health_tx): Self::Args,
         slf: ActorRef<Self>,
     ) -> Result<Self, Self::Error> {
         // We need the tailnet /32 prefix to build the device, which control only assigns at
@@ -1460,6 +1611,9 @@ impl kameo::Actor for TunActor {
         // Also track peer state so the in-datapath MagicDNS responder can resolve peer names
         // authoritatively — mirrors `MagicDnsActor`'s `PeerState` subscription.
         env.subscribe::<Arc<PeerState>>(&slf).await?;
+        // Re-apply the last desired host DNS config on a major online link change (Go v1.106.0
+        // `wgengine/userspace.go:1183-1215`).
+        env.subscribe::<crate::MajorLinkChange>(&slf).await?;
 
         // Seed the MagicDNS view with the runtime IPv6 gate (default off) + the current accept-dns
         // value; control/peer updates clone-and-modify it (re-reading accept-dns live each time).
@@ -1480,7 +1634,9 @@ impl kameo::Actor for TunActor {
             host_guard: None,
             peers: None,
             self_node: None,
+            dns_config: None,
             if_name: None,
+            dns_health_tx,
             dns_view,
             channel,
         })
@@ -1503,6 +1659,22 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
         self.dns_view.send_modify(|view| {
             *view = Arc::new(rebuild_dns_view(env, &msg, view));
         });
+
+        // Retain the latest DNS config across deltas, even before the first self node arrives.
+        if let Some(cfg) = &msg.dns_config {
+            self.dns_config = Some(cfg.clone());
+        }
+        // Keep self_node live on every update that carries one (e.g. key expiry / renewal).
+        if let Some(node) = &msg.node {
+            self.self_node = Some(Arc::new(node.clone()));
+        }
+
+        // If the device is already built, reconcile host DNS on every StateUpdate (Go v1.106.0
+        // ipn/ipnlocal/local.go:6455,6539; wgengine/userspace.go:858,913-951) and return.
+        if self.host_guard.is_some() {
+            self.reconcile_host_dns();
+            return;
+        }
 
         let Some(self_node) = &msg.node else {
             return;
@@ -1548,8 +1720,6 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
                 return;
             }
         };
-        // DNS acceptance only controls resolver programming here.
-        let accept_dns = self.env.accept_dns();
 
         // Host-route gating read LIVE from `Env` (not a frozen spawn-time snapshot): subnet routes
         // are gated on `--accept-routes`, and the host `/0` comes only from the selected exit peer.
@@ -1583,20 +1753,10 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
             host.teardown();
             return; // device drops here -> interface torn down; overlay halves already taken -> idle.
         }
-        // Retain the device identity for route updates on every `PeerState`.
-        self.self_node = Some(Arc::new(self_node.clone()));
-        self.if_name = Some(if_name.clone());
-        if let Err(e) = host.apply_dns(&host_dns_from_dns_config(
-            msg.dns_config.as_ref(),
-            if_name,
-            accept_dns,
-        )) {
-            // Best-effort: routes are already up. With MagicDNS on, the resolver now points at
-            // `100.100.100.100` (intercepted in the UP pump below); with it off, nameservers are
-            // empty (no-op).
-            tracing::warn!(error = %e, "host dns programming failed (continuing; routes are up)");
-        }
-        self.host_guard = Some(HostGuard(host));
+        // Retain the device identity for route and DNS updates on every `PeerState` / `StateUpdate`.
+        self.if_name = Some(if_name);
+        self.host_guard = Some(HostGuard::new(host));
+        self.reconcile_host_dns();
 
         // UP: device -> {in-datapath MagicDNS responder | dataplane}.
         let dev_up = device.clone();
@@ -1677,31 +1837,39 @@ impl Message<Arc<PeerState>> for TunActor {
             *view = Arc::new(next);
         });
 
-        // Re-steer the host FIB to reflect the new peer set / a runtime accept-routes / exit-node
-        // toggle (closes the host-FIB re-steer follow-up). Only when the device is already built —
-        // before that, the build path will fold the now-stored peers itself. `set_accept_routes` /
-        // `set_exit_node` re-broadcast `Arc<PeerState>` (via `RepublishState`), so a runtime toggle
-        // lands here too, re-applying with the live `accept_routes`/`exit_id`.
-        if let (Some(guard), Some(self_node), Some(if_name)) = (
-            self.host_guard.as_mut(),
-            self.self_node.as_ref(),
-            self.if_name.as_ref(),
-        ) {
+        // Re-steer the host FIB and reconcile host DNS to reflect the new peer set or a runtime
+        // `set_accept_routes` / `set_accept_dns` / `set_exit_node` toggle. Only when the device is
+        // already built — before that, the build path will fold the now-stored peers and DNS itself.
+        if let (Some(self_node), Some(if_name)) = (self.self_node.clone(), self.if_name.clone())
+            && self.host_guard.is_some()
+        {
             // Even an unchanged snapshot can retry a failed route deletion on this interface.
             // The one-CGNAT decision is re-resolved on every apply rather than carried over from
             // the build path, like Go's per-reconfig `shouldUseOneCGNATRoute`: the attribute can
             // change under a new netmap, and another CGNAT interface may have come or gone since
             // the device was built.
-            let one_cgnat_route = one_cgnat_route_for(self_node, if_name);
+            let one_cgnat_route = one_cgnat_route_for(&self_node, &if_name);
             let routes = host_routes_from_node(
-                self_node,
+                &self_node,
                 Some(&state.peers),
-                if_name.clone(),
+                if_name,
                 self.env.accept_routes(),
                 exit_id.as_ref(),
                 one_cgnat_route,
             );
-            if let Err(e) = guard.apply_routes(&routes) {
+            let route_err = self
+                .host_guard
+                .as_mut()
+                .expect("checked is_some above")
+                .apply_routes(&routes)
+                .err();
+
+            // Reconcile host DNS even after a route error (Go v1.106.0
+            // wgengine/userspace.go:913-951), so a route failure never suppresses a DNS
+            // withdrawal or its health warning.
+            self.reconcile_host_dns();
+
+            if let Some(e) = route_err {
                 // FAIL-CLOSED, exactly like the build path: drop the host guard so its `Drop`
                 // reverses all host route/DNS state (no half-configured FIB can leak or black-hole);
                 // the actor stays up but the TUN is now unrouted — idle. A subsequent peer/control
@@ -1718,6 +1886,57 @@ impl Message<Arc<PeerState>> for TunActor {
                 self.host_guard = None;
             }
         }
+    }
+}
+
+impl Message<crate::MajorLinkChange> for TunActor {
+    type Reply = ();
+
+    async fn handle(
+        &mut self,
+        _msg: crate::MajorLinkChange,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) {
+        if let Some(guard) = self.host_guard.as_mut() {
+            guard.reapply_dns(&self.dns_health_tx);
+        }
+    }
+}
+
+#[cfg(test)]
+struct AttachHostForTest {
+    host: Box<dyn ts_host_net::HostNet>,
+    if_name: String,
+    self_node: ts_control::Node,
+}
+
+#[cfg(test)]
+impl Message<AttachHostForTest> for TunActor {
+    type Reply = ();
+
+    async fn handle(&mut self, msg: AttachHostForTest, _ctx: &mut Context<Self, Self::Reply>) {
+        drop(self.overlay_to_dataplane.take());
+        drop(self.overlay_from_dataplane.take());
+        self.self_node = Some(Arc::new(msg.self_node));
+        self.if_name = Some(msg.if_name);
+        self.host_guard = Some(HostGuard::new(msg.host));
+        self.reconcile_host_dns();
+    }
+}
+
+#[cfg(test)]
+struct ReconcileExplicitDnsForTest(ts_host_net::HostDns);
+
+#[cfg(test)]
+impl Message<ReconcileExplicitDnsForTest> for TunActor {
+    type Reply = ();
+
+    async fn handle(
+        &mut self,
+        msg: ReconcileExplicitDnsForTest,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) {
+        self.reconcile_host_dns_with(msg.0);
     }
 }
 
@@ -4633,5 +4852,486 @@ mod tests {
         let max = response_of_len(usize::from(u16::MAX));
         let pkt = super::dns_reply_packet(client, &max).expect("a 65,535-byte reply");
         assert_eq!(udp_payload(&pkt).len(), 12 + question.len());
+    }
+
+    mod host_dns_reconcile_tests {
+        use std::{
+            collections::VecDeque,
+            sync::{Arc, Mutex},
+        };
+
+        use kameo::actor::{ActorRef, Spawn};
+        use netstack::HasChannel as _;
+        use tokio::sync::watch;
+        use ts_control::{DnsConfig, StateUpdate, TunConfig};
+        use ts_host_net::{HostDns, HostNet, HostNetError, HostRoutes};
+
+        use super::{
+            super::{AttachHostForTest, ReconcileExplicitDnsForTest, TunActor, desired_host_dns},
+            MAGIC_DNS_IP, fixture_node,
+        };
+        use crate::{
+            MajorLinkChange,
+            dataplane::OverlayToDataplane,
+            env::{Env, ForwarderConfig, RuntimePrefCells},
+            peer_tracker::{PeerDb, PeerState},
+        };
+
+        #[derive(Default)]
+        struct FakeHostLog {
+            dns_calls: Vec<HostDns>,
+            route_calls: Vec<HostRoutes>,
+            teardowns: usize,
+            dns_results: VecDeque<Result<(), String>>,
+            route_results: VecDeque<Result<(), String>>,
+        }
+
+        struct FakeHostNet {
+            log: Arc<Mutex<FakeHostLog>>,
+        }
+
+        impl FakeHostNet {
+            fn pair() -> (Box<dyn HostNet>, Arc<Mutex<FakeHostLog>>) {
+                let log = Arc::new(Mutex::new(FakeHostLog::default()));
+                (Box::new(Self { log: log.clone() }), log)
+            }
+        }
+
+        impl HostNet for FakeHostNet {
+            fn apply_routes(&mut self, routes: &HostRoutes) -> Result<(), HostNetError> {
+                let mut log = self.log.lock().unwrap();
+                log.route_calls.push(routes.clone());
+                match log.route_results.pop_front() {
+                    Some(Err(msg)) => Err(HostNetError::Route(msg)),
+                    _ => Ok(()),
+                }
+            }
+
+            fn apply_dns(&mut self, dns: &HostDns) -> Result<(), HostNetError> {
+                let mut log = self.log.lock().unwrap();
+                log.dns_calls.push(dns.clone());
+                match log.dns_results.pop_front() {
+                    Some(Err(msg)) => Err(HostNetError::Dns(msg)),
+                    _ => Ok(()),
+                }
+            }
+
+            fn teardown(&mut self) {
+                self.log.lock().unwrap().teardowns += 1;
+            }
+        }
+
+        fn dns_cfg(search: &[&str]) -> DnsConfig {
+            DnsConfig {
+                magic_dns: true,
+                search_domains: search.iter().map(|s| (*s).to_owned()).collect(),
+                ..DnsConfig::default()
+            }
+        }
+
+        fn state_update(
+            node: Option<ts_control::Node>,
+            dns: Option<DnsConfig>,
+        ) -> Arc<StateUpdate> {
+            Arc::new(StateUpdate {
+                session_handle: None,
+                seq: 0,
+                keep_alive: false,
+                derp: None,
+                node,
+                peer_update: None,
+                peer_patches: Vec::new(),
+                user_profiles: Vec::new(),
+                ping: None,
+                packetfilter: None,
+                cap_grants: None,
+                pop_browser_url: None,
+                dial_plan: None,
+                dns_config: dns,
+                ssh_policy: None,
+                tka: None,
+                online_change: Default::default(),
+                peer_seen_change: Default::default(),
+                control_time: None,
+                netmap_cache: None,
+            })
+        }
+
+        fn empty_peer_state() -> Arc<PeerState> {
+            Arc::new(PeerState {
+                peers: Arc::new(PeerDb::default()),
+                upserts: Default::default(),
+                deletions: Default::default(),
+                silent_disco: false,
+            })
+        }
+
+        async fn spawn_tun_actor(
+            accept_dns: bool,
+        ) -> (
+            ActorRef<TunActor>,
+            Env,
+            RuntimePrefCells,
+            watch::Receiver<Option<String>>,
+            watch::Sender<bool>,
+        ) {
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let (env, prefs) = Env::new_with_runtime_txs(
+                ts_keys::NodeState::generate(),
+                shutdown_rx,
+                ForwarderConfig {
+                    accept_routes: false,
+                    accept_dns,
+                    exit_node: None,
+                    forward_routes: Vec::new(),
+                    forward_tcp_ports: Vec::new(),
+                    forward_udp_ports: Vec::new(),
+                    forward_all_ports: false,
+                    forward_exit_egress: false,
+                    block_incoming: false,
+                    exit_proxy: None,
+                    exit_node_dns: None,
+                    peerapi_port: None,
+                    taildrop_dir: None,
+                    enable_ipv6: false,
+                    wireguard_listen_port: None,
+                    network_monitor: false,
+                    port_mapper: None,
+                    persistent_keepalive_interval: None,
+                    ingress_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                },
+            );
+            let (up, down) = OverlayToDataplane::for_test(env.datapath_activity.clone());
+            let (ns, _pipe) = netstack::piped(netstack::netcore::Config::default());
+            let channel = ns.command_channel();
+            let (dns_health_tx, dns_health_rx) = watch::channel(None);
+            let actor = TunActor::spawn((
+                env.clone(),
+                TunConfig {
+                    name: None,
+                    mtu: None,
+                },
+                up,
+                down,
+                channel,
+                dns_health_tx,
+            ));
+            // Wait for on_start subscriptions to complete.
+            actor.wait_for_startup().await;
+            (actor, env, prefs, dns_health_rx, shutdown_tx)
+        }
+
+        // Go v1.106.0 ipn/ipnlocal/node_backend.go:1515-1517,1587-1589.
+        #[test]
+        fn desired_host_dns_clears_on_self_expiry_or_disabled_accept_dns() {
+            let cfg = dns_cfg(&["tailnet.ts.net"]);
+            let active = desired_host_dns(Some(&cfg), "tun0".into(), true, false);
+            assert_eq!(active.nameservers, vec![MAGIC_DNS_IP]);
+            assert_eq!(active.match_domains, vec!["tailnet.ts.net"]);
+
+            let expired = desired_host_dns(Some(&cfg), "tun0".into(), true, true);
+            assert!(expired.nameservers.is_empty());
+            assert!(expired.match_domains.is_empty());
+
+            let declined = desired_host_dns(Some(&cfg), "tun0".into(), false, false);
+            assert!(declined.nameservers.is_empty());
+            assert!(declined.match_domains.is_empty());
+        }
+
+        // Go v1.106.0 ipn/ipnlocal/local.go:6455,6539; wgengine/userspace.go:858,947.
+        // accept_dns on -> off -> on with no new map: install(A), withdraw, install(A).
+        #[tokio::test]
+        async fn accept_dns_toggle_on_off_on_reconciles_host_dns() {
+            let (actor, _env, prefs, dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let (host, log) = FakeHostNet::pair();
+
+            // Pre-build DNS config arrives before the first self node.
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["alpha.ts.net"]))))
+                .await
+                .unwrap();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+
+            // Off via preference cell + PeerState republish (same as Device::set_accept_dns).
+            prefs.accept_dns.send_replace(false);
+            actor.ask(empty_peer_state()).await.unwrap();
+            // Repeated PeerState with unchanged prefs must not re-apply.
+            actor.ask(empty_peer_state()).await.unwrap();
+
+            // On again without a new StateUpdate.
+            prefs.accept_dns.send_replace(true);
+            actor.ask(empty_peer_state()).await.unwrap();
+
+            let dns_calls = log.lock().unwrap().dns_calls.clone();
+            assert_eq!(dns_calls.len(), 3);
+            assert_eq!(dns_calls[0].nameservers, vec![MAGIC_DNS_IP]);
+            assert_eq!(dns_calls[0].match_domains, vec!["alpha.ts.net"]);
+            assert!(dns_calls[1].nameservers.is_empty());
+            assert!(dns_calls[1].match_domains.is_empty());
+            assert_eq!(dns_calls[2], dns_calls[0]);
+            assert!(dns_health_rx.borrow().is_none());
+        }
+
+        // Domain change A -> B by a DNS-only StateUpdate (no self node), then repeated identical
+        // updates and PeerState events: exactly one apply of B, no redundant applies.
+        #[tokio::test]
+        async fn domain_change_without_self_update_applies_once() {
+            let (actor, _env, _prefs, _dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let (host, log) = FakeHostNet::pair();
+
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["a.ts.net"]))))
+                .await
+                .unwrap();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+
+            // DNS-only StateUpdate (node: None) changes domain A -> B, and is applied by the
+            // StateUpdate itself, not by a later PeerState.
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["b.ts.net"]))))
+                .await
+                .unwrap();
+            assert_eq!(log.lock().unwrap().dns_calls.len(), 2);
+            // Repeated identical StateUpdate and PeerState must not re-apply.
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["b.ts.net"]))))
+                .await
+                .unwrap();
+            actor.ask(empty_peer_state()).await.unwrap();
+
+            let dns_calls = log.lock().unwrap().dns_calls.clone();
+            assert_eq!(dns_calls.len(), 2);
+            assert_eq!(dns_calls[0].match_domains, vec!["a.ts.net"]);
+            assert_eq!(dns_calls[1].match_domains, vec!["b.ts.net"]);
+        }
+
+        // Self key expiry clears host DNS; renewal installs it again
+        // (Go v1.106.0 ipn/ipnlocal/node_backend.go:1515-1517).
+        #[tokio::test]
+        async fn self_key_expiry_withdraws_and_renewal_restores_host_dns() {
+            let (actor, _env, _prefs, _dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let (host, log) = FakeHostNet::pair();
+
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["tailnet.ts.net"]))))
+                .await
+                .unwrap();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+
+            // Key expires in a subsequent StateUpdate without resending DNS config.
+            let mut expired_self = fixture_node();
+            expired_self.expired = true;
+            actor
+                .ask(state_update(Some(expired_self), None))
+                .await
+                .unwrap();
+
+            // Key renewed.
+            let renewed_self = fixture_node();
+            actor
+                .ask(state_update(Some(renewed_self), None))
+                .await
+                .unwrap();
+
+            let dns_calls = log.lock().unwrap().dns_calls.clone();
+            assert_eq!(dns_calls.len(), 3);
+            assert_eq!(dns_calls[0].nameservers, vec![MAGIC_DNS_IP]);
+            assert!(dns_calls[1].nameservers.is_empty());
+            assert_eq!(dns_calls[2].nameservers, vec![MAGIC_DNS_IP]);
+            assert_eq!(dns_calls[2].match_domains, vec!["tailnet.ts.net"]);
+        }
+
+        // Major link change re-applies the last desired DNS config unconditionally
+        // (Go v1.106.0 wgengine/userspace.go:1183-1215).
+        #[tokio::test]
+        async fn major_link_change_reapplies_last_desired_dns() {
+            let (actor, _env, _prefs, _dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let (host, log) = FakeHostNet::pair();
+
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["tailnet.ts.net"]))))
+                .await
+                .unwrap();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+
+            actor.ask(MajorLinkChange).await.unwrap();
+
+            let dns_calls = log.lock().unwrap().dns_calls.clone();
+            assert_eq!(dns_calls.len(), 2);
+            assert_eq!(dns_calls[0], dns_calls[1]);
+            assert_eq!(dns_calls[1].nameservers, vec![MAGIC_DNS_IP]);
+            assert_eq!(dns_calls[1].match_domains, vec!["tailnet.ts.net"]);
+        }
+
+        // Apply failure records a health warning and is retried on the next identical event;
+        // success clears the warning (Go v1.106.0 wgengine/userspace.go:947-948,
+        // net/dns/manager.go:325-333).
+        #[tokio::test]
+        async fn dns_apply_failure_sets_health_warning_and_retries_on_next_event() {
+            let (actor, _env, _prefs, dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let (host, log) = FakeHostNet::pair();
+            log.lock()
+                .unwrap()
+                .dns_results
+                .push_back(Err("resolvectl failed".into()));
+
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["tailnet.ts.net"]))))
+                .await
+                .unwrap();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+
+            let warning = dns_health_rx.borrow().clone();
+            assert!(
+                warning
+                    .as_deref()
+                    .is_some_and(|w| w.contains("resolvectl failed")),
+                "expected DNS health warning, got {warning:?}"
+            );
+
+            // Identical PeerState retries the failed DNS apply and clears the warning.
+            actor.ask(empty_peer_state()).await.unwrap();
+            assert_eq!(log.lock().unwrap().dns_calls.len(), 2);
+            assert!(dns_health_rx.borrow().is_none());
+        }
+
+        // Route failure in PeerState must not prevent a DNS withdrawal or suppress a DNS failure
+        // health warning (Go v1.106.0 wgengine/userspace.go:913-951).
+        #[tokio::test]
+        async fn route_failure_does_not_suppress_dns_withdrawal_or_health_warning() {
+            let (actor, _env, prefs, dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let (host, log) = FakeHostNet::pair();
+
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["tailnet.ts.net"]))))
+                .await
+                .unwrap();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+
+            // Inject both a route failure and a DNS withdrawal failure on the same PeerState.
+            {
+                let mut l = log.lock().unwrap();
+                l.route_results.push_back(Err("route busy".into()));
+                l.dns_results.push_back(Err("revert busy".into()));
+            }
+            prefs.accept_dns.send_replace(false);
+            actor.ask(empty_peer_state()).await.unwrap();
+
+            let l = log.lock().unwrap();
+            assert_eq!(l.dns_calls.len(), 2);
+            assert!(
+                l.dns_calls[1].nameservers.is_empty(),
+                "withdrawal must still run after a route failure"
+            );
+            assert_eq!(l.teardowns, 1, "fail-closed route error still tears down");
+            assert!(
+                dns_health_rx
+                    .borrow()
+                    .as_deref()
+                    .is_some_and(|w| w.contains("revert busy")),
+                "DNS error must still be recorded as a health warning"
+            );
+        }
+
+        // Explicit empty desired config (future engine-block hook for Go local.go:7199-7204)
+        // withdraws DNS and keeps empty as the last desired config across a major link change.
+        #[tokio::test]
+        async fn explicit_empty_desired_config_withdraws_and_stays_empty_on_link_change() {
+            let (actor, _env, _prefs, _dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let (host, log) = FakeHostNet::pair();
+
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["tailnet.ts.net"]))))
+                .await
+                .unwrap();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+
+            actor
+                .ask(ReconcileExplicitDnsForTest(HostDns::default()))
+                .await
+                .unwrap();
+            actor.ask(MajorLinkChange).await.unwrap();
+
+            let dns_calls = log.lock().unwrap().dns_calls.clone();
+            assert_eq!(dns_calls.len(), 3);
+            assert!(dns_calls[1].nameservers.is_empty());
+            assert!(
+                dns_calls[2].nameservers.is_empty(),
+                "major link change must not resurrect stale DNS after explicit withdrawal"
+            );
+        }
+
+        // Killing the actor runs teardown exactly once and leaves no dangling host state.
+        #[tokio::test]
+        async fn shutdown_tears_down_host_net_once() {
+            let (actor, _env, _prefs, _dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let (host, log) = FakeHostNet::pair();
+
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["tailnet.ts.net"]))))
+                .await
+                .unwrap();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+
+            actor.kill();
+            actor.wait_for_shutdown().await;
+            assert_eq!(log.lock().unwrap().teardowns, 1);
+        }
     }
 }
