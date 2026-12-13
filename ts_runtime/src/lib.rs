@@ -203,6 +203,11 @@ pub struct Runtime {
     /// `net/dns/manager.go:325-333`, `wgengine/userspace.go:947-948`). `None` when healthy or in
     /// netstack mode. Read by [`Runtime::status`] to fill [`Status::health`].
     dns_health_rx: watch::Receiver<Option<String>>,
+    /// Receiver for the host route apply health warning, fed by `TunActor` (Go v1.106.0
+    /// `wgengine/userspace.go:916-918`, `SetRouterHealth`). Holds the bare error, the text of Go's
+    /// legacy `router` warnable. `None` when healthy or in netstack mode. Read by
+    /// [`Runtime::status`] to fill [`Status::health`].
+    router_health_rx: watch::Receiver<Option<String>>,
     /// Live advertised-route preference (explicit subnet routes + the exit-node flag), seeded from
     /// the startup config. [`Runtime::set_advertise_routes`] and [`set_advertise_exit_node`] each
     /// mutate their part under this lock then re-send the composed set, so the two compose.
@@ -465,8 +470,9 @@ impl Runtime {
         let (live_filter_tx, live_filter_rx) = watch::channel(None);
         let (invalid_filter_tx, invalid_filter_rx) = watch::channel(false);
         let (dns_health_tx, dns_health_rx) = watch::channel::<Option<String>>(None);
+        let (router_health_tx, router_health_rx) = watch::channel::<Option<String>>(None);
         #[cfg(not(feature = "tun"))]
-        drop(dns_health_tx);
+        drop((dns_health_tx, router_health_tx));
         let packetfilter = packetfilter::PacketfilterUpdater::spawn((
             env.clone(),
             cap_grants_tx,
@@ -568,6 +574,7 @@ impl Runtime {
                     // host routing table is re-steered live (no device rebuild needed).
                     forwarder_channel.clone(),
                     dns_health_tx,
+                    router_health_tx,
                 ));
                 security.watch(&tun);
                 security.ready(&tun).await?;
@@ -695,6 +702,7 @@ impl Runtime {
             cap_grants_rx,
             invalid_filter_rx,
             dns_health_rx,
+            router_health_rx,
             advertise,
             prev_suggestion: std::sync::Mutex::new(None),
             taildrop_reaper,
@@ -913,6 +921,7 @@ impl Runtime {
                 control_connected,
                 status_behind,
                 self.dns_health_rx.borrow().as_deref(),
+                self.router_health_rx.borrow().as_deref(),
             ),
         ))
     }
