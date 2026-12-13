@@ -8,7 +8,7 @@
 //! Anti-leak: STUN server collection ([`stun_servers_from_regions`]) emits only `FixedAddr` v4
 //! servers — never `UseDns` — so probing never triggers a second DNS-resolution egress path.
 
-use core::net::{SocketAddr, SocketAddrV4};
+use core::net::{IpAddr, SocketAddr, SocketAddrV4};
 use std::{
     collections::HashMap,
     sync::{Arc, RwLock},
@@ -21,8 +21,9 @@ use kameo::{
     message::{Context, Message},
 };
 use tokio::{
+    io::{AsyncRead, AsyncWrite},
     sync::{mpsc, watch},
-    task::JoinSet,
+    task::{JoinHandle, JoinSet},
 };
 use ts_control::DerpRegion;
 use ts_derp::RegionId;
@@ -124,7 +125,62 @@ pub struct Multiderp {
     /// and are dropped). Region tasks read it live, so regions spawned before the sock is set pick
     /// it up once available.
     direct_sock: Arc<RwLock<Option<Arc<MagicSock>>>>,
+    /// Broadcast signal fired on a network rebind so active DERP region tasks close connections
+    /// whose local IP left the default-route interface and ping the rest (Go v1.106.0
+    /// `maybeCloseDERPsOnRebind`, wgengine/magicsock/derp.go:915-942).
+    rebind_check: watch::Sender<RebindSignal>,
     tasks: JoinSet<()>,
+}
+
+/// One rebind check broadcast from [`Multiderp::rebind_check`] to every active region task.
+#[derive(Clone, Debug, Default)]
+struct RebindSignal {
+    generation: u64,
+    local_ips: Option<Vec<IpAddr>>,
+}
+
+/// How long a surviving DERP connection gets to answer a post-rebind `Ping` before it is closed
+/// (Go v1.106.0 `maybeCloseDERPsOnRebind`, wgengine/magicsock/derp.go:930).
+const REBIND_PING_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Aborts the wrapped `JoinHandle` on drop so an in-flight post-rebind ping never outlives the
+/// connection or region task that spawned it.
+struct AbortOnDrop<T>(JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Wait for the next rebind signal, or pend forever if the sender was dropped, so a closed watch
+/// channel never busy-spins in the session loop or short-circuits a reconnect backoff sleep.
+async fn next_rebind_signal(rx: &mut watch::Receiver<RebindSignal>) -> Option<Vec<IpAddr>> {
+    if rx.changed().await.is_ok() {
+        rx.borrow_and_update().local_ips.clone()
+    } else {
+        std::future::pending().await
+    }
+}
+
+/// Report whether a DERP connection bound to `local_addr` must be closed immediately on rebind
+/// without waiting for a ping (Go v1.106.0 `maybeCloseDERPsOnRebind`,
+/// wgengine/magicsock/derp.go:919-927).
+///
+/// When `okay_local_ips` is `None` or empty (interface state unavailable), returns `false` so the
+/// caller falls back to the 3 s ping check instead of tearing down healthy connections.
+fn should_close_immediately(
+    local_addr: Option<SocketAddr>,
+    okay_local_ips: Option<&[IpAddr]>,
+) -> bool {
+    let Some(ips) = okay_local_ips.filter(|ips| !ips.is_empty()) else {
+        return false;
+    };
+    let Some(local_addr) = local_addr else {
+        return true;
+    };
+    let local_ip = local_addr.ip().to_canonical();
+    !ips.iter().any(|ip| ip.to_canonical() == local_ip)
 }
 
 struct RegionEntry {
@@ -194,6 +250,7 @@ impl Multiderp {
         let peer_db = self.peer_db.clone();
         let direct_sock = self.direct_sock.clone();
         let observed_routes = self.observed_routes.clone();
+        let rebind_check = self.rebind_check.subscribe();
 
         self.tasks.spawn(region_worker(
             id,
@@ -205,6 +262,7 @@ impl Multiderp {
                 down,
                 home_derp: home_derp_rx,
                 disco: disco_rx,
+                rebind_check,
                 connected: false,
             },
             async move |region, keys, queues| {
@@ -216,6 +274,7 @@ impl Multiderp {
                     &mut queues.up,
                     &mut queues.home_derp,
                     &mut queues.disco,
+                    &mut queues.rebind_check,
                     &mut queues.connected,
                     &peer_db,
                     &direct_sock,
@@ -301,6 +360,8 @@ struct RegionQueues {
     home_derp: watch::Receiver<bool>,
     /// Disco frames to relay through the region.
     disco: mpsc::Receiver<(NodePublicKey, Vec<u8>)>,
+    /// Broadcast signal fired on a network rebind.
+    rebind_check: watch::Receiver<RebindSignal>,
     /// Whether the current run of `connect` completed a DERP handshake. The handshake ends with
     /// the server's first frame (`ServerInfo`), and Go resets the reconnect backoff on every frame
     /// it receives (`runDerpReader`, wgengine/magicsock/derp.go:599). `region_worker` clears it
@@ -421,6 +482,11 @@ async fn region_worker(
                         if changed.is_err() {
                             break;
                         }
+                        backoff.reset();
+                    }
+                    // A network rebind: reset backoff and redial at once rather than waiting out
+                    // failures accumulated on the old network.
+                    _ = next_rebind_signal(&mut queues.rebind_check) => {
                         backoff.reset();
                     }
                     _ = tokio::time::sleep(delay) => {}
@@ -556,6 +622,21 @@ impl Multiderp {
         if let Err(e) = entry.disco_tx.try_send((peer, frame)) {
             tracing::trace!(error = %e, region_id = %region, "disco relay queue full or closed, dropping frame");
         }
+    }
+
+    /// Check every active DERP connection after a network rebind (Go v1.106.0
+    /// `maybeCloseDERPsOnRebind`, wgengine/magicsock/derp.go:915-942).
+    ///
+    /// When `local_ips` is `Some` and non-empty, connections whose local TCP IP is missing or not
+    /// in `local_ips` are closed immediately (the home region redials at once) and surviving
+    /// connections are probed with a 3 s DERP ping. When `local_ips` is `None` or empty, every
+    /// active connection is probed with a 3 s DERP ping and closed if it does not answer.
+    #[message]
+    pub fn rebind_check(&self, local_ips: Option<Vec<IpAddr>>) {
+        self.rebind_check.send_modify(|sig| {
+            sig.generation = sig.generation.wrapping_add(1);
+            sig.local_ips = local_ips;
+        });
     }
 }
 
@@ -732,6 +813,7 @@ async fn wait_to_dial(
 }
 
 #[tracing::instrument(skip_all, fields(region_id = %id), name = "derp runner")]
+#[allow(clippy::too_many_arguments)]
 async fn run_derp_once(
     id: RegionId,
     region: &DerpRegion,
@@ -740,11 +822,81 @@ async fn run_derp_once(
     from_dataplane: &mut UnderlayFromDataplane,
     home_derp_rx: &mut watch::Receiver<bool>,
     disco_rx: &mut mpsc::Receiver<(NodePublicKey, Vec<u8>)>,
+    rebind_check: &mut watch::Receiver<RebindSignal>,
     connected: &mut bool,
     peer_db: &RwLock<Option<Arc<PeerDb>>>,
     direct_sock: &RwLock<Option<Arc<MagicSock>>>,
     observed_routes: &RwLock<HashMap<PeerId, RegionId>>,
 ) -> Result<(), ts_derp::Error> {
+    run_derp_once_with(
+        id,
+        to_dataplane,
+        from_dataplane,
+        home_derp_rx,
+        disco_rx,
+        rebind_check,
+        connected,
+        peer_db,
+        direct_sock,
+        observed_routes,
+        || ts_derp::DefaultClient::connect(&region.servers, keys),
+    )
+    .await
+}
+
+/// Minimal session surface [`run_derp_once_with`] needs on top of [`UnderlayTransport`], so tests
+/// can substitute an offline fake DERP client without a real TCP/TLS server.
+trait DerpSession:
+    UnderlayTransport<PeerKey = NodePublicKey, Error = ts_derp::Error> + Send + Sync + 'static
+{
+    fn local_addr(&self) -> Option<SocketAddr>;
+    fn ping(&self, timeout: Duration) -> impl Future<Output = Result<(), ts_derp::Error>> + Send;
+    fn send_one(
+        &self,
+        node_key: NodePublicKey,
+        msg: &[u8],
+    ) -> impl Future<Output = Result<(), ts_derp::Error>> + Send;
+}
+
+impl<Io> DerpSession for ts_derp::Client<Io>
+where
+    Io: AsyncRead + AsyncWrite + Send + 'static,
+{
+    fn local_addr(&self) -> Option<SocketAddr> {
+        ts_derp::Client::local_addr(self)
+    }
+
+    fn ping(&self, timeout: Duration) -> impl Future<Output = Result<(), ts_derp::Error>> + Send {
+        ts_derp::Client::ping(self, timeout)
+    }
+
+    fn send_one(
+        &self,
+        node_key: NodePublicKey,
+        msg: &[u8],
+    ) -> impl Future<Output = Result<(), ts_derp::Error>> + Send {
+        ts_derp::Client::send_one(self, node_key, msg)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_derp_once_with<C, Fut>(
+    id: RegionId,
+    to_dataplane: &UnderlayToDataplane,
+    from_dataplane: &mut UnderlayFromDataplane,
+    home_derp_rx: &mut watch::Receiver<bool>,
+    disco_rx: &mut mpsc::Receiver<(NodePublicKey, Vec<u8>)>,
+    rebind_check: &mut watch::Receiver<RebindSignal>,
+    connected: &mut bool,
+    peer_db: &RwLock<Option<Arc<PeerDb>>>,
+    direct_sock: &RwLock<Option<Arc<MagicSock>>>,
+    observed_routes: &RwLock<HashMap<PeerId, RegionId>>,
+    mut dial: impl FnMut() -> Fut,
+) -> Result<(), ts_derp::Error>
+where
+    C: DerpSession,
+    Fut: Future<Output = Result<C, ts_derp::Error>>,
+{
     // A non-home DERP connection is closed after this long without activity, matching wireguard-go's
     // `derpInactiveCleanupTime = 60 * time.Second` (wgengine/magicsock/derp.go). A shorter value tears
     // down + re-dials a non-home relay carrying bursty/intermittent traffic (gaps of 10-60s — idle
@@ -756,12 +908,19 @@ async fn run_derp_once(
     loop {
         let (pending, pending_disco) = wait_to_dial(home_derp_rx, from_dataplane, disco_rx).await;
 
+        // Snapshot the current rebind generation before dialing: a rebind that arrives *during*
+        // the dial will still fire `rebind_check.changed()` once we enter the session loop so a
+        // socket opened on the old interface is checked right away, whereas an earlier rebind
+        // while parked in `wait_to_dial` does not trigger a spurious check on a fresh connection.
+        drop(rebind_check.borrow_and_update());
+
         tracing::trace!("establishing derp connection");
 
         // Hold the client in an `Arc` so we can both wrap a clone with the PeerId<->NodeKey
         // lookup (for dataplane traffic) and keep a raw handle for `send_one` (disco frames
-        // addressed directly by node public key, bypassing the PeerId mapping).
-        let client = Arc::new(ts_derp::DefaultClient::connect(&region.servers, keys).await?);
+        // addressed directly by node public key, bypassing the PeerId mapping) and post-rebind
+        // pings.
+        let client = Arc::new(dial().await?);
         // The handshake read the server's first frame: this connection worked, so the next
         // failure backs off from the bottom of the schedule (Go derp.go:599).
         *connected = true;
@@ -778,6 +937,7 @@ async fn run_derp_once(
         }
 
         let mut last_activity = Instant::now();
+        let mut rebind_ping: Option<AbortOnDrop<Result<(), ts_derp::Error>>> = None;
 
         loop {
             let span = tracing::trace_span!("derp_loop");
@@ -896,6 +1056,51 @@ async fn run_derp_once(
                 _ = home_derp_rx.changed() => {
                     tracing::trace!(is_home_derp = *home_derp_rx.borrow());
                 },
+
+                local_ips = next_rebind_signal(rebind_check) => {
+                    if should_close_immediately(client.local_addr(), local_ips.as_deref()) {
+                        tracing::info!(
+                            parent: &span,
+                            local_addr = ?client.local_addr(),
+                            "closing derp connection on rebind (local IP left default route)"
+                        );
+                        break;
+                    }
+                    // Local IP is still on the default-route interface (or interface state is
+                    // unavailable): verify liveness with a 3 s DERP ping while `transport.recv`
+                    // keeps reading frames (Go v1.106.0 derp.go:928-939).
+                    let ping_client = client.clone();
+                    rebind_ping = Some(AbortOnDrop(tokio::spawn(async move {
+                        ping_client.ping(REBIND_PING_TIMEOUT).await
+                    })));
+                },
+
+                ping_res = async {
+                    (&mut rebind_ping.as_mut().expect("guarded by is_some").0).await
+                }, if rebind_ping.is_some() => {
+                    rebind_ping = None;
+                    match ping_res {
+                        Ok(Ok(())) => {
+                            tracing::debug!(parent: &span, "post-rebind ping of DERP region okay");
+                        }
+                        Ok(Err(e)) => {
+                            tracing::info!(
+                                parent: &span,
+                                error = %e,
+                                "closing derp connection after failed post-rebind ping"
+                            );
+                            break;
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                parent: &span,
+                                error = %e,
+                                "closing derp connection after post-rebind ping task error"
+                            );
+                            break;
+                        }
+                    }
+                },
             }
         }
     }
@@ -1009,6 +1214,8 @@ impl kameo::Actor for Multiderp {
             }
         });
 
+        let (rebind_check, _) = watch::channel(RebindSignal::default());
+
         Ok(Self {
             keys: Arc::new(env.keys.node_keys.clone()),
             env,
@@ -1019,6 +1226,7 @@ impl kameo::Actor for Multiderp {
             derps: Default::default(),
             withdrawn: Default::default(),
             regions: Default::default(),
+            rebind_check,
             tasks,
             current_home_derp: None,
         })
@@ -1336,6 +1544,7 @@ mod tests {
                     down,
                     home_derp: home_rx,
                     disco: disco_rx,
+                    rebind_check: watch::channel(RebindSignal::default()).1,
                     connected: false,
                 },
                 async move |region: &DerpRegion, _keys: &NodeKeyPair, queues: &mut RegionQueues| {
@@ -2527,6 +2736,7 @@ mod tests {
                 down,
                 home_derp: home_rx,
                 disco: disco_rx,
+                rebind_check: watch::channel(RebindSignal::default()).1,
                 connected: false,
             },
             async move |_region: &DerpRegion, _keys: &NodeKeyPair, queues: &mut RegionQueues| {
@@ -2668,6 +2878,7 @@ mod tests {
                 down,
                 home_derp: home_rx,
                 disco: disco_rx,
+                rebind_check: watch::channel(RebindSignal::default()).1,
                 connected: false,
             },
             {
@@ -2783,6 +2994,7 @@ mod tests {
                 down,
                 home_derp: home_rx,
                 disco: disco_rx,
+                rebind_check: watch::channel(RebindSignal::default()).1,
                 connected: false,
             },
             async move |_region: &DerpRegion, keys: &NodeKeyPair, queues: &mut RegionQueues| {
@@ -2897,6 +3109,7 @@ mod tests {
                 down,
                 home_derp,
                 disco,
+                rebind_check: watch::channel(RebindSignal::default()).1,
                 connected: false,
             },
             {
@@ -2955,6 +3168,358 @@ mod tests {
                 .expect("redial"),
             Some(new.public)
         );
+    }
+
+    #[derive(Clone, Copy)]
+    enum FakePing {
+        Answer,
+        Hang,
+    }
+
+    struct FakeDerpSession {
+        local_addr: Option<SocketAddr>,
+        ping: FakePing,
+        pings: Arc<std::sync::atomic::AtomicUsize>,
+        closed: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Drop for FakeDerpSession {
+        fn drop(&mut self) {
+            self.closed
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl UnderlayTransport for FakeDerpSession {
+        type PeerKey = NodePublicKey;
+        type Error = ts_derp::Error;
+
+        async fn send(
+            &self,
+            _packet_batch: impl ts_transport::BatchSendIter<Self::PeerKey>,
+        ) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        async fn recv(&self) -> impl BatchRecvIter<Self::PeerKey, Error = Self::Error> {
+            std::future::pending::<
+                [Result<(NodePublicKey, [ts_packet::PacketMut; 0]), ts_derp::Error>; 0],
+            >()
+            .await
+        }
+    }
+
+    impl DerpSession for FakeDerpSession {
+        fn local_addr(&self) -> Option<SocketAddr> {
+            self.local_addr
+        }
+
+        async fn ping(&self, timeout: Duration) -> Result<(), ts_derp::Error> {
+            self.pings.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match self.ping {
+                FakePing::Answer => Ok(()),
+                FakePing::Hang => {
+                    tokio::time::sleep(timeout).await;
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "fake derp ping timed out",
+                    )
+                    .into())
+                }
+            }
+        }
+
+        async fn send_one(
+            &self,
+            _node_key: NodePublicKey,
+            _msg: &[u8],
+        ) -> Result<(), ts_derp::Error> {
+            Ok(())
+        }
+    }
+
+    /// Go v1.106.0 `maybeCloseDERPsOnRebind` + `closeOrReconnectDERPLocked`
+    /// (wgengine/magicsock/derp.go:915-957): when a connection's local IP is no longer on the
+    /// default-route interface, it closes immediately without waiting for a ping, and the home
+    /// region redials at once.
+    #[tokio::test(start_paused = true)]
+    async fn rebind_check_closes_and_redials_home_when_local_ip_is_gone() {
+        let activity = crate::dataplane::PeerActivity::default();
+        let (mut up, _route) = UnderlayFromDataplane::for_test(activity.clone());
+        let (down, _received) = UnderlayToDataplane::for_test(activity);
+        let (_home_tx, mut home_rx) = watch::channel(true);
+        let (_disco_tx, mut disco_rx) = mpsc::channel(8);
+        let (rebind_tx, mut rebind_rx) = watch::channel(RebindSignal::default());
+        let peer_db = Arc::new(RwLock::new(None));
+        let direct_sock = Arc::new(RwLock::new(None));
+        let observed_routes = Arc::new(RwLock::new(HashMap::new()));
+
+        let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let pings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let closed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (dial_tx, mut dial_rx) = mpsc::unbounded_channel::<usize>();
+
+        let task = tokio::spawn({
+            let dials = dials.clone();
+            let pings = pings.clone();
+            let closed = closed.clone();
+            async move {
+                let mut connected = false;
+                drop(
+                    run_derp_once_with(
+                        region_id(1),
+                        &down,
+                        &mut up,
+                        &mut home_rx,
+                        &mut disco_rx,
+                        &mut rebind_rx,
+                        &mut connected,
+                        &peer_db,
+                        &direct_sock,
+                        &observed_routes,
+                        move || {
+                            let n = dials.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                            let _ = dial_tx.send(n);
+                            let session = FakeDerpSession {
+                                local_addr: Some("192.0.2.1:50000".parse().unwrap()),
+                                ping: FakePing::Hang,
+                                pings: pings.clone(),
+                                closed: closed.clone(),
+                            };
+                            async move { Ok(session) }
+                        },
+                    )
+                    .await,
+                );
+            }
+        });
+
+        assert_eq!(dial_rx.recv().await, Some(1));
+
+        // Default-route interface moved to 198.51.100.2: old connection must close at once
+        // without pinging, and home must redial immediately.
+        let before = tokio::time::Instant::now();
+        rebind_tx.send_modify(|sig| {
+            sig.generation += 1;
+            sig.local_ips = Some(vec!["198.51.100.2".parse().unwrap()]);
+        });
+
+        assert_eq!(dial_rx.recv().await, Some(2));
+        assert_eq!(before.elapsed(), Duration::ZERO);
+        assert_eq!(closed.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(pings.load(std::sync::atomic::Ordering::SeqCst), 0);
+        task.abort();
+    }
+
+    /// A non-home region whose local IP left the default-route interface closes immediately on
+    /// rebind and does NOT redial while idle (Go `closeOrReconnectDERPLocked`, derp.go:951-956).
+    #[tokio::test(start_paused = true)]
+    async fn rebind_check_closes_non_home_without_redialing_when_local_ip_is_gone() {
+        let activity = crate::dataplane::PeerActivity::default();
+        let (mut up, route) = UnderlayFromDataplane::for_test(activity.clone());
+        let (down, _received) = UnderlayToDataplane::for_test(activity);
+        let (_home_tx, mut home_rx) = watch::channel(false);
+        let (_disco_tx, mut disco_rx) = mpsc::channel(8);
+        let (rebind_tx, mut rebind_rx) = watch::channel(RebindSignal::default());
+        let peer_db = Arc::new(RwLock::new(None));
+        let direct_sock = Arc::new(RwLock::new(None));
+        let observed_routes = Arc::new(RwLock::new(HashMap::new()));
+
+        let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let pings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let closed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (dial_tx, mut dial_rx) = mpsc::unbounded_channel::<usize>();
+
+        let task = tokio::spawn({
+            let dials = dials.clone();
+            let pings = pings.clone();
+            let closed = closed.clone();
+            async move {
+                let mut connected = false;
+                drop(
+                    run_derp_once_with(
+                        region_id(2),
+                        &down,
+                        &mut up,
+                        &mut home_rx,
+                        &mut disco_rx,
+                        &mut rebind_rx,
+                        &mut connected,
+                        &peer_db,
+                        &direct_sock,
+                        &observed_routes,
+                        move || {
+                            let n = dials.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                            let _ = dial_tx.send(n);
+                            let session = FakeDerpSession {
+                                local_addr: Some("192.0.2.1:50000".parse().unwrap()),
+                                ping: FakePing::Hang,
+                                pings: pings.clone(),
+                                closed: closed.clone(),
+                            };
+                            async move { Ok(session) }
+                        },
+                    )
+                    .await,
+                );
+            }
+        });
+
+        // Wake the non-home region with one packet.
+        route
+            .send((PeerId(1), vec![ts_packet::PacketMut::from(&[0u8; 4][..])]))
+            .unwrap();
+        assert_eq!(dial_rx.recv().await, Some(1));
+
+        rebind_tx.send_modify(|sig| {
+            sig.generation += 1;
+            sig.local_ips = Some(vec!["198.51.100.2".parse().unwrap()]);
+        });
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(5)).await;
+
+        assert_eq!(closed.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(dials.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(dial_rx.try_recv().is_err());
+        task.abort();
+    }
+
+    /// When a connection's local IP is still on the default-route interface (or `local_ips` is
+    /// unavailable), `RebindCheck` pings it with a 3 s timeout: a live connection that answers
+    /// stays open; a silent one is closed at 3 s and home redials at once (Go derp.go:928-939).
+    #[tokio::test(start_paused = true)]
+    async fn rebind_check_pings_surviving_or_unknown_local_ip_and_closes_silent_at_3s() {
+        // Case A: server answers the ping -> connection stays open.
+        {
+            let activity = crate::dataplane::PeerActivity::default();
+            let (mut up, _route) = UnderlayFromDataplane::for_test(activity.clone());
+            let (down, _received) = UnderlayToDataplane::for_test(activity);
+            let (_home_tx, mut home_rx) = watch::channel(true);
+            let (_disco_tx, mut disco_rx) = mpsc::channel(8);
+            let (rebind_tx, mut rebind_rx) = watch::channel(RebindSignal::default());
+            let peer_db = Arc::new(RwLock::new(None));
+            let direct_sock = Arc::new(RwLock::new(None));
+            let observed_routes = Arc::new(RwLock::new(HashMap::new()));
+
+            let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let pings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let closed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (dial_tx, mut dial_rx) = mpsc::unbounded_channel::<usize>();
+
+            let task = tokio::spawn({
+                let dials = dials.clone();
+                let pings = pings.clone();
+                let closed = closed.clone();
+                async move {
+                    let mut connected = false;
+                    drop(
+                        run_derp_once_with(
+                            region_id(1),
+                            &down,
+                            &mut up,
+                            &mut home_rx,
+                            &mut disco_rx,
+                            &mut rebind_rx,
+                            &mut connected,
+                            &peer_db,
+                            &direct_sock,
+                            &observed_routes,
+                            move || {
+                                let n = dials.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                                let _ = dial_tx.send(n);
+                                let session = FakeDerpSession {
+                                    local_addr: Some("192.0.2.1:50000".parse().unwrap()),
+                                    ping: FakePing::Answer,
+                                    pings: pings.clone(),
+                                    closed: closed.clone(),
+                                };
+                                async move { Ok(session) }
+                            },
+                        )
+                        .await,
+                    );
+                }
+            });
+
+            assert_eq!(dial_rx.recv().await, Some(1));
+            rebind_tx.send_modify(|sig| {
+                sig.generation += 1;
+                sig.local_ips = Some(vec!["192.0.2.1".parse().unwrap()]);
+            });
+            tokio::time::advance(Duration::from_secs(5)).await;
+
+            assert_eq!(pings.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(closed.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert_eq!(dials.load(std::sync::atomic::Ordering::SeqCst), 1);
+            task.abort();
+        }
+
+        // Case B: `local_ips` is None (interface state unavailable) and server is silent ->
+        // ping times out at 3 s, connection closes, and home redials at once.
+        {
+            let activity = crate::dataplane::PeerActivity::default();
+            let (mut up, _route) = UnderlayFromDataplane::for_test(activity.clone());
+            let (down, _received) = UnderlayToDataplane::for_test(activity);
+            let (_home_tx, mut home_rx) = watch::channel(true);
+            let (_disco_tx, mut disco_rx) = mpsc::channel(8);
+            let (rebind_tx, mut rebind_rx) = watch::channel(RebindSignal::default());
+            let peer_db = Arc::new(RwLock::new(None));
+            let direct_sock = Arc::new(RwLock::new(None));
+            let observed_routes = Arc::new(RwLock::new(HashMap::new()));
+
+            let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let pings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let closed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (dial_tx, mut dial_rx) = mpsc::unbounded_channel::<usize>();
+
+            let task = tokio::spawn({
+                let dials = dials.clone();
+                let pings = pings.clone();
+                let closed = closed.clone();
+                async move {
+                    let mut connected = false;
+                    drop(
+                        run_derp_once_with(
+                            region_id(1),
+                            &down,
+                            &mut up,
+                            &mut home_rx,
+                            &mut disco_rx,
+                            &mut rebind_rx,
+                            &mut connected,
+                            &peer_db,
+                            &direct_sock,
+                            &observed_routes,
+                            move || {
+                                let n = dials.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                                let _ = dial_tx.send(n);
+                                let session = FakeDerpSession {
+                                    local_addr: Some("192.0.2.1:50000".parse().unwrap()),
+                                    ping: FakePing::Hang,
+                                    pings: pings.clone(),
+                                    closed: closed.clone(),
+                                };
+                                async move { Ok(session) }
+                            },
+                        )
+                        .await,
+                    );
+                }
+            });
+
+            assert_eq!(dial_rx.recv().await, Some(1));
+            let before = tokio::time::Instant::now();
+            rebind_tx.send_modify(|sig| {
+                sig.generation += 1;
+                sig.local_ips = None;
+            });
+
+            assert_eq!(dial_rx.recv().await, Some(2));
+            assert_eq!(before.elapsed(), REBIND_PING_TIMEOUT);
+            assert_eq!(pings.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(closed.load(std::sync::atomic::Ordering::SeqCst), 1);
+            task.abort();
+        }
     }
 }
 

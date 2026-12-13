@@ -72,6 +72,28 @@ pub struct NetmonSupervisorArgs {
     pub env: Env,
 }
 
+/// Snapshot the current default-route interface's IP addresses, or `None` when unavailable
+/// (Go v1.106.0 `c.netMon.InterfaceState().InterfaceIPs[defIf]`,
+/// wgengine/magicsock/magicsock.go:4081-4083).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) async fn default_route_ips() -> Option<Vec<std::net::IpAddr>> {
+    match system::snapshot().await {
+        Ok(state) => {
+            let ips = state.default_route_ips();
+            (!ips.is_empty()).then_some(ips)
+        }
+        Err(e) => {
+            tracing::trace!(error = %e, "reading default-route interface IPs on rebind");
+            None
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) async fn default_route_ips() -> Option<Vec<std::net::IpAddr>> {
+    None
+}
+
 // Production startup supplies just the direct manager and env. Tests can still inject
 // a manual source using the full args struct.
 impl From<(ActorRef<DirectManager>, Env)> for NetmonSupervisorArgs {
