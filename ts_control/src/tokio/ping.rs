@@ -318,42 +318,44 @@ pub async fn handle_ping(
     config: &crate::Config,
 ) -> Result<(), PingError> {
     tracing::trace!(request = ?ping_request, "handling ping request");
-    for typ in &ping_request.types {
-        if typ != &PingType::C2N {
+    // Go answers c2n only when `Types` is exactly "c2n" (`control/controlclient/direct.go:1648`).
+    // In any longer list each entry goes to the pinger, where "c2n" and unknown entries are logged
+    // and skipped (`direct.go:1661-1667`).
+    if ping_request.types != [PingType::C2N] {
+        for typ in &ping_request.types {
             tracing::warn!(ping_type = ?typ, "ignoring unsupported ping type");
-            continue;
         }
-
-        let ping_request_body = ping_request.payload.as_ref().ok_or_else(|| {
-            tracing::error!("message format error in ping request: missing payload");
-            PingError::MessageFormat
-        })?;
-        let c2n_request = match parse_c2n_ping(ping_request_body) {
-            Ok(c2n_request) => {
-                tracing::trace!(?c2n_request, "parsed c2n ping");
-                c2n_request
-            }
-            Err(_) => {
-                tracing::warn!(?ping_request_body, "ignoring malformed c2n ping");
-                continue;
-            }
-        };
-
-        let c2n_response = build_c2n_response(&c2n_request, config).await;
-
-        // Go posts to `PingRequest.URL` as sent (`feature/c2n/c2n.go`), query included. This posts
-        // over the Noise connection to control, so only the path and query are taken from it.
-        let mut ping_response_url = control_url.join(ping_request.url.path())?;
-        ping_response_url.set_query(ping_request.url.query());
-        tracing::trace!(%ping_response_url, ?c2n_response, "posting c2n response");
-        let response = http2_client
-            .post(&ping_response_url, None, c2n_response.into())
-            .await?;
-        if !response.status().is_success() {
-            tracing::error!(status = %response.status(), "responding to c2n ping");
-        } else {
-            tracing::debug!("c2n response sent");
+        return Ok(());
+    }
+    let ping_request_body = ping_request.payload.as_ref().ok_or_else(|| {
+        tracing::error!("message format error in ping request: missing payload");
+        PingError::MessageFormat
+    })?;
+    let c2n_request = match parse_c2n_ping(ping_request_body) {
+        Ok(c2n_request) => {
+            tracing::trace!(?c2n_request, "parsed c2n ping");
+            c2n_request
         }
+        Err(_) => {
+            tracing::warn!(?ping_request_body, "ignoring malformed c2n ping");
+            return Ok(());
+        }
+    };
+
+    let c2n_response = build_c2n_response(&c2n_request, config).await;
+
+    // Go posts to `PingRequest.URL` as sent (`feature/c2n/c2n.go`), query included. This posts
+    // over the Noise connection to control, so only the path and query are taken from it.
+    let mut ping_response_url = control_url.join(ping_request.url.path())?;
+    ping_response_url.set_query(ping_request.url.query());
+    tracing::trace!(%ping_response_url, ?c2n_response, "posting c2n response");
+    let response = http2_client
+        .post(&ping_response_url, None, c2n_response.into())
+        .await?;
+    if !response.status().is_success() {
+        tracing::error!(status = %response.status(), "responding to c2n ping");
+    } else {
+        tracing::debug!("c2n response sent");
     }
 
     Ok(())

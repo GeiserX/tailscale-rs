@@ -8,6 +8,7 @@ use crate::util::{deserialize_base64_string, deserialize_string_list, deserializ
 
 /// Represents the kind of ping to perform.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[non_exhaustive]
 pub enum PingType {
     /// Control-to-Node (C2N). Special type of ping sent from the control plane to the local node.
     #[serde(rename = "c2n")]
@@ -26,6 +27,10 @@ pub enum PingType {
     /// Peer API endpoint.
     #[serde(rename = "peerapi")]
     PeerApi,
+    /// A ping type this client does not know. Go ignores these without rejecting the request
+    /// (`control/controlclient/direct.go:1661-1667`), so decoding must preserve the map poll.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Request from the control plane to the local node to probe something.
@@ -200,5 +205,30 @@ mod tests {
         assert!(!req.url_is_noise);
         assert_eq!(req.types, [PingType::Disco, PingType::Tsmp]);
         assert_eq!(req.ip, Some("100.64.0.9".parse().unwrap()));
+    }
+
+    /// Go keeps `Types` as one comma-separated string and splits it when it handles the ping
+    /// (`tailcfg/tailcfg.go:1944-1952`, `control/controlclient/direct.go:1661-1667`). An entry this
+    /// client does not know, an empty entry included, decodes as [`PingType::Unknown`] in place, so
+    /// the request still decodes and the known entries keep their order.
+    #[test]
+    fn ping_types_decode_from_the_comma_separated_string() {
+        use PingType::{C2N, Disco, Icmp, PeerApi, Tsmp, Unknown};
+
+        let cases: [(&str, &[PingType]); 7] = [
+            ("", &[]),
+            ("c2n", &[C2N]),
+            ("disco,TSMP,ICMP,peerapi", &[Disco, Tsmp, Icmp, PeerApi]),
+            ("future", &[Unknown]),
+            ("disco,future,TSMP", &[Disco, Unknown, Tsmp]),
+            ("disco,", &[Disco, Unknown]),
+            ("tsmp", &[Unknown]),
+        ];
+        for (types, want) in cases {
+            let wire = alloc::format!(r#"{{"URL":"https://control.example/p","Types":"{types}"}}"#);
+            let req: PingRequest = serde_json::from_str(&wire)
+                .unwrap_or_else(|e| panic!("Types {types:?} must decode: {e}"));
+            assert_eq!(req.types, want, "Types {types:?}");
+        }
     }
 }
