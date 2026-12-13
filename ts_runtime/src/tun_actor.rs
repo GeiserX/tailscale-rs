@@ -155,6 +155,12 @@ pub struct TunActor {
     /// (`SelfKeyExpiryWake`). Replaced (and so aborted) whenever the self node changes.
     self_expiry_wake: Option<AbortOnDrop>,
 
+    /// The last [`PeerState`] was withdrawn: the self key expired, an automatic re-auth is under
+    /// way, or control removed the node. While it is set the host gets no routes into the TUN and
+    /// no DNS, as Go empties the router and DNS config on `NeedsLogin` (v1.106.0
+    /// `ipn/ipnlocal/local.go:7199-7204`). The next snapshot that is not withdrawn restores them.
+    withdrawn: bool,
+
     /// The latest MagicDNS view, shared with the UP pump's in-datapath responder. Built here from
     /// the same control `StateUpdate` / peer `PeerState` the actor already subscribes to, mirroring
     /// [`MagicDnsActor`](crate::magic_dns)'s view construction. The UP task holds the receiver and
@@ -621,6 +627,26 @@ pub(crate) fn host_routes_from_node(
         lan_routes_v6,
         local_routes,
         local_routes_v6,
+    }
+}
+
+/// The host routes of a withdrawn tunnel: none into the TUN, and no LAN or local exceptions.
+///
+/// Go reconfigures the router with an empty `router.Config` when it blocks on `NeedsLogin`
+/// (v1.106.0 `ipn/ipnlocal/local.go:7199-7204`), so no tailnet, subnet, exit or service route
+/// stays. Host traffic then follows the host's own routes until the block lifts. The interface
+/// keeps its own address, which routes nothing else into it.
+fn withdrawn_host_routes(routes: ts_host_net::HostRoutes) -> ts_host_net::HostRoutes {
+    ts_host_net::HostRoutes {
+        if_name: routes.if_name,
+        self_v4: routes.self_v4,
+        self_v6: routes.self_v6,
+        routed: Vec::new(),
+        routed_v6: Vec::new(),
+        lan_routes: Vec::new(),
+        lan_routes_v6: Vec::new(),
+        local_routes: Vec::new(),
+        local_routes_v6: Vec::new(),
     }
 }
 
@@ -1717,7 +1743,10 @@ impl TunActor {
         let Some(if_name) = self.if_name.clone() else {
             return;
         };
-        let self_expired = is_self_expired(self.self_node.as_deref(), now_unix_secs());
+        // A withdrawn tunnel gets no host DNS, like an expired self key (Go v1.106.0
+        // `ipn/ipnlocal/local.go:7204` reconfigures with an empty `dns.Config`).
+        let self_expired =
+            self.withdrawn || is_self_expired(self.self_node.as_deref(), now_unix_secs());
         let exit_node = self.active_exit_peer();
         // The same per-peer routes the overlay route table installs (`host_routes_from_node`).
         let accept_routes = self.env.accept_routes();
@@ -1827,6 +1856,11 @@ impl TunActor {
             exit_routes,
             one_cgnat_route,
         );
+        let routes = if self.withdrawn {
+            withdrawn_host_routes(routes)
+        } else {
+            routes
+        };
         Some(self.host_guard.as_mut()?.apply_routes(&routes))
     }
 }
@@ -1883,6 +1917,7 @@ impl kameo::Actor for TunActor {
             if_name: None,
             dns_health_tx,
             self_expiry_wake: None,
+            withdrawn: false,
             dns_view,
             channel,
             #[cfg(test)]
@@ -1996,6 +2031,11 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
             exit_routes,
             one_cgnat_route,
         );
+        let routes = if self.withdrawn {
+            withdrawn_host_routes(routes)
+        } else {
+            routes
+        };
         if let Err(e) = host.apply_routes(&routes) {
             tracing::error!(error = %e, "host route programming failed; TUN idle (fail-closed)");
             host.teardown();
@@ -2050,6 +2090,7 @@ impl Message<Arc<PeerState>> for TunActor {
         // Store the latest peer db so the host-FIB peer-route fold can be (re)computed: on the next
         // device build (if the device isn't up yet) and on this re-apply path (if it is).
         self.peers = Some(state.peers.clone());
+        self.withdrawn = state.withdrawn;
 
         // Snapshot the live exit-node preference once for this handler so MagicDNS DoH resolution
         // and the host-FIB default-route decision see the same configuration.
@@ -2122,8 +2163,9 @@ impl Message<crate::MajorLinkChange> for TunActor {
     ) {
         // The same live gates `reconcile_host_dns` applies (Go v1.106.0
         // `ipn/ipnlocal/node_backend.go:1515-1517,1587-1589`).
-        let withdraw =
-            is_self_expired(self.self_node.as_deref(), now_unix_secs()) || !self.env.accept_dns();
+        let withdraw = self.withdrawn
+            || is_self_expired(self.self_node.as_deref(), now_unix_secs())
+            || !self.env.accept_dns();
         if let Some(guard) = self.host_guard.as_mut() {
             guard.reapply_dns(withdraw, &self.dns_health_tx);
         }
@@ -5955,6 +5997,73 @@ mod tests {
                 vec!["tailnet.ts.net", ts_host_net::PRIMARY_RESOLVER_DOMAIN]
             );
             assert_eq!(dns_calls[2], dns_calls[0]);
+        }
+
+        // Go v1.106.0 ipn/ipnlocal/local.go:7199-7204: on NeedsLogin (an expired key, a re-auth,
+        // a removed node) Go blocks engine updates and reconfigures with an empty router and DNS
+        // config. A withdrawn peer snapshot clears every host route into the TUN and host DNS; a
+        // link change keeps DNS off; the next snapshot that is not withdrawn restores both.
+        #[tokio::test]
+        async fn a_withdrawn_tunnel_clears_host_routes_and_dns_until_recovery() {
+            let (actor, _env, prefs, _dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let (host, log) = FakeHostNet::pair();
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["tailnet.ts.net"]))))
+                .await
+                .unwrap();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            prefs
+                .exit_node
+                .send_replace(Some(ts_control::ExitNodeSelector::StableId(
+                    ts_control::StableNodeId("exit".to_owned()),
+                )));
+            let exit = super::tailnet_peer("exit", 2, "100.64.0.2", &["0.0.0.0/0"]);
+            let peer = super::tailnet_peer("peer", 3, "100.64.0.3", &[]);
+            let live = peer_state_with(&[&exit, &peer]);
+            let withdrawn = Arc::new(PeerState {
+                withdrawn: true,
+                ..(*live).clone()
+            });
+            let default_v4: ipnet::Ipv4Net = "0.0.0.0/0".parse().unwrap();
+            let peer_v4: ipnet::Ipv4Net = "100.64.0.3/32".parse().unwrap();
+
+            actor.ask(live.clone()).await.unwrap();
+            {
+                let l = log.lock().unwrap();
+                let routes = l.route_calls.last().unwrap();
+                assert!(routes.routed.contains(&default_v4));
+                assert!(routes.routed.contains(&peer_v4));
+                assert_eq!(l.dns_calls.last().unwrap().nameservers, vec![MAGIC_DNS_IP]);
+            }
+
+            actor.ask(withdrawn.clone()).await.unwrap();
+            actor.ask(MajorLinkChange).await.unwrap();
+            {
+                let l = log.lock().unwrap();
+                let routes = l.route_calls.last().unwrap();
+                assert_eq!(routes.if_name, "tun0");
+                assert!(routes.routed.is_empty(), "{:?}", routes.routed);
+                assert!(routes.routed_v6.is_empty(), "{:?}", routes.routed_v6);
+                assert!(routes.lan_routes.is_empty() && routes.lan_routes_v6.is_empty());
+                assert!(routes.local_routes.is_empty() && routes.local_routes_v6.is_empty());
+                let dns = l.dns_calls.last().unwrap();
+                assert!(dns.nameservers.is_empty() && dns.match_domains.is_empty());
+                assert_eq!(l.teardowns, 0);
+            }
+
+            actor.ask(live).await.unwrap();
+            let l = log.lock().unwrap();
+            let routes = l.route_calls.last().unwrap();
+            assert!(routes.routed.contains(&default_v4));
+            assert!(routes.routed.contains(&peer_v4));
+            assert_eq!(l.dns_calls.last().unwrap().nameservers, vec![MAGIC_DNS_IP]);
         }
 
         // Killing the actor runs teardown exactly once and leaves no dangling host state.
