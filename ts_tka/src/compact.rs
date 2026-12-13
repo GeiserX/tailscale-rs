@@ -139,8 +139,11 @@ fn mark_active_chain(
         }
 
         let Some(parent_hash) = parent else {
-            // Reached a non-checkpoint genesis without finding an older checkpoint.
-            return Ok(last_active_ancestor.unwrap_or(h));
+            // Reached a non-checkpoint genesis without finding an old-enough checkpoint. A young
+            // checkpoint above it cannot be the anchor: the genesis would be retained without a
+            // parent and the ancestor scan would refuse it. Keep the genesis as the anchor; Go
+            // fails the compaction here (`tka/tailchonk.go:819-821`) and keeps every AUM too.
+            return Ok(h);
         };
         match storage.aum(&parent_hash) {
             Some(p) => next = p,
@@ -320,6 +323,16 @@ pub fn compact_at(
     mark_descendant_aums(storage, &mut verdict)?;
     let last_active_ancestor =
         mark_ancestor_intersection_aums(storage, &mut verdict, last_active_ancestor)?;
+
+    // The stored chain is reloaded through `VerifiedAumChain::verify`, which checks the first
+    // AUM's signatures against its own snapshot. A checkpoint signed by a key its snapshot drops
+    // verified against its parent's state when it arrived, but cannot be that first AUM. Refuse
+    // such an anchor before anything is purged, so the stored chain still replays. Go trusts its
+    // storage on reload and never re-verifies the anchor (`tka/tka.go:482-498`).
+    let anchor = storage
+        .aum(&last_active_ancestor)
+        .ok_or(TkaError::BadChain)?;
+    crate::VerifiedAumChain::verify(core::slice::from_ref(&anchor))?;
 
     let to_delete: Vec<AumHash> = verdict
         .into_iter()
@@ -644,6 +657,102 @@ mod tests {
             .expect("young chain rooted at parented checkpoint compacts cleanly");
         assert_eq!(last_active, root_cp.hash());
         assert_eq!(store.len(), 31);
+    }
+
+    /// A young checkpoint above an `AddKey` genesis is not an anchor: the walk reaches the
+    /// parentless genesis, which stays the anchor, and nothing is purged.
+    #[test]
+    fn compact_keeps_a_non_checkpoint_genesis_when_every_checkpoint_is_young() {
+        let signer = SigningKey::from_bytes(&[1u8; 32]);
+        let k1 = test_key(1, 1);
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
+
+        let mut genesis = Aum {
+            message_kind: AumKind::AddKey,
+            prev_aum_hash: None,
+            key: Some(k1.clone()),
+            key_id: Vec::new(),
+            state: None,
+            votes: None,
+            meta: Vec::new(),
+            signatures: Vec::new(),
+        };
+        genesis.sign(&signer);
+        let cp = checkpoint_aum(Some(genesis.hash()), &signer, vec![k1]);
+        let child = noop_aum(cp.hash(), &signer, 0);
+        let mut store = MemAumStore::new();
+        for aum in [&genesis, &cp, &child] {
+            store.insert_at(aum.clone(), now);
+        }
+        VerifiedAumChain::verify(&store.linear_chain_from(genesis.hash()).unwrap())
+            .expect("the chain verifies");
+
+        let last_active = compact_at(
+            &mut store,
+            child.hash(),
+            CompactionOptions {
+                min_chain: 1,
+                min_age: Duration::from_secs(3600),
+            },
+            now,
+        )
+        .expect("compaction succeeds");
+        assert_eq!(last_active, genesis.hash());
+        assert_eq!(store.len(), 3);
+    }
+
+    /// A checkpoint signed by a key its own snapshot drops is accepted against its parent's
+    /// state, but a stored chain rooted at it would not verify on reload. Compaction refuses that
+    /// anchor and purges nothing.
+    #[test]
+    fn compact_refuses_an_anchor_that_does_not_verify_on_its_own() {
+        let signer_a = SigningKey::from_bytes(&[1u8; 32]);
+        let signer_b = SigningKey::from_bytes(&[2u8; 32]);
+        let (ka, kb) = (test_key(1, 1), test_key(2, 1));
+        let old = SystemTime::UNIX_EPOCH;
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
+
+        let genesis = checkpoint_aum(None, &signer_a, vec![ka.clone()]);
+        let mut add_b = Aum {
+            message_kind: AumKind::AddKey,
+            prev_aum_hash: Some(genesis.hash()),
+            key: Some(kb.clone()),
+            key_id: Vec::new(),
+            state: None,
+            votes: None,
+            meta: Vec::new(),
+            signatures: Vec::new(),
+        };
+        add_b.sign(&signer_a);
+        // Signed by A, whose snapshot trusts only B.
+        let cp = checkpoint_aum(Some(add_b.hash()), &signer_a, vec![kb]);
+        let n1 = noop_aum(cp.hash(), &signer_b, 0);
+        let n2 = noop_aum(n1.hash(), &signer_b, 0);
+        let n3 = noop_aum(n2.hash(), &signer_b, 0);
+        let mut store = MemAumStore::new();
+        for aum in [&genesis, &add_b, &cp, &n1, &n2, &n3] {
+            store.insert_at(aum.clone(), old);
+        }
+        VerifiedAumChain::verify(&store.linear_chain_from(genesis.hash()).unwrap())
+            .expect("the whole chain verifies from genesis");
+        assert!(
+            VerifiedAumChain::verify(&store.linear_chain_from(cp.hash()).unwrap()).is_err(),
+            "the chain does not verify from the checkpoint"
+        );
+
+        let result = compact_at(
+            &mut store,
+            n3.hash(),
+            CompactionOptions {
+                min_chain: 2,
+                min_age: Duration::from_nanos(1),
+            },
+            now,
+        );
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(store.len(), 6, "nothing is purged");
+        VerifiedAumChain::verify(&store.linear_chain_from(genesis.hash()).unwrap())
+            .expect("the stored chain still verifies");
     }
 
     /// Go `Compact` rejects zero `MinChain` or zero `MinAge` (`tka/tailchonk.go:1008-1013`).
