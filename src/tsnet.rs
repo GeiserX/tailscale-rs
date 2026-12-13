@@ -80,6 +80,8 @@
 //! | `ListenPacket(network, addr)` | [`Server::listen_packet`] | [`netstack::UdpSocket`] |
 //! | `ListenFunnel(…)` | [`Server::listen_funnel`] | a Funnel accept receiver |
 //! | `ListenService(name, mode)` | [`Server::listen_service`] | [`ServiceListener`] |
+//! | `RegisterFallbackTCPHandler(cb)` | [`Server::register_fallback_tcp_handler`] | [`FallbackTcpHandle`] |
+//! | `CapturePcap(ctx, …)` | [`Server::capture_pcap`] / [`Server::stop_capture`] | `()` |
 //! | `Loopback()` | [`Server::loopback`] | [`Loopback`] |
 //! | `LocalClient()` | [`Server::local_client`] | [`LocalClient`] |
 //! | `HTTPClient()` | `Server::http_client` (feature `hyper`) | a `hyper` client |
@@ -110,6 +112,8 @@ use ts_keys::PersistState;
 use crate::config::Config;
 use crate::netstack;
 use crate::{Device, RegistrationError, ServiceError, ServiceMode, Status, StatusNode};
+
+pub use crate::{FallbackConnFuture, FallbackConnHandler, FallbackDecision, FallbackTcpHandle};
 
 // ---------------------------------------------------------------------------------------------
 // State store — the `Dir` / `Store` design (Go `ipn.StateStore` + `FileStore`), over `key_state`.
@@ -1285,6 +1289,43 @@ impl Server {
         Ok(self.started().await?.cert_domains().await?)
     }
 
+    /// Register a fallback TCP handler for inbound flows that match no explicit listener
+    /// (Go `tsnet.Server.RegisterFallbackTCPHandler`, `tsnet/tsnet.go:1526-1535`).
+    ///
+    /// Lazily starts the server if it has not been started yet and delegates to
+    /// [`Device::register_fallback_tcp_handler`](crate::Device::register_fallback_tcp_handler).
+    /// Drop the returned [`FallbackTcpHandle`] to deregister the callback.
+    pub async fn register_fallback_tcp_handler<F>(&self, cb: F) -> Result<FallbackTcpHandle, Error>
+    where
+        F: Fn(SocketAddr, SocketAddr) -> FallbackDecision + Send + Sync + 'static,
+    {
+        Ok(self.started().await?.register_fallback_tcp_handler(cb)?)
+    }
+
+    /// Stream a debug pcap of packets crossing the dataplane to `writer`
+    /// (Go `tsnet.Server.CapturePcap`, `tsnet/tsnet.go:2340-2359`).
+    ///
+    /// Lazily starts the server if it has not been started yet and delegates to
+    /// [`Device::capture_pcap`](crate::Device::capture_pcap). Call [`Server::stop_capture`] to
+    /// stop streaming and drop `writer`.
+    pub async fn capture_pcap<W>(&self, writer: W) -> Result<(), Error>
+    where
+        W: std::io::Write + Send + 'static,
+    {
+        Ok(self.started().await?.capture_pcap(writer).await?)
+    }
+
+    /// Stop a debug packet capture started by [`Server::capture_pcap`].
+    ///
+    /// Delegates to [`Device::stop_capture`](crate::Device::stop_capture). Idempotent: calling on
+    /// a never-started server is a no-op and does not start the server.
+    pub async fn stop_capture(&self) -> Result<(), Error> {
+        if let Some(dev) = self.device.get() {
+            dev.stop_capture().await?;
+        }
+        Ok(())
+    }
+
     // --- folded LocalClient surface (Go `LocalClient().X`); the rest live on `Device`) ---
 
     /// Node + peer status (Go `LocalClient().Status`).
@@ -2220,6 +2261,38 @@ mod tests {
             port: 443,
             target: crate::ServeTarget::Accept,
         }
+    }
+
+    #[tokio::test]
+    async fn register_fallback_tcp_handler_fails_fast_on_bad_config() {
+        let mut s = Server::new();
+        s.control_url = Some("not a url".into());
+        let err = s
+            .register_fallback_tcp_handler(|_src, _dst| (None, false))
+            .await
+            .err()
+            .expect("bad control_url must fail lazy start");
+        assert!(matches!(err, Error::InvalidControlUrl(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn capture_pcap_fails_fast_on_bad_config() {
+        let mut s = Server::new();
+        s.control_url = Some("not a url".into());
+        let err = s
+            .capture_pcap(Vec::new())
+            .await
+            .expect_err("bad control_url must fail lazy start");
+        assert!(matches!(err, Error::InvalidControlUrl(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn stop_capture_on_never_started_server_is_noop() {
+        let mut s = Server::new();
+        s.control_url = Some("not a url".into());
+        s.stop_capture()
+            .await
+            .expect("stop_capture on a never-started server must be an idempotent no-op");
     }
 
     #[tokio::test]
