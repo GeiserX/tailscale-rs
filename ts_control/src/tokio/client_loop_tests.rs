@@ -2077,56 +2077,1058 @@ async fn expire_all_nodes_reaches_the_open_poll() {
     assert_eq!(registrations(&mut client), 0, "no second registration");
 }
 
-/// A register answered with `"NodeKeyExpired": true`, as Go testcontrol answers every register
-/// while `SetExpireAllNodes(true)` is on (`testcontrol.go:1152-1177`; the fake's wire test
-/// `expire_all_nodes_sets_node_key_expired` pins that answer, which this client never reads).
-/// Go's `doLogin` (`direct.go:864-871`) does not log in on it: unless the attempt is already a
-/// regeneration, it registers once more with a new node key, the old one as `OldNodeKey` when one
-/// is persisted (`doLoginOrRegen`, `direct.go:536-547`), and that attempt fails if control still
-/// says expired. This pins what the client does today, a gap still to close: it ignores the
-/// field, reports the login as a success and polls with the key control called expired. The poll's
-/// self node has expired, as testcontrol sends it.
-#[tokio::test(start_paused = true)]
-async fn node_key_expired_register_is_taken_as_a_login() {
-    let expire_all = ExpireAllNodes::default();
-    expire_all.set(true);
-    let mut client = start(expiring(&expire_all));
-    client.next_request("/machine/register", |_| true).await;
-    let goal = client.login(LoginFlags::default());
-    let (register, _) = client.next_request("/machine/register", |_| true).await;
-    let st = loop {
-        let st = client.next_status().await;
-        if st.auth.is_some() {
-            break st;
+// ---- Go's login exchange (`doLogin`, `doLoginOrRegen`) ----
+
+const FLAGGED: LoginFlags = LoginFlags { new_node_key: true };
+const UNFLAGGED: LoginFlags = LoginFlags {
+    new_node_key: false,
+};
+
+/// How long a held registration waits for its answer.
+const HOLD: Duration = Duration::from_secs(3600);
+
+/// A register answer, as control writes one.
+fn reply(
+    authorized: bool,
+    url: &str,
+    expired: bool,
+    signature: Option<&str>,
+    error: &str,
+) -> String {
+    serde_json::json!({
+        "User": {"ID": 1},
+        "Login": {"ID": 2, "Provider": "", "LoginName": ""},
+        "NodeKeyExpired": expired,
+        "MachineAuthorized": authorized,
+        "AuthURL": url,
+        "NodeKeySignature": signature,
+        "Error": error,
+    })
+    .to_string()
+}
+
+fn ok() -> String {
+    reply(true, "", false, None, "")
+}
+
+fn at_url(authorized: bool) -> String {
+    reply(authorized, "https://login.example/a", false, None, "")
+}
+
+fn unapproved() -> String {
+    reply(false, "", false, None, "")
+}
+
+fn expired() -> String {
+    reply(true, "", true, None, "")
+}
+
+fn demand() -> String {
+    reply(true, "", false, Some("c2lnbmF0dXJl"), "")
+}
+
+/// Controls for the login exchange. From attempt `first`, the registrations that are not a logout
+/// are answered in order from `answers` (then accepted), and from the `hold_at`-th on an hour late.
+/// Every map poll sends `prefix` first.
+fn script(
+    first: usize,
+    answers: &[String],
+    hold_at: usize,
+    prefix: &[&str],
+) -> impl Fn(usize) -> FakeControl + Send + Sync + 'static {
+    let answers = Arc::new(answers.to_vec());
+    let next = Arc::new(AtomicUsize::new(0));
+    let prefix = frames(prefix);
+    move |attempt| {
+        let mut control = FakeControl::with_keep_alives();
+        if !prefix.is_empty() {
+            control.stream_prefix = prefix.clone();
         }
-    };
-    let auth = st.auth.expect("a login result");
-    assert_eq!(auth.login_gen, goal);
-    assert!(matches!(auth.kind, AuthKind::Succeeded), "{auth:?}");
-    assert!(st.logged_in);
+        if attempt >= first {
+            let (answers, next) = (answers.clone(), next.clone());
+            control.register_script = Some(Arc::new(move |_| {
+                let n = next.fetch_add(1, Ordering::SeqCst);
+                let answer = answers.get(n).cloned().unwrap_or_else(ok);
+                Some((answer, (n >= hold_at).then_some(HOLD)))
+            }));
+        }
+        control
+    }
+}
+
+/// A client up under a new key A, whose later registrations `script` answers, and A.
+async fn up(answers: &[String], hold_at: usize, prefix: &[&str]) -> (Loop, String) {
+    let keys = ts_keys::NodeState::generate();
+    let a = keys.node_keys.public.to_string();
+    let mut client = start_with(
+        Setup {
+            keys,
+            ..Default::default()
+        },
+        script(1, answers, hold_at, prefix),
+    );
+    client.next_update().await;
+    drain_requests(&mut client);
+    (client, a)
+}
+
+fn drain_requests(client: &mut Loop) -> Vec<(String, serde_json::Value)> {
+    let mut out = Vec::new();
+    while let Ok((path, json, _)) = client.received.try_recv() {
+        out.push((path, json));
+    }
+    out
+}
+
+/// Everything control received once the client has been left alone for a while.
+async fn settled(client: &mut Loop) -> Vec<(String, serde_json::Value)> {
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    drain_requests(client)
+}
+
+/// A registration as control saw it.
+#[derive(Debug, PartialEq)]
+struct Reg {
+    key: String,
+    old: Option<String>,
+    logout: bool,
+}
+
+fn reg(key: &str, old: Option<&str>) -> Reg {
+    Reg {
+        key: key.to_owned(),
+        old: old.map(ToOwned::to_owned),
+        logout: false,
+    }
+}
+
+fn expiry(key: &str) -> Reg {
+    Reg {
+        logout: true,
+        ..reg(key, None)
+    }
+}
+
+fn as_reg(json: &serde_json::Value) -> Reg {
+    Reg {
+        key: json["NodeKey"].as_str().expect("a node key").to_owned(),
+        old: json["OldNodeKey"].as_str().map(ToOwned::to_owned),
+        logout: !json["Expiry"].is_null(),
+    }
+}
+
+/// The registrations among `requests`.
+fn registers(requests: &[(String, serde_json::Value)]) -> Vec<Reg> {
+    requests
+        .iter()
+        .filter(|(path, _)| path == "/machine/register")
+        .map(|(_, json)| as_reg(json))
+        .collect()
+}
+
+/// The node keys of the streaming map requests among `requests`.
+fn polls(requests: &[(String, serde_json::Value)]) -> Vec<String> {
+    requests
+        .iter()
+        .filter(|(path, json)| path == "/machine/map" && json["Stream"] == true)
+        .map(|(_, json)| json["NodeKey"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Check every request on the way to a registration. During a URL follow-up the
+/// committed key can have a concurrent map poll and lite updates.
+async fn registration(client: &mut Loop, pending: Option<&str>) -> Reg {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let (path, json, _) = tokio::time::timeout_at(deadline, client.received.recv())
+            .await
+            .expect("a registration within the wait")
+            .expect("control is reachable");
+        if path == "/machine/map" {
+            assert_eq!(
+                json["NodeKey"],
+                pending.expect("no poll during registration"),
+                "{json}"
+            );
+            continue;
+        }
+        assert_eq!(path, "/machine/register");
+        assert!(json["Expiry"].is_null());
+        assert_eq!(
+            json["Followup"].as_str(),
+            pending.map(|_| "https://login.example/a")
+        );
+        return as_reg(&json);
+    }
+}
+
+async fn next_reg(client: &mut Loop) -> Reg {
+    registration(client, None).await
+}
+
+async fn next_followup(client: &mut Loop, committed: &str) -> Reg {
+    registration(client, Some(committed)).await
+}
+
+/// The next logout's expiry request.
+async fn next_expiry(client: &mut Loop) -> Reg {
+    let (json, _) = client
+        .next_request("/machine/register", |json| !json["Expiry"].is_null())
+        .await;
+    as_reg(&json)
+}
+
+/// The next login result.
+async fn next_auth(client: &mut Loop) -> AuthKind {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let st = tokio::time::timeout_at(deadline, client.next_status())
+            .await
+            .expect("a login result within the wait");
+        if let Some(auth) = st.auth {
+            return auth.kind;
+        }
+    }
+}
+
+/// The first status after now that carries a map.
+async fn next_map_status(client: &mut Loop) -> Status {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let st = tokio::time::timeout_at(deadline, client.next_status())
+            .await
+            .expect("a map within the wait");
+        if st.map.is_some() {
+            return st;
+        }
+    }
+}
+
+fn is_expired_failure(kind: &AuthKind) -> bool {
+    matches!(kind, AuthKind::Failed(failure) if *failure.error
+    == Error::Internal(
+        crate::InternalErrorKind::NodeKeyExpired,
+        crate::Operation::Registration,
+    ))
+}
+
+/// Log out and return the key the expiry request named.
+async fn logged_out_key(client: &mut Loop) -> Reg {
+    let done = client
+        .handle
+        .submit_logout(Epoch::initial().next())
+        .unwrap();
+    let expiry = next_expiry(client).await;
+    assert_eq!(done.await, Ok(()));
+    expiry
+}
+
+/// A flagged login registers its own new key, anchored on the committed one; control's URL answer,
+/// authorized or not, commits nothing, and the retry registers the same key again. A logout while
+/// the retry is held expires the committed key. Wire: every registration and poll.
+#[tokio::test(start_paused = true)]
+async fn url_keeps_the_trial() {
+    for logout in [false, true] {
+        let (mut client, a) = up(&[at_url(false)], 1, &[]).await;
+        client.login(FLAGGED);
+        let first = next_reg(&mut client).await;
+        let b = first.key.clone();
+        assert_ne!(b, a);
+        assert_eq!(first, reg(&b, Some(&a)));
+        assert!(matches!(next_auth(&mut client).await, AuthKind::Url(_)));
+        assert_eq!(
+            next_followup(&mut client, &a).await,
+            first,
+            "the retry sends B"
+        );
+        if logout {
+            assert_eq!(logged_out_key(&mut client).await, expiry(&a), "logout");
+        }
+        let rest = settled(&mut client).await;
+        assert!(
+            polls(&rest).iter().all(|k| k == &a),
+            "no poll under B: {rest:?}"
+        );
+        assert!(
+            registers(&rest).is_empty(),
+            "nothing else registers: {rest:?}"
+        );
+    }
+}
+
+/// An authorized answer that carries a URL is still a URL: nothing is committed, so the logout
+/// expires the old key and no poll uses the new one. Main committed it and polled.
+#[tokio::test(start_paused = true)]
+async fn authorized_url_is_not_committed() {
+    let (mut client, a) = up(&[at_url(true)], 1, &[]).await;
+    client.login(FLAGGED);
+    let first = next_reg(&mut client).await;
+    assert!(matches!(next_auth(&mut client).await, AuthKind::Url(_)));
+    assert_eq!(
+        next_followup(&mut client, &a).await,
+        first,
+        "the retry sends B"
+    );
+    assert_eq!(logged_out_key(&mut client).await, expiry(&a));
+    let rest = settled(&mut client).await;
+    assert!(
+        polls(&rest).iter().all(|k| k == &a),
+        "no poll under B: {rest:?}"
+    );
+}
+
+/// A pending URL and its long-poll run alongside an independent map poll using the
+/// committed key. Even a reconnect and a 404 must reach the consumer (Go `mapRoutine`,
+/// `auto.go:584-648`) without replacing the login or registering the committed key again.
+#[tokio::test(start_paused = true)]
+async fn pending_url_observes_removal_and_recovers_on_the_committed_key() {
+    let keys = ts_keys::NodeState::generate();
+    let a = keys.node_keys.public.to_string();
+    let map_count = Arc::new(AtomicUsize::new(0));
+    let login = script(1, &[at_url(true)], 1, &[SELF_AND_PEER]);
+    let mut client = start_with(
+        Setup {
+            keys,
+            ..Default::default()
+        },
+        move |attempt| {
+            let map_count = map_count.clone();
+            let mut control = login(attempt);
+            control.reject = Some(Arc::new(move |path, json| {
+                (path == "/machine/map"
+                    && json["Stream"] == true
+                    && map_count.fetch_add(1, Ordering::SeqCst) == 1)
+                    .then_some(Rejection {
+                        status: 404,
+                        retry_after: None,
+                        body: "node not found",
+                    })
+            }));
+            control
+        },
+    );
+    client.next_update().await;
+    client.next_frame().await;
+    drain_requests(&mut client);
+    client.login(FLAGGED);
+    let b = next_reg(&mut client).await;
+    assert_ne!(b.key, a);
+    assert!(matches!(next_auth(&mut client).await, AuthKind::Url(_)));
+    let failed = client.next_status().await;
+    assert!(
+        matches!(failed.err, Some(StatusError::NodeRemoved)),
+        "{failed:?}"
+    );
+    let recovered = next_map_status(&mut client).await;
+    assert!(!recovered.logged_in, "the submitted goal is still pending");
+    assert_eq!(recovered.persist.unwrap().node_key().to_string(), a);
+    assert_eq!(recovered.map.unwrap().open(), SessionOpen::Fresh);
+    let requests = settled(&mut client).await;
+    assert_eq!(registers(&requests), [b]);
+    assert_eq!(polls(&requests), [a.as_str(), a.as_str()]);
+    for (path, body) in requests {
+        if path == "/machine/register" {
+            assert_eq!(body["Followup"], "https://login.example/a");
+        } else {
+            assert_eq!(body["NodeKey"], a, "poll and updates carry A");
+        }
+    }
+}
+
+/// Superseding a URL follow-up cancels its pending response. A success for B commits
+/// only if the caller kept that login. The next map and every later update agree.
+#[tokio::test(start_paused = true)]
+async fn pending_url_commits_only_for_the_current_goal() {
+    for replace in [false, true] {
+        let keys = ts_keys::NodeState::generate();
+        let a = keys.node_keys.public.to_string();
+        let mut client = start_with(
+            Setup {
+                keys,
+                ..Default::default()
+            },
+            |attempt| {
+                let mut control = FakeControl {
+                    stream_prefix: frames(&[SELF_AND_PEER]),
+                    ..FakeControl::with_keep_alives()
+                };
+                if attempt != 0 {
+                    control.register_script = Some(Arc::new(|request| {
+                        if !request["Followup"].is_null() {
+                            Some((ok(), Some(Duration::from_secs(30))))
+                        } else if request["OldNodeKey"].is_string() {
+                            Some((at_url(true), None))
+                        } else {
+                            None
+                        }
+                    }));
+                }
+                control
+            },
+        );
+        client.next_update().await;
+        client.next_frame().await;
+        drain_requests(&mut client);
+        let mut goal = client.login(FLAGGED);
+        let b = next_reg(&mut client).await;
+        assert_ne!(b.key, a);
+        assert!(matches!(next_auth(&mut client).await, AuthKind::Url(_)));
+        let old = next_map_status(&mut client).await;
+        assert_eq!(old.persist.unwrap().node_key().to_string(), a);
+        let waiting = settled(&mut client).await;
+        assert_eq!(registers(&waiting), core::slice::from_ref(&b));
+        assert_eq!(polls(&waiting), [a.as_str()]);
+        assert!(
+            waiting
+                .iter()
+                .any(|(path, j)| is_update(path, j) && j["NodeKey"] == a)
+        );
+        if replace {
+            goal = client.login(UNFLAGGED);
+            assert_eq!(next_reg(&mut client).await, reg(&a, None));
+        }
+        let expected = if replace { &a } else { &b.key };
+        let st = client.next_status().await;
+        let st = if st.auth.is_none() {
+            assert!(replace && !st.in_map_poll);
+            client.next_status().await
+        } else {
+            st
+        };
+        let auth = st.auth.expect("login result");
+        assert_eq!(auth.login_gen, goal);
+        assert!(matches!(auth.kind, AuthKind::Succeeded));
+        let current = next_map_status(&mut client).await;
+        assert_eq!(current.persist.unwrap().node_key().to_string(), *expected);
+        if !replace {
+            assert_eq!(current.map.unwrap().open(), SessionOpen::Fresh);
+        }
+        tokio::time::sleep(Duration::from_secs(40)).await;
+        client.handle.set_hostname("still-current".to_owned());
+        let requests = settled(&mut client).await;
+        assert_eq!(polls(&requests), [expected.as_str()]);
+        assert!(
+            requests
+                .iter()
+                .all(|(path, j)| path == "/machine/map" && j["NodeKey"] == *expected)
+        );
+        assert!(
+            requests
+                .iter()
+                .any(|(_, j)| j["Hostinfo"]["Hostname"] == "still-current")
+        );
+        assert_eq!(logged_out_key(&mut client).await, expiry(expected));
+    }
+}
+
+/// An unapproved answer with no URL commits the trial and keeps its anchor: the client waits for
+/// approval under B, registers B again with the anchor, does not poll, and a logout expires B.
+#[tokio::test(start_paused = true)]
+async fn unapproved_answer_commits_the_trial() {
+    let (mut client, a) = up(&[unapproved()], 1, &[]).await;
+    client.login(FLAGGED);
+    let first = next_reg(&mut client).await;
+    let b = first.key.clone();
+    assert_eq!(first, reg(&b, Some(&a)));
+    assert!(matches!(
+        next_auth(&mut client).await,
+        AuthKind::NeedsMachineApproval
+    ));
+    assert_eq!(next_reg(&mut client).await, reg(&b, Some(&a)), "the retry");
+    assert_eq!(logged_out_key(&mut client).await, expiry(&b));
+    let rest = settled(&mut client).await;
+    assert!(polls(&rest).is_empty(), "no poll: {rest:?}");
+}
+
+/// A flagged goal that is waiting at a URL makes no second key on `NodeKeyExpired`: it fails at
+/// once, and the retry sends B again. A logout expires A.
+#[tokio::test(start_paused = true)]
+async fn flagged_url_then_expired_makes_no_key() {
+    let (mut client, a) = up(&[at_url(false), expired()], 2, &[]).await;
+    client.login(FLAGGED);
+    let first = next_reg(&mut client).await;
+    let b = first.key.clone();
+    assert!(matches!(next_auth(&mut client).await, AuthKind::Url(_)));
+    assert_eq!(next_followup(&mut client, &a).await, first);
+    assert!(is_expired_failure(&next_auth(&mut client).await));
+    assert_eq!(
+        next_followup(&mut client, &a).await,
+        reg(&b, Some(&a)),
+        "retry B"
+    );
+    assert_eq!(logged_out_key(&mut client).await, expiry(&a));
+    let rest = settled(&mut client).await;
+    assert!(
+        polls(&rest).iter().all(|k| k == &a) && registers(&rest).is_empty(),
+        "{rest:?}"
+    );
+}
+
+/// After an unapproved commit of B, `NodeKeyExpired` makes no key either: the goal keeps its one
+/// key's mark (`made_key`) though the trial is gone. The retry sends the committed B, and a
+/// logout expires B.
+#[tokio::test(start_paused = true)]
+async fn flagged_unapproved_then_expired_makes_no_key() {
+    let (mut client, a) = up(&[unapproved(), expired()], 2, &[]).await;
+    client.login(FLAGGED);
+    let first = next_reg(&mut client).await;
+    let b = first.key.clone();
+    assert!(matches!(
+        next_auth(&mut client).await,
+        AuthKind::NeedsMachineApproval
+    ));
+    assert_eq!(next_reg(&mut client).await, reg(&b, Some(&a)));
+    assert!(is_expired_failure(&next_auth(&mut client).await));
+    assert_eq!(next_reg(&mut client).await, reg(&b, Some(&a)), "retry B");
+    assert_eq!(logged_out_key(&mut client).await, expiry(&b));
+    let rest = settled(&mut client).await;
+    assert!(
+        polls(&rest).is_empty() && registers(&rest).is_empty(),
+        "{rest:?}"
+    );
+}
+
+/// A flagged login answered `NodeKeyExpired` fails: one POST, nothing committed, no poll, and the
+/// retry sends B again. Main committed B and polled.
+#[tokio::test(start_paused = true)]
+async fn expired_new_key_is_an_error() {
+    let (mut client, a) = up(&[expired()], 1, &[]).await;
+    client.login(FLAGGED);
+    let first = next_reg(&mut client).await;
+    let b = first.key.clone();
+    assert_eq!(first, reg(&b, Some(&a)));
+    assert!(is_expired_failure(&next_auth(&mut client).await));
+    assert_eq!(next_reg(&mut client).await, first, "the retry sends B");
+    let rest = settled(&mut client).await;
+    assert!(
+        polls(&rest).is_empty() && registers(&rest).is_empty(),
+        "{rest:?}"
+    );
+}
+
+/// A signature demand ends the goal as `Rejected`, discards B, and the reconnect registers A with
+/// no anchor, as a goal-less registration.
+#[tokio::test(start_paused = true)]
+async fn signature_demand_ends_the_goal() {
+    let (mut client, a) = up(&[demand()], 1, &[]).await;
+    client.login(FLAGGED);
+    let first = next_reg(&mut client).await;
+    let b = first.key.clone();
+    assert_eq!(first, reg(&b, Some(&a)));
+    assert!(matches!(
+        next_auth(&mut client).await,
+        AuthKind::Rejected(reason) if reason == SIGNATURE_DEMAND
+    ));
+    assert_eq!(next_reg(&mut client).await, reg(&a, None), "A again");
+    let rest = settled(&mut client).await;
+    assert!(polls(&rest).is_empty(), "{rest:?}");
+}
+
+/// After an unapproved commit of B, a signature demand or an `Error` ends the goal, but B stays
+/// committed: the reconnect registers B with its anchor, and a logout expires B.
+#[tokio::test(start_paused = true)]
+async fn end_after_unapproved_commit_keeps_it() {
+    for (name, ending) in [
+        ("demand", demand()),
+        ("error", reply(false, "", false, None, "bad")),
+    ] {
+        let (mut client, a) = up(&[unapproved(), ending], 2, &[]).await;
+        client.login(FLAGGED);
+        let first = next_reg(&mut client).await;
+        let b = first.key.clone();
+        assert!(matches!(
+            next_auth(&mut client).await,
+            AuthKind::NeedsMachineApproval
+        ));
+        assert_eq!(next_reg(&mut client).await, reg(&b, Some(&a)), "{name}");
+        assert!(
+            matches!(next_auth(&mut client).await, AuthKind::Rejected(_)),
+            "{name}"
+        );
+        assert_eq!(
+            next_reg(&mut client).await,
+            reg(&b, Some(&a)),
+            "{name}: the reconnect"
+        );
+        assert_eq!(logged_out_key(&mut client).await, expiry(&b), "{name}");
+    }
+}
+
+/// `Error` with any other field set is `Rejected`: B is discarded and the reconnect registers A,
+/// with no `OldNodeKey` since A had none. Main kept B.
+#[tokio::test(start_paused = true)]
+async fn rejected_login_drops_the_trial() {
+    for (name, answer) in [
+        (
+            "with a URL",
+            reply(false, "https://login.example/a", false, None, "bad"),
+        ),
+        ("with expiry", reply(true, "", true, None, "bad")),
+        ("with a demand", reply(true, "", false, Some("c2ln"), "bad")),
+        ("alone", reply(false, "", false, None, "bad")),
+    ] {
+        let (mut client, a) = up(&[answer], 1, &[]).await;
+        client.login(FLAGGED);
+        let first = next_reg(&mut client).await;
+        assert_eq!(first.old.as_deref(), Some(a.as_str()), "{name}");
+        assert!(
+            matches!(next_auth(&mut client).await, AuthKind::Rejected(r) if r == "bad"),
+            "{name}"
+        );
+        assert_eq!(next_reg(&mut client).await, reg(&a, None), "{name}");
+    }
+}
+
+/// An unflagged login answered `NodeKeyExpired` makes one new key C, anchored on A, and registers
+/// it at once on the same connection. Control accepts it: C is committed, so the stream, the
+/// updates and `Persist` carry C, the stream asks for no session (control offers A's handle back)
+/// and the fold and the status start afresh.
+#[tokio::test(start_paused = true)]
+async fn expired_login_regenerates_once() {
+    let (mut client, a) = up(&[expired(), ok()], 99, &[SELF_AND_PEER]).await;
+    let (first_map, _) = client.next_frame().await;
+    client.login(UNFLAGGED);
+    assert_eq!(next_reg(&mut client).await, reg(&a, None));
+    let second = next_reg(&mut client).await;
+    let c = second.key.clone();
+    assert_ne!(c, a);
+    assert_eq!(second, reg(&c, Some(&a)), "call 2 sends C with A as anchor");
+    assert_eq!(client.attempts.load(Ordering::SeqCst), 2, "one connection");
+    assert!(matches!(next_auth(&mut client).await, AuthKind::Succeeded));
 
     let (poll, _) = client
-        .next_request("/machine/map", |json| json["Stream"] == true)
+        .next_request("/machine/map", |json| {
+            json["Stream"] == true && json["NodeKey"] == c.as_str()
+        })
         .await;
-    assert_eq!(
-        poll["NodeKey"], register["NodeKey"],
-        "the expired key polls"
-    );
-    let (_, frame) = client.next_frame().await;
-    let me = expiring_self(&frame, &register["NodeKey"]);
-    assert!(me.key_expired(crate::tokio::netmap_cache_writer::now()));
+    assert!(poll["MapSessionHandle"].is_null(), "no old handle: {poll}");
+    assert!(poll["MapSessionSeq"].as_i64().unwrap_or(0) == 0, "{poll}");
+    client
+        .next_request("/machine/map", |json| {
+            json["Stream"] != true && json["NodeKey"] == c.as_str()
+        })
+        .await;
+    let st = next_map_status(&mut client).await;
+    let persist = st.persist.expect("a persist");
+    assert_eq!(persist.node_key().to_string(), c);
+    assert_eq!(persist.old_node_key, None, "control accepted C");
+    let map = st.map.expect("a map");
+    assert_eq!(map.open(), SessionOpen::Fresh);
+    assert_ne!(map.cursor.session, first_map.cursor.session);
+    let rest = settled(&mut client).await;
+    assert!(registers(&rest).is_empty(), "{rest:?}");
+}
 
-    tokio::time::sleep(Duration::from_secs(60)).await;
-    assert_eq!(
-        registrations(&mut client),
-        0,
-        "no registration with a new key"
+/// Go `TestOneNodeExpiredKey`'s register half, for a login: control answers every register with
+/// `NodeKeyExpired` (`SetExpireAllNodes`). The unflagged login registers A, then makes C and
+/// registers it on the same connection, and fails with `NodeKeyExpired`: two POSTs, one
+/// connection, no poll. Main took the first answer as a login.
+#[tokio::test(start_paused = true)]
+async fn both_calls_expired_fails_the_login() {
+    let expire_all = ExpireAllNodes::default();
+    expire_all.set(true);
+    let keys = ts_keys::NodeState::generate();
+    let a = keys.node_keys.public.to_string();
+    let mut client = start_with(
+        Setup {
+            keys,
+            ..Default::default()
+        },
+        {
+            let control = expiring(&expire_all);
+            move |attempt| FakeControl {
+                register_delay: (attempt >= 2).then_some(HOLD),
+                ..control(attempt)
+            }
+        },
     );
+    client.next_update().await;
+    drain_requests(&mut client);
+    let goal = client.login(UNFLAGGED);
+    // Inspect the requests first. Regenerating forever under expire-all never returns an
+    // auth outcome, but its third request already reveals the extra key.
+    assert_eq!(next_reg(&mut client).await, reg(&a, None));
+    let second = next_reg(&mut client).await;
+    assert_ne!(second.key, a);
+    assert_eq!(second, reg(&second.key, Some(&a)));
+    assert_eq!(next_reg(&mut client).await, second, "the retry keeps C");
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let st = tokio::time::timeout_at(deadline, client.next_status())
+            .await
+            .expect("a login result within the wait");
+        if let Some(auth) = st.auth {
+            assert_eq!(auth.login_gen, goal);
+            assert!(is_expired_failure(&auth.kind), "{auth:?}");
+            assert!(!st.logged_in);
+            break;
+        }
+    }
+    let seen = settled(&mut client).await;
+    assert!(seen.is_empty(), "no further requests: {seen:?}");
     assert_eq!(
         client.attempts.load(Ordering::SeqCst),
-        2,
-        "the login's poll"
+        3,
+        "initial, login, retry"
     );
+}
+
+/// The goal keeps its one key: the retry after the failed pair sends C again, answered
+/// `NodeKeyExpired` it fails without making a D, and so does the next.
+#[tokio::test(start_paused = true)]
+async fn a_goal_makes_one_key() {
+    let (mut client, a) = up(&[expired(), expired(), expired()], 3, &[]).await;
+    client.login(UNFLAGGED);
+    assert_eq!(next_reg(&mut client).await, reg(&a, None));
+    let second = next_reg(&mut client).await;
+    let c = second.key.clone();
+    assert!(is_expired_failure(&next_auth(&mut client).await));
+    assert_eq!(next_reg(&mut client).await, second, "the retry sends C");
+    assert!(is_expired_failure(&next_auth(&mut client).await));
+    assert_eq!(next_reg(&mut client).await, reg(&c, Some(&a)), "still C");
+    let rest = settled(&mut client).await;
+    assert!(
+        registers(&rest).is_empty() && polls(&rest).is_empty(),
+        "{rest:?}"
+    );
+}
+
+/// C answered with a URL, or unapproved, and committed later: the poll under C opens a fresh
+/// session although the client held A's resumable one and control offers its handle back, and
+/// the status, updates and `Persist` carry C.
+#[tokio::test(start_paused = true)]
+async fn delayed_commit_opens_a_fresh_session() {
+    for (name, middle) in [("url", at_url(false)), ("unapproved", unapproved())] {
+        let (mut client, a) = up(&[expired(), middle, ok()], 99, &[SELF_AND_PEER]).await;
+        let (first_map, _) = client.next_frame().await;
+        client.login(UNFLAGGED);
+        assert_eq!(next_reg(&mut client).await, reg(&a, None), "{name}");
+        let second = next_reg(&mut client).await;
+        let c = second.key.clone();
+        assert_eq!(second, reg(&c, Some(&a)), "{name}");
+        let want = if name == "url" { "url" } else { "approval" };
+        assert!(
+            matches!(
+                (want, next_auth(&mut client).await),
+                ("url", AuthKind::Url(_)) | ("approval", AuthKind::NeedsMachineApproval)
+            ),
+            "{name}"
+        );
+        let third = registration(&mut client, (name == "url").then_some(a.as_str())).await;
+        assert_eq!(third.key, c, "{name}: the retry registers C");
+        assert!(matches!(next_auth(&mut client).await, AuthKind::Succeeded));
+        let (poll, _) = client
+            .next_request("/machine/map", |json| {
+                json["Stream"] == true && json["NodeKey"] == c.as_str()
+            })
+            .await;
+        assert!(poll["MapSessionHandle"].is_null(), "{name}: {poll}");
+        assert!(
+            poll["MapSessionSeq"].as_i64().unwrap_or(0) == 0,
+            "{name}: {poll}"
+        );
+        client
+            .next_request("/machine/map", |json| {
+                json["Stream"] != true && json["NodeKey"] == c.as_str()
+            })
+            .await;
+        let st = next_map_status(&mut client).await;
+        let persist = st.persist.expect("a persist");
+        assert_eq!(persist.node_key().to_string(), c, "{name}");
+        assert_eq!(persist.old_node_key, None, "{name}");
+        let map = st.map.expect("a map");
+        assert_eq!(map.open(), SessionOpen::Fresh, "{name}");
+        assert_ne!(map.cursor.session, first_map.cursor.session, "{name}");
+    }
+}
+
+/// Call 2 interrupted: when it stalls until its timeout, or fails, the goal keeps C, and the next
+/// attempt sends C with no D. A login that replaces the goal while call 2 is in flight leaves C
+/// behind: the new goal registers A.
+#[tokio::test(start_paused = true)]
+async fn call_two_interrupted() {
+    for name in ["stalls", "fails", "is replaced"] {
+        let keys = ts_keys::NodeState::generate();
+        let a = keys.node_keys.public.to_string();
+        let base = script(1, &[expired()], if name == "fails" { 99 } else { 1 }, &[]);
+        let failures = Arc::new(AtomicUsize::new(0));
+        let mut client = start_with(
+            Setup {
+                keys,
+                ..Default::default()
+            },
+            move |attempt| {
+                let mut control = base(attempt);
+                if name == "fails" && attempt >= 1 {
+                    let failures = failures.clone();
+                    control.reject = Some(Arc::new(move |path, json| {
+                        (path == "/machine/register"
+                            && json["Expiry"].is_null()
+                            && failures.fetch_add(1, Ordering::SeqCst) == 1)
+                            .then_some(Rejection {
+                                status: 500,
+                                retry_after: None,
+                                body: "down",
+                            })
+                    }));
+                }
+                control
+            },
+        );
+        client.next_update().await;
+        drain_requests(&mut client);
+        client.login(UNFLAGGED);
+        assert_eq!(next_reg(&mut client).await, reg(&a, None), "{name}");
+        let second = next_reg(&mut client).await;
+        let c = second.key.clone();
+        assert_eq!(second, reg(&c, Some(&a)), "{name}");
+        if name == "is replaced" {
+            client.login(UNFLAGGED);
+            assert_eq!(next_reg(&mut client).await, reg(&a, None), "{name}");
+            let rest = settled(&mut client).await;
+            assert!(
+                !registers(&rest).iter().any(|r| r.key == c),
+                "{name}: {rest:?}"
+            );
+            continue;
+        }
+        if name == "stalls" {
+            tokio::time::sleep(Duration::from_secs(150)).await;
+        }
+        assert_eq!(
+            next_reg(&mut client).await,
+            reg(&c, Some(&a)),
+            "{name}: the next attempt sends C"
+        );
+        let rest = settled(&mut client).await;
+        assert!(
+            registers(&rest).iter().all(|r| r.key == c),
+            "{name}: no key but C: {rest:?}"
+        );
+    }
+}
+
+/// No regeneration in a URL follow-up (a submitted goal): `NodeKeyExpired` after a URL fails at
+/// once, with one POST and no key. And a client-made goal runs the old classifier, which ignores
+/// `NodeKeyExpired` on an authorized answer: it succeeds and polls under A.
+#[tokio::test(start_paused = true)]
+async fn no_regeneration_in_url_followup_or_client_goal() {
+    let (mut client, a) = up(&[at_url(false), expired()], 2, &[]).await;
+    client.login(UNFLAGGED);
+    assert_eq!(next_reg(&mut client).await, reg(&a, None));
+    assert!(matches!(next_auth(&mut client).await, AuthKind::Url(_)));
+    assert_eq!(next_followup(&mut client, &a).await, reg(&a, None));
+    assert!(is_expired_failure(&next_auth(&mut client).await));
+    assert_eq!(
+        next_followup(&mut client, &a).await,
+        reg(&a, None),
+        "the retry"
+    );
+    let rest = settled(&mut client).await;
+    assert!(
+        registers(&rest).is_empty() && polls(&rest).iter().all(|k| k == &a),
+        "{rest:?}"
+    );
+
+    for (name, first) in [("url", at_url(false)), ("approval", unapproved())] {
+        let keys = ts_keys::NodeState::generate();
+        let a = keys.node_keys.public.to_string();
+        let mut client = start_with(
+            Setup {
+                keys,
+                ..Default::default()
+            },
+            script(0, &[first, expired()], 99, &[]),
+        );
+        let first = next_auth(&mut client).await;
+        assert!(
+            matches!(first, AuthKind::Url(_) | AuthKind::NeedsMachineApproval),
+            "{name}: {first:?}"
+        );
+        assert!(
+            matches!(next_auth(&mut client).await, AuthKind::Succeeded),
+            "{name}"
+        );
+        let seen = settled(&mut client).await;
+        assert_eq!(registers(&seen), [reg(&a, None), reg(&a, None)], "{name}");
+        assert_eq!(polls(&seen).last(), Some(&a), "{name}: polls under A");
+    }
+}
+
+/// An unapproved answer with no URL ends a URL follow-up: the goal's URL is gone, so a later
+/// `NodeKeyExpired` regenerates once.
+#[tokio::test(start_paused = true)]
+async fn unapproved_answer_ends_the_url_followup() {
+    let (mut client, a) = up(&[at_url(false), unapproved(), expired(), ok()], 99, &[]).await;
+    client.login(UNFLAGGED);
+    assert_eq!(next_reg(&mut client).await, reg(&a, None));
+    assert!(matches!(next_auth(&mut client).await, AuthKind::Url(_)));
+    assert_eq!(next_followup(&mut client, &a).await, reg(&a, None));
+    assert!(matches!(
+        next_auth(&mut client).await,
+        AuthKind::NeedsMachineApproval
+    ));
+    assert_eq!(next_reg(&mut client).await, reg(&a, None));
+    let regenerated = next_reg(&mut client).await;
+    assert_eq!(regenerated.old.as_deref(), Some(a.as_str()));
+    assert_ne!(regenerated.key, a);
+    assert!(matches!(next_auth(&mut client).await, AuthKind::Succeeded));
+}
+
+/// Registrations nobody submitted keep the old classifier: an authorized answer, even one that
+/// says `NodeKeyExpired` or demands a signature, polls under the committed key, with no outcome
+/// and no new key.
+#[tokio::test(start_paused = true)]
+async fn unrequested_registrations_are_unchanged() {
+    for (name, answer) in [("expired", expired()), ("demand", demand())] {
+        let keys = ts_keys::NodeState::generate();
+        let a = keys.node_keys.public.to_string();
+        let mut client = start_with(
+            Setup {
+                keys,
+                ..Default::default()
+            },
+            script(0, &[answer], 99, &[SELF_AND_PEER]),
+        );
+        let st = loop {
+            let st = client.next_status().await;
+            assert!(st.auth.is_none(), "{name}: no outcome: {:?}", st.auth);
+            if st.map.is_some() {
+                break st;
+            }
+        };
+        assert_eq!(st.persist.unwrap().node_key().to_string(), a, "{name}");
+        let seen = settled(&mut client).await;
+        assert_eq!(
+            registers(&seen),
+            [reg(&a, None)],
+            "{name}: one registration"
+        );
+        assert_eq!(polls(&seen), [a], "{name}: one poll under A");
+        assert_eq!(client.attempts.load(Ordering::SeqCst), 1, "{name}");
+    }
+}
+
+/// A flagged login that the loop reads before its first registration anchors its trial on the
+/// committed key, not on the anchor the keys were loaded with.
+#[tokio::test(start_paused = true)]
+async fn trial_anchors_on_the_committed_key() {
+    let mut keys = ts_keys::NodeState::generate();
+    let a = keys.node_keys.public.to_string();
+    let boot = ts_keys::NodeState::generate().node_keys.public;
+    keys.old_node_key = Some(boot);
+    let mut client = start_with(
+        Setup {
+            keys,
+            ..Default::default()
+        },
+        |_| FakeControl::with_keep_alives(),
+    );
+    client.login(FLAGGED);
+    let first = next_reg(&mut client).await;
+    assert_ne!(first.key, a);
+    assert_eq!(first.old.as_deref(), Some(a.as_str()), "anchored on A");
+}
+
+/// A new goal drops the trial of the one it replaces: the next registration sends A.
+#[tokio::test(start_paused = true)]
+async fn a_new_goal_drops_the_trial() {
+    let (mut client, a) = up(&[], 0, &[]).await;
+    client.login(FLAGGED);
+    let first = next_reg(&mut client).await;
+    assert_eq!(first.old.as_deref(), Some(a.as_str()));
+    client.login(UNFLAGGED);
+    assert_eq!(next_reg(&mut client).await, reg(&a, None));
+    let rest = settled(&mut client).await;
+    assert!(registers(&rest).is_empty(), "{rest:?}");
+}
+
+/// A logout after a commit expires the new key, even though no status has been read: the key
+/// is committed when the loop handles the registration, not when its outcome is delivered.
+#[tokio::test(start_paused = true)]
+async fn logout_after_held_commit() {
+    let (mut client, a) = up(&[ok()], 99, &[]).await;
+    client.login(FLAGGED);
+    let first = next_reg(&mut client).await;
+    let b = first.key.clone();
+    assert_ne!(b, a);
+    client
+        .next_request("/machine/map", |json| {
+            json["Stream"] == true && json["NodeKey"] == b.as_str()
+        })
+        .await;
+    assert_eq!(logged_out_key(&mut client).await, expiry(&b));
+}
+
+/// A logout while a URL is pending expires the committed key and drops the trial: the next
+/// unflagged login registers A with no anchor.
+#[tokio::test(start_paused = true)]
+async fn url_pending_logout_drops_the_trial() {
+    let (mut client, a) = up(&[at_url(false)], 1, &[]).await;
+    client.login(FLAGGED);
+    let first = next_reg(&mut client).await;
+    assert!(matches!(next_auth(&mut client).await, AuthKind::Url(_)));
+    assert_eq!(next_followup(&mut client, &a).await, first);
+    assert_eq!(logged_out_key(&mut client).await, expiry(&a));
+    client.login(UNFLAGGED);
+    assert_eq!(next_reg(&mut client).await, reg(&a, None));
+}
+
+/// A rate-limited registration keeps the trial: the retry after control's delay sends the same B,
+/// and a logout while it is held expires A.
+#[tokio::test(start_paused = true)]
+async fn rate_limited_trial_is_kept() {
+    for logout in [false, true] {
+        let keys = ts_keys::NodeState::generate();
+        let a = keys.node_keys.public.to_string();
+        let limited = Arc::new(AtomicUsize::new(0));
+        let mut client = start_with(
+            Setup {
+                keys,
+                ..Default::default()
+            },
+            move |attempt| {
+                let limited = limited.clone();
+                FakeControl {
+                    reject: (attempt >= 1).then(|| -> crate::tokio::fake_control::Reject {
+                        Arc::new(move |path, json| {
+                            (path == "/machine/register"
+                                && json["Expiry"].is_null()
+                                && limited.fetch_add(1, Ordering::SeqCst) == 0)
+                                .then(|| slow_down(429, "30"))
+                                .flatten()
+                        })
+                    }),
+                    ..FakeControl::with_keep_alives()
+                }
+            },
+        );
+        client.next_update().await;
+        drain_requests(&mut client);
+        client.login(FLAGGED);
+        let (json, first_at) = client
+            .next_request("/machine/register", |json| json["Expiry"].is_null())
+            .await;
+        let first = as_reg(&json);
+        assert_eq!(first.old.as_deref(), Some(a.as_str()));
+        assert!(matches!(next_auth(&mut client).await, AuthKind::Failed(_)));
+        if logout {
+            assert_eq!(logged_out_key(&mut client).await, expiry(&a));
+            // Run past Retry-After to catch a login that outlives its logout.
+            tokio::time::sleep(Duration::from_secs(31)).await;
+            let rest = settled(&mut client).await;
+            assert!(registers(&rest).is_empty(), "{rest:?}");
+        } else {
+            let (json, again) = client
+                .next_request("/machine/register", |json| json["Expiry"].is_null())
+                .await;
+            assert_eq!(as_reg(&json), first, "the same B");
+            assert!(
+                again - first_at >= Duration::from_secs(15),
+                "after the wait"
+            );
+        }
+    }
 }
 
 /// Go control/controlclient/controlclient_test.go:600-633. Both responses
@@ -2266,6 +3268,23 @@ async fn map_statuses_carry_the_private_half_of_the_registered_node_key() {
     assert_eq!(persist.node_key(), new, "the registered key");
     assert_eq!(derived(&persist), new, "its secret derives that key");
     assert_eq!(persist.old_node_key, None, "control accepted it");
+    // The poll and the updates are the committed key's, as the registration was.
+    let new = new.to_string();
+    assert_eq!(
+        register["OldNodeKey"],
+        old.to_string().as_str(),
+        "{register}"
+    );
+    client
+        .next_request("/machine/map", |json| {
+            json["Stream"] == true && json["NodeKey"] == new.as_str()
+        })
+        .await;
+    client
+        .next_request("/machine/map", |json| {
+            json["Stream"] != true && json["NodeKey"] == new.as_str()
+        })
+        .await;
 }
 
 /// Go stores every dial plan a map response carries (`controlclient/direct.go:1332-1336`) and

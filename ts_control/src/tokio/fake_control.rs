@@ -36,6 +36,11 @@ pub(crate) struct Rejection {
 /// Decides, from a request's path and JSON body, whether to answer it with a [`Rejection`].
 pub(crate) type Reject = Arc<dyn Fn(&str, &serde_json::Value) -> Option<Rejection> + Send + Sync>;
 
+/// Scripts the answer to a registration that is not a logout: from the request's JSON, the response
+/// body and how long to wait before sending it, or `None` for the usual answer.
+pub(crate) type RegisterScript =
+    Arc<dyn Fn(&serde_json::Value) -> Option<(String, Option<core::time::Duration>)> + Send + Sync>;
+
 /// How the fake control server answers. By default it accepts every registration, keeps a
 /// streaming map request open without sending a frame, and answers every other request with an
 /// empty `200`.
@@ -64,6 +69,8 @@ pub(crate) struct FakeControl {
     /// If set, control answers as Go testcontrol does under `SetExpireAllNodes`; see
     /// [`ExpireAllNodes`].
     pub(crate) expire_all: Option<ExpireAllNodes>,
+    /// If set, answers a registration that is not a logout; see [`RegisterScript`].
+    pub(crate) register_script: Option<RegisterScript>,
 }
 
 impl FakeControl {
@@ -260,6 +267,14 @@ fn serve(
                 .as_ref()
                 .and_then(|reject| reject(&path, &json));
             let logout = path == "/machine/register" && !json["Expiry"].is_null();
+            let scripted = (path == "/machine/register" && !logout)
+                .then(|| {
+                    control
+                        .register_script
+                        .as_ref()
+                        .and_then(|script| script(&json))
+                })
+                .flatten();
             drop(tx.send((path.clone(), json, Instant::now())));
             if let Some(Rejection {
                 status,
@@ -288,7 +303,12 @@ fn serve(
             if logout && let Some(delay) = control.logout_delay {
                 tokio::time::sleep(delay).await;
             }
-            let body = if path == "/machine/register"
+            let body = if let Some((body, delay)) = scripted {
+                if let Some(delay) = delay {
+                    tokio::time::sleep(delay).await;
+                }
+                Full::new(Bytes::from(body)).boxed()
+            } else if path == "/machine/register"
                 && let Some(expire_all) = &control.expire_all
             {
                 Full::new(Bytes::from(expire_all.register_response())).boxed()
