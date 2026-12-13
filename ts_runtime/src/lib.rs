@@ -341,6 +341,16 @@ impl Runtime {
         // `TunConfig` when one is configured (so the netstack and the TUN agree), else the 1280
         // overlay default (the `Netstack` userspace mode — the common case — has no per-OS MTU knob,
         // but the tailnet overlay MTU is still 1280).
+        // Go v1.106.0 cmd/tailscaled/tailscaled.go:881-882 turns underlay socket bypass off in
+        // userspace-networking mode: there are no host routes to bypass, and a root netstack
+        // process must not mark or interface-bind its sockets. Decide before any underlay socket
+        // (magicsock, DERP) is created below.
+        configure_underlay_bypass(
+            matches!(config.transport_mode, ts_control::TransportMode::Tun(_)),
+            &NETNS_TUN_SEEN,
+            ts_netns::set_enabled,
+        );
+
         let configured_mtu = match &config.transport_mode {
             ts_control::TransportMode::Tun(tun_cfg) => tun_cfg.mtu,
             ts_control::TransportMode::Netstack => None,
@@ -1806,6 +1816,31 @@ const _: () = assert!(
 /// this at the netstack's generic 1500 default (the prior behavior) made smoltcp advertise MSS ~1460
 /// and segment to ~1500 B, which then overflowed the 1280 TUN — a PMTU black-hole / throughput cliff.
 ///
+/// Set once a TUN-mode runtime has started in this process; see [`configure_underlay_bypass`].
+static NETNS_TUN_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turn the process-wide underlay socket bypass ([`ts_netns::set_enabled`]) on for a TUN-mode
+/// runtime and off for a netstack-mode one, as Go v1.106.0 `cmd/tailscaled/tailscaled.go:881-882`
+/// does (`netns.SetEnabled(!onlyNetstack)`).
+///
+/// Go has one engine per process. Here an embedder can start several runtimes, so the switch only
+/// goes one way once a TUN runtime has started: a later netstack runtime must not turn the bypass
+/// off under a live TUN runtime, or that runtime's next magicsock rebind or DERP dial would route
+/// into its own tunnel.
+fn configure_underlay_bypass(
+    tun: bool,
+    tun_seen: &std::sync::atomic::AtomicBool,
+    set_enabled: impl FnOnce(bool),
+) {
+    use std::sync::atomic::Ordering;
+    if tun {
+        tun_seen.store(true, Ordering::SeqCst);
+        set_enabled(true);
+    } else if !tun_seen.load(Ordering::SeqCst) {
+        set_enabled(false);
+    }
+}
+
 /// Factored out of [`Runtime::spawn`] so the mapping is unit-testable without standing up the actors.
 fn netstack_config_from(
     tcp_buffer_size: Option<usize>,
@@ -2011,6 +2046,20 @@ async fn peer_path_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Go v1.106.0 cmd/tailscaled/tailscaled.go:881-882: netstack mode turns the bypass off, TUN
+    /// mode turns it on, and (our multi-runtime rule) a netstack runtime started after a TUN one
+    /// leaves it on.
+    #[test]
+    fn underlay_bypass_follows_transport_mode_and_never_drops_under_tun() {
+        use std::sync::atomic::AtomicBool;
+        let seen = AtomicBool::new(false);
+        let mut calls = Vec::new();
+        configure_underlay_bypass(false, &seen, |on| calls.push(on));
+        configure_underlay_bypass(true, &seen, |on| calls.push(on));
+        configure_underlay_bypass(false, &seen, |on| calls.push(on));
+        assert_eq!(calls, [false, true]);
+    }
 
     /// Design F2a-3: a start whose profile directory another runtime holds fails with
     /// [`ErrorKind::ProfileBusy`] before any actor starts, so it replays nothing and never dials

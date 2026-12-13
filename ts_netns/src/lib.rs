@@ -51,8 +51,10 @@ pub fn is_enabled() -> bool {
 ///   lacks permission (`EPERM`/`EACCES` or non-root `geteuid() != 0`), the error
 ///   is ignored so unprivileged / netstack-mode callers keep working
 ///   (Go `net/netns/netns_linux.go:75-81,108-112`).
-/// - **macOS**: binds to the default-route interface via `IP_BOUND_IF` (v4) or
-///   `IPV6_BOUND_IF` (v6), skipping any Tailscale `utun` interface. If no
+/// - **macOS**: binds to the interface of the unscoped `/0` default route via
+///   `IP_BOUND_IF` (v4) or `IPV6_BOUND_IF` (v6). The TUN's own exit-node routes are
+///   `/1` halves, so they never count as the default. The routing table is read again
+///   for every socket, so a rebind after a link change follows the new default. If no
 ///   default route is present (e.g. offline), returns `Ok(())`
 ///   (Go `net/netns/netns_darwin.go:48-55,295-315`).
 /// - **Other platforms**: no-op.
@@ -121,7 +123,7 @@ pub async fn connect_tcp_host(host: &str, port: u16) -> io::Result<TcpStream> {
 
 #[cfg(test)]
 mod tests {
-    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+    use std::net::{Ipv4Addr, SocketAddr};
 
     use super::*;
 
@@ -166,16 +168,19 @@ mod tests {
         assert!(server.is_ok());
     }
 
+    /// Go v1.106.0 net/netns/netns.go:29-35 and tailscaled.go:882: with netns disabled
+    /// (netstack mode) a non-loopback socket is neither marked nor bound to an interface.
     #[test]
-    fn disabled_skips_bypass_on_unspecified() {
-        // Test the toggle in isolation with a raw socket (no global interference
-        // if restored immediately; unit tests run in parallel so use a non-loopback
-        // socket check only when enabled is verified separately).
+    fn disabled_leaves_non_loopback_sockets_untouched() {
         let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
-        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
-        apply_underlay_bypass(&SockRef::from(&s), addr).unwrap();
-        let addr6 = SocketAddr::from((Ipv6Addr::LOCALHOST, 0));
-        let s6 = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)).unwrap();
-        apply_underlay_bypass(&SockRef::from(&s6), addr6).unwrap();
+        let addr = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 41641));
+        set_enabled(false);
+        let res = apply_underlay_bypass(&SockRef::from(&s), addr);
+        set_enabled(true);
+        res.unwrap();
+        #[cfg(target_os = "linux")]
+        assert_eq!(SockRef::from(&s).mark().unwrap(), 0);
+        #[cfg(target_os = "macos")]
+        assert_eq!(SockRef::from(&s).device_index_v4().unwrap(), None);
     }
 }

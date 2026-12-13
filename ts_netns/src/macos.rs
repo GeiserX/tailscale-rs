@@ -392,6 +392,122 @@ mod tests {
         );
     }
 
+    /// Go reads past what it cannot parse (golang.org/x/net/route): a malformed dump must
+    /// never panic, whatever its bytes. Deterministic pseudo-random buffers, plus every
+    /// truncation of a valid two-route dump.
+    #[test]
+    fn parser_never_panics_on_malformed_input() {
+        let good = [
+            msg(
+                UG,
+                4,
+                &[
+                    (RTAX_DST, sin([0; 4])),
+                    (RTAX_GATEWAY, sin([192, 168, 1, 1])),
+                    (RTAX_NETMASK, mask0()),
+                ],
+            ),
+            msg(
+                UG,
+                6,
+                &[
+                    (RTAX_DST, sin6([0; 16])),
+                    (
+                        RTAX_GATEWAY,
+                        sin6([0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+                    ),
+                    (RTAX_NETMASK, mask0()),
+                ],
+            ),
+        ]
+        .concat();
+        for end in 0..=good.len() {
+            let _ = parse_default_if_indices(&good[..end]);
+        }
+        // Corrupt every byte of the valid dump in turn.
+        for at in 0..good.len() {
+            for v in [0u8, 1, 3, 0x7f, 0xff] {
+                let mut b = good.clone();
+                b[at] = v;
+                let _ = parse_default_if_indices(&b);
+            }
+        }
+        let mut x: u32 = 0x1234_5678;
+        for len in 0..512 {
+            let b: Vec<u8> = (0..len)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 17;
+                    x ^= x << 5;
+                    x.to_le_bytes()[0]
+                })
+                .collect();
+            let _ = parse_default_if_indices(&b);
+        }
+    }
+
+    /// A route whose sockaddr claims more bytes than the message holds is skipped, and the
+    /// parser still finds the next message's default route.
+    #[test]
+    fn parser_skips_a_route_with_an_overlong_sockaddr() {
+        let mut bad = msg(
+            UG,
+            9,
+            &[
+                (RTAX_DST, sin([0; 4])),
+                (RTAX_GATEWAY, sin([10, 0, 0, 1])),
+                (RTAX_NETMASK, mask0()),
+            ],
+        );
+        // Gateway sa_len says 200 bytes; the message holds far fewer.
+        bad[HDR2_LEN + 16] = 200;
+        let good = msg(
+            UG,
+            4,
+            &[
+                (RTAX_DST, sin([0; 4])),
+                (RTAX_GATEWAY, sin([192, 168, 1, 1])),
+                (RTAX_NETMASK, mask0()),
+            ],
+        );
+        assert_eq!(parse_default_if_indices(&[bad, good].concat()).v4, Some(4));
+    }
+
+    /// Live check against this Mac's routing table: the parsed IPv4 default interface is the
+    /// one `route -n get default` names (Go net/netmon/interfaces_bsd.go:30-67 reads the same
+    /// NET_RT_DUMP2 table), and a socket bound through the real path reads it back.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn live_default_interface_matches_route_get_default() {
+        use socket2::{Domain, Protocol, Socket, Type};
+
+        let out = std::process::Command::new("/sbin/route")
+            .args(["-n", "get", "default"])
+            .output()
+            .expect("run route");
+        let text = String::from_utf8_lossy(&out.stdout);
+        let Some(ifname) = text
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("interface: "))
+            .map(str::trim)
+        else {
+            // No default route on this host: nothing to compare.
+            return;
+        };
+        let cname = std::ffi::CString::new(ifname).unwrap();
+        // SAFETY: `cname` is a valid NUL-terminated string.
+        let want = unsafe { libc::if_nametoindex(cname.as_ptr()) };
+        assert_ne!(want, 0, "if_nametoindex({ifname})");
+
+        let dump = fetch_rt_dump().expect("NET_RT_DUMP2 sysctl");
+        assert_eq!(parse_default_if_indices(&dump).v4, Some(want));
+
+        let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+        let r = SockRef::from(&s);
+        bind_to_default_interface(&r, false).unwrap();
+        assert_eq!(r.device_index_v4().unwrap(), NonZeroU32::new(want));
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn bind_socket_to_interface_sets_ip_bound_if_v4_and_v6() {
