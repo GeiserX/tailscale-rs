@@ -282,10 +282,12 @@ fn query_escape(s: &str) -> String {
 
 /// The control-relative request target (path and query) of an expanded `holdAndDelegate` URL.
 ///
-/// Go's Noise dial goes to control (control/ts2021/client.go:192-194).
-/// Accept only that authority or Go's literal "unused" placeholder
-/// (ssh/tailssh/tailssh_test.go:1226). Never dial the URL's host.
-fn delegate_target(url: &str, control: &url::Url) -> Result<String, String> {
+/// Go's Noise dial always goes to the configured control server and ignores the URL's host
+/// (`control/ts2021/client.go:192-195`, `ssh/tailssh/tailssh_test.go:1226`). Accept any `https`
+/// host (so Headscale and reverse-proxied control servers that write a different host work),
+/// refuse userinfo / `//` paths / backslashes / control characters, and return only the
+/// origin-form path and query. The URL's host is never dialed.
+fn delegate_target(url: &str) -> Result<String, String> {
     let invalid = || "invalid holdAndDelegate URL".to_owned();
     if url.contains('\\') || url.chars().any(char::is_control) {
         return Err(invalid());
@@ -295,10 +297,7 @@ fn delegate_target(url: &str, control: &url::Url) -> Result<String, String> {
         return Err(invalid());
     }
     let parsed = url::Url::parse(url).map_err(|_| invalid())?;
-    let placeholder = parsed.host_str() == Some("unused") && parsed.port().is_none();
-    let configured = parsed.host() == control.host()
-        && parsed.port_or_known_default() == control.port_or_known_default();
-    if !(configured || placeholder)
+    if parsed.host().is_none()
         || !parsed.username().is_empty()
         || parsed.password().is_some()
         || parsed.path().starts_with("//")
@@ -354,8 +353,8 @@ async fn resolve_hold(
     tokio::pin!(client_gone);
     loop {
         let url = expand_delegate_url(&held.hold_and_delegate, vars);
-        let target = delegate_target(&url, fetcher.control_url())
-            .map_err(|e| format!("failed to fetch next SSH action: {e}"))?;
+        let target =
+            delegate_target(&url).map_err(|e| format!("failed to fetch next SSH action: {e}"))?;
         let fetched = tokio::select! {
             biased;
             () = &mut client_gone => {
@@ -940,7 +939,12 @@ mod tests {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let (mut peer, conn) = tokio::io::duplex(1024);
         let (held_tx, rx) = tokio::sync::watch::channel(true);
-        let (mut stream, pump) = crate::ssh::read_ahead(conn, rx);
+        let (mut stream, pump) = crate::ssh::read_ahead(
+            conn,
+            rx,
+            vars().src_node_ip,
+            crate::ssh::HeldCheckLimiter::default_limits(),
+        );
         let control = FakeControl::default();
         let vars = vars();
         let hold = resolve_hold(held(FIRST), &vars, &control, held_tx.closed());
@@ -966,7 +970,12 @@ mod tests {
         use tokio::io::AsyncWriteExt as _;
         let (mut peer, conn) = tokio::io::duplex(64 * 1024);
         let (held_tx, rx) = tokio::sync::watch::channel(true);
-        let (_stream, pump) = crate::ssh::read_ahead(conn, rx);
+        let (_stream, pump) = crate::ssh::read_ahead(
+            conn,
+            rx,
+            vars().src_node_ip,
+            crate::ssh::HeldCheckLimiter::default_limits(),
+        );
         let control = FakeControl::default();
         let vars = vars();
         let hold = resolve_hold(held(FIRST), &vars, &control, held_tx.closed());
@@ -1186,12 +1195,12 @@ mod tests {
             "/machine/ssh/action/1",
             "not a url",
             "file:///etc/passwd",
-            "https://evil.example/machine/ssh/action",
-            "https://unused:8443/x",
             "https:unused/x",
             "https:///unused/x",
             "https://user@unused/x",
             "https://unused//other.example/x",
+            "https://unused/x\\y",
+            "https://unused/x\n",
         ] {
             let control = FakeControl::new(vec![ok(r#"{"accept":true}"#)]);
             let err = resolve_hold(held(bad), &vars(), &control, std::future::pending())
@@ -1204,26 +1213,33 @@ mod tests {
             assert!(control.targets().is_empty(), "{bad} must not be fetched");
         }
         // A bad URL served by control in a chained hold is refused the same way.
-        let control = FakeControl::new(vec![ok(r#"{"holdAndDelegate":"https://evil.example/x"}"#)]);
+        let control = FakeControl::new(vec![ok(r#"{"holdAndDelegate":"http://unused/x"}"#)]);
         resolve_hold(held(FIRST), &vars(), &control, std::future::pending())
             .await
-            .expect_err("chained foreign URL");
+            .expect_err("chained non-https URL");
         assert_eq!(control.targets().len(), 1);
     }
 
     #[test]
-    fn delegate_target_keeps_only_control_path_and_query() {
-        let control = url::Url::parse("https://control.example:8443/").unwrap();
+    fn delegate_target_keeps_only_path_and_query_for_any_https_host() {
         assert_eq!(
-            delegate_target("https://control.example:8443/machine/x?a=1#frag", &control).unwrap(),
+            delegate_target("https://control.example:8443/machine/x?a=1#frag").unwrap(),
             "/machine/x?a=1"
         );
-        assert!(delegate_target("https://control.example/machine/x", &control).is_err());
-        assert!(delegate_target("https://elsewhere.example:8443/x", &control).is_err());
+        // A Headscale or aliased control server may write a different HTTPS host; only the path
+        // and query are forwarded over the existing control Noise connection (Go
+        // control/ts2021/client.go:192-195).
         assert_eq!(
-            delegate_target("https://unused/machine/x", &control).unwrap(),
+            delegate_target("https://headscale-internal.example/machine/x?k=v").unwrap(),
+            "/machine/x?k=v"
+        );
+        assert_eq!(
+            delegate_target("https://unused/machine/x").unwrap(),
             "/machine/x"
         );
+        assert!(delegate_target("http://control.example/machine/x").is_err());
+        assert!(delegate_target("https://user:pass@control.example/machine/x").is_err());
+        assert!(delegate_target("https://control.example//other.example/x").is_err());
     }
 
     /// Go `expandDelegateURLLocked` + `url.QueryEscape`: IPv6 colons and odd user names are
