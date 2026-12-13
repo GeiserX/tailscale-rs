@@ -781,6 +781,9 @@ mod tests {
         );
         // The test dialer keeps `RealDialer::relays_subnet_ping`'s fail-closed default, so the
         // host ping must not even start.
-        assert!(lock(&h.owner.tasks).is_empty(), "ping started for a dialer that forbids it");
+        assert!(
+            lock(&h.owner.tasks).is_empty(),
+            "ping started for a dialer that forbids it"
+        );
     }
 }
