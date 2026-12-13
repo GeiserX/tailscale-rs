@@ -119,7 +119,7 @@ where
     B::Data: Send,
     B::Error: core::error::Error + Send + Sync + 'static,
 {
-    let conn = crate::dial_tcp(url).await?;
+    let conn = crate::dial_tcp(url, crate::Route::Default).await?;
     connect(conn).await
 }
 
@@ -130,7 +130,7 @@ where
     B::Data: Send,
     B::Error: core::error::Error + Send + Sync + 'static,
 {
-    let conn = crate::dial_tls(url, [b"h2".to_vec()]).await?;
+    let conn = crate::dial_tls(url, [b"h2".to_vec()], crate::Route::Default).await?;
     connect(conn).await
 }
 

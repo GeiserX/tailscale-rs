@@ -178,16 +178,28 @@ pub fn host_header(u: &url::Url) -> Option<(HeaderName, HeaderValue)> {
     Some((HOST, HeaderValue::from_str(&host).ok()?))
 }
 
-async fn dial_tcp(url: &url::Url) -> Result<TcpStream, Error> {
+/// Which route a dial takes out of the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Route {
+    /// The host's normal routing, as Go's default `http.Client` dials. With an exit node on a TUN
+    /// device, this goes through the tunnel.
+    Default,
+    /// Around the tunnel, through [`ts_netns`], as Go's `tsdial.Dialer.SystemDial`
+    /// (`net/tsdial/tsdial.go:576-600`, `net/netns/netns.go:105-141`).
+    System,
+}
+
+async fn dial_tcp(url: &url::Url, route: Route) -> Result<TcpStream, Error> {
     let host = url.host_str().ok_or(Error::InvalidInput)?;
     let port = url
         .port_or_known_default()
         .ok_or(Error::InvalidInput)
         .inspect_err(|_err| tracing::error!("unknown url port"))?;
-    // Go v1.106.0 control/controlclient/direct.go:358-360 dials control HTTP
-    // requests (including `/key` bootstrap) through `SystemDial` (`net/tsdial/tsdial.go:597`,
-    // `net/netns/netns.go:105`) so they bypass the TUN default route.
-    let conn = ts_netns::connect_tcp_host(host, port).await.map_err(|e| {
+    let conn = match route {
+        Route::Default => TcpStream::connect((host, port)).await,
+        Route::System => ts_netns::connect_tcp_host(host, port).await,
+    }
+    .map_err(|e| {
         tracing::error!(error = %e, %url, "dialing tcp");
         Error::Io
     })?;
@@ -198,6 +210,7 @@ async fn dial_tcp(url: &url::Url) -> Result<TcpStream, Error> {
 async fn dial_tls(
     url: &url::Url,
     alpn: impl IntoIterator<Item = Vec<u8>>,
+    route: Route,
 ) -> Result<ts_tls_util::TlsStream<TcpStream>, Error> {
     let server_name = ts_tls_util::server_name(url)
         .ok_or_else(|| {
@@ -206,7 +219,7 @@ async fn dial_tls(
         })?
         .to_owned();
 
-    let conn = dial_tcp(url).await?;
+    let conn = dial_tcp(url, route).await?;
 
     ts_tls_util::connect_alpn(server_name, conn, alpn)
         .await
@@ -284,12 +297,14 @@ mod tests {
         );
     }
 
-    /// `dial_tcp` (used by control `/key` bootstrap, ACME, and WIF HTTP clients) must go
-    /// through `ts_netns` so underlay HTTP dials bypass TUN default routes.
+    /// A system dial (control's `/key` bootstrap and `connect_h1`) goes through `ts_netns`, as Go
+    /// dials control over `SystemDial` (control/controlclient/direct.go:358-360). A default dial
+    /// (ACME, WIF) does not: Go uses a plain `http.Client` for those (feature/acme/certstore.go:405,
+    /// feature/identityfederation/identityfederation.go:130).
     #[tokio::test]
-    async fn dial_tcp_invokes_netns_bypass() {
+    async fn only_system_dials_take_the_netns_bypass() {
         use std::{
-            net::{Ipv4Addr, SocketAddr},
+            net::Ipv4Addr,
             sync::{Arc, Mutex},
         };
 
@@ -309,11 +324,18 @@ mod tests {
         .await;
 
         let u = url(&format!("http://127.0.0.1:{}/key", addr.port()));
-        let (client, server) = tokio::join!(dial_tcp(&u), listener.accept());
+
+        let (client, server) = tokio::join!(dial_tcp(&u, Route::Default), listener.accept());
         client.unwrap();
         server.unwrap();
+        assert!(
+            recorded.lock().unwrap().is_empty(),
+            "a default dial must not take the bypass"
+        );
 
+        let (client, server) = tokio::join!(dial_tcp(&u, Route::System), listener.accept());
+        client.unwrap();
+        server.unwrap();
         assert_eq!(*recorded.lock().unwrap(), vec![addr]);
-        assert_eq!(addr, SocketAddr::from((Ipv4Addr::LOCALHOST, addr.port())));
     }
 }
