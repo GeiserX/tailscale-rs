@@ -1275,6 +1275,9 @@ pub(super) struct ClientLoop {
     link: watch::Receiver<LinkLevel>,
     link_paused: bool,
     outages_seen: u64,
+    /// The goal's login request was cancelled or held back by the link; it starts when the link
+    /// is up.
+    login_waits: bool,
     /// Whether a handle still holds the link cell. Its end does not end the loop: a reserved login
     /// slot keeps the command queue open after the last handle, and the queue decides the end.
     link_open: bool,
@@ -1359,6 +1362,7 @@ impl ClientLoop {
             link,
             link_paused: false,
             outages_seen: 0,
+            login_waits: false,
             link_open: true,
             control_time,
             consent_urls,
@@ -1509,7 +1513,10 @@ impl ClientLoop {
     /// Apply the host link (Go `SetPaused`, `auto.go:220-238`): every down edge since the last
     /// iteration cancels the attempt (its registration and non-streaming update), the reconnect
     /// wait and the update retry, and resets the map backoff (`auto.go:635-637`), even when the
-    /// link is up again already. The goal, keys and epoch are not touched.
+    /// link is up again already. A down edge also cancels the login request (Go cancels the auth
+    /// context, `auto.go:229-230`); its goal stays, and the request starts again once the link is
+    /// up (`authRoutine` waits for the unpause, `auto.go:320`). The goal, keys and epoch are not
+    /// touched.
     fn apply_link(&mut self) {
         let level = *self.link.borrow_and_update();
         if level.outages != self.outages_seen {
@@ -1519,12 +1526,17 @@ impl ClientLoop {
             self.m.map.wait = None;
             self.m.map.backoff.reset();
             self.m.lite.retry = None;
+            self.login_waits |= self.m.login.take().is_some();
+            self.m.map.registered = None;
         }
         if level.paused != self.link_paused {
             self.link_paused = level.paused;
             if !level.paused {
                 tracing::info!("host link is up; resuming control requests");
             }
+        }
+        if !self.link_paused && core::mem::take(&mut self.login_waits) {
+            self.start_login(None, core::time::Duration::ZERO);
         }
     }
 
@@ -1626,6 +1638,12 @@ impl ClientLoop {
         let Some(goal) = &self.auth.goal else {
             return;
         };
+        // While the link is down the goal waits; `apply_link` starts its request on the way up.
+        if self.link_paused {
+            self.m.login = None;
+            self.login_waits = true;
+            return;
+        }
         let mut keys = self.keys.clone();
         if let Some(trial) = &goal.trial {
             install_trial(&mut keys, trial.clone());
