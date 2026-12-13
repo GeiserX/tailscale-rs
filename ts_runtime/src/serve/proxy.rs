@@ -424,6 +424,9 @@ where
     }
 }
 
+/// The most client bytes [`upgrade`] keeps while it waits for the backend's answer.
+const MAX_EARLY_BYTES: usize = super::MAX_HTTP_HEAD;
+
 /// The backend's answer to an upgrade request, after any interim 1xx heads were relayed.
 enum Answer {
     /// A final head that parsed: the head bytes, its status, and for 101 whether the `Upgrade`
@@ -498,7 +501,14 @@ where
 ///
 /// While it waits for the answer, Go's server reads one byte ahead from the client and cancels
 /// the request if the client closes (net/http server.go:741-776, 809-817). Do the same: a client
-/// that goes away ends the wait, and a byte it sends is kept and forwarded after 101.
+/// that goes away ends the wait, and the bytes it sends are kept and forwarded after 101.
+///
+/// Go stops watching after that one byte, so a client that sends a byte and then closes leaves
+/// the handler waiting on a silent backend (server.go:747-770). Here that wait would also hold
+/// the port's connection permit, so keep reading while the answer is pending, up to
+/// [`MAX_EARLY_BYTES`]. A client close then always ends the wait. A client that sends more than
+/// that before the answer ends the request: WebSocket and h2c clients send nothing before 101
+/// (RFC 6455 section 4.1, RFC 7540 section 3.2).
 async fn upgrade<R, W>(
     head: &[u8],
     requested: &str,
@@ -516,18 +526,20 @@ where
     let answer = {
         let answer = read_answer(backend, &mut pending, &mut writer, requested);
         tokio::pin!(answer);
-        let mut byte = [0u8; 1];
+        let mut tmp = [0u8; 1024];
         loop {
-            if !early.is_empty() {
-                break (&mut answer).await?;
+            let room = tmp.len().min(MAX_EARLY_BYTES - early.len());
+            if room == 0 {
+                return Err(invalid("client sent too much before the upgrade answer"));
             }
             tokio::select! {
                 result = &mut answer => break result?,
-                n = reader.read(&mut byte) => {
-                    if n? == 0 {
+                n = reader.read(&mut tmp[..room]) => {
+                    let n = n?;
+                    if n == 0 {
                         return Err(io::ErrorKind::UnexpectedEof.into());
                     }
-                    early.push(byte[0]);
+                    early.extend_from_slice(&tmp[..n]);
                 }
             }
         }
