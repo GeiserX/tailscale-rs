@@ -515,8 +515,12 @@ impl Runtime {
                 // that carries the embedder's explicit `Device::tcp_listen` sockets — so a
                 // fallback handler sees exactly the inbound flows no explicit listener matched.
                 let fallback_tcp = fallback_tcp::FallbackTcpManager::new(channel.clone());
-                let magic_dns =
-                    magic_dns::MagicDnsActor::spawn((env.clone(), channel, live_filter_rx));
+                let magic_dns = magic_dns::MagicDnsActor::spawn((
+                    env.clone(),
+                    channel,
+                    live_filter_rx,
+                    cap_grants_rx.clone(),
+                ));
                 security.watch(&magic_dns);
                 security.ready(&magic_dns).await?;
 

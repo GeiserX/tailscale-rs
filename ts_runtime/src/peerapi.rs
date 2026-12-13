@@ -9,8 +9,10 @@
 //! - `/v0/put/<name>` → the Taildrop receive handler ([`handle_taildrop_put`]), writing the file
 //!   into the configured [`TaildropStore`](crate::taildrop::TaildropStore).
 //! - `POST /v0/ingress` → the client-side Funnel ingress handler ([`handle_ingress`]): a Tailscale
-//!   ingress-relay hand-off, membership-gated then `101`-hijacked into a raw stream and pushed to the
-//!   active funnel listener's sink (see [`crate::funnel`]); `404` when no funnel listener is active.
+//!   ingress-relay hand-off, gated on the `https://tailscale.com/cap/ingress` peer capability
+//!   ([`INGRESS_PEER_CAP`], Go `ipn/ipnlocal/peerapi.go:634-636`, `ipn/ipnlocal/serve.go:1684-1688`),
+//!   then `101`-hijacked into a raw stream and pushed to the active funnel listener's sink (see
+//!   [`crate::funnel`]); `404` when no funnel listener is active.
 //! - anything else → `404`.
 //!
 //! ## Anti-leak / IPv4-only
@@ -21,22 +23,21 @@
 //!
 //! ## Taildrop access gate (fail-closed)
 //!
-//! A `PUT /v0/put/<name>` is only accepted when **both** hold:
+//! A `PUT /v0/put/<name>` is only accepted when **all** hold (Go v1.106.0
+//! `feature/taildrop/peerapi.go:27-71`, `feature/taildrop/ext.go:139`,
+//! `ipn/ipnlocal/peerapi.go:220-276`):
 //!
 //! 1. A Taildrop store is configured (`taildrop_dir` set; no store ⇒ `403`).
 //! 2. This node holds the node-level capability `https://tailscale.com/cap/file-sharing`
 //!    ([`FILE_SHARING_NODE_CAP`]), checked against the self node's cap map
 //!    ([`Node::has_node_attr`][ts_control::Node::has_node_attr]).
-//!
-//! **Documented limitation (peer-cap):** Go additionally requires the *sending peer* to hold the
-//! `FILE_SHARING_SEND` peer-capability (`https://tailscale.com/cap/file-send`). That datum lives in
-//! the packet-filter peer-capability map, which this fork does **not** thread into the runtime's
-//! domain [`Node`][ts_control::Node] (only the node-attribute `cap_map` is). So we cannot yet check
-//! the per-peer send grant. As a partial substitute we *do* require the source IP to resolve to a
-//! known tailnet peer (or this node) — a `PUT` from an unknown source IP is refused (`403`). The
-//! transfer still cannot happen unless the node operator opted in by configuring a Taildrop
-//! directory AND this node holds the `file-sharing` node cap, so the surface stays fail-closed.
-//! See `tracking: thread PeerCapMap into ts_control::Node` to remove this limitation.
+//! 3. The source IP resolves to a known tailnet node (peer or self) that is **not**
+//!    `UnsignedPeerAPIOnly` (`feature/taildrop/peerapi.go:28-31`).
+//! 4. Either the sender is an untagged node owned by the same user as this untagged node
+//!    (`IsSelfUntagged`, `ipn/ipnlocal/peerapi.go:274-276`), **or** control's packet-filter
+//!    capability grants award the sender `https://tailscale.com/cap/file-send`
+//!    ([`FILE_SHARING_SEND_PEER_CAP`], `tailcfg/peercap/peercap.go:33`). When no filter or grants
+//!    are available, capability lookup returns empty (deny by default).
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
@@ -54,14 +55,25 @@ use tokio::{
 use crate::{
     funnel::{FunnelIngressSlot, IngressConn},
     magic_dns::DnsView,
-    packetfilter::LiveFilterRx,
+    packetfilter::{CapGrants, LiveFilterRx},
     peerapi_doh::{find_header_end, write_status},
     taildrop::{TaildropError, TaildropStore},
 };
 
 /// The node-level capability that authorizes this node to participate in Taildrop file sharing
-/// (Go `tailcfg.CapabilityFileSharing`). Checked against the self node's cap map.
+/// (Go `nodecap.FileSharing`, `feature/taildrop/ext.go:139`). Checked against the self node's cap
+/// map.
 pub(crate) const FILE_SHARING_NODE_CAP: &str = "https://tailscale.com/cap/file-sharing";
+
+/// The peer-level capability that authorizes a peer owned by another user (or a tagged node) to
+/// send Taildrop files to this node (Go `peercap.FileSharingSend`, `tailcfg/peercap/peercap.go:33`,
+/// `feature/taildrop/peerapi.go:32`).
+pub(crate) const FILE_SHARING_SEND_PEER_CAP: &str = "https://tailscale.com/cap/file-send";
+
+/// The peer-level capability that authorizes a Funnel ingress relay peer to send `/v0/ingress`
+/// hand-offs to this node (Go `peercap.Ingress`, `tailcfg/peercap/peercap.go:40`,
+/// `ipn/ipnlocal/peerapi.go:634-636`).
+pub(crate) const INGRESS_PEER_CAP: &str = crate::status::PEER_CAPABILITY_INGRESS;
 
 /// Max concurrent in-flight peerAPI requests served at once. Bounds per-flow spawn fan-out so a
 /// flood can't grow tasks without limit; saturated => drop the flow (fail-closed). Mirrors the
@@ -111,13 +123,16 @@ pub(crate) async fn bind(channel: &Channel, port: u16) -> std::io::Result<TcpLis
 /// (this host's resolver, as Go's exit-node DNS uses the OS resolver) instead of the overlay.
 /// `taildrop` is the configured file store, or `None` when Taildrop is disabled (a `PUT` then `403`s).
 /// `funnel_ingress` is the shared slot the client-side Funnel listener installs its ingress sink
-/// into (see [`crate::funnel`]); a `POST /v0/ingress` is membership-gated, hijacked with
-/// `101 Switching Protocols`, and pushed to the sink when one is present, else `404` (fail-closed).
+/// into (see [`crate::funnel`]); a `POST /v0/ingress` is capability-gated on [`INGRESS_PEER_CAP`],
+/// hijacked with `101 Switching Protocols`, and pushed to the sink when one is present, else `404`
+/// (fail-closed).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve(
     channel: Channel,
     listener: TcpListener,
     view_rx: watch::Receiver<Arc<DnsView>>,
     filter_rx: LiveFilterRx,
+    cap_grants_rx: watch::Receiver<CapGrants>,
     forward_exit_egress: bool,
     host_resolver: Option<SocketAddr>,
     taildrop: Option<Arc<TaildropStore>>,
@@ -148,6 +163,7 @@ pub(crate) async fn serve(
         let channel = channel.clone();
         let view_rx = view_rx.clone();
         let filter_rx = filter_rx.clone();
+        let cap_grants_rx = cap_grants_rx.clone();
         let taildrop = taildrop.clone();
         let funnel_ingress = funnel_ingress.clone();
         tokio::spawn(async move {
@@ -159,6 +175,7 @@ pub(crate) async fn serve(
                     &channel,
                     &view_rx,
                     &filter_rx,
+                    &cap_grants_rx,
                     forward_exit_egress,
                     host_resolver,
                     taildrop,
@@ -176,11 +193,13 @@ pub(crate) async fn serve(
 /// Read one request's headers off `stream`, classify the route, and dispatch. Reads only up to the
 /// `\r\n\r\n` terminator here; each handler consumes its own body from the already-read `seed` plus
 /// the remaining stream.
+#[allow(clippy::too_many_arguments)]
 async fn route_conn(
     mut stream: TcpStream,
     channel: &Channel,
     view_rx: &watch::Receiver<Arc<DnsView>>,
     filter_rx: &LiveFilterRx,
+    cap_grants_rx: &watch::Receiver<CapGrants>,
     forward_exit_egress: bool,
     host_resolver: Option<SocketAddr>,
     taildrop: Option<Arc<TaildropStore>>,
@@ -241,6 +260,8 @@ async fn route_conn(
                 content_length,
                 src,
                 view_rx,
+                filter_rx,
+                cap_grants_rx,
                 taildrop,
             )
             .await
@@ -254,7 +275,17 @@ async fn route_conn(
             let target = header_value(&req, INGRESS_TARGET_HEADER).map(str::to_owned);
             let src_header = header_value(&req, INGRESS_SRC_HEADER).map(str::to_owned);
             let src = stream.remote_addr();
-            handle_ingress(stream, target, src_header, src, view_rx, funnel_ingress).await
+            handle_ingress(
+                stream,
+                target,
+                src_header,
+                src,
+                view_rx,
+                filter_rx,
+                cap_grants_rx,
+                funnel_ingress,
+            )
+            .await
         }
         Route::IngressMethodNotAllowed => write_status(&mut stream, "405 Method Not Allowed").await,
         // Everything else is handed to the DoH handler (which itself returns 404 for a path that
@@ -420,63 +451,121 @@ enum GateDecision {
     Deny,
 }
 
-/// Decide whether a `PUT /v0/put/` from `src` is authorized, given the live `view`. Fail-closed:
+/// Snapshot the current retained peer-capability grants when a compiled packet filter is active, or
+/// return `None` when no filter has been installed yet (Go `nodeBackend.peerCapsLocked` at
+/// `ipn/ipnlocal/node_backend.go:459-462`: `if filt == nil { return nil }`).
+fn current_cap_grants(
+    filter_rx: &LiveFilterRx,
+    cap_grants_rx: &watch::Receiver<CapGrants>,
+) -> Option<CapGrants> {
+    if filter_rx.borrow().is_none() {
+        return None;
+    }
+    Some(cap_grants_rx.borrow().clone())
+}
+
+/// Resolve `ip` (after unmapping IPv4-mapped IPv6, Go `netaddr.Unmap` at
+/// `ipn/ipnlocal/peerapi.go:210`) to the known tailnet node (peer or self) in `view`.
+fn resolve_source_node(view: &DnsView, ip: std::net::IpAddr) -> Option<&ts_control::Node> {
+    let ip = ip.to_canonical();
+    if let Some((_, peer)) = view.peers.as_ref().and_then(|p| p.get(&ip)) {
+        return Some(peer);
+    }
+    view.self_node
+        .as_ref()
+        .filter(|n| crate::status::node_ips(n).any(|a| a == ip))
+}
+
+/// Whether `peer` is an untagged node owned by the same user as this untagged node — Go
+/// `peerAPIHandler.IsSelfUntagged` (`ipn/ipnlocal/peerapi.go:236,274-276`,
+/// `tailcfg/tailcfg.go:660-662`). Fail-closed: returns `false` when `user_id` is unset (`0`).
+fn is_self_untagged(self_node: &ts_control::Node, peer: &ts_control::Node) -> bool {
+    self_node.tags.is_empty()
+        && peer.tags.is_empty()
+        && self_node.user_id != 0
+        && self_node.user_id == peer.user_id
+}
+
+/// Decide whether a `PUT /v0/put/` from `src` is authorized, given the live `view` and
+/// `cap_grants`, mirroring Go `canPutFile` and `handlePeerPutWithBackend`
+/// (`feature/taildrop/peerapi.go:27-33,64-71`, `feature/taildrop/ext.go:139`,
+/// `ipn/ipnlocal/peerapi.go:220-276`). Fail-closed:
 ///
-/// - No store configured ⇒ `Deny` (handled by the caller before this, but modeled here for tests).
-/// - Self node missing the [`FILE_SHARING_NODE_CAP`] node cap ⇒ `Deny`.
+/// - No store configured ⇒ `Deny`.
+/// - No self node or self node missing [`FILE_SHARING_NODE_CAP`] ⇒ `Deny`.
 /// - Source IP does not resolve to a known tailnet peer or this node ⇒ `Deny`.
+/// - Source peer is `UnsignedPeerAPIOnly` ⇒ `Deny` (`feature/taildrop/peerapi.go:28-31`).
+/// - Otherwise allowed iff `IsSelfUntagged` holds **or** `cap_grants` grants
+///   [`FILE_SHARING_SEND_PEER_CAP`] to `src` (`feature/taildrop/peerapi.go:32`).
 ///
-/// See the module-level "Documented limitation (peer-cap)" note: the per-peer `FILE_SHARING_SEND`
-/// grant is not checkable from runtime state, so the known-source check is the partial substitute.
 /// Pure (no I/O) so it is unit-testable without a live stream.
-fn gate_taildrop(view: &DnsView, src: SocketAddr, store_configured: bool) -> GateDecision {
+fn gate_taildrop(
+    view: &DnsView,
+    cap_grants: &[ts_packetfilter_state::CapGrant],
+    src: SocketAddr,
+    store_configured: bool,
+) -> GateDecision {
     if !store_configured {
         return GateDecision::Deny;
     }
 
-    // Node-level opt-in: this node must hold the file-sharing capability.
-    let node_ok = view
-        .self_node
-        .as_ref()
-        .is_some_and(|n| n.has_node_attr(FILE_SHARING_NODE_CAP));
-    if !node_ok {
+    let Some(self_node) = view.self_node.as_ref() else {
+        return GateDecision::Deny;
+    };
+
+    // Node-level opt-in: this node must hold the file-sharing capability
+    // (Go `feature/taildrop/ext.go:139`, `feature/taildrop/peerapi.go:68-71`).
+    if !self_node.has_node_attr(FILE_SHARING_NODE_CAP) {
         return GateDecision::Deny;
     }
 
-    // Partial peer check: the source must be a known tailnet node (peer or self). The full
-    // FILE_SHARING_SEND peer-cap check is not yet possible (see module docs). Resolve against the
-    // shared view's peer DB / self node directly (DnsView's fields are crate-visible).
-    if !source_is_known_node(view, src.ip()) {
+    let Some(peer) = resolve_source_node(view, src.ip()) else {
+        return GateDecision::Deny;
+    };
+
+    // Unsigned peers can never send files (Go `feature/taildrop/peerapi.go:28-31`).
+    if peer.unsigned_peer_api_only {
         return GateDecision::Deny;
     }
 
-    GateDecision::Allow
-}
-
-/// Whether `ip` belongs to a known tailnet peer or this node, per the shared view.
-fn source_is_known_node(view: &DnsView, ip: std::net::IpAddr) -> bool {
-    if view.peers.as_ref().and_then(|p| p.get(&ip)).is_some() {
-        return true;
+    // Same-user untagged peer, OR peer holds `https://tailscale.com/cap/file-send`
+    // (Go `feature/taildrop/peerapi.go:32`).
+    if is_self_untagged(self_node, peer) {
+        return GateDecision::Allow;
     }
-    view.self_node.as_ref().is_some_and(|n| {
-        std::net::IpAddr::from(n.tailnet_address.ipv4.addr()) == ip
-            || std::net::IpAddr::from(n.tailnet_address.ipv6.addr()) == ip
-    })
+    let caps = crate::status::peer_caps_for_src(cap_grants, src.ip(), peer, self_node);
+    if caps.contains_key(FILE_SHARING_SEND_PEER_CAP) {
+        GateDecision::Allow
+    } else {
+        GateDecision::Deny
+    }
 }
 
-/// Decide whether a `POST /v0/ingress` from `src` is authorized, given the live `view`. Fail-closed,
-/// mirroring [`gate_taildrop`]'s membership substitute: the relay is a current tailnet peer, so the
-/// source must resolve to a known tailnet node (peer or self); an ingress POST from a non-member is
-/// rejected. Pure (no I/O) so it is unit-testable without a live stream.
+/// Decide whether a `POST /v0/ingress` from `src` is authorized, given the live `view` and
+/// `cap_grants`, mirroring Go `peerAPIHandler.canIngress` (`ipn/ipnlocal/peerapi.go:634-636`,
+/// `ipn/ipnlocal/serve.go:1684-1688`). Fail-closed:
 ///
-/// **Documented follow-up:** Go additionally requires the source to be the *specific* Tailscale
-/// ingress-relay node (a relay-specific capability), not merely any tailnet member. That relay-cap
-/// datum is not threaded into the runtime's domain `Node` (same gap as Taildrop's `FILE_SHARING_SEND`
-/// peer-cap — see the module docs), so netmap membership is the v1 gate. The transfer still cannot
-/// happen unless a funnel listener is active (sink installed) AND the `funnel_access` node-attribute
-/// gate passed at `listen_funnel` time, so the surface stays fail-closed.
-fn gate_ingress(view: &DnsView, src: SocketAddr) -> GateDecision {
-    if source_is_known_node(view, src.ip()) {
+/// - No self node or source IP does not resolve to a known tailnet node ⇒ `Deny`.
+/// - Allowed iff `cap_grants` grants [`INGRESS_PEER_CAP`] to `src`. Tailscale Funnel ingress
+///   relays are `UnsignedPeerAPIOnly` by design, and `peer_caps_for_src` preserves
+///   [`INGRESS_PEER_CAP`] for them (Go `capsAllowedForUnsignedPeer`,
+///   `ipn/ipnlocal/node_backend.go:448-453`). Any peer without the capability — including a
+///   same-user peer or self — is refused.
+///
+/// Pure (no I/O) so it is unit-testable without a live stream.
+fn gate_ingress(
+    view: &DnsView,
+    cap_grants: &[ts_packetfilter_state::CapGrant],
+    src: SocketAddr,
+) -> GateDecision {
+    let Some(self_node) = view.self_node.as_ref() else {
+        return GateDecision::Deny;
+    };
+    let Some(peer) = resolve_source_node(view, src.ip()) else {
+        return GateDecision::Deny;
+    };
+    let caps = crate::status::peer_caps_for_src(cap_grants, src.ip(), peer, self_node);
+    if caps.contains_key(INGRESS_PEER_CAP) {
         GateDecision::Allow
     } else {
         GateDecision::Deny
@@ -492,31 +581,46 @@ fn ingress_101_response() -> &'static [u8] {
 
 /// Handle one `POST /v0/ingress` Funnel hand-off from the Tailscale ingress relay.
 ///
-/// Fail-closed in order: (1) the `Tailscale-Ingress-Target` header must be present (a malformed
-/// relay POST → `400`); (2) a funnel listener must be active — the shared slot must hold a
-/// [`FunnelIngressSink`](crate::funnel::FunnelIngressSink) — else `404` (no `listen_funnel` was
-/// called, so we must NOT hijack a conn nothing will serve); (3) the source must be a known tailnet
-/// node ([`gate_ingress`]) else `403`. Only then do we write `101 Switching Protocols` to hijack the
-/// connection into a raw stream and push it (with the parsed target/src) to the funnel manager's
-/// sink. If the sink is full/closed at push time, the (already-hijacked) connection is dropped
-/// (fail-closed) — we never fall back to anything.
+/// Fail-closed in order (Go `ipn/ipnlocal/serve.go:1684-1739`): (1) the source must hold
+/// [`INGRESS_PEER_CAP`] ([`gate_ingress`]) else `403` (checked first so an unauthorized peer cannot
+/// probe whether a funnel listener is active); (2) the `Tailscale-Ingress-Target` header must be
+/// present (a malformed relay POST → `400`); (3) a funnel listener must be active — the shared slot
+/// must hold a [`FunnelIngressSink`](crate::funnel::FunnelIngressSink) — else `404` (no
+/// `listen_funnel` was called, so we must NOT hijack a conn nothing will serve). Only then do we
+/// write `101 Switching Protocols` to hijack the connection into a raw stream and push it (with the
+/// parsed target/src) to the funnel manager's sink. If the sink is full/closed at push time, the
+/// (already-hijacked) connection is dropped (fail-closed) — we never fall back to anything.
 ///
 /// Anti-leak: the hijacked stream is the overlay peerAPI connection (never a host socket); TLS is
 /// terminated downstream by the funnel manager on that same overlay stream.
+#[allow(clippy::too_many_arguments)]
 async fn handle_ingress(
     mut stream: TcpStream,
     target: Option<String>,
     src_header: Option<String>,
     src: SocketAddr,
     view_rx: &watch::Receiver<Arc<DnsView>>,
+    filter_rx: &LiveFilterRx,
+    cap_grants_rx: &watch::Receiver<CapGrants>,
     funnel_ingress: &FunnelIngressSlot,
 ) -> std::io::Result<()> {
-    // (1) The target header is mandatory — it names the service this node must serve.
+    // (1) Capability gate first (Go `ipn/ipnlocal/serve.go:1684-1688`): deny peers without
+    // `https://tailscale.com/cap/ingress` before validating headers or leaking funnel state.
+    {
+        let view = view_rx.borrow().clone();
+        let grants = current_cap_grants(filter_rx, cap_grants_rx);
+        let grants_slice = grants.as_deref().map_or(&[][..], Vec::as_slice);
+        if gate_ingress(&view, grants_slice, src) == GateDecision::Deny {
+            return write_status(&mut stream, "403 Forbidden").await;
+        }
+    }
+
+    // (2) The target header is mandatory — it names the service this node must serve.
     let Some(target) = target else {
         return write_status(&mut stream, "400 Bad Request").await;
     };
 
-    // (2) A funnel listener must be active (sink installed). Snapshot the sink under the lock, then
+    // (3) A funnel listener must be active (sink installed). Snapshot the sink under the lock, then
     // release it before any await — never hold a std Mutex across `.await`.
     let sink = {
         let guard = funnel_ingress.lock().unwrap_or_else(|e| e.into_inner());
@@ -525,14 +629,6 @@ async fn handle_ingress(
     let Some(sink) = sink else {
         return write_status(&mut stream, "404 Not Found").await;
     };
-
-    // (3) Membership gate (fail-closed): the relay must be a current tailnet node.
-    {
-        let view = view_rx.borrow().clone();
-        if gate_ingress(&view, src) == GateDecision::Deny {
-            return write_status(&mut stream, "403 Forbidden").await;
-        }
-    }
 
     // Hijack: switch the connection into a raw bidirectional stream. From here on the bytes are the
     // public client's TLS, terminated downstream by the funnel manager.
@@ -612,6 +708,8 @@ async fn handle_taildrop_put(
     content_length: Option<u64>,
     src: SocketAddr,
     view_rx: &watch::Receiver<Arc<DnsView>>,
+    filter_rx: &LiveFilterRx,
+    cap_grants_rx: &watch::Receiver<CapGrants>,
     taildrop: Option<Arc<TaildropStore>>,
 ) -> std::io::Result<()> {
     // Access gate first — before any name decode or filesystem path is built.
@@ -620,7 +718,9 @@ async fn handle_taildrop_put(
     };
     {
         let view = view_rx.borrow().clone();
-        if gate_taildrop(&view, src, true) == GateDecision::Deny {
+        let grants = current_cap_grants(filter_rx, cap_grants_rx);
+        let grants_slice = grants.as_deref().map_or(&[][..], Vec::as_slice);
+        if gate_taildrop(&view, grants_slice, src, true) == GateDecision::Deny {
             return write_status(&mut stream, "403 Forbidden").await;
         }
     }
@@ -771,7 +871,12 @@ mod tests {
         );
         let mut guard = SecurityGuard::new(shutdown);
         guard.watch(&env.bus);
-        let actor = MagicDnsActor::spawn((env.clone(), channel, watch::channel(None).1));
+        let actor = MagicDnsActor::spawn((
+            env.clone(),
+            channel,
+            watch::channel(None).1,
+            watch::channel(Default::default()).1,
+        ));
         guard.watch(&actor);
         (guard, actor, env)
     }
@@ -965,12 +1070,13 @@ mod tests {
         }
     }
 
-    /// A `DnsView` whose self node holds (or not) the file-sharing node cap, and a peer DB with the
-    /// given peer IPs present.
+    /// A `DnsView` whose self node holds (or not) the file-sharing node cap (owned by user 10),
+    /// and a peer DB with the given peer IPs present (also owned by user 10, untagged).
     fn view_with(node_has_cap: bool, peer_ips: &[Ipv4Addr]) -> DnsView {
         use crate::peer_tracker::PeerDb;
 
         let mut self_node = node_at("self", "100.64.0.1");
+        self_node.user_id = 10;
         if node_has_cap {
             self_node
                 .cap_map
@@ -979,7 +1085,9 @@ mod tests {
 
         let mut db = PeerDb::default();
         for (i, ip) in peer_ips.iter().enumerate() {
-            db.upsert(&node_at(&format!("peer{i}"), &ip.to_string()));
+            let mut peer = node_at(&format!("peer{i}"), &ip.to_string());
+            peer.user_id = 10;
+            db.upsert(&peer);
         }
 
         DnsView {
@@ -992,6 +1100,32 @@ mod tests {
         }
     }
 
+    fn view_with_nodes(self_node: ts_control::Node, peers: &[ts_control::Node]) -> DnsView {
+        use crate::peer_tracker::PeerDb;
+
+        let mut db = PeerDb::default();
+        for peer in peers {
+            db.upsert(peer);
+        }
+        DnsView {
+            self_node: Some(self_node),
+            peers: Some(Arc::new(db)),
+            accept_dns: true,
+            ..Default::default()
+        }
+    }
+
+    fn cap_grant(src_cidr: &str, dst_cidr: &str, cap: &str) -> ts_packetfilter_state::CapGrant {
+        use std::collections::BTreeMap;
+
+        ts_packetfilter_state::CapGrant {
+            src_pfxs: vec![src_cidr.parse().unwrap()],
+            src_node_caps: Vec::new(),
+            dst_pfxs: vec![dst_cidr.parse().unwrap()],
+            caps: BTreeMap::from([(cap.to_string(), Vec::new())]),
+        }
+    }
+
     fn src(ip: &str) -> SocketAddr {
         SocketAddr::new(IpAddr::V4(ip.parse().unwrap()), 41234)
     }
@@ -1000,17 +1134,22 @@ mod tests {
     fn gate_denies_without_store() {
         let v = view_with(true, &["100.64.0.9".parse().unwrap()]);
         assert_eq!(
-            gate_taildrop(&v, src("100.64.0.9"), false),
+            gate_taildrop(&v, &[], src("100.64.0.9"), false),
             GateDecision::Deny
         );
     }
 
     #[test]
     fn gate_denies_when_node_lacks_file_sharing_cap() {
-        // Store configured + known peer source, but the node does NOT hold the file-sharing cap.
+        // Store configured + same-user untagged peer source, but the node lacks file-sharing cap.
         let v = view_with(false, &["100.64.0.9".parse().unwrap()]);
+        let grants = [cap_grant(
+            "100.64.0.9/32",
+            "100.64.0.1/32",
+            FILE_SHARING_SEND_PEER_CAP,
+        )];
         assert_eq!(
-            gate_taildrop(&v, src("100.64.0.9"), true),
+            gate_taildrop(&v, &grants, src("100.64.0.9"), true),
             GateDecision::Deny
         );
     }
@@ -1018,19 +1157,181 @@ mod tests {
     #[test]
     fn gate_denies_unknown_source_ip() {
         let v = view_with(true, &["100.64.0.9".parse().unwrap()]);
-        // A source IP that is neither a known peer nor this node.
+        // Even if a cap grant covers the IP, an unknown source is refused (Go WhoIs check).
+        let grants = [cap_grant(
+            "198.51.100.7/32",
+            "100.64.0.1/32",
+            FILE_SHARING_SEND_PEER_CAP,
+        )];
         assert_eq!(
-            gate_taildrop(&v, src("198.51.100.7"), true),
+            gate_taildrop(&v, &grants, src("198.51.100.7"), true),
             GateDecision::Deny
         );
     }
 
     #[test]
-    fn gate_allows_known_peer_with_node_cap_and_store() {
+    fn gate_taildrop_allows_same_user_untagged_without_peer_cap() {
         let v = view_with(true, &["100.64.0.9".parse().unwrap()]);
         assert_eq!(
-            gate_taildrop(&v, src("100.64.0.9"), true),
+            gate_taildrop(&v, &[], src("100.64.0.9"), true),
             GateDecision::Allow
+        );
+    }
+
+    #[test]
+    fn gate_taildrop_denies_other_user_without_file_send_cap_and_allows_with_cap() {
+        let mut self_node = node_at("self", "100.64.0.1");
+        self_node.user_id = 10;
+        self_node
+            .cap_map
+            .insert(FILE_SHARING_NODE_CAP.to_string(), Vec::new());
+
+        let mut other = node_at("other", "100.64.0.9");
+        other.user_id = 20;
+        let v = view_with_nodes(self_node, &[other]);
+
+        // No grants → Deny (fail-closed).
+        assert_eq!(
+            gate_taildrop(&v, &[], src("100.64.0.9"), true),
+            GateDecision::Deny
+        );
+
+        // Unrelated peer cap → Deny.
+        let wrong_cap = [cap_grant(
+            "100.64.0.9/32",
+            "100.64.0.1/32",
+            INGRESS_PEER_CAP,
+        )];
+        assert_eq!(
+            gate_taildrop(&v, &wrong_cap, src("100.64.0.9"), true),
+            GateDecision::Deny
+        );
+
+        // Grant for a different peer or destination → Deny.
+        let wrong_peer = [cap_grant(
+            "100.64.0.10/32",
+            "100.64.0.1/32",
+            FILE_SHARING_SEND_PEER_CAP,
+        )];
+        assert_eq!(
+            gate_taildrop(&v, &wrong_peer, src("100.64.0.9"), true),
+            GateDecision::Deny
+        );
+
+        // Matching `file-send` peer cap → Allow (Go `feature/taildrop/peerapi.go:32`).
+        let send_cap = [cap_grant(
+            "100.64.0.9/32",
+            "100.64.0.1/32",
+            FILE_SHARING_SEND_PEER_CAP,
+        )];
+        assert_eq!(
+            gate_taildrop(&v, &send_cap, src("100.64.0.9"), true),
+            GateDecision::Allow
+        );
+
+        // IPv4-mapped IPv6 source unmaps to IPv4 (Go `netaddr.Unmap`, `peerapi.go:210`).
+        let mapped = SocketAddr::new(IpAddr::V6("::ffff:100.64.0.9".parse().unwrap()), 41234);
+        assert_eq!(
+            gate_taildrop(&v, &send_cap, mapped, true),
+            GateDecision::Allow
+        );
+    }
+
+    #[test]
+    fn gate_taildrop_requires_peer_cap_for_tagged_nodes_and_unset_user() {
+        let mut self_node = node_at("self", "100.64.0.1");
+        self_node.user_id = 10;
+        self_node
+            .cap_map
+            .insert(FILE_SHARING_NODE_CAP.to_string(), Vec::new());
+
+        let mut tagged_peer = node_at("tagged", "100.64.0.9");
+        tagged_peer.user_id = 10;
+        tagged_peer.tags = vec!["tag:server".to_string()];
+
+        let v = view_with_nodes(self_node.clone(), &[tagged_peer]);
+        // Same user_id, but peer is tagged → IsSelfUntagged is false → Deny without file-send.
+        assert_eq!(
+            gate_taildrop(&v, &[], src("100.64.0.9"), true),
+            GateDecision::Deny
+        );
+        // With file-send cap, tagged peer is allowed.
+        let send_cap = [cap_grant(
+            "100.64.0.9/32",
+            "100.64.0.1/32",
+            FILE_SHARING_SEND_PEER_CAP,
+        )];
+        assert_eq!(
+            gate_taildrop(&v, &send_cap, src("100.64.0.9"), true),
+            GateDecision::Allow
+        );
+
+        // Self is tagged → IsSelfUntagged is false even for an untagged peer with same user_id.
+        let mut tagged_self = self_node;
+        tagged_self.tags = vec!["tag:box".to_string()];
+        let mut untagged_peer = node_at("untagged", "100.64.0.9");
+        untagged_peer.user_id = 10;
+        let v_tagged_self = view_with_nodes(tagged_self, &[untagged_peer]);
+        assert_eq!(
+            gate_taildrop(&v_tagged_self, &[], src("100.64.0.9"), true),
+            GateDecision::Deny
+        );
+
+        // Unset user_id (0) on both self and peer → Deny by default without file-send cap.
+        let mut zero_self = node_at("self", "100.64.0.1");
+        zero_self
+            .cap_map
+            .insert(FILE_SHARING_NODE_CAP.to_string(), Vec::new());
+        let zero_peer = node_at("peer", "100.64.0.9");
+        let v_zero = view_with_nodes(zero_self, &[zero_peer]);
+        assert_eq!(
+            gate_taildrop(&v_zero, &[], src("100.64.0.9"), true),
+            GateDecision::Deny
+        );
+    }
+
+    #[test]
+    fn gate_taildrop_denies_unsigned_peer_even_with_cap_or_same_user() {
+        let mut self_node = node_at("self", "100.64.0.1");
+        self_node.user_id = 10;
+        self_node
+            .cap_map
+            .insert(FILE_SHARING_NODE_CAP.to_string(), Vec::new());
+
+        let mut unsigned = node_at("unsigned", "100.64.0.9");
+        unsigned.user_id = 10;
+        unsigned.unsigned_peer_api_only = true;
+
+        let v = view_with_nodes(self_node, &[unsigned]);
+        let send_cap = [cap_grant(
+            "100.64.0.9/32",
+            "100.64.0.1/32",
+            FILE_SHARING_SEND_PEER_CAP,
+        )];
+        // Go `feature/taildrop/peerapi.go:28-31`: UnsignedPeerAPIOnly peers can never send files.
+        assert_eq!(
+            gate_taildrop(&v, &send_cap, src("100.64.0.9"), true),
+            GateDecision::Deny
+        );
+    }
+
+    #[test]
+    fn current_cap_grants_is_empty_without_compiled_filter() {
+        let grants = Arc::new(vec![cap_grant(
+            "100.64.0.9/32",
+            "100.64.0.1/32",
+            INGRESS_PEER_CAP,
+        )]);
+        let (filter_tx, filter_rx) = watch::channel(None);
+        let (_grants_tx, cap_grants_rx) = watch::channel(grants.clone());
+        assert!(current_cap_grants(&filter_rx, &cap_grants_rx).is_none());
+
+        filter_tx.send_replace(Some(crate::packetfilter::PacketFilterState(Arc::new(
+            ts_packetfilter::HashbrownFilter::default(),
+        ))));
+        assert_eq!(
+            current_cap_grants(&filter_rx, &cap_grants_rx).as_deref(),
+            Some(grants.as_ref())
         );
     }
 
@@ -1205,6 +1506,7 @@ mod tests {
         body: &[u8],
         store: Option<Arc<TaildropStore>>,
         view: &DnsView,
+        cap_grants: &[ts_packetfilter_state::CapGrant],
         src: SocketAddr,
     ) -> (String, Vec<u8>) {
         // Status helper mirroring `peerapi_doh::write_status`'s wire shape closely enough for the
@@ -1226,7 +1528,7 @@ mod tests {
                 let Some(store) = store else {
                     return status("403 Forbidden");
                 };
-                if gate_taildrop(view, src, true) == GateDecision::Deny {
+                if gate_taildrop(view, cap_grants, src, true) == GateDecision::Deny {
                     return status("403 Forbidden");
                 }
                 let Some(content_length) = content_length else {
@@ -1271,6 +1573,7 @@ mod tests {
             body,
             Some(store.clone()),
             &view,
+            &[],
             src("100.64.0.9"),
         )
         .await;
@@ -1295,6 +1598,7 @@ mod tests {
             b"x",
             None,
             &view,
+            &[],
             src("100.64.0.9"),
         )
         .await;
@@ -1308,8 +1612,31 @@ mod tests {
             "/v0/put/x.txt",
             Some(1),
             b"x",
-            Some(store),
+            Some(store.clone()),
             &no_cap,
+            &[],
+            src("100.64.0.9"),
+        )
+        .await;
+        assert_eq!(line, "HTTP/1.1 403 Forbidden");
+
+        // Different-user peer without `file-send` cap → gate Deny → 403.
+        let mut self_node = node_at("self", "100.64.0.1");
+        self_node.user_id = 10;
+        self_node
+            .cap_map
+            .insert(FILE_SHARING_NODE_CAP.to_string(), Vec::new());
+        let mut other = node_at("other", "100.64.0.9");
+        other.user_id = 20;
+        let other_view = view_with_nodes(self_node, &[other]);
+        let (line, _) = taildrop_request_path(
+            "PUT",
+            "/v0/put/x.txt",
+            Some(1),
+            b"x",
+            Some(store),
+            &other_view,
+            &[],
             src("100.64.0.9"),
         )
         .await;
@@ -1331,6 +1658,7 @@ mod tests {
             b"x",
             Some(store),
             &view,
+            &[],
             src("100.64.0.9"),
         )
         .await;
@@ -1350,6 +1678,7 @@ mod tests {
             b"x",
             Some(store),
             &view,
+            &[],
             src("100.64.0.9"),
         )
         .await;
@@ -1387,15 +1716,63 @@ mod tests {
     }
 
     #[test]
-    fn gate_ingress_allows_known_node_denies_unknown() {
-        // Mirror the Taildrop membership gate: a source that resolves to a known tailnet node (peer
-        // or self) is allowed; an off-tailnet source is denied (fail-closed).
+    fn gate_ingress_requires_ingress_peer_cap() {
         let v = view_with(true, &["100.64.0.9".parse().unwrap()]);
-        assert_eq!(gate_ingress(&v, src("100.64.0.9")), GateDecision::Allow);
-        // Self node is at 100.64.0.1 (see `view_with`).
-        assert_eq!(gate_ingress(&v, src("100.64.0.1")), GateDecision::Allow);
-        // Unknown / off-tailnet source → Deny.
-        assert_eq!(gate_ingress(&v, src("198.51.100.7")), GateDecision::Deny);
+        // Same-user known peer and self without `https://tailscale.com/cap/ingress` → Deny.
+        assert_eq!(gate_ingress(&v, &[], src("100.64.0.9")), GateDecision::Deny);
+        assert_eq!(gate_ingress(&v, &[], src("100.64.0.1")), GateDecision::Deny);
+
+        // Unrelated cap → Deny.
+        let other_cap = [cap_grant(
+            "100.64.0.9/32",
+            "100.64.0.1/32",
+            FILE_SHARING_SEND_PEER_CAP,
+        )];
+        assert_eq!(
+            gate_ingress(&v, &other_cap, src("100.64.0.9")),
+            GateDecision::Deny
+        );
+
+        // Matching `ingress` peer cap → Allow (Go `ipn/ipnlocal/peerapi.go:634-636`).
+        let ingress_cap = [cap_grant(
+            "100.64.0.9/32",
+            "100.64.0.1/32",
+            INGRESS_PEER_CAP,
+        )];
+        assert_eq!(
+            gate_ingress(&v, &ingress_cap, src("100.64.0.9")),
+            GateDecision::Allow
+        );
+
+        // Unknown / off-tailnet source is denied even if a grant CIDR covers it.
+        let wide_ingress = [cap_grant("0.0.0.0/0", "100.64.0.1/32", INGRESS_PEER_CAP)];
+        assert_eq!(
+            gate_ingress(&v, &wide_ingress, src("198.51.100.7")),
+            GateDecision::Deny
+        );
+    }
+
+    #[test]
+    fn gate_ingress_allows_unsigned_funnel_relay_with_ingress_cap() {
+        // Funnel ingress relays are `UnsignedPeerAPIOnly` by design; Go `capsAllowedForUnsignedPeer`
+        // (`ipn/ipnlocal/node_backend.go:448-453`) keeps `peercap.Ingress` while stripping all other
+        // capabilities.
+        let self_node = node_at("self", "100.64.0.1");
+        let mut relay = node_at("funnel-relay", "100.64.0.9");
+        relay.unsigned_peer_api_only = true;
+        let v = view_with_nodes(self_node, &[relay]);
+
+        assert_eq!(gate_ingress(&v, &[], src("100.64.0.9")), GateDecision::Deny);
+
+        let ingress_cap = [cap_grant(
+            "100.64.0.9/32",
+            "100.64.0.1/32",
+            INGRESS_PEER_CAP,
+        )];
+        assert_eq!(
+            gate_ingress(&v, &ingress_cap, src("100.64.0.9")),
+            GateDecision::Allow
+        );
     }
 
     #[test]
@@ -1403,7 +1780,11 @@ mod tests {
         // An empty view (no self node, no peers) denies every source — fail-closed before any
         // funnel listener could ever be reached.
         let v = DnsView::default();
-        assert_eq!(gate_ingress(&v, src("100.64.0.9")), GateDecision::Deny);
+        let wide_ingress = [cap_grant("0.0.0.0/0", "0.0.0.0/0", INGRESS_PEER_CAP)];
+        assert_eq!(
+            gate_ingress(&v, &wide_ingress, src("100.64.0.9")),
+            GateDecision::Deny
+        );
     }
 
     #[test]
