@@ -513,9 +513,10 @@ fn lan_subnets_for(if_name: &str, exit_node_configured: bool) -> Vec<ipnet::IpNe
 ///   [`Env::exit_node`](crate::env::Env::exit_node) is `Some`), both `0.0.0.0/0` and `::/0` are
 ///   installed into the TUN unconditionally (Go `local.go:6959-6977`) so neither IPv4 nor IPv6
 ///   traffic leaks out the local network when the exit selector is unmatched, offline, or expired.
-/// * When an exit node is configured and `allow_lan_access` is `false`, external LAN subnets are
-///   routed into the TUN (`local.go:6988-6991`); when `true`, they are placed in `local_routes` /
-///   `local_routes_v6` and stay on the local network (`local.go:6985-6986`).
+/// * When an exit node is configured and `allow_lan_access` is `false`, external LAN subnets go
+///   in `lan_routes` / `lan_routes_v6`, routed into the TUN best effort (`local.go:6988-6991`);
+///   when `true`, they go in `local_routes` / `local_routes_v6` and stay on the local network
+///   (`local.go:6985-6986`).
 /// * Peer CGNAT `/32`s collapse into `100.64.0.0/10` past the threshold, and peer Tailscale ULA
 ///   `/128`s collapse into `fd7a:115c:a1e0::/48` (Go `net/routemanager/routemanager.go:962-975`).
 pub(crate) fn host_routes_from_node(
@@ -576,7 +577,10 @@ pub(crate) fn host_routes_from_node(
 
     // Go v1.106.0 ipn/ipnlocal/local.go:6953-6998: whenever an exit node is configured, install
     // both `0.0.0.0/0` and `::/0` into the TUN unconditionally, and route external LAN subnets
-    // into the TUN iff `!allow_lan_access` (otherwise record them in `local_routes`).
+    // into the TUN iff `!allow_lan_access` (otherwise record them in `local_routes`). LAN routes
+    // are best effort (`HostRoutes::lan_routes`): an OS that refuses one keeps that subnet local.
+    let mut lan_routes: Vec<ipnet::Ipv4Net> = Vec::new();
+    let mut lan_routes_v6: Vec<ipnet::Ipv6Net> = Vec::new();
     let mut local_routes: Vec<ipnet::Ipv4Net> = Vec::new();
     let mut local_routes_v6: Vec<ipnet::Ipv6Net> = Vec::new();
     if let Some(exit) = exit_node {
@@ -587,26 +591,22 @@ pub(crate) fn host_routes_from_node(
             .expect("::/0 is a valid prefix");
         push_v6(&mut routed_v6, default_v6);
 
+        let (v4_out, v6_out) = if exit.allow_lan_access {
+            (&mut local_routes, &mut local_routes_v6)
+        } else {
+            (&mut lan_routes, &mut lan_routes_v6)
+        };
         for lan in exit.lan_subnets {
-            if exit.allow_lan_access {
-                match lan {
-                    ipnet::IpNet::V4(v4) => {
-                        let net = v4.trunc();
-                        if !local_routes.contains(&net) {
-                            local_routes.push(net);
-                        }
-                    }
-                    ipnet::IpNet::V6(v6) => {
-                        let net = v6.trunc();
-                        if !local_routes_v6.contains(&net) {
-                            local_routes_v6.push(net);
-                        }
+            match lan.trunc() {
+                ipnet::IpNet::V4(v4) => {
+                    if !v4_out.contains(&v4) {
+                        v4_out.push(v4);
                     }
                 }
-            } else {
-                match lan {
-                    ipnet::IpNet::V4(v4) => push_v4(&mut routed, v4.trunc()),
-                    ipnet::IpNet::V6(v6) => push_v6(&mut routed_v6, v6.trunc()),
+                ipnet::IpNet::V6(v6) => {
+                    if !v6_out.contains(&v6) {
+                        v6_out.push(v6);
+                    }
                 }
             }
         }
@@ -628,6 +628,8 @@ pub(crate) fn host_routes_from_node(
         routed,
         self_v6: Some(self_v6),
         routed_v6,
+        lan_routes,
+        lan_routes_v6,
         local_routes,
         local_routes_v6,
     }
@@ -2561,8 +2563,10 @@ mod tests {
         );
         assert!(blocked.routed.contains(&default_v4));
         assert!(blocked.routed_v6.contains(&default_v6));
-        assert!(blocked.routed.contains(&lan_v4));
-        assert!(blocked.routed_v6.contains(&lan_v6));
+        assert_eq!(blocked.lan_routes, vec![lan_v4]);
+        assert_eq!(blocked.lan_routes_v6, vec![lan_v6]);
+        assert!(!blocked.routed.contains(&lan_v4));
+        assert!(!blocked.routed_v6.contains(&lan_v6));
         assert!(blocked.local_routes.is_empty());
         assert!(blocked.local_routes_v6.is_empty());
 
@@ -2582,6 +2586,7 @@ mod tests {
         assert!(allowed.routed_v6.contains(&default_v6));
         assert!(!allowed.routed.contains(&lan_v4));
         assert!(!allowed.routed_v6.contains(&lan_v6));
+        assert!(allowed.lan_routes.is_empty() && allowed.lan_routes_v6.is_empty());
         assert_eq!(allowed.local_routes, vec![lan_v4]);
         assert_eq!(allowed.local_routes_v6, vec![lan_v6]);
 
@@ -2589,8 +2594,7 @@ mod tests {
         let cleared = host_routes_from_node(&node, None, "utun9".to_owned(), false, None, false);
         assert!(!cleared.routed.contains(&default_v4));
         assert!(!cleared.routed_v6.contains(&default_v6));
-        assert!(!cleared.routed.contains(&lan_v4));
-        assert!(!cleared.routed_v6.contains(&lan_v6));
+        assert!(cleared.lan_routes.is_empty() && cleared.lan_routes_v6.is_empty());
         assert!(cleared.local_routes.is_empty());
         assert!(cleared.local_routes_v6.is_empty());
     }
@@ -6023,8 +6027,8 @@ mod tests {
                 );
                 assert!(calls[0].routed.contains(&default_v4));
                 assert!(calls[0].routed_v6.contains(&default_v6));
-                assert!(calls[0].routed.contains(&lan_v4));
-                assert!(calls[0].routed_v6.contains(&lan_v6));
+                assert_eq!(calls[0].lan_routes, vec![lan_v4]);
+                assert_eq!(calls[0].lan_routes_v6, vec![lan_v6]);
                 assert!(calls[0].local_routes.is_empty());
                 assert!(calls[0].local_routes_v6.is_empty());
             }
@@ -6039,6 +6043,7 @@ mod tests {
                 assert!(allowed.routed_v6.contains(&default_v6));
                 assert!(!allowed.routed.contains(&lan_v4));
                 assert!(!allowed.routed_v6.contains(&lan_v6));
+                assert!(allowed.lan_routes.is_empty() && allowed.lan_routes_v6.is_empty());
                 assert_eq!(allowed.local_routes, vec![lan_v4]);
                 assert_eq!(allowed.local_routes_v6, vec![lan_v6]);
             }
@@ -6051,8 +6056,7 @@ mod tests {
                 let cleared = calls.last().unwrap();
                 assert!(!cleared.routed.contains(&default_v4));
                 assert!(!cleared.routed_v6.contains(&default_v6));
-                assert!(!cleared.routed.contains(&lan_v4));
-                assert!(!cleared.routed_v6.contains(&lan_v6));
+                assert!(cleared.lan_routes.is_empty() && cleared.lan_routes_v6.is_empty());
                 assert!(cleared.local_routes.is_empty());
                 assert!(cleared.local_routes_v6.is_empty());
             }

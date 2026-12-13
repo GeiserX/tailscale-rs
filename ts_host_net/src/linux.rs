@@ -34,7 +34,7 @@ use core::net::Ipv4Addr;
 use ipnet::IpNet;
 
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
-use crate::{HostNetError, HostRoutes, expand_all_routes, valid_if_name};
+use crate::{HostNetError, HostRoutes, expand_all_routes, expand_best_effort, valid_if_name};
 
 /// Family flag for `ip(8)` (Go v1.106.0 `wgengine/router/osrouter/router_linux.go:1344-1349`).
 fn dash_fam(net: &IpNet) -> &'static str {
@@ -91,116 +91,133 @@ pub(crate) fn route_del_argv(if_name: &str, net: &IpNet, table: &str) -> Vec<Str
     ]
 }
 
-/// Build the four IPv4 `ip rule add` argvs that route marked underlay packets
+/// Address family of a set of `ip rule`s or of table 52 (Go v1.106.0
+/// `wgengine/router/osrouter/router_linux.go:1502-1507`, `addrFamilies`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Family {
+    V4,
+    V6,
+}
+
+impl Family {
+    /// Both families, in the order rules are installed.
+    pub(crate) const ALL: [Self; 2] = [Self::V4, Self::V6];
+
+    /// The `ip(8)` family flag (Go `dashArg`, router_linux.go:1344-1349).
+    pub(crate) fn flag(self) -> &'static str {
+        match self {
+            Self::V4 => "-4",
+            Self::V6 => "-6",
+        }
+    }
+
+    pub(crate) fn index(self) -> usize {
+        match self {
+            Self::V4 => 0,
+            Self::V6 => 1,
+        }
+    }
+}
+
+/// Build the four `ip rule add` argvs for `family` that route marked underlay packets
 /// (`SO_MARK = 0x80000`) through `main`/`default`/`unreachable` and unmarked host
 /// packets through Tailscale's table 52.
 ///
 /// Port of Go v1.106.0 `wgengine/router/osrouter/router_linux.go:1601-1635,1700-1728`
-/// (`baseIPRules` with `ipPolicyPrefBase = 5200`).
-pub(crate) fn policy_rules_add_argvs() -> [Vec<String>; 4] {
+/// (`baseIPRules` with `ipPolicyPrefBase = 5200`, once per address family).
+pub(crate) fn policy_rules_add_argvs(family: Family) -> [Vec<String>; 4] {
+    let rule = |rest: &[&str]| {
+        let mut argv = vec![
+            family.flag().to_owned(),
+            "rule".to_owned(),
+            "add".to_owned(),
+        ];
+        argv.extend(rest.iter().map(|s| (*s).to_owned()));
+        argv
+    };
     [
-        vec![
-            "-4".to_owned(),
-            "rule".to_owned(),
-            "add".to_owned(),
-            "pref".to_owned(),
-            "5210".to_owned(),
-            "fwmark".to_owned(),
-            LINUX_BYPASS_FWMARK.to_owned(),
-            "table".to_owned(),
-            "main".to_owned(),
-        ],
-        vec![
-            "-4".to_owned(),
-            "rule".to_owned(),
-            "add".to_owned(),
-            "pref".to_owned(),
-            "5230".to_owned(),
-            "fwmark".to_owned(),
-            LINUX_BYPASS_FWMARK.to_owned(),
-            "table".to_owned(),
-            "default".to_owned(),
-        ],
-        vec![
-            "-4".to_owned(),
-            "rule".to_owned(),
-            "add".to_owned(),
-            "pref".to_owned(),
-            "5250".to_owned(),
-            "fwmark".to_owned(),
-            LINUX_BYPASS_FWMARK.to_owned(),
-            "type".to_owned(),
-            "unreachable".to_owned(),
-        ],
-        vec![
-            "-4".to_owned(),
-            "rule".to_owned(),
-            "add".to_owned(),
-            "pref".to_owned(),
-            "5270".to_owned(),
-            "table".to_owned(),
-            TAILSCALE_ROUTE_TABLE.to_owned(),
-        ],
+        rule(&[
+            "pref",
+            "5210",
+            "fwmark",
+            LINUX_BYPASS_FWMARK,
+            "table",
+            "main",
+        ]),
+        rule(&[
+            "pref",
+            "5230",
+            "fwmark",
+            LINUX_BYPASS_FWMARK,
+            "table",
+            "default",
+        ]),
+        rule(&[
+            "pref",
+            "5250",
+            "fwmark",
+            LINUX_BYPASS_FWMARK,
+            "type",
+            "unreachable",
+        ]),
+        rule(&["pref", "5270", "table", TAILSCALE_ROUTE_TABLE]),
     ]
 }
 
-/// Build the four IPv4 `ip rule del` argvs matching [`policy_rules_add_argvs`].
+/// Build the four `ip rule del` argvs matching [`policy_rules_add_argvs`].
 ///
 /// Omits `fwmark` on delete, matching Go v1.106.0
 /// `wgengine/router/osrouter/router_linux.go:1780-1811` (`delIPRulesWithIPCommand`).
-pub(crate) fn policy_rules_del_argvs() -> [Vec<String>; 4] {
+pub(crate) fn policy_rules_del_argvs(family: Family) -> [Vec<String>; 4] {
+    let rule = |rest: &[&str]| {
+        let mut argv = vec![
+            family.flag().to_owned(),
+            "rule".to_owned(),
+            "del".to_owned(),
+        ];
+        argv.extend(rest.iter().map(|s| (*s).to_owned()));
+        argv
+    };
     [
-        vec![
-            "-4".to_owned(),
-            "rule".to_owned(),
-            "del".to_owned(),
-            "pref".to_owned(),
-            "5210".to_owned(),
-            "table".to_owned(),
-            "main".to_owned(),
-        ],
-        vec![
-            "-4".to_owned(),
-            "rule".to_owned(),
-            "del".to_owned(),
-            "pref".to_owned(),
-            "5230".to_owned(),
-            "table".to_owned(),
-            "default".to_owned(),
-        ],
-        vec![
-            "-4".to_owned(),
-            "rule".to_owned(),
-            "del".to_owned(),
-            "pref".to_owned(),
-            "5250".to_owned(),
-            "type".to_owned(),
-            "unreachable".to_owned(),
-        ],
-        vec![
-            "-4".to_owned(),
-            "rule".to_owned(),
-            "del".to_owned(),
-            "pref".to_owned(),
-            "5270".to_owned(),
-            "table".to_owned(),
-            TAILSCALE_ROUTE_TABLE.to_owned(),
-        ],
+        rule(&["pref", "5210", "table", "main"]),
+        rule(&["pref", "5230", "table", "default"]),
+        rule(&["pref", "5250", "type", "unreachable"]),
+        rule(&["pref", "5270", "table", TAILSCALE_ROUTE_TABLE]),
     ]
+}
+
+/// Build the argv that keeps `net` out of table 52 with a `throw` route, so its lookup falls
+/// through to `main` (Go v1.106.0 `wgengine/router/osrouter/router_linux.go:1219-1238`).
+pub(crate) fn throw_replace_argv(net: &IpNet) -> Vec<String> {
+    vec![
+        dash_fam(net).to_owned(),
+        "route".to_owned(),
+        "replace".to_owned(),
+        "throw".to_owned(),
+        net.to_string(),
+        "table".to_owned(),
+        TAILSCALE_ROUTE_TABLE.to_owned(),
+    ]
+}
+
+/// Build the argv that deletes the `throw` route for `net` from table 52 (Go v1.106.0
+/// `wgengine/router/osrouter/router_linux.go:1299-1318`).
+pub(crate) fn throw_del_argv(net: &IpNet) -> Vec<String> {
+    let mut argv = throw_replace_argv(net);
+    argv[2] = "del".to_owned();
+    argv
 }
 
 /// Like Go v1.106.0 wgengine/router/osrouter/router_linux.go:1321-1361,
 /// verify the exact route after a failed delete. Only a successful empty
 /// lookup proves it is already gone. Preserve the delete error otherwise.
+/// `argv` is a `route del` argv; the lookup reuses it with `show`.
 #[cfg(any(target_os = "linux", test))]
 fn delete_route(
-    if_name: &str,
-    net: &IpNet,
-    table: &str,
+    mut argv: Vec<String>,
     run: impl FnOnce(&[String]) -> Result<(), HostNetError>,
     show: impl FnOnce(&[String]) -> Result<Vec<u8>, HostNetError>,
 ) -> Result<(), HostNetError> {
-    let mut argv = route_del_argv(if_name, net, table);
     if let Err(error) = run(&argv) {
         argv[2] = "show".to_owned();
         if !matches!(show(&argv), Ok(output) if output.is_empty()) {
@@ -258,36 +275,64 @@ pub(crate) fn resolvectl_revert_argv(if_name: &str) -> Vec<String> {
 pub(crate) struct InstalledRoutes {
     if_name: String,
     prefixes: Vec<IpNet>,
+    /// Best-effort prefixes whose add failed while they stayed desired. Not retried until they
+    /// leave the desired set, as Go keeps a failed route in `r.routes`
+    /// (`wgengine/router/osrouter/router_userspace_bsd.go:177-195`).
+    refused: Vec<IpNet>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 impl InstalledRoutes {
-    /// As in Go wgengine/router/osrouter/router_linux.go:1869-1920, add
-    /// before deleting and forget a prefix only after a successful delete.
+    /// Install the `routed`/`routed_v6` prefixes of `routes` as required and its
+    /// `lan_routes`/`lan_routes_v6` as best effort. IPv6 prefixes only when `include_v6`.
     pub(crate) fn apply(
         &mut self,
         routes: &HostRoutes,
         include_v6: bool,
+        add: impl FnMut(&str, &IpNet) -> Result<(), HostNetError>,
+        delete: impl FnMut(&str, &IpNet) -> Result<(), HostNetError>,
+    ) -> Result<(), HostNetError> {
+        let required = expand_all_routes(routes, include_v6);
+        let best_effort = expand_best_effort(
+            &routes.lan_routes,
+            &routes.lan_routes_v6,
+            include_v6,
+            &required,
+        );
+        self.apply_sets(&routes.if_name, &required, &best_effort, add, delete)
+    }
+
+    /// As in Go wgengine/router/osrouter/router_linux.go:1869-1920, add
+    /// before deleting and forget a prefix only after a successful delete.
+    ///
+    /// A failed `required` add rolls back this call's additions and returns the error. A failed
+    /// `best_effort` add is logged and skipped.
+    pub(crate) fn apply_sets(
+        &mut self,
+        if_name: &str,
+        required: &[IpNet],
+        best_effort: &[IpNet],
         mut add: impl FnMut(&str, &IpNet) -> Result<(), HostNetError>,
         delete: impl FnMut(&str, &IpNet) -> Result<(), HostNetError>,
     ) -> Result<(), HostNetError> {
-        if !valid_if_name(&routes.if_name) {
+        if !valid_if_name(if_name) {
             return Err(HostNetError::Route(format!(
-                "invalid interface name: {:?}",
-                routes.if_name
+                "invalid interface name: {if_name:?}"
             )));
         }
         // The actor owns one device. Never retry cleanup on a different one.
-        if !self.prefixes.is_empty() && self.if_name != routes.if_name {
+        if !self.prefixes.is_empty() && self.if_name != if_name {
             return Err(HostNetError::Route(format!(
-                "route interface changed from {} to {}",
-                self.if_name, routes.if_name
+                "route interface changed from {} to {if_name}",
+                self.if_name
             )));
         }
-        self.if_name.clone_from(&routes.if_name);
-        let desired = expand_all_routes(routes, include_v6);
+        if self.if_name != if_name {
+            self.refused.clear();
+        }
+        self.if_name = if_name.to_owned();
         let mut added = Vec::new();
-        for net in &desired {
+        for net in required {
             if self.prefixes.contains(net) || added.contains(net) {
                 continue;
             }
@@ -301,7 +346,27 @@ impl InstalledRoutes {
             added.push(*net);
         }
 
-        Self::remove_except(&self.if_name, &mut self.prefixes, &desired, delete);
+        self.refused.retain(|net| best_effort.contains(net));
+        for net in best_effort {
+            if self.prefixes.contains(net) || added.contains(net) || self.refused.contains(net) {
+                continue;
+            }
+            match add(&self.if_name, net) {
+                Ok(()) => added.push(*net),
+                Err(e) => {
+                    tracing::warn!(
+                        if_name = %self.if_name,
+                        %net,
+                        error = %e,
+                        "host refused a LAN route; that subnet stays on the local network"
+                    );
+                    self.refused.push(*net);
+                }
+            }
+        }
+
+        let keep: Vec<IpNet> = required.iter().chain(best_effort).copied().collect();
+        Self::remove_except(&self.if_name, &mut self.prefixes, &keep, delete);
         self.prefixes.extend(added);
         Ok(())
     }
@@ -330,7 +395,13 @@ impl InstalledRoutes {
         &mut self,
         delete: impl FnMut(&str, &IpNet) -> Result<(), HostNetError>,
     ) {
+        self.refused.clear();
         Self::remove_except(&self.if_name, &mut self.prefixes, &[], delete);
+    }
+
+    /// Whether nothing is installed.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.prefixes.is_empty()
     }
 }
 
@@ -338,12 +409,18 @@ impl InstalledRoutes {
 mod imp {
     use std::process::Command;
 
+    use ipnet::IpNet;
+
     use super::{
-        InstalledRoutes, MAIN_ROUTE_TABLE, TAILSCALE_ROUTE_TABLE, delete_route,
+        Family, InstalledRoutes, MAIN_ROUTE_TABLE, TAILSCALE_ROUTE_TABLE, delete_route,
         policy_rules_add_argvs, policy_rules_del_argvs, resolvectl_dns_argv,
-        resolvectl_domain_argv, resolvectl_revert_argv, route_replace_argv,
+        resolvectl_domain_argv, resolvectl_revert_argv, route_del_argv, route_replace_argv,
+        throw_del_argv, throw_replace_argv,
     };
-    use crate::{HostDns, HostNet, HostNetError, HostRoutes, valid_dns_name, valid_if_name};
+    use crate::{
+        HostDns, HostNet, HostNetError, HostRoutes, expand_all_routes, expand_best_effort,
+        valid_dns_name, valid_if_name,
+    };
 
     /// `ip(8)` binary (iproute2).
     const IP_BIN: &str = "ip";
@@ -388,6 +465,22 @@ mod imp {
         }
     }
 
+    /// The `ip(8)` operations [`LinuxHostNet`] needs. The host runs real commands; tests record.
+    pub(super) trait IpOps {
+        /// Whether `ip <family> rule` works, i.e. the kernel has policy routing for that family
+        /// (Go `wgengine/router/osrouter/router_linux.go:157-158`).
+        fn policy_routing(&self, family: Family) -> bool;
+        /// Claim policy routing in this network namespace and inspect table 52 for each of
+        /// `families`. Returns the `throw` routes a crashed run left there.
+        fn claim(&self, families: &[Family]) -> Result<(PolicyLease, Vec<IpNet>), HostNetError>;
+        fn route_add(&self, if_name: &str, net: &IpNet, table: &str) -> Result<(), HostNetError>;
+        fn route_del(&self, if_name: &str, net: &IpNet, table: &str) -> Result<(), HostNetError>;
+        fn throw_add(&self, net: &IpNet) -> Result<(), HostNetError>;
+        fn throw_del(&self, net: &IpNet) -> Result<(), HostNetError>;
+        fn rule_add(&self, argv: &[String]) -> Result<(), HostNetError>;
+        fn rule_del(&self, argv: &[String]) -> Result<(), HostNetError>;
+    }
+
     /// Linux host-networking implementation.
     ///
     /// Tracks exactly what it installed so [`HostNet::teardown`] (and
@@ -395,11 +488,15 @@ mod imp {
     pub(crate) struct LinuxHostNet {
         /// Expanded route prefixes currently installed, in [`Self::route_table`].
         installed_routes: InstalledRoutes,
+        /// `throw` routes in table 52 for `HostRoutes::local_routes`.
+        throw_routes: InstalledRoutes,
         /// Whether the kernel has policy routing, probed on the first route apply.
         policy_routing: Option<bool>,
-        /// Track each successful add until its delete succeeds, including
-        /// any rollback that teardown must retry.
-        rules_installed: [bool; 4],
+        /// Families whose rules this instance installs. Chosen when no rule is installed.
+        families: Vec<Family>,
+        /// Track each successful add, per family, until its delete succeeds,
+        /// including any rollback that teardown must retry.
+        rules_installed: [[bool; 4]; 2],
         /// Held through rollback and until the last route is removed.
         policy_lease: Option<PolicyLease>,
         /// Interface a `resolvectl` DNS config was applied to, if any.
@@ -411,8 +508,10 @@ mod imp {
         pub(crate) fn new() -> Self {
             Self {
                 installed_routes: InstalledRoutes::default(),
+                throw_routes: InstalledRoutes::default(),
                 policy_routing: None,
-                rules_installed: [false; 4],
+                families: Vec::new(),
+                rules_installed: [[false; 4]; 2],
                 policy_lease: None,
                 dns_if: None,
             }
@@ -428,25 +527,39 @@ mod imp {
             }
         }
 
+        fn any_rule_installed(&self) -> bool {
+            self.rules_installed.iter().flatten().any(|&r| r)
+        }
+
+        fn rules_complete(&self) -> bool {
+            !self.families.is_empty()
+                && self
+                    .families
+                    .iter()
+                    .all(|f| self.rules_installed[f.index()].iter().all(|&r| r))
+        }
+
         /// Install `routes`, and on the first call the policy rules.
         ///
-        /// `probe` answers whether the kernel has policy routing (Go runs
+        /// `ops.policy_routing` answers whether the kernel has policy routing (Go runs
         /// `ip rule`, `wgengine/router/osrouter/router_linux.go:157-158`). It
         /// runs once; the answer fixes the route table for this instance. On
         /// the first install the rules are deleted and then added, so rules a
         /// crashed run left behind are replaced, not duplicated (Go `addIPRules`,
         /// `wgengine/router/osrouter/router_linux.go:1512-1525`). Go adds the
         /// rules in `Up` before any route (lines 375-389); so do we.
+        ///
+        /// IPv6 rules are added with the IPv4 ones when `v6_usable` (IPv6 is enabled on the
+        /// TUN) and the kernel has IPv6 policy routing, as Go adds rules for every family in
+        /// `addrFamilies` (lines 1502-1507,1666-1698). IPv6 routes then go in table 52 too.
+        /// They are never installed with policy routing but without the IPv6 rules: in table 52
+        /// they would do nothing, and in `main` they would capture the marked IPv6 underlay
+        /// sockets the rules exist to exempt.
         pub(super) fn apply_routes_with(
             &mut self,
             routes: &HostRoutes,
-            include_v6: bool,
-            probe: impl FnOnce() -> bool,
-            claim: impl FnOnce() -> Result<PolicyLease, HostNetError>,
-            mut run_route_add: impl FnMut(&str, &ipnet::IpNet, &str) -> Result<(), HostNetError>,
-            mut run_route_del: impl FnMut(&str, &ipnet::IpNet, &str) -> Result<(), HostNetError>,
-            mut run_rule_add: impl FnMut(&[String]) -> Result<(), HostNetError>,
-            mut run_rule_del: impl FnMut(&[String]) -> Result<(), HostNetError>,
+            v6_usable: bool,
+            ops: &impl IpOps,
         ) -> Result<(), HostNetError> {
             // Reject bad input before touching namespace-wide state.
             if !valid_if_name(&routes.if_name) {
@@ -456,7 +569,7 @@ mod imp {
                 )));
             }
             let policy_routing = *self.policy_routing.get_or_insert_with(|| {
-                let available = probe();
+                let available = ops.policy_routing(Family::V4);
                 if !available {
                     tracing::warn!(
                         "kernel has no policy routing; TUN routes go in the main table \
@@ -467,33 +580,76 @@ mod imp {
             });
 
             let mut added_rules = false;
-            if policy_routing && !self.rules_installed.iter().all(|&installed| installed) {
-                if self.policy_lease.is_none() {
-                    self.policy_lease = Some(claim()?);
-                }
-                for (idx, argv) in policy_rules_del_argvs().iter().enumerate() {
-                    run_rule_del(argv)?;
-                    self.rules_installed[idx] = false;
-                }
-                for (idx, argv) in policy_rules_add_argvs().iter().enumerate() {
-                    if let Err(e) = run_rule_add(argv) {
-                        self.delete_rules(&mut run_rule_del);
-                        return Err(e);
+            if policy_routing && !self.rules_complete() {
+                if !self.any_rule_installed() {
+                    self.families = vec![Family::V4];
+                    if v6_usable {
+                        if ops.policy_routing(Family::V6) {
+                            self.families.push(Family::V6);
+                        } else {
+                            tracing::warn!(
+                                "kernel has no IPv6 policy routing; IPv6 routes are not \
+                                 installed on the TUN"
+                            );
+                        }
                     }
-                    self.rules_installed[idx] = true;
+                }
+                if self.policy_lease.is_none() {
+                    let (lease, stale_throws) = ops.claim(&self.families)?;
+                    for net in &stale_throws {
+                        if let Err(e) = ops.throw_del(net) {
+                            tracing::warn!(%net, error = %e, "failed to delete stale throw route");
+                        }
+                    }
+                    self.policy_lease = Some(lease);
+                }
+                for family in self.families.clone() {
+                    for (idx, argv) in policy_rules_del_argvs(family).iter().enumerate() {
+                        ops.rule_del(argv)?;
+                        self.rules_installed[family.index()][idx] = false;
+                    }
+                }
+                for family in self.families.clone() {
+                    for (idx, argv) in policy_rules_add_argvs(family).iter().enumerate() {
+                        if let Err(e) = ops.rule_add(argv) {
+                            self.delete_rules(ops);
+                            return Err(e);
+                        }
+                        self.rules_installed[family.index()][idx] = true;
+                    }
                 }
                 added_rules = true;
             }
 
+            let include_v6 = v6_usable && (!policy_routing || self.families.contains(&Family::V6));
             let table = self.route_table();
+            // Go sets LocalRoutes before Routes (router_linux.go:470-480). Throw routes only
+            // matter in table 52 (Go addThrowRoute returns early without rules, :1220-1222).
+            if policy_routing {
+                let required = expand_all_routes(routes, include_v6);
+                let local = expand_best_effort(
+                    &routes.local_routes,
+                    &routes.local_routes_v6,
+                    include_v6,
+                    &required,
+                );
+                self.throw_routes.apply_sets(
+                    &routes.if_name,
+                    &[],
+                    &local,
+                    |_, net| ops.throw_add(net),
+                    |_, net| ops.throw_del(net),
+                )?;
+            }
             if let Err(e) = self.installed_routes.apply(
                 routes,
                 include_v6,
-                |iface, net| run_route_add(iface, net, table),
-                |iface, net| run_route_del(iface, net, table),
+                |iface, net| ops.route_add(iface, net, table),
+                |iface, net| ops.route_del(iface, net, table),
             ) {
                 if added_rules {
-                    self.delete_rules(&mut run_rule_del);
+                    self.delete_rules(ops);
+                    self.throw_routes.teardown(|_, net| ops.throw_del(net));
                 }
                 return Err(e);
             }
@@ -501,33 +657,32 @@ mod imp {
         }
 
         /// Withdraw table 52 first, then the bypass rules in reverse order.
-        fn delete_rules(
-            &mut self,
-            run_rule_del: &mut impl FnMut(&[String]) -> Result<(), HostNetError>,
-        ) {
-            for (idx, argv) in policy_rules_del_argvs().iter().enumerate().rev() {
-                if !self.rules_installed[idx] {
-                    continue;
-                }
-                match run_rule_del(argv) {
-                    Ok(()) => self.rules_installed[idx] = false,
-                    Err(e) => tracing::warn!(error = %e, "failed to delete ip policy rule"),
+        fn delete_rules(&mut self, ops: &impl IpOps) {
+            for family in Family::ALL.into_iter().rev() {
+                for (idx, argv) in policy_rules_del_argvs(family).iter().enumerate().rev() {
+                    if !self.rules_installed[family.index()][idx] {
+                        continue;
+                    }
+                    match ops.rule_del(argv) {
+                        Ok(()) => self.rules_installed[family.index()][idx] = false,
+                        Err(e) => tracing::warn!(error = %e, "failed to delete ip policy rule"),
+                    }
                 }
             }
         }
 
         /// Remove the policy rules, then the routes (Go `Close`,
         /// `wgengine/router/osrouter/router_linux.go:391-421`).
-        pub(super) fn teardown_routes_with(
-            &mut self,
-            mut run_route_del: impl FnMut(&str, &ipnet::IpNet, &str) -> Result<(), HostNetError>,
-            mut run_rule_del: impl FnMut(&[String]) -> Result<(), HostNetError>,
-        ) {
-            self.delete_rules(&mut run_rule_del);
+        pub(super) fn teardown_routes_with(&mut self, ops: &impl IpOps) {
+            self.delete_rules(ops);
             let table = self.route_table();
             self.installed_routes
-                .teardown(|iface, net| run_route_del(iface, net, table));
-            if self.installed_routes.prefixes.is_empty() && !self.rules_installed.contains(&true) {
+                .teardown(|iface, net| ops.route_del(iface, net, table));
+            self.throw_routes.teardown(|_, net| ops.throw_del(net));
+            if self.installed_routes.is_empty()
+                && self.throw_routes.is_empty()
+                && !self.any_rule_installed()
+            {
                 self.policy_lease = None;
             }
         }
@@ -610,12 +765,9 @@ mod imp {
         }
     }
 
-    fn delete_ip_route(
-        if_name: &str,
-        net: &ipnet::IpNet,
-        table: &str,
-    ) -> Result<(), HostNetError> {
-        delete_route(if_name, net, table, run_ip, |argv| {
+    /// Delete a route with `argv`, accepting a failure only once `show` proves it is gone.
+    fn delete_ip_route(argv: Vec<String>) -> Result<(), HostNetError> {
+        delete_route(argv, run_ip, |argv| {
             let output = Command::new(IP_BIN).args(argv).output()?;
             if !output.status.success() {
                 return Err(HostNetError::Route(format!(
@@ -648,54 +800,87 @@ mod imp {
         msg.contains("Unknown operation") || msg.contains("Unknown command verb")
     }
 
-    /// Whether `ip rule` works, i.e. the kernel has `IP_MULTIPLE_TABLES` (Go
-    /// `wgengine/router/osrouter/router_linux.go:157-158`).
-    fn policy_routing_available() -> bool {
-        Command::new(IP_BIN)
-            .args(["-4", "rule"])
-            .output()
-            .is_ok_and(|o| o.status.success())
-    }
-
     /// Go does not participate in the Rust lease. A live router normally
     /// has at least its service route in table 52. Never take over an
     /// occupied table or mistake a failed inspection for an empty table.
-    fn claim_policy_routing() -> Result<PolicyLease, HostNetError> {
+    fn claim_policy_routing(
+        families: &[Family],
+    ) -> Result<(PolicyLease, Vec<IpNet>), HostNetError> {
         #[cfg(target_os = "linux")]
         let lease = PolicyLease::bind(b"tailscale-rs.ipv4.table.52")?;
         #[cfg(not(target_os = "linux"))]
         let lease = PolicyLease {};
-        let output = Command::new(IP_BIN)
-            .env("LC_ALL", "C")
-            .args(["-4", "route", "show", "table", TAILSCALE_ROUTE_TABLE])
-            .output()?;
-        check_policy_table(
-            output.status.success(),
-            &output.stdout,
-            &String::from_utf8_lossy(&output.stderr),
-        )?;
-        Ok(lease)
+        let mut stale = Vec::new();
+        for &family in families {
+            let output = Command::new(IP_BIN)
+                .env("LC_ALL", "C")
+                .args([
+                    family.flag(),
+                    "route",
+                    "show",
+                    "table",
+                    TAILSCALE_ROUTE_TABLE,
+                ])
+                .output()?;
+            stale.extend(check_policy_table(
+                family,
+                output.status.success(),
+                &output.stdout,
+                &String::from_utf8_lossy(&output.stderr),
+            )?);
+        }
+        Ok((lease, stale))
     }
 
+    /// Decide whether table 52 is free. Returns the `throw` routes in it: with no device route
+    /// left, they are what a crashed run left behind (the TUN's own routes vanish with the
+    /// device, `throw` routes do not), and the caller deletes them.
     pub(super) fn check_policy_table(
+        family: Family,
         success: bool,
         stdout: &[u8],
         stderr: &str,
-    ) -> Result<(), HostNetError> {
+    ) -> Result<Vec<IpNet>, HostNetError> {
+        let name = match family {
+            Family::V4 => "IPv4",
+            Family::V6 => "IPv6",
+        };
         if !stdout.is_empty() {
-            return Err(HostNetError::Route(
-                "IPv4 table 52 is in use; run only one TUN router per network namespace".into(),
-            ));
+            return match stale_throw_routes(stdout) {
+                Some(stale) if success => Ok(stale),
+                _ => Err(HostNetError::Route(format!(
+                    "{name} table 52 is in use; run only one TUN router per network namespace"
+                ))),
+            };
         }
         // On a fresh namespace iproute2 can report a missing table instead
         // of returning an empty dump. Stale rules alone are safe to replace.
         if success || stderr.contains("FIB table does not exist") {
-            return Ok(());
+            return Ok(Vec::new());
         }
         Err(HostNetError::Route(format!(
-            "cannot inspect IPv4 table 52: {}",
+            "cannot inspect {name} table 52: {}",
             stderr.trim()
         )))
+    }
+
+    /// The prefixes of a table dump in which every line is a `throw` route, else `None`.
+    fn stale_throw_routes(stdout: &[u8]) -> Option<Vec<IpNet>> {
+        let text = std::str::from_utf8(stdout).ok()?;
+        let mut stale = Vec::new();
+        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            let mut words = line.split_whitespace();
+            if words.next() != Some("throw") {
+                return None;
+            }
+            let dst = words.next()?;
+            let net = dst
+                .parse::<IpNet>()
+                .ok()
+                .or_else(|| dst.parse::<core::net::IpAddr>().ok().map(IpNet::from))?;
+            stale.push(net);
+        }
+        Some(stale)
     }
 
     /// Run `ip rule add`, ignoring a duplicate rule (`File exists`, Go
@@ -732,17 +917,52 @@ mod imp {
         )))
     }
 
+    /// [`IpOps`] backed by the `ip(8)` binary.
+    struct SystemIp;
+
+    impl IpOps for SystemIp {
+        fn policy_routing(&self, family: Family) -> bool {
+            Command::new(IP_BIN)
+                .args([family.flag(), "rule"])
+                .output()
+                .is_ok_and(|o| o.status.success())
+        }
+
+        fn claim(&self, families: &[Family]) -> Result<(PolicyLease, Vec<IpNet>), HostNetError> {
+            claim_policy_routing(families)
+        }
+
+        fn route_add(&self, if_name: &str, net: &IpNet, table: &str) -> Result<(), HostNetError> {
+            run_ip(&route_replace_argv(if_name, net, table))
+        }
+
+        fn route_del(&self, if_name: &str, net: &IpNet, table: &str) -> Result<(), HostNetError> {
+            delete_ip_route(route_del_argv(if_name, net, table))
+        }
+
+        fn throw_add(&self, net: &IpNet) -> Result<(), HostNetError> {
+            run_ip(&throw_replace_argv(net))
+        }
+
+        fn throw_del(&self, net: &IpNet) -> Result<(), HostNetError> {
+            delete_ip_route(throw_del_argv(net))
+        }
+
+        fn rule_add(&self, argv: &[String]) -> Result<(), HostNetError> {
+            run_ip_rule_add(argv)
+        }
+
+        fn rule_del(&self, argv: &[String]) -> Result<(), HostNetError> {
+            run_ip_rule_del(argv)
+        }
+    }
+
     impl HostNet for LinuxHostNet {
         fn apply_routes(&mut self, routes: &HostRoutes) -> Result<(), HostNetError> {
             self.apply_routes_with(
                 routes,
                 super::interface_v6_usable(&routes.if_name),
-                policy_routing_available,
-                claim_policy_routing,
-                |iface, net, table| run_ip(&route_replace_argv(iface, net, table)),
-                delete_ip_route,
-                run_ip_rule_add,
-                run_ip_rule_del,
+                &SystemIp,
             )
         }
 
@@ -751,7 +971,7 @@ mod imp {
         }
 
         fn teardown(&mut self) {
-            self.teardown_routes_with(delete_ip_route, run_ip_rule_del);
+            self.teardown_routes_with(&SystemIp);
 
             if let Err(e) = self.clear_dns(run_resolvectl) {
                 tracing::debug!(error = %e, "ignoring resolvectl revert failure");
@@ -973,6 +1193,7 @@ mod tests {
         let mut installed = InstalledRoutes {
             if_name: "tun0".to_owned(),
             prefixes: vec![old, other],
+            refused: Vec::new(),
         };
         let desired = routes(vec![new_v4, new_v4]);
         let calls = RefCell::new(Vec::new());
@@ -1023,6 +1244,7 @@ mod tests {
         let mut installed = InstalledRoutes {
             if_name: "tun0".to_owned(),
             prefixes: vec![old],
+            refused: Vec::new(),
         };
         let mut removed = Vec::new();
         let result = installed.apply(
@@ -1067,6 +1289,7 @@ mod tests {
         let mut installed = InstalledRoutes {
             if_name: "tun0".into(),
             prefixes: vec![net],
+            refused: Vec::new(),
         };
         installed
             .apply(
@@ -1075,9 +1298,7 @@ mod tests {
                 |_, _| unreachable!(),
                 |iface, prefix| {
                     delete_route(
-                        iface,
-                        prefix,
-                        "52",
+                        route_del_argv(iface, prefix, "52"),
                         |args| {
                             assert_eq!(args, route_del_argv("tun0", &net, "52"));
                             Err(HostNetError::Route("gone".into()))
@@ -1126,9 +1347,7 @@ mod tests {
             Err(HostNetError::Route("lookup failed".into())),
         ] {
             let error = delete_route(
-                "tun0",
-                &net,
-                "52",
+                route_del_argv("tun0", &net, "52"),
                 |_| Err(HostNetError::Route("busy".into())),
                 |_| result,
             )
@@ -1136,9 +1355,7 @@ mod tests {
             assert!(matches!(error, HostNetError::Route(msg) if msg == "busy"));
         }
         delete_route(
-            "tun0",
-            &net,
-            "52",
+            route_del_argv("tun0", &net, "52"),
             |_| Ok(()),
             |_| panic!("successful deletion needs no query"),
         )
@@ -1164,7 +1381,16 @@ mod tests {
         let net6: IpNet = "::/1".parse().unwrap();
         assert_eq!(
             route_replace_argv("tailscale0", &net6, "52"),
-            vec!["-6", "route", "replace", "::/1", "dev", "tailscale0", "table", "52"]
+            vec![
+                "-6",
+                "route",
+                "replace",
+                "::/1",
+                "dev",
+                "tailscale0",
+                "table",
+                "52"
+            ]
         );
     }
 
@@ -1187,7 +1413,16 @@ mod tests {
         let net6: IpNet = "8000::/1".parse().unwrap();
         assert_eq!(
             route_del_argv("tailscale0", &net6, "52"),
-            vec!["-6", "route", "del", "8000::/1", "dev", "tailscale0", "table", "52"]
+            vec![
+                "-6",
+                "route",
+                "del",
+                "8000::/1",
+                "dev",
+                "tailscale0",
+                "table",
+                "52"
+            ]
         );
     }
 
@@ -1260,7 +1495,7 @@ mod tests {
     // Go v1.106.0 wgengine/router/osrouter/router_linux_test.go:43-46.
     #[test]
     fn policy_rules_argvs_match_go() {
-        let adds: Vec<String> = policy_rules_add_argvs()
+        let adds: Vec<String> = policy_rules_add_argvs(Family::V4)
             .into_iter()
             .map(|a| a.join(" "))
             .collect();
@@ -1273,7 +1508,7 @@ mod tests {
                 "-4 rule add pref 5270 table 52",
             ]
         );
-        let dels: Vec<String> = policy_rules_del_argvs()
+        let dels: Vec<String> = policy_rules_del_argvs(Family::V4)
             .into_iter()
             .map(|a| a.join(" "))
             .collect();
@@ -1292,9 +1527,95 @@ mod tests {
     #[derive(Default)]
     struct FakeIp {
         log: std::cell::RefCell<Vec<String>>,
+        policy: std::cell::Cell<bool>,
+        /// Whether the kernel answers `ip -6 rule`.
+        policy_v6: bool,
+        /// Whether IPv6 is enabled on the TUN.
+        v6_usable: bool,
         fail_rule_pref: Option<&'static str>,
+        fail_rule_del_pref: Option<&'static str>,
         fail_route: Option<&'static str>,
+        fail_throw: Option<&'static str>,
         table_dump: &'static [u8],
+    }
+
+    impl imp::IpOps for FakeIp {
+        fn policy_routing(&self, family: Family) -> bool {
+            match family {
+                Family::V4 => {
+                    self.log.borrow_mut().push("probe".into());
+                    self.policy.get()
+                }
+                Family::V6 => {
+                    self.log.borrow_mut().push("probe -6".into());
+                    self.policy_v6
+                }
+            }
+        }
+
+        fn claim(
+            &self,
+            families: &[Family],
+        ) -> Result<(imp::PolicyLease, Vec<IpNet>), HostNetError> {
+            self.log.borrow_mut().push("claim".into());
+            let mut stale = Vec::new();
+            for &family in families {
+                stale.extend(imp::check_policy_table(family, true, self.table_dump, "")?);
+            }
+            Ok((imp::PolicyLease::fake(), stale))
+        }
+
+        fn route_add(&self, iface: &str, net: &IpNet, table: &str) -> Result<(), HostNetError> {
+            self.log
+                .borrow_mut()
+                .push(format!("route-add {iface} {net} table {table}"));
+            if self.fail_route == Some(&*net.to_string()) {
+                return Err(HostNetError::Route("no such device".into()));
+            }
+            Ok(())
+        }
+
+        fn route_del(&self, iface: &str, net: &IpNet, table: &str) -> Result<(), HostNetError> {
+            self.log
+                .borrow_mut()
+                .push(format!("route-del {iface} {net} table {table}"));
+            Ok(())
+        }
+
+        fn throw_add(&self, net: &IpNet) -> Result<(), HostNetError> {
+            self.log.borrow_mut().push(format!("throw-add {net}"));
+            if self.fail_throw == Some(&*net.to_string()) {
+                return Err(HostNetError::Route("invalid argument".into()));
+            }
+            Ok(())
+        }
+
+        fn throw_del(&self, net: &IpNet) -> Result<(), HostNetError> {
+            self.log.borrow_mut().push(format!("throw-del {net}"));
+            Ok(())
+        }
+
+        fn rule_add(&self, argv: &[String]) -> Result<(), HostNetError> {
+            self.log.borrow_mut().push(argv.join(" "));
+            if self
+                .fail_rule_pref
+                .is_some_and(|p| argv.iter().any(|a| a == p))
+            {
+                return Err(HostNetError::Route("permission denied".into()));
+            }
+            Ok(())
+        }
+
+        fn rule_del(&self, argv: &[String]) -> Result<(), HostNetError> {
+            self.log.borrow_mut().push(argv.join(" "));
+            if self
+                .fail_rule_del_pref
+                .is_some_and(|p| argv.iter().any(|a| a == p))
+            {
+                return Err(HostNetError::Route("interrupted".into()));
+            }
+            Ok(())
+        }
     }
 
     impl FakeIp {
@@ -1304,63 +1625,12 @@ mod tests {
             r: &HostRoutes,
             policy: bool,
         ) -> Result<(), HostNetError> {
-            host.apply_routes_with(
-                r,
-                false,
-                || {
-                    self.log.borrow_mut().push("probe".into());
-                    policy
-                },
-                || {
-                    self.log.borrow_mut().push("claim".into());
-                    imp::check_policy_table(true, self.table_dump, "")?;
-                    Ok(imp::PolicyLease::fake())
-                },
-                |iface, net, table| {
-                    self.log
-                        .borrow_mut()
-                        .push(format!("route-add {iface} {net} table {table}"));
-                    if self.fail_route == Some(&*net.to_string()) {
-                        return Err(HostNetError::Route("no such device".into()));
-                    }
-                    Ok(())
-                },
-                |iface, net, table| {
-                    self.log
-                        .borrow_mut()
-                        .push(format!("route-del {iface} {net} table {table}"));
-                    Ok(())
-                },
-                |argv| {
-                    self.log.borrow_mut().push(argv.join(" "));
-                    if self
-                        .fail_rule_pref
-                        .is_some_and(|p| argv.iter().any(|a| a == p))
-                    {
-                        return Err(HostNetError::Route("permission denied".into()));
-                    }
-                    Ok(())
-                },
-                |argv| {
-                    self.log.borrow_mut().push(argv.join(" "));
-                    Ok(())
-                },
-            )
+            self.policy.set(policy);
+            host.apply_routes_with(r, self.v6_usable, self)
         }
 
         fn teardown(&self, host: &mut LinuxHostNet) {
-            host.teardown_routes_with(
-                |iface, net, table| {
-                    self.log
-                        .borrow_mut()
-                        .push(format!("route-del {iface} {net} table {table}"));
-                    Ok(())
-                },
-                |argv| {
-                    self.log.borrow_mut().push(argv.join(" "));
-                    Ok(())
-                },
-            );
+            host.teardown_routes_with(self);
         }
 
         fn take(&self) -> Vec<String> {
@@ -1445,15 +1715,11 @@ mod tests {
         let mut host = LinuxHostNet::new();
         fake.apply(&mut host, &routes(vec![]), true).unwrap();
         fake.take();
-        host.teardown_routes_with(
-            |_, _, _| unreachable!(),
-            |argv| {
-                if argv[4] == "5250" {
-                    return Err(HostNetError::Route("interrupted".into()));
-                }
-                Ok(())
-            },
-        );
+        let failing = FakeIp {
+            fail_rule_del_pref: Some("5250"),
+            ..FakeIp::default()
+        };
+        failing.teardown(&mut host);
         fake.teardown(&mut host);
         assert_eq!(fake.take(), [DEL_RULES[2]]);
         fake.teardown(&mut host);
@@ -1478,12 +1744,16 @@ mod tests {
 
     #[test]
     fn empty_or_absent_table_allows_crash_recovery_but_failed_dump_does_not() {
-        assert!(imp::check_policy_table(true, b"", "").is_ok());
+        let v4 = Family::V4;
+        assert!(imp::check_policy_table(v4, true, b"", "").is_ok());
         assert!(
-            imp::check_policy_table(false, b"", "Error: ipv4: FIB table does not exist.").is_ok()
+            imp::check_policy_table(v4, false, b"", "Error: ipv4: FIB table does not exist.")
+                .is_ok()
         );
-        assert!(imp::check_policy_table(false, b"", "Operation not permitted").is_err());
-        assert!(imp::check_policy_table(false, b"default dev tun1", "Dump interrupted").is_err());
+        assert!(imp::check_policy_table(v4, false, b"", "Operation not permitted").is_err());
+        assert!(
+            imp::check_policy_table(v4, false, b"default dev tun1", "Dump interrupted").is_err()
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -1618,6 +1888,338 @@ mod tests {
 
         fake.teardown(&mut host);
         assert!(fake.take().is_empty(), "nothing left to remove");
+    }
+
+    fn v6_rules(verb: &str) -> Vec<String> {
+        let argvs = if verb == "add" {
+            policy_rules_add_argvs(Family::V6)
+        } else {
+            policy_rules_del_argvs(Family::V6)
+        };
+        argvs.iter().map(|a| a.join(" ")).collect()
+    }
+
+    fn exit_routes() -> HostRoutes {
+        HostRoutes {
+            if_name: "tun0".to_owned(),
+            routed: vec!["0.0.0.0/0".parse().unwrap()],
+            routed_v6: vec!["::/0".parse().unwrap()],
+            ..HostRoutes::default()
+        }
+    }
+
+    /// Go v1.106.0 router_linux.go:1502-1507,1666-1728 installs the policy rules once per
+    /// address family. IPv6 routes go in table 52 behind the `-6` rules, so marked IPv6
+    /// underlay sockets still reach `main`.
+    #[test]
+    fn ipv6_rules_and_routes_follow_ipv4_into_table_52() {
+        let fake = FakeIp {
+            v6_usable: true,
+            policy_v6: true,
+            ..FakeIp::default()
+        };
+        let mut host = LinuxHostNet::new();
+        fake.apply(&mut host, &exit_routes(), true).unwrap();
+        let mut want = vec![
+            "probe".to_owned(),
+            "probe -6".to_owned(),
+            "claim".to_owned(),
+        ];
+        want.extend(DEL_RULES.iter().map(|s| (*s).to_owned()));
+        want.extend(v6_rules("del"));
+        want.extend(ADD_RULES.iter().map(|s| (*s).to_owned()));
+        want.extend(v6_rules("add"));
+        for net in ["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"] {
+            want.push(format!("route-add tun0 {net} table 52"));
+        }
+        assert_eq!(fake.take(), want);
+        assert_eq!(
+            v6_rules("add")[0],
+            "-6 rule add pref 5210 fwmark 0x80000/0xff0000 table main"
+        );
+
+        fake.teardown(&mut host);
+        let mut want: Vec<String> = v6_rules("del").into_iter().rev().collect();
+        want.extend(rev(&DEL_RULES));
+        for net in ["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"] {
+            want.push(format!("route-del tun0 {net} table 52"));
+        }
+        assert_eq!(fake.take(), want);
+    }
+
+    /// Without the `-6` rules, an IPv6 route in table 52 would do nothing and one in `main`
+    /// would capture the marked IPv6 underlay sockets. So no IPv6 route is installed.
+    #[test]
+    fn ipv6_routes_need_ipv6_rules_when_policy_routing_is_on() {
+        for (v6_usable, policy_v6) in [(true, false), (false, true)] {
+            let fake = FakeIp {
+                v6_usable,
+                policy_v6,
+                ..FakeIp::default()
+            };
+            let mut host = LinuxHostNet::new();
+            fake.apply(&mut host, &exit_routes(), true).unwrap();
+            let log = fake.take();
+            assert!(!log.iter().any(|c| c.starts_with("-6")), "{log:?}");
+            assert!(!log.iter().any(|c| c.contains("::")), "{log:?}");
+            assert_eq!(log.contains(&"probe -6".to_owned()), v6_usable);
+        }
+    }
+
+    /// With no policy routing at all, IPv6 routes go in `main` beside the IPv4 ones, as Go does
+    /// (router_linux.go:1382-1387).
+    #[test]
+    fn no_policy_routing_puts_ipv6_routes_in_main() {
+        let fake = FakeIp {
+            v6_usable: true,
+            policy_v6: true,
+            ..FakeIp::default()
+        };
+        let mut host = LinuxHostNet::new();
+        fake.apply(&mut host, &exit_routes(), false).unwrap();
+        assert_eq!(
+            fake.take(),
+            [
+                "probe",
+                "route-add tun0 0.0.0.0/1 table main",
+                "route-add tun0 128.0.0.0/1 table main",
+                "route-add tun0 ::/1 table main",
+                "route-add tun0 8000::/1 table main",
+            ]
+        );
+    }
+
+    /// Go v1.106.0 router_linux.go:470-480,1219-1238: `LocalRoutes` become `throw` routes in
+    /// table 52 before the routes are set, so LAN subnets fall through to `main` while the
+    /// split default captures everything else. Without policy routing nothing is thrown.
+    #[test]
+    fn local_routes_become_throw_routes_in_table_52() {
+        let fake = FakeIp {
+            v6_usable: true,
+            policy_v6: true,
+            ..FakeIp::default()
+        };
+        let mut host = LinuxHostNet::new();
+        let mut desired = exit_routes();
+        desired.local_routes = vec!["192.168.1.7/24".parse().unwrap()];
+        desired.local_routes_v6 = vec!["2001:db8:1::/64".parse().unwrap()];
+        fake.apply(&mut host, &desired, true).unwrap();
+        let log = fake.take();
+        let first_route = log.iter().position(|c| c.starts_with("route-add")).unwrap();
+        assert_eq!(
+            log[first_route - 2..first_route],
+            ["throw-add 192.168.1.0/24", "throw-add 2001:db8:1::/64"]
+        );
+
+        // LAN access turned off: the throws go, the LAN subnets are routed into the TUN.
+        desired.lan_routes = vec!["192.168.1.0/24".parse().unwrap()];
+        desired.lan_routes_v6 = vec!["2001:db8:1::/64".parse().unwrap()];
+        desired.local_routes.clear();
+        desired.local_routes_v6.clear();
+        fake.apply(&mut host, &desired, true).unwrap();
+        assert_eq!(
+            fake.take(),
+            [
+                "throw-del 192.168.1.0/24",
+                "throw-del 2001:db8:1::/64",
+                "route-add tun0 192.168.1.0/24 table 52",
+                "route-add tun0 2001:db8:1::/64 table 52",
+            ]
+        );
+
+        // And back: the routes are withdrawn after the throws are in place.
+        desired.local_routes = vec!["192.168.1.0/24".parse().unwrap()];
+        desired.lan_routes.clear();
+        fake.apply(&mut host, &desired, true).unwrap();
+        assert_eq!(
+            fake.take(),
+            [
+                "throw-add 192.168.1.0/24",
+                "route-del tun0 192.168.1.0/24 table 52",
+            ]
+        );
+
+        fake.teardown(&mut host);
+        let log = fake.take();
+        assert!(
+            log.contains(&"throw-del 192.168.1.0/24".to_owned()),
+            "{log:?}"
+        );
+
+        let fake = FakeIp::default();
+        let mut host = LinuxHostNet::new();
+        fake.apply(&mut host, &desired, false).unwrap();
+        assert!(!fake.take().iter().any(|c| c.starts_with("throw")));
+    }
+
+    /// A throw route the kernel refuses is logged, not fatal, and not retried while desired.
+    #[test]
+    fn refused_throw_route_does_not_fail_the_apply() {
+        let fake = FakeIp {
+            fail_throw: Some("192.168.1.0/24"),
+            ..FakeIp::default()
+        };
+        let mut host = LinuxHostNet::new();
+        let mut desired = exit_routes();
+        desired.local_routes = vec!["192.168.1.0/24".parse().unwrap()];
+        fake.apply(&mut host, &desired, true).unwrap();
+        assert!(fake.take().contains(&"throw-add 192.168.1.0/24".to_owned()));
+        fake.apply(&mut host, &desired, true).unwrap();
+        assert!(fake.take().is_empty());
+    }
+
+    /// Throw routes outlive a crash (the TUN routes vanish with the device). A table 52 that
+    /// holds only throw routes is crash residue: claim it and delete them. A device route
+    /// still means another router owns the table.
+    #[test]
+    fn stale_throw_routes_are_cleared_but_a_device_route_still_refuses() {
+        let fake = FakeIp {
+            table_dump: b"throw 192.168.9.0/24 \nthrow 10.1.0.0/16 proto static\n",
+            ..FakeIp::default()
+        };
+        let mut host = LinuxHostNet::new();
+        fake.apply(&mut host, &routes(vec![]), true).unwrap();
+        let log = fake.take();
+        assert_eq!(
+            log[..4],
+            [
+                "probe",
+                "claim",
+                "throw-del 192.168.9.0/24",
+                "throw-del 10.1.0.0/16"
+            ]
+        );
+
+        for dump in [
+            &b"throw 192.168.9.0/24\n100.100.100.100 dev tailscale0 scope link\n"[..],
+            b"throw nonsense\n",
+            b"unreachable 10.0.0.0/8\n",
+        ] {
+            assert!(imp::check_policy_table(Family::V4, true, dump, "").is_err());
+        }
+        assert_eq!(
+            imp::check_policy_table(Family::V6, true, b"throw 2001:db8::/64 metric 1024\n", "")
+                .unwrap(),
+            ["2001:db8::/64".parse::<IpNet>().unwrap()]
+        );
+    }
+
+    #[test]
+    fn throw_argvs_exact() {
+        let net: IpNet = "192.168.1.0/24".parse().unwrap();
+        assert_eq!(
+            throw_replace_argv(&net),
+            [
+                "-4",
+                "route",
+                "replace",
+                "throw",
+                "192.168.1.0/24",
+                "table",
+                "52"
+            ]
+        );
+        let net6: IpNet = "2001:db8::/64".parse().unwrap();
+        assert_eq!(
+            throw_del_argv(&net6),
+            [
+                "-6",
+                "route",
+                "del",
+                "throw",
+                "2001:db8::/64",
+                "table",
+                "52"
+            ]
+        );
+    }
+
+    /// macOS answers `EEXIST` for an interface route over an on-link LAN subnet. A refused
+    /// LAN route must not fail the apply or roll back the required routes, and is not retried
+    /// while it stays desired (Go router_userspace_bsd.go:177-195, router_linux.go:1254-1263).
+    #[test]
+    fn refused_lan_route_is_skipped_without_failing_the_apply() {
+        let lan: IpNet = "192.168.1.0/24".parse().unwrap();
+        let mut desired = exit_routes();
+        desired.lan_routes = vec!["192.168.1.0/24".parse().unwrap()];
+        let mut installed = InstalledRoutes::default();
+        let mut added = Vec::new();
+        installed
+            .apply(
+                &desired,
+                false,
+                |_, net| {
+                    added.push(*net);
+                    if *net == lan {
+                        return Err(HostNetError::Route("File exists".into()));
+                    }
+                    Ok(())
+                },
+                |_, _| panic!("nothing to delete"),
+            )
+            .unwrap();
+        assert_eq!(added.last(), Some(&lan));
+        assert_eq!(
+            installed.prefixes.len(),
+            2,
+            "the split default stays installed"
+        );
+        assert!(
+            !installed.prefixes.contains(&lan),
+            "a refused route is not ours to delete"
+        );
+
+        installed
+            .apply(
+                &desired,
+                false,
+                |_, net| panic!("{net} must not be retried"),
+                |_, _| panic!("nothing to delete"),
+            )
+            .unwrap();
+
+        // Once the subnet leaves the desired set and returns, it is tried again.
+        desired.lan_routes.clear();
+        installed
+            .apply(
+                &desired,
+                false,
+                |_, _| unreachable!(),
+                |_, _| unreachable!(),
+            )
+            .unwrap();
+        desired.lan_routes = vec!["192.168.1.0/24".parse().unwrap()];
+        let mut retried = Vec::new();
+        installed
+            .apply(
+                &desired,
+                false,
+                |_, net| {
+                    retried.push(*net);
+                    Ok(())
+                },
+                |_, _| unreachable!(),
+            )
+            .unwrap();
+        assert_eq!(retried, [lan]);
+
+        // A required route that fails still fails the apply.
+        let mut fresh = InstalledRoutes::default();
+        assert!(
+            fresh
+                .apply(
+                    &desired,
+                    false,
+                    |_, net| {
+                        if net.prefix_len() == 1 {
+                            return Err(HostNetError::Route("File exists".into()));
+                        }
+                        Ok(())
+                    },
+                    |_, _| Ok(()),
+                )
+                .is_err()
+        );
     }
 
     #[test]

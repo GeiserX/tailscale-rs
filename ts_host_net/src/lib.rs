@@ -32,17 +32,33 @@ pub struct HostRoutes {
     pub if_name: String,
     /// This node's own tailnet IPv4 address, as a host prefix.
     pub self_v4: Ipv4Net,
-    /// Tailnet/subnet/exit/LAN IPv4 prefixes to route into the interface.
+    /// Tailnet/subnet/exit IPv4 prefixes to route into the interface. A failed install fails the
+    /// apply and rolls it back.
     pub routed: Vec<Ipv4Net>,
     /// This node's own tailnet IPv6 address, if any, as a host prefix.
     pub self_v6: Option<Ipv6Net>,
-    /// Tailnet/subnet/exit/LAN IPv6 prefixes to route into the interface.
+    /// Tailnet/subnet/exit IPv6 prefixes to route into the interface. Same rules as `routed`.
     pub routed_v6: Vec<Ipv6Net>,
-    /// Local IPv4 prefixes kept on the host network (Go `router.Config.LocalRoutes`),
-    /// such as LAN subnets when `exit_node_allow_lan_access` is `true`.
+    /// Host LAN IPv4 subnets to route into the interface while an exit node is in use and LAN
+    /// access is not allowed (Go v1.106.0 `ipn/ipnlocal/local.go:6987-6991` appends them to
+    /// `router.Config.Routes`).
+    ///
+    /// Installed best effort: a route the OS refuses is logged and left out, and the apply goes
+    /// on. macOS refuses an interface route over a subnet that is already on link (`EEXIST`). Go
+    /// logs that failure and carries on (`wgengine/router/osrouter/router_userspace_bsd.go:177-191`,
+    /// and `router_linux.go:1254-1263` ignores the same `File exists` on Linux, Go issue 3060).
+    pub lan_routes: Vec<Ipv4Net>,
+    /// Host LAN IPv6 subnets routed into the interface. Same rules as `lan_routes`.
+    pub lan_routes_v6: Vec<Ipv6Net>,
+    /// IPv4 prefixes that must stay on the host network (Go `router.Config.LocalRoutes`), such
+    /// as LAN subnets when `exit_node_allow_lan_access` is `true`.
+    ///
+    /// Only Linux with policy routing needs to act on these: table 52 is looked up before
+    /// `main`, so each one becomes a `throw` route there (Go
+    /// `wgengine/router/osrouter/router_linux.go:470-474,1219-1238`). Elsewhere the on-link
+    /// route is more specific than the split default and wins by itself.
     pub local_routes: Vec<Ipv4Net>,
-    /// Local IPv6 prefixes kept on the host network (Go `router.Config.LocalRoutes`),
-    /// such as LAN subnets when `exit_node_allow_lan_access` is `true`.
+    /// IPv6 prefixes that must stay on the host network. Same rules as `local_routes`.
     pub local_routes_v6: Vec<Ipv6Net>,
 }
 
@@ -339,6 +355,30 @@ pub(crate) fn expand_all_routes(routes: &HostRoutes, include_v6: bool) -> Vec<Ip
     out
 }
 
+/// Expand the best-effort LAN prefixes of `routes` (`lan_routes`, and `lan_routes_v6` when
+/// `include_v6`): host bits masked, duplicates and `/0` dropped, and any prefix already in
+/// `required` left out, so a prefix is never both required and best effort.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+pub(crate) fn expand_best_effort(
+    v4: &[Ipv4Net],
+    v6: &[Ipv6Net],
+    include_v6: bool,
+    required: &[IpNet],
+) -> Vec<IpNet> {
+    let v6 = if include_v6 { v6 } else { &[] };
+    let mut out: Vec<IpNet> = Vec::new();
+    let nets = v4
+        .iter()
+        .map(|n| IpNet::V4(n.trunc()))
+        .chain(v6.iter().map(|n| IpNet::V6(n.trunc())));
+    for net in nets {
+        if net.prefix_len() != 0 && !required.contains(&net) && !out.contains(&net) {
+            out.push(net);
+        }
+    }
+    out
+}
+
 /// Validate a DNS match/search domain before it is placed into a privileged
 /// resolver-programming argv or `scutil` stdin script.
 ///
@@ -411,6 +451,8 @@ mod tests {
             routed: vec!["100.64.0.0/10".parse().unwrap()],
             self_v6: Some("fd7a:115c:a1e0::1/128".parse().unwrap()),
             routed_v6: vec!["::/0".parse().unwrap()],
+            lan_routes: vec!["10.0.0.0/24".parse().unwrap()],
+            lan_routes_v6: vec!["2001:db8:2::/64".parse().unwrap()],
             local_routes: vec!["192.168.1.0/24".parse().unwrap()],
             local_routes_v6: vec!["2001:db8:1::/64".parse().unwrap()],
         };
@@ -431,6 +473,7 @@ mod tests {
         let default_dns = HostDns::default();
         assert!(default_routes.routed.is_empty());
         assert!(default_routes.routed_v6.is_empty());
+        assert!(default_routes.lan_routes.is_empty());
         assert!(default_routes.local_routes.is_empty());
         assert!(default_routes.local_routes_v6.is_empty());
         assert!(default_dns.nameservers.is_empty());
@@ -712,6 +755,29 @@ mod tests {
             !expand_routes_v6(&[default])
                 .iter()
                 .any(|n| n.prefix_len() == 0)
+        );
+    }
+
+    #[test]
+    fn expand_best_effort_masks_dedups_and_defers_to_required() {
+        let v4: Vec<Ipv4Net> = vec![
+            "192.168.1.7/24".parse().unwrap(),
+            "192.168.1.0/24".parse().unwrap(),
+            "10.0.0.0/8".parse().unwrap(),
+            "0.0.0.0/0".parse().unwrap(),
+        ];
+        let v6: Vec<Ipv6Net> = vec!["2001:db8:1::5/64".parse().unwrap()];
+        let required: Vec<IpNet> = vec!["10.0.0.0/8".parse().unwrap()];
+        assert_eq!(
+            expand_best_effort(&v4, &v6, true, &required),
+            [
+                "192.168.1.0/24".parse::<IpNet>().unwrap(),
+                "2001:db8:1::/64".parse::<IpNet>().unwrap(),
+            ]
+        );
+        assert_eq!(
+            expand_best_effort(&v4, &v6, false, &required),
+            ["192.168.1.0/24".parse::<IpNet>().unwrap()]
         );
     }
 
