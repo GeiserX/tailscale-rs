@@ -283,6 +283,8 @@ fn exit_proxy_to_forwarder(cfg: &ts_control::ExitProxyConfig) -> ts_forwarder::P
 pub struct RuntimePrefCells {
     /// Sender for the exit-node selector cell; mutated by `Device::set_exit_node`.
     pub exit_node: watch::Sender<Option<ts_control::ExitNodeSelector>>,
+    /// Host resolver used for new exit-node DNS requests.
+    pub exit_node_dns: watch::Sender<Option<core::net::SocketAddr>>,
     /// Sender for the exit-node LAN access cell; toggled by `Device::set_exit_node_allow_lan_access`.
     pub exit_node_allow_lan_access: watch::Sender<bool>,
     /// Sender for the accept-routes preference cell; toggled by `Device::set_accept_routes`.
@@ -364,9 +366,8 @@ pub struct Env {
     /// See [`ForwarderConfig::exit_proxy`].
     pub exit_proxy: Option<ts_forwarder::ProxyConfig>,
 
-    /// Resolver for exit-node DNS aimed at unreachable resolvers. See
-    /// [`Config::exit_node_dns`](ts_control::Config::exit_node_dns).
-    pub exit_node_dns: Option<core::net::SocketAddr>,
+    /// Read via [`Env::exit_host_resolver`] to enforce the egress policy on every update.
+    exit_node_dns_rx: watch::Receiver<Option<core::net::SocketAddr>>,
 
     /// The IPv4 peerAPI port this node binds to serve exit-node DoH to peers, if any.
     ///
@@ -500,23 +501,26 @@ impl Env {
         *self.accept_dns_rx.borrow()
     }
 
-    /// The host resolver exit-node DNS may use, or `None`.
+    /// Live host resolver for exit-node DNS. A permanently disabled receiver is returned if
+    /// this node's egress policy disallows host lookups, even for later resolver changes.
     ///
     /// A lookup on it leaves from this host's real IP, so it is offered only when exit traffic
     /// leaves from there too: exit egress on and no [`exit_proxy`](Env::exit_proxy). Behind a proxy
     /// it would show a resolver the very IP the proxy hides, so exit-node DNS stays off host sockets
     /// (fail-closed). The forwarder applies the same rule by wrapping only its host-exit dialer. See
     /// [`Config::exit_node_dns`](ts_control::Config::exit_node_dns).
-    pub fn exit_host_resolver(&self) -> Option<core::net::SocketAddr> {
-        self.exit_node_dns
-            .filter(|_| self.forward_exit_egress && self.exit_proxy.is_none())
+    pub fn exit_host_resolver(&self) -> watch::Receiver<Option<core::net::SocketAddr>> {
+        if self.forward_exit_egress && self.exit_proxy.is_none() {
+            self.exit_node_dns_rx.clone()
+        } else {
+            watch::channel(None).1
+        }
     }
 
     /// Build an [`Env`] and the runtime-mutable preference [`watch::Sender`]s separately, so each
     /// `Sender` (the mutation capability) can be retained privately by the runtime while only the
-    /// read sides (`exit_node_rx`, `accept_routes_rx`, `accept_dns_rx`) are cloned into the many
-    /// actors that subscribe to `Env`. The senders are seeded from [`ForwarderConfig::exit_node`] /
-    /// [`ForwarderConfig::accept_routes`] / [`ForwarderConfig::accept_dns`] and returned grouped in a
+    /// read sides are cloned into the many actors that subscribe to `Env`. The senders are
+    /// seeded from [`ForwarderConfig`] and returned grouped in a
     /// [`RuntimePrefCells`] (a named struct rather than a positional tuple, so adding a future
     /// preference cell is an additive field and the same-typed `bool` senders can't be transposed).
     /// The runtime uses this; callers that never mutate these (e.g. tests) use [`Env::new`], which
@@ -527,6 +531,7 @@ impl Env {
         forwarding: ForwarderConfig,
     ) -> (Self, RuntimePrefCells) {
         let (exit_node_tx, exit_node_rx) = watch::channel(forwarding.exit_node.clone());
+        let (exit_node_dns_tx, exit_node_dns_rx) = watch::channel(forwarding.exit_node_dns);
         let (exit_node_allow_lan_access_tx, exit_node_allow_lan_access_rx) =
             watch::channel(forwarding.exit_node_allow_lan_access);
         let (accept_routes_tx, accept_routes_rx) = watch::channel(forwarding.accept_routes);
@@ -552,7 +557,7 @@ impl Env {
             forward_exit_egress,
             block_incoming,
             exit_proxy,
-            exit_node_dns,
+            exit_node_dns: _,
             peerapi_port,
             taildrop_dir,
             enable_ipv6,
@@ -597,7 +602,7 @@ impl Env {
             forward_exit_egress,
             block_incoming,
             exit_proxy,
-            exit_node_dns,
+            exit_node_dns_rx,
             peerapi_port,
             taildrop_store,
             enable_ipv6,
@@ -621,6 +626,7 @@ impl Env {
             env,
             RuntimePrefCells {
                 exit_node: exit_node_tx,
+                exit_node_dns: exit_node_dns_tx,
                 exit_node_allow_lan_access: exit_node_allow_lan_access_tx,
                 accept_routes: accept_routes_tx,
                 accept_dns: accept_dns_tx,
@@ -726,7 +732,7 @@ mod tests {
                 scheme: ts_forwarder::ProxyScheme::Socks5,
                 auth: None,
             });
-            Env::new(
+            Env::new_with_runtime_txs(
                 ts_keys::NodeState::generate(),
                 shutdown_rx,
                 ForwarderConfig {
@@ -738,17 +744,20 @@ mod tests {
             )
         };
 
-        assert_eq!(env_for(true, false).exit_host_resolver(), Some(dns));
-        assert_eq!(
-            env_for(true, true).exit_host_resolver(),
-            None,
-            "an exit proxy keeps exit-node DNS off host sockets"
-        );
-        assert_eq!(
-            env_for(false, false).exit_host_resolver(),
-            None,
-            "no exit egress, no host lookups"
-        );
+        for (egress, proxy, allowed) in [
+            (true, false, true),
+            (true, true, false),
+            (false, false, false),
+        ] {
+            let (env, prefs) = env_for(egress, proxy);
+            let resolver = env.exit_host_resolver();
+            assert_eq!(*resolver.borrow(), allowed.then_some(dns));
+            prefs.exit_node_dns.send_replace(None);
+            assert_eq!(*resolver.borrow(), None);
+            let next = "192.0.2.54:53".parse().unwrap();
+            prefs.exit_node_dns.send_replace(Some(next));
+            assert_eq!(*resolver.borrow(), allowed.then_some(next));
+        }
     }
 
     /// The WireGuard listen port threads from `ForwarderConfig` onto the `Env` the direct manager

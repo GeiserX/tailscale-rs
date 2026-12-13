@@ -157,6 +157,8 @@ pub struct Runtime {
     /// `Env`, which keeps only the read side) so that only `Runtime::set_exit_node` can mutate the
     /// selection; the route updater and source filter re-read it via [`Env::exit_node`].
     exit_node_tx: watch::Sender<Option<ts_control::ExitNodeSelector>>,
+    /// Updated independently of the control-provided DNS view.
+    exit_node_dns_tx: watch::Sender<Option<core::net::SocketAddr>>,
     /// Sender side of the exit-node LAN access `watch` cell. Held privately here so that only
     /// [`Runtime::set_exit_node_allow_lan_access`] can toggle it; `TunActor` re-reads it via
     /// [`Env::exit_node_allow_lan_access`].
@@ -686,6 +688,7 @@ impl Runtime {
             shutdown: shutdown_tx,
             _security: security,
             exit_node_tx: pref_cells.exit_node,
+            exit_node_dns_tx: pref_cells.exit_node_dns,
             exit_node_allow_lan_access_tx: pref_cells.exit_node_allow_lan_access,
             accept_routes_tx: pref_cells.accept_routes,
             accept_dns_tx: pref_cells.accept_dns,
@@ -1468,6 +1471,11 @@ impl Runtime {
     /// Whether this node currently accepts peer-advertised subnet routes (`--accept-routes`).
     pub fn accept_routes(&self) -> bool {
         self.env.accept_routes()
+    }
+
+    /// Set the host resolver for new exit-node DNS flows and peerAPI DoH requests.
+    pub fn set_exit_node_dns(&self, resolver: Option<core::net::SocketAddr>) {
+        self.exit_node_dns_tx.send_replace(resolver);
     }
 
     /// Toggle whether local LAN subnets stay reachable directly while an exit node is configured

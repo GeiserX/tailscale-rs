@@ -30,7 +30,7 @@
 //! cargo run --release --example exit_node -- --portmap-probe --portmap-hold 60
 //! ```
 
-use std::{error::Error, path::PathBuf, time::Duration};
+use std::{error::Error, net::SocketAddr, path::PathBuf, time::Duration};
 
 use clap::Parser;
 use tailscale::{Config, Device, RegistrationError, config::BadFormatBehavior};
@@ -71,8 +71,15 @@ struct Args {
     #[arg(long)]
     no_advertise: bool,
 
+    /// Recover direct paths after network changes on Linux and macOS.
+    /// Requires building with --features network-monitor.
+    /// Also refresh the implicit exit DNS resolver from /etc/resolv.conf every 30 seconds.
+    #[arg(long, conflicts_with = "portmap_probe")]
+    network_monitor: bool,
+
     /// Resolver that answers exit-node users' DNS aimed at resolvers this node can't reach (their
-    /// LAN/hotspot resolver). Defaults to the first `nameserver` in /etc/resolv.conf.
+    /// LAN/hotspot resolver). Defaults to the first usable IPv4 nameserver in /etc/resolv.conf.
+    /// An explicit address stays fixed even with --network-monitor.
     #[arg(long)]
     exit_dns: Option<std::net::SocketAddr>,
 
@@ -172,6 +179,10 @@ struct Args {
 }
 
 impl Args {
+    fn refresh_exit_dns(&self) -> bool {
+        self.network_monitor && !self.no_advertise && !self.no_exit_dns && self.exit_dns.is_none()
+    }
+
     /// The node's port-mapper options: this runner's defaults are suppression of non-public
     /// external addresses and idle renewal with peers; the flags revert either to Go's behaviour.
     fn port_mapper_options(&self) -> tailscale::config::PortMapperOptions {
@@ -313,8 +324,10 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
 
     let exit_dns = if args.no_exit_dns {
         None
+    } else if let Some(resolver) = args.exit_dns {
+        Some(resolver)
     } else {
-        args.exit_dns.or_else(system_resolver)
+        system_resolver().await
     };
     tracing::info!(?exit_dns, "exit-node DNS for unreachable resolvers");
 
@@ -337,6 +350,7 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
         peerapi_port: (args.peerapi_port != 0).then_some(args.peerapi_port),
         tcp_buffer_size: args.tcp_buffer_size,
         wireguard_listen_port: Some(args.port),
+        network_monitor: args.network_monitor,
         netmap_cache_dir: None,
         disable_port_mapper: args.no_portmapper,
         port_mapper: args.port_mapper_options(),
@@ -396,18 +410,19 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
         #[cfg(not(unix))]
         std::future::pending::<()>().await;
     };
-    tokio::pin!(terminate);
-    let mut ticker = (args.status_interval > 0)
-        .then(|| tokio::time::interval(Duration::from_secs(args.status_interval)));
-
-    loop {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => break,
-            _ = &mut terminate => break,
-            _ = async { ticker.as_mut().unwrap().tick().await }, if ticker.is_some() => {
+    // Both loops are scoped to this device. Either signal cancels them, even during a read.
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {},
+        _ = terminate => {},
+        _ = watch_resolver(exit_dns, system_resolver, |next| dev.set_exit_node_dns(next)),
+            if args.refresh_exit_dns() => {},
+        _ = async {
+            let mut ticker = tokio::time::interval(Duration::from_secs(args.status_interval));
+            loop {
+                ticker.tick().await;
                 log_status(&dev).await;
             }
-        }
+        }, if args.status_interval > 0 => {},
     }
 
     tracing::info!("shutting down");
@@ -480,25 +495,73 @@ async fn log_status(dev: &Device) {
     }
 }
 
+const DNS_REFRESH: Duration = Duration::from_secs(30);
+const MAX_RESOLV_CONF_BYTES: u64 = 64 * 1024;
+const TAILSCALE_SERVICE_IP: std::net::Ipv4Addr = std::net::Ipv4Addr::new(100, 100, 100, 100);
+
+/// Poll independently of link events: DHCP can change DNS without changing the route, or
+/// publish it after the route has changed. Sleep after each read to avoid bursts on wake.
+async fn watch_resolver(
+    mut current: Option<SocketAddr>,
+    mut read: impl AsyncFnMut() -> Option<SocketAddr>,
+    mut apply: impl FnMut(Option<SocketAddr>),
+) {
+    loop {
+        tokio::time::sleep(DNS_REFRESH).await;
+        let next = read().await;
+        if next != current {
+            // Never keep using an old network's resolver after its configuration disappears.
+            apply(next);
+            current = next;
+            tracing::info!(
+                available = next.is_some(),
+                "system exit DNS resolver changed"
+            );
+        }
+    }
+}
+
+async fn system_resolver() -> Option<SocketAddr> {
+    let read = async {
+        let file = tokio::fs::File::open("/etc/resolv.conf").await.ok()?;
+        read_resolver(file).await
+    };
+    tokio::time::timeout(Duration::from_secs(2), read)
+        .await
+        .ok()
+        .flatten()
+}
+
 /// This host's resolver: the first IPv4 `nameserver` in /etc/resolv.conf (macOS keeps it current)
 /// that is not Tailscale's own. A host running tailscaled lists `100.100.100.100`; sending exit
 /// users' DNS there would hand it to that tailscaled, which Go's exit node avoids the same way
 /// (`HandlePeerDNSQuery`, net/dns/resolver/tsdns.go). Exit egress is IPv4-only, so an IPv6
 /// nameserver, `fd7a:115c:a1e0::53` included, is never picked.
-fn system_resolver() -> Option<std::net::SocketAddr> {
-    const TAILSCALE_SERVICE_IPS: [std::net::IpAddr; 2] = [
-        std::net::IpAddr::V4(std::net::Ipv4Addr::new(100, 100, 100, 100)),
-        std::net::IpAddr::V6(std::net::Ipv6Addr::new(
-            0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0x53,
-        )),
-    ];
-    let conf = std::fs::read_to_string("/etc/resolv.conf").ok()?;
-    conf.lines()
-        .filter_map(|l| l.trim().strip_prefix("nameserver"))
-        .filter_map(|ip| ip.trim().parse::<std::net::IpAddr>().ok())
-        .filter(|ip| ip.is_ipv4() && !TAILSCALE_SERVICE_IPS.contains(ip))
-        .map(|ip| std::net::SocketAddr::new(ip, 53))
-        .next()
+async fn read_resolver(file: impl tokio::io::AsyncRead + Unpin) -> Option<SocketAddr> {
+    use tokio::io::AsyncReadExt;
+    let mut conf = String::new();
+    let bytes = file
+        .take(MAX_RESOLV_CONF_BYTES + 1)
+        .read_to_string(&mut conf)
+        .await
+        .ok()?;
+    if bytes as u64 > MAX_RESOLV_CONF_BYTES {
+        return None;
+    }
+    conf.lines().find_map(|line| {
+        let mut fields = line.split(['#', ';']).next()?.split_ascii_whitespace();
+        if fields.next()? != "nameserver" {
+            return None;
+        }
+        let ip = fields.next()?.parse::<std::net::Ipv4Addr>().ok()?;
+        if fields.next().is_some()
+            || ip == TAILSCALE_SERVICE_IP
+            || !(1..224).contains(&ip.octets()[0])
+        {
+            return None;
+        }
+        Some(SocketAddr::from((ip, 53)))
+    })
 }
 
 /// One benchmark connection: `d` streams zeros to the client, `u` discards what it sends, `e`
@@ -537,6 +600,60 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Args, clap::Error> {
         Args::try_parse_from(std::iter::once("exit_node").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn network_monitor_is_a_node_option() {
+        parse(&["--state-dir", "state", "--network-monitor"]).unwrap();
+        assert!(parse(&["--portmap-probe", "--network-monitor"]).is_err());
+    }
+
+    #[test]
+    fn network_monitor_refreshes_only_implicit_exit_dns() {
+        let defaults = parse(&["--state-dir", "state"]).unwrap();
+        assert!(!defaults.network_monitor && !defaults.refresh_exit_dns());
+        let monitored = |extra: &[&str]| {
+            let mut args = vec!["--state-dir", "state", "--network-monitor"];
+            args.extend_from_slice(extra);
+            parse(&args).unwrap()
+        };
+        assert!(monitored(&[]).refresh_exit_dns());
+        assert!(!monitored(&["--no-advertise"]).refresh_exit_dns());
+        assert!(!monitored(&["--no-exit-dns"]).refresh_exit_dns());
+        assert!(!monitored(&["--exit-dns", "192.0.2.1:53"]).refresh_exit_dns());
+    }
+
+    #[tokio::test]
+    async fn system_resolver_selects_only_a_usable_ipv4_nameserver() {
+        let skipped = format!(
+            "# nameserver 192.0.2.1\nnameserver192.0.2.2\nnameserver ::1\n\
+            nameserver {TAILSCALE_SERVICE_IP}\nnameserver 192.0.2.3 junk\n"
+        );
+        assert_eq!(read_resolver(skipped.as_bytes()).await, None);
+        let mut conf = format!("{skipped} nameserver\t192.0.2.53 # first\nnameserver 192.0.2.54");
+        assert_eq!(
+            read_resolver(conf.as_bytes()).await,
+            Some("192.0.2.53:53".parse().unwrap())
+        );
+        conf.push_str(&" ".repeat(MAX_RESOLV_CONF_BYTES as usize));
+        assert_eq!(read_resolver(conf.as_bytes()).await, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resolver_refresh_handles_change_loss_and_recovery() {
+        let first = Some("192.0.2.53:53".parse().unwrap());
+        let next = Some("192.0.2.54:53".parse().unwrap());
+        let mut reads = [first, next, next, None, first].into_iter();
+        let mut changes = vec![];
+        let watch = watch_resolver(
+            first,
+            async || reads.next().unwrap(),
+            |dns| changes.push(dns),
+        );
+        // Five polls. Extra work such as an immediate poll would exhaust the reader.
+        let budget = DNS_REFRESH * 5 + Duration::from_secs(1);
+        assert!(tokio::time::timeout(budget, watch).await.is_err());
+        assert_eq!(changes, [next, None, first]);
     }
 
     /// The probe needs no state directory; the node still does.
