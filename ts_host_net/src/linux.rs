@@ -473,6 +473,16 @@ impl InstalledRoutes {
         self.prefixes.retain(|net| !prefixes.contains(net));
         self.refused.retain(|net| !prefixes.contains(net));
     }
+
+    /// Clear `prefixes` from the refused set so the next `apply_sets` retries adding them
+    /// (used when restoring a displaced throw route fails during rollback).
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn allow_retry(&mut self, prefixes: &[IpNet]) {
+        if prefixes.is_empty() {
+            return;
+        }
+        self.refused.retain(|net| !prefixes.contains(net));
+    }
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -812,6 +822,11 @@ mod imp {
                 result => {
                     if policy_routing {
                         let keep: Vec<IpNet> = if routes_in {
+                            // `route replace` already overwrote these old throws in table 52, so
+                            // they are gone from the kernel. Forget them before cleanup so
+                            // `apply_sets` does not issue a redundant `throw del` or turn a
+                            // missing-route error into `RouteCleanup`.
+                            self.throw_routes.forget(&replaced_throws);
                             // A new throw replaced the TUN route for its prefix in table 52 via
                             // `route replace`. If `route_del` failed (`RouteCleanup`), stop
                             // tracking the overwritten TUN route so a later switch back to TUN
@@ -862,23 +877,49 @@ mod imp {
                                 .chain(kept_throws)
                                 .collect()
                         };
-                        // Only fails on an interface name already accepted above.
-                        if let Err(e) = self.throw_routes.apply_sets(
+                        // Only fails on an interface name already accepted above, or on a failed
+                        // throw delete (`RouteCleanup`).
+                        let throw_result = self.throw_routes.apply_sets(
                             &routes.if_name,
                             &[],
                             &keep,
                             |_, net| ops.throw_add(net),
                             |_, net| ops.throw_del(net),
-                        ) {
-                            tracing::warn!(error = %e, "failed to update throw routes");
+                        );
+                        if !routes_in {
+                            // A displaced throw whose rollback restore failed must stay retryable
+                            // on the next update (Go retries every missing LocalRoute in cidrDiff,
+                            // router_linux.go:470-474,1882-1892).
+                            self.throw_routes.allow_retry(&replaced_throws);
                         }
-                        if routes_in {
-                            // `route replace` already overwrote these old throws in table 52, so
-                            // one whose delete failed just above is not in the kernel either.
-                            // Stop tracking them so the two sets stay disjoint and a later switch
-                            // back to throw re-adds them.
-                            self.throw_routes.forget(&replaced_throws);
-                        }
+                        // Go joins LocalRoutes and Routes errors (`router_linux.go:470-480,1901-1918`).
+                        // When the required TUN routes went in, propagate or combine throw cleanup
+                        // errors so a stale throw surfaces in router health; when a required TUN
+                        // add failed, preserve that original error.
+                        return match (result, throw_result) {
+                            (Ok(()), Err(e)) => {
+                                tracing::warn!(error = %e, "failed to update throw routes");
+                                Err(e)
+                            }
+                            (
+                                Err(HostNetError::RouteCleanup(tun_err)),
+                                Err(HostNetError::RouteCleanup(throw_err)),
+                            ) => {
+                                tracing::warn!(error = %throw_err, "failed to update throw routes");
+                                Err(HostNetError::RouteCleanup(format!(
+                                    "{tun_err}; {throw_err}"
+                                )))
+                            }
+                            (Err(HostNetError::RouteCleanup(tun_err)), Err(other)) => {
+                                tracing::warn!(error = %other, "failed to update throw routes");
+                                Err(HostNetError::RouteCleanup(tun_err))
+                            }
+                            (res, Err(e)) => {
+                                tracing::warn!(error = %e, "failed to update throw routes");
+                                res
+                            }
+                            (res, Ok(())) => res,
+                        };
                     }
                     result
                 }
@@ -2605,7 +2646,7 @@ mod tests {
             ["throw-add 192.168.1.0/24", "throw-add 2001:db8:1::/64"]
         );
 
-        // LAN access turned off: the throws go, the LAN subnets are routed into the TUN.
+        // LAN access turned off: the TUN routes replace the throws in table 52 directly.
         desired.lan_routes = vec!["192.168.1.0/24".parse().unwrap()];
         desired.lan_routes_v6 = vec!["2001:db8:1::/64".parse().unwrap()];
         desired.local_routes.clear();
@@ -2616,8 +2657,6 @@ mod tests {
             [
                 "route-add tun0 192.168.1.0/24 table 52",
                 "route-add tun0 2001:db8:1::/64 table 52",
-                "throw-del 192.168.1.0/24",
-                "throw-del 2001:db8:1::/64",
             ]
         );
 
@@ -2930,13 +2969,7 @@ mod tests {
         let mut back_to_tun = exit_routes();
         back_to_tun.lan_routes = vec!["192.168.1.0/24".parse().unwrap()];
         fake.apply(&mut host, &back_to_tun, true).unwrap();
-        assert_eq!(
-            fake.take(),
-            [
-                "route-add tun0 192.168.1.0/24 table 52",
-                "throw-del 192.168.1.0/24",
-            ]
-        );
+        assert_eq!(fake.take(), ["route-add tun0 192.168.1.0/24 table 52"]);
     }
 
     /// When rollback cannot put a tracked TUN route back over a new throw, the throw stays in
@@ -2968,13 +3001,7 @@ mod tests {
         // Once the failure clears, switching back to the TUN route re-adds it over the kept throw.
         fake.fail_routes.borrow_mut().clear();
         fake.apply(&mut host, &tun_lan, true).unwrap();
-        assert_eq!(
-            fake.take(),
-            [
-                "route-add tun0 192.168.1.0/24 table 52",
-                "throw-del 192.168.1.0/24",
-            ]
-        );
+        assert_eq!(fake.take(), ["route-add tun0 192.168.1.0/24 table 52"]);
     }
 
     /// If a failed initial apply leaves a TUN route tracked (failed rollback delete) and a second
@@ -3102,13 +3129,7 @@ mod tests {
         assert_eq!(fake.kernel_entry(p), Some("throw"));
 
         fake.apply(&mut host, &both, true).unwrap();
-        assert_eq!(
-            fake.take(),
-            [
-                format!("route-add tun0 {p} table 52"),
-                format!("throw-del {p}")
-            ]
-        );
+        assert_eq!(fake.take(), [format!("route-add tun0 {p} table 52")]);
         assert_eq!(fake.kernel_entry(p), Some("unicast"));
 
         fake.apply(&mut host, &tun_only, true).unwrap();
@@ -3250,13 +3271,7 @@ mod tests {
         let mut lan_tun = exit_routes();
         lan_tun.lan_routes = vec!["192.168.1.0/24".parse().unwrap()];
         fake.apply(&mut host, &lan_tun, true).unwrap();
-        assert_eq!(
-            fake.take(),
-            [
-                "route-add tun0 192.168.1.0/24 table 52",
-                "throw-del 192.168.1.0/24",
-            ]
-        );
+        assert_eq!(fake.take(), ["route-add tun0 192.168.1.0/24 table 52"]);
 
         fake.apply(&mut host, &lan_local, true).unwrap();
         assert_eq!(
@@ -3266,6 +3281,116 @@ mod tests {
                 "route-del tun0 192.168.1.0/24 table 52",
             ]
         );
+    }
+
+    /// When a TUN route overwrites a tracked throw and a later required add fails, rollback
+    /// deletes the TUN route and tries to restore the throw. If that restore fails, the throw
+    /// must stay retryable on the next update instead of being permanently refused (Go retries
+    /// every missing LocalRoute in `cidrDiff`, router_linux.go:470-474,1882-1892). If rollback
+    /// could not delete the TUN route, the surviving TUN route is never overwritten by a throw.
+    #[test]
+    fn failed_rollback_throw_restore_is_retried_on_next_apply() {
+        let p = "192.168.1.0/24";
+        let mut fake = FakeIp::default();
+        let mut host = LinuxHostNet::new();
+        let mut lan_local = exit_routes();
+        lan_local.local_routes = vec![p.parse().unwrap()];
+        fake.apply(&mut host, &lan_local, true).unwrap();
+        fake.take();
+
+        // Required add of 10.9.0.0/16 fails after TUN P replaced throw P; rollback deletes TUN P
+        // and fails to restore throw P.
+        fake.fail_route = Some("10.9.0.0/16");
+        fake.fail_throw = Some(p);
+        let mut failing_tun = exit_routes();
+        failing_tun.routed.push(p.parse().unwrap());
+        failing_tun.routed.push("10.9.0.0/16".parse().unwrap());
+        assert!(fake.apply(&mut host, &failing_tun, true).is_err());
+        assert_eq!(fake.kernel_entry(p), None);
+        fake.take();
+
+        // Once the transient throw error clears, the next apply wanting P as a local exception
+        // must retry adding the throw rather than treating it as permanently refused.
+        fake.fail_route = None;
+        fake.fail_throw = None;
+        fake.apply(&mut host, &lan_local, true).unwrap();
+        assert_eq!(fake.take(), [format!("throw-add {p}")]);
+        assert_eq!(fake.kernel_entry(p), Some("throw"));
+
+        // If rollback could not delete TUN P, do not replace that surviving TUN route with a throw.
+        fake.fail_route = Some("10.9.0.0/16");
+        fake.fail_route_del.set(Some(p));
+        assert!(fake.apply(&mut host, &failing_tun, true).is_err());
+        let log = fake.take();
+        assert!(
+            !log.contains(&format!("throw-add {p}")),
+            "must not overwrite surviving TUN route: {log:?}"
+        );
+        assert_eq!(fake.kernel_entry(p), Some("unicast"));
+    }
+
+    /// When a stale throw route is NOT replaced by a TUN route and its delete fails, `apply`
+    /// returns `RouteCleanup` so router health surfaces the stale exception (Go joins
+    /// LocalRoutes and Routes errors, router_linux.go:470-480,1901-1918). When both a TUN delete
+    /// and a throw delete fail, both errors are combined. When a required TUN add fails, that
+    /// original add error is preserved over any throw cleanup error.
+    #[test]
+    fn failed_stale_throw_delete_returns_or_combines_route_cleanup() {
+        let p = "192.168.1.0/24";
+        let q = "192.168.2.0/24";
+        let r = "10.8.0.0/16";
+        let mut fake = FakeIp::default();
+        let mut host = LinuxHostNet::new();
+        let mut initial = exit_routes();
+        initial.local_routes = vec![p.parse().unwrap()];
+        initial.routed.push(r.parse().unwrap());
+        fake.apply(&mut host, &initial, true).unwrap();
+        fake.take();
+
+        // Stale throw P fails to delete while TUN routes succeed -> RouteCleanup returned.
+        fake.fail_throw_del = Some(p);
+        let mut swap_lan = exit_routes();
+        swap_lan.local_routes = vec![q.parse().unwrap()];
+        swap_lan.routed.push(r.parse().unwrap());
+        let err = fake.apply(&mut host, &swap_lan, true).unwrap_err();
+        assert!(
+            matches!(&err, HostNetError::RouteCleanup(msg) if msg.contains(p)),
+            "expected RouteCleanup for {p}, got {err:?}"
+        );
+        assert_eq!(fake.kernel_entry(p), Some("throw"));
+        assert_eq!(fake.kernel_entry(q), Some("throw"));
+
+        // Both a stale TUN route R and stale throw P fail to delete -> combined RouteCleanup.
+        fake.fail_route_del.set(Some(r));
+        let mut drop_r = exit_routes();
+        drop_r.local_routes = vec![q.parse().unwrap()];
+        let err = fake.apply(&mut host, &drop_r, true).unwrap_err();
+        assert!(
+            matches!(&err, HostNetError::RouteCleanup(msg) if msg.contains(r) && msg.contains(p)),
+            "expected combined RouteCleanup for {r} and {p}, got {err:?}"
+        );
+
+        // Required TUN add fails AND stale throw delete fails -> preserve the required-add error.
+        fake.fail_route_del.set(None);
+        fake.fail_route = Some("10.9.0.0/16");
+        let mut fail_req = drop_r.clone();
+        fail_req.routed.push("10.9.0.0/16".parse().unwrap());
+        fail_req
+            .local_routes
+            .push("192.168.3.0/24".parse().unwrap());
+        fake.fail_throw_del = Some("192.168.3.0/24");
+        let err = fake.apply(&mut host, &fail_req, true).unwrap_err();
+        assert!(
+            matches!(&err, HostNetError::Route(msg) if msg.contains("no such device")),
+            "expected original required-add Route error, got {err:?}"
+        );
+
+        // Once throw delete error clears, stale throw P is removed and apply succeeds.
+        fake.fail_route = None;
+        fake.fail_throw_del = None;
+        fake.apply(&mut host, &drop_r, true).unwrap();
+        assert_eq!(fake.kernel_entry(p), None);
+        assert_eq!(fake.kernel_entry(q), Some("throw"));
     }
 
     /// Changing the interface name while routes are installed is rejected before touching throw
