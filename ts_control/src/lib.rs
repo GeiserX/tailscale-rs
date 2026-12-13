@@ -89,6 +89,8 @@ pub use serve::{
     WebServerConfig, accept_tls, expand_proxy_arg, funnel_access, listen_funnel, listen_tls,
     parse_redirect_with_code, tls_acceptor, validate_serve_config_update,
 };
+#[cfg(feature = "async_tokio")]
+pub use service::advertise_and_resolve_service_listen;
 pub use service::{
     HostedServiceGuard, HostedServices, ServiceError, ServiceMode, resolve_service_listen,
     service_port_ranges,

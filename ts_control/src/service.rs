@@ -149,6 +149,56 @@ pub fn resolve_service_listen(
     Ok(core::net::SocketAddr::new(*vip, mode.port()))
 }
 
+/// Advertise `(name, mode.port())` in `hosted`, then wait until control assigns the service a
+/// VIP on this node, and return the address to bind with the advertisement held.
+///
+/// This is the order Go's `tsnet.Server.ListenService` uses: it checks the tags, then advertises
+/// the service (`advertiseService`, `tsnet/tsnet.go:1983-1990`), then installs the serve config
+/// for the port (`tsnet/tsnet.go:2014-2067`). It never needs the VIP up front: control assigns
+/// the VIP only after the node advertises the service, so a VIP check before the advertisement
+/// could never pass for a service that is not also in `Config::advertise_services`.
+///
+/// `self_node` is the runtime's self-node cell (`None` until the first netmap). Each update is
+/// checked again, so a node that loses its tags while it waits fails with
+/// [`ServiceError::UntaggedHost`]. The wait has no deadline, like Go's listener that receives
+/// nothing until control routes the VIP; callers that need one wrap the future in a timeout.
+/// Dropping the future drops the [`HostedServiceGuard`] and withdraws the advertisement.
+#[cfg(feature = "async_tokio")]
+pub async fn advertise_and_resolve_service_listen(
+    self_node: &mut ::tokio::sync::watch::Receiver<Option<Node>>,
+    hosted: &Arc<HostedServices>,
+    name: &str,
+    mode: ServiceMode,
+    enable_ipv6: bool,
+) -> Result<(core::net::SocketAddr, HostedServiceGuard), ServiceError> {
+    let closed = || ServiceError::Listen("the node shut down before the service had a VIP".into());
+    let mut guard = None;
+    loop {
+        let resolved = {
+            let node = self_node.borrow_and_update();
+            node.as_ref()
+                .map(|node| resolve_service_listen(node, name, mode, enable_ipv6))
+        };
+        match resolved {
+            Some(Ok(addr)) => {
+                let guard = match guard {
+                    Some(guard) => guard,
+                    None => hosted.register(name, mode.port())?,
+                };
+                return Ok((addr, guard));
+            }
+            Some(Err(ServiceError::NoAssignedVip(_))) if guard.is_none() => {
+                // The preconditions hold except for the VIP: advertise now, so control can
+                // approve the host and assign one (`tsnet/tsnet.go:1983-1990`).
+                guard = Some(hosted.register(name, mode.port())?);
+            }
+            Some(Err(ServiceError::NoAssignedVip(_))) | None => {}
+            Some(Err(e)) => return Err(e),
+        }
+        self_node.changed().await.map_err(|_| closed())?;
+    }
+}
+
 /// Convert a set of hosted TCP service ports into Go's coalesced `[]tailcfg.ProtoPortRange` shape,
 /// matching `ServiceConfigView.ServicePortRange()` (`ipn/serve.go:971-1003`).
 ///
@@ -530,5 +580,165 @@ mod tests {
         // Re-registering the same port succeeds after close.
         let _g3 = hosted.register("svc:web", 443).unwrap();
         assert_eq!(hosted.snapshot()["svc:web"].len(), 1);
+    }
+
+    #[cfg(feature = "async_tokio")]
+    /// Poll `fut` once: `Some(output)` when it finished, `None` while it still waits.
+    fn settle<F: core::future::Future + Unpin>(fut: &mut F) -> Option<F::Output> {
+        futures_util::FutureExt::now_or_never(fut)
+    }
+
+    /// A service that control has not assigned yet is advertised first, then bound once the VIP
+    /// arrives (Go advertises before it has a VIP, `tsnet/tsnet.go:1983-1990`).
+    #[cfg(feature = "async_tokio")]
+    #[tokio::test]
+    async fn advertises_before_vip_then_resolves_when_assigned() {
+        let hosted = Arc::new(HostedServices::new());
+        let (tx, mut rx) = tokio::sync::watch::channel(None);
+        let mode = ServiceMode::Tcp { port: 445 };
+        let mut fut = Box::pin(advertise_and_resolve_service_listen(
+            &mut rx,
+            &hosted,
+            "svc:samba",
+            mode,
+            false,
+        ));
+
+        // Before the first netmap: nothing advertised, still waiting.
+        assert!(settle(&mut fut).is_none());
+        assert!(hosted.snapshot().is_empty());
+
+        // Tagged but no VIP: advertised with its port, still waiting.
+        tx.send_replace(Some(node(&["tag:samba"], "", vec![])));
+        assert!(settle(&mut fut).is_none());
+        assert_eq!(
+            hosted.snapshot()["svc:samba"],
+            vec![ProtoPortRange {
+                proto: 6,
+                first: 445,
+                last: 445
+            }]
+        );
+        // A second listener on the same port is refused while the first waits.
+        assert!(matches!(
+            hosted.register("svc:samba", 445).unwrap_err(),
+            ServiceError::Listen(_)
+        ));
+
+        // Control assigns the VIP: resolves, keeping the one advertisement.
+        tx.send_replace(Some(node(&["tag:samba"], "svc:samba", vec![vip4()])));
+        let (addr, guard) = settle(&mut fut).unwrap().unwrap();
+        assert_eq!(addr, core::net::SocketAddr::new(vip4(), 445));
+        assert_eq!(hosted.snapshot()["svc:samba"].len(), 1);
+
+        drop(guard);
+        assert!(hosted.snapshot().is_empty());
+    }
+
+    /// With the VIP already assigned, it resolves at once and advertises.
+    #[cfg(feature = "async_tokio")]
+    #[tokio::test]
+    async fn resolves_at_once_when_vip_already_assigned() {
+        let hosted = Arc::new(HostedServices::new());
+        let (_tx, mut rx) =
+            tokio::sync::watch::channel(Some(node(&["tag:web"], "svc:web", vec![vip4()])));
+        let (addr, guard) = advertise_and_resolve_service_listen(
+            &mut rx,
+            &hosted,
+            "svc:web",
+            ServiceMode::Http { port: 80 },
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(addr, core::net::SocketAddr::new(vip4(), 80));
+        assert!(hosted.snapshot().contains_key("svc:web"));
+        drop(guard);
+        assert!(hosted.snapshot().is_empty());
+    }
+
+    /// Dropping the waiting future withdraws the advertisement (Go `ListenService`'s `onError`
+    /// cleanup, `tsnet/tsnet.go:1992-1996`).
+    #[cfg(feature = "async_tokio")]
+    #[tokio::test]
+    async fn dropping_the_wait_withdraws_the_advertisement() {
+        let hosted = Arc::new(HostedServices::new());
+        let (_tx, mut rx) = tokio::sync::watch::channel(Some(node(&["tag:samba"], "", vec![])));
+        let mut fut = Box::pin(advertise_and_resolve_service_listen(
+            &mut rx,
+            &hosted,
+            "svc:samba",
+            ServiceMode::Tcp { port: 445 },
+            false,
+        ));
+        assert!(settle(&mut fut).is_none());
+        assert!(hosted.snapshot().contains_key("svc:samba"));
+        drop(fut);
+        assert!(hosted.snapshot().is_empty());
+    }
+
+    /// Preconditions fail before anything is advertised; losing the tags or the node while
+    /// waiting fails and withdraws.
+    #[cfg(feature = "async_tokio")]
+    #[tokio::test]
+    async fn precondition_failures_advertise_nothing_and_withdraw() {
+        let hosted = Arc::new(HostedServices::new());
+        let tcp = ServiceMode::Tcp { port: 445 };
+
+        let (_tx, mut rx) = tokio::sync::watch::channel(Some(node(&[], "", vec![])));
+        let err = advertise_and_resolve_service_listen(&mut rx, &hosted, "svc:samba", tcp, false)
+            .await
+            .unwrap_err();
+        assert_eq!(err, ServiceError::UntaggedHost);
+        assert!(hosted.snapshot().is_empty());
+
+        let (_tx, mut rx) = tokio::sync::watch::channel(Some(node(&["tag:x"], "", vec![])));
+        let err = advertise_and_resolve_service_listen(
+            &mut rx,
+            &hosted,
+            "svc:samba",
+            ServiceMode::Tcp { port: 0 },
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ServiceError::Listen(_)));
+        assert!(hosted.snapshot().is_empty());
+
+        // Tags removed while waiting.
+        let (tx, mut rx) = tokio::sync::watch::channel(Some(node(&["tag:x"], "", vec![])));
+        let mut fut = Box::pin(advertise_and_resolve_service_listen(
+            &mut rx,
+            &hosted,
+            "svc:samba",
+            tcp,
+            false,
+        ));
+        assert!(settle(&mut fut).is_none());
+        assert!(hosted.snapshot().contains_key("svc:samba"));
+        tx.send_replace(Some(node(&[], "", vec![])));
+        assert_eq!(
+            settle(&mut fut).unwrap().unwrap_err(),
+            ServiceError::UntaggedHost
+        );
+        assert!(hosted.snapshot().is_empty());
+        drop(fut);
+
+        // The node shuts down (self-node cell closed) while waiting.
+        let (tx, mut rx) = tokio::sync::watch::channel(Some(node(&["tag:x"], "", vec![])));
+        let mut fut = Box::pin(advertise_and_resolve_service_listen(
+            &mut rx,
+            &hosted,
+            "svc:samba",
+            tcp,
+            false,
+        ));
+        assert!(settle(&mut fut).is_none());
+        drop(tx);
+        assert!(matches!(
+            settle(&mut fut).unwrap().unwrap_err(),
+            ServiceError::Listen(_)
+        ));
+        assert!(hosted.snapshot().is_empty());
     }
 }
