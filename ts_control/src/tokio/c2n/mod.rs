@@ -11,7 +11,7 @@
 //! | `POST /sockstats` | `c2n.go:51`, `:320` | `500 no sockstatLogger`: this engine keeps no socket statistics |
 //! | `/debug/pprof/heap`, `/debug/pprof/allocs` | `c2n.go:55-56`, `:307` | `501 not implemented`: Go's answer where `c2n_pprof.go` is not built (js, wasm); a Rust process has no Go heap profile |
 //! | `/debug/logheap` | `c2n.go:62`, `:296` | `501 not implemented`, for the same reason |
-//! | `GET /tls-cert-status` | `ipn/ipnlocal/cert.go:81`, `feature/acme/c2n.go:28` | with the `acme` feature, Go's ACME handler over an empty cert store (this engine caches no certificate); without it, Go's `ts_omit_acme` answer `{"Missing":true}` |
+//! | `GET /tls-cert-status` | `ipn/ipnlocal/cert.go:81`, `feature/acme/c2n.go:28` | with the `acme` feature, Go's ACME handler reading [`crate::Config::cert_cache`] (reporting `Valid` + `NotBefore`/`NotAfter`, `Expired`, or `Missing`); without it, Go's `ts_omit_acme` answer `{"Missing":true}` |
 //!
 //! Go routes this engine leaves out answer `400 unknown c2n path`, like any path Go does not
 //! register:
@@ -42,7 +42,7 @@ struct Route {
     /// The URL path, without the query string.
     path: &'static str,
     /// Builds the whole HTTP/1.1 response posted back to control.
-    handler: fn(&Request<String>) -> String,
+    handler: fn(&Request<String>, Option<&crate::cert_cache::CertCache>) -> String,
 }
 
 const TLS_CERT_STATUS: &str = "/tls-cert-status";
@@ -52,27 +52,27 @@ const ROUTES: &[Route] = &[
     Route {
         method: Some(Method::POST),
         path: "/logtail/flush",
-        handler: |_| NO_LOG_FLUSHER.into(),
+        handler: |_, _| NO_LOG_FLUSHER.into(),
     },
     Route {
         method: Some(Method::POST),
         path: "/sockstats",
-        handler: |_| NO_SOCKSTAT_LOGGER.into(),
+        handler: |_, _| NO_SOCKSTAT_LOGGER.into(),
     },
     Route {
         method: None,
         path: "/debug/pprof/heap",
-        handler: |_| NOT_IMPLEMENTED.into(),
+        handler: |_, _| NOT_IMPLEMENTED.into(),
     },
     Route {
         method: None,
         path: "/debug/pprof/allocs",
-        handler: |_| NOT_IMPLEMENTED.into(),
+        handler: |_, _| NOT_IMPLEMENTED.into(),
     },
     Route {
         method: None,
         path: "/debug/logheap",
-        handler: |_| NOT_IMPLEMENTED.into(),
+        handler: |_, _| NOT_IMPLEMENTED.into(),
     },
     Route {
         method: Some(Method::GET),
@@ -94,7 +94,10 @@ const NOT_IMPLEMENTED: &str = go_http_error!("501 Not Implemented", "not impleme
 /// Answer `request` if one of this module's routes serves its path and method, following Go
 /// `handleC2N`: an exact method-and-path entry first, then a no-method entry for the path. `None`
 /// means no route here serves it, so the caller goes on to the prefix routes and the refusals.
-pub(super) fn answer(request: &Request<String>) -> Option<String> {
+pub(super) fn answer(
+    request: &Request<String>,
+    cert_cache: Option<&crate::cert_cache::CertCache>,
+) -> Option<String> {
     let path = request.uri().path();
     let method = request.method();
     ROUTES
@@ -107,7 +110,7 @@ pub(super) fn answer(request: &Request<String>) -> Option<String> {
         })
         .map(|route| {
             tracing::trace!(c2n_request_path = path, "handling c2n route");
-            (route.handler)(request)
+            (route.handler)(request, cert_cache)
         })
 }
 
@@ -120,33 +123,68 @@ pub(super) fn in_bad_method_set(path: &str) -> bool {
 /// `GET /tls-cert-status` without the `acme` feature: Go `ipn/ipnlocal/cert.go:81-88` with no ACME
 /// hook writes this minimal `tailcfg.C2NTLSCertInfo` itself, with no trailing newline.
 #[cfg(not(feature = "acme"))]
-fn tls_cert_status(_: &Request<String>) -> String {
+fn tls_cert_status(_: &Request<String>, _: Option<&crate::cert_cache::CertCache>) -> String {
     String::from(
         "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{\"Missing\":true}",
     )
 }
 
-/// `GET /tls-cert-status` with the `acme` feature: Go `feature/acme/c2n.go:28-42`
-/// (`handleC2NTLSCertStatus`) and `certStatus`, over a cert store that holds nothing. This engine
-/// keeps no certificate cache (every issuance is fresh), so a well-formed domain is always
-/// `Missing`, exactly as a Go node with no cert on disk reports it. Go reads the domain only to
-/// look it up, so it is validated (`validLookingCertDomain`) and never touches a file here.
+/// `GET /tls-cert-status` with the `acme` feature: Go `feature/acme/c2n.go:28-83`
+/// (`handleC2NTLSCertStatus` and `certStatus`). Reads only the in-memory [`CertCache`] and never
+/// triggers ACME issuance.
 #[cfg(feature = "acme")]
-fn tls_cert_status(request: &Request<String>) -> String {
+fn tls_cert_status(
+    request: &Request<String>,
+    cert_cache: Option<&crate::cert_cache::CertCache>,
+) -> String {
     let domain = form_value(request.uri().query().unwrap_or(""), "domain");
     if domain.is_empty() {
         return go_http_error!("400 Bad Request", "no 'domain'").into();
     }
     // `getCertPEMCached` (`feature/acme/certstore.go:302`): an invalid-looking domain is an error
-    // before the store is read; otherwise the empty store answers `ipn.ErrStateNotExist`, which
-    // `certStatus` reports as `Missing` with the error "no certificate".
-    let body = if valid_looking_cert_domain(&domain) {
-        String::from("{\"Error\":\"no certificate\",\"Missing\":true}\n")
-    } else {
+    // before the cache is read.
+    let body = if !valid_looking_cert_domain(&domain) {
         let error = format!("invalid domain {}", go_quote(&domain));
         format!("{{\"Error\":{}}}\n", go_json_string(&error))
+    } else {
+        let domain_str = core::str::from_utf8(&domain).ok();
+        match (cert_cache, domain_str) {
+            (Some(cache), Some(name)) => match cache.status(name) {
+                crate::cert_cache::CachedCertStatus::Missing => {
+                    String::from("{\"Error\":\"no certificate\",\"Missing\":true}\n")
+                }
+                crate::cert_cache::CachedCertStatus::Expired => {
+                    String::from("{\"Error\":\"cert expired\",\"Expired\":true}\n")
+                }
+                crate::cert_cache::CachedCertStatus::Valid {
+                    not_before,
+                    not_after,
+                } => {
+                    let nb = format_rfc3339_utc(not_before);
+                    let na = format_rfc3339_utc(not_after);
+                    format!("{{\"Valid\":true,\"NotBefore\":\"{nb}\",\"NotAfter\":\"{na}\"}}\n")
+                }
+            },
+            _ => String::from("{\"Error\":\"no certificate\",\"Missing\":true}\n"),
+        }
     };
     format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{body}")
+}
+
+/// Format a UTC timestamp as RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ`), matching Go `time.RFC3339`
+/// (`feature/acme/c2n.go:80-81`) without requiring `chrono`'s `alloc`/formatting feature.
+#[cfg(feature = "acme")]
+fn format_rfc3339_utc(dt: chrono::DateTime<chrono::Utc>) -> String {
+    use chrono::{Datelike as _, Timelike as _};
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        dt.year(),
+        dt.month(),
+        dt.day(),
+        dt.hour(),
+        dt.minute(),
+        dt.second(),
+    )
 }
 
 /// Go `Request.FormValue(key)` for a request with no form body: the first value of `key` in the
@@ -425,11 +463,11 @@ mod tests {
             )
             .unwrap()
         };
-        assert!(answer(&get("/logtail/flush")).is_none());
+        assert!(answer(&get("/logtail/flush"), None).is_none());
         assert!(in_bad_method_set("/logtail/flush"));
         assert!(!in_bad_method_set("/tls-cert-status"));
-        assert!(answer(&get("/debug/pprof/heap")).is_some());
-        assert!(answer(&get("/debug/pprof/goroutine")).is_none());
+        assert!(answer(&get("/debug/pprof/heap"), None).is_some());
+        assert!(answer(&get("/debug/pprof/goroutine"), None).is_none());
         assert!(!in_bad_method_set("/debug/pprof/goroutine"));
         assert!(!in_bad_method_set("/echo"), "the caller owns /echo");
     }

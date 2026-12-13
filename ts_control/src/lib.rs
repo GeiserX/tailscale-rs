@@ -27,6 +27,8 @@ pub(crate) const MAX_CONTROL_RESPONSE: usize = 1024 * 1024;
 pub mod acme;
 #[cfg(feature = "async_tokio")]
 mod cert;
+#[cfg(feature = "async_tokio")]
+mod cert_cache;
 mod config;
 mod control_dialer;
 mod derp;
@@ -61,6 +63,12 @@ pub use cert::{
 pub use cert::{
     PublishTxt, SetDnsPublisher, issue_cert_pair_via_setdns, issue_certificate_via_setdns,
 };
+#[cfg(feature = "async_tokio")]
+pub use cert_cache::{
+    CERT_REFRESH_INTERVAL, CachedCertStatus, CertBundle, CertCache, CertClock, CertIssuer,
+    CertRenewalHandle, CertValidity, DomainCertResolver, INITIAL_RETRY_BACKOFF, MAX_RETRY_BACKOFF,
+    SystemClock, parse_cert_validity, retry_backoff_delay,
+};
 #[doc(inline)]
 pub use config::{
     Config, DEFAULT_CONTROL_SERVER, DEFAULT_PERSISTENT_KEEPALIVE, ExitProxyConfig, ExitProxyScheme,
@@ -87,7 +95,8 @@ pub use serve::{
     FunnelError, FunnelOptions, HostPort, HttpHandler, MISSING_FUNNEL_RELAY, PlannedPort,
     ServeConfig, ServeConfigError, ServeState, ServeTarget, ServiceConfig, TcpPortHandler,
     WebServerConfig, accept_tls, expand_proxy_arg, funnel_access, listen_funnel, listen_tls,
-    parse_redirect_with_code, tls_acceptor, validate_serve_config_update,
+    parse_redirect_with_code, tls_acceptor, tls_acceptor_with_resolver,
+    validate_serve_config_update,
 };
 pub use service::{ServiceError, ServiceMode, resolve_service_listen};
 pub use ssh_policy::{
@@ -112,7 +121,11 @@ pub use wif::{WifConfig, WifError, resolve_auth_key};
 /// direct `tokio-rustls` dependency (and risking a second, mismatched crypto provider).
 #[cfg(feature = "async_tokio")]
 pub mod tls {
-    pub use tokio_rustls::{TlsAcceptor, rustls::sign::CertifiedKey, server::TlsStream};
+    pub use tokio_rustls::{
+        TlsAcceptor,
+        rustls::{server::ResolvesServerCert, sign::CertifiedKey},
+        server::TlsStream,
+    };
 }
 
 // Unstable benchmark seam for `benches/netmap_decode.rs`.
