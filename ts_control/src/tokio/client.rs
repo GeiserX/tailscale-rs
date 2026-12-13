@@ -477,6 +477,16 @@ pub struct ControlHandle {
     carried: watch::Sender<CarriedNodeState>,
     connected: watch::Receiver<bool>,
     pauses: Arc<PauseState>,
+    link: watch::Sender<LinkLevel>,
+}
+
+/// Whether the host link is down, as the embedder last said (Go `Auto.SetPaused`), and how many
+/// times it went down. The count lets the loop apply a down-then-up that it never saw as a level
+/// change: Go cancels its contexts on the down edge itself.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct LinkLevel {
+    paused: bool,
+    outages: u64,
 }
 
 /// The producer pause (design §2a.3), shared between the run loop and its handles: how often it
@@ -572,6 +582,42 @@ impl ControlHandle {
                 .await
                 .unwrap_or(Err(crate::tokio::LogoutError::NetworkError))
         })
+    }
+
+    /// Pause or resume the client while the host link is down or up (Go `Auto.SetPaused`,
+    /// `auto.go:217-238`). When the run loop sees the link go down it ends the map attempt, its
+    /// registration, any reconnect or `Retry-After` wait and the pending non-streaming update, and
+    /// keeps the login goal; while paused none of these starts. When it sees the link come back it
+    /// starts the next attempt without waiting, unless a logout or a slow status consumer still
+    /// holds it back. Logout and answers to c2n pings already in flight are not paused.
+    ///
+    /// This sets a level, not a command: it never waits, and a full command queue cannot lose it.
+    /// A down edge that the loop did not see as a level change (down, then up before it runs) still
+    /// cancels. Unlike Go's `SetPaused`, which cancels inside the call, the cancellation happens
+    /// when the loop next runs, so [`link_paused`](Self::link_paused) does not say it has happened.
+    ///
+    /// Differences from Go (`ipn/ipnlocal/local.go:1159-1197`, `auto.go:473-484`, `:625-648`):
+    /// the caller decides what counts as down (here the network monitor's `Offline`, with none of
+    /// Go's Stopped, Sync-preference, test or environment inputs); every observed down edge resets
+    /// the map backoff, where Go resets it when a poll ends paused or on a full netmap; the
+    /// cancelled map poll is reported as stopped; and a client cannot start paused
+    /// (`auto.go:169-174`, `local.go:3473`), so a link change before the caller's first call is
+    /// not applied.
+    pub fn set_paused(&self, paused: bool) {
+        self.link.send_if_modified(|link| {
+            if link.paused == paused {
+                return false;
+            }
+            link.paused = paused;
+            link.outages += u64::from(paused);
+            true
+        });
+    }
+
+    /// Whether [`set_paused`](Self::set_paused) last paused the client: the level asked for, not
+    /// an acknowledgement that the loop has applied it.
+    pub fn link_paused(&self) -> bool {
+        self.link.borrow().paused
     }
 
     /// Whether the current map poll has received a response and has not disconnected.
@@ -738,7 +784,7 @@ fn frame_resets_backoff(update: &MapResponse<'_>) -> bool {
 ///
 /// Reset granularity matches Go: a bare keep-alive does **not** reset the schedule. Go resets its
 /// map-poll backoff only in `UpdateFullNetmap` (`controlclient/auto.go` `bo.Reset()`), which is
-/// reached only from `HandleNonKeepAliveMapResponse`; a keep-alive frame is consumed with
+/// reached only from `HandleNonKeepAliveMapResponse`, and when a poll ends paused (`SetPaused`); a keep-alive frame is consumed with
 /// `metricMapResponseKeepAlives.Add(1); continue` (`direct.go`) and never touches the backoff, after
 /// which Go runs `bo.BackOff` on the poll's end (a non-paused poll always backs off). So a control
 /// server that sends only keep-alives then closes the body escalates the `n²·10ms` schedule in both
@@ -1057,7 +1103,8 @@ struct LiteMachine {
     inflight: Option<BoxFuture<'static, Result<Option<tokio::time::Instant>, Error>>>,
     pending: bool,
     /// While control's rate limit, or a failure's backoff, lasts. It outlives a map attempt: only
-    /// a login ends it, as Go's `Login` cancels the context the update routine waits on.
+    /// a login or a host link going down ends it, as Go's `Login` and `SetPaused` cancel the
+    /// context the update routine waits on.
     retry: Option<Pin<Box<tokio::time::Sleep>>>,
     backoff: ControlBackoff,
 }
@@ -1199,6 +1246,14 @@ pub(super) struct ClientLoop {
     fold: MapSessionFold,
     pauses: Arc<PauseState>,
     paused_at: Option<tokio::time::Instant>,
+    /// The host link ([`ControlHandle::set_paused`]); `link_paused` is the level applied, and
+    /// `outages_seen` the down edges already applied.
+    link: watch::Receiver<LinkLevel>,
+    link_paused: bool,
+    outages_seen: u64,
+    /// Whether a handle still holds the link cell. Its end does not end the loop: a reserved login
+    /// slot keeps the command queue open after the last handle, and the queue decides the end.
+    link_open: bool,
     control_time: watch::Sender<Option<ControlTimeSample>>,
     consent_urls: mpsc::Sender<(Epoch, Url)>,
     last_consent_url: Option<Url>,
@@ -1212,6 +1267,7 @@ enum Wake {
     Work(Work),
     Command(Option<ControlCommand>),
     Room,
+    Link,
 }
 
 impl Drop for ClientLoop {
@@ -1230,6 +1286,7 @@ impl ClientLoop {
         let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_QUEUE);
         let (carried_tx, carried) = watch::channel(CarriedNodeState::default());
         let (connected, connected_rx) = watch::channel(false);
+        let (link_tx, link) = watch::channel(LinkLevel::default());
         let (status_tx, status_rx) = mpsc::channel(STATUS_CHANNEL);
         let (control_time, control_time_rx) = watch::channel(None);
         let (consent_urls, consent_urls_rx) = mpsc::channel(CONSENT_URL_QUEUE);
@@ -1274,6 +1331,10 @@ impl ClientLoop {
             fold: MapSessionFold::default(),
             pauses: Arc::default(),
             paused_at: None,
+            link,
+            link_paused: false,
+            outages_seen: 0,
+            link_open: true,
             control_time,
             consent_urls,
             last_consent_url: None,
@@ -1285,6 +1346,7 @@ impl ClientLoop {
             carried: carried_tx,
             connected: connected_rx,
             pauses: client_loop.pauses.clone(),
+            link: link_tx,
         };
         let sideband = Sideband {
             control_time: control_time_rx,
@@ -1326,6 +1388,8 @@ impl ClientLoop {
             if closed {
                 return self.finish();
             }
+            // The link first: cancelling can queue a status that takes the outbox to its bound.
+            self.apply_link();
             self.update_pause();
             self.maybe_start_attempt();
             self.maybe_start_lite();
@@ -1334,6 +1398,10 @@ impl ClientLoop {
             let wake = tokio::select! {
                 biased;
                 () = self.status_tx.closed() => Wake::Closed,
+                changed = self.link.changed(), if self.link_open => {
+                    self.link_open = changed.is_ok();
+                    Wake::Link
+                }
                 work = self.m.next() => Wake::Work(work),
                 command = self.cmd_rx.recv(), if self.cmd_peek.is_none() => Wake::Command(command),
                 permit = self.status_tx.reserve(), if pending => match permit {
@@ -1347,7 +1415,7 @@ impl ClientLoop {
             match wake {
                 Wake::Closed | Wake::Command(None) => return self.finish(),
                 Wake::Command(Some(command)) => self.cmd_peek = Some(command),
-                Wake::Room => {}
+                Wake::Room | Wake::Link => {}
                 Wake::Work(work) => self.on_work(work),
             }
         }
@@ -1409,6 +1477,28 @@ impl ClientLoop {
             if let Some(wait) = self.m.map.wait.as_mut() {
                 let deadline = wait.deadline() + paused_for;
                 wait.as_mut().reset(deadline);
+            }
+        }
+    }
+
+    /// Apply the host link (Go `SetPaused`, `auto.go:220-238`): every down edge since the last
+    /// iteration cancels the attempt (its registration and non-streaming update), the reconnect
+    /// wait and the update retry, and resets the map backoff (`auto.go:635-637`), even when the
+    /// link is up again already. The goal, keys and epoch are not touched.
+    fn apply_link(&mut self) {
+        let level = *self.link.borrow_and_update();
+        if level.outages != self.outages_seen {
+            self.outages_seen = level.outages;
+            tracing::info!("host link went down; stopping control requests");
+            self.cancel_attempt();
+            self.m.map.wait = None;
+            self.m.map.backoff.reset();
+            self.m.lite.retry = None;
+        }
+        if level.paused != self.link_paused {
+            self.link_paused = level.paused;
+            if !level.paused {
+                tracing::info!("host link is up; resuming control requests");
             }
         }
     }
@@ -1515,6 +1605,7 @@ impl ClientLoop {
         // A login waits for a logout's expiry request, so the expiry cannot land after the new
         // registration of the same key.
         if self.m.paused
+            || self.link_paused
             || self.m.logout.is_some()
             || map.attempt.is_some()
             || map.wait.is_some()
