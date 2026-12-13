@@ -4,7 +4,13 @@ use core::{
 };
 
 use ipnet::IpNet;
-use nom::{Finish, IResult, Parser, branch::alt, bytes::tag, combinator::rest, sequence::preceded};
+use nom::{
+    Finish, IResult, Parser,
+    branch::alt,
+    bytes::tag,
+    combinator::{all_consuming, rest},
+    sequence::preceded,
+};
 
 use crate::IpRange;
 
@@ -73,10 +79,10 @@ impl<'a> TryFrom<&'a str> for SrcIp<'a> {
 
     #[inline]
     fn try_from(s: &'a str) -> Result<Self, Self::Error> {
-        let (rest, val) = Self::parser().parse_complete(s).finish()?;
-        debug_assert!(rest.is_empty());
-
-        Ok(val)
+        all_consuming(Self::parser())
+            .parse_complete(s)
+            .finish()
+            .map(|(_, val)| val)
     }
 }
 
@@ -114,6 +120,41 @@ where
     }
 }
 
+/// Deserialize a rule's `SrcIPs`, skipping each entry that does not parse.
+///
+/// Go `MatchesFromFilterRules` (`wgengine/filter/tailcfg.go:62-71`) skips a `SrcIPs` entry that
+/// `parseIPSet` refuses and keeps the rest of the rule and every other rule; the map session logs
+/// the error (`control/controlclient/map.go:477-480`). Failing the whole rule here would fail the
+/// whole `MapResponse`, and with it the map poll. A skipped entry only ever narrows the rule.
+///
+/// A `null` list is empty. A `null` entry is skipped: Go decodes it as `""`, which `parseIPSet`
+/// refuses. An entry that is not a string at all still fails the decode, as it does in Go.
+pub(crate) fn deserialize_skipping_invalid<'de, 'a, D>(
+    deserializer: D,
+) -> Result<alloc::vec::Vec<SrcIp<'a>>, D::Error>
+where
+    'de: 'a,
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize as _;
+
+    let entries =
+        Option::<alloc::vec::Vec<Option<&'de str>>>::deserialize(deserializer)?.unwrap_or_default();
+    Ok(entries
+        .into_iter()
+        .filter_map(|entry| {
+            let parsed = entry.and_then(|s| SrcIp::try_from(s).ok());
+            if parsed.is_none() {
+                tracing::warn!(
+                    entry = entry.unwrap_or("null"),
+                    "packet filter: skipping a SrcIPs entry that does not parse"
+                );
+            }
+            parsed
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -121,6 +162,12 @@ mod test {
     #[test]
     fn valid_cap() {
         assert_eq!(SrcIp::NodeCap("abc"), SrcIp::try_from("cap:abc").unwrap());
+    }
+
+    #[test]
+    fn rejects_trailing_input() {
+        assert!(SrcIp::try_from("*foo").is_err());
+        assert!(SrcIp::try_from("10.0.0.1/8").is_err());
     }
 
     #[should_panic]
