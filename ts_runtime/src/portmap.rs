@@ -870,6 +870,7 @@ pub(crate) mod tests {
             accept_routes: false,
             accept_dns: true,
             exit_node: None,
+            exit_node_allow_lan_access: false,
             forward_routes: vec![],
             forward_tcp_ports: vec![],
             forward_udp_ports: vec![],

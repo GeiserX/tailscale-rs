@@ -44,7 +44,7 @@ use tokio::{sync::watch, task::JoinSet};
 // from `ts_host_net` rather than spelled again here: the same range is what
 // `ts_host_net::has_cgnat_interface` scans the host's OTHER interfaces for, and a second copy of
 // the literal is a second thing to keep in step.
-use ts_host_net::CGNAT_RANGE;
+use ts_host_net::{CGNAT_RANGE, TAILSCALE_ULA_RANGE};
 use ts_transport::OverlayTransport;
 use ts_transport_tun::{AsyncTunTransport, Config as TunDeviceConfig};
 
@@ -163,6 +163,10 @@ pub struct TunActor {
     /// recursive / split-DNS queries over the overlay (anti-leak: a fresh `0.0.0.0:0` overlay UDP
     /// socket per query, never a host socket). Cloned into the UP pump when the device is built.
     channel: Channel,
+
+    /// Optional deterministic LAN-subnet override for unit tests, bypassing `getifaddrs`.
+    #[cfg(test)]
+    lan_subnets_override: Option<Vec<ipnet::IpNet>>,
 }
 
 /// RAII wrapper that reverses host route/DNS programming when the actor dies. Held in
@@ -441,109 +445,171 @@ fn collapse_cgnat_routes(routed: &mut Vec<ipnet::Ipv4Net>, threshold: usize) {
     });
 }
 
+/// Collapse per-peer Tailscale ULA `/128`s (`fd7a:115c:a1e0::/48`) in `routed_v6` into the single
+/// `fd7a:115c:a1e0::/48` prefix.
+///
+/// Ports Go v1.106.0 `net/routemanager/routemanager.go:881-883,962-965`: unlike CGNAT (which uses
+/// a threshold because another local interface might share `100.64.0.0/10`), Tailscale's private
+/// ULA `/48` is always collapsed into one `/48` route as soon as any peer `/128` inside it is
+/// present. Non-ULA peer/subnet routes, LAN IPv6 subnets, and `::/0` survive untouched.
+fn collapse_ula_routes(routed_v6: &mut Vec<ipnet::Ipv6Net>) {
+    let is_ula_host =
+        |net: ipnet::Ipv6Net| net.prefix_len() == 128 && TAILSCALE_ULA_RANGE.contains(&net.addr());
+    if !routed_v6.iter().any(|net| is_ula_host(*net)) {
+        return;
+    }
+    let mut installed = routed_v6.contains(&TAILSCALE_ULA_RANGE);
+    routed_v6.retain_mut(|net| {
+        if !is_ula_host(*net) {
+            return true;
+        }
+        if installed {
+            return false;
+        }
+        installed = true;
+        *net = TAILSCALE_ULA_RANGE;
+        true
+    });
+}
+
+/// Exit-node host-routing policy for [`host_routes_from_node`].
+///
+/// Mirrors Go v1.106.0 `ipn/ipnlocal/local.go:6959-6998`: whenever an exit node is configured
+/// (`Some`), both `0.0.0.0/0` and `::/0` are routed into the TUN unconditionally, and the host's
+/// external LAN subnets are routed into the TUN when `allow_lan_access` is `false` or recorded in
+/// `local_routes` (staying on the local network) when `allow_lan_access` is `true`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ExitNodeHostRoutes<'a> {
+    /// Whether local LAN subnets remain directly reachable (`--exit-node-allow-lan-access`).
+    pub allow_lan_access: bool,
+    /// Host external (non-loopback, non-Tailscale) LAN subnets discovered via
+    /// [`ts_host_net::external_lan_subnets`].
+    pub lan_subnets: &'a [ipnet::IpNet],
+}
+
+/// Discover the host's external LAN subnets when an exit node is configured, logging and returning
+/// an empty list on error (Go v1.106.0 `ipn/ipnlocal/local.go:6978-6981`).
+fn lan_subnets_for(if_name: &str, exit_node_configured: bool) -> Vec<ipnet::IpNet> {
+    if !exit_node_configured {
+        return Vec::new();
+    }
+    match ts_host_net::external_lan_subnets(if_name) {
+        Ok(subnets) => subnets,
+        Err(e) => {
+            tracing::warn!(%if_name, error = %e, "failed to discover external LAN subnets");
+            Vec::new()
+        }
+    }
+}
+
 /// Translate the self-node's accepted routes **and the union of every peer's AllowedIPs** into the
 /// host-FIB route set to steer into the TUN (the `ts_runtime` boundary, mirroring
 /// [`tun_config_from_control`]).
 ///
-/// IPv4-only by construction: every IPv6 prefix is dropped here (both from the self node and from
-/// each peer), enforcing the fork's v4-only invariant (v6 on the tailnet is gated off) without a
-/// separate `enable_ipv6` flag.
-///
-/// PEER FOLD (the fix for the consumer-blocking bug: a TUN node reached MagicDNS but not its peers
-/// because the OS had no route to any peer). Go's `tailscaled` feeds the host router
-/// `Config.Routes = union of every peer's AllowedIPs`; we mirror that by extending the routed set
-/// with, for every peer, `peer.routes_to_install(accept_routes, None)` — the SAME Go-faithful
-/// per-peer filter the netstack [`RouteUpdater`](crate::route_updater) already uses for the overlay
-/// route table and the source filter. It yields the peer's own host `/32` always and advertised
-/// subnet routes gated on `accept_routes`, while excluding every peer's `/0`.
-///
-/// EXIT-NODE DEFAULT ROUTE (Go v1.106.0 `ipn/ipnlocal/local.go:6953-6977`, `ipn/prefs.go:1194-1201`,
-/// wireguard-go `device/send.go:432-457`). Whenever an exit node is configured
-/// (`exit_node_configured == true`, i.e. [`Env::exit_node`](crate::env::Env::exit_node) is `Some`),
-/// the host FIB gets `0.0.0.0/0` unconditionally — even before any peer list arrives, when the
-/// selector matches no peer (including `auto:any` / `UnresolvedExitNodeID`), when the exit peer is
-/// offline, expired, or removed, or when the matched peer advertises no `/0`. The overlay outbound
-/// router ([`RouteUpdater`](crate::route_updater)) still installs `0.0.0.0/0` ONLY for the single
-/// resolved, non-expired exit peer that advertises it; in every other state, packets steered into
-/// the TUN by the host default route find no overlay route and are dropped rather than leaking out
-/// the host's local network. When `exit_node_configured` is `false`, no `/0` is installed (neither
-/// from peers nor from a self-node echo).
-///
-/// `accept_routes` and `exit_node_configured` are read live by the caller (from [`Env`]) on every
-/// apply — both the build path and the [`PeerState`] re-apply path — so a runtime
-/// `set_accept_routes` / `set_exit_node` toggle re-steers the host FIB on the next peer republish.
-///
-/// CGNAT COLLAPSE (Go `net/routemanager`). One host route per peer does not scale, so the peer
-/// `/32`s out of `100.64.0.0/10` are folded into that single prefix once there are more than
-/// [`CGNAT_THRESHOLD`] of them. `one_cgnat_route` lowers that threshold to `1` — i.e. fold from
-/// the second peer route onward ([`cgnat_threshold`]). It is the already-resolved
-/// [`should_use_one_cgnat_route`] decision, which the caller computes from control's `one-cgnat`
-/// attribute off the SELF node and then the platform default (the platform half enumerates host
-/// interfaces, which is why it is the caller's job and not this pure function's). It arrives here
-/// as a plain bool for the same reason Go's route manager takes `TailnetConfig.OneCGNAT` as one:
-/// the ceiling itself is not negotiable, so there is nothing a third state could say here. The
-/// fold is the last step and touches only peer CGNAT host routes: the self `/32`, the MagicDNS
-/// `/32` and every advertised subnet route or exit `/0` survive it unchanged
-/// ([`collapse_cgnat_routes`]).
+/// Supports both IPv4 and IPv6 routes (Go v1.106.0 `ipn/ipnlocal/local.go:6937-7012`):
+/// * Self-node non-`/0` accepted routes and peer AllowedIPs (via `peer.routes_to_install`) are
+///   folded into `routed` (IPv4) and `routed_v6` (IPv6).
+/// * Whenever an exit node is configured (`exit_node.is_some()`, i.e.
+///   [`Env::exit_node`](crate::env::Env::exit_node) is `Some`), both `0.0.0.0/0` and `::/0` are
+///   installed into the TUN unconditionally (Go `local.go:6959-6977`) so neither IPv4 nor IPv6
+///   traffic leaks out the local network when the exit selector is unmatched, offline, or expired.
+/// * When an exit node is configured and `allow_lan_access` is `false`, external LAN subnets go
+///   in `lan_routes` / `lan_routes_v6`, routed into the TUN best effort (`local.go:6988-6991`);
+///   when `true`, they go in `local_routes` / `local_routes_v6` and stay on the local network
+///   (`local.go:6985-6986`).
+/// * Peer CGNAT `/32`s collapse into `100.64.0.0/10` past the threshold, and peer Tailscale ULA
+///   `/128`s collapse into `fd7a:115c:a1e0::/48` (Go `net/routemanager/routemanager.go:962-975`).
 pub(crate) fn host_routes_from_node(
     node: &ts_control::Node,
     peers: Option<&crate::peer_tracker::PeerDb>,
     if_name: String,
     accept_routes: bool,
-    exit_node_configured: bool,
+    exit_node: Option<ExitNodeHostRoutes<'_>>,
     one_cgnat_route: bool,
 ) -> ts_host_net::HostRoutes {
     let self_v4 = node.tailnet_address.ipv4;
+    let self_v6 = node.tailnet_address.ipv6;
 
-    // Push `net` into `routed` iff it is not the on-link self `/32` and is not already present
-    // (dedup: a prefix advertised by multiple peers, or by both the self node and a peer, installs
-    // exactly once).
+    // Push `net` into `routed` iff it is not the on-link self `/32` and is not already present.
     let push_v4 = |routed: &mut Vec<ipnet::Ipv4Net>, net: ipnet::Ipv4Net| {
         if net != self_v4 && !routed.contains(&net) {
             routed.push(net);
         }
     };
 
+    // Push `net` into `routed_v6` iff it is not the on-link self `/128` and is not already present.
+    let push_v6 = |routed_v6: &mut Vec<ipnet::Ipv6Net>, net: ipnet::Ipv6Net| {
+        if net != self_v6 && !routed_v6.contains(&net) {
+            routed_v6.push(net);
+        }
+    };
+
     // Self-node fold: its own non-`/0` accepted routes. Subnet routes are gated on
-    // `--accept-routes`; non-self host routes (e.g. additional tailnet addrs) are always installed.
-    // Mirrors `routes_to_install`. A self-node `/0` is NOT installed here — the host default route
-    // is governed strictly by `exit_node_configured` below.
+    // `--accept-routes`; non-self host routes are always installed. A self-node `/0` is NOT
+    // installed here — host default routes are governed strictly by `exit_node` below.
     let mut routed: Vec<ipnet::Ipv4Net> = Vec::new();
+    let mut routed_v6: Vec<ipnet::Ipv6Net> = Vec::new();
     for route in &node.accepted_routes {
-        // IPv4-only by construction: drop every v6 prefix unconditionally.
-        let ipnet::IpNet::V4(v4) = route else {
-            continue;
-        };
-        if v4.prefix_len() == 0 {
+        if route.prefix_len() == 0 {
             continue;
         }
         if accept_routes || !node.is_subnet_route(route) {
-            push_v4(&mut routed, *v4);
+            match route {
+                ipnet::IpNet::V4(v4) => push_v4(&mut routed, *v4),
+                ipnet::IpNet::V6(v6) => push_v6(&mut routed_v6, *v6),
+            }
         }
     }
 
     // Peer fold: the union of every peer's non-`/0` AllowedIPs, filtered by `routes_to_install`
-    // (the peer's `/32` always, subnets gated on `accept_routes`, expired peers excluded). v4-only;
-    // dedup via `push_v4`.
+    // (the peer's `/32` and `/128` always, subnets gated on `accept_routes`, expired peers
+    // excluded).
     if let Some(peers) = peers {
         for peer in peers.peers().values() {
             for route in peer.routes_to_install(accept_routes, None) {
-                if let ipnet::IpNet::V4(v4) = route {
-                    push_v4(&mut routed, *v4);
+                match route {
+                    ipnet::IpNet::V4(v4) => push_v4(&mut routed, *v4),
+                    ipnet::IpNet::V6(v6) => push_v6(&mut routed_v6, *v6),
                 }
             }
         }
     }
 
-    // Go v1.106.0 ipn/ipnlocal/local.go:6953-6977: whenever an exit node is configured, install
-    // `0.0.0.0/0` into the TUN even if no peer matches yet, the exit peer is offline/expired, or
-    // the peer advertises no default route. The overlay router drops packets with no matching peer
-    // route (wireguard-go device/send.go:432-457) so traffic blackholes instead of leaking out the
-    // host's local network.
-    if exit_node_configured {
+    // Go v1.106.0 ipn/ipnlocal/local.go:6953-6998: whenever an exit node is configured, install
+    // both `0.0.0.0/0` and `::/0` into the TUN unconditionally, and route external LAN subnets
+    // into the TUN iff `!allow_lan_access` (otherwise record them in `local_routes`). LAN routes
+    // are best effort (`HostRoutes::lan_routes`): an OS that refuses one keeps that subnet local.
+    let mut lan_routes: Vec<ipnet::Ipv4Net> = Vec::new();
+    let mut lan_routes_v6: Vec<ipnet::Ipv6Net> = Vec::new();
+    let mut local_routes: Vec<ipnet::Ipv4Net> = Vec::new();
+    let mut local_routes_v6: Vec<ipnet::Ipv6Net> = Vec::new();
+    if let Some(exit) = exit_node {
         let default_v4 =
             ipnet::Ipv4Net::new(Ipv4Addr::UNSPECIFIED, 0).expect("0.0.0.0/0 is a valid prefix");
         push_v4(&mut routed, default_v4);
+        let default_v6 = ipnet::Ipv6Net::new(core::net::Ipv6Addr::UNSPECIFIED, 0)
+            .expect("::/0 is a valid prefix");
+        push_v6(&mut routed_v6, default_v6);
+
+        let (v4_out, v6_out) = if exit.allow_lan_access {
+            (&mut local_routes, &mut local_routes_v6)
+        } else {
+            (&mut lan_routes, &mut lan_routes_v6)
+        };
+        for lan in exit.lan_subnets {
+            match lan.trunc() {
+                ipnet::IpNet::V4(v4) => {
+                    if !v4_out.contains(&v4) {
+                        v4_out.push(v4);
+                    }
+                }
+                ipnet::IpNet::V6(v6) => {
+                    if !v6_out.contains(&v6) {
+                        v6_out.push(v6);
+                    }
+                }
+            }
+        }
     }
 
     // Go v1.106.0 ipn/ipnlocal/local.go:7003-7012 adds the service route for each local
@@ -551,13 +617,21 @@ pub(crate) fn host_routes_from_node(
     let service = ipnet::Ipv4Net::new(MAGIC_DNS_IP, 32).expect("/32 is a valid prefix");
     push_v4(&mut routed, service);
 
-    // Only peer host routes count toward the threshold or fold into the /10.
+    // Collapse peer host routes: CGNAT /32s past threshold -> 100.64.0.0/10, and Tailscale ULA
+    // /128s -> fd7a:115c:a1e0::/48.
     collapse_cgnat_routes(&mut routed, cgnat_threshold(one_cgnat_route));
+    collapse_ula_routes(&mut routed_v6);
 
     ts_host_net::HostRoutes {
         if_name,
         self_v4,
         routed,
+        self_v6: Some(self_v6),
+        routed_v6,
+        lan_routes,
+        lan_routes_v6,
+        local_routes,
+        local_routes_v6,
     }
 }
 
@@ -1690,6 +1764,21 @@ impl TunActor {
             guard.reconcile_dns(desired, &self.dns_health_tx);
         }
     }
+
+    fn lan_subnets_for_apply(
+        &self,
+        if_name: &str,
+        exit_node_configured: bool,
+    ) -> Vec<ipnet::IpNet> {
+        if !exit_node_configured {
+            return Vec::new();
+        }
+        #[cfg(test)]
+        if let Some(ref overridden) = self.lan_subnets_override {
+            return overridden.clone();
+        }
+        lan_subnets_for(if_name, true)
+    }
 }
 
 impl kameo::Actor for TunActor {
@@ -1745,6 +1834,8 @@ impl kameo::Actor for TunActor {
             self_expiry_wake: None,
             dns_view,
             channel,
+            #[cfg(test)]
+            lan_subnets_override: None,
         })
     }
 }
@@ -1835,6 +1926,11 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
         // router instead of leaking out the host's local network.
         let accept_routes = self.env.accept_routes();
         let exit_node_configured = self.env.exit_node().is_some();
+        let lan_subnets = self.lan_subnets_for_apply(&if_name, exit_node_configured);
+        let exit_routes = exit_node_configured.then_some(ExitNodeHostRoutes {
+            allow_lan_access: self.env.exit_node_allow_lan_access(),
+            lan_subnets: &lan_subnets,
+        });
         // One `/10` instead of per-peer `/32`s: control's attribute, else the platform default
         // (macOS/Android look for another interface already using the CGNAT range). Go
         // `shouldUseOneCGNATRoute`. The interface probe is deliberately not cached: it runs once
@@ -1846,7 +1942,7 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
             self.peers.as_deref(),
             if_name.clone(),
             accept_routes,
-            exit_node_configured,
+            exit_routes,
             one_cgnat_route,
         );
         if let Err(e) = host.apply_routes(&routes) {
@@ -1946,12 +2042,17 @@ impl Message<Arc<PeerState>> for TunActor {
             // change under a new netmap, and another CGNAT interface may have come or gone since
             // the device was built.
             let one_cgnat_route = one_cgnat_route_for(&self_node, &if_name);
+            let lan_subnets = self.lan_subnets_for_apply(&if_name, exit_node_configured);
+            let exit_routes = exit_node_configured.then_some(ExitNodeHostRoutes {
+                allow_lan_access: self.env.exit_node_allow_lan_access(),
+                lan_subnets: &lan_subnets,
+            });
             let routes = host_routes_from_node(
                 &self_node,
                 Some(&state.peers),
                 if_name,
                 self.env.accept_routes(),
-                exit_node_configured,
+                exit_routes,
                 one_cgnat_route,
             );
             let route_err = self
@@ -2100,6 +2201,18 @@ impl Message<ReconcileExplicitDnsForTest> for TunActor {
 }
 
 #[cfg(test)]
+struct SetLanSubnetsForTest(Vec<ipnet::IpNet>);
+
+#[cfg(test)]
+impl Message<SetLanSubnetsForTest> for TunActor {
+    type Reply = ();
+
+    async fn handle(&mut self, msg: SetLanSubnetsForTest, _ctx: &mut Context<Self, Self::Reply>) {
+        self.lan_subnets_override = Some(msg.0);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
     use std::sync::Arc;
@@ -2109,10 +2222,11 @@ mod tests {
     use ts_control::TunConfig;
 
     use super::{
-        CGNAT_THRESHOLD, Intercept, MAGIC_DNS_IP, MAGIC_DNS_IP_V6, MAGIC_DNS_PORT, build_dns_view,
-        cgnat_threshold, collapse_cgnat_routes, host_dns_from_dns_config, host_routes_from_node,
-        one_cgnat_route_for, plan_intercept, rebuild_dns_view, should_use_one_cgnat_route,
-        spawn_dns_tcp_netstack, tun_config_from_control,
+        CGNAT_THRESHOLD, ExitNodeHostRoutes, Intercept, MAGIC_DNS_IP, MAGIC_DNS_IP_V6,
+        MAGIC_DNS_PORT, build_dns_view, cgnat_threshold, collapse_cgnat_routes,
+        host_dns_from_dns_config, host_routes_from_node, one_cgnat_route_for, plan_intercept,
+        rebuild_dns_view, should_use_one_cgnat_route, spawn_dns_tcp_netstack,
+        tun_config_from_control,
     };
     use crate::{
         env::{Env, ForwarderConfig},
@@ -2131,6 +2245,7 @@ mod tests {
                 accept_routes: false,
                 accept_dns: true,
                 exit_node,
+                exit_node_allow_lan_access: false,
                 forward_routes: Vec::new(),
                 forward_tcp_ports: Vec::new(),
                 forward_udp_ports: Vec::new(),
@@ -2365,6 +2480,13 @@ mod tests {
         }
     }
 
+    fn exit_no_lan() -> Option<ExitNodeHostRoutes<'static>> {
+        Some(ExitNodeHostRoutes {
+            allow_lan_access: false,
+            lan_subnets: &[],
+        })
+    }
+
     /// With `accept_routes` set, the routed set carries the self node's advertised subnet `/24` but
     /// never the self `/32` (the device builder owns the on-link prefix) and never the self node's
     /// own `/0` (the host `/0` is now keyed on the selected exit PEER, not the self node — see the
@@ -2373,7 +2495,7 @@ mod tests {
     #[test]
     fn host_routes_includes_self_subnet_excludes_self_and_self_default() {
         let node = fixture_node();
-        let routes = host_routes_from_node(&node, None, "utun9".to_owned(), true, false, false);
+        let routes = host_routes_from_node(&node, None, "utun9".to_owned(), true, None, false);
 
         assert_eq!(routes.if_name, "utun9");
         assert_eq!(routes.self_v4, "100.64.0.1/32".parse::<Ipv4Net>().unwrap());
@@ -2399,7 +2521,7 @@ mod tests {
         let peer = tailnet_peer("p", 2, "100.64.0.2", &["10.0.0.0/24"]);
         let db = peer_db_from(&[&peer]);
         let routes =
-            host_routes_from_node(&node, Some(&db), "utun9".to_owned(), false, false, false);
+            host_routes_from_node(&node, Some(&db), "utun9".to_owned(), false, None, false);
         assert!(
             !routes.routed.contains(&"192.168.1.0/24".parse().unwrap()),
             "self subnet /24 must be excluded when accept_routes is false"
@@ -2416,45 +2538,52 @@ mod tests {
         );
     }
 
-    /// IPv6 prefixes are dropped by construction (v4-only invariant), from both the self node and
-    /// any peer.
+    /// IPv6 prefixes are routed into `routed_v6` (self/peer non-`/0` subnets gated on
+    /// `accept_routes`, peer Tailscale ULA `/128`s folded into `fd7a:115c:a1e0::/48`, and `::/0`
+    /// gated on exit-node configuration), without affecting the IPv4 `routed` set.
     #[test]
-    fn host_routes_drops_ipv6() {
-        // `HostRoutes.routed` is `Vec<Ipv4Net>`, so v6 cannot even be represented; assert
-        // behaviorally that a v6 subnet route — on the self node OR on a peer — leaves the v4-only
-        // routed set unchanged.
-        let baseline = host_routes_from_node(
-            &fixture_node(),
-            None,
-            "utun9".to_owned(),
-            true,
-            false,
-            false,
-        );
+    fn host_routes_routes_ipv6_prefixes_and_collapses_ula() {
+        let baseline =
+            host_routes_from_node(&fixture_node(), None, "utun9".to_owned(), true, None, false);
 
         let mut node_v6 = fixture_node();
+        let self_v6_subnet: ipnet::Ipv6Net = "2001:db8::/32".parse().unwrap();
         node_v6
             .accepted_routes
-            .push("2001:db8::/32".parse().unwrap());
+            .push(ipnet::IpNet::V6(self_v6_subnet));
         let routes_v6 =
-            host_routes_from_node(&node_v6, None, "utun9".to_owned(), true, false, false);
+            host_routes_from_node(&node_v6, None, "utun9".to_owned(), true, None, false);
         assert_eq!(
             routes_v6.routed, baseline.routed,
-            "adding a v6 subnet to the self node must not change the v4-only routed set"
+            "adding a v6 subnet to the self node must not change the v4 routed set"
+        );
+        assert!(
+            routes_v6.routed_v6.contains(&self_v6_subnet),
+            "self v6 subnet must appear in routed_v6 when accept_routes is true"
+        );
+        let routes_v6_no_accept =
+            host_routes_from_node(&node_v6, None, "utun9".to_owned(), false, None, false);
+        assert!(
+            !routes_v6_no_accept.routed_v6.contains(&self_v6_subnet),
+            "self v6 subnet must be excluded when accept_routes is false"
         );
 
-        // A peer whose only routes are v6 (beyond its v4 /32) contributes only its v4 /32.
+        // Peer ULA /128 collapses into fd7a:115c:a1e0::/48 (Go routemanager.go:962-965), while
+        // non-ULA v6 subnet routes remain distinct.
         let mut v6_peer = tailnet_peer("v6p", 3, "100.64.0.3", &[]);
+        let peer_ula: ipnet::Ipv6Net = "fd7a:115c:a1e0::3/128".parse().unwrap();
+        let peer_v6_subnet: ipnet::Ipv6Net = "2001:db8:1::/48".parse().unwrap();
+        v6_peer.accepted_routes.push(ipnet::IpNet::V6(peer_ula));
         v6_peer
             .accepted_routes
-            .push("2001:db8:1::/48".parse().unwrap());
+            .push(ipnet::IpNet::V6(peer_v6_subnet));
         let db = peer_db_from(&[&v6_peer]);
         let routes_peer_v6 = host_routes_from_node(
             &fixture_node(),
             Some(&db),
             "utun9".to_owned(),
             true,
-            false,
+            None,
             false,
         );
         assert!(
@@ -2464,12 +2593,87 @@ mod tests {
             "the peer's v4 /32 is installed"
         );
         assert!(
-            !routes_peer_v6
-                .routed
-                .iter()
-                .any(|n| n.to_string().contains("2001")),
-            "no v6 prefix can appear in the v4-only routed set"
+            routes_peer_v6
+                .routed_v6
+                .contains(&ts_host_net::TAILSCALE_ULA_RANGE),
+            "peer ULA /128 must fold into fd7a:115c:a1e0::/48"
         );
+        assert!(
+            !routes_peer_v6.routed_v6.contains(&peer_ula),
+            "folded peer ULA /128 must not remain alongside the /48"
+        );
+        assert!(
+            routes_peer_v6.routed_v6.contains(&peer_v6_subnet),
+            "peer v6 subnet must be installed when accept_routes is true"
+        );
+        assert!(
+            !routes_peer_v6
+                .routed_v6
+                .contains(&"::/0".parse::<ipnet::Ipv6Net>().unwrap()),
+            "no ::/0 may appear when no exit node is configured"
+        );
+    }
+
+    /// Go v1.106.0 `ipn/ipnlocal/local.go:6972-6997`: with an exit node configured, both
+    /// `0.0.0.0/0` and `::/0` are routed into the TUN, and external LAN subnets are routed into
+    /// the TUN iff `allow_lan_access == false` (otherwise kept in `local_routes`).
+    #[test]
+    fn host_routes_lan_access_gating_v4_and_v6() {
+        let node = fixture_node();
+        let lan_v4: Ipv4Net = "192.168.50.0/24".parse().unwrap();
+        let lan_v6: ipnet::Ipv6Net = "2001:db8:50::/64".parse().unwrap();
+        let lan_subnets = [ipnet::IpNet::V4(lan_v4), ipnet::IpNet::V6(lan_v6)];
+        let default_v4: Ipv4Net = "0.0.0.0/0".parse().unwrap();
+        let default_v6: ipnet::Ipv6Net = "::/0".parse().unwrap();
+
+        // allow_lan_access = false: LAN subnets routed into the tunnel.
+        let blocked = host_routes_from_node(
+            &node,
+            None,
+            "utun9".to_owned(),
+            false,
+            Some(ExitNodeHostRoutes {
+                allow_lan_access: false,
+                lan_subnets: &lan_subnets,
+            }),
+            false,
+        );
+        assert!(blocked.routed.contains(&default_v4));
+        assert!(blocked.routed_v6.contains(&default_v6));
+        assert_eq!(blocked.lan_routes, vec![lan_v4]);
+        assert_eq!(blocked.lan_routes_v6, vec![lan_v6]);
+        assert!(!blocked.routed.contains(&lan_v4));
+        assert!(!blocked.routed_v6.contains(&lan_v6));
+        assert!(blocked.local_routes.is_empty());
+        assert!(blocked.local_routes_v6.is_empty());
+
+        // allow_lan_access = true: LAN subnets stay local, NOT in routed / routed_v6.
+        let allowed = host_routes_from_node(
+            &node,
+            None,
+            "utun9".to_owned(),
+            false,
+            Some(ExitNodeHostRoutes {
+                allow_lan_access: true,
+                lan_subnets: &lan_subnets,
+            }),
+            false,
+        );
+        assert!(allowed.routed.contains(&default_v4));
+        assert!(allowed.routed_v6.contains(&default_v6));
+        assert!(!allowed.routed.contains(&lan_v4));
+        assert!(!allowed.routed_v6.contains(&lan_v6));
+        assert!(allowed.lan_routes.is_empty() && allowed.lan_routes_v6.is_empty());
+        assert_eq!(allowed.local_routes, vec![lan_v4]);
+        assert_eq!(allowed.local_routes_v6, vec![lan_v6]);
+
+        // No exit node: neither defaults nor LAN subnets appear.
+        let cleared = host_routes_from_node(&node, None, "utun9".to_owned(), false, None, false);
+        assert!(!cleared.routed.contains(&default_v4));
+        assert!(!cleared.routed_v6.contains(&default_v6));
+        assert!(cleared.lan_routes.is_empty() && cleared.lan_routes_v6.is_empty());
+        assert!(cleared.local_routes.is_empty());
+        assert!(cleared.local_routes_v6.is_empty());
     }
 
     /// PEER FOLD + EXIT-NODE DEFAULT ROUTE (Go v1.106.0 `ipn/ipnlocal/local.go:6953-6977`): with a
@@ -2493,8 +2697,7 @@ mod tests {
         let magic: Ipv4Net = "100.100.100.100/32".parse().unwrap();
 
         // accept_routes = true, NO exit node configured.
-        let routes =
-            host_routes_from_node(&node, Some(&db), "utun9".to_owned(), true, false, false);
+        let routes = host_routes_from_node(&node, Some(&db), "utun9".to_owned(), true, None, false);
         // Every peer's /32 is present (the bug fix: the OS now has a route to each peer).
         assert!(routes.routed.contains(&p1_32), "peer p1 /32 must be routed");
         assert!(routes.routed.contains(&p2_32), "peer p2 /32 must be routed");
@@ -2518,7 +2721,7 @@ mod tests {
 
         // accept_routes = false ⇒ the advertised subnet drops, but every peer /32 stays.
         let no_accept =
-            host_routes_from_node(&node, Some(&db), "utun9".to_owned(), false, false, false);
+            host_routes_from_node(&node, Some(&db), "utun9".to_owned(), false, None, false);
         assert!(no_accept.routed.contains(&p1_32));
         assert!(no_accept.routed.contains(&p2_32));
         assert!(no_accept.routed.contains(&exit_32));
@@ -2528,8 +2731,14 @@ mod tests {
         );
 
         // Exit node configured with peers present ⇒ 0.0.0.0/0 installed exactly once.
-        let with_exit =
-            host_routes_from_node(&node, Some(&db), "utun9".to_owned(), true, true, false);
+        let with_exit = host_routes_from_node(
+            &node,
+            Some(&db),
+            "utun9".to_owned(),
+            true,
+            exit_no_lan(),
+            false,
+        );
         assert_eq!(
             with_exit.routed.iter().filter(|n| **n == default).count(),
             1,
@@ -2544,7 +2753,7 @@ mod tests {
         // installed so traffic blackholes instead of leaking out the local network
         // (Go v1.106.0 ipn/ipnlocal/local.go:6953-6977).
         let before_peers =
-            host_routes_from_node(&node, None, "utun9".to_owned(), true, true, false);
+            host_routes_from_node(&node, None, "utun9".to_owned(), true, exit_no_lan(), false);
         assert_eq!(
             before_peers
                 .routed
@@ -2563,7 +2772,7 @@ mod tests {
             Some(&no_exit_db),
             "utun9".to_owned(),
             true,
-            true,
+            exit_no_lan(),
             false,
         );
         assert_eq!(
@@ -2588,8 +2797,7 @@ mod tests {
         let b = tailnet_peer("b", 3, "100.64.0.3", &["10.9.0.0/24", "192.168.1.0/24"]);
         let db = peer_db_from(&[&a, &b]);
 
-        let routes =
-            host_routes_from_node(&node, Some(&db), "utun9".to_owned(), true, false, false);
+        let routes = host_routes_from_node(&node, Some(&db), "utun9".to_owned(), true, None, false);
 
         let shared: Ipv4Net = "10.9.0.0/24".parse().unwrap();
         let self_subnet: Ipv4Net = "192.168.1.0/24".parse().unwrap();
@@ -2655,7 +2863,7 @@ mod tests {
             Some(&db),
             "utun9".to_owned(),
             true,
-            false,
+            None,
             one_cgnat_route_on_linux(&node),
         );
 
@@ -2699,7 +2907,7 @@ mod tests {
             Some(&db),
             "utun9".to_owned(),
             true,
-            false,
+            None,
             one_cgnat_route,
         );
         assert!(
@@ -2740,7 +2948,7 @@ mod tests {
             Some(&db),
             "utun9".to_owned(),
             true,
-            true,
+            exit_no_lan(),
             one_cgnat_route_on_linux(&node),
         );
 
@@ -2802,7 +3010,7 @@ mod tests {
             Some(&db),
             "utun9".to_owned(),
             true,
-            false,
+            None,
             one_cgnat_route_on_linux(&node),
         );
 
@@ -2838,7 +3046,7 @@ mod tests {
                 Some(&db),
                 "utun9".to_owned(),
                 true,
-                false,
+                None,
                 one_cgnat_route_on_linux(&node),
             );
             assert!(
@@ -2887,7 +3095,7 @@ mod tests {
             Some(&db),
             "utun9".to_owned(),
             true,
-            false,
+            None,
             one_cgnat_route,
         );
         assert!(
@@ -3040,7 +3248,7 @@ mod tests {
             Some(&db),
             "utun9".to_owned(),
             true,
-            false,
+            None,
             should_use_one_cgnat_route(node.one_cgnat(), "macos", || Ok(false)),
         );
         assert!(
@@ -3059,7 +3267,7 @@ mod tests {
             Some(&db),
             "utun9".to_owned(),
             true,
-            false,
+            None,
             one_cgnat_route_on_linux(&node),
         );
         assert!(
@@ -3102,7 +3310,7 @@ mod tests {
             Some(&two_db),
             "utun9".to_owned(),
             true,
-            false,
+            None,
             one_cgnat_route_for(&forced, "utun9"),
         );
         assert!(
@@ -3119,7 +3327,7 @@ mod tests {
             Some(&many_db),
             "utun9".to_owned(),
             true,
-            false,
+            None,
             one_cgnat_route_for(&declined, "utun9"),
         );
         assert!(
@@ -3137,7 +3345,7 @@ mod tests {
             Some(&two_db),
             "utun9".to_owned(),
             true,
-            false,
+            None,
             one_cgnat_route_for(&declined, "utun9"),
         );
         assert!(
@@ -3397,7 +3605,7 @@ mod tests {
     #[test]
     fn host_routes_keep_service_ip_with_dns_disabled() {
         let node = fixture_node();
-        let routes = host_routes_from_node(&node, None, "utun9".to_owned(), false, false, false);
+        let routes = host_routes_from_node(&node, None, "utun9".to_owned(), false, None, false);
         let service: Ipv4Net = "100.100.100.100/32".parse().unwrap();
         assert_eq!(routes.routed, [service]);
 
@@ -3422,7 +3630,7 @@ mod tests {
         let service: Ipv4Net = "100.100.100.100/32".parse().unwrap();
         let cgnat: Ipv4Net = "100.64.0.0/10".parse().unwrap();
         let routes = |db: &PeerDb| {
-            host_routes_from_node(&node, Some(db), "utun9".to_owned(), true, false, true).routed
+            host_routes_from_node(&node, Some(db), "utun9".to_owned(), true, None, true).routed
         };
 
         // The duplicate service advertisement cannot push one peer past the threshold.
@@ -3443,7 +3651,7 @@ mod tests {
     #[test]
     fn host_routes_exclude_service_ip_when_already_on_link() {
         let node = tailnet_peer("self", 1, "100.100.100.100", &[]);
-        let routes = host_routes_from_node(&node, None, "utun9".to_owned(), true, false, false);
+        let routes = host_routes_from_node(&node, None, "utun9".to_owned(), true, None, false);
         assert!(routes.routed.is_empty());
     }
 
@@ -5231,6 +5439,7 @@ mod tests {
                     accept_routes: false,
                     accept_dns,
                     exit_node: None,
+                    exit_node_allow_lan_access: false,
                     forward_routes: Vec::new(),
                     forward_tcp_ports: Vec::new(),
                     forward_udp_ports: Vec::new(),
@@ -5747,6 +5956,7 @@ mod tests {
         #[tokio::test]
         async fn unmatched_exit_node_installs_default_route_and_drops_outbound_until_cleared() {
             let default: ipnet::Ipv4Net = "0.0.0.0/0".parse().unwrap();
+            let default_v6: ipnet::Ipv6Net = "::/0".parse().unwrap();
             let (actor, _env, prefs, _dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
             let (host, log) = FakeHostNet::pair();
 
@@ -5780,10 +5990,16 @@ mod tests {
                         1,
                         "unmatched selector {selector:?} with no peers must install 0.0.0.0/0"
                     );
+                    assert_eq!(
+                        last.routed_v6.iter().filter(|n| **n == default_v6).count(),
+                        1,
+                        "unmatched selector {selector:?} with no peers must install ::/0"
+                    );
                 }
 
-                // Unmatched with another peer advertising 0.0.0.0/0: host still installs 0.0.0.0/0,
-                // and overlay router drops outbound internet traffic rather than forwarding it.
+                // Unmatched with another peer advertising 0.0.0.0/0: host still installs 0.0.0.0/0
+                // and ::/0, and overlay router drops outbound internet traffic rather than
+                // forwarding it.
                 actor.ask(peer_state_with(&[&other_exit])).await.unwrap();
                 {
                     let calls = &log.lock().unwrap().route_calls;
@@ -5792,6 +6008,11 @@ mod tests {
                         last.routed.iter().filter(|n| **n == default).count(),
                         1,
                         "unmatched selector {selector:?} must keep 0.0.0.0/0 in host FIB"
+                    );
+                    assert_eq!(
+                        last.routed_v6.iter().filter(|n| **n == default_v6).count(),
+                        1,
+                        "unmatched selector {selector:?} must keep ::/0 in host FIB"
                     );
                 }
 
@@ -5818,7 +6039,7 @@ mod tests {
                 );
             }
 
-            // Clearing the exit node removes 0.0.0.0/0 from the host FIB.
+            // Clearing the exit node removes both 0.0.0.0/0 and ::/0 from the host FIB.
             prefs.exit_node.send_replace(None);
             actor.ask(peer_state_with(&[&other_exit])).await.unwrap();
             let calls = &log.lock().unwrap().route_calls;
@@ -5826,6 +6047,10 @@ mod tests {
             assert!(
                 !cleared.routed.contains(&default),
                 "clearing the exit node must remove 0.0.0.0/0 from the host FIB"
+            );
+            assert!(
+                !cleared.routed_v6.contains(&default_v6),
+                "clearing the exit node must remove ::/0 from the host FIB"
             );
         }
 
@@ -5940,19 +6165,123 @@ mod tests {
                 );
             }
 
-            // 4. Clearing the exit node removes 0.0.0.0/0.
-            prefs.exit_node.send_replace(None);
-            actor.ask(empty_peer_state()).await.unwrap();
+            // 4. Clearing the exit node removes 0.0.0.0/0 and ::/0.
+            let default_v6: ipnet::Ipv6Net = "::/0".parse().unwrap();
             assert!(
-                !log.lock()
+                log.lock()
                     .unwrap()
                     .route_calls
                     .last()
                     .unwrap()
-                    .routed
-                    .contains(&default),
-                "clearing the exit node must remove 0.0.0.0/0"
+                    .routed_v6
+                    .contains(&default_v6),
+                "offline/removed exit must keep ::/0 installed until cleared"
             );
+            prefs.exit_node.send_replace(None);
+            actor.ask(empty_peer_state()).await.unwrap();
+            {
+                let calls = &log.lock().unwrap().route_calls;
+                let last = calls.last().unwrap();
+                assert!(
+                    !last.routed.contains(&default),
+                    "clearing the exit node must remove 0.0.0.0/0"
+                );
+                assert!(
+                    !last.routed_v6.contains(&default_v6),
+                    "clearing the exit node must remove ::/0"
+                );
+            }
+        }
+
+        // Go v1.106.0 ipn/ipnlocal/local.go:6972-6997:
+        // LAN subnets are routed into the TUN iff exit_node_allow_lan_access is false; flipping
+        // it to true moves them out of routed/routed_v6 into local_routes/local_routes_v6.
+        // Flapping the exit peer online <-> offline produces identical HostRoutes (zero churn).
+        #[tokio::test]
+        async fn exit_node_lan_access_and_flapping_without_churn() {
+            let default_v4: ipnet::Ipv4Net = "0.0.0.0/0".parse().unwrap();
+            let default_v6: ipnet::Ipv6Net = "::/0".parse().unwrap();
+            let lan_v4: ipnet::Ipv4Net = "192.168.77.0/24".parse().unwrap();
+            let lan_v6: ipnet::Ipv6Net = "2001:db8:77::/64".parse().unwrap();
+
+            let (actor, _env, prefs, _dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let (host, log) = FakeHostNet::pair();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            actor
+                .ask(super::super::SetLanSubnetsForTest(vec![
+                    ipnet::IpNet::V4(lan_v4),
+                    ipnet::IpNet::V6(lan_v6),
+                ]))
+                .await
+                .unwrap();
+
+            let selector =
+                ts_control::ExitNodeSelector::StableId(ts_control::StableNodeId("exit".to_owned()));
+            prefs.exit_node.send_replace(Some(selector));
+            prefs.exit_node_allow_lan_access.send_replace(false);
+
+            // Flap online -> offline -> online: HostRoutes must remain identical (no churn).
+            let mut online_peer = super::tailnet_peer("exit", 2, "100.64.0.2", &["0.0.0.0/0"]);
+            online_peer.online = Some(true);
+            let mut offline_peer = online_peer.clone();
+            offline_peer.online = Some(false);
+
+            actor.ask(peer_state_with(&[&online_peer])).await.unwrap();
+            actor.ask(peer_state_with(&[&offline_peer])).await.unwrap();
+            actor.ask(peer_state_with(&[&online_peer])).await.unwrap();
+            {
+                let calls = &log.lock().unwrap().route_calls;
+                assert_eq!(calls.len(), 3);
+                assert_eq!(
+                    calls[0], calls[1],
+                    "online->offline flap must not churn routes"
+                );
+                assert_eq!(
+                    calls[1], calls[2],
+                    "offline->online flap must not churn routes"
+                );
+                assert!(calls[0].routed.contains(&default_v4));
+                assert!(calls[0].routed_v6.contains(&default_v6));
+                assert_eq!(calls[0].lan_routes, vec![lan_v4]);
+                assert_eq!(calls[0].lan_routes_v6, vec![lan_v6]);
+                assert!(calls[0].local_routes.is_empty());
+                assert!(calls[0].local_routes_v6.is_empty());
+            }
+
+            // Allow LAN access: LAN subnets move out of routed/routed_v6 into local_routes.
+            prefs.exit_node_allow_lan_access.send_replace(true);
+            actor.ask(peer_state_with(&[&online_peer])).await.unwrap();
+            {
+                let calls = &log.lock().unwrap().route_calls;
+                let allowed = calls.last().unwrap();
+                assert!(allowed.routed.contains(&default_v4));
+                assert!(allowed.routed_v6.contains(&default_v6));
+                assert!(!allowed.routed.contains(&lan_v4));
+                assert!(!allowed.routed_v6.contains(&lan_v6));
+                assert!(allowed.lan_routes.is_empty() && allowed.lan_routes_v6.is_empty());
+                assert_eq!(allowed.local_routes, vec![lan_v4]);
+                assert_eq!(allowed.local_routes_v6, vec![lan_v6]);
+            }
+
+            // Clear exit node: defaults and LAN subnets are all removed.
+            prefs.exit_node.send_replace(None);
+            actor.ask(peer_state_with(&[&online_peer])).await.unwrap();
+            {
+                let calls = &log.lock().unwrap().route_calls;
+                let cleared = calls.last().unwrap();
+                assert!(!cleared.routed.contains(&default_v4));
+                assert!(!cleared.routed_v6.contains(&default_v6));
+                assert!(cleared.lan_routes.is_empty() && cleared.lan_routes_v6.is_empty());
+                assert!(cleared.local_routes.is_empty());
+                assert!(cleared.local_routes_v6.is_empty());
+            }
         }
     }
 }
