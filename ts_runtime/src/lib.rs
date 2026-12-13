@@ -110,6 +110,16 @@ fn freeze_profile_dir(config: &mut ts_control::Config) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Bus signal published by `NetmonSupervisor` on a major online link change (Go v1.106.0
+/// `wgengine/userspace.go:1183-1215`). `TunActor` subscribes to re-apply the last host DNS config
+/// in case NetworkManager or suspend/resume wiped per-link resolver state.
+#[cfg_attr(
+    not(any(feature = "tun", feature = "network-monitor")),
+    allow(dead_code)
+)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MajorLinkChange;
+
 /// The runtime for a tailscale device.
 pub struct Runtime {
     /// Reference to the control actor.
@@ -185,6 +195,10 @@ pub struct Runtime {
     /// Receiver for the invalid-packet-filter health flag, fed by the packet-filter updater. Read by
     /// [`Runtime::status`] to fill [`Status::health`].
     invalid_filter_rx: packetfilter::InvalidPacketFilterRx,
+    /// Receiver for the host-DNS apply health warning, fed by `TunActor` (Go v1.106.0
+    /// `net/dns/manager.go:325-333`, `wgengine/userspace.go:947-948`). `None` when healthy or in
+    /// netstack mode. Read by [`Runtime::status`] to fill [`Status::health`].
+    dns_health_rx: watch::Receiver<Option<String>>,
     /// Live advertised-route preference (explicit subnet routes + the exit-node flag), seeded from
     /// the startup config. [`Runtime::set_advertise_routes`] and [`set_advertise_exit_node`] each
     /// mutate their part under this lock then re-send the composed set, so the two compose.
@@ -432,6 +446,9 @@ impl Runtime {
         // `packetfilter::LiveFilterRx`).
         let (live_filter_tx, live_filter_rx) = watch::channel(None);
         let (invalid_filter_tx, invalid_filter_rx) = watch::channel(false);
+        let (dns_health_tx, dns_health_rx) = watch::channel::<Option<String>>(None);
+        #[cfg(not(feature = "tun"))]
+        drop(dns_health_tx);
         let packetfilter = packetfilter::PacketfilterUpdater::spawn((
             env.clone(),
             cap_grants_tx,
@@ -532,6 +549,7 @@ impl Runtime {
                     // `set_accept_routes` / `set_exit_node` toggle re-broadcasts the peer state, so the
                     // host routing table is re-steered live (no device rebuild needed).
                     forwarder_channel.clone(),
+                    dns_health_tx,
                 ));
                 security.watch(&tun);
                 security.ready(&tun).await?;
@@ -657,6 +675,7 @@ impl Runtime {
             key_rx,
             cap_grants_rx,
             invalid_filter_rx,
+            dns_health_rx,
             advertise,
             prev_suggestion: std::sync::Mutex::new(None),
             taildrop_reaper,
@@ -874,6 +893,7 @@ impl Runtime {
                 *self.invalid_filter_rx.borrow(),
                 control_connected,
                 status_behind,
+                self.dns_health_rx.borrow().as_deref(),
             ),
         ))
     }

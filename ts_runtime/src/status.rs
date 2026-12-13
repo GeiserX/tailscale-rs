@@ -544,11 +544,12 @@ pub(crate) fn build_file_targets(peers: Vec<Node>, self_user_id: UserId) -> Vec<
 }
 
 /// Report control liveness, and a control client paused behind a slow status consumer (design
-/// §2a.3), alongside the independently retained packet-filter warning.
+/// §2a.3), alongside the independently retained packet-filter and host-DNS warnings.
 pub(crate) fn health_warnings(
     invalid_packet_filter: bool,
     control_connected: bool,
     control_status_behind: bool,
+    dns_health_warning: Option<&str>,
 ) -> Vec<String> {
     let mut warnings = crate::packetfilter::health_warnings(invalid_packet_filter);
     if !control_connected {
@@ -556,6 +557,9 @@ pub(crate) fn health_warnings(
     }
     if control_status_behind {
         warnings.push(CONTROL_STATUS_BEHIND.to_string());
+    }
+    if let Some(warning) = dns_health_warning {
+        warnings.push(warning.to_string());
     }
     warnings
 }
@@ -1472,19 +1476,24 @@ mod control_health_tests {
 
     #[test]
     fn disconnected_control_warns_without_hiding_a_rejected_filter() {
-        assert!(health_warnings(false, true, false).is_empty());
+        assert!(health_warnings(false, true, false, None).is_empty());
         assert_eq!(
-            health_warnings(false, true, true),
+            health_warnings(false, true, true, None),
             vec![super::CONTROL_STATUS_BEHIND.to_string()],
             "a paused map poll is a health warning while it lasts"
         );
-        let disconnected = health_warnings(false, false, false);
+        let disconnected = health_warnings(false, false, false, None);
         assert_eq!(disconnected.len(), 1);
         assert!(disconnected[0].contains("Disconnected from coordination server"));
-        let both = health_warnings(true, false, false);
+        let both = health_warnings(true, false, false, None);
         assert_eq!(both.len(), 2);
         assert_eq!(both[0], crate::packetfilter::INVALID_PACKET_FILTER_WARNING);
         assert_eq!(both[1], disconnected[0]);
-        assert_eq!(health_warnings(true, true, false), vec![both[0].clone()]);
+        assert_eq!(
+            health_warnings(true, true, false, None),
+            vec![both[0].clone()]
+        );
+        let with_dns = health_warnings(false, true, false, Some("dns failed"));
+        assert_eq!(with_dns, vec!["dns failed".to_string()]);
     }
 }
