@@ -6274,7 +6274,7 @@ mod tests {
             );
 
             // A StateUpdate arriving while still withdrawn must not re-populate exit_doh.
-            actor.ask(update).await.unwrap();
+            actor.ask(update.clone()).await.unwrap();
             let after_update_view = actor.ask(super::super::DnsViewForTest).await.unwrap();
             assert_eq!(
                 after_update_view.exit_doh, None,
@@ -6285,6 +6285,15 @@ mod tests {
             actor.ask(live).await.unwrap();
             let recovered_view = actor.ask(super::super::DnsViewForTest).await.unwrap();
             assert_eq!(recovered_view.exit_doh, Some(expected_doh));
+
+            // A StateUpdate after recovery keeps exit_doh: the guard holds only while withdrawn.
+            actor.ask(update).await.unwrap();
+            let after_recovery_view = actor.ask(super::super::DnsViewForTest).await.unwrap();
+            assert_eq!(
+                after_recovery_view.exit_doh,
+                Some(expected_doh),
+                "StateUpdate after recovery must keep exit_doh"
+            );
         }
 
         // A failed recovery keeps the withdrawn routes (the rollback of HostNet::apply_routes), so
