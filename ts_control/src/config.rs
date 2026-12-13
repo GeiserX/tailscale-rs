@@ -844,53 +844,50 @@ impl Config {
     }
 
     /// The validated set of VIP services this node advertises that it hosts, derived from
-    /// [`advertise_services`](Config::advertise_services).
+    /// [`advertise_services`](Config::advertise_services), mirroring Go's
+    /// `vipServicesFromPrefsLocked` (`ipn/ipnlocal/serve.go:529-559`).
     ///
-    /// Each configured name is validated with
+    /// Every entry in [`Self::advertise_services`] is validated through
     /// [`validate_service_name`](crate::validate_service_name) (fail-closed: a name that is not a
-    /// well-formed `svc:<dns-label>` is dropped with a warning, never advertised). Each surviving
-    /// service is advertised on **all ports** (a single `0/0..=65535`
-    /// [`ProtoPortRange`](ts_control_serde::ProtoPortRange), matching
-    /// Go's default `ServicePortRange()` when no explicit ports are configured) and marked active.
-    /// The result is the canonical input to both [`services_hash`] and the c2n `/vip-services`
-    /// response. An empty config yields an empty `Vec` (advertise nothing — the hash is `""`).
+    /// well-formed `svc:<dns-label>` is dropped with a warning, never advertised). Surviving names
+    /// are deduplicated and sorted by name, left with empty `ports` (serializing as `"Ports":null`
+    /// like Go's nil `[]ProtoPortRange` slice), and marked active. The result is the canonical
+    /// input to both [`services_hash`] and the c2n `/vip-services` response. An empty config yields
+    /// an empty `Vec` (advertise nothing — the hash is `""`).
     pub fn advertised_vip_services(&self) -> Vec<ts_control_serde::VipServiceOwned> {
-        use ts_control_serde::{ProtoPortRange, VipServiceOwned};
+        use alloc::collections::BTreeSet;
+        use ts_control_serde::VipServiceOwned;
 
-        self.advertise_services
-            .iter()
-            .filter_map(|name| {
-                if crate::validate_service_name(name).is_none() {
-                    tracing::warn!(
-                        service = %name,
-                        "dropping invalid advertise_services name (expected svc:<dns-label>)"
-                    );
-                    return None;
-                }
-                Some(VipServiceOwned {
-                    name: name.clone(),
-                    // All ports: proto 0 (all protocols), full 0..=65535 span — Go's default
-                    // ServicePortRange() for a service with no explicit port restriction.
-                    ports: vec![ProtoPortRange {
-                        proto: 0,
-                        first: 0,
-                        last: 65535,
-                    }],
-                    active: true,
-                })
+        let mut names = BTreeSet::new();
+        for name in &self.advertise_services {
+            if crate::validate_service_name(name).is_none() {
+                tracing::warn!(
+                    service = %name,
+                    "dropping invalid advertise_services name (expected svc:<dns-label>)"
+                );
+                continue;
+            }
+            names.insert(name.as_str());
+        }
+
+        names
+            .into_iter()
+            .map(|name| VipServiceOwned {
+                name: name.to_owned(),
+                ports: Vec::new(),
+                active: true,
             })
             .collect()
     }
 }
 
-/// Compute the `HostInfo.ServicesHash` for a node's advertised VIP services, mirroring Go's
-/// `vipServiceHash`.
+/// Compute the `HostInfo.ServicesHash` for a node's advertised VIP services, byte-equal to Go's
+/// `vipServiceHash` (`ipn/ipnlocal/serve.go:1917-1930`).
 ///
-/// The services are sorted by name, serialized to canonical (whitespace-free) JSON as a
-/// [`ts_control_serde::VipServiceOwned`] list, SHA-256'd, and hex-encoded. An empty list hashes to
-/// the empty string `""` (the "no services advertised" sentinel, which omits/clears the wire
-/// field). The hash is byte-stable and order-independent: the same set in any input order yields the
-/// same value, so control reliably refetches only on a genuine change.
+/// The services are sorted by name, serialized to compact JSON with a trailing `\n` (matching Go's
+/// `json.NewEncoder(h).Encode(services)`), SHA-256'd, and lowercase hex-encoded. An empty list
+/// hashes to the empty string `""` (the "no services advertised" sentinel, which omits/clears the
+/// wire field).
 ///
 /// Uses `ring`'s SHA-256 (the same crypto backend the rest of the stack links — no aws-lc-rs /
 /// openssl is introduced).
@@ -902,8 +899,9 @@ pub fn services_hash(services: &[ts_control_serde::VipServiceOwned]) -> String {
     let mut sorted = services.to_vec();
     sorted.sort_by(|a, b| a.name.cmp(&b.name));
 
-    // Canonical, whitespace-free JSON so the digest is byte-stable across builds.
-    let json = serde_json::to_vec(&sorted).expect("VipServiceOwned list always serializes");
+    // Match Go's `json.NewEncoder(h).Encode(services)`: compact JSON followed by `\n`.
+    let mut json = serde_json::to_vec(&sorted).expect("VipServiceOwned list always serializes");
+    json.push(b'\n');
     let digest = ring::digest::digest(&ring::digest::SHA256, &json);
 
     let mut hex = String::with_capacity(digest.as_ref().len() * 2);
@@ -1143,11 +1141,21 @@ mod tests {
         let svcs = cfg.advertised_vip_services();
         assert_eq!(svcs.len(), 1);
         assert_eq!(svcs[0].name, "svc:good");
-        // All-ports default range, active.
-        assert_eq!(svcs[0].ports.len(), 1);
-        assert_eq!(svcs[0].ports[0].first, 0);
-        assert_eq!(svcs[0].ports[0].last, 65535);
+        // Go `vipServicesFromPrefsLocked` (`ipn/ipnlocal/serve.go:541-549`) leaves `Ports` nil
+        // (empty) for services advertised from `Prefs.AdvertiseServices` and marks them active.
+        assert!(svcs[0].ports.is_empty());
         assert!(svcs[0].active);
+    }
+
+    #[test]
+    fn advertised_vip_services_deduplicates_and_sorts_like_go() {
+        let cfg = Config {
+            advertise_services: vec!["svc:b".to_owned(), "svc:a".to_owned(), "svc:b".to_owned()],
+            ..Default::default()
+        };
+        let svcs = cfg.advertised_vip_services();
+        let names: Vec<&str> = svcs.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["svc:a", "svc:b"]);
     }
 
     #[test]
@@ -1189,32 +1197,47 @@ mod tests {
 
     #[test]
     fn services_hash_known_answer() {
-        // KAT: pin the hash of a single all-ports `svc:samba` so a future serialization change
-        // (field order, whitespace) that would silently break the node's own change-detection fails
-        // this test. The hash is a SELF-CONSISTENCY TOKEN: this node computes it, sends it in
-        // `HostInfo.ServicesHash`, and echoes the same value in `C2NVIPServicesResponse.ServicesHash`;
-        // control treats it as opaque and only refetches when it CHANGES — control never recomputes
-        // it, so the node only needs to be internally consistent (it is — one `services_hash`).
+        // Go v1.106.0 `vipServiceHash` (`ipn/ipnlocal/serve.go:1917-1930`) hashes
+        // `json.NewEncoder(sha256).Encode(services)` (compact JSON + trailing `\n`), where
+        // `vipServicesFromPrefsLocked` (`ipn/ipnlocal/serve.go:541-558`) leaves `Ports` nil
+        // (`"Ports":null`) for `Prefs.AdvertiseServices` entries and sorts by `Name`.
         //
-        // It is NOT byte-equal to Go `vipServiceHash` and is not meant to be: Go does
-        // `json.NewEncoder(sha256).Encode(services)` which (a) appends a trailing `\n` that
-        // `serde_json::to_vec` here does not, and (b) Go's advertise path (`vipServicesFromPrefsLocked`)
-        // leaves `Ports` nil → `"Ports":null`, whereas this fork injects an explicit all-ports
-        // `ProtoPortRange` → `"Ports":["*"]`. (The element form IS now Go-correct — `ProtoPortRange`
-        // serializes as the TextMarshaler string `"*"`, not a `{Proto,First,Last}` object — which is
-        // what moved this value from the old object-form hash.) Full Go-faithful ServicesHash is
-        // tracked separately; benign because the token is opaque to control.
+        // KAT 1: `[{"Name":"svc:samba","Ports":null,"Active":true}]\n`
         let cfg = Config {
             advertise_services: vec!["svc:samba".to_owned()],
             ..Default::default()
         };
         let hash = services_hash(&cfg.advertised_vip_services());
-        // 64 hex chars = SHA-256.
         assert_eq!(hash.len(), 64);
         assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()));
         assert_eq!(
             hash,
-            "9593a969d3df19c81e5c47a5caeca701ab60b732b99004f15aa00384d922c40c"
+            "e022ad6e10a34b07ddc56b124071ec8bb5673ff055b3da005353f929d97b7ac5"
+        );
+
+        // KAT 2: `[{"Name":"svc:a","Ports":null,"Active":true},{"Name":"svc:b","Ports":null,"Active":true}]\n`
+        let pair = Config {
+            advertise_services: vec!["svc:b".to_owned(), "svc:a".to_owned()],
+            ..Default::default()
+        };
+        assert_eq!(
+            services_hash(&pair.advertised_vip_services()),
+            "a76b0316d1807eb36b8adf7fd522bbd17b095fc2a6656a158544749014a393fa"
+        );
+
+        // KAT 3: explicit port range `[{"Name":"svc:samba","Ports":["tcp:445"],"Active":true}]\n`
+        let with_port = vec![ts_control_serde::VipServiceOwned {
+            name: "svc:samba".to_owned(),
+            ports: vec![ts_control_serde::ProtoPortRange {
+                proto: 6,
+                first: 445,
+                last: 445,
+            }],
+            active: true,
+        }];
+        assert_eq!(
+            services_hash(&with_port),
+            "b3948d106a676095000b3b6ec50f488780ffa6285e3732ea194fb7d0206b2681"
         );
     }
 
