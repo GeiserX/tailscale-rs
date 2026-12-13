@@ -171,7 +171,8 @@ pub struct SshActionResponse {
 /// The server calls [`get`](Self::get) once per attempt and does the retries, the backoff, the
 /// timeout and the JSON decoding itself.
 pub trait SshActionFetcher: Send + Sync {
-    /// The configured control server, used to validate the delegate authority.
+    /// The configured control server. The delegate request never uses it to route: like Go, the
+    /// target always goes to control over its Noise channel, whatever host the URL names.
     fn control_url(&self) -> &url::Url {
         &ts_control::DEFAULT_CONTROL_SERVER
     }
@@ -282,23 +283,38 @@ fn query_escape(s: &str) -> String {
 
 /// The control-relative request target (path and query) of an expanded `holdAndDelegate` URL.
 ///
-/// Go's Noise dial goes to control (control/ts2021/client.go:192-194).
-/// Accept only that authority or Go's literal "unused" placeholder
-/// (ssh/tailssh/tailssh_test.go:1226). Never dial the URL's host.
-fn delegate_target(url: &str, control: &url::Url) -> Result<String, String> {
+/// Go's Noise dial always goes to the configured control server and ignores the URL's host
+/// (`control/ts2021/client.go:192-195`, `ssh/tailssh/tailssh_test.go:1226`). Accept any `https`
+/// host (so Headscale and reverse-proxied control servers that write a different host work),
+/// refuse userinfo / `//` paths / backslashes / control characters, and return only the
+/// origin-form path and query. The URL's host is never dialed.
+///
+/// A `.` or `..` path segment is refused too. Go sends the path as written (`url.Parse` keeps dot
+/// segments), but the `url` crate would resolve them, so a client-chosen `$SSH_USER` of `..` in a
+/// path would move the request to another control endpoint. A leading or trailing space is refused
+/// for the same reason: `Url::parse` trims it, which would turn a checked `.. ` into `..`.
+fn delegate_target(url: &str) -> Result<String, String> {
     let invalid = || "invalid holdAndDelegate URL".to_owned();
-    if url.contains('\\') || url.chars().any(char::is_control) {
+    if url.contains('\\')
+        || url.chars().any(char::is_control)
+        || url.starts_with(' ')
+        || url.ends_with(' ')
+    {
         return Err(invalid());
     }
     let (scheme, rest) = url.split_once("://").ok_or_else(invalid)?;
     if !scheme.eq_ignore_ascii_case("https") || rest.starts_with('/') {
         return Err(invalid());
     }
+    let raw_path = rest
+        .find(['/', '?', '#'])
+        .map_or("", |start| &rest[start..]);
+    let raw_path = &raw_path[..raw_path.find(['?', '#']).unwrap_or(raw_path.len())];
+    if raw_path.split('/').any(is_dot_segment) {
+        return Err(invalid());
+    }
     let parsed = url::Url::parse(url).map_err(|_| invalid())?;
-    let placeholder = parsed.host_str() == Some("unused") && parsed.port().is_none();
-    let configured = parsed.host() == control.host()
-        && parsed.port_or_known_default() == control.port_or_known_default();
-    if !(configured || placeholder)
+    if parsed.host().is_none()
         || !parsed.username().is_empty()
         || parsed.password().is_some()
         || parsed.path().starts_with("//")
@@ -306,6 +322,13 @@ fn delegate_target(url: &str, control: &url::Url) -> Result<String, String> {
         return Err(invalid());
     }
     Ok(parsed[url::Position::BeforePath..url::Position::AfterQuery].to_owned())
+}
+
+/// A path segment the `url` crate resolves as `.` or `..` (WHATWG URL "single-dot" and
+/// "double-dot" segments, `%2e` in either case included).
+fn is_dot_segment(segment: &str) -> bool {
+    let segment = segment.to_ascii_lowercase().replace("%2e", ".");
+    segment == "." || segment == ".."
 }
 
 /// Go backoff delay after `failures` consecutive failures (util/backoff/backoff.go).
@@ -354,8 +377,8 @@ async fn resolve_hold(
     tokio::pin!(client_gone);
     loop {
         let url = expand_delegate_url(&held.hold_and_delegate, vars);
-        let target = delegate_target(&url, fetcher.control_url())
-            .map_err(|e| format!("failed to fetch next SSH action: {e}"))?;
+        let target =
+            delegate_target(&url).map_err(|e| format!("failed to fetch next SSH action: {e}"))?;
         let fetched = tokio::select! {
             biased;
             () = &mut client_gone => {
@@ -940,7 +963,12 @@ mod tests {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let (mut peer, conn) = tokio::io::duplex(1024);
         let (held_tx, rx) = tokio::sync::watch::channel(true);
-        let (mut stream, pump) = crate::ssh::read_ahead(conn, rx);
+        let (mut stream, pump) = crate::ssh::read_ahead(
+            conn,
+            rx,
+            vars().src_node_ip,
+            crate::ssh::HeldCheckLimiter::default_limits(),
+        );
         let control = FakeControl::default();
         let vars = vars();
         let hold = resolve_hold(held(FIRST), &vars, &control, held_tx.closed());
@@ -966,7 +994,12 @@ mod tests {
         use tokio::io::AsyncWriteExt as _;
         let (mut peer, conn) = tokio::io::duplex(64 * 1024);
         let (held_tx, rx) = tokio::sync::watch::channel(true);
-        let (_stream, pump) = crate::ssh::read_ahead(conn, rx);
+        let (_stream, pump) = crate::ssh::read_ahead(
+            conn,
+            rx,
+            vars().src_node_ip,
+            crate::ssh::HeldCheckLimiter::default_limits(),
+        );
         let control = FakeControl::default();
         let vars = vars();
         let hold = resolve_hold(held(FIRST), &vars, &control, held_tx.closed());
@@ -1186,12 +1219,12 @@ mod tests {
             "/machine/ssh/action/1",
             "not a url",
             "file:///etc/passwd",
-            "https://evil.example/machine/ssh/action",
-            "https://unused:8443/x",
             "https:unused/x",
             "https:///unused/x",
             "https://user@unused/x",
             "https://unused//other.example/x",
+            "https://unused/x\\y",
+            "https://unused/x\n",
         ] {
             let control = FakeControl::new(vec![ok(r#"{"accept":true}"#)]);
             let err = resolve_hold(held(bad), &vars(), &control, std::future::pending())
@@ -1204,25 +1237,76 @@ mod tests {
             assert!(control.targets().is_empty(), "{bad} must not be fetched");
         }
         // A bad URL served by control in a chained hold is refused the same way.
-        let control = FakeControl::new(vec![ok(r#"{"holdAndDelegate":"https://evil.example/x"}"#)]);
+        let control = FakeControl::new(vec![ok(r#"{"holdAndDelegate":"http://unused/x"}"#)]);
         resolve_hold(held(FIRST), &vars(), &control, std::future::pending())
             .await
-            .expect_err("chained foreign URL");
+            .expect_err("chained non-https URL");
         assert_eq!(control.targets().len(), 1);
     }
 
+    /// A client picks `$SSH_USER`. Query escaping keeps `..` as is, so in a path it must not
+    /// move the request to another control endpoint: the hold is refused with no request.
+    #[tokio::test(start_paused = true)]
+    async fn check_client_dot_user_in_path_is_refused_without_a_request() {
+        let control = FakeControl::new(vec![ok(r#"{"accept":true}"#)]);
+        let vars = DelegateUrlVars {
+            ssh_user: "..".to_string(),
+            ..vars()
+        };
+        let err = resolve_hold(
+            held("https://unused/machine/ssh/action/$SSH_USER/x"),
+            &vars,
+            &control,
+            std::future::pending(),
+        )
+        .await
+        .expect_err("dot user in a path");
+        assert!(err.starts_with("failed to fetch next SSH action"), "{err}");
+        assert!(control.targets().is_empty());
+    }
+
     #[test]
-    fn delegate_target_keeps_only_control_path_and_query() {
-        let control = url::Url::parse("https://control.example:8443/").unwrap();
+    fn delegate_target_keeps_only_path_and_query_for_any_https_host() {
         assert_eq!(
-            delegate_target("https://control.example:8443/machine/x?a=1#frag", &control).unwrap(),
+            delegate_target("https://control.example:8443/machine/x?a=1#frag").unwrap(),
             "/machine/x?a=1"
         );
-        assert!(delegate_target("https://control.example/machine/x", &control).is_err());
-        assert!(delegate_target("https://elsewhere.example:8443/x", &control).is_err());
+        // A Headscale or aliased control server may write a different HTTPS host; only the path
+        // and query are forwarded over the existing control Noise connection (Go
+        // control/ts2021/client.go:192-195).
         assert_eq!(
-            delegate_target("https://unused/machine/x", &control).unwrap(),
+            delegate_target("https://headscale-internal.example/machine/x?k=v").unwrap(),
+            "/machine/x?k=v"
+        );
+        assert_eq!(
+            delegate_target("https://unused/machine/x").unwrap(),
             "/machine/x"
+        );
+        assert!(delegate_target("http://control.example/machine/x").is_err());
+        assert!(delegate_target("https://user:pass@control.example/machine/x").is_err());
+        assert!(delegate_target("https://control.example//other.example/x").is_err());
+        // Dot segments would be resolved by the `url` crate and move the request elsewhere.
+        for dots in [
+            "https://unused/machine/ssh/../../key",
+            "https://unused/machine/./x",
+            "https://unused/a/%2e%2E/b",
+            "https://unused/a/.%2e?q=1",
+            "https://unused/a/..",
+            "https://unused/a/.. ",
+            "https://unused/a/. ",
+            " https://unused/a",
+        ] {
+            assert!(delegate_target(dots).is_err(), "{dots}");
+        }
+        // A dot inside a segment, or in the query, is ordinary.
+        assert_eq!(
+            delegate_target("https://unused/a/..b/c.d?u=..").unwrap(),
+            "/a/..b/c.d?u=.."
+        );
+        // An encoded space is kept as written and is not a dot segment.
+        assert_eq!(
+            delegate_target("https://unused/a/..%20").unwrap(),
+            "/a/..%20"
         );
     }
 

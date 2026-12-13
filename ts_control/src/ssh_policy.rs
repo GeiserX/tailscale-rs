@@ -373,9 +373,6 @@ impl SshAction {
     /// Decode the JSON `tailcfg.SSHAction` that control serves from a `holdAndDelegate` URL (Go
     /// `fetchSSHAction`, ssh/tailssh/tailssh.go:1367-1373).
     pub fn from_json(body: &[u8]) -> Result<Self, serde_json::Error> {
-        // The wire type borrows the delegate URL as &str. Decode JSON
-        // escapes first so Go's escaped ampersands in query strings can
-        // be borrowed from the decoded string even when absent verbatim.
         let json: serde_json::Value = serde_json::from_slice(body)?;
         // serde also accepts positional arrays for structs. Go decodes into
         // a named SSHAction and retries invalid bodies (tailssh.go:1365-1373).

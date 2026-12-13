@@ -735,6 +735,10 @@ pub(crate) enum SyncOutcome {
     /// The sync verified the head this owner already holds: nothing is written and nothing changes
     /// (Go writes only the AUMs control sends, `tailnet-lock.go:479`).
     Unchanged,
+    /// The sync verified the head this owner already holds, and compaction moved its oldest AUM
+    /// (Go compacts its storage after every sync, `tailnet-lock.go:427-433`). Once reported, the
+    /// compacted chain has committed; the authority is the same, so nothing is published.
+    Compacted(SyncedTka),
     /// Control reported the lock off and sent a disablement secret the held chain verifies; once
     /// reported, the chain is removed.
     Disabled,
@@ -798,9 +802,11 @@ impl AuthorityTask {
             };
             let result = store_verified(result, &store, &cancelled).await;
             let stored = match &result {
-                Ok(outcome @ (SyncOutcome::Chain(_) | SyncOutcome::Disabled)) => {
-                    Some(outcome.clone())
-                }
+                Ok(
+                    outcome @ (SyncOutcome::Chain(_)
+                    | SyncOutcome::Compacted(_)
+                    | SyncOutcome::Disabled),
+                ) => Some(outcome.clone()),
                 Ok(SyncOutcome::NoGenesis | SyncOutcome::Unchanged) | Err(_) => None,
             };
             // A stop seen here drops the report; one that lands after this check is the
@@ -845,7 +851,9 @@ async fn store_verified(
     stopped: &watch::Receiver<bool>,
 ) -> SyncResult {
     let stored = match &result {
-        Ok(SyncOutcome::Chain(synced)) => store.commit_unless(synced, stopped).await,
+        Ok(SyncOutcome::Chain(synced) | SyncOutcome::Compacted(synced)) => {
+            store.commit_unless(synced, stopped).await
+        }
         Ok(SyncOutcome::Disabled) => store.remove_unless(stopped).await,
         Ok(SyncOutcome::NoGenesis | SyncOutcome::Unchanged) | Err(_) => return result,
     };
@@ -995,7 +1003,8 @@ impl TkaAuthority {
     /// owner's until a newer one commits, and `report` gets the stored result with the generation
     /// to hand back to [`accept`](Self::accept). A sync that verifies the head held now reports
     /// [`SyncOutcome::Unchanged`] and writes nothing: control can report a head its sync does not
-    /// serve yet, and each map then asks for the sync again, as Go's does.
+    /// serve yet, and each map then asks for the sync again, as Go's does. If compaction moved the
+    /// oldest AUM of that head, it reports [`SyncOutcome::Compacted`] so the smaller chain is kept.
     pub(crate) fn start<S, R>(
         &mut self,
         kind: SyncKind,
@@ -1006,17 +1015,24 @@ impl TkaAuthority {
         R: Future<Output = ()> + Send + 'static,
     {
         let generation = self.generation;
-        let held = self.chain.verified().map(|held| held.authority.head());
+        let held = self
+            .chain
+            .verified()
+            .map(|held| (held.authority.head(), held.oldest));
         let sync = sync(self.chain.verified().cloned());
         let task = AuthorityTask::spawn(
             async move {
-                match sync.await {
-                    Ok(SyncOutcome::Chain(synced))
-                        if held.is_some_and(|held| synced.authority.head() == held) =>
+                match (sync.await, held) {
+                    (Ok(SyncOutcome::Chain(synced)), Some((head, oldest)))
+                        if synced.authority.head() == head =>
                     {
-                        Ok(SyncOutcome::Unchanged)
+                        if synced.oldest == oldest {
+                            Ok(SyncOutcome::Unchanged)
+                        } else {
+                            Ok(SyncOutcome::Compacted(synced))
+                        }
                     }
-                    result => result,
+                    (result, _) => result,
                 }
             },
             self.store.writer(),
@@ -1052,6 +1068,11 @@ impl TkaAuthority {
                 tracing::debug!("TKA sync: the chain is at the head this node holds");
                 None
             }
+            Ok(SyncOutcome::Compacted(synced)) => {
+                tracing::debug!("TKA sync: the held chain was compacted");
+                self.keep_compacted(synced);
+                None
+            }
             Ok(SyncOutcome::NoGenesis) => {
                 // Not a disablement: whatever chain this node holds stays (design §2a.8).
                 tracing::info!("TKA sync: control returned no genesis; the chain stays as it was");
@@ -1073,6 +1094,18 @@ impl TkaAuthority {
     /// Hold and enforce `synced`, a newer chain the store committed. A failed disablement check
     /// delays only the next check of the chain it failed against: the new chain's first one may
     /// run at once.
+    /// Hold the compacted form of the chain held now, which the store committed. The head and the
+    /// authority are the same, so nothing else changes.
+    fn keep_compacted(&mut self, synced: SyncedTka) {
+        if self
+            .chain
+            .verified()
+            .is_some_and(|held| held.authority.head() == synced.authority.head())
+        {
+            self.chain = ChainState::Verified(synced);
+        }
+    }
+
     fn adopt(&mut self, synced: SyncedTka) -> AuthorityChange {
         let authority = synced.authority.clone();
         self.chain = ChainState::Verified(synced);
@@ -1132,6 +1165,10 @@ impl TkaAuthority {
                     );
                     Some(self.adopt(stored))
                 }
+            }
+            Some(SyncOutcome::Compacted(stored)) => {
+                self.keep_compacted(stored);
+                None
             }
             Some(SyncOutcome::Disabled) => self.disable(),
             Some(SyncOutcome::NoGenesis | SyncOutcome::Unchanged) | None => None,
@@ -1713,6 +1750,72 @@ mod tests {
         assert!(
             matches!(owner.after_task(), (None, Some(SyncKind::Disable))),
             "the lock-off map is still judged"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The same head held from two anchors: the whole chain from its genesis, and the chain
+    /// compaction leaves when it moves the oldest AUM to the head's checkpoint.
+    fn full_and_compacted() -> (SyncedTka, SyncedTka) {
+        let signer = SigningKey::from_bytes(&[1; 32]);
+        let key = ts_tka::AumKey {
+            kind: ts_tka::KeyKind::Ed25519,
+            votes: 1,
+            public: signer.verifying_key().to_bytes().to_vec(),
+            meta: Vec::new(),
+        };
+        let mut genesis =
+            ts_tka::Aum::new_genesis_checkpoint(vec![key.clone()], vec![vec![0x11; 32]])
+                .expect("a genesis checkpoint");
+        genesis.sign(&signer);
+        let mut checkpoint = ts_tka::Aum::new_genesis_checkpoint(vec![key], vec![vec![0x11; 32]])
+            .expect("a checkpoint");
+        checkpoint.prev_aum_hash = Some(genesis.hash());
+        checkpoint.sign(&signer);
+        let synced = |aums: Vec<ts_tka::Aum>| {
+            let oldest = aums[0].hash();
+            let store = ts_tka::MemAumStore::from_aums(aums);
+            let blob = crate::tka_sync::encode_chain(&store, oldest).expect("encode");
+            crate::tka_sync::synced_from_encoded_chain(&blob).expect("the chain verifies")
+        };
+        (
+            synced(vec![genesis, checkpoint.clone()]),
+            synced(vec![checkpoint]),
+        )
+    }
+
+    /// CodeRabbit on #911: a sync that ends at the held head but compacted the chain must keep the
+    /// smaller chain (Go compacts its storage after every sync, `tailnet-lock.go:427-433`). The
+    /// authority is the same, so nothing is published.
+    #[tokio::test]
+    async fn a_sync_that_compacts_the_held_head_keeps_the_compacted_chain() {
+        let dir = scratch_dir("same-head-compacted");
+        let (full, compacted) = full_and_compacted();
+        assert_eq!(head(&full), head(&compacted));
+        assert_ne!(full.oldest, compacted.oldest);
+        let mut owner = owner_holding(&dir, &full).await;
+        assert_eq!(
+            owner.sync_kind(&lock_on(&chain_of(2))),
+            Some(SyncKind::Sync)
+        );
+        let (open, gate) = oneshot::channel();
+        let mut reports = start(&mut owner, gate, Ok(SyncOutcome::Chain(compacted.clone())));
+        open.send(()).unwrap();
+        let (result, generation) = reports.recv().await.unwrap();
+        assert!(matches!(result, Ok(SyncOutcome::Compacted(_))));
+        assert!(
+            owner.accept(result, generation).is_none(),
+            "nothing is published"
+        );
+        assert_eq!(
+            owner.chain().verified().map(|held| held.oldest),
+            Some(compacted.oldest)
+        );
+        let stored = read_chain(&ts_control::NetmapCache::new(&dir)).await;
+        assert_eq!(
+            stored.verified().map(|s| (head(s), s.oldest)),
+            Some((head(&full), compacted.oldest)),
+            "the compacted chain is written"
         );
         std::fs::remove_dir_all(&dir).ok();
     }
