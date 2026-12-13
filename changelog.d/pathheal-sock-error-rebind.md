@@ -1,0 +1,1 @@
+* **magicsock:** Trigger a throttled (at most once per 5 s) socket rebind and re-probe on `EPIPE`, `ENOTCONN`, `EPERM` write errors and `EBADF`/`ENOTSOCK` read errors, and run a `ReSTUN` when an established DERP connection breaks on receive.

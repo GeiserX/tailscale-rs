@@ -194,6 +194,7 @@ impl Multiderp {
         let peer_db = self.peer_db.clone();
         let direct_sock = self.direct_sock.clone();
         let observed_routes = self.observed_routes.clone();
+        let recv_error_env = Some(self.env.clone());
 
         self.tasks.spawn(region_worker(
             id,
@@ -205,6 +206,7 @@ impl Multiderp {
                 down,
                 home_derp: home_derp_rx,
                 disco: disco_rx,
+                recv_error_env,
                 connected: false,
             },
             async move |region, keys, queues| {
@@ -301,6 +303,9 @@ struct RegionQueues {
     home_derp: watch::Receiver<bool>,
     /// Disco frames to relay through the region.
     disco: mpsc::Receiver<(NodePublicKey, Vec<u8>)>,
+    /// Runtime bus used to publish [`DerpRecvError`] when an established DERP connection breaks
+    /// (Go v1.106.0 `c.ReSTUN("derp-recv-error")`, wgengine/magicsock/derp.go:586-588).
+    recv_error_env: Option<Env>,
     /// Whether the current run of `connect` completed a DERP handshake. The handshake ends with
     /// the server's first frame (`ServerInfo`), and Go resets the reconnect backoff on every frame
     /// it receives (`runDerpReader`, wgengine/magicsock/derp.go:599). `region_worker` clears it
@@ -406,6 +411,19 @@ async fn region_worker(
             Err(e) => {
                 if queues.connected {
                     backoff.reset();
+                    // If an established DERP connection broke, our network conditions may have
+                    // changed: ask DirectManager for a ReSTUN (Go v1.106.0
+                    // wgengine/magicsock/derp.go:586-588).
+                    if !*queues.shutdown.borrow()
+                        && let Some(env) = &queues.recv_error_env
+                        && let Err(pub_err) = env.publish(DerpRecvError { region: id }).await
+                    {
+                        tracing::trace!(
+                            error = %pub_err,
+                            region_id = %id,
+                            "publishing derp receive error for ReSTUN",
+                        );
+                    }
                 }
                 let delay = backoff.next_delay(&mut rand::rng());
                 tracing::error!(
@@ -1089,6 +1107,14 @@ impl Message<Arc<ts_control::StateUpdate>> for Multiderp {
 #[derive(Debug, Clone, Copy)]
 pub struct DerpRoutesChanged;
 
+/// An established DERP connection broke on receive; our network conditions may have changed, so
+/// [`DirectManager`](crate::direct::DirectManager) triggers an immediate STUN sweep (Go v1.106.0
+/// `c.ReSTUN("derp-recv-error")`, wgengine/magicsock/derp.go:586-588).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DerpRecvError {
+    pub(crate) region: RegionId,
+}
+
 impl Message<Arc<PeerState>> for Multiderp {
     type Reply = ();
 
@@ -1336,6 +1362,7 @@ mod tests {
                     down,
                     home_derp: home_rx,
                     disco: disco_rx,
+                    recv_error_env: None,
                     connected: false,
                 },
                 async move |region: &DerpRegion, _keys: &NodeKeyPair, queues: &mut RegionQueues| {
@@ -2527,6 +2554,7 @@ mod tests {
                 down,
                 home_derp: home_rx,
                 disco: disco_rx,
+                recv_error_env: None,
                 connected: false,
             },
             async move |_region: &DerpRegion, _keys: &NodeKeyPair, queues: &mut RegionQueues| {
@@ -2668,6 +2696,7 @@ mod tests {
                 down,
                 home_derp: home_rx,
                 disco: disco_rx,
+                recv_error_env: None,
                 connected: false,
             },
             {
@@ -2783,6 +2812,7 @@ mod tests {
                 down,
                 home_derp: home_rx,
                 disco: disco_rx,
+                recv_error_env: None,
                 connected: false,
             },
             async move |_region: &DerpRegion, keys: &NodeKeyPair, queues: &mut RegionQueues| {
@@ -2897,6 +2927,7 @@ mod tests {
                 down,
                 home_derp,
                 disco,
+                recv_error_env: None,
                 connected: false,
             },
             {
@@ -2955,6 +2986,95 @@ mod tests {
                 .expect("redial"),
             Some(new.public)
         );
+    }
+
+    /// A broken established DERP connection publishes [`DerpRecvError`] on `Env` so
+    /// `DirectManager` runs a ReSTUN, while a failed dial before connecting does not (Go v1.106.0
+    /// `c.ReSTUN("derp-recv-error")`, wgengine/magicsock/derp.go:586-588).
+    #[tokio::test(start_paused = true)]
+    async fn derp_recv_error_publishes_restun_request_after_connected() {
+        struct RecvErrSink(mpsc::UnboundedSender<DerpRecvError>);
+        impl kameo::Actor for RecvErrSink {
+            type Args = mpsc::UnboundedSender<DerpRecvError>;
+            type Error = crate::Error;
+            async fn on_start(args: Self::Args, _slf: ActorRef<Self>) -> Result<Self, Self::Error> {
+                Ok(Self(args))
+            }
+        }
+        impl Message<DerpRecvError> for RecvErrSink {
+            type Reply = ();
+            async fn handle(&mut self, msg: DerpRecvError, _ctx: &mut Context<Self, Self::Reply>) {
+                let _ = self.0.send(msg);
+            }
+        }
+
+        let (env, shutdown_tx) = crate::peer_tracker::tka_tests::test_env_with_shutdown();
+        let (err_tx, mut err_rx) = mpsc::unbounded_channel();
+        use kameo::actor::Spawn as _;
+        let sink = RecvErrSink::spawn(err_tx);
+        env.subscribe::<DerpRecvError>(&sink).await.unwrap();
+
+        let (_config_tx, config_rx) = watch::channel(RegionConfig {
+            region: Some(region_on(9, "a.example")),
+            withdrawals: 0,
+            keys: Arc::new(NodeKeyPair::new()),
+        });
+        let (_home_tx, home_rx) = watch::channel(true);
+        let activity = crate::dataplane::PeerActivity::default();
+        let (up, _route) = UnderlayFromDataplane::for_test(activity.clone());
+        let (down, _received) = UnderlayToDataplane::for_test(activity);
+        let (_disco_tx, disco_rx) = mpsc::channel(8);
+
+        let mut run = 0u32;
+        let task = tokio::spawn(region_worker(
+            region_id(9),
+            RegionQueues {
+                config: config_rx,
+                spawned_after: 0,
+                shutdown: env.shutdown.clone(),
+                up,
+                down,
+                home_derp: home_rx,
+                disco: disco_rx,
+                recv_error_env: Some(env),
+                connected: false,
+            },
+            async move |_region: &DerpRegion, _keys: &NodeKeyPair, queues: &mut RegionQueues| {
+                run += 1;
+                if run == 1 {
+                    // Run 1: failed before connecting -> must not publish DerpRecvError.
+                    return Err(ts_derp::Error::IoFailure(std::io::Error::other(
+                        "dial failed",
+                    )));
+                }
+                if run == 2 {
+                    // Run 2: connected, then broke on receive -> must publish DerpRecvError.
+                    queues.connected = true;
+                    return Err(ts_derp::Error::IoFailure(std::io::Error::other(
+                        "recv failed",
+                    )));
+                }
+                std::future::pending().await
+            },
+        ));
+
+        // Advance past run 1's short backoff so run 2 executes and publishes DerpRecvError.
+        tokio::time::advance(Duration::from_millis(50)).await;
+        let got = tokio::time::timeout(Duration::from_secs(1), err_rx.recv())
+            .await
+            .expect("DerpRecvError must be published")
+            .expect("channel open");
+        assert_eq!(
+            got,
+            DerpRecvError {
+                region: region_id(9)
+            }
+        );
+        // Only run 2 published (run 1 did not).
+        assert!(err_rx.try_recv().is_err());
+
+        shutdown_tx.send(true).unwrap();
+        task.await.unwrap();
     }
 }
 
