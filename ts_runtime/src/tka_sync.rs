@@ -493,7 +493,7 @@ async fn advance_at(
     // nothing control receives (`to_send` is already built) and lets the next check see the chain
     // that will be stored.
     let oldest = compact_after_sync(&authority, &mut store, oldest, now);
-    // Go commits each AUM to its storage as it informs (`tka/tka.go:640`); this store is written as
+    // Go commits each AUM to its storage as it informs (`tka/tka.go:641`); this store is written as
     // one walk from `oldest`, which stops at `MAX_SYNC_ITER`. Refuse the batch before the send if
     // that walk cannot reach the new head, so control is never told a head this node cannot keep.
     if informed {
