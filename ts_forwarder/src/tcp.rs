@@ -344,8 +344,9 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn dropping_forwarder_aborts_inflight_tcp_splices() {
+    /// A peer netstack wired to an any-IP forwarder netstack. Returns the peer's IP and both
+    /// command channels.
+    async fn linked_stacks() -> (Ipv4Addr, Channel, Channel) {
         let peer_ip = Ipv4Addr::new(100, 64, 0, 1);
         let (peer_pipe, mut from_peer) = WakingPipe::unbounded();
         let (fwd_pipe, mut to_fwd) = WakingPipe::unbounded();
@@ -378,11 +379,66 @@ mod tests {
                 assert!(from_peer.tx.try_send(&p));
             }
         });
+        (peer_ip, peer_ch, fwd_ch)
+    }
+
+    /// The all-port reaper aborts an idle per-port listener task. A splice that listener already
+    /// accepted must keep running; only dropping the forwarder-owned set ends it.
+    #[tokio::test]
+    async fn splice_outlives_its_listener_until_the_owner_drops() {
+        let (peer_ip, peer_ch, fwd_ch) = linked_stacks().await;
+        let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dst = backend.local_addr().unwrap();
+        let (_routes_tx, routes) =
+            tokio::sync::watch::channel(RouteTable::new(["127.0.0.0/8".parse().unwrap()]));
+        let splices = SpliceTasks::default();
+        let (ready, registered) = tokio::sync::oneshot::channel();
+        let listener = tokio::spawn(run_tcp_port(
+            fwd_ch,
+            dst.port(),
+            routes,
+            Arc::new(DirectDialer),
+            None,
+            Some(ready),
+            splices.spawner(),
+        ));
+        registered.await.unwrap();
+
+        let local = SocketAddr::new(peer_ip.into(), 21001);
+        let mut client = peer_ch.tcp_connect(local, dst).await.unwrap();
+        let (mut server, _) = backend.accept().await.unwrap();
+        client.write_u8(1).await.unwrap();
+        assert_eq!(server.read_u8().await.unwrap(), 1);
+
+        // Evict the listener, as the idle-port reaper does.
+        listener.abort();
+        assert!(listener.await.unwrap_err().is_cancelled());
+
+        let wait = Duration::from_secs(2);
+        client.write_u8(2).await.unwrap();
+        let got = tokio::time::timeout(wait, server.read_u8()).await;
+        assert_eq!(got.expect("splice died with its listener").unwrap(), 2);
+        server.write_u8(3).await.unwrap();
+        let got = tokio::time::timeout(wait, client.read_u8()).await;
+        assert_eq!(got.expect("splice died with its listener").unwrap(), 3);
+
+        drop(splices);
+        let eof = tokio::time::timeout(wait, server.read(&mut [0u8; 1]))
+            .await
+            .expect("backend socket stayed open after its owner dropped")
+            .unwrap();
+        assert_eq!(eof, 0, "expected EOF on backend after the owner dropped");
+    }
+
+    #[tokio::test]
+    async fn dropping_forwarder_aborts_inflight_tcp_splices() {
+        let (peer_ip, peer_ch, fwd_ch) = linked_stacks().await;
 
         let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dst = backend.local_addr().unwrap();
         let routes = RouteTable::new(["127.0.0.0/8".parse().unwrap()]);
-        let forwarder = crate::Forwarder::new(fwd_ch, routes, DirectDialer, vec![dst.port()], vec![]);
+        let forwarder =
+            crate::Forwarder::new(fwd_ch, routes, DirectDialer, vec![dst.port()], vec![]);
         let fwd_task = tokio::spawn(async move {
             let _ = forwarder.run().await;
         });

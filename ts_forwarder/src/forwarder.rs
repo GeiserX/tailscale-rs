@@ -235,7 +235,9 @@ impl<D: RealDialer> Forwarder<D> {
                 let routes = self.routes_rx.clone();
                 let dialer = dialer.clone();
                 let splices = splices.spawner();
-                tasks.spawn(async move { run_tcp_all_ports(channel, routes, dialer, splices).await });
+                tasks.spawn(
+                    async move { run_tcp_all_ports(channel, routes, dialer, splices).await },
+                );
             }
         }
 
