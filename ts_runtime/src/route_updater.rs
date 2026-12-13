@@ -250,7 +250,7 @@ fn must_publish(force: bool, tables: &UnderlayTables, last: &UnderlayTables) -> 
 ///
 /// Built from [`peer_routes`](crate::src_filter::peer_routes), like the inbound source filter, so
 /// a row that loses a shared node key gets no outbound route.
-fn overlay_routes(
+pub(crate) fn overlay_routes(
     peers: &crate::peer_tracker::PeerDb,
     accept_routes: bool,
     exit_node: Option<&ts_control::StableNodeId>,
