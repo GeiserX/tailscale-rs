@@ -241,6 +241,21 @@ impl Peer {
             .arm(scheduler, self.id, TimerKind::Keepalive, tr);
     }
 
+    /// Cancel any pending reactive keepalive and its queued repeat (wireguard-go
+    /// `timersAnyAuthenticatedPacketSent` → `sendKeepalive.Del()`, `device/timers.go:182-187`,
+    /// called from `device/send.go:220,284,776`).
+    ///
+    /// Any authenticated packet we send — data, priority message, staged packets, persistent
+    /// keepalive, or handshake — already proves we are reachable to the peer, so a pending
+    /// reactive keepalive is redundant. Clearing `send_another_keepalive` with it matches our rule
+    /// in [`Self::handshake_timeout`] and [`Self::send_keepalive`]: Go's `sendKeepalive.Del()`
+    /// leaves `needAnotherKeepalive` set, whereas dropping the repeat avoids a stale second
+    /// keepalive after a later receive.
+    fn cancel_keepalive(&mut self) {
+        self.timers.cancel(TimerKind::Keepalive);
+        self.send_another_keepalive = false;
+    }
+
     /// (Re)arm the persistent-keepalive timer for this peer's configured interval, cancelling any
     /// previously-scheduled persistent keepalive.
     ///
@@ -302,6 +317,7 @@ impl Peer {
             // packet comes back within ~15s, re-initiate rather than wait out REJECT_AFTER_TIME.
             if !packets.is_empty() {
                 self.arm_persistent_keepalive(&mut endpoint.scheduler);
+                self.cancel_keepalive();
                 self.arm_new_handshake(&mut endpoint.scheduler);
             }
             out.queue_to_peer(self.id).append(&mut packets);
@@ -340,6 +356,7 @@ impl Peer {
                 let mut packets = Vec::from(core::mem::take(&mut self.staged));
                 let data_sent = packets.iter().any(|packet| !packet.as_ref().is_empty());
                 current.send.encrypt(&mut packets);
+                self.cancel_keepalive();
                 out.queue_to_peer(self.id).append(&mut packets);
                 data_sent
             }
@@ -411,6 +428,7 @@ impl Peer {
         };
 
         self.arm_persistent_keepalive(&mut endpoint.scheduler);
+        self.cancel_keepalive();
         self.arm_new_handshake(&mut endpoint.scheduler);
         out.queue_to_peer(self.id).push(packet);
         true
@@ -704,6 +722,7 @@ impl Peer {
         self.keypairs.install_responder(&mut endpoint.ids, keypair);
         // The accepted initiation and our response share one timer reset.
         self.arm_persistent_keepalive(&mut endpoint.scheduler);
+        self.cancel_keepalive();
         out.queue_to_peer(self.id).push(packet);
     }
 
@@ -762,8 +781,7 @@ impl Peer {
             // The repeat the cancelled keepalive owed goes with it, as when a keepalive finds no
             // session (`send_keepalive`). Go's `sendKeepalive.Del()` leaves `needAnotherKeepalive`
             // set; dropping it is our rule.
-            self.timers.cancel(TimerKind::Keepalive);
-            self.send_another_keepalive = false;
+            self.cancel_keepalive();
             self.staged = Queue::default();
             self.keypairs
                 .retire_expired(&mut endpoint.ids, Instant::now());
@@ -849,6 +867,7 @@ impl Peer {
             tracing::trace!("persistent keepalive: no keypair may send, not re-arming");
             return;
         };
+        self.cancel_keepalive();
         out.queue_to_peer(self.id).push(packet);
 
         // Re-arm unconditionally for the next interval — this is what keeps an idle tunnel alive.
@@ -948,6 +967,7 @@ impl Peer {
         tracing::debug!(peer_id = ?self.id, ?session_id, "enqueue handshake start");
 
         self.arm_persistent_keepalive(&mut endpoint.scheduler);
+        self.cancel_keepalive();
         out.queue_to_peer(self.id).push(packet);
         // Arm the retransmit timer at REKEY_TIMEOUT + upward jitter (wireguard-go
         // `timersHandshakeInitiated`). The range is anchored at the jittered target and only extends

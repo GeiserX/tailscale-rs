@@ -179,10 +179,11 @@ fn give_up_disowns_a_new_handshake_due_in_the_same_batch() {
 fn a_keepalive_that_cannot_send_still_gives_up_its_slot() {
     let mut p = Pair::new(None);
     p.handshake();
-    // B's data arms A's reactive keepalive, ~10 s out.
-    p.arm(TimerKind::Keepalive);
-    // A rekey that gives up at its next retransmit, ~5 s out, cancelling the keepalive.
+    // A rekey that will give up at its next retransmit, ~5 s out. Arm it before B's data because
+    // sending the initiation itself cancels any reactive keepalive already pending.
     p.arm(TimerKind::Retransmit);
+    // B's data arrives while the rekey is in flight and arms A's reactive keepalive, ~10 s out.
+    p.arm(TimerKind::Keepalive);
     p.a.peers.get_mut(&ID).unwrap().handshake_attempts = MAX_TIMER_HANDSHAKES + 1;
     let out =
         p.a.dispatch_events(Instant::now() + Duration::from_secs(12));
@@ -245,10 +246,11 @@ fn a_keepalive_that_cannot_send_drops_its_pending_repeat() {
 fn giving_up_drops_the_keepalive_repeat() {
     let mut p = Pair::new(None);
     p.handshake();
-    p.arm(TimerKind::Keepalive);
-    p.arm(TimerKind::Keepalive);
-    // A rekey that gives up at its next retransmit, ~5 s out, cancelling the keepalive.
+    // Arm the rekey before B's data: sending the initiation cancels any pending keepalive, and we
+    // want the give-up itself to cancel the keepalive and drop its owed repeat.
     p.arm(TimerKind::Retransmit);
+    p.arm(TimerKind::Keepalive);
+    p.arm(TimerKind::Keepalive);
     p.a.peers.get_mut(&ID).unwrap().handshake_attempts = MAX_TIMER_HANDSHAKES + 1;
     let out =
         p.a.dispatch_events(Instant::now() + Duration::from_secs(12));
@@ -284,22 +286,40 @@ fn a_new_handshake_that_declines_still_gives_up_its_slot() {
 }
 
 /// Removing a peer removes its queued timer events of every kind, not only their ownership.
+///
+/// `Keepalive` and `NewHandshake` are mutually exclusive on live traffic (an authenticated send
+/// cancels `Keepalive` and arms `NewHandshake`; an authenticated receive cancels `NewHandshake`
+/// and arms `Keepalive`), so we cover `TimerKind::ALL` across two compatible combinations.
 #[test]
 fn removing_a_peer_unqueues_its_timers() {
-    let mut p = Pair::new(keepalive_for(TimerKind::PersistentKeepalive));
-    p.handshake();
-    // In this order, as an authenticated receive cancels the new-handshake timer.
-    for kind in [
-        TimerKind::PersistentKeepalive,
-        TimerKind::Keepalive,
-        TimerKind::NewHandshake,
-        TimerKind::Retransmit,
-    ] {
-        p.arm(kind);
+    let sets: [&[TimerKind]; 2] = [
+        &[
+            TimerKind::PersistentKeepalive,
+            TimerKind::NewHandshake,
+            TimerKind::Retransmit,
+        ],
+        &[
+            TimerKind::PersistentKeepalive,
+            TimerKind::Retransmit,
+            TimerKind::Keepalive,
+        ],
+    ];
+    for kind in TimerKind::ALL {
+        assert!(
+            sets.iter().any(|set| set.contains(&kind)),
+            "{kind:?} not covered"
+        );
     }
-    assert!(TimerKind::ALL.into_iter().all(|k| pending(&p.a, k)));
-    assert!(p.a.remove_peer(ID));
-    assert_eq!(p.a.next_event(), None);
+    for set in sets {
+        let mut p = Pair::new(keepalive_for(TimerKind::PersistentKeepalive));
+        p.handshake();
+        for &kind in set {
+            p.arm(kind);
+        }
+        assert!(set.iter().all(|&k| pending(&p.a, k)), "{set:?}");
+        assert!(p.a.remove_peer(ID));
+        assert_eq!(p.a.next_event(), None);
+    }
 }
 
 /// A retransmit whose initiation completed, and was then replaced by a new initiation while the
@@ -472,6 +492,207 @@ fn persistent_keepalive_moves_on_initiating_and_answering_a_rekey() {
     assert!(!p.a.recv(packets(out.to_peers)).to_peers.is_empty());
     assert!(fire(&mut p.a, &next).to_peers.is_empty());
     assert!(pending(&p.a, TimerKind::PersistentKeepalive));
+}
+
+/// Outbound authenticated data cancels a pending reactive keepalive and drops its queued repeat
+/// (wireguard-go a8c4fbf2, `timersAnyAuthenticatedPacketSent`, `device/timers.go:182-187`,
+/// `device/send.go:776`).
+#[test]
+fn reactive_keepalive_cancelled_by_outbound_data() {
+    let mut p = Pair::new(None);
+    p.handshake();
+    // Two data packets from B arm the reactive keepalive and request a repeat.
+    p.arm(TimerKind::Keepalive);
+    p.arm(TimerKind::Keepalive);
+    let old = p.detach_one(TimerKind::Keepalive);
+
+    assert!(!p.a_sends().is_empty());
+    assert!(!pending(&p.a, TimerKind::Keepalive));
+    assert!(fire(&mut p.a, &old).to_peers.is_empty());
+
+    // A later single data packet from B earns exactly one keepalive (no stale repeat).
+    p.arm(TimerKind::Keepalive);
+    let out =
+        p.a.dispatch_events(Instant::now() + Duration::from_secs(12));
+    assert_eq!(lens(&out), vec![KEEPALIVE_LEN], "{out:?}");
+    assert!(
+        !pending(&p.a, TimerKind::Keepalive),
+        "a stale repeat re-armed it"
+    );
+}
+
+/// Sending a priority message cancels a pending reactive keepalive (`device/send.go:776`),
+/// while a rejected (empty) priority message leaves it armed.
+#[test]
+fn reactive_keepalive_cancelled_by_priority_message() {
+    let mut p = Pair::new(None);
+    p.handshake();
+    p.arm(TimerKind::Keepalive);
+    let old = p.detach_one(TimerKind::Keepalive);
+
+    // Rejected empty priority message sends nothing and must not cancel the timer.
+    assert!(p.a.send_priority_message(ID, &[]).to_peers.is_empty());
+    assert!(pending(&p.a, TimerKind::Keepalive));
+
+    // A valid priority message sends an authenticated transport packet and cancels it.
+    assert!(
+        !p.a.send_priority_message(ID, b"priority")
+            .to_peers
+            .is_empty()
+    );
+    assert!(!pending(&p.a, TimerKind::Keepalive));
+    assert!(fire(&mut p.a, &old).to_peers.is_empty());
+}
+
+/// A persistent keepalive that fires while a reactive keepalive is pending cancels the reactive
+/// keepalive (`device/timers.go:158-162` -> `SendKeepalive` -> `device/send.go:776`).
+#[test]
+fn reactive_keepalive_cancelled_by_persistent_keepalive() {
+    let mut p = Pair::new(keepalive_for(TimerKind::PersistentKeepalive));
+    p.handshake();
+    p.arm(TimerKind::Keepalive);
+    let due = detach(&mut p.a, Instant::now() + ALL_DUE);
+    let event = |kind| due.iter().find(|d| target(d) == (ID, kind)).unwrap();
+
+    let out = fire(&mut p.a, event(TimerKind::PersistentKeepalive));
+    assert_eq!(lens(&out), vec![KEEPALIVE_LEN]);
+    assert!(pending(&p.a, TimerKind::PersistentKeepalive));
+    assert!(!pending(&p.a, TimerKind::Keepalive));
+    assert!(
+        fire(&mut p.a, event(TimerKind::Keepalive))
+            .to_peers
+            .is_empty()
+    );
+}
+
+/// Initiating or answering a rekey sends an authenticated handshake message and cancels any
+/// pending reactive keepalive (`device/send.go:220,284`).
+#[test]
+fn reactive_keepalive_cancelled_by_initiating_and_answering_a_rekey() {
+    let mut p = Pair::new(None);
+    p.handshake();
+    p.arm(TimerKind::Keepalive);
+    let old = p.detach_one(TimerKind::Keepalive);
+
+    p.arm(TimerKind::Retransmit);
+    assert!(!pending(&p.a, TimerKind::Keepalive));
+    assert!(fire(&mut p.a, &old).to_peers.is_empty());
+
+    p.arm(TimerKind::Keepalive);
+    let next = p.detach_one(TimerKind::Keepalive);
+    let mut out = SendResult::default();
+    let b = &mut p.b;
+    b.peers
+        .get_mut(&ID)
+        .unwrap()
+        .start_handshake(&mut b.state, &mut out);
+    assert!(!p.a.recv(packets(out.to_peers)).to_peers.is_empty());
+    assert!(!pending(&p.a, TimerKind::Keepalive));
+    assert!(fire(&mut p.a, &next).to_peers.is_empty());
+}
+
+/// Completing a handshake (sending the confirmation packet via `send_staged`) or promoting a
+/// responder keypair that flushes staged data cancels any pending reactive keepalive
+/// (`device/receive.go:427,565` -> `device/send.go:776`).
+#[test]
+fn reactive_keepalive_cancelled_by_staged_send_on_handshake_completion_and_promotion() {
+    // 1. Handshake completion sends the confirmation packet via `send_staged`.
+    let mut p = Pair::new(None);
+    p.handshake();
+    let mut init_out = SendResult::default();
+    {
+        let a = &mut p.a;
+        a.peers
+            .get_mut(&ID)
+            .unwrap()
+            .start_handshake(&mut a.state, &mut init_out);
+    }
+    let init = packets(init_out.to_peers);
+    // B sends data on the existing session while A's rekey is in flight, arming A's Keepalive.
+    p.arm(TimerKind::Keepalive);
+    let old = p.detach_one(TimerKind::Keepalive);
+    let at = Instant::now() + REKEY_TIMEOUT * p.handshakes;
+    p.handshakes += 1;
+    let response = packets(p.b.recv_from_at(None, init, at).to_peers);
+    let confirm = packets(p.a.recv(response).to_peers);
+    assert_eq!(confirm.len(), 1, "staged confirmation keepalive sent");
+    assert!(!pending(&p.a, TimerKind::Keepalive));
+    assert!(fire(&mut p.a, &old).to_peers.is_empty());
+
+    // 2. Responder promotion flushes staged data in the same receive that brought B's data.
+    let mut p = Pair::new(None);
+    p.handshake();
+    let mut init_out = SendResult::default();
+    {
+        let b = &mut p.b;
+        b.peers
+            .get_mut(&ID)
+            .unwrap()
+            .start_handshake(&mut b.state, &mut init_out);
+    }
+    let at = Instant::now() + REKEY_TIMEOUT * p.handshakes;
+    p.handshakes += 1;
+    let response = packets(
+        p.a.recv_from_at(None, packets(init_out.to_peers), at)
+            .to_peers,
+    );
+    let confirm = packets(p.b.recv(response).to_peers);
+    assert_eq!(confirm.len(), 1);
+    // Expire A's current keypair so A's outbound packet is staged rather than sent immediately,
+    // and B's data packet on the new keypair promotes `next` and flushes it.
+    p.a.peers
+        .get_mut(&ID)
+        .unwrap()
+        .keypairs
+        .current_mut()
+        .unwrap()
+        .send
+        .expire();
+    let staged_out = p.a.send([(ID, vec![PacketMut::from(&b"staged"[..])])]);
+    assert!(
+        !staged_out.to_peers.is_empty(),
+        "staging triggers a fresh initiation"
+    );
+    let data = p.b_sends();
+    let recv_out = p.a.recv(data);
+    assert!(!recv_out.to_local.is_empty());
+    assert!(
+        !packets(recv_out.to_peers).is_empty(),
+        "promotion flushed A's staged data"
+    );
+    assert!(
+        !pending(&p.a, TimerKind::Keepalive),
+        "flushing staged data in the same receive cancels the reactive keepalive"
+    );
+}
+
+/// Calls that emit no authenticated packet — an empty send slice, or staging while an initiation
+/// is already in flight — leave a pending reactive keepalive armed.
+#[test]
+fn reactive_keepalive_survives_empty_or_staged_only_send() {
+    let mut p = Pair::new(None);
+    p.handshake();
+    p.arm(TimerKind::Keepalive);
+
+    // Empty send slice emits nothing.
+    assert!(packets(p.a.send([(ID, vec![])]).to_peers).is_empty());
+    assert!(pending(&p.a, TimerKind::Keepalive));
+
+    // Start a rekey, then receive data from B while it is in flight, then expire `current` and
+    // send data: the packet is only staged because the initiation is already in flight, so
+    // nothing is emitted and the reactive keepalive stays armed.
+    p.arm(TimerKind::Retransmit);
+    p.arm(TimerKind::Keepalive);
+    p.a.peers
+        .get_mut(&ID)
+        .unwrap()
+        .keypairs
+        .current_mut()
+        .unwrap()
+        .send
+        .expire();
+    assert!(p.a_sends().is_empty());
+    assert!(pending(&p.a, TimerKind::Keepalive));
 }
 
 /// A persistent keepalive turned off after its event was taken out does not run or re-arm.
