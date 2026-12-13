@@ -34,7 +34,7 @@ use pty_process::{OwnedWritePty, Size};
 use russh::{ChannelId, Sig, server::Handle};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    sync::Mutex,
+    sync::{Mutex, oneshot},
 };
 
 use crate::{
@@ -315,38 +315,84 @@ fn format_session_timeout_message(d: Duration) -> String {
     format!("Session timeout of {formatted} elapsed.")
 }
 
-/// Tell the client the session is being terminated, then kill the shell and its process group.
+/// How long the termination notice may wait for a client that does not read, Go
+/// `defaultIODrainTimeout` (ssh/tailssh/tailssh.go:86).
+const TERMINATION_NOTICE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Run the session's output pump until it ends, the recording watcher says terminate, or the
+/// policy's `sessionDuration` elapses. Returns the message to end the session with, if any.
+///
+/// The termination signals race the whole pump, not just its PTY read: a client that stops
+/// reading blocks the pump on its full window, and must not keep its shell past the cap that way
+/// (Go arms the timer independently of the session I/O, ssh/tailssh/tailssh.go:1464-1472).
+async fn run_until_ended(
+    output: impl Future<Output = Option<String>>,
+    terminate: Option<oneshot::Receiver<String>>,
+    max_duration: Option<Duration>,
+) -> Option<String> {
+    let terminate = async {
+        match terminate {
+            Some(rx) => match rx.await {
+                Ok(message) => message,
+                // The watcher went away without a verdict: nothing to enforce.
+                Err(_) => std::future::pending().await,
+            },
+            None => std::future::pending().await,
+        }
+    };
+    let deadline = async {
+        match max_duration {
+            Some(d) => {
+                tokio::time::sleep(d).await;
+                format_session_timeout_message(d)
+            }
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        biased;
+        message = terminate => Some(message),
+        message = deadline => Some(message),
+        ended = output => ended,
+    }
+}
+
+/// Kill the shell and its process group, then tell the client why with `notice`.
 ///
 /// Reached when a recording upload fails under `onRecordingFailure.terminateSessionWithMessage`,
 /// or when the session's `sessionDuration` cap elapses (Go `ssh/tailssh/tailssh.go:1464-1472`).
-async fn end_session(
-    session: &Handle,
-    channel_id: ChannelId,
-    child: &Arc<Mutex<tokio::process::Child>>,
-    message: &str,
-) {
-    tracing::warn!(%channel_id, message, "ssh: terminating session");
-    if session
-        .data(channel_id, format!("\r\n{message}\r\n").into_bytes())
-        .await
-        .is_err()
+/// The kill comes first: the notice may block on a client that does not read, and Go registers
+/// the termination before it writes to the client (`killProcessOnContextDone`).
+async fn end_session(child: &Mutex<tokio::process::Child>, notice: impl Future<Output = ()>) {
     {
-        tracing::debug!(%channel_id, "ssh: client gone before the termination notice reached it");
+        let mut guard = child.lock().await;
+        // `pty_process::Command::spawn` calls `setsid()`, so the shell's PID is its process group
+        // ID. Signaling the process group terminates child processes spawned by the shell too.
+        if let Some(pid) = guard.id()
+            && let Err(e) = nix::sys::signal::killpg(
+                nix::unistd::Pid::from_raw(pid as nix::libc::pid_t),
+                nix::sys::signal::Signal::SIGKILL,
+            )
+            && e != nix::errno::Errno::ESRCH
+        {
+            tracing::debug!(error = %e, "ssh: failed to kill shell process group");
+        }
+        if let Err(e) = guard.start_kill() {
+            tracing::debug!(error = %e, "ssh: failed to kill shell");
+        }
     }
-    let mut guard = child.lock().await;
-    // `pty_process::Command::spawn` calls `setsid()`, so the shell's PID is its process group ID.
-    // Signaling the process group terminates child processes spawned by the shell too.
-    if let Some(pid) = guard.id()
-        && let Err(e) = nix::sys::signal::killpg(
-            nix::unistd::Pid::from_raw(pid as nix::libc::pid_t),
-            nix::sys::signal::Signal::SIGKILL,
-        )
-        && e != nix::errno::Errno::ESRCH
-    {
-        tracing::debug!(error = %e, %channel_id, "ssh: failed to kill shell process group");
-    }
-    if let Err(e) = guard.start_kill() {
-        tracing::debug!(error = %e, %channel_id, "ssh: failed to kill shell");
+    notice.await;
+}
+
+/// Write the termination `message` to the client, giving up after
+/// [`TERMINATION_NOTICE_TIMEOUT`].
+async fn termination_notice(session: &Handle, channel_id: ChannelId, message: &str) {
+    let data = session.data(channel_id, format!("\r\n{message}\r\n").into_bytes());
+    if !matches!(
+        tokio::time::timeout(TERMINATION_NOTICE_TIMEOUT, data).await,
+        Ok(Ok(()))
+    ) {
+        tracing::debug!(%channel_id, "ssh: the termination notice did not reach the client");
     }
 }
 
@@ -592,63 +638,39 @@ impl ChannelHandler for ShellHandler {
             let mut recording = recording;
             // Fires with the message to show the client when the recorder upload failed and the
             // policy says terminate (Go's `TerminateSessionWithMessage`).
-            let mut terminate = recording.as_mut().and_then(|r| r.take_terminate());
-            // Fires when the policy's `sessionDuration` elapses (Go `tailssh.go:1464-1472`).
-            let mut session_deadline =
-                max_duration.map(|dur| (dur, Box::pin(tokio::time::sleep(dur))));
-            loop {
-                let read = tokio::select! {
-                    message = async {
-                        match terminate.as_mut() {
-                            Some(rx) => rx.await.ok(),
-                            None => std::future::pending().await,
-                        }
-                    } => {
-                        terminate = None;
-                        if let Some(message) = message {
-                            end_session(&session, channel_id, &pump_child, &message).await;
-                            break;
-                        }
-                        continue;
-                    }
-                    dur = async {
-                        match session_deadline.as_mut() {
-                            Some((dur, sleep)) => {
-                                sleep.as_mut().await;
-                                *dur
+            let terminate = recording.as_mut().and_then(|r| r.take_terminate());
+            let output = async {
+                loop {
+                    match pty_read.read(&mut buf).await {
+                        Ok(0) => return None,
+                        Ok(n) => {
+                            // Only output is recorded, and it is recorded *before* it reaches the
+                            // client. Go deliberately does not record input, which may carry
+                            // passwords.
+                            if let Some(rec) = recording.as_mut()
+                                && let Err(message) = rec.record_output(&buf[..n]).await
+                            {
+                                return Some(message);
                             }
-                            None => std::future::pending().await,
+                            if session.data(channel_id, buf[..n].to_vec()).await.is_err() {
+                                tracing::debug!(%channel_id, "ssh: client gone; stopping shell pump");
+                                return None;
+                            }
                         }
-                    } => {
-                        let message = format_session_timeout_message(dur);
-                        end_session(&session, channel_id, &pump_child, &message).await;
-                        break;
-                    }
-                    read = pty_read.read(&mut buf) => read,
-                };
-
-                match read {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        // Only output is recorded, and it is recorded *before* it reaches the
-                        // client. Go deliberately does not record input, which may carry
-                        // passwords.
-                        if let Some(rec) = recording.as_mut()
-                            && let Err(message) = rec.record_output(&buf[..n]).await
-                        {
-                            end_session(&session, channel_id, &pump_child, &message).await;
-                            break;
+                        Err(e) => {
+                            tracing::debug!(error = %e, %channel_id, "ssh: pty read error");
+                            return None;
                         }
-                        if session.data(channel_id, buf[..n].to_vec()).await.is_err() {
-                            tracing::debug!(%channel_id, "ssh: client gone; stopping shell pump");
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        tracing::debug!(error = %e, %channel_id, "ssh: pty read error");
-                        break;
                     }
                 }
+            };
+            if let Some(message) = run_until_ended(output, terminate, max_duration).await {
+                tracing::warn!(%channel_id, message, "ssh: terminating session");
+                end_session(
+                    &pump_child,
+                    termination_notice(&session, channel_id, &message),
+                )
+                .await;
             }
 
             // Report exit status (best-effort). russh exposes `exit_status_request(id, u32)`.
@@ -1007,6 +1029,87 @@ mod tests {
             u.shell.clone()
         };
         assert_eq!(shell, PathBuf::from(DEFAULT_SHELL));
+    }
+
+    /// A client that stops reading blocks the output pump on its full window. The session cap
+    /// still fires on time (Go arms the timer apart from the session I/O,
+    /// ssh/tailssh/tailssh.go:1464-1472).
+    #[tokio::test(start_paused = true)]
+    async fn session_cap_fires_while_output_is_blocked() {
+        let start = tokio::time::Instant::now();
+        let ended =
+            run_until_ended(std::future::pending(), None, Some(Duration::from_secs(90))).await;
+        assert_eq!(ended.as_deref(), Some("Session timeout of 1m30s elapsed."));
+        assert_eq!(start.elapsed(), Duration::from_secs(90));
+    }
+
+    /// The recording watcher's terminate message also ends a blocked pump; a watcher that goes
+    /// away without one does not; and with no cap the pump's own end is the session's end.
+    #[tokio::test(start_paused = true)]
+    async fn terminate_message_ends_a_blocked_pump_and_a_silent_watcher_does_not() {
+        let (tx, rx) = oneshot::channel();
+        tx.send("recording lost".to_string()).unwrap();
+        let ended = run_until_ended(std::future::pending(), Some(rx), None).await;
+        assert_eq!(ended.as_deref(), Some("recording lost"));
+
+        let (tx, rx) = oneshot::channel::<String>();
+        drop(tx);
+        let ended = run_until_ended(async { None }, Some(rx), None).await;
+        assert_eq!(ended, None, "the pump ended on its own");
+
+        let (tx, rx) = oneshot::channel::<String>();
+        drop(tx);
+        let blocked = run_until_ended(std::future::pending(), Some(rx), None);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3600), blocked)
+                .await
+                .is_err(),
+            "no cap and no verdict: the session runs on"
+        );
+    }
+
+    /// The shell's process group is killed before the notice is written, so a client that never
+    /// reads cannot keep it alive by stalling the notice.
+    #[tokio::test]
+    async fn end_session_kills_the_process_group_before_the_notice() {
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        // Own process group; no inherited stdio, so a failing run cannot hold the test's
+        // output open. A failure still kills the group below.
+        cmd.args(["-c", "sleep 1000 & wait"])
+            .process_group(0)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let child = Mutex::new(cmd.spawn().expect("spawn sh"));
+        let pgid = child.lock().await.id().expect("pid") as nix::libc::pid_t;
+        struct KillGroup(nix::libc::pid_t);
+        impl Drop for KillGroup {
+            fn drop(&mut self) {
+                let _ = nix::sys::signal::killpg(
+                    nix::unistd::Pid::from_raw(self.0),
+                    nix::sys::signal::Signal::SIGKILL,
+                );
+            }
+        }
+        let _cleanup = KillGroup(pgid);
+        let notice = async {
+            // The notice runs only after the kill: the shell has already died of SIGKILL.
+            let status = child.lock().await.wait().await.expect("wait");
+            use std::os::unix::process::ExitStatusExt as _;
+            assert_eq!(status.signal(), Some(nix::libc::SIGKILL));
+        };
+        tokio::time::timeout(Duration::from_secs(10), end_session(&child, notice))
+            .await
+            .expect("the kill must not wait on the notice");
+        // The background `sleep` in the same group is gone too.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pgid), None).is_ok() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the whole process group must be killed");
     }
 
     #[test]
