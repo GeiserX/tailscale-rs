@@ -755,6 +755,7 @@ mod imp {
                 )
             };
             let mut replaced_throws = Vec::new();
+            let mut tun_added = Vec::new();
             let result = self.installed_routes.apply(
                 routes,
                 include_v6,
@@ -765,6 +766,9 @@ mod imp {
                         let res = ops.route_add(iface, net, table);
                         if policy_routing && res.is_ok() && previous_throws.contains(net) {
                             replaced_throws.push(*net);
+                        }
+                        if res.is_ok() {
+                            tun_added.push(*net);
                         }
                         res
                     }
@@ -791,9 +795,14 @@ mod imp {
                             // (`RouteCleanup`), stop tracking the overwritten TUN route so a later
                             // switch back to TUN re-adds it instead of deleting the throw and
                             // leaving table 52 empty for that prefix.
+                            // A TUN route added in this call went in after the throw and replaced
+                            // it, so it stays tracked.
                             let replaced_routes: Vec<IpNet> = local
                                 .iter()
-                                .filter(|net| self.throw_routes.installed().contains(net))
+                                .filter(|net| {
+                                    self.throw_routes.installed().contains(net)
+                                        && !tun_added.contains(net)
+                                })
                                 .copied()
                                 .collect();
                             self.installed_routes.forget(&replaced_routes);
@@ -2903,6 +2912,62 @@ mod tests {
         assert!(
             log.contains(&"route-add tun0 192.168.1.0/24 table 52".to_owned()),
             "{log:?}"
+        );
+    }
+
+    /// A prefix in both `lan_routes` and `local_routes` ends with the TUN route in table 52 (it
+    /// replaces the throw added just before, as Go sets LocalRoutes before Routes), so it stays
+    /// tracked and teardown deletes it.
+    #[test]
+    fn tun_route_added_over_a_new_throw_is_deleted_at_teardown() {
+        let fake = FakeIp::default();
+        let mut host = LinuxHostNet::new();
+        let mut both = exit_routes();
+        both.lan_routes = vec!["192.168.1.0/24".parse().unwrap()];
+        both.local_routes = vec!["192.168.1.0/24".parse().unwrap()];
+        fake.apply(&mut host, &both, true).unwrap();
+        let applied = fake.take();
+        fake.teardown(&mut host);
+        let log = fake.take();
+        assert!(
+            log.contains(&"route-del tun0 192.168.1.0/24 table 52".to_owned()),
+            "apply {applied:?} teardown {log:?}"
+        );
+    }
+
+    /// A TUN route that replaced a throw stays the only route for the prefix even when the
+    /// throw delete fails, so a later switch back to the LAN exception adds the throw again
+    /// before the TUN route goes.
+    #[test]
+    fn failed_throw_delete_after_tun_replace_readds_throw_later() {
+        let fake = FakeIp {
+            fail_throw_del: Some("192.168.1.0/24"),
+            ..FakeIp::default()
+        };
+        let mut host = LinuxHostNet::new();
+        let mut lan_local = exit_routes();
+        lan_local.local_routes = vec!["192.168.1.0/24".parse().unwrap()];
+        fake.apply(&mut host, &lan_local, true).unwrap();
+        fake.take();
+
+        let mut lan_tun = exit_routes();
+        lan_tun.lan_routes = vec!["192.168.1.0/24".parse().unwrap()];
+        fake.apply(&mut host, &lan_tun, true).unwrap();
+        assert_eq!(
+            fake.take(),
+            [
+                "route-add tun0 192.168.1.0/24 table 52",
+                "throw-del 192.168.1.0/24",
+            ]
+        );
+
+        fake.apply(&mut host, &lan_local, true).unwrap();
+        assert_eq!(
+            fake.take(),
+            [
+                "throw-add 192.168.1.0/24",
+                "route-del tun0 192.168.1.0/24 table 52",
+            ]
         );
     }
 
