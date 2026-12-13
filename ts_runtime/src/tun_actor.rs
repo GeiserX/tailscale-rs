@@ -2141,10 +2141,13 @@ impl Message<crate::MajorLinkChange> for TunActor {
 /// A live route update failed on a device whose routes were already in place.
 ///
 /// The guard and its routes stay. `HostNet::apply_routes` rolls back its own partial state on
-/// error, so the host keeps the routes of the last successful apply. If that apply had an exit
-/// node, its default routes keep internet traffic in the TUN. Dropping the guard instead would remove them,
-/// and host traffic would follow the uplink's default route around the exit node. It would also
-/// stop every later retry. The next peer-state update or link change applies the routes again.
+/// error, so the host keeps the routes of the last successful apply. The rollback is best
+/// effort: a route it cannot delete is logged and stays tracked, so a later apply or the
+/// teardown removes it. If the last successful apply had an exit node, its default routes keep
+/// internet traffic in the TUN. Dropping the guard instead would remove them, and host traffic
+/// would follow the uplink's default route around the exit node. It would also stop every later
+/// retry. The next peer-state update applies the routes again, and so does a link change while
+/// an exit node with LAN access is set (Go v1.106.0 `ipn/ipnlocal/local.go:1258-1262`).
 ///
 /// Go does the same: a failed `router.Set` is logged and recorded as router health, and the
 /// engine keeps its router (v1.106.0 `wgengine/userspace.go:913-921`). The build path still
