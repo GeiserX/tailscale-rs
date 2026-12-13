@@ -335,7 +335,9 @@ impl InstalledRoutes {
     /// before deleting and forget a prefix only after a successful delete.
     ///
     /// A failed `required` add rolls back this call's additions and returns the error. A failed
-    /// `best_effort` add is logged and skipped.
+    /// `best_effort` add is logged and skipped. A failed delete of a route no longer wanted keeps
+    /// the new routes and the old route tracked, and returns [`HostNetError::RouteCleanup`], as
+    /// Go's `cidrDiff` returns its delete failures (router_linux.go:1901-1918).
     pub(crate) fn apply_sets(
         &mut self,
         if_name: &str,
@@ -368,7 +370,8 @@ impl InstalledRoutes {
             if let Err(e) = add(&self.if_name, net) {
                 // HostNet requires rollback of this call's additions. Keep
                 // failed rollbacks alongside the untouched old routes.
-                Self::remove_except(&self.if_name, &mut added, &[], delete);
+                // Failed rollbacks are logged; the add error is what the caller needs.
+                drop(Self::remove_except(&self.if_name, &mut added, &[], delete));
                 self.prefixes.extend(added);
                 return Err(e);
             }
@@ -395,29 +398,39 @@ impl InstalledRoutes {
         }
 
         let keep: Vec<IpNet> = required.iter().chain(best_effort).copied().collect();
-        Self::remove_except(&self.if_name, &mut self.prefixes, &keep, delete);
+        let failed = Self::remove_except(&self.if_name, &mut self.prefixes, &keep, delete);
         self.prefixes.extend(added);
-        Ok(())
+        match failed.as_slice() {
+            [] => Ok(()),
+            [only] => Err(HostNetError::RouteCleanup(only.clone())),
+            [first, ..] => Err(HostNetError::RouteCleanup(format!(
+                "{} route deletes failed; first was: {first}",
+                failed.len()
+            ))),
+        }
     }
 
+    /// Delete every installed prefix not in `desired`. A prefix whose delete fails stays
+    /// installed so a later call retries it; the failures are returned.
     fn remove_except(
         if_name: &str,
         installed: &mut Vec<IpNet>,
         desired: &[IpNet],
         mut delete: impl FnMut(&str, &IpNet) -> Result<(), HostNetError>,
-    ) {
-        // Keep cleanup best-effort. Returning an apply error would drop the
-        // TUN actor's guard, preventing retries on subsequent updates.
+    ) -> Vec<String> {
+        let mut failed = Vec::new();
         installed.retain(|net| {
             if desired.contains(net) {
                 return true;
             }
             if let Err(e) = delete(if_name, net) {
                 tracing::warn!(%if_name, %net, error = %e, "failed to delete host route");
+                failed.push(format!("{net}: {e}"));
                 return true;
             }
             false
         });
+        failed
     }
 
     pub(crate) fn teardown(
@@ -425,7 +438,13 @@ impl InstalledRoutes {
         delete: impl FnMut(&str, &IpNet) -> Result<(), HostNetError>,
     ) {
         self.refused.clear();
-        Self::remove_except(&self.if_name, &mut self.prefixes, &[], delete);
+        // Teardown is best effort: a failed delete is logged and stays tracked.
+        drop(Self::remove_except(
+            &self.if_name,
+            &mut self.prefixes,
+            &[],
+            delete,
+        ));
     }
 
     /// Whether nothing is installed.
@@ -692,13 +711,18 @@ mod imp {
                     &required,
                 );
                 let both: Vec<IpNet> = local.iter().chain(&previous_throws).copied().collect();
-                self.throw_routes.apply_sets(
+                match self.throw_routes.apply_sets(
                     &routes.if_name,
                     &[],
                     &both,
                     |_, net| ops.throw_add(net),
                     |_, net| ops.throw_del(net),
-                )?;
+                ) {
+                    Err(HostNetError::RouteCleanup(e)) => {
+                        tracing::warn!(error = %e, "failed to delete throw routes");
+                    }
+                    result => result?,
+                }
             }
             // In `main` a LAN route must not replace the uplink's connected route.
             let lan_in_main = if policy_routing {
@@ -728,15 +752,17 @@ mod imp {
                 },
                 |iface, net| ops.route_del(iface, net, table),
             );
+            // A cleanup failure leaves the new routes in, as a success does.
+            let routes_in = matches!(result, Ok(()) | Err(HostNetError::RouteCleanup(_)));
             match result {
-                Err(e) if added_rules => {
+                Err(e) if added_rules && !routes_in => {
                     self.delete_rules(ops);
                     self.throw_routes.teardown(|_, net| ops.throw_del(net));
                     Err(e)
                 }
                 result => {
                     if policy_routing {
-                        let keep = if result.is_ok() {
+                        let keep = if routes_in {
                             local
                         } else {
                             // `route replace` overwrote these throws in table 52, so none of them
@@ -1482,23 +1508,28 @@ mod tests {
         };
         let desired = routes(vec![new_v4, new_v4]);
         let calls = RefCell::new(Vec::new());
-        installed
-            .apply(
-                &desired,
-                true,
-                |_, net| {
-                    calls.borrow_mut().push(("add", *net));
-                    Ok(())
-                },
-                |_, net| {
-                    calls.borrow_mut().push(("del", *net));
-                    if *net == old {
-                        return Err(HostNetError::Route("busy".into()));
-                    }
-                    Ok(())
-                },
-            )
-            .unwrap();
+        let result = installed.apply(
+            &desired,
+            true,
+            |_, net| {
+                calls.borrow_mut().push(("add", *net));
+                Ok(())
+            },
+            |_, net| {
+                calls.borrow_mut().push(("del", *net));
+                if *net == old {
+                    return Err(HostNetError::Route("busy".into()));
+                }
+                Ok(())
+            },
+        );
+        // Go returns the delete failure from router.Set (router_linux.go:1913-1915); the new
+        // route stays in and the old one stays tracked.
+        assert!(
+            matches!(&result, Err(HostNetError::RouteCleanup(msg)) if msg.contains("192.0.2.1/32")),
+            "{result:?}"
+        );
+        assert_eq!(installed.prefixes, [old, new]);
         assert_eq!(
             calls.into_inner(),
             [("add", new), ("del", old), ("del", other)]

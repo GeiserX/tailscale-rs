@@ -166,6 +166,12 @@ pub struct TunActor {
     /// `ipn/ipnlocal/local.go:7199-7204`). The next snapshot that is not withdrawn restores them.
     withdrawn: bool,
 
+    /// The routes now in the host are a withdrawn set: the last route apply that went in was
+    /// for a withdrawn snapshot. It differs from [`Self::withdrawn`] after a failed recovery:
+    /// the rollback keeps the withdrawn routes, so nothing routes `100.100.100.100` into the TUN
+    /// and host DNS must stay withdrawn until a route apply for a live snapshot goes in.
+    routes_withdrawn: bool,
+
     /// The latest MagicDNS view, shared with the UP pump's in-datapath responder. Built here from
     /// the same control `StateUpdate` / peer `PeerState` the actor already subscribes to, mirroring
     /// [`MagicDnsActor`](crate::magic_dns)'s view construction. The UP task holds the receiver and
@@ -1766,8 +1772,9 @@ impl TunActor {
         };
         // A withdrawn tunnel gets no host DNS, like an expired self key (Go v1.106.0
         // `ipn/ipnlocal/local.go:7204` reconfigures with an empty `dns.Config`).
-        let self_expired =
-            self.withdrawn || is_self_expired(self.self_node.as_deref(), now_unix_secs());
+        let self_expired = self.withdrawn
+            || self.routes_withdrawn
+            || is_self_expired(self.self_node.as_deref(), now_unix_secs());
         let exit_node = self.active_exit_peer();
         // The same per-peer routes the overlay route table installs (`host_routes_from_node`).
         let accept_routes = self.env.accept_routes();
@@ -1882,11 +1889,14 @@ impl TunActor {
         } else {
             routes
         };
-        Some(
-            self.host_guard
-                .as_mut()?
-                .apply_routes(&routes, &self.router_health_tx),
-        )
+        let result = self
+            .host_guard
+            .as_mut()?
+            .apply_routes(&routes, &self.router_health_tx);
+        if routes_went_in(&result) {
+            self.routes_withdrawn = self.withdrawn;
+        }
+        Some(result)
     }
 }
 
@@ -1954,6 +1964,7 @@ impl kameo::Actor for TunActor {
             router_health_tx,
             self_expiry_wake: None,
             withdrawn: false,
+            routes_withdrawn: false,
             dns_view,
             channel,
             #[cfg(test)]
@@ -2079,7 +2090,10 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
         };
         let applied = host.apply_routes(&routes);
         set_router_health(&self.router_health_tx, applied.as_ref().err());
-        if let Err(e) = applied {
+        // Only a cleanup failure leaves the routes in; a fresh host has nothing to clean up.
+        if let Err(e) = applied.as_ref()
+            && !routes_went_in(&applied)
+        {
             tracing::error!(
                 error = %e,
                 "host route programming failed; TUN torn down, host traffic stays on existing routes"
@@ -2087,6 +2101,7 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
             host.teardown();
             return; // device drops here -> interface torn down; overlay halves already taken -> idle.
         }
+        self.routes_withdrawn = self.withdrawn;
         // Retain the device identity for route and DNS updates on every `PeerState` / `StateUpdate`.
         self.if_name = Some(if_name);
         self.host_guard = Some(HostGuard::new(host));
@@ -2197,6 +2212,7 @@ impl Message<crate::MajorLinkChange> for TunActor {
         // The same live gates `reconcile_host_dns` applies (Go v1.106.0
         // `ipn/ipnlocal/node_backend.go:1515-1517,1587-1589`).
         let withdraw = self.withdrawn
+            || self.routes_withdrawn
             || is_self_expired(self.self_node.as_deref(), now_unix_secs())
             || !self.env.accept_dns();
         if let Some(guard) = self.host_guard.as_mut() {
@@ -2211,11 +2227,25 @@ impl Message<crate::MajorLinkChange> for TunActor {
             // fails, give it no LAN exception, as Go does when its scan fails
             // (`ipn/ipnlocal/local.go:6978-6986`).
             self.last_lan_subnets.clear();
+            let routes_were_withdrawn = self.routes_withdrawn;
             if let Some(Err(e)) = self.apply_host_routes(true) {
                 log_resteer_failure(&e);
             }
+            // The routes of a live snapshot went in after a failed recovery: DNS may follow.
+            if routes_were_withdrawn && !self.routes_withdrawn {
+                self.reconcile_host_dns();
+            }
         }
     }
+}
+
+/// Whether the routes of an apply are in the host: it succeeded, or only the deletion of old
+/// routes failed ([`ts_host_net::HostNetError::RouteCleanup`]).
+fn routes_went_in(result: &Result<(), ts_host_net::HostNetError>) -> bool {
+    matches!(
+        result,
+        Ok(()) | Err(ts_host_net::HostNetError::RouteCleanup(_))
+    )
 }
 
 /// A live route update failed on a device whose routes were already in place.
@@ -5504,7 +5534,10 @@ mod tests {
                 let mut log = self.log.lock().unwrap();
                 log.route_calls.push(routes.clone());
                 match log.route_results.pop_front() {
-                    Some(Err(msg)) => Err(HostNetError::Route(msg)),
+                    Some(Err(msg)) => match msg.strip_prefix("cleanup: ") {
+                        Some(cleanup) => Err(HostNetError::RouteCleanup(cleanup.to_owned())),
+                        None => Err(HostNetError::Route(msg)),
+                    },
                     _ => Ok(()),
                 }
             }
@@ -6146,6 +6179,91 @@ mod tests {
             assert!(routes.routed.contains(&default_v4));
             assert!(routes.routed.contains(&peer_v4));
             assert_eq!(l.dns_calls.last().unwrap().nameservers, vec![MAGIC_DNS_IP]);
+        }
+
+        // A failed recovery keeps the withdrawn routes (the rollback of HostNet::apply_routes), so
+        // nothing routes 100.100.100.100 into the TUN: host DNS stays withdrawn until the routes of
+        // a live snapshot go in, by a peer update or a link change. A withdrawal whose only
+        // failure is deleting an old route counts as in, and the failure is router health, as Go
+        // returns delete failures from router.Set (v1.106.0
+        // wgengine/router/osrouter/router_linux.go:1901-1918, wgengine/userspace.go:916-918).
+        #[tokio::test]
+        async fn failed_recovery_from_withdrawal_keeps_host_dns_withdrawn() {
+            let (actor, _env, prefs, _dns_health_rx, router_health_rx, _shutdown) =
+                spawn_tun_actor_with_health(true).await;
+            let (host, log) = FakeHostNet::pair();
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["tailnet.ts.net"]))))
+                .await
+                .unwrap();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            prefs
+                .exit_node
+                .send_replace(Some(ts_control::ExitNodeSelector::StableId(
+                    ts_control::StableNodeId("exit".to_owned()),
+                )));
+            let exit = super::tailnet_peer("exit", 2, "100.64.0.2", &["0.0.0.0/0"]);
+            let live = peer_state_with(&[&exit]);
+            let withdrawn = Arc::new(PeerState {
+                withdrawn: true,
+                ..(*live).clone()
+            });
+            let dns_on = |log: &Arc<Mutex<FakeHostLog>>| {
+                !log.lock()
+                    .unwrap()
+                    .dns_calls
+                    .last()
+                    .unwrap()
+                    .nameservers
+                    .is_empty()
+            };
+
+            actor.ask(live.clone()).await.unwrap();
+            assert!(dns_on(&log));
+
+            log.lock()
+                .unwrap()
+                .route_results
+                .push_back(Err("cleanup: 0.0.0.0/1: busy".into()));
+            actor.ask(withdrawn).await.unwrap();
+            assert_eq!(
+                router_health_rx.borrow().as_deref(),
+                Some("route cleanup failed: 0.0.0.0/1: busy")
+            );
+            assert!(!dns_on(&log));
+
+            log.lock()
+                .unwrap()
+                .route_results
+                .push_back(Err("route busy".into()));
+            actor.ask(live.clone()).await.unwrap();
+            assert!(!dns_on(&log), "DNS came back without a route to it");
+            assert_eq!(
+                router_health_rx.borrow().as_deref(),
+                Some("route program command failed: route busy")
+            );
+            actor.ask(MajorLinkChange).await.unwrap();
+            assert!(!dns_on(&log), "a link change brought DNS back");
+
+            // A link change whose route apply goes in brings DNS back.
+            prefs.exit_node_allow_lan_access.send_replace(true);
+            actor
+                .ask(super::super::SetLanSubnetsForTest(vec![
+                    "192.168.77.0/24".parse().unwrap(),
+                ]))
+                .await
+                .unwrap();
+            actor.ask(MajorLinkChange).await.unwrap();
+            assert!(dns_on(&log));
+            assert!(router_health_rx.borrow().is_none());
+            assert_eq!(log.lock().unwrap().teardowns, 0);
         }
 
         // Killing the actor runs teardown exactly once and leaves no dangling host state.

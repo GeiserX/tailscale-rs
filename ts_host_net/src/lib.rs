@@ -109,6 +109,13 @@ pub enum HostNetError {
     /// A route programming command failed.
     #[error("route program command failed: {0}")]
     Route(String),
+    /// The new routes are in place, but routes that are no longer wanted could not be deleted.
+    /// They stay tracked, and the next apply or the teardown deletes them again. Go returns these
+    /// delete failures from `router.Set` too (v1.106.0
+    /// `wgengine/router/osrouter/router_linux.go:1901-1918`,
+    /// `wgengine/router/osrouter/router_userspace_bsd.go:170-174`).
+    #[error("route cleanup failed: {0}")]
+    RouteCleanup(String),
     /// A DNS programming command failed.
     #[error("dns program command failed: {0}")]
     Dns(String),
@@ -127,7 +134,9 @@ pub trait HostNet: Send + Sync {
     /// Program host-FIB routes steering `routes` into the TUN interface.
     ///
     /// On error the implementation MUST roll back any partial state it
-    /// installed before returning.
+    /// installed before returning. The one exception is
+    /// [`HostNetError::RouteCleanup`]: the new routes stay in place and only
+    /// the deletion of old routes failed.
     fn apply_routes(&mut self, routes: &HostRoutes) -> Result<(), HostNetError>;
 
     /// Replace the TUN interface's resolver settings. Empty nameservers or
