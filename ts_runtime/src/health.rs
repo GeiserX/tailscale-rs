@@ -6,7 +6,9 @@
 //! - [`INVALID_PACKET_FILTER`] (`ipn/ipnlocal/local.go:3554-3559`)
 //! - [`NODE_REMOVED`] (`ipn/ipnlocal/local.go:1913-1920,1954-1958,2002`)
 //! - [`NOT_IN_MAP_POLL`] (`health/warnings.go:123-133`, `health/health.go:1177-1182`)
-//! - [`DNS`] (`health/health.go:170,182-194`, `net/dns/manager.go:325-333`)
+//! - [`DNS`] (`health/health.go:170,182-194,574`) and [`DNS_SET_OS_CONFIG_FAILED`]
+//!   (`net/dns/manager.go:241-246,325-333`), both raised by one host-DNS apply failure as in Go
+//!   (`wgengine/userspace.go:947-948`)
 //! - [`CONTROL_STATUS_BEHIND`] (fork-specific map-poll backpressure warning)
 //!
 //! Reads ([`HealthTracker::current_state`], [`HealthTracker::strings`],
@@ -20,9 +22,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use blake2::{Blake2s256, Digest};
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, Datelike, TimeDelta, Timelike, Utc};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
 /// Globally unique identifier for a [`Warnable`] (Go `health/health.go:243`).
@@ -42,6 +44,8 @@ pub mod codes {
     pub const NOT_IN_MAP_POLL: &str = "not-in-map-poll";
     /// Legacy DNS subsystem error (`health/health.go:170`).
     pub const DNS: &str = "dns";
+    /// The host DNS configuration could not be applied (`net/dns/manager.go:326`).
+    pub const DNS_SET_OS_CONFIG_FAILED: &str = "dns-set-os-config-failed";
     /// Fork-specific warning while the control client pauses its map poll for a slow consumer.
     pub const CONTROL_STATUS_BEHIND: &str = "control-status-behind";
     /// Network down warnable code referenced by `DependsOn` (`tsconst/health.go:10`).
@@ -55,6 +59,14 @@ pub mod codes {
 
 /// Legacy error argument key used by subsystem warnables such as [`DNS`] (`health/health.go:194`).
 pub const ARG_LEGACY_ERROR: &str = "LegacyError";
+
+/// Error argument key (Go `health.ArgError`, `health/args.go:20`).
+pub const ARG_ERROR: &str = "error";
+
+/// Text prefix of [`DNS_SET_OS_CONFIG_FAILED`] (Go `net/dns/manager.go:328-330`). The host-DNS
+/// health cell carries the whole sentence; the tracker splits the error back out of it.
+pub const DNS_SET_OS_CONFIG_FAILED_PREFIX: &str =
+    "Tailscale failed to set the DNS configuration of your device: ";
 
 /// Delay after a map poll ends before [`NOT_IN_MAP_POLL`] is even marked unhealthy
 /// (Go `health/health.go:1177`).
@@ -135,6 +147,71 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
+/// Go `time.Time.MarshalJSON` for a UTC time: `RFC3339Nano`, fractional seconds with trailing zeros
+/// removed and no fraction at all on a whole second (`time/format.go`).
+fn go_time_string(t: &DateTime<Utc>) -> String {
+    let mut out = format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+        t.year(),
+        t.month(),
+        t.day(),
+        t.hour(),
+        t.minute(),
+        t.second()
+    );
+    let nanos = t.nanosecond() % 1_000_000_000;
+    if nanos != 0 {
+        let frac = format!("{nanos:09}");
+        out.push('.');
+        out.push_str(frac.trim_end_matches('0'));
+    }
+    out.push('Z');
+    out
+}
+
+fn serialize_go_time<S>(t: &Option<DateTime<Utc>>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    match t {
+        Some(t) => serializer.serialize_str(&go_time_string(t)),
+        None => serializer.serialize_none(),
+    }
+}
+
+fn deserialize_go_time<'de, D>(deserializer: D) -> Result<Option<DateTime<Utc>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let Some(s) = Option::<String>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    DateTime::parse_from_rfc3339(&s)
+        .map(|t| Some(t.with_timezone(&Utc)))
+        .map_err(serde::de::Error::custom)
+}
+
+/// The bytes Go's `json.NewEncoder(w).Encode(u)` writes for `u` (`health/state.go:59-67`): the
+/// `encoding/json` HTML escapes (`<`, `>`, `&`, U+2028, U+2029 as `\u` escapes) and a trailing
+/// newline. Those characters only ever occur inside JSON strings, so escaping the serialized text
+/// as a whole is exact.
+fn go_json_encoder_bytes<T: Serialize>(v: &T) -> serde_json::Result<Vec<u8>> {
+    let json = serde_json::to_string(v)?;
+    let mut out = String::with_capacity(json.len() + 1);
+    for c in json.chars() {
+        match c {
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            '&' => out.push_str("\\u0026"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            c => out.push(c),
+        }
+    }
+    out.push('\n');
+    Ok(out.into_bytes())
+}
+
 /// Structured information describing one currently unhealthy [`Warnable`]
 /// (Go `health/state.go:36-55`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,10 +229,15 @@ pub struct UnhealthyState {
     #[serde(rename = "Text")]
     pub text: String,
     /// UTC timestamp when the warnable became unhealthy (`json:",omitempty"`).
+    ///
+    /// Encoded as Go's `time.Time` JSON (RFC 3339 with trailing fractional zeros trimmed,
+    /// `time/format.go` `RFC3339Nano`), so the [`etag`](Self::etag) hash input matches Go's.
     #[serde(
         rename = "BrokenSince",
         default,
-        skip_serializing_if = "Option::is_none"
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_go_time",
+        deserialize_with = "deserialize_go_time"
     )]
     pub broken_since: Option<DateTime<Utc>>,
     /// Dynamic arguments for localized formatting (`json:",omitempty"`).
@@ -185,11 +267,12 @@ pub struct UnhealthyState {
 
 impl UnhealthyState {
     /// Return a copy with [`Self::etag`] populated from a deterministic hash of all other fields
-    /// (Go `health/state.go:57-76`).
+    /// (Go `health/state.go:57-76`): hex SHA-256 of the Go `json.Encoder` output, byte for byte
+    /// the ETag Go computes for the same state.
     pub fn with_etag(mut self) -> Self {
         self.etag.clear();
-        if let Ok(encoded) = serde_json::to_vec(&self) {
-            let digest = Blake2s256::digest(&encoded);
+        if let Ok(encoded) = go_json_encoder_bytes(&self) {
+            let digest = Sha256::digest(&encoded);
             let mut hex = String::with_capacity(digest.len() * 2);
             for byte in digest {
                 use std::fmt::Write as _;
@@ -308,7 +391,9 @@ pub static NOT_IN_MAP_POLL: Warnable = Warnable {
     time_to_visible: NOT_IN_MAP_POLL_TIME_TO_VISIBLE,
 };
 
-/// Host-DNS configuration error reported by `TunActor` (Go `health/health.go:170,182-194`).
+/// Legacy DNS subsystem error, set from the same host-DNS apply failure as
+/// [`DNS_SET_OS_CONFIG_FAILED`] (Go `health/health.go:170,182-194,574`,
+/// `wgengine/userspace.go:947-948`). Its text is the bare error.
 pub static DNS: Warnable = Warnable {
     code: codes::DNS,
     title: "",
@@ -319,8 +404,24 @@ pub static DNS: Warnable = Warnable {
     time_to_visible: Duration::ZERO,
 };
 
+/// The host DNS configuration could not be applied (Go `net/dns/manager.go:241-246,325-333`).
+pub static DNS_SET_OS_CONFIG_FAILED: Warnable = Warnable {
+    code: codes::DNS_SET_OS_CONFIG_FAILED,
+    title: "Failed to set system DNS configuration",
+    severity: Severity::Medium,
+    text: |args| {
+        format!(
+            "{DNS_SET_OS_CONFIG_FAILED_PREFIX}{}",
+            args.get(ARG_ERROR).map(String::as_str).unwrap_or_default()
+        )
+    },
+    depends_on: &[codes::NETWORK_STATUS],
+    impacts_connectivity: false,
+    time_to_visible: Duration::ZERO,
+};
+
 /// Fork-specific warning while the control client pauses its map poll because the status consumer
-/// fell behind.
+/// fell behind. Not a Go warnable code (`tsconst/health.go` has no such entry).
 pub static CONTROL_STATUS_BEHIND: Warnable = Warnable {
     code: codes::CONTROL_STATUS_BEHIND,
     title: "Control updates behind",
@@ -432,6 +533,34 @@ impl TrackerInner {
         self.warnables.remove(warnable.code);
     }
 
+    /// Raise or clear both DNS warnables from the host-DNS apply result. `warning` is the
+    /// `TunActor` sentence (`<prefix><error>`); Go sets [`DNS_SET_OS_CONFIG_FAILED`] with the error
+    /// and the legacy [`DNS`] subsystem with the same error (`net/dns/manager.go:241-246`,
+    /// `wgengine/userspace.go:947-948`).
+    fn apply_dns_health(
+        &mut self,
+        warning: Option<&str>,
+        now_mono: Instant,
+        now_wall: DateTime<Utc>,
+    ) {
+        match warning {
+            Some(warning) => {
+                let err = warning
+                    .strip_prefix(DNS_SET_OS_CONFIG_FAILED_PREFIX)
+                    .unwrap_or(warning)
+                    .to_string();
+                let os_args = Args::from([(ARG_ERROR.to_string(), err.clone())]);
+                self.set_unhealthy_at(&DNS_SET_OS_CONFIG_FAILED, os_args, now_mono, now_wall);
+                let legacy_args = Args::from([(ARG_LEGACY_ERROR.to_string(), err)]);
+                self.set_unhealthy_at(&DNS, legacy_args, now_mono, now_wall);
+            }
+            None => {
+                self.set_healthy(&DNS_SET_OS_CONFIG_FAILED);
+                self.set_healthy(&DNS);
+            }
+        }
+    }
+
     fn set_in_map_poll(&mut self, in_map_poll: bool) {
         let now_mono = self.clock.now();
         let now_wall = self.clock.wall();
@@ -497,14 +626,7 @@ impl TrackerInner {
 
         if let Some(rx) = &self.dns_health_rx {
             let dns_err = rx.borrow().clone();
-            match dns_err {
-                Some(err) => {
-                    let mut args = Args::new();
-                    args.insert(ARG_LEGACY_ERROR.to_string(), err);
-                    self.set_unhealthy_at(&DNS, args, now_mono, now_wall);
-                }
-                None => self.set_healthy(&DNS),
-            }
+            self.apply_dns_health(dns_err.as_deref(), now_mono, now_wall);
         }
 
         let control_sample = self.control.as_mut().map(|ctrl| {
@@ -643,16 +765,15 @@ impl HealthTracker {
         }
     }
 
-    /// Set or clear [`DNS`] (Go `health/health.go:574`).
-    pub fn set_dns_health(&self, error: Option<&str>) {
-        match error {
-            Some(err) => {
-                let mut args = Args::new();
-                args.insert(ARG_LEGACY_ERROR.to_string(), err.to_string());
-                self.set_unhealthy(&DNS, args);
-            }
-            None => self.set_healthy(&DNS),
-        }
+    /// Set or clear the host-DNS apply failure: [`DNS_SET_OS_CONFIG_FAILED`] and the legacy
+    /// [`DNS`] warnable together, as Go raises both (`net/dns/manager.go:241-246`,
+    /// `health/health.go:574`). `warning` is the full sentence, with or without
+    /// [`DNS_SET_OS_CONFIG_FAILED_PREFIX`].
+    pub fn set_dns_health(&self, warning: Option<&str>) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let now_mono = inner.clock.now();
+        let now_wall = inner.clock.wall();
+        inner.apply_dns_health(warning, now_mono, now_wall);
     }
 
     /// Attach the live [`ControlHandle`](ts_control::ControlHandle) once control has
@@ -676,16 +797,44 @@ impl HealthTracker {
         }
     }
 
-    /// Attach the packet-filter rejection watch receiver for non-blocking sampling.
+    /// Attach the packet-filter rejection watch receiver. Reads sample it, and a follower task
+    /// records each change as it happens so `BrokenSince` is when the filter was rejected, not
+    /// when health was next read (Go sets the warnable at the update, `local.go:3554-3559`).
     pub(crate) fn attach_invalid_filter(&self, rx: watch::Receiver<bool>) {
+        self.follow(rx.clone());
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.invalid_filter_rx = Some(rx);
+        inner.sync_inputs();
     }
 
-    /// Attach the host-DNS health watch receiver for non-blocking sampling.
+    /// Attach the host-DNS health watch receiver, sampled on reads and followed on change like
+    /// [`attach_invalid_filter`](Self::attach_invalid_filter).
     pub(crate) fn attach_dns_health(&self, rx: watch::Receiver<Option<String>>) {
+        self.follow(rx.clone());
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.dns_health_rx = Some(rx);
+        inner.sync_inputs();
+    }
+
+    /// Re-sample the attached inputs whenever `rx` changes, on the current Tokio runtime (none:
+    /// reads alone sample). The task holds the tracker weakly and ends when the cell's sender
+    /// drops or the tracker is gone.
+    fn follow<T: Send + Sync + 'static>(&self, mut rx: watch::Receiver<T>) {
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let inner = Arc::downgrade(&self.inner);
+        rt.spawn(async move {
+            while rx.changed().await.is_ok() {
+                let Some(inner) = inner.upgrade() else {
+                    return;
+                };
+                inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .sync_inputs();
+            }
+        });
     }
 
     /// Return a structured snapshot of every visible, non-dependency-suppressed unhealthy warnable
@@ -997,10 +1146,12 @@ mod tests {
 
         tracker.set_invalid_packet_filter(true);
         tracker.set_control_status_behind(true);
-        tracker.set_dns_health(Some("dns failed"));
+        tracker.set_dns_health(Some(&format!(
+            "{DNS_SET_OS_CONFIG_FAILED_PREFIX}dns failed"
+        )));
 
         let state = tracker.current_state();
-        assert_eq!(state.warnings.len(), 3);
+        assert_eq!(state.warnings.len(), 4);
         assert_eq!(
             state.warnings[codes::INVALID_PACKET_FILTER].text,
             crate::packetfilter::INVALID_PACKET_FILTER_WARNING
@@ -1009,13 +1160,128 @@ mod tests {
             state.warnings[codes::CONTROL_STATUS_BEHIND].text,
             CONTROL_STATUS_BEHIND_TEXT
         );
+        // One host-DNS failure raises both Go warnables (`net/dns/manager.go:241-246`,
+        // `wgengine/userspace.go:947-948`): the legacy one carries the bare error.
         assert_eq!(state.warnings[codes::DNS].text, "dns failed");
+        assert_eq!(state.warnings[codes::DNS].title, "");
         assert_eq!(
             state.warnings[codes::DNS].args.get(ARG_LEGACY_ERROR),
             Some(&"dns failed".to_string())
         );
+        let os = &state.warnings[codes::DNS_SET_OS_CONFIG_FAILED];
+        assert_eq!(
+            os.text,
+            "Tailscale failed to set the DNS configuration of your device: dns failed"
+        );
+        assert_eq!(os.title, "Failed to set system DNS configuration");
+        assert_eq!(os.args.get(ARG_ERROR), Some(&"dns failed".to_string()));
+        assert_eq!(
+            os.depends_on,
+            vec![
+                codes::NETWORK_STATUS.to_string(),
+                codes::WARMING_UP.to_string()
+            ]
+        );
 
         tracker.set_dns_health(None);
-        assert!(!tracker.current_state().warnings.contains_key(codes::DNS));
+        let cleared = tracker.current_state();
+        assert!(!cleared.warnings.contains_key(codes::DNS));
+        assert!(
+            !cleared
+                .warnings
+                .contains_key(codes::DNS_SET_OS_CONFIG_FAILED)
+        );
+    }
+
+    /// Byte-exact against Go v1.106.0: the JSON `encoding/json` writes for these two states and
+    /// the ETag `UnhealthyState.withETag` computes (`health/state.go:57-76`), taken from a Go
+    /// program that declares the same struct. Covers a fractional `BrokenSince` (Go trims the
+    /// trailing zero), a whole-second one, `Args`, and the HTML escapes Go's encoder applies.
+    #[test]
+    fn unhealthy_state_json_and_etag_are_byte_exact_with_go() {
+        let removed = UnhealthyState {
+            warnable_code: codes::NODE_REMOVED.to_string(),
+            severity: Severity::High,
+            title: "Device removed".to_string(),
+            text: "This device has been removed from the tailnet. Log in again to reconnect."
+                .to_string(),
+            broken_since: DateTime::from_timestamp(1_700_000_010, 120_000_000),
+            args: Args::new(),
+            depends_on: vec![
+                codes::WANT_RUNNING_FALSE.to_string(),
+                codes::WARMING_UP.to_string(),
+            ],
+            impacts_connectivity: true,
+            primary_action: None,
+            etag: String::new(),
+        }
+        .with_etag();
+        assert_eq!(
+            removed.etag,
+            "08ab61aca958a1b6f46c2c7edfd35000449fa64dfe5956acfb637b49f77dbbba"
+        );
+        assert_eq!(
+            serde_json::to_string(&removed).unwrap(),
+            r#"{"WarnableCode":"node-removed","Severity":"high","Title":"Device removed","Text":"This device has been removed from the tailnet. Log in again to reconnect.","BrokenSince":"2023-11-14T22:13:30.12Z","DependsOn":["wantrunning-false","warming-up"],"ImpactsConnectivity":true,"ETag":"08ab61aca958a1b6f46c2c7edfd35000449fa64dfe5956acfb637b49f77dbbba"}"#
+        );
+
+        let dns = UnhealthyState {
+            warnable_code: codes::DNS_SET_OS_CONFIG_FAILED.to_string(),
+            severity: Severity::Medium,
+            title: "Failed to set system DNS configuration".to_string(),
+            text: format!("{DNS_SET_OS_CONFIG_FAILED_PREFIX}a<b & c>d"),
+            broken_since: DateTime::from_timestamp(1_700_000_000, 0),
+            args: Args::from([(ARG_ERROR.to_string(), "a<b & c>d".to_string())]),
+            depends_on: vec![
+                codes::NETWORK_STATUS.to_string(),
+                codes::WARMING_UP.to_string(),
+            ],
+            impacts_connectivity: false,
+            primary_action: None,
+            etag: String::new(),
+        }
+        .with_etag();
+        assert_eq!(
+            dns.etag,
+            "d494ad19c9dfd7215be5573e6606b8f1a4ed85c31e31deccda8cad35478e26f4"
+        );
+        let json = serde_json::to_string(&dns).unwrap();
+        assert!(
+            json.contains(r#""BrokenSince":"2023-11-14T22:13:20Z""#),
+            "{json}"
+        );
+        let back: UnhealthyState = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, dns);
+    }
+
+    /// A rejected filter's `BrokenSince` is when the cell changed, not when health was next read:
+    /// the follower task records the change as it happens (Go sets the warnable at the filter
+    /// update, `ipn/ipnlocal/local.go:3554-3559`).
+    #[tokio::test]
+    async fn followed_input_records_broken_since_at_the_change() {
+        let clock = Arc::new(ManualClock::new());
+        let tracker = HealthTracker::with_clock(clock.clone());
+        let (tx, rx) = watch::channel(false);
+        tracker.attach_invalid_filter(rx);
+        let changed_at = clock.wall();
+
+        tx.send_replace(true);
+        let mut seen = false;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+            let inner = tracker.inner.lock().unwrap();
+            if inner.warnables.contains_key(codes::INVALID_PACKET_FILTER) {
+                seen = true;
+                break;
+            }
+        }
+        assert!(seen, "the follower must record the change without a read");
+
+        clock.advance(Duration::from_secs(60));
+        let state = tracker.current_state();
+        assert_eq!(
+            state.warnings[codes::INVALID_PACKET_FILTER].broken_since,
+            Some(changed_at)
+        );
     }
 }

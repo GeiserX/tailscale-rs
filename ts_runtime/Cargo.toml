@@ -21,9 +21,9 @@ bytes.workspace = true
 # (and `UnhealthyState` serializes to Go's `health.State` JSON). Already in the graph with `serde`
 # via `ts_control`.
 chrono = { workspace = true, features = ["serde"] }
-# Deterministic ETag hashing for `health::UnhealthyState` (Go `health/state.go:47-76`). Already in
-# the graph via `ts_tunnel` and `ts_tka`; pure-Rust, ring-clean.
-blake2.workspace = true
+# ETag hashing for `health::UnhealthyState`: SHA-256 as Go does (`health/state.go:57-67`). Already
+# in the graph (0.10.9) through other dependencies; pure-Rust, ring-clean.
+sha2.workspace = true
 # Structured `health::HealthState` / `UnhealthyState` JSON (Go `health/state.go:22-55`). Already in
 # the graph via `ts_control`.
 serde.workspace = true

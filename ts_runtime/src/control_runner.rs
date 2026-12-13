@@ -7583,7 +7583,12 @@ mod status_handoff_tests {
                 .contains_key(crate::health::codes::INVALID_PACKET_FILTER)
         );
         assert!(state.warnings.contains_key(crate::health::codes::DNS));
-        assert_eq!(health.strings().len(), 2);
+        assert!(
+            state
+                .warnings
+                .contains_key(crate::health::codes::DNS_SET_OS_CONFIG_FAILED)
+        );
+        assert_eq!(health.strings().len(), 3);
 
         // Release startup and verify map-poll disconnect observes the 10 s + 8 min grace delay.
         hold_tx.send(true).expect("runner waiting on hold");
