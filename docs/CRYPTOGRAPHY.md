@@ -168,15 +168,20 @@ ML-KEM-768 exchange to the handshake, in the token order of the Noise HFS extens
   word has any other reserved bit set is dropped, as in Go's `parseTypeField`; classic parsing
   keeps its historical leniency.
 
-**Who uses it.** Go tailscaled enables it for a peer whose `Cap >= 152` that lacks the
-`disable-hybrid-handshakes` node capability. This fork advertises capability version 125, so every
-Go peer configures it classic, and `ts_runtime` keeps every peer classic too. Turning it on toward Go
-peers needs the capability-version catch-up to 152 and a port of that predicate that also checks
-our own advertised version and reads an absent `Cap` as 0; until then it is reachable only with
-`PeerConfig::hybrid` set explicitly (Rust to Rust, or a raw wireguard-go device with UAPI
-`hybrid=true`). **Downgrade:** an on-path attacker can only drop packets, since the kind is
-configured per peer and both roles reject the other kind; control can downgrade by under-reporting
-`Cap` or setting the node capability.
+**Who uses it.** Go tailscaled enables hybrid handshakes for a peer with `Cap >= 152` unless
+the peer's `CapMap` contains `https://tailscale.com/cap/disable-hybrid-handshakes`. The legacy
+`Capabilities` list has no effect. `ts_runtime` applies this rule on each peer update and also
+requires our own declared version to reach 152, because Go peers read our version too. This fork
+still advertises 125, so the runtime uses classic handshakes for every peer. A mode change takes
+effect at the next handshake. Live sessions continue uninterrupted.
+
+Outside the runtime, set `PeerConfig::hybrid` explicitly to use hybrid handshakes between Rust
+endpoints or with a raw wireguard-go device configured with UAPI `hybrid=true`.
+
+**Downgrade.** Both roles reject the other handshake type without falling back, so dropping
+packets cannot force a downgrade. Control can configure classic handshakes by reporting a lower
+`Cap` or setting the disable attribute. An asymmetric configuration prevents a pair from
+establishing or renewing a session.
 
 ### 2.2 Control plane (TS2021, `Noise_IK`)
 

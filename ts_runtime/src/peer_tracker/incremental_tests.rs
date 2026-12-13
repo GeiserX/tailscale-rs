@@ -14,12 +14,13 @@ use kameo::{
     message::{Context, Message},
 };
 use tokio::sync::watch;
+use ts_capabilityversion::CapabilityVersion;
 use ts_control::{ControlTimeSample, ExpiryManager, FoldedMap, Node, SessionOpen};
 use ts_tka::{Authority, NodeKeySignature};
 
 use super::{
-    AllPeers, ControlRow, ControlTimeChanged, Install, LegacyBits, PeerByControlId, PeerTracker,
-    TkaAuthorityChanged, local_now,
+    AllPeers, ControlRow, ControlTimeChanged, Install, LegacyBits, PeerByControlId, PeerState,
+    PeerTracker, TkaAuthorityChanged, local_now,
     node_backend::{AdmitCtx, NodeBackend, plain_hook},
     tka_tests::{authority_trusting, no_logout, test_env},
 };
@@ -80,8 +81,41 @@ fn next(map: &FoldedMap, frame: &str) -> FoldedMap {
     map.with_response(frame.as_bytes()).expect("a MapResponse")
 }
 
+/// Every [`PeerState`] the tracker publishes, as the dataplane would receive it.
+struct StateTap(Arc<std::sync::Mutex<Vec<Arc<PeerState>>>>);
+
+impl kameo::Actor for StateTap {
+    type Args = Arc<std::sync::Mutex<Vec<Arc<PeerState>>>>;
+    type Error = crate::Error;
+    async fn on_start(seen: Self::Args, _: ActorRef<Self>) -> Result<Self, Self::Error> {
+        Ok(Self(seen))
+    }
+}
+
+impl Message<Arc<PeerState>> for StateTap {
+    type Reply = ();
+    async fn handle(&mut self, state: Arc<PeerState>, _: &mut Context<Self, ()>) {
+        self.0.lock().unwrap().push(state);
+    }
+}
+
+/// A delivery barrier: the bus hands each message to a subscriber in order, so once the tap has
+/// seen this it has seen every snapshot published before it.
+#[derive(Clone)]
+struct StateBarrier(Arc<tokio::sync::Notify>);
+
+impl Message<StateBarrier> for StateTap {
+    type Reply = ();
+    async fn handle(&mut self, barrier: StateBarrier, _: &mut Context<Self, ()>) {
+        barrier.0.notify_one();
+    }
+}
+
 /// A spawned tracker fed folded maps the way the control runner feeds it.
 struct Rig {
+    env: crate::Env,
+    states: Arc<std::sync::Mutex<Vec<Arc<PeerState>>>>,
+    tap: Option<ActorRef<StateTap>>,
     tracker: ActorRef<PeerTracker>,
     shim: LegacyProjection,
     tka: watch::Sender<Option<Arc<Authority>>>,
@@ -93,8 +127,12 @@ impl Rig {
     fn spawn(authority: Option<Authority>) -> Self {
         let (tka, tka_rx) = watch::channel(authority.map(Arc::new));
         let (time, time_rx) = watch::channel(None);
-        let tracker = PeerTracker::spawn((test_env(), tka_rx, time_rx, no_logout()));
+        let env = test_env();
+        let tracker = PeerTracker::spawn((env.clone(), tka_rx, time_rx, no_logout()));
         Self {
+            env,
+            states: Arc::default(),
+            tap: None,
             tracker,
             shim: LegacyProjection::default(),
             tka,
@@ -131,6 +169,39 @@ impl Rig {
             })
             .await
             .expect("tracker");
+    }
+
+    /// Record every snapshot the tracker publishes from now on.
+    async fn record_states(&mut self) {
+        let tap = StateTap::spawn(self.states.clone());
+        self.env
+            .subscribe::<Arc<PeerState>>(&tap)
+            .await
+            .expect("subscribe the tap");
+        self.env
+            .subscribe::<StateBarrier>(&tap)
+            .await
+            .expect("subscribe the tap to the barrier");
+        self.tap = Some(tap);
+    }
+
+    /// The last snapshot published, once the bus has delivered everything published before.
+    async fn last_state(&self) -> Arc<PeerState> {
+        assert!(self.tap.is_some(), "record_states first");
+        let delivered = Arc::new(tokio::sync::Notify::new());
+        self.env
+            .publish(StateBarrier(delivered.clone()))
+            .await
+            .expect("publish the barrier");
+        tokio::time::timeout(std::time::Duration::from_secs(10), delivered.notified())
+            .await
+            .expect("the tap sees the barrier");
+        self.states
+            .lock()
+            .unwrap()
+            .drain(..)
+            .next_back()
+            .expect("a new snapshot")
     }
 
     /// Control's clock reads `ahead` seconds more than ours now, as the runner's cell says, and the
@@ -1368,4 +1439,135 @@ async fn a_frame_that_moves_controls_clock_is_admitted_whole() {
     map = next(&map, &endpoint_patch(2, "198.51.100.2:2"));
     rig.install_as(SessionOpen::Continuing, &map, |_| {}).await;
     assert_eq!(rig.whole_admissions().await, before, "in place again");
+}
+
+/// The handshake kind a tunnel gets toward the row of control node `id` in `state`, the snapshot
+/// as published to the dataplane: fed to `apply_peer_state` with `self_cap`, as the actor does,
+/// and read off the first initiation on the wire (1348 bytes hybrid, 148 classic).
+fn handshake_toward(
+    state: &PeerState,
+    id: ts_control::NodeId,
+    self_cap: CapabilityVersion,
+) -> usize {
+    let peer = state.peers.has(&id).expect("the row is in the snapshot");
+    assert!(!state.withdrawn);
+    assert!(state.upserts.contains(&peer), "the row reaches the tunnel");
+    let mut wg = ts_tunnel::Endpoint::new(ts_tunnel::NodeKeyPair::new());
+    crate::dataplane::apply_peer_state(
+        &mut wg,
+        state,
+        crate::dataplane::contested_rows(&state.peers),
+        self_cap,
+        None,
+        &mut Default::default(),
+        &local_now,
+    );
+    let tunnel_id = ts_tunnel::PeerId(peer.0);
+    let mut sent = wg
+        .send([(tunnel_id, vec![ts_packet::PacketMut::from(&b"x"[..])])])
+        .to_peers;
+    sent.remove(&tunnel_id).expect("an initiation")[0]
+        .as_ref()
+        .len()
+}
+
+const HYBRID: usize = 1348;
+const CLASSIC: usize = 148;
+// Wire spelling independent of the constant used by the predicate.
+const SWITCH_URL: &str = "https://tailscale.com/cap/disable-hybrid-handshakes";
+
+/// Full maps and both delta forms change the handshake without changing a key or route. Apply
+/// each published snapshot directly, so an update that missed the tunnel upsert fails here.
+#[tokio::test]
+async fn cap_and_switch_updates_move_the_handshake_kind() {
+    for field in ["Peers", "PeersChanged", "PeersChangedPatch"] {
+        let mut rig = Rig::spawn(None);
+        rig.record_states().await;
+        let mut map = opening(&[peer(2, 2, None, r#", "Cap": 151"#)], "");
+        rig.install(SessionOpen::Fresh, &map).await;
+        let first = rig.last_state().await;
+        assert_eq!(
+            handshake_toward(&first, 2, CapabilityVersion::V152),
+            CLASSIC
+        );
+
+        let disable = format!(r#", "CapMap": {{"{SWITCH_URL}": null}}"#);
+        for (cap, switch, expected) in [
+            (152, None, HYBRID),
+            (152, Some(disable.as_str()), CLASSIC),
+            (152, Some(r#", "CapMap": {}"#), HYBRID),
+            (151, None, CLASSIC),
+        ] {
+            let row = if field == "PeersChangedPatch" {
+                let change = switch
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!(r#", "Cap": {cap}"#));
+                format!(r#"{{"NodeID": 2{change}}}"#)
+            } else {
+                peer(
+                    2,
+                    2,
+                    None,
+                    &format!(r#", "Cap": {cap}{}"#, switch.unwrap_or_default()),
+                )
+            };
+            let frame = format!(r#"{{"{field}": [{row}]}}"#);
+            map = next(&map, &frame);
+            rig.install(SessionOpen::Continuing, &map).await;
+            let state = rig.last_state().await;
+            assert_eq!(state.peers.has(&2), first.peers.has(&2), "{frame}");
+            assert_eq!(
+                handshake_toward(&state, 2, CapabilityVersion::V152),
+                expected,
+                "{frame}"
+            );
+            assert_eq!(
+                handshake_toward(&state, 2, CapabilityVersion::CURRENT),
+                CLASSIC,
+                "{frame}"
+            );
+        }
+    }
+}
+
+/// Go reads the disable switch on the peer's row (`peer.HasCap`, `node_backend.go:299-301`) and
+/// never on our own node. A self node that carries it does not turn the handshake with a 152 peer
+/// classic, and a 152 peer that carries it does, whatever our own node says.
+#[tokio::test]
+async fn the_disable_switch_is_read_on_the_peers_row() {
+    let on_self = format!(r#", "CapMap": {{"{SWITCH_URL}": null}}"#);
+    let on_peer = format!(r#", "Cap": 152, "CapMap": {{"{SWITCH_URL}": null}}"#);
+    for (self_extra, peer_extra, expected) in [
+        (on_self.as_str(), r#", "Cap": 152"#, HYBRID),
+        ("", on_peer.as_str(), CLASSIC),
+        (on_self.as_str(), on_peer.as_str(), CLASSIC),
+        ("", r#", "Cap": 152"#, HYBRID),
+    ] {
+        let mut rig = Rig::spawn(None);
+        rig.record_states().await;
+        let map = opening(&[peer(2, 2, None, peer_extra)], self_extra);
+        rig.install(SessionOpen::Fresh, &map).await;
+        let state = rig.last_state().await;
+        assert_eq!(
+            handshake_toward(&state, 2, CapabilityVersion::V152),
+            expected,
+            "self{self_extra} peer{peer_extra}"
+        );
+    }
+}
+
+/// Go's `HasCap` looks at `CapMap` only. A peer whose wire row names the switch in the legacy
+/// `Capabilities` list alone is still hybrid.
+#[tokio::test]
+async fn the_legacy_capabilities_list_does_not_carry_the_switch() {
+    let mut rig = Rig::spawn(None);
+    rig.record_states().await;
+    let extra = format!(r#", "Cap": 152, "Capabilities": ["{SWITCH_URL}"]"#);
+    rig.install(
+        SessionOpen::Fresh,
+        &opening(&[peer(2, 2, None, &extra)], ""),
+    )
+    .await;
+    let state = rig.last_state().await;
+    assert_eq!(handshake_toward(&state, 2, CapabilityVersion::V152), HYBRID);
 }
