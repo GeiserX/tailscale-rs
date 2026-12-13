@@ -877,12 +877,13 @@ mod imp {
                                 }
                             }
                             self.throw_routes.forget(&restored);
+                            // Keep throws from the previous configuration, including pending
+                            // rollback restores that belong to it, while never overwriting a TUN
+                            // route that survived rollback.
                             previous_throws
                                 .into_iter()
-                                .filter(|net| {
-                                    !(replaced_throws.contains(net)
-                                        && self.installed_routes.installed().contains(net))
-                                })
+                                .chain(self.pending_throw_restores.iter().copied())
+                                .filter(|net| !self.installed_routes.installed().contains(net))
                                 .chain(kept_throws)
                                 .collect()
                         };
@@ -3418,6 +3419,59 @@ mod tests {
             "ordinary refusal after obligation cleared must not retry while desired"
         );
         assert_eq!(fake.kernel_entry(p), None);
+        fake.teardown(&mut host);
+    }
+
+    /// When a pending rollback throw restore succeeds at the start of a later apply, an unrelated
+    /// required TUN add failure must keep that restored throw (it belongs to the previous
+    /// configuration) while still discarding genuinely new throws.
+    #[test]
+    fn restored_pending_throw_survives_unrelated_required_add_failure() {
+        let p = "192.168.1.0/24";
+        let q = "192.168.2.0/24";
+        let mut fake = FakeIp::default();
+        let mut host = LinuxHostNet::new();
+
+        let mut lan_local = exit_routes();
+        lan_local.local_routes = vec![p.parse().unwrap()];
+        fake.apply(&mut host, &lan_local, true).unwrap();
+        assert_eq!(fake.kernel_entry(p), Some("throw"));
+        fake.take();
+
+        // Displace throw P with a required TUN route, then fail an unrelated required add while
+        // throw-add P fails so rollback deletes TUN P and leaves P pending.
+        fake.fail_route = Some("10.9.0.0/16");
+        fake.fail_throw = Some(p);
+        let mut failing_displace = exit_routes();
+        failing_displace.routed.push(p.parse().unwrap());
+        failing_displace.routed.push("10.9.0.0/16".parse().unwrap());
+        assert!(fake.apply(&mut host, &failing_displace, true).is_err());
+        assert_eq!(fake.kernel_entry(p), None);
+        fake.take();
+
+        // Throw-add P now succeeds, while the unrelated required TUN add still fails. Include a
+        // genuinely new throw Q to verify rollback keeps restored P and discards Q.
+        fake.fail_throw = None;
+        let mut retry_with_new_throw = exit_routes();
+        retry_with_new_throw.local_routes = vec![p.parse().unwrap(), q.parse().unwrap()];
+        retry_with_new_throw
+            .routed
+            .push("10.9.0.0/16".parse().unwrap());
+        assert!(fake.apply(&mut host, &retry_with_new_throw, true).is_err());
+        assert_eq!(
+            fake.kernel_entry(p),
+            Some("throw"),
+            "restored pending throw P must survive rollback of an unrelated required TUN add"
+        );
+        assert_eq!(
+            fake.kernel_entry(q),
+            None,
+            "genuinely new throw Q must still be discarded on rollback"
+        );
+        let (tracked_tun, tracked_throw) = host.tracked();
+        assert!(!tracked_tun.contains(&p.parse().unwrap()));
+        assert!(tracked_throw.contains(&p.parse().unwrap()));
+        assert!(!tracked_throw.contains(&q.parse().unwrap()));
         fake.teardown(&mut host);
     }
 
