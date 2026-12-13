@@ -1828,7 +1828,9 @@ fn configure_underlay_bypass(
     tun_seen: &std::sync::Mutex<bool>,
     set_enabled: impl FnOnce(bool),
 ) {
-    let mut seen = tun_seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut seen = tun_seen
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if tun {
         *seen = true;
         set_enabled(true);
