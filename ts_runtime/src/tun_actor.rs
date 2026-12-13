@@ -147,6 +147,11 @@ pub struct TunActor {
     /// `None` on the next successful apply or clean withdrawal.
     dns_health_tx: watch::Sender<Option<String>>,
 
+    /// Health-warning cell for host route apply failures (Go v1.106.0
+    /// `wgengine/userspace.go:918-919`, `health/health.go:561-569`). `Some(msg)` while the last
+    /// `apply_routes` failed; cleared to `None` on the next successful apply.
+    router_health_tx: watch::Sender<Option<String>>,
+
     /// The timer that reconciles host DNS when the self key expires with no event to carry it
     /// (`SelfKeyExpiryWake`). Replaced (and so aborted) whenever the self node changes.
     self_expiry_wake: Option<AbortOnDrop>,
@@ -192,6 +197,10 @@ struct HostGuard {
     last_desired_dns: Option<ts_host_net::HostDns>,
 }
 
+fn format_router_health_warning(err: &ts_host_net::HostNetError) -> String {
+    format!("Tailscale failed to set the routing configuration of your device: {err}")
+}
+
 impl HostGuard {
     #[cfg(test)]
     fn new(host: Box<dyn ts_host_net::HostNet>) -> Self {
@@ -217,17 +226,23 @@ impl HostGuard {
 
     /// Reapply routes on the built device even for identical peer snapshots. The backend
     /// may need to retry a previous deletion. Dropping this guard still tears down host state.
+    ///
+    /// Mirrors Go v1.106.0 `wgengine/userspace.go:918-919` (`e.health.SetRouterHealth(routerErr)`):
+    /// records a health warning on error and clears it on the next successful apply.
     fn apply_routes(
         &mut self,
         routes: &ts_host_net::HostRoutes,
+        router_health_tx: &watch::Sender<Option<String>>,
     ) -> Result<(), ts_host_net::HostNetError> {
         match self.host.apply_routes(routes) {
             Ok(()) => {
                 self.last_applied_routes = Some(routes.clone());
+                router_health_tx.send_replace(None);
                 Ok(())
             }
             Err(e) => {
                 self.last_applied_routes = None;
+                router_health_tx.send_replace(Some(format_router_health_warning(&e)));
                 Err(e)
             }
         }
@@ -239,11 +254,12 @@ impl HostGuard {
     fn reconcile_routes(
         &mut self,
         routes: &ts_host_net::HostRoutes,
+        router_health_tx: &watch::Sender<Option<String>>,
     ) -> Result<(), ts_host_net::HostNetError> {
         if self.last_applied_routes.as_ref() == Some(routes) {
             return Ok(());
         }
-        self.apply_routes(routes)
+        self.apply_routes(routes, router_health_tx)
     }
 
     /// Reconcile host DNS toward `desired`. Applies only when `desired` differs from the last
@@ -1788,11 +1804,21 @@ impl kameo::Actor for TunActor {
         Channel,
         // Health-warning cell for host DNS apply failures (Go `osConfigurationSetWarnable`).
         watch::Sender<Option<String>>,
+        // Health-warning cell for host route apply failures (Go `SetRouterHealth`).
+        watch::Sender<Option<String>>,
     );
     type Error = Error;
 
     async fn on_start(
-        (env, tun_config, overlay_to_dataplane, overlay_from_dataplane, channel, dns_health_tx): Self::Args,
+        (
+            env,
+            tun_config,
+            overlay_to_dataplane,
+            overlay_from_dataplane,
+            channel,
+            dns_health_tx,
+            router_health_tx,
+        ): Self::Args,
         slf: ActorRef<Self>,
     ) -> Result<Self, Self::Error> {
         // We need the tailnet /32 prefix to build the device, which control only assigns at
@@ -1827,6 +1853,7 @@ impl kameo::Actor for TunActor {
             dns_config: None,
             if_name: None,
             dns_health_tx,
+            router_health_tx,
             self_expiry_wake: None,
             dns_view,
             channel,
@@ -1929,9 +1956,12 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
         );
         if let Err(e) = host.apply_routes(&routes) {
             tracing::error!(error = %e, "host route programming failed; TUN idle (fail-closed)");
+            self.router_health_tx
+                .send_replace(Some(format_router_health_warning(&e)));
             host.teardown();
             return; // device drops here -> interface torn down; overlay halves already taken -> idle.
         }
+        self.router_health_tx.send_replace(None);
         // Retain the device identity for route and DNS updates on every `PeerState` / `StateUpdate`.
         self.if_name = Some(if_name);
         self.host_guard = Some(HostGuard::new_with_routes(host, routes));
@@ -2029,7 +2059,7 @@ impl Message<Arc<PeerState>> for TunActor {
                 .host_guard
                 .as_mut()
                 .expect("checked is_some above")
-                .apply_routes(&routes)
+                .apply_routes(&routes, &self.router_health_tx)
                 .err();
 
             // Reconcile host DNS even after a route error (Go v1.106.0
@@ -2037,21 +2067,20 @@ impl Message<Arc<PeerState>> for TunActor {
             // withdrawal or its health warning.
             self.reconcile_host_dns();
 
+            // Keep the guard on a route error. A failed required add rolls back only this call's
+            // additions (`ts_host_net` `InstalledRoutes::apply_sets`), so the routes from the last
+            // good apply stay in place: under an exit node that includes `0.0.0.0/0` and `::/0`.
+            // Dropping the guard would remove them and send traffic out the physical interface, and
+            // it would be terminal with no retry. Go records the router error via `SetRouterHealth`
+            // and keeps the old router state (Go v1.106.0 `wgengine/userspace.go:913-922`,
+            // `ipn/ipnlocal/local.go:6539-6543`). `apply_routes` cleared `last_applied_routes` and
+            // set `router_health_tx`, so the next `PeerState` or `MajorLinkChange` retries and
+            // clears the health warning on success.
             if let Some(e) = route_err {
-                // FAIL-CLOSED, exactly like the build path: drop the host guard so its `Drop`
-                // reverses all host route/DNS state (no half-configured FIB can leak or black-hole);
-                // the actor stays up but the TUN is now unrouted — idle. A subsequent peer/control
-                // update will not re-program (the guard is gone), so this is a terminal idle, the
-                // host-side analogue of the build path's `teardown(); return`.
-                //
-                // Unlike the build path (which returns before the pumps are spawned, so the device
-                // Arc drops and the interface goes fully down), here the pump tasks keep the
-                // interface UP with only its on-link self `/32`. That is still fail-closed: with
-                // every peer/exit/subnet route removed from the host FIB, the OS steers no
-                // peer/internet traffic into the TUN — the surviving on-link `/32` is just the
-                // node's own address. Routes torn down ⟹ no leak, even though the iface lingers.
-                tracing::error!(error = %e, "host route re-steer failed; tearing down host FIB (fail-closed)");
-                self.host_guard = None;
+                tracing::error!(
+                    error = %e,
+                    "host route re-steer failed; keeping the previous routes, will retry"
+                );
             }
         }
     }
@@ -2090,7 +2119,7 @@ impl Message<crate::MajorLinkChange> for TunActor {
             self.host_guard
                 .as_mut()
                 .expect("checked is_some above")
-                .reconcile_routes(&routes)
+                .reconcile_routes(&routes, &self.router_health_tx)
                 .err()
         } else {
             None
@@ -5350,12 +5379,14 @@ mod tests {
             })
         }
 
-        async fn spawn_tun_actor(
+        #[allow(clippy::type_complexity)]
+        async fn spawn_tun_actor_with_health(
             accept_dns: bool,
         ) -> (
             ActorRef<TunActor>,
             Env,
             RuntimePrefCells,
+            watch::Receiver<Option<String>>,
             watch::Receiver<Option<String>>,
             watch::Sender<bool>,
         ) {
@@ -5390,6 +5421,7 @@ mod tests {
             let (ns, _pipe) = netstack::piped(netstack::netcore::Config::default());
             let channel = ns.command_channel();
             let (dns_health_tx, dns_health_rx) = watch::channel(None);
+            let (router_health_tx, router_health_rx) = watch::channel(None);
             let actor = TunActor::spawn((
                 env.clone(),
                 TunConfig {
@@ -5400,9 +5432,31 @@ mod tests {
                 down,
                 channel,
                 dns_health_tx,
+                router_health_tx,
             ));
             // Wait for on_start subscriptions to complete.
             actor.wait_for_startup().await;
+            (
+                actor,
+                env,
+                prefs,
+                dns_health_rx,
+                router_health_rx,
+                shutdown_tx,
+            )
+        }
+
+        async fn spawn_tun_actor(
+            accept_dns: bool,
+        ) -> (
+            ActorRef<TunActor>,
+            Env,
+            RuntimePrefCells,
+            watch::Receiver<Option<String>>,
+            watch::Sender<bool>,
+        ) {
+            let (actor, env, prefs, dns_health_rx, _router_health_rx, shutdown_tx) =
+                spawn_tun_actor_with_health(accept_dns).await;
             (actor, env, prefs, dns_health_rx, shutdown_tx)
         }
 
@@ -5616,10 +5670,12 @@ mod tests {
         }
 
         // Route failure in PeerState must not prevent a DNS withdrawal or suppress a DNS failure
-        // health warning (Go v1.106.0 wgengine/userspace.go:913-951).
+        // health warning (Go v1.106.0 wgengine/userspace.go:913-951), and must keep the host guard
+        // while reporting the router error as a health warning.
         #[tokio::test]
         async fn route_failure_does_not_suppress_dns_withdrawal_or_health_warning() {
-            let (actor, _env, prefs, dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let (actor, _env, prefs, dns_health_rx, router_health_rx, _shutdown) =
+                spawn_tun_actor_with_health(true).await;
             let (host, log) = FakeHostNet::pair();
 
             actor
@@ -5650,13 +5706,23 @@ mod tests {
                 l.dns_calls[1].nameservers.is_empty(),
                 "withdrawal must still run after a route failure"
             );
-            assert_eq!(l.teardowns, 1, "fail-closed route error still tears down");
+            assert_eq!(
+                l.teardowns, 0,
+                "a PeerState route error must keep the previous routes, not tear down"
+            );
             assert!(
                 dns_health_rx
                     .borrow()
                     .as_deref()
                     .is_some_and(|w| w.contains("revert busy")),
                 "DNS error must still be recorded as a health warning"
+            );
+            assert!(
+                router_health_rx
+                    .borrow()
+                    .as_deref()
+                    .is_some_and(|w| w.contains("route busy")),
+                "route error must be recorded as a router health warning"
             );
         }
 
@@ -6328,13 +6394,15 @@ mod tests {
 
         // Go v1.106.0 wgengine/userspace.go:913-951:
         // A route error during MajorLinkChange must not suppress DNS re-application. The guard
-        // stays (the previous routes are still installed), and the next link change retries.
+        // stays (the previous routes are still installed), the router health warning is set, and
+        // the next link change retries and clears the warning on success.
         #[tokio::test]
         async fn major_link_change_route_failure_reapplies_dns_keeps_routes_and_retries() {
             let lan1_v4: ipnet::Ipv4Net = "192.168.1.0/24".parse().unwrap();
             let lan2_v4: ipnet::Ipv4Net = "10.20.30.0/24".parse().unwrap();
 
-            let (actor, _env, prefs, _dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let (actor, _env, prefs, _dns_health_rx, router_health_rx, _shutdown) =
+                spawn_tun_actor_with_health(true).await;
             let (host, log) = FakeHostNet::pair();
             actor
                 .ask(state_update(None, Some(dns_cfg(&["tailnet.ts.net"]))))
@@ -6361,6 +6429,7 @@ mod tests {
             actor.ask(empty_peer_state()).await.unwrap();
             assert_eq!(log.lock().unwrap().dns_calls.len(), 1);
             assert_eq!(log.lock().unwrap().route_calls.len(), 1);
+            assert!(router_health_rx.borrow().is_none());
 
             // Fail the route apply on the next MajorLinkChange with a new LAN subnet.
             log.lock()
@@ -6388,10 +6457,17 @@ mod tests {
                     "a link-change route error must keep the previous routes, not tear down"
                 );
             }
+            assert!(
+                router_health_rx
+                    .borrow()
+                    .as_deref()
+                    .is_some_and(|w| w.contains("route busy")),
+                "link-change route error must set the router health warning"
+            );
 
             // A failed apply forgets the last applied set, since a rollback can itself fail
             // part way. Going back to the network from before the failure re-applies it instead
-            // of trusting the old set is still in place.
+            // of trusting the old set is still in place, and clears the router health warning.
             actor
                 .ask(super::super::SetLanSubnetsForTest(vec![ipnet::IpNet::V4(
                     lan1_v4,
@@ -6408,6 +6484,10 @@ mod tests {
                 );
                 assert_eq!(l.route_calls[2].lan_routes, vec![lan1_v4]);
             }
+            assert!(
+                router_health_rx.borrow().is_none(),
+                "successful route apply must clear the router health warning"
+            );
 
             // Fail once more, then the next link change retries the same set even though the
             // network did not change again.
@@ -6422,6 +6502,12 @@ mod tests {
                 .await
                 .unwrap();
             actor.ask(MajorLinkChange).await.unwrap();
+            assert!(
+                router_health_rx
+                    .borrow()
+                    .as_deref()
+                    .is_some_and(|w| w.contains("route busy"))
+            );
             actor.ask(MajorLinkChange).await.unwrap();
             {
                 let l = log.lock().unwrap();
@@ -6429,10 +6515,128 @@ mod tests {
                 assert_eq!(l.route_calls[4].lan_routes, vec![lan2_v4]);
                 assert_eq!(l.teardowns, 0);
             }
+            assert!(router_health_rx.borrow().is_none());
 
             // Now applied: a further unchanged link change does nothing.
             actor.ask(MajorLinkChange).await.unwrap();
             assert_eq!(log.lock().unwrap().route_calls.len(), 5);
+        }
+
+        // Go v1.106.0 wgengine/userspace.go:913-922, ipn/ipnlocal/local.go:6539-6543:
+        // A route error during a PeerState update must keep the host guard (so installed routes,
+        // including exit-node 0.0.0.0/0 and ::/0, stay in place and traffic does not leak out the
+        // physical interface), set the router health warning, clear last_applied_routes so the
+        // next update retries, and clear the health warning once an apply succeeds.
+        #[tokio::test]
+        async fn peer_state_route_failure_keeps_routes_sets_health_and_retries() {
+            let lan_v4: ipnet::Ipv4Net = "192.168.1.0/24".parse().unwrap();
+            let default_v4: ipnet::Ipv4Net = "0.0.0.0/0".parse().unwrap();
+            let default_v6: ipnet::Ipv6Net = "::/0".parse().unwrap();
+
+            let (actor, _env, prefs, _dns_health_rx, router_health_rx, _shutdown) =
+                spawn_tun_actor_with_health(true).await;
+            let (host, log) = FakeHostNet::pair();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            actor
+                .ask(super::super::SetLanSubnetsForTest(vec![ipnet::IpNet::V4(
+                    lan_v4,
+                )]))
+                .await
+                .unwrap();
+
+            let selector =
+                ts_control::ExitNodeSelector::StableId(ts_control::StableNodeId("exit".to_owned()));
+            prefs.exit_node.send_replace(Some(selector));
+            let mut exit_peer = super::tailnet_peer("exit", 2, "100.64.0.2", &["0.0.0.0/0"]);
+            exit_peer.online = Some(true);
+
+            // Initial PeerState installs exit-node default routes cleanly.
+            actor.ask(peer_state_with(&[&exit_peer])).await.unwrap();
+            {
+                let l = log.lock().unwrap();
+                assert_eq!(l.route_calls.len(), 1);
+                assert!(l.route_calls[0].routed.contains(&default_v4));
+                assert!(l.route_calls[0].routed_v6.contains(&default_v6));
+                assert_eq!(l.teardowns, 0);
+            }
+            assert!(router_health_rx.borrow().is_none());
+
+            // Fail route apply on the next PeerState: guard must stay (no teardown) and router
+            // health warning must be set.
+            log.lock()
+                .unwrap()
+                .route_results
+                .push_back(Err("netlink busy".into()));
+            let extra_peer = super::tailnet_peer("peer-b", 3, "100.64.0.3", &[]);
+            let two_peers = peer_state_with(&[&exit_peer, &extra_peer]);
+            actor.ask(Arc::clone(&two_peers)).await.unwrap();
+            {
+                let l = log.lock().unwrap();
+                assert_eq!(l.route_calls.len(), 2);
+                assert_eq!(
+                    l.teardowns, 0,
+                    "PeerState route error must keep the host guard so exit-node routes stay installed"
+                );
+            }
+            assert!(
+                router_health_rx
+                    .borrow()
+                    .as_deref()
+                    .is_some_and(|w| w.contains("netlink busy")),
+                "PeerState route error must set the router health warning"
+            );
+
+            // Next PeerState retries with the kept guard and clears the router health warning on
+            // success.
+            actor.ask(Arc::clone(&two_peers)).await.unwrap();
+            {
+                let l = log.lock().unwrap();
+                assert_eq!(
+                    l.route_calls.len(),
+                    3,
+                    "next PeerState must retry routes through the kept guard"
+                );
+                assert_eq!(l.teardowns, 0);
+            }
+            assert!(
+                router_health_rx.borrow().is_none(),
+                "successful PeerState route apply must clear the router health warning"
+            );
+
+            // Fail a PeerState route apply again, then verify last_applied_routes was cleared so
+            // even an unchanged MajorLinkChange retries and clears the health warning.
+            log.lock()
+                .unwrap()
+                .route_results
+                .push_back(Err("route table locked".into()));
+            actor.ask(Arc::clone(&two_peers)).await.unwrap();
+            assert!(
+                router_health_rx
+                    .borrow()
+                    .as_deref()
+                    .is_some_and(|w| w.contains("route table locked"))
+            );
+            actor.ask(MajorLinkChange).await.unwrap();
+            {
+                let l = log.lock().unwrap();
+                assert_eq!(
+                    l.route_calls.len(),
+                    5,
+                    "cleared last_applied_routes must let MajorLinkChange retry after PeerState route failure"
+                );
+                assert_eq!(l.teardowns, 0);
+            }
+            assert!(
+                router_health_rx.borrow().is_none(),
+                "successful MajorLinkChange retry must clear the router health warning"
+            );
         }
     }
 }
