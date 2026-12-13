@@ -384,7 +384,13 @@ fn fixtures() -> Vec<Fixture> {
 /// Built once, on the first bench that needs them.
 static FIXTURES: LazyLock<Vec<Fixture>> = LazyLock::new(fixtures);
 
-const FIXTURE_NAMES: &[&str] = &["delta_update", "full_100_peers", "full_500_peers"];
+const FIXTURE_NAMES: &[&str] = &[
+    "delta_update",
+    "full_100_peers",
+    "full_500_peers",
+    "full_1000_peers",
+    "full_5000_peers",
+];
 
 fn fixture(name: &str) -> &'static Fixture {
     FIXTURES
