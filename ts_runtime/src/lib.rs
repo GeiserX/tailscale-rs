@@ -357,10 +357,11 @@ impl Runtime {
         // process must not mark or interface-bind its sockets. The setting is process-wide, and a
         // TUN runtime started earlier in this process keeps it on. Decide before any underlay
         // socket (magicsock, DERP) is created below. A TUN start in a build without the `tun`
-        // feature fails with `TunUnavailable` below, so it must not latch the bypass on for
-        // later netstack runtimes.
+        // feature fails with `TunUnavailable` below, and one that asks for the network monitor in
+        // a build without `network-monitor` fails with `NetworkMonitorUnavailable`, so neither may
+        // latch the bypass on for later netstack runtimes.
         configure_underlay_bypass(
-            wants_underlay_bypass(&config.transport_mode),
+            wants_underlay_bypass(&config.transport_mode, config.network_monitor),
             &NETNS_TUN_SEEN,
             ts_netns::set_enabled,
         );
@@ -1861,8 +1862,11 @@ const _: () = assert!(
 );
 
 /// Whether `mode` starts a TUN that this build can run, so underlay sockets need the bypass.
-fn wants_underlay_bypass(mode: &ts_control::TransportMode) -> bool {
-    cfg!(feature = "tun") && matches!(mode, ts_control::TransportMode::Tun(_))
+/// A start that asks for the network monitor in a build without it fails before it is up.
+fn wants_underlay_bypass(mode: &ts_control::TransportMode, network_monitor: bool) -> bool {
+    cfg!(feature = "tun")
+        && (cfg!(feature = "network-monitor") || !network_monitor)
+        && matches!(mode, ts_control::TransportMode::Tun(_))
 }
 
 /// Set once a TUN-mode runtime has started in this process; see [`configure_underlay_bypass`].
@@ -2138,8 +2142,29 @@ mod tests {
             name: None,
             mtu: None,
         });
-        assert_eq!(wants_underlay_bypass(&tun), cfg!(feature = "tun"));
-        assert!(!wants_underlay_bypass(&ts_control::TransportMode::Netstack));
+        assert_eq!(wants_underlay_bypass(&tun, false), cfg!(feature = "tun"));
+        assert!(!wants_underlay_bypass(
+            &ts_control::TransportMode::Netstack,
+            false
+        ));
+    }
+
+    /// A TUN start that asks for the network monitor in a build without `network-monitor` fails
+    /// with `NetworkMonitorUnavailable`, so it must not latch the bypass on either.
+    #[test]
+    fn tun_start_without_network_monitor_support_does_not_want_the_bypass() {
+        let tun = ts_control::TransportMode::Tun(ts_control::TunConfig {
+            name: None,
+            mtu: None,
+        });
+        assert_eq!(
+            wants_underlay_bypass(&tun, true),
+            cfg!(all(feature = "tun", feature = "network-monitor"))
+        );
+        assert!(!wants_underlay_bypass(
+            &ts_control::TransportMode::Netstack,
+            true
+        ));
     }
 
     /// A netstack start that has decided "off" but not yet applied it must not land after a
