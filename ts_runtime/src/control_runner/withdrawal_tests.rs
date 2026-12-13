@@ -181,6 +181,8 @@ struct Setup {
     cache: Option<Box<dyn FnOnce(NodePublicKey) -> std::path::PathBuf>>,
     /// Report a tailnet lock whose sync waits on a loopback listener.
     hanging_lock: bool,
+    /// Retain an auth key, so an expired self key re-authenticates once control confirms it.
+    auth_key: bool,
     /// Hold the registration until the test sends: `true` lets it finish, `false` fails the
     /// start-up. The rig then does not wait for the runner to start.
     hold: Option<(
@@ -262,7 +264,7 @@ impl Rig {
         let runner = ControlRunner::spawn_with_mailbox(
             Params {
                 config,
-                auth_key: None,
+                auth_key: setup.auth_key.then(|| "tskey-auth-test".to_owned()),
                 env: env.clone(),
                 state_tx,
                 tka_authority,
@@ -1288,6 +1290,51 @@ mod replay {
             );
             assert_ne!(*rig.state.borrow(), DeviceState::Expired);
         }
+    }
+
+    /// An expired cached self with an auth key is `Expired` at start-up and rotates nothing until
+    /// a live map from control confirms the expiry. Go regenerates the node key only from the
+    /// expiry of a map control sent this run (`control/controlclient/direct.go:653`, set at
+    /// `:1260`); a cached netmap sets `keyExpired` (`ipn/ipnlocal/local.go:3414-3428`) but not
+    /// that expiry.
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_cached_self_waits_for_control_before_it_rotates() {
+        let _clock = test_clock::install(at(0));
+        let rig = Rig::with(Setup {
+            cache: Some(Box::new(|key| {
+                cache_with("expired-authkey", &self_json(&rfc3339(-60), key), PEER)
+            })),
+            auth_key: true,
+            ..Setup::default()
+        })
+        .await;
+        assert_eq!(*rig.state.borrow(), DeviceState::Expired, "no rotation yet");
+        assert!(rig.last().withdrawn);
+
+        rig.map(E0, Some(at(-60)), &[]).await;
+        rig.state(DeviceState::Reauthenticating).await;
+    }
+
+    /// The mirror: a cached self that expires on the timer before any map is `Expired`, and the
+    /// first live map that confirms the expiry starts the re-authentication.
+    #[tokio::test(start_paused = true)]
+    async fn a_cached_self_expiring_before_any_map_waits_for_control_before_it_rotates() {
+        let _clock = test_clock::install(at(0));
+        let rig = Rig::with(Setup {
+            cache: Some(Box::new(|key| {
+                cache_with("later-authkey", &self_json(&rfc3339(60), key), PEER)
+            })),
+            auth_key: true,
+            ..Setup::default()
+        })
+        .await;
+        tokio::time::advance(Duration::from_secs(71)).await;
+        rig.settle().await;
+        assert_eq!(rig.blocks().await, 1);
+        assert_eq!(*rig.state.borrow(), DeviceState::Expired, "no rotation yet");
+
+        rig.map(E0, Some(at(60)), &[]).await;
+        rig.state(DeviceState::Reauthenticating).await;
     }
 
     /// A cache without a self node says nothing about the key: nothing is stamped.

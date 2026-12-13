@@ -575,12 +575,13 @@ impl kameo::Actor for ControlRunner {
         }
 
         // When the replay or start-up already blocked on the cached self, its verdict is taken
-        // before the node shows as registered, so it never shows as running first.
-        let reauth = replayed.blocked && {
-            let locked = params.tka_authority.borrow().is_some();
-            let (key, reauth) = (params.auth_key.is_some(), params.config.reauth_on_expiry);
-            backend.on_self_expiry(expiry_action(true, key, reauth, locked))
-        };
+        // before the node shows as registered, so it never shows as running first. It is
+        // `Expired` even with an auth key: Go rotates the node key only for the expiry of a map
+        // control sent this run (`control/controlclient/direct.go:653`, set at `:1260`), so the
+        // re-authentication waits for the first live map that confirms it.
+        if replayed.blocked {
+            backend.on_self_expiry(ExpiryAction::Expired);
+        }
         // The netmap stream is attached: the node is up. The stream `Next` handler keeps this
         // current (and flips to `Expired` if the self-node's key lapses). The epoch is published
         // after the state.
@@ -641,9 +642,6 @@ impl kameo::Actor for ControlRunner {
         };
         // A cached self node is judged on the deadline the replay left, however long registration
         // took. When start-up already published the block for it, its verdict is already taken.
-        if reauth {
-            runner.prepare_and_send_login(LoginFlags { new_node_key: true });
-        }
         if !replayed.blocked {
             runner.self_expiry.arm(
                 replayed.deadline,
@@ -2706,11 +2704,15 @@ impl ControlRunner {
     }
 
     /// Judge `node`'s expiry on the local clock ([`expiry_action`]) and say so to the backend: a
-    /// map (`from_map`) is control's word that the node exists, the timer is not.
+    /// map (`from_map`) is control's word that the node exists, the timer is not. The node key
+    /// rotates only once a live map has named the self node: before that the timer judges the
+    /// cached self, whose expiry Go never rotates for (`control/controlclient/direct.go:653`, the
+    /// expiry is set from a live map at `:1260`).
     fn judge_self(&mut self, node: &Node, from_map: bool, now: chrono::DateTime<chrono::Utc>) {
+        let confirmed = from_map || self.self_node.borrow().is_some();
         let action = expiry_action(
             node.key_expired_at_unix(now.timestamp()),
-            self.params.auth_key.is_some(),
+            self.params.auth_key.is_some() && confirmed,
             self.params.config.reauth_on_expiry,
             self.tka_authority.borrow().is_some(),
         );
