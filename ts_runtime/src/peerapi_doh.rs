@@ -442,10 +442,9 @@ pub(crate) fn dns_source_allowed(
         },
     };
 
-    // Node capabilities are not threaded into the ACL match anywhere in this fork yet (the
-    // dataplane's rule match passes an empty set too, `ts_dataplane::inbound_filter_verdict`), so a
-    // policy that grants internet access by capability rather than by source prefix will refuse
-    // here. Fail-closed, and it moves in step with the dataplane when caps are wired in.
+    // No capabilities from here: the published filter resolves the source's node capabilities
+    // itself (`ts_packetfilter::NodeCapsFilter`, Go `LocalBackend.srcIPHasCapForFilter`), so a
+    // policy that grants internet access by capability is honoured exactly as in the dataplane.
     let caps = [];
     filter.can_access(&info, caps)
 }
