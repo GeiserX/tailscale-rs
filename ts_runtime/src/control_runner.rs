@@ -574,15 +574,12 @@ impl kameo::Actor for ControlRunner {
             cache.bind_owner(Arc::downgrade(&owner));
         }
 
-        // When start-up already published the block for the cached self, its verdict is taken
+        // When the replay or start-up already blocked on the cached self, its verdict is taken
         // before the node shows as registered, so it never shows as running first.
-        let reauth = match replayed.deadline.as_ref() {
-            Some(_) if replayed.blocked => {
-                let locked = params.tka_authority.borrow().is_some();
-                let (key, reauth) = (params.auth_key.is_some(), params.config.reauth_on_expiry);
-                backend.on_self_expiry(expiry_action(true, key, reauth, locked))
-            }
-            _ => false,
+        let reauth = replayed.blocked && {
+            let locked = params.tka_authority.borrow().is_some();
+            let (key, reauth) = (params.auth_key.is_some(), params.config.reauth_on_expiry);
+            backend.on_self_expiry(expiry_action(true, key, reauth, locked))
         };
         // The netmap stream is attached: the node is up. The stream `Next` handler keeps this
         // current (and flips to `Expired` if the self-node's key lapses). The epoch is published
@@ -1812,7 +1809,8 @@ struct Replayed {
     home: Option<ts_derp::RegionId>,
     /// The cached self node and when the self-expiry timer judges it, if the replay found it live.
     deadline: Option<(Arc<Node>, chrono::DateTime<chrono::Utc>)>,
-    /// Start-up published the block for that deadline while it waited for registration.
+    /// The tracker holds a block for the cached self: it was already expired at replay, or
+    /// start-up published the block for its deadline while it waited for registration.
     blocked: bool,
 }
 
@@ -1887,7 +1885,7 @@ async fn replay_netmap_cache(
     Replayed {
         home,
         deadline,
-        blocked: false,
+        blocked,
     }
 }
 

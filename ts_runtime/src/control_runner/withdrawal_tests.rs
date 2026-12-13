@@ -1246,6 +1246,24 @@ mod replay {
         assert!(rig.down("p", 2).await);
     }
 
+    /// An expired cached self takes its verdict before the node shows as registered: with no auth
+    /// key the device is `Expired`, never `Running` over a withdrawn tunnel. Go judges a self key
+    /// the same way whichever netmap carries it (`keyExpired`, `ipn/ipnlocal/local.go:1995-2002`).
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_cached_self_is_expired_not_running() {
+        let _clock = test_clock::install(at(0));
+        let rig = Rig::with(Setup {
+            cache: Some(Box::new(|key| {
+                cache_with("expired-state", &self_json(&rfc3339(-60), key), PEER)
+            })),
+            ..Setup::default()
+        })
+        .await;
+        assert_eq!(*rig.state.borrow(), DeviceState::Expired);
+        assert!(rig.last().withdrawn);
+        assert_eq!(rig.runner.ask(TimerState).await.unwrap().2, None);
+    }
+
     /// A cached self under another key keeps its metadata and judges nothing: with its key expired
     /// or about to expire, no block, no timer and no `Expired` for this identity.
     #[tokio::test(start_paused = true)]
