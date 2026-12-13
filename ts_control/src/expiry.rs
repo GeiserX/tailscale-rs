@@ -305,12 +305,20 @@ impl ExpiryManager {
     /// `continue`s for it, so judging a view this already flagged never restores it. `None` for
     /// every peer when the delta-adjusted clock is before [`flag_expired_peers_epoch`].
     #[must_use]
-    pub fn expired_view(&self, peer: &Node, local_now: DateTime<Utc>) -> Option<Node> {
-        let control_now = self.usable_control_now(local_now)?;
+    /// Whether `peer`'s node key is due to be flagged expired at `local_now`.
+    #[must_use]
+    pub fn is_expired(&self, peer: &Node, local_now: DateTime<Utc>) -> bool {
+        let Some(control_now) = self.usable_control_now(local_now) else {
+            return false;
+        };
         let due = peer
             .node_key_expiry
             .is_some_and(|expiry| expiry <= control_now);
-        (due && !peer.expired).then(|| expire(peer))
+        due && !peer.expired
+    }
+
+    pub fn expired_view(&self, peer: &Node, local_now: DateTime<Utc>) -> Option<Node> {
+        self.is_expired(peer, local_now).then(|| expire(peer))
     }
 
     /// The soonest *future* key expiry across `peers` and `self_node` — Go `nextPeerExpiry`.

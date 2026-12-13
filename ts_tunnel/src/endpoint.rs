@@ -636,7 +636,7 @@ impl Peer {
         // send-idle session alive. One-shot per keypair and initiator-only. While an initiation
         // is in flight the check is skipped, not spent (D1): if that initiation gives up while
         // this keypair can still receive, a later packet starts the rekey.
-        if !self.handshake.is_active() && self.keypairs.keep_key_fresh_receiving(now) {
+        if !self.handshake.is_active() && self.keypairs.keep_key_fresh_receiving(Instant::now()) {
             self.start_handshake(endpoint, out);
         }
         data_sent

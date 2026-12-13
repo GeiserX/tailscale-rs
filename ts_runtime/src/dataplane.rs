@@ -859,10 +859,7 @@ pub(crate) fn apply_peer_state(
         {
             // The predicate is the expiry manager's, at control's time and no offset of its own.
             let now = *now.get_or_insert_with(control_now);
-            if ts_control::ExpiryManager::new()
-                .expired_view(node, now)
-                .is_some()
-            {
+            if ts_control::ExpiryManager::new().is_expired(node, now) {
                 tracing::debug!(peer = ?id, "dataplane: refusing a claim whose key expired");
                 refused.insert(id);
                 continue;
