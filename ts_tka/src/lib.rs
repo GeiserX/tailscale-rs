@@ -800,6 +800,10 @@ pub struct Authority {
     /// The disablement values of the last checkpoint (Go `State.DisablementValues`), which
     /// [`valid_disablement`](Self::valid_disablement) checks a secret against.
     disablement_values: Vec<Vec<u8>>,
+    /// Full replay state at `head` (keys with votes/meta, disablement values, StateIDs), used to
+    /// prefill `state_at[head]` in [`inform_at`](Self::inform_at) as Go's `a.state` does
+    /// (`tka/tka.go:592-594`). `None` only for authorities constructed via [`from_state`](Self::from_state).
+    replay_state: Option<ReplayState>,
 }
 
 impl Authority {
@@ -819,6 +823,16 @@ impl Authority {
             head,
             state,
             disablement_values: Vec::new(),
+            replay_state: None,
+        }
+    }
+
+    fn from_replay_state(head: AumHash, state: ReplayState) -> Authority {
+        Authority {
+            head,
+            state: state.to_state(),
+            disablement_values: state.disablement_values.clone(),
+            replay_state: Some(state),
         }
     }
 
@@ -1787,11 +1801,7 @@ impl Authority {
     /// system makes the signature check un-skippable: there is no way to reach this function with an
     /// unverified chain. Mirrors Go `tka.Open`, which folds only AUMs already verified by `Inform`.
     pub fn from_verified_chain(chain: VerifiedAumChain) -> Authority {
-        Authority {
-            head: chain.head,
-            state: chain.state.to_state(),
-            disablement_values: chain.state.disablement_values,
-        }
+        Authority::from_replay_state(chain.head, chain.state)
     }
 
     /// Build an [`Authority`] by replaying a **linear** chain of AUMs from genesis to head (Go
@@ -1829,11 +1839,7 @@ impl Authority {
         for aum in aums {
             state.apply_verified_aum(aum)?;
         }
-        Ok(Authority {
-            head,
-            state: state.to_state(),
-            disablement_values: state.disablement_values,
-        })
+        Ok(Authority::from_replay_state(head, state))
     }
 
     /// Resolve a **single fork point**: a shared linear `prefix` (genesis→fork point, parent-ordered)
@@ -1875,11 +1881,7 @@ impl Authority {
             .find(|b| b[0].hash() == winner_head)
             .ok_or(TkaError::BadChain)?;
         state.apply_verified_aum(&winner[0])?;
-        Ok(Authority {
-            head: winner[0].hash(),
-            state: state.to_state(),
-            disablement_values: state.disablement_values,
-        })
+        Ok(Authority::from_replay_state(winner[0].hash(), state))
     }
 }
 
@@ -1890,12 +1892,13 @@ impl Authority {
 // offer/missing layer the `/machine/tka/sync` RPC (a later chunk) drives; it does NOT itself talk
 // to the network.
 //
-// Verification posture: the walkers fold AUMs with `ReplayState::apply_verified_aum`
-// (structural-only, exactly Go's `applyVerifiedAUM`), NOT `verify_aum_signatures`. Authenticity is
-// enforced separately when a synced chain is turned into an `Authority` (via
-// `VerifiedAumChain::verify` + `from_verified_chain`, the un-bypassable trust boundary). The store
-// itself is untrusted scratch space — putting unverified AUMs in it is fine because nothing trusts
-// them until that boundary runs.
+// Verification posture: the walkers (`compute_state_at` / `fast_forward`) fold AUMs with
+// `ReplayState::apply_verified_aum` (structural-only, matching Go's `applyVerifiedAUM`), assuming
+// AUMs in storage were already verified at commit time. [`Authority::inform`] /
+// [`Authority::inform_at`] enforce that invariant (mirroring Go `Authority.InformIdempotent`,
+// `tka/tka.go:584-665`): every update is verified against the state at its parent before any AUM
+// is committed into [`MemAumStore`], and the slow path re-runs [`VerifiedAumChain::verify`] over
+// the active chain.
 // ===========================================================================================
 
 /// Iteration cap for the backward head-intersection walk + offer ancestor walk (Go
@@ -2332,6 +2335,133 @@ impl Authority {
             None,
         )?;
         Ok(out)
+    }
+
+    /// Verify and commit `updates` into `storage`, returning the advanced [`Authority`] (Go
+    /// `Authority.InformIdempotent`, `tka/tka.go:584-665`).
+    ///
+    /// Every AUM in `updates` not already held by `storage` is verified against the state at its
+    /// parent (parent known in `storage` or an earlier entry of `updates`, [`Aum::static_validate`],
+    /// valid signatures under the keys trusted at that parent, and `apply_verified_aum` rules)
+    /// **before** any AUM is committed into `storage`. If any update fails verification, the whole
+    /// call fails and `storage` is left untouched. As in Go, an error while recomputing the active
+    /// chain after the commit (the slow path) leaves the verified AUMs in `storage`.
+    ///
+    /// When `updates` linearly extends `self.head` (and `self.head` has no existing children in
+    /// `storage`), the head-chain fastpath (`tka/tka.go:645-653`) returns the folded state
+    /// directly. Otherwise (forks or already-stored AUMs), the active chain is recomputed from
+    /// `oldest` via deterministic fork resolution (`pick_next_aum`) and verified through
+    /// [`VerifiedAumChain::verify`].
+    ///
+    /// # Errors
+    /// [`TkaError::BadChain`] if `updates` is empty or `oldest` is not in `storage`;
+    /// [`TkaError::BadParent`] if any update lacks a parent or names an unknown parent;
+    /// [`TkaError::UnsignedAum`] / [`TkaError::UntrustedKey`] / [`TkaError::BadSignature`] if
+    /// signature verification fails under the state at that update's parent;
+    /// [`TkaError::BadKeyState`] / [`TkaError::Decode`] if static validation or state application
+    /// fails.
+    pub fn inform(
+        &self,
+        storage: &mut MemAumStore,
+        oldest: AumHash,
+        updates: &[Aum],
+    ) -> Result<Authority, TkaError> {
+        self.inform_at(storage, oldest, updates, std::time::SystemTime::now())
+    }
+
+    /// Deterministic variant of [`inform`](Self::inform) taking an explicit `now` timestamp for
+    /// commit times recorded in `storage`.
+    pub fn inform_at(
+        &self,
+        storage: &mut MemAumStore,
+        oldest: AumHash,
+        updates: &[Aum],
+        now: std::time::SystemTime,
+    ) -> Result<Authority, TkaError> {
+        // Go `tka/tka.go:585-587`: inform called with empty slice.
+        if updates.is_empty() {
+            return Err(TkaError::BadChain);
+        }
+        // Ensure `oldest` is stored before any commit so the slow-path active-chain walk cannot
+        // fail after mutating `storage`.
+        if storage.aum(&oldest).is_none() {
+            return Err(TkaError::BadChain);
+        }
+
+        let mut state_at: alloc::collections::BTreeMap<AumHash, ReplayState> =
+            alloc::collections::BTreeMap::new();
+        let mut to_commit: Vec<Aum> = Vec::with_capacity(updates.len());
+        let mut prev_hash = self.head;
+
+        // Go `tka/tka.go:592-594`: prefill state at HEAD so linear extensions avoid walking storage.
+        if let Some(ref rs) = self.replay_state {
+            state_at.insert(prev_hash, rs.clone());
+        }
+
+        // Go `tka/tka.go:596-603`: head-chain fastpath when updates linearly extend HEAD (and HEAD
+        // has no competing children already in storage).
+        let mut is_head_chain = storage.child_aums(&prev_hash).is_empty();
+
+        for update in updates {
+            let hash = update.hash();
+            // Go `tka/tka.go:608-611`: already stored -> skip without overwriting commit time.
+            if storage.aum(&hash).is_some() {
+                is_head_chain = false;
+                continue;
+            }
+
+            // Go `tka/tka.go:613-616`: every update in Inform must name a parent.
+            let Some(parent) = update.prev_aum_hash else {
+                return Err(TkaError::BadParent);
+            };
+
+            // Go `tka/tka.go:618-625`: look up state at parent (from batch cache or storage).
+            let state = if let Some(s) = state_at.get(&parent) {
+                s.clone()
+            } else {
+                let Some(s) = compute_state_at(storage, MAX_SYNC_ITER, parent)? else {
+                    return Err(TkaError::BadParent);
+                };
+                state_at.insert(parent, s.clone());
+                s
+            };
+
+            // Go `tka/tka.go:627-629`: aumVerify(update, state, false).
+            update.static_validate()?;
+            if state.last_aum_hash != Some(parent) {
+                return Err(TkaError::BadParent);
+            }
+            state.verify_aum_signatures(update, false)?;
+
+            // Go `tka/tka.go:630-632`: state.applyVerifiedAUM(update) (also enforces last-key
+            // guard from `tka/tka.go:447-451`, key add/remove/update rules, checkpoint StateID).
+            let mut next_state = state;
+            next_state.apply_verified_aum(update)?;
+            state_at.insert(hash, next_state);
+
+            if is_head_chain && parent != prev_hash {
+                is_head_chain = false;
+            }
+            prev_hash = hash;
+            to_commit.push(update.clone());
+        }
+
+        // Go `tka/tka.go:641-643`: CommitVerifiedAUMs — only after every update has verified.
+        for aum in to_commit {
+            storage.insert_at(aum, now);
+        }
+
+        if is_head_chain {
+            // Go `tka/tka.go:645-653`: head-chain fastpath.
+            let final_state = state_at.remove(&prev_hash).ok_or(TkaError::BadChain)?;
+            return Ok(Authority::from_replay_state(prev_hash, final_state));
+        }
+
+        // Go `tka/tka.go:655-664`: non-linear / fork / duplicate path — recompute active chain
+        // from `oldest` via deterministic fork resolution, through the trust boundary.
+        let chain = storage.linear_chain_from(oldest)?;
+        let verified = VerifiedAumChain::verify(&chain)?;
+        Ok(Authority::from_verified_chain(verified))
     }
 }
 
@@ -8205,5 +8335,369 @@ mod tests {
             VerifiedAumChain::verify(&[g42, c1]).map(|_| ()),
             Err(TkaError::BadKeyState)
         );
+    }
+
+    /// Port of Go `TestAuthorityInformLinear` (`tka/tka_test.go:469-507`): a linear chain
+    /// extending HEAD verifies, commits all updates, and advances HEAD via the fastpath.
+    #[test]
+    fn inform_linear_head_chain_commits_and_advances() {
+        use std::time::{Duration, SystemTime};
+
+        let g = signed_checkpoint_genesis(&[1], 1);
+        let mut l1 = child(&g, AumKind::AddKey, Some(test_aum_key(2, 1)), Vec::new());
+        sign_aum(&mut l1, &[1]);
+        let mut l2 = child(&l1, AumKind::NoOp, None, Vec::new());
+        sign_aum(&mut l2, &[2]); // signed by key added in l1
+        let mut l3 = child(&l2, AumKind::AddKey, Some(test_aum_key(3, 1)), Vec::new());
+        sign_aum(&mut l3, &[2]);
+
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
+        let t1 = t0 + Duration::from_secs(60);
+        let mut store = MemAumStore::new();
+        store.insert_at(g.clone(), t0);
+        let auth = Authority::from_verified_chain(
+            VerifiedAumChain::verify(core::slice::from_ref(&g)).expect("genesis"),
+        );
+
+        let advanced = auth
+            .inform_at(
+                &mut store,
+                g.hash(),
+                &[l1.clone(), l2.clone(), l3.clone()],
+                t1,
+            )
+            .expect("linear inform succeeds");
+        assert_eq!(advanced.head(), l3.hash());
+        assert!(advanced.key_trusted(&test_aum_key(2, 1).public));
+        assert!(advanced.key_trusted(&test_aum_key(3, 1).public));
+        assert_eq!(store.len(), 4);
+        assert_eq!(store.commit_time(&g.hash()), Some(t0));
+        assert_eq!(store.commit_time(&l1.hash()), Some(t1));
+        assert_eq!(store.commit_time(&l2.hash()), Some(t1));
+        assert_eq!(store.commit_time(&l3.hash()), Some(t1));
+    }
+
+    /// Port of Go `TestAuthorityInformNonLinear` (`tka/tka_test.go:420-467`): a forked batch
+    /// disables the head-chain fastpath, verifies every branch against its parent's state, commits
+    /// all updates, and converges to the winning branch under `pick_next_aum`.
+    #[test]
+    fn inform_nonlinear_forks_resolve_and_commit_all() {
+        use std::time::{Duration, SystemTime};
+
+        let g = signed_checkpoint_genesis(&[1, 2], 1);
+        // L1 signed only by key 1 (weight 1); L2 signed by keys 1 & 2 (weight 2) -> L2 wins at G.
+        let mut l1 = child(&g, AumKind::AddKey, Some(test_aum_key(3, 1)), Vec::new());
+        sign_aum(&mut l1, &[1]);
+        let mut l2 = child(&g, AumKind::AddKey, Some(test_aum_key(4, 1)), Vec::new());
+        sign_aum(&mut l2, &[1, 2]);
+        // At L2: L3 signed by keys 1 & 2 (weight 2) vs L4 signed by key 1 (weight 1) -> L3 wins.
+        let mut l3 = child(&l2, AumKind::AddKey, Some(test_aum_key(5, 1)), Vec::new());
+        sign_aum(&mut l3, &[1, 2]);
+        let mut l4 = child(&l2, AumKind::AddKey, Some(test_aum_key(6, 1)), Vec::new());
+        sign_aum(&mut l4, &[1]);
+        let mut l5 = child(&l4, AumKind::NoOp, None, Vec::new());
+        sign_aum(&mut l5, &[1]);
+
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
+        let mut store = MemAumStore::new();
+        store.insert_at(g.clone(), t0);
+        let auth = Authority::from_verified_chain(
+            VerifiedAumChain::verify(core::slice::from_ref(&g)).expect("genesis"),
+        );
+
+        let updates = [l1.clone(), l2.clone(), l3.clone(), l4.clone(), l5.clone()];
+        let advanced = auth
+            .inform_at(&mut store, g.hash(), &updates, t0)
+            .expect("non-linear inform succeeds");
+
+        for u in &updates {
+            assert!(
+                store.aum(&u.hash()).is_some(),
+                "verified fork AUM must be stored"
+            );
+        }
+        assert_eq!(advanced.head(), l3.hash(), "authority must converge to L3");
+        assert!(advanced.key_trusted(&test_aum_key(4, 1).public));
+        assert!(advanced.key_trusted(&test_aum_key(5, 1).public));
+        assert!(!advanced.key_trusted(&test_aum_key(3, 1).public));
+        assert!(!advanced.key_trusted(&test_aum_key(6, 1).public));
+    }
+
+    /// Go `Authority.InformIdempotent` (`tka/tka.go:605-643`): an orphan AUM (unknown parent or
+    /// missing parent) anywhere in the batch refuses the whole Inform and leaves `storage`
+    /// completely unchanged — even earlier valid AUMs in the same batch are not committed.
+    #[test]
+    fn inform_rejects_orphan_without_mutating_store() {
+        use std::time::{Duration, SystemTime};
+
+        let g = signed_checkpoint_genesis(&[1], 1);
+        let mut a1 = child(&g, AumKind::AddKey, Some(test_aum_key(2, 1)), Vec::new());
+        sign_aum(&mut a1, &[1]);
+
+        let mut orphan_unknown_parent = Aum {
+            message_kind: AumKind::NoOp,
+            prev_aum_hash: Some(AumHash([0xCC; 32])),
+            key: None,
+            key_id: Vec::new(),
+            state: None,
+            votes: None,
+            meta: Vec::new(),
+            signatures: Vec::new(),
+        };
+        sign_aum(&mut orphan_unknown_parent, &[1]);
+
+        let mut orphan_no_parent = Aum {
+            message_kind: AumKind::NoOp,
+            prev_aum_hash: None,
+            key: None,
+            key_id: Vec::new(),
+            state: None,
+            votes: None,
+            meta: Vec::new(),
+            signatures: Vec::new(),
+        };
+        sign_aum(&mut orphan_no_parent, &[1]);
+
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
+        let mut store = MemAumStore::new();
+        store.insert_at(g.clone(), t0);
+        let auth = Authority::from_verified_chain(
+            VerifiedAumChain::verify(core::slice::from_ref(&g)).expect("genesis"),
+        );
+
+        for bad in [orphan_unknown_parent, orphan_no_parent] {
+            let err = auth
+                .inform_at(&mut store, g.hash(), &[a1.clone(), bad], t0)
+                .unwrap_err();
+            assert_eq!(err, TkaError::BadParent);
+            assert_eq!(
+                store.len(),
+                1,
+                "store must remain untouched on failed Inform"
+            );
+            assert!(
+                store.aum(&a1.hash()).is_none(),
+                "earlier valid AUM must not commit"
+            );
+        }
+    }
+
+    /// Go `Authority.InformIdempotent` (`tka/tka.go:627-632`): unsigned, untrusted-key, and
+    /// corrupted-signature AUMs — including on non-active forks — refuse the whole Inform and
+    /// leave `storage` untouched.
+    #[test]
+    fn inform_rejects_badly_signed_aum_without_mutating_store() {
+        use std::time::{Duration, SystemTime};
+
+        let g = signed_checkpoint_genesis(&[1], 1);
+        let mut a1 = child(&g, AumKind::AddKey, Some(test_aum_key(2, 1)), Vec::new());
+        sign_aum(&mut a1, &[1]);
+
+        let unsigned_fork = child(&g, AumKind::NoOp, None, Vec::new());
+
+        let mut untrusted_fork = child(&g, AumKind::NoOp, None, Vec::new());
+        sign_aum(&mut untrusted_fork, &[99]);
+
+        let mut bad_sig_fork = child(&g, AumKind::NoOp, None, Vec::new());
+        sign_aum(&mut bad_sig_fork, &[1]);
+        bad_sig_fork.signatures[0].signature[0] ^= 0xFF;
+
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
+        let mut store = MemAumStore::new();
+        store.insert_at(g.clone(), t0);
+        let auth = Authority::from_verified_chain(
+            VerifiedAumChain::verify(core::slice::from_ref(&g)).expect("genesis"),
+        );
+
+        for (bad, want) in [
+            (unsigned_fork, TkaError::UnsignedAum),
+            (untrusted_fork, TkaError::UntrustedKey),
+            (bad_sig_fork, TkaError::BadSignature),
+        ] {
+            let err = auth
+                .inform_at(&mut store, g.hash(), &[a1.clone(), bad], t0)
+                .unwrap_err();
+            assert_eq!(err, want);
+            assert_eq!(
+                store.len(),
+                1,
+                "store must remain untouched on failed Inform"
+            );
+        }
+    }
+
+    /// Go `Authority.InformIdempotent` (`tka/tka.go:618-632`): fork AUMs are checked against the
+    /// state at their parent (not HEAD), enforcing key-trust timeline, last-key guard, duplicate
+    /// add-key, and checkpoint StateID rules.
+    #[test]
+    fn inform_rejects_fork_rule_violations_without_mutating_store() {
+        use std::time::{Duration, SystemTime};
+
+        let g = signed_checkpoint_genesis(&[1], 42);
+        let mut a1 = child(&g, AumKind::AddKey, Some(test_aum_key(2, 1)), Vec::new());
+        sign_aum(&mut a1, &[1]);
+        let mut a2 = child(&a1, AumKind::NoOp, None, Vec::new());
+        sign_aum(&mut a2, &[1]);
+
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
+        let mut store = MemAumStore::new();
+        store.insert_at(g.clone(), t0);
+        store.insert_at(a1.clone(), t0);
+        let auth = Authority::from_verified_chain(
+            VerifiedAumChain::verify(&[g.clone(), a1.clone()]).expect("initial chain"),
+        );
+
+        // 1. Fork off genesis signed by key 2 (not yet trusted at genesis).
+        let mut future_key_fork = child(&g, AumKind::NoOp, None, Vec::new());
+        sign_aum(&mut future_key_fork, &[2]);
+        assert_eq!(
+            auth.inform_at(&mut store, g.hash(), &[a2.clone(), future_key_fork], t0)
+                .unwrap_err(),
+            TkaError::UntrustedKey
+        );
+        assert_eq!(store.len(), 2);
+
+        // 2. Fork off genesis removing the sole trusted key (last-key guard).
+        let mut remove_last = child(
+            &g,
+            AumKind::RemoveKey,
+            None,
+            test_aum_key(1, 1).id().to_vec(),
+        );
+        sign_aum(&mut remove_last, &[1]);
+        assert_eq!(
+            auth.inform_at(&mut store, g.hash(), &[a2.clone(), remove_last], t0)
+                .unwrap_err(),
+            TkaError::BadKeyState
+        );
+        assert_eq!(store.len(), 2);
+
+        // 3. Fork off genesis with a checkpoint carrying a mismatched StateID.
+        let mut bad_state_id = signed_checkpoint_genesis(&[1], 99);
+        bad_state_id.prev_aum_hash = Some(g.hash());
+        bad_state_id.signatures.clear();
+        sign_aum(&mut bad_state_id, &[1]);
+        assert_eq!(
+            auth.inform_at(&mut store, g.hash(), &[a2, bad_state_id], t0)
+                .unwrap_err(),
+            TkaError::BadKeyState
+        );
+        assert_eq!(store.len(), 2);
+    }
+
+    /// Go `Authority.InformIdempotent` (`tka/tka.go:618-625`, `computeStateAt`): a fork off a
+    /// stored AUM that is neither HEAD nor a checkpoint gets its parent's state by walking storage
+    /// back to the checkpoint. A key added after that parent does not count; a key trusted there
+    /// does.
+    #[test]
+    fn inform_verifies_fork_off_stored_non_checkpoint_against_its_parent_state() {
+        use std::time::{Duration, SystemTime};
+
+        let g = signed_checkpoint_genesis(&[1], 1);
+        let mut a1 = child(&g, AumKind::AddKey, Some(test_aum_key(2, 1)), Vec::new());
+        sign_aum(&mut a1, &[1]);
+        let mut a2 = child(&a1, AumKind::NoOp, None, Vec::new());
+        sign_aum(&mut a2, &[1]);
+        let mut a3 = child(&a2, AumKind::AddKey, Some(test_aum_key(3, 1)), Vec::new());
+        sign_aum(&mut a3, &[1]);
+
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
+        let mut store = MemAumStore::new();
+        for aum in [&g, &a1, &a2, &a3] {
+            store.insert_at(aum.clone(), t0);
+        }
+        let auth = Authority::from_verified_chain(
+            VerifiedAumChain::verify(&[g.clone(), a1.clone(), a2.clone(), a3.clone()])
+                .expect("initial chain"),
+        );
+
+        // Key 3 is trusted at HEAD (a3) but not at a1.
+        let mut late_key_fork = child(&a1, AumKind::NoOp, None, Vec::new());
+        sign_aum(&mut late_key_fork, &[3]);
+        assert_eq!(
+            auth.inform_at(&mut store, g.hash(), &[late_key_fork], t0)
+                .unwrap_err(),
+            TkaError::UntrustedKey
+        );
+        assert_eq!(
+            store.len(),
+            4,
+            "store must remain untouched on failed Inform"
+        );
+
+        // Key 2 is trusted at a1, so the same fork signed by it verifies and is stored.
+        let mut fork = child(&a1, AumKind::NoOp, None, Vec::new());
+        sign_aum(&mut fork, &[2]);
+        auth.inform_at(&mut store, g.hash(), core::slice::from_ref(&fork), t0)
+            .expect("fork signed by a key trusted at its parent verifies");
+        assert!(store.aum(&fork.hash()).is_some());
+    }
+
+    /// Go `Authority.InformIdempotent` (`tka/tka.go:585-587`, `:608-611`): empty updates fail;
+    /// already-stored AUMs are skipped without overwriting their original commit times.
+    #[test]
+    fn inform_empty_errors_and_existing_aums_preserve_commit_time() {
+        use std::time::{Duration, SystemTime};
+
+        let g = signed_checkpoint_genesis(&[1], 1);
+        let mut a1 = child(&g, AumKind::AddKey, Some(test_aum_key(2, 1)), Vec::new());
+        sign_aum(&mut a1, &[1]);
+        let mut a2 = child(&a1, AumKind::NoOp, None, Vec::new());
+        sign_aum(&mut a2, &[1]);
+
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
+        let t1 = t0 + Duration::from_secs(3600);
+        let mut store = MemAumStore::new();
+        store.insert_at(g.clone(), t0);
+        store.insert_at(a1.clone(), t0);
+        let auth = Authority::from_verified_chain(
+            VerifiedAumChain::verify(&[g.clone(), a1.clone()]).expect("initial"),
+        );
+
+        assert_eq!(
+            auth.inform_at(&mut store, g.hash(), &[], t1).unwrap_err(),
+            TkaError::BadChain
+        );
+
+        let advanced = auth
+            .inform_at(&mut store, g.hash(), &[a1.clone(), a2.clone()], t1)
+            .expect("inform with already-stored a1 + new a2");
+        assert_eq!(advanced.head(), a2.hash());
+        assert_eq!(
+            store.commit_time(&a1.hash()),
+            Some(t0),
+            "existing AUM must keep its original commit time"
+        );
+        assert_eq!(store.commit_time(&a2.hash()), Some(t1));
+    }
+
+    /// Go `Authority.InformIdempotent` head-chain fastpath (`tka/tka.go:645-653`): a single linear
+    /// batch of >2000 AUMs extending HEAD succeeds without hitting `MAX_SYNC_ITER`.
+    #[test]
+    fn inform_head_chain_fastpath_accepts_over_2000_aums_in_one_batch() {
+        use std::time::{Duration, SystemTime};
+
+        let g = signed_checkpoint_genesis(&[1], 1);
+        let mut batch = Vec::with_capacity(2050);
+        let mut prev = g.clone();
+        for _ in 0..2050 {
+            let mut next = child(&prev, AumKind::NoOp, None, Vec::new());
+            sign_aum(&mut next, &[1]);
+            prev = next.clone();
+            batch.push(next);
+        }
+
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
+        let mut store = MemAumStore::new();
+        store.insert_at(g.clone(), t0);
+        let auth = Authority::from_verified_chain(
+            VerifiedAumChain::verify(core::slice::from_ref(&g)).expect("genesis"),
+        );
+
+        let advanced = auth
+            .inform_at(&mut store, g.hash(), &batch, t0)
+            .expect("head-chain fastpath handles >2000 linear AUMs");
+        assert_eq!(advanced.head(), batch.last().expect("non-empty").hash());
+        assert_eq!(store.len(), 2051);
     }
 }
