@@ -3013,7 +3013,15 @@ impl Message<Status> for ControlRunner {
             self.block_if_flipped(was_blocked).await;
         }
         let epoch = self.backend.epoch();
-        if let Some(m) = status_map(&mut self.handoff, &mut self.legacy, epoch, st) {
+        let taken = status_map(&mut self.handoff, &mut self.legacy, epoch, st);
+        // Background certificate renewals run long after any cert call, so they must see the node
+        // key a `Persist` just rotated in, not the one the last cert call copied.
+        #[cfg(feature = "acme")]
+        {
+            *self.cert_keys.write().unwrap_or_else(|e| e.into_inner()) =
+                self.handoff.keys().clone();
+        }
+        if let Some(m) = taken {
             let folded = m.install.map.clone();
             self.on_map_frame(m.update, m.install, folded.tka.as_ref(), m.self_key, ctx)
                 .await;

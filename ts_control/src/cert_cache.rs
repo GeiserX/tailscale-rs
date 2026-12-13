@@ -252,6 +252,15 @@ fn read_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8]), CertError> {
 
 /// Parse a DER `UTCTime` (`0x17`) or `GeneralizedTime` (`0x18`) into `DateTime<Utc>`.
 fn parse_asn1_time(tag: u8, bytes: &[u8]) -> Result<DateTime<Utc>, CertError> {
+    // Only ASCII digits and the trailing `Z` are legal (RFC 5280 §4.1.2.5). Checking the bytes first
+    // keeps the fixed-offset slicing below on char boundaries and rejects a `+`/`-` sign that
+    // `str::parse` would otherwise accept.
+    let Some((&b'Z', digits)) = bytes.split_last() else {
+        return Err(CertError::Acme("ASN.1 time does not end in Z".into()));
+    };
+    if !digits.iter().all(u8::is_ascii_digit) {
+        return Err(CertError::Acme("ASN.1 time holds a non-digit".into()));
+    }
     let s = core::str::from_utf8(bytes)
         .map_err(|_| CertError::Acme("non-UTF-8 ASN.1 time value".into()))?;
     let (year, rest) = match tag {
@@ -384,6 +393,22 @@ struct CacheState {
     renewing: BTreeSet<String>,
     /// Active watcher refcounts per domain (one per live [`DomainCertResolver`]).
     watched: BTreeMap<String, usize>,
+    /// Domains a lookup found past their renewal time with no listener watching them, so the
+    /// background loop renews them once (Go starts an async renewal on any such lookup,
+    /// `feature/acme/cert.go:139-153`). Cleared when a new certificate is stored.
+    requested: BTreeSet<String>,
+}
+
+impl CacheState {
+    /// Domains the background loop looks after: those with a live listener and those a lookup
+    /// asked to renew.
+    fn tracked(&self) -> impl Iterator<Item = &String> {
+        self.watched.keys().chain(
+            self.requested
+                .iter()
+                .filter(|d| !self.watched.contains_key(*d)),
+        )
+    }
 }
 
 /// Normalize a domain key by trimming any trailing dot (RFC 6066 §3 / Go `feature/acme/cert.go:97`).
@@ -487,7 +512,7 @@ impl CertCache {
         let now = self.clock.now();
         if let Some((bundle, wake_bg)) = self.lookup_usable(domain, now, min_validity)? {
             if wake_bg {
-                self.wake.notify_one();
+                self.request_renewal(domain);
             }
             return Ok(bundle);
         }
@@ -500,7 +525,7 @@ impl CertCache {
         let now = self.clock.now();
         if let Some((bundle, wake_bg)) = self.lookup_usable(domain, now, min_validity)? {
             if wake_bg {
-                self.wake.notify_one();
+                self.request_renewal(domain);
             }
             return Ok(bundle);
         }
@@ -508,6 +533,16 @@ impl CertCache {
         let bundle = issuer.issue(domain).await?;
         self.store_bundle(domain, bundle.clone())?;
         Ok(bundle)
+    }
+
+    /// Ask the background loop to renew `domain`, even when no listener watches it.
+    fn request_renewal(&self, domain: &str) {
+        self.state
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .requested
+            .insert(domain.to_string());
+        self.wake.notify_one();
     }
 
     /// Create a dynamic [`DomainCertResolver`] for `domain` that reads the latest certificate from
@@ -553,17 +588,17 @@ impl CertCache {
 
     /// Time until the background loop should next wake up, capped at [`CERT_REFRESH_INTERVAL`].
     ///
-    /// Returns `None` when no domains are watched (so no idle timer runs on nodes without TLS
-    /// listeners, matching Go `feature/acme/refresh.go:33-35`).
+    /// Returns `None` when no domain is watched or waiting on a requested renewal (so no idle timer
+    /// runs on nodes without TLS listeners, matching Go `feature/acme/refresh.go:33-35`).
     pub fn next_wakeup_delay(&self) -> Option<Duration> {
         let now = self.clock.now();
         let state = self.state.read().unwrap_or_else(|e| e.into_inner());
-        if state.watched.is_empty() {
+        if state.watched.is_empty() && state.requested.is_empty() {
             return None;
         }
 
         let mut earliest: Option<DateTime<Utc>> = None;
-        for domain in state.watched.keys() {
+        for domain in state.tracked() {
             if state.renewing.contains(domain) {
                 continue;
             }
@@ -722,7 +757,7 @@ impl CertCache {
         let now = self.clock.now();
         let state = self.state.read().unwrap_or_else(|e| e.into_inner());
         let mut due = Vec::new();
-        for domain in state.watched.keys() {
+        for domain in state.tracked() {
             if state.renewing.contains(domain) {
                 continue;
             }
@@ -802,6 +837,7 @@ impl CertCache {
                 next_retry_at: None,
             },
         );
+        state.requested.remove(domain);
         Ok(())
     }
 
@@ -1119,6 +1155,91 @@ mod tests {
         let parsed_gen = parse_cert_validity(gen_bundle.certified.cert[0].as_ref()).unwrap();
         assert_eq!(parsed_gen.not_before, gen_nb);
         assert_eq!(parsed_gen.not_after, gen_na);
+    }
+
+    #[test]
+    fn parse_asn1_time_rejects_hostile_input_without_panicking() {
+        // UTCTime pivot (RFC 5280 §4.1.2.5.1): 49 -> 2049, 50 -> 1950.
+        assert_eq!(
+            parse_asn1_time(0x17, b"491231235959Z").unwrap(),
+            Utc.with_ymd_and_hms(2049, 12, 31, 23, 59, 59).unwrap()
+        );
+        assert_eq!(
+            parse_asn1_time(0x17, b"500101000000Z").unwrap(),
+            Utc.with_ymd_and_hms(1950, 1, 1, 0, 0, 0).unwrap()
+        );
+        let bad: &[(u8, &[u8])] = &[
+            // A multi-byte character puts the fixed offsets inside a char.
+            (0x17, "2\u{e9}010100000Z".as_bytes()),
+            (0x18, "202\u{e9}010100000Z".as_bytes()),
+            // Signs `str::parse` would accept.
+            (0x17, b"+60101000000Z"),
+            (0x17, b"26-101000000Z"),
+            // Wrong length, missing Z, fractional seconds, offsets, out-of-range fields.
+            (0x17, b"2601010000Z"),
+            (0x17, b"2601010000000"),
+            (0x18, b"20260101000000.5Z"),
+            (0x18, b"20260101000000+0100"),
+            (0x17, b"261301000000Z"),
+            (0x17, b"260101000060Z"),
+            (0x17, b""),
+            (0x02, b"260101000000Z"),
+        ];
+        for (tag, bytes) in bad {
+            assert!(parse_asn1_time(*tag, bytes).is_err(), "{bytes:?}");
+        }
+    }
+
+    #[test]
+    fn parse_cert_validity_rejects_truncated_and_oversized_der() {
+        let nb = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let bundle = make_bundle("host.tail.ts.net", nb, nb + TimeDelta::days(90), 1);
+        let der = bundle.certified.cert[0].as_ref();
+        // Every truncation is an error, never a panic.
+        for len in 0..der.len() {
+            assert!(parse_cert_validity(&der[..len]).is_err(), "len {len}");
+        }
+        // A length that claims more bytes than exist, and a five-byte length.
+        assert!(parse_cert_validity(&[0x30, 0x84, 0xff, 0xff, 0xff, 0xff, 0x00]).is_err());
+        assert!(parse_cert_validity(&[0x30, 0x85, 0, 0, 0, 0, 1, 0]).is_err());
+        assert!(parse_cert_validity(&[0x30, 0x80]).is_err());
+    }
+
+    /// A lookup without a listener (Go `CertPair`, `tnet cert`) that finds the certificate past
+    /// 2/3 of its lifetime gets the old certificate back and starts one background renewal, as
+    /// Go's `getCertPEMWithValidity` does (`feature/acme/cert.go:139-153`).
+    #[tokio::test]
+    async fn unwatched_lookup_past_threshold_renews_in_background() {
+        let domain = "node.tail.ts.net";
+        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let clock = Arc::new(FakeClock::new(start));
+        let issuer = FakeIssuer::new(Arc::clone(&clock), TimeDelta::days(90));
+        let cache = Arc::new(CertCache::with_clock(
+            Arc::clone(&clock) as Arc<dyn CertClock>
+        ));
+
+        let c1 = cache.get_or_issue(domain, None, &issuer).await.unwrap();
+        assert_eq!(cache.next_wakeup_delay(), None);
+
+        // Before the threshold a lookup asks for nothing.
+        clock.advance(TimeDelta::days(60));
+        cache.get_or_issue(domain, None, &issuer).await.unwrap();
+        assert_eq!(cache.next_wakeup_delay(), None);
+
+        clock.advance(TimeDelta::seconds(1));
+        let c_old = cache.get_or_issue(domain, None, &issuer).await.unwrap();
+        assert_eq!(c_old.cert_chain_pem, c1.cert_chain_pem);
+        assert_eq!(issuer.calls(), 1);
+        assert_eq!(cache.next_wakeup_delay(), Some(Duration::ZERO));
+
+        let sweep = cache.renew_due_domains(&issuer).await;
+        assert_eq!(sweep.len(), 1);
+        assert!(sweep[0].1.is_ok());
+        assert_eq!(issuer.calls(), 2);
+        // The request is done: no timer is left for a domain nobody listens on.
+        assert_eq!(cache.next_wakeup_delay(), None);
+        let c2 = cache.get_or_issue(domain, None, &issuer).await.unwrap();
+        assert_ne!(c2.cert_chain_pem, c1.cert_chain_pem);
     }
 
     #[test]
