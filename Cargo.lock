@@ -1955,6 +1955,7 @@ dependencies = [
  "geiserx_ts_dynbitset",
  "geiserx_ts_http_util",
  "geiserx_ts_keys",
+ "geiserx_ts_netns",
  "geiserx_ts_nodecapability",
  "geiserx_ts_packet",
  "geiserx_ts_packetfilter",
@@ -2167,6 +2168,7 @@ version = "0.67.0"
 dependencies = [
  "bytes",
  "futures",
+ "geiserx_ts_netns",
  "geiserx_ts_tls_util",
  "http",
  "http-body-util",
@@ -2235,6 +2237,7 @@ dependencies = [
  "geiserx_ts_control_serde",
  "geiserx_ts_derp",
  "geiserx_ts_http_util",
+ "geiserx_ts_netns",
  "reqwest",
  "serde_json",
  "thiserror 2.0.21",
@@ -2386,6 +2389,7 @@ dependencies = [
 name = "geiserx_ts_portmapper"
 version = "0.67.0"
 dependencies = [
+ "geiserx_ts_netns",
  "getrandom 0.4.3",
  "if-addrs",
  "libc",

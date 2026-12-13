@@ -182,10 +182,12 @@ pub async fn connect(
 /// Connect an HTTP/1.1 client to the control server, using TLS for https://
 /// URLs and plain TCP for http:// URLs.
 async fn connect_h1(url: &Url) -> Result<ts_http_util::Http1<EmptyBody>, ConnectionError> {
+    // Go v1.106.0 control/controlclient/direct.go:358-360 dials control HTTP (the `/key`
+    // bootstrap included) over `SystemDial`, so it bypasses a TUN exit-node default route.
     if url.scheme() == "http" {
-        Ok(ts_http_util::http1::connect_tcp(url).await?)
+        Ok(ts_http_util::http1::connect_tcp_system(url).await?)
     } else {
-        Ok(ts_http_util::http1::connect_tls(url).await?)
+        Ok(ts_http_util::http1::connect_tls_system(url).await?)
     }
 }
 
@@ -435,5 +437,35 @@ mod tests {
         let mut out = Vec::new();
         conn.read_to_end(&mut out).await.unwrap();
         assert_eq!(out, payload);
+    }
+
+    /// The control HTTP client (`/key` bootstrap and the h1 upgrade) dials around a TUN exit-node
+    /// route through `ts_netns`, for both schemes, as Go dials control over `SystemDial`
+    /// (control/controlclient/direct.go:358-360).
+    #[tokio::test]
+    async fn connect_h1_dials_through_netns() {
+        use std::{
+            net::{Ipv4Addr, SocketAddr},
+            sync::{Arc, Mutex},
+        };
+
+        // TEST-NET-1: never reached, the hook fails the dial first.
+        let target = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 7), 18080));
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let rec = Arc::clone(&recorded);
+        let _guard = ts_netns::test_hooks::install_bypass_hook(move |addr| {
+            if addr == target {
+                rec.lock().unwrap().push(addr);
+                return Err(std::io::Error::other("intercepted"));
+            }
+            Ok(())
+        })
+        .await;
+
+        for scheme in ["http", "https"] {
+            let u = Url::parse(&format!("{scheme}://192.0.2.7:18080/key")).unwrap();
+            assert!(connect_h1(&u).await.is_err(), "{scheme}");
+        }
+        assert_eq!(*recorded.lock().unwrap(), vec![target, target]);
     }
 }
