@@ -712,19 +712,40 @@ mod imp {
             let include_v6 = v6_usable && (!policy_routing || self.families.contains(&Family::V6));
             let table = self.route_table();
             let required = expand_all_routes(routes, include_v6);
+            // Every prefix routed into the TUN in table 52: required, then best-effort LAN.
+            let tun: Vec<IpNet> = if policy_routing {
+                let lan = expand_best_effort(
+                    &routes.lan_routes,
+                    &routes.lan_routes_v6,
+                    include_v6,
+                    &required,
+                );
+                required.iter().chain(&lan).copied().collect()
+            } else {
+                Vec::new()
+            };
+            // A prefix in both the TUN set and `local_routes` ends as the TUN route: Go adds the
+            // LocalRoutes throws first and then Routes with `RouteReplace`
+            // (router_linux.go:470-480,1208-1212,1229-1233), and its `cidrDiff` leaves both
+            // tracked on later Sets, so the TUN route stays. Drop such a prefix from the throws
+            // here, before any change, so no apply ever adds a throw and a TUN route for the same
+            // prefix, and the two tracked sets stay disjoint.
+            let local = if policy_routing {
+                expand_best_effort(
+                    &routes.local_routes,
+                    &routes.local_routes_v6,
+                    include_v6,
+                    &tun,
+                )
+            } else {
+                Vec::new()
+            };
             // Go sets LocalRoutes before Routes (router_linux.go:470-480). Throw routes only
             // matter in table 52 (Go addThrowRoute returns early without rules, :1220-1222).
             // The old throws stay until the routes are in, so a failed route update keeps the
             // previous LAN exceptions next to the previous routes.
             let previous_throws = self.throw_routes.installed().to_vec();
-            let mut local = Vec::new();
             if policy_routing {
-                local = expand_best_effort(
-                    &routes.local_routes,
-                    &routes.local_routes_v6,
-                    include_v6,
-                    &required,
-                );
                 // A throw may replace a TUN route for the same prefix in table 52 before the
                 // TUN update deletes it, as Go's `RouteReplace` does (router_linux.go:1229-1233),
                 // so the prefix never goes without a route in between. A failed update puts the
@@ -754,8 +775,8 @@ mod imp {
                     &required,
                 )
             };
+            // Old throws a TUN route replaced in table 52 during this apply (`route replace`).
             let mut replaced_throws = Vec::new();
-            let mut tun_added = Vec::new();
             let result = self.installed_routes.apply(
                 routes,
                 include_v6,
@@ -767,9 +788,6 @@ mod imp {
                         if policy_routing && res.is_ok() && previous_throws.contains(net) {
                             replaced_throws.push(*net);
                         }
-                        if res.is_ok() {
-                            tun_added.push(*net);
-                        }
                         res
                     }
                 },
@@ -780,9 +798,13 @@ mod imp {
             match result {
                 Err(e) if added_rules && !routes_in => {
                     self.delete_rules(ops);
-                    // Any throw installed above overwrote a still-tracked TUN route for the same
-                    // prefix in table 52; teardown deletes the throw, so stop tracking the TUN
-                    // route.
+                    // `route replace` overwrote these old throws in table 52, whether the TUN
+                    // route stays (failed rollback delete, still tracked) or is gone. Forget
+                    // them, so teardown below never drops tracking of a live TUN route.
+                    self.throw_routes.forget(&replaced_throws);
+                    // Any remaining tracked throw that is also a tracked TUN route is a new
+                    // throw that overwrote it in table 52; teardown deletes the throw, so stop
+                    // tracking the TUN route.
                     self.installed_routes.forget(self.throw_routes.installed());
                     self.throw_routes.teardown(|_, net| ops.throw_del(net));
                     Err(e)
@@ -790,19 +812,14 @@ mod imp {
                 result => {
                     if policy_routing {
                         let keep: Vec<IpNet> = if routes_in {
-                            // Any throw in `local` that is now installed overwrote a same-prefix
-                            // TUN route in table 52 via `route replace`. If `route_del` failed
-                            // (`RouteCleanup`), stop tracking the overwritten TUN route so a later
-                            // switch back to TUN re-adds it instead of deleting the throw and
-                            // leaving table 52 empty for that prefix.
-                            // A TUN route added in this call went in after the throw and replaced
-                            // it, so it stays tracked.
+                            // A new throw replaced the TUN route for its prefix in table 52 via
+                            // `route replace`. If `route_del` failed (`RouteCleanup`), stop
+                            // tracking the overwritten TUN route so a later switch back to TUN
+                            // re-adds it instead of deleting the throw and leaving table 52
+                            // empty for that prefix.
                             let replaced_routes: Vec<IpNet> = local
                                 .iter()
-                                .filter(|net| {
-                                    self.throw_routes.installed().contains(net)
-                                        && !tun_added.contains(net)
-                                })
+                                .filter(|net| self.throw_routes.installed().contains(net))
                                 .copied()
                                 .collect();
                             self.installed_routes.forget(&replaced_routes);
@@ -856,16 +873,26 @@ mod imp {
                             tracing::warn!(error = %e, "failed to update throw routes");
                         }
                         if routes_in {
-                            // `route replace` already overwrote any throw for these prefixes in
-                            // table 52, whether an old throw whose delete failed above or a new
-                            // throw added earlier in this apply. Stop tracking them so the two
-                            // sets stay disjoint and a later switch back to throw re-adds them.
-                            self.throw_routes.forget(&tun_added);
+                            // `route replace` already overwrote these old throws in table 52, so
+                            // one whose delete failed just above is not in the kernel either.
+                            // Stop tracking them so the two sets stay disjoint and a later switch
+                            // back to throw re-adds them.
+                            self.throw_routes.forget(&replaced_throws);
                         }
                     }
                     result
                 }
             }
+        }
+
+        /// The tracked TUN routes and throw routes, for tests that check them against a kernel
+        /// model.
+        #[cfg(test)]
+        pub(super) fn tracked(&self) -> (&[IpNet], &[IpNet]) {
+            (
+                self.installed_routes.installed(),
+                self.throw_routes.installed(),
+            )
         }
 
         /// Whether the kernel has IPv6 policy routing (`ip -6 rule` works), probed once.
@@ -1995,6 +2022,83 @@ mod tests {
         fail_throw: Option<&'static str>,
         fail_throw_del: Option<&'static str>,
         table_dump: &'static [u8],
+        /// Model of table 52: prefix -> `"unicast"` (a TUN route) or `"throw"`. Each successful
+        /// add replaces the entry, as `ip route replace` does; a successful delete removes only
+        /// a route of its own kind.
+        table52: std::cell::RefCell<std::collections::BTreeMap<String, &'static str>>,
+        /// Prefix whose table-52 entry must never disappear, and whether it did.
+        watch: std::cell::RefCell<Option<(String, bool)>>,
+    }
+
+    impl FakeIp {
+        fn set52(&self, table: &str, net: &IpNet, kind: Option<&'static str>, del: &str) {
+            if table != "52" {
+                return;
+            }
+            let key = net.to_string();
+            let mut t = self.table52.borrow_mut();
+            match kind {
+                Some(kind) => {
+                    t.insert(key.clone(), kind);
+                }
+                None => {
+                    if t.get(&key) == Some(&del) {
+                        t.remove(&key);
+                    }
+                }
+            }
+            if let Some((w, gap)) = &mut *self.watch.borrow_mut()
+                && *w == key
+                && !t.contains_key(&key)
+            {
+                *gap = true;
+            }
+        }
+
+        /// Check the route invariants against the table-52 model: the tracked TUN and throw
+        /// sets are disjoint, and every tracked prefix has its own route in table 52.
+        fn check(&self, host: &LinuxHostNet) {
+            let (tun, throws) = host.tracked();
+            if !self.policy.get() {
+                // Without policy routing the TUN routes are in `main`, which is not modelled,
+                // and no throw route is ever added.
+                assert!(throws.is_empty(), "{throws:?}");
+                return;
+            }
+            let t = self.table52.borrow();
+            for net in tun {
+                assert!(
+                    !throws.contains(net),
+                    "{net} tracked as TUN and throw: {t:?}"
+                );
+                assert_eq!(
+                    t.get(&net.to_string()),
+                    Some(&"unicast"),
+                    "tracked TUN route {net} missing from table 52 (tun {tun:?} throws {throws:?})"
+                );
+            }
+            for net in throws {
+                assert_eq!(
+                    t.get(&net.to_string()),
+                    Some(&"throw"),
+                    "tracked throw {net} missing from table 52 (tun {tun:?} throws {throws:?})"
+                );
+            }
+        }
+
+        /// What table 52 holds for `net`.
+        fn kernel_entry(&self, net: &str) -> Option<&'static str> {
+            self.table52.borrow().get(net).copied()
+        }
+
+        /// Table 52 as `prefix kind` lines.
+        fn kernel(&self) -> Vec<String> {
+            self.table52
+                .borrow()
+                .iter()
+                .map(|(net, kind)| format!("{net} {kind}"))
+                .collect()
+        }
     }
 
     impl imp::IpOps for FakeIp {
@@ -2048,6 +2152,7 @@ mod tests {
             if self.fail_route == Some(&*s) || self.fail_routes.borrow().iter().any(|&p| p == s) {
                 return Err(HostNetError::Route("no such device".into()));
             }
+            self.set52(table, net, Some("unicast"), "");
             Ok(())
         }
 
@@ -2058,6 +2163,7 @@ mod tests {
             if self.fail_route_del.get() == Some(&*net.to_string()) {
                 return Err(HostNetError::Route("operation not permitted".into()));
             }
+            self.set52(table, net, None, "unicast");
             Ok(())
         }
 
@@ -2066,6 +2172,7 @@ mod tests {
             if self.fail_throw == Some(&*net.to_string()) {
                 return Err(HostNetError::Route("invalid argument".into()));
             }
+            self.set52("52", net, Some("throw"), "");
             Ok(())
         }
 
@@ -2074,6 +2181,7 @@ mod tests {
             if self.fail_throw_del == Some(&*net.to_string()) {
                 return Err(HostNetError::Route("operation not permitted".into()));
             }
+            self.set52("52", net, None, "throw");
             Ok(())
         }
 
@@ -2108,11 +2216,15 @@ mod tests {
             policy: bool,
         ) -> Result<(), HostNetError> {
             self.policy.set(policy);
-            host.apply_routes_with(r, self.v6_usable, self)
+            let result = host.apply_routes_with(r, self.v6_usable, self);
+            // Every apply, whatever its outcome, leaves the tracked sets matching table 52.
+            self.check(host);
+            result
         }
 
         fn teardown(&self, host: &mut LinuxHostNet) {
             host.teardown_routes_with(self);
+            self.check(host);
         }
 
         fn take(&self) -> Vec<String> {
@@ -2916,64 +3028,208 @@ mod tests {
         );
     }
 
-    /// A prefix in both `lan_routes` and `local_routes` ends with the TUN route in table 52 (it
-    /// replaces the throw added just before, as Go sets LocalRoutes before Routes), so it stays
-    /// tracked and teardown deletes it.
+    /// A prefix in both the TUN set and `local_routes` is only ever a TUN route, as in Go's end
+    /// state (router_linux.go:470-480: LocalRoutes throws first, then Routes with
+    /// `RouteReplace`, :1208-1212,1229-1233). No throw goes in for it, repeated applies change
+    /// nothing (Go's `cidrDiff` keeps both sets stable), and teardown deletes exactly the TUN
+    /// route.
     #[test]
-    fn tun_route_added_over_a_new_throw_is_deleted_at_teardown() {
-        let fake = FakeIp::default();
-        let mut host = LinuxHostNet::new();
-        let mut both = exit_routes();
-        both.lan_routes = vec!["192.168.1.0/24".parse().unwrap()];
-        both.local_routes = vec!["192.168.1.0/24".parse().unwrap()];
-        fake.apply(&mut host, &both, true).unwrap();
-        let applied = fake.take();
-        fake.teardown(&mut host);
-        let log = fake.take();
-        assert!(
-            log.contains(&"route-del tun0 192.168.1.0/24 table 52".to_owned()),
-            "apply {applied:?} teardown {log:?}"
-        );
-        assert!(
-            !log.contains(&"throw-del 192.168.1.0/24".to_owned()),
-            "replaced throw stayed tracked: apply {applied:?} teardown {log:?}"
-        );
+    fn prefix_in_tun_and_local_routes_stays_a_tun_route() {
+        let p = "192.168.1.0/24";
+        for lan in [true, false] {
+            let fake = FakeIp::default();
+            let mut host = LinuxHostNet::new();
+            let mut both = exit_routes();
+            if lan {
+                both.lan_routes = vec![p.parse().unwrap()];
+            } else {
+                both.routed.push(p.parse().unwrap());
+            }
+            both.local_routes = vec![p.parse().unwrap()];
+            fake.apply(&mut host, &both, true).unwrap();
+            let log = fake.take();
+            assert!(
+                log.contains(&format!("route-add tun0 {p} table 52")),
+                "{log:?}"
+            );
+            assert!(!log.iter().any(|c| c.starts_with("throw")), "{log:?}");
+
+            // Repeated identical applies never flip the prefix to a throw.
+            for _ in 0..3 {
+                fake.apply(&mut host, &both, true).unwrap();
+                assert!(fake.take().is_empty());
+                assert!(fake.kernel().contains(&format!("{p} unicast")));
+            }
+
+            fake.teardown(&mut host);
+            let log = fake.take();
+            assert!(
+                log.contains(&format!("route-del tun0 {p} table 52")),
+                "{log:?}"
+            );
+            assert!(!log.iter().any(|c| c.starts_with("throw")), "{log:?}");
+            assert!(fake.kernel().is_empty(), "{:?}", fake.kernel());
+        }
     }
 
-    /// When a TUN route replaces a throw added earlier in the same apply, stop tracking the
-    /// overwritten throw so a later switch to `local_routes` only adds the throw again before
-    /// deleting the TUN route (instead of deleting the TUN route and leaving table 52 empty).
+    /// The reverse moves of an overlapping prefix: leaving the TUN set while staying in
+    /// `local_routes` puts the throw in before the TUN route goes, with no moment without a
+    /// route; leaving `local_routes` while staying in the TUN set changes nothing.
     #[test]
-    fn tun_route_added_over_a_new_throw_forgets_the_replaced_throw() {
+    fn overlapping_prefix_moves_without_a_route_gap() {
+        let p = "192.168.1.0/24";
         let fake = FakeIp::default();
         let mut host = LinuxHostNet::new();
         let mut both = exit_routes();
-        both.lan_routes = vec!["192.168.1.0/24".parse().unwrap()];
-        both.local_routes = vec!["192.168.1.0/24".parse().unwrap()];
+        both.lan_routes = vec![p.parse().unwrap()];
+        both.local_routes = vec![p.parse().unwrap()];
+        let mut local_only = exit_routes();
+        local_only.local_routes = vec![p.parse().unwrap()];
+        let mut tun_only = exit_routes();
+        tun_only.lan_routes = vec![p.parse().unwrap()];
         fake.apply(&mut host, &both, true).unwrap();
         fake.take();
 
-        let mut lan_local = exit_routes();
-        lan_local.local_routes = vec!["192.168.1.0/24".parse().unwrap()];
-        fake.apply(&mut host, &lan_local, true).unwrap();
+        *fake.watch.borrow_mut() = Some((p.to_owned(), false));
+        fake.apply(&mut host, &local_only, true).unwrap();
         assert_eq!(
             fake.take(),
             [
-                "throw-add 192.168.1.0/24",
-                "route-del tun0 192.168.1.0/24 table 52",
+                format!("throw-add {p}"),
+                format!("route-del tun0 {p} table 52"),
             ]
         );
+        assert_eq!(fake.kernel_entry(p), Some("throw"));
 
+        fake.apply(&mut host, &both, true).unwrap();
+        assert_eq!(
+            fake.take(),
+            [
+                format!("route-add tun0 {p} table 52"),
+                format!("throw-del {p}")
+            ]
+        );
+        assert_eq!(fake.kernel_entry(p), Some("unicast"));
+
+        fake.apply(&mut host, &tun_only, true).unwrap();
+        assert!(fake.take().is_empty());
+        assert_eq!(fake.watch.borrow().as_ref().map(|w| w.1), Some(false));
+
+        fake.teardown(&mut host);
+        assert!(fake.kernel().is_empty(), "{:?}", fake.kernel());
+    }
+
+    /// A failed initial apply whose throw teardown fails leaves the throw tracked. A retry that
+    /// adds the same prefix as a required TUN route `route replace`s that throw; when the retry
+    /// fails too and its rollback cannot delete the TUN route, the TUN route stays tracked (it
+    /// is what table 52 holds) and the replaced throw is forgotten, so teardown deletes the TUN
+    /// route instead of leaking it.
+    #[test]
+    fn failed_initial_retry_over_a_stale_throw_keeps_the_tun_route_tracked() {
+        let p = "192.168.1.0/24";
+        let fake = FakeIp {
+            fail_route: Some("10.9.0.0/16"),
+            fail_throw_del: Some("192.168.1.0/24"),
+            ..FakeIp::default()
+        };
+        let mut host = LinuxHostNet::new();
+        let mut first = exit_routes();
+        first.local_routes = vec![p.parse().unwrap()];
+        first.routed.push("10.9.0.0/16".parse().unwrap());
+        assert!(fake.apply(&mut host, &first, true).is_err());
+        assert_eq!(host.tracked().1, [p.parse::<IpNet>().unwrap()]);
+        fake.take();
+
+        fake.fail_route_del.set(Some(p));
+        let mut retry = exit_routes();
+        retry.routed.push(p.parse().unwrap());
+        retry.routed.push("10.9.0.0/16".parse().unwrap());
+        assert!(fake.apply(&mut host, &retry, true).is_err());
+        let log = fake.take();
+        assert!(
+            log.contains(&format!("route-add tun0 {p} table 52")),
+            "{log:?}"
+        );
+        assert_eq!(
+            host.tracked(),
+            (&[p.parse::<IpNet>().unwrap()][..], &[][..])
+        );
+        assert_eq!(fake.kernel_entry(p), Some("unicast"));
+
+        fake.fail_route_del.set(None);
         fake.teardown(&mut host);
         let log = fake.take();
         assert!(
-            log.contains(&"throw-del 192.168.1.0/24".to_owned()),
-            "teardown {log:?}"
+            log.contains(&format!("route-del tun0 {p} table 52")),
+            "{log:?}"
         );
-        assert!(
-            !log.contains(&"route-del tun0 192.168.1.0/24 table 52".to_owned()),
-            "teardown {log:?}"
-        );
+        assert!(fake.kernel().is_empty(), "{:?}", fake.kernel());
+    }
+
+    /// The tracked TUN and throw sets match table 52 and stay disjoint after every kind of
+    /// apply: success, a failed required add with rollback, a failed delete (`RouteCleanup`), a
+    /// failed TUN restore, and a rejected interface change. Teardown then removes every route
+    /// we installed.
+    #[test]
+    fn route_sets_match_table_52_after_every_outcome() {
+        let p = "192.168.1.0/24";
+        let fake = FakeIp::default();
+        let mut host = LinuxHostNet::new();
+        let mut tun_lan = exit_routes();
+        tun_lan.lan_routes = vec![p.parse().unwrap()];
+        let mut local = exit_routes();
+        local.local_routes = vec![p.parse().unwrap()];
+        let mut local_fail = local.clone();
+        local_fail.routed.push("10.9.0.0/16".parse().unwrap());
+        let mut tun_fail = tun_lan.clone();
+        tun_fail.routed.push("10.9.0.0/16".parse().unwrap());
+
+        // Success, and a successful TUN -> throw -> TUN switch without a gap.
+        fake.apply(&mut host, &tun_lan, true).unwrap();
+        *fake.watch.borrow_mut() = Some((p.to_owned(), false));
+        fake.apply(&mut host, &local, true).unwrap();
+        fake.apply(&mut host, &tun_lan, true).unwrap();
+        assert_eq!(fake.watch.borrow_mut().take().map(|w| w.1), Some(false));
+
+        // Failed required add: rollback in both directions.
+        fake.fail_routes.borrow_mut().push("10.9.0.0/16");
+        assert!(fake.apply(&mut host, &local_fail, true).is_err());
+        assert_eq!(fake.kernel_entry(p), Some("unicast"));
+        fake.fail_routes.borrow_mut().clear();
+        fake.apply(&mut host, &local, true).unwrap();
+        fake.fail_routes.borrow_mut().push("10.9.0.0/16");
+        assert!(fake.apply(&mut host, &tun_fail, true).is_err());
+        assert_eq!(fake.kernel_entry(p), Some("throw"));
+        fake.fail_routes.borrow_mut().clear();
+
+        // RouteCleanup: the TUN route delete fails after the throw replaced it.
+        fake.apply(&mut host, &tun_lan, true).unwrap();
+        fake.fail_route_del.set(Some(p));
+        assert!(matches!(
+            fake.apply(&mut host, &local, true),
+            Err(HostNetError::RouteCleanup(_))
+        ));
+        assert_eq!(fake.kernel_entry(p), Some("throw"));
+        fake.fail_route_del.set(None);
+
+        // Failed TUN restore on rollback keeps the throw.
+        fake.apply(&mut host, &tun_lan, true).unwrap();
+        *fake.fail_routes.borrow_mut() = vec!["10.9.0.0/16", "192.168.1.0/24"];
+        assert!(fake.apply(&mut host, &local_fail, true).is_err());
+        assert_eq!(fake.kernel_entry(p), Some("throw"));
+        fake.fail_routes.borrow_mut().clear();
+
+        // Interface change rejected before any change.
+        let mut tun1 = local.clone();
+        tun1.if_name = "tun1".to_owned();
+        fake.take();
+        assert!(fake.apply(&mut host, &tun1, true).is_err());
+        assert!(fake.take().is_empty());
+
+        fake.apply(&mut host, &tun_lan, true).unwrap();
+        fake.teardown(&mut host);
+        assert!(fake.kernel().is_empty(), "{:?}", fake.kernel());
+        assert_eq!(host.tracked(), (&[][..], &[][..]));
     }
 
     /// A TUN route that replaced a throw stays the only route for the prefix even when the
