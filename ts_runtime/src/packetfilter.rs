@@ -306,9 +306,14 @@ impl Message<Arc<ts_control::StateUpdate>> for PacketfilterUpdater {
 /// the application netstack accepts packets for. Mirrors `netstack_actor::overlay_addresses`.
 fn self_node_addresses(self_node: &ts_control::Node, enable_ipv6: bool) -> Vec<std::net::IpAddr> {
     let tailnet_address = &self_node.tailnet_address;
-    let mut addrs: Vec<std::net::IpAddr> = vec![tailnet_address.ipv4.addr().into()];
-    if enable_ipv6 {
-        addrs.push(tailnet_address.ipv6.addr().into());
+    let mut addrs: Vec<std::net::IpAddr> = Vec::new();
+    let v4 = tailnet_address.ipv4.addr();
+    if !v4.is_unspecified() {
+        addrs.push(v4.into());
+    }
+    let v6 = tailnet_address.ipv6.addr();
+    if enable_ipv6 && !v6.is_unspecified() {
+        addrs.push(v6.into());
     }
     addrs.push(core::net::Ipv4Addr::new(100, 100, 100, 100).into());
     for vip in self_node.service_addresses() {
