@@ -1776,6 +1776,82 @@ mod tests {
         }
     }
 
+    // Go's transport treats every 1xx but 101 as interim and the reverse proxy relays it
+    // (net/http transport.go:2711-2729, httputil/reverseproxy.go:546-560); the 101 that follows
+    // still switches protocols.
+    #[tokio::test]
+    async fn proxy_relays_interim_heads_before_a_websocket_101() {
+        const HINTS: &[u8] = b"HTTP/1.1 103 Early Hints\r\nLink: </s.css>; rel=preload\r\n\r\n";
+        const SWITCHED: &[u8] =
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+        for nested in [false, true] {
+            let (mut client, mut backend, task) = spawn_proxy(UPGRADE, nested).await;
+            let (buf, end) = read_http_head(&mut backend).await.unwrap();
+            assert_eq!(buf.len(), end, "client bytes arrived before 101");
+            backend
+                .write_all(&[HINTS, SWITCHED].concat())
+                .await
+                .unwrap();
+            let mut early = [0; 5];
+            backend.read_exact(&mut early).await.unwrap();
+            assert_eq!(&early, b"early");
+            backend.write_all(b"pong").await.unwrap();
+            backend.shutdown().await.unwrap();
+            client.shutdown().await.unwrap();
+            let got = drain_to_string(client).await;
+            assert_eq!(got.as_bytes(), [HINTS, SWITCHED, b"pong"].concat());
+            task.await.unwrap();
+        }
+    }
+
+    // A 101 head that fits the byte limit but not the header parser is a bad gateway, never a
+    // forwarded 101 (Go's transport fails ReadResponse and the proxy answers 502).
+    #[tokio::test]
+    async fn proxy_answers_502_to_an_unparseable_upgrade_response() {
+        let mut bad_101 =
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                .to_vec();
+        for i in 0..MAX_HTTP_HEADERS {
+            bad_101.extend_from_slice(format!("X-{i}: v\r\n").as_bytes());
+        }
+        bad_101.extend_from_slice(b"\r\n");
+        for nested in [false, true] {
+            let (client, mut backend, task) = spawn_proxy(UPGRADE, nested).await;
+            let (buf, end) = read_http_head(&mut backend).await.unwrap();
+            assert_eq!(buf.len(), end);
+            backend.write_all(&bad_101).await.unwrap();
+            backend.shutdown().await.unwrap();
+            let got = drain_to_string(client).await;
+            assert!(got.starts_with("HTTP/1.1 502 "), "{got:?}");
+            assert!(!got.contains("101"), "{got:?}");
+            let mut rest = Vec::new();
+            backend.read_to_end(&mut rest).await.unwrap();
+            assert!(rest.is_empty(), "{:?}", String::from_utf8_lossy(&rest));
+            task.await.unwrap();
+        }
+    }
+
+    // Go's server cancels the request when the client closes while the handler waits
+    // (net/http server.go:741-776, 809-817), so a silent backend cannot hold the exchange.
+    #[tokio::test]
+    async fn proxy_upgrade_wait_ends_when_the_client_closes() {
+        const BARE: &[u8] = b"GET /ws HTTP/1.1\r\nHost: h\r\nConnection: Upgrade\r\n\
+            Upgrade: websocket\r\n\r\n";
+        for nested in [false, true] {
+            let (client, mut backend, task) = spawn_proxy(BARE, nested).await;
+            read_http_head(&mut backend).await.unwrap();
+            drop(client);
+            // Bounded only so a regression fails instead of hanging the suite.
+            tokio::time::timeout(std::time::Duration::from_secs(10), task)
+                .await
+                .expect("upgrade wait outlived the client")
+                .unwrap();
+            let mut rest = Vec::new();
+            backend.read_to_end(&mut rest).await.unwrap();
+            assert!(rest.is_empty());
+        }
+    }
+
     #[tokio::test]
     async fn proxy_rejects_malformed_chunked_bodies() {
         let oversized = format!("1;{}\r\na\r\n0\r\n\r\n", "x".repeat(4096));
@@ -1843,7 +1919,10 @@ mod tests {
                 assert_eq!(drain_to_string(client).await.as_bytes(), RESPONSE);
             } else {
                 backend.read_to_end(&mut body).await.unwrap();
-                assert!(!body.ends_with(b"0\r\n\r\n"), "{fields} trailer fields: {body:?}");
+                assert!(
+                    !body.ends_with(b"0\r\n\r\n"),
+                    "{fields} trailer fields: {body:?}"
+                );
             }
             task.await.unwrap();
         }
