@@ -8,6 +8,7 @@ use crate::util::{deserialize_base64_string, deserialize_string_list, deserializ
 
 /// Represents the kind of ping to perform.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[non_exhaustive]
 pub enum PingType {
     /// Control-to-Node (C2N). Special type of ping sent from the control plane to the local node.
     #[serde(rename = "c2n")]
@@ -26,6 +27,10 @@ pub enum PingType {
     /// Peer API endpoint.
     #[serde(rename = "peerapi")]
     PeerApi,
+    /// A ping type this client does not know. Go ignores these without rejecting the request
+    /// (`control/controlclient/direct.go:1661-1667`), so decoding must preserve the map poll.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Request from the control plane to the local node to probe something.
