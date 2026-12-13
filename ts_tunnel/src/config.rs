@@ -81,8 +81,8 @@ pub struct PeerConfig {
     /// outage for that pair. A change applies from the next handshake; live sessions are kept.
     ///
     /// Go tailscaled enables it for a peer when `peer.Cap >= 152` and the peer lacks the
-    /// `disable-hybrid-handshakes` node capability. This crate advertises capability version 125,
-    /// so Go peers always configure it classic: leave this `false` for them.
+    /// `disable-hybrid-handshakes` node capability. Go peers read our declared version too.
+    /// While `geiserx_ts_runtime` declares 125 it keeps this field false for every peer.
     pub hybrid: bool,
 }
 

@@ -9,6 +9,7 @@ use kameo::{
     message::{Context, Message},
 };
 use tokio::sync::mpsc;
+use ts_capabilityversion::CapabilityVersion;
 use ts_dataplane::{AdvertisementTarget, DiscoAdvertisementState};
 use ts_packet::PacketMut;
 use ts_transport::{OverlayTransportId, PeerId, UnderlayTransportId};
@@ -789,6 +790,7 @@ fn apply_snapshot(
         &mut dp.wireguard,
         &state,
         contested,
+        CapabilityVersion::CURRENT,
         persistent_keepalive_interval,
         withheld,
         control_now,
@@ -823,6 +825,7 @@ pub(crate) fn apply_peer_state(
     wg: &mut ts_tunnel::Endpoint,
     msg: &PeerState,
     contested: HashSet<PeerId>,
+    self_cap: CapabilityVersion,
     persistent_keepalive_interval: Option<std::time::Duration>,
     withheld: &mut Withheld,
     control_now: &dyn Fn() -> chrono::DateTime<chrono::Utc>,
@@ -871,7 +874,7 @@ pub(crate) fn apply_peer_state(
         {
             wg.remove_peer(holder);
         }
-        apply_tunnel_peer(wg, id, node, persistent_keepalive_interval);
+        apply_tunnel_peer(wg, id, node, self_cap, persistent_keepalive_interval);
     }
 
     // Log a conflict when it starts or changes, not again on every snapshot while it lasts.
@@ -927,11 +930,26 @@ pub(crate) fn contested_rows(peers: &crate::peer_tracker::PeerDb) -> HashSet<Pee
     contested
 }
 
+/// Match Go's `peerUsesHybridHandshakes` (`ipn/ipnlocal/node_backend.go`). Only the peer's
+/// `CapMap` carries the switch. Ignore our own node attributes and the legacy `Capabilities` list.
+///
+/// A mismatched handshake is dropped without fallback. A Go peer reads our advertised version
+/// and uses classic below 152, so we must also gate hybrid on our own declaration.
+fn peer_uses_hybrid_handshakes(self_cap: CapabilityVersion, peer: &ts_control::Node) -> bool {
+    self_cap >= CapabilityVersion::V152
+        && peer.cap >= CapabilityVersion::V152
+        && !peer.has_node_attr(ts_control::NODE_ATTR_DISABLE_HYBRID_HANDSHAKES)
+}
+
 /// Keep expired peers in the control snapshot for status, but remove all tunnel authority.
+///
+/// A live row's handshake kind follows [`peer_uses_hybrid_handshakes`] each time it is applied.
+/// The tunnel keeps live sessions when the kind changes, and the next handshake uses the new one.
 fn apply_tunnel_peer(
     wg: &mut ts_tunnel::Endpoint,
     id: PeerId,
     node: &ts_control::Node,
+    self_cap: CapabilityVersion,
     persistent_keepalive_interval: Option<std::time::Duration>,
 ) {
     let id = ts_tunnel::PeerId(id.0);
@@ -946,12 +964,7 @@ fn apply_tunnel_peer(
             psk: [0u8; 32].into(),
             // Keep the peer's path warm; None is the embedder's opt-out.
             persistent_keepalive_interval,
-            // Classic for every peer. Go enables hybrid toward a peer when `peer.Cap >= 152`
-            // (tailscale `ipn/ipnlocal/node_backend.go`, `peerUsesHybridHandshakes`); we advertise
-            // 125, so every Go peer is classic toward us and drops a hybrid handshake from us.
-            // Porting that predicate needs our own advertised capability >= 152 as well, and must
-            // read an absent `Cap` as 0.
-            hybrid: false,
+            hybrid: peer_uses_hybrid_handshakes(self_cap, node),
         },
     );
 }
@@ -1167,7 +1180,7 @@ mod tests {
         let id = PeerId(1);
         let tunnel_id = ts_tunnel::PeerId(id.0);
         peer.node_key = ts_tunnel::NodeKeyPair::new().public;
-        apply_tunnel_peer(&mut wg, id, &peer, None);
+        apply_tunnel_peer(&mut wg, id, &peer, CapabilityVersion::CURRENT, None);
         assert_eq!(wg.peer_key(tunnel_id), Some(peer.node_key));
         // Stage a handshake so expiry must also remove its queue, ID and retransmit timer.
         assert!(
@@ -1177,14 +1190,15 @@ mod tests {
         );
         assert!(wg.next_event().is_some());
         peer.expired = true;
-        apply_tunnel_peer(&mut wg, id, &peer, None);
+        apply_tunnel_peer(&mut wg, id, &peer, CapabilityVersion::CURRENT, None);
         assert_eq!(wg.peer_key(tunnel_id), None);
         assert!(wg.next_event().is_none());
         assert!(!wg.remove_peer(tunnel_id));
-        apply_tunnel_peer(&mut wg, id, &peer, None); // Repeated expired snapshot is idempotent.
+        // Repeated expired snapshot is idempotent.
+        apply_tunnel_peer(&mut wg, id, &peer, CapabilityVersion::CURRENT, None);
         assert_eq!(wg.peer_key(tunnel_id), None);
         peer.expired = false;
-        apply_tunnel_peer(&mut wg, id, &peer, None);
+        apply_tunnel_peer(&mut wg, id, &peer, CapabilityVersion::CURRENT, None);
         assert_eq!(wg.peer_key(tunnel_id), Some(peer.node_key));
         assert!(wg.next_event().is_none());
     }
@@ -1221,6 +1235,7 @@ mod tests {
             wg,
             state,
             contested_rows(&state.peers),
+            CapabilityVersion::CURRENT,
             None,
             withheld,
             &crate::peer_tracker::local_now,
@@ -1679,6 +1694,7 @@ mod tests {
             wg,
             state,
             contested_rows(&state.peers),
+            CapabilityVersion::CURRENT,
             None,
             withheld,
             &|| now,
@@ -1719,6 +1735,7 @@ mod tests {
             &mut wg,
             &state,
             HashSet::new(),
+            CapabilityVersion::CURRENT,
             None,
             &mut Withheld::default(),
             &|| panic!("no claim here has a deadline"),
@@ -1775,6 +1792,7 @@ mod tests {
             &mut wg,
             &snapshot(&db, &[b], &[]),
             HashSet::new(),
+            CapabilityVersion::CURRENT,
             None,
             &mut Withheld::default(),
             &|| panic!("an existing claim is not judged"),
@@ -1795,6 +1813,7 @@ mod tests {
             &mut wg,
             &snapshot(&db, &ids, &[]),
             HashSet::new(),
+            CapabilityVersion::CURRENT,
             None,
             &mut Withheld::default(),
             &|| {
@@ -2337,5 +2356,432 @@ mod tests {
         let from_b = pair.b.process_inbound_from(Some(pair.a_at_b), reply);
         let (at_a, _) = pair.carry_to_a(datagrams(from_b.to_peers));
         assert_eq!(at_a, vec![b"queued".to_vec()]);
+    }
+
+    /// The per-peer handshake kind (Go `peerUsesHybridHandshakes`, `ipn/ipnlocal/node_backend.go`,
+    /// `peer.Cap() >= 152 && !peer.HasCap(nodecap.DisableHybridHandshakes)`), as the tunnel is
+    /// configured from a peer row.
+    ///
+    /// The mode is read off the wire: a fresh initiation is 1348 bytes hybrid and 148 classic. A
+    /// `self_cap` of `V152` is passed to the function under test by the tests themselves. The
+    /// production caller passes the declared version, which is below 152, so no peer is hybrid.
+    mod hybrid {
+        use std::time::{Duration, Instant};
+
+        use ts_control::NODE_ATTR_DISABLE_HYBRID_HANDSHAKES as SWITCH;
+
+        use super::*;
+
+        const V152: CapabilityVersion = CapabilityVersion::V152;
+        const HYBRID_INITIATION: usize = 1348;
+        const CLASSIC_INITIATION: usize = 148;
+
+        fn cap(version: u16) -> CapabilityVersion {
+            if version == 0 {
+                CapabilityVersion::ZERO
+            } else {
+                CapabilityVersion::new(version).expect("a defined version")
+            }
+        }
+
+        /// A peer row with `Cap` `version` (0 for "control sent none"), the switch in its `CapMap`
+        /// if `map_switch`, and in the legacy `Capabilities` list if `legacy_switch`.
+        fn row(version: u16, map_switch: bool, legacy_switch: bool) -> Node {
+            let mut n = node("p", "192.0.2.1/32", "2001:db8::1/128", false);
+            n.cap = cap(version);
+            if map_switch {
+                n.cap_map.insert(SWITCH.to_string(), Vec::new());
+            }
+            if legacy_switch {
+                n.extra.capabilities.push(SWITCH.to_string());
+            }
+            n
+        }
+
+        /// The initiation `ep` sends to a peer it has no session with.
+        fn first_initiation_len(ep: &mut ts_tunnel::Endpoint, id: ts_tunnel::PeerId) -> usize {
+            let mut sent = ep.send([(id, vec![PacketMut::from(&b"x"[..])])]).to_peers;
+            let packets = sent.remove(&id).expect("an initiation");
+            assert_eq!(packets.len(), 1);
+            packets[0].as_ref().len()
+        }
+
+        /// The kind of handshake a fresh tunnel starts toward `peer` after `apply_tunnel_peer`.
+        fn fresh_kind(self_cap: CapabilityVersion, peer: &Node) -> usize {
+            let mut peer = peer.clone();
+            peer.node_key = ts_tunnel::NodeKeyPair::new().public;
+            let mut wg = ts_tunnel::Endpoint::new(ts_tunnel::NodeKeyPair::new());
+            apply_tunnel_peer(&mut wg, PeerId(1), &peer, self_cap, None);
+            first_initiation_len(&mut wg, ts_tunnel::PeerId(1))
+        }
+
+        /// Go's predicate with this client's own declaration as a further term. `self_cap` is
+        /// what a Go peer reads about us, and a peer at 152 or later goes hybrid toward us then.
+        #[test]
+        fn predicate_truth_table() {
+            // (self_cap, peer Cap, switch in CapMap, switch only in the legacy list, hybrid)
+            let table: &[(u16, u16, bool, bool, bool)] = &[
+                // Cap below, at and above 152, and absent.
+                (152, 151, false, false, false),
+                (152, 152, false, false, true),
+                (152, 153, false, false, true),
+                (152, 160, false, false, true),
+                (152, 0, false, false, false),
+                // The switch on the peer's CapMap turns it off at and above 152.
+                (152, 152, true, false, false),
+                (152, 160, true, false, false),
+                (152, 151, true, false, false),
+                (152, 0, true, false, false),
+                // The legacy list is not read: Go's `HasCap` looks at `CapMap` only.
+                (152, 152, false, true, true),
+                (152, 160, false, true, true),
+                (152, 151, false, true, false),
+                (152, 152, true, true, false),
+                // Our own declaration is a term: below 152 nothing is hybrid.
+                (125, 152, false, false, false),
+                (125, 160, false, false, false),
+                (151, 152, false, false, false),
+                (151, 160, false, false, false),
+                (153, 152, false, false, true),
+                (160, 152, false, false, true),
+            ];
+            for &(own, theirs, map_switch, legacy_switch, expected) in table {
+                assert_eq!(
+                    peer_uses_hybrid_handshakes(cap(own), &row(theirs, map_switch, legacy_switch)),
+                    expected,
+                    "self {own}, peer Cap {theirs}, CapMap switch {map_switch}, legacy {legacy_switch}"
+                );
+            }
+        }
+
+        /// This build declares `CURRENT`, below 152, so the predicate is false for every peer and
+        /// the tunnel stays classic. The declaration change must replace this test.
+        #[test]
+        fn nothing_is_hybrid_at_the_declared_version() {
+            assert!(CapabilityVersion::CURRENT < V152);
+            for version in [0, 151, 152, 160] {
+                let mut peer = row(version, false, false);
+                peer.node_key = ts_tunnel::NodeKeyPair::new().public;
+                let mut db = PeerDb::default();
+                let id = db.upsert(&peer);
+                let mut dp = plane(&ts_tunnel::NodeKeyPair::new());
+                // Go through the production caller, including its choice of local version.
+                snap(
+                    &mut dp,
+                    &mut Withdrawal::default(),
+                    &mut Withheld::default(),
+                    &Arc::new(snapshot(&db, &[id], &[])),
+                );
+                assert_eq!(
+                    first_initiation_len(&mut dp.wireguard, ts_tunnel::PeerId(id.0)),
+                    CLASSIC_INITIATION
+                );
+            }
+        }
+
+        /// Two endpoints: `a` is configured from a row through `apply_peer_state`, as the
+        /// dataplane does, and `b` is configured by hand with the kind `b_hybrid`.
+        struct Pair {
+            a: ts_tunnel::Endpoint,
+            b: ts_tunnel::Endpoint,
+            db: PeerDb,
+            peer: Node,
+            self_cap: CapabilityVersion,
+            /// `b` as `a` knows it, and `a` as `b` knows it.
+            on_a: PeerId,
+            on_b: ts_tunnel::PeerId,
+            withheld: Withheld,
+        }
+
+        impl Pair {
+            fn new(self_cap: CapabilityVersion, mut peer: Node, b_hybrid: bool) -> Self {
+                let (a_keys, b_keys) =
+                    (ts_tunnel::NodeKeyPair::new(), ts_tunnel::NodeKeyPair::new());
+                peer.node_key = b_keys.public;
+                let on_b = ts_tunnel::PeerId(900);
+                let mut b = ts_tunnel::Endpoint::new(b_keys);
+                b.upsert_peer(
+                    on_b,
+                    ts_tunnel::PeerConfig {
+                        key: a_keys.public,
+                        psk: [0u8; 32].into(),
+                        persistent_keepalive_interval: None,
+                        hybrid: b_hybrid,
+                    },
+                );
+                let mut pair = Self {
+                    a: ts_tunnel::Endpoint::new(a_keys),
+                    b,
+                    db: PeerDb::default(),
+                    on_a: PeerId(0),
+                    peer,
+                    self_cap,
+                    on_b,
+                    withheld: Withheld::default(),
+                };
+                pair.publish();
+                pair
+            }
+
+            /// Upsert the current row and apply the snapshot, as the dataplane actor does.
+            fn publish(&mut self) {
+                self.on_a = self.db.upsert(&self.peer);
+                let state = snapshot(&self.db, &[self.on_a], &[]);
+                apply_peer_state(
+                    &mut self.a,
+                    &state,
+                    contested_rows(&state.peers),
+                    self.self_cap,
+                    None,
+                    &mut self.withheld,
+                    &crate::peer_tracker::local_now,
+                );
+            }
+
+            /// Control restates the row with `change` applied: same node, same key.
+            fn change_row(&mut self, change: impl FnOnce(&mut Node)) {
+                change(&mut self.peer);
+                self.publish();
+            }
+
+            fn a_id(&self) -> ts_tunnel::PeerId {
+                ts_tunnel::PeerId(self.on_a.0)
+            }
+
+            /// `a` sends `payload` and `b` delivers it, or not.
+            fn a_to_b(&mut self, payload: &[u8]) -> Vec<Vec<u8>> {
+                let id = self.a_id();
+                let mut sent = self.a.send([(id, vec![PacketMut::from(payload)])]).to_peers;
+                let mut delivered = self.b.recv(sent.remove(&id).unwrap_or_default()).to_local;
+                delivered
+                    .remove(&self.on_b)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|p| p.as_ref().to_vec())
+                    .collect()
+            }
+
+            /// Complete a handshake from `a`, whatever its kind, and check that data flows.
+            fn establish(&mut self) {
+                let (id, on_b) = (self.a_id(), self.on_b);
+                let mut sent = self
+                    .a
+                    .send([(id, vec![PacketMut::from(&b"first"[..])])])
+                    .to_peers;
+                let init = sent.remove(&id).expect("an initiation");
+                let mut reply = self.b.recv(init).to_peers;
+                let resp = reply.remove(&on_b).expect("b answers the initiation");
+                let mut data = self.a.recv(resp).to_peers;
+                let data = data.remove(&id).expect("a sends the queued data");
+                let mut delivered = self.b.recv(data).to_local;
+                assert!(delivered.remove(&on_b).is_some_and(|d| !d.is_empty()));
+            }
+
+            /// Check that the live session still carries data from `a` to `b`, then let `a`'s
+            /// new-handshake timer fire (it heard nothing back) and return the length of the
+            /// fresh initiation it sends.
+            fn session_kept_then_rekey_len(&mut self) -> usize {
+                let delivered = self.a_to_b(b"still up");
+                assert_eq!(delivered.len(), 1, "the session carries data");
+                assert!(delivered[0].starts_with(b"still up"));
+                let id = self.a_id();
+                let mut fired = self
+                    .a
+                    .dispatch_events(Instant::now() + Duration::from_secs(16))
+                    .to_peers;
+                let packets = fired.remove(&id).expect("a starts a new handshake");
+                assert_eq!(packets.len(), 1);
+                packets[0].as_ref().len()
+            }
+        }
+
+        /// A new row's kind follows Go's predicate: 152 and 160 hybrid (so neither `>` nor `==`
+        /// stands in for `>=`), 151 and an absent `Cap` classic.
+        #[test]
+        fn a_new_row_starts_the_handshake_its_cap_selects() {
+            for (version, expected) in [
+                (152, HYBRID_INITIATION),
+                (160, HYBRID_INITIATION),
+                (151, CLASSIC_INITIATION),
+                (0, CLASSIC_INITIATION),
+            ] {
+                assert_eq!(
+                    fresh_kind(V152, &row(version, false, false)),
+                    expected,
+                    "Cap {version}"
+                );
+            }
+        }
+
+        /// A peer whose row goes from 151 to 152 keeps its session. The next handshake is hybrid.
+        #[test]
+        fn a_flip_up_to_152_changes_only_the_next_handshake() {
+            let mut pair = Pair::new(V152, row(151, false, false), false);
+            pair.establish();
+            pair.change_row(|n| n.cap = V152);
+            assert_eq!(pair.session_kept_then_rekey_len(), HYBRID_INITIATION);
+        }
+
+        /// A peer whose row goes from 152 to 151 keeps its session. The next handshake is
+        /// classic.
+        #[test]
+        fn a_flip_down_to_151_changes_only_the_next_handshake() {
+            let mut pair = Pair::new(V152, row(152, false, false), true);
+            pair.establish();
+            pair.change_row(|n| n.cap = cap(151));
+            assert_eq!(pair.session_kept_then_rekey_len(), CLASSIC_INITIATION);
+        }
+
+        /// Adding the switch to a 152 row turns the next handshake classic, and removing it turns
+        /// it hybrid again. The key is the full URL, with a null (empty) value as on the wire.
+        #[test]
+        fn the_switch_flips_only_the_next_handshake_either_way() {
+            let mut pair = Pair::new(V152, row(152, false, false), true);
+            pair.establish();
+            pair.change_row(|n| {
+                n.cap_map.insert(SWITCH.to_string(), Vec::new());
+            });
+            assert_eq!(pair.session_kept_then_rekey_len(), CLASSIC_INITIATION);
+
+            let mut pair = Pair::new(V152, row(152, true, false), false);
+            pair.establish();
+            pair.change_row(|n| {
+                n.cap_map.remove(SWITCH);
+            });
+            assert_eq!(pair.session_kept_then_rekey_len(), HYBRID_INITIATION);
+        }
+
+        /// Classic throughout: the switch toggled on a 151 row, 151 to 152 together with the switch,
+        /// and a disabled 152 row going to a plain 151 row.
+        #[test]
+        fn the_switch_and_a_low_cap_keep_the_handshake_classic() {
+            let mut pair = Pair::new(V152, row(151, false, false), false);
+            pair.establish();
+            pair.change_row(|n| {
+                n.cap_map.insert(SWITCH.to_string(), Vec::new());
+            });
+            assert_eq!(pair.session_kept_then_rekey_len(), CLASSIC_INITIATION);
+
+            let mut pair = Pair::new(V152, row(151, false, false), false);
+            pair.establish();
+            pair.change_row(|n| {
+                n.cap = V152;
+                n.cap_map.insert(SWITCH.to_string(), Vec::new());
+            });
+            assert_eq!(pair.session_kept_then_rekey_len(), CLASSIC_INITIATION);
+
+            let mut pair = Pair::new(V152, row(152, true, false), false);
+            pair.establish();
+            pair.change_row(|n| {
+                n.cap = cap(151);
+                n.cap_map.remove(SWITCH);
+            });
+            assert_eq!(pair.session_kept_then_rekey_len(), CLASSIC_INITIATION);
+        }
+
+        /// Declaring below 152 keeps a 152 row classic, with a session or without. The change
+        /// that declares 152 replaces this with the 152 case.
+        #[test]
+        fn a_152_row_is_classic_while_we_declare_less() {
+            for own in [CapabilityVersion::CURRENT, cap(151)] {
+                assert_eq!(fresh_kind(own, &row(152, false, false)), CLASSIC_INITIATION);
+                let mut pair = Pair::new(own, row(152, false, false), false);
+                pair.establish();
+                pair.change_row(|n| n.cap = cap(160));
+                assert_eq!(pair.session_kept_then_rekey_len(), CLASSIC_INITIATION);
+            }
+        }
+
+        /// A DERP-only row (no underlay endpoints) and a direct row, both at 152, are both hybrid:
+        /// the kind does not depend on the path.
+        #[test]
+        fn derp_only_and_direct_rows_are_both_hybrid() {
+            let mut derp_only = row(152, false, false);
+            derp_only.underlay_addresses.clear();
+            derp_only.derp_region = Some(ts_derp::RegionId(std::num::NonZeroU32::new(1).unwrap()));
+            let mut direct = row(152, false, false);
+            direct.underlay_addresses = vec!["192.0.2.7:41641".parse().unwrap()];
+            direct.derp_region = None;
+            for peer in [derp_only, direct] {
+                assert_eq!(fresh_kind(V152, &peer), HYBRID_INITIATION);
+            }
+        }
+
+        /// With the function under test given 152 (and no production switch involved), a
+        /// hybrid session forms between two endpoints and data flows both ways.
+        #[test]
+        fn a_hybrid_session_forms_between_two_endpoints_at_152() {
+            let mut pair = Pair::new(V152, row(152, false, false), true);
+            let (id, on_b) = (pair.a_id(), pair.on_b);
+            let mut sent = pair
+                .a
+                .send([(id, vec![PacketMut::from(&b"ping"[..])])])
+                .to_peers;
+            let init = sent.remove(&id).expect("an initiation");
+            assert_eq!(init[0].as_ref().len(), HYBRID_INITIATION);
+            let mut reply = pair.b.recv(init).to_peers;
+            let resp = reply.remove(&on_b).expect("b answers");
+            assert_eq!(resp[0].as_ref().len(), 1196, "the hybrid response");
+            let established = pair.a.recv(resp);
+            assert_eq!(established.sessions_established, [id]);
+            let mut established = established.to_peers;
+            let data = established.remove(&id).expect("queued data");
+            let mut delivered = pair.b.recv(data).to_local;
+            assert!(
+                delivered.remove(&on_b).unwrap()[0]
+                    .as_ref()
+                    .starts_with(b"ping")
+            );
+            // And back.
+            let mut back = pair
+                .b
+                .send([(on_b, vec![PacketMut::from(&b"pong"[..])])])
+                .to_peers;
+            let mut delivered = pair.a.recv(back.remove(&on_b).unwrap()).to_local;
+            assert!(
+                delivered.remove(&id).unwrap()[0]
+                    .as_ref()
+                    .starts_with(b"pong")
+            );
+        }
+
+        /// One side hybrid and the other classic is dropped, in both orientations: no response and
+        /// no session, whichever side initiates.
+        #[test]
+        fn a_mismatch_is_dropped() {
+            // `a` hybrid (152 row), `b` classic.
+            let mut pair = Pair::new(V152, row(152, false, false), false);
+            let id = pair.a_id();
+            let mut sent = pair
+                .a
+                .send([(id, vec![PacketMut::from(&b"x"[..])])])
+                .to_peers;
+            let init = sent.remove(&id).expect("an initiation");
+            assert_eq!(init[0].as_ref().len(), HYBRID_INITIATION);
+            let reply = pair.b.recv(init);
+            assert!(reply.to_peers.is_empty() && reply.sessions_established.is_empty());
+
+            // `a` classic (151 row), `b` hybrid.
+            let mut pair = Pair::new(V152, row(151, false, false), true);
+            let (id, on_b) = (pair.a_id(), pair.on_b);
+            let mut sent = pair
+                .a
+                .send([(id, vec![PacketMut::from(&b"x"[..])])])
+                .to_peers;
+            let init = sent.remove(&id).expect("an initiation");
+            assert_eq!(init[0].as_ref().len(), CLASSIC_INITIATION);
+            let reply = pair.b.recv(init);
+            assert!(reply.to_peers.is_empty() && reply.sessions_established.is_empty());
+
+            // `b` initiates in its own mode toward an `a` that is classic: `a` drops it too.
+            let mut sent = pair
+                .b
+                .send([(on_b, vec![PacketMut::from(&b"y"[..])])])
+                .to_peers;
+            let init = sent.remove(&on_b).expect("an initiation");
+            assert_eq!(init[0].as_ref().len(), HYBRID_INITIATION);
+            let reply = pair.a.recv(init);
+            assert!(reply.to_peers.is_empty() && reply.sessions_established.is_empty());
+        }
     }
 }
