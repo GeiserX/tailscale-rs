@@ -75,6 +75,12 @@ macro_rules! _create_x25519_base_key_type {
                     return Err($crate::ParseError::InvalidFormat)
                 }
 
+                // Go `fromHexChar` (`types/key/util.go:90-101`) takes only `0-9a-fA-F`.
+                // `from_str_radix` below also takes a leading `+` ("+f" is 15), so check first.
+                if !hex_str.bytes().all(|c| c.is_ascii_hexdigit()) {
+                    return Err($crate::ParseError::InvalidFormat);
+                }
+
                 let mut key = $key_name([0u8; $key_name::KEY_LEN_BYTES]);
                 for i in (0..$key_name::KEY_LEN_HEX_STR).step_by(2) {
                     // The length check above guarantees the byte length, but a multi-byte UTF-8

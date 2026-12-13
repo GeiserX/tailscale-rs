@@ -283,6 +283,25 @@ mod debug_redaction_tests {
             "a non-ASCII body must be a parse error, not a panic"
         );
     }
+
+    /// Go `parseHex` (`types/key/util.go:70-101`) takes only `0-9a-fA-F`, so a `+` in a key body
+    /// is refused, though `u8::from_str_radix("+f", 16)` is `Ok(15)`. Upper case is accepted, as
+    /// Go's `fromHexChar` accepts it.
+    #[test]
+    fn key_body_takes_only_hex_digits_like_go() {
+        use core::str::FromStr;
+
+        let plus = alloc::format!("nodekey:+f{}", "0".repeat(62));
+        assert_eq!(
+            NodePublicKey::from_str(&plus),
+            Err(super::ParseError::InvalidFormat)
+        );
+        let upper = alloc::format!("nodekey:{}", "AB".repeat(32));
+        assert_eq!(
+            NodePublicKey::from_str(&upper).map(|k| k.to_bytes()),
+            Ok([0xab; 32])
+        );
+    }
 }
 
 #[cfg(all(test, feature = "serde"))]
