@@ -318,6 +318,26 @@ impl Runtime {
         let lease_released = profile_lease.as_ref().map(|lease| lease.released());
         let store_owner = tka_store.owner();
         let store_released = store_owner.released();
+        // PeerAPI runs only on the userspace netstack (`MagicDnsActor`), which is not spawned in
+        // TUN mode. Refuse `peerapi_port` with a TUN transport before starting any actors so we
+        // never advertise a `peerapi4` service without a listener behind it (Go builds its service
+        // list from bound listeners: `ipn/ipnlocal/local.go:6026-6046,6852-6888`). Keep builds
+        // without the `tun` feature returning `TunUnavailable` via the transport match below.
+        #[cfg(feature = "tun")]
+        if config.peerapi_port.is_some()
+            && matches!(config.transport_mode, ts_control::TransportMode::Tun(_))
+        {
+            tracing::error!(
+                port = config.peerapi_port,
+                "peerapi_port is only supported with the userspace netstack transport"
+            );
+            return Err(Error {
+                kind: ErrorKind::UnsupportedInTunMode,
+                target_actor: None,
+                message_ty: None,
+            });
+        }
+
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         // The exit-node selector, accept-routes, and accept-dns preferences are live `watch` cells so
@@ -2636,5 +2656,82 @@ mod tests {
             flatten_tka_send_err(e),
             ts_control::TkaSyncError::Unsupported
         );
+    }
+
+    /// TUN mode spawns no `MagicDnsActor` / PeerAPI listener, so setting `peerapi_port` together
+    /// with a TUN transport must fail startup with `UnsupportedInTunMode` before any device open
+    /// or control registration, rather than advertising an unbound `peerapi4` service.
+    #[cfg(feature = "tun")]
+    #[tokio::test]
+    async fn tun_mode_rejects_peerapi_port() {
+        let config = ts_control::Config {
+            server_url: "http://127.0.0.1:0".parse().unwrap(),
+            disable_port_mapper: true,
+            transport_mode: ts_control::TransportMode::Tun(ts_control::TunConfig {
+                name: None,
+                mtu: None,
+            }),
+            peerapi_port: Some(41641),
+            ..Default::default()
+        };
+        let err = Runtime::spawn(config, None, ts_keys::NodeState::generate())
+            .await
+            .err()
+            .expect("TUN transport with peerapi_port must fail startup");
+        assert_eq!(err.kind, ErrorKind::UnsupportedInTunMode);
+    }
+
+    /// Local Taildrop inbox access (`taildrop_dir` without `peerapi_port`) does not depend on a
+    /// PeerAPI listener and must continue to start in TUN mode.
+    #[cfg(feature = "tun")]
+    #[tokio::test]
+    async fn tun_mode_allows_taildrop_dir_without_peerapi_port() {
+        let dir =
+            std::env::temp_dir().join(format!("ts-rs-tun-taildrop-inbox-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        let config = ts_control::Config {
+            server_url: "http://127.0.0.1:0".parse().unwrap(),
+            disable_port_mapper: true,
+            transport_mode: ts_control::TransportMode::Tun(ts_control::TunConfig {
+                name: None,
+                mtu: None,
+            }),
+            peerapi_port: None,
+            taildrop_dir: Some(dir.clone()),
+            ..Default::default()
+        };
+        let runtime = Runtime::spawn(config, None, ts_keys::NodeState::generate())
+            .await
+            .expect("TUN transport with taildrop_dir and no peerapi_port must succeed");
+        assert!(
+            runtime.taildrop_store().is_some(),
+            "local Taildrop store must be initialized in TUN mode"
+        );
+        runtime
+            .graceful_shutdown(Some(Duration::from_secs(3)))
+            .await;
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// Builds without the `tun` feature must keep reporting `TunUnavailable` first, even when
+    /// `peerapi_port` is also set.
+    #[cfg(not(feature = "tun"))]
+    #[tokio::test]
+    async fn tun_without_feature_returns_tun_unavailable_with_peerapi_port() {
+        let config = ts_control::Config {
+            server_url: "http://127.0.0.1:0".parse().unwrap(),
+            disable_port_mapper: true,
+            transport_mode: ts_control::TransportMode::Tun(ts_control::TunConfig {
+                name: None,
+                mtu: None,
+            }),
+            peerapi_port: Some(41641),
+            ..Default::default()
+        };
+        let err = Runtime::spawn(config, None, ts_keys::NodeState::generate())
+            .await
+            .err()
+            .expect("TUN transport without the tun feature must fail startup");
+        assert_eq!(err.kind, ErrorKind::TunUnavailable);
     }
 }
