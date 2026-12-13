@@ -2344,7 +2344,8 @@ impl Authority {
     /// parent (parent known in `storage` or an earlier entry of `updates`, [`Aum::static_validate`],
     /// valid signatures under the keys trusted at that parent, and `apply_verified_aum` rules)
     /// **before** any AUM is committed into `storage`. If any update fails verification, the whole
-    /// call fails and `storage` is left untouched.
+    /// call fails and `storage` is left untouched. As in Go, an error while recomputing the active
+    /// chain after the commit (the slow path) leaves the verified AUMs in `storage`.
     ///
     /// When `updates` linearly extends `self.head` (and `self.head` has no existing children in
     /// `storage`), the head-chain fastpath (`tka/tka.go:645-653`) returns the folded state
@@ -8582,6 +8583,54 @@ mod tests {
             TkaError::BadKeyState
         );
         assert_eq!(store.len(), 2);
+    }
+
+    /// Go `Authority.InformIdempotent` (`tka/tka.go:618-625`, `computeStateAt`): a fork off a
+    /// stored AUM that is neither HEAD nor a checkpoint gets its parent's state by walking storage
+    /// back to the checkpoint. A key added after that parent does not count; a key trusted there
+    /// does.
+    #[test]
+    fn inform_verifies_fork_off_stored_non_checkpoint_against_its_parent_state() {
+        use std::time::{Duration, SystemTime};
+
+        let g = signed_checkpoint_genesis(&[1], 1);
+        let mut a1 = child(&g, AumKind::AddKey, Some(test_aum_key(2, 1)), Vec::new());
+        sign_aum(&mut a1, &[1]);
+        let mut a2 = child(&a1, AumKind::NoOp, None, Vec::new());
+        sign_aum(&mut a2, &[1]);
+        let mut a3 = child(&a2, AumKind::AddKey, Some(test_aum_key(3, 1)), Vec::new());
+        sign_aum(&mut a3, &[1]);
+
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
+        let mut store = MemAumStore::new();
+        for aum in [&g, &a1, &a2, &a3] {
+            store.insert_at(aum.clone(), t0);
+        }
+        let auth = Authority::from_verified_chain(
+            VerifiedAumChain::verify(&[g.clone(), a1.clone(), a2.clone(), a3.clone()])
+                .expect("initial chain"),
+        );
+
+        // Key 3 is trusted at HEAD (a3) but not at a1.
+        let mut late_key_fork = child(&a1, AumKind::NoOp, None, Vec::new());
+        sign_aum(&mut late_key_fork, &[3]);
+        assert_eq!(
+            auth.inform_at(&mut store, g.hash(), &[late_key_fork], t0)
+                .unwrap_err(),
+            TkaError::UntrustedKey
+        );
+        assert_eq!(
+            store.len(),
+            4,
+            "store must remain untouched on failed Inform"
+        );
+
+        // Key 2 is trusted at a1, so the same fork signed by it verifies and is stored.
+        let mut fork = child(&a1, AumKind::NoOp, None, Vec::new());
+        sign_aum(&mut fork, &[2]);
+        auth.inform_at(&mut store, g.hash(), core::slice::from_ref(&fork), t0)
+            .expect("fork signed by a key trusted at its parent verifies");
+        assert!(store.aum(&fork.hash()).is_some());
     }
 
     /// Go `Authority.InformIdempotent` (`tka/tka.go:585-587`, `:608-611`): empty updates fail;
