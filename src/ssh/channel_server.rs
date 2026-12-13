@@ -171,7 +171,8 @@ pub struct SshActionResponse {
 /// The server calls [`get`](Self::get) once per attempt and does the retries, the backoff, the
 /// timeout and the JSON decoding itself.
 pub trait SshActionFetcher: Send + Sync {
-    /// The configured control server, used to validate the delegate authority.
+    /// The configured control server. The delegate request never uses it to route: like Go, the
+    /// target always goes to control over its Noise channel, whatever host the URL names.
     fn control_url(&self) -> &url::Url {
         &ts_control::DEFAULT_CONTROL_SERVER
     }
@@ -287,6 +288,10 @@ fn query_escape(s: &str) -> String {
 /// host (so Headscale and reverse-proxied control servers that write a different host work),
 /// refuse userinfo / `//` paths / backslashes / control characters, and return only the
 /// origin-form path and query. The URL's host is never dialed.
+///
+/// A `.` or `..` path segment is refused too. Go sends the path as written (`url.Parse` keeps dot
+/// segments), but the `url` crate would resolve them, so a client-chosen `$SSH_USER` of `..` in a
+/// path would move the request to another control endpoint.
 fn delegate_target(url: &str) -> Result<String, String> {
     let invalid = || "invalid holdAndDelegate URL".to_owned();
     if url.contains('\\') || url.chars().any(char::is_control) {
@@ -294,6 +299,13 @@ fn delegate_target(url: &str) -> Result<String, String> {
     }
     let (scheme, rest) = url.split_once("://").ok_or_else(invalid)?;
     if !scheme.eq_ignore_ascii_case("https") || rest.starts_with('/') {
+        return Err(invalid());
+    }
+    let raw_path = rest
+        .find(['/', '?', '#'])
+        .map_or("", |start| &rest[start..]);
+    let raw_path = &raw_path[..raw_path.find(['?', '#']).unwrap_or(raw_path.len())];
+    if raw_path.split('/').any(is_dot_segment) {
         return Err(invalid());
     }
     let parsed = url::Url::parse(url).map_err(|_| invalid())?;
@@ -305,6 +317,13 @@ fn delegate_target(url: &str) -> Result<String, String> {
         return Err(invalid());
     }
     Ok(parsed[url::Position::BeforePath..url::Position::AfterQuery].to_owned())
+}
+
+/// A path segment the `url` crate resolves as `.` or `..` (WHATWG URL "single-dot" and
+/// "double-dot" segments, `%2e` in either case included).
+fn is_dot_segment(segment: &str) -> bool {
+    let segment = segment.to_ascii_lowercase().replace("%2e", ".");
+    segment == "." || segment == ".."
 }
 
 /// Go backoff delay after `failures` consecutive failures (util/backoff/backoff.go).
@@ -1220,6 +1239,27 @@ mod tests {
         assert_eq!(control.targets().len(), 1);
     }
 
+    /// A client picks `$SSH_USER`. Query escaping keeps `..` as is, so in a path it must not
+    /// move the request to another control endpoint: the hold is refused with no request.
+    #[tokio::test(start_paused = true)]
+    async fn check_client_dot_user_in_path_is_refused_without_a_request() {
+        let control = FakeControl::new(vec![ok(r#"{"accept":true}"#)]);
+        let vars = DelegateUrlVars {
+            ssh_user: "..".to_string(),
+            ..vars()
+        };
+        let err = resolve_hold(
+            held("https://unused/machine/ssh/action/$SSH_USER/x"),
+            &vars,
+            &control,
+            std::future::pending(),
+        )
+        .await
+        .expect_err("dot user in a path");
+        assert!(err.starts_with("failed to fetch next SSH action"), "{err}");
+        assert!(control.targets().is_empty());
+    }
+
     #[test]
     fn delegate_target_keeps_only_path_and_query_for_any_https_host() {
         assert_eq!(
@@ -1240,6 +1280,21 @@ mod tests {
         assert!(delegate_target("http://control.example/machine/x").is_err());
         assert!(delegate_target("https://user:pass@control.example/machine/x").is_err());
         assert!(delegate_target("https://control.example//other.example/x").is_err());
+        // Dot segments would be resolved by the `url` crate and move the request elsewhere.
+        for dots in [
+            "https://unused/machine/ssh/../../key",
+            "https://unused/machine/./x",
+            "https://unused/a/%2e%2E/b",
+            "https://unused/a/.%2e?q=1",
+            "https://unused/a/..",
+        ] {
+            assert!(delegate_target(dots).is_err(), "{dots}");
+        }
+        // A dot inside a segment, or in the query, is ordinary.
+        assert_eq!(
+            delegate_target("https://unused/a/..b/c.d?u=..").unwrap(),
+            "/a/..b/c.d?u=.."
+        );
     }
 
     /// Go `expandDelegateURLLocked` + `url.QueryEscape`: IPv6 colons and odd user names are
