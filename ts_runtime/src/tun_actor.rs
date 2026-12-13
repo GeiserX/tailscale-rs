@@ -180,6 +180,10 @@ pub struct TunActor {
 /// (`userspace.go:1183-1215`).
 struct HostGuard {
     host: Box<dyn ts_host_net::HostNet>,
+    /// The last [`ts_host_net::HostRoutes`] that `apply_routes` applied without error. Checked
+    /// by [`Self::reconcile_routes`] on link changes so an unchanged network performs zero route
+    /// operations (Go v1.106.0 `wgengine/userspace.go:857,916-923`).
+    last_applied_routes: Option<ts_host_net::HostRoutes>,
     /// The last [`ts_host_net::HostDns`] that `apply_dns` applied without error. Cleared to `None`
     /// on any apply error so the next update retries even if desired returns to a prior value.
     last_applied_dns: Option<ts_host_net::HostDns>,
@@ -189,9 +193,23 @@ struct HostGuard {
 }
 
 impl HostGuard {
+    #[cfg(test)]
     fn new(host: Box<dyn ts_host_net::HostNet>) -> Self {
         Self {
             host,
+            last_applied_routes: None,
+            last_applied_dns: None,
+            last_desired_dns: None,
+        }
+    }
+
+    fn new_with_routes(
+        host: Box<dyn ts_host_net::HostNet>,
+        applied_routes: ts_host_net::HostRoutes,
+    ) -> Self {
+        Self {
+            host,
+            last_applied_routes: Some(applied_routes),
             last_applied_dns: None,
             last_desired_dns: None,
         }
@@ -203,7 +221,29 @@ impl HostGuard {
         &mut self,
         routes: &ts_host_net::HostRoutes,
     ) -> Result<(), ts_host_net::HostNetError> {
-        self.host.apply_routes(routes)
+        match self.host.apply_routes(routes) {
+            Ok(()) => {
+                self.last_applied_routes = Some(routes.clone());
+                Ok(())
+            }
+            Err(e) => {
+                self.last_applied_routes = None;
+                Err(e)
+            }
+        }
+    }
+
+    /// Reconcile host routes toward `routes`, skipping the host call when `routes` matches the
+    /// last successfully applied set (Go v1.106.0 `wgengine/userspace.go:857,916-923`). Used on
+    /// link changes so an unchanged network causes no route operations.
+    fn reconcile_routes(
+        &mut self,
+        routes: &ts_host_net::HostRoutes,
+    ) -> Result<(), ts_host_net::HostNetError> {
+        if self.last_applied_routes.as_ref() == Some(routes) {
+            return Ok(());
+        }
+        self.apply_routes(routes)
     }
 
     /// Reconcile host DNS toward `desired`. Applies only when `desired` differs from the last
@@ -1702,6 +1742,39 @@ impl TunActor {
         }
         lan_subnets_for(if_name, true)
     }
+
+    /// Compute the desired [`ts_host_net::HostRoutes`] from the live preferences, peer database,
+    /// and current host interfaces (external LAN subnets and CGNAT interface presence).
+    ///
+    /// Shared by the device build path, `PeerState` updates, and `MajorLinkChange` so all three
+    /// paths produce identical route sets (Go v1.106.0 `ipn/ipnlocal/local.go:3814-3866,
+    /// 6407-6516,6953-6997`).
+    fn compute_host_routes(
+        &self,
+        self_node: &ts_control::Node,
+        peers: Option<&crate::peer_tracker::PeerDb>,
+        if_name: String,
+        exit_node_configured: bool,
+    ) -> ts_host_net::HostRoutes {
+        // The one-CGNAT decision is re-resolved on every apply rather than carried over from
+        // the build path, like Go's per-reconfig `shouldUseOneCGNATRoute`: the attribute can
+        // change under a new netmap, and another CGNAT interface may have come or gone since
+        // the device was built.
+        let one_cgnat_route = one_cgnat_route_for(self_node, &if_name);
+        let lan_subnets = self.lan_subnets_for_apply(&if_name, exit_node_configured);
+        let exit_routes = exit_node_configured.then_some(ExitNodeHostRoutes {
+            allow_lan_access: self.env.exit_node_allow_lan_access(),
+            lan_subnets: &lan_subnets,
+        });
+        host_routes_from_node(
+            self_node,
+            peers,
+            if_name,
+            self.env.accept_routes(),
+            exit_routes,
+            one_cgnat_route,
+        )
+    }
 }
 
 impl kameo::Actor for TunActor {
@@ -1847,26 +1920,12 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
         // configured (Go v1.106.0 ipn/ipnlocal/local.go:6953-6977), even before any peer list
         // arrives or when the selector matches no peer yet, so traffic blackholes in the overlay
         // router instead of leaking out the host's local network.
-        let accept_routes = self.env.accept_routes();
         let exit_node_configured = self.env.exit_node().is_some();
-        let lan_subnets = self.lan_subnets_for_apply(&if_name, exit_node_configured);
-        let exit_routes = exit_node_configured.then_some(ExitNodeHostRoutes {
-            allow_lan_access: self.env.exit_node_allow_lan_access(),
-            lan_subnets: &lan_subnets,
-        });
-        // One `/10` instead of per-peer `/32`s: control's attribute, else the platform default
-        // (macOS/Android look for another interface already using the CGNAT range). Go
-        // `shouldUseOneCGNATRoute`. The interface probe is deliberately not cached: it runs once
-        // per host-FIB apply, which is a peer/netmap change, and a stale answer would outlive the
-        // interface that justified it.
-        let one_cgnat_route = one_cgnat_route_for(self_node, &if_name);
-        let routes = host_routes_from_node(
+        let routes = self.compute_host_routes(
             self_node,
             self.peers.as_deref(),
             if_name.clone(),
-            accept_routes,
-            exit_routes,
-            one_cgnat_route,
+            exit_node_configured,
         );
         if let Err(e) = host.apply_routes(&routes) {
             tracing::error!(error = %e, "host route programming failed; TUN idle (fail-closed)");
@@ -1875,7 +1934,7 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
         }
         // Retain the device identity for route and DNS updates on every `PeerState` / `StateUpdate`.
         self.if_name = Some(if_name);
-        self.host_guard = Some(HostGuard::new(host));
+        self.host_guard = Some(HostGuard::new_with_routes(host, routes));
         self.reconcile_host_dns();
 
         // UP: device -> {in-datapath MagicDNS responder | dataplane}.
@@ -1960,23 +2019,11 @@ impl Message<Arc<PeerState>> for TunActor {
             && self.host_guard.is_some()
         {
             // Even an unchanged snapshot can retry a failed route deletion on this interface.
-            // The one-CGNAT decision is re-resolved on every apply rather than carried over from
-            // the build path, like Go's per-reconfig `shouldUseOneCGNATRoute`: the attribute can
-            // change under a new netmap, and another CGNAT interface may have come or gone since
-            // the device was built.
-            let one_cgnat_route = one_cgnat_route_for(&self_node, &if_name);
-            let lan_subnets = self.lan_subnets_for_apply(&if_name, exit_node_configured);
-            let exit_routes = exit_node_configured.then_some(ExitNodeHostRoutes {
-                allow_lan_access: self.env.exit_node_allow_lan_access(),
-                lan_subnets: &lan_subnets,
-            });
-            let routes = host_routes_from_node(
+            let routes = self.compute_host_routes(
                 &self_node,
                 Some(&state.peers),
                 if_name,
-                self.env.accept_routes(),
-                exit_routes,
-                one_cgnat_route,
+                exit_node_configured,
             );
             let route_err = self
                 .host_guard
@@ -2018,12 +2065,47 @@ impl Message<crate::MajorLinkChange> for TunActor {
         _msg: crate::MajorLinkChange,
         _ctx: &mut Context<Self, Self::Reply>,
     ) {
-        // The same live gates `reconcile_host_dns` applies (Go v1.106.0
-        // `ipn/ipnlocal/node_backend.go:1515-1517,1587-1589`).
+        // Recompute and reconcile host routes on link change so newly attached LAN subnets
+        // (e.g. after a Wi-Fi switch) are routed into the TUN or kept local without waiting for
+        // the next netmap/peer update (Go v1.106.0 `ipn/ipnlocal/local.go:1246-1279,3814-3866,
+        // 6407-6516`). `reconcile_routes` diffs against the last applied set (Go
+        // `wgengine/userspace.go:857,916-923`) so an unchanged network performs no route
+        // operations, and `ts_host_net` diffs per prefix on apply.
+        let route_err = if let (Some(self_node), Some(if_name)) =
+            (self.self_node.clone(), self.if_name.clone())
+            && self.host_guard.is_some()
+        {
+            let exit_node_configured = self.env.exit_node().is_some();
+            let routes = self.compute_host_routes(
+                &self_node,
+                self.peers.as_deref(),
+                if_name,
+                exit_node_configured,
+            );
+            self.host_guard
+                .as_mut()
+                .expect("checked is_some above")
+                .reconcile_routes(&routes)
+                .err()
+        } else {
+            None
+        };
+
+        // Re-apply host DNS even after a route error (Go v1.106.0
+        // `wgengine/userspace.go:913-951`), using the same live gates `reconcile_host_dns`
+        // applies (`ipn/ipnlocal/node_backend.go:1515-1517,1587-1589`).
         let withdraw =
             is_self_expired(self.self_node.as_deref(), now_unix_secs()) || !self.env.accept_dns();
         if let Some(guard) = self.host_guard.as_mut() {
             guard.reapply_dns(withdraw, &self.dns_health_tx);
+        }
+
+        if let Some(e) = route_err {
+            tracing::error!(
+                error = %e,
+                "host route re-steer failed on link change; tearing down host FIB (fail-closed)"
+            );
+            self.host_guard = None;
         }
     }
 }
@@ -6060,6 +6142,234 @@ mod tests {
                 assert!(cleared.local_routes.is_empty());
                 assert!(cleared.local_routes_v6.is_empty());
             }
+        }
+
+        // Go v1.106.0 ipn/ipnlocal/local.go:1246-1279,3814-3866,6407-6516:
+        // A major link change (e.g. Wi-Fi switch) recomputes and re-applies host routes so new
+        // LAN subnets are routed into the TUN (exit_node_allow_lan_access=false) or kept local
+        // (true / Linux throw routes) without waiting for a netmap or peer update.
+        #[tokio::test]
+        async fn major_link_change_with_new_lan_subnet_updates_routes() {
+            let default_v4: ipnet::Ipv4Net = "0.0.0.0/0".parse().unwrap();
+            let default_v6: ipnet::Ipv6Net = "::/0".parse().unwrap();
+            let lan1_v4: ipnet::Ipv4Net = "192.168.1.0/24".parse().unwrap();
+            let lan1_v6: ipnet::Ipv6Net = "2001:db8:1::/64".parse().unwrap();
+            let lan2_v4: ipnet::Ipv4Net = "10.20.30.0/24".parse().unwrap();
+            let lan2_v6: ipnet::Ipv6Net = "2001:db8:2::/64".parse().unwrap();
+            let lan3_v4: ipnet::Ipv4Net = "172.16.5.0/24".parse().unwrap();
+            let lan3_v6: ipnet::Ipv6Net = "2001:db8:3::/64".parse().unwrap();
+
+            let (actor, _env, prefs, _dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let (host, log) = FakeHostNet::pair();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            actor
+                .ask(super::super::SetLanSubnetsForTest(vec![
+                    ipnet::IpNet::V4(lan1_v4),
+                    ipnet::IpNet::V6(lan1_v6),
+                ]))
+                .await
+                .unwrap();
+
+            let selector =
+                ts_control::ExitNodeSelector::StableId(ts_control::StableNodeId("exit".to_owned()));
+            prefs.exit_node.send_replace(Some(selector));
+            prefs.exit_node_allow_lan_access.send_replace(false);
+
+            let mut exit_peer = super::tailnet_peer("exit", 2, "100.64.0.2", &["0.0.0.0/0"]);
+            exit_peer.online = Some(true);
+            actor.ask(peer_state_with(&[&exit_peer])).await.unwrap();
+            {
+                let calls = &log.lock().unwrap().route_calls;
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].lan_routes, vec![lan1_v4]);
+                assert_eq!(calls[0].lan_routes_v6, vec![lan1_v6]);
+                assert!(calls[0].local_routes.is_empty());
+                assert!(calls[0].local_routes_v6.is_empty());
+            }
+
+            // Wi-Fi switch with exit_node_allow_lan_access=false: new LAN subnets go into
+            // lan_routes / lan_routes_v6 on MajorLinkChange alone (no PeerState).
+            actor
+                .ask(super::super::SetLanSubnetsForTest(vec![
+                    ipnet::IpNet::V4(lan2_v4),
+                    ipnet::IpNet::V6(lan2_v6),
+                ]))
+                .await
+                .unwrap();
+            actor.ask(MajorLinkChange).await.unwrap();
+            {
+                let calls = &log.lock().unwrap().route_calls;
+                assert_eq!(calls.len(), 2, "link change with new LAN must apply routes");
+                assert!(calls[1].routed.contains(&default_v4));
+                assert!(calls[1].routed_v6.contains(&default_v6));
+                assert_eq!(calls[1].lan_routes, vec![lan2_v4]);
+                assert_eq!(calls[1].lan_routes_v6, vec![lan2_v6]);
+                assert!(calls[1].local_routes.is_empty());
+                assert!(calls[1].local_routes_v6.is_empty());
+            }
+
+            // Flip to exit_node_allow_lan_access=true, then switch networks again: new LAN
+            // subnets go into local_routes / local_routes_v6 on MajorLinkChange alone.
+            prefs.exit_node_allow_lan_access.send_replace(true);
+            actor.ask(peer_state_with(&[&exit_peer])).await.unwrap();
+            assert_eq!(log.lock().unwrap().route_calls.len(), 3);
+
+            actor
+                .ask(super::super::SetLanSubnetsForTest(vec![
+                    ipnet::IpNet::V4(lan3_v4),
+                    ipnet::IpNet::V6(lan3_v6),
+                ]))
+                .await
+                .unwrap();
+            actor.ask(MajorLinkChange).await.unwrap();
+            {
+                let calls = &log.lock().unwrap().route_calls;
+                assert_eq!(
+                    calls.len(),
+                    4,
+                    "link change with allow_lan_access=true and new LAN must update local_routes"
+                );
+                assert!(calls[3].routed.contains(&default_v4));
+                assert!(calls[3].routed_v6.contains(&default_v6));
+                assert!(calls[3].lan_routes.is_empty());
+                assert!(calls[3].lan_routes_v6.is_empty());
+                assert_eq!(calls[3].local_routes, vec![lan3_v4]);
+                assert_eq!(calls[3].local_routes_v6, vec![lan3_v6]);
+            }
+        }
+
+        // Go v1.106.0 wgengine/userspace.go:857,916-923:
+        // A major link change whose recomputed HostRoutes match the installed set performs no
+        // route operations (zero churn).
+        #[tokio::test]
+        async fn major_link_change_with_unchanged_network_causes_no_route_operations() {
+            let lan_v4: ipnet::Ipv4Net = "192.168.1.0/24".parse().unwrap();
+            let lan_v6: ipnet::Ipv6Net = "2001:db8:1::/64".parse().unwrap();
+
+            let (actor, _env, prefs, _dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let (host, log) = FakeHostNet::pair();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            actor
+                .ask(super::super::SetLanSubnetsForTest(vec![
+                    ipnet::IpNet::V4(lan_v4),
+                    ipnet::IpNet::V6(lan_v6),
+                ]))
+                .await
+                .unwrap();
+
+            let selector =
+                ts_control::ExitNodeSelector::StableId(ts_control::StableNodeId("exit".to_owned()));
+            prefs.exit_node.send_replace(Some(selector));
+            prefs.exit_node_allow_lan_access.send_replace(false);
+
+            let mut exit_peer = super::tailnet_peer("exit", 2, "100.64.0.2", &["0.0.0.0/0"]);
+            exit_peer.online = Some(true);
+            actor.ask(peer_state_with(&[&exit_peer])).await.unwrap();
+            assert_eq!(log.lock().unwrap().route_calls.len(), 1);
+
+            // Repeated MajorLinkChange with identical LAN subnets: zero route operations.
+            actor.ask(MajorLinkChange).await.unwrap();
+            actor.ask(MajorLinkChange).await.unwrap();
+            assert_eq!(
+                log.lock().unwrap().route_calls.len(),
+                1,
+                "unchanged network on MajorLinkChange must not invoke apply_routes"
+            );
+
+            // Same with exit_node_allow_lan_access=true.
+            prefs.exit_node_allow_lan_access.send_replace(true);
+            actor.ask(peer_state_with(&[&exit_peer])).await.unwrap();
+            assert_eq!(log.lock().unwrap().route_calls.len(), 2);
+            actor.ask(MajorLinkChange).await.unwrap();
+            assert_eq!(
+                log.lock().unwrap().route_calls.len(),
+                2,
+                "unchanged network with allow_lan_access=true must not invoke apply_routes"
+            );
+
+            // Same with exit node cleared.
+            prefs.exit_node.send_replace(None);
+            actor.ask(peer_state_with(&[&exit_peer])).await.unwrap();
+            assert_eq!(log.lock().unwrap().route_calls.len(), 3);
+            actor.ask(MajorLinkChange).await.unwrap();
+            assert_eq!(
+                log.lock().unwrap().route_calls.len(),
+                3,
+                "unchanged network without exit node must not invoke apply_routes"
+            );
+        }
+
+        // Go v1.106.0 wgengine/userspace.go:913-951:
+        // A route error during MajorLinkChange must not suppress DNS re-application, and still
+        // tears down the host guard fail-closed afterwards.
+        #[tokio::test]
+        async fn major_link_change_route_failure_still_reapplies_dns_and_tears_down() {
+            let lan1_v4: ipnet::Ipv4Net = "192.168.1.0/24".parse().unwrap();
+            let lan2_v4: ipnet::Ipv4Net = "10.20.30.0/24".parse().unwrap();
+
+            let (actor, _env, prefs, _dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let (host, log) = FakeHostNet::pair();
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["tailnet.ts.net"]))))
+                .await
+                .unwrap();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            actor
+                .ask(super::super::SetLanSubnetsForTest(vec![ipnet::IpNet::V4(
+                    lan1_v4,
+                )]))
+                .await
+                .unwrap();
+
+            let selector =
+                ts_control::ExitNodeSelector::StableId(ts_control::StableNodeId("exit".to_owned()));
+            prefs.exit_node.send_replace(Some(selector));
+            actor.ask(empty_peer_state()).await.unwrap();
+            assert_eq!(log.lock().unwrap().dns_calls.len(), 1);
+            assert_eq!(log.lock().unwrap().route_calls.len(), 1);
+
+            // Fail the route apply on the next MajorLinkChange with a new LAN subnet.
+            log.lock()
+                .unwrap()
+                .route_results
+                .push_back(Err("route busy".into()));
+            actor
+                .ask(super::super::SetLanSubnetsForTest(vec![ipnet::IpNet::V4(
+                    lan2_v4,
+                )]))
+                .await
+                .unwrap();
+            actor.ask(MajorLinkChange).await.unwrap();
+
+            let l = log.lock().unwrap();
+            assert_eq!(l.route_calls.len(), 2);
+            assert_eq!(
+                l.dns_calls.len(),
+                2,
+                "DNS re-apply must still run after a link-change route failure"
+            );
+            assert_eq!(l.teardowns, 1, "fail-closed route error must tear down");
         }
     }
 }

@@ -1,0 +1,1 @@
+* **runtime:** Recompute and reconcile TUN host routes on major link changes so LAN subnets updated by a network switch (routed into the TUN or kept local under an exit node) take effect without waiting for the next netmap or peer update, skipping route operations when the desired route set is unchanged.
