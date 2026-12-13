@@ -80,7 +80,7 @@
 //! | `ListenPacket(network, addr)` | [`Server::listen_packet`] | [`netstack::UdpSocket`] |
 //! | `ListenFunnel(…)` | [`Server::listen_funnel`] | a Funnel accept receiver |
 //! | `ListenService(name, mode)` | [`Server::listen_service`] | [`ServiceListener`] |
-//! | `RegisterFallbackTCPHandler(cb)` | [`Server::register_fallback_tcp_handler`] | [`FallbackTcpHandle`] |
+//! | `RegisterFallbackTCPHandler(cb)` | [`Server::register_fallback_tcp_handler`] | [`FallbackTcpHandle`](crate::FallbackTcpHandle) |
 //! | `CapturePcap(ctx, …)` | [`Server::capture_pcap`] / [`Server::stop_capture`] | `()` |
 //! | `Loopback()` | [`Server::loopback`] | [`Loopback`] |
 //! | `LocalClient()` | [`Server::local_client`] | [`LocalClient`] |
@@ -112,8 +112,6 @@ use ts_keys::PersistState;
 use crate::config::Config;
 use crate::netstack;
 use crate::{Device, RegistrationError, ServiceError, ServiceMode, Status, StatusNode};
-
-pub use crate::{FallbackConnFuture, FallbackConnHandler, FallbackDecision, FallbackTcpHandle};
 
 // ---------------------------------------------------------------------------------------------
 // State store — the `Dir` / `Store` design (Go `ipn.StateStore` + `FileStore`), over `key_state`.
@@ -1294,10 +1292,16 @@ impl Server {
     ///
     /// Lazily starts the server if it has not been started yet and delegates to
     /// [`Device::register_fallback_tcp_handler`](crate::Device::register_fallback_tcp_handler).
-    /// Drop the returned [`FallbackTcpHandle`] to deregister the callback.
-    pub async fn register_fallback_tcp_handler<F>(&self, cb: F) -> Result<FallbackTcpHandle, Error>
+    /// Go only records the callback and works before `Start`; here the handler table lives on the
+    /// running device, so registering starts the node, as [`Server::listen`] does.
+    /// Drop the returned [`FallbackTcpHandle`](crate::FallbackTcpHandle) to deregister the
+    /// callback.
+    pub async fn register_fallback_tcp_handler<F>(
+        &self,
+        cb: F,
+    ) -> Result<crate::FallbackTcpHandle, Error>
     where
-        F: Fn(SocketAddr, SocketAddr) -> FallbackDecision + Send + Sync + 'static,
+        F: Fn(SocketAddr, SocketAddr) -> crate::FallbackDecision + Send + Sync + 'static,
     {
         Ok(self.started().await?.register_fallback_tcp_handler(cb)?)
     }
@@ -1315,7 +1319,8 @@ impl Server {
         Ok(self.started().await?.capture_pcap(writer).await?)
     }
 
-    /// Stop a debug packet capture started by [`Server::capture_pcap`].
+    /// Stop a debug packet capture started by [`Server::capture_pcap`]. Go has no counterpart: its
+    /// capture runs until the process exits.
     ///
     /// Delegates to [`Device::stop_capture`](crate::Device::stop_capture). Idempotent: calling on
     /// a never-started server is a no-op and does not start the server.
