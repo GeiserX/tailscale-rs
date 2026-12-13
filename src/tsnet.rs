@@ -604,11 +604,11 @@ pub struct Server {
     pub hostname: Option<String>,
 
     /// Auth key to register with (Go `AuthKey`) → [`Config::auth_key`] and the `auth_key` arg of
-    /// [`Device::new`]. Falls back to `TS_AUTH_KEY`.
+    /// [`Device::new`]. Falls back to `TS_AUTHKEY`, then `TS_AUTH_KEY` (Go `tsnet/tsnet.go:795-803`).
     pub auth_key: Option<String>,
 
-    /// Coordination server URL (Go `ControlURL`) → [`Config::control_server_url`]. `None` ⇒ the
-    /// fork's default control server.
+    /// Coordination server URL (Go `ControlURL`) → [`Config::control_server_url`]. Falls back to
+    /// `TS_CONTROL_URL` (Go `tsnet/tsnet.go:805-810`), then the fork's default control server.
     pub control_url: Option<String>,
 
     /// Register as an ephemeral node (Go `Ephemeral`) → [`Config::ephemeral`]. **Defaults to
@@ -625,13 +625,17 @@ pub struct Server {
     /// is carried but no embedded web client runs (see `docs/TSNET_PARITY.md`).
     pub run_web_client: bool,
 
-    /// OAuth/WIF client id (Go `ClientID`) → [`Config::client_id`].
+    /// OAuth/WIF client id (Go `ClientID`) → [`Config::client_id`]. Falls back to `TS_CLIENT_ID`
+    /// (Go `tsnet/tsnet.go:819-824`).
     pub client_id: Option<String>,
-    /// OAuth client secret (Go `ClientSecret`) → [`Config::client_secret`].
+    /// OAuth client secret (Go `ClientSecret`) → [`Config::client_secret`]. Falls back to
+    /// `TS_CLIENT_SECRET` (Go `tsnet/tsnet.go:812-817`).
     pub client_secret: Option<String>,
-    /// IdP-issued OIDC token (Go `IDToken`) → [`Config::id_token`].
+    /// IdP-issued OIDC token (Go `IDToken`) → [`Config::id_token`]. Falls back to `TS_ID_TOKEN`
+    /// (Go `tsnet/tsnet.go:826-831`).
     pub id_token: Option<String>,
-    /// Audience for a requested ID token (Go `Audience`) → [`Config::audience`].
+    /// Audience for a requested ID token (Go `Audience`) → [`Config::audience`]. Falls back to
+    /// `TS_AUDIENCE` (Go `tsnet/tsnet.go:833-838`).
     pub audience: Option<String>,
 
     /// State directory (Go `Dir`). Persists node **identity keys** to `dir/`[`STATE_FILE`] via the
@@ -829,6 +833,41 @@ impl Server {
         Ok(self.build_config_at(self.key_dest()?).await?.0)
     }
 
+    /// Map the Go-`tsnet.Server`-parity fields onto a fresh [`Config`] using an injected env lookup.
+    #[cfg(test)]
+    async fn build_config_with_env(
+        &self,
+        get_env: impl Fn(&str) -> Option<String>,
+    ) -> Result<Config, Error> {
+        Ok(self
+            .build_config_at_with_env(self.key_dest()?, get_env)
+            .await?
+            .0)
+    }
+
+    /// Resolve a field with an env fallback, treating empty strings as unset (Go `tsnet/tsnet.go:795-838`).
+    fn field_or_env(
+        field: &Option<String>,
+        var: &str,
+        get_env: &impl Fn(&str) -> Option<String>,
+    ) -> Option<String> {
+        field
+            .as_deref()
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+            .or_else(|| get_env(var).filter(|v| !v.is_empty()))
+    }
+
+    /// Resolve `AuthKey` -> `TS_AUTHKEY` -> `TS_AUTH_KEY` (Go `tsnet/tsnet.go:795-803`).
+    fn resolve_auth_key(&self, get_env: &impl Fn(&str) -> Option<String>) -> Option<String> {
+        self.auth_key
+            .as_deref()
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+            .or_else(|| get_env(crate::config::AUTHKEY_PRIMARY_VAR).filter(|v| !v.is_empty()))
+            .or_else(|| get_env(crate::config::AUTHKEY_VAR).filter(|v| !v.is_empty()))
+    }
+
     /// The identity destination: the store, else `dir/`[`STATE_FILE`] made absolute.
     fn key_dest(&self) -> Result<Option<KeyDest>, Error> {
         Ok(match (&self.store, &self.dir) {
@@ -851,7 +890,17 @@ impl Server {
     /// [`Server::build_config`] over the identity destination `dest`.
     async fn build_config_at(
         &self,
+        dest: Option<KeyDest>,
+    ) -> Result<(Config, Option<KeyDest>), Error> {
+        self.build_config_at_with_env(dest, crate::config::non_empty_env)
+            .await
+    }
+
+    /// [`Server::build_config_at`] with an injectable environment lookup (for deterministic tests).
+    async fn build_config_at_with_env(
+        &self,
         mut dest: Option<KeyDest>,
+        get_env: impl Fn(&str) -> Option<String>,
     ) -> Result<(Config, Option<KeyDest>), Error> {
         // Base: reuse the engine's own key-file load-or-init when a `dir` is set and no custom store
         // is in play; otherwise start from `Config::default` and overlay any resolved identity.
@@ -877,11 +926,16 @@ impl Server {
         config.requested_tags = self.advertise_tags.clone();
         config.wireguard_listen_port = self.port;
         config.run_web_client = self.run_web_client;
-        config.auth_key = self.auth_key.clone();
-        config.client_id = self.client_id.clone();
-        config.client_secret = self.client_secret.clone();
-        config.id_token = self.id_token.clone();
-        config.audience = self.audience.clone();
+        config.auth_key = self.resolve_auth_key(&get_env);
+        config.client_id =
+            Self::field_or_env(&self.client_id, crate::config::CLIENT_ID_VAR, &get_env);
+        config.client_secret = Self::field_or_env(
+            &self.client_secret,
+            crate::config::CLIENT_SECRET_VAR,
+            &get_env,
+        );
+        config.id_token = Self::field_or_env(&self.id_token, crate::config::ID_TOKEN_VAR, &get_env);
+        config.audience = Self::field_or_env(&self.audience, crate::config::AUDIENCE_VAR, &get_env);
 
         // Cold-start netmap cache (Go `nodecap.CacheNetworkMaps`): a state directory is what makes
         // persistence possible, exactly as Go gates its cache on the profile having a writable
@@ -898,7 +952,9 @@ impl Server {
             });
         }
 
-        if let Some(raw) = &self.control_url {
+        if let Some(raw) =
+            Self::field_or_env(&self.control_url, crate::config::CONTROL_URL_VAR, &get_env)
+        {
             config.control_server_url = raw.parse().map_err(Error::InvalidControlUrl)?;
         }
         if let Some(tun) = &self.tun {
@@ -2438,6 +2494,117 @@ mod tests {
     async fn build_config_none_control_url_keeps_engine_default() {
         let cfg = Server::new().build_config().await.unwrap();
         assert_eq!(cfg.control_server_url, Config::default().control_server_url);
+    }
+
+    #[test]
+    fn build_config_reads_go_env_fallbacks() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "tsnet::tests::build_config_reads_go_env_fallbacks_child",
+                "--nocapture",
+            ])
+            .env("TS_AUTHKEY", "tskey-from-env")
+            .env("TS_AUTH_KEY", "tskey-legacy-env")
+            .env("TS_CONTROL_URL", "https://headscale.example.com")
+            .env("TS_CLIENT_ID", "cid-env")
+            .env("TS_CLIENT_SECRET", "csecret-env")
+            .env("TS_ID_TOKEN", "idtok-env")
+            .env("TS_AUDIENCE", "aud-env")
+            .output()
+            .unwrap();
+        let report = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.status.success(), "{report}");
+        assert!(
+            report.contains("test result: ok. 1 passed; 0 failed"),
+            "{report}"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn build_config_reads_go_env_fallbacks_child() {
+        let cfg = Server::new().build_config().await.unwrap();
+        assert_eq!(cfg.auth_key.as_deref(), Some("tskey-from-env"));
+        assert_eq!(
+            cfg.control_server_url.as_str(),
+            "https://headscale.example.com/"
+        );
+        assert_eq!(cfg.client_id.as_deref(), Some("cid-env"));
+        assert_eq!(cfg.client_secret.as_deref(), Some("csecret-env"));
+        assert_eq!(cfg.id_token.as_deref(), Some("idtok-env"));
+        assert_eq!(cfg.audience.as_deref(), Some("aud-env"));
+    }
+
+    #[tokio::test]
+    async fn build_config_env_precedence_and_empty_handling() {
+        let env = |pairs: &[(&str, &str)]| {
+            let map: std::collections::HashMap<String, String> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+            move |k: &str| map.get(k).cloned()
+        };
+
+        // Explicit fields beat env vars.
+        let mut srv = Server::new();
+        srv.auth_key = Some("tskey-field".into());
+        srv.control_url = Some("https://field.example.com".into());
+        srv.client_id = Some("cid-field".into());
+        srv.client_secret = Some("csecret-field".into());
+        srv.id_token = Some("idtok-field".into());
+        srv.audience = Some("aud-field".into());
+        let cfg = srv
+            .build_config_with_env(env(&[
+                ("TS_AUTHKEY", "tskey-env"),
+                ("TS_AUTH_KEY", "tskey-legacy"),
+                ("TS_CONTROL_URL", "https://env.example.com"),
+                ("TS_CLIENT_ID", "cid-env"),
+                ("TS_CLIENT_SECRET", "csecret-env"),
+                ("TS_ID_TOKEN", "idtok-env"),
+                ("TS_AUDIENCE", "aud-env"),
+            ]))
+            .await
+            .unwrap();
+        assert_eq!(cfg.auth_key.as_deref(), Some("tskey-field"));
+        assert_eq!(
+            cfg.control_server_url.as_str(),
+            "https://field.example.com/"
+        );
+        assert_eq!(cfg.client_id.as_deref(), Some("cid-field"));
+        assert_eq!(cfg.client_secret.as_deref(), Some("csecret-field"));
+        assert_eq!(cfg.id_token.as_deref(), Some("idtok-field"));
+        assert_eq!(cfg.audience.as_deref(), Some("aud-field"));
+
+        // Empty field and empty TS_AUTHKEY fall through to TS_AUTH_KEY.
+        let mut srv = Server::new();
+        srv.auth_key = Some(String::new());
+        srv.control_url = Some(String::new());
+        let cfg = srv
+            .build_config_with_env(env(&[
+                ("TS_AUTHKEY", ""),
+                ("TS_AUTH_KEY", "tskey-legacy"),
+                ("TS_CONTROL_URL", ""),
+                ("TS_CLIENT_ID", ""),
+            ]))
+            .await
+            .unwrap();
+        assert_eq!(cfg.auth_key.as_deref(), Some("tskey-legacy"));
+        assert_eq!(cfg.control_server_url, Config::default().control_server_url);
+        assert_eq!(cfg.client_id, None);
+
+        // Invalid TS_CONTROL_URL returns InvalidControlUrl.
+        let err = Server::new()
+            .build_config_with_env(env(&[("TS_CONTROL_URL", "not a url")]))
+            .await
+            .err()
+            .expect("invalid TS_CONTROL_URL must fail");
+        assert!(matches!(err, Error::InvalidControlUrl(_)), "{err:?}");
     }
 
     #[tokio::test]
