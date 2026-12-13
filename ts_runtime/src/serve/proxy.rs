@@ -326,7 +326,8 @@ where
             .and_then(|s| u64::from_str_radix(s, 16).ok())
             .ok_or_else(|| invalid("bad chunk size"))?;
         if size == 0 {
-            for _ in 0..MAX_TRAILER_LINES {
+            // Up to MAX_TRAILER_LINES fields, then the blank line that ends the body.
+            for _ in 0..=MAX_TRAILER_LINES {
                 if read_line(src).await?.is_empty() {
                     return dst.write_all(b"0\r\n\r\n").await;
                 }

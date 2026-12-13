@@ -1813,6 +1813,42 @@ mod tests {
         }
     }
 
+    // MAX_TRAILER_LINES counts trailer fields; the blank line that ends the body is extra.
+    #[tokio::test]
+    async fn proxy_accepts_the_full_trailer_count_and_refuses_one_more() {
+        for (fields, complete) in [(64, true), (65, false)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let target = proxy_target(&listener.local_addr().unwrap().to_string(), false);
+            let (mut client, server) = tokio::io::duplex(8192);
+            let trailers = "T: v\r\n".repeat(fields);
+            let req = format!(
+                "POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n\
+                4\r\nbody\r\n0\r\n{trailers}\r\n"
+            );
+            client.write_all(req.as_bytes()).await.unwrap();
+            let task = tokio::spawn(async move {
+                serve_http(443, server, &target, async { anonymous() }).await;
+            });
+            let (mut backend, _) = listener.accept().await.unwrap();
+            let (buf, end) = read_http_head(&mut backend).await.unwrap();
+            let mut body = buf[end..].to_vec();
+            if complete {
+                let expected = b"4\r\nbody\r\n0\r\n\r\n";
+                let have = body.len();
+                body.resize(expected.len(), 0);
+                backend.read_exact(&mut body[have..]).await.unwrap();
+                assert_eq!(body, expected, "{fields} trailer fields");
+                backend.write_all(RESPONSE).await.unwrap();
+                backend.shutdown().await.unwrap();
+                assert_eq!(drain_to_string(client).await.as_bytes(), RESPONSE);
+            } else {
+                backend.read_to_end(&mut body).await.unwrap();
+                assert!(!body.ends_with(b"0\r\n\r\n"), "{fields} trailer fields: {body:?}");
+            }
+            task.await.unwrap();
+        }
+    }
+
     // A backend that ignores Connection: close must not hold the connection and its permit
     // after the client goes away.
     #[tokio::test]
