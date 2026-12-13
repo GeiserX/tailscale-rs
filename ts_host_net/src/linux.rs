@@ -856,10 +856,11 @@ mod imp {
                             tracing::warn!(error = %e, "failed to update throw routes");
                         }
                         if routes_in {
-                            // `route replace` already overwrote these throws in table 52. If
-                            // `throw_del` failed above, stop tracking them so a later switch back
-                            // to throw re-adds them.
-                            self.throw_routes.forget(&replaced_throws);
+                            // `route replace` already overwrote any throw for these prefixes in
+                            // table 52, whether an old throw whose delete failed above or a new
+                            // throw added earlier in this apply. Stop tracking them so the two
+                            // sets stay disjoint and a later switch back to throw re-adds them.
+                            self.throw_routes.forget(&tun_added);
                         }
                     }
                     result
@@ -2932,6 +2933,46 @@ mod tests {
         assert!(
             log.contains(&"route-del tun0 192.168.1.0/24 table 52".to_owned()),
             "apply {applied:?} teardown {log:?}"
+        );
+        assert!(
+            !log.contains(&"throw-del 192.168.1.0/24".to_owned()),
+            "replaced throw stayed tracked: apply {applied:?} teardown {log:?}"
+        );
+    }
+
+    /// When a TUN route replaces a throw added earlier in the same apply, stop tracking the
+    /// overwritten throw so a later switch to `local_routes` only adds the throw again before
+    /// deleting the TUN route (instead of deleting the TUN route and leaving table 52 empty).
+    #[test]
+    fn tun_route_added_over_a_new_throw_forgets_the_replaced_throw() {
+        let fake = FakeIp::default();
+        let mut host = LinuxHostNet::new();
+        let mut both = exit_routes();
+        both.lan_routes = vec!["192.168.1.0/24".parse().unwrap()];
+        both.local_routes = vec!["192.168.1.0/24".parse().unwrap()];
+        fake.apply(&mut host, &both, true).unwrap();
+        fake.take();
+
+        let mut lan_local = exit_routes();
+        lan_local.local_routes = vec!["192.168.1.0/24".parse().unwrap()];
+        fake.apply(&mut host, &lan_local, true).unwrap();
+        assert_eq!(
+            fake.take(),
+            [
+                "throw-add 192.168.1.0/24",
+                "route-del tun0 192.168.1.0/24 table 52",
+            ]
+        );
+
+        fake.teardown(&mut host);
+        let log = fake.take();
+        assert!(
+            log.contains(&"throw-del 192.168.1.0/24".to_owned()),
+            "teardown {log:?}"
+        );
+        assert!(
+            !log.contains(&"route-del tun0 192.168.1.0/24 table 52".to_owned()),
+            "teardown {log:?}"
         );
     }
 
