@@ -58,7 +58,7 @@ use ts_control::{
     TkaSyncSendRequest, TkaSyncSendResponse, tka_bootstrap, tka_sync_offer, tka_sync_send,
 };
 use ts_tka::{
-    Aum, AumHash, AumStore, Authority, CompactionOptions, MemAumStore, SyncOffer, VerifiedAumChain,
+    Aum, AumHash, Authority, CompactionOptions, MemAumStore, SyncOffer, VerifiedAumChain,
 };
 
 /// The synced TKA state a successful [`sync_tka`] produces: the verified [`Authority`] (for the
@@ -476,16 +476,16 @@ async fn advance_at(
     // instead of ours, and our own AUMs are never offered back.
     let to_send = authority.missing_aums(&store, &control_offer, oldest)?;
 
-    // Decode + insert new AUMs control sent (skipping hashes already held so their original commit
-    // times are preserved, as Go `InformIdempotent` skips existing hashes at `tka/tka.go:608-611`),
-    // then rebuild (verify) the advanced Authority.
-    for aum in decode_aums(&offer_resp.missing_aums)? {
-        if store.aum(&aum.hash()).is_none() {
-            store.insert_at(aum, now);
-        }
-    }
-    // Advance our Authority over the grown store (the Inform analog) — through the trust boundary.
-    let authority = rebuild_authority(&store, oldest)?;
+    // Verify every AUM control sent against its parent's state before committing any of them into
+    // `store`, refusing the whole batch on any failure (Go `tkaSyncLocked` -> `Authority.Inform`,
+    // `ipn/ipnlocal/tailnet-lock.go:479-490`, `tka/tka.go:584-665`). When control sent no missing
+    // AUMs (we are ahead of control), keep `authority` as-is and proceed to `send`.
+    let authority = if !offer_resp.missing_aums.is_empty() {
+        let updates = decode_aums(&offer_resp.missing_aums)?;
+        Arc::new(authority.inform_at(&mut store, oldest, &updates, now)?)
+    } else {
+        authority
+    };
 
     // Phase 3: send control the AUMs it lacks (best-effort; a failure here doesn't undo our advance).
     let send_req = TkaSyncSendRequest {
@@ -521,7 +521,7 @@ async fn advance_at(
     let oldest = compact_after_sync(&authority, &mut store, oldest, now);
 
     Ok(SyncedTka {
-        authority: Arc::new(authority),
+        authority,
         store,
         oldest,
     })
@@ -1503,5 +1503,238 @@ mod first_sync_tests {
             60,
             "only AUMs 100..160 should remain after compaction"
         );
+    }
+
+    /// Regression (Go `Authority.InformIdempotent`, `tka/tka.go:605-635`): an orphan AUM whose
+    /// parent is not in storage or earlier in the batch must be rejected before anything is
+    /// stored. Storing it first would leave an orphan in the store and make every later
+    /// compaction fail with `BadChain`.
+    #[tokio::test]
+    async fn sync_rejects_orphan_aum_in_batch() {
+        use std::time::Duration;
+
+        let signer = SigningKey::from_bytes(&[7u8; 32]);
+        let genesis = signed_genesis(&signer);
+        let a1 = signed_child(&genesis, &signer, aum_key(8));
+        let mut orphan = Aum {
+            message_kind: ts_tka::AumKind::NoOp,
+            prev_aum_hash: Some(AumHash([0xAB; 32])),
+            key: None,
+            key_id: Vec::new(),
+            state: None,
+            votes: None,
+            meta: Vec::new(),
+            signatures: Vec::new(),
+        };
+        orphan.sign(&signer);
+
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let boot_control = StubControl::offer_fails_after(&genesis);
+        let held = sync_tka_at(&boot_control, node_key(), None, now)
+            .await
+            .expect("bootstrap")
+            .expect("lock");
+
+        let head = a1.hash().to_base32();
+        let ancestors = vec![genesis.hash().to_base32()];
+        let batch = vec![a1.serialize(), orphan.serialize()];
+        let control = StubControl::offer_answers_after(&genesis, move || {
+            Ok(TkaSyncOfferResponse {
+                head: head.clone(),
+                ancestors: ancestors.clone(),
+                missing_aums: batch.clone(),
+            })
+        });
+
+        let err = sync_tka_at(&control, node_key(), Some(held), now)
+            .await
+            .err()
+            .expect("batch containing an orphan AUM must fail");
+        assert!(
+            matches!(err, TkaSyncDriverError::Chain(ts_tka::TkaError::BadParent)),
+            "expected BadParent for orphan AUM, got {err:?}"
+        );
+        assert!(
+            control.sent.lock().expect("sent lock").is_empty(),
+            "failed Inform must not advance to sync/send"
+        );
+    }
+
+    /// Regression (Go `Authority.InformIdempotent`, `tka/tka.go:605-635`): an unsigned or badly
+    /// signed fork AUM alongside a valid active-chain update must reject the whole Inform.
+    /// Storing it first would keep a young unsigned fork off an old ancestor, pinning compaction's
+    /// oldest anchor back.
+    #[tokio::test]
+    async fn sync_rejects_badly_signed_fork_aum_in_batch() {
+        use std::time::Duration;
+
+        let signer = SigningKey::from_bytes(&[7u8; 32]);
+        let wrong_signer = SigningKey::from_bytes(&[99u8; 32]);
+        let genesis = signed_genesis(&signer);
+        let a1 = signed_child(&genesis, &signer, aum_key(8));
+        let a2 = signed_child(&a1, &signer, aum_key(9));
+
+        // 1. Unsigned fork off genesis.
+        let unsigned_fork = Aum {
+            message_kind: ts_tka::AumKind::NoOp,
+            prev_aum_hash: Some(genesis.hash()),
+            key: None,
+            key_id: Vec::new(),
+            state: None,
+            votes: None,
+            meta: Vec::new(),
+            signatures: Vec::new(),
+        };
+        // 2. Fork off genesis signed by an untrusted key.
+        let mut bad_sig_fork = unsigned_fork.clone();
+        bad_sig_fork.sign(&wrong_signer);
+
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let boot_control = StubControl::offer_fails_after(&genesis);
+        let held = sync_tka_at(&boot_control, node_key(), None, now)
+            .await
+            .expect("bootstrap")
+            .expect("lock");
+        // Advance to a1 first.
+        let head1 = a1.hash().to_base32();
+        let anc1 = vec![genesis.hash().to_base32()];
+        let batch1 = vec![a1.serialize()];
+        let c1 = StubControl::offer_answers_after(&genesis, move || {
+            Ok(TkaSyncOfferResponse {
+                head: head1.clone(),
+                ancestors: anc1.clone(),
+                missing_aums: batch1.clone(),
+            })
+        });
+        let held = sync_tka_at(&c1, node_key(), Some(held), now)
+            .await
+            .expect("advance to a1")
+            .expect("lock");
+
+        for (label, bad_fork, expected) in [
+            (
+                "unsigned fork",
+                unsigned_fork,
+                ts_tka::TkaError::UnsignedAum,
+            ),
+            (
+                "untrusted-key fork",
+                bad_sig_fork,
+                ts_tka::TkaError::UntrustedKey,
+            ),
+        ] {
+            let head = a2.hash().to_base32();
+            let anc = vec![genesis.hash().to_base32()];
+            let batch = vec![a2.serialize(), bad_fork.serialize()];
+            let control = StubControl::offer_answers_after(&genesis, move || {
+                Ok(TkaSyncOfferResponse {
+                    head: head.clone(),
+                    ancestors: anc.clone(),
+                    missing_aums: batch.clone(),
+                })
+            });
+            let err = sync_tka_at(&control, node_key(), Some(held.clone()), now)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{label} must be rejected"));
+            assert!(
+                matches!(err, TkaSyncDriverError::Chain(ref e) if *e == expected),
+                "{label}: expected {expected:?}, got {err:?}"
+            );
+        }
+    }
+
+    /// Regression (Go `Authority.InformIdempotent`, `tka/tka.go:618-632`): a fork off an earlier
+    /// ancestor must be verified against the state AT THAT PARENT, not at HEAD. A key added later
+    /// (`k2` in `a1`) is not trusted at `genesis`, and removing the sole key at `genesis` violates
+    /// the last-key guard.
+    #[tokio::test]
+    async fn sync_rejects_fork_violating_parent_state_rules() {
+        use std::time::Duration;
+
+        let signer1 = SigningKey::from_bytes(&[7u8; 32]);
+        let signer2 = SigningKey::from_bytes(&[8u8; 32]);
+        let genesis = signed_genesis(&signer1);
+        let a1 = signed_child(&genesis, &signer1, aum_key(8));
+        let a2 = signed_child(&a1, &signer1, aum_key(9));
+
+        // Fork off genesis signed by signer2 (only added in a1, NOT trusted at genesis).
+        let mut wrong_time_key_fork = Aum {
+            message_kind: ts_tka::AumKind::NoOp,
+            prev_aum_hash: Some(genesis.hash()),
+            key: None,
+            key_id: Vec::new(),
+            state: None,
+            votes: None,
+            meta: Vec::new(),
+            signatures: Vec::new(),
+        };
+        wrong_time_key_fork.sign(&signer2);
+
+        // Fork off genesis trying to remove the sole trusted key (last-key violation at genesis).
+        let mut remove_last_key_fork = Aum {
+            message_kind: ts_tka::AumKind::RemoveKey,
+            prev_aum_hash: Some(genesis.hash()),
+            key: None,
+            key_id: aum_key(7).id().to_vec(),
+            state: None,
+            votes: None,
+            meta: Vec::new(),
+            signatures: Vec::new(),
+        };
+        remove_last_key_fork.sign(&signer1);
+
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let boot_control = StubControl::offer_fails_after(&genesis);
+        let held = sync_tka_at(&boot_control, node_key(), None, now)
+            .await
+            .expect("bootstrap")
+            .expect("lock");
+        let head1 = a1.hash().to_base32();
+        let anc1 = vec![genesis.hash().to_base32()];
+        let batch1 = vec![a1.serialize()];
+        let c1 = StubControl::offer_answers_after(&genesis, move || {
+            Ok(TkaSyncOfferResponse {
+                head: head1.clone(),
+                ancestors: anc1.clone(),
+                missing_aums: batch1.clone(),
+            })
+        });
+        let held = sync_tka_at(&c1, node_key(), Some(held), now)
+            .await
+            .expect("advance to a1")
+            .expect("lock");
+
+        for (label, bad_fork, expected) in [
+            (
+                "fork signed by key not yet trusted at parent",
+                wrong_time_key_fork,
+                ts_tka::TkaError::UntrustedKey,
+            ),
+            (
+                "fork removing last trusted key at parent",
+                remove_last_key_fork,
+                ts_tka::TkaError::BadKeyState,
+            ),
+        ] {
+            let head = a2.hash().to_base32();
+            let anc = vec![genesis.hash().to_base32()];
+            let batch = vec![a2.serialize(), bad_fork.serialize()];
+            let control = StubControl::offer_answers_after(&genesis, move || {
+                Ok(TkaSyncOfferResponse {
+                    head: head.clone(),
+                    ancestors: anc.clone(),
+                    missing_aums: batch.clone(),
+                })
+            });
+            let err = sync_tka_at(&control, node_key(), Some(held.clone()), now)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{label} must be rejected"));
+            assert!(
+                matches!(err, TkaSyncDriverError::Chain(ref e) if *e == expected),
+                "{label}: expected {expected:?}, got {err:?}"
+            );
+        }
     }
 }
