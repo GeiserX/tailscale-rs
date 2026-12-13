@@ -26,8 +26,8 @@ mod atoms {
 pub struct ConnectConfig {
     pub config: tailscale::Config,
     pub auth_key: Option<String>,
-    /// Key-file path to load and keep updated on node key rotation, or `None` when no path was
-    /// supplied or `keys:` explicitly overrides it.
+    /// Key-file path whose identity the device boots with and which every node key rotation is
+    /// written back to. It wins over `keys:`, as `connect/2` always did.
     pub persist_path: Option<PathBuf>,
 }
 
@@ -41,25 +41,20 @@ pub fn config_from_erl(erl_config: &HashMap<Atom, Term>) -> NifResult<ConnectCon
         ..Default::default()
     };
     let mut auth_key = None;
-    let mut has_explicit_keys = false;
 
     if let Some(value) = erl_config.get(&atoms::keys()) {
         config.key_state = value
             .decode::<Keystate>()?
             .try_into()
             .map_err(|_| rustler::Error::Atom("badkeys"))?;
-        has_explicit_keys = true;
     }
 
-    let key_file_path = if let Some(value) = erl_config.get(&atoms::key_file_path()) {
-        Some(PathBuf::from(value.decode::<&str>()?))
-    } else {
-        None
+    // The file's identity replaces any `keys:` when the device boots (see `connect`), so rotations
+    // of that same identity are what gets written back.
+    let persist_path = match erl_config.get(&atoms::key_file_path()) {
+        Some(value) => Some(PathBuf::from(value.decode::<&str>()?)),
+        None => None,
     };
-
-    // Match `tsnet`'s override rule: if the caller passed explicit `keys:`, do not overwrite the
-    // file on disk with rotations of that substituted identity.
-    let persist_path = resolve_persist_path(key_file_path, has_explicit_keys);
 
     if let Some(value) = erl_config.get(&atoms::control_url()) {
         config.control_server_url = value.decode::<&str>()?.parse().map_err(|e| {
@@ -132,21 +127,6 @@ pub fn config_from_erl(erl_config: &HashMap<Atom, Term>) -> NifResult<ConnectCon
         auth_key,
         persist_path,
     })
-}
-
-/// Decide whether rotated keys should be written back to `key_file_path`.
-///
-/// Explicit `keys:` overrides the file's identity, so persistence is skipped (same rule as
-/// `tsnet`'s `configure` hook).
-pub(crate) fn resolve_persist_path(
-    key_file_path: Option<PathBuf>,
-    has_explicit_keys: bool,
-) -> Option<PathBuf> {
-    if has_explicit_keys {
-        None
-    } else {
-        key_file_path
-    }
 }
 
 #[derive(rustler::NifStruct, Debug, Clone)]

@@ -116,12 +116,23 @@ impl Drop for Device {
             writer,
             Some(SHUTDOWN_TIMEOUT),
         );
-        if tokio::runtime::Handle::try_current().is_ok() {
-            tokio::spawn(drain);
-        } else {
-            TOKIO_RUNTIME.block_on(drain);
-        }
+        // The BEAM runs resource destructors on a normal scheduler, which must never block, so
+        // the shutdown and the last key-file write finish on the runtime instead of here.
+        TOKIO_RUNTIME.spawn(drain);
     }
+}
+
+/// Boot from the identity in `path` when one is given (creating the file if it is missing and
+/// refusing one that does not parse). The file wins over `keys:`, as `connect/2` always did, so the
+/// writer only ever saves rotations of the identity that came from that file.
+async fn apply_key_file(
+    config: &mut tailscale::Config,
+    path: Option<&std::path::Path>,
+) -> core::result::Result<(), tailscale::Error> {
+    if let Some(path) = path {
+        config.key_state = tailscale::config::load_key_file(path, Default::default()).await?;
+    }
+    Ok(())
 }
 
 #[derive(rustler::NifStruct)]
@@ -206,11 +217,8 @@ fn connect<'env>(
         persist_path,
     } = config::config_from_erl(&opts)?;
 
-    if let Some(ref path) = persist_path {
-        match TOKIO_RUNTIME.block_on(tailscale::config::load_key_file(path, Default::default())) {
-            Ok(state) => config.key_state = state,
-            Err(e) => return Ok((atoms::error(), e.to_string().encode(env))),
-        }
+    if let Err(e) = TOKIO_RUNTIME.block_on(apply_key_file(&mut config, persist_path.as_deref())) {
+        return Ok((atoms::error(), e.to_string().encode(env)));
     }
 
     let dev = TOKIO_RUNTIME.block_on(async move {
@@ -466,15 +474,45 @@ mod key_writer_tests {
         ))
     }
 
-    #[test]
-    fn explicit_keys_override_disables_key_file_persistence() {
-        let path = PathBuf::from("/tmp/keys.json");
-        assert_eq!(
-            config::resolve_persist_path(Some(path.clone()), false),
-            Some(path.clone())
+    #[tokio::test]
+    async fn key_file_wins_over_explicit_keys() {
+        let dir = unique_temp_dir("precedence");
+        drop(std::fs::remove_dir_all(&dir));
+        let path = dir.join("keys.json");
+
+        let on_disk = tailscale::config::load_key_file(&path, Default::default())
+            .await
+            .expect("create fresh key file");
+        let mut config = tailscale::Config::default();
+        let explicit = config.key_state.clone();
+        assert_ne!(
+            explicit.node_key.public_key(),
+            on_disk.node_key.public_key()
         );
-        assert_eq!(config::resolve_persist_path(Some(path), true), None);
-        assert_eq!(config::resolve_persist_path(None, false), None);
+
+        apply_key_file(&mut config, Some(&path)).await.unwrap();
+        assert_eq!(
+            config.key_state.node_key.public_key(),
+            on_disk.node_key.public_key()
+        );
+        assert_eq!(
+            config.key_state.machine_key.public_key(),
+            on_disk.machine_key.public_key()
+        );
+
+        // Without a path the explicit identity stays.
+        let mut config = tailscale::Config::default();
+        let explicit = config.key_state.node_key.public_key();
+        apply_key_file(&mut config, None).await.unwrap();
+        assert_eq!(config.key_state.node_key.public_key(), explicit);
+
+        // A file that does not parse is refused, never replaced with fresh keys.
+        std::fs::write(&path, b"not json").unwrap();
+        let mut config = tailscale::Config::default();
+        assert!(apply_key_file(&mut config, Some(&path)).await.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"not json");
+
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     #[tokio::test]

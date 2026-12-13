@@ -48,7 +48,8 @@ defmodule Tailscale do
     device's keys aren't authorized.
   - `keys`: the `m:Tailscale.Keystate` to use to connect. This defines the device identity.
   - `key_file_path`: path to a key file to load (or create if missing) and keep updated whenever
-    control rotates the node key. Ignored when `keys` is also provided.
+    control rotates the node key. When given, the file's identity is used and `keys` is ignored,
+    as `connect/2` has always done.
   - `hostname`: the hostname this device will request. If omitted, uses the hostname the OS reports.
   - `tags`: tags the device will request.
   - `control_url`: the url of the control server to use.
@@ -89,7 +90,7 @@ defmodule Tailscale do
   @doc """
   Open a connection to tailscale, creating a device connected to a tailnet. Loads key state from
   the given path, creating it if it doesn't exist, and persists any subsequent node key rotation
-  accepted by control back to that file (unless `keys` is explicitly overridden in `options`).
+  accepted by control back to that file. The file's identity wins over a `keys` option.
 
   See `t:options/0` for details on available options.
   """
