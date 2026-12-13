@@ -299,12 +299,6 @@ impl ExpiryManager {
         })
     }
 
-    /// Go's `flagExpiredPeers` for one peer, without this manager's memo: `peer` rewritten as
-    /// expired when its key expiry has passed on control's clock and it is not flagged yet, else
-    /// `None`. A peer whose expiry is still ahead is left as it is, flagged or not, as Go's loop
-    /// `continue`s for it, so judging a view this already flagged never restores it. `None` for
-    /// every peer when the delta-adjusted clock is before [`flag_expired_peers_epoch`].
-    #[must_use]
     /// Whether `peer`'s node key is due to be flagged expired at `local_now`.
     #[must_use]
     pub fn is_expired(&self, peer: &Node, local_now: DateTime<Utc>) -> bool {
@@ -317,6 +311,12 @@ impl ExpiryManager {
         due && !peer.expired
     }
 
+    /// Go's `flagExpiredPeers` for one peer, without this manager's memo: `peer` rewritten as
+    /// expired when its key expiry has passed on control's clock and it is not flagged yet, else
+    /// `None`. A peer whose expiry is still ahead is left as it is, flagged or not, as Go's loop
+    /// `continue`s for it, so judging a view this already flagged never restores it. `None` for
+    /// every peer when the delta-adjusted clock is before [`flag_expired_peers_epoch`].
+    #[must_use]
     pub fn expired_view(&self, peer: &Node, local_now: DateTime<Utc>) -> Option<Node> {
         self.is_expired(peer, local_now).then(|| expire(peer))
     }
