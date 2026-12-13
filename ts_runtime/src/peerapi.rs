@@ -266,8 +266,19 @@ async fn route_conn(
             )
             .await
         }
+        // Go answers a wrong method only after the access gate (`feature/taildrop/peerapi.go:64-71`
+        // before the method switch at `:84`, `ipn/ipnlocal/serve.go:1684-1688` before `:1696`), so
+        // a peer without access learns nothing about which routes exist here.
         Route::TaildropMethodNotAllowed => {
-            write_status(&mut stream, "405 Method Not Allowed").await
+            let src = stream.remote_addr();
+            let allowed =
+                taildrop_allowed(view_rx, filter_rx, cap_grants_rx, src, taildrop.is_some());
+            let status = if allowed {
+                "405 Method Not Allowed"
+            } else {
+                "403 Forbidden"
+            };
+            write_status(&mut stream, status).await
         }
         Route::Ingress => {
             // Extract the ingress headers into owned values before `req` (which borrows `seed`) is
@@ -287,7 +298,16 @@ async fn route_conn(
             )
             .await
         }
-        Route::IngressMethodNotAllowed => write_status(&mut stream, "405 Method Not Allowed").await,
+        Route::IngressMethodNotAllowed => {
+            let src = stream.remote_addr();
+            let allowed = ingress_allowed(view_rx, filter_rx, cap_grants_rx, src);
+            let status = if allowed {
+                "405 Method Not Allowed"
+            } else {
+                "403 Forbidden"
+            };
+            write_status(&mut stream, status).await
+        }
         // Everything else is handed to the DoH handler (which itself returns 404 for a path that
         // is not `/dns-query`).
         Route::DohOrOther => {
@@ -572,6 +592,33 @@ fn gate_ingress(
     }
 }
 
+/// Run [`gate_taildrop`] against the live view and grants.
+fn taildrop_allowed(
+    view_rx: &watch::Receiver<Arc<DnsView>>,
+    filter_rx: &LiveFilterRx,
+    cap_grants_rx: &watch::Receiver<CapGrants>,
+    src: SocketAddr,
+    store_configured: bool,
+) -> bool {
+    let view = view_rx.borrow().clone();
+    let grants = current_cap_grants(filter_rx, cap_grants_rx);
+    let grants = grants.as_deref().map_or(&[][..], Vec::as_slice);
+    gate_taildrop(&view, grants, src, store_configured) == GateDecision::Allow
+}
+
+/// Run [`gate_ingress`] against the live view and grants.
+fn ingress_allowed(
+    view_rx: &watch::Receiver<Arc<DnsView>>,
+    filter_rx: &LiveFilterRx,
+    cap_grants_rx: &watch::Receiver<CapGrants>,
+    src: SocketAddr,
+) -> bool {
+    let view = view_rx.borrow().clone();
+    let grants = current_cap_grants(filter_rx, cap_grants_rx);
+    let grants = grants.as_deref().map_or(&[][..], Vec::as_slice);
+    gate_ingress(&view, grants, src) == GateDecision::Allow
+}
+
 /// The exact hijack reply written to a `/v0/ingress` connection before it becomes a raw bidi stream:
 /// `HTTP/1.1 101 Switching Protocols\r\n\r\n` (Go writes the same to upgrade the relay conn). Pure so
 /// the wire bytes are unit-testable.
@@ -606,13 +653,8 @@ async fn handle_ingress(
 ) -> std::io::Result<()> {
     // (1) Capability gate first (Go `ipn/ipnlocal/serve.go:1684-1688`): deny peers without
     // `https://tailscale.com/cap/ingress` before validating headers or leaking funnel state.
-    {
-        let view = view_rx.borrow().clone();
-        let grants = current_cap_grants(filter_rx, cap_grants_rx);
-        let grants_slice = grants.as_deref().map_or(&[][..], Vec::as_slice);
-        if gate_ingress(&view, grants_slice, src) == GateDecision::Deny {
-            return write_status(&mut stream, "403 Forbidden").await;
-        }
+    if !ingress_allowed(view_rx, filter_rx, cap_grants_rx, src) {
+        return write_status(&mut stream, "403 Forbidden").await;
     }
 
     // (2) The target header is mandatory — it names the service this node must serve.
@@ -716,13 +758,8 @@ async fn handle_taildrop_put(
     let Some(store) = taildrop else {
         return write_status(&mut stream, "403 Forbidden").await;
     };
-    {
-        let view = view_rx.borrow().clone();
-        let grants = current_cap_grants(filter_rx, cap_grants_rx);
-        let grants_slice = grants.as_deref().map_or(&[][..], Vec::as_slice);
-        if gate_taildrop(&view, grants_slice, src, true) == GateDecision::Deny {
-            return write_status(&mut stream, "403 Forbidden").await;
-        }
+    if !taildrop_allowed(view_rx, filter_rx, cap_grants_rx, src, true) {
+        return write_status(&mut stream, "403 Forbidden").await;
     }
 
     // Content-Length bounds the body. A missing length is a 400 (we don't support chunked uploads).
@@ -1516,9 +1553,16 @@ mod tests {
         }
 
         match classify_route(method, full_path) {
-            Route::TaildropMethodNotAllowed | Route::IngressMethodNotAllowed => {
+            // The gate runs before the method check, as in `route_conn`.
+            Route::TaildropMethodNotAllowed => {
+                if store.is_none()
+                    || gate_taildrop(view, cap_grants, src, true) == GateDecision::Deny
+                {
+                    return status("403 Forbidden");
+                }
                 status("405 Method Not Allowed")
             }
+            Route::IngressMethodNotAllowed => status("INGRESS 405"),
             // This helper only drives Taildrop request paths; the ingress route is covered by its own
             // pure tests (classify / gate / 101 bytes), so it is not exercised here.
             Route::Ingress => status("INGRESS"),
@@ -1684,6 +1728,104 @@ mod tests {
         .await;
         assert_eq!(line, "HTTP/1.1 405 Method Not Allowed");
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Go runs the Taildrop access check before its method switch
+    /// (`feature/taildrop/peerapi.go:64-71,84`): a source that may not send files gets `403` for any
+    /// method, so it cannot tell the route exists.
+    #[tokio::test]
+    async fn get_on_taildrop_path_without_access_is_403() {
+        let view = view_with(true, &["100.64.0.9".parse().unwrap()]);
+        let (root, store) = tmp_store();
+        let (line, _) = taildrop_request_path(
+            "GET",
+            "/v0/put/x.txt",
+            None,
+            b"",
+            Some(store),
+            &view,
+            &[],
+            src("100.64.0.77"),
+        )
+        .await;
+        assert_eq!(line, "HTTP/1.1 403 Forbidden");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// The production wrappers `route_conn` calls for the method-mismatch routes and the handlers:
+    /// no compiled filter means no grants (Go `peerCapsLocked` returns nil when `filt == nil`), and
+    /// with one the grants decide.
+    #[test]
+    fn live_gates_read_grants_only_once_a_filter_is_compiled() {
+        let self_node = node_at("self", "100.64.0.1");
+        let mut relay = node_at("relay", "100.64.0.9");
+        relay.user_id = 20;
+        let view_rx = watch::channel(Arc::new(view_with_nodes(self_node, &[relay]))).1;
+        let grants = Arc::new(vec![
+            cap_grant("100.64.0.9/32", "100.64.0.1/32", INGRESS_PEER_CAP),
+            cap_grant("100.64.0.9/32", "100.64.0.1/32", FILE_SHARING_SEND_PEER_CAP),
+        ]);
+        let (_grants_tx, grants_rx) = watch::channel(grants);
+        let (filter_tx, filter_rx) = watch::channel(None);
+
+        assert!(!ingress_allowed(
+            &view_rx,
+            &filter_rx,
+            &grants_rx,
+            src("100.64.0.9")
+        ));
+
+        filter_tx.send_replace(Some(crate::packetfilter::PacketFilterState(Arc::new(
+            ts_packetfilter::HashbrownFilter::default(),
+        ))));
+        assert!(ingress_allowed(
+            &view_rx,
+            &filter_rx,
+            &grants_rx,
+            src("100.64.0.9")
+        ));
+        assert!(!ingress_allowed(
+            &view_rx,
+            &filter_rx,
+            &grants_rx,
+            src("100.64.0.8")
+        ));
+        // The self node lacks the file-sharing node cap, so the file-send grant is not enough.
+        assert!(!taildrop_allowed(
+            &view_rx,
+            &filter_rx,
+            &grants_rx,
+            src("100.64.0.9"),
+            true
+        ));
+    }
+
+    /// Go unmaps the peer address before any lookup (`netaddr.Unmap`, `ipn/ipnlocal/peerapi.go:210`;
+    /// `LocalBackend.WhoIs`, `ipn/ipnlocal/local.go:1802`), so an IPv4-mapped IPv6 source is the
+    /// same peer, with the same grants, as its IPv4 form.
+    #[test]
+    fn gates_unmap_ipv4_mapped_sources() {
+        let mut self_node = node_at("self", "100.64.0.1");
+        self_node.user_id = 10;
+        self_node
+            .cap_map
+            .insert(FILE_SHARING_NODE_CAP.to_string(), Vec::new());
+        let mut other = node_at("other", "100.64.0.9");
+        other.user_id = 20;
+        let v = view_with_nodes(self_node, &[other]);
+        let mapped = SocketAddr::new("::ffff:100.64.0.9".parse().unwrap(), 41234);
+        let grants = [
+            cap_grant("100.64.0.9/32", "100.64.0.1/32", FILE_SHARING_SEND_PEER_CAP),
+            cap_grant("100.64.0.9/32", "100.64.0.1/32", INGRESS_PEER_CAP),
+        ];
+
+        assert_eq!(gate_taildrop(&v, &[], mapped, true), GateDecision::Deny);
+        assert_eq!(
+            gate_taildrop(&v, &grants, mapped, true),
+            GateDecision::Allow
+        );
+        assert_eq!(gate_ingress(&v, &[], mapped), GateDecision::Deny);
+        assert_eq!(gate_ingress(&v, &grants, mapped), GateDecision::Allow);
     }
 
     #[test]
