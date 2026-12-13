@@ -4963,6 +4963,8 @@ mod tests {
                 upserts: Default::default(),
                 deletions: Default::default(),
                 silent_disco: false,
+                withdrawn: false,
+                self_key: None,
             })
         }
 
