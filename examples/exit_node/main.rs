@@ -20,6 +20,10 @@
 //! The advertised route still has to be approved in the admin console (or by an `autoApprovers`
 //! policy) before peers can select this node.
 //!
+//! On Linux and macOS, building with `--features network-monitor` automatically enables
+//! direct-path recovery after link changes and refreshes the implicit exit DNS resolver
+//! from `/etc/resolv.conf` every 30 seconds. An explicit `--exit-dns` stays fixed.
+//!
 //! `--portmap-probe` runs a one-shot NAT-PMP/PCP check instead of the node, before any identity,
 //! state or control connection exists: it maps a dedicated test port on the LAN gateway, each
 //! protocol separately, optionally holds it open to count inbound datagrams, deletes it and exits
@@ -37,6 +41,12 @@ use tailscale::{Config, Device, RegistrationError, config::BadFormatBehavior};
 #[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
 use tracing_subscriber::filter::LevelFilter;
+
+// This standalone runner owns link recovery. Embedders still choose it through Config.
+const MONITOR_NETWORK: bool = cfg!(all(
+    feature = "network-monitor",
+    any(target_os = "linux", target_os = "macos")
+));
 
 #[derive(clap::Parser)]
 #[command(version, about)]
@@ -71,15 +81,9 @@ struct Args {
     #[arg(long)]
     no_advertise: bool,
 
-    /// Recover direct paths after network changes on Linux and macOS.
-    /// Requires building with --features network-monitor.
-    /// Also refresh the implicit exit DNS resolver from /etc/resolv.conf every 30 seconds.
-    #[arg(long, conflicts_with = "portmap_probe")]
-    network_monitor: bool,
-
     /// Resolver that answers exit-node users' DNS aimed at resolvers this node can't reach (their
     /// LAN/hotspot resolver). Defaults to the first usable IPv4 nameserver in /etc/resolv.conf.
-    /// An explicit address stays fixed even with --network-monitor.
+    /// An explicit address stays fixed across network changes.
     #[arg(long)]
     exit_dns: Option<std::net::SocketAddr>,
 
@@ -180,7 +184,7 @@ struct Args {
 
 impl Args {
     fn refresh_exit_dns(&self) -> bool {
-        self.network_monitor && !self.no_advertise && !self.no_exit_dns && self.exit_dns.is_none()
+        MONITOR_NETWORK && !self.no_advertise && !self.no_exit_dns && self.exit_dns.is_none()
     }
 
     /// The node's port-mapper options: this runner's defaults are suppression of non-public
@@ -350,7 +354,7 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
         peerapi_port: (args.peerapi_port != 0).then_some(args.peerapi_port),
         tcp_buffer_size: args.tcp_buffer_size,
         wireguard_listen_port: Some(args.port),
-        network_monitor: args.network_monitor,
+        network_monitor: MONITOR_NETWORK,
         netmap_cache_dir: None,
         disable_port_mapper: args.no_portmapper,
         port_mapper: args.port_mapper_options(),
@@ -603,24 +607,20 @@ mod tests {
     }
 
     #[test]
-    fn network_monitor_is_a_node_option() {
-        parse(&["--state-dir", "state", "--network-monitor"]).unwrap();
-        assert!(parse(&["--portmap-probe", "--network-monitor"]).is_err());
-    }
-
-    #[test]
-    fn network_monitor_refreshes_only_implicit_exit_dns() {
-        let defaults = parse(&["--state-dir", "state"]).unwrap();
-        assert!(!defaults.network_monitor && !defaults.refresh_exit_dns());
-        let monitored = |extra: &[&str]| {
-            let mut args = vec!["--state-dir", "state", "--network-monitor"];
+    fn monitor_build_refreshes_only_implicit_exit_dns() {
+        let refreshes = |extra: &[&str]| {
+            let mut args = vec!["--state-dir", "state"];
             args.extend_from_slice(extra);
-            parse(&args).unwrap()
+            parse(&args).unwrap().refresh_exit_dns()
         };
-        assert!(monitored(&[]).refresh_exit_dns());
-        assert!(!monitored(&["--no-advertise"]).refresh_exit_dns());
-        assert!(!monitored(&["--no-exit-dns"]).refresh_exit_dns());
-        assert!(!monitored(&["--exit-dns", "192.0.2.1:53"]).refresh_exit_dns());
+        assert_eq!(
+            refreshes(&[]),
+            cfg!(feature = "network-monitor")
+                && cfg!(any(target_os = "linux", target_os = "macos"))
+        );
+        assert!(!refreshes(&["--no-advertise"]));
+        assert!(!refreshes(&["--no-exit-dns"]));
+        assert!(!refreshes(&["--exit-dns", "192.0.2.1:53"]));
     }
 
     #[tokio::test]
