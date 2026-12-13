@@ -2,7 +2,7 @@
 /// X25519 keys. Used by `create_x25519_{public_key, private_key, keypair}_type{s}` macros, not
 /// intended to be used by itself.
 macro_rules! _create_x25519_base_key_type {
-    ($(#[$attr:meta])* $key_name:ident, $key_prefix:literal) => {
+    ($(#[$attr:meta])* $key_name:ident, $key_prefix:literal $(| $alt_prefix:literal)?) => {
         // NOTE: this base macro derives ONLY the traits common to both public and private keys
         // (`Clone`, `Eq`, `PartialEq`). Everything that DIFFERS between them is supplied by the
         // caller via `$attr`: public keys add `Copy` + the `zerocopy` wire traits (they are not
@@ -57,7 +57,7 @@ macro_rules! _create_x25519_base_key_type {
                 let Some(prefix) = parts.next() else {
                     return Err($crate::ParseError::InvalidFormat);
                 };
-                if prefix != $key_name::KEY_PREFIX {
+                if prefix != $key_name::KEY_PREFIX $(&& prefix != $alt_prefix)? {
                     return Err($crate::ParseError::BadPrefix);
                 }
 
@@ -324,13 +324,13 @@ macro_rules! create_x25519_keypair_types {
 /// 32-byte string is a valid Ed25519 point and no downstream caller needs a dalek conversion on the
 /// public key (callers only use Display/serde/`.public`).
 macro_rules! create_ed25519_public_key_type {
-    ($(#[$attr:meta])* $public_name:ident, $key_prefix:literal) => {
+    ($(#[$attr:meta])* $public_name:ident, $key_prefix:literal $(| $alt_prefix:literal)?) => {
         // Public keys are not secret: keep `Copy` + the full `zerocopy` wire surface (same as the
         // X25519 public key). Only the PRIVATE key types drop `Copy`/zerocopy and gain zeroize.
         _create_x25519_base_key_type!(
             $(#[$attr])*
             #[derive(Copy, Default, Hash, PartialOrd, Ord, ::zerocopy::FromBytes, ::zerocopy::Immutable, ::zerocopy::IntoBytes, ::zerocopy::KnownLayout)]
-            $public_name, $key_prefix
+            $public_name, $key_prefix $(| $alt_prefix)?
         );
 
         // Public keys are not secret: `Debug` prints the full `prefix:hex` form (== `Display`).
@@ -399,8 +399,8 @@ macro_rules! create_ed25519_private_key_type {
 /// to work with Ed25519 (RFC 8032) keys. Mirrors [`create_x25519_keypair_types`] but derives the
 /// public key via the Ed25519 seed->public derivation instead of X25519 scalar multiplication.
 macro_rules! create_ed25519_keypair_types {
-    ($(#[$public_attr:meta])* $public_name:ident, $public_prefix:literal, $(#[$private_attr:meta])* $private_name:ident, $private_prefix:literal, $(#[$pair_attr:meta])* $keypair_name:ident) => {
-        create_ed25519_public_key_type! { $(#[$public_attr])* $public_name, $public_prefix }
+    ($(#[$public_attr:meta])* $public_name:ident, $public_prefix:literal $(| $alt_public_prefix:literal)?, $(#[$private_attr:meta])* $private_name:ident, $private_prefix:literal, $(#[$pair_attr:meta])* $keypair_name:ident) => {
+        create_ed25519_public_key_type! { $(#[$public_attr])* $public_name, $public_prefix $(| $alt_public_prefix)? }
         create_ed25519_private_key_type! { $(#[$private_attr])* $private_name, $public_name, $private_prefix }
 
         // Derive the public key from a BORROW of the private seed (see the X25519 keypair macro for
