@@ -200,7 +200,7 @@ async fn bind_underlay(addr: SocketAddr, reuse_port: bool) -> std::io::Result<Ud
     if reuse_port {
         UdpSocket::from_std(crate::connected::reuse_port_socket(addr)?.into())
     } else {
-        UdpSocket::bind(addr).await
+        ts_netns::bind_udp(addr)
     }
 }
 

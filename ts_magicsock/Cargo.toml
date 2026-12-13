@@ -19,6 +19,7 @@ ts_capabilityversion.workspace = true
 ts_disco_protocol.workspace = true
 ts_keys.workspace = true
 ts_metrics.workspace = true
+ts_netns.workspace = true
 ts_packet.workspace = true
 ts_transport.workspace = true
 

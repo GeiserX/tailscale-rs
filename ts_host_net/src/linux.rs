@@ -23,10 +23,20 @@ use ipnet::Ipv4Net;
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 use crate::{HostNetError, HostRoutes, expand_routes, valid_if_name};
 
-/// Build the argv for `ip` to idempotently install `net` via `if_name`.
+/// Tailscale Linux routing table number (Go v1.106.0
+/// `wgengine/router/osrouter/router_linux.go:1581`).
+const TAILSCALE_ROUTE_TABLE: &str = "52";
+
+/// Bypass firewall mark and mask for underlay sockets (Go v1.106.0
+/// `tsconst/linuxfw.go:31,41`, `wgengine/router/osrouter/router_linux.go:1601-1623,1712`).
+const LINUX_BYPASS_FWMARK: &str = "0x80000/0xff0000";
+
+/// Build the argv for `ip` to idempotently install `net` via `if_name` in table 52.
 ///
 /// `route replace` converges: re-applying an existing route succeeds rather
-/// than erroring on a duplicate, so apply is naturally idempotent.
+/// than erroring on a duplicate, so apply is naturally idempotent. Putting TUN
+/// routes in table 52 keeps `main` clean so marked underlay sockets bypass the
+/// tunnel via policy rule `pref 5210` (Go `wgengine/router/osrouter/router_linux.go:1581-1635`).
 pub(crate) fn route_replace_argv(if_name: &str, net: &Ipv4Net) -> Vec<String> {
     vec![
         "-4".to_owned(),
@@ -35,10 +45,12 @@ pub(crate) fn route_replace_argv(if_name: &str, net: &Ipv4Net) -> Vec<String> {
         net.to_string(),
         "dev".to_owned(),
         if_name.to_owned(),
+        "table".to_owned(),
+        TAILSCALE_ROUTE_TABLE.to_owned(),
     ]
 }
 
-/// Build the argv for `ip` to delete the `net` route via `if_name`.
+/// Build the argv for `ip` to delete the `net` route via `if_name` from table 52.
 pub(crate) fn route_del_argv(if_name: &str, net: &Ipv4Net) -> Vec<String> {
     vec![
         "-4".to_owned(),
@@ -47,6 +59,106 @@ pub(crate) fn route_del_argv(if_name: &str, net: &Ipv4Net) -> Vec<String> {
         net.to_string(),
         "dev".to_owned(),
         if_name.to_owned(),
+        "table".to_owned(),
+        TAILSCALE_ROUTE_TABLE.to_owned(),
+    ]
+}
+
+/// Build the four IPv4 `ip rule add` argvs that route marked underlay packets
+/// (`SO_MARK = 0x80000`) through `main`/`default`/`unreachable` and unmarked host
+/// packets through Tailscale's table 52.
+///
+/// Port of Go v1.106.0 `wgengine/router/osrouter/router_linux.go:1601-1635,1700-1728`
+/// (`baseIPRules` with `ipPolicyPrefBase = 5200`).
+pub(crate) fn policy_rules_add_argvs() -> [Vec<String>; 4] {
+    [
+        vec![
+            "-4".to_owned(),
+            "rule".to_owned(),
+            "add".to_owned(),
+            "pref".to_owned(),
+            "5210".to_owned(),
+            "fwmark".to_owned(),
+            LINUX_BYPASS_FWMARK.to_owned(),
+            "table".to_owned(),
+            "main".to_owned(),
+        ],
+        vec![
+            "-4".to_owned(),
+            "rule".to_owned(),
+            "add".to_owned(),
+            "pref".to_owned(),
+            "5230".to_owned(),
+            "fwmark".to_owned(),
+            LINUX_BYPASS_FWMARK.to_owned(),
+            "table".to_owned(),
+            "default".to_owned(),
+        ],
+        vec![
+            "-4".to_owned(),
+            "rule".to_owned(),
+            "add".to_owned(),
+            "pref".to_owned(),
+            "5250".to_owned(),
+            "fwmark".to_owned(),
+            LINUX_BYPASS_FWMARK.to_owned(),
+            "type".to_owned(),
+            "unreachable".to_owned(),
+        ],
+        vec![
+            "-4".to_owned(),
+            "rule".to_owned(),
+            "add".to_owned(),
+            "pref".to_owned(),
+            "5270".to_owned(),
+            "table".to_owned(),
+            TAILSCALE_ROUTE_TABLE.to_owned(),
+        ],
+    ]
+}
+
+/// Build the four IPv4 `ip rule del` argvs matching [`policy_rules_add_argvs`].
+///
+/// Omits `fwmark` on delete, matching Go v1.106.0
+/// `wgengine/router/osrouter/router_linux.go:1780-1811` (`delIPRulesWithIPCommand`).
+pub(crate) fn policy_rules_del_argvs() -> [Vec<String>; 4] {
+    [
+        vec![
+            "-4".to_owned(),
+            "rule".to_owned(),
+            "del".to_owned(),
+            "pref".to_owned(),
+            "5210".to_owned(),
+            "table".to_owned(),
+            "main".to_owned(),
+        ],
+        vec![
+            "-4".to_owned(),
+            "rule".to_owned(),
+            "del".to_owned(),
+            "pref".to_owned(),
+            "5230".to_owned(),
+            "table".to_owned(),
+            "default".to_owned(),
+        ],
+        vec![
+            "-4".to_owned(),
+            "rule".to_owned(),
+            "del".to_owned(),
+            "pref".to_owned(),
+            "5250".to_owned(),
+            "type".to_owned(),
+            "unreachable".to_owned(),
+        ],
+        vec![
+            "-4".to_owned(),
+            "rule".to_owned(),
+            "del".to_owned(),
+            "pref".to_owned(),
+            "5270".to_owned(),
+            "table".to_owned(),
+            TAILSCALE_ROUTE_TABLE.to_owned(),
+        ],
     ]
 }
 
@@ -181,8 +293,8 @@ mod imp {
     use std::process::Command;
 
     use super::{
-        InstalledRoutes, delete_route, resolvectl_dns_argv, resolvectl_domain_argv,
-        resolvectl_revert_argv, route_replace_argv,
+        InstalledRoutes, delete_route, policy_rules_add_argvs, policy_rules_del_argvs,
+        resolvectl_dns_argv, resolvectl_domain_argv, resolvectl_revert_argv, route_replace_argv,
     };
     use crate::{HostDns, HostNet, HostNetError, HostRoutes, valid_dns_name, valid_if_name};
 
@@ -196,8 +308,11 @@ mod imp {
     /// Tracks exactly what it installed so [`HostNet::teardown`] (and
     /// rollback-on-partial-failure) reverses precisely that and nothing else.
     pub(crate) struct LinuxHostNet {
-        /// Expanded route prefixes currently installed in the host FIB.
+        /// Expanded route prefixes currently installed in table 52.
         installed_routes: InstalledRoutes,
+        /// Whether the four IPv4 policy routing rules (prefs 5210/5230/5250/5270)
+        /// are currently installed.
+        rules_installed: bool,
         /// Interface a `resolvectl` DNS config was applied to, if any.
         dns_if: Option<String>,
     }
@@ -207,8 +322,55 @@ mod imp {
         pub(crate) fn new() -> Self {
             Self {
                 installed_routes: InstalledRoutes::default(),
+                rules_installed: false,
                 dns_if: None,
             }
+        }
+
+        pub(super) fn apply_routes_with(
+            &mut self,
+            routes: &HostRoutes,
+            mut run_route_add: impl FnMut(&str, &ipnet::Ipv4Net) -> Result<(), HostNetError>,
+            mut run_route_del: impl FnMut(&str, &ipnet::Ipv4Net) -> Result<(), HostNetError>,
+            mut run_rule_add: impl FnMut(&[String]) -> Result<(), HostNetError>,
+            mut run_rule_del: impl FnMut(&[String]) -> Result<(), HostNetError>,
+        ) -> Result<(), HostNetError> {
+            self.installed_routes
+                .apply(routes, &mut run_route_add, &mut run_route_del)?;
+
+            if !self.rules_installed && !self.installed_routes.prefixes.is_empty() {
+                let add_argvs = policy_rules_add_argvs();
+                let del_argvs = policy_rules_del_argvs();
+                for (idx, argv) in add_argvs.iter().enumerate() {
+                    if let Err(e) = run_rule_add(argv) {
+                        for del_argv in del_argvs[..idx].iter().rev() {
+                            if let Err(re) = run_rule_del(del_argv) {
+                                tracing::warn!(error = %re, "failed to roll back ip policy rule");
+                            }
+                        }
+                        self.installed_routes.teardown(&mut run_route_del);
+                        return Err(e);
+                    }
+                }
+                self.rules_installed = true;
+            }
+            Ok(())
+        }
+
+        pub(super) fn teardown_routes_with(
+            &mut self,
+            mut run_route_del: impl FnMut(&str, &ipnet::Ipv4Net) -> Result<(), HostNetError>,
+            mut run_rule_del: impl FnMut(&[String]) -> Result<(), HostNetError>,
+        ) {
+            if self.rules_installed {
+                for argv in policy_rules_del_argvs().iter().rev() {
+                    if let Err(e) = run_rule_del(argv) {
+                        tracing::warn!(error = %e, "failed to delete ip policy rule");
+                    }
+                }
+                self.rules_installed = false;
+            }
+            self.installed_routes.teardown(&mut run_route_del);
         }
 
         pub(super) fn apply_dns_with(
@@ -323,12 +485,48 @@ mod imp {
         msg.contains("Unknown operation") || msg.contains("Unknown command verb")
     }
 
+    /// Run `ip rule add`, ignoring a duplicate rule (`File exists`, Go
+    /// `wgengine/router/osrouter/router_linux.go:1688`).
+    fn run_ip_rule_add(argv: &[String]) -> Result<(), HostNetError> {
+        let output = Command::new(IP_BIN).args(argv).output()?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("File exists") {
+            return Ok(());
+        }
+        Err(HostNetError::Route(format!(
+            "{IP_BIN} {} exited with {}: {}",
+            argv.join(" "),
+            output.status,
+            stderr.trim()
+        )))
+    }
+
+    /// Run `ip rule del`, ignoring exit codes 2 and 254 (rule not found, Go
+    /// `wgengine/router/osrouter/router_linux.go:1781-1787`).
+    fn run_ip_rule_del(argv: &[String]) -> Result<(), HostNetError> {
+        let output = Command::new(IP_BIN).args(argv).output()?;
+        if output.status.success() || matches!(output.status.code(), Some(2 | 254)) {
+            return Ok(());
+        }
+        Err(HostNetError::Route(format!(
+            "{IP_BIN} {} exited with {}: {}",
+            argv.join(" "),
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )))
+    }
+
     impl HostNet for LinuxHostNet {
         fn apply_routes(&mut self, routes: &HostRoutes) -> Result<(), HostNetError> {
-            self.installed_routes.apply(
+            self.apply_routes_with(
                 routes,
                 |iface, net| run_ip(&route_replace_argv(iface, net)),
                 delete_ip_route,
+                run_ip_rule_add,
+                run_ip_rule_del,
             )
         }
 
@@ -337,7 +535,7 @@ mod imp {
         }
 
         fn teardown(&mut self) {
-            self.installed_routes.teardown(delete_ip_route);
+            self.teardown_routes_with(delete_ip_route, run_ip_rule_del);
 
             if let Err(e) = self.clear_dns(run_resolvectl) {
                 tracing::debug!(error = %e, "ignoring resolvectl revert failure");
@@ -664,7 +862,16 @@ mod tests {
                         |args| {
                             assert_eq!(
                                 args,
-                                ["-4", "route", "show", "192.0.2.0/24", "dev", "tun0"]
+                                [
+                                    "-4",
+                                    "route",
+                                    "show",
+                                    "192.0.2.0/24",
+                                    "dev",
+                                    "tun0",
+                                    "table",
+                                    "52"
+                                ]
                             );
                             Ok(vec![])
                         },
@@ -723,7 +930,9 @@ mod tests {
                 "replace",
                 "100.64.0.0/10",
                 "dev",
-                "tailscale0"
+                "tailscale0",
+                "table",
+                "52"
             ]
         );
     }
@@ -733,7 +942,176 @@ mod tests {
         let net: Ipv4Net = "100.64.0.0/10".parse().unwrap();
         assert_eq!(
             route_del_argv("tailscale0", &net),
-            vec!["-4", "route", "del", "100.64.0.0/10", "dev", "tailscale0"]
+            vec![
+                "-4",
+                "route",
+                "del",
+                "100.64.0.0/10",
+                "dev",
+                "tailscale0",
+                "table",
+                "52"
+            ]
+        );
+    }
+
+    // Go v1.106.0 wgengine/router/osrouter/router_linux_test.go:43-46.
+    #[test]
+    fn policy_rules_argvs_match_go() {
+        let adds: Vec<String> = policy_rules_add_argvs()
+            .into_iter()
+            .map(|a| a.join(" "))
+            .collect();
+        assert_eq!(
+            adds,
+            [
+                "-4 rule add pref 5210 fwmark 0x80000/0xff0000 table main",
+                "-4 rule add pref 5230 fwmark 0x80000/0xff0000 table default",
+                "-4 rule add pref 5250 fwmark 0x80000/0xff0000 type unreachable",
+                "-4 rule add pref 5270 table 52",
+            ]
+        );
+        let dels: Vec<String> = policy_rules_del_argvs()
+            .into_iter()
+            .map(|a| a.join(" "))
+            .collect();
+        assert_eq!(
+            dels,
+            [
+                "-4 rule del pref 5210 table main",
+                "-4 rule del pref 5230 table default",
+                "-4 rule del pref 5250 type unreachable",
+                "-4 rule del pref 5270 table 52",
+            ]
+        );
+    }
+
+    #[test]
+    fn policy_rules_installed_once_and_removed_before_routes_on_teardown() {
+        use std::cell::RefCell;
+
+        let mut host = LinuxHostNet::new();
+        let log = RefCell::new(Vec::new());
+        let exit = routes(vec!["0.0.0.0/0".parse().unwrap()]);
+        host.apply_routes_with(
+            &exit,
+            |iface, net| {
+                log.borrow_mut().push(format!("route-add {iface} {net}"));
+                Ok(())
+            },
+            |iface, net| {
+                log.borrow_mut().push(format!("route-del {iface} {net}"));
+                Ok(())
+            },
+            |argv| {
+                log.borrow_mut()
+                    .push(format!("rule-add {}", argv.join(" ")));
+                Ok(())
+            },
+            |argv| {
+                log.borrow_mut()
+                    .push(format!("rule-del {}", argv.join(" ")));
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        // A second apply_routes must NOT re-add the policy rules.
+        let updated = routes(vec!["100.64.0.0/10".parse().unwrap()]);
+        host.apply_routes_with(
+            &updated,
+            |iface, net| {
+                log.borrow_mut().push(format!("route-add {iface} {net}"));
+                Ok(())
+            },
+            |iface, net| {
+                log.borrow_mut().push(format!("route-del {iface} {net}"));
+                Ok(())
+            },
+            |_| panic!("policy rules must not be re-added when already installed"),
+            |_| panic!("policy rules must not be deleted on route update"),
+        )
+        .unwrap();
+
+        host.teardown_routes_with(
+            |iface, net| {
+                log.borrow_mut().push(format!("route-del {iface} {net}"));
+                Ok(())
+            },
+            |argv| {
+                log.borrow_mut()
+                    .push(format!("rule-del {}", argv.join(" ")));
+                Ok(())
+            },
+        );
+
+        let log = log.into_inner();
+        assert_eq!(
+            log,
+            [
+                "route-add tun0 0.0.0.0/1",
+                "route-add tun0 128.0.0.0/1",
+                "rule-add -4 rule add pref 5210 fwmark 0x80000/0xff0000 table main",
+                "rule-add -4 rule add pref 5230 fwmark 0x80000/0xff0000 table default",
+                "rule-add -4 rule add pref 5250 fwmark 0x80000/0xff0000 type unreachable",
+                "rule-add -4 rule add pref 5270 table 52",
+                "route-add tun0 100.64.0.0/10",
+                "route-del tun0 0.0.0.0/1",
+                "route-del tun0 128.0.0.0/1",
+                "rule-del -4 rule del pref 5270 table 52",
+                "rule-del -4 rule del pref 5250 type unreachable",
+                "rule-del -4 rule del pref 5230 table default",
+                "rule-del -4 rule del pref 5210 table main",
+                "route-del tun0 100.64.0.0/10",
+            ]
+        );
+    }
+
+    #[test]
+    fn failed_policy_rule_rolls_back_prior_rules_and_routes() {
+        use std::cell::RefCell;
+
+        let mut host = LinuxHostNet::new();
+        let log = RefCell::new(Vec::new());
+        let exit = routes(vec!["0.0.0.0/0".parse().unwrap()]);
+        let err = host.apply_routes_with(
+            &exit,
+            |iface, net| {
+                log.borrow_mut().push(format!("route-add {iface} {net}"));
+                Ok(())
+            },
+            |iface, net| {
+                log.borrow_mut().push(format!("route-del {iface} {net}"));
+                Ok(())
+            },
+            |argv| {
+                log.borrow_mut()
+                    .push(format!("rule-add {}", argv.join(" ")));
+                if argv.iter().any(|a| a == "5250") {
+                    return Err(HostNetError::Route("permission denied".into()));
+                }
+                Ok(())
+            },
+            |argv| {
+                log.borrow_mut()
+                    .push(format!("rule-del {}", argv.join(" ")));
+                Ok(())
+            },
+        );
+        assert!(matches!(err, Err(HostNetError::Route(msg)) if msg == "permission denied"));
+        assert_eq!(
+            log.into_inner(),
+            [
+                "route-add tun0 0.0.0.0/1",
+                "route-add tun0 128.0.0.0/1",
+                "rule-add -4 rule add pref 5210 fwmark 0x80000/0xff0000 table main",
+                "rule-add -4 rule add pref 5230 fwmark 0x80000/0xff0000 table default",
+                "rule-add -4 rule add pref 5250 fwmark 0x80000/0xff0000 type unreachable",
+                "rule-del -4 rule del pref 5230 table default",
+                "rule-del -4 rule del pref 5210 table main",
+                "route-del tun0 0.0.0.0/1",
+                "route-del tun0 128.0.0.0/1",
+            ]
         );
     }
 

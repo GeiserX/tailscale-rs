@@ -390,6 +390,7 @@ pub(crate) fn reuse_port_socket(addr: SocketAddr) -> std::io::Result<socket2::So
         s.set_reuse_address(true)?;
         s.set_reuse_port(true)?;
         s.set_nonblocking(true)?;
+        ts_netns::apply_underlay_bypass(&socket2::SockRef::from(&s), addr)?;
         s.bind(&addr.into())?;
         Ok(s)
     }
