@@ -886,6 +886,15 @@ fn classify_service_ip(pkt: &[u8]) -> ServiceIpPacket<'_> {
     {
         return ServiceIpPacket::Absorbed { reset: None };
     }
+    // An IPv6 Payload Length of zero: still ours, absorbed silently. etherparse reads it as a
+    // jumbogram and takes the rest of the slice as payload; Go's netstack caps the packet at the
+    // 40-byte header (gVisor `header/parse.IPv6` `CapLength`), so no transport header is left and
+    // nothing is served.
+    if let Some(etherparse::NetSlice::Ipv6(ip)) = &sliced.net
+        && ip.header().payload_length() == 0
+    {
+        return ServiceIpPacket::Absorbed { reset: None };
+    }
     // A bad TCP or UDP checksum: absorbed silently too. `RXChecksumOffload` checks it for every
     // non-fragmented IPv4 or IPv6 TCP/UDP packet (`wgengine/netstack/gro/gro.go:91-102`;
     // etherparse reads no transport header from a fragment). This TUN runs without offload, so the
@@ -5436,6 +5445,98 @@ mod tests {
                 "bad IPv6 TCP checksum on port {port} must be absorbed silently"
             );
         }
+    }
+
+    /// Rewrite the UDP checksum of an IPv6+UDP packet with no extension headers so it is right for
+    /// the bytes as they now stand (RFC 8200 §8.1 pseudo-header, a computed zero sent as `0xFFFF`).
+    fn reseal_ipv6_udp_checksum(pkt: &mut [u8]) {
+        pkt[46..48].copy_from_slice(&[0, 0]);
+        let segment = &pkt[40..];
+        let mut pseudo = Vec::with_capacity(40 + segment.len());
+        pseudo.extend_from_slice(&pkt[8..40]);
+        pseudo.extend_from_slice(&u32::try_from(segment.len()).unwrap().to_be_bytes());
+        pseudo.extend_from_slice(&[0, 0, 0, 17]);
+        pseudo.extend_from_slice(segment);
+        let checksum = match !ones_complement_sum(&pseudo) {
+            0 => 0xFFFF,
+            c => c,
+        };
+        pkt[46..48].copy_from_slice(&checksum.to_be_bytes());
+    }
+
+    /// Edge cases of an otherwise valid IPv6 UDP/53 query that the earlier fixtures could only
+    /// reach with a broken checksum, so the checksum check, not the rule under test, absorbed them:
+    /// - an IPv6 Payload Length of 0 (etherparse's jumbogram reading takes the rest of the slice;
+    ///   gVisor `header/parse.IPv6` caps the packet at the 40-byte header, so Go serves nothing);
+    /// - a UDP length of 0 under a right checksum (gVisor `header.UDPValid` drops a length under 8);
+    /// - a zero UDP checksum over bytes whose sum would pass with it (RFC 8200 §8.1).
+    #[tokio::test]
+    async fn ipv6_service_ip_length_and_zero_checksum_rules_hold_under_a_right_checksum() {
+        use super::{ServiceIpPacket, classify_service_ip};
+
+        let view = build_dns_view(&test_env(None), &dns_update(vec![]), None, true);
+        let client_ip: Ipv6Addr = "fd7a:115c:a1e0::1".parse().unwrap();
+        let query = build_query(0x600c, &["nope", "user", "ts", "net"]);
+        let udp6 = {
+            let mut out = Vec::new();
+            etherparse::PacketBuilder::ipv6(client_ip.octets(), MAGIC_DNS_IP_V6.octets(), 64)
+                .udp(34567, 53)
+                .write(&mut out, &query)
+                .unwrap();
+            out
+        };
+        assert!(
+            matches!(plan_intercept(&view, &udp6), Intercept::Reply { .. }),
+            "the fixture is answered"
+        );
+        let absorbed = |pkt: &[u8], what: &str| {
+            assert!(
+                ipv6_l4_checksum_ok(pkt, 17) || pkt[4..6] == [0, 0],
+                "{what}: the fixture keeps a right UDP checksum"
+            );
+            assert!(
+                matches!(
+                    classify_service_ip(pkt),
+                    ServiceIpPacket::Absorbed { reset: None }
+                ),
+                "{what}: absorbed unanswered"
+            );
+        };
+
+        // IPv6 Payload Length 0 (bytes 4..6). The pseudo-header length is the segment's own, so
+        // the UDP checksum is still right.
+        let mut jumbo = udp6.clone();
+        jumbo[4..6].copy_from_slice(&[0, 0]);
+        absorbed(&jumbo, "IPv6 payload length 0, UDP/53");
+        let mut jumbo_tcp = service_probe(IpAddr::V6(MAGIC_DNS_IP_V6), true, 53);
+        jumbo_tcp[4..6].copy_from_slice(&[0, 0]);
+        absorbed(&jumbo_tcp, "IPv6 payload length 0, TCP/53");
+
+        // UDP length 0 (bytes 44..46) with the checksum resealed over it.
+        let mut zero_len = udp6.clone();
+        zero_len[44..46].copy_from_slice(&[0, 0]);
+        reseal_ipv6_udp_checksum(&mut zero_len);
+        absorbed(&zero_len, "UDP length 0");
+
+        // A zero checksum the sum accepts: choose the DNS id (bytes 48..50) so the sum over the
+        // packet with checksum 0 is `0xFFFF`. The same bytes with `0xFFFF`, the form RFC 768 sends
+        // a computed zero in, are answered, so only the zero rule absorbs the first.
+        let mut zero_csum = udp6.clone();
+        zero_csum[46..48].copy_from_slice(&[0, 0]);
+        let id = (0..=u16::MAX)
+            .find(|id| {
+                zero_csum[48..50].copy_from_slice(&id.to_be_bytes());
+                ipv6_l4_checksum_ok(&zero_csum, 17)
+            })
+            .expect("some DNS id makes the zero checksum sum right");
+        zero_csum[48..50].copy_from_slice(&id.to_be_bytes());
+        absorbed(&zero_csum, "UDP checksum 0");
+        let mut all_ones = zero_csum.clone();
+        all_ones[46..48].copy_from_slice(&[0xFF, 0xFF]);
+        assert!(
+            matches!(classify_service_ip(&all_ones), ServiceIpPacket::DnsQuery(_)),
+            "the same query with checksum 0xFFFF is served"
+        );
     }
 
     /// An IPv6 UDP DNS response above 65,527 bytes (IPv6 65,535-byte payload limit minus 8-byte UDP
