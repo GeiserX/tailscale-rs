@@ -603,8 +603,9 @@ pub struct Server {
     /// engine default.
     pub hostname: Option<String>,
 
-    /// Auth key to register with (Go `AuthKey`) → [`Config::auth_key`] and the `auth_key` arg of
-    /// [`Device::new`]. Falls back to `TS_AUTHKEY`, then `TS_AUTH_KEY` (Go `tsnet/tsnet.go:795-803`).
+    /// Auth key to register with (Go `AuthKey`) → [`Config::auth_key`], which [`Device::new`] uses.
+    /// `None` or empty falls back to `TS_AUTHKEY`, then `TS_AUTH_KEY`; an empty variable counts as
+    /// unset (Go `tsnet/tsnet.go:795-803`).
     pub auth_key: Option<String>,
 
     /// Coordination server URL (Go `ControlURL`) → [`Config::control_server_url`]. Falls back to
@@ -860,11 +861,7 @@ impl Server {
 
     /// Resolve `AuthKey` -> `TS_AUTHKEY` -> `TS_AUTH_KEY` (Go `tsnet/tsnet.go:795-803`).
     fn resolve_auth_key(&self, get_env: &impl Fn(&str) -> Option<String>) -> Option<String> {
-        self.auth_key
-            .as_deref()
-            .filter(|v| !v.is_empty())
-            .map(str::to_owned)
-            .or_else(|| get_env(crate::config::AUTHKEY_PRIMARY_VAR).filter(|v| !v.is_empty()))
+        Self::field_or_env(&self.auth_key, crate::config::AUTHKEY_PRIMARY_VAR, get_env)
             .or_else(|| get_env(crate::config::AUTHKEY_VAR).filter(|v| !v.is_empty()))
     }
 
@@ -994,7 +991,11 @@ impl Server {
         let c2n_local_api = Arc::new(C2nLocalApi::default());
         config.c2n_local_api = Some(c2n_local_api.clone());
 
-        let device = Arc::new(Device::new(&config, self.auth_key.clone()).await?);
+        // `config.auth_key` already holds the resolved key: the field, else `TS_AUTHKEY`, else
+        // `TS_AUTH_KEY`, empty values skipped (Go `getAuthKey`, `tsnet/tsnet.go:795-803`), and then
+        // whatever the `configure` hook set. Passing the raw field here would let `Some("")` win
+        // over the environment and register with an empty key.
+        let device = Arc::new(Device::new(&config, None).await?);
         c2n_local_api.attach(&device);
         if let Some(dest) = dest {
             let writer = dest.spawn_writer(device.watch_key_state());
