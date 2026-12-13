@@ -157,6 +157,10 @@ pub struct Runtime {
     /// `Env`, which keeps only the read side) so that only `Runtime::set_exit_node` can mutate the
     /// selection; the route updater and source filter re-read it via [`Env::exit_node`].
     exit_node_tx: watch::Sender<Option<ts_control::ExitNodeSelector>>,
+    /// Sender side of the exit-node LAN access `watch` cell. Held privately here so that only
+    /// [`Runtime::set_exit_node_allow_lan_access`] can toggle it; `TunActor` re-reads it via
+    /// [`Env::exit_node_allow_lan_access`].
+    exit_node_allow_lan_access_tx: watch::Sender<bool>,
     /// Sender side of the accept-routes preference `watch` cell. Held privately here (same rationale
     /// as [`exit_node_tx`](Self::exit_node_tx)) so that only [`Runtime::set_accept_routes`] can
     /// toggle it; the route updater and source filter re-read it via [`Env::accept_routes`].
@@ -668,6 +672,7 @@ impl Runtime {
             shutdown: shutdown_tx,
             _security: security,
             exit_node_tx: pref_cells.exit_node,
+            exit_node_allow_lan_access_tx: pref_cells.exit_node_allow_lan_access,
             accept_routes_tx: pref_cells.accept_routes,
             accept_dns_tx: pref_cells.accept_dns,
             active_exit_rx,
@@ -1449,6 +1454,28 @@ impl Runtime {
     /// Whether this node currently accepts peer-advertised subnet routes (`--accept-routes`).
     pub fn accept_routes(&self) -> bool {
         self.env.accept_routes()
+    }
+
+    /// Toggle whether local LAN subnets stay reachable directly while an exit node is configured
+    /// (`--exit-node-allow-lan-access` / Go `Prefs.ExitNodeAllowLANAccess`,
+    /// `ipn/ipnlocal/local.go:6978-6997`), without recreating the device.
+    pub async fn set_exit_node_allow_lan_access(&self, allow: bool) -> Result<(), Error> {
+        self.exit_node_allow_lan_access_tx.send_replace(allow);
+        self.peer_tracker
+            .upgrade()
+            .ok_or(Error {
+                kind: ErrorKind::ActorGone,
+                target_actor: None,
+                message_ty: None,
+            })?
+            .ask(peer_tracker::RepublishState)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Whether local LAN subnets remain directly reachable while an exit node is configured.
+    pub fn exit_node_allow_lan_access(&self) -> bool {
+        self.env.exit_node_allow_lan_access()
     }
 
     /// Toggle whether this node accepts the tailnet's DNS configuration at runtime (the equivalent of

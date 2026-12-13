@@ -16,7 +16,7 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
-use ipnet::Ipv4Net;
+use ipnet::IpNet;
 
 use crate::{HostDns, HostNet, HostNetError, HostRoutes, linux::InstalledRoutes, valid_dns_name};
 
@@ -87,13 +87,21 @@ impl MacOsHostNet {
     }
 }
 
+/// Family flag for macOS `route(8)` (Go v1.106.0 `wgengine/router/osrouter/router_userspace_bsd.go:96-101`).
+fn inet_flag(net: &IpNet) -> &'static str {
+    match net {
+        IpNet::V4(_) => "-inet",
+        IpNet::V6(_) => "-inet6",
+    }
+}
+
 /// Build the argv for adding `net` as a point-to-point route via `if_name`.
-pub(crate) fn route_add_argv(if_name: &str, net: &Ipv4Net) -> Vec<String> {
+pub(crate) fn route_add_argv(if_name: &str, net: &IpNet) -> Vec<String> {
     vec![
         "-n".to_owned(),
         "-q".to_owned(),
         "add".to_owned(),
-        "-inet".to_owned(),
+        inet_flag(net).to_owned(),
         net.to_string(),
         "-interface".to_owned(),
         if_name.to_owned(),
@@ -101,12 +109,12 @@ pub(crate) fn route_add_argv(if_name: &str, net: &Ipv4Net) -> Vec<String> {
 }
 
 /// Build the argv for deleting the `net` point-to-point route via `if_name`.
-pub(crate) fn route_del_argv(if_name: &str, net: &Ipv4Net) -> Vec<String> {
+pub(crate) fn route_del_argv(if_name: &str, net: &IpNet) -> Vec<String> {
     vec![
         "-n".to_owned(),
         "-q".to_owned(),
         "delete".to_owned(),
-        "-inet".to_owned(),
+        inet_flag(net).to_owned(),
         net.to_string(),
         "-interface".to_owned(),
         if_name.to_owned(),
@@ -214,6 +222,7 @@ impl HostNet for MacOsHostNet {
     fn apply_routes(&mut self, routes: &HostRoutes) -> Result<(), HostNetError> {
         self.installed_routes.apply(
             routes,
+            true,
             |iface, net| run_route(&route_add_argv(iface, net)),
             |iface, net| run_route(&route_del_argv(iface, net)),
         )
@@ -351,7 +360,7 @@ mod tests {
 
     #[test]
     fn route_add_argv_exact() {
-        let net: Ipv4Net = "100.64.0.0/10".parse().unwrap();
+        let net: IpNet = "100.64.0.0/10".parse().unwrap();
         assert_eq!(
             route_add_argv("utun9", &net),
             vec![
@@ -364,11 +373,16 @@ mod tests {
                 "utun9"
             ]
         );
+        let net6: IpNet = "::/1".parse().unwrap();
+        assert_eq!(
+            route_add_argv("utun9", &net6),
+            vec!["-n", "-q", "add", "-inet6", "::/1", "-interface", "utun9"]
+        );
     }
 
     #[test]
     fn route_del_argv_exact() {
-        let net: Ipv4Net = "100.64.0.0/10".parse().unwrap();
+        let net: IpNet = "100.64.0.0/10".parse().unwrap();
         assert_eq!(
             route_del_argv("utun9", &net),
             vec![
@@ -381,18 +395,32 @@ mod tests {
                 "utun9"
             ]
         );
+        let net6: IpNet = "8000::/1".parse().unwrap();
+        assert_eq!(
+            route_del_argv("utun9", &net6),
+            vec![
+                "-n",
+                "-q",
+                "delete",
+                "-inet6",
+                "8000::/1",
+                "-interface",
+                "utun9"
+            ]
+        );
     }
 
     #[test]
     fn route_argv_default_exit_route() {
-        let net: Ipv4Net = "0.0.0.0/0".parse().unwrap();
+        let net: IpNet = "0.0.0.0/0".parse().unwrap();
         let argv = route_add_argv("utun9", &net);
         assert_eq!(argv[3], "-inet");
         assert_eq!(argv[4], "0.0.0.0/0");
-        // IPv4 only: the family arg is always plain `-inet`, exactly once — never a v6 family.
-        // (Asserted positively so this defensive test carries no v6 literal that would trip the
-        // IPv4-only checks guard scanning ts_host_net/src/.)
-        assert_eq!(argv.iter().filter(|a| a.as_str() == "-inet").count(), 1);
+
+        let net6: IpNet = "::/0".parse().unwrap();
+        let argv6 = route_add_argv("utun9", &net6);
+        assert_eq!(argv6[3], "-inet6");
+        assert_eq!(argv6[4], "::/0");
     }
 
     #[test]

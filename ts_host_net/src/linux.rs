@@ -6,10 +6,12 @@
 //! ([`route_replace_argv`], [`route_del_argv`], [`resolvectl_dns_argv`],
 //! [`resolvectl_domain_argv`], [`resolvectl_revert_argv`]) so they can be
 //! unit-tested without root and on any platform. `/0` split-default expansion lives in
-//! the crate root ([`crate::expand_routes`]) so macOS and Linux cannot drift.
+//! the crate root ([`crate::expand_routes`], [`crate::expand_routes_v6`]) so macOS
+//! and Linux cannot drift.
 //!
-//! IPv4-only by construction: every `ip` invocation forces `-4` and the types
-//! carry no IPv6 fields, so a v6 route can never be emitted.
+//! Routes support both IPv4 (`-4`) and IPv6 (`-6`, skipped when IPv6 is disabled on the
+//! TUN interface, matching Go v1.106.0 `wgengine/router/osrouter/router_linux.go:972-996,1198`).
+//! DNS remains IPv4-only.
 
 // The pure argv builders below are consumed by the Linux-gated `imp` module
 // and by the (unconditional) unit tests. On non-Linux targets only the tests
@@ -18,18 +20,26 @@
 
 use core::net::Ipv4Addr;
 
-use ipnet::Ipv4Net;
+use ipnet::IpNet;
 
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
-use crate::{HostNetError, HostRoutes, expand_routes, valid_if_name};
+use crate::{HostNetError, HostRoutes, expand_all_routes, valid_if_name};
+
+/// Family flag for `ip(8)` (Go v1.106.0 `wgengine/router/osrouter/router_linux.go:1344-1349`).
+fn dash_fam(net: &IpNet) -> &'static str {
+    match net {
+        IpNet::V4(_) => "-4",
+        IpNet::V6(_) => "-6",
+    }
+}
 
 /// Build the argv for `ip` to idempotently install `net` via `if_name`.
 ///
 /// `route replace` converges: re-applying an existing route succeeds rather
 /// than erroring on a duplicate, so apply is naturally idempotent.
-pub(crate) fn route_replace_argv(if_name: &str, net: &Ipv4Net) -> Vec<String> {
+pub(crate) fn route_replace_argv(if_name: &str, net: &IpNet) -> Vec<String> {
     vec![
-        "-4".to_owned(),
+        dash_fam(net).to_owned(),
         "route".to_owned(),
         "replace".to_owned(),
         net.to_string(),
@@ -39,9 +49,9 @@ pub(crate) fn route_replace_argv(if_name: &str, net: &Ipv4Net) -> Vec<String> {
 }
 
 /// Build the argv for `ip` to delete the `net` route via `if_name`.
-pub(crate) fn route_del_argv(if_name: &str, net: &Ipv4Net) -> Vec<String> {
+pub(crate) fn route_del_argv(if_name: &str, net: &IpNet) -> Vec<String> {
     vec![
-        "-4".to_owned(),
+        dash_fam(net).to_owned(),
         "route".to_owned(),
         "del".to_owned(),
         net.to_string(),
@@ -56,7 +66,7 @@ pub(crate) fn route_del_argv(if_name: &str, net: &Ipv4Net) -> Vec<String> {
 #[cfg(any(target_os = "linux", test))]
 fn delete_route(
     if_name: &str,
-    net: &Ipv4Net,
+    net: &IpNet,
     run: impl FnOnce(&[String]) -> Result<(), HostNetError>,
     show: impl FnOnce(&[String]) -> Result<Vec<u8>, HostNetError>,
 ) -> Result<(), HostNetError> {
@@ -68,6 +78,23 @@ fn delete_route(
         }
     }
     Ok(())
+}
+
+/// Whether the Linux kernel has IPv6 enabled on `if_name`.
+///
+/// Ports Go v1.106.0 `wgengine/router/osrouter/router_linux.go:972-996` (`interfaceV6UsableForTun`).
+/// `if_name` has already passed [`valid_if_name`] (ASCII alphanumeric only, no path separators).
+#[cfg(target_os = "linux")]
+fn interface_v6_usable(if_name: &str) -> bool {
+    if !valid_if_name(if_name) {
+        return false;
+    }
+    let path = format!("/proc/sys/net/ipv6/conf/{if_name}/disable_ipv6");
+    match std::fs::read_to_string(&path) {
+        Ok(contents) => !matches!(contents.trim(), "1" | "true" | "TRUE" | "True"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    }
 }
 
 /// Build the argv for `resolvectl dns <if_name> <ns...>`.
@@ -100,7 +127,7 @@ pub(crate) fn resolvectl_revert_argv(if_name: &str) -> Vec<String> {
 #[derive(Default)]
 pub(crate) struct InstalledRoutes {
     if_name: String,
-    prefixes: Vec<Ipv4Net>,
+    prefixes: Vec<IpNet>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
@@ -110,8 +137,9 @@ impl InstalledRoutes {
     pub(crate) fn apply(
         &mut self,
         routes: &HostRoutes,
-        mut add: impl FnMut(&str, &Ipv4Net) -> Result<(), HostNetError>,
-        delete: impl FnMut(&str, &Ipv4Net) -> Result<(), HostNetError>,
+        include_v6: bool,
+        mut add: impl FnMut(&str, &IpNet) -> Result<(), HostNetError>,
+        delete: impl FnMut(&str, &IpNet) -> Result<(), HostNetError>,
     ) -> Result<(), HostNetError> {
         if !valid_if_name(&routes.if_name) {
             return Err(HostNetError::Route(format!(
@@ -127,7 +155,7 @@ impl InstalledRoutes {
             )));
         }
         self.if_name.clone_from(&routes.if_name);
-        let desired = expand_routes(&routes.routed);
+        let desired = expand_all_routes(routes, include_v6);
         let mut added = Vec::new();
         for net in &desired {
             if self.prefixes.contains(net) || added.contains(net) {
@@ -150,9 +178,9 @@ impl InstalledRoutes {
 
     fn remove_except(
         if_name: &str,
-        installed: &mut Vec<Ipv4Net>,
-        desired: &[Ipv4Net],
-        mut delete: impl FnMut(&str, &Ipv4Net) -> Result<(), HostNetError>,
+        installed: &mut Vec<IpNet>,
+        desired: &[IpNet],
+        mut delete: impl FnMut(&str, &IpNet) -> Result<(), HostNetError>,
     ) {
         // Keep cleanup best-effort. Returning an apply error would drop the
         // TUN actor's guard, preventing retries on subsequent updates.
@@ -170,7 +198,7 @@ impl InstalledRoutes {
 
     pub(crate) fn teardown(
         &mut self,
-        delete: impl FnMut(&str, &Ipv4Net) -> Result<(), HostNetError>,
+        delete: impl FnMut(&str, &IpNet) -> Result<(), HostNetError>,
     ) {
         Self::remove_except(&self.if_name, &mut self.prefixes, &[], delete);
     }
@@ -289,7 +317,7 @@ mod imp {
         }
     }
 
-    fn delete_ip_route(if_name: &str, net: &ipnet::Ipv4Net) -> Result<(), HostNetError> {
+    fn delete_ip_route(if_name: &str, net: &ipnet::IpNet) -> Result<(), HostNetError> {
         delete_route(if_name, net, run_ip, |argv| {
             let output = Command::new(IP_BIN).args(argv).output()?;
             if !output.status.success() {
@@ -325,8 +353,13 @@ mod imp {
 
     impl HostNet for LinuxHostNet {
         fn apply_routes(&mut self, routes: &HostRoutes) -> Result<(), HostNetError> {
+            #[cfg(target_os = "linux")]
+            let include_v6 = super::interface_v6_usable(&routes.if_name);
+            #[cfg(not(target_os = "linux"))]
+            let include_v6 = true;
             self.installed_routes.apply(
                 routes,
+                include_v6,
                 |iface, net| run_ip(&route_replace_argv(iface, net)),
                 delete_ip_route,
             )
@@ -540,7 +573,7 @@ mod tests {
         assert_eq!(calls, ["revert tun0"]);
     }
 
-    fn routes(routed: Vec<Ipv4Net>) -> HostRoutes {
+    fn routes(routed: Vec<ipnet::Ipv4Net>) -> HostRoutes {
         HostRoutes {
             if_name: "tun0".to_owned(),
             routed,
@@ -552,18 +585,20 @@ mod tests {
     fn adds_before_deleting_and_retries_only_failed_deletes() {
         use std::cell::RefCell;
 
-        let old = "192.0.2.1/32".parse().unwrap();
-        let other = "192.0.2.2/32".parse().unwrap();
-        let new = "192.0.2.0/24".parse().unwrap();
+        let old: IpNet = "192.0.2.1/32".parse().unwrap();
+        let other: IpNet = "192.0.2.2/32".parse().unwrap();
+        let new_v4: ipnet::Ipv4Net = "192.0.2.0/24".parse().unwrap();
+        let new: IpNet = IpNet::V4(new_v4);
         let mut installed = InstalledRoutes {
             if_name: "tun0".to_owned(),
             prefixes: vec![old, other],
         };
-        let desired = routes(vec![new, new]);
+        let desired = routes(vec![new_v4, new_v4]);
         let calls = RefCell::new(Vec::new());
         installed
             .apply(
                 &desired,
+                true,
                 |_, net| {
                     calls.borrow_mut().push(("add", *net));
                     Ok(())
@@ -586,6 +621,7 @@ mod tests {
         installed
             .apply(
                 &desired,
+                true,
                 |_, _| panic!("replacement already installed"),
                 |iface, net| {
                     assert_eq!(iface, "tun0");
@@ -600,9 +636,9 @@ mod tests {
 
     #[test]
     fn failed_add_preserves_old_routes_and_failed_rollback_for_teardown() {
-        let old = "192.0.2.1/32".parse().unwrap();
-        let low = "0.0.0.0/1".parse().unwrap();
-        let high = "128.0.0.0/1".parse().unwrap();
+        let old: IpNet = "192.0.2.1/32".parse().unwrap();
+        let low: IpNet = "0.0.0.0/1".parse().unwrap();
+        let high: IpNet = "128.0.0.0/1".parse().unwrap();
         let mut installed = InstalledRoutes {
             if_name: "tun0".to_owned(),
             prefixes: vec![old],
@@ -610,6 +646,7 @@ mod tests {
         let mut removed = Vec::new();
         let result = installed.apply(
             &routes(vec!["0.0.0.0/0".parse().unwrap()]),
+            true,
             |_, net| {
                 if *net == high {
                     return Err(HostNetError::Route("add failed".into()));
@@ -644,7 +681,8 @@ mod tests {
 
     #[test]
     fn externally_removed_route_can_be_installed_again() {
-        let net = "192.0.2.0/24".parse().unwrap();
+        let net_v4: ipnet::Ipv4Net = "192.0.2.0/24".parse().unwrap();
+        let net: IpNet = IpNet::V4(net_v4);
         let mut installed = InstalledRoutes {
             if_name: "tun0".into(),
             prefixes: vec![net],
@@ -652,6 +690,7 @@ mod tests {
         installed
             .apply(
                 &routes(vec![]),
+                true,
                 |_, _| unreachable!(),
                 |iface, prefix| {
                     delete_route(
@@ -676,7 +715,8 @@ mod tests {
         let mut added = Vec::new();
         installed
             .apply(
-                &routes(vec![net]),
+                &routes(vec![net_v4]),
+                true,
                 |_, prefix| {
                     added.push(*prefix);
                     Ok(())
@@ -689,7 +729,7 @@ mod tests {
 
     #[test]
     fn only_confirmed_absence_overrides_a_delete_failure() {
-        let net = "192.0.2.0/24".parse().unwrap();
+        let net: IpNet = "192.0.2.0/24".parse().unwrap();
         for result in [
             Ok(b"192.0.2.0/24 dev tun0".to_vec()),
             Err(HostNetError::Route("lookup failed".into())),
@@ -714,7 +754,7 @@ mod tests {
 
     #[test]
     fn route_replace_argv_exact() {
-        let net: Ipv4Net = "100.64.0.0/10".parse().unwrap();
+        let net: IpNet = "100.64.0.0/10".parse().unwrap();
         assert_eq!(
             route_replace_argv("tailscale0", &net),
             vec![
@@ -726,15 +766,91 @@ mod tests {
                 "tailscale0"
             ]
         );
+        let net6: IpNet = "::/1".parse().unwrap();
+        assert_eq!(
+            route_replace_argv("tailscale0", &net6),
+            vec!["-6", "route", "replace", "::/1", "dev", "tailscale0"]
+        );
     }
 
     #[test]
     fn route_del_argv_exact() {
-        let net: Ipv4Net = "100.64.0.0/10".parse().unwrap();
+        let net: IpNet = "100.64.0.0/10".parse().unwrap();
         assert_eq!(
             route_del_argv("tailscale0", &net),
             vec!["-4", "route", "del", "100.64.0.0/10", "dev", "tailscale0"]
         );
+        let net6: IpNet = "8000::/1".parse().unwrap();
+        assert_eq!(
+            route_del_argv("tailscale0", &net6),
+            vec!["-6", "route", "del", "8000::/1", "dev", "tailscale0"]
+        );
+    }
+
+    #[test]
+    fn installed_routes_applies_and_tears_down_v6_and_skips_when_unavailable() {
+        let desired = HostRoutes {
+            if_name: "tun0".to_owned(),
+            routed: vec!["0.0.0.0/0".parse().unwrap()],
+            routed_v6: vec!["::/0".parse().unwrap()],
+            ..HostRoutes::default()
+        };
+
+        // When IPv6 is unavailable (e.g. disable_ipv6=1 on Linux), only v4 routes are installed.
+        let mut no_v6 = InstalledRoutes::default();
+        let mut added = Vec::new();
+        no_v6
+            .apply(
+                &desired,
+                false,
+                |_, net| {
+                    added.push(*net);
+                    Ok(())
+                },
+                |_, _| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(
+            added,
+            vec![
+                "0.0.0.0/1".parse::<IpNet>().unwrap(),
+                "128.0.0.0/1".parse::<IpNet>().unwrap(),
+            ]
+        );
+
+        // When IPv6 is available, both v4 and v6 split-default pairs are installed and unchanged
+        // re-applies produce zero churn.
+        let mut with_v6 = InstalledRoutes::default();
+        let mut added = Vec::new();
+        with_v6
+            .apply(
+                &desired,
+                true,
+                |_, net| {
+                    added.push(*net);
+                    Ok(())
+                },
+                |_, _| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(
+            added,
+            vec![
+                "0.0.0.0/1".parse::<IpNet>().unwrap(),
+                "128.0.0.0/1".parse::<IpNet>().unwrap(),
+                "::/1".parse::<IpNet>().unwrap(),
+                "8000::/1".parse::<IpNet>().unwrap(),
+            ]
+        );
+
+        with_v6
+            .apply(
+                &desired,
+                true,
+                |_, _| panic!("unchanged apply must not add routes"),
+                |_, _| panic!("unchanged apply must not delete routes"),
+            )
+            .unwrap();
     }
 
     #[test]

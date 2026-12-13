@@ -1542,6 +1542,21 @@ impl Device {
         self.runtime.exit_node()
     }
 
+    /// Toggle whether local LAN subnets remain directly reachable while an exit node is configured
+    /// (`--exit-node-allow-lan-access` / Go `Prefs.ExitNodeAllowLANAccess`), without recreating
+    /// the [`Device`].
+    pub async fn set_exit_node_allow_lan_access(&self, allow: bool) -> Result<(), Error> {
+        self.runtime
+            .set_exit_node_allow_lan_access(allow)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Whether local LAN subnets remain directly reachable while an exit node is configured.
+    pub fn exit_node_allow_lan_access(&self) -> bool {
+        self.runtime.exit_node_allow_lan_access()
+    }
+
     /// Toggle whether this node accepts peer-advertised subnet routes at runtime, without recreating
     /// the [`Device`] — the equivalent of Go `tsnet`'s `LocalClient.EditPrefs(RouteAll)` /
     /// `tailscale set --accept-routes`.

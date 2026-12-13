@@ -50,6 +50,11 @@ pub struct ForwarderConfig {
     /// selector) means no exit node — internet-bound traffic is dropped (fail-closed).
     pub exit_node: Option<ts_control::ExitNodeSelector>,
 
+    /// Whether local LAN subnets remain accessible directly when an exit node is configured
+    /// (`--exit-node-allow-lan-access` / Go `Prefs.ExitNodeAllowLANAccess`,
+    /// `ipn/ipnlocal/local.go:6978-6997`). Defaults to `false`.
+    pub exit_node_allow_lan_access: bool,
+
     /// The set of prefixes the inbound forwarder accepts and dials to real OS sockets.
     ///
     /// This is exactly [`Config::advertised_routes`](ts_control::Config::advertised_routes): we
@@ -182,6 +187,7 @@ impl ForwarderConfig {
             accept_routes: config.accept_routes,
             accept_dns: config.accept_dns,
             exit_node: config.exit_node.clone(),
+            exit_node_allow_lan_access: config.exit_node_allow_lan_access,
             forward_routes: config.advertised_routes(),
             forward_tcp_ports: config.forward_tcp_ports.clone(),
             forward_udp_ports: config.forward_udp_ports.clone(),
@@ -277,6 +283,8 @@ fn exit_proxy_to_forwarder(cfg: &ts_control::ExitProxyConfig) -> ts_forwarder::P
 pub struct RuntimePrefCells {
     /// Sender for the exit-node selector cell; mutated by `Device::set_exit_node`.
     pub exit_node: watch::Sender<Option<ts_control::ExitNodeSelector>>,
+    /// Sender for the exit-node LAN access cell; toggled by `Device::set_exit_node_allow_lan_access`.
+    pub exit_node_allow_lan_access: watch::Sender<bool>,
     /// Sender for the accept-routes preference cell; toggled by `Device::set_accept_routes`.
     pub accept_routes: watch::Sender<bool>,
     /// Sender for the accept-dns preference cell; toggled by `Device::set_accept_dns`.
@@ -318,6 +326,11 @@ pub struct Env {
     /// is the readers' contract: `Env` is cloned into many actors, so only the read side lives here
     /// while the mutation capability stays narrowed to the runtime. See [`ForwarderConfig::exit_node`].
     pub exit_node_rx: watch::Receiver<Option<ts_control::ExitNodeSelector>>,
+
+    /// Whether local LAN subnets remain accessible directly when an exit node is configured
+    /// (`ExitNodeAllowLANAccess`, Go `ipn/ipnlocal/local.go:6978-6997`). Re-read live by
+    /// `TunActor` on every host-route apply.
+    pub exit_node_allow_lan_access_rx: watch::Receiver<bool>,
 
     /// The set of prefixes the inbound forwarder accepts and dials to real OS sockets.
     ///
@@ -463,6 +476,12 @@ impl Env {
         self.exit_node_rx.borrow().clone()
     }
 
+    /// Whether local LAN subnets remain directly reachable while an exit node is configured
+    /// (`ExitNodeAllowLANAccess`, Go v1.106.0 `ipn/ipnlocal/local.go:6978-6997`).
+    pub fn exit_node_allow_lan_access(&self) -> bool {
+        *self.exit_node_allow_lan_access_rx.borrow()
+    }
+
     /// Whether peer-advertised subnet routes are currently accepted (`--accept-routes` / `RouteAll`),
     /// re-read live (it can change at runtime via `Device::set_accept_routes`). Both the route
     /// updater and the source filter call this on each recompute so a runtime toggle takes effect on
@@ -508,6 +527,8 @@ impl Env {
         forwarding: ForwarderConfig,
     ) -> (Self, RuntimePrefCells) {
         let (exit_node_tx, exit_node_rx) = watch::channel(forwarding.exit_node.clone());
+        let (exit_node_allow_lan_access_tx, exit_node_allow_lan_access_rx) =
+            watch::channel(forwarding.exit_node_allow_lan_access);
         let (accept_routes_tx, accept_routes_rx) = watch::channel(forwarding.accept_routes);
         let (accept_dns_tx, accept_dns_rx) = watch::channel(forwarding.accept_dns);
 
@@ -521,6 +542,9 @@ impl Env {
             // Already consumed above to seed the `watch` channel; the `Sender` is returned so the
             // runtime can hold it privately, narrowing mutation away from the cloned `Env`.
             exit_node: _,
+            // Already consumed above to seed the `watch` channel; the `Sender` is returned so the
+            // runtime can hold it privately, narrowing mutation away from the cloned `Env`.
+            exit_node_allow_lan_access: _,
             forward_routes,
             forward_tcp_ports,
             forward_udp_ports,
@@ -565,6 +589,7 @@ impl Env {
             accept_routes_rx,
             accept_dns_rx,
             exit_node_rx,
+            exit_node_allow_lan_access_rx,
             forward_routes: Arc::new(forward_routes),
             forward_tcp_ports: Arc::new(forward_tcp_ports),
             forward_udp_ports: Arc::new(forward_udp_ports),
@@ -596,6 +621,7 @@ impl Env {
             env,
             RuntimePrefCells {
                 exit_node: exit_node_tx,
+                exit_node_allow_lan_access: exit_node_allow_lan_access_tx,
                 accept_routes: accept_routes_tx,
                 accept_dns: accept_dns_tx,
             },
@@ -658,6 +684,7 @@ mod tests {
             accept_routes,
             accept_dns: true,
             exit_node: None,
+            exit_node_allow_lan_access: false,
             forward_routes: vec![],
             forward_tcp_ports: vec![],
             forward_udp_ports: vec![],
