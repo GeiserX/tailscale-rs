@@ -710,15 +710,11 @@ mod imp {
                     include_v6,
                     &required,
                 );
-                // Do not replace a TUN route still tracked in table 52 before the TUN update
-                // removes it: if a required add fails, rolling back the new throw would delete
-                // the prefix from table 52 altogether.
-                let both: Vec<IpNet> = local
-                    .iter()
-                    .filter(|net| !self.installed_routes.installed().contains(net))
-                    .chain(&previous_throws)
-                    .copied()
-                    .collect();
+                // A throw may replace a TUN route for the same prefix in table 52 before the
+                // TUN update deletes it, as Go's `RouteReplace` does (router_linux.go:1229-1233),
+                // so the prefix never goes without a route in between. A failed update puts the
+                // TUN route back below.
+                let both: Vec<IpNet> = local.iter().chain(&previous_throws).copied().collect();
                 match self.throw_routes.apply_sets(
                     &routes.if_name,
                     &[],
@@ -771,12 +767,7 @@ mod imp {
                 result => {
                     if policy_routing {
                         let keep: Vec<IpNet> = if routes_in {
-                            // A TUN route whose delete failed (`RouteCleanup`) stays tracked in
-                            // table 52; wait until a later apply removes it before adding a throw.
                             local
-                                .into_iter()
-                                .filter(|net| !self.installed_routes.installed().contains(net))
-                                .collect()
                         } else {
                             // `route replace` overwrote these throws in table 52, so none of them
                             // is in the kernel any more. Forget them all, so a later apply that
@@ -784,9 +775,35 @@ mod imp {
                             // route rollback deleted: a TUN route whose delete failed is still
                             // tracked as installed and must not be overwritten.
                             self.throw_routes.forget(&replaced_throws);
+                            // A new throw replaced a TUN route the rollback still tracks. Put
+                            // the TUN route back over it with `route replace`, so the prefix keeps
+                            // a route in table 52. If that fails, keep the throw and stop
+                            // tracking the TUN route, so a later apply that wants it adds it again.
+                            let mut kept_throws = Vec::new();
+                            let mut restored = Vec::new();
+                            for net in self.throw_routes.installed().to_vec() {
+                                if previous_throws.contains(&net)
+                                    || !self.installed_routes.installed().contains(&net)
+                                {
+                                    continue;
+                                }
+                                match ops.route_add(&routes.if_name, &net, table) {
+                                    Ok(()) => restored.push(net),
+                                    Err(e) => {
+                                        tracing::warn!(%net, error = %e, "failed to restore TUN route");
+                                        self.installed_routes.forget(&[net]);
+                                        kept_throws.push(net);
+                                    }
+                                }
+                            }
+                            self.throw_routes.forget(&restored);
                             previous_throws
                                 .into_iter()
-                                .filter(|net| !self.installed_routes.installed().contains(net))
+                                .filter(|net| {
+                                    !(replaced_throws.contains(net)
+                                        && self.installed_routes.installed().contains(net))
+                                })
+                                .chain(kept_throws)
                                 .collect()
                         };
                         // Only fails on an interface name already accepted above.
@@ -2444,16 +2461,16 @@ mod tests {
             ]
         );
 
-        // And back: the throw waits until the TUN route for the same prefix is removed from
-        // table 52, so a failed update never overwrites and then deletes the TUN route.
+        // And back: the throw replaces the TUN route before it is deleted, as Go does, so the
+        // LAN subnet never falls to a broader table-52 route (the exit node) in between.
         desired.local_routes = vec!["192.168.1.0/24".parse().unwrap()];
         desired.lan_routes.clear();
         fake.apply(&mut host, &desired, true).unwrap();
         assert_eq!(
             fake.take(),
             [
-                "route-del tun0 192.168.1.0/24 table 52",
                 "throw-add 192.168.1.0/24",
+                "route-del tun0 192.168.1.0/24 table 52",
             ]
         );
 
@@ -2717,29 +2734,36 @@ mod tests {
             ]
         );
 
-        // A failing next update that wants the prefix as a LAN throw must not install and then
-        // delete the throw over the still-tracked TUN route in table 52.
+        // A failing next update that wants the prefix as a LAN throw puts the still-tracked
+        // TUN route back over the new throw, so table 52 never loses the prefix.
         let mut next_fail = lan_only.clone();
         next_fail.routed.push("10.9.0.0/16".parse().unwrap());
         assert!(fake.apply(&mut host, &next_fail, true).is_err());
-        assert_eq!(fake.take(), ["route-add tun0 10.9.0.0/16 table 52"]);
+        assert_eq!(
+            fake.take(),
+            [
+                "throw-add 192.168.1.0/24",
+                "route-add tun0 10.9.0.0/16 table 52",
+                "route-add tun0 192.168.1.0/24 table 52",
+            ]
+        );
 
-        // A route cleanup failure on the TUN route keeps it tracked and defers the throw too.
+        // A route cleanup failure keeps the TUN route tracked; the throw is in and stays.
         assert!(matches!(
             fake.apply(&mut host, &lan_only, true),
             Err(HostNetError::RouteCleanup(_))
         ));
-        assert_eq!(fake.take(), ["route-del tun0 192.168.1.0/24 table 52"]);
-
-        fake.fail_route_del.set(None);
-        fake.apply(&mut host, &lan_only, true).unwrap();
         assert_eq!(
             fake.take(),
             [
-                "route-del tun0 192.168.1.0/24 table 52",
                 "throw-add 192.168.1.0/24",
+                "route-del tun0 192.168.1.0/24 table 52",
             ]
         );
+
+        fake.fail_route_del.set(None);
+        fake.apply(&mut host, &lan_only, true).unwrap();
+        assert_eq!(fake.take(), ["route-del tun0 192.168.1.0/24 table 52"]);
     }
 
     /// Without policy routing a LAN route goes in `main`, where `replace` would overwrite the
