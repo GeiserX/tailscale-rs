@@ -6,14 +6,16 @@
 //! (the host-side analogue of `ts_forwarder`'s `RealDialer`): it programs the
 //! routing table and system resolver, and reverses them on teardown.
 //!
-//! IPv4-only by construction: there are no IPv6 fields. Programming is
+//! Host routes support both IPv4 and IPv6 (matching Go `ipn/ipnlocal/local.go:6953-6997`
+//! so an exit node routes both `0.0.0.0/0` and `::/0` into the TUN and never leaks
+//! IPv6 traffic out the local network). Host DNS remains IPv4-only. Programming is
 //! fail-closed — a partial apply must roll back before returning `Err`, and an
 //! unsupported platform returns a typed `Unsupported` error (never a silent
 //! no-op success that would leave a TUN pumping on an unrouted interface).
 
-use core::net::Ipv4Addr;
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use ipnet::Ipv4Net;
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 
 // Compile both backends in unit tests. DNS tests inject command runners.
 #[cfg(any(target_os = "macos", test))]
@@ -23,15 +25,41 @@ mod linux;
 // Windows route/DNS programming is a future bead: `host_net()` returns
 // `Unsupported` on Windows rather than a silent no-op success.
 
-/// Host-FIB routes to steer into the TUN interface. IPv4-only by construction.
+/// Host-FIB routes to steer into the TUN interface (IPv4 and IPv6).
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct HostRoutes {
     /// Name of the TUN interface routes are steered into (e.g. `utun9`).
     pub if_name: String,
     /// This node's own tailnet IPv4 address, as a host prefix.
     pub self_v4: Ipv4Net,
-    /// Tailnet/subnet/exit IPv4 prefixes to route into the interface.
+    /// Tailnet/subnet/exit IPv4 prefixes to route into the interface. A failed install fails the
+    /// apply and rolls it back.
     pub routed: Vec<Ipv4Net>,
+    /// This node's own tailnet IPv6 address, if any, as a host prefix.
+    pub self_v6: Option<Ipv6Net>,
+    /// Tailnet/subnet/exit IPv6 prefixes to route into the interface. Same rules as `routed`.
+    pub routed_v6: Vec<Ipv6Net>,
+    /// Host LAN IPv4 subnets to route into the interface while an exit node is in use and LAN
+    /// access is not allowed (Go v1.106.0 `ipn/ipnlocal/local.go:6987-6991` appends them to
+    /// `router.Config.Routes`).
+    ///
+    /// Installed best effort: a route the OS refuses is logged and left out, and the apply goes
+    /// on. macOS refuses an interface route over a subnet that is already on link (`EEXIST`). Go
+    /// logs that failure and carries on (`wgengine/router/osrouter/router_userspace_bsd.go:177-191`,
+    /// and `router_linux.go:1254-1263` ignores the same `File exists` on Linux, Go issue 3060).
+    pub lan_routes: Vec<Ipv4Net>,
+    /// Host LAN IPv6 subnets routed into the interface. Same rules as `lan_routes`.
+    pub lan_routes_v6: Vec<Ipv6Net>,
+    /// IPv4 prefixes that must stay on the host network (Go `router.Config.LocalRoutes`), such
+    /// as LAN subnets when `exit_node_allow_lan_access` is `true`.
+    ///
+    /// Only Linux with policy routing needs to act on these: table 52 is looked up before
+    /// `main`, so each one becomes a `throw` route there (Go
+    /// `wgengine/router/osrouter/router_linux.go:470-474,1219-1238`). Elsewhere the on-link
+    /// route is more specific than the split default and wins by itself.
+    pub local_routes: Vec<Ipv4Net>,
+    /// IPv6 prefixes that must stay on the host network. Same rules as `local_routes`.
+    pub local_routes_v6: Vec<Ipv6Net>,
 }
 
 /// System-resolver programming for the TUN interface. IPv4 nameservers only.
@@ -123,6 +151,88 @@ pub trait HostNet: Send + Sync {
 /// route-building caller uses this one definition rather than spelling the literal again — the
 /// same reason this crate's `expand_routes` is shared: the two cannot then drift apart.
 pub const CGNAT_RANGE: Ipv4Net = Ipv4Net::new_assert(Ipv4Addr::new(100, 64, 0, 0), 10);
+
+/// Subset of CGNAT reserved for ChromeOS VMs (Go v1.106.0 `net/tsaddr/tsaddr.go:23-26`).
+pub const CHROMEOS_VM_RANGE: Ipv4Net = Ipv4Net::new_assert(Ipv4Addr::new(100, 115, 92, 0), 23);
+
+/// The tailnet's IPv6 Unique Local Address range `fd7a:115c:a1e0::/48` (Go v1.106.0
+/// `net/tsaddr/tsaddr.go:89-92`).
+pub const TAILSCALE_ULA_RANGE: Ipv6Net =
+    Ipv6Net::new_assert(Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0), 48);
+
+/// Whether `ip` lies in a range Tailscale assigns from (Go v1.106.0 `net/tsaddr/tsaddr.go:72-85`).
+pub fn is_tailscale_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => CGNAT_RANGE.contains(&v4) && !CHROMEOS_VM_RANGE.contains(&v4),
+        IpAddr::V6(v6) => TAILSCALE_ULA_RANGE.contains(&v6),
+    }
+}
+
+/// Enumerate the host's external (non-loopback, non-Tailscale) interface subnets so an exit-node
+/// host can either route them into the tunnel (`exit_node_allow_lan_access == false`) or keep them
+/// local (`exit_node_allow_lan_access == true`).
+///
+/// Ports Go v1.106.0 `ipn/ipnlocal/local.go:3814-3866` (`internalAndExternalInterfaces` /
+/// `internalAndExternalInterfacesFrom`).
+pub fn external_lan_subnets(exclude_if_name: &str) -> Result<Vec<IpNet>, HostNetError> {
+    let ifaces = if_addrs::get_if_addrs()
+        .map_err(|e| HostNetError::Interfaces(format!("get_if_addrs failed: {e}")))?;
+    Ok(collect_external_lan_subnets(&ifaces, exclude_if_name))
+}
+
+/// Pure core of [`external_lan_subnets`] over an already-enumerated interface list.
+///
+/// Ports Go v1.106.0 `ipn/ipnlocal/local.go:3822-3866`:
+/// * Skips our own TUN (`exclude_if_name`), down interfaces, and loopback interfaces.
+/// * Skips Tailscale-assigned IPs (`100.64.0.0/10` minus `100.115.92.0/23`, and
+///   `fd7a:115c:a1e0::/48`).
+/// * Skips single-IP host routes (`/32` v4, `/128` v6) and invalid `/0` prefixes.
+/// * Skips IPv6 link-local unicast (`fe80::/10`), which is zone-scoped per interface and must not
+///   be hijacked into the TUN (would break NDP/RA).
+/// * Truncates host bits, sorts, and deduplicates so repeated applies are deterministic.
+pub(crate) fn collect_external_lan_subnets(
+    ifaces: &[if_addrs::Interface],
+    exclude_if_name: &str,
+) -> Vec<IpNet> {
+    let mut out = Vec::new();
+    for iface in ifaces {
+        if iface.name == exclude_if_name || !iface.is_oper_up() || iface.is_loopback() {
+            continue;
+        }
+        match &iface.addr {
+            if_addrs::IfAddr::V4(v4) => {
+                if v4.ip.is_loopback()
+                    || v4.ip.is_unspecified()
+                    || is_tailscale_ip(IpAddr::V4(v4.ip))
+                    || v4.prefixlen == 0
+                    || v4.prefixlen >= 32
+                {
+                    continue;
+                }
+                if let Ok(net) = Ipv4Net::new(v4.ip, v4.prefixlen) {
+                    out.push(IpNet::V4(net.trunc()));
+                }
+            }
+            if_addrs::IfAddr::V6(v6) => {
+                if v6.ip.is_loopback()
+                    || v6.ip.is_unspecified()
+                    || v6.ip.is_unicast_link_local()
+                    || is_tailscale_ip(IpAddr::V6(v6.ip))
+                    || v6.prefixlen == 0
+                    || v6.prefixlen >= 128
+                {
+                    continue;
+                }
+                if let Ok(net) = Ipv6Net::new(v6.ip, v6.prefixlen) {
+                    out.push(IpNet::V6(net.trunc()));
+                }
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
 
 /// Whether any interface OTHER than `exclude_if_name` is operationally up and carries an IPv4
 /// prefix overlapping `100.64.0.0/10`.
@@ -224,6 +334,78 @@ pub(crate) fn expand_routes(routed: &[Ipv4Net]) -> Vec<Ipv4Net> {
     out
 }
 
+/// Expand a desired IPv6 routed set for installation into the host FIB.
+///
+/// Mirrors [`expand_routes`]: a literal IPv6 default route `::/0` is split into
+/// `::/1` + `8000::/1` so macOS `route add -inet6` does not fail with `EEXIST`
+/// against an existing host default and Linux does not clobber the host's main
+/// default route. Host bits are masked and duplicates are removed in first-seen
+/// order.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+pub(crate) fn expand_routes_v6(routed: &[Ipv6Net]) -> Vec<Ipv6Net> {
+    let mut out = Vec::with_capacity(routed.len() + 1);
+    let mut seen = std::collections::HashSet::with_capacity(routed.len() + 1);
+    let mut push = |net: Ipv6Net| {
+        if seen.insert(net) {
+            out.push(net);
+        }
+    };
+    for net in routed {
+        if net.prefix_len() == 0 {
+            push(Ipv6Net::new(Ipv6Addr::UNSPECIFIED, 1).expect("::/1 is valid"));
+            push(
+                Ipv6Net::new(Ipv6Addr::new(0x8000, 0, 0, 0, 0, 0, 0, 0), 1)
+                    .expect("8000::/1 is valid"),
+            );
+        } else {
+            push(net.trunc());
+        }
+    }
+    out
+}
+
+/// Expand both IPv4 and (when `include_v6`) IPv6 routed prefixes from `routes` into
+/// one deduplicated, ordered list of [`IpNet`] prefixes for [`linux::InstalledRoutes`].
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+pub(crate) fn expand_all_routes(routes: &HostRoutes, include_v6: bool) -> Vec<IpNet> {
+    let mut out: Vec<IpNet> = expand_routes(&routes.routed)
+        .into_iter()
+        .map(IpNet::V4)
+        .collect();
+    if include_v6 {
+        out.extend(
+            expand_routes_v6(&routes.routed_v6)
+                .into_iter()
+                .map(IpNet::V6),
+        );
+    }
+    out
+}
+
+/// Expand the best-effort LAN prefixes of `routes` (`lan_routes`, and `lan_routes_v6` when
+/// `include_v6`): host bits masked, duplicates and `/0` dropped, and any prefix already in
+/// `required` left out, so a prefix is never both required and best effort.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+pub(crate) fn expand_best_effort(
+    v4: &[Ipv4Net],
+    v6: &[Ipv6Net],
+    include_v6: bool,
+    required: &[IpNet],
+) -> Vec<IpNet> {
+    let v6 = if include_v6 { v6 } else { &[] };
+    let mut out: Vec<IpNet> = Vec::new();
+    let nets = v4
+        .iter()
+        .map(|n| IpNet::V4(n.trunc()))
+        .chain(v6.iter().map(|n| IpNet::V6(n.trunc())));
+    for net in nets {
+        if net.prefix_len() != 0 && !required.contains(&net) && !out.contains(&net) {
+            out.push(net);
+        }
+    }
+    out
+}
+
 /// Validate a DNS match/search domain before it is placed into a privileged
 /// resolver-programming argv or `scutil` stdin script.
 ///
@@ -294,9 +476,16 @@ mod tests {
             if_name: "utun9".to_owned(),
             self_v4: "100.64.0.1/32".parse().unwrap(),
             routed: vec!["100.64.0.0/10".parse().unwrap()],
+            self_v6: Some("fd7a:115c:a1e0::1/128".parse().unwrap()),
+            routed_v6: vec!["::/0".parse().unwrap()],
+            lan_routes: vec!["10.0.0.0/24".parse().unwrap()],
+            lan_routes_v6: vec!["2001:db8:2::/64".parse().unwrap()],
+            local_routes: vec!["192.168.1.0/24".parse().unwrap()],
+            local_routes_v6: vec!["2001:db8:1::/64".parse().unwrap()],
         };
         assert_eq!(routes.if_name, "utun9");
         assert_eq!(routes.routed.len(), 1);
+        assert_eq!(routes.routed_v6.len(), 1);
 
         let dns = HostDns {
             if_name: "utun9".to_owned(),
@@ -310,6 +499,10 @@ mod tests {
         let default_routes = HostRoutes::default();
         let default_dns = HostDns::default();
         assert!(default_routes.routed.is_empty());
+        assert!(default_routes.routed_v6.is_empty());
+        assert!(default_routes.lan_routes.is_empty());
+        assert!(default_routes.local_routes.is_empty());
+        assert!(default_routes.local_routes_v6.is_empty());
         assert!(default_dns.nameservers.is_empty());
     }
 
@@ -572,5 +765,100 @@ mod tests {
         assert!(!valid_if_name("-i")); // option injection
         assert!(!valid_if_name("eth 0")); // space splits argv
         assert!(!valid_if_name("0123456789abcdef")); // 16 > IFNAMSIZ-1
+    }
+
+    #[test]
+    fn expand_routes_v6_splits_default_and_deduplicates() {
+        let default: Ipv6Net = "::/0".parse().unwrap();
+        let low: Ipv6Net = "::/1".parse().unwrap();
+        let high: Ipv6Net = "8000::/1".parse().unwrap();
+        let ula: Ipv6Net = "fd7a:115c:a1e0::1/48".parse().unwrap();
+        let ula_trunc: Ipv6Net = "fd7a:115c:a1e0::/48".parse().unwrap();
+
+        assert_eq!(expand_routes_v6(&[default]), [low, high]);
+        assert_eq!(expand_routes_v6(&[default, low, default]), [low, high]);
+        assert_eq!(expand_routes_v6(&[ula, default]), [ula_trunc, low, high]);
+        assert!(
+            !expand_routes_v6(&[default])
+                .iter()
+                .any(|n| n.prefix_len() == 0)
+        );
+    }
+
+    #[test]
+    fn expand_best_effort_masks_dedups_and_defers_to_required() {
+        let v4: Vec<Ipv4Net> = vec![
+            "192.168.1.7/24".parse().unwrap(),
+            "192.168.1.0/24".parse().unwrap(),
+            "10.0.0.0/8".parse().unwrap(),
+            "0.0.0.0/0".parse().unwrap(),
+        ];
+        let v6: Vec<Ipv6Net> = vec!["2001:db8:1::5/64".parse().unwrap()];
+        let required: Vec<IpNet> = vec!["10.0.0.0/8".parse().unwrap()];
+        assert_eq!(
+            expand_best_effort(&v4, &v6, true, &required),
+            [
+                "192.168.1.0/24".parse::<IpNet>().unwrap(),
+                "2001:db8:1::/64".parse::<IpNet>().unwrap(),
+            ]
+        );
+        assert_eq!(
+            expand_best_effort(&v4, &v6, false, &required),
+            ["192.168.1.0/24".parse::<IpNet>().unwrap()]
+        );
+    }
+
+    #[test]
+    fn is_tailscale_ip_matches_go_tsaddr() {
+        assert!(is_tailscale_ip("100.64.0.1".parse().unwrap()));
+        assert!(!is_tailscale_ip("100.115.92.5".parse().unwrap())); // ChromeOS VM range
+        assert!(!is_tailscale_ip("192.168.1.1".parse().unwrap()));
+        assert!(is_tailscale_ip("fd7a:115c:a1e0::1".parse().unwrap()));
+        assert!(!is_tailscale_ip("2001:db8::1".parse().unwrap()));
+    }
+
+    fn iface_v6(name: &str, ip: &str, prefixlen: u8) -> if_addrs::Interface {
+        let ip: Ipv6Addr = ip.parse().unwrap();
+        if_addrs::Interface {
+            name: name.to_owned(),
+            addr: if_addrs::IfAddr::V6(if_addrs::Ifv6Addr {
+                ip,
+                netmask: Ipv6Net::new(ip, prefixlen).unwrap().netmask(),
+                prefixlen,
+                broadcast: None,
+            }),
+            index: None,
+            oper_status: if_addrs::IfOperStatus::Up,
+            is_p2p: false,
+            #[cfg(windows)]
+            adapter_name: String::new(),
+        }
+    }
+
+    #[test]
+    fn collect_external_lan_subnets_matches_go_rules() {
+        let ifaces = vec![
+            iface("lo0", "127.0.0.1", 8),
+            iface_v6("lo0", "::1", 128),
+            iface("utun9", "100.64.0.1", 32),
+            iface("utun3", "100.64.0.2", 10), // Tailscale IP skipped even on another iface
+            iface_v6("utun3", "fd7a:115c:a1e0::2", 48), // Tailscale ULA skipped
+            iface("en0", "192.168.1.42", 24),
+            iface("en0", "192.168.1.99", 24), // duplicate subnet deduped
+            iface("en0", "10.0.0.5", 32),     // single-IP /32 skipped
+            iface_v6("en0", "fe80::1", 64),   // link-local skipped
+            iface_v6("en0", "2001:db8:1::42", 64),
+            iface_v6("en0", "2001:db8:2::1", 128), // single-IP /128 skipped
+            iface_with_status("en2", "172.16.0.5", 16, if_addrs::IfOperStatus::Down),
+        ];
+
+        let subnets = collect_external_lan_subnets(&ifaces, "utun9");
+        assert_eq!(
+            subnets,
+            vec![
+                "192.168.1.0/24".parse::<IpNet>().unwrap(),
+                "2001:db8:1::/64".parse::<IpNet>().unwrap(),
+            ]
+        );
     }
 }
