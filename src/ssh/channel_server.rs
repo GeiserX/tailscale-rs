@@ -291,10 +291,15 @@ fn query_escape(s: &str) -> String {
 ///
 /// A `.` or `..` path segment is refused too. Go sends the path as written (`url.Parse` keeps dot
 /// segments), but the `url` crate would resolve them, so a client-chosen `$SSH_USER` of `..` in a
-/// path would move the request to another control endpoint.
+/// path would move the request to another control endpoint. A leading or trailing space is refused
+/// for the same reason: `Url::parse` trims it, which would turn a checked `.. ` into `..`.
 fn delegate_target(url: &str) -> Result<String, String> {
     let invalid = || "invalid holdAndDelegate URL".to_owned();
-    if url.contains('\\') || url.chars().any(char::is_control) {
+    if url.contains('\\')
+        || url.chars().any(char::is_control)
+        || url.starts_with(' ')
+        || url.ends_with(' ')
+    {
         return Err(invalid());
     }
     let (scheme, rest) = url.split_once("://").ok_or_else(invalid)?;
@@ -1287,6 +1292,9 @@ mod tests {
             "https://unused/a/%2e%2E/b",
             "https://unused/a/.%2e?q=1",
             "https://unused/a/..",
+            "https://unused/a/.. ",
+            "https://unused/a/. ",
+            " https://unused/a",
         ] {
             assert!(delegate_target(dots).is_err(), "{dots}");
         }
@@ -1294,6 +1302,11 @@ mod tests {
         assert_eq!(
             delegate_target("https://unused/a/..b/c.d?u=..").unwrap(),
             "/a/..b/c.d?u=.."
+        );
+        // An encoded space is kept as written and is not a dot segment.
+        assert_eq!(
+            delegate_target("https://unused/a/..%20").unwrap(),
+            "/a/..%20"
         );
     }
 
