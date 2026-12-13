@@ -907,12 +907,13 @@ fn classify_service_ip(pkt: &[u8]) -> ServiceIpPacket<'_> {
     ) {
         let checksum_ok = match &sliced.net {
             Some(etherparse::NetSlice::Ipv4(ip)) => ipv4_transport_checksum_ok(ip),
-            Some(etherparse::NetSlice::Ipv6(ip)) => match &sliced.transport {
-                Some(etherparse::TransportSlice::Udp(udp)) => {
-                    udp.checksum() != 0 && ipv6_transport_checksum_ok(ip, udp.slice())
-                }
-                _ => ipv6_transport_checksum_ok(ip, ip.payload().payload),
-            },
+            Some(etherparse::NetSlice::Ipv6(ip)) => {
+                let nonzero_udp = match &sliced.transport {
+                    Some(etherparse::TransportSlice::Udp(udp)) => udp.checksum() != 0,
+                    _ => true,
+                };
+                nonzero_udp && ipv6_transport_checksum_ok(ip)
+            }
             _ => false,
         };
         if !checksum_ok {
@@ -1033,11 +1034,14 @@ fn ipv4_transport_checksum_ok(ip: &etherparse::Ipv4Slice<'_>) -> bool {
 /// §8.1 pseudo-header and bytes, as Go's `RXChecksumOffload` checks it
 /// (`wgengine/netstack/gro/gro.go:91-102`).
 ///
-/// For UDP, callers pass `udp.slice()` so the pseudo-header length and checksummed bytes match the
-/// UDP Length field (RFC 8200 §8.1) and the datagram that DNS parses, excluding any trailing bytes
-/// in the IPv6 payload. For non-UDP transports such as TCP, callers pass `ip.payload().payload`.
-fn ipv6_transport_checksum_ok(ip: &etherparse::Ipv6Slice<'_>, segment: &[u8]) -> bool {
+/// The sum covers every byte from the transport header to the end of the IPv6 payload, with that
+/// span as the pseudo-header length, for UDP too: Go sums `buf[csumStart:]` with
+/// `lenForPseudo := len(buf) - csumStart` (`gro.go:92-98`), not the UDP Length, and gVisor then
+/// skips its own check (`pkg/tcpip/stack/nic.go:904`, `RXChecksumValidated`) before
+/// `header/parse.UDP` trims the datagram to its UDP Length.
+fn ipv6_transport_checksum_ok(ip: &etherparse::Ipv6Slice<'_>) -> bool {
     let header = ip.header();
+    let segment = ip.payload().payload;
     let Ok(len) = u32::try_from(segment.len()) else {
         return false;
     };
@@ -5789,13 +5793,14 @@ mod tests {
         );
     }
 
-    /// RFC 8200 §8.1: an IPv6 UDP checksum uses the UDP Length in the pseudo-header and covers
-    /// only the UDP datagram (`udp.slice()`), not trailing bytes in the IPv6 payload beyond UDP
-    /// Length. A valid query with trailing bytes must be accepted, and a query whose checksum is
-    /// wrong over `udp.slice()` must be rejected even if trailing bytes make the full IPv6 payload
-    /// sum to `0xFFFF`.
+    /// Go checks an IPv6 UDP checksum over the whole IPv6 payload, with that span as the
+    /// pseudo-header length, not over the UDP Length (`wgengine/netstack/gro/gro.go:92-98`), and
+    /// gVisor skips its own check after that (`pkg/tcpip/stack/nic.go:904`) before
+    /// `header/parse.UDP` trims the datagram to its UDP Length. So with bytes after the datagram
+    /// inside the IPv6 payload, a checksum computed over the UDP Length alone is dropped, and one
+    /// computed over the whole payload is served, with the DNS message cut at the UDP Length.
     #[tokio::test]
-    async fn ipv6_udp_checksum_covers_udp_length_not_trailing_ipv6_payload() {
+    async fn ipv6_udp_checksum_covers_the_whole_ipv6_payload_as_go_does() {
         use super::{ServiceIpPacket, classify_service_ip};
 
         let view = build_dns_view(&test_env(None), &dns_update(vec![]), None, true);
@@ -5812,40 +5817,42 @@ mod tests {
         let orig_ip_plen = u16::from_be_bytes([udp6[4], udp6[5]]);
         let trailing = [0xDE, 0xAD, 0xBE, 0xEF];
 
-        // Case 1: valid UDP datagram (checksum computed over UDP Length) followed by 4 trailing
-        // bytes inside IPv6 Payload Length. Must still be classified as DnsQuery and answered.
-        let mut padded_valid = udp6.clone();
-        padded_valid.extend_from_slice(&trailing);
-        padded_valid[4..6].copy_from_slice(&(orig_ip_plen + 4).to_be_bytes());
+        // Case 1: checksum computed over the UDP Length only, then 4 bytes after the datagram
+        // inside the IPv6 Payload Length. Go's sum covers those bytes and fails: absorbed.
+        let mut padded_udp_len_sum = udp6.clone();
+        padded_udp_len_sum.extend_from_slice(&trailing);
+        padded_udp_len_sum[4..6].copy_from_slice(&(orig_ip_plen + 4).to_be_bytes());
         assert!(
-            matches!(
-                classify_service_ip(&padded_valid),
-                ServiceIpPacket::DnsQuery(_)
-            ),
-            "valid IPv6 UDP/53 query with trailing IPv6 payload bytes must be accepted"
+            !ipv6_l4_checksum_ok(&padded_udp_len_sum, 17),
+            "fixture does not sum right over the whole IPv6 payload"
         );
         assert!(
             matches!(
-                plan_intercept(&view, &padded_valid),
-                Intercept::Reply { .. }
-            ),
-            "valid IPv6 UDP/53 query with trailing IPv6 payload bytes must be answered"
-        );
-
-        // Case 2: corrupted UDP checksum that happens to sum to 0xFFFF only when the 4 trailing
-        // bytes and the larger IPv6 Payload Length are included. Must be rejected.
-        let mut padded_bad_udp = padded_valid.clone();
-        reseal_ipv6_udp_checksum(&mut padded_bad_udp);
-        assert!(
-            ipv6_l4_checksum_ok(&padded_bad_udp, 17),
-            "fixture sums to 0xFFFF over the full IPv6 payload"
-        );
-        assert!(
-            matches!(
-                classify_service_ip(&padded_bad_udp),
+                classify_service_ip(&padded_udp_len_sum),
                 ServiceIpPacket::Absorbed { reset: None }
             ),
-            "IPv6 UDP/53 query with wrong UDP-length checksum must be absorbed even if full IPv6 payload sums right"
+            "a checksum over the UDP Length alone fails Go's whole-payload sum"
+        );
+
+        // Case 2: the same packet with its checksum computed over the whole IPv6 payload. Go
+        // accepts it and gVisor trims it to the UDP Length: the query is answered, and the DNS
+        // message excludes the trailing bytes.
+        let mut padded_whole_sum = padded_udp_len_sum.clone();
+        reseal_ipv6_udp_checksum(&mut padded_whole_sum);
+        assert!(
+            ipv6_l4_checksum_ok(&padded_whole_sum, 17),
+            "fixture sums to 0xFFFF over the whole IPv6 payload"
+        );
+        match classify_service_ip(&padded_whole_sum) {
+            ServiceIpPacket::DnsQuery(q) => assert_eq!(q.dns_payload, query.as_slice()),
+            _ => panic!("a checksum over the whole IPv6 payload passes, as in Go"),
+        }
+        assert!(
+            matches!(
+                plan_intercept(&view, &padded_whole_sum),
+                Intercept::Reply { .. }
+            ),
+            "the query is answered"
         );
 
         // Case 3: IPv6 TCP continues to validate the full upper-layer payload.
