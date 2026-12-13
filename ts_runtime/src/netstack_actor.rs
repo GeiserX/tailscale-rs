@@ -222,12 +222,22 @@ pub(crate) async fn pump_ingress_with_batch_wake(
 /// (`100.100.100.100`, which lets the in-netstack DNS responder bind `:53`). The IPv6 tailnet
 /// address is included **only** when `enable_ipv6` is `true`; when `false` (the default) it is
 /// dropped, keeping the assigned set byte-for-byte the historical IPv4-only path.
+///
+/// The decoder synthesizes `0.0.0.0` / `::` for a family control did not assign; those
+/// placeholders are never put on the interface (Go v1.106.0 `tsnet/tsnet.go:976-977,988-989`
+/// binds only the addresses `TailscaleIPs()` reports as valid).
 pub(crate) fn overlay_addresses(self_node: &ts_control::Node, enable_ipv6: bool) -> Vec<IpAddr> {
     let tailnet_address = &self_node.tailnet_address;
-    let mut addrs = vec![tailnet_address.ipv4.addr().into()];
+    let mut addrs = Vec::new();
 
-    if enable_ipv6 {
-        addrs.push(tailnet_address.ipv6.addr().into());
+    let v4 = tailnet_address.ipv4.addr();
+    if !v4.is_unspecified() {
+        addrs.push(v4.into());
+    }
+
+    let v6 = tailnet_address.ipv6.addr();
+    if enable_ipv6 && !v6.is_unspecified() {
+        addrs.push(v6.into());
     }
 
     // MagicDNS service IP (100.100.100.100) — lets the in-netstack DNS responder bind :53.
@@ -430,6 +440,31 @@ mod tests {
             unsigned_peer_api_only: false,
             extra: Default::default(),
         }
+    }
+
+    /// A family control did not assign is decoded as the `0.0.0.0` / `::` placeholder; neither may
+    /// reach the netstack interface, even with IPv6 enabled.
+    #[test]
+    fn unassigned_family_placeholders_are_not_overlay_addresses() {
+        let mut v4_only = self_node(vec![]);
+        v4_only.tailnet_address.ipv6 = Ipv6Net::new(core::net::Ipv6Addr::UNSPECIFIED, 128).unwrap();
+        assert_eq!(
+            overlay_addresses(&v4_only, true),
+            vec![
+                IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)),
+                IpAddr::V4(Ipv4Addr::new(100, 100, 100, 100)),
+            ],
+        );
+
+        let mut v6_only = self_node(vec![]);
+        v6_only.tailnet_address.ipv4 = Ipv4Net::new(Ipv4Addr::UNSPECIFIED, 32).unwrap();
+        assert_eq!(
+            overlay_addresses(&v6_only, true),
+            vec![
+                IpAddr::V6(tailnet_address().ipv6.addr()),
+                IpAddr::V4(Ipv4Addr::new(100, 100, 100, 100)),
+            ],
+        );
     }
 
     /// Gate OFF (the default IPv4-only posture): the assembled address list must contain NO IPv6
