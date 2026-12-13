@@ -20,6 +20,7 @@ use url::Url;
 
 use crate::{
     ControlDialer, DialPlan, Error, RateLimitError,
+    control_dialer::ControlKeyCache,
     map_request_builder::MapRequestBuilder,
     tokio::{
         fold::MapSessionFold,
@@ -30,7 +31,7 @@ use crate::{
         netmap_cache::NetmapCache,
         netmap_cache_writer::NetmapCacheWriter,
         ping::handle_ping,
-        register::RegistrationError,
+        register::{LoginAnswer, RegistrationError, register_login},
         status::{
             AuthFailure, AuthKind, AuthOutcome, CONSENT_URL_QUEUE, ControlTimeSample, Epoch,
             FoldCursor, LoginGen, MapChange, MapUpdate, Outbox, Persist, STATUS_CHANNEL, SessionId,
@@ -268,12 +269,8 @@ impl AsyncControlClient {
         login_gen: LoginGen,
     ) -> Result<(Self, StatusReceiver, Sideband), Error> {
         let control_url = &config.server_url;
-        let h2_client = crate::tokio::connect(
-            control_url,
-            &node_keys.machine_keys,
-            config.allow_http_key_fetch,
-        )
-        .await?;
+        let connector = Connector::dial(config, node_keys);
+        let h2_client = connector.connect().await?;
         tracing::info!("connected to control, registering");
         crate::tokio::register(
             config,
@@ -294,7 +291,6 @@ impl AsyncControlClient {
             .netmap_cache_dir
             .as_ref()
             .map(|dir| NetmapCacheWriter::new(NetmapCache::new(dir)));
-        let connector = Connector::dial(config, node_keys);
         let (client_loop, handle, statuses, sideband) = ClientLoop::new(LoopParams {
             config: config.clone(),
             keys: node_keys.clone(),
@@ -344,6 +340,42 @@ impl AsyncControlClient {
                 handle,
                 netmap_cache: None,
                 _tasks: JoinSet::new(),
+            },
+            statuses,
+            sideband,
+        )
+    }
+
+    /// Like [`unstarted_for_test`](Self::unstarted_for_test), but keeps the unpolled `ClientLoop`
+    /// alive in `_tasks` so command submissions (such as `try_reserve_login`) succeed instead of
+    /// returning `SubmitError::Closed`.
+    #[doc(hidden)]
+    pub fn unstarted_with_open_commands_for_test(
+        config: &crate::Config,
+        node_keys: &ts_keys::NodeState,
+        epoch: Epoch,
+        login_gen: LoginGen,
+    ) -> (Self, StatusReceiver, Sideband) {
+        let (client_loop, handle, statuses, sideband) = ClientLoop::new(LoopParams {
+            config: config.clone(),
+            keys: node_keys.clone(),
+            auth_key: None,
+            epoch,
+            login_gen,
+            connector: Connector::dial(config, node_keys),
+            netmap_cache: None,
+        });
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async move {
+            let _keep_alive = client_loop;
+            core::future::pending::<()>().await;
+        });
+        (
+            Self {
+                base_url: config.server_url.clone(),
+                handle,
+                netmap_cache: None,
+                _tasks: tasks,
             },
             statuses,
             sideband,
@@ -477,6 +509,16 @@ pub struct ControlHandle {
     carried: watch::Sender<CarriedNodeState>,
     connected: watch::Receiver<bool>,
     pauses: Arc<PauseState>,
+    link: watch::Sender<LinkLevel>,
+}
+
+/// Whether the host link is down, as the embedder last said (Go `Auto.SetPaused`), and how many
+/// times it went down. The count lets the loop apply a down-then-up that it never saw as a level
+/// change: Go cancels its contexts on the down edge itself.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct LinkLevel {
+    paused: bool,
+    outages: u64,
 }
 
 /// The producer pause (design §2a.3), shared between the run loop and its handles: how often it
@@ -572,6 +614,42 @@ impl ControlHandle {
                 .await
                 .unwrap_or(Err(crate::tokio::LogoutError::NetworkError))
         })
+    }
+
+    /// Pause or resume the client while the host link is down or up (Go `Auto.SetPaused`,
+    /// `auto.go:217-238`). When the run loop sees the link go down it ends the map attempt, its
+    /// registration, any reconnect or `Retry-After` wait and the pending non-streaming update, and
+    /// keeps the login goal; while paused none of these starts. When it sees the link come back it
+    /// starts the next attempt without waiting, unless a logout or a slow status consumer still
+    /// holds it back. Logout and answers to c2n pings already in flight are not paused.
+    ///
+    /// This sets a level, not a command: it never waits, and a full command queue cannot lose it.
+    /// A down edge that the loop did not see as a level change (down, then up before it runs) still
+    /// cancels. Unlike Go's `SetPaused`, which cancels inside the call, the cancellation happens
+    /// when the loop next runs, so [`link_paused`](Self::link_paused) does not say it has happened.
+    ///
+    /// Differences from Go (`ipn/ipnlocal/local.go:1159-1197`, `auto.go:473-484`, `:625-648`):
+    /// the caller decides what counts as down (here the network monitor's `Offline`, with none of
+    /// Go's Stopped, Sync-preference, test or environment inputs); every observed down edge resets
+    /// the map backoff, where Go resets it when a poll ends paused or on a full netmap; the
+    /// cancelled map poll is reported as stopped; and a client cannot start paused
+    /// (`auto.go:169-174`, `local.go:3473`), so a link change before the caller's first call is
+    /// not applied.
+    pub fn set_paused(&self, paused: bool) {
+        self.link.send_if_modified(|link| {
+            if link.paused == paused {
+                return false;
+            }
+            link.paused = paused;
+            link.outages += u64::from(paused);
+            true
+        });
+    }
+
+    /// Whether [`set_paused`](Self::set_paused) last paused the client: the level asked for, not
+    /// an acknowledgement that the loop has applied it.
+    pub fn link_paused(&self) -> bool {
+        self.link.borrow().paused
     }
 
     /// Whether the current map poll has received a response and has not disconnected.
@@ -738,7 +816,7 @@ fn frame_resets_backoff(update: &MapResponse<'_>) -> bool {
 ///
 /// Reset granularity matches Go: a bare keep-alive does **not** reset the schedule. Go resets its
 /// map-poll backoff only in `UpdateFullNetmap` (`controlclient/auto.go` `bo.Reset()`), which is
-/// reached only from `HandleNonKeepAliveMapResponse`; a keep-alive frame is consumed with
+/// reached only from `HandleNonKeepAliveMapResponse`, and when a poll ends paused (`SetPaused`); a keep-alive frame is consumed with
 /// `metricMapResponseKeepAlives.Add(1); continue` (`direct.go`) and never touches the backoff, after
 /// which Go runs `bo.BackOff` on the poll's end (a non-paused poll always backs off). So a control
 /// server that sends only keep-alives then closes the body escalates the `n²·10ms` schedule in both
@@ -837,6 +915,9 @@ pub(super) enum Connector {
         control_url: Url,
         machine_keys: ts_keys::MachineKeyPair,
         allow_http_key_fetch: bool,
+        /// Control server public key cached across reconnects and concurrent dials, matching
+        /// Go's `Direct.serverNoiseKey` (`control/controlclient/direct.go:682-699,1719-1740`).
+        control_key: Arc<ControlKeyCache>,
     },
     #[cfg(test)]
     Fake(Arc<dyn Fn() -> BoxFuture<'static, Result<Http2<BytesBody>, Error>> + Send + Sync>),
@@ -849,6 +930,7 @@ impl Connector {
             control_url: config.server_url.clone(),
             machine_keys: node_keys.machine_keys.clone(),
             allow_http_key_fetch: config.allow_http_key_fetch,
+            control_key: Arc::default(),
         }
     }
 
@@ -859,9 +941,10 @@ impl Connector {
                 control_url,
                 machine_keys,
                 allow_http_key_fetch,
+                control_key,
             } => {
                 let plan = plan.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                let mut dialer = ControlDialer::default();
+                let mut dialer = ControlDialer::with_key_cache(Arc::clone(control_key));
                 dialer.update_dial_plan(&plan);
                 dialer
                     .full_connect_next(control_url, machine_keys, *allow_http_key_fetch)
@@ -955,19 +1038,31 @@ struct Shared {
     map_url: Url,
 }
 
-/// Go `Auto.loginGoal`.
-#[derive(Debug)]
+/// Go `Auto.loginGoal`. Only a submitted login has a registration running independently
+/// of the map poll. Reconnects can also report a URL or approval wait, but never make a key.
+#[derive(Debug, Default)]
 struct Goal {
-    /// The URL control returned for this goal, once it has (Go `goal.url`).
     url: Option<Url>,
+    /// Go `tryingNewKey`: sent to control, but never used by a poll until committed.
+    trial: Option<ts_keys::NodeKeyPair>,
+    /// Persists even after an approval wait has consumed the trial.
+    made_key: bool,
 }
 
-/// The login state (Go `authRoutine`'s): the goal, the generation registrations run under, and
-/// raw `loggedIn`.
-///
-/// Until the auth and map routines are split, the client registers at the start of every map
-/// attempt as before; the registration runs under the last submitted goal's generation, and
-/// this machine decides what its outcome means.
+/// Anchor the trial on the committed key, even if it already had an older anchor
+/// (Go `doLogin`, `direct.go:717-722`). Only the node key changes.
+fn install_trial(keys: &mut ts_keys::NodeState, trial: ts_keys::NodeKeyPair) {
+    keys.old_node_key = Some(keys.node_keys.public);
+    keys.node_keys = trial;
+}
+
+/// Why a signature demand ends the goal until live re-signing exists.
+const SIGNATURE_DEMAND: &str =
+    "control asked for a re-signed node key, which this client cannot do";
+
+type LoginResult = Result<(Http2<BytesBody>, LoginAnswer), RegistrationError>;
+
+/// The login goal and the generation under which its results are published.
 struct AuthMachine {
     goal: Option<Goal>,
     login_gen: LoginGen,
@@ -987,13 +1082,11 @@ impl AuthMachine {
                 AuthKind::Succeeded
             }
             Err(RegistrationError::MachineNotAuthorized(Some(url))) => {
-                self.goal = Some(Goal {
-                    url: Some(url.clone()),
-                });
+                self.goal.get_or_insert_default().url = Some(url.clone());
                 AuthKind::Url(url)
             }
             Err(RegistrationError::MachineNotAuthorized(None)) => {
-                self.goal.get_or_insert(Goal { url: None });
+                self.goal.get_or_insert_default();
                 AuthKind::NeedsMachineApproval
             }
             Err(RegistrationError::Rejected(reason)) => {
@@ -1041,6 +1134,8 @@ struct Attempt {
 /// Go `mapRoutine`: the map attempt, its backoff and the session it resumes.
 #[derive(Default)]
 struct MapMachine {
+    /// Reuse a successful login's connection once, without re-registering.
+    registered: Option<Http2<BytesBody>>,
     attempt: Option<Attempt>,
     wait: Option<Pin<Box<tokio::time::Sleep>>>,
     backoff: ControlBackoff,
@@ -1057,7 +1152,8 @@ struct LiteMachine {
     inflight: Option<BoxFuture<'static, Result<Option<tokio::time::Instant>, Error>>>,
     pending: bool,
     /// While control's rate limit, or a failure's backoff, lasts. It outlives a map attempt: only
-    /// a login ends it, as Go's `Login` cancels the context the update routine waits on.
+    /// a login or a host link going down ends it, as Go's `Login` and `SetPaused` cancel the
+    /// context the update routine waits on.
     retry: Option<Pin<Box<tokio::time::Sleep>>>,
     backoff: ControlBackoff,
 }
@@ -1069,6 +1165,9 @@ const MAX_PINGS: usize = 4;
 
 /// The run loop's ordinary work sources, polled round-robin.
 struct Machines {
+    /// Submitted login, including its retry wait. Dropped on replacement or logout.
+    login: Option<BoxFuture<'static, LoginResult>>,
+    login_backoff: ControlBackoff,
     map: MapMachine,
     lite: LiteMachine,
     pings: FuturesUnordered<BoxFuture<'static, Url>>,
@@ -1082,6 +1181,7 @@ struct Machines {
 }
 
 enum Work {
+    Login(LoginResult),
     Map(AttemptEvent),
     Watchdog,
     Reconnect,
@@ -1092,7 +1192,7 @@ enum Work {
     LoggedOut(Result<(), crate::tokio::LogoutError>),
 }
 
-const WORK_SOURCES: usize = 5;
+const WORK_SOURCES: usize = 6;
 
 impl Machines {
     fn poll_source(&mut self, i: usize, cx: &mut Context<'_>) -> Poll<Work> {
@@ -1148,6 +1248,15 @@ impl Machines {
                 }
                 _ => Poll::Pending,
             },
+            5 if !self.paused && self.logout.is_none() => {
+                if let Some(login) = self.login.as_mut()
+                    && let Poll::Ready(result) = login.as_mut().poll(cx)
+                {
+                    self.login = None;
+                    return Poll::Ready(Work::Login(result));
+                }
+                Poll::Pending
+            }
             _ => Poll::Pending,
         }
     }
@@ -1180,10 +1289,8 @@ impl Machines {
 /// updates, c2n pings and the watchdog-free timers keep running. Nothing is dropped.
 pub(super) struct ClientLoop {
     shared: Arc<Shared>,
-    /// The keys the next registration uses: after a login with a new node key, the proposed one.
+    /// The committed keys. The map request, lite updates, logout and `Persist` use these.
     keys: ts_keys::NodeState,
-    /// The keys control last accepted, which a logout expires.
-    accepted_keys: ts_keys::NodeState,
     /// One shared copy of `keys.node_keys`, rebuilt only when that key changes, so each map status
     /// costs an `Arc` clone.
     node_pair: Arc<ts_keys::NodeKeyPair>,
@@ -1199,6 +1306,17 @@ pub(super) struct ClientLoop {
     fold: MapSessionFold,
     pauses: Arc<PauseState>,
     paused_at: Option<tokio::time::Instant>,
+    /// The host link ([`ControlHandle::set_paused`]); `link_paused` is the level applied, and
+    /// `outages_seen` the down edges already applied.
+    link: watch::Receiver<LinkLevel>,
+    link_paused: bool,
+    outages_seen: u64,
+    /// The goal's login request was cancelled or held back by the link; it starts when the link
+    /// is up.
+    login_waits: bool,
+    /// Whether a handle still holds the link cell. Its end does not end the loop: a reserved login
+    /// slot keeps the command queue open after the last handle, and the queue decides the end.
+    link_open: bool,
     control_time: watch::Sender<Option<ControlTimeSample>>,
     consent_urls: mpsc::Sender<(Epoch, Url)>,
     last_consent_url: Option<Url>,
@@ -1212,6 +1330,7 @@ enum Wake {
     Work(Work),
     Command(Option<ControlCommand>),
     Room,
+    Link,
 }
 
 impl Drop for ClientLoop {
@@ -1230,6 +1349,7 @@ impl ClientLoop {
         let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_QUEUE);
         let (carried_tx, carried) = watch::channel(CarriedNodeState::default());
         let (connected, connected_rx) = watch::channel(false);
+        let (link_tx, link) = watch::channel(LinkLevel::default());
         let (status_tx, status_rx) = mpsc::channel(STATUS_CHANNEL);
         let (control_time, control_time_rx) = watch::channel(None);
         let (consent_urls, consent_urls_rx) = mpsc::channel(CONSENT_URL_QUEUE);
@@ -1246,7 +1366,6 @@ impl ClientLoop {
                 netmap_cache: p.netmap_cache,
                 map_url,
             }),
-            accepted_keys: p.keys.clone(),
             node_pair: Arc::new(p.keys.node_keys.clone()),
             keys: p.keys,
             epoch: p.epoch,
@@ -1257,6 +1376,8 @@ impl ClientLoop {
                 logged_in: true,
             },
             m: Machines {
+                login: None,
+                login_backoff: ControlBackoff::default(),
                 map: MapMachine::default(),
                 lite: LiteMachine::default(),
                 pings: FuturesUnordered::new(),
@@ -1274,6 +1395,11 @@ impl ClientLoop {
             fold: MapSessionFold::default(),
             pauses: Arc::default(),
             paused_at: None,
+            link,
+            link_paused: false,
+            outages_seen: 0,
+            login_waits: false,
+            link_open: true,
             control_time,
             consent_urls,
             last_consent_url: None,
@@ -1285,6 +1411,7 @@ impl ClientLoop {
             carried: carried_tx,
             connected: connected_rx,
             pauses: client_loop.pauses.clone(),
+            link: link_tx,
         };
         let sideband = Sideband {
             control_time: control_time_rx,
@@ -1326,6 +1453,8 @@ impl ClientLoop {
             if closed {
                 return self.finish();
             }
+            // The link first: cancelling can queue a status that takes the outbox to its bound.
+            self.apply_link();
             self.update_pause();
             self.maybe_start_attempt();
             self.maybe_start_lite();
@@ -1334,6 +1463,10 @@ impl ClientLoop {
             let wake = tokio::select! {
                 biased;
                 () = self.status_tx.closed() => Wake::Closed,
+                changed = self.link.changed(), if self.link_open => {
+                    self.link_open = changed.is_ok();
+                    Wake::Link
+                }
                 work = self.m.next() => Wake::Work(work),
                 command = self.cmd_rx.recv(), if self.cmd_peek.is_none() => Wake::Command(command),
                 permit = self.status_tx.reserve(), if pending => match permit {
@@ -1347,7 +1480,7 @@ impl ClientLoop {
             match wake {
                 Wake::Closed | Wake::Command(None) => return self.finish(),
                 Wake::Command(Some(command)) => self.cmd_peek = Some(command),
-                Wake::Room => {}
+                Wake::Room | Wake::Link => {}
                 Wake::Work(work) => self.on_work(work),
             }
         }
@@ -1413,18 +1546,51 @@ impl ClientLoop {
         }
     }
 
+    /// Apply the host link (Go `SetPaused`, `auto.go:220-238`): every down edge since the last
+    /// iteration cancels the attempt (its registration and non-streaming update), the reconnect
+    /// wait and the update retry, and resets the map backoff (`auto.go:635-637`), even when the
+    /// link is up again already. A down edge also cancels the login request (Go cancels the auth
+    /// context, `auto.go:229-230`); its goal stays, and the request starts again once the link is
+    /// up (`authRoutine` waits for the unpause, `auto.go:320`). The goal, keys and epoch are not
+    /// touched.
+    fn apply_link(&mut self) {
+        let level = *self.link.borrow_and_update();
+        if level.outages != self.outages_seen {
+            self.outages_seen = level.outages;
+            tracing::info!("host link went down; stopping control requests");
+            self.cancel_attempt();
+            self.m.map.wait = None;
+            self.m.map.backoff.reset();
+            self.m.lite.retry = None;
+            self.login_waits |= self.m.login.take().is_some();
+            self.m.map.registered = None;
+        }
+        if level.paused != self.link_paused {
+            self.link_paused = level.paused;
+            if !level.paused {
+                tracing::info!("host link is up; resuming control requests");
+            }
+        }
+        if !self.link_paused && core::mem::take(&mut self.login_waits) {
+            self.start_login(None, core::time::Duration::ZERO);
+        }
+    }
+
     fn on_command(&mut self, command: ControlCommand) {
         match command {
             ControlCommand::Login { login_gen, flags } => {
                 tracing::info!(?flags, "login requested");
                 self.outbox.purge_auth(Some(login_gen));
                 self.auth.login_gen = login_gen;
-                self.auth.goal = Some(Goal { url: None });
-                if flags.new_node_key {
-                    self.keys.rotate_node_key();
-                    // A new key cannot resume the old key's map session.
-                    self.m.map.session = MapSession::default();
-                }
+                let trial = flags.new_node_key.then(ts_keys::NodeKeyPair::new);
+                self.auth.goal = Some(Goal {
+                    url: None,
+                    made_key: trial.is_some(),
+                    trial,
+                });
+                self.m.map.registered = None;
+                self.m.login_backoff.reset();
+                self.start_login(None, core::time::Duration::ZERO);
                 // Go's `Login` cancels the context the update routine waits on.
                 self.m.lite.retry = None;
                 self.cancel_attempt();
@@ -1432,17 +1598,10 @@ impl ClientLoop {
             }
             ControlCommand::Logout { epoch, done } => {
                 tracing::info!("logout requested");
-                // Go `TryLogout`: the goal that proposed a key is gone, and so is its proposal.
-                // The expiry below names the key control accepted, and a later login registers
-                // that key again, as a re-login does. A proposal whose registration already
-                // reached control is not expired: Go has the same gap, since its logout names
-                // only `persist.PrivateNodeKey`.
-                if self.keys.node_keys.public != self.accepted_keys.node_keys.public {
-                    tracing::warn!(
-                        "logout during a key rotation: only the accepted node key is expired"
-                    );
-                }
-                self.keys = self.accepted_keys.clone();
+                // Go `TryLogout`: discard the proposal and expire only the committed key.
+                // A cancelled POST may already have reached control (see `submit_logout`).
+                self.m.login = None;
+                self.m.map.registered = None;
                 self.end_attempt();
                 self.epoch = epoch;
                 self.outbox.clear();
@@ -1467,7 +1626,7 @@ impl ClientLoop {
                 }
                 // Expire the key control accepted, not one a login only proposed.
                 let shared = self.shared.clone();
-                let keys = self.accepted_keys.clone();
+                let keys = self.keys.clone();
                 self.m.logout = Some(Box::pin(async move {
                     let rpc = async {
                         let conn = shared.connector.connect().await.map_err(|e| {
@@ -1488,6 +1647,7 @@ impl ClientLoop {
 
     fn on_work(&mut self, work: Work) {
         match work {
+            Work::Login(result) => self.on_login(result),
             Work::Map(event) => self.on_map_event(event),
             Work::Watchdog => {
                 if let Some(attempt) = self.m.map.attempt.as_ref() {
@@ -1508,6 +1668,132 @@ impl ClientLoop {
         }
     }
 
+    /// One registration under the submitted goal. Its own wait and deadline leave the map
+    /// free to stream and reconnect while the user visits an auth URL (Go `authRoutine`).
+    fn start_login(&mut self, conn: Option<Http2<BytesBody>>, delay: core::time::Duration) {
+        let Some(goal) = &self.auth.goal else {
+            return;
+        };
+        // While the link is down the goal waits; `apply_link` starts its request on the way up.
+        if self.link_paused {
+            self.m.login = None;
+            self.login_waits = true;
+            return;
+        }
+        let mut keys = self.keys.clone();
+        if let Some(trial) = &goal.trial {
+            install_trial(&mut keys, trial.clone());
+        }
+        let followup = goal.url.clone();
+        let shared = self.shared.clone();
+        let carried = self.carried.clone();
+        self.m.login = Some(Box::pin(async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            let rpc = async {
+                let conn = match conn {
+                    Some(conn) => conn,
+                    None => shared
+                        .connector
+                        .connect()
+                        .await
+                        .map_err(|_| RegistrationError::NetworkError)?,
+                };
+                let state = carried.borrow().clone();
+                let answer = register_login(
+                    &shared.config,
+                    &state,
+                    &shared.config.server_url,
+                    shared.auth_key.as_deref(),
+                    followup.as_ref(),
+                    &keys,
+                    &conn,
+                )
+                .await?;
+                Ok((conn, answer))
+            };
+            tokio::time::timeout(SIDE_REQUEST_TIMEOUT, rpc)
+                .await
+                .unwrap_or(Err(RegistrationError::NetworkError))
+        }));
+    }
+
+    /// Apply a submitted registration before polling either machine again. Only the current
+    /// goal's future is polled, so a superseded request cannot commit a key.
+    fn on_login(&mut self, answer: LoginResult) {
+        let Some(goal) = self.auth.goal.as_mut() else {
+            return;
+        };
+        let result = match answer {
+            Ok((conn, LoginAnswer::Expired)) if goal.url.is_none() && !goal.made_key => {
+                // Go `doLoginOrRegen` (`direct.go:536-547`). Remember this key before the
+                // second call so a timeout or transport failure cannot regenerate again.
+                goal.trial = Some(ts_keys::NodeKeyPair::new());
+                goal.made_key = true;
+                self.start_login(Some(conn), core::time::Duration::ZERO);
+                return;
+            }
+            Ok((_, LoginAnswer::Expired)) => Err(RegistrationError::Internal(
+                super::register::InternalErrorKind::NodeKeyExpired,
+            )),
+            // Go re-signs and registers again (`direct.go:541-544`). Until then stop here.
+            Ok((_, LoginAnswer::Demand)) => {
+                Err(RegistrationError::Rejected(SIGNATURE_DEMAND.into()))
+            }
+            Ok((_, LoginAnswer::Url(url))) => {
+                Err(RegistrationError::MachineNotAuthorized(Some(url)))
+            }
+            Ok((conn, LoginAnswer::Commit { authorized })) => {
+                // A URL-free answer commits even if admin approval is pending. End the old
+                // poll (and its lite update) before changing the key. The login status itself
+                // reports that the poll stopped.
+                goal.url = None;
+                let trial = goal.trial.take();
+                self.end_attempt();
+                self.m.map.wait = None;
+                if let Some(trial) = trial {
+                    install_trial(&mut self.keys, trial);
+                    self.m.map.session = MapSession::default();
+                }
+                if authorized {
+                    self.keys.clear_old_node_key();
+                    self.m.map.registered = Some(conn);
+                    Ok(())
+                } else {
+                    Err(RegistrationError::MachineNotAuthorized(None))
+                }
+            }
+            Err(RegistrationError::FollowupGone) => {
+                // Control consumed or expired the follow-up URL (HTTP 410): clear only the URL
+                // and retry with the same trial key, keeping the URL on ordinary transport errors.
+                goal.url = None;
+                Err(RegistrationError::FollowupGone)
+            }
+            Err(e) => Err(e),
+        };
+        let delay = match &result {
+            Err(RegistrationError::RateLimited(rle)) => rle.wait(),
+            Err(RegistrationError::MachineNotAuthorized(Some(url)))
+                if self.auth.goal.as_ref().and_then(|g| g.url.as_ref()) != Some(url) =>
+            {
+                self.m.login_backoff.reset();
+                core::time::Duration::ZERO
+            }
+            Err(_) => self.m.login_backoff.next_delay(&mut rand::rng()),
+            Ok(()) => core::time::Duration::ZERO,
+        };
+        if let Some(outcome) = self.auth.on_registered(result) {
+            self.outbox.push(Status {
+                auth: Some(outcome),
+                ..self.status()
+            });
+        }
+        if self.auth.goal.is_some() {
+            self.start_login(None, delay);
+        }
+    }
+
     /// Start a map attempt when the client is logged in or has a goal, no attempt runs, the
     /// reconnect wait is over and the status stream is not at its bound.
     fn maybe_start_attempt(&mut self) {
@@ -1515,10 +1801,15 @@ impl ClientLoop {
         // A login waits for a logout's expiry request, so the expiry cannot land after the new
         // registration of the same key.
         if self.m.paused
+            || self.link_paused
             || self.m.logout.is_some()
             || map.attempt.is_some()
             || map.wait.is_some()
             || !(self.auth.logged_in || self.auth.goal.is_some())
+            // A pending URL allows the old key to poll, but a login after logout has no
+            // live registration. No reconnect registers a key over an outstanding login.
+            || (self.m.login.is_some()
+                && !(self.auth.logged_in && self.auth.goal.as_ref().is_some_and(|g| g.url.is_some())))
         {
             return;
         }
@@ -1547,7 +1838,15 @@ impl ClientLoop {
         self.last_consent_url = None;
         let watchdog = MapPollWatchdog::new(self.connected.clone());
         let deadline = Box::pin(tokio::time::sleep_until(watchdog.deadline()));
+        let start = if let Some(conn) = map.registered.take() {
+            PollStart::Registered(conn)
+        } else if self.m.login.is_some() {
+            PollStart::Committed
+        } else {
+            PollStart::Register
+        };
         let events = attempt_events(
+            start,
             self.shared.clone(),
             self.keys.clone(),
             self.carried.clone(),
@@ -1663,7 +1962,6 @@ impl ClientLoop {
                 if result.is_ok() {
                     // Control accepted this node key: a later rotation anchors on it.
                     self.keys.clear_old_node_key();
-                    self.accepted_keys = self.keys.clone();
                 }
                 if let Some(outcome) = self.auth.on_registered(result) {
                     self.outbox.push(Status {
@@ -1935,10 +2233,20 @@ const DELIVERY_BUDGET: usize = 4;
 #[path = "client_loop_tests.rs"]
 mod loop_tests;
 
+enum PollStart {
+    /// Ordinary startup or reconnect.
+    Register,
+    /// The submitted login has just registered this key.
+    Registered(Http2<BytesBody>),
+    /// Poll the committed key while its replacement is awaiting authorization.
+    Committed,
+}
+
 /// One map attempt as a stream of events: connect, register, send the streaming request, then
 /// decompress each frame. Everything in flight lives in the
 /// stream, so the loop pauses the attempt by not polling it.
 fn attempt_events(
+    start: PollStart,
     shared: Arc<Shared>,
     keys: ts_keys::NodeState,
     carried: watch::Receiver<CarriedNodeState>,
@@ -1947,12 +2255,17 @@ fn attempt_events(
 ) -> BoxStream<'static, AttemptEvent> {
     enum Step {
         Connect,
-        Request(Http2<BytesBody>),
+        Request(Option<Http2<BytesBody>>),
         Frames(BoxStream<'static, Result<Vec<u8>, Error>>),
         Fail(Error),
         Done,
     }
-    futures_util::stream::unfold(Step::Connect, move |step| {
+    let first = match start {
+        PollStart::Register => Step::Connect,
+        PollStart::Registered(conn) => Step::Request(Some(conn)),
+        PollStart::Committed => Step::Request(None),
+    };
+    futures_util::stream::unfold(first, move |step| {
         let (shared, keys, carried, session, watchdog) = (
             shared.clone(),
             keys.clone(),
@@ -1984,12 +2297,19 @@ fn attempt_events(
                     )
                     .await;
                     let next = match &result {
-                        Ok(()) => Step::Request(conn),
+                        Ok(()) => Step::Request(Some(conn)),
                         Err(e) => Step::Fail(e.clone().into()),
                     };
                     Some((AttemptEvent::Registered(result), next))
                 }
                 Step::Request(conn) => {
+                    let conn = match conn {
+                        Some(conn) => conn,
+                        None => match shared.connector.connect().await {
+                            Ok(conn) => conn,
+                            Err(e) => return Some((AttemptEvent::Ended(Err(e)), Step::Done)),
+                        },
+                    };
                     let state = carried.borrow().clone();
                     let requests = MapRequests::new(&keys, &shared.config);
                     watchdog.set_phase(PollPhase::MapResponseHeaders);
@@ -3592,5 +3912,41 @@ mod nodeattr_inert_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod connector_key_cache_tests {
+    use super::*;
+    use crate::control_dialer::key_test_server;
+
+    // The run loop's reconnects (and the logout's dial, through a clone) share one cached
+    // control key, as Go's `Direct.serverNoiseKey` is shared by every noise dial of one client
+    // (`control/controlclient/direct.go:682-699,1719-1740`).
+    #[tokio::test]
+    async fn connector_caches_control_key_across_reconnects_and_clones() {
+        let server = key_test_server::spawn(key_test_server::Upgrade::Refuse).await;
+        let config = crate::Config {
+            server_url: server.url.clone(),
+            allow_http_key_fetch: true,
+            ..crate::Config::default()
+        };
+        let connector = Connector::dial(&config, &ts_keys::NodeState::generate());
+        let cloned = connector.clone();
+
+        drop(
+            connector
+                .connect()
+                .await
+                .expect_err("503 upgrade must fail"),
+        );
+        drop(cloned.connect().await.expect_err("503 upgrade must fail"));
+
+        assert_eq!(
+            server.key_fetches(),
+            1,
+            "Connector::Dial and its clones must share the cached control key"
+        );
+        assert_eq!(server.upgrades(), 2);
     }
 }

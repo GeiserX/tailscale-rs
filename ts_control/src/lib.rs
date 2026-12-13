@@ -77,9 +77,9 @@ pub use expiry::{
 };
 pub use net_facets::{PortMapFacets, StunFacts};
 pub use node::{
-    ExitNodeSelector, Id as NodeId, NODE_ATTR_LOG_UPLOAD_AUTH, Node, NodeCapMap, NodeExtra,
-    PeerChange, StableId as StableNodeId, StableTailnetId, TailnetAddress, UserProfile,
-    is_tailscale_ip, validate_service_name,
+    ExitNodeSelector, Id as NodeId, NODE_ATTR_DISABLE_HYBRID_HANDSHAKES, NODE_ATTR_LOG_UPLOAD_AUTH,
+    Node, NodeCapMap, NodeExtra, PeerChange, StableId as StableNodeId, StableTailnetId,
+    TailnetAddress, UserProfile, is_tailscale_ip, validate_service_name,
 };
 pub use rate_limit::{MAX_RETRY_WINDOW, RateLimitError};
 #[cfg(feature = "async_tokio")]
@@ -185,7 +185,7 @@ pub enum Error {
 }
 
 impl Error {
-    fn io_error(err: std::io::Error, op: Operation) -> Self {
+    pub(crate) fn io_error(err: std::io::Error, op: Operation) -> Self {
         if crate::is_network_error(&err) {
             Error::NetworkError(op)
         } else {
@@ -221,6 +221,8 @@ pub enum InternalErrorKind {
     /// The user's machine was not authorized to register with a Tailnet and there is no URL for
     /// the user to authorize at.
     MachineAuthorization,
+    /// Control answered a login with `NodeKeyExpired` and the client may not make another node key.
+    NodeKeyExpired,
 }
 
 impl fmt::Display for InternalErrorKind {
@@ -238,6 +240,7 @@ impl fmt::Display for InternalErrorKind {
             InternalErrorKind::MachineAuthorization => {
                 write!(f, "machine not authorized to register with Tailnet")
             }
+            InternalErrorKind::NodeKeyExpired => write!(f, "node key expired"),
         }
     }
 }

@@ -39,6 +39,7 @@ use ts_netmon::{LinkAction, LinkChangeEvent, LinkMonitor, LinkMonitorHandle};
 
 use crate::{
     Env, Error,
+    control_runner::LinkState,
     derp_latency::MeasureNow,
     direct::{DirectManager, ReStun, RebindAndReprobe},
 };
@@ -183,7 +184,15 @@ async fn reactions<A>(
             // loss of connectivity wins over a simultaneously due rebind.
             biased;
             event = events.recv() => {
-                match event.map(LinkChangeEvent::action) {
+                let action = event.map(LinkChangeEvent::action);
+                // Go `pauseOrResumeControlClientLocked` on a network change: down only when no
+                // path is up, which is `Offline`. Published before any await below.
+                if let Some(action) = action
+                    && let Err(e) = env.publish(LinkState { up: action != LinkAction::Offline }).await
+                {
+                    tracing::warn!(error = %e, "publishing the link state");
+                }
+                match action {
                     Some(LinkAction::Minor { viable }) => {
                         pending_event &= viable;
                         if let Err(e) = direct.ask(ReStun).await {
@@ -529,6 +538,50 @@ mod tests {
                 .unwrap()
                 .unwrap();
         }
+    }
+
+    /// Collects the `LinkState`s published on the bus.
+    struct LinkTap {
+        seen: Arc<std::sync::Mutex<Vec<bool>>>,
+    }
+    impl kameo::Actor for LinkTap {
+        type Args = Arc<std::sync::Mutex<Vec<bool>>>;
+        type Error = Error;
+        async fn on_start(seen: Self::Args, _s: ActorRef<Self>) -> Result<Self, Self::Error> {
+            Ok(Self { seen })
+        }
+    }
+    impl Message<LinkState> for LinkTap {
+        type Reply = ();
+        async fn handle(&mut self, m: LinkState, _c: &mut Context<Self, Self::Reply>) {
+            self.seen.lock().unwrap().push(m.up);
+        }
+    }
+
+    /// Every link event tells control whether the link is up (Go pauses the control client only when
+    /// no interface is up): `Offline` is down, however often it repeats, and anything else is up,
+    /// including a minor change with no viable default route.
+    #[tokio::test(start_paused = true)]
+    async fn every_link_event_publishes_the_link_state() {
+        use LinkAction::*;
+        let (sd_tx, sd_rx) = watch::channel(false);
+        let env = test_env(sd_rx);
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let tap = LinkTap::spawn(seen.clone());
+        env.subscribe::<LinkState>(&tap).await.unwrap();
+        let direct = RebindCounter::spawn(Default::default());
+        let (tx, mut events) = tokio::sync::mpsc::channel(8);
+        let task = tokio::spawn(async move { run(&mut events, &direct, &env).await });
+        for event in [Offline, Offline, Major, Minor { viable: false }, Offline] {
+            tx.send(event.into()).await.unwrap();
+            tokio::time::sleep(MIN_REBIND_INTERVAL * 2).await;
+        }
+        assert_eq!(*seen.lock().unwrap(), [false, false, true, true, false]);
+        drop(sd_tx);
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]

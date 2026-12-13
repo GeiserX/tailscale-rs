@@ -28,6 +28,11 @@ pub enum RegistrationError {
     #[error("node registration rate limited; will retry after {:?}", .0.retry_after)]
     RateLimited(crate::RateLimitError),
 
+    /// Control returned HTTP 410 Gone for a follow-up authorization URL (consumed or expired).
+    /// The caller clears only the follow-up URL and retries with the same trial key.
+    #[error("follow-up authorization URL is gone (HTTP 410)")]
+    FollowupGone,
+
     #[error("Network error")]
     NetworkError,
 
@@ -41,6 +46,7 @@ pub enum InternalErrorKind {
     SerDe,
     Utf8,
     Http,
+    NodeKeyExpired,
 }
 
 impl fmt::Display for InternalErrorKind {
@@ -50,6 +56,7 @@ impl fmt::Display for InternalErrorKind {
             InternalErrorKind::SerDe => write!(f, "serialization/deserialization error"),
             InternalErrorKind::Utf8 => write!(f, "invalid UTF8"),
             InternalErrorKind::Http => write!(f, "unsuccessful HTTP request or upgrade"),
+            InternalErrorKind::NodeKeyExpired => write!(f, "node key expired"),
         }
     }
 }
@@ -102,6 +109,10 @@ impl From<RegistrationError> for crate::Error {
             RegistrationError::MachineNotAuthorized(None) => crate::Error::NeedsMachineAuth,
             RegistrationError::Rejected(msg) => crate::Error::Registration(msg),
             RegistrationError::RateLimited(rle) => crate::Error::RateLimited(rle),
+            RegistrationError::FollowupGone => crate::Error::Internal(
+                crate::InternalErrorKind::Http,
+                crate::Operation::Registration,
+            ),
             RegistrationError::Internal(k) => {
                 crate::Error::Internal(k.into(), crate::Operation::Registration)
             }
@@ -119,6 +130,7 @@ impl From<InternalErrorKind> for crate::InternalErrorKind {
             InternalErrorKind::SerDe => crate::InternalErrorKind::SerDe,
             InternalErrorKind::Utf8 => crate::InternalErrorKind::Utf8,
             InternalErrorKind::Http => crate::InternalErrorKind::Http,
+            InternalErrorKind::NodeKeyExpired => crate::InternalErrorKind::NodeKeyExpired,
         }
     }
 }
@@ -141,6 +153,41 @@ fn classify_register_response(resp: &RegisterResponse) -> Result<(), Registratio
         return Err(RegistrationError::MachineNotAuthorized(None));
     }
     Ok(())
+}
+
+/// What control answered to a submitted login's registration, in Go's order of precedence
+/// (`direct.go:857-899`). An `Error` is [`RegistrationError::Rejected`], not an answer.
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum LoginAnswer {
+    /// Control wants the node-key signature re-signed for the new key (a non-empty
+    /// `NodeKeySignature`; empty or null is none).
+    Demand,
+    /// `NodeKeyExpired`: the key sent is no good.
+    Expired,
+    /// An interactive login is pending at this URL, authorized or not.
+    Url(Url),
+    /// Control answered with no error, demand, expiry or URL.
+    Commit { authorized: bool },
+}
+
+/// Classify a submitted login's response (Go `doLogin`, `direct.go:857-899`): an `Error`, then a
+/// signature demand, then `NodeKeyExpired`, then an `AuthURL`, else a commit.
+fn classify_login(resp: &RegisterResponse) -> Result<LoginAnswer, RegistrationError> {
+    if !resp.error.is_empty() {
+        return Err(RegistrationError::Rejected(resp.error.to_string()));
+    }
+    if resp.node_key_signature.is_some_and(|sig| !sig.is_empty()) {
+        return Ok(LoginAnswer::Demand);
+    }
+    if resp.node_key_expired {
+        return Ok(LoginAnswer::Expired);
+    }
+    if !resp.auth_url.is_empty() {
+        return Ok(LoginAnswer::Url(resp.auth_url.parse()?));
+    }
+    Ok(LoginAnswer::Commit {
+        authorized: resp.machine_authorized,
+    })
 }
 
 /// The Hostinfo of a register request. The routes and hostname are the node's current ones from
@@ -203,7 +250,6 @@ pub(super) fn register_hostinfo<'a>(
 /// Register `node_keystate`'s node key with control. A non-empty `node_key_signature` goes out as
 /// `RegisterRequest.NodeKeySignature`, which writes it as Go's `encoding/json` writes a `[]byte`
 /// (Go `doLogin`, `direct.go:771`); an empty one is left out.
-#[tracing::instrument(skip_all, fields(%control_url))]
 #[allow(clippy::too_many_arguments)]
 pub async fn register(
     config: &crate::Config,
@@ -215,6 +261,58 @@ pub async fn register(
     node_key_signature: &[u8],
     http2_conn: &Http2<BytesBody>,
 ) -> Result<(), RegistrationError> {
+    register_with(
+        config,
+        carried,
+        control_url,
+        auth_key,
+        followup,
+        node_keystate,
+        node_key_signature,
+        http2_conn,
+        classify_register_response,
+    )
+    .await
+}
+
+/// [`register`] for a submitted login: the answer is classified in Go's order, so the caller can
+/// tell a pending URL, an expiry and a signature demand from a commit.
+pub(super) async fn register_login(
+    config: &crate::Config,
+    carried: &CarriedNodeState,
+    control_url: &Url,
+    auth_key: Option<&str>,
+    followup: Option<&Url>,
+    node_keystate: &ts_keys::NodeState,
+    http2_conn: &Http2<BytesBody>,
+) -> Result<LoginAnswer, RegistrationError> {
+    register_with(
+        config,
+        carried,
+        control_url,
+        auth_key,
+        followup,
+        node_keystate,
+        &[],
+        http2_conn,
+        classify_login,
+    )
+    .await
+}
+
+#[tracing::instrument(skip_all, fields(%control_url))]
+#[allow(clippy::too_many_arguments)]
+async fn register_with<T>(
+    config: &crate::Config,
+    carried: &CarriedNodeState,
+    control_url: &Url,
+    auth_key: Option<&str>,
+    followup: Option<&Url>,
+    node_keystate: &ts_keys::NodeState,
+    node_key_signature: &[u8],
+    http2_conn: &Http2<BytesBody>,
+    classify: impl FnOnce(&RegisterResponse) -> Result<T, RegistrationError>,
+) -> Result<T, RegistrationError> {
     let node_public_key = node_keystate.node_keys.public;
     let network_lock_public_key = node_keystate.network_lock_keys.public;
 
@@ -258,7 +356,7 @@ pub async fn register(
     let register_url = control_url.join("machine/register")?;
     tracing::trace!(
         url = %register_url.as_str(),
-        %body,
+        followup = followup.is_some(),
         "sending registration request"
     );
 
@@ -294,6 +392,14 @@ pub async fn register(
             .unwrap_or_default();
         body.truncate(512);
         let body = core::str::from_utf8(&body).unwrap_or("<invalid utf8>");
+        if followup.is_some() && status.as_u16() == 410 {
+            tracing::info!(
+                %body,
+                %status,
+                "follow-up auth path gone (approved or expired); clearing URL to retry"
+            );
+            return Err(RegistrationError::FollowupGone);
+        }
         tracing::error!(%body, %status, "registration failed");
 
         return Err(RegistrationError::Internal(InternalErrorKind::Http));
@@ -304,11 +410,9 @@ pub async fn register(
         .await?;
     let body = core::str::from_utf8(&body)?;
 
-    tracing::trace!(registration_response_body = %body);
-
     let register_resp: RegisterResponse = serde_json::from_str(body)?;
 
-    classify_register_response(&register_resp)
+    classify(&register_resp)
 }
 
 /// `old_signature` re-signed for `keys`' node key with its tailnet-lock key (Go `tka.ResignNKS`, as
@@ -772,6 +876,88 @@ mod tests {
         assert!(
             !matches!(err, crate::Error::NeedsMachineAuth),
             "a hard rejection must NOT be the transient await-approval variant"
+        );
+    }
+
+    /// A response with the given fields, as control writes it.
+    fn response(
+        error: &str,
+        signature: Option<&str>,
+        expired: bool,
+        auth_url: &str,
+        authorized: bool,
+    ) -> String {
+        serde_json::json!({
+            "User": {"ID": 1},
+            "Login": {"ID": 2, "Provider": "", "LoginName": ""},
+            "NodeKeyExpired": expired,
+            "MachineAuthorized": authorized,
+            "AuthURL": auth_url,
+            "NodeKeySignature": signature,
+            "Error": error,
+        })
+        .to_string()
+    }
+
+    /// Go's order for a submitted login (`direct.go:857-899`): an `Error` first, then a signature
+    /// demand, then `NodeKeyExpired`, then a URL (authorized or not), else a commit; an empty or
+    /// null signature is none, and an unparsable URL is an error whatever `MachineAuthorized` says.
+    /// Every combination of the fields, against an independent statement of the order.
+    #[test]
+    fn classify_login_follows_gos_order() {
+        let url = "https://login.example/a";
+        for mask in 0..8u32 {
+            let (error, expired, authorized) = (mask & 1 != 0, mask & 2 != 0, mask & 4 != 0);
+            for sig in [None, Some(""), Some("c2ln")] {
+                for (url_name, auth_url) in
+                    [("none", ""), ("valid", url), ("malformed", "http://[bad")]
+                {
+                    let body = response(
+                        if error { "bad" } else { "" },
+                        sig,
+                        expired,
+                        auth_url,
+                        authorized,
+                    );
+                    let resp: RegisterResponse = serde_json::from_str(&body).unwrap();
+                    let want = if error {
+                        Err(RegistrationError::Rejected("bad".into()))
+                    } else if sig == Some("c2ln") {
+                        Ok(LoginAnswer::Demand)
+                    } else if expired {
+                        Ok(LoginAnswer::Expired)
+                    } else if url_name == "valid" {
+                        Ok(LoginAnswer::Url(url.parse().unwrap()))
+                    } else if url_name == "malformed" {
+                        Err(RegistrationError::Internal(InternalErrorKind::Url))
+                    } else {
+                        Ok(LoginAnswer::Commit { authorized })
+                    };
+                    assert_eq!(
+                        classify_login(&resp),
+                        want,
+                        "error={error} sig={sig:?} expired={expired} url={url_name} \
+                         authorized={authorized}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The old classifier keeps its matrix: it ignores `NodeKeyExpired` and a signature, polls on
+    /// any authorized answer without an `Error`, and reads the URL only when unauthorized.
+    #[test]
+    fn classify_register_response_ignores_expiry_and_signature() {
+        let body = response("", Some("c2ln"), true, "https://login.example/a", true);
+        let resp: RegisterResponse = serde_json::from_str(&body).unwrap();
+        assert_eq!(classify_register_response(&resp), Ok(()));
+        let body = response("", None, true, "https://login.example/a", false);
+        let resp: RegisterResponse = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            classify_register_response(&resp),
+            Err(RegistrationError::MachineNotAuthorized(Some(
+                "https://login.example/a".parse().unwrap()
+            )))
         );
     }
 }
