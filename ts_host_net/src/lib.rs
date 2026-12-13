@@ -43,7 +43,33 @@ pub struct HostDns {
     pub nameservers: Vec<Ipv4Addr>,
     /// Suffixes whose queries go to `nameservers`. Linux also uses them as
     /// search domains, so bare names expand to them.
+    ///
+    /// A [`PRIMARY_RESOLVER_DOMAIN`] entry makes `nameservers` the host's
+    /// primary resolver for every name. The other entries then stay search
+    /// domains only.
     pub match_domains: Vec<String>,
+}
+
+/// The `match_domains` entry that asks for a primary resolver instead of
+/// split DNS: the DNS root, which Go installs as a routing-only `.` domain on
+/// systemd-resolved and as an empty `SupplementalMatchDomains` entry on macOS
+/// (Go v1.106.0 `net/dns/resolved.go:322-329`,
+/// `net/dns/manager_darwin.go:61-67,135-158`). It must be explicit: an empty
+/// scope still withdraws, so a caller can never request a global resolver by
+/// accident.
+pub const PRIMARY_RESOLVER_DOMAIN: &str = ".";
+
+/// Split `match_domains` into whether the root asks for a primary resolver,
+/// and the remaining domains.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+pub(crate) fn primary_and_domains(match_domains: &[String]) -> (bool, Vec<String>) {
+    let primary = match_domains.iter().any(|d| d == PRIMARY_RESOLVER_DOMAIN);
+    let domains = match_domains
+        .iter()
+        .filter(|d| *d != PRIMARY_RESOLVER_DOMAIN)
+        .cloned()
+        .collect();
+    (primary, domains)
 }
 
 /// Errors that may be encountered during host networking operations.
@@ -76,9 +102,10 @@ pub trait HostNet: Send + Sync {
     /// installed before returning.
     fn apply_routes(&mut self, routes: &HostRoutes) -> Result<(), HostNetError>;
 
-    /// Replace the TUN interface's scoped resolver settings. Empty nameservers
-    /// or match domains withdraw this instance's DNS settings without changing
-    /// routes. An empty scope never requests a global resolver.
+    /// Replace the TUN interface's resolver settings. Empty nameservers or
+    /// match domains withdraw this instance's DNS settings without changing
+    /// routes. An empty scope never requests a global resolver; only a
+    /// [`PRIMARY_RESOLVER_DOMAIN`] entry does.
     ///
     /// On error the implementation MUST roll back any partial state it
     /// installed before returning.
