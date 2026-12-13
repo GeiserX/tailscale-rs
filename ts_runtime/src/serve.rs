@@ -1852,6 +1852,62 @@ mod tests {
         }
     }
 
+    // Go's server stops watching the client after one byte read ahead (net/http
+    // server.go:747-770). Here the wait holds the port's connection permit, so a client that
+    // sends a byte and then closes must still end a wait on a silent backend.
+    #[tokio::test]
+    async fn proxy_upgrade_wait_ends_when_the_client_closes_after_a_byte() {
+        const BARE: &[u8] = b"GET /ws HTTP/1.1\r\nHost: h\r\nConnection: Upgrade\r\n\
+            Upgrade: websocket\r\n\r\n";
+        for nested in [false, true] {
+            let (mut client, mut backend, task) = spawn_proxy(BARE, nested).await;
+            read_http_head(&mut backend).await.unwrap();
+            // The byte is buffered ahead of the close, so the proxy always reads it first.
+            client.write_all(b"x").await.unwrap();
+            drop(client);
+            // Bounded only so a regression fails instead of hanging the suite.
+            tokio::time::timeout(std::time::Duration::from_secs(10), task)
+                .await
+                .expect("upgrade wait outlived the client")
+                .unwrap();
+            let mut rest = Vec::new();
+            backend.read_to_end(&mut rest).await.unwrap();
+            assert!(
+                rest.is_empty(),
+                "client bytes reached the backend before 101"
+            );
+        }
+    }
+
+    // The bytes a client sends before the upgrade answer are bounded: one byte past the limit
+    // ends the request, and none of them reach the backend.
+    #[tokio::test]
+    async fn proxy_upgrade_read_ahead_is_bounded() {
+        const BARE: &[u8] = b"GET /ws HTTP/1.1\r\nHost: h\r\nConnection: Upgrade\r\n\
+            Upgrade: websocket\r\n\r\n";
+        for nested in [false, true] {
+            let (mut client, mut backend, task) = spawn_proxy(BARE, nested).await;
+            read_http_head(&mut backend).await.unwrap();
+            let flood = vec![b'x'; MAX_HTTP_HEAD + 1];
+            // The proxy may end the request before it reads every byte.
+            let writer = tokio::spawn(async move {
+                drop(client.write_all(&flood).await);
+                client
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(10), task)
+                .await
+                .expect("read-ahead past the limit did not end the request")
+                .unwrap();
+            drop(writer.await.unwrap());
+            let mut rest = Vec::new();
+            backend.read_to_end(&mut rest).await.unwrap();
+            assert!(
+                rest.is_empty(),
+                "client bytes reached the backend before 101"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn proxy_rejects_malformed_chunked_bodies() {
         let oversized = format!("1;{}\r\na\r\n0\r\n\r\n", "x".repeat(4096));
