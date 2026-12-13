@@ -47,6 +47,8 @@ defmodule Tailscale do
   - `auth_key`: the auth key to use to authorize this device. You only need to supply this if the
     device's keys aren't authorized.
   - `keys`: the `m:Tailscale.Keystate` to use to connect. This defines the device identity.
+  - `key_file_path`: path to a key file to load (or create if missing) and keep updated whenever
+    control rotates the node key. Ignored when `keys` is also provided.
   - `hostname`: the hostname this device will request. If omitted, uses the hostname the OS reports.
   - `tags`: tags the device will request.
   - `control_url`: the url of the control server to use.
@@ -69,6 +71,7 @@ defmodule Tailscale do
   @type options :: [
           auth_key: String.t(),
           keys: Tailscale.Keystate.t(),
+          key_file_path: String.t(),
           control_url: String.t(),
           hostname: String.t(),
           tags: [String.t()],
@@ -85,18 +88,13 @@ defmodule Tailscale do
   @spec connect(String.t(), options()) :: {:ok, t()} | {:error, any()}
   @doc """
   Open a connection to tailscale, creating a device connected to a tailnet. Loads key state from
-  the given path, creating it if it doesn't exist.
+  the given path, creating it if it doesn't exist, and persists any subsequent node key rotation
+  accepted by control back to that file (unless `keys` is explicitly overridden in `options`).
 
   See `t:options/0` for details on available options.
   """
   def connect(key_file_path, options) when is_binary(key_file_path) do
-    case Tailscale.Native.load_key_file(key_file_path) do
-      {:ok, keys} ->
-        Keyword.put(options, :keys, keys) |> connect()
-
-      err ->
-        err
-    end
+    Keyword.put(options, :key_file_path, key_file_path) |> connect()
   end
 
   @spec connect(options() | String.t()) :: {:ok, t()} | {:error, any()}
