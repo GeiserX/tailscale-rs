@@ -2097,10 +2097,16 @@ impl Device {
     /// node-capability — see [`ts_control::Node::service_addresses`]). Any unmet precondition
     /// returns a typed [`ts_control::ServiceError`] before binding anything.
     ///
-    /// When all hold, this binds a [`tcp_listen`][Device::tcp_listen] on the service VIP and the
-    /// configured `mode` port over the **overlay netstack** (never a host socket) and returns the
-    /// listener. The netstack already accepts packets for control-assigned VIPs (they are injected
-    /// alongside the node's own tailnet address), so the listener is reachable by tailnet peers.
+    /// When all hold, this registers `(name, mode.port())` in the node's live advertised VIP
+    /// services (mirroring Go's `tsnet.Server.advertiseService` + `ServeConfig.Services`,
+    /// `tsnet/tsnet.go:1870-1891, 2034-2071`, `ipn/ipnlocal/serve.go:529-559`), binds a
+    /// [`tcp_listen`][Device::tcp_listen] on the service VIP and the configured `mode` port over
+    /// the **overlay netstack** (never a host socket), and returns the listener. Dropping the
+    /// listener withdraws its port — and withdraws the service advertisement when the last
+    /// listener for that service closes (mirroring Go's `ServiceListener.Close`,
+    /// `tsnet/tsnet.go:1808-1861, 1897-1936`). The netstack already accepts packets for
+    /// control-assigned VIPs (they are injected alongside the node's own tailnet address), so the
+    /// listener is reachable by tailnet peers.
     ///
     /// The `Tun`/L3 service mode is unsupported (a TODO in upstream tsnet); only TCP/HTTP modes
     /// (which bind the same VIP:port at the listen layer) are offered. Returns an error in TUN
@@ -2115,9 +2121,12 @@ impl Device {
             .await
             .map_err(|e| ts_control::ServiceError::Listen(e.to_string()))?;
         let listen_addr = ts_control::resolve_service_listen(&me, name, mode, self.enable_ipv6)?;
-        self.tcp_listen(listen_addr)
+        let guard = self.runtime.hosted_services().register(name, mode.port())?;
+        let listener = self
+            .tcp_listen(listen_addr)
             .await
-            .map_err(|e| ts_control::ServiceError::Listen(e.to_string()))
+            .map_err(|e| ts_control::ServiceError::Listen(e.to_string()))?;
+        Ok(listener.with_on_drop(move || drop(guard)))
     }
 
     /// Attempt to gracefully shut down this device's runtime.

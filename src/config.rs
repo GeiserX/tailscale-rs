@@ -708,6 +708,7 @@ impl From<&Config> for ts_control::Config {
             // `Device::listen_funnel` starts a listener. Not derived from the embedder config.
             ingress_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             advertise_services: value.advertise_services.clone(),
+            hosted_services: std::sync::Arc::new(ts_control::HostedServices::new()),
             advertise_app_connector: value.advertise_app_connector,
             auto_update_apply: value.auto_update_apply,
             auto_update_check: value.auto_update_check,

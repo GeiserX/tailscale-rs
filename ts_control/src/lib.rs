@@ -89,7 +89,10 @@ pub use serve::{
     WebServerConfig, accept_tls, expand_proxy_arg, funnel_access, listen_funnel, listen_tls,
     parse_redirect_with_code, tls_acceptor, validate_serve_config_update,
 };
-pub use service::{ServiceError, ServiceMode, resolve_service_listen};
+pub use service::{
+    HostedServiceGuard, HostedServices, ServiceError, ServiceMode, resolve_service_listen,
+    service_port_ranges,
+};
 pub use ssh_policy::{
     SshAccept, SshAction, SshConnIdentity, SshDecision, SshDenyReason, SshPolicy, SshPrincipal,
     SshRecorderFailureAction, SshRule,

@@ -220,3 +220,37 @@ impl<D> HasChannel for Netstack<D> {
         self.core.borrow_channel()
     }
 }
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use core::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use super::*;
+
+    #[test]
+    fn tcp_listener_with_on_drop_fires_when_dropped() {
+        let (stack, _pipe) = piped(netcore::Config::default());
+        let chan = stack.command_channel();
+        let _runner = stack.spawn_threaded(Duration::from_millis(1));
+
+        let fired = Arc::new(AtomicUsize::new(0));
+        let fired_clone = Arc::clone(&fired);
+        let listener = chan
+            .tcp_listen_blocking(SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::new(100, 65, 0, 1),
+                8080,
+            )))
+            .unwrap()
+            .with_on_drop(move || {
+                fired_clone.fetch_add(1, Ordering::SeqCst);
+            });
+
+        assert_eq!(fired.load(Ordering::SeqCst), 0);
+        drop(listener);
+        assert_eq!(fired.load(Ordering::SeqCst), 1);
+    }
+}
