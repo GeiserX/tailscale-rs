@@ -58,8 +58,8 @@ enum Answer {
 }
 
 /// The resolver the shipped server uses: [`decide`] plus, for a [`Decision::Forward`], the overlay
-/// round trip that [`forward_plan`] selected. It returns `None` when the query is malformed
-/// (nothing parseable to answer with — the caller closes the connection).
+/// round trip that [`forward_plan`] selected. It returns `None` when the query yields no reply
+/// (dropped without closing the connection, matching Go `net/dns/manager.go:747-752`).
 ///
 /// Anti-leak: every forward rides `channel` (the overlay netstack), never a host socket.
 fn overlay_resolver(
@@ -122,13 +122,12 @@ const MAX_REQ_SIZE_TCP: usize = 4096;
 
 /// How long a connection may sit with no new query and no answer pending before we close it.
 ///
+/// Matches Go v1.106.0 `net/dns/manager.go:682-686,771` (`idleTimeoutTCP = 45 * time.Second`).
 /// RFC 7766 §6.2.3 leaves the value to the implementation but requires *some* bound: a stub
 /// resolver that opens a connection, asks one question and then goes quiet otherwise pins a task
-/// and a netstack socket (with its eagerly-allocated send/receive buffers) indefinitely. Long
-/// enough that a resolver reusing its connection for a burst of queries does not pay a fresh
-/// handshake for each, short enough that an abandoned connection is reclaimed promptly. It does not
-/// run while a forward is pending: the client is then waiting on us, not idle.
-const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// and a netstack socket (with its eagerly-allocated send/receive buffers) indefinitely. It does
+/// not run while a forward is pending: the client is then waiting on us, not idle.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// How long to wait for the rest of a message once its length prefix has arrived.
 ///
@@ -300,8 +299,8 @@ impl FrameReader {
 /// `handleReads`, each [`Answer::Pending`] runs on its own task like `go s.handleQuery(buf)`, and
 /// the single writer is `handleWrites`, so a framed answer is never interleaved with another.
 ///
-/// Every exit is a plain close, never a reply: a client that sent something we cannot frame or
-/// cannot parse gets nothing, matching the UDP responder's "malformed query => dropped" rule.
+/// Framing errors close the connection; an individual query that yields no reply is ignored
+/// without tearing down the session, matching Go `net/dns/manager.go:747-752,761-804`.
 /// Returning drops `pending`, and dropping a `JoinSet` aborts its tasks, so a closed connection or a
 /// cancelled server (the caller drops this future) cancels every forward it started.
 ///
@@ -366,8 +365,15 @@ where
                     body_deadline = None;
                     match resolve(query) {
                         None => {
-                            tracing::debug!("magic dns tcp: malformed query; closing");
-                            return;
+                            // Go v1.106.0 net/dns/manager.go:747-752,795-801: a query that fails
+                            // or yields no reply logs and returns without closing the TCP session,
+                            // so in-flight and later queries on the connection continue.
+                            tracing::debug!(
+                                "magic dns tcp: unanswered query; keeping connection open"
+                            );
+                            if pending.is_empty() {
+                                idle_deadline = Instant::now() + IDLE_TIMEOUT;
+                            }
                         }
                         Some(Answer::Ready(response)) => {
                             if !write_framed(&mut stream, &response).await {
@@ -940,7 +946,7 @@ mod tests {
             .unwrap();
 
         assert!(futures::poll!(&mut served).is_pending());
-        tokio::time::advance(Duration::from_secs(40)).await;
+        tokio::time::advance(Duration::from_secs(50)).await;
         assert!(futures::poll!(&mut served).is_pending());
         release.send(()).unwrap();
         let served = tokio::spawn(served);
@@ -954,7 +960,7 @@ mod tests {
             read_frame(&mut client).await.is_none(),
             "then the idle close"
         );
-        assert_eq!(answered.elapsed().as_secs(), 30);
+        assert_eq!(answered.elapsed().as_secs(), IDLE_TIMEOUT.as_secs());
         served.await.expect("serve_conn must not panic");
     }
 
@@ -1226,5 +1232,55 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    /// Go v1.106.0 net/dns/manager.go:747-752,795-801: a query that yields no reply (e.g. a
+    /// dropped/failed query) logs and returns from `handleQuery` without closing the TCP session,
+    /// so later queries on the same connection are still served.
+    #[tokio::test]
+    async fn c22_failed_query_keeps_connection_open_for_later_queries() {
+        let first = a_query(0x0011, "host.user.ts.net");
+        let second = a_query(0x0012, "host.user.ts.net");
+        let replies = framed_exchange(
+            forwardless_view(),
+            &[framed(&first), framed(&[0u8; 3]), framed(&second)],
+        )
+        .await;
+
+        assert_eq!(
+            replies.len(),
+            2,
+            "a failed/dropped query must not close the connection before later queries"
+        );
+        assert_eq!(u16::from_be_bytes([replies[0][0], replies[0][1]]), 0x0011);
+        assert_eq!(u16::from_be_bytes([replies[1][0], replies[1][1]]), 0x0012);
+    }
+
+    /// Go v1.106.0 net/dns/manager.go:686,771 uses a 45-second idle timeout (`idleTimeoutTCP`).
+    /// A connection idle for 40 seconds stays open and serves a query; after 45 seconds it closes.
+    #[tokio::test(start_paused = true)]
+    async fn c22_idle_timeout_matches_go_45_seconds() {
+        let (mut client, server) = tokio::io::duplex(256);
+        let served = tokio::spawn(serve_conn_with(server, |q| {
+            Some(Answer::Ready(fake_answer(&q)))
+        }));
+        tokio::task::yield_now().await;
+
+        tokio::time::advance(Duration::from_secs(40)).await;
+        tokio::task::yield_now().await;
+        let query = a_query(0x0021, "host.user.ts.net");
+        client.write_all(&framed(&query)).await.unwrap();
+        assert_eq!(
+            read_frame(&mut client).await,
+            Some(fake_answer(&query)),
+            "connection must still be open after 40s idle (Go idleTimeoutTCP = 45s)"
+        );
+
+        tokio::time::advance(Duration::from_secs(46)).await;
+        assert!(
+            read_frame(&mut client).await.is_none(),
+            "connection must close after 45s idle"
+        );
+        served.await.unwrap();
     }
 }
