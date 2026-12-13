@@ -126,11 +126,13 @@ struct SelfNode {
 /// | `Health` | no change | replaces (all good) | replaces |
 /// | `DisplayMessages` | no change | no change | `"*": null` clears; `id: null` removes; `id: msg` sets |
 ///
-/// A `PeersChanged` node replaces the whole peer, as this runtime's peer tracker does. Go first turns
-/// a changed node for a known peer into a patch (`patchifyPeersChanged`, `map.go:210`), so a field
-/// such a node leaves out (`Online`, `LastSeen`, `Endpoints`, `HomeDERP`, `Cap`, `KeySignature`)
-/// keeps its old value in Go and is dropped here. The aggregate follows the runtime on purpose, so
-/// that a replay installs what the runtime ran; porting the patchify step means changing both.
+/// A `PeersChanged` node replaces the whole peer, except that a patch-eligible restatement of a
+/// known peer (Go `peerChangeDiff`, `control/controlclient/map.go:758-972`) whose `Cap` is absent
+/// or zero keeps the peer's prior `Cap` (Go `map.go:210, 632-635`). The aggregate shares that
+/// eligibility rule with the live fold (`fold::preserve_cap_on_restatement`), so installed and
+/// cold-replayed rows agree. General patchification of the other omitted fields (`Online`,
+/// `LastSeen`, `Endpoints`, `HomeDERP`, `KeySignature`) is not ported yet; porting it means
+/// changing both.
 ///
 /// The `DERPMap` rules are Go's, as are the live fold's: the runtime withdraws a region a map
 /// drops (its DERP task is parked until a map restores it), so a replay names the regions the
@@ -584,19 +586,36 @@ impl NetmapAggregate {
             return Ok(());
         } else {
             // DS1's overlap rule, shared with the fold and the peer tracker.
+            let mut removed_ids: BTreeSet<NodeId> =
+                typed.peers_removed.iter().flatten().copied().collect();
             for id in super::fold::resolve_peer_overlap(
-                typed.peers_removed.iter().flatten().copied(),
+                removed_ids.iter().copied(),
                 typed.peers_changed.iter().flatten().map(|node| node.id),
             ) {
                 self.peers.remove(&id);
             }
-            for (node, raw) in typed
+            for (wire, raw) in typed
                 .peers_changed
                 .iter()
                 .flatten()
                 .zip(raw.peers_changed.iter().flatten())
             {
-                self.peers.insert(node.id, peer(node, raw));
+                let mut row = peer(wire, raw);
+                // Only a restated known peer needs its decoded rows, decoded from the row this
+                // aggregate holds (which carries every patch so far), so the decision is the
+                // fold's, made on the same fields.
+                if !removed_ids.remove(&wire.id)
+                    && let Some(prev) = self.peers.get(&wire.id)
+                {
+                    let was: ts_control_serde::Node<'_> = serde_json::from_str(prev.raw.get())?;
+                    let mut node = crate::Node::from(wire);
+                    if super::fold::preserve_cap_on_restatement(&crate::Node::from(&was), &mut node)
+                    {
+                        let cap = serde_json::value::to_raw_value(&node.cap)?;
+                        row.raw = set_members(&row.raw, [("Cap", Some(cap))])?;
+                    }
+                }
+                self.peers.insert(wire.id, row);
             }
 
             for (id, seen) in &typed.peer_seen_change {
@@ -3115,5 +3134,313 @@ pub(super) mod tests {
                 (200, "sharer@example.com".to_string())
             ]
         );
+    }
+
+    /// Cold-replaying the aggregate's frame through [`NetmapFrameDecoder`] must install the exact
+    /// same peer rows as the live fold (`MapSessionFold`).
+    fn assert_installed_and_replayed_peers_match(frames: &[&str]) -> Vec<crate::Node> {
+        let agg = aggregate(frames);
+        let live = super::super::fold::tests::folded(frames, t0());
+        let live_peers: Vec<crate::Node> = live.peers.values().map(|p| (**p).clone()).collect();
+        let replayed_frame = frame_of(&agg);
+        let replayed = match state_update_from_frame(&replayed_frame)
+            .expect("cached frame decodes")
+            .peer_update
+        {
+            Some(crate::PeerUpdate::Full(rows)) => rows,
+            other => panic!("cached frame must replay PeerUpdate::Full, got {other:?}"),
+        };
+        assert_eq!(
+            live_peers, replayed,
+            "installed live peers must match cold-replayed peers"
+        );
+        live_peers
+    }
+
+    /// Go `patchifyPeersChanged` + `peerChangeDiff` + `updatePeersStateFromResponse`
+    /// (`control/controlclient/map.go:210, 632-635, 696-752, 758-972`): a patch-eligible
+    /// `PeersChanged` row for an existing peer keeps its prior `Cap` when the restated row omits
+    /// `Cap` or sends `0`/`null`, including when patchable fields such as `Key`, `DiscoKey`, or
+    /// `Endpoints` change, and when the prior `Cap` came from a `PeersChangedPatch`.
+    #[test]
+    fn peer_cap_preserved_on_patchable_restatement() {
+        use ts_capabilityversion::CapabilityVersion;
+
+        let key1 = key_a("nodekey");
+        let key2 = format!("nodekey:{}", "22".repeat(32));
+        let disco1 = key_a("discokey");
+        let disco2 = format!("discokey:{}", "33".repeat(32));
+        let base_peer = |extra: &str| {
+            format!(
+                r#"{{"ID": 1, "StableID": "p1", "Name": "p1.example.ts.net.", "User": 10,
+                    "Addresses": ["100.64.0.2/32"], "AllowedIPs": ["100.64.0.2/32"]{extra}}}"#
+            )
+        };
+        let init = format!(
+            r#"{{"Node": {{"ID": 100, "Name": "self.example.ts.net."}},
+                "Peers": [{}]}}"#,
+            base_peer(&format!(
+                r#", "Cap": 152, "Key": "{key1}", "DiscoKey": "{disco1}""#
+            ))
+        );
+
+        // Absent Cap, Cap: 0, and Cap: null in an otherwise patchable row all preserve 152.
+        for cap_field in ["", r#", "Cap": 0"#, r#", "Cap": null"#] {
+            let restate = format!(
+                r#"{{"PeersChanged": [{}]}}"#,
+                base_peer(&format!(
+                    r#", "Key": "{key1}", "DiscoKey": "{disco1}",
+                        "Endpoints": ["192.0.2.9:41641"]{cap_field}"#
+                ))
+            );
+            let rows = assert_installed_and_replayed_peers_match(&[&init, &restate]);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                rows[0].cap,
+                CapabilityVersion::V152,
+                "cap_field={cap_field:?}"
+            );
+        }
+
+        // Go patches Key and DiscoKey changes (`map.go:808-811, 825-828`), so rotating both while
+        // omitting Cap still preserves Cap 152 and installs the new keys.
+        let rotate_keys = format!(
+            r#"{{"PeersChanged": [{}]}}"#,
+            base_peer(&format!(r#", "Key": "{key2}", "DiscoKey": "{disco2}""#))
+        );
+        let rows = assert_installed_and_replayed_peers_match(&[&init, &rotate_keys]);
+        assert_eq!(rows[0].cap, CapabilityVersion::V152);
+        assert_eq!(rows[0].node_key.to_string(), key2);
+        assert_eq!(
+            rows[0].disco_key.as_ref().map(ToString::to_string),
+            Some(disco2.clone())
+        );
+
+        // A Cap raised via PeersChangedPatch must also survive a subsequent patchable restatement
+        // that omits Cap, proving the aggregate keeps its tracked peer Cap in sync across patches.
+        let init_151 = format!(
+            r#"{{"Node": {{"ID": 100, "Name": "self.example.ts.net."}},
+                "Peers": [{}]}}"#,
+            base_peer(r#", "Cap": 151"#)
+        );
+        let patch_152 = r#"{"PeersChangedPatch": [{"NodeID": 1, "Cap": 152}]}"#;
+        let restate_no_cap = format!(r#"{{"PeersChanged": [{}]}}"#, base_peer(""));
+        let rows =
+            assert_installed_and_replayed_peers_match(&[&init_151, patch_152, &restate_no_cap]);
+        assert_eq!(rows[0].cap, CapabilityVersion::V152);
+    }
+
+    /// Go `peerChangeDiff` (`control/controlclient/map.go:872-890`) replaces `CapMap` even when
+    /// the restated row carries a new map, an empty `{}` map, or omits `CapMap`, while still
+    /// preserving `Cap` when `Cap` is omitted.
+    #[test]
+    fn peer_cap_map_updates_and_clears_while_preserving_cap() {
+        use ts_capabilityversion::CapabilityVersion;
+
+        let base_peer = |extra: &str| {
+            format!(
+                r#"{{"ID": 1, "StableID": "p1", "Name": "p1.example.ts.net.",
+                    "Addresses": ["100.64.0.2/32"]{extra}}}"#
+            )
+        };
+        let init = format!(
+            r#"{{"Node": {{"ID": 100, "Name": "self.example.ts.net."}},
+                "Peers": [{}]}}"#,
+            base_peer(r#", "Cap": 152, "CapMap": {"https://tailscale.com/cap/a": [true]}"#)
+        );
+
+        let change_map = format!(
+            r#"{{"PeersChanged": [{}]}}"#,
+            base_peer(r#", "CapMap": {"https://tailscale.com/cap/b": ["v"]}"#)
+        );
+        let rows = assert_installed_and_replayed_peers_match(&[&init, &change_map]);
+        assert_eq!(rows[0].cap, CapabilityVersion::V152);
+        assert!(!rows[0].has_node_attr("https://tailscale.com/cap/a"));
+        assert!(rows[0].has_node_attr("https://tailscale.com/cap/b"));
+
+        let empty_map = format!(
+            r#"{{"PeersChanged": [{}]}}"#,
+            base_peer(r#", "CapMap": {}"#)
+        );
+        let rows = assert_installed_and_replayed_peers_match(&[&init, &change_map, &empty_map]);
+        assert_eq!(rows[0].cap, CapabilityVersion::V152);
+        assert!(rows[0].cap_map.is_empty(), "empty CapMap must clear prior");
+
+        let omitted_map = format!(r#"{{"PeersChanged": [{}]}}"#, base_peer(""));
+        let rows = assert_installed_and_replayed_peers_match(&[&init, &omitted_map]);
+        assert_eq!(rows[0].cap, CapabilityVersion::V152);
+        assert!(
+            rows[0].cap_map.is_empty(),
+            "omitted CapMap must clear prior"
+        );
+    }
+
+    /// An explicit non-zero `Cap` on a patchable restatement updates `Cap` in both directions:
+    /// downgrade (`152 -> 151`) and upgrade (`151 -> 152`) (`control/controlclient/map.go:632-635`).
+    #[test]
+    fn peer_cap_explicit_downgrade_and_upgrade_on_restatement() {
+        use ts_capabilityversion::CapabilityVersion;
+
+        let base_peer = |extra: &str| {
+            format!(
+                r#"{{"ID": 1, "StableID": "p1", "Name": "p1.example.ts.net.",
+                    "Addresses": ["100.64.0.2/32"]{extra}}}"#
+            )
+        };
+        let init = format!(
+            r#"{{"Node": {{"ID": 100, "Name": "self.example.ts.net."}},
+                "Peers": [{}]}}"#,
+            base_peer(r#", "Cap": 152"#)
+        );
+        let down = format!(r#"{{"PeersChanged": [{}]}}"#, base_peer(r#", "Cap": 151"#));
+        let up = format!(r#"{{"PeersChanged": [{}]}}"#, base_peer(r#", "Cap": 152"#));
+        let omitted = format!(r#"{{"PeersChanged": [{}]}}"#, base_peer(""));
+
+        let rows = assert_installed_and_replayed_peers_match(&[&init, &down]);
+        assert_eq!(rows[0].cap, CapabilityVersion::V151);
+
+        let rows = assert_installed_and_replayed_peers_match(&[&init, &down, &up]);
+        assert_eq!(rows[0].cap, CapabilityVersion::V152);
+
+        let rows = assert_installed_and_replayed_peers_match(&[&init, &down, &up, &omitted]);
+        assert_eq!(rows[0].cap, CapabilityVersion::V152);
+    }
+
+    /// Non-patchable changes (rename, address change), a newly added peer, a fresh full `Peers`
+    /// set, and a peer removed and re-upserted in the same frame all replace the row wholesale
+    /// (`control/controlclient/map.go:558-596, 793-797, 829-833`), so an absent `Cap` reads as
+    /// `CapabilityVersion::ZERO`.
+    #[test]
+    fn peer_cap_not_preserved_on_replacement_new_row_or_full_set() {
+        use ts_capabilityversion::CapabilityVersion;
+
+        let init = r#"{"Node": {"ID": 100, "Name": "self.example.ts.net."},
+            "Peers": [{"ID": 1, "StableID": "p1", "Name": "p1.example.ts.net.",
+                "Addresses": ["100.64.0.2/32"], "Cap": 152}]}"#;
+
+        // Rename forces replacement -> Cap drops to ZERO.
+        let rename = r#"{"PeersChanged": [{"ID": 1, "StableID": "p1",
+            "Name": "renamed.example.ts.net.", "Addresses": ["100.64.0.2/32"]}]}"#;
+        let rows = assert_installed_and_replayed_peers_match(&[init, rename]);
+        assert_eq!(rows[0].cap, CapabilityVersion::ZERO);
+        assert_eq!(rows[0].extra.name, "renamed.example.ts.net.");
+
+        // Address change forces replacement -> Cap drops to ZERO.
+        let readdr = r#"{"PeersChanged": [{"ID": 1, "StableID": "p1",
+            "Name": "p1.example.ts.net.", "Addresses": ["100.64.0.99/32"]}]}"#;
+        let rows = assert_installed_and_replayed_peers_match(&[init, readdr]);
+        assert_eq!(rows[0].cap, CapabilityVersion::ZERO);
+
+        // New peer in PeersChanged with absent Cap -> ZERO.
+        let new_peer = r#"{"PeersChanged": [{"ID": 2, "StableID": "p2",
+            "Name": "p2.example.ts.net.", "Addresses": ["100.64.0.3/32"]}]}"#;
+        let rows = assert_installed_and_replayed_peers_match(&[init, new_peer]);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].cap, CapabilityVersion::V152);
+        assert_eq!(rows[1].cap, CapabilityVersion::ZERO);
+
+        // Fresh full Peers list replaces wholesale -> absent Cap is ZERO.
+        let full = r#"{"Peers": [{"ID": 1, "StableID": "p1", "Name": "p1.example.ts.net.",
+            "Addresses": ["100.64.0.2/32"]}]}"#;
+        let rows = assert_installed_and_replayed_peers_match(&[init, full]);
+        assert_eq!(rows[0].cap, CapabilityVersion::ZERO);
+
+        // Removed and re-upserted in the same frame -> prior row was removed, so Cap is ZERO.
+        let removed_and_changed = r#"{"PeersRemoved": [1], "PeersChanged": [{"ID": 1,
+            "StableID": "p1", "Name": "p1.example.ts.net.", "Addresses": ["100.64.0.2/32"]}]}"#;
+        let rows = assert_installed_and_replayed_peers_match(&[init, removed_and_changed]);
+        assert_eq!(rows[0].cap, CapabilityVersion::ZERO);
+    }
+
+    /// Every field of Go `tailcfg.Node`, changed alone in a restatement that omits `Cap`, against
+    /// Go `peerChangeDiff` (`control/controlclient/map.go:758-972`): a field Go patches keeps the
+    /// peer's `Cap`, a field Go compares forces a replacement and the omitted `Cap` reads as zero,
+    /// and a field Go skips (`map.go:779-783`) changes nothing. The base row sets every compared
+    /// field to a non-default value, so each case changes exactly one; a liveness change before
+    /// the restatement checks the aggregate decides on the row it holds, patches included.
+    #[test]
+    fn peer_cap_restatement_follows_go_field_by_field() {
+        use serde_json::{Value, json};
+        use ts_capabilityversion::CapabilityVersion;
+
+        let base = json!({
+            "ID": 1, "StableID": "p1", "Name": "p1.example.ts.net.", "User": 10, "Sharer": 20,
+            "Key": key_a("nodekey"), "KeyExpiry": "2030-01-01T00:00:00Z", "KeySignature": "AQID",
+            "Machine": key_a("mkey"), "DiscoKey": key_a("discokey"),
+            "Addresses": ["100.64.0.2/32"], "AllowedIPs": ["100.64.0.2/32", "10.0.0.0/24"],
+            "Endpoints": ["192.0.2.4:41641"], "HomeDERP": 1, "Hostinfo": {"OS": "linux"},
+            "Created": "2024-01-01T00:00:00Z", "Tags": ["tag:a"],
+            "PrimaryRoutes": ["10.0.0.0/24"], "LastSeen": "2024-01-02T00:00:00Z",
+            "Online": false, "MachineAuthorized": true,
+            "CapMap": {"https://tailscale.com/cap/a": [true]},
+            "SelfNodeV4MasqAddrForThisPeer": "100.64.0.9",
+            "SelfNodeV6MasqAddrForThisPeer": "fd7a:115c:a1e0::9",
+            "ExitNodeDNSResolvers": [{"Addr": "192.0.2.53"}],
+        });
+        let mut init_peer = base.clone();
+        init_peer["Cap"] = json!(152);
+        let init =
+            json!({"Node": {"ID": 100, "Name": "self.example.ts.net."}, "Peers": [init_peer]})
+                .to_string();
+        let liveness = r#"{"OnlineChange": {"1": true}, "PeerSeenChange": {"1": true}}"#;
+
+        let patched: &[(&str, Value)] = &[
+            ("Key", json!(format!("nodekey:{}", "22".repeat(32)))),
+            ("KeyExpiry", json!("2031-01-01T00:00:00Z")),
+            ("KeySignature", json!("BAUG")),
+            ("DiscoKey", json!(format!("discokey:{}", "33".repeat(32)))),
+            ("Endpoints", json!(["192.0.2.5:41641"])),
+            ("HomeDERP", json!(2)),
+            ("CapMap", json!({"https://tailscale.com/cap/b": [true]})),
+            ("Online", json!(true)),
+            ("LastSeen", json!("2024-01-03T00:00:00Z")),
+            ("DataPlaneAuditLogID", json!("audit")),
+            ("StableTailnetID", json!("tailnet")),
+            ("Capabilities", json!(["https://tailscale.com/cap/c"])),
+        ];
+        let replaced: &[(&str, Value)] = &[
+            ("StableID", json!("p1b")),
+            ("Name", json!("p1b.example.ts.net.")),
+            ("User", json!(11)),
+            ("Sharer", json!(21)),
+            ("Machine", json!(format!("mkey:{}", "44".repeat(32)))),
+            ("Addresses", json!(["100.64.0.3/32"])),
+            ("AllowedIPs", json!(["100.64.0.2/32"])),
+            ("Hostinfo", json!({"OS": "macos"})),
+            ("Created", json!("2025-01-01T00:00:00Z")),
+            ("Tags", json!(["tag:b"])),
+            ("PrimaryRoutes", json!([])),
+            ("MachineAuthorized", json!(false)),
+            ("UnsignedPeerAPIOnly", json!(true)),
+            ("IsWireGuardOnly", json!(true)),
+            ("IsJailed", json!(true)),
+            ("Expired", json!(true)),
+            ("SelfNodeV4MasqAddrForThisPeer", json!("100.64.0.10")),
+            ("SelfNodeV6MasqAddrForThisPeer", Value::Null),
+            ("ExitNodeDNSResolvers", json!([{"Addr": "192.0.2.54"}])),
+        ];
+        let cases = patched
+            .iter()
+            .map(|case| (case, CapabilityVersion::V152))
+            .chain(replaced.iter().map(|case| (case, CapabilityVersion::ZERO)));
+        for ((member, value), want) in cases {
+            let mut row = base.clone();
+            row[*member] = value.clone();
+            let restate = json!({"PeersChanged": [row]}).to_string();
+            for frames in [&[&*init, &*restate][..], &[&*init, liveness, &*restate][..]] {
+                let rows = assert_installed_and_replayed_peers_match(frames);
+                assert_eq!(
+                    rows[0].cap,
+                    want,
+                    "{member} changed, {} frames",
+                    frames.len()
+                );
+            }
+        }
+
+        // Positive control: the base row restated unchanged keeps Cap.
+        let restate = json!({"PeersChanged": [base]}).to_string();
+        let rows = assert_installed_and_replayed_peers_match(&[&init, &restate]);
+        assert_eq!(rows[0].cap, CapabilityVersion::V152);
     }
 }
