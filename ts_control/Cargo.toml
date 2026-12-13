@@ -23,6 +23,7 @@ ts_control_serde.workspace = true
 ts_dynbitset.workspace = true
 ts_http_util.workspace = true
 ts_keys.workspace = true
+ts_netns.workspace = true
 ts_nodecapability = { workspace = true, features = ["serde"] }
 ts_packet.workspace = true
 ts_packetfilter.workspace = true
@@ -109,6 +110,7 @@ divan.workspace = true
 # Captures the map-poll wire trace so a test can assert what it does not log (a peer's
 # `StableTailnetID`). Already in the workspace graph (`ts_dataplane`'s tests use it).
 tracing-test.workspace = true
+ts_netns = { workspace = true, features = ["test-util"] }
 
 [[bench]]
 name = "netmap_decode"

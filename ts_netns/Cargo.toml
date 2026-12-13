@@ -23,7 +23,13 @@ tracing.workspace = true
 libc = "0.2"
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync"] }
+
+[features]
+# Test-only bypass hook for downstream crates' unit tests to assert that every underlay dial/bind
+# path passes through `apply_underlay_bypass`. Never enable from a normal dependency: the
+# `dev_only_features` check fails if any crate does.
+test-util = ["tokio/sync"]
 
 [lints]
 workspace = true

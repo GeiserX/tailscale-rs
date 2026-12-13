@@ -15,6 +15,7 @@ rust-version.workspace = true
 name = "ts_http_util"
 [dependencies]
 # Our crates.
+ts_netns.workspace = true
 ts_tls_util.workspace = true
 
 # Unconditionally required dependencies.
@@ -33,6 +34,7 @@ url.workspace = true
 
 [dev-dependencies]
 tracing-test = { workspace = true, features = ["no-env-filter"] }
+ts_netns = { workspace = true, features = ["test-util"] }
 ts_test_util.workspace = true
 
 [lints]

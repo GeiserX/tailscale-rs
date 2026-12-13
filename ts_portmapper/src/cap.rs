@@ -831,6 +831,15 @@ impl GatewayCap {
     /// address or interface is gone.
     fn socket(&self, port: u16) -> Result<Socket, CapError> {
         let s = new_socket()?;
+        // Go v1.106.0 net/portmapper/portmapper.go:389 creates portmapper UDP sockets via
+        // `netns.Listener` (`net/netns/netns.go:91-99`). Apply the underlay bypass before
+        // `apply_bind_mode` so Linux sockets carry `SO_MARK` even in `SourceIp` mode, while
+        // macOS `BindMode::IfScope` still binds to the validated gateway interface.
+        ts_netns::apply_underlay_bypass(
+            &socket2::SockRef::from(&s),
+            SocketAddr::from((self.gateway.gw, self.pxp_port)),
+        )
+        .map_err(|e| CapError::io("socket", &e))?;
         apply_bind_mode(&s, &self.gateway, self.bind_mode)?;
         s.bind(&SocketAddrV4::new(self.gateway.self_ip, port).into())
             .map_err(|e| CapError::io("bind", &e))?;
@@ -1143,6 +1152,28 @@ mod tests {
         let cap = GatewayCap::loopback_for_test(9, PolicyHandle::new(true))
             .expect("loopback capability construction must succeed");
         assert!(dontroute_is_set(&cap.socket(0).unwrap()));
+    }
+
+    /// Every portmapper exchange socket goes through `ts_netns::apply_underlay_bypass`
+    /// (Go v1.106.0 `net/portmapper/portmapper.go:389`).
+    #[test]
+    fn cap_socket_invokes_netns_bypass() {
+        use std::sync::{Arc, Mutex};
+
+        let target = SocketAddr::from((Ipv4Addr::LOCALHOST, 45351));
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let rec = Arc::clone(&recorded);
+        let _guard = ts_netns::test_hooks::install_bypass_hook_blocking(move |addr| {
+            if addr == target {
+                rec.lock().unwrap().push(addr);
+            }
+            Ok(())
+        });
+
+        let cap = GatewayCap::loopback_for_test(45351, PolicyHandle::new(true))
+            .expect("loopback capability construction must succeed");
+        let _sock = cap.socket(0).unwrap();
+        assert_eq!(*recorded.lock().unwrap(), vec![target]);
     }
 
     /// A loopback "router" that counts what it receives (a raw socket in this module, the only

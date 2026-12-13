@@ -179,14 +179,15 @@ pub fn host_header(u: &url::Url) -> Option<(HeaderName, HeaderValue)> {
 }
 
 async fn dial_tcp(url: &url::Url) -> Result<TcpStream, Error> {
-    let conn = TcpStream::connect((
-        url.host_str().ok_or(Error::InvalidInput)?,
-        url.port_or_known_default()
-            .ok_or(Error::InvalidInput)
-            .inspect_err(|_err| tracing::error!("unknown url port"))?,
-    ))
-    .await
-    .map_err(|e| {
+    let host = url.host_str().ok_or(Error::InvalidInput)?;
+    let port = url
+        .port_or_known_default()
+        .ok_or(Error::InvalidInput)
+        .inspect_err(|_err| tracing::error!("unknown url port"))?;
+    // Go v1.106.0 control/controlclient/direct.go:358-360 dials control HTTP
+    // requests (including `/key` bootstrap) through `SystemDial` (`net/tsdial/tsdial.go:597`,
+    // `net/netns/netns.go:105`) so they bypass the TUN default route.
+    let conn = ts_netns::connect_tcp_host(host, port).await.map_err(|e| {
         tracing::error!(error = %e, %url, "dialing tcp");
         Error::Io
     })?;
@@ -281,5 +282,38 @@ mod tests {
             matches!(over, Err(Error::BodyTooLarge)),
             "a body over the cap must be rejected as BodyTooLarge, got {over:?}"
         );
+    }
+
+    /// `dial_tcp` (used by control `/key` bootstrap, ACME, and WIF HTTP clients) must go
+    /// through `ts_netns` so underlay HTTP dials bypass TUN default routes.
+    #[tokio::test]
+    async fn dial_tcp_invokes_netns_bypass() {
+        use std::{
+            net::{Ipv4Addr, SocketAddr},
+            sync::{Arc, Mutex},
+        };
+
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let rec = Arc::clone(&recorded);
+        let _guard = ts_netns::test_hooks::install_bypass_hook(move |seen| {
+            if seen == addr {
+                rec.lock().unwrap().push(seen);
+            }
+            Ok(())
+        })
+        .await;
+
+        let u = url(&format!("http://127.0.0.1:{}/key", addr.port()));
+        let (client, server) = tokio::join!(dial_tcp(&u), listener.accept());
+        client.unwrap();
+        server.unwrap();
+
+        assert_eq!(*recorded.lock().unwrap(), vec![addr]);
+        assert_eq!(addr, SocketAddr::from((Ipv4Addr::LOCALHOST, addr.port())));
     }
 }

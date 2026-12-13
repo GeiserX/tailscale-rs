@@ -31,6 +31,9 @@ if-addrs = "0.15"
 getrandom = "0.4"
 # Lifecycle logging (obtained, renewed, lost, released). Already in the workspace graph.
 tracing.workspace = true
+# Underlay socket bypass (`SO_MARK` on Linux, `IP_BOUND_IF` on macOS) so portmapper sockets
+# never enter the TUN default route. Pure socket2/tokio/libc leaf crate (no HTTP or TLS).
+ts_netns.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 # macOS: `sysctl(NET_RT_DUMP2)` for the routing table; Linux: `if_nametoindex`. Both: uid/euid for
@@ -41,6 +44,7 @@ libc = "0.2"
 proptest.workspace = true
 tracing-test = { workspace = true, features = ["no-env-filter"] }
 tokio = { workspace = true, features = ["test-util", "macros", "rt", "rt-multi-thread"] }
+ts_netns = { workspace = true, features = ["test-util"] }
 
 [features]
 # Exposes the fake NAT-PMP/PCP router and `TestCap`, the loopback test transport, to other crates'

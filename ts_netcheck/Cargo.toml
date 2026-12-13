@@ -33,6 +33,7 @@ serde_json.workspace = true
 tokio = { workspace = true, features = ["test-util", "macros", "rt"] }
 tracing-test.workspace = true
 ts_control_serde.workspace = true
+ts_netns = { workspace = true, features = ["test-util"] }
 ts_test_util.workspace = true
 
 [lints]

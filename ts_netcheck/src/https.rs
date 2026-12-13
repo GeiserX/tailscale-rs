@@ -237,6 +237,35 @@ mod test {
         probe_response(8193, 8192).await.unwrap();
     }
 
+    /// Netcheck HTTPS probes dial through `ts_derp::dial::dial_region_tls` -> `ts_netns`
+    /// (Go v1.106.0 `net/netcheck/netcheck.go:1156-1161`).
+    #[tokio::test]
+    async fn measure_https_latency_dials_through_netns() {
+        use std::{
+            net::Ipv4Addr,
+            sync::{Arc, Mutex},
+        };
+
+        let target = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 10), 443));
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let rec = Arc::clone(&recorded);
+        let _guard = ts_netns::test_hooks::install_bypass_hook(move |addr| {
+            if addr == target {
+                rec.lock().unwrap().push(addr);
+                return Err(io::Error::other("intercepted"));
+            }
+            Ok(())
+        })
+        .await;
+
+        let mut server = info();
+        server.ipv4 = ts_derp::IpUsage::FixedAddr(Ipv4Addr::new(192, 0, 2, 10));
+        server.ipv6 = ts_derp::IpUsage::Disable;
+        let res = measure_https_latency([&server], Config::default()).await;
+        assert!(res.is_none());
+        assert_eq!(*recorded.lock().unwrap(), vec![target]);
+    }
+
     #[tracing_test::traced_test]
     #[tokio::test]
     async fn basic_test() {

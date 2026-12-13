@@ -41,6 +41,65 @@ pub fn is_enabled() -> bool {
     !DISABLED.load(Ordering::Relaxed)
 }
 
+/// Process-wide bypass hook for unit tests in this crate and downstream crates.
+///
+/// Only compiled under `#[cfg(test)]` or the dev-only `test-util` feature.
+#[cfg(any(test, feature = "test-util"))]
+pub mod test_hooks {
+    use std::{
+        io,
+        net::SocketAddr,
+        sync::{Arc, Mutex},
+    };
+
+    type BypassHook = Arc<dyn Fn(SocketAddr) -> io::Result<()> + Send + Sync>;
+
+    static HOOK: Mutex<Option<BypassHook>> = Mutex::new(None);
+    static SERIALIZE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Guard that uninstalls the active bypass hook and releases test serialization on drop.
+    pub struct BypassHookGuard {
+        _lock: tokio::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Drop for BypassHookGuard {
+        fn drop(&mut self) {
+            *HOOK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    /// Install a process-wide hook invoked on every [`crate::apply_underlay_bypass`] call
+    /// (including loopback addresses, before the platform mark/bind runs).
+    ///
+    /// Serializes concurrent tests in the same binary via an async mutex so parallel tests
+    /// cannot clobber each other's hook. Returning `Err` from `hook` aborts the bypass
+    /// (and therefore `connect_tcp` / `connect_tcp_host` / `bind_udp`) before any syscall.
+    pub async fn install_bypass_hook(
+        hook: impl Fn(SocketAddr) -> io::Result<()> + Send + Sync + 'static,
+    ) -> BypassHookGuard {
+        let lock = SERIALIZE.lock().await;
+        *HOOK.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(hook));
+        BypassHookGuard { _lock: lock }
+    }
+
+    /// Blocking variant of [`install_bypass_hook`] for synchronous unit tests.
+    pub fn install_bypass_hook_blocking(
+        hook: impl Fn(SocketAddr) -> io::Result<()> + Send + Sync + 'static,
+    ) -> BypassHookGuard {
+        let lock = SERIALIZE.blocking_lock();
+        *HOOK.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(hook));
+        BypassHookGuard { _lock: lock }
+    }
+
+    pub(crate) fn run(addr: SocketAddr) -> io::Result<()> {
+        let hook = HOOK.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(hook) = hook {
+            hook(addr)?;
+        }
+        Ok(())
+    }
+}
+
 /// Apply platform underlay bypass options to `sock` for traffic associated with `addr`.
 ///
 /// Loopback addresses are skipped (Go `net/netns/netns_linux.go:92-95`,
@@ -59,6 +118,9 @@ pub fn is_enabled() -> bool {
 ///   (Go `net/netns/netns_darwin.go:48-55,295-315`).
 /// - **Other platforms**: no-op.
 pub fn apply_underlay_bypass(sock: &SockRef<'_>, addr: SocketAddr) -> io::Result<()> {
+    #[cfg(any(test, feature = "test-util"))]
+    test_hooks::run(addr)?;
+
     if !is_enabled() || addr.ip().is_loopback() {
         return Ok(());
     }
@@ -105,6 +167,10 @@ pub async fn connect_tcp(addr: SocketAddr) -> io::Result<TcpStream> {
 /// Resolve `(host, port)` and dial the first address that connects, applying
 /// [`apply_underlay_bypass`] to each socket before `connect(2)`.
 pub async fn connect_tcp_host(host: &str, port: u16) -> io::Result<TcpStream> {
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
     let addrs = tokio::net::lookup_host((host, port)).await?;
     let mut last_err = None;
     for addr in addrs {
@@ -182,5 +248,88 @@ mod tests {
         assert_eq!(SockRef::from(&s).mark().unwrap(), 0);
         #[cfg(target_os = "macos")]
         assert_eq!(SockRef::from(&s).device_index_v4().unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn bypass_hook_records_udp_and_tcp_calls() {
+        use std::sync::{Arc, Mutex};
+
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let tcp_addr = listener.local_addr().unwrap();
+        let udp_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let rec = Arc::clone(&recorded);
+        let _guard = test_hooks::install_bypass_hook(move |addr| {
+            if addr == udp_addr || addr == tcp_addr {
+                rec.lock().unwrap().push(addr);
+            }
+            Ok(())
+        })
+        .await;
+
+        let _udp = bind_udp(udp_addr).unwrap();
+
+        let (c1, s1) = tokio::join!(connect_tcp(tcp_addr), listener.accept());
+        c1.unwrap();
+        s1.unwrap();
+
+        let (c2, s2) = tokio::join!(
+            connect_tcp_host("127.0.0.1", tcp_addr.port()),
+            listener.accept()
+        );
+        c2.unwrap();
+        s2.unwrap();
+
+        let seen = recorded.lock().unwrap().clone();
+        assert_eq!(seen.iter().filter(|&&a| a == tcp_addr).count(), 2);
+        assert!(seen.contains(&udp_addr));
+    }
+
+    #[tokio::test]
+    async fn bypass_hook_error_aborts_before_connect() {
+        use std::sync::{Arc, Mutex};
+
+        let target = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 443));
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let rec = Arc::clone(&recorded);
+        let _guard = test_hooks::install_bypass_hook(move |addr| {
+            if addr == target {
+                rec.lock().unwrap().push(addr);
+                return Err(io::Error::other("intercepted"));
+            }
+            Ok(())
+        })
+        .await;
+
+        let err = connect_tcp(target).await.unwrap_err();
+        assert!(err.to_string().contains("intercepted"), "{err}");
+        assert_eq!(*recorded.lock().unwrap(), vec![target]);
+    }
+
+    #[tokio::test]
+    async fn connect_tcp_host_strips_ipv6_brackets() {
+        use std::{
+            net::Ipv6Addr,
+            sync::{Arc, Mutex},
+        };
+
+        let target = SocketAddr::from((Ipv6Addr::LOCALHOST, 8443));
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let rec = Arc::clone(&recorded);
+        let _guard = test_hooks::install_bypass_hook(move |addr| {
+            if addr == target {
+                rec.lock().unwrap().push(addr);
+                return Err(io::Error::other("intercepted"));
+            }
+            Ok(())
+        })
+        .await;
+
+        let err = connect_tcp_host("[::1]", 8443).await.unwrap_err();
+        assert!(err.to_string().contains("intercepted"), "{err}");
+        assert_eq!(*recorded.lock().unwrap(), vec![target]);
     }
 }
