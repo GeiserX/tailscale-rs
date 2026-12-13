@@ -9,6 +9,16 @@ use std::sync::OnceLock;
 
 use ts_metrics::Metric;
 
+/// Record only the successfully sent prefix. The per-packet fallback accounts for the suffix.
+pub(crate) fn record_udp_batch<P: AsRef<[u8]>>(packets: &Metric, bytes: &Metric, sent: &[P]) {
+    // Match Metric::add's wrapping arithmetic even in debug builds.
+    let total = sent
+        .iter()
+        .fold(0_i64, |sum, p| sum.wrapping_add(p.as_ref().len() as i64));
+    packets.add(sent.len() as i64);
+    bytes.add(total);
+}
+
 /// The set of magicsock counters, lazily registered once into the global metric registry.
 pub(crate) struct MagicsockMetrics {
     /// Direct-path (UDP) WireGuard datagrams sent (`magicsock_send_udp`).
@@ -145,4 +155,94 @@ pub(crate) fn metrics() -> &'static MagicsockMetrics {
         recv_data_peer_relay: Metric::new_counter("magicsock_recv_data_peer_relay"),
         recv_data_peer_relay_bytes: Metric::new_counter("magicsock_recv_data_peer_relay_bytes"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn udp_batch_collects_lengths_before_updating_counters() {
+        // Observe the actual counters during the length pass, without timing the hot loop.
+        struct Datagram {
+            payload: &'static [u8],
+            packets: &'static Metric,
+            bytes: &'static Metric,
+        }
+
+        impl AsRef<[u8]> for Datagram {
+            fn as_ref(&self) -> &[u8] {
+                assert_eq!((self.packets.value(), self.bytes.value()), (0, 0));
+                self.payload
+            }
+        }
+
+        let packets = Metric::new_counter("test_batch_packets");
+        let bytes = Metric::new_counter("test_batch_bytes");
+        let payloads: [&[u8]; 4] = [b"abc", b"", b"de", b"retry"];
+        let batch = payloads.map(|payload| Datagram {
+            payload,
+            packets,
+            bytes,
+        });
+        record_udp_batch(packets, bytes, &batch[..0]);
+        record_udp_batch(packets, bytes, &batch[..3]);
+        assert_eq!((packets.value(), bytes.value()), (3, 5));
+        record_udp_batch(packets, bytes, &payloads[3..]);
+        assert_eq!((packets.value(), bytes.value()), (4, 10));
+    }
+
+    // Measure counter overhead only, with no socket I/O or timing threshold in CI.
+    // cargo test --release -p geiserx_ts_magicsock --lib bench_udp_batch -- --ignored --nocapture
+    #[test]
+    #[ignore = "manual microbenchmark of UDP send accounting"]
+    fn bench_udp_batch() {
+        use std::{hint::black_box, time::Instant};
+
+        let packets = Metric::new_counter("bench_udp_packets");
+        let bytes = Metric::new_counter("bench_udp_bytes");
+        println!("packets,original_median_ns_per_batch,aggregated_median_ns_per_batch");
+        for size in [1, 2, 4, 8, 16, 32, 64] {
+            let batch: Vec<_> = (0..size)
+                .map(|i| vec![0_u8; 64 + (i * 113 % 1200)])
+                .collect();
+            let iterations = 1_000_000 / size;
+            let total = batch.iter().map(Vec::len).sum::<usize>();
+            let time = |batched: bool| {
+                packets.set(0);
+                bytes.set(0);
+                let start = Instant::now();
+                if batched {
+                    for _ in 0..iterations {
+                        record_udp_batch(packets, bytes, black_box(batch.as_slice()));
+                    }
+                } else {
+                    for _ in 0..iterations {
+                        for p in black_box(batch.as_slice()) {
+                            packets.inc();
+                            bytes.add(p.len() as i64);
+                        }
+                    }
+                }
+                let elapsed = start.elapsed();
+                assert_eq!(packets.value(), (iterations * size) as i64);
+                assert_eq!(bytes.value(), (iterations * total) as i64);
+                elapsed.as_nanos() as f64 / iterations as f64
+            };
+
+            // Warm up both variants, then alternate which runs first in each pair.
+            time(false);
+            time(true);
+            let mut samples = [Vec::with_capacity(11), Vec::with_capacity(11)];
+            for i in 0..11 {
+                for batched in [i % 2 == 0, i % 2 != 0] {
+                    samples[usize::from(batched)].push(time(batched));
+                }
+            }
+            for variant in &mut samples {
+                variant.sort_unstable_by(f64::total_cmp);
+            }
+            println!("{size},{:.2},{:.2}", samples[0][5], samples[1][5]);
+        }
+    }
 }

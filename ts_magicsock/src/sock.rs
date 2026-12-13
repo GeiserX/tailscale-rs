@@ -2120,11 +2120,8 @@ impl MagicSock {
                 let sent = crate::batch::send(&c, pkts).await;
                 if sent > 0 {
                     lock(&self.connected).note_send_result(addr, &c, true);
-                }
-                let m = crate::metrics::metrics();
-                for p in &pkts[..sent] {
-                    m.send_udp.inc();
-                    m.send_udp_bytes.add(p.as_ref().len() as i64);
+                    let m = crate::metrics::metrics();
+                    crate::metrics::record_udp_batch(m.send_udp, m.send_udp_bytes, &pkts[..sent]);
                 }
                 rest = &pkts[sent..];
             }
