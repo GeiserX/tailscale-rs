@@ -348,31 +348,37 @@ where
     let (mut response, mut request) = backend.split();
     let upload = async {
         request.write_all(head).await?;
+        // The request is framed. Keep the socket open for HTTP servers that treat a TCP
+        // half-close before the response as a client disconnect. Discard whatever the client
+        // sends next and return at its EOF: Go's server cancels the request when the client
+        // closes (net/http server.go connReader.handleReadError), so the exchange ends there
+        // even if the backend never closes.
+        let mut sink = tokio::io::sink();
         match body {
             Body::Length(length) => {
-                if tokio::io::copy(&mut reader.take(length), &mut request).await? != length {
+                let mut body = reader.take(length);
+                if tokio::io::copy(&mut body, &mut request).await? != length {
                     return Err(io::ErrorKind::UnexpectedEof.into());
                 }
+                tokio::io::copy(&mut body.into_inner(), &mut sink).await?;
             }
-            Body::Chunked => copy_chunked(&mut BufReader::new(reader), &mut request).await?,
+            Body::Chunked => {
+                let mut body = BufReader::new(reader);
+                copy_chunked(&mut body, &mut request).await?;
+                tokio::io::copy(&mut body, &mut sink).await?;
+            }
             Body::Upgrade => return Err(invalid("upgrade has no body")),
         }
-        // The request is framed. Keep the socket open for HTTP servers that
-        // treat a TCP half-close before the response as a client disconnect.
         Ok::<_, io::Error>(())
     };
-    // Relay interim responses (100 Continue) and let an early final response end the upload.
+    // Relay interim responses (100 Continue). The final response or a client close ends it.
     let download = async {
         tokio::io::copy(&mut response, &mut writer).await?;
         writer.shutdown().await
     };
-    tokio::pin!(download);
     tokio::select! {
-        result = &mut download => result,
-        result = upload => match result {
-            Ok(()) => download.await,
-            Err(e) => Err(e),
-        },
+        result = download => result,
+        result = upload => result,
     }
 }
 

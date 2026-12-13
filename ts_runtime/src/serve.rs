@@ -1733,6 +1733,30 @@ mod tests {
         }
     }
 
+    // A backend that ignores Connection: close must not hold the connection and its permit
+    // after the client goes away.
+    #[tokio::test]
+    async fn proxy_exchange_ends_when_the_client_closes() {
+        const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: h\r\n\r\n";
+        for nested in [false, true] {
+            let (mut client, mut backend, task) = spawn_proxy(REQUEST, nested).await;
+            read_http_head(&mut backend).await.unwrap();
+            backend.write_all(RESPONSE).await.unwrap();
+            let mut got = vec![0; RESPONSE.len()];
+            client.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, RESPONSE);
+            drop(client);
+            // Bounded only so a regression fails instead of hanging the suite.
+            tokio::time::timeout(std::time::Duration::from_secs(10), task)
+                .await
+                .expect("exchange outlived the client")
+                .unwrap();
+            let mut rest = Vec::new();
+            backend.read_to_end(&mut rest).await.unwrap();
+            assert!(rest.is_empty());
+        }
+    }
+
     #[tokio::test]
     async fn serve_path_proxy_routes_the_complete_request_to_the_longest_match() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
