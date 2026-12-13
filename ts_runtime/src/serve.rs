@@ -38,8 +38,9 @@
 //! anti-leak chokepoint is untouched. A failed dial returns 502 for HTTP or drops the raw TCP
 //! connection. Neither path falls back to a different backend.
 //!
-//! HTTP proxies handle one HTTP/1 request per connection. They accept a fixed-length body and
-//! refuse transfer encodings and upgrades. Only raw TCP forwards splice the entire connection.
+//! HTTP proxies handle one HTTP/1 request per connection, with a fixed-length or chunked body. A
+//! protocol upgrade (WebSocket) is spliced only after the backend answers 101. Raw TCP forwards
+//! splice the entire connection.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -371,8 +372,13 @@ where
 
 /// Max bytes of an HTTP request head (request line + headers) we will buffer before giving up. A
 /// peer that never sends `\r\n\r\n` within this exact bound is dropped fail-closed (no unbounded
-/// read). Each read is limited to the remaining space.
-const MAX_HTTP_HEAD: usize = 8 * 1024;
+/// read). Each read is limited to the remaining space. Direct proxies used to splice without any
+/// bound, so this leaves room for large cookies (Go's server allows 1 MiB, net/http
+/// DefaultMaxHeaderBytes).
+const MAX_HTTP_HEAD: usize = 64 * 1024;
+
+/// Max header lines in a request head. A request with more is answered 400.
+const MAX_HTTP_HEADERS: usize = 128;
 
 /// Read the HTTP request head (up to and including `\r\n\r\n`) from a TLS-terminated stream into a
 /// buffer. Returns `(buf, header_end)` where `header_end` is the offset just past the terminator, or
@@ -412,7 +418,7 @@ where
 /// `getServeHandler` looks up and cleans. Normalizing it further — the cleaning, and the refusal
 /// of a path that is not absolute — is [`match_path_handler`]'s job.
 fn request_path(buf: &[u8]) -> Option<String> {
-    let mut headers = [httparse::EMPTY_HEADER; 32];
+    let mut headers = [httparse::EMPTY_HEADER; MAX_HTTP_HEADERS];
     let mut req = httparse::Request::new(&mut headers);
     match req.parse(buf) {
         Ok(_) => {}
@@ -1426,7 +1432,7 @@ mod tests {
 
     #[tokio::test]
     async fn read_http_head_none_on_oversized_head() {
-        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let (mut client, mut server) = tokio::io::duplex(MAX_HTTP_HEAD + 1024);
         // A head that never terminates and exceeds MAX_HTTP_HEAD must be dropped fail-closed.
         let oversized = vec![b'a'; MAX_HTTP_HEAD + 1024];
         client.write_all(&oversized).await.unwrap();
@@ -1597,12 +1603,18 @@ mod tests {
 
     #[tokio::test]
     async fn proxy_refuses_unframed_or_unsupported_requests_before_dialing() {
-        // The Serve TLS acceptor advertises no h2. Never splice a prior-knowledge preface or upgrade.
+        // The Serve TLS acceptor advertises no h2. Never splice a prior-knowledge preface or an
+        // h2c upgrade: later requests on that stream would carry their own identity headers.
         for request in [
             "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
-            "GET / HTTP/1.1\r\nUpgrade: h2c\r\n\r\n",
+            "GET / HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n",
+            "GET / HTTP/1.1\r\nConnection: upgrade\r\nUpgrade: websocket\r\nContent-Length: 1\r\n\r\n",
             "GET / HTTP/1.1\r\nTailscale-User-Login : forged\r\n\r\n",
-            "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n",
+            // obs-fold continuation line
+            "GET / HTTP/1.1\r\nX-A: a\r\n Tailscale-User-Login: forged\r\n\r\n",
+            "POST / HTTP/1.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n",
+            "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n",
+            "POST / HTTP/1.1\r\nTransfer_Encoding: chunked\r\n\r\n",
             "POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n",
             "POST / HTTP/1.1\r\nContent-Length: +1\r\n\r\n",
         ] {
@@ -1617,6 +1629,107 @@ mod tests {
                     "{request:?}: {response:?}"
                 );
             }
+        }
+    }
+
+    async fn spawn_proxy(
+        request: &'static [u8],
+        nested: bool,
+    ) -> (
+        tokio::io::DuplexStream,
+        tokio::net::TcpStream,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = proxy_target(&listener.local_addr().unwrap().to_string(), nested);
+        let (mut client, server) = tokio::io::duplex(4096);
+        client.write_all(request).await.unwrap();
+        let task = tokio::spawn(async move {
+            serve_http(443, server, &target, async { anonymous() }).await;
+        });
+        let (backend, _) = listener.accept().await.unwrap();
+        (client, backend, task)
+    }
+
+    // Go's server decodes the chunks and its transport encodes them again (net/http/internal/chunked.go).
+    #[tokio::test]
+    async fn proxy_reframes_a_chunked_upload_and_stops_at_its_last_chunk() {
+        const REQUEST: &[u8] = b"POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\
+            Tailscale-User-Login: forged\r\n\r\n4;ext=1\r\nbody\r\n0\r\n\
+            Tailscale-User-Login: forged\r\n\r\nGET / HTTP/1.1\r\nTailscale-User-Login: forged\r\n\r\n";
+        for nested in [false, true] {
+            let (client, mut backend, task) = spawn_proxy(REQUEST, nested).await;
+            let (buf, end) = read_http_head(&mut backend).await.unwrap();
+            let head = String::from_utf8(buf[..end].to_vec()).unwrap();
+            assert!(!head.contains("forged"), "{head}");
+            assert!(head.contains("Transfer-Encoding: chunked\r\nConnection: close\r\n"));
+            let expected = b"4\r\nbody\r\n0\r\n\r\n";
+            let mut body = buf[end..].to_vec();
+            assert!(body.len() <= expected.len());
+            let have = body.len();
+            body.resize(expected.len(), 0);
+            backend.read_exact(&mut body[have..]).await.unwrap();
+            backend.write_all(RESPONSE).await.unwrap();
+            backend.shutdown().await.unwrap();
+            backend.read_to_end(&mut body).await.unwrap();
+            assert_eq!(body, expected);
+            assert_eq!(drain_to_string(client).await.as_bytes(), RESPONSE);
+            task.await.unwrap();
+        }
+    }
+
+    const UPGRADE: &[u8] = b"GET /ws HTTP/1.1\r\nHost: h\r\nConnection: keep-alive, Upgrade\r\n\
+        Upgrade: websocket\r\nTailscale-User-Login: forged\r\n\r\nearly";
+
+    // Go v1.106.0 serves WebSockets through httputil.ReverseProxy, which splices only after 101.
+    #[tokio::test]
+    async fn proxy_splices_a_websocket_upgrade_after_101() {
+        const SWITCHED: &[u8] =
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+        for nested in [false, true] {
+            let (mut client, mut backend, task) = spawn_proxy(UPGRADE, nested).await;
+            let (buf, end) = read_http_head(&mut backend).await.unwrap();
+            let head = String::from_utf8(buf[..end].to_vec()).unwrap();
+            assert!(!head.contains("forged"), "{head}");
+            assert!(head.ends_with("Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n"));
+            assert_eq!(buf.len(), end, "client bytes arrived before 101");
+            backend.write_all(SWITCHED).await.unwrap();
+            let mut early = [0; 5];
+            backend.read_exact(&mut early).await.unwrap();
+            assert_eq!(&early, b"early");
+            backend.write_all(b"pong").await.unwrap();
+            backend.shutdown().await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut rest = Vec::new();
+            backend.read_to_end(&mut rest).await.unwrap();
+            assert!(rest.is_empty());
+            let got = drain_to_string(client).await;
+            assert_eq!(got.as_bytes(), [SWITCHED, b"pong"].concat());
+            task.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_forwards_no_client_bytes_after_a_refused_upgrade() {
+        const REFUSED: &[u8] = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n";
+        for nested in [false, true] {
+            let (mut client, mut backend, task) = spawn_proxy(UPGRADE, nested).await;
+            let (buf, end) = read_http_head(&mut backend).await.unwrap();
+            assert_eq!(buf.len(), end);
+            // A keep-alive backend that waits for a second request on the same connection.
+            backend.write_all(REFUSED).await.unwrap();
+            let mut got = vec![0; REFUSED.len()];
+            client.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, REFUSED);
+            client
+                .write_all(b"GET / HTTP/1.1\r\nTailscale-User-Login: forged\r\n\r\n")
+                .await
+                .unwrap();
+            client.shutdown().await.unwrap();
+            let mut rest = Vec::new();
+            backend.read_to_end(&mut rest).await.unwrap();
+            assert!(rest.is_empty(), "{:?}", String::from_utf8_lossy(&rest));
+            task.await.unwrap();
         }
     }
 
