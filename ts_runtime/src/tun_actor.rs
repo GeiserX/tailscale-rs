@@ -2071,6 +2071,11 @@ impl Message<crate::MajorLinkChange> for TunActor {
         // 6407-6516`). `reconcile_routes` diffs against the last applied set (Go
         // `wgengine/userspace.go:857,916-923`) so an unchanged network performs no route
         // operations, and `ts_host_net` diffs per prefix on apply.
+        //
+        // Go reconfigures on a link change only with an exit node and LAN access on
+        // (`local.go:1263-1266`). We run it on every link change: with LAN access off, the
+        // LAN subnets are routes too (`local.go:6988-6991`), so a new LAN needs them as well.
+        // The diff gate keeps an unchanged network free of route operations.
         let route_err = if let (Some(self_node), Some(if_name)) =
             (self.self_node.clone(), self.if_name.clone())
             && self.host_guard.is_some()
@@ -2100,12 +2105,20 @@ impl Message<crate::MajorLinkChange> for TunActor {
             guard.reapply_dns(withdraw, &self.dns_health_tx);
         }
 
+        // Keep the guard on a route error. A failed required add rolls back only this call's
+        // additions (`ts_host_net` `InstalledRoutes::apply_sets`), so the routes from the last
+        // good apply stay in place: under an exit node that includes `0.0.0.0/0` and `::/0`.
+        // Dropping the guard would remove them and send traffic out the physical interface, and
+        // it would be terminal, so one transient failure while an interface flaps (a Wi-Fi
+        // switch) would cut the node off for good. Go records the router error and keeps the
+        // old router state (Go v1.106.0 `wgengine/userspace.go:913-922`,
+        // `ipn/ipnlocal/local.go:6539-6543`). `apply_routes` cleared `last_applied_routes`, so
+        // the next link change or `PeerState` retries.
         if let Some(e) = route_err {
             tracing::error!(
                 error = %e,
-                "host route re-steer failed on link change; tearing down host FIB (fail-closed)"
+                "host route re-steer failed on link change; keeping the previous routes, will retry"
             );
-            self.host_guard = None;
         }
     }
 }
@@ -6314,10 +6327,10 @@ mod tests {
         }
 
         // Go v1.106.0 wgengine/userspace.go:913-951:
-        // A route error during MajorLinkChange must not suppress DNS re-application, and still
-        // tears down the host guard fail-closed afterwards.
+        // A route error during MajorLinkChange must not suppress DNS re-application. The guard
+        // stays (the previous routes are still installed), and the next link change retries.
         #[tokio::test]
-        async fn major_link_change_route_failure_still_reapplies_dns_and_tears_down() {
+        async fn major_link_change_route_failure_reapplies_dns_keeps_routes_and_retries() {
             let lan1_v4: ipnet::Ipv4Net = "192.168.1.0/24".parse().unwrap();
             let lan2_v4: ipnet::Ipv4Net = "10.20.30.0/24".parse().unwrap();
 
@@ -6362,14 +6375,64 @@ mod tests {
                 .unwrap();
             actor.ask(MajorLinkChange).await.unwrap();
 
-            let l = log.lock().unwrap();
-            assert_eq!(l.route_calls.len(), 2);
-            assert_eq!(
-                l.dns_calls.len(),
-                2,
-                "DNS re-apply must still run after a link-change route failure"
-            );
-            assert_eq!(l.teardowns, 1, "fail-closed route error must tear down");
+            {
+                let l = log.lock().unwrap();
+                assert_eq!(l.route_calls.len(), 2);
+                assert_eq!(
+                    l.dns_calls.len(),
+                    2,
+                    "DNS re-apply must still run after a link-change route failure"
+                );
+                assert_eq!(
+                    l.teardowns, 0,
+                    "a link-change route error must keep the previous routes, not tear down"
+                );
+            }
+
+            // A failed apply forgets the last applied set, since a rollback can itself fail
+            // part way. Going back to the network from before the failure re-applies it instead
+            // of trusting the old set is still in place.
+            actor
+                .ask(super::super::SetLanSubnetsForTest(vec![ipnet::IpNet::V4(
+                    lan1_v4,
+                )]))
+                .await
+                .unwrap();
+            actor.ask(MajorLinkChange).await.unwrap();
+            {
+                let l = log.lock().unwrap();
+                assert_eq!(
+                    l.route_calls.len(),
+                    3,
+                    "the set from before a failed apply must be re-applied"
+                );
+                assert_eq!(l.route_calls[2].lan_routes, vec![lan1_v4]);
+            }
+
+            // Fail once more, then the next link change retries the same set even though the
+            // network did not change again.
+            log.lock()
+                .unwrap()
+                .route_results
+                .push_back(Err("route busy".into()));
+            actor
+                .ask(super::super::SetLanSubnetsForTest(vec![ipnet::IpNet::V4(
+                    lan2_v4,
+                )]))
+                .await
+                .unwrap();
+            actor.ask(MajorLinkChange).await.unwrap();
+            actor.ask(MajorLinkChange).await.unwrap();
+            {
+                let l = log.lock().unwrap();
+                assert_eq!(l.route_calls.len(), 5, "a failed route set must be retried");
+                assert_eq!(l.route_calls[4].lan_routes, vec![lan2_v4]);
+                assert_eq!(l.teardowns, 0);
+            }
+
+            // Now applied: a further unchanged link change does nothing.
+            actor.ask(MajorLinkChange).await.unwrap();
+            assert_eq!(log.lock().unwrap().route_calls.len(), 5);
         }
     }
 }
