@@ -392,6 +392,87 @@ async fn read_exact_observed(
     Ok(true)
 }
 
+/// Upper bound on a control-requested `MapResponse.Debug.SleepSeconds` pause
+/// (Go `sleepAsRequested`, `control/controlclient/direct.go:1698`: `const maxSleep = 5 * time.Minute`).
+const MAX_DEBUG_SLEEP: core::time::Duration = core::time::Duration::from_secs(5 * 60);
+
+/// How often [`sleep_as_requested`] rearms [`MapPollWatchdog`] during a long backpressure pause
+/// so the 120s watchdog does not kill a stream that is sleeping on control's own instruction
+/// (Go `sleepAsRequested`, `control/controlclient/direct.go:1693-1696`).
+const DEBUG_SLEEP_REARM_INTERVAL: core::time::Duration =
+    core::time::Duration::from_secs(MAP_READ_WATCHDOG.as_secs() / 2);
+
+/// Minimal projection of a `MapResponse` frame for reading `Debug.SleepSeconds` before delivering
+/// the frame (Go `control/controlclient/direct.go:1340-1343`, `1415-1419`; `map.go:168-172`).
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct DebugSleepHeader {
+    #[serde(default)]
+    keep_alive: Option<bool>,
+    #[serde(default)]
+    debug: Option<DebugSleep>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct DebugSleep {
+    #[serde(default)]
+    sleep_seconds: f64,
+}
+
+/// Extract control's requested `Debug.SleepSeconds` pause from a decoded `MapResponse` frame.
+///
+/// Returns `Some((duration, capped))` when the frame is a non-`KeepAlive` response with
+/// `Debug.SleepSeconds > 0`, clamping durations above [`MAX_DEBUG_SLEEP`] to [`MAX_DEBUG_SLEEP`].
+/// Keep-alive frames, non-positive values, and `NaN` return `None`.
+fn debug_sleep_duration(decoded: &[u8]) -> Option<(core::time::Duration, bool)> {
+    let header: DebugSleepHeader = serde_json::from_slice(decoded).ok()?;
+    if header.keep_alive.unwrap_or(false) {
+        return None;
+    }
+    let secs = header.debug?.sleep_seconds;
+    if secs.is_nan() || secs <= 0.0 {
+        return None;
+    }
+    let max_secs = MAX_DEBUG_SLEEP.as_secs_f64();
+    if secs > max_secs {
+        Some((MAX_DEBUG_SLEEP, true))
+    } else {
+        let d = core::time::Duration::try_from_secs_f64(secs).ok()?;
+        (!d.is_zero()).then_some((d, false))
+    }
+}
+
+/// Sleep for a server-requested `Debug.SleepSeconds` pause, periodically rearming the poll
+/// watchdog so long pauses (up to 5 minutes) do not trip the 120s watchdog timer.
+async fn sleep_as_requested(
+    d: core::time::Duration,
+    capped: bool,
+    watchdog: Option<&MapPollWatchdog>,
+) {
+    if capped {
+        tracing::info!(
+            sleep_secs = d.as_secs_f64(),
+            "sleeping for server-requested debug duration (capped at 5m)"
+        );
+    } else {
+        tracing::info!(
+            sleep_secs = d.as_secs_f64(),
+            "sleeping for server-requested debug duration"
+        );
+    }
+
+    let mut remaining = d;
+    while !remaining.is_zero() {
+        let chunk = remaining.min(DEBUG_SLEEP_REARM_INTERVAL);
+        tokio::time::sleep(chunk).await;
+        remaining = remaining.saturating_sub(chunk);
+        if let Some(wd) = watchdog {
+            wd.rearm();
+        }
+    }
+}
+
 fn map_stream_inner(
     reader: impl AsyncRead + Unpin,
     watchdog: Option<MapPollWatchdog>,
@@ -402,7 +483,12 @@ fn map_stream_inner(
         async |state| {
             let (mut reader, watchdog, mut zstd) = state?;
             match next_frame(&mut reader, watchdog.as_ref(), &mut zstd).await {
-                Ok(Some(update)) => Some((Ok(update), Some((reader, watchdog, zstd)))),
+                Ok(Some(update)) => {
+                    if let Some((sleep, capped)) = debug_sleep_duration(&update) {
+                        sleep_as_requested(sleep, capped, watchdog.as_ref()).await;
+                    }
+                    Some((Ok(update), Some((reader, watchdog, zstd))))
+                }
                 Ok(None) => None,
                 Err(e) => Some((Err(e), None)),
             }
@@ -1869,5 +1955,106 @@ mod tests {
             stream.next().await.is_none(),
             "a malformed zstd frame must end the stream cleanly"
         );
+    }
+
+    /// Control backpressure (`MapResponse.Debug.SleepSeconds`) must pause before delivering the
+    /// non-keepalive frame (Go `control/controlclient/map.go:168-172`, `direct.go:1415-1419`,
+    /// `1697-1714`).
+    #[tokio::test(start_paused = true)]
+    async fn debug_sleep_seconds_pauses_before_delivering_frame() {
+        let buf = frame(&[r#"{"Seq":1,"Debug":{"SleepSeconds":12.5}}"#]);
+        let start = tokio::time::Instant::now();
+        let mut stream = core::pin::pin!(map_stream(&buf[..]));
+        let update = stream
+            .next()
+            .await
+            .expect("frame must be delivered after the requested sleep");
+        assert_eq!(update.seq, 1);
+        assert_eq!(start.elapsed(), core::time::Duration::from_millis(12_500));
+    }
+
+    /// A `Debug.SleepSeconds` above Go's 5-minute ceiling (`const maxSleep = 5 * time.Minute`,
+    /// `control/controlclient/direct.go:1698`) must clamp to 5 minutes and periodically rearm the
+    /// 120s `MapPollWatchdog` so a long backpressure pause does not trigger a false watchdog kill.
+    #[tokio::test(start_paused = true)]
+    async fn debug_sleep_seconds_caps_at_five_minutes_and_keeps_watchdog_alive() {
+        let buf = frame(&[r#"{"Seq":2,"Debug":{"SleepSeconds":900}}"#]);
+        let (connected_tx, _connected_rx) = tokio::sync::watch::channel(true);
+        let watchdog = MapPollWatchdog::new(connected_tx);
+        let start = tokio::time::Instant::now();
+        let mut stream = core::pin::pin!(map_stream_with_watchdog(&buf[..], watchdog.clone()));
+
+        // Poll the stream alongside the watchdog deadline the way `Client`'s run loop does:
+        // if `stream` fails to rearm the watchdog before 120s, the deadline branch fires first.
+        let mut deadline = Box::pin(tokio::time::sleep_until(watchdog.deadline()));
+        let frame_bytes = core::future::poll_fn(|cx| {
+            let current = watchdog.deadline();
+            if deadline.deadline() != current {
+                deadline.as_mut().reset(current);
+            }
+            assert!(
+                deadline.as_mut().poll(cx).is_pending(),
+                "watchdog must not expire during a server-requested Debug.SleepSeconds pause"
+            );
+            stream.as_mut().poll_next(cx)
+        })
+        .await
+        .expect("stream must yield the frame")
+        .expect("frame must succeed");
+
+        assert_eq!(start.elapsed(), core::time::Duration::from_secs(5 * 60));
+        let update = state_update_from_frame(&frame_bytes).expect("decodable MapResponse");
+        assert_eq!(update.seq, 2);
+    }
+
+    /// Keep-alive frames skip `HandleNonKeepAliveMapResponse` (Go `direct.go:1340-1343`) and
+    /// zero/omitted `SleepSeconds` do not sleep (`direct.go:1415`).
+    #[tokio::test(start_paused = true)]
+    async fn debug_sleep_seconds_ignored_on_keepalive_and_zero() {
+        let buf = frame(&[
+            r#"{"KeepAlive":true,"Debug":{"SleepSeconds":30}}"#,
+            r#"{"Seq":3,"Debug":{"SleepSeconds":0}}"#,
+            r#"{"Seq":4,"Debug":{}}"#,
+        ]);
+        let start = tokio::time::Instant::now();
+        let mut stream = core::pin::pin!(map_stream(&buf[..]));
+
+        let ka = stream.next().await.expect("keepalive frame");
+        assert!(ka.keep_alive);
+        let zero = stream.next().await.expect("zero-sleep frame");
+        assert_eq!(zero.seq, 3);
+        let empty = stream.next().await.expect("empty-debug frame");
+        assert_eq!(empty.seq, 4);
+        assert_eq!(start.elapsed(), core::time::Duration::ZERO);
+    }
+
+    #[test]
+    fn debug_sleep_duration_bounds_and_edge_cases() {
+        assert_eq!(debug_sleep_duration(br#"{"Seq":1}"#), None);
+        assert_eq!(
+            debug_sleep_duration(br#"{"Seq":1,"Debug":{"SleepSeconds":0}}"#),
+            None
+        );
+        assert_eq!(
+            debug_sleep_duration(br#"{"Seq":1,"Debug":{"SleepSeconds":-5}}"#),
+            None
+        );
+        assert_eq!(
+            debug_sleep_duration(br#"{"KeepAlive":true,"Debug":{"SleepSeconds":10}}"#),
+            None
+        );
+        assert_eq!(
+            debug_sleep_duration(br#"{"Seq":1,"Debug":{"SleepSeconds":2.5}}"#),
+            Some((core::time::Duration::from_millis(2_500), false))
+        );
+        assert_eq!(
+            debug_sleep_duration(br#"{"Seq":1,"Debug":{"SleepSeconds":300}}"#),
+            Some((MAX_DEBUG_SLEEP, false))
+        );
+        assert_eq!(
+            debug_sleep_duration(br#"{"Seq":1,"Debug":{"SleepSeconds":301}}"#),
+            Some((MAX_DEBUG_SLEEP, true))
+        );
+        assert_eq!(debug_sleep_duration(b"not json"), None);
     }
 }
