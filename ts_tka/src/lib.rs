@@ -1918,15 +1918,55 @@ pub trait AumStore {
     fn child_aums(&self, hash: &AumHash) -> Vec<Aum>;
 }
 
+/// Tuneables for [`compact`] / [`Authority::compact`] (Go `tka.CompactionOptions`,
+/// `tka/tailchonk.go:745-752`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompactionOptions {
+    /// Minimum number of ancestor AUMs to remember. The actual chain post-compaction may be longer
+    /// to reach a [`AumKind::Checkpoint`] AUM.
+    pub min_chain: usize,
+    /// Minimum duration to store an AUM before it is a candidate for deletion.
+    pub min_age: std::time::Duration,
+}
+
+/// Default compaction parameters (Go `tka.CompactionDefaults`, `tka/limits.go:30-34`): keep at
+/// least 24 AUMs since head and at least 2 weeks of AUMs.
+pub const COMPACTION_DEFAULTS: CompactionOptions = CompactionOptions {
+    min_chain: 24,
+    min_age: std::time::Duration::from_secs(14 * 24 * 60 * 60),
+};
+
+/// Extension of [`AumStore`] that supports compacting historical AUMs (Go `tka.CompactableChonk`,
+/// `tka/tailchonk.go:68-86`).
+pub trait CompactableAumStore: AumStore {
+    /// Return all AUM hashes currently stored (Go `CompactableChonk.AllAUMs`).
+    fn all_aums(&self) -> Vec<AumHash>;
+    /// Return the time at which `hash` was committed, or `None` if absent (Go
+    /// `CompactableChonk.CommitTime`).
+    fn commit_time(&self, hash: &AumHash) -> Option<std::time::SystemTime>;
+    /// Permanently delete `hashes` from storage (Go `CompactableChonk.PurgeAUMs`).
+    fn purge_aums(&mut self, hashes: &[AumHash]);
+    /// Record `hash` as the last active ancestor (Go `Chonk.SetLastActiveAncestor`).
+    fn set_last_active_ancestor(&mut self, hash: AumHash);
+    /// Return the recorded last active ancestor, if any (Go `Chonk.LastActiveAncestor`).
+    fn last_active_ancestor(&self) -> Option<AumHash>;
+}
+
 /// An in-memory [`AumStore`]: a hash→AUM map plus a parent-hash→child-hashes index, both built as
-/// AUMs are inserted. `no_std`-friendly (`BTreeMap`, not `HashMap`). This is the store a client uses
-/// to stage the AUMs it knows about while computing a [`SyncOffer`] / the AUMs a peer is missing.
+/// AUMs are inserted. This is the store a client uses to stage the AUMs it knows about while
+/// computing a [`SyncOffer`] / the AUMs a peer is missing, and supports compaction via
+/// [`CompactableAumStore`].
 #[derive(Debug, Clone, Default)]
 pub struct MemAumStore {
     by_hash: alloc::collections::BTreeMap<AumHash, Aum>,
     /// parent hash → child hashes (the forward index). A genesis AUM (no parent) contributes no
     /// entry here; it is found only via `by_hash`.
     children: alloc::collections::BTreeMap<AumHash, Vec<AumHash>>,
+    /// Commit timestamp per AUM hash, used by [`compact`] to honour `CompactionOptions::min_age`
+    /// (Go `Mem.commitTimes`, `tka/tailchonk.go:97`).
+    commit_times: alloc::collections::BTreeMap<AumHash, std::time::SystemTime>,
+    /// Most recent compaction anchor (Go `Mem.lastActiveAncestor`, `tka/tailchonk.go:107`).
+    last_active_ancestor: Option<AumHash>,
 }
 
 impl MemAumStore {
@@ -1935,10 +1975,16 @@ impl MemAumStore {
         MemAumStore::default()
     }
 
-    /// Insert an AUM, indexing it by its own hash and (if it has a parent) under its parent's child
-    /// list. Idempotent: re-inserting the same AUM hash replaces it and does not duplicate the child
-    /// edge. Returns the inserted AUM's hash.
+    /// Insert an AUM with commit time `SystemTime::now()`, indexing it by its own hash and (if it
+    /// has a parent) under its parent's child list. Idempotent: re-inserting the same AUM hash
+    /// replaces it and does not duplicate the child edge. Returns the inserted AUM's hash.
     pub fn insert(&mut self, aum: Aum) -> AumHash {
+        self.insert_at(aum, std::time::SystemTime::now())
+    }
+
+    /// Insert an AUM with an explicit commit timestamp `at` (Go `Mem.CommitVerifiedAUMs` with an
+    /// injected clock, `tka/tailchonk.go:184-211`).
+    pub fn insert_at(&mut self, aum: Aum, at: std::time::SystemTime) -> AumHash {
         let hash = aum.hash();
         if let Some(parent) = aum.prev_aum_hash {
             let kids = self.children.entry(parent).or_default();
@@ -1947,7 +1993,15 @@ impl MemAumStore {
             }
         }
         self.by_hash.insert(hash, aum);
+        self.commit_times.insert(hash, at);
         hash
+    }
+
+    /// Override the recorded commit timestamp for `hash` if it is present in the store.
+    pub fn set_commit_time(&mut self, hash: AumHash, at: std::time::SystemTime) {
+        if self.by_hash.contains_key(&hash) {
+            self.commit_times.insert(hash, at);
+        }
     }
 
     /// Build a store from an iterator of AUMs (e.g. a chain or a sync batch).
@@ -2035,6 +2089,297 @@ impl AumStore for MemAumStore {
             })
             .unwrap_or_default()
     }
+}
+
+impl CompactableAumStore for MemAumStore {
+    fn all_aums(&self) -> Vec<AumHash> {
+        self.by_hash.keys().copied().collect()
+    }
+
+    fn commit_time(&self, hash: &AumHash) -> Option<std::time::SystemTime> {
+        self.commit_times.get(hash).copied()
+    }
+
+    /// Mirrors Go `Mem.PurgeAUMs` (`tka/tailchonk.go:258-286`): removes each purged AUM from its
+    /// parent's child list while leaving `self.children[h]` intact so descendants remain
+    /// addressable via `child_aums`.
+    fn purge_aums(&mut self, hashes: &[AumHash]) {
+        for h in hashes {
+            if let Some(aum) = self.by_hash.get(h)
+                && let Some(parent) = aum.prev_aum_hash
+                && let Some(kids) = self.children.get_mut(&parent)
+            {
+                kids.retain(|other| other != h);
+                if kids.is_empty() {
+                    self.children.remove(&parent);
+                }
+            }
+            self.by_hash.remove(h);
+            self.commit_times.remove(h);
+        }
+    }
+
+    fn set_last_active_ancestor(&mut self, hash: AumHash) {
+        self.last_active_ancestor = Some(hash);
+    }
+
+    fn last_active_ancestor(&self) -> Option<AumHash> {
+        self.last_active_ancestor
+    }
+}
+
+// ===========================================================================================
+// Compaction (Go `tka/tailchonk.go:756-1048`, `tka/tka.go:736-748`).
+// ===========================================================================================
+
+/// Retain flags matching Go `retainState` (`tka/tailchonk.go:756-769`).
+const RETAIN_ACTIVE: u8 = 1 << 0;
+const RETAIN_YOUNG: u8 = 1 << 1;
+const RETAIN_LEAF: u8 = 1 << 2;
+const RETAIN_ANCESTOR: u8 = 1 << 3;
+const RETAIN_CANDIDATE: u8 = 1 << 4;
+const RETAIN_AUM_MASK: u8 = RETAIN_ACTIVE | RETAIN_YOUNG | RETAIN_LEAF | RETAIN_ANCESTOR;
+
+/// Mark all AUMs younger than `min_age` relative to `now` (Go `markYoungAUMs`,
+/// `tka/tailchonk.go:846-859`).
+fn mark_young_aums(
+    storage: &dyn CompactableAumStore,
+    verdict: &mut alloc::collections::BTreeMap<AumHash, u8>,
+    min_age: std::time::Duration,
+    now: std::time::SystemTime,
+) -> Result<(), TkaError> {
+    let min_time = now.checked_sub(min_age);
+    for (&h, state) in verdict.iter_mut() {
+        let commit_time = storage.commit_time(&h).ok_or(TkaError::BadChain)?;
+        let is_young = match min_time {
+            Some(cutoff) => commit_time > cutoff,
+            None => true,
+        };
+        if is_young {
+            *state |= RETAIN_YOUNG;
+        }
+    }
+    Ok(())
+}
+
+/// Mark the active chain from `head` back to the compaction target checkpoint and mark earlier
+/// ancestors as candidates (Go `markActiveChain`, `tka/tailchonk.go:777-842`).
+fn mark_active_chain(
+    storage: &dyn AumStore,
+    verdict: &mut alloc::collections::BTreeMap<AumHash, u8>,
+    min_chain: usize,
+    head: AumHash,
+) -> Result<AumHash, TkaError> {
+    let mut next = storage.aum(&head).ok_or(TkaError::BadChain)?;
+
+    for _ in 0..min_chain {
+        let h = next.hash();
+        *verdict.entry(h).or_default() |= RETAIN_ACTIVE;
+
+        let Some(parent) = next.prev_aum_hash else {
+            // Genesis AUM: chain is not long enough to truncate.
+            return Ok(h);
+        };
+        match storage.aum(&parent) {
+            Some(p) => next = p,
+            None => {
+                // Reached the end of the chain we have stored.
+                return Ok(h);
+            }
+        }
+    }
+
+    // Continue walking backwards until we find a Checkpoint AUM that is old enough (or the oldest
+    // stored checkpoint / genesis).
+    let mut last_active_ancestor: Option<AumHash> = None;
+    loop {
+        let h = next.hash();
+        let entry = verdict.entry(h).or_default();
+        *entry |= RETAIN_ACTIVE;
+        let is_young = (*entry & RETAIN_YOUNG) != 0;
+
+        let parent = next.prev_aum_hash;
+        if next.message_kind == AumKind::Checkpoint {
+            last_active_ancestor = Some(h);
+            if !is_young || parent.is_none() {
+                break;
+            }
+        }
+
+        let Some(parent_hash) = parent else {
+            // Reached a non-checkpoint genesis: nothing earlier exists.
+            return Ok(last_active_ancestor.unwrap_or(h));
+        };
+        match storage.aum(&parent_hash) {
+            Some(p) => next = p,
+            None => {
+                // Reached the end of a previously compacted or later-checkpoint store while its
+                // oldest checkpoint is still young.
+                return last_active_ancestor.ok_or(TkaError::BadParent);
+            }
+        }
+    }
+
+    let last_active_ancestor = last_active_ancestor.ok_or(TkaError::BadChain)?;
+
+    // Mark remaining known ancestors as RETAIN_CANDIDATE.
+    while let Some(parent_hash) = next.prev_aum_hash {
+        *verdict.entry(parent_hash).or_default() |= RETAIN_CANDIDATE;
+        match storage.aum(&parent_hash) {
+            Some(p) => next = p,
+            None => break,
+        }
+    }
+
+    Ok(last_active_ancestor)
+}
+
+/// Mark all descendants of retained AUMs as retained (Go `markDescendantAUMs`,
+/// `tka/tailchonk.go:974-1004`).
+fn mark_descendant_aums(
+    storage: &dyn AumStore,
+    verdict: &mut alloc::collections::BTreeMap<AumHash, u8>,
+) {
+    let mut to_scan: Vec<AumHash> = verdict
+        .iter()
+        .filter_map(|(&h, &v)| ((v & RETAIN_AUM_MASK) != 0).then_some(h))
+        .collect();
+
+    while !to_scan.is_empty() {
+        let mut next_iter_scan = Vec::new();
+        for h in to_scan {
+            let entry = verdict.entry(h).or_default();
+            if (*entry & RETAIN_LEAF) != 0 {
+                continue;
+            }
+            *entry |= RETAIN_LEAF;
+
+            for child in storage.child_aums(&h) {
+                next_iter_scan.push(child.hash());
+            }
+        }
+        to_scan = next_iter_scan;
+    }
+}
+
+/// Walk backwards from all retained AUMs, ensuring they intersect with `candidate_ancestor` and
+/// adjusting `candidate_ancestor` backwards to a checkpoint if a retained fork branches earlier
+/// (Go `markAncestorIntersectionAUMs`, `tka/tailchonk.go:871-971`).
+fn mark_ancestor_intersection_aums(
+    storage: &dyn AumStore,
+    verdict: &mut alloc::collections::BTreeMap<AumHash, u8>,
+    mut candidate_ancestor: AumHash,
+) -> Result<AumHash, TkaError> {
+    let mut to_scan: Vec<AumHash> = verdict
+        .iter()
+        .filter_map(|(&h, &v)| ((v & RETAIN_AUM_MASK) != 0 && h != candidate_ancestor).then_some(h))
+        .collect();
+
+    let mut did_adjust_candidate_ancestor = false;
+    while !to_scan.is_empty() {
+        let mut next_iter_scan = Vec::new();
+        for h in to_scan {
+            let entry = verdict.entry(h).or_default();
+            if (*entry & RETAIN_ANCESTOR) != 0 {
+                continue;
+            }
+            *entry |= RETAIN_ANCESTOR;
+
+            let a = storage.aum(&h).ok_or(TkaError::BadChain)?;
+            let Some(parent) = a.prev_aum_hash else {
+                return Err(TkaError::BadChain);
+            };
+
+            let parent_state = verdict.get(&parent).copied().unwrap_or(0);
+            if (parent_state & RETAIN_AUM_MASK) != 0 {
+                // Includes candidate_ancestor (has RETAIN_ACTIVE set).
+                continue;
+            }
+            if (parent_state & RETAIN_CANDIDATE) != 0 {
+                // Intersected the active chain before candidate_ancestor; move candidate_ancestor
+                // backwards and retain the active-chain bridge between them.
+                candidate_ancestor = parent;
+                did_adjust_candidate_ancestor = true;
+                *verdict.entry(parent).or_default() |= RETAIN_ANCESTOR;
+
+                let mut cur = parent;
+                'child_loop: loop {
+                    for child in storage.child_aums(&cur) {
+                        let ch = child.hash();
+                        let v = verdict.get(&ch).copied().unwrap_or(0);
+                        if (v & RETAIN_CANDIDATE) != 0 && (v & RETAIN_ACTIVE) == 0 {
+                            *verdict.entry(ch).or_default() |= RETAIN_ANCESTOR;
+                            cur = ch;
+                            continue 'child_loop;
+                        }
+                    }
+                    break;
+                }
+            }
+
+            next_iter_scan.push(parent);
+        }
+        to_scan = next_iter_scan;
+    }
+
+    if did_adjust_candidate_ancestor {
+        let mut next = storage.aum(&candidate_ancestor).ok_or(TkaError::BadChain)?;
+        loop {
+            let h = next.hash();
+            *verdict.entry(h).or_default() |= RETAIN_ACTIVE;
+            if next.message_kind == AumKind::Checkpoint {
+                candidate_ancestor = h;
+                break;
+            }
+            let Some(parent) = next.prev_aum_hash else {
+                return Err(TkaError::BadChain);
+            };
+            next = storage.aum(&parent).ok_or(TkaError::BadParent)?;
+        }
+    }
+
+    Ok(candidate_ancestor)
+}
+
+/// Delete historical AUMs from `storage` based on `opts`, returning the new `last_active_ancestor`
+/// (Go `tka.Compact`, `tka/tailchonk.go:1007-1048`).
+pub fn compact(
+    storage: &mut dyn CompactableAumStore,
+    head: AumHash,
+    opts: CompactionOptions,
+) -> Result<AumHash, TkaError> {
+    compact_at(storage, head, opts, std::time::SystemTime::now())
+}
+
+/// [`compact`] with an explicit wall-clock `now` for deterministic testing.
+pub fn compact_at(
+    storage: &mut dyn CompactableAumStore,
+    head: AumHash,
+    opts: CompactionOptions,
+    now: std::time::SystemTime,
+) -> Result<AumHash, TkaError> {
+    if opts.min_chain == 0 || opts.min_age.is_zero() {
+        return Err(TkaError::BadChain);
+    }
+
+    let all = storage.all_aums();
+    let mut verdict: alloc::collections::BTreeMap<AumHash, u8> =
+        all.into_iter().map(|h| (h, 0u8)).collect();
+
+    mark_young_aums(storage, &mut verdict, opts.min_age, now)?;
+    let last_active_ancestor = mark_active_chain(storage, &mut verdict, opts.min_chain, head)?;
+    mark_descendant_aums(storage, &mut verdict);
+    let last_active_ancestor =
+        mark_ancestor_intersection_aums(storage, &mut verdict, last_active_ancestor)?;
+
+    let to_delete: Vec<AumHash> = verdict
+        .into_iter()
+        .filter_map(|(h, v)| ((v & RETAIN_AUM_MASK) == 0).then_some(h))
+        .collect();
+
+    storage.set_last_active_ancestor(last_active_ancestor);
+    storage.purge_aums(&to_delete);
+    Ok(last_active_ancestor)
 }
 
 /// A node's view of where its chain is, offered to a peer so the peer can work out what to send (Go
@@ -2266,6 +2611,26 @@ impl Authority {
             None,
         )?;
         Ok(out)
+    }
+
+    /// Delete historical AUMs from `storage` according to `opts`, returning the new oldest active
+    /// ancestor hash (Go `Authority.Compact`, `tka/tka.go:736-748`).
+    pub fn compact(
+        &self,
+        storage: &mut dyn CompactableAumStore,
+        opts: CompactionOptions,
+    ) -> Result<AumHash, TkaError> {
+        compact(storage, self.head, opts)
+    }
+
+    /// [`compact`](Self::compact) with an explicit wall-clock `now` for deterministic testing.
+    pub fn compact_at(
+        &self,
+        storage: &mut dyn CompactableAumStore,
+        opts: CompactionOptions,
+        now: std::time::SystemTime,
+    ) -> Result<AumHash, TkaError> {
+        compact_at(storage, self.head, opts, now)
     }
 }
 
@@ -8139,5 +8504,343 @@ mod tests {
             VerifiedAumChain::verify(&[g42, c1]).map(|_| ()),
             Err(TkaError::BadKeyState)
         );
+    }
+
+    /// Helper: build a signed `NoOp` child of `parent`, optionally with a distinct `seed` key_id
+    /// so sibling forks have distinct hashes (like Go `hashSeed` in `TestCompact`).
+    fn signed_noop_child(parent: AumHash, signer_seed: u8, fork_tag: Option<u8>) -> Aum {
+        let mut aum = Aum {
+            message_kind: AumKind::NoOp,
+            prev_aum_hash: Some(parent),
+            key: None,
+            key_id: fork_tag.map(|b| vec![b]).unwrap_or_default(),
+            state: None,
+            votes: None,
+            meta: Vec::new(),
+            signatures: Vec::new(),
+        };
+        sign_aum(&mut aum, &[signer_seed]);
+        aum
+    }
+
+    /// Helper: build a signed `Checkpoint` child of `parent` carrying `keys` and `state_id1`.
+    fn signed_checkpoint_child(parent: AumHash, signer_seeds: &[u8], state_id1: u64) -> Aum {
+        let mut cp = signed_checkpoint_genesis(signer_seeds, state_id1);
+        cp.prev_aum_hash = Some(parent);
+        cp.signatures.clear();
+        sign_aum(&mut cp, &[signer_seeds[0]]);
+        cp
+    }
+
+    /// Port of Go `TestCompact` (`tka/tailchonk_test.go:638-694`):
+    /// ```text
+    /// A -> B -> C -> C2 -> D -> E -> F -> G -> H
+    ///                |  -> F1 -> F2       | -> G2
+    ///                |  -> OLD
+    /// ```
+    /// A, B, C, D are checkpoints; F1 is young; MinChain=2, MinAge=1h.
+    /// Expects `last_active_ancestor == C` and purged set == `{A, B, OLD}`.
+    #[test]
+    fn compact_matches_go_test_compact() {
+        let now = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(10_000_000);
+        let old = now - std::time::Duration::from_secs(7200);
+
+        let a = signed_checkpoint_genesis(&[1], 1);
+        let b = signed_checkpoint_child(a.hash(), &[1], 1);
+        let c = signed_checkpoint_child(b.hash(), &[1], 1);
+        let c2 = signed_noop_child(c.hash(), 1, None);
+        let d = signed_checkpoint_child(c2.hash(), &[1], 1);
+        let e = signed_noop_child(d.hash(), 1, None);
+        let f = signed_noop_child(e.hash(), 1, None);
+        let g = signed_noop_child(f.hash(), 1, None);
+        let h = signed_noop_child(g.hash(), 1, None);
+
+        let f1 = signed_noop_child(c2.hash(), 1, Some(1));
+        let f2 = signed_noop_child(f1.hash(), 1, None);
+        let old_fork = signed_noop_child(c2.hash(), 1, Some(2));
+        let g2 = signed_noop_child(g.hash(), 1, Some(3));
+
+        let mut store = MemAumStore::new();
+        for aum in [
+            &a, &b, &c, &c2, &d, &e, &f, &g, &h, &f1, &f2, &old_fork, &g2,
+        ] {
+            store.insert_at(aum.clone(), old);
+        }
+        // Only F1 is young (committed at `now`).
+        store.set_commit_time(f1.hash(), now);
+
+        let opts = CompactionOptions {
+            min_chain: 2,
+            min_age: std::time::Duration::from_secs(3600),
+        };
+        let last_active = compact_at(&mut store, h.hash(), opts, now).expect("compact");
+        assert_eq!(last_active, c.hash(), "last active ancestor must be C");
+        assert_eq!(store.last_active_ancestor(), Some(c.hash()));
+
+        // A, B, OLD must be purged; everything else must remain.
+        for deleted in [&a, &b, &old_fork] {
+            assert!(
+                store.aum(&deleted.hash()).is_none(),
+                "expected {:?} to be purged",
+                deleted.hash()
+            );
+        }
+        for retained in [&c, &c2, &d, &e, &f, &g, &h, &f1, &f2, &g2] {
+            assert!(
+                store.aum(&retained.hash()).is_some(),
+                "expected {:?} to be retained",
+                retained.hash()
+            );
+        }
+    }
+
+    /// Port of Go `TestCompactLongButYoung` (`tka/tailchonk_test.go:696-722`): a chain of 100+
+    /// AUMs with checkpoints that are all younger than `min_age` keeps `genesis` as its
+    /// `last_active_ancestor` and deletes nothing.
+    #[test]
+    fn compact_long_but_young_retains_genesis() {
+        let now = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(10_000_000);
+        let genesis = signed_checkpoint_genesis(&[1], 1);
+        let mut store = MemAumStore::new();
+        store.insert_at(genesis.clone(), now);
+
+        let mut prev = genesis.hash();
+        for i in 1..=120usize {
+            let aum = if i % 50 == 0 {
+                signed_checkpoint_child(prev, &[1], 1)
+            } else {
+                signed_noop_child(prev, 1, None)
+            };
+            prev = store.insert_at(aum, now);
+        }
+        let before = store.len();
+
+        let opts = CompactionOptions {
+            min_chain: 5,
+            min_age: std::time::Duration::from_secs(3600),
+        };
+        let last_active = compact_at(&mut store, prev, opts, now).expect("compact");
+        assert_eq!(last_active, genesis.hash());
+        assert_eq!(store.len(), before, "young AUMs must not be purged");
+    }
+
+    /// Port of Go `TestAuthorityCompact` (`tka/tka_test.go:537-580`): `G -> A -> B -> C -> D -> E`
+    /// with checkpoints at `G` and `C` compacts down to `C -> D -> E` and still verifies to the
+    /// exact same head and trusted keys.
+    #[test]
+    fn authority_compact_matches_go_test_authority_compact() {
+        let now = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(10_000_000);
+        let old = now - std::time::Duration::from_secs(60);
+
+        let g = signed_checkpoint_genesis(&[1], 1);
+        let a = signed_noop_child(g.hash(), 1, None);
+        let b = signed_noop_child(a.hash(), 1, None);
+        let c = signed_checkpoint_child(b.hash(), &[1], 1);
+        let d = signed_noop_child(c.hash(), 1, None);
+        let e = signed_noop_child(d.hash(), 1, None);
+
+        let mut store = MemAumStore::new();
+        for aum in [&g, &a, &b, &c, &d, &e] {
+            store.insert_at(aum.clone(), old);
+        }
+        let chain = store.linear_chain_from(g.hash()).unwrap();
+        let auth = Authority::from_verified_chain(VerifiedAumChain::verify(&chain).unwrap());
+
+        let opts = CompactionOptions {
+            min_chain: 2,
+            min_age: std::time::Duration::from_nanos(1),
+        };
+        let new_oldest = auth.compact_at(&mut store, opts, now).expect("compact");
+        assert_eq!(new_oldest, c.hash());
+        assert_eq!(store.last_active_ancestor(), Some(c.hash()));
+        assert_eq!(store.len(), 3, "only C, D, E remain");
+
+        let compacted_chain = store.linear_chain_from(new_oldest).expect("walk from C");
+        assert_eq!(compacted_chain.len(), 3);
+        let reopened =
+            Authority::from_verified_chain(VerifiedAumChain::verify(&compacted_chain).unwrap());
+        assert_eq!(reopened.head(), auth.head());
+        assert_eq!(reopened.state(), auth.state());
+    }
+
+    /// Port of Go `TestSyncFromFarBehind` (`tka/sync_test.go:445-515`) and
+    /// `TestSyncFromFarBehindFork` (`tka/sync_test.go:526-615`): a client that compacted its
+    /// early history (both linear and with a losing fork) can still intersect and sync with a
+    /// control plane 800 AUMs ahead.
+    #[test]
+    fn sync_from_far_behind_and_fork_after_compaction() {
+        let now = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(10_000_000);
+        let old = now - COMPACTION_DEFAULTS.min_age - std::time::Duration::from_secs(86400);
+
+        // Two keys: key 1 (winning, 2 votes) and key 2 (losing, 1 vote).
+        let k1 = test_aum_key(1, 2);
+        let k2 = test_aum_key(2, 1);
+        let mut genesis =
+            Aum::new_genesis_checkpoint(vec![k1.clone(), k2.clone()], vec![vec![0x11; 32]])
+                .unwrap();
+        genesis.state.as_mut().unwrap().state_id1 = 7;
+        sign_aum(&mut genesis, &[1]);
+
+        let mut control_store = MemAumStore::new();
+        let mut client_store = MemAumStore::new();
+        control_store.insert_at(genesis.clone(), old);
+        client_store.insert_at(genesis.clone(), old);
+
+        let make_cp = |parent: AumHash| {
+            let mut cp =
+                Aum::new_genesis_checkpoint(vec![k1.clone(), k2.clone()], vec![vec![0x11; 32]])
+                    .unwrap();
+            cp.prev_aum_hash = Some(parent);
+            cp.state.as_mut().unwrap().state_id1 = 7;
+            sign_aum(&mut cp, &[1]);
+            cp
+        };
+
+        // 1. Generate 100 AUMs (2 checkpoints at 50 and 100) shared by both.
+        let mut head = genesis.hash();
+        for i in 1..=100usize {
+            let aum = if i % 50 == 0 {
+                make_cp(head)
+            } else {
+                signed_noop_child(head, 1, None)
+            };
+            head = aum.hash();
+            control_store.insert_at(aum.clone(), old);
+            client_store.insert_at(aum, old);
+        }
+
+        let client_chain = client_store.linear_chain_from(genesis.hash()).unwrap();
+        let client_auth =
+            Authority::from_verified_chain(VerifiedAumChain::verify(&client_chain).unwrap());
+
+        // 2. Compact client state using Go's COMPACTION_DEFAULTS.
+        let before = client_store.len();
+        let client_oldest = client_auth
+            .compact_at(&mut client_store, COMPACTION_DEFAULTS, now)
+            .expect("compact");
+        assert!(
+            client_store.len() < before,
+            "compaction must shrink store ({} -> {})",
+            before,
+            client_store.len()
+        );
+
+        // 3. Add a losing fork on the client (signed by key 2, 1 vote).
+        let losing_aum = signed_noop_child(head, 2, Some(99));
+        client_store.insert_at(losing_aum.clone(), now);
+        let client_chain = client_store.linear_chain_from(client_oldest).unwrap();
+        let client_auth =
+            Authority::from_verified_chain(VerifiedAumChain::verify(&client_chain).unwrap());
+
+        // 4. Advance control 800 AUMs ahead (with checkpoints every 50 AUMs).
+        let mut control_head = head;
+        for i in 1..=800usize {
+            let aum = if i % 50 == 0 {
+                make_cp(control_head)
+            } else {
+                signed_noop_child(control_head, 1, None)
+            };
+            control_head = control_store.insert_at(aum, now);
+        }
+        let control_chain = control_store.linear_chain_from(genesis.hash()).unwrap();
+        let control_auth =
+            Authority::from_verified_chain(VerifiedAumChain::verify(&control_chain).unwrap());
+
+        // 5. Verify both sides find an intersection and exchange missing AUMs.
+        let control_offer = control_auth
+            .sync_offer(&control_store, genesis.hash())
+            .expect("control offer");
+        let client_offer = client_auth
+            .sync_offer(&client_store, client_oldest)
+            .expect("client offer");
+
+        let client_to_control = client_auth
+            .missing_aums(&client_store, &control_offer, client_oldest)
+            .expect("client finds intersection with far-ahead control");
+        assert!(
+            client_to_control
+                .iter()
+                .any(|a| a.hash() == losing_aum.hash()),
+            "client offers its forked AUM"
+        );
+
+        let control_to_client = control_auth
+            .missing_aums(&control_store, &client_offer, genesis.hash())
+            .expect("control finds intersection with compacted forked client");
+        assert!(
+            control_to_client.len() >= 800,
+            "control sends the 800+ missing AUMs"
+        );
+
+        for aum in control_to_client {
+            client_store.insert_at(aum, now);
+        }
+        let synced_chain = client_store
+            .linear_chain_from(client_oldest)
+            .expect("synced chain walks");
+        let synced_auth =
+            Authority::from_verified_chain(VerifiedAumChain::verify(&synced_chain).unwrap());
+        assert_eq!(synced_auth.head(), control_head);
+    }
+
+    /// Proves that a chain growing past `MAX_SYNC_ITER` (2000 AUMs) cannot be walked from genesis
+    /// without compaction, but syncs cleanly past 2200 AUMs when the client compacts along the way.
+    #[test]
+    fn chain_over_2000_aums_syncs_with_compaction() {
+        let base_time =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(10_000_000);
+        let genesis = signed_checkpoint_genesis(&[1], 1);
+
+        let mut full_chain = Vec::with_capacity(2201);
+        full_chain.push(genesis.clone());
+        let mut prev = genesis.hash();
+        for i in 1..=2200usize {
+            let aum = if i % 50 == 0 {
+                signed_checkpoint_child(prev, &[1], 1)
+            } else {
+                signed_noop_child(prev, 1, None)
+            };
+            prev = aum.hash();
+            full_chain.push(aum);
+        }
+
+        // Without compaction, a store holding all 2201 AUMs hits MAX_SYNC_ITER (2000).
+        let uncompacted = MemAumStore::from_aums(full_chain.iter().cloned());
+        assert_eq!(
+            uncompacted.linear_chain_from(genesis.hash()).unwrap_err(),
+            TkaError::BadChain,
+            "uncompacted 2201-AUM chain must exceed MAX_SYNC_ITER"
+        );
+
+        // With compaction between batches (advancing the clock past COMPACTION_DEFAULTS.min_age),
+        // the client stays small and syncs all the way to AUM #2200.
+        let mut client_store = MemAumStore::new();
+        let mut clock = base_time;
+        client_store.insert_at(genesis.clone(), clock);
+        let mut oldest = genesis.hash();
+        let mut auth =
+            Authority::from_verified_chain(VerifiedAumChain::verify(&[genesis]).unwrap());
+
+        for batch in full_chain[1..].chunks(100) {
+            clock += COMPACTION_DEFAULTS.min_age + std::time::Duration::from_secs(60);
+            for aum in batch {
+                client_store.insert_at(aum.clone(), clock);
+            }
+            let linear = client_store.linear_chain_from(oldest).expect("walkable");
+            auth = Authority::from_verified_chain(VerifiedAumChain::verify(&linear).unwrap());
+
+            // Advance clock past min_age so older checkpoints can compact out.
+            clock += COMPACTION_DEFAULTS.min_age + std::time::Duration::from_secs(60);
+            oldest = auth
+                .compact_at(&mut client_store, COMPACTION_DEFAULTS, clock)
+                .expect("compact");
+            assert!(
+                client_store.len() < 150,
+                "compacted store stayed bounded: {}",
+                client_store.len()
+            );
+        }
+
+        assert_eq!(auth.head(), full_chain.last().unwrap().hash());
     }
 }

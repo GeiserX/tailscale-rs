@@ -419,7 +419,9 @@ async fn advance(
     // Reconstruct control's offer from the response so we can compute what *control* is missing.
     let control_offer = parse_offer(&offer_resp.head, &offer_resp.ancestors)?;
     if control_offer.head == local_offer.head {
-        // Up to date: Go returns here, with no Inform and no send (`tailnet-lock.go:461-464`).
+        // Up to date: Go returns from `tkaSyncLocked` with no Inform and no send
+        // (`tailnet-lock.go:461-464`), then runs `Compact` (`tailnet-lock.go:427-433`).
+        let oldest = compact_after_sync(&authority, &mut store, oldest);
         return Ok(SyncedTka {
             authority,
             store,
@@ -454,11 +456,28 @@ async fn advance(
         tracing::warn!(error = ?e, "TKA sync/send failed (local Authority already advanced)");
     }
 
+    // Go `tkaSyncIfNeeded` (`ipn/ipnlocal/tailnet-lock.go:427-433`): compact after every sync so
+    // storage stays bounded and chains longer than MAX_SYNC_ITER (2000) keep syncing.
+    let oldest = compact_after_sync(&authority, &mut store, oldest);
+
     Ok(SyncedTka {
         authority: Arc::new(authority),
         store,
         oldest,
     })
+}
+
+/// Compact `store` after a sync using [`ts_tka::COMPACTION_DEFAULTS`] (Go `tkaSyncIfNeeded`,
+/// `ipn/ipnlocal/tailnet-lock.go:427-433`). Returns the new `oldest` ancestor, or keeps `oldest`
+/// if compaction fails.
+fn compact_after_sync(authority: &Authority, store: &mut MemAumStore, oldest: AumHash) -> AumHash {
+    match authority.compact(store, ts_tka::COMPACTION_DEFAULTS) {
+        Ok(new_oldest) => new_oldest,
+        Err(e) => {
+            tracing::warn!(error = %e, "TKA compaction failed; keeping prior oldest ancestor");
+            oldest
+        }
+    }
 }
 
 /// Go `tkaSyncIfNeeded`'s disable branch (`tailnet-lock.go:384-414`): with control reporting the
@@ -1247,5 +1266,102 @@ mod first_sync_tests {
             vec![ours.serialize()],
             "our AUM is offered to control"
         );
+    }
+
+    /// End-to-end `sync_tka_with` over a chain longer than `MAX_SYNC_ITER` (2000 AUMs):
+    /// `advance` compacts the local store after each sync (Go `tailnet-lock.go:427-433`),
+    /// advancing `oldest` to a newer checkpoint so the store stays bounded and sync keeps working
+    /// past 2100 AUMs, including persistence round-trip (`encode_chain`/`synced_from_encoded_chain`).
+    #[tokio::test]
+    async fn compaction_allows_chain_over_2000_aums_to_sync() {
+        let signer = SigningKey::from_bytes(&[7u8; 32]);
+        let genesis = signed_genesis(&signer);
+
+        let mut chain = Vec::with_capacity(2101);
+        chain.push(genesis.clone());
+        let mut prev = genesis.hash();
+        for i in 1..=2100usize {
+            let mut aum = if i % 50 == 0 {
+                let mut cp = signed_genesis(&signer);
+                cp.prev_aum_hash = Some(prev);
+                cp.signatures.clear();
+                cp
+            } else {
+                Aum {
+                    message_kind: ts_tka::AumKind::NoOp,
+                    prev_aum_hash: Some(prev),
+                    key: None,
+                    key_id: Vec::new(),
+                    state: None,
+                    votes: None,
+                    meta: Vec::new(),
+                    signatures: Vec::new(),
+                }
+            };
+            aum.sign(&signer);
+            prev = aum.hash();
+            chain.push(aum);
+        }
+
+        let mut synced = {
+            let control = StubControl::offer_fails_after(&genesis);
+            sync_tka_with(&control, node_key(), None)
+                .await
+                .expect("bootstrap")
+                .expect("lock")
+        };
+
+        let aged = std::time::SystemTime::now()
+            - ts_tka::COMPACTION_DEFAULTS.min_age
+            - std::time::Duration::from_secs(3600);
+
+        // Sync in 100-AUM batches past 2000 AUMs, aging existing AUMs before each sync to
+        // simulate >2 weeks elapsing so COMPACTION_DEFAULTS compacts older checkpoints out.
+        for chunk_start in (1..chain.len()).step_by(100) {
+            let chunk_end = (chunk_start + 100).min(chain.len());
+            let batch: Vec<Vec<u8>> = chain[chunk_start..chunk_end]
+                .iter()
+                .map(Aum::serialize)
+                .collect();
+            let batch_head = chain[chunk_end - 1].hash().to_base32();
+            // Control offers the prior head as ancestor (which is always in the client's store).
+            let ancestor = chain[chunk_start - 1].hash().to_base32();
+
+            // Age all currently held AUMs past COMPACTION_DEFAULTS.min_age.
+            for h in ts_tka::CompactableAumStore::all_aums(&synced.store) {
+                synced.store.set_commit_time(h, aged);
+            }
+
+            let control = StubControl::offer_answers_after(&genesis, move || {
+                Ok(TkaSyncOfferResponse {
+                    head: batch_head.clone(),
+                    ancestors: vec![ancestor.clone()],
+                    missing_aums: batch.clone(),
+                })
+            });
+
+            synced = sync_tka_with(&control, node_key(), Some(synced))
+                .await
+                .expect("batch sync past 2000 AUMs")
+                .expect("lock");
+            assert!(
+                synced.store.len() < 300,
+                "store stayed bounded after compaction: {}",
+                synced.store.len()
+            );
+        }
+
+        assert!(synced.authority.head_matches(&chain.last().unwrap().hash()));
+        assert_ne!(
+            synced.oldest,
+            genesis.hash(),
+            "oldest ancestor advanced past genesis"
+        );
+
+        // Compacted chain round-trips through cold-start persistence.
+        let blob = encode_chain(&synced.store, synced.oldest).expect("encode compacted chain");
+        let reloaded = synced_from_encoded_chain(&blob).expect("reload compacted chain");
+        assert_eq!(reloaded.authority.head(), synced.authority.head());
+        assert_eq!(reloaded.oldest, synced.oldest);
     }
 }
