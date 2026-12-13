@@ -94,7 +94,6 @@ The full list, with what is coming and what is not supported, is on [Status](sta
 
 ## What it does not do yet
 
-- Forward exactly like Go as an exit node or subnet router: a forwarded connection to a dead backend is closed instead of refused.
 - Renew an HTTPS certificate while a TLS listener runs.
 - Peer relays as a client, private DERP relays and Taildrive.
 - Birthday-paradox port spraying for symmetric NATs. Hard-NAT `Stun4LocalPort` candidates are implemented, but behind some NATs a flow stays relayed through DERP, which caps its throughput.

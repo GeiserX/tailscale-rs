@@ -56,11 +56,12 @@ These are features that are currently implemented:
     - Being a subnet router or exit node (`advertise_routes`, `advertise_exit_node`, also settable at
       runtime); inbound flows are dialed out by the forwarder, and exit egress can go through an
       upstream proxy (`exit_proxy`)
-    - Taildrop send and receive over a direct path
+    - Taildrop send and receive over a direct path, including waiting for received files
     - HTTPS certificates through ACME DNS-01 (`listen_tls`, `get_certificate`, feature `acme`)
     - Tailscale Serve: the stored config in Go's `ipn.ServeConfig` shape (`set_serve_config`)
     - Tailscale Funnel, the client leg (`listen_funnel`)
-    - Tailscale SSH server, login shell with policy-driven session recording (`listen_ssh`, feature `ssh`)
+    - Tailscale SSH server, login shell, check mode and policy-driven session recording
+      (`listen_ssh`, feature `ssh`)
     - Tailscale Services, the consuming side (`listen_service` binds a service the netmap granted)
     - Peer relays, the receiving side (answering a relay a peer allocated)
     - Client metrics as unlabelled counters (`Device::metrics`) and application capabilities in WhoIs
@@ -89,11 +90,8 @@ Unsupported features
 
 - Networking
     - Peer relays, the client side (finding a relay server and allocating one)
-    - Exit Nodes, one gap when being one: a forwarded connection to a dead backend is closed instead
-      of refused
     - Private DERP relays
-    - Subnet Routers, two gaps when being one: a forwarded connection to a dead backend is closed
-      instead of refused, and pings to hosts on the subnet get no answer
+    - Subnet Routers, one gap when being one: pings to hosts on the subnet get no answer
 - Platforms
     - AIX
     - Android
@@ -115,7 +113,7 @@ Unsupported features
     - Mullvad VPN
     - Node Sharing
     - Taildrive
-    - Taildrop through a relay, and arrival notifications
+    - Taildrop through a relay
     - Tailnet Lock — *enforcement is supported* (per-peer key-signature verification is wired and
       actively fails closed once a lock is synced — an unsigned or unauthorized peer is dropped; see
       [SECURITY.md](https://github.com/GeiserX/tailscale-rs/blob/main/SECURITY.md)). What is **not** yet supported: multi-node `tka/init` enrollment,
@@ -124,7 +122,8 @@ Unsupported features
     - Tailscale Funnel, the public relay leg (Tailscale-operated)
     - Tailscale Serve identity headers (`Tailscale-User-*`), and the Serve options this repository
       refuses on purpose (the stored config and its handlers are implemented)
-    - Tailscale SSH beyond a login shell: exec, SFTP, port forwarding and check mode
+    - Tailscale SSH beyond a login shell and check mode: exec, SFTP, port forwarding and nonzero
+      `SessionDuration` limits
     - Tailscale Services: advertising at runtime, and Go's TLS and app-capability service modes
     - Webhooks
 - Any other features not listed in "Implemented" or "Coming Soon"
