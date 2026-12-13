@@ -291,7 +291,9 @@ impl Owner {
             routes.clone(),
             Arc::downgrade(&self.tasks),
             reject.clone(),
-            crate::icmp_ping::system_ping_fn(),
+            dialer
+                .relays_subnet_ping()
+                .then(crate::icmp_ping::system_ping_fn),
         );
         let tasks = Arc::downgrade(&self.tasks);
         let state = self.state.clone();
@@ -777,5 +779,8 @@ mod tests {
             h.gate.consume(&echo),
             "subnet ICMP echo request must be consumed by the ping relay, not passed to smoltcp"
         );
+        // The test dialer keeps `RealDialer::relays_subnet_ping`'s fail-closed default, so the
+        // host ping must not even start.
+        assert!(lock(&h.owner.tasks).is_empty(), "ping started for a dialer that forbids it");
     }
 }

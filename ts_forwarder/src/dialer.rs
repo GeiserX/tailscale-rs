@@ -86,6 +86,17 @@ pub trait RealDialer: Send + Sync + 'static {
         class: FlowClass,
         dst: SocketAddr,
     ) -> impl Future<Output = Result<DialedUdp, DialError>> + Send;
+
+    /// Whether an ICMP echo to a subnet-route destination may be answered by running a ping from
+    /// this host (Go `wgengine/netstack/netstack.go:1494-1520` relays it with the host's `ping`).
+    ///
+    /// That ping leaves from this host's own address. Only a dialer whose subnet flows also leave
+    /// from this host may allow it; a dialer that sends them through another egress (a proxy)
+    /// must not, or a peer's ping would reveal the address the proxy hides. Defaults to `false`
+    /// (fail closed): the echo is then consumed without a reply.
+    fn relays_subnet_ping(&self) -> bool {
+        false
+    }
 }
 
 /// Dials real OS sockets bound to `0.0.0.0:0` for subnet routes; refuses exit-node egress.
@@ -128,6 +139,11 @@ impl RealDialer for DirectDialer {
             }
             FlowClass::ExitNode => Err(DialError::ExitEgressRefused),
         }
+    }
+
+    fn relays_subnet_ping(&self) -> bool {
+        // Subnet flows are dialed from this host, so a ping from here takes the same path.
+        true
     }
 }
 
@@ -180,6 +196,11 @@ impl RealDialer for HostExitDialer {
             sock,
             spoof_src: dst.ip(),
         })
+    }
+
+    fn relays_subnet_ping(&self) -> bool {
+        // Subnet flows are dialed from this host, so a ping from here takes the same path.
+        true
     }
 }
 
@@ -244,6 +265,10 @@ impl<D: RealDialer> RealDialer for ExitDnsDialer<D> {
             return Ok(dialed);
         }
         self.inner.dial_udp(class, dst).await
+    }
+
+    fn relays_subnet_ping(&self) -> bool {
+        self.inner.relays_subnet_ping()
     }
 }
 
@@ -543,6 +568,11 @@ impl RealDialer for ProxyExitDialer {
         tracing::debug!(%dst, "proxy UDP dial refused (anti-leak): no UDP tunnel, no direct fallback");
         Err(DialError::ProxyUdpUnsupported)
     }
+
+    fn relays_subnet_ping(&self) -> bool {
+        // Subnet flows leave through the proxy; a ping from this host would leak its address.
+        false
+    }
 }
 
 /// Perform a SOCKS5 (RFC 1928) handshake over `stream`, requesting a CONNECT tunnel to `dst`.
@@ -763,6 +793,23 @@ fn unspecified_v4() -> SocketAddr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A subnet ping runs from this host, so only dialers that send subnet flows from this host
+    /// may relay one. A proxy dialer hides this host's address and must never ping from it.
+    #[test]
+    fn only_host_dialers_relay_subnet_pings() {
+        let proxy = ProxyExitDialer::new(ProxyConfig {
+            addr: "127.0.0.1:1080".parse().unwrap(),
+            scheme: ProxyScheme::Socks5,
+            auth: None,
+        });
+        let upstream = "127.0.0.1:53".parse().unwrap();
+        assert!(DirectDialer.relays_subnet_ping());
+        assert!(HostExitDialer.relays_subnet_ping());
+        assert!(ExitDnsDialer::new(HostExitDialer, upstream).relays_subnet_ping());
+        assert!(!proxy.relays_subnet_ping());
+        assert!(!ExitDnsDialer::new(proxy, upstream).relays_subnet_ping());
+    }
 
     #[tokio::test]
     async fn direct_dialer_refuses_exit_node_tcp() {
