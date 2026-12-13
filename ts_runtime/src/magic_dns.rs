@@ -13,7 +13,8 @@
 //!   negative route — names under it are `NXDOMAIN` (Go keeps them on the built-in resolver; for
 //!   us that means fail-closed unless an overlay/extra record matched first).
 //! - **Recursive** ([`DnsConfig::fallback_resolvers`] / [`DnsConfig::resolvers`]): names matching
-//!   no route are forwarded to the fallback resolvers, else the global resolvers.
+//!   no route are forwarded to the fallback resolvers, else the global resolvers, else the active
+//!   exit node's DoH proxy.
 //! - **Fail closed**: if no route and no resolver is configured, an unknown name is `NXDOMAIN`.
 //! - **A refusing upstream does not end a forward**: a `REFUSED` or `SERVFAIL` from one upstream is
 //!   a *soft* error — the next upstream on the route (or in the fallback list) is tried. A refusal
@@ -357,6 +358,12 @@ impl DnsView {
         }
         if !self.cfg.resolvers.is_empty() {
             return Upstreams::Recursive(&self.cfg.resolvers);
+        }
+        // An active exit node that proxies DNS is itself the default resolver when nothing else
+        // is configured (Go v1.106.0 ipn/ipnlocal/node_backend.go:1674-1690 adds its DoH URL to
+        // `DefaultResolvers`). `recursive_plan` delegates the empty list to it.
+        if self.exit_doh.is_some() {
+            return Upstreams::Recursive(&[]);
         }
         Upstreams::None
     }
@@ -751,7 +758,9 @@ fn forward_or_nxdomain(
         // Anti-leak / IPv6-off: only forward over IPv4 upstreams; never open a v6 socket.
         .filter(SocketAddr::is_ipv4)
         .collect();
-    if upstreams.is_empty() {
+    // A recursive forward with an active exit-node DoH proxy needs no local upstream:
+    // `recursive_plan` delegates it to the exit node.
+    if upstreams.is_empty() && !(recursive && view.exit_doh.is_some()) {
         // We had a route but every resolver was filtered out (IPv6-only): we cannot forward this
         // off-tailnet name, so soft-fail rather than assert non-existence.
         Decision::Reply(servfail)
@@ -6070,6 +6079,36 @@ mod tests {
             recursive_plan(&view, vec!["8.8.8.8:53".parse().unwrap()]),
             RecursivePlan::Doh(doh)
         );
+    }
+
+    // Go v1.106.0 ipn/ipnlocal/node_backend.go:1674-1690: an exit node that proxies DNS is the
+    // default resolver even when control sends no resolver of its own. Without it the name has
+    // nowhere to go and is a SERVFAIL.
+    #[test]
+    fn exit_node_doh_is_the_default_resolver_without_configured_resolvers() {
+        let mut view = view_with_routes(std::collections::BTreeMap::new(), vec![], vec![]);
+        let global = build_query(0x502, &["example", "com"], 1, 1);
+        assert!(
+            matches!(decide(&view, &global), Some(Decision::Reply(_))),
+            "no resolver and no exit node: nothing to forward to"
+        );
+
+        let doh: SocketAddr = "100.64.0.5:8080".parse().unwrap();
+        view.exit_doh = Some(doh);
+        match decide(&view, &global).expect("decides") {
+            Decision::Forward {
+                upstreams,
+                recursive,
+                ..
+            } => {
+                assert!(recursive);
+                assert_eq!(
+                    forward_plan(&view, upstreams, recursive),
+                    RecursivePlan::Doh(doh)
+                );
+            }
+            Decision::Reply(_) => panic!("expected a forward to the exit node"),
+        }
     }
 
     #[test]

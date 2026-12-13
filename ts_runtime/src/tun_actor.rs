@@ -533,59 +533,37 @@ pub(crate) fn host_routes_from_node(
     }
 }
 
-/// Translate the control DNS config into the host resolver programming for the TUN (the
-/// `ts_runtime` boundary, mirroring [`tun_config_from_control`]).
+/// Whether quad-100 must be the host's **primary** resolver rather than a split-DNS one.
 ///
-/// When MagicDNS is enabled the host resolver is pointed at the MagicDNS service IP
-/// `100.100.100.100` — Go's model: the host sends queries to quad-100, the UP pump intercepts them
-/// in the datapath and answers in-process via the shared responder ([`plan_intercept`]). There
-/// is NO host loopback socket. When MagicDNS is disabled, `nameservers` stays empty (a documented
-/// no-op in both the macOS and Linux `apply_dns` impls) so we never point the resolver at a dead
-/// address — fail-closed.
+/// Ports when Go fills `DefaultResolvers` (v1.106.0 `ipn/ipnlocal/node_backend.go:1674-1730`),
+/// which `net/dns/manager.go:394-400` turns into quad-100 as the OS's only nameserver:
 ///
-/// `accept_dns` (`--accept-dns` / `CorpDNS`) gates this exactly like `magic_dns`: when `false` the
-/// node ignores the tailnet DNS config, so the host resolver is NOT pointed at quad-100 (the
-/// responder would `REFUSED` every query anyway) and no search domains are programmed — fail-closed,
-/// the same empty-config behavior as MagicDNS off.
+/// 1. The active exit node proxies DNS over peerAPI DoH (`node_backend.go:1674-1690`).
+/// 2. Control sends global resolvers (`node_backend.go:1695-1696`).
+/// 3. A WireGuard-only exit node advertises resolvers (`node_backend.go:1697-1701`).
+/// 4. An exit node is active and control sends fallback resolvers (`node_backend.go:1715-1729`).
 ///
-/// `match_domains` carries the suffixes the host resolver is **scoped** to when MagicDNS is enabled
-/// **and** accepted: the tailnet search domains UNION the split-DNS route suffixes (Go
-/// `dns.OSConfig.MatchDomains`, which is the search domains plus the non-global `Routes` keys). The
-/// host layer scopes the MagicDNS resolver to exactly these suffixes; a suffix it lists is sent into
-/// the TUN datapath, everything else stays on the host's normal resolver. The route keys are already
-/// canonicalized and the global `.`/empty route is dropped at `DnsConfig` parse time, so this can
-/// never re-introduce a catch-all scope.
-///
-/// When this set is **empty** (MagicDNS on but no search domain and no split-DNS route — a valid
-/// control state), the host layer installs **no** resolver rather than a global one (matching Go
-/// `manager_darwin.go`, which writes zero `/etc/resolver/*` files and never a primary resolver). See
-/// the `match_domains.is_empty()` guard in `ts_host_net`'s macOS `apply_dns`.
-/// Whether the control DNS config and active exit peer require quad-100 to be installed as the
-/// host's **primary** (global) resolver rather than a split-DNS resolver.
-///
-/// Ports Go v1.106.0 `ipn/ipnlocal/node_backend.go:1674-1730` (`dnsConfigForNetmap` populating
-/// `DefaultResolvers`) and `net/dns/manager.go:394-400` (`compileConfig` emitting
-/// `Nameservers = serviceIPs` with empty `MatchDomains` whenever `DefaultResolvers` is non-empty):
-///
-/// 1. Active exit node with a peerAPI DoH proxy (`node_backend.go:1674-1690`).
-/// 2. Control-pushed global resolvers (`DNSConfig.Resolvers` non-empty, `node_backend.go:1695-1696`).
-/// 3. WireGuard-only exit node advertising DNS resolvers (`node_backend.go:1697-1701`).
-/// 4. Active exit node without a DoH proxy when `FallbackResolvers` is non-empty
-///    (`node_backend.go:1715-1729`).
+/// Unlike Go, it also asks whether quad-100 can answer every other name: through the exit node's
+/// DoH proxy, or over an IPv4 recursive upstream (`DnsView::route_for`). The
+/// responder drops non-UDP and IPv6 upstreams and does not use a WireGuard-only exit node's
+/// resolvers yet, and a primary resolver that can only answer SERVFAIL would break every lookup on
+/// the host. In that case the host keeps its own resolver and quad-100 stays split.
 fn has_default_resolvers(
     dns: &ts_control::DnsConfig,
     exit_node: Option<&ts_control::Node>,
 ) -> bool {
-    if exit_node.is_some_and(|n| n.peerapi_doh_addr().is_some()) {
-        return true;
-    }
-    if !dns.resolvers.is_empty() {
-        return true;
-    }
-    if exit_node.is_some_and(|n| n.is_wireguard_only && !n.exit_node_dns_resolvers.is_empty()) {
-        return true;
-    }
-    exit_node.is_some() && !dns.fallback_resolvers.is_empty()
+    let exit_doh = exit_node.is_some_and(|n| n.peerapi_doh_addr().is_some());
+    let go_default = exit_doh
+        || !dns.resolvers.is_empty()
+        || exit_node.is_some_and(|n| n.is_wireguard_only && !n.exit_node_dns_resolvers.is_empty())
+        || (exit_node.is_some() && !dns.fallback_resolvers.is_empty());
+    // The same list, in the same order, as `DnsView::route_for` recurses to.
+    let recursive = if dns.fallback_resolvers.is_empty() {
+        &dns.resolvers
+    } else {
+        &dns.fallback_resolvers
+    };
+    go_default && (exit_doh || recursive.iter().any(|r| r.udp_addr().is_ipv4()))
 }
 
 #[cfg(test)]
@@ -597,48 +575,64 @@ pub(crate) fn host_dns_from_dns_config(
     host_dns_from_dns_config_with_exit(dns, if_name, accept_dns, None)
 }
 
+/// Translate the control DNS config into the host resolver programming for the TUN (the
+/// `ts_runtime` boundary, mirroring [`tun_config_from_control`]).
+///
+/// When MagicDNS is enabled the host resolver is pointed at the MagicDNS service IP
+/// `100.100.100.100` — Go's model: the host sends queries to quad-100, the UP pump intercepts them
+/// in the datapath and answers in-process via the shared responder ([`plan_intercept`]). There
+/// is NO host loopback socket. When MagicDNS is disabled, `nameservers` stays empty so we never
+/// point the resolver at a responder that refuses every query — fail-closed. Go fills
+/// `DefaultResolvers` whether or not MagicDNS is on (`node_backend.go:1695-1696`) and so still
+/// installs quad-100; our responder serves nothing with MagicDNS off (`magic_dns::decide`), so we
+/// do not.
+///
+/// `accept_dns` (`--accept-dns` / `CorpDNS`) gates this exactly like `magic_dns`: when `false` the
+/// node ignores the tailnet DNS config, so the host resolver is NOT pointed at quad-100 (the
+/// responder would `REFUSED` every query anyway) and no search domains are programmed — fail-closed,
+/// the same empty-config behavior as MagicDNS off.
+///
+/// With default resolvers ([`has_default_resolvers`]) quad-100 is the primary resolver:
+/// `match_domains` is the search domains plus [`ts_host_net::PRIMARY_RESOLVER_DOMAIN`] (Go
+/// `OSConfig` with `SearchDomains` and no `MatchDomains`, `net/dns/manager.go:363-367,394-400`).
+///
+/// Otherwise `match_domains` carries the suffixes the host resolver is **scoped** to: the tailnet
+/// search domains UNION the split-DNS route suffixes (Go `dns.OSConfig.MatchDomains`, which is the
+/// search domains plus the non-global `Routes` keys). A suffix it lists is sent into the TUN
+/// datapath, everything else stays on the host's normal resolver. The route keys are already
+/// canonicalized and the global `.`/empty route is dropped at `DnsConfig` parse time, so this can
+/// never re-introduce a catch-all scope. When this set is **empty** (MagicDNS on but no search
+/// domain and no split-DNS route — a valid control state), the result is empty and the host layer
+/// installs **no** resolver rather than a global one.
 fn host_dns_from_dns_config_with_exit(
     dns: Option<&ts_control::DnsConfig>,
     if_name: String,
     accept_dns: bool,
     exit_node: Option<&ts_control::Node>,
 ) -> ts_host_net::HostDns {
+    let empty = |if_name| ts_host_net::HostDns {
+        if_name,
+        nameservers: vec![],
+        match_domains: vec![],
+    };
     let Some(d) = dns.filter(|d| accept_dns && d.magic_dns) else {
-        return ts_host_net::HostDns {
-            if_name,
-            nameservers: vec![],
-            match_domains: vec![],
-        };
+        return empty(if_name);
     };
 
-    // Go v1.106.0 net/dns/manager.go:394-400: when default/global resolvers are active, quad-100
-    // becomes the host's primary resolver (`Nameservers = [100.100.100.100]`, `MatchDomains = []`).
-    if has_default_resolvers(d, exit_node) {
-        return ts_host_net::HostDns {
-            if_name,
-            nameservers: vec![MAGIC_DNS_IP],
-            match_domains: vec![],
-        };
-    }
-
-    // Split DNS: search domains first, then any split-DNS route suffix not already covered,
-    // deduped while preserving order (Go `MatchDomains` = SearchDomains ∪ Routes keys).
     let mut match_domains = d.search_domains.clone();
-    for suffix in d.routes.keys() {
-        if !match_domains.contains(suffix) {
-            match_domains.push(suffix.clone());
+    if has_default_resolvers(d, exit_node) {
+        match_domains.push(ts_host_net::PRIMARY_RESOLVER_DOMAIN.to_owned());
+    } else {
+        // Search domains first, then any split-DNS route suffix not already covered, deduped
+        // while preserving order.
+        for suffix in d.routes.keys() {
+            if !match_domains.contains(suffix) {
+                match_domains.push(suffix.clone());
+            }
         }
-    }
-
-    // With no global resolvers and no split domains, there is nothing to route to quad-100.
-    // Emit empty nameservers so the host backend withdraws/installs nothing rather than treating
-    // empty `match_domains` as a primary resolver.
-    if match_domains.is_empty() {
-        return ts_host_net::HostDns {
-            if_name,
-            nameservers: vec![],
-            match_domains: vec![],
-        };
+        if match_domains.is_empty() {
+            return empty(if_name);
+        }
     }
 
     ts_host_net::HostDns {
@@ -3175,95 +3169,77 @@ mod tests {
         assert!(host.match_domains.is_empty());
     }
 
-    // Go v1.106.0 ipn/ipnlocal/node_backend.go:1674-1730 and net/dns/manager.go:394-400:
-    // global resolvers or exit-node DNS promote quad-100 to the primary host resolver
-    // (`nameservers = [100.100.100.100]`, `match_domains = []`).
+    // Go v1.106.0 ipn/ipnlocal/node_backend.go:1674-1730 and net/dns/manager.go:363-367,394-400:
+    // default resolvers make quad-100 the primary host resolver, with the search domains kept and
+    // the root added. Split routes no longer matter then, because every name goes to quad-100.
     #[test]
     fn host_dns_promotes_to_primary_for_global_resolvers_and_exit_node_dns() {
-        // 1. Control-pushed global resolvers (even when search domains are present).
-        let global_cfg = ts_control::DnsConfig {
-            magic_dns: true,
-            search_domains: vec!["tailnet.ts.net".to_owned()],
-            resolvers: vec![udp_resolver("1.1.1.1:53")],
-            ..Default::default()
+        let primary = vec![
+            "tailnet.ts.net".to_owned(),
+            ts_host_net::PRIMARY_RESOLVER_DOMAIN.to_owned(),
+        ];
+        let split = vec!["tailnet.ts.net".to_owned(), "corp.example".to_owned()];
+        let cfg = |resolvers: Vec<ts_control::DnsResolver>,
+                   fallback: Vec<ts_control::DnsResolver>| {
+            ts_control::DnsConfig {
+                magic_dns: true,
+                search_domains: vec!["tailnet.ts.net".to_owned()],
+                routes: [(
+                    "corp.example".to_owned(),
+                    vec![udp_resolver("10.1.0.53:53")],
+                )]
+                .into(),
+                resolvers,
+                fallback_resolvers: fallback,
+                ..Default::default()
+            }
         };
-        let primary = super::desired_host_dns(Some(&global_cfg), "tun0".into(), true, false, None);
-        assert_eq!(primary.nameservers, vec![MAGIC_DNS_IP]);
-        assert!(primary.match_domains.is_empty());
-
-        // 2. Active exit node with DoH DNS proxy promotes even without global resolvers.
-        let split_cfg = ts_control::DnsConfig {
-            magic_dns: true,
-            search_domains: vec!["tailnet.ts.net".to_owned()],
-            ..Default::default()
+        let domains = |cfg: &ts_control::DnsConfig, exit: Option<&ts_control::Node>| {
+            let dns = super::desired_host_dns(Some(cfg), "tun0".into(), true, false, exit);
+            assert_eq!(dns.nameservers, vec![MAGIC_DNS_IP]);
+            dns.match_domains
         };
         let doh_exit = exit_peer("exit1", "100.64.0.2", 41234);
-        let with_doh = super::desired_host_dns(
-            Some(&split_cfg),
-            "tun0".into(),
-            true,
-            false,
-            Some(&doh_exit),
-        );
-        assert_eq!(with_doh.nameservers, vec![MAGIC_DNS_IP]);
-        assert!(with_doh.match_domains.is_empty());
-
-        // 3. WireGuard-only exit node advertising DNS resolvers.
+        let plain_exit = tailnet_peer("old-exit", 4, "100.64.0.4", &["0.0.0.0/0"]);
         let mut wg_exit = tailnet_peer("wg-exit", 3, "100.64.0.3", &["0.0.0.0/0"]);
         wg_exit.is_wireguard_only = true;
         wg_exit.exit_node_dns_resolvers = vec![udp_resolver("10.0.0.53:53")];
-        let with_wg =
-            super::desired_host_dns(Some(&split_cfg), "tun0".into(), true, false, Some(&wg_exit));
-        assert_eq!(with_wg.nameservers, vec![MAGIC_DNS_IP]);
-        assert!(with_wg.match_domains.is_empty());
 
-        // 4. Exit node without DoH proxy + FallbackResolvers.
-        let fallback_cfg = ts_control::DnsConfig {
-            magic_dns: true,
-            search_domains: vec!["tailnet.ts.net".to_owned()],
-            fallback_resolvers: vec![udp_resolver("9.9.9.9:53")],
-            ..Default::default()
-        };
-        let plain_exit = tailnet_peer("old-exit", 4, "100.64.0.4", &["0.0.0.0/0"]);
-        let with_fallback = super::desired_host_dns(
-            Some(&fallback_cfg),
-            "tun0".into(),
-            true,
-            false,
-            Some(&plain_exit),
+        // 1. Control-pushed global resolvers.
+        let global = cfg(vec![udp_resolver("1.1.1.1:53")], vec![]);
+        assert_eq!(domains(&global, None), primary);
+        // 2. An exit node that proxies DNS, even with no resolver configured.
+        assert_eq!(domains(&cfg(vec![], vec![]), Some(&doh_exit)), primary);
+        // 3. A WireGuard-only exit node's resolvers, when quad-100 has a fallback to use.
+        let fallback = cfg(vec![], vec![udp_resolver("9.9.9.9:53")]);
+        assert_eq!(domains(&fallback, Some(&wg_exit)), primary);
+        // 4. Any exit node plus fallback resolvers.
+        assert_eq!(domains(&fallback, Some(&plain_exit)), primary);
+
+        // Split DNS stays when Go would not promote: no exit node, fallback resolvers only.
+        assert_eq!(domains(&fallback, None), split);
+        // ...and when quad-100 could not answer the other names: the WireGuard-only exit node's
+        // resolvers are not used by the responder, and IPv6 upstreams are dropped.
+        assert_eq!(domains(&cfg(vec![], vec![]), Some(&wg_exit)), split);
+        assert_eq!(
+            domains(
+                &cfg(vec![udp_resolver("[2606:4700::1111]:53")], vec![]),
+                None
+            ),
+            split
         );
-        assert_eq!(with_fallback.nameservers, vec![MAGIC_DNS_IP]);
-        assert!(with_fallback.match_domains.is_empty());
-
-        // Without an exit node, FallbackResolvers alone stay split DNS.
-        let without_exit =
-            super::desired_host_dns(Some(&fallback_cfg), "tun0".into(), true, false, None);
-        assert_eq!(without_exit.nameservers, vec![MAGIC_DNS_IP]);
-        assert_eq!(without_exit.match_domains, vec!["tailnet.ts.net"]);
 
         // accept_dns=false or self_expired=true still withdraws even with global resolvers.
-        assert!(
-            super::desired_host_dns(
-                Some(&global_cfg),
+        for (accept_dns, expired) in [(false, false), (true, true)] {
+            let dns = super::desired_host_dns(
+                Some(&global),
                 "tun0".into(),
-                false,
-                false,
-                Some(&doh_exit)
-            )
-            .nameservers
-            .is_empty()
-        );
-        assert!(
-            super::desired_host_dns(
-                Some(&global_cfg),
-                "tun0".into(),
-                true,
-                true,
-                Some(&doh_exit)
-            )
-            .nameservers
-            .is_empty()
-        );
+                accept_dns,
+                expired,
+                Some(&doh_exit),
+            );
+            assert!(dns.nameservers.is_empty() && dns.match_domains.is_empty());
+        }
     }
 
     /// The union never emits a global/empty match domain. `DnsConfig`'s parser drops the `.`/empty
@@ -5500,7 +5476,10 @@ mod tests {
             assert_eq!(dns_calls[0].nameservers, vec![MAGIC_DNS_IP]);
             assert_eq!(dns_calls[0].match_domains, vec!["tailnet.ts.net"]);
             assert_eq!(dns_calls[1].nameservers, vec![MAGIC_DNS_IP]);
-            assert!(dns_calls[1].match_domains.is_empty());
+            assert_eq!(
+                dns_calls[1].match_domains,
+                vec!["tailnet.ts.net", ts_host_net::PRIMARY_RESOLVER_DOMAIN]
+            );
             assert_eq!(dns_calls[2], dns_calls[0]);
         }
 
