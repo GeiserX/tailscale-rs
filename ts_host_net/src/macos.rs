@@ -188,10 +188,14 @@ pub(crate) fn scutil_teardown_script() -> String {
 }
 
 /// Run `route(8)` with `argv`; see [`check_route`].
-fn run_route(argv: &[String]) -> Result<(), HostNetError> {
-    let output = Command::new(ROUTE_BIN).args(argv).output()?;
+fn run_route(argv: &[String], deleting: bool) -> Result<(), HostNetError> {
+    let output = Command::new(ROUTE_BIN)
+        .env("LC_ALL", "C")
+        .args(argv)
+        .output()?;
     check_route(
         argv,
+        deleting,
         output.status.success(),
         &String::from_utf8_lossy(&output.stderr),
     )
@@ -206,16 +210,25 @@ fn run_route(argv: &[String]) -> Result<(), HostNetError> {
 /// a refused add is recorded as installed, and the later `delete -interface utunN` removes the
 /// route that was there first, on whatever interface owns it. A `delete` that finds nothing
 /// already has the outcome it wanted.
-fn check_route(argv: &[String], success: bool, stderr: &str) -> Result<(), HostNetError> {
+fn check_route(
+    argv: &[String],
+    deleting: bool,
+    success: bool,
+    stderr: &str,
+) -> Result<(), HostNetError> {
     let refused = stderr.contains("writing to routing socket");
-    let deleting = argv.iter().any(|a| a == "delete");
     if success && (!refused || (deleting && stderr.contains("not in table"))) {
         return Ok(());
     }
+    let detail = stderr.trim();
+    let detail = if detail.is_empty() {
+        "non-zero exit status"
+    } else {
+        detail
+    };
     Err(HostNetError::Route(format!(
-        "{ROUTE_BIN} {} failed: {}",
+        "{ROUTE_BIN} {} failed: {detail}",
         argv.join(" "),
-        stderr.trim()
     )))
 }
 
@@ -258,8 +271,8 @@ impl HostNet for MacOsHostNet {
         self.installed_routes.apply(
             routes,
             true,
-            |iface, net| run_route(&route_add_argv(iface, net)),
-            |iface, net| run_route(&route_del_argv(iface, net)),
+            |iface, net| run_route(&route_add_argv(iface, net), false),
+            |iface, net| run_route(&route_del_argv(iface, net), true),
         )
     }
 
@@ -269,7 +282,7 @@ impl HostNet for MacOsHostNet {
 
     fn teardown(&mut self) {
         self.installed_routes
-            .teardown(|iface, net| run_route(&route_del_argv(iface, net)));
+            .teardown(|iface, net| run_route(&route_del_argv(iface, net), true));
 
         if let Err(e) = self.apply_dns(&HostDns::default()) {
             tracing::debug!(error = %e, "ignoring scutil DNS teardown failure");
@@ -287,24 +300,27 @@ mod tests {
     fn route_refusal_is_read_from_stderr() {
         let net: IpNet = "192.168.1.0/24".parse().unwrap();
         let add = route_add_argv("utun9", &net);
+        let add_iface_named_delete = route_add_argv("delete", &net);
         let del = route_del_argv("utun9", &net);
         let exists = "route: writing to routing socket: File exists\n";
         let missing = "route: writing to routing socket: not in table\n";
 
-        assert!(check_route(&add, true, "").is_ok());
-        assert!(check_route(&add, true, exists).is_err());
-        assert!(check_route(&add, false, "").is_err());
-        assert!(check_route(&del, true, "").is_ok());
-        assert!(check_route(&del, true, missing).is_ok());
+        assert!(check_route(&add, false, true, "").is_ok());
+        assert!(check_route(&add, false, true, exists).is_err());
+        assert!(check_route(&add, false, false, "").is_err());
+        assert!(check_route(&del, true, true, "").is_ok());
+        assert!(check_route(&del, true, true, missing).is_ok());
         assert!(
             check_route(
                 &del,
+                true,
                 true,
                 "route: writing to routing socket: Operation not permitted\n"
             )
             .is_err()
         );
-        assert!(check_route(&add, true, missing).is_err());
+        assert!(check_route(&add, false, true, missing).is_err());
+        assert!(check_route(&add_iface_named_delete, false, true, missing).is_err());
     }
 
     fn scoped_dns() -> HostDns {
