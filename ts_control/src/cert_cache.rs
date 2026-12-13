@@ -924,8 +924,22 @@ impl CertCache {
         domain: &str,
         issuer: &dyn CertIssuer,
     ) -> Result<(), CertError> {
+        // One deadline covers the wait for the per-domain lock as well as issuance: a synchronous
+        // `get_or_issue` can hold the lock through a long ACME `Retry-After` wait, and a slot
+        // parked on that lock must not stall other domains past `renewal_timeout`.
+        let deadline = tokio::time::Instant::now() + self.renewal_timeout;
+        let timed_out = || {
+            CertError::Acme(format!(
+                "certificate renewal timed out after {}s",
+                self.renewal_timeout.as_secs()
+            ))
+        };
         let lock = self.domain_lock(domain);
-        let _guard = lock.lock().await;
+        let Ok(_guard) = tokio::time::timeout_at(deadline, lock.lock()).await else {
+            let err = timed_out();
+            self.log_renewal_failure(domain, &err);
+            return Err(err);
+        };
 
         // Re-check under the domain lock in case a concurrent synchronous call already renewed it
         // or recorded a backoff.
@@ -947,13 +961,10 @@ impl CertCache {
             }
         }
 
-        let result = match tokio::time::timeout(self.renewal_timeout, issuer.issue(domain)).await {
+        let result = match tokio::time::timeout_at(deadline, issuer.issue(domain)).await {
             Ok(Ok(bundle)) => self.store_bundle(domain, bundle, true),
             Ok(Err(err)) => Err(err),
-            Err(_) => Err(CertError::Acme(format!(
-                "certificate renewal timed out after {}s",
-                self.renewal_timeout.as_secs()
-            ))),
+            Err(_) => Err(timed_out()),
         };
         match result {
             Ok(()) => {
@@ -961,17 +972,22 @@ impl CertCache {
                 Ok(())
             }
             Err(err) => {
-                let (failures, backoff) = self.record_renewal_failure(domain);
-                tracing::warn!(
-                    domain = %domain,
-                    error = %err,
-                    consecutive_failures = failures,
-                    retry_in_secs = backoff.as_secs(),
-                    "TLS certificate renewal failed; keeping existing certificate and backing off"
-                );
+                self.log_renewal_failure(domain, &err);
                 Err(err)
             }
         }
+    }
+
+    /// Record a failed renewal attempt for `domain` and log it with the new backoff.
+    fn log_renewal_failure(&self, domain: &str, err: &CertError) {
+        let (failures, backoff) = self.record_renewal_failure(domain);
+        tracing::warn!(
+            domain = %domain,
+            error = %err,
+            consecutive_failures = failures,
+            retry_in_secs = backoff.as_secs(),
+            "TLS certificate renewal failed; keeping existing certificate and backing off"
+        );
     }
 
     fn store_bundle(
@@ -1075,9 +1091,16 @@ impl CertCache {
     /// Clear the in-flight renewal marker for `domain`.
     ///
     /// Mirrors Go `endAsyncRenewal` (`feature/acme/cert.go:228-232`).
+    ///
+    /// Wakes the background loop: a loop that skipped `domain` while the marker was set (for
+    /// example a replacement loop started before an aborted task dropped its guard) would
+    /// otherwise sleep up to [`CERT_REFRESH_INTERVAL`] before renewing it.
     fn end_async_renewal(&self, domain: &str) {
-        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-        state.renewing.remove(domain);
+        {
+            let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+            state.renewing.remove(domain);
+        }
+        self.wake.notify_one();
     }
 
     fn domain_lock(&self, domain: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -2181,5 +2204,81 @@ mod tests {
         assert!(sweep[0].1.is_ok());
         assert_eq!(issuer.calls(), 2);
         assert_eq!(cache.consecutive_failures(domain), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn renewal_waiting_on_domain_lock_times_out_and_frees_its_slot() {
+        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let clock = Arc::new(FakeClock::new(start));
+        let issuer = Arc::new(FakeIssuer::new(Arc::clone(&clock), TimeDelta::days(90)));
+        let cache = Arc::new(
+            CertCache::with_clock(Arc::clone(&clock) as Arc<dyn CertClock>)
+                .with_max_concurrent_renewals(1)
+                .with_renewal_timeout(Duration::from_secs(5)),
+        );
+
+        // A synchronous issuance for `a` holds its domain lock, as it does through a long ACME
+        // `Retry-After` wait. The only background slot picks `a` first and waits on that lock.
+        let a_lock = cache.domain_lock("a.tail.ts.net");
+        let _held = a_lock.lock().await;
+        let _ra = cache.resolver_for("a.tail.ts.net");
+        let _rb = cache.resolver_for("b.tail.ts.net");
+        let mut handle = cache.spawn_renewal_loop(Arc::clone(&issuer) as Arc<dyn CertIssuer>);
+
+        // The lock wait counts against the attempt deadline, so the slot frees and `b` renews.
+        for _ in 0..60 {
+            if matches!(
+                cache.status("b.tail.ts.net"),
+                CachedCertStatus::Valid { .. }
+            ) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        assert!(matches!(
+            cache.status("b.tail.ts.net"),
+            CachedCertStatus::Valid { .. }
+        ));
+        assert_eq!(cache.consecutive_failures("a.tail.ts.net"), 1);
+        assert_eq!(issuer.calls(), 1);
+
+        handle.cancel();
+    }
+
+    #[tokio::test]
+    async fn clearing_in_flight_marker_wakes_a_loop_that_skipped_the_domain() {
+        let domain = "node.tail.ts.net";
+        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let clock = Arc::new(FakeClock::new(start));
+        let issuer = Arc::new(FakeIssuer::new(Arc::clone(&clock), TimeDelta::days(90)));
+        let cache = Arc::new(CertCache::with_clock(
+            Arc::clone(&clock) as Arc<dyn CertClock>
+        ));
+
+        // An aborted renewal task that has not dropped its guard yet still marks the domain.
+        let stale_guard = cache.begin_owned_async_renewal(domain).unwrap();
+        let _r = cache.resolver_for(domain);
+        let mut handle = cache.spawn_renewal_loop(Arc::clone(&issuer) as Arc<dyn CertIssuer>);
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            issuer.calls(),
+            0,
+            "the loop skips a domain marked in flight"
+        );
+
+        // The replacement loop already skipped the domain and went to sleep. Dropping the guard
+        // must wake it now, not after `CERT_REFRESH_INTERVAL`.
+        drop(stale_guard);
+        for _ in 0..64 {
+            if issuer.calls() == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(issuer.calls(), 1);
+
+        handle.cancel();
     }
 }
