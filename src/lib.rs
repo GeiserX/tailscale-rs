@@ -1545,6 +1545,11 @@ impl Device {
     /// Toggle whether local LAN subnets remain directly reachable while an exit node is configured
     /// (`--exit-node-allow-lan-access` / Go `Prefs.ExitNodeAllowLANAccess`), without recreating
     /// the [`Device`].
+    ///
+    /// `Ok` means the preference is stored and handed to the runtime; an error means the runtime
+    /// could not take it. It does not confirm the host routes: in TUN mode they are applied
+    /// right after, and a host that refuses them leaves the TUN unrouted (fail-closed) with the
+    /// error logged, as for every other route change.
     pub async fn set_exit_node_allow_lan_access(&self, allow: bool) -> Result<(), Error> {
         self.runtime
             .set_exit_node_allow_lan_access(allow)
@@ -1552,7 +1557,9 @@ impl Device {
             .map_err(Into::into)
     }
 
-    /// Whether local LAN subnets remain directly reachable while an exit node is configured.
+    /// The LAN-access preference last set with
+    /// [`set_exit_node_allow_lan_access`](Self::set_exit_node_allow_lan_access). It reports the
+    /// preference, not whether the host routes currently match it.
     pub fn exit_node_allow_lan_access(&self) -> bool {
         self.runtime.exit_node_allow_lan_access()
     }
