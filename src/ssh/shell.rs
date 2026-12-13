@@ -27,7 +27,7 @@
 //!   cannot be is never started. See [`recording`][crate::ssh::recording] for the transport and
 //!   for Go's fail-open / fail-closed rules around it.
 
-use std::{future::Future, path::PathBuf, sync::Arc};
+use std::{future::Future, path::PathBuf, sync::Arc, time::Duration};
 
 use nix::unistd::{Gid, Uid, User};
 use pty_process::{OwnedWritePty, Size};
@@ -266,17 +266,66 @@ async fn reject_session<S: RefusalSink>(sink: &S, rejected: RecordingRejected) {
     }
 }
 
-/// Tell the client the session is being terminated, then kill the shell.
+/// Convert `SshAccept::session_duration_nanos` into an optional positive [`Duration`].
 ///
-/// Reached only when the policy set `onRecordingFailure.terminateSessionWithMessage` and the
-/// recording of a *running* session failed.
+/// Zero or `None` means unlimited (Go `ssh/tailssh/tailssh.go:1464`). Negative values are refused
+/// fail-closed as defense-in-depth beside `unsupported_action_refusal`.
+fn session_duration(nanos: Option<i64>) -> std::io::Result<Option<Duration>> {
+    match nanos {
+        None | Some(0) => Ok(None),
+        Some(n) if n > 0 => Ok(Some(Duration::from_nanos(n as u64))),
+        Some(n) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("ssh: negative session duration ({n} ns)"),
+        )),
+    }
+}
+
+/// Format a positive duration in Go's `time.Duration.String()` style for the session timeout
+/// message (Go `ssh/tailssh/tailssh.go:1467`: `fmt.Sprintf("Session timeout of %v elapsed.", d)`).
+fn format_session_timeout_message(d: Duration) -> String {
+    let total_secs = d.as_secs();
+    let subsec_nanos = d.subsec_nanos();
+    let formatted = if total_secs == 0 {
+        if subsec_nanos >= 1_000_000 {
+            format!("{}ms", subsec_nanos / 1_000_000)
+        } else if subsec_nanos >= 1_000 {
+            format!("{}µs", subsec_nanos / 1_000)
+        } else {
+            format!("{subsec_nanos}ns")
+        }
+    } else {
+        let hours = total_secs / 3600;
+        let mins = (total_secs % 3600) / 60;
+        let secs = total_secs % 60;
+        let frac = if subsec_nanos == 0 {
+            String::new()
+        } else {
+            let s = format!("{subsec_nanos:09}");
+            format!(".{}", s.trim_end_matches('0'))
+        };
+        if hours > 0 {
+            format!("{hours}h{mins}m{secs}{frac}s")
+        } else if mins > 0 {
+            format!("{mins}m{secs}{frac}s")
+        } else {
+            format!("{secs}{frac}s")
+        }
+    };
+    format!("Session timeout of {formatted} elapsed.")
+}
+
+/// Tell the client the session is being terminated, then kill the shell and its process group.
+///
+/// Reached when a recording upload fails under `onRecordingFailure.terminateSessionWithMessage`,
+/// or when the session's `sessionDuration` cap elapses (Go `ssh/tailssh/tailssh.go:1464-1472`).
 async fn end_session(
     session: &Handle,
     channel_id: ChannelId,
     child: &Arc<Mutex<tokio::process::Child>>,
     message: &str,
 ) {
-    tracing::warn!(%channel_id, message, "ssh: terminating session: session recording failed");
+    tracing::warn!(%channel_id, message, "ssh: terminating session");
     if session
         .data(channel_id, format!("\r\n{message}\r\n").into_bytes())
         .await
@@ -284,8 +333,20 @@ async fn end_session(
     {
         tracing::debug!(%channel_id, "ssh: client gone before the termination notice reached it");
     }
-    if let Err(e) = child.lock().await.start_kill() {
-        tracing::debug!(error = %e, %channel_id, "ssh: failed to kill shell after recording failure");
+    let mut guard = child.lock().await;
+    // `pty_process::Command::spawn` calls `setsid()`, so the shell's PID is its process group ID.
+    // Signaling the process group terminates child processes spawned by the shell too.
+    if let Some(pid) = guard.id()
+        && let Err(e) = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(pid as nix::libc::pid_t),
+            nix::sys::signal::Signal::SIGKILL,
+        )
+        && e != nix::errno::Errno::ESRCH
+    {
+        tracing::debug!(error = %e, %channel_id, "ssh: failed to kill shell process group");
+    }
+    if let Err(e) = guard.start_kill() {
+        tracing::debug!(error = %e, %channel_id, "ssh: failed to kill shell");
     }
 }
 
@@ -421,6 +482,10 @@ impl ChannelHandler for ShellHandler {
     // when the recorders cannot be reached.
     const RECORDS_SESSION: bool = true;
 
+    // This handler arms a per-session timer for `SshAccept::session_duration_nanos` and kills the
+    // shell process group when it elapses (Go `ssh/tailssh/tailssh.go:1464-1472`).
+    const ENFORCES_SESSION_DURATION: bool = true;
+
     async fn new(
         rt: tokio::runtime::Handle,
         channel_id: ChannelId,
@@ -429,6 +494,7 @@ impl ChannelHandler for ShellHandler {
         ctx: &ChannelContext,
     ) -> Result<Self, Self::Error> {
         let accept = &ctx.accept;
+        let max_duration = session_duration(accept.session_duration_nanos)?;
         // SECURITY: the identity comes solely from the fail-closed `auth_none` decision.
         let user = resolve_user(&accept.local_user)?;
         let env = build_env(&user);
@@ -527,6 +593,9 @@ impl ChannelHandler for ShellHandler {
             // Fires with the message to show the client when the recorder upload failed and the
             // policy says terminate (Go's `TerminateSessionWithMessage`).
             let mut terminate = recording.as_mut().and_then(|r| r.take_terminate());
+            // Fires when the policy's `sessionDuration` elapses (Go `tailssh.go:1464-1472`).
+            let mut session_deadline =
+                max_duration.map(|dur| (dur, Box::pin(tokio::time::sleep(dur))));
             loop {
                 let read = tokio::select! {
                     message = async {
@@ -541,6 +610,19 @@ impl ChannelHandler for ShellHandler {
                             break;
                         }
                         continue;
+                    }
+                    dur = async {
+                        match session_deadline.as_mut() {
+                            Some((dur, sleep)) => {
+                                sleep.as_mut().await;
+                                *dur
+                            }
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        let message = format_session_timeout_message(dur);
+                        end_session(&session, channel_id, &pump_child, &message).await;
+                        break;
                     }
                     read = pty_read.read(&mut buf) => read,
                 };
@@ -925,5 +1007,42 @@ mod tests {
             u.shell.clone()
         };
         assert_eq!(shell, PathBuf::from(DEFAULT_SHELL));
+    }
+
+    #[test]
+    fn shell_handler_opts_in_to_session_duration_enforcement() {
+        const { assert!(ShellHandler::ENFORCES_SESSION_DURATION) };
+    }
+
+    #[test]
+    fn session_duration_accepts_positive_unlimited_and_rejects_negative() {
+        assert_eq!(session_duration(None).unwrap(), None);
+        assert_eq!(session_duration(Some(0)).unwrap(), None);
+        assert_eq!(
+            session_duration(Some(5_000_000_000)).unwrap(),
+            Some(Duration::from_secs(5))
+        );
+        let err = session_duration(Some(-1)).expect_err("negative duration must fail closed");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn session_timeout_message_matches_go_format() {
+        assert_eq!(
+            format_session_timeout_message(Duration::from_secs(3600)),
+            "Session timeout of 1h0m0s elapsed."
+        );
+        assert_eq!(
+            format_session_timeout_message(Duration::from_secs(90)),
+            "Session timeout of 1m30s elapsed."
+        );
+        assert_eq!(
+            format_session_timeout_message(Duration::from_millis(1500)),
+            "Session timeout of 1.5s elapsed."
+        );
+        assert_eq!(
+            format_session_timeout_message(Duration::from_millis(250)),
+            "Session timeout of 250ms elapsed."
+        );
     }
 }
