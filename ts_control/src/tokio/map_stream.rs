@@ -996,6 +996,89 @@ mod tests {
         assert_eq!(update.seq, 12);
     }
 
+    /// Go keeps `PingRequest.Types` as a string and ignores unknown entries
+    /// (`control/controlclient/direct.go:1661-1667`). An unknown entry must not fail the whole
+    /// `MapResponse`, end the poll, or hide the known entries alongside it.
+    #[tokio::test]
+    async fn unknown_ping_type_does_not_end_map_poll() {
+        let buf = frame(&[
+            r#"{
+                "Seq": 1,
+                "PingRequest": {
+                    "URL": "https://controlplane.example.com/ping/abc123",
+                    "Types": "disco,unknownthing",
+                    "IP": "100.64.0.9"
+                }
+            }"#,
+            r#"{"Seq": 2}"#,
+        ]);
+
+        let updates: Vec<StateUpdate> = map_stream(&buf[..]).collect().await;
+
+        assert_eq!(updates.len(), 2, "the poll must reach the next frame");
+        let ping = updates[0].ping.as_ref().expect("the ping must survive");
+        assert_eq!(
+            ping.types,
+            [
+                ts_control_serde::PingType::Disco,
+                ts_control_serde::PingType::Unknown
+            ]
+        );
+        assert_eq!(updates[1].seq, 2);
+    }
+
+    /// Go answers c2n only when `Types` is exactly "c2n" (`control/controlclient/direct.go:1648`).
+    /// In a longer list, "c2n" and unknown entries are logged and skipped
+    /// (`direct.go:1661-1667`), so nothing is posted back.
+    #[tokio::test]
+    async fn c2n_is_answered_only_when_it_is_the_only_ping_type() {
+        use ts_control_serde::PingType::{C2N, Unknown};
+
+        let cases = [
+            (alloc::vec![C2N], true),
+            (alloc::vec![Unknown, C2N], false),
+            (alloc::vec![C2N, Unknown], false),
+            (alloc::vec![C2N, C2N], false),
+            (alloc::vec![Unknown], false),
+        ];
+        for (types, answered) in cases {
+            let ping = PingRequest {
+                url: Url::parse("https://control.example/c2n/s1/n/abc").unwrap(),
+                url_is_noise: true,
+                log: false,
+                types: types.clone(),
+                ip: None,
+                payload: Some("GET /echo HTTP/1.1\r\nHost: c2n\r\n\r\n".into()),
+            };
+            let (h2_client, mut received) = crate::tokio::fake_control::connect().await;
+            let control_url = Url::parse("http://control.example/").unwrap();
+
+            super::super::ping::handle_ping(
+                &ping,
+                &control_url,
+                &h2_client,
+                &crate::Config::default(),
+            )
+            .await
+            .expect("the ping is handled");
+
+            let sent: Vec<_> = core::iter::from_fn(|| received.try_recv().ok()).collect();
+            if answered {
+                assert_eq!(sent.len(), 1, "{types:?}: one c2n answer");
+                let (path, body, _) = &sent[0];
+                assert_eq!(path, "/c2n/s1/n/abc");
+                assert!(
+                    body.as_str()
+                        .expect("a textual HTTP response")
+                        .starts_with("HTTP/1.1 200 OK"),
+                    "{types:?}"
+                );
+            } else {
+                assert!(sent.is_empty(), "{types:?}: no answer, as in Go");
+            }
+        }
+    }
+
     /// `MapResponse.UserProfiles` is the owner identity for the netmap's nodes, and its `Groups`
     /// field is the one owner attribute a node cannot re-derive from anything else control sends —
     /// so it is what an embedder authorising a connection on group membership reads. It must
