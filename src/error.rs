@@ -57,6 +57,10 @@ pub enum Error {
     #[error("the state directory is in use by another node")]
     ProfileBusy,
 
+    /// The caller supplied an invalid or unsupported configuration.
+    #[error("invalid configuration: {0}")]
+    InvalidConfig(#[from] ts_control::ConfigError),
+
     /// An error occurred which can not be anticipated or handled by a library user.
     ///
     /// This is likely due to a bug in our code or a rare and unexpected error.
@@ -182,6 +186,7 @@ impl From<ts_runtime::Error> for Error {
                 Error::Internal(InternalErrorKind::NetworkMonitorUnavailable)
             }
             ts_runtime::ErrorKind::ProfileBusy => Error::ProfileBusy,
+            ts_runtime::ErrorKind::InvalidConfig(err) => Error::InvalidConfig(err),
         }
     }
 }

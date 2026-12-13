@@ -483,7 +483,7 @@ mod tests {
         );
 
         // The bare builder default (setter never called) leaves it None — but the actual register and
-        // map-poll paths always call `.app_connector(config.advertise_app_connector)`, so this
+        // map-poll paths always send `AppConnector:false` (`.app_connector(false)`), so this
         // never-set state is not what reaches control.
         let req = MapRequestBuilder::new(&node_state).build();
         assert_eq!(req.host_info.unwrap().app_connector, None);

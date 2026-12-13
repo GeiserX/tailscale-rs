@@ -318,14 +318,18 @@ pub struct Config {
     /// Whether to advertise this node as an **app connector** (`tailscale set --advertise-connector`,
     /// Go `Prefs.AppConnector.Advertise`). Defaults to `false`.
     ///
-    /// When `true`, registration and every map request set `HostInfo.AppConnector = Some(true)`,
-    /// mirroring Go's `applyPrefsToHostinfoLocked` (`hi.AppConnector.Set(prefs.AppConnector().Advertise)`).
-    /// This advertises only the *capability* to control — the faithful engine minimum, exactly the
-    /// boundary Go draws between advertising and the data path. The app-connector data path itself
-    /// (control-pushed connector domain routes, the 4via6 domain→route mapping, the per-domain DNS
-    /// observation that learns target IPs) is a separate subsystem this fork does not implement, so a
-    /// node advertising this serves no connector traffic until that layer exists — identical in effect
-    /// to Go advertising the bool before control has assigned any domains.
+    /// **Unsupported:** setting this to `true` is rejected by [`Config::validate`] and
+    /// [`Device::new`](crate::Device::new) with
+    /// [`Error::InvalidConfig`](crate::Error::InvalidConfig)`(`[`ConfigError::AppConnectorUnsupported`](crate::ConfigError::AppConnectorUnsupported)`)`
+    /// before any request is sent to control. Go distinguishes live connector state from requested
+    /// preferences (`ipn/ipnlocal/local.go:3303,6298-6306,7111`) and only advertises
+    /// `HostInfo.AppConnector = true` when a connector is running (`b.appConnector != nil`). This
+    /// engine does not implement the app-connector data path (classic or conn25), so register and
+    /// map requests never advertise `true` and always send explicit `AppConnector: false`.
+    ///
+    /// Clients built on this engine also cannot reach conn25 (`"mode": "magicip"`) apps: Go
+    /// selects `magicip` apps separately in `feature/conn25/conn25.go:787-809`, and Go `tsnet`
+    /// omits `feature/conn25` too.
     pub advertise_app_connector: bool,
 
     /// Whether this node opts in to admin-console-triggered auto-updates
@@ -588,6 +592,15 @@ impl Config {
     /// key, exactly like a fresh registration.
     pub fn rotate_node_key(&mut self) {
         self.key_state.rotate_node_key();
+    }
+
+    /// Validate this configuration before connecting to control.
+    ///
+    /// Delegates to [`ts_control::Config::validate`], rejecting unsupported settings such as
+    /// [`advertise_app_connector`](Self::advertise_app_connector) `= true` before any request is
+    /// sent to control.
+    pub fn validate(&self) -> Result<(), ts_control::ConfigError> {
+        ts_control::Config::from(self).validate()
     }
 }
 
@@ -965,6 +978,25 @@ mod tests {
         assert!(
             control.local_api.is_none(),
             "a default node registers no c2n LocalAPI proxy route"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_advertise_app_connector() {
+        assert_eq!(Config::default().validate(), Ok(()));
+        let explicit_false = Config {
+            advertise_app_connector: false,
+            ..Default::default()
+        };
+        assert_eq!(explicit_false.validate(), Ok(()));
+
+        let enabled = Config {
+            advertise_app_connector: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            enabled.validate(),
+            Err(ts_control::ConfigError::AppConnectorUnsupported)
         );
     }
 
