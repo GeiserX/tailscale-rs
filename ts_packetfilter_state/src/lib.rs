@@ -488,4 +488,28 @@ mod test {
             "out-of-range protocol number must be dropped, not matched"
         );
     }
+
+    /// Go routes ICMP of the packet's family through `matchIPsOnly`
+    /// (`wgengine/filter/match.go:62-85`), which never reads `IPProto`. So a rule whose protocol
+    /// list is only out-of-range values (compiled to an empty list, `tailcfg.go:52-60`) still
+    /// admits ICMP to its destination, while TCP stays closed.
+    #[test]
+    fn empty_compiled_protocols_still_admit_family_icmp() {
+        let oob_json = r#"{"SrcIPs":["1.2.3.4"],"IPProto":[256],"DstPorts":[{"IP":"5.6.7.8","Ports":{"First":80,"Last":80}}]}"#;
+        let oob_wire: pf_serde::FilterRule = serde_json::from_str(oob_json).unwrap();
+        let oob = rule_to_pf(&oob_wire).expect("network rule");
+        assert!(oob.protos.is_empty());
+
+        let mut filter = BTreeMap::new();
+        filter.insert("base".to_string(), vec![oob]);
+        let packet = |ip_proto, port| pf::PacketInfo {
+            src: SRC,
+            dst: DST,
+            ip_proto,
+            port,
+            l4: pf::L4Header::Unknown,
+        };
+        assert!(filter.can_access(&packet(pf::IpProto::ICMP, 0), []));
+        assert!(!filter.can_access(&packet(pf::IpProto::TCP, PORT), []));
+    }
 }
