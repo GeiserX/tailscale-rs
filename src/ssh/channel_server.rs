@@ -651,7 +651,21 @@ struct NoChannel;
 struct ChannelState {
     channel: ChannelId,
     tx: UnboundedSender<Request>,
-    _joinset: JoinSet<()>,
+    joinset: JoinSet<()>,
+}
+
+/// Dropping a channel's state, on a channel close or when the connection ends, delivers
+/// [`ChannelEvent::Close`] to its handler and lets the handler task finish instead of aborting it.
+///
+/// An aborted task never sees the close, so its session (a shell, say) would outlive the
+/// connection. Go ends every session when its connection goes away: the session context is
+/// canceled and the PTY closed (ssh/tailssh/tailssh.go:1090-1105, 1380-1408).
+impl Drop for ChannelState {
+    fn drop(&mut self) {
+        self.send(ChannelEvent::Close);
+        // The task drains the queued close, then sees the sender gone and returns.
+        self.joinset.detach_all();
+    }
 }
 
 impl ChannelState {
@@ -977,7 +991,7 @@ where
             ChannelState {
                 channel: channel.id(),
                 tx,
-                _joinset: joinset,
+                joinset,
             },
         );
 
@@ -997,8 +1011,8 @@ where
     ) -> Result<(), Self::Error> {
         tracing::trace!(?channel, "session closed");
 
-        self.get_channel(channel)?.send(ChannelEvent::Close);
-        self.channel_state.remove(&channel);
+        // Dropping the state delivers the close to the handler.
+        self.channel_state.remove(&channel).ok_or(NoChannel)?;
 
         session.channel_success(channel)?;
 
@@ -1562,6 +1576,39 @@ mod tests {
             unsupported_action_refusal(&accept(&[], "", "ignored"), false),
             None
         );
+    }
+
+    /// Dropping a channel's state (a close, or the connection ending) hands the handler a close
+    /// and lets it act on it, rather than aborting it with the session still running.
+    #[tokio::test]
+    async fn dropped_channel_state_delivers_close_to_the_handler() {
+        use russh::keys::ssh_encoding::Decode as _;
+
+        let channel = russh::ChannelId::decode(&mut &[0u8, 0, 0, 7][..]).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<super::Request>();
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+        let mut joinset = tokio::task::JoinSet::new();
+        joinset.spawn(async move {
+            let mut seen = Vec::new();
+            while let Some((_, event)) = rx.recv().await {
+                // A handler's close does real work (killing a shell) before it returns.
+                tokio::task::yield_now().await;
+                seen.push(format!("{event:?}"));
+            }
+            drop(seen_tx.send(seen));
+        });
+        let state = super::ChannelState {
+            channel,
+            tx,
+            joinset,
+        };
+        state.send(super::ChannelEvent::Eof);
+        drop(state);
+        let seen = tokio::time::timeout(std::time::Duration::from_secs(5), seen_rx)
+            .await
+            .expect("the handler must run to completion")
+            .expect("the handler must not be aborted");
+        assert_eq!(seen, ["Eof", "Close"]);
     }
 
     #[test]
