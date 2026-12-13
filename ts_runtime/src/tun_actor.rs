@@ -2222,13 +2222,20 @@ impl Message<crate::MajorLinkChange> for TunActor {
         // A new network can bring new LAN subnets. With an exit node and LAN access, re-scan
         // and re-apply the routes so the new LAN gets its exception and the old one loses it
         // (Go v1.106.0 `ipn/ipnlocal/local.go:1258-1279`, `linkChange` -> `authReconfig`).
-        if self.env.exit_node().is_some() && self.env.exit_node_allow_lan_access() {
-            // The last scan found the old network's subnets. If the scan on the new network
-            // fails, give it no LAN exception, as Go does when its scan fails
-            // (`ipn/ipnlocal/local.go:6978-6986`).
-            self.last_lan_subnets.clear();
+        // Also retry failed route recovery from withdrawal on every link change, independent of
+        // the LAN rescan gate, so an unchanged continuing map does not stay withdrawn.
+        let exit_node_configured = self.env.exit_node().is_some();
+        let rescan_lan = exit_node_configured && self.env.exit_node_allow_lan_access();
+        let retry_recovery = self.routes_withdrawn && !self.withdrawn;
+        if rescan_lan || retry_recovery {
+            if rescan_lan {
+                // The last scan found the old network's subnets. If the scan on the new network
+                // fails, give it no LAN exception, as Go does when its scan fails
+                // (`ipn/ipnlocal/local.go:6978-6986`).
+                self.last_lan_subnets.clear();
+            }
             let routes_were_withdrawn = self.routes_withdrawn;
-            if let Some(Err(e)) = self.apply_host_routes(true) {
+            if let Some(Err(e)) = self.apply_host_routes(exit_node_configured) {
                 log_resteer_failure(&e);
             }
             // The routes of a live snapshot went in after a failed recovery: DNS may follow.
@@ -6249,21 +6256,91 @@ mod tests {
                 router_health_rx.borrow().as_deref(),
                 Some("route program command failed: route busy")
             );
+            log.lock()
+                .unwrap()
+                .route_results
+                .push_back(Err("route busy".into()));
             actor.ask(MajorLinkChange).await.unwrap();
-            assert!(!dns_on(&log), "a link change brought DNS back");
+            assert!(
+                !dns_on(&log),
+                "a failing link-change retry brought DNS back"
+            );
 
-            // A link change whose route apply goes in brings DNS back.
-            prefs.exit_node_allow_lan_access.send_replace(true);
-            actor
-                .ask(super::super::SetLanSubnetsForTest(vec![
-                    "192.168.77.0/24".parse().unwrap(),
-                ]))
-                .await
-                .unwrap();
+            // A link change whose route apply goes in brings DNS back even with LAN access off.
             actor.ask(MajorLinkChange).await.unwrap();
             assert!(dns_on(&log));
             assert!(router_health_rx.borrow().is_none());
             assert_eq!(log.lock().unwrap().teardowns, 0);
+        }
+
+        #[tokio::test]
+        async fn link_change_retries_withdrawn_route_recovery_without_exit_node() {
+            let (actor, _env, _prefs, _dns_health_rx, router_health_rx, _shutdown) =
+                spawn_tun_actor_with_health(true).await;
+            let (host, log) = FakeHostNet::pair();
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["tailnet.ts.net"]))))
+                .await
+                .unwrap();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            let peer = super::tailnet_peer("peer-a", 2, "100.64.0.2", &["10.42.0.0/16"]);
+            let live = peer_state_with(&[&peer]);
+            let withdrawn = Arc::new(PeerState {
+                withdrawn: true,
+                ..(*live).clone()
+            });
+            let dns_on = |log: &Arc<Mutex<FakeHostLog>>| {
+                !log.lock()
+                    .unwrap()
+                    .dns_calls
+                    .last()
+                    .unwrap()
+                    .nameservers
+                    .is_empty()
+            };
+
+            actor.ask(live.clone()).await.unwrap();
+            assert!(dns_on(&log));
+            actor.ask(withdrawn).await.unwrap();
+            assert!(!dns_on(&log));
+
+            // Live snapshot fails to restore routes: routes stay withdrawn and DNS stays off.
+            log.lock()
+                .unwrap()
+                .route_results
+                .push_back(Err("route busy".into()));
+            actor.ask(live).await.unwrap();
+            assert!(!dns_on(&log));
+
+            // A failing link-change retry keeps DNS withdrawn.
+            log.lock()
+                .unwrap()
+                .route_results
+                .push_back(Err("still busy".into()));
+            actor.ask(MajorLinkChange).await.unwrap();
+            assert!(!dns_on(&log));
+            assert_eq!(
+                router_health_rx.borrow().as_deref(),
+                Some("route program command failed: still busy")
+            );
+
+            // Next link change retries without an exit node or LAN access, passes exit_node=false,
+            // installs the live routes, and restores DNS.
+            actor.ask(MajorLinkChange).await.unwrap();
+            assert!(dns_on(&log));
+            assert!(router_health_rx.borrow().is_none());
+            let l = log.lock().unwrap();
+            let last_routes = l.route_calls.last().unwrap();
+            assert!(!last_routes.routed.contains(&"0.0.0.0/0".parse().unwrap()));
+            assert!(last_routes.local_routes.is_empty());
+            assert!(last_routes.lan_routes.is_empty());
         }
 
         // Killing the actor runs teardown exactly once and leaves no dangling host state.
