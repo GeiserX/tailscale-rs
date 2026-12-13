@@ -991,17 +991,24 @@ impl Server {
         let c2n_local_api = Arc::new(C2nLocalApi::default());
         config.c2n_local_api = Some(c2n_local_api.clone());
 
-        // `config.auth_key` already holds the resolved key: the field, else `TS_AUTHKEY`, else
-        // `TS_AUTH_KEY`, empty values skipped (Go `getAuthKey`, `tsnet/tsnet.go:795-803`), and then
-        // whatever the `configure` hook set. Passing the raw field here would let `Some("")` win
-        // over the environment and register with an empty key.
-        let device = Arc::new(Device::new(&config, None).await?);
+        let device = Arc::new(Device::new(&config, self.device_auth_key()).await?);
         c2n_local_api.attach(&device);
         if let Some(dest) = dest {
             let writer = dest.spawn_writer(device.watch_key_state());
             *self.key_writer.lock().unwrap_or_else(|e| e.into_inner()) = Some(writer);
         }
         Ok(device)
+    }
+
+    /// The explicit `auth_key` argument [`Self::build_and_start`] passes to [`Device::new`].
+    ///
+    /// Always `None`. `config.auth_key` already holds the resolved key: the field, else
+    /// `TS_AUTHKEY`, else `TS_AUTH_KEY`, empty values skipped (Go `getAuthKey`,
+    /// `tsnet/tsnet.go:795-803`), and then whatever the `configure` hook set. [`Device::new`] lets
+    /// an explicit argument win, so passing the raw field would let `Some("")` override the
+    /// environment and register with an empty key.
+    fn device_auth_key(&self) -> Option<String> {
+        None
     }
 
     /// Get the wrapped device (as the shared [`Arc`]), starting it on first call (Go's lazy
@@ -2505,11 +2512,11 @@ mod tests {
             .build_config_with_env(|k| (k == "TS_AUTHKEY").then(|| "tskey-from-env".to_owned()))
             .await
             .unwrap();
-        // `build_and_start` calls `Device::new(&config, None)`: passing `None` lets the resolved
-        // `config.auth_key` reach registration instead of being overridden by `Server.auth_key`
-        // (`Some("")`).
+        // `build_and_start` passes `device_auth_key()` to `Device::new`, which lets an explicit
+        // argument win over `config.auth_key`. Registration must get the resolved env key, not the
+        // raw `Server.auth_key` (`Some("")`).
         assert_eq!(
-            crate::effective_device_auth_key(&cfg, None).as_deref(),
+            crate::effective_device_auth_key(&cfg, srv.device_auth_key()).as_deref(),
             Some("tskey-from-env")
         );
         assert_eq!(

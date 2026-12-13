@@ -347,14 +347,6 @@ fn taildrop_dst(snapshot: &NodeInfo, refresh: &PeerRefresh) -> Result<SocketAddr
     Ok(dst)
 }
 
-/// Resolve the effective registration auth key from `auth_key` plus the config's
-/// workload-identity-federation (WIF) / OAuth-client fields.
-///
-/// With the `identity-federation` feature enabled, an OAuth client secret (`tskey-client-…`) or a
-/// `client_id` + (`id_token` | `audience`) is exchanged for a Tailscale auth key against the SaaS
-/// admin API before registration (Go `tsnet.Server`'s `resolveAuthKey`). Without the feature this is
-/// a pure pass-through: `auth_key` is returned unchanged and the WIF config fields are ignored, so
-/// the default build is byte-identical to before.
 /// Resolve the effective auth key at the [`Device::new`] boundary: an explicit `auth_key` argument
 /// takes precedence over [`Config::auth_key`].
 pub(crate) fn effective_device_auth_key(
@@ -364,6 +356,14 @@ pub(crate) fn effective_device_auth_key(
     auth_key.or_else(|| config.auth_key.clone())
 }
 
+/// Resolve the effective registration auth key from `auth_key` plus the config's
+/// workload-identity-federation (WIF) / OAuth-client fields.
+///
+/// With the `identity-federation` feature enabled, an OAuth client secret (`tskey-client-…`) or a
+/// `client_id` + (`id_token` | `audience`) is exchanged for a Tailscale auth key against the SaaS
+/// admin API before registration (Go `tsnet.Server`'s `resolveAuthKey`). Without the feature this is
+/// a pure pass-through: `auth_key` is returned unchanged and the WIF config fields are ignored, so
+/// the default build is byte-identical to before.
 #[cfg(feature = "identity-federation")]
 async fn resolve_auth_key(
     config: &Config,
