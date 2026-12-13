@@ -172,12 +172,12 @@ pub struct TunActor {
     /// and host DNS must stay withdrawn until a route apply for a live snapshot goes in.
     routes_withdrawn: bool,
 
-    /// The last withdrawn (empty) route apply returned an error (for example `RouteCleanup` left
-    /// an old route installed), so `MajorLinkChange` must retry the empty apply until it succeeds
-    /// (Go reconfigures with an empty `router.Config{}` on withdrawal,
-    /// `ipn/ipnlocal/local.go:7194-7204`, `wgengine/userspace.go:913-951`, and `router_linux.go`
-    /// keeps undeleted routes tracked for retry).
-    withdrawal_cleanup_pending: bool,
+    /// The last host route apply returned an error (for example `RouteCleanup` left an obsolete
+    /// route installed, whether withdrawn or live), so `MajorLinkChange` must retry the apply
+    /// until it succeeds (Go `ipn/ipnlocal/local.go:1258-1279,7194-7204`,
+    /// `wgengine/userspace.go:913-951`, and `router_linux.go` keeps undeleted routes tracked for
+    /// retry).
+    route_apply_pending: bool,
 
     /// The latest MagicDNS view, shared with the UP pump's in-datapath responder. Built here from
     /// the same control `StateUpdate` / peer `PeerState` the actor already subscribes to, mirroring
@@ -1903,7 +1903,7 @@ impl TunActor {
         if routes_went_in(&result) {
             self.routes_withdrawn = self.withdrawn;
         }
-        self.withdrawal_cleanup_pending = self.withdrawn && result.is_err();
+        self.route_apply_pending = result.is_err();
         Some(result)
     }
 }
@@ -1973,7 +1973,7 @@ impl kameo::Actor for TunActor {
             self_expiry_wake: None,
             withdrawn: false,
             routes_withdrawn: false,
-            withdrawal_cleanup_pending: false,
+            route_apply_pending: false,
             dns_view,
             channel,
             #[cfg(test)]
@@ -2118,7 +2118,7 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
             return; // device drops here -> interface torn down; overlay halves already taken -> idle.
         }
         self.routes_withdrawn = self.withdrawn;
-        self.withdrawal_cleanup_pending = self.withdrawn && applied.is_err();
+        self.route_apply_pending = applied.is_err();
         // Retain the device identity for route and DNS updates on every `PeerState` / `StateUpdate`.
         self.if_name = Some(if_name);
         self.host_guard = Some(HostGuard::new(host));
@@ -2246,14 +2246,13 @@ impl Message<crate::MajorLinkChange> for TunActor {
         // A new network can bring new LAN subnets. With an exit node and LAN access, re-scan
         // and re-apply the routes so the new LAN gets its exception and the old one loses it
         // (Go v1.106.0 `ipn/ipnlocal/local.go:1258-1279`, `linkChange` -> `authReconfig`).
-        // Also retry failed route recovery from withdrawal, or pending withdrawal cleanup, on
-        // every link change independent of the LAN rescan gate, so an unchanged continuing map
-        // does not stay stuck with stale routes.
+        // Also retry failed route recovery from withdrawal, or any incomplete route apply (such
+        // as obsolete-route cleanup), on every link change independent of the LAN rescan gate, so
+        // an unchanged continuing map does not stay stuck with stale routes.
         let exit_node_configured = self.env.exit_node().is_some();
         let rescan_lan = exit_node_configured && self.env.exit_node_allow_lan_access();
         let retry_recovery = self.routes_withdrawn && !self.withdrawn;
-        let retry_withdrawal = self.withdrawn && self.withdrawal_cleanup_pending;
-        if rescan_lan || retry_recovery || retry_withdrawal {
+        if rescan_lan || retry_recovery || self.route_apply_pending {
             if rescan_lan {
                 // The last scan found the old network's subnets. If the scan on the new network
                 // fails, give it no LAN exception, as Go does when its scan fails
@@ -6568,6 +6567,93 @@ mod tests {
             let after_clean_withdraw = log.lock().unwrap().route_calls.len();
             actor.ask(MajorLinkChange).await.unwrap();
             assert_eq!(log.lock().unwrap().route_calls.len(), after_clean_withdraw);
+        }
+
+        // If a live apply installs the new routes but fails to delete an obsolete route
+        // (`RouteCleanup`), DNS follows the live routes while `MajorLinkChange` still retries the
+        // incomplete apply until cleanup succeeds.
+        #[tokio::test]
+        async fn link_change_retries_incomplete_live_route_cleanup_after_recovery() {
+            let (actor, _env, prefs, _dns_health_rx, router_health_rx, _shutdown) =
+                spawn_tun_actor_with_health(true).await;
+            let (host, log) = FakeHostNet::pair();
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["tailnet.ts.net"]))))
+                .await
+                .unwrap();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            prefs
+                .exit_node
+                .send_replace(Some(ts_control::ExitNodeSelector::StableId(
+                    ts_control::StableNodeId("exit".to_owned()),
+                )));
+            let exit = super::tailnet_peer("exit", 2, "100.64.0.2", &["0.0.0.0/0"]);
+            let live = peer_state_with(&[&exit]);
+            let withdrawn = Arc::new(PeerState {
+                withdrawn: true,
+                ..(*live).clone()
+            });
+            let dns_on = |log: &Arc<Mutex<FakeHostLog>>| {
+                !log.lock()
+                    .unwrap()
+                    .dns_calls
+                    .last()
+                    .unwrap()
+                    .nameservers
+                    .is_empty()
+            };
+
+            actor.ask(live.clone()).await.unwrap();
+            assert!(dns_on(&log));
+
+            // Withdrawal fails to delete 0.0.0.0/1 (`RouteCleanup`).
+            log.lock()
+                .unwrap()
+                .route_results
+                .push_back(Err("cleanup: 0.0.0.0/1: busy".into()));
+            actor.ask(withdrawn).await.unwrap();
+            assert!(!dns_on(&log));
+
+            // Stop using the exit node and recover live, but deleting the stale 0.0.0.0/1 fails
+            // again (`RouteCleanup`). Live routes went in so DNS comes back up, yet cleanup is
+            // still pending.
+            prefs.exit_node.send_replace(None);
+            log.lock()
+                .unwrap()
+                .route_results
+                .push_back(Err("cleanup: 0.0.0.0/1: still busy".into()));
+            actor.ask(live).await.unwrap();
+            assert!(
+                dns_on(&log),
+                "DNS must follow live routes even when obsolete-route cleanup failed"
+            );
+            assert_eq!(
+                router_health_rx.borrow().as_deref(),
+                Some("route cleanup failed: 0.0.0.0/1: still busy")
+            );
+            let after_recovery = log.lock().unwrap().route_calls.len();
+
+            // MajorLinkChange must retry the incomplete live apply even though the tunnel is live
+            // and LAN access is off.
+            actor.ask(MajorLinkChange).await.unwrap();
+            assert_eq!(
+                log.lock().unwrap().route_calls.len(),
+                after_recovery + 1,
+                "MajorLinkChange must retry pending live route cleanup"
+            );
+            assert!(router_health_rx.borrow().is_none());
+            assert!(dns_on(&log));
+
+            // Once cleanup succeeds, later MajorLinkChange events do not trigger redundant applies.
+            actor.ask(MajorLinkChange).await.unwrap();
+            assert_eq!(log.lock().unwrap().route_calls.len(), after_recovery + 1);
         }
 
         // Killing the actor runs teardown exactly once and leaves no dangling host state.
