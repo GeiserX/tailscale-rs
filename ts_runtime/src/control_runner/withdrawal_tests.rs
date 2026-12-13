@@ -1853,25 +1853,17 @@ mod held {
     async fn registration_ready_with_the_deadline_is_never_running() {
         let _clock = test_clock::install(at(0));
         let (release, hold) = tokio::sync::oneshot::channel();
+        crate::backend::PUBLISHED.with_borrow_mut(Vec::clear);
         let rig = held_rig("tied", hold).await;
-        let mut seen = rig.state.clone();
-        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let recorder = {
-            let log = log.clone();
-            tokio::spawn(async move {
-                while seen.changed().await.is_ok() {
-                    log.lock().unwrap().push(seen.borrow_and_update().clone());
-                }
-            })
-        };
         release.send(true).unwrap();
         tokio::time::advance(Duration::from_secs(71)).await;
         rig.runner.wait_for_startup().await;
         rig.settle().await;
-        recorder.abort();
         assert_eq!(rig.blocks().await, 1);
         assert_eq!(*rig.state.borrow(), DeviceState::Expired);
-        assert!(!log.lock().unwrap().contains(&DeviceState::Running));
+        // The log sees the backend's writes: the final state is in it.
+        assert!(published().contains(&DeviceState::Expired));
+        assert!(!published().contains(&DeviceState::Running));
     }
 
     /// Registration that ends after the wall clock stepped past the deadline, while the monotonic
@@ -1881,26 +1873,24 @@ mod held {
     async fn registration_winning_after_a_forward_wall_step_is_never_running() {
         let _clock = test_clock::install(at(0));
         let (release, hold) = tokio::sync::oneshot::channel();
+        crate::backend::PUBLISHED.with_borrow_mut(Vec::clear);
         let rig = held_rig("forward", hold).await;
-        let mut seen = rig.state.clone();
-        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let recorder = {
-            let log = log.clone();
-            tokio::spawn(async move {
-                while seen.changed().await.is_ok() {
-                    log.lock().unwrap().push(seen.borrow_and_update().clone());
-                }
-            })
-        };
         // The wall clock is past the deadline; tokio's clock, which the wait sleeps on, is not.
         let _stepped = test_clock::install(at(100));
         release.send(true).unwrap();
         rig.runner.wait_for_startup().await;
         rig.settle().await;
-        recorder.abort();
         assert_eq!(rig.blocks().await, 1);
         assert_eq!(*rig.state.borrow(), DeviceState::Expired);
-        assert!(!log.lock().unwrap().contains(&DeviceState::Running));
+        // The log sees the backend's writes: the final state is in it.
+        assert!(published().contains(&DeviceState::Expired));
+        assert!(!published().contains(&DeviceState::Running));
+    }
+
+    /// Every state the backend wrote on this thread, including one a later write replaced before
+    /// any receiver polled the cell.
+    fn published() -> Vec<DeviceState> {
+        crate::backend::PUBLISHED.with_borrow(Clone::clone)
     }
 
     /// A rig whose registration is held, with a cached self expiring in 60 s and its peer replayed.
