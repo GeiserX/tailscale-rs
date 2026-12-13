@@ -1163,6 +1163,23 @@ impl Runtime {
             .map_err(flatten_tka_send_err)
     }
 
+    /// Forcibly disable Tailnet Lock locally and denylist the current authority's StateID so
+    /// subsequent syncs refuse to re-bootstrap the same lock (Go `TailnetLockForceLocalDisable`,
+    /// `ipn/ipnlocal/tailnet-lock.go:811-835`).
+    ///
+    /// Publishes the updated `PersistState` on [`watch_key_state`](Self::watch_key_state), removes
+    /// the stored chain, and clears enforcement. Returns an `io::ErrorKind::NotFound` error when
+    /// no verified lock is active.
+    pub async fn tka_force_local_disable(&self) -> Result<(), std::io::Error> {
+        self.control
+            .ask(control_runner::TkaForceLocalDisable)
+            .await
+            .map_err(|e| match e {
+                kameo::error::SendError::HandlerError(io) => io,
+                other => std::io::Error::other(other.to_string()),
+            })
+    }
+
     /// Initialize Tailnet Lock with this node as the sole initial trusted key, gated by
     /// `disablement_secret` (Go `tka` init → `/machine/tka/init/{begin,finish}`).
     ///

@@ -620,6 +620,13 @@ impl TkaChainStore {
         let (_running, running) = watch::channel(false);
         self.writer().commit_unless(synced, &running).await
     }
+
+    /// Remove the stored chain from disk under the profile lease (Go `storage.RemoveAll`,
+    /// `ipn/ipnlocal/tailnet-lock.go:830-832`). No-op for an in-memory store.
+    pub(crate) async fn remove(&self) -> Result<(), ChainStoreError> {
+        let (_running, running) = watch::channel(false);
+        self.writer().remove_unless(&running).await
+    }
 }
 
 /// Write `blob` as the stored chain in `cache`'s directory without a lease, as an earlier run left
@@ -1138,6 +1145,19 @@ impl TkaAuthority {
         };
         self.pending = None;
         change
+    }
+
+    /// Forcibly remove the stored chain and clear the local authority (Go
+    /// `TailnetLockForceLocalDisable`, `ipn/ipnlocal/tailnet-lock.go:830-833`). Caller must have
+    /// stopped any running authority task first (`finish`) and recorded the authority's StateID in
+    /// `PersistState::disallowed_tka_state_ids`.
+    pub(crate) async fn force_local_disable(&mut self) -> Result<AuthorityChange, ChainStoreError> {
+        self.store.remove().await?;
+        self.chain = ChainState::None;
+        self.held_disable = false;
+        self.disable_retry_at = None;
+        self.pending = None;
+        Ok(AuthorityChange::Disable)
     }
 
     /// Stop the running task without waiting (its owner is being dropped without a stop).
@@ -2693,5 +2713,33 @@ mod tests {
             matches!(loaded, Ok(ChainState::Unverifiable)),
             "refused at once"
         );
+    }
+
+    /// Go `TailnetLockForceLocalDisable` (`ipn/ipnlocal/tailnet-lock.go:811-835`): force-disabling
+    /// removes the stored chain from disk, clears the in-memory authority, and emits
+    /// `AuthorityChange::Disable`.
+    #[tokio::test]
+    async fn force_local_disable_removes_stored_chain_and_clears_authority() {
+        let dir = scratch_dir("force-local-disable");
+        let store = store_at(&dir).await;
+        let synced = chain_of(1);
+        store.commit(&synced).await.expect("commit");
+        assert!(dir.join(ts_control::TKA_CHAIN_CACHE_FILE).exists());
+
+        let mut owner = TkaAuthority::open(store).await;
+        assert!(owner.chain().verified().is_some());
+
+        let change = owner
+            .force_local_disable()
+            .await
+            .expect("force local disable");
+        assert!(matches!(change, AuthorityChange::Disable));
+        assert!(matches!(owner.chain(), ChainState::None));
+        assert!(
+            !dir.join(ts_control::TKA_CHAIN_CACHE_FILE).exists(),
+            "chain file removed from disk"
+        );
+        drop(owner);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

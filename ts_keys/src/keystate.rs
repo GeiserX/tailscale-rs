@@ -49,6 +49,17 @@ pub struct PersistState {
     /// persisted JSON shape is identical to a bare `Vec<u8>` (a byte array).
     #[cfg_attr(feature = "serde", serde(default))]
     pub acme_account_key: Option<zeroize::Zeroizing<alloc::vec::Vec<u8>>>,
+
+    /// Tailnet Lock state IDs (`"<state_id1>:<state_id2>"`) that this node will not operate
+    /// Tailnet Lock on, recorded when Tailnet Lock is forcibly disabled locally so a later sync
+    /// refuses to re-bootstrap the same authority (Go `persist.Persist.DisallowedTKAStateIDs`,
+    /// `types/persist/persist.go:35-39`; `ipn/ipnlocal/tailnet-lock.go:546-558,820-828`).
+    /// `#[serde(default)]` so key files written before this field load as empty.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "alloc::vec::Vec::is_empty")
+    )]
+    pub disallowed_tka_state_ids: alloc::vec::Vec<alloc::string::String>,
 }
 
 impl PersistState {
@@ -83,6 +94,7 @@ impl From<&NodeState> for PersistState {
             network_lock_key: value.network_lock_keys.private.clone(),
             old_node_key: value.old_node_key,
             acme_account_key: value.acme_account_key.clone(),
+            disallowed_tka_state_ids: value.disallowed_tka_state_ids.clone(),
         }
     }
 }
@@ -101,6 +113,7 @@ impl Default for PersistState {
             node_key: NodePrivateKey::random(),
             old_node_key: None,
             acme_account_key: None,
+            disallowed_tka_state_ids: alloc::vec::Vec::new(),
         }
     }
 }
@@ -136,6 +149,11 @@ pub struct NodeState {
     /// memory on drop; serializes transparently via the inner `Vec` (unchanged JSON shape).
     #[cfg_attr(feature = "serde", serde(default))]
     pub acme_account_key: Option<zeroize::Zeroizing<alloc::vec::Vec<u8>>>,
+
+    /// Tailnet Lock state IDs (`"<state_id1>:<state_id2>"`) disallowed on this node (threaded from
+    /// [`PersistState::disallowed_tka_state_ids`], Go `persist.Persist.DisallowedTKAStateIDs`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub disallowed_tka_state_ids: alloc::vec::Vec<alloc::string::String>,
 }
 
 impl Debug for NodeState {
@@ -228,6 +246,7 @@ impl From<&PersistState> for NodeState {
             network_lock_keys: value.network_lock_key.clone().into(),
             old_node_key: value.old_node_key,
             acme_account_key: value.acme_account_key.clone(),
+            disallowed_tka_state_ids: value.disallowed_tka_state_ids.clone(),
         }
     }
 }
@@ -456,5 +475,35 @@ mod tests {
             round_trip.acme_account_key.as_deref().map(|v| v.as_slice()),
             Some(&[1u8, 2, 3, 4][..])
         );
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn disallowed_tka_state_ids_serde_and_conversions() {
+        // Empty disallowed_tka_state_ids is omitted on wire (Go `json:",omitempty"`,
+        // `types/persist/persist.go:39`) and deserializes back as empty.
+        let default = PersistState::default();
+        assert!(default.disallowed_tka_state_ids.is_empty());
+        let json = serde_json::to_string(&default).unwrap();
+        assert!(
+            !json.contains("disallowed_tka_state_ids"),
+            "empty disallowed_tka_state_ids should be omitted: {json}"
+        );
+        let parsed: PersistState = serde_json::from_str(&json).unwrap();
+        assert!(parsed.disallowed_tka_state_ids.is_empty());
+
+        // Non-empty list round-trips through JSON and PersistState <-> NodeState.
+        let state = PersistState {
+            disallowed_tka_state_ids: alloc::vec!["0:1".into(), "42:99".into()],
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&state).unwrap();
+        let parsed: PersistState = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.disallowed_tka_state_ids, ["0:1", "42:99"]);
+
+        let node_state = NodeState::from(&state);
+        assert_eq!(node_state.disallowed_tka_state_ids, ["0:1", "42:99"]);
+        let round_trip = PersistState::from(&node_state);
+        assert_eq!(round_trip.disallowed_tka_state_ids, ["0:1", "42:99"]);
     }
 }

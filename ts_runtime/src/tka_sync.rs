@@ -235,6 +235,10 @@ pub(crate) enum TkaSyncDriverError {
     /// verifies, so the lock stays on (Go "Disablement failed, leaving TKA enabled").
     #[error("control's disablement secret does not verify against the tailnet-lock chain")]
     DisablementRefused,
+    /// Control offered a genesis whose StateID was locally force-disabled on this node (Go
+    /// `tkaBootstrapFromGenesisLocked`, `ipn/ipnlocal/tailnet-lock.go:546-557`).
+    #[error("TKA with stateID of {0:?} is disallowed on this node")]
+    DisallowedStateId(String),
 }
 
 /// Decode a base64-of-CBOR AUM batch (the wire form of `MissingAUMs`) into domain [`Aum`]s.
@@ -330,7 +334,13 @@ pub(crate) async fn sync_tka(
     keys: &ts_keys::NodeState,
     current: Option<SyncedTka>,
 ) -> Result<Option<SyncedTka>, TkaSyncDriverError> {
-    sync_tka_with(&Control { config, keys }, keys.node_keys.public, current).await
+    sync_tka_with(
+        &Control { config, keys },
+        keys.node_keys.public,
+        &keys.disallowed_tka_state_ids,
+        current,
+    )
+    .await
 }
 
 /// [`sync_tka`] against `control`, for this node's `node_key`.
@@ -345,12 +355,13 @@ pub(crate) async fn sync_tka(
 pub(crate) async fn sync_tka_with(
     control: &impl TkaControl,
     node_key: ts_keys::NodePublicKey,
+    disallowed_state_ids: &[String],
     current: Option<SyncedTka>,
 ) -> Result<Option<SyncedTka>, TkaSyncDriverError> {
     if let Some(current) = current {
         return advance(control, node_key, current).await.map(Some);
     }
-    let Some(genesis) = bootstrap(control).await? else {
+    let Some(genesis) = bootstrap(control, disallowed_state_ids).await? else {
         return Ok(None);
     };
     match advance(control, node_key, genesis.clone()).await {
@@ -368,7 +379,10 @@ pub(crate) async fn sync_tka_with(
 
 /// Phase 1, with no chain held: fetch the genesis AUM and verify it into the initial chain.
 /// `Ok(None)` when control returns no genesis: the lock is not enabled for us (inert, not an error).
-async fn bootstrap(control: &impl TkaControl) -> Result<Option<SyncedTka>, TkaSyncDriverError> {
+async fn bootstrap(
+    control: &impl TkaControl,
+    disallowed_state_ids: &[String],
+) -> Result<Option<SyncedTka>, TkaSyncDriverError> {
     let resp = control.bootstrap(String::new()).await?; // no local head yet
     if resp.genesis_aum.is_empty() {
         return Ok(None);
@@ -377,8 +391,22 @@ async fn bootstrap(control: &impl TkaControl) -> Result<Option<SyncedTka>, TkaSy
     // Go `Bootstrap` (`tka/tka.go:545-550`) starts a chain only from a checkpoint that carries its
     // state: "bootstrap AUMs must be checkpoint messages". A self-signed `AddKey` or `NoOp` would
     // otherwise start a lock that no Go node holds, with no disablement value to turn it off.
-    if genesis.message_kind != ts_tka::AumKind::Checkpoint || genesis.state.is_none() {
+    let Some(state) = genesis.state.as_ref() else {
         return Err(ts_tka::TkaError::BadChain.into());
+    };
+    if genesis.message_kind != ts_tka::AumKind::Checkpoint {
+        return Err(ts_tka::TkaError::BadChain.into());
+    }
+    // Go `tkaBootstrapFromGenesisLocked` (`ipn/ipnlocal/tailnet-lock.go:546-557`): refuse to
+    // bootstrap onto a state ID that was forcibly disabled locally.
+    if !disallowed_state_ids.is_empty() {
+        let bootstrap_state_id = format!("{}:{}", state.state_id1, state.state_id2);
+        if disallowed_state_ids
+            .iter()
+            .any(|id| id == &bootstrap_state_id)
+        {
+            return Err(TkaSyncDriverError::DisallowedStateId(bootstrap_state_id));
+        }
     }
     let oldest = genesis.hash();
     let mut store = MemAumStore::new();
@@ -960,7 +988,7 @@ mod first_sync_tests {
         let genesis = signed_genesis(&signer);
         let control = StubControl::offer_fails_after(&genesis);
 
-        let synced = sync_tka_with(&control, node_key(), None)
+        let synced = sync_tka_with(&control, node_key(), &[], None)
             .await
             .expect("the bootstrap verified")
             .expect("control returned a genesis");
@@ -1005,7 +1033,7 @@ mod first_sync_tests {
                 })
             });
 
-            let synced = sync_tka_with(&control, node_key(), None)
+            let synced = sync_tka_with(&control, node_key(), &[], None)
                 .await
                 .expect("the bootstrap verified")
                 .expect("control returned a genesis");
@@ -1029,19 +1057,19 @@ mod first_sync_tests {
         let signer = SigningKey::from_bytes(&[7u8; 32]);
         let genesis = signed_genesis(&signer);
         let control = StubControl::offer_fails_after(&genesis);
-        let held = sync_tka_with(&control, node_key(), None)
+        let held = sync_tka_with(&control, node_key(), &[], None)
             .await
             .expect("the bootstrap verified")
             .expect("control returned a genesis");
         assert!(matches!(
-            sync_tka_with(&control, node_key(), Some(held)).await,
+            sync_tka_with(&control, node_key(), &[], Some(held)).await,
             Err(TkaSyncDriverError::Rpc(TkaSyncError::NetworkError))
         ));
 
         let mut unreachable = StubControl::offer_fails_after(&genesis);
         unreachable.bootstrap = Box::new(|| Err(TkaSyncError::NetworkError));
         assert!(matches!(
-            sync_tka_with(&unreachable, node_key(), None).await,
+            sync_tka_with(&unreachable, node_key(), &[], None).await,
             Err(TkaSyncDriverError::Rpc(TkaSyncError::NetworkError))
         ));
         assert_eq!(unreachable.offers.load(Ordering::SeqCst), 0);
@@ -1049,7 +1077,7 @@ mod first_sync_tests {
         let mut no_lock = StubControl::offer_fails_after(&genesis);
         no_lock.bootstrap = Box::new(|| Ok(TkaBootstrapResponse::default()));
         assert!(matches!(
-            sync_tka_with(&no_lock, node_key(), None).await,
+            sync_tka_with(&no_lock, node_key(), &[], None).await,
             Ok(None)
         ));
         assert_eq!(no_lock.offers.load(Ordering::SeqCst), 0);
@@ -1118,7 +1146,7 @@ mod first_sync_tests {
             let control = StubControl::offer_fails_after(&genesis);
             assert!(
                 matches!(
-                    sync_tka_with(&control, node_key(), None).await,
+                    sync_tka_with(&control, node_key(), &[], None).await,
                     Err(TkaSyncDriverError::Chain(_))
                 ),
                 "{name}: not a bootstrap"
@@ -1138,7 +1166,7 @@ mod first_sync_tests {
         later.sign(&signer);
         let control = StubControl::offer_fails_after(&later);
 
-        let synced = sync_tka_with(&control, node_key(), None)
+        let synced = sync_tka_with(&control, node_key(), &[], None)
             .await
             .expect("a later checkpoint is a bootstrap")
             .expect("control returned one");
@@ -1160,7 +1188,7 @@ mod first_sync_tests {
             })
         });
 
-        let synced = sync_tka_with(&control, node_key(), None)
+        let synced = sync_tka_with(&control, node_key(), &[], None)
             .await
             .expect("sync")
             .expect("a lock");
@@ -1185,9 +1213,12 @@ mod first_sync_tests {
                 missing_aums: Vec::new(),
             })
         });
-        let held = bootstrap(&control).await.expect("bootstrap").expect("lock");
+        let held = bootstrap(&control, &[])
+            .await
+            .expect("bootstrap")
+            .expect("lock");
         assert!(matches!(
-            sync_tka_with(&control, node_key(), Some(held)).await,
+            sync_tka_with(&control, node_key(), &[], Some(held)).await,
             Err(TkaSyncDriverError::Chain(ts_tka::TkaError::BadChain))
         ));
         assert!(control.sent.lock().expect("sent lock").is_empty());
@@ -1231,7 +1262,7 @@ mod first_sync_tests {
             })
         });
 
-        let synced = sync_tka_with(&control, node_key(), Some(held))
+        let synced = sync_tka_with(&control, node_key(), &[], Some(held))
             .await
             .expect("sync")
             .expect("a lock");
@@ -1247,5 +1278,46 @@ mod first_sync_tests {
             vec![ours.serialize()],
             "our AUM is offered to control"
         );
+    }
+
+    /// Go `tkaBootstrapFromGenesisLocked` (`ipn/ipnlocal/tailnet-lock.go:546-557`): a genesis
+    /// whose `"{state_id1}:{state_id2}"` is in `disallowed_tka_state_ids` is refused before any
+    /// offer RPC runs, while a genesis with a different StateID bootstraps normally.
+    #[tokio::test]
+    async fn disallowed_state_id_refuses_bootstrap_but_allows_other_lock() {
+        let signer = SigningKey::from_bytes(&[7u8; 32]);
+        let mut blocked = signed_genesis(&signer);
+        blocked.state.as_mut().unwrap().state_id1 = 11;
+        blocked.state.as_mut().unwrap().state_id2 = 22;
+        blocked.signatures.clear();
+        blocked.sign(&signer);
+
+        let disallowed = vec!["11:22".to_string()];
+        let control = StubControl::offer_fails_after(&blocked);
+        let err = sync_tka_with(&control, node_key(), &disallowed, None)
+            .await
+            .err()
+            .expect("disallowed state ID must be refused");
+        assert!(
+            matches!(err, TkaSyncDriverError::DisallowedStateId(ref id) if id == "11:22"),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(
+            control.offers.load(Ordering::SeqCst),
+            0,
+            "must stop before sync/offer"
+        );
+
+        let mut allowed = signed_genesis(&signer);
+        allowed.state.as_mut().unwrap().state_id1 = 11;
+        allowed.state.as_mut().unwrap().state_id2 = 23;
+        allowed.signatures.clear();
+        allowed.sign(&signer);
+        let control_allowed = StubControl::offer_fails_after(&allowed);
+        let synced = sync_tka_with(&control_allowed, node_key(), &disallowed, None)
+            .await
+            .expect("different state ID is allowed")
+            .expect("control returned a genesis");
+        assert_eq!(synced.authority.state_ids(), (11, 23));
     }
 }
