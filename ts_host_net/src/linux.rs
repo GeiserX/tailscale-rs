@@ -908,8 +908,7 @@ mod imp {
                             self.pending_throw_restores
                                 .retain(|net| !self.throw_routes.installed().contains(net));
                             for net in &replaced_throws {
-                                if keep.contains(net)
-                                    && !self.throw_routes.installed().contains(net)
+                                if !self.throw_routes.installed().contains(net)
                                     && !self.pending_throw_restores.contains(net)
                                 {
                                     self.pending_throw_restores.push(*net);
@@ -3472,6 +3471,64 @@ mod tests {
         assert!(!tracked_tun.contains(&p.parse().unwrap()));
         assert!(tracked_throw.contains(&p.parse().unwrap()));
         assert!(!tracked_throw.contains(&q.parse().unwrap()));
+        fake.teardown(&mut host);
+    }
+
+    /// When a required TUN add displaces a LAN throw for P and rollback cannot delete TUN P, the
+    /// surviving TUN route must not be overwritten, and P's restoration obligation must still be
+    /// recorded in `pending_throw_restores` so a later transient throw-add failure does not
+    /// permanently cache P as refused.
+    #[test]
+    fn displaced_throw_stays_retryable_when_rollback_keeps_surviving_tun_route() {
+        let p = "192.168.1.0/24";
+        let mut fake = FakeIp::default();
+        let mut host = LinuxHostNet::new();
+
+        let mut lan_local = exit_routes();
+        lan_local.local_routes = vec![p.parse().unwrap()];
+        fake.apply(&mut host, &lan_local, true).unwrap();
+        assert_eq!(fake.kernel_entry(p), Some("throw"));
+        fake.take();
+
+        // Displace throw P with a required TUN route, fail an unrelated required add, and fail
+        // rollback deletion of TUN P so TUN P survives rollback.
+        fake.fail_route = Some("10.9.0.0/16");
+        fake.fail_route_del.set(Some(p));
+        let mut failing_displace = exit_routes();
+        failing_displace.routed.push(p.parse().unwrap());
+        failing_displace.routed.push("10.9.0.0/16".parse().unwrap());
+        assert!(fake.apply(&mut host, &failing_displace, true).is_err());
+        let log = fake.take();
+        assert!(
+            !log.contains(&format!("throw-add {p}")),
+            "must not overwrite surviving TUN route: {log:?}"
+        );
+        assert_eq!(fake.kernel_entry(p), Some("unicast"));
+        let (tracked_tun, tracked_throw) = host.tracked();
+        assert!(tracked_tun.contains(&p.parse().unwrap()));
+        assert!(!tracked_throw.contains(&p.parse().unwrap()));
+
+        // Next apply wants P as a LAN exception again: TUN P deletes cleanly, but throw-add P
+        // fails transiently.
+        fake.fail_route = None;
+        fake.fail_route_del.set(None);
+        fake.fail_throw = Some(p);
+        fake.apply(&mut host, &lan_local, true).unwrap();
+        assert_eq!(fake.kernel_entry(p), None);
+        fake.take();
+
+        // Once the transient throw error clears, an identical apply must still retry and restore P.
+        fake.fail_throw = None;
+        fake.apply(&mut host, &lan_local, true).unwrap();
+        assert_eq!(fake.take(), [format!("throw-add {p}")]);
+        assert_eq!(
+            fake.kernel_entry(p),
+            Some("throw"),
+            "displaced throw P must remain retryable after rollback kept its TUN route"
+        );
+        let (tracked_tun, tracked_throw) = host.tracked();
+        assert!(!tracked_tun.contains(&p.parse().unwrap()));
+        assert!(tracked_throw.contains(&p.parse().unwrap()));
         fake.teardown(&mut host);
     }
 
