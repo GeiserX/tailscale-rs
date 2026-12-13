@@ -3527,6 +3527,26 @@ async fn a_paused_login_goal_resumes() {
     }
 }
 
+/// A pending URL follow-up stops while the link is down and is sent again when it returns (Go
+/// cancels the auth context, `auto.go:229-230`, and `authRoutine` waits for the unpause,
+/// `auto.go:320`): nothing goes to control while paused, though the held follow-up times out and
+/// would otherwise be retried, and the resumed follow-up proposes the same key.
+#[tokio::test(start_paused = true)]
+async fn a_pending_url_followup_waits_for_the_link() {
+    let (mut client, a) = up(&[at_url(false)], 1, &[]).await;
+    client.login(FLAGGED);
+    let first = next_reg(&mut client).await;
+    assert!(matches!(next_auth(&mut client).await, AuthKind::Url(_)));
+    assert_eq!(next_followup(&mut client, &a).await, first);
+    client.handle.set_paused(true);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    drain(&mut client);
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    assert_eq!(drain(&mut client), Vec::<String>::new());
+    client.handle.set_paused(false);
+    assert_eq!(next_followup(&mut client, &a).await, first);
+}
+
 /// Login and logout are served while paused, but only a logout's own request goes out: a login
 /// waits for the link, and then for the logout's expiry request as it does unpaused; a logout alone
 /// leaves the client idle after the link returns.
