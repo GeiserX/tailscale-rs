@@ -243,12 +243,10 @@ async fn dial_by_ipusage(
 ) -> io::Result<Option<TcpStream>> {
     match ip {
         IpUsage::Disable => Ok(None),
-        IpUsage::FixedAddr(ip) => {
-            let ip = ip.into();
-
-            TcpStream::connect((ip, port)).await.map(Some)
-        }
-        IpUsage::UseDns => TcpStream::connect((hostname, port)).await.map(Some),
+        IpUsage::FixedAddr(ip) => ts_netns::connect_tcp(SocketAddr::new(ip.into(), port))
+            .await
+            .map(Some),
+        IpUsage::UseDns => ts_netns::connect_tcp_host(&hostname, port).await.map(Some),
     }
 }
 

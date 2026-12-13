@@ -28,6 +28,7 @@ members = [
     "ts_metrics",
     "ts_netcheck",
     "ts_netmon",
+    "ts_netns",
     "ts_netstack_smoltcp",
     "ts_netstack_smoltcp_core",
     "ts_netstack_smoltcp_socket",
@@ -181,6 +182,7 @@ ts_magicsock = { path = "ts_magicsock", package = "geiserx_ts_magicsock", versio
 ts_metrics = { path = "ts_metrics", package = "geiserx_ts_metrics", version = "0.67.0" } # x-release-please-version
 ts_netcheck = { path = "ts_netcheck", package = "geiserx_ts_netcheck", version = "0.67.0" } # x-release-please-version
 ts_netmon = { path = "ts_netmon", package = "geiserx_ts_netmon", version = "0.67.0" } # x-release-please-version
+ts_netns = { path = "ts_netns", package = "geiserx_ts_netns", version = "0.67.0" } # x-release-please-version
 ts_netstack_smoltcp = { path = "ts_netstack_smoltcp", package = "geiserx_ts_netstack_smoltcp", version = "0.67.0" } # x-release-please-version
 ts_netstack_smoltcp_core = { path = "ts_netstack_smoltcp_core", package = "geiserx_ts_netstack_smoltcp_core", version = "0.67.0" } # x-release-please-version
 ts_netstack_smoltcp_socket = { path = "ts_netstack_smoltcp_socket", package = "geiserx_ts_netstack_smoltcp_socket", version = "0.67.0" } # x-release-please-version

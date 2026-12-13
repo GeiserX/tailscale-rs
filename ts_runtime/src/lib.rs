@@ -348,6 +348,17 @@ impl Runtime {
         security.watch(&env.bus);
         security.ready(&env.bus).await?;
 
+        // Go v1.106.0 cmd/tailscaled/tailscaled.go:880-882 turns underlay socket bypass off in
+        // userspace-networking mode: there are no host routes to bypass, and a root netstack
+        // process must not mark or interface-bind its sockets. The setting is process-wide, and a
+        // TUN runtime started earlier in this process keeps it on. Decide before any underlay
+        // socket (magicsock, DERP) is created below.
+        configure_underlay_bypass(
+            matches!(config.transport_mode, ts_control::TransportMode::Tun(_)),
+            &NETNS_TUN_SEEN,
+            ts_netns::set_enabled,
+        );
+
         // Both userspace netstacks (application + forwarder) share one netstack config. Honor the
         // per-deployment TCP buffer knob, and set the netstack MTU to the overlay/tunnel MTU so the
         // advertised MSS fits the tunnel — leaving it at the netstack's generic 1500 default would
@@ -1814,6 +1825,40 @@ const _: () = assert!(
     "inner overlay MTU + WireGuard(32) + UDP(8) + outer-IP(20) must fit a 1500-byte physical path"
 );
 
+/// Set once a TUN-mode runtime has started in this process; see [`configure_underlay_bypass`].
+/// The mutex also serializes the decision with the [`ts_netns::set_enabled`] call it makes.
+static NETNS_TUN_SEEN: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+
+/// Turn the process-wide underlay socket bypass ([`ts_netns::set_enabled`]) on for a TUN-mode
+/// runtime and off for a netstack-mode one, as Go v1.106.0 `cmd/tailscaled/tailscaled.go:880-882`
+/// does (`netns.SetEnabled(!onlyNetstack)`, `net/netns/netns.go:29-35`).
+///
+/// Go has one engine per process, so the setting is one process-wide decision. Here an embedder can
+/// start several runtimes, so TUN mode is absorbing: once any TUN runtime has started in the
+/// process, the bypass stays on for the life of the process, even after that runtime stops. A
+/// later netstack runtime must not turn it off, or the TUN runtime's next magicsock rebind or DERP
+/// dial would route into its own tunnel. The bypass is not per runtime: netstack runtimes that
+/// share the process with a TUN runtime also mark or bind their underlay sockets, and sockets
+/// created before the first TUN start are not changed.
+///
+/// The decision and the setter run under one lock, so concurrent starts cannot interleave a
+/// netstack "off" after a TUN "on".
+fn configure_underlay_bypass(
+    tun: bool,
+    tun_seen: &std::sync::Mutex<bool>,
+    set_enabled: impl FnOnce(bool),
+) {
+    let mut seen = tun_seen
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if tun {
+        *seen = true;
+        set_enabled(true);
+    } else if !*seen {
+        set_enabled(false);
+    }
+}
+
 /// Build the netstack config shared by both userspace netstacks (application + forwarder) from the
 /// per-deployment `tcp_buffer_size` and `mtu` knobs.
 ///
@@ -2031,6 +2076,60 @@ async fn peer_path_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Go v1.106.0 cmd/tailscaled/tailscaled.go:880-882: netstack mode turns the bypass off, TUN
+    /// mode turns it on, and (our multi-runtime rule) a netstack runtime started after a TUN one
+    /// leaves it on.
+    #[test]
+    fn underlay_bypass_follows_transport_mode_and_never_drops_under_tun() {
+        let seen = std::sync::Mutex::new(false);
+        let mut calls = Vec::new();
+        configure_underlay_bypass(false, &seen, |on| calls.push(on));
+        configure_underlay_bypass(true, &seen, |on| calls.push(on));
+        configure_underlay_bypass(false, &seen, |on| calls.push(on));
+        assert_eq!(calls, [false, true]);
+    }
+
+    /// A netstack start that has decided "off" but not yet applied it must not land after a
+    /// concurrent TUN start's "on". The netstack setter lets the TUN start run, then waits for it;
+    /// unserialized, the TUN start finishes first and the netstack "off" wins.
+    #[test]
+    fn concurrent_netstack_start_cannot_turn_bypass_off_under_tun() {
+        use std::sync::{
+            Arc, Barrier, Mutex,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
+        use std::time::Duration;
+
+        let seen = Arc::new(Mutex::new(false));
+        let enabled = Arc::new(AtomicBool::new(false));
+        let go = Arc::new(Barrier::new(2));
+        let (tun_done_tx, tun_done_rx) = mpsc::channel::<()>();
+
+        let tun = {
+            let (seen, enabled, go) = (seen.clone(), enabled.clone(), go.clone());
+            std::thread::spawn(move || {
+                go.wait(); // the netstack start is inside its setter
+                configure_underlay_bypass(true, &seen, |on| enabled.store(on, Ordering::SeqCst));
+                let _ = tun_done_tx.send(());
+            })
+        };
+
+        configure_underlay_bypass(false, &seen, |on| {
+            go.wait();
+            // Serialized, the TUN start is blocked on the lock and this times out.
+            let _ = tun_done_rx.recv_timeout(Duration::from_millis(500));
+            enabled.store(on, Ordering::SeqCst);
+        });
+        tun.join().unwrap();
+
+        assert!(*seen.lock().unwrap());
+        assert!(
+            enabled.load(Ordering::SeqCst),
+            "a TUN start must leave the bypass on"
+        );
+    }
 
     /// Design F2a-3: a start whose profile directory another runtime holds fails with
     /// [`ErrorKind::ProfileBusy`] before any actor starts, so it replays nothing and never dials
