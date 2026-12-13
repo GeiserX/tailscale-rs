@@ -27,6 +27,9 @@ const DEV_ONLY: &[(&str, &str)] = &[
     // `AsyncControlClient::unstarted_for_test`, a control client with no control behind it, for
     // `ts_runtime`'s control-runner tests.
     ("geiserx_ts_control", "test-util"),
+    // `ts_netns::test_hooks`, a process-wide bypass-recording hook for unit tests in downstream
+    // crates to verify every underlay socket passes through `apply_underlay_bypass`.
+    ("geiserx_ts_netns", "test-util"),
 ];
 
 pub fn run(_args: &Args) -> BoxResult<()> {

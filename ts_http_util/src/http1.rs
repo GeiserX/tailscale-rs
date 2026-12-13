@@ -106,7 +106,7 @@ where
     B::Data: Send,
     B::Error: core::error::Error + Send + Sync + 'static,
 {
-    let conn = crate::dial_tcp(url).await?;
+    let conn = crate::dial_tcp(url, crate::Route::Default).await?;
     connect(conn).await
 }
 
@@ -117,7 +117,32 @@ where
     B::Data: Send,
     B::Error: core::error::Error + Send + Sync + 'static,
 {
-    let conn = crate::dial_tls(url, [b"http/1.1".to_vec()]).await?;
+    let conn = crate::dial_tls(url, [b"http/1.1".to_vec()], crate::Route::Default).await?;
+    connect(conn).await
+}
+
+/// Like [`connect_tcp`], but the TCP dial goes around a Tailscale TUN default route through
+/// [`ts_netns`], as Go dials control over `tsdial.Dialer.SystemDial`
+/// (control/controlclient/direct.go:358-360). Use it only for traffic Go sends that way.
+pub async fn connect_tcp_system<B>(url: &url::Url) -> Result<Http1<B>, Error>
+where
+    B: Body + Send + 'static,
+    B::Data: Send,
+    B::Error: core::error::Error + Send + Sync + 'static,
+{
+    let conn = crate::dial_tcp(url, crate::Route::System).await?;
+    connect(conn).await
+}
+
+/// Like [`connect_tls`], but the TCP dial goes around a Tailscale TUN default route through
+/// [`ts_netns`]. See [`connect_tcp_system`].
+pub async fn connect_tls_system<B>(url: &url::Url) -> Result<Http1<B>, Error>
+where
+    B: Body + Send + 'static,
+    B::Data: Send,
+    B::Error: core::error::Error + Send + Sync + 'static,
+{
+    let conn = crate::dial_tls(url, [b"http/1.1".to_vec()], crate::Route::System).await?;
     connect(conn).await
 }
 

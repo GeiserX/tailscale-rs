@@ -1,5 +1,5 @@
 use core::fmt::{Debug, Formatter};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use tokio::{
@@ -81,8 +81,11 @@ impl Debug for ControlTcpDialer<'_> {
 
 impl TcpDialer for ControlTcpDialer<'_> {
     async fn dial(self, host: &str, port: u16) -> tokio::io::Result<TcpStream> {
+        // Go v1.106.0 control/ts2021/client.go:273 passes `Dialer.SystemDial`
+        // (`net/tsdial/tsdial.go:597` -> `net/netns/netns.go:105`) into `controlhttp.Dialer`
+        // so control sockets bypass the TUN default route.
         match self {
-            ControlTcpDialer::UseDns => TcpStream::connect(format!("{host}:{port}")).await,
+            ControlTcpDialer::UseDns => ts_netns::connect_tcp_host(host, port).await,
             ControlTcpDialer::Planned {
                 candidate,
                 attempted: used,
@@ -92,12 +95,12 @@ impl TcpDialer for ControlTcpDialer<'_> {
 
                 match candidate.mode {
                     DialMode::Ip(ip) => {
-                        TcpStream::connect((ip, port))
+                        ts_netns::connect_tcp(SocketAddr::new(ip, port))
                             .timeout(candidate.timeout)
                             .await?
                     }
                     DialMode::Dns => {
-                        TcpStream::connect(format!("{host}:{port}"))
+                        ts_netns::connect_tcp_host(host, port)
                             .timeout(candidate.timeout)
                             .await?
                     }
@@ -266,7 +269,7 @@ impl ControlDialer {
                 Error::Internal(InternalErrorKind::Io, Operation::ConnectToControlServer)
             };
             let conn = match &mode {
-                Some(DialMode::Ip(ip)) => TcpStream::connect((*ip, port)).await,
+                Some(DialMode::Ip(ip)) => ts_netns::connect_tcp(SocketAddr::new(*ip, port)).await,
                 Some(DialMode::Ace { host: ace_host, ip }) => {
                     let upgrade_url = ace_upgrade_url(url)?;
                     let stream = ace_dial(ace_host, *ip, &ace_target(&upgrade_url)?)
@@ -352,9 +355,11 @@ async fn ace_dial(
     ace_ip: Option<IpAddr>,
     target: &str,
 ) -> tokio::io::Result<impl AsyncRead + AsyncWrite + Send + Unpin + 'static> {
+    // Go v1.106.0 control/controlhttp/client.go:431-434 wraps `SystemDial` (`net/netns`)
+    // into `net/ace/ace.go:58`, so ACE proxy dials also bypass the TUN default route.
     let tcp = match ace_ip {
-        Some(ip) => TcpStream::connect((ip, ACE_PORT)).await?,
-        None => TcpStream::connect((ace_host, ACE_PORT)).await?,
+        Some(ip) => ts_netns::connect_tcp(SocketAddr::new(ip, ACE_PORT)).await?,
+        None => ts_netns::connect_tcp_host(ace_host, ACE_PORT).await?,
     };
     let server_name = tokio_rustls::rustls::pki_types::ServerName::try_from(ace_host.to_owned())
         .map_err(|e| tokio::io::Error::new(tokio::io::ErrorKind::InvalidInput, e))?;
@@ -930,5 +935,91 @@ mod tests {
             .await
             .expect_err("endless head must fail");
         assert!(err.to_string().contains("too large"), "{err}");
+    }
+
+    /// Every TCP dial path in `control_dialer` (UseDns, planned IP, planned DNS,
+    /// `full_connect_next` IP candidate, and ACE with or without IP) must invoke
+    /// `ts_netns::apply_underlay_bypass` so control traffic bypasses TUN exit-node routes
+    /// (Go v1.106.0 `control/ts2021/client.go:273`, `net/tsdial/tsdial.go:597`).
+    #[tokio::test]
+    async fn every_control_dial_path_invokes_netns_bypass() {
+        use std::sync::{Arc, Mutex};
+
+        let loopback = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let expected = vec![
+            SocketAddr::new(loopback, 18443),
+            SocketAddr::new(FIRST, 18443),
+            SocketAddr::new(loopback, 18444),
+            SocketAddr::new(SECOND, 19443),
+            SocketAddr::new(loopback, 19443),
+            SocketAddr::new(FIRST, ACE_PORT),
+            SocketAddr::new(loopback, ACE_PORT),
+        ];
+        let match_set = expected.clone();
+
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let rec = Arc::clone(&recorded);
+        let _guard = ts_netns::test_hooks::install_bypass_hook(move |addr| {
+            if match_set.contains(&addr) {
+                rec.lock().unwrap().push(addr);
+                return Err(tokio::io::Error::other("intercepted"));
+            }
+            Ok(())
+        })
+        .await;
+
+        // 1. ControlTcpDialer::UseDns
+        let mut dialer = ControlDialer::default();
+        let err = dialer
+            .next_dialer()
+            .dial("127.0.0.1", 18443)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("intercepted"), "{err}");
+
+        // 2. ControlTcpDialer::Planned(DialMode::Ip)
+        let mut dialer = ControlDialer::default();
+        dialer.update_dial_plan(&DialPlan::Plan(vec![candidate(FIRST, 0)]));
+        let err = dialer
+            .next_dialer()
+            .dial("unused.example", 18443)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("intercepted"), "{err}");
+
+        // 3. ControlTcpDialer::Planned(DialMode::Dns)
+        let mut dialer = ControlDialer::default();
+        dialer.update_dial_plan(&DialPlan::Plan(vec![with_mode(DialMode::Dns, 0)]));
+        let err = dialer
+            .next_dialer()
+            .dial("127.0.0.1", 18444)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("intercepted"), "{err}");
+
+        // 4. full_connect_next: races planned DialMode::Ip, then falls back to DNS (127.0.0.1)
+        let mut dialer = ControlDialer::default();
+        dialer.update_dial_plan(&DialPlan::Plan(vec![candidate(SECOND, 0)]));
+        let keys = ts_keys::MachineKeyPair::new();
+        let res = dialer
+            .full_connect_next(&url("https://127.0.0.1:19443"), &keys, false)
+            .await;
+        assert!(res.is_err());
+
+        // 5. ace_dial with explicit IP
+        let err = ace_dial("ace.example", Some(FIRST), "control.example:80")
+            .await
+            .err()
+            .expect("hook must intercept ace_dial(Some(ip))");
+        assert!(err.to_string().contains("intercepted"), "{err}");
+
+        // 6. ace_dial with DNS host
+        let err = ace_dial("127.0.0.1", None, "control.example:80")
+            .await
+            .err()
+            .expect("hook must intercept ace_dial(None)");
+        assert!(err.to_string().contains("intercepted"), "{err}");
+
+        assert_eq!(*recorded.lock().unwrap(), expected);
     }
 }

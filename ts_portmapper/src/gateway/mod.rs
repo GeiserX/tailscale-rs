@@ -211,7 +211,11 @@ pub(crate) fn prefix_contains(net: Ipv4Addr, prefix_len: u8, ip: Ipv4Addr) -> bo
 /// candidate self addresses.
 pub(crate) fn kernel_source(dst: Ipv4Addr) -> Option<Ipv4Addr> {
     let s = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
-    s.connect((dst, crate::PXP_PORT)).ok()?;
+    let target = SocketAddr::from((dst, crate::PXP_PORT));
+    // Go v1.106.0 net/portmapper/portmapper.go:389 creates portmapper sockets through
+    // `netns.Listener` (`net/netns/netns.go:91-99`) so route lookup ignores the TUN default route.
+    ts_netns::apply_underlay_bypass(&socket2::SockRef::from(&s), target).ok()?;
+    s.connect(target).ok()?;
     match s.local_addr().ok()? {
         SocketAddr::V4(a) => Some(*a.ip()),
         SocketAddr::V6(_) => None,
@@ -746,5 +750,25 @@ mod tests {
         if cfg!(any(target_os = "macos", target_os = "linux")) {
             assert!(!matches!(got, Err(LookupError::Unsupported)));
         }
+    }
+
+    /// `kernel_source` must run its route-lookup UDP socket through `ts_netns` so a TUN
+    /// default route does not skew source-address selection.
+    #[test]
+    fn kernel_source_invokes_netns_bypass() {
+        use std::sync::{Arc, Mutex};
+
+        let target = SocketAddr::from((Ipv4Addr::LOCALHOST, crate::PXP_PORT));
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let rec = Arc::clone(&recorded);
+        let _guard = ts_netns::test_hooks::install_bypass_hook_blocking(move |addr| {
+            if addr == target {
+                rec.lock().unwrap().push(addr);
+            }
+            Ok(())
+        });
+
+        let _ = kernel_source(Ipv4Addr::LOCALHOST);
+        assert!(recorded.lock().unwrap().contains(&target));
     }
 }
