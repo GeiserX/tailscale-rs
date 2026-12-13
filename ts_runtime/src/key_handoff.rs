@@ -923,8 +923,32 @@ pub(crate) mod tests {
         };
         a.dataplane.ask(snapshot(true)).await.unwrap();
         // A sends nothing (no route); B's packet, under its live session, reaches A's socket.
+        // A's capture tee runs at the start of its outbound step, under the dataplane guard that
+        // recovery takes too: once it has seen A's packet, recovery cannot route that packet.
+        let (outbound_tx, mut outbound_rx) = tokio::sync::mpsc::unbounded_channel();
+        a.dataplane
+            .ask(crate::dataplane::InstallCapture {
+                hook: Some(Arc::new(
+                    move |path: ts_dataplane::CapturePath, bytes: &[u8]| {
+                        if path == ts_dataplane::CapturePath::FromLocal && bytes.ends_with(b"while")
+                        {
+                            outbound_tx.send(()).ok();
+                        }
+                    },
+                )),
+            })
+            .await
+            .unwrap();
         a.overlay
             .send(vec![udp([100, 64, 0, 1], [100, 64, 0, 2], b"while")])
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), outbound_rx.recv())
+            .await
+            .expect("A's outbound step takes its packet")
+            .expect("the hook is installed");
+        a.dataplane
+            .ask(crate::dataplane::InstallCapture { hook: None })
+            .await
             .unwrap();
         let seen = a.inbound.load(std::sync::atomic::Ordering::SeqCst);
         b.overlay
