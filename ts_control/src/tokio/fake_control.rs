@@ -267,7 +267,9 @@ fn serve(
                 .as_ref()
                 .and_then(|reject| reject(&path, &json));
             let logout = path == "/machine/register" && !json["Expiry"].is_null();
-            let scripted = (path == "/machine/register" && !logout)
+            // A rejected request is recorded but does not take a scripted answer, so the next
+            // accepted registration gets the answer the script meant for it.
+            let scripted = (path == "/machine/register" && !logout && rejection.is_none())
                 .then(|| {
                     control
                         .register_script
@@ -429,6 +431,33 @@ mod tests {
             assert!(response.machine_authorized, "{body}");
             assert!(response.auth_url.is_empty(), "{body}");
         }
+    }
+
+    /// A registration that `reject` answers does not take a scripted answer: the next accepted
+    /// registration gets the script's first answer.
+    #[tokio::test]
+    async fn rejected_registration_does_not_consume_the_script() {
+        let rejected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let control = FakeControl {
+            reject: Some(Arc::new(move |_, _| {
+                (!rejected.swap(true, std::sync::atomic::Ordering::SeqCst)).then_some(Rejection {
+                    status: 500,
+                    retry_after: None,
+                    body: "down",
+                })
+            })),
+            register_script: Some(Arc::new(move |_| {
+                let n = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Some((format!("answer {n}"), None))
+            })),
+            ..Default::default()
+        };
+        let response = post(control.clone(), "machine/register", "{}").await;
+        assert_eq!(response.status(), 500);
+        let response = post(control, "machine/register", "{}").await;
+        assert_eq!(response.status(), 200);
+        assert_eq!(body(response).await, "answer 0");
     }
 
     /// [`FakeControl::rejecting_map_requests`] answers every map request with the status and Go's

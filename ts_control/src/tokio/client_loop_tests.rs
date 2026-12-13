@@ -3100,8 +3100,8 @@ async fn rate_limited_trial_is_kept() {
                 .await;
             assert_eq!(as_reg(&json), first, "the same B");
             assert!(
-                again - first_at >= Duration::from_secs(15),
-                "after the wait"
+                again - first_at >= Duration::from_secs(30),
+                "after control's full 30 s Retry-After"
             );
         }
     }
