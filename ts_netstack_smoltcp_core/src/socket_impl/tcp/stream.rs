@@ -1406,4 +1406,39 @@ mod reap_tests {
             .unwrap();
         assert_eq!(v4_local.ip(), node_v4);
     }
+
+    // More addresses than smoltcp can hold (iface-max-addr-count-5): the node addresses come
+    // first and fit, and the dial allowlist must survive the overflow, or an IPv6-only node
+    // would dial IPv4 from 100.100.100.100 again.
+    #[test]
+    fn dial_sources_survive_address_overflow() {
+        use core::net::IpAddr;
+
+        let mut stack = Netstack::new(Config::default(), Instant::ZERO);
+        let node_v6: IpAddr = "fd7a:115c:a1e0::1".parse().unwrap();
+        let ips: [IpAddr; 6] = [
+            IpAddr::V4(core::net::Ipv4Addr::UNSPECIFIED),
+            node_v6,
+            "100.100.100.100".parse().unwrap(),
+            "100.65.32.1".parse().unwrap(),
+            "100.65.32.2".parse().unwrap(),
+            "100.65.32.3".parse().unwrap(),
+        ];
+        assert!(!stack.direct_set_ips_with_dial_sources(ips, [node_v6]));
+
+        let err = stack
+            .tcp_dial_addr(
+                "0.0.0.0:0".parse().unwrap(),
+                "100.64.0.2:80".parse().unwrap(),
+            )
+            .unwrap_err();
+        assert_eq!(err, Error::unaddressable());
+        let v6_local = stack
+            .tcp_dial_addr(
+                "[::]:0".parse().unwrap(),
+                "[fd7a:115c:a1e0::2]:80".parse().unwrap(),
+            )
+            .unwrap();
+        assert_eq!(v6_local.ip(), node_v6);
+    }
 }

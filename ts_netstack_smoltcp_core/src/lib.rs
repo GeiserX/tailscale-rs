@@ -382,14 +382,17 @@ impl Netstack {
     /// Addresses installed on the interface that are not in `dial_sources` (such as service IPs
     /// like `100.100.100.100` or hosted VIPs) remain reachable and explicitly bindable, but are
     /// never picked when dialing from an unspecified local address.
+    ///
+    /// Returns `false` when the addresses do not all fit in smoltcp's storage, as
+    /// [`Self::direct_set_ips`] does. The dial sources are recorded either way.
     pub fn direct_set_ips_with_dial_sources(
         &mut self,
         ips: impl IntoIterator<Item = IpAddr>,
         dial_sources: impl IntoIterator<Item = IpAddr>,
     ) -> bool {
-        if !self.direct_set_ips(ips) {
-            return false;
-        }
+        // Record the dial sources even when the address list overflows: `direct_set_ips` keeps
+        // the addresses that fit, and dropping the allowlist would let a dial pick a service IP.
+        let ok = self.direct_set_ips(ips);
         let installed = self.iface.ip_addrs();
         let filtered = dial_sources
             .into_iter()
@@ -401,7 +404,7 @@ impl Netstack {
             })
             .collect();
         self.dial_sources = Some(filtered);
-        true
+        ok
     }
 
     // Go v1.106.0 tsnet/tsnet.go:972-995 selects only the node's own TailscaleIPs for outbound
