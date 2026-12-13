@@ -736,26 +736,28 @@ mod imp {
                 }
                 result => {
                     if policy_routing {
-                        if result.is_err() {
-                            // `route replace` overwrote these throws in table 52 and rollback
-                            // deleted the replacement TUN route; forget them so `apply_sets`
-                            // restores the throw routes that are no longer held by a TUN route.
-                            let restore: Vec<IpNet> = replaced_throws
-                                .into_iter()
-                                .filter(|net| !self.installed_routes.installed().contains(net))
-                                .collect();
-                            self.throw_routes.forget(&restore);
-                        }
                         let keep = if result.is_ok() {
-                            &local
+                            local
                         } else {
-                            &previous_throws
+                            // `route replace` overwrote these throws in table 52, so none of them
+                            // is in the kernel any more. Forget them all, so a later apply that
+                            // wants the throw adds it again. Restore now only those whose TUN
+                            // route rollback deleted: a TUN route whose delete failed is still
+                            // tracked as installed and must not be overwritten.
+                            self.throw_routes.forget(&replaced_throws);
+                            previous_throws
+                                .into_iter()
+                                .filter(|net| {
+                                    !(replaced_throws.contains(net)
+                                        && self.installed_routes.installed().contains(net))
+                                })
+                                .collect()
                         };
                         // Only fails on an interface name already accepted above.
                         if let Err(e) = self.throw_routes.apply_sets(
                             &routes.if_name,
                             &[],
-                            keep,
+                            &keep,
                             |_, net| ops.throw_add(net),
                             |_, net| ops.throw_del(net),
                         ) {
@@ -1884,6 +1886,7 @@ mod tests {
         fail_rule_pref: Option<&'static str>,
         fail_rule_del_pref: Option<&'static str>,
         fail_route: Option<&'static str>,
+        fail_route_del: std::cell::Cell<Option<&'static str>>,
         fail_throw: Option<&'static str>,
         fail_throw_del: Option<&'static str>,
         table_dump: &'static [u8],
@@ -1946,6 +1949,9 @@ mod tests {
             self.log
                 .borrow_mut()
                 .push(format!("route-del {iface} {net} table {table}"));
+            if self.fail_route_del.get() == Some(&*net.to_string()) {
+                return Err(HostNetError::Route("operation not permitted".into()));
+            }
             Ok(())
         }
 
@@ -2637,6 +2643,48 @@ mod tests {
                 "route-del tun0 192.168.1.0/24 table 52",
                 "throw-add 192.168.1.0/24",
             ]
+        );
+    }
+
+    /// If rollback cannot delete the TUN route that overwrote a throw, the throw is not restored
+    /// over it, but it is no longer counted as installed either: once that TUN route goes, the
+    /// next apply that wants the LAN exception adds the throw again.
+    #[test]
+    fn failed_rollback_over_an_overwritten_throw_restores_it_later() {
+        let fake = FakeIp {
+            fail_route: Some("10.9.0.0/16"),
+            ..FakeIp::default()
+        };
+        let mut host = LinuxHostNet::new();
+        let mut desired = exit_routes();
+        desired.local_routes = vec!["192.168.1.0/24".parse().unwrap()];
+        let lan_only = desired.clone();
+        fake.apply(&mut host, &desired, true).unwrap();
+        fake.take();
+
+        fake.fail_route_del.set(Some("192.168.1.0/24"));
+        desired.routed.push("192.168.1.0/24".parse().unwrap());
+        desired.routed.push("10.9.0.0/16".parse().unwrap());
+        assert!(fake.apply(&mut host, &desired, true).is_err());
+        assert_eq!(
+            fake.take(),
+            [
+                "route-add tun0 192.168.1.0/24 table 52",
+                "route-add tun0 10.9.0.0/16 table 52",
+                "route-del tun0 192.168.1.0/24 table 52",
+            ]
+        );
+
+        fake.fail_route_del.set(None);
+        fake.apply(&mut host, &lan_only, true).unwrap();
+        let log = fake.take();
+        assert!(
+            log.contains(&"throw-add 192.168.1.0/24".to_owned()),
+            "{log:?}"
+        );
+        assert!(
+            log.contains(&"route-del tun0 192.168.1.0/24 table 52".to_owned()),
+            "{log:?}"
         );
     }
 
