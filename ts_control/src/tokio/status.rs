@@ -444,9 +444,9 @@ pub(super) const CONSENT_URL_QUEUE: usize = 4;
 /// The status stream's channel capacity.
 pub(super) const STATUS_CHANNEL: usize = 32;
 
-/// How many statuses the client holds for a slow consumer before it pauses its producers. Only
-/// the map attempt produces while the client runs, so the bound is reached right after a status
-/// is queued, never in the middle of a frame read or a registration. A command can still add one
+/// How many statuses the client holds for a slow consumer before it pauses its producers. The
+/// map and login each produce at most one status per turn, so the bound is reached right after
+/// a status is queued, never in the middle of a frame read or registration. A command can add one
 /// status past it (a login's "map poll stopped"); a later login adds none, since the attempt
 /// it would stop is gone.
 ///
