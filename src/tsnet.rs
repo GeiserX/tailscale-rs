@@ -2453,7 +2453,7 @@ mod tests {
         // (no fields set) must map to the matching `Config` *defaults* — the None/empty passthrough
         // direction of the §5 table — never a stale or invented value. (`ephemeral` has its own
         // Go-parity override, asserted separately in `build_config_forces_go_default_ephemeral`.)
-        let cfg = Server::new().build_config().await.unwrap();
+        let cfg = Server::new().build_config_with_env(|_| None).await.unwrap();
         assert!(cfg.requested_hostname.is_none(), "unset hostname ⇒ None");
         assert!(cfg.requested_tags.is_empty(), "no advertise_tags ⇒ empty");
         assert!(cfg.wireguard_listen_port.is_none(), "unset port ⇒ None");
@@ -2479,7 +2479,7 @@ mod tests {
             Config::default().ephemeral,
             "precondition: a bare Config defaults to ephemeral=true"
         );
-        let cfg = Server::new().build_config().await.unwrap();
+        let cfg = Server::new().build_config_with_env(|_| None).await.unwrap();
         assert!(
             !cfg.ephemeral,
             "a default tsnet::Server maps to a non-ephemeral Config (Go parity)"
@@ -2488,13 +2488,34 @@ mod tests {
         // …and an explicit opt-in is honored.
         let mut srv = Server::new();
         srv.ephemeral = true;
-        assert!(srv.build_config().await.unwrap().ephemeral);
+        assert!(srv.build_config_with_env(|_| None).await.unwrap().ephemeral);
     }
 
     #[tokio::test]
     async fn build_config_none_control_url_keeps_engine_default() {
-        let cfg = Server::new().build_config().await.unwrap();
+        let cfg = Server::new().build_config_with_env(|_| None).await.unwrap();
         assert_eq!(cfg.control_server_url, Config::default().control_server_url);
+    }
+
+    #[tokio::test]
+    async fn empty_server_auth_key_passes_resolved_env_key_to_device_boundary() {
+        let mut srv = Server::new();
+        srv.auth_key = Some(String::new());
+        let cfg = srv
+            .build_config_with_env(|k| (k == "TS_AUTHKEY").then(|| "tskey-from-env".to_owned()))
+            .await
+            .unwrap();
+        // `build_and_start` calls `Device::new(&config, None)`: passing `None` lets the resolved
+        // `config.auth_key` reach registration instead of being overridden by `Server.auth_key`
+        // (`Some("")`).
+        assert_eq!(
+            crate::effective_device_auth_key(&cfg, None).as_deref(),
+            Some("tskey-from-env")
+        );
+        assert_eq!(
+            crate::effective_device_auth_key(&cfg, srv.auth_key.clone()).as_deref(),
+            Some("")
+        );
     }
 
     #[test]

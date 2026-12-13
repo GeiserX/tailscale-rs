@@ -355,6 +355,15 @@ fn taildrop_dst(snapshot: &NodeInfo, refresh: &PeerRefresh) -> Result<SocketAddr
 /// admin API before registration (Go `tsnet.Server`'s `resolveAuthKey`). Without the feature this is
 /// a pure pass-through: `auth_key` is returned unchanged and the WIF config fields are ignored, so
 /// the default build is byte-identical to before.
+/// Resolve the effective auth key at the [`Device::new`] boundary: an explicit `auth_key` argument
+/// takes precedence over [`Config::auth_key`].
+pub(crate) fn effective_device_auth_key(
+    config: &Config,
+    auth_key: Option<String>,
+) -> Option<String> {
+    auth_key.or_else(|| config.auth_key.clone())
+}
+
 #[cfg(feature = "identity-federation")]
 async fn resolve_auth_key(
     config: &Config,
@@ -412,7 +421,7 @@ impl Device {
         // `identity-federation` feature is enabled, the resolved key is further passed through the
         // WIF / OAuth-client bootstrap, which exchanges an OAuth client secret (`tskey-client-…`) or
         // an IdP-issued OIDC token for a Tailscale auth key before registration (SaaS-only).
-        let auth_key = auth_key.or_else(|| config.auth_key.clone());
+        let auth_key = effective_device_auth_key(config, auth_key);
         let auth_key = resolve_auth_key(config, auth_key).await?;
 
         let rt =
