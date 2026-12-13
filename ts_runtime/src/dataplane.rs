@@ -116,33 +116,78 @@ impl Default for DatapathActivity {
 /// than by remembering to call something.
 #[derive(Clone)]
 pub struct OverlayToDataplane {
-    tx: mpsc::UnboundedSender<Vec<PacketMut>>,
+    tx: ts_dataplane::async_tokio::BoundedDataplaneToOverlay,
     activity: DatapathActivity,
 }
 
 impl OverlayToDataplane {
-    /// Hand a batch of packets to the dataplane, noting the datapath activity.
+    /// Hand a batch of packets to the dataplane, waiting for room in the bounded queue.
     ///
-    /// The timestamp is taken only when the send succeeds: a closed channel means the dataplane is
-    /// gone (shutdown), and that is not the datapath carrying traffic. `Err` returns the batch, like
-    /// the underlying channel's `send`.
-    pub fn send(
+    /// Only the dedicated netstack/forwarder egress pumps should await admission (Go
+    /// `wgengine/netstack/netstack.go:1088-1111`, `net/tstun/wrap.go:313,494-523`). Activity is
+    /// recorded only after the batch is admitted into the queue, never on shutdown or cancellation
+    /// while waiting.
+    pub async fn send_async(
         &self,
         packets: Vec<PacketMut>,
     ) -> Result<(), mpsc::error::SendError<Vec<PacketMut>>> {
-        let sent = self.tx.send(packets);
+        let sent = self.tx.send(packets).await;
         if sent.is_ok() {
             self.activity.note_send();
         }
         sent
     }
 
-    /// A send half feeding `activity`, paired with its receiver, so a test can drive the real
-    /// [`send`](Self::send) path (and thus the real activity recording) without standing up the
+    /// Try to hand a batch of packets to the dataplane without waiting.
+    ///
+    /// Distinguishes a full queue (`TrySendError::Full`) from a closed dataplane
+    /// (`TrySendError::Closed`), matching Go's `tryInjectOutbound` (`net/tstun/wrap.go:535-547`).
+    /// Activity is recorded only on `Ok(())`.
+    pub fn try_send(
+        &self,
+        packets: Vec<PacketMut>,
+    ) -> Result<(), mpsc::error::TrySendError<Vec<PacketMut>>> {
+        let sent = self.tx.try_send(packets);
+        if sent.is_ok() {
+            self.activity.note_send();
+        }
+        sent
+    }
+
+    /// Hand a batch of packets to the dataplane without waiting, noting datapath activity when
+    /// admitted.
+    ///
+    /// Returns `Err` only when the dataplane is closed (shutdown). When the bounded queue is full,
+    /// the batch is dropped without waiting and `Ok(())` is returned so non-blocking callers (such
+    /// as the TUN uplink pump) do not wait or terminate on transient congestion (Go
+    /// `net/tstun/wrap.go:535-547`).
+    #[cfg(any(feature = "tun", test))]
+    pub fn send(
+        &self,
+        packets: Vec<PacketMut>,
+    ) -> Result<(), mpsc::error::SendError<Vec<PacketMut>>> {
+        match self.try_send(packets) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                tracing::debug!("dataplane overlay input queue full; dropping batch");
+                Ok(())
+            }
+            Err(mpsc::error::TrySendError::Closed(packets)) => Err(mpsc::error::SendError(packets)),
+        }
+    }
+
+    /// Remaining free batch slots in the bounded queue, for test assertions without sleeps.
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.tx.capacity()
+    }
+
+    /// A send half feeding `activity`, paired with its bounded receiver, so a test can drive the
+    /// real send/backpressure path (and thus the real activity recording) without standing up the
     /// dataplane actor.
     #[cfg(test)]
-    pub(crate) fn for_test(activity: DatapathActivity) -> (Self, OverlayFromDataplane) {
-        let (tx, rx) = mpsc::unbounded_channel();
+    pub(crate) fn for_test(activity: DatapathActivity) -> (Self, mpsc::Receiver<Vec<PacketMut>>) {
+        let (tx, rx) = mpsc::channel(ts_dataplane::async_tokio::BOUNDED_OVERLAY_INPUT_CAPACITY);
         (Self { tx, activity }, rx)
     }
 }
@@ -406,7 +451,7 @@ impl DataplaneActor {
     pub async fn new_overlay_transport(
         &self,
     ) -> (OverlayTransportId, OverlayToDataplane, OverlayFromDataplane) {
-        let (id, tx, rx) = self.dataplane.new_overlay_transport().await;
+        let (id, tx, rx) = self.dataplane.new_bounded_overlay_transport().await;
         (
             id,
             OverlayToDataplane {

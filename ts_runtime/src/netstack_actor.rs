@@ -90,6 +90,42 @@ pub(crate) fn into_packet(buf: bytes::Bytes) -> PacketMut {
     }
 }
 
+/// Move packets emitted by a netstack into the bounded dataplane input queue, batching up to
+/// [`EGRESS_BATCH`] packets and `max_batch_bytes` payload bytes per handoff.
+///
+/// Only this dedicated pump awaits bounded admission into the dataplane (Go
+/// `wgengine/netstack/netstack.go:1088-1111`, `net/tstun/wrap.go:313,494-523`). When the
+/// dataplane stalls, waiting here holds at most one batch in the channel plus one pending batch
+/// per pump, while backpressuring the netstack's lossy output pipe so smoltcp keeps receiving and
+/// sheds overflow instead of growing memory without limit. Aborting the task on shutdown cancels
+/// the wait immediately without leaking permits or closing the shared dataplane receiver.
+pub(crate) async fn pump_egress(
+    mut from_netstack: netstack::WakingPipeReceiver,
+    to_dataplane: OverlayToDataplane,
+    max_batch_bytes: usize,
+    netstack_name: &'static str,
+) {
+    while let Some(first) = from_netstack.recv_async().await {
+        // Hand the dataplane whatever is already queued as one batch, so encryption and the
+        // underlay send can work per batch rather than per packet.
+        let mut batch = Vec::with_capacity(EGRESS_BATCH);
+        let mut batch_bytes = first.len();
+        batch.push(into_packet(first));
+        while batch.len() < EGRESS_BATCH
+            && batch_bytes < max_batch_bytes
+            && let Some(more) = from_netstack.try_recv()
+        {
+            batch_bytes = batch_bytes.saturating_add(more.len());
+            batch.push(into_packet(more));
+        }
+        if to_dataplane.send_async(batch).await.is_err() {
+            break;
+        }
+    }
+
+    tracing::warn!(netstack = netstack_name, "netstack downlink shut down!");
+}
+
 /// Build a netstack whose ingress queue holds at most [`INGRESS_QUEUE_PACKETS`] packets and that
 /// many MTU-sized packets' worth of bytes, and whose output queue holds at most
 /// [`EGRESS_QUEUE_PACKETS`] packets and that many MTUs.
@@ -269,10 +305,11 @@ impl kameo::Actor for NetstackActor {
         // IPv6 is enabled on the tailnet overlay (default `false`, IPv4-only).
         let enable_ipv6 = env.enable_ipv6;
 
+        let max_batch_bytes = EGRESS_BATCH.saturating_mul(config.mtu);
         let (
             mut netstack,
             netstack::WakingPipe {
-                rx: mut netstack_down_rx,
+                rx: netstack_down_rx,
                 tx: netstack_down_tx,
             },
         ) = piped_ingress_bounded(config);
@@ -284,24 +321,12 @@ impl kameo::Actor for NetstackActor {
             netstack.run_tokio().await;
         });
 
-        joinset.spawn(async move {
-            while let Some(first) = netstack_down_rx.recv_async().await {
-                // Hand the dataplane whatever is already queued as one batch, so encryption and the
-                // underlay send can work per batch rather than per packet.
-                let mut batch = Vec::with_capacity(EGRESS_BATCH);
-                batch.push(crate::netstack_actor::into_packet(first));
-                while batch.len() < EGRESS_BATCH
-                    && let Some(more) = netstack_down_rx.try_recv()
-                {
-                    batch.push(crate::netstack_actor::into_packet(more));
-                }
-                if netstack_up.send(batch).is_err() {
-                    break;
-                }
-            }
-
-            tracing::warn!("netstack downlink shut down!");
-        });
+        joinset.spawn(pump_egress(
+            netstack_down_rx,
+            netstack_up,
+            max_batch_bytes,
+            "application",
+        ));
 
         joinset.spawn(async move {
             let batching = ts_netstack_smoltcp::netcore::experiment::enabled(
@@ -927,5 +952,250 @@ mod tests {
         let got = reader.await.unwrap();
         assert!(got == sent, "the server receives exactly what was sent");
         joinset.shutdown().await;
+    }
+
+    /// Parking the dataplane reader while both the application and forwarder egress pumps are
+    /// driven bounds the dataplane input queue to one batch, lets backpressure reach the lossy
+    /// netstack pipes, keeps actor commands responsive, cancels a parked pump promptly, and
+    /// delivers packets again once the reader resumes (Go `wgengine/netstack/netstack.go:1088-1111`,
+    /// `net/tstun/wrap.go:313,494-523`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stalled_dataplane_bounds_both_egress_pumps_and_cancels_cleanly() {
+        use netstack::{HasChannel, netcore::NetstackControl};
+
+        let _serial = EGRESS_TESTS.lock().await;
+        let activity =
+            crate::dataplane::DatapathActivity::idle_for(std::time::Duration::from_secs(60));
+        let (up, mut rx) = crate::dataplane::OverlayToDataplane::for_test(activity);
+
+        let config = netstack::netcore::Config {
+            mtu: 1280,
+            ..Default::default()
+        };
+        let max_batch_bytes = super::EGRESS_BATCH.saturating_mul(config.mtu);
+        let (mut stack_a, pipe_a) = super::piped_ingress_bounded(config.clone());
+        let (mut stack_b, pipe_b) = super::piped_ingress_bounded(config);
+        let channel_a = stack_a.command_channel();
+        let channel_b = stack_b.command_channel();
+
+        let mut joinset = tokio::task::JoinSet::new();
+        joinset.spawn(async move { stack_a.run_tokio().await });
+        joinset.spawn(async move { stack_b.run_tokio().await });
+        channel_a.set_ips([IpAddr::V4(LOCAL)]).await.unwrap();
+        channel_b.set_ips([IpAddr::V4(LOCAL)]).await.unwrap();
+
+        let pump_a = tokio::spawn(super::pump_egress(
+            pipe_a.rx,
+            up.clone(),
+            max_batch_bytes,
+            "application",
+        ));
+        let pump_b = tokio::spawn(super::pump_egress(
+            pipe_b.rx,
+            up.clone(),
+            max_batch_bytes,
+            "forwarder",
+        ));
+
+        // Park the dataplane reader (`rx`) and drive both stacks past their pipe + batch capacity.
+        let before = super::metric_outbound_queue_full_dropped().value();
+        let burst = super::EGRESS_QUEUE_PACKETS + super::EGRESS_BATCH * 3;
+        for i in 0..burst {
+            assert!(pipe_a.tx.try_send(&ack(2000 + i as u16)));
+            assert!(pipe_b.tx.try_send(&ack(4000 + i as u16)));
+        }
+
+        until(
+            "the bounded dataplane input to fill and backpressure both netstack pipes",
+            || {
+                up.capacity() == 0
+                    && super::metric_outbound_queue_full_dropped().value() >= before + 2
+            },
+        )
+        .await;
+
+        assert_eq!(
+            rx.len(),
+            ts_dataplane::async_tokio::BOUNDED_OVERLAY_INPUT_CAPACITY,
+            "a stalled dataplane must hold at most one queued batch"
+        );
+
+        // Both netstack command channels keep making progress while the egress pumps are parked.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            channel_a.set_ips([IpAddr::V4(LOCAL)]),
+        )
+        .await
+        .expect("stack A command responds while dataplane is stalled")
+        .unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            channel_b.set_ips([IpAddr::V4(LOCAL)]),
+        )
+        .await
+        .expect("stack B command responds while dataplane is stalled")
+        .unwrap();
+
+        // Cancelling a parked pump finishes promptly and leaves the shared receiver usable.
+        pump_b.abort();
+        let aborted = tokio::time::timeout(std::time::Duration::from_secs(5), pump_b)
+            .await
+            .expect("parked pump cancels promptly");
+        assert!(aborted.unwrap_err().is_cancelled());
+
+        // Resume reading: drain what is queued and verify a fresh reply from stack A arrives.
+        let first = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("queued batch is readable after release")
+            .expect("shared receiver stays open");
+        assert!(!first.is_empty());
+
+        const PROBE_PORT: u16 = 55555;
+        assert!(pipe_a.tx.try_send(&ack(PROBE_PORT)));
+        let found = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while let Some(batch) = rx.recv().await {
+                if batch.iter().any(|p| is_reset_to(p.as_ref(), PROBE_PORT)) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .expect("fresh reply arrives once dataplane drains");
+        assert!(found);
+
+        pump_a.abort();
+        drop(pump_a.await);
+        joinset.shutdown().await;
+    }
+
+    /// The shared egress pump preserves the 64-packet fast path when bytes permit, and splits
+    /// batches when the byte budget is tighter.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pump_egress_preserves_64_packet_fast_path_and_caps_batch_bytes() {
+        let _serial = EGRESS_TESTS.lock().await;
+
+        // 1. 64-packet fast path: fill the pipe's 512-slot output queue before starting the pump,
+        //    so the first batch sees >64 ready packets and hands off exactly EGRESS_BATCH.
+        {
+            let mut joinset = tokio::task::JoinSet::new();
+            let pipe = running_stack(&mut joinset).await;
+            for i in 0..=super::EGRESS_QUEUE_PACKETS {
+                assert!(pipe.tx.try_send(&ack(1000 + i as u16)));
+            }
+            until("pipe output queue full", || pipe.rx.dropped_full() >= 1).await;
+
+            let (up, mut rx) = crate::dataplane::OverlayToDataplane::for_test(
+                crate::dataplane::DatapathActivity::new(),
+            );
+            let pump = tokio::spawn(super::pump_egress(
+                pipe.rx,
+                up,
+                super::EGRESS_BATCH * 1280,
+                "fast-path",
+            ));
+            let batch = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+                .await
+                .expect("first batch delivered")
+                .expect("channel open");
+            assert_eq!(batch.len(), super::EGRESS_BATCH);
+
+            pump.abort();
+            drop(pump.await);
+            joinset.shutdown().await;
+        }
+
+        // 2. Byte cap: each TCP reset is 40 bytes; with max_batch_bytes = 80, the pump caps each
+        //    batch at 2 packets even when 512 are queued.
+        {
+            let mut joinset = tokio::task::JoinSet::new();
+            let pipe = running_stack(&mut joinset).await;
+            for i in 0..=super::EGRESS_QUEUE_PACKETS {
+                assert!(pipe.tx.try_send(&ack(3000 + i as u16)));
+            }
+            until("pipe output queue full", || pipe.rx.dropped_full() >= 1).await;
+
+            let (up, mut rx) = crate::dataplane::OverlayToDataplane::for_test(
+                crate::dataplane::DatapathActivity::new(),
+            );
+            let pump = tokio::spawn(super::pump_egress(pipe.rx, up, 80, "byte-cap"));
+            let batch = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+                .await
+                .expect("byte-capped batch delivered")
+                .expect("channel open");
+            assert_eq!(batch.len(), 2);
+
+            pump.abort();
+            drop(pump.await);
+            joinset.shutdown().await;
+        }
+    }
+
+    /// Non-blocking overlay sends (used by TUN input and inline rejections) distinguish a full
+    /// queue from a closed dataplane: neither waits on congestion, `send` drops rather than
+    /// terminating the caller when full, and activity is recorded only when a batch is admitted
+    /// (Go `net/tstun/wrap.go:535-547`).
+    #[tokio::test]
+    async fn nonblocking_overlay_send_drops_when_full_and_errors_only_when_closed() {
+        let activity =
+            crate::dataplane::DatapathActivity::idle_for(std::time::Duration::from_secs(60));
+        let (up, mut rx) = crate::dataplane::OverlayToDataplane::for_test(activity.clone());
+        let pkt = |tag: u8| vec![ts_packet::PacketMut::from(vec![tag; 20])];
+
+        // Fill the single slot.
+        up.try_send(pkt(1)).expect("first batch fits");
+        assert!(
+            activity.idle_duration() < std::time::Duration::from_secs(5),
+            "admitted batch records datapath activity"
+        );
+
+        // `try_send` reports `Full` without waiting.
+        assert!(matches!(
+            up.try_send(pkt(2)),
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_))
+        ));
+
+        // `send` (the TUN uplink path) drops without waiting and returns `Ok(())` so congestion
+        // never terminates the TUN pump.
+        assert!(up.send(pkt(3)).is_ok());
+        assert_eq!(rx.len(), 1);
+        let got = rx.recv().await.expect("filler kept in order");
+        assert_eq!(got[0].as_ref()[0], 1);
+
+        // Once the dataplane receiver is gone, both `try_send` and `send` report `Closed`, and
+        // `send_async` fails without recording activity.
+        let closed_activity =
+            crate::dataplane::DatapathActivity::idle_for(std::time::Duration::from_secs(60));
+        let (closed_up, closed_rx) =
+            crate::dataplane::OverlayToDataplane::for_test(closed_activity.clone());
+        drop(closed_rx);
+        assert!(matches!(
+            closed_up.try_send(pkt(4)),
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_))
+        ));
+        assert!(closed_up.send(pkt(5)).is_err());
+        assert!(closed_up.send_async(pkt(6)).await.is_err());
+        assert!(
+            closed_activity.idle_duration() >= std::time::Duration::from_secs(60),
+            "failed send must not record datapath activity"
+        );
+    }
+
+    /// `DataPlane::step` drains the bounded runtime overlay input queue and frees its slot.
+    #[tokio::test]
+    async fn dataplane_step_drains_bounded_overlay_input() {
+        let dp = ts_dataplane::async_tokio::DataPlane::new(ts_tunnel::NodeKeyPair::new());
+        let (_id, tx, _rx) = dp.new_bounded_overlay_transport().await;
+        let batch = || vec![ts_packet::PacketMut::from(vec![0x45, 0, 0, 20])];
+
+        tx.try_send(batch()).expect("first batch fits");
+        assert!(matches!(
+            tx.try_send(batch()),
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_))
+        ));
+
+        dp.step().await;
+
+        tx.try_send(batch()).expect("step drained the bounded slot");
     }
 }
