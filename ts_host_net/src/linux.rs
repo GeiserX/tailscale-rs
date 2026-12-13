@@ -710,7 +710,15 @@ mod imp {
                     include_v6,
                     &required,
                 );
-                let both: Vec<IpNet> = local.iter().chain(&previous_throws).copied().collect();
+                // Do not replace a TUN route still tracked in table 52 before the TUN update
+                // removes it: if a required add fails, rolling back the new throw would delete
+                // the prefix from table 52 altogether.
+                let both: Vec<IpNet> = local
+                    .iter()
+                    .filter(|net| !self.installed_routes.installed().contains(net))
+                    .chain(&previous_throws)
+                    .copied()
+                    .collect();
                 match self.throw_routes.apply_sets(
                     &routes.if_name,
                     &[],
@@ -762,8 +770,13 @@ mod imp {
                 }
                 result => {
                     if policy_routing {
-                        let keep = if routes_in {
+                        let keep: Vec<IpNet> = if routes_in {
+                            // A TUN route whose delete failed (`RouteCleanup`) stays tracked in
+                            // table 52; wait until a later apply removes it before adding a throw.
                             local
+                                .into_iter()
+                                .filter(|net| !self.installed_routes.installed().contains(net))
+                                .collect()
                         } else {
                             // `route replace` overwrote these throws in table 52, so none of them
                             // is in the kernel any more. Forget them all, so a later apply that
@@ -773,10 +786,7 @@ mod imp {
                             self.throw_routes.forget(&replaced_throws);
                             previous_throws
                                 .into_iter()
-                                .filter(|net| {
-                                    !(replaced_throws.contains(net)
-                                        && self.installed_routes.installed().contains(net))
-                                })
+                                .filter(|net| !self.installed_routes.installed().contains(net))
                                 .collect()
                         };
                         // Only fails on an interface name already accepted above.
@@ -2434,15 +2444,16 @@ mod tests {
             ]
         );
 
-        // And back: the routes are withdrawn after the throws are in place.
+        // And back: the throw waits until the TUN route for the same prefix is removed from
+        // table 52, so a failed update never overwrites and then deletes the TUN route.
         desired.local_routes = vec!["192.168.1.0/24".parse().unwrap()];
         desired.lan_routes.clear();
         fake.apply(&mut host, &desired, true).unwrap();
         assert_eq!(
             fake.take(),
             [
-                "throw-add 192.168.1.0/24",
                 "route-del tun0 192.168.1.0/24 table 52",
+                "throw-add 192.168.1.0/24",
             ]
         );
 
@@ -2706,16 +2717,28 @@ mod tests {
             ]
         );
 
+        // A failing next update that wants the prefix as a LAN throw must not install and then
+        // delete the throw over the still-tracked TUN route in table 52.
+        let mut next_fail = lan_only.clone();
+        next_fail.routed.push("10.9.0.0/16".parse().unwrap());
+        assert!(fake.apply(&mut host, &next_fail, true).is_err());
+        assert_eq!(fake.take(), ["route-add tun0 10.9.0.0/16 table 52"]);
+
+        // A route cleanup failure on the TUN route keeps it tracked and defers the throw too.
+        assert!(matches!(
+            fake.apply(&mut host, &lan_only, true),
+            Err(HostNetError::RouteCleanup(_))
+        ));
+        assert_eq!(fake.take(), ["route-del tun0 192.168.1.0/24 table 52"]);
+
         fake.fail_route_del.set(None);
         fake.apply(&mut host, &lan_only, true).unwrap();
-        let log = fake.take();
-        assert!(
-            log.contains(&"throw-add 192.168.1.0/24".to_owned()),
-            "{log:?}"
-        );
-        assert!(
-            log.contains(&"route-del tun0 192.168.1.0/24 table 52".to_owned()),
-            "{log:?}"
+        assert_eq!(
+            fake.take(),
+            [
+                "route-del tun0 192.168.1.0/24 table 52",
+                "throw-add 192.168.1.0/24",
+            ]
         );
     }
 
