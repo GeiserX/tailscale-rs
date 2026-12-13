@@ -1027,37 +1027,56 @@ mod tests {
         assert_eq!(updates[1].seq, 2);
     }
 
-    /// Go skips an unknown entry and still handles every known one
-    /// (`control/controlclient/direct.go:1661-1667`). In particular, an unknown entry before C2N
-    /// must not suppress its answer.
+    /// Go answers c2n only when `Types` is exactly "c2n" (`control/controlclient/direct.go:1648`).
+    /// In a longer list, "c2n" and unknown entries are logged and skipped
+    /// (`direct.go:1661-1667`), so nothing is posted back.
     #[tokio::test]
-    async fn unknown_ping_type_does_not_block_known_c2n_answer() {
-        let ping = PingRequest {
-            url: Url::parse("https://control.example/c2n/s1/n/abc").unwrap(),
-            url_is_noise: true,
-            log: false,
-            types: alloc::vec![
-                ts_control_serde::PingType::Unknown,
-                ts_control_serde::PingType::C2N
-            ],
-            ip: None,
-            payload: Some("GET /echo HTTP/1.1\r\nHost: c2n\r\n\r\n".into()),
-        };
-        let (h2_client, mut received) = crate::tokio::fake_control::connect().await;
-        let control_url = Url::parse("http://control.example/").unwrap();
+    async fn c2n_is_answered_only_when_it_is_the_only_ping_type() {
+        use ts_control_serde::PingType::{C2N, Unknown};
 
-        super::super::ping::handle_ping(&ping, &control_url, &h2_client, &crate::Config::default())
+        let cases = [
+            (alloc::vec![C2N], true),
+            (alloc::vec![Unknown, C2N], false),
+            (alloc::vec![C2N, Unknown], false),
+            (alloc::vec![C2N, C2N], false),
+            (alloc::vec![Unknown], false),
+        ];
+        for (types, answered) in cases {
+            let ping = PingRequest {
+                url: Url::parse("https://control.example/c2n/s1/n/abc").unwrap(),
+                url_is_noise: true,
+                log: false,
+                types: types.clone(),
+                ip: None,
+                payload: Some("GET /echo HTTP/1.1\r\nHost: c2n\r\n\r\n".into()),
+            };
+            let (h2_client, mut received) = crate::tokio::fake_control::connect().await;
+            let control_url = Url::parse("http://control.example/").unwrap();
+
+            super::super::ping::handle_ping(
+                &ping,
+                &control_url,
+                &h2_client,
+                &crate::Config::default(),
+            )
             .await
-            .expect("the known ping is answered");
+            .expect("the ping is handled");
 
-        let (path, body, _) = received.try_recv().expect("the C2N answer was sent");
-        assert_eq!(path, "/c2n/s1/n/abc");
-        assert!(
-            body.as_str()
-                .expect("a textual HTTP response")
-                .starts_with("HTTP/1.1 200 OK")
-        );
-        assert!(received.is_empty(), "the unknown type has no answer");
+            let sent: Vec<_> = core::iter::from_fn(|| received.try_recv().ok()).collect();
+            if answered {
+                assert_eq!(sent.len(), 1, "{types:?}: one c2n answer");
+                let (path, body, _) = &sent[0];
+                assert_eq!(path, "/c2n/s1/n/abc");
+                assert!(
+                    body.as_str()
+                        .expect("a textual HTTP response")
+                        .starts_with("HTTP/1.1 200 OK"),
+                    "{types:?}"
+                );
+            } else {
+                assert!(sent.is_empty(), "{types:?}: no answer, as in Go");
+            }
+        }
     }
 
     /// `MapResponse.UserProfiles` is the owner identity for the netmap's nodes, and its `Groups`
