@@ -204,8 +204,9 @@ pub struct Runtime {
     /// netstack mode. Read by [`Runtime::status`] to fill [`Status::health`].
     dns_health_rx: watch::Receiver<Option<String>>,
     /// Receiver for the host-router apply health warning, fed by `TunActor` (Go v1.106.0
-    /// `wgengine/userspace.go:918-919`, `health/health.go:561-569`). `None` when healthy or in
-    /// netstack mode. Read by [`Runtime::status`] to fill [`Status::health`].
+    /// `wgengine/userspace.go:918-919`, `health/health.go:561-569`). Holds the bare error, the
+    /// text of Go's legacy `router` warnable. `None` when healthy or in netstack mode. Read by
+    /// [`Runtime::status`] to fill [`Status::health`].
     router_health_rx: watch::Receiver<Option<String>>,
     /// Live advertised-route preference (explicit subnet routes + the exit-node flag), seeded from
     /// the startup config. [`Runtime::set_advertise_routes`] and [`set_advertise_exit_node`] each

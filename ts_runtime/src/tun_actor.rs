@@ -185,7 +185,8 @@ pub struct TunActor {
 /// (`userspace.go:1183-1215`).
 struct HostGuard {
     host: Box<dyn ts_host_net::HostNet>,
-    /// The last [`ts_host_net::HostRoutes`] that `apply_routes` applied without error. Checked
+    /// The last [`ts_host_net::HostRoutes`] that `apply_routes` applied without error, with its
+    /// prefix lists sorted ([`normalized_routes`]) so a reordered but equal set matches. Checked
     /// by [`Self::reconcile_routes`] on link changes so an unchanged network performs zero route
     /// operations (Go v1.106.0 `wgengine/userspace.go:857,916-923`).
     last_applied_routes: Option<ts_host_net::HostRoutes>,
@@ -197,8 +198,26 @@ struct HostGuard {
     last_desired_dns: Option<ts_host_net::HostDns>,
 }
 
+/// The router health warning for a failed host route apply: the bare error, as Go shows it. Go
+/// records it with `SetRouterHealth` under the legacy `router` subsystem, whose warnable (code
+/// `"router"`, severity medium, no title) has the error itself as its text (Go v1.106.0
+/// `wgengine/userspace.go:918-919`, `health/health.go:166-167,182-194,561-564,682-689`).
 fn format_router_health_warning(err: &ts_host_net::HostNetError) -> String {
-    format!("Tailscale failed to set the routing configuration of your device: {err}")
+    err.to_string()
+}
+
+/// `routes` with every prefix list sorted, so two route sets that differ only in order compare
+/// equal. `host_routes_from_node` folds peers from a `HashMap`, so the same peers can come out in
+/// a different order; the host backends apply each list as a set, so order carries no meaning.
+fn normalized_routes(routes: &ts_host_net::HostRoutes) -> ts_host_net::HostRoutes {
+    let mut routes = routes.clone();
+    routes.routed.sort_unstable();
+    routes.routed_v6.sort_unstable();
+    routes.lan_routes.sort_unstable();
+    routes.lan_routes_v6.sort_unstable();
+    routes.local_routes.sort_unstable();
+    routes.local_routes_v6.sort_unstable();
+    routes
 }
 
 impl HostGuard {
@@ -218,7 +237,7 @@ impl HostGuard {
     ) -> Self {
         Self {
             host,
-            last_applied_routes: Some(applied_routes),
+            last_applied_routes: Some(normalized_routes(&applied_routes)),
             last_applied_dns: None,
             last_desired_dns: None,
         }
@@ -236,7 +255,7 @@ impl HostGuard {
     ) -> Result<(), ts_host_net::HostNetError> {
         match self.host.apply_routes(routes) {
             Ok(()) => {
-                self.last_applied_routes = Some(routes.clone());
+                self.last_applied_routes = Some(normalized_routes(routes));
                 router_health_tx.send_replace(None);
                 Ok(())
             }
@@ -256,7 +275,7 @@ impl HostGuard {
         routes: &ts_host_net::HostRoutes,
         router_health_tx: &watch::Sender<Option<String>>,
     ) -> Result<(), ts_host_net::HostNetError> {
-        if self.last_applied_routes.as_ref() == Some(routes) {
+        if self.last_applied_routes.as_ref() == Some(&normalized_routes(routes)) {
             return Ok(());
         }
         self.apply_routes(routes, router_health_tx)
@@ -6520,6 +6539,87 @@ mod tests {
             // Now applied: a further unchanged link change does nothing.
             actor.ask(MajorLinkChange).await.unwrap();
             assert_eq!(log.lock().unwrap().route_calls.len(), 5);
+        }
+
+        // Go v1.106.0 wgengine/userspace.go:857,916-923: an unchanged router config is not
+        // re-applied. The peer fold iterates a HashMap, so the same routes can arrive in another
+        // order; that must still count as unchanged.
+        #[test]
+        fn reordered_routes_count_as_unchanged_on_reconcile() {
+            let (host, log) = FakeHostNet::pair();
+            let mut guard = super::super::HostGuard::new(host);
+            let (router_health_tx, _router_health_rx) = watch::channel(None);
+            let net = |s: &str| -> ipnet::Ipv4Net { s.parse().unwrap() };
+            let net6 = |s: &str| -> ipnet::Ipv6Net { s.parse().unwrap() };
+            let routes = HostRoutes {
+                if_name: "tun0".into(),
+                self_v4: net("100.64.0.1/32"),
+                routed: vec![
+                    net("192.168.1.0/24"),
+                    net("100.64.0.2/32"),
+                    net("0.0.0.0/0"),
+                ],
+                self_v6: None,
+                routed_v6: vec![net6("fd7a:115c:a1e0::2/128"), net6("::/0")],
+                lan_routes: vec![net("10.0.0.0/24"), net("10.0.1.0/24")],
+                lan_routes_v6: vec![],
+                local_routes: vec![net("172.16.1.0/24"), net("172.16.0.0/24")],
+                local_routes_v6: vec![],
+            };
+            guard.apply_routes(&routes, &router_health_tx).unwrap();
+
+            let mut reordered = routes.clone();
+            reordered.routed.rotate_left(1);
+            reordered.routed_v6.reverse();
+            reordered.lan_routes.reverse();
+            reordered.local_routes.reverse();
+            guard
+                .reconcile_routes(&reordered, &router_health_tx)
+                .unwrap();
+            // Copy out of the log before asserting: a failed assert while the lock is held
+            // poisons it, and the guard's teardown on drop would then panic again and abort.
+            let calls = log.lock().unwrap().route_calls.clone();
+            assert_eq!(
+                calls.len(),
+                1,
+                "a reordered but equal route set must not be re-applied"
+            );
+
+            let mut changed = reordered.clone();
+            changed.routed.pop();
+            guard.reconcile_routes(&changed, &router_health_tx).unwrap();
+            let calls = log.lock().unwrap().route_calls.clone();
+            assert_eq!(calls.len(), 2);
+            assert_eq!(
+                calls[1], changed,
+                "the host gets the routes as computed, not the sorted copy"
+            );
+        }
+
+        // Go v1.106.0 health/health.go:182-194,682-689: the legacy `router` warnable's text is
+        // the router error itself, with no prefix.
+        #[test]
+        fn router_health_warning_is_the_bare_error() {
+            let (host, log) = FakeHostNet::pair();
+            let mut guard = super::super::HostGuard::new(host);
+            let (router_health_tx, router_health_rx) = watch::channel(None);
+            log.lock()
+                .unwrap()
+                .route_results
+                .push_back(Err("netlink busy".into()));
+            let routes = HostRoutes {
+                if_name: "tun0".into(),
+                ..HostRoutes::default()
+            };
+            let err = guard
+                .apply_routes(&routes, &router_health_tx)
+                .expect_err("the fake fails this apply");
+            assert_eq!(
+                router_health_rx.borrow().as_deref(),
+                Some(&*err.to_string())
+            );
+            guard.apply_routes(&routes, &router_health_tx).unwrap();
+            assert!(router_health_rx.borrow().is_none());
         }
 
         // Go v1.106.0 wgengine/userspace.go:913-922, ipn/ipnlocal/local.go:6539-6543:
