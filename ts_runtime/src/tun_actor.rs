@@ -147,6 +147,10 @@ pub struct TunActor {
     /// `None` on the next successful apply or clean withdrawal.
     dns_health_tx: watch::Sender<Option<String>>,
 
+    /// The timer that reconciles host DNS when the self key expires with no event to carry it
+    /// (`SelfKeyExpiryWake`). Replaced (and so aborted) whenever the self node changes.
+    self_expiry_wake: Option<AbortOnDrop>,
+
     /// The latest MagicDNS view, shared with the UP pump's in-datapath responder. Built here from
     /// the same control `StateUpdate` / peer `PeerState` the actor already subscribes to, mirroring
     /// [`MagicDnsActor`](crate::magic_dns)'s view construction. The UP task holds the receiver and
@@ -216,10 +220,20 @@ impl HostGuard {
     /// Unconditionally re-apply the last desired host DNS config after a major link change
     /// (Go v1.106.0 `wgengine/userspace.go:1183-1215`), in case NetworkManager or suspend/resume
     /// wiped per-link resolver state.
-    fn reapply_dns(&mut self, dns_health_tx: &watch::Sender<Option<String>>) {
-        let Some(desired) = self.last_desired_dns.clone() else {
+    ///
+    /// `withdraw` is the live gate (an expired self key or `accept_dns` off): it empties the
+    /// config before the reapply, so a link change that lands between the gate closing and the
+    /// event that reconciles it does not reinstall the enabled config. An explicitly empty
+    /// config stays empty either way.
+    fn reapply_dns(&mut self, withdraw: bool, dns_health_tx: &watch::Sender<Option<String>>) {
+        let Some(mut desired) = self.last_desired_dns.clone() else {
             return;
         };
+        if withdraw {
+            desired.nameservers.clear();
+            desired.match_domains.clear();
+            self.last_desired_dns = Some(desired.clone());
+        }
         self.apply_dns_now(desired, dns_health_tx);
     }
 
@@ -1637,6 +1651,7 @@ impl kameo::Actor for TunActor {
             dns_config: None,
             if_name: None,
             dns_health_tx,
+            self_expiry_wake: None,
             dns_view,
             channel,
         })
@@ -1649,7 +1664,7 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
     async fn handle(
         &mut self,
         msg: Arc<ts_control::StateUpdate>,
-        _ctx: &mut Context<Self, Self::Reply>,
+        ctx: &mut Context<Self, Self::Reply>,
     ) {
         // Refresh the MagicDNS view from this control update (DNS config + self node), preserving
         // the peer db and the IPv6 gate. Read by the UP pump's in-datapath responder. Done on EVERY
@@ -1667,6 +1682,7 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
         // Keep self_node live on every update that carries one (e.g. key expiry / renewal).
         if let Some(node) = &msg.node {
             self.self_node = Some(Arc::new(node.clone()));
+            self.arm_self_expiry(ctx.actor_ref().downgrade());
         }
 
         // If the device is already built, reconcile host DNS on every StateUpdate (Go v1.106.0
@@ -1897,9 +1913,70 @@ impl Message<crate::MajorLinkChange> for TunActor {
         _msg: crate::MajorLinkChange,
         _ctx: &mut Context<Self, Self::Reply>,
     ) {
+        // The same live gates `reconcile_host_dns` applies (Go v1.106.0
+        // `ipn/ipnlocal/node_backend.go:1515-1517,1587-1589`).
+        let withdraw =
+            is_self_expired(self.self_node.as_deref(), now_unix_secs()) || !self.env.accept_dns();
         if let Some(guard) = self.host_guard.as_mut() {
-            guard.reapply_dns(&self.dns_health_tx);
+            guard.reapply_dns(withdraw, &self.dns_health_tx);
         }
+    }
+}
+
+/// The self key's expiry passed: reconcile host DNS, as Go's netmap expiry timer reruns the
+/// netmap for the self node too (Go v1.106.0 `ipn/ipnlocal/local.go:1980-1988`,
+/// `ipn/ipnlocal/expiry.go` `nextPeerExpiry` includes the self node). Without it, an expiry with
+/// no later map, peer change or block edge (a removed node is already blocked) would leave host DNS
+/// enabled past the expiry.
+struct SelfKeyExpiryWake;
+
+impl Message<SelfKeyExpiryWake> for TunActor {
+    type Reply = ();
+
+    async fn handle(&mut self, _msg: SelfKeyExpiryWake, ctx: &mut Context<Self, Self::Reply>) {
+        self.reconcile_host_dns();
+        // Early (the wall clock stepped back): wait again.
+        if !is_self_expired(self.self_node.as_deref(), now_unix_secs()) {
+            self.arm_self_expiry(ctx.actor_ref().downgrade());
+        }
+    }
+}
+
+/// Aborts its task when dropped.
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl TunActor {
+    /// Arm [`SelfKeyExpiryWake`] for the first second [`is_self_expired`] reads the current self
+    /// node as expired. A self node with no expiry, or one already expired, arms nothing.
+    fn arm_self_expiry(&mut self, slf: kameo::actor::WeakActorRef<Self>) {
+        self.self_expiry_wake = None;
+        let Some(node) = self.self_node.as_deref() else {
+            return;
+        };
+        let now = now_unix_secs();
+        if node.expired || node.key_expired_at_unix(now) {
+            return;
+        }
+        let Some(expiry) = node.key_expiry_unix() else {
+            return;
+        };
+        // `key_expired_at_unix` is `expiry < now`: the first expired second is `expiry + 1`.
+        let delay = std::time::Duration::from_secs(
+            u64::try_from(expiry.saturating_add(1).saturating_sub(now)).unwrap_or(0),
+        );
+        let task = tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            if let Some(actor) = slf.upgrade() {
+                actor.tell(SelfKeyExpiryWake).await.ok();
+            }
+        });
+        self.self_expiry_wake = Some(AbortOnDrop(task.abort_handle()));
     }
 }
 
@@ -1914,10 +1991,11 @@ struct AttachHostForTest {
 impl Message<AttachHostForTest> for TunActor {
     type Reply = ();
 
-    async fn handle(&mut self, msg: AttachHostForTest, _ctx: &mut Context<Self, Self::Reply>) {
+    async fn handle(&mut self, msg: AttachHostForTest, ctx: &mut Context<Self, Self::Reply>) {
         drop(self.overlay_to_dataplane.take());
         drop(self.overlay_from_dataplane.take());
         self.self_node = Some(Arc::new(msg.self_node));
+        self.arm_self_expiry(ctx.actor_ref().downgrade());
         self.if_name = Some(msg.if_name);
         self.host_guard = Some(HostGuard::new(msg.host));
         self.reconcile_host_dns();
@@ -4858,6 +4936,7 @@ mod tests {
         use std::{
             collections::VecDeque,
             sync::{Arc, Mutex},
+            time::Duration,
         };
 
         use kameo::actor::{ActorRef, Spawn};
@@ -5310,6 +5389,88 @@ mod tests {
                 dns_calls[2].nameservers.is_empty(),
                 "major link change must not resurrect stale DNS after explicit withdrawal"
             );
+        }
+
+        // The self key expires with no event after it (a removed node is already blocked, so no
+        // block edge follows, and no map or peer change arrives): the actor's own expiry timer
+        // withdraws host DNS (Go v1.106.0 ipn/ipnlocal/local.go:1980-1988, node_backend.go:1515-1517).
+        #[tokio::test]
+        async fn self_key_expiry_with_no_later_event_withdraws_host_dns() {
+            let (actor, _env, _prefs, _dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let (host, log) = FakeHostNet::pair();
+
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["tailnet.ts.net"]))))
+                .await
+                .unwrap();
+            let mut expiring = fixture_node();
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64;
+            expiring.node_key_expiry = chrono::DateTime::from_timestamp(now + 1, 0);
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: expiring,
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                log.lock().unwrap().dns_calls.len(),
+                1,
+                "installed while live"
+            );
+
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while log.lock().unwrap().dns_calls.len() < 2 {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("the expiry withdraws host DNS with no other event");
+            let dns_calls = log.lock().unwrap().dns_calls.clone();
+            assert_eq!(dns_calls.len(), 2);
+            assert_eq!(dns_calls[0].nameservers, vec![MAGIC_DNS_IP]);
+            assert!(dns_calls[1].nameservers.is_empty());
+            assert!(dns_calls[1].match_domains.is_empty());
+        }
+
+        // A major link change that lands after a live gate closed (accept_dns turned off) but
+        // before the event that reconciles it reapplies the withdrawal, not the cached enabled
+        // config; the withdrawal then stays the last desired config.
+        #[tokio::test]
+        async fn major_link_change_applies_the_live_gates_before_reapplying() {
+            let (actor, _env, prefs, _dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let (host, log) = FakeHostNet::pair();
+
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["tailnet.ts.net"]))))
+                .await
+                .unwrap();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+
+            // The preference changes; its PeerState republish has not arrived yet.
+            prefs.accept_dns.send_replace(false);
+            actor.ask(MajorLinkChange).await.unwrap();
+            actor.ask(MajorLinkChange).await.unwrap();
+
+            let dns_calls = log.lock().unwrap().dns_calls.clone();
+            assert_eq!(dns_calls.len(), 3);
+            assert_eq!(dns_calls[0].nameservers, vec![MAGIC_DNS_IP]);
+            for call in &dns_calls[1..] {
+                assert!(call.nameservers.is_empty(), "no enabled config reinstalled");
+                assert!(call.match_domains.is_empty());
+                assert_eq!(call.if_name, "tun0");
+            }
         }
 
         // Killing the actor runs teardown exactly once and leaves no dangling host state.
