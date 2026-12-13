@@ -1068,11 +1068,16 @@ where
                     }
                     // Local IP is still on the default-route interface (or interface state is
                     // unavailable): verify liveness with a 3 s DERP ping while `transport.recv`
-                    // keeps reading frames (Go v1.106.0 derp.go:928-939).
-                    let ping_client = client.clone();
-                    rebind_ping = Some(AbortOnDrop(tokio::spawn(async move {
-                        ping_client.ping(REBIND_PING_TIMEOUT).await
-                    })));
+                    // keeps reading frames (Go v1.106.0 derp.go:928-939). A ping already in
+                    // flight from an earlier rebind is kept, not restarted: Go runs one ping per
+                    // rebind and each failure closes the connection, so a burst of rebinds must
+                    // not push a dead connection's close past 3 s after the first one.
+                    if rebind_ping.is_none() {
+                        let ping_client = client.clone();
+                        rebind_ping = Some(AbortOnDrop(tokio::spawn(async move {
+                            ping_client.ping(REBIND_PING_TIMEOUT).await
+                        })));
+                    }
                 },
 
                 ping_res = async {
@@ -3520,6 +3525,77 @@ mod tests {
             assert_eq!(closed.load(std::sync::atomic::Ordering::SeqCst), 1);
             task.abort();
         }
+    }
+
+    /// A second rebind while a post-rebind ping is in flight keeps that ping: a silent connection
+    /// still closes 3 s after the first rebind, not 3 s after the last one. Go starts one ping per
+    /// rebind and the first failure closes the connection (wgengine/magicsock/derp.go:928-936).
+    #[tokio::test(start_paused = true)]
+    async fn rebind_burst_keeps_the_first_ping_deadline() {
+        let activity = crate::dataplane::PeerActivity::default();
+        let (mut up, _route) = UnderlayFromDataplane::for_test(activity.clone());
+        let (down, _received) = UnderlayToDataplane::for_test(activity);
+        let (_home_tx, mut home_rx) = watch::channel(true);
+        let (_disco_tx, mut disco_rx) = mpsc::channel(8);
+        let (rebind_tx, mut rebind_rx) = watch::channel(RebindSignal::default());
+        let peer_db = Arc::new(RwLock::new(None));
+        let direct_sock = Arc::new(RwLock::new(None));
+        let observed_routes = Arc::new(RwLock::new(HashMap::new()));
+
+        let pings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let closed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (dial_tx, mut dial_rx) = mpsc::unbounded_channel::<usize>();
+
+        let task = tokio::spawn({
+            let pings = pings.clone();
+            let closed = closed.clone();
+            async move {
+                let mut connected = false;
+                let mut dials = 0;
+                drop(
+                    run_derp_once_with(
+                        region_id(1),
+                        &down,
+                        &mut up,
+                        &mut home_rx,
+                        &mut disco_rx,
+                        &mut rebind_rx,
+                        &mut connected,
+                        &peer_db,
+                        &direct_sock,
+                        &observed_routes,
+                        move || {
+                            dials += 1;
+                            let _ = dial_tx.send(dials);
+                            let session = FakeDerpSession {
+                                local_addr: Some("192.0.2.1:50000".parse().unwrap()),
+                                ping: FakePing::Hang,
+                                pings: pings.clone(),
+                                closed: closed.clone(),
+                            };
+                            async move { Ok(session) }
+                        },
+                    )
+                    .await,
+                );
+            }
+        });
+
+        assert_eq!(dial_rx.recv().await, Some(1));
+        let before = tokio::time::Instant::now();
+        rebind_tx.send_modify(|sig| sig.generation += 1);
+        // Let the session start its ping at t = 0 before the clock moves.
+        while pings.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(Duration::from_secs(2)).await;
+        rebind_tx.send_modify(|sig| sig.generation += 1);
+
+        assert_eq!(dial_rx.recv().await, Some(2));
+        assert_eq!(before.elapsed(), REBIND_PING_TIMEOUT);
+        assert_eq!(pings.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(closed.load(std::sync::atomic::Ordering::SeqCst), 1);
+        task.abort();
     }
 }
 
