@@ -926,6 +926,8 @@ mod tests {
                 upserts: Default::default(),
                 peers: Arc::new(db),
                 silent_disco: false,
+                withdrawn: false,
+                self_key: None,
             };
             (Arc::new(state), ids)
         }

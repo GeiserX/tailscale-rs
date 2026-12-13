@@ -22,7 +22,7 @@ use crate::{
     backend::{Backend, LogoutStep, StartupEvent},
     derp_latency::DerpLatencyMeasurement,
     direct::EndpointAdvertisement,
-    peer_tracker::{Install, LegacyBits, Reset},
+    peer_tracker::{Block, Install, LegacyBits, Reset, local_now},
     tka_chain::{AuthorityChange, ChainState, SyncKind, SyncOutcome, TkaAuthority, TkaChainStore},
 };
 
@@ -119,6 +119,8 @@ pub struct ControlRunner {
     legacy: crate::compat::LegacyProjection,
     /// The maps that wait for the first chain of a lock control reports on ([`MapHold`]).
     map_hold: MapHold,
+    /// The timer that judges the self node's expiry when no map does ([`SelfExpiryTimer`]).
+    self_expiry: SelfExpiryTimer,
     /// The keys control RPCs use, and the node key the engine runs under (see
     /// [`KeyHandoff`](crate::key_handoff::KeyHandoff)).
     handoff: crate::key_handoff::KeyHandoff,
@@ -207,10 +209,19 @@ pub struct Params {
     pub(crate) dataplane: ActorRef<crate::dataplane::DataplaneActor>,
 
     /// Test only: a client that stands for a finished registration, so a test runs this actor
-    /// with no control behind it. Start-up then skips registration and uses this client.
+    /// with no control behind it. Start-up then skips registration and uses this client, once the
+    /// optional hold says so (`false` fails the start-up).
     #[cfg(test)]
-    pub(crate) registered: Option<(AsyncControlClient, StatusReceiver, Sideband)>,
+    pub(crate) registered: Option<(AsyncControlClient, StatusReceiver, Sideband, Option<Hold>)>,
 }
+
+/// Test only: a registration's hold, which the test releases (`false` fails the start-up), and the
+/// signal that it is being waited on.
+#[cfg(test)]
+pub(crate) type Hold = (
+    tokio::sync::oneshot::Receiver<bool>,
+    tokio::sync::oneshot::Sender<()>,
+);
 
 #[doc(hidden)]
 #[derive(Debug, thiserror::Error)]
@@ -304,7 +315,7 @@ impl kameo::Actor for ControlRunner {
                 .netmap_cache_dir
                 .as_ref()
                 .map(ts_control::NetmapCache::new);
-            let (authority, cached_home_derp) = open_stored_state(
+            let (authority, mut replayed) = open_stored_state(
                 store,
                 cache.as_ref(),
                 &params.env,
@@ -312,7 +323,6 @@ impl kameo::Actor for ControlRunner {
                 &params.tka_authority,
             )
             .await;
-
             // Registration and the session bring-up wait on control: an interactive login, an
             // admin's approval, a rate limit, a request control does not answer. The runner holds the
             // profile's lease meanwhile (design F2a-3), so the runtime's shutdown ends them (below);
@@ -320,7 +330,13 @@ impl kameo::Actor for ControlRunner {
             // waits.
             let registration = async {
                 #[cfg(test)]
-                if let Some((client, statuses, sideband)) = registered {
+                if let Some((client, statuses, sideband, hold)) = registered {
+                    if let Some((hold, entered)) = hold {
+                        entered.send(()).ok();
+                        if !hold.await.unwrap_or(false) {
+                            return Err(ControlRunnerError::Shutdown);
+                        }
+                    }
                     subscribe_inputs(&params.env, &slf).await?;
                     return Ok((
                         client,
@@ -491,19 +507,47 @@ impl kameo::Actor for ControlRunner {
                 };
                 Ok::<_, ControlRunnerError>((client, statuses, sideband, epoch, login_gen))
             };
-            let (client, statuses, sideband, epoch, login_gen) = registration.await?;
+            // A replayed self that expires while registration waits withdraws the cached peers then,
+            // once, as the runner's own timer will after it exists; registration carries on.
+            tokio::pin!(registration);
+            let started = match replayed.deadline.as_ref() {
+                Some((_, at)) => {
+                    // The wall clock decides, as the runner's timer does: a sleep that ends early
+                    // because the clock stepped back sleeps again.
+                    let first =
+                        tokio::time::sleep((*at - local_now()).to_std().unwrap_or_default());
+                    let wait = async {
+                        first.await;
+                        while let Some(left) =
+                            (*at - local_now()).to_std().ok().filter(|d| !d.is_zero())
+                        {
+                            tokio::time::sleep(left).await;
+                        }
+                    };
+                    // Whichever arm ends the wait, a deadline that is due blocks, once, and nothing
+                    // lifts the block but a map.
+                    let done = tokio::select! {
+                        () = wait => None,
+                        started = &mut registration => Some(started),
+                    };
+                    if done.is_none() || *at <= local_now() {
+                        publish_block(&params.env, Epoch::initial()).await;
+                        replayed.blocked = true;
+                    }
+                    match done {
+                        Some(started) => started,
+                        None => registration.await,
+                    }
+                }
+                None => registration.await,
+            };
+            let (client, statuses, sideband, epoch, login_gen) = started?;
             Ok::<_, ControlRunnerError>((
-                authority,
-                cached_home_derp,
-                client,
-                statuses,
-                sideband,
-                epoch,
-                login_gen,
+                authority, replayed, client, statuses, sideband, epoch, login_gen,
             ))
         };
         let mut shutdown = params.env.shutdown.clone();
-        let (authority, cached_home_derp, client, statuses, sideband, epoch, login_gen) = tokio::select! {
+        let (authority, replayed, client, statuses, sideband, epoch, login_gen) = tokio::select! {
             biased;
             _ = shutdown.wait_for(|stopping| *stopping) => {
                 tracing::info!("runtime shut down while starting; control runner stopping");
@@ -516,7 +560,7 @@ impl kameo::Actor for ControlRunner {
         // writes next carries it (Go: seeding magicsock from the cached self node publishes
         // `HomeDERPChanged{Old: 0, New: cached}`, which `onHomeDERPUpdate` records). No update has
         // been acknowledged yet: that happens in this actor's handlers, after `on_start`.
-        if let (Some(home), Some(cache)) = (cached_home_derp, client.netmap_cache()) {
+        if let (Some(home), Some(cache)) = (replayed.home, client.netmap_cache()) {
             cache.restore_home_derp(home.0.get());
         }
 
@@ -528,6 +572,14 @@ impl kameo::Actor for ControlRunner {
             cache.bind_owner(Arc::downgrade(&owner));
         }
 
+        // When the replay or start-up already blocked on the cached self, its verdict is taken
+        // before the node shows as registered, so it never shows as running first. It is
+        // `Expired` even with an auth key: Go rotates the node key only for the expiry of a map
+        // control sent this run (`control/controlclient/direct.go:653`, set at `:1260`), so the
+        // re-authentication waits for the first live map that confirms it.
+        if replayed.blocked {
+            backend.on_self_expiry(ExpiryAction::Expired);
+        }
         // The netmap stream is attached: the node is up. The stream `Next` handler keeps this
         // current (and flips to `Expired` if the self-node's key lapses). The epoch is published
         // after the state.
@@ -564,7 +616,7 @@ impl kameo::Actor for ControlRunner {
             params.key_tx.clone(),
         );
 
-        Ok(Self {
+        let mut runner = Self {
             client,
             backend,
             params,
@@ -583,8 +635,20 @@ impl kameo::Actor for ControlRunner {
             tasks,
             legacy: Default::default(),
             map_hold,
+            self_expiry: SelfExpiryTimer::default(),
             handoff,
-        })
+        };
+        // A cached self node is judged on the deadline the replay left, however long registration
+        // took. When start-up already published the block for it, its verdict is already taken.
+        if !replayed.blocked {
+            runner.self_expiry.arm(
+                replayed.deadline,
+                runner.backend.epoch(),
+                local_now(),
+                slf.downgrade(),
+            );
+        }
+        Ok(runner)
     }
 
     /// Join the authority task before the runner goes away, so a chain write it started has
@@ -594,6 +658,7 @@ impl kameo::Actor for ControlRunner {
         _: kameo::actor::WeakActorRef<Self>,
         _: kameo::error::ActorStopReason,
     ) -> Result<(), Self::Error> {
+        self.self_expiry.cancel();
         self.authority.finish().await;
         Ok(())
     }
@@ -630,6 +695,7 @@ impl ControlRunner {
         let config = &self.params.config;
         // The keys of the status this map came with: its `Persist` was adopted first.
         let keys = self.handoff.keys().clone();
+        self.map_hold.blocked = self.backend.blocked();
         self.map_hold
             .take_map(
                 &mut self.authority,
@@ -674,6 +740,7 @@ impl ControlRunner {
     ) {
         let config = &self.params.config;
         let keys = self.handoff.keys().clone();
+        self.map_hold.blocked = self.backend.blocked();
         let enforced = self
             .map_hold
             .take_task_result(
@@ -1772,14 +1839,26 @@ async fn open_stored_state(
     env: &crate::Env,
     home_region: &watch::Sender<Option<ts_derp::RegionId>>,
     tka_cell: &watch::Sender<Option<Arc<ts_tka::Authority>>>,
-) -> (TkaAuthority, Option<ts_derp::RegionId>) {
+) -> (TkaAuthority, Replayed) {
     let authority = TkaAuthority::open(store).await;
     enforce_stored_chain(authority.chain(), tka_cell);
-    let home = match cache {
+    let replayed = match cache {
         Some(cache) => replay_netmap_cache(cache, authority.chain(), env, home_region).await,
-        None => None,
+        None => Replayed::default(),
     };
-    (authority, home)
+    (authority, replayed)
+}
+
+/// What a cold start's replay of the netmap cache left behind.
+#[derive(Default)]
+struct Replayed {
+    /// The home DERP region the cache recorded and the relay now uses.
+    home: Option<ts_derp::RegionId>,
+    /// The cached self node and when the self-expiry timer judges it, if the replay found it live.
+    deadline: Option<(Arc<Node>, chrono::DateTime<chrono::Utc>)>,
+    /// The tracker holds a block for the cached self: it was already expired at replay, or
+    /// start-up published the block for its deadline while it waited for registration.
+    blocked: bool,
 }
 
 /// The netmap half of [`open_stored_state`]: publish the cached netmap, filtered under `chain`,
@@ -1789,8 +1868,11 @@ async fn replay_netmap_cache(
     chain: &ChainState,
     env: &crate::Env,
     home_region: &watch::Sender<Option<ts_derp::RegionId>>,
-) -> Option<ts_derp::RegionId> {
-    let (update, legacy) = load_cached_netmap(cache, chain, env.keys.node_keys.public).await?;
+) -> Replayed {
+    let Some((update, legacy)) = load_cached_netmap(cache, chain, env.keys.node_keys.public).await
+    else {
+        return Replayed::default();
+    };
 
     let peers = match update.peer_update.as_ref() {
         Some(ts_control::PeerUpdate::Full(peers)) => peers.len(),
@@ -1800,11 +1882,13 @@ async fn replay_netmap_cache(
 
     // The same vouched frame, as the map the peer tracker installs (Go's cached `setNetMapLocked`):
     // the tracker learns the self node and profiles even when a key mismatch withheld the peers.
+    let self_node = update.node.clone().map(Arc::new);
+    let mismatched = legacy.cached_key_mismatch;
     let install = Install {
         epoch: Epoch::initial(),
         open: SessionOpen::Fresh,
         map: Arc::new(ts_control::FoldedMap {
-            self_node: update.node.clone().map(Arc::new),
+            self_node: self_node.clone(),
             peers: match update.peer_update.as_ref() {
                 Some(ts_control::PeerUpdate::Full(rows)) => Arc::new(
                     rows.iter()
@@ -1824,24 +1908,45 @@ async fn replay_netmap_cache(
         }),
         cache_ack: None,
         legacy,
+        blocked: false,
     };
 
-    if !publish_map(env, Arc::new(update), install).await {
-        return None;
+    // The cache's own clock decides, as the first live map's self node would: an expired cached
+    // self withdraws the cached peers too, until a live map says otherwise. Another key's self
+    // node is metadata only.
+    let now = local_now();
+    let current = self_node.filter(|_| !mismatched);
+    let blocked = current
+        .as_deref()
+        .is_some_and(|node| node.key_expired_at_unix(now.timestamp()));
+    let deadline = current.and_then(|node| expiry_deadline(node, now));
+    if !publish_map(env, Arc::new(update), install, blocked).await {
+        return Replayed::default();
     }
 
-    let home = cache.load_home_derp().await?;
-    tracing::info!(region_id = %home, "restoring the cached home DERP region");
-    home_region.send_replace(Some(home));
-    Some(home)
+    let home = cache.load_home_derp().await;
+    if let Some(home) = home {
+        tracing::info!(region_id = %home, "restoring the cached home DERP region");
+        home_region.send_replace(Some(home));
+    }
+    Replayed {
+        home,
+        deadline,
+        blocked,
+    }
 }
 
 /// The bus side of a logout: publish [`Reset`] for the new `epoch`, and only then run `finish`, the
 /// stop of the old epoch's authority task, which may wait on a chain write. The tracker withdraws
 /// the old session's peers at the `Reset`, so they are not left installed for as long as the task
 /// takes to end.
-async fn end_epoch(env: &crate::Env, epoch: Epoch, finish: impl Future<Output = ()>) {
-    if let Err(e) = env.publish(Reset { epoch }).await {
+async fn end_epoch(
+    env: &crate::Env,
+    epoch: Epoch,
+    blocked: bool,
+    finish: impl Future<Output = ()>,
+) {
+    if let Err(e) = env.publish(Reset { epoch, blocked }).await {
         tracing::error!(error = %e, "publishing the end of the control epoch");
     }
     finish.await;
@@ -2017,6 +2122,9 @@ pub(crate) struct MapHold {
     derp_map: Option<Arc<ts_control::FoldedDerpMap>>,
     /// How many maps the held entries stand for, for the log.
     held_maps: usize,
+    /// The backend's [`blocked`](Backend::blocked) when the runner last handed the hold a map or a
+    /// sync result: the verdict each map is stamped with as it is sent, held or not.
+    pub(crate) blocked: bool,
 }
 
 /// One map the runner publishes: its legacy update and the [`Install`] the peer tracker takes it
@@ -2048,6 +2156,7 @@ impl MapHold {
             held: Vec::new(),
             held_maps: 0,
             derp_map: None,
+            blocked: false,
         }
     }
 
@@ -2242,7 +2351,7 @@ impl MapHold {
         }
         let refresh = update.derp.is_none()
             && self.derp_map.as_deref().and_then(scores) != next.as_deref().and_then(scores);
-        if !publish_map(&self.env, update, install).await {
+        if !publish_map(&self.env, update, install, self.blocked).await {
             return false;
         }
         self.derp_map = next;
@@ -2518,7 +2627,13 @@ fn spawn_sideband_reader(
 /// order, so the tracker meets each disco key on the same side of the map as the update, and a
 /// subscriber of both values gets the update before any `PeerState` the map causes. Whether the
 /// broker took **both** sends.
-async fn publish_map(env: &crate::Env, update: Arc<StateUpdate>, install: Install) -> bool {
+async fn publish_map(
+    env: &crate::Env,
+    update: Arc<StateUpdate>,
+    install: Install,
+    blocked: bool,
+) -> bool {
+    let install = Install { blocked, ..install };
     let _order = env.tracker_input_order().await;
     if let Err(e) = env.publish(update).await {
         tracing::error!(error = %e, "publishing netmap update");
@@ -2548,6 +2663,7 @@ pub(crate) fn map_messages(
         legacy: LegacyBits::of(&update),
         cache_ack,
         map,
+        blocked: false,
     };
     (update, install)
 }
@@ -2591,7 +2707,14 @@ impl ControlRunner {
         // takes the reset is refused by the tracker's epoch guard (the shared epoch already moved),
         // so it never judges the old map.
         let env = self.params.env.clone();
-        end_epoch(&env, self.backend.epoch(), self.finish_tka_task()).await;
+        self.self_expiry.cancel();
+        end_epoch(
+            &env,
+            self.backend.epoch(),
+            self.backend.blocked(),
+            self.finish_tka_task(),
+        )
+        .await;
         // A control time the tracker has not applied yet is from the old epoch.
         self.params.control_time.send_replace(None);
         // The bus subscribers hold the old epoch's netmap; the next map restates everything.
@@ -2629,6 +2752,40 @@ impl ControlRunner {
         }
     }
 
+    /// Judge `node`'s expiry on the local clock ([`expiry_action`]) and say so to the backend: a
+    /// map (`from_map`) is control's word that the node exists, the timer is not. The node key
+    /// rotates only once a live map has named the self node: before that the timer judges the
+    /// cached self, whose expiry Go never rotates for (`control/controlclient/direct.go:653`, the
+    /// expiry is set from a live map at `:1260`).
+    fn judge_self(&mut self, node: &Node, from_map: bool, now: chrono::DateTime<chrono::Utc>) {
+        let confirmed = from_map || self.self_node.borrow().is_some();
+        let action = expiry_action(
+            node.key_expired_at_unix(now.timestamp()),
+            self.params.auth_key.is_some() && confirmed,
+            self.params.config.reauth_on_expiry,
+            self.tka_authority.borrow().is_some(),
+        );
+        let reauth = match from_map {
+            true => self.backend.on_self_node(action),
+            false => self.backend.on_self_expiry(action),
+        };
+        if reauth {
+            tracing::info!(
+                "self node-key expired; starting automatic re-auth (rotate node key + \
+                 re-register with stored auth key)"
+            );
+            self.prepare_and_send_login(LoginFlags { new_node_key: true });
+        }
+    }
+
+    /// Publish [`Block`] if the backend is blocked and `was_blocked` says it was not.
+    async fn block_if_flipped(&self, was_blocked: bool) {
+        if was_blocked || !self.backend.blocked() {
+            return;
+        }
+        publish_block(&self.params.env, self.backend.epoch()).await;
+    }
+
     /// One map from control: the self node's expiry, SSH policy, Tailnet Lock, DNS, then its
     /// compatibility projection onto the bus. `lock` is the map's Tailnet-Lock status, judged on
     /// every map as Go's `tkaSyncIfNeeded` is, whether or not it changed.
@@ -2653,17 +2810,7 @@ impl ControlRunner {
             // install an unsigned key and lock this node out of locked peers (the TKA re-sign
             // is a separate follow-up). Recovery from Reauthenticating is automatic — the next
             // good self-node flips back to Running at this same handler.
-            let now_unix = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
-            let action = expiry_action(
-                node.key_expired_at_unix(now_unix),
-                self.params.auth_key.is_some(),
-                self.params.config.reauth_on_expiry,
-                self.tka_authority.borrow().is_some(),
-            );
-
+            let was_blocked = self.backend.blocked();
             // Bounded reauth sub-state-machine (circuit breaker): `Backend::on_self_node` runs one
             // step of the pure `reauth_circuit_step` against its own verdict and attempt counter,
             // publishes the result, and says whether to fire the one-shot reauth (only on entry,
@@ -2671,13 +2818,19 @@ impl ControlRunner {
             // original `OldNodeKey` anchor). At `MAX_REAUTH_ATTEMPTS` it trips to terminal
             // `Expired`. A repeated expired self node is counted even when the published state
             // does not change.
-            if self.backend.on_self_node(action) {
-                tracing::info!(
-                    "self node-key expired; starting automatic re-auth (rotate node key + \
-                     re-register with stored auth key)"
-                );
-                self.prepare_and_send_login(LoginFlags { new_node_key: true });
-            }
+            let now = local_now();
+            self.judge_self(node, true, now);
+            // The block goes out at once, never behind a map held for a sync. Go stores
+            // `keyExpired` on arrival (`local.go:1995-2002`), before the sync (`:2106-2107`), and
+            // runs the state machine after it (`:2244`): the runner blocks at the first of these.
+            self.block_if_flipped(was_blocked).await;
+            // A self node a map restates is judged at arrival; a held map re-arms the timer too.
+            self.self_expiry.arm(
+                expiry_deadline(Arc::new(node.clone()), now),
+                self.backend.epoch(),
+                now,
+                ctx.actor_ref().downgrade(),
+            );
         }
         retain_self_node(&self.self_node, msg.node.as_ref());
 
@@ -2768,11 +2921,13 @@ impl Message<Status> for ControlRunner {
         }
         if let Some(err) = &st.err {
             tracing::warn!(error = %err, "control map poll");
+            let was_blocked = self.backend.blocked();
             if self.backend.on_poll_error(err) {
                 // Recovery needs a self-node verdict even when a resumed map
                 // carries the same self node as the last successful poll.
                 self.legacy.reset();
             }
+            self.block_if_flipped(was_blocked).await;
         }
         let epoch = self.backend.epoch();
         if let Some(m) = status_map(&mut self.handoff, &mut self.legacy, epoch, st) {
@@ -2780,6 +2935,120 @@ impl Message<Status> for ControlRunner {
             self.on_map_frame(m.update, m.install, folded.tka.as_ref(), m.self_key, ctx)
                 .await;
         }
+    }
+}
+
+/// The timer that judges the self node's key expiry when no map does (Go `handleNetmapExpiry`,
+/// `ipn/ipnlocal/local.go:1966-1990`): the peer tracker's timer judges the peers only.
+///
+/// Armed for the retained self node's `KeyExpiry` plus the slack the tracker's timer adds, on the
+/// local clock. A wake names the epoch and generation it was armed under and is ignored unless both
+/// are current: aborting the task cannot take back a wake already in the mailbox.
+#[derive(Default)]
+struct SelfExpiryTimer {
+    /// Changed by every arming and every cancel, so an earlier arming's wake is stale.
+    generation: u64,
+    /// The self node to judge and the local instant it is judged at.
+    armed: Option<(Arc<Node>, chrono::DateTime<chrono::Utc>)>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl SelfExpiryTimer {
+    /// Arm for `armed`, what [`expiry_deadline`] found for the self node a map or the cache replay
+    /// named, if anything. Anything armed before is dropped.
+    fn arm(
+        &mut self,
+        armed: Option<(Arc<Node>, chrono::DateTime<chrono::Utc>)>,
+        epoch: Epoch,
+        now: chrono::DateTime<chrono::Utc>,
+        runner: WeakActorRef<ControlRunner>,
+    ) {
+        self.cancel();
+        self.armed = armed;
+        self.sleep(epoch, now, runner);
+    }
+
+    /// Wake at the armed instant.
+    fn sleep(
+        &mut self,
+        epoch: Epoch,
+        now: chrono::DateTime<chrono::Utc>,
+        runner: WeakActorRef<ControlRunner>,
+    ) {
+        let Some((_, at)) = &self.armed else {
+            return;
+        };
+        let delay = (*at - now).to_std().unwrap_or(Duration::ZERO);
+        let generation = self.generation;
+        // The sleep starts now, not when the task is first polled.
+        let sleep = tokio::time::sleep(delay);
+        self.task = Some(tokio::spawn(async move {
+            sleep.await;
+            if let Some(runner) = runner.upgrade() {
+                runner.tell(SelfExpiryWake { epoch, generation }).await.ok();
+            }
+        }));
+    }
+
+    /// Drop what is armed, and with it every wake already sent.
+    fn cancel(&mut self) {
+        self.generation += 1;
+        self.armed = None;
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+/// Publish [`Block`] under the tracker's input order.
+async fn publish_block(env: &crate::Env, epoch: Epoch) {
+    let _order = env.tracker_input_order().await;
+    if let Err(e) = env.publish(Block { epoch }).await {
+        tracing::error!(error = %e, "publishing the block");
+    }
+}
+
+/// When to judge `node`'s key, if it is live at `now` and expires: its expiry plus the tracker's slack.
+fn expiry_deadline(
+    node: Arc<Node>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<(Arc<Node>, chrono::DateTime<chrono::Utc>)> {
+    if node.key_expired_at_unix(now.timestamp()) {
+        return None;
+    }
+    // An expiry too far out to add the slack to has no timer.
+    let slack = chrono::TimeDelta::seconds(ts_control::EXPIRY_TIMER_SLACK_SECS);
+    let at = node.node_key_expiry?.checked_add_signed(slack)?;
+    Some((node, at))
+}
+
+/// The self node's expiry timer fired.
+pub(crate) struct SelfExpiryWake {
+    epoch: Epoch,
+    generation: u64,
+}
+
+impl Message<SelfExpiryWake> for ControlRunner {
+    type Reply = ();
+
+    async fn handle(&mut self, wake: SelfExpiryWake, ctx: &mut Context<Self, Self::Reply>) {
+        if wake.epoch != self.backend.epoch() || wake.generation != self.self_expiry.generation {
+            return;
+        }
+        let Some((node, at)) = self.self_expiry.armed.clone() else {
+            return;
+        };
+        let now = local_now();
+        if now < at {
+            // Early: the clock has not reached the instant yet.
+            self.self_expiry
+                .sleep(wake.epoch, now, ctx.actor_ref().downgrade());
+            return;
+        }
+        self.self_expiry.armed = None;
+        let was_blocked = self.backend.blocked();
+        self.judge_self(&node, false, now);
+        self.block_if_flipped(was_blocked).await;
     }
 }
 
@@ -4266,7 +4535,7 @@ mod netmap_cache_cold_start_tests {
         let relay_home = *home_rx.borrow();
         ColdStart {
             tracker,
-            restored,
+            restored: restored.home,
             relay_home,
             knobs,
         }
@@ -7065,7 +7334,7 @@ mod first_sync_hold_tests {
             SessionOpen::Fresh,
             vec![peer("a", 2, 2, None), peer("b", 3, 3, None)],
         );
-        assert!(super::publish_map(&rt.env, update, install).await);
+        assert!(super::publish_map(&rt.env, update, install, false).await);
         assert_eq!(rt.installed(2).await, ["a", "b"]);
 
         let (open, gate) = oneshot::channel::<()>();
@@ -7073,7 +7342,7 @@ mod first_sync_hold_tests {
         let logout = tokio::spawn({
             let env = rt.env.clone();
             async move {
-                super::end_epoch(&env, first.next(), async move {
+                super::end_epoch(&env, first.next(), false, async move {
                     // `end_epoch` publishes `Reset` before it first polls this future, so once
                     // the signal arrives the reset is on the bus.
                     entered_tx.send(()).ok();
@@ -7213,7 +7482,7 @@ mod status_handoff_tests {
                 direct: stack.direct.clone(),
                 multiderp: stack.multiderp.clone(),
                 dataplane: stack.dataplane.clone(),
-                registered: Some(registered),
+                registered: Some((registered.0, registered.1, registered.2, None)),
             },
             kameo::mailbox::unbounded(),
         );
@@ -7347,7 +7616,7 @@ mod status_handoff_tests {
                 "&params.env.keys,",
                 "params.env.keys.clone(),",
                 "let keys = self.params.env.keys.clone();",
-                "let (update, legacy) = load_cached_netmap(cache, chain, env.keys.node_keys.public).await?;",
+                "let Some((update, legacy)) = load_cached_netmap(cache, chain, env.keys.node_keys.public).await",
             ],
             "a new read of the start-up keys: use `self.handoff.keys()`"
         );
@@ -7372,7 +7641,7 @@ pub(crate) mod test_support {
         update: std::sync::Arc<ts_control::StateUpdate>,
         install: crate::peer_tracker::Install,
     ) -> bool {
-        super::publish_map(env, update, install).await
+        super::publish_map(env, update, install, false).await
     }
 
     /// The runner's hold of maps behind a first sync, for the boundary tests: the maps it keeps and
@@ -7427,5 +7696,9 @@ pub(crate) mod test_support {
             &home_tx,
         )
         .await
+        .home
     }
 }
+
+#[cfg(test)]
+mod withdrawal_tests;

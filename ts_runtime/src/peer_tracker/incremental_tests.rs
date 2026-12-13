@@ -124,6 +124,7 @@ impl Rig {
             .ask(Install {
                 epoch: ts_control::Epoch::initial(),
                 open,
+                blocked: false,
                 map: Arc::new(map.clone()),
                 cache_ack: None,
                 legacy,

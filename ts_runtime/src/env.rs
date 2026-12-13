@@ -440,6 +440,11 @@ pub struct Env {
     /// [`Env::tracker_input_order`].
     pub(crate) tracker_inputs: Arc<tokio::sync::Mutex<()>>,
 
+    /// Control's clock minus ours, as the peer tracker's expiry manager holds it: the tracker is
+    /// the only writer, and the dataplane adds it to the local clock when it judges a new claim on
+    /// a node key ([`dataplane::apply_peer_state`](crate::dataplane::apply_peer_state)).
+    pub(crate) clock_offset: Arc<watch::Sender<chrono::TimeDelta>>,
+
     /// Whether the runtime is shutdown.
     ///
     /// This is provided so that actors can check whether a message send has failed because
@@ -584,6 +589,7 @@ impl Env {
             // No traffic with any peer yet.
             peer_activity: crate::dataplane::PeerActivity::default(),
             tracker_inputs: Arc::default(),
+            clock_offset: Arc::new(watch::Sender::new(chrono::TimeDelta::zero())),
         };
 
         (

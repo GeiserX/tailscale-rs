@@ -22,6 +22,8 @@ use crate::{
 };
 
 #[cfg(test)]
+mod block_tests;
+#[cfg(test)]
 mod differential_tests;
 #[cfg(test)]
 mod incremental_tests;
@@ -52,7 +54,7 @@ fn disco_key_from_control(key: Option<DiscoPublicKey>) -> Option<DiscoPublicKey>
 /// the same way the control runner and the ssh-policy paths do. A clock before the Unix epoch
 /// (unrepresentable) falls back to the epoch itself, which the expiry pass then refuses as being
 /// before its hardcoded epoch — fail-safe: flag nothing rather than expire everything.
-fn local_now() -> chrono::DateTime<chrono::Utc> {
+pub(crate) fn local_now() -> chrono::DateTime<chrono::Utc> {
     #[cfg(test)]
     if let Some(now) = test_clock::now() {
         return now;
@@ -75,6 +77,13 @@ pub(crate) mod test_clock {
     thread_local! {
         static CLOCK: RefCell<Option<(DateTime<Utc>, tokio::time::Instant)>> =
             const { RefCell::new(None) };
+        static TICK: RefCell<(chrono::TimeDelta, chrono::TimeDelta)> =
+            const { RefCell::new((chrono::TimeDelta::zero(), chrono::TimeDelta::zero())) };
+    }
+
+    /// From now on every reading moves the clock on by `step`.
+    pub(crate) fn tick(step: chrono::TimeDelta) {
+        TICK.set((step, chrono::TimeDelta::zero()));
     }
 
     /// The installed clock's reading: its base plus the tokio time elapsed since it was installed.
@@ -82,7 +91,12 @@ pub(crate) mod test_clock {
         CLOCK.with_borrow(|clock| {
             let (base, start) = (*clock)?;
             let elapsed = tokio::time::Instant::now().saturating_duration_since(start);
-            Some(base + chrono::TimeDelta::from_std(elapsed).ok()?)
+            let drift = TICK.with_borrow_mut(|(step, total)| {
+                let seen = *total;
+                *total += *step;
+                seen
+            });
+            Some(base + chrono::TimeDelta::from_std(elapsed).ok()? + drift)
         })
     }
 
@@ -98,6 +112,7 @@ pub(crate) mod test_clock {
     impl Drop for Guard {
         fn drop(&mut self) {
             CLOCK.set(None);
+            TICK.set(Default::default());
         }
     }
 }
@@ -466,6 +481,11 @@ pub struct PeerTracker {
     /// it, so it is written again without a peer this tracker dropped. Before the first live update
     /// there is none; the control runner removed the cache before enforcing the authority.
     last_cache_ack: Option<ts_control::NetmapCacheAck>,
+    /// Whether the control runner has blocked the tunnel: this node's key expired, it is
+    /// re-authenticating, or control removed it. A [`Block`] sets it whatever its epoch and a
+    /// [`Reset`] never clears it, so withdrawal outlives the epoch it began in. Only an
+    /// [`Install`] this tracker accepts replaces it, with the runner's verdict stamped on that map.
+    blocked: bool,
     env: Env,
 }
 
@@ -890,6 +910,7 @@ impl kameo::Actor for PeerTracker {
         // a map's `StateUpdate` and its `Install`.
         env.subscribe::<Install>(&slf).await?;
         env.subscribe::<Reset>(&slf).await?;
+        env.subscribe::<Block>(&slf).await?;
         env.subscribe::<PeerDiscoKeyAdvertisement>(&slf).await?;
         env.subscribe::<DiscoKeyObserved>(&slf).await?;
 
@@ -959,6 +980,7 @@ impl kameo::Actor for PeerTracker {
             self_node: None,
             expiry_timer: None,
             last_cache_ack: None,
+            blocked: false,
             env,
         })
     }
@@ -1244,6 +1266,13 @@ pub(crate) struct PeerState {
     /// published for some other reason (a disco-key switch, an expiry, a TKA eviction) carries the
     /// attribute's current value too, which is harmless — the push is idempotent.
     pub silent_disco: bool,
+    /// The control runner has blocked the tunnel (expired key, re-authentication or removal): the
+    /// dataplane holds no tunnel peer and no outbound route until a snapshot without this flag
+    /// arrives ([`DataplaneActor`](crate::dataplane::DataplaneActor)).
+    pub withdrawn: bool,
+    /// The node key of the installed map's self node, `None` before the first map and after a
+    /// [`Reset`]. A withdrawn tunnel recovers only under this key.
+    pub self_key: Option<ts_keys::NodePublicKey>,
 }
 
 /// What the control runner's legacy [`StateUpdate`](ts_control::StateUpdate) projection of a map
@@ -1308,6 +1337,9 @@ pub(crate) struct Install {
     pub(crate) cache_ack: Option<ts_control::NetmapCacheAck>,
     /// What the map's legacy projection restated.
     pub(crate) legacy: LegacyBits,
+    /// The control runner's verdict when it published the map: this node's key is expired, it is
+    /// re-authenticating, or control removed it. The tracker adopts it once it accepts the map.
+    pub(crate) blocked: bool,
 }
 
 impl Install {
@@ -1333,6 +1365,7 @@ impl Install {
             map: later.map,
             cache_ack,
             legacy: LegacyBits::of(merged),
+            blocked: later.blocked,
         }
     }
 }
@@ -1345,6 +1378,19 @@ impl Install {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Reset {
     /// The new epoch.
+    pub(crate) epoch: ts_control::Epoch,
+    /// The control runner's verdict, which survives the epoch: it is added to what the tracker holds.
+    pub(crate) blocked: bool,
+}
+
+/// The control runner has blocked the tunnel (Go `enterStateLocked` for `NeedsLogin`): its key
+/// expired, it began re-authenticating, or control removed the node. Published at once under
+/// [`Env::tracker_input_order`](crate::Env::tracker_input_order), never held with a map.
+///
+/// It applies whatever its epoch: it can only withdraw, and the ordered stream puts it before the
+/// [`Reset`] that ends its epoch, so a logout cannot leave the tunnel up.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Block {
     pub(crate) epoch: ts_control::Epoch,
 }
 
@@ -1375,6 +1421,7 @@ impl Message<Install> for PeerTracker {
         // the epoch is, never under it.
         let sample = *self.control_time.borrow();
         let now = local_now();
+        let offset_before = self.expiry.clock_delta();
         let Some((admission, locked, in_place)) = self.install_in_epoch(&msg, sample, now) else {
             tracing::debug!("dropping a stale map or a map without a self node");
             return;
@@ -1385,7 +1432,11 @@ impl Message<Install> for PeerTracker {
             self.prune_endpoint_disco();
         }
         self.warn_if_isolated(locked);
-        self.after_pass(admission, msg.legacy, now, ctx.actor_ref())
+        // The map is installed, so its stamp is the verdict: this is the only way back from a block.
+        // A backward step this install consumed is published too: `ControlTimeChanged` will not see it.
+        let flipped = std::mem::replace(&mut self.blocked, msg.blocked) != msg.blocked
+            || self.expiry.clock_delta() < offset_before;
+        self.after_pass(admission, msg.legacy, now, ctx.actor_ref(), flipped)
             .await;
 
         if let Some(ack) = msg.cache_ack {
@@ -1401,6 +1452,7 @@ impl Message<Reset> for PeerTracker {
 
     async fn handle(&mut self, msg: Reset, _ctx: &mut Context<Self, Self::Reply>) {
         tracing::debug!(epoch = ?msg.epoch, "dropping the installed map");
+        self.blocked |= msg.blocked;
         let Admission { deletions, .. } = self.node.reset();
         if let Some(timer) = self.expiry_timer.take() {
             timer.abort();
@@ -1417,6 +1469,22 @@ impl Message<Reset> for PeerTracker {
             self.peer_watch.send_replace(self.status_peers());
             self.publish_peer_state(HashSet::default(), deletions, "logout withdrew the peers")
                 .await;
+        }
+    }
+}
+
+impl Message<Block> for PeerTracker {
+    type Reply = ();
+
+    async fn handle(&mut self, msg: Block, _ctx: &mut Context<Self, Self::Reply>) {
+        tracing::debug!(epoch = ?msg.epoch, "the tunnel is blocked");
+        if !std::mem::replace(&mut self.blocked, true) {
+            self.publish_peer_state(
+                HashSet::default(),
+                HashSet::default(),
+                "withdrawing the tunnel",
+            )
+            .await;
         }
     }
 }
@@ -1494,6 +1562,7 @@ impl PeerTracker {
                 .control_time
                 .map(|control| self.expiry.on_control_time(control, now)),
         };
+        self.share_clock_offset();
         if let Some(delta) = delta
             && !delta.is_zero()
         {
@@ -1537,6 +1606,13 @@ impl PeerTracker {
         Some((admission, authority.is_some(), in_place))
     }
 
+    /// Put the expiry manager's clock offset where the dataplane reads it, before any snapshot the
+    /// offset affects is published.
+    fn share_clock_offset(&self) {
+        let offset = self.expiry.clock_delta();
+        (self.env.clock_offset).send_if_modified(|held| std::mem::replace(held, offset) != offset);
+    }
+
     /// Isolation diagnostic: an ACTIVE lock that authorized none of the map's peers leaves this node
     /// with no peers — surface it loudly so a self-lockout (vs an attack) is diagnosable.
     /// `authority_active` means a real keyed lock (the empty-keyset brick-guard admits all, so it
@@ -1561,6 +1637,7 @@ impl PeerTracker {
         legacy: LegacyBits,
         now: chrono::DateTime<chrono::Utc>,
         slf: &ActorRef<Self>,
+        flipped: bool,
     ) {
         self.arm_expiry_timer(admission.next_expiry, now, slf);
 
@@ -1596,7 +1673,7 @@ impl PeerTracker {
             }
             // The refreshed snapshot, if the pass changed the netmap, so watchers (and `GetStatus`)
             // see it.
-            if changed {
+            if changed || flipped {
                 self.service_pending_requests();
                 self.peer_watch.send_replace(self.status_peers());
                 self.publish_peer_state(upserts, deletions, "publishing expiry-only peer state")
@@ -1615,7 +1692,7 @@ impl PeerTracker {
 
         // One that changed no peer and carried no new self node (whose attributes ride the
         // snapshot) has no peer change for the bus.
-        if !changed && !legacy.node && !first_map {
+        if !changed && !legacy.node && !first_map && !flipped {
             return;
         }
         self.publish_peer_state(upserts, deletions, "publishing peer state update")
@@ -1631,15 +1708,25 @@ impl PeerTracker {
     ) {
         if let Err(e) = self
             .env
-            .publish(Arc::new(PeerState {
-                upserts,
-                deletions,
-                peers: Arc::new(self.node.peers().clone()),
-                silent_disco: self.silent_disco(),
-            }))
+            .publish(Arc::new(self.peer_state(upserts, deletions)))
             .await
         {
             tracing::error!(error = %e, "{what}");
+        }
+    }
+
+    /// The installed peers as a snapshot, stamped with whether the tunnel is blocked and the key of
+    /// the map's self node. Every snapshot the tracker publishes is built here.
+    fn peer_state(&self, upserts: HashSet<PeerId>, deletions: HashSet<PeerId>) -> PeerState {
+        PeerState {
+            upserts,
+            deletions,
+            peers: Arc::new(self.node.peers().clone()),
+            silent_disco: self.silent_disco(),
+            withdrawn: self.blocked,
+            self_key: (self.node.map())
+                .and_then(|map| map.self_node.as_deref())
+                .map(|node| node.node_key),
         }
     }
 
@@ -1766,12 +1853,9 @@ impl Message<PeerDiscoKeyAdvertisement> for PeerTracker {
 
         if let Err(e) = self
             .env
-            .publish(Arc::new(PeerState {
-                upserts: HashSet::from_iter([msg.peer]),
-                deletions: HashSet::default(),
-                peers: Arc::new(self.node.peers().clone()),
-                silent_disco: self.silent_disco(),
-            }))
+            .publish(Arc::new(
+                self.peer_state(HashSet::from_iter([msg.peer]), HashSet::default()),
+            ))
             .await
         {
             tracing::error!(error = %e, "publishing peer state after a TSMP disco-key advertisement");
@@ -1798,12 +1882,9 @@ impl Message<DiscoKeyObserved> for PeerTracker {
 
         if let Err(e) = self
             .env
-            .publish(Arc::new(PeerState {
-                upserts: HashSet::from_iter([msg.peer]),
-                deletions: HashSet::default(),
-                peers: Arc::new(self.node.peers().clone()),
-                silent_disco: self.silent_disco(),
-            }))
+            .publish(Arc::new(
+                self.peer_state(HashSet::from_iter([msg.peer]), HashSet::default()),
+            ))
             .await
         {
             tracing::error!(error = %e, "publishing peer state after a disco active-key switch");
@@ -1866,16 +1947,22 @@ impl Message<ControlTimeChanged> for PeerTracker {
             let delta = self
                 .expiry
                 .on_control_time(sample.control, sample.local_at_receive);
-            (delta != before).then_some(delta)
+            (delta != before).then_some((delta, delta < before))
         };
-        let Some(delta) = moved else {
+        let Some((delta, backward)) = moved else {
             return;
         };
+        self.share_clock_offset();
         tracing::debug!(
             delta_secs = delta.num_seconds(),
             "control's clock differs from ours; expiry is judged against control's time"
         );
         self.refilter(ctx.actor_ref()).await;
+        if backward {
+            // An empty snapshot has the dataplane judge its refused claims again.
+            self.publish_peer_state(HashSet::default(), HashSet::default(), "re-judging claims")
+                .await;
+        }
     }
 }
 
@@ -1977,12 +2064,9 @@ impl Message<RepublishState> for PeerTracker {
         // (just-updated) runtime preferences (exit-node selector, accept-routes flag).
         if let Err(e) = self
             .env
-            .publish(Arc::new(PeerState {
-                upserts: HashSet::default(),
-                deletions: HashSet::default(),
-                peers: Arc::new(self.node.peers().clone()),
-                silent_disco: self.silent_disco(),
-            }))
+            .publish(Arc::new(
+                self.peer_state(HashSet::default(), HashSet::default()),
+            ))
             .await
         {
             tracing::error!(error = %e, "re-publishing peer state after a runtime preference change");
@@ -2272,6 +2356,7 @@ impl PeerTracker {
             self_node: None,
             expiry_timer: None,
             last_cache_ack: None,
+            blocked: false,
             env,
         };
         (tracker, tka_tx)
@@ -2455,6 +2540,7 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
         let install = Install {
             epoch,
             open: SessionOpen::Fresh,
+            blocked: false,
             map,
             cache_ack,
             legacy,
@@ -4866,7 +4952,13 @@ pub(crate) mod tka_tests {
         );
 
         // The runner's reset: every installed peer is withdrawn, B included.
-        tracker.ask(Reset { epoch: next }).await.unwrap();
+        tracker
+            .ask(Reset {
+                epoch: next,
+                blocked: false,
+            })
+            .await
+            .unwrap();
         assert!(
             has(&z.stable_id).await.is_none(),
             "the logout withdraws the installed peers"
@@ -4935,7 +5027,13 @@ pub(crate) mod tka_tests {
         // sync committed.
         let next = ts_control::Epoch::initial().next();
         epoch_tx.send_replace(next);
-        tracker.ask(Reset { epoch: next }).await.unwrap();
+        tracker
+            .ask(Reset {
+                epoch: next,
+                blocked: false,
+            })
+            .await
+            .unwrap();
         assert!(!has(&y).await, "the logout withdraws the installed peer");
         tka_tx.send_replace(Some(Arc::new(authority_trusting(&new))));
         tracker.ask(TkaAuthorityChanged).await.unwrap();
@@ -5845,6 +5943,7 @@ pub(crate) mod tka_tests {
         tracker
             .ask(Reset {
                 epoch: ts_control::Epoch::initial().next(),
+                blocked: false,
             })
             .await
             .unwrap();
@@ -7003,7 +7102,7 @@ mod index_eviction_tests {
     async fn a_node_key_reregistered_under_a_new_node_reaches_the_tunnel() {
         let (mut tracker, _tka_tx) = PeerTracker::for_test(test_env(), None);
         let mut wg = ts_tunnel::Endpoint::new(ts_tunnel::NodeKeyPair::new());
-        let mut withheld = HashSet::new();
+        let mut withheld = crate::dataplane::Withheld::default();
         let key = NodePublicKey::from([7u8; 32]);
         let row = |stable_id: &str, control_id: i64| {
             let mut node = peer_at(stable_id, control_id, 7, 9);
@@ -7020,12 +7119,21 @@ mod index_eviction_tests {
             );
             let state = PeerState {
                 upserts,
+                withdrawn: false,
+                self_key: None,
                 deletions,
                 peers: Arc::new(tracker.peer_db().clone()),
                 silent_disco: false,
             };
             let contested = crate::dataplane::contested_rows(&state.peers);
-            crate::dataplane::apply_peer_state(&mut wg, &state, contested, None, &mut withheld);
+            crate::dataplane::apply_peer_state(
+                &mut wg,
+                &state,
+                contested,
+                None,
+                &mut withheld,
+                &local_now,
+            );
             let (id, holder) = tracker.peer_db().get(&key).unwrap();
             assert_eq!(holder.stable_id, row.stable_id);
             assert_eq!(wg.peer_key(ts_tunnel::PeerId(id.0)), Some(key));
@@ -7039,7 +7147,7 @@ mod index_eviction_tests {
     async fn a_node_key_reregistered_in_a_continuing_map_reaches_the_tunnel() {
         let (mut tracker, _tka_tx) = PeerTracker::for_test(test_env(), None);
         let mut wg = ts_tunnel::Endpoint::new(ts_tunnel::NodeKeyPair::new());
-        let mut withheld = HashSet::new();
+        let mut withheld = crate::dataplane::Withheld::default();
         let key = NodePublicKey::from([7u8; 32]);
         let old = peer_at("old", 1, 7, 9);
         let new = peer_at("new", 2, 7, 10);
@@ -7061,12 +7169,21 @@ mod index_eviction_tests {
             let (upserts, deletions) = tracker.apply_peer_update(&rebuild(&step), local_now());
             let state = PeerState {
                 upserts,
+                withdrawn: false,
+                self_key: None,
                 deletions,
                 peers: Arc::new(tracker.peer_db().clone()),
                 silent_disco: false,
             };
             let contested = crate::dataplane::contested_rows(&state.peers);
-            crate::dataplane::apply_peer_state(&mut wg, &state, contested, None, &mut withheld);
+            crate::dataplane::apply_peer_state(
+                &mut wg,
+                &state,
+                contested,
+                None,
+                &mut withheld,
+                &local_now,
+            );
             let (id, _) = tracker.peer_db().get(&holder.stable_id).unwrap();
             assert_eq!(
                 wg.peer_id(key),
@@ -7753,7 +7870,7 @@ mod peer_identity_tests {
         tracker: PeerTracker,
         _tka_tx: watch::Sender<Option<Arc<ts_tka::Authority>>>,
         wg: ts_tunnel::Endpoint,
-        withheld: HashSet<PeerId>,
+        withheld: crate::dataplane::Withheld,
     }
 
     impl Harness {
@@ -7763,7 +7880,7 @@ mod peer_identity_tests {
                 tracker,
                 _tka_tx,
                 wg: ts_tunnel::Endpoint::new(ts_tunnel::NodeKeyPair::new()),
-                withheld: HashSet::new(),
+                withheld: Default::default(),
             }
         }
 
@@ -7792,6 +7909,8 @@ mod peer_identity_tests {
         fn publish(&mut self, upserts: HashSet<PeerId>, deletions: HashSet<PeerId>) {
             let state = PeerState {
                 upserts,
+                withdrawn: false,
+                self_key: None,
                 deletions,
                 peers: Arc::new(self.tracker.peer_db().clone()),
                 silent_disco: false,
@@ -7803,6 +7922,7 @@ mod peer_identity_tests {
                 contested,
                 None,
                 &mut self.withheld,
+                &local_now,
             );
         }
 

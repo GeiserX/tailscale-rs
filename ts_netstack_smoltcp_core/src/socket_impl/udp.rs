@@ -124,18 +124,41 @@ impl crate::Netstack {
             } => {
                 let handle = unwrap_handle!(handle);
 
-                let sock = get_socket_mut!(self, udp::Socket, Some(handle));
+                let bound_addr = get_socket_mut!(self, udp::Socket, Some(handle))
+                    .endpoint()
+                    .addr;
 
                 // Enforce IP-version parity only when the socket is bound to a concrete address.
-                // A wildcard bind (`addr: None`, used for any-IP forwarding) carries no version,
-                // so it may legitimately send to either family; smoltcp rejects a genuinely
-                // unaddressable send below.
-                if let Some(bound) = sock.endpoint().addr {
+                // A wildcard bind (`addr: None`, used for any-IP forwarding and wildcard dials)
+                // carries no version, so it may send to either family when an eligible source IP
+                // exists.
+                if let Some(bound) = bound_addr {
                     let sock_is_v4 = bound.version() == IpVersion::Ipv4;
                     if endpoint.is_ipv4() != sock_is_v4 {
                         return Response::Error(Error::wrong_ip_version());
                     }
                 }
+
+                // Go v1.106.0 tsnet/tsnet.go:984-995, wgengine/netstack/netstack.go:1048-1065:
+                // when sending from an unbound (wildcard) socket without an explicit spoofed
+                // source, choose only from the node's own addresses in the destination family
+                // and fail immediately with unaddressable if none exists (never falling back to
+                // 100.100.100.100 or a hosted service VIP).
+                let resolved_local = if let Some(local) = local {
+                    Some(local.into())
+                } else if bound_addr.is_none() {
+                    if endpoint.port() == 0 || endpoint.ip().is_unspecified() {
+                        return Response::Error(Error::unaddressable());
+                    }
+                    let Some(src) = self.dial_source_ip(endpoint.is_ipv4()) else {
+                        return Response::Error(Error::unaddressable());
+                    };
+                    Some(src.into())
+                } else {
+                    None
+                };
+
+                let sock = get_socket_mut!(self, udp::Socket, Some(handle));
 
                 if buf.len() > sock.payload_send_capacity() {
                     tracing::error!(
@@ -152,7 +175,7 @@ impl crate::Netstack {
                 // honors `local_address` natively when emitting (udp.rs source selection).
                 let meta = udp::UdpMetadata {
                     endpoint: endpoint.into(),
-                    local_address: local.map(Into::into),
+                    local_address: resolved_local,
                     ..udp::UdpMetadata::from(endpoint)
                 };
 
@@ -329,5 +352,85 @@ mod tests {
         });
         assert!(stack.socket_registry.is_empty());
         assert!(stack.udp_bindings.is_empty());
+    }
+
+    // Go v1.106.0 tsnet/tsnet.go:984-995, wgengine/netstack/netstack.go:1048-1065:
+    // a wildcard UDP send on an IPv6-only node must fail immediately with unaddressable
+    // for IPv4 destinations rather than sourcing packets from 100.100.100.100 or a VIP.
+    #[test]
+    fn ipv6_only_node_does_not_send_udp_ipv4_from_service_or_vip_ip() {
+        let mut stack = Netstack::new(Default::default(), Instant::ZERO);
+        let node_v6: IpAddr = "fd7a:115c:a1e0::1".parse().unwrap();
+        let quad100: IpAddr = "100.100.100.100".parse().unwrap();
+        let vip_v4: IpAddr = "100.65.32.1".parse().unwrap();
+        assert!(stack.direct_set_ips_with_dial_sources(
+            [
+                IpAddr::V4(core::net::Ipv4Addr::UNSPECIFIED),
+                node_v6,
+                quad100,
+                vip_v4,
+            ],
+            [node_v6],
+        ));
+        let (wildcard_handle, _) = bind(&mut stack, "0.0.0.0:0".parse().unwrap()).unwrap();
+
+        // Wildcard send to IPv4 without explicit source must fail with unaddressable.
+        let resp = stack.process_udp(
+            UdpCommand::Send {
+                endpoint: "100.64.0.2:53".parse().unwrap(),
+                local: None,
+                buf: Bytes::from_static(b"dns"),
+            },
+            Some(wildcard_handle),
+        );
+        assert_eq!(resp.to_ok(), Err(Error::unaddressable()));
+
+        // Wildcard send to IPv6 uses the node's own IPv6 address and succeeds.
+        let resp = stack.process_udp(
+            UdpCommand::Send {
+                endpoint: "[fd7a:115c:a1e0::2]:53".parse().unwrap(),
+                local: None,
+                buf: Bytes::from_static(b"dns"),
+            },
+            Some(wildcard_handle),
+        );
+        assert_eq!(resp.to_ok(), Ok(()));
+
+        // Explicit spoofed source (forwarder reply path) still succeeds on a wildcard socket.
+        let resp = stack.process_udp(
+            UdpCommand::Send {
+                endpoint: "100.64.0.2:53000".parse().unwrap(),
+                local: Some(vip_v4),
+                buf: Bytes::from_static(b"reply"),
+            },
+            Some(wildcard_handle),
+        );
+        assert_eq!(resp.to_ok(), Ok(()));
+
+        // Concrete bind to 100.100.100.100:53 (MagicDNS responder) can still reply to IPv4.
+        let (dns_handle, _) = bind(&mut stack, "100.100.100.100:53".parse().unwrap()).unwrap();
+        let resp = stack.process_udp(
+            UdpCommand::Send {
+                endpoint: "100.64.0.2:53000".parse().unwrap(),
+                local: None,
+                buf: Bytes::from_static(b"ans"),
+            },
+            Some(dns_handle),
+        );
+        assert_eq!(resp.to_ok(), Ok(()));
+
+        // Symmetric case: IPv4-only node hosting an IPv6 VIP must not send wildcard UDP to IPv6.
+        let node_v4: IpAddr = "100.64.0.1".parse().unwrap();
+        let vip_v6: IpAddr = "fd7a:115c:a1e0::99".parse().unwrap();
+        assert!(stack.direct_set_ips_with_dial_sources([node_v4, quad100, vip_v6], [node_v4]));
+        let resp = stack.process_udp(
+            UdpCommand::Send {
+                endpoint: "[fd7a:115c:a1e0::2]:53".parse().unwrap(),
+                local: None,
+                buf: Bytes::from_static(b"dns"),
+            },
+            Some(wildcard_handle),
+        );
+        assert_eq!(resp.to_ok(), Err(Error::unaddressable()));
     }
 }

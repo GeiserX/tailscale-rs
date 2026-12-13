@@ -598,7 +598,7 @@ pub(crate) mod tests {
     }
 
     /// The packet filter that accepts everything, so the tunnel is all that can stop a packet.
-    struct AllowAll;
+    pub(crate) struct AllowAll;
 
     impl ts_packetfilter::Filter for AllowAll {
         fn match_for(
@@ -611,7 +611,7 @@ pub(crate) mod tests {
     }
 
     /// An IPv4 UDP datagram from `src` to `dst` carrying `payload`.
-    fn udp(src: [u8; 4], dst: [u8; 4], payload: &[u8]) -> ts_packet::PacketMut {
+    pub(crate) fn udp(src: [u8; 4], dst: [u8; 4], payload: &[u8]) -> ts_packet::PacketMut {
         let total = 28 + payload.len();
         let mut ip = vec![
             0x45,
@@ -738,6 +738,8 @@ pub(crate) mod tests {
                 upserts: [peer].into(),
                 peers: Arc::new(db.clone()),
                 silent_disco: false,
+                withdrawn: false,
+                self_key: None,
             };
             self.dataplane.ask(Arc::new(state)).await.unwrap();
             self.remote
@@ -877,6 +879,105 @@ pub(crate) mod tests {
         assert_eq!(
             b.delivered(Duration::from_secs(10)).await.as_deref(),
             Some(&b"after"[..])
+        );
+    }
+
+    /// A withdrawn tunnel carries nothing in either direction, and recovery restores both. B's
+    /// packet, sent under its live session while A is withdrawn, reaches A's socket and is dropped;
+    /// after recovery A holds no session for it, so the old ciphertext is never decrypted, and the
+    /// first packet A delivers is the one B sends once the new handshake can carry it.
+    #[tokio::test]
+    async fn a_withdrawn_tunnel_carries_nothing_and_recovery_restores_it() {
+        let a_stack = Stack::start().await;
+        let b_env = crate::peer_tracker::tka_tests::test_env();
+        let b_key = b_env.keys.node_keys.public;
+        let a_key = a_stack.startup;
+        let mut a = Node::new(a_stack.dataplane.clone()).await;
+        let mut b = Node::new(DataplaneActor::spawn(b_env.clone())).await;
+        a.connect(b.udp.local_addr().unwrap());
+        b.connect(a.udp.local_addr().unwrap());
+        let (mut a_db, mut b_db) = (Default::default(), Default::default());
+        a.accept_to(1).await;
+        b.accept_to(2).await;
+        a.set_peer(None, &mut a_db, b_key, 2).await;
+        b.set_peer(None, &mut b_db, a_key, 1).await;
+
+        a.overlay
+            .send(vec![udp([100, 64, 0, 1], [100, 64, 0, 2], b"before")])
+            .unwrap();
+        assert_eq!(
+            b.delivered(Duration::from_secs(10)).await.as_deref(),
+            Some(&b"before"[..])
+        );
+
+        // Withdrawn, as the tracker publishes it: the row is still there, stamped.
+        let snapshot = |withdrawn| {
+            Arc::new(crate::peer_tracker::PeerState {
+                deletions: Default::default(),
+                upserts: Default::default(),
+                peers: Arc::new(a_db.clone()),
+                silent_disco: false,
+                withdrawn,
+                self_key: Some(a_key),
+            })
+        };
+        a.dataplane.ask(snapshot(true)).await.unwrap();
+        // A sends nothing (no route); B's packet, under its live session, reaches A's socket.
+        // A's capture tee runs at the start of its outbound step, under the dataplane guard that
+        // recovery takes too: once it has seen A's packet, recovery cannot route that packet.
+        let (outbound_tx, mut outbound_rx) = tokio::sync::mpsc::unbounded_channel();
+        a.dataplane
+            .ask(crate::dataplane::InstallCapture {
+                hook: Some(Arc::new(
+                    move |path: ts_dataplane::CapturePath, bytes: &[u8]| {
+                        if path == ts_dataplane::CapturePath::FromLocal && bytes.ends_with(b"while")
+                        {
+                            outbound_tx.send(()).ok();
+                        }
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        a.overlay
+            .send(vec![udp([100, 64, 0, 1], [100, 64, 0, 2], b"while")])
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), outbound_rx.recv())
+            .await
+            .expect("A's outbound step takes its packet")
+            .expect("the hook is installed");
+        a.dataplane
+            .ask(crate::dataplane::InstallCapture { hook: None })
+            .await
+            .unwrap();
+        let seen = a.inbound.load(std::sync::atomic::Ordering::SeqCst);
+        b.overlay
+            .send(vec![udp([100, 64, 0, 2], [100, 64, 0, 1], b"while")])
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while a.inbound.load(std::sync::atomic::Ordering::SeqCst) == seen {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("B's packet reaches A's socket");
+
+        // Recovered under its own key: a fresh handshake. Each side's first delivery is the packet
+        // sent after recovery: neither A's withdrawn-time packet nor B's old ciphertext is delivered.
+        a.dataplane.ask(snapshot(false)).await.unwrap();
+        a.overlay
+            .send(vec![udp([100, 64, 0, 1], [100, 64, 0, 2], b"after")])
+            .unwrap();
+        assert_eq!(
+            b.delivered(Duration::from_secs(20)).await.as_deref(),
+            Some(&b"after"[..])
+        );
+        b.overlay
+            .send(vec![udp([100, 64, 0, 2], [100, 64, 0, 1], b"back")])
+            .unwrap();
+        assert_eq!(
+            a.delivered(Duration::from_secs(20)).await.as_deref(),
+            Some(&b"back"[..])
         );
     }
 }

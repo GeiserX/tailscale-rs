@@ -75,6 +75,46 @@ Record breaking or significant changes here. All dates are UTC.
 * **runtime:** the peer tracker no longer waits for netmap cache writes (#715). It hands each acknowledgement, with the peers it installed, to an ordered worker in the cache writer, which serializes the netmap outside the writer's state lock and writes it; with 20,000 peers that took about 32 ms per update on the tracker. A burst of queued writes serializes the netmap once. The removals on a withdrawn grant and a missed update are still performed before the tracker moves on, as Go performs them, and `Runtime::graceful_shutdown` waits for the queued writes within its timeout: a shutdown that times out can leave the older cache on disk. A write the worker reaches after a newer frame was folded removes the cache instead, until that frame's acknowledgement writes it. **API note:** `NetmapCacheAck` gains `submit_installed_with_peers` (async; it waits only for those removals), `submit_installed_peers_changed` and `flush`; they need a Tokio runtime. `ts_runtime::peer_tracker::FlushNetmapCache` is new.
 * **runtime:** install a map frame that only changes known peers' endpoints, home DERP region, online state or last-seen time in place, as Go's map session hands its backend node mutations instead of a whole netmap (`tryHandleIncrementally`, `control/controlclient/map.go:277-355`). Since #740 every such frame ran the whole admission again: expiry, the Tailnet-Lock verdicts and the rotation check over every peer. On the `map_frame` bench from #772, at 1,000 and 5,000 peers, a frame now costs 1.5x less with the lock off and 1.7-1.9x less with it on. Any other change in the frame, control's `disable-delta-updates` attribute, a new lock authority, a change of control's clock, a key that expired since the last admission, and a last admission made while the clock was below the expiry floor (where the expiry pass skips every peer, as Go's `flagExpiredPeers` does) still run the whole admission. A peer the lock kept out stays out, as Go skips a mutation for a peer its lock filtered (`ipn/ipnlocal/node_backend.go:1203-1214`).
 
+## [0.67.0](https://github.com/GeiserX/tailscale-rs/compare/v0.66.0...v0.67.0) (2026-12-13)
+
+
+### ⚠ BREAKING CHANGES
+
+* **control:** keep unknown ping types from ending map polls ([#870](https://github.com/GeiserX/tailscale-rs/issues/870))
+
+### Features
+
+* **runtime:** withdraw the tunnel while the key is expired or the node is removed ([#864](https://github.com/GeiserX/tailscale-rs/issues/864)) ([a557c17](https://github.com/GeiserX/tailscale-rs/commit/a557c172f3e08c329b9967c905b88dfcd67fb728))
+
+
+### Bug Fixes
+
+* **control:** keep unknown ping types from ending map polls ([#870](https://github.com/GeiserX/tailscale-rs/issues/870)) ([193bdc9](https://github.com/GeiserX/tailscale-rs/commit/193bdc950fa2737444f5cbb2f425f695b348f7c7))
+* **dial:** honor address family and reject placeholder IPs when dialing ([#868](https://github.com/GeiserX/tailscale-rs/issues/868)) ([be5df41](https://github.com/GeiserX/tailscale-rs/commit/be5df4156e232e22bd8dcf6df2e878e91d24fd3a))
+* **netstack:** never pick service or VIP IPs as outbound dial sources ([#874](https://github.com/GeiserX/tailscale-rs/issues/874)) ([a4948c2](https://github.com/GeiserX/tailscale-rs/commit/a4948c2ed1b866294bae2d001e5b88eb0cfc8d22))
+* **runtime:** reconcile TUN host DNS on updates, expiry, and link changes ([#869](https://github.com/GeiserX/tailscale-rs/issues/869)) ([2301116](https://github.com/GeiserX/tailscale-rs/commit/2301116014d49c64e92f5c0bef39a7181ccb307c))
+* **runtime:** withdraw TUN host DNS at self-key expiry and gate the link-change reapply ([842248c](https://github.com/GeiserX/tailscale-rs/commit/842248cf77475944fc95eeba40fe41a9acedef30))
+
+<!-- changelog.d -->
+### Change details
+
+* **dial:** Select IPv4 or IPv6 addresses by network family when dialing named peers, ignore unspecified placeholders (`0.0.0.0` / `::`), unmap IPv4-mapped IPv6 literals, and enforce `enable_ipv6` and assigned source IPs in `tcp_connect`, `dial`, `dial_udp`, and `listen_packet`. The netstack interface no longer gets the `0.0.0.0` / `::` placeholder of an unassigned family.
+* **runtime:** The tunnel is withdrawn while this node's key is expired, while it re-authenticates
+  automatically, and while control reports the node removed. Every tunnel peer and every outbound
+  route is dropped, so once the withdrawal is applied no tunnel packet is encrypted for or accepted
+  from a peer (a packet already handed to UDP or DERP may still leave). A login URL on a live key
+  leaves the tunnel up. The runtime also judges its own key's expiry on a timer, so a key that
+  expires between two maps withdraws the tunnel without waiting for control. Only a control map
+  that carries a live self node restores the tunnel, under the key that map names. A peer whose
+  key expired while a snapshot waited is no longer installed from it.
+* **runtime:** Reconcile TUN host DNS on control updates, preference changes, key expiry, and major link changes, and report apply failures in status health.
+* **control:** A ping request with a ping type this client does not know no longer ends the map
+  poll. Control-to-node (c2n) pings are answered only when `c2n` is the sole type, as in Go.
+  Breaking: `PingType` adds `Unknown` and is now `#[non_exhaustive]`. Add a wildcard arm to
+  exhaustive matches.
+* **netstack:** Restrict automatic outbound TCP and UDP source selection to the node's own tailnet addresses so single-stack nodes fail immediately instead of dialing from `100.100.100.100` or hosted VIP service addresses.
+<!-- /changelog.d -->
+
 ## [0.66.0](https://github.com/GeiserX/tailscale-rs/compare/v0.65.0...v0.66.0) (2026-12-12)
 
 
