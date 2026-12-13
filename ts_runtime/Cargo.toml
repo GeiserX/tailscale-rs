@@ -35,6 +35,7 @@ ts_magicsock.workspace = true
 # Export queue-full drops through the existing dataplane metrics registry.
 ts_metrics.workspace = true
 ts_netcheck.workspace = true
+ts_netns.workspace = true
 # The runtime supplies platform sockets and snapshots to the optional monitor.
 ts_netmon = { workspace = true, optional = true }
 ts_netstack_smoltcp = { workspace = true, features = ["tokio"] }
