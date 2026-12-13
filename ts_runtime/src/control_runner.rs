@@ -2868,6 +2868,18 @@ impl ControlRunner {
                 now,
                 ctx.actor_ref().downgrade(),
             );
+        } else if let Some((node, _)) = self.self_expiry.armed.clone() {
+            // A map that does not restate the self node still judges it: Go reads
+            // `SelfKeyExpiry()` against the clock on every netmap (`local.go:1995-2000`). This
+            // catches a forward wall-clock step past the expiry before the timer's monotonic
+            // sleep ends. The verdict is the timer's own, so a removal stays.
+            let now = local_now();
+            if node.key_expired_at_unix(now.timestamp()) {
+                let was_blocked = self.backend.blocked();
+                self.self_expiry.cancel();
+                self.judge_self(&node, false, now);
+                self.block_if_flipped(was_blocked).await;
+            }
         }
         retain_self_node(&self.self_node, msg.node.as_ref());
 

@@ -63,6 +63,15 @@ pub(crate) enum LogoutStep<F> {
     Closed { rotated: bool },
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Every value a backend on this thread wrote to its state cell, in order. A `watch` receiver
+    /// sees only the latest value, so a test that must prove a state was never published reads
+    /// this instead. Tests run on a current-thread runtime, so the runner's writes land here.
+    pub(crate) static PUBLISHED: std::cell::RefCell<Vec<DeviceState>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// The backend's lifecycle state and the sole writer of the [`DeviceState`] cell.
 pub(crate) struct Backend {
     /// The device-state cell. Nothing else writes it (the runner's `Params` holds a sender only to
@@ -160,7 +169,10 @@ impl Backend {
 
     /// Publish the projection, waking watchers whatever the cell held.
     fn publish_replace(&self) {
-        self.state.send_replace(self.project());
+        let next = self.project();
+        #[cfg(test)]
+        PUBLISHED.with_borrow_mut(|sent| sent.push(next.clone()));
+        self.state.send_replace(next);
     }
 
     /// Publish the projection if it differs from the cell's value; returns whether it did.
@@ -170,6 +182,8 @@ impl Backend {
             if *current == next {
                 false
             } else {
+                #[cfg(test)]
+                PUBLISHED.with_borrow_mut(|sent| sent.push(next.clone()));
                 *current = next;
                 true
             }
