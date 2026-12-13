@@ -168,10 +168,11 @@ fn parse_range(s: &str) -> IResult<&str, IpRange> {
 
 fn parse_prefix(s: &str) -> IResult<&str, IpRange> {
     alt((
-        rest.map_res(IpNet::from_str),
+        rest.map_res(IpNet::from_str)
+            .map_opt(|n| (n == n.trunc()).then_some(n)),
         rest.map_res(IpAddr::from_str).map(IpNet::from),
     ))
-    .map(|n| IpRange::Prefix(n.trunc()))
+    .map(IpRange::Prefix)
     .parse_complete(s)
 }
 
@@ -209,6 +210,30 @@ mod test {
     use proptest::prelude::*;
 
     use super::*;
+
+    #[test]
+    fn rejects_prefixes_with_host_bits() {
+        // Go's parseIPSet rejects these instead of masking them.
+        assert!(IpRange::try_from("10.0.0.1/8").is_err());
+        assert!(IpRange::try_from("2001:db8::1/64").is_err());
+    }
+
+    #[test]
+    fn accepts_masked_prefixes_and_bare_ips() {
+        let cases = [
+            ("10.0.0.0/8", "10.0.0.0/8"),
+            ("10.0.0.1", "10.0.0.1/32"),
+            ("2001:db8::/64", "2001:db8::/64"),
+            ("2001:db8::1", "2001:db8::1/128"),
+        ];
+
+        for (input, expected) in cases {
+            assert_eq!(
+                IpRange::try_from(input).unwrap(),
+                IpRange::Prefix(expected.parse().unwrap())
+            );
+        }
+    }
 
     #[test]
     fn valid_src_ip() {
