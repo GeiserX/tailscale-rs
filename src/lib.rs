@@ -518,12 +518,7 @@ impl Device {
     /// node yet), matching Go returning invalid addresses before the node has joined.
     pub async fn tailscale_ips(&self) -> Result<(Ipv4Addr, Option<Ipv6Addr>), Error> {
         let me = self.self_node().await?;
-        let v4 = me.tailnet_address.ipv4.addr();
-        let v6 = me.tailnet_address.ipv6.addr();
-        // The decoder synthesizes the unspecified `::` placeholder on an IPv4-only tailnet; surface
-        // a real v6 only when IPv6 is enabled AND a non-placeholder address was assigned.
-        let v6 = (self.enable_ipv6 && !v6.is_unspecified()).then_some(v6);
-        Ok((v4, v6))
+        Ok(tailscale_ips_from_node(&me, self.enable_ipv6))
     }
 
     /// Bind a UDP socket to the specified [`SocketAddr`].
@@ -574,29 +569,37 @@ impl Device {
             .map_err(Into::into)
     }
 
+    /// Look up a tailnet node (peer first, then self) by MagicDNS name.
+    async fn node_by_name(&self, name: &str) -> Result<Option<NodeInfo>, Error> {
+        if let Some(peer) = self.peer_by_name(name).await? {
+            return Ok(Some(peer));
+        }
+
+        // tsnet's dnsMap also resolves our own name; fall back to self when no peer matches.
+        let me = self.self_node().await?;
+        if me.matches_name(name) {
+            return Ok(Some(me));
+        }
+
+        Ok(None)
+    }
+
     /// Resolve a tailnet peer (or this node) by MagicDNS name to its tailnet IPv4 address.
     ///
     /// This is an in-process lookup against the netmap we already hold — like `tsnet`'s in-memory
     /// `dnsMap`, it does not query any DNS server (there is no `100.100.100.100` resolver). The
     /// `name` may be a bare hostname or a fully-qualified MagicDNS name, with or without a trailing
     /// dot, in any case (matching is case-insensitive). Returns `Ok(None)` if no tailnet node has
-    /// that name.
+    /// that name, or if the matching node has no IPv4 address (e.g. an IPv6-only peer).
     ///
     /// Only MagicDNS names are resolved; names outside the tailnet are not looked up here, so the
-    /// caller's system resolver remains responsible for them. IPv6 is intentionally not resolved —
-    /// this fork operates IPv4-only on the tailnet.
+    /// caller's system resolver remains responsible for them. For family-aware IPv4/IPv6 dialing,
+    /// use [`Device::dial`], [`Device::dial_tcp`], or [`Device::dial_udp`].
     pub async fn resolve(&self, name: &str) -> Result<Option<Ipv4Addr>, Error> {
-        if let Some(peer) = self.peer_by_name(name).await? {
-            return Ok(Some(peer.tailnet_address.ipv4.addr()));
-        }
-
-        // tsnet's dnsMap also resolves our own name; fall back to self when no peer matches.
-        let me = self.self_node().await?;
-        if me.matches_name(name) {
-            return Ok(Some(me.tailnet_address.ipv4.addr()));
-        }
-
-        Ok(None)
+        let Some(node) = self.node_by_name(name).await? else {
+            return Ok(None);
+        };
+        Ok(select_node_ipv4(&node))
     }
 
     /// Run a real DNS query through the tailnet's MagicDNS responder (the `100.100.100.100`
@@ -643,36 +646,39 @@ impl Device {
     }
 
     /// Resolve a `host:port` string to a tailnet [`SocketAddr`], honoring the family forced by a
-    /// `network` suffix. The host may be an IP literal (parsed directly) or a MagicDNS name
-    /// (resolved via [`Device::resolve`], which yields a tailnet IPv4). Shared by [`Device::dial`]
-    /// and [`Device::dial_tcp`]. The IPv4-only invariant is enforced here: a `…6` network, or any v6
-    /// destination, requires `Config::enable_ipv6` and otherwise returns
+    /// `network` suffix (`tcp4`/`udp4` → IPv4, `tcp6`/`udp6` → IPv6, `tcp`/`udp` → IPv4 preferred
+    /// with IPv6 fallback when `enable_ipv6` is set). The host may be an IP literal (parsed
+    /// directly, unmapping IPv4-mapped IPv6 `::ffff:a.b.c.d`) or a MagicDNS name (resolved from the
+    /// netmap). Unspecified remotes (`0.0.0.0`/`[::]`) and port `0` are rejected at dial time.
+    /// Shared by [`Device::dial`], [`Device::dial_tcp`], and [`Device::dial_udp`]. A `…6` network,
+    /// or any v6 destination, requires `Config::enable_ipv6` and otherwise returns
     /// [`InternalErrorKind::BadRequest`] (a clean typed error rather than a downstream actor error).
     async fn resolve_dial_addr(
         &self,
         network: dial::Network,
         addr: &str,
     ) -> Result<SocketAddr, Error> {
-        let (host, port) = dial::split_host_port(addr)?;
+        resolve_dial_addr_with(network, addr, self.enable_ipv6, async |host| {
+            self.node_by_name(&host).await
+        })
+        .await
+    }
 
-        // An IP literal is used directly; otherwise resolve the MagicDNS name (IPv4 only).
-        let ip: IpAddr = if let Ok(ip) = host.parse::<IpAddr>() {
-            ip
-        } else {
-            self.resolve(host)
-                .await?
-                .ok_or(Error::Internal(InternalErrorKind::BadRequest))?
-                .into()
-        };
+    /// Pick this node's local source IP for a destination (or unspecified bind) of the requested
+    /// address family, routing through [`Device::tailscale_ips`] so `enable_ipv6` and unspecified
+    /// placeholders (`0.0.0.0`/`::`) are enforced before touching the netstack.
+    async fn local_ip_for_family(&self, want_ipv6: bool) -> Result<IpAddr, Error> {
+        let ips = self.tailscale_ips().await?;
+        select_local_ip(ips, want_ipv6)
+    }
 
-        dial::check_family(network.family, ip)?;
-
-        // IPv4-only invariant: a v6 destination is only reachable when IPv6 is provisioned.
-        if ip.is_ipv6() && !self.enable_ipv6 {
-            return Err(Error::Internal(InternalErrorKind::BadRequest));
-        }
-
-        Ok((ip, port).into())
+    /// Bind an ephemeral local UDP socket on this node's tailnet address of the same family as
+    /// `remote` and wrap it as a [`ConnectedUdpSocket`] (Go `tsnet/tsnet.go:984-995`).
+    async fn udp_connect(&self, remote: SocketAddr) -> Result<ConnectedUdpSocket, Error> {
+        let channel = self.channel()?;
+        let local_ip = self.local_ip_for_family(remote.is_ipv6()).await?;
+        let sock = channel.udp_bind((local_ip, 0).into()).await?;
+        Ok(ConnectedUdpSocket::new(sock, remote))
     }
 
     /// Connect to a tailnet address over TCP or UDP, the Rust analog of Go
@@ -680,9 +686,9 @@ impl Device {
     ///
     /// `network` is one of `"tcp"`, `"tcp4"`, `"tcp6"`, `"udp"`, `"udp4"`, `"udp6"`; `addr` is a
     /// `host:port` string where `host` is a MagicDNS name, an IPv4 literal, or a bracketed IPv6
-    /// literal (`[2001:db8::1]:443`). The host is resolved in-process via [`Device::resolve`] (no DNS
-    /// server). Returns a [`DialConn`] whose arm matches the transport — use [`Device::dial_tcp`]
-    /// when you want the TCP stream directly.
+    /// literal (`[2001:db8::1]:443`). The host is resolved in-process from the netmap (no DNS
+    /// server), honoring the requested address family. Returns a [`DialConn`] whose arm matches the
+    /// transport — use [`Device::dial_tcp`] when you want the TCP stream directly.
     ///
     /// Differences from Go (documented for parity): ports must be **numeric** (Go's `LookupPort`
     /// also resolves named ports like `"http"`; this fork avoids a services-file dependency), and
@@ -690,28 +696,15 @@ impl Device {
     ///
     /// # Errors
     /// [`InternalErrorKind::BadRequest`] for an unsupported `network`, a malformed/portless `addr`,
-    /// an unresolvable name, or a v6 destination while IPv6 is disabled; otherwise the transport's
-    /// own connect error.
+    /// an unspecified remote or port `0`, an unresolvable name, or a v6 destination while IPv6 is
+    /// disabled or unassigned; otherwise the transport's own connect error.
     pub async fn dial(&self, network: &str, addr: &str) -> Result<DialConn, Error> {
         let net = dial::parse_network(network)?;
         let remote = self.resolve_dial_addr(net, addr).await?;
 
         match net.transport {
             dial::Transport::Tcp => Ok(DialConn::Tcp(self.tcp_connect(remote).await?)),
-            dial::Transport::Udp => {
-                // Bind an ephemeral local UDP socket on this node's tailnet address of the SAME
-                // family as the remote, then connect it (Go's `Dial("udp", …)` returns a connected
-                // UDP `net.Conn`, with the local source picked by `IfElse(dst.Is6(), v6, v4)`). A v4
-                // local socket cannot send to a v6 peer, so the family must match `remote`. (TCP gets
-                // this for free: `tcp_connect` already picks the source family from `remote`.)
-                let local_ip: IpAddr = if remote.is_ipv6() {
-                    self.ipv6_addr().await?.into()
-                } else {
-                    self.ipv4_addr().await?.into()
-                };
-                let sock = self.udp_bind((local_ip, 0).into()).await?;
-                Ok(DialConn::Udp(ConnectedUdpSocket::new(sock, remote)))
-            }
+            dial::Transport::Udp => Ok(DialConn::Udp(self.udp_connect(remote).await?)),
         }
     }
 
@@ -759,13 +752,7 @@ impl Device {
                 addr,
             )
             .await?;
-        let local_ip: IpAddr = if remote.is_ipv6() {
-            self.ipv6_addr().await?.into()
-        } else {
-            self.ipv4_addr().await?.into()
-        };
-        let sock = self.udp_bind((local_ip, 0).into()).await?;
-        Ok(ConnectedUdpSocket::new(sock, remote))
+        self.udp_connect(remote).await
     }
 
     /// Bind a UDP socket from a `host:port` string, the Rust analog of Go
@@ -778,44 +765,18 @@ impl Device {
     ///
     /// # Errors
     /// [`InternalErrorKind::BadRequest`] for a non-UDP/unsupported `network`, a malformed addr, a
-    /// non-IP host, a family mismatch, or a v6 bind while IPv6 is disabled.
+    /// non-IP host, a family mismatch, or a v6 bind while IPv6 is disabled or unassigned.
     pub async fn listen_packet(
         &self,
         network: &str,
         addr: &str,
     ) -> Result<netstack::UdpSocket, Error> {
-        let net = dial::parse_network(network)?;
-        if net.transport != dial::Transport::Udp {
-            return Err(Error::Internal(InternalErrorKind::BadRequest));
-        }
-        let (host, port) = dial::split_host_port(addr)?;
-
-        // ListenPacket requires a valid IP host (Go rejects a name here).
-        let ip: IpAddr = host
-            .parse()
-            .map_err(|_| Error::Internal(InternalErrorKind::BadRequest))?;
-        dial::check_family(net.family, ip)?;
-
-        // A v6 bind (whether an explicit literal or an unspecified `[::]`) requires IPv6 to be
-        // provisioned — enforce the gate for BOTH cases (the unspecified `[::]` path used to skip it).
-        if ip.is_ipv6() && !self.enable_ipv6 {
-            return Err(Error::Internal(InternalErrorKind::BadRequest));
-        }
-
-        // An unspecified bind host (`0.0.0.0` / `[::]`) means "this node's tailnet address" — of the
-        // SAME family as the requested address, so a `udp6` `[::]:0` binds a v6 socket (it used to
-        // fall through to the v4 address regardless, silently yielding an IPv4 socket for a v6 listen).
-        let bind_ip: IpAddr = if ip.is_unspecified() {
-            if ip.is_ipv6() {
-                self.ipv6_addr().await?.into()
-            } else {
-                self.ipv4_addr().await?.into()
-            }
-        } else {
-            ip
-        };
-
-        self.udp_bind((bind_ip, port).into()).await
+        let bind_addr =
+            resolve_listen_packet_addr_with(network, addr, self.enable_ipv6, async |want_ipv6| {
+                self.local_ip_for_family(want_ipv6).await
+            })
+            .await?;
+        self.udp_bind(bind_addr).await
     }
 
     /// Connect to a TCP socket at the remote address.
@@ -824,13 +785,10 @@ impl Device {
     pub async fn tcp_connect(&self, remote: SocketAddr) -> Result<netstack::TcpStream, Error> {
         let channel = self.channel()?;
 
-        let ip: IpAddr = match remote.is_ipv4() {
-            true => self.ipv4_addr().await?.into(),
-            false => self.ipv6_addr().await?.into(),
-        };
-
-        // As in Go v1.106.0 tsnet/tsnet.go:972-982, keep the node address
-        // and let the stack reserve an available source port.
+        // As in Go v1.106.0 tsnet/tsnet.go:972-982, pick this node's source IP via
+        // `tailscale_ips()` (enforcing `enable_ipv6` and rejecting unspecified placeholders) and
+        // let the stack reserve an available source port.
+        let ip = self.local_ip_for_family(remote.is_ipv6()).await?;
         channel
             .tcp_connect((ip, 0).into(), remote)
             .await
@@ -884,7 +842,7 @@ impl Device {
                     .await
                     .map_err(ts_runtime::Error::from)?;
                 if let Some(peer) = peer {
-                    return Ok(Some(peer.tailnet_address.ipv4.addr()));
+                    return Ok(select_node_ipv4(&peer));
                 }
                 // tsnet's dnsMap also resolves our own name; fall back to self.
                 let me = control
@@ -893,7 +851,7 @@ impl Device {
                     .map_err(ts_runtime::Error::from)?
                     .ok_or(Error::Internal(InternalErrorKind::Actor))?;
                 if me.matches_name(&name) {
-                    Ok(Some(me.tailnet_address.ipv4.addr()))
+                    Ok(select_node_ipv4(&me))
                 } else {
                     Ok(None)
                 }
@@ -2245,6 +2203,159 @@ guarantees.
     Ok(())
 }
 
+fn tailscale_ips_from_node(me: &NodeInfo, enable_ipv6: bool) -> (Ipv4Addr, Option<Ipv6Addr>) {
+    let v4 = me.tailnet_address.ipv4.addr();
+    let v6 = me.tailnet_address.ipv6.addr();
+    // The decoder synthesizes the unspecified `::` placeholder on an IPv4-only tailnet; surface
+    // a real v6 only when IPv6 is enabled AND a non-placeholder address was assigned.
+    let v6 = (enable_ipv6 && !v6.is_unspecified()).then_some(v6);
+    (v4, v6)
+}
+
+/// Extract a node's real IPv4 tailnet address, ignoring the synthesized `0.0.0.0` placeholder
+/// (`ts_control/src/node.rs:1319`) for IPv6-only nodes.
+fn select_node_ipv4(node: &NodeInfo) -> Option<Ipv4Addr> {
+    let v4 = node.tailnet_address.ipv4.addr();
+    (!v4.is_unspecified()).then_some(v4)
+}
+
+/// Select the best tailnet IP from `node` for the requested dial `family`, honoring `enable_ipv6`
+/// and ignoring synthesized unspecified placeholders (`0.0.0.0` / `::`).
+///
+/// Mirrors Go v1.106.0 `ipn/ipnlocal/resolve.go:114-143` (`nodeAddrForNetwork`):
+/// - `Family::V4` (`tcp4`/`udp4`): IPv4 only.
+/// - `Family::V6` (`tcp6`/`udp6`): IPv6 only (requires `enable_ipv6`).
+/// - `Family::Any` (`tcp`/`udp`): prefers IPv4, falls back to IPv6 when `enable_ipv6` is set.
+fn select_node_ip(node: &NodeInfo, family: dial::Family, enable_ipv6: bool) -> Option<IpAddr> {
+    let v4 = select_node_ipv4(node).map(IpAddr::V4);
+    let v6 = node.tailnet_address.ipv6.addr();
+    let v6 = (enable_ipv6 && !v6.is_unspecified()).then_some(IpAddr::V6(v6));
+
+    match family {
+        dial::Family::V4 => v4,
+        dial::Family::V6 => v6,
+        dial::Family::Any => v4.or(v6),
+    }
+}
+
+/// Select this node's local source IP for a destination or unspecified bind of the requested
+/// family, mirroring Go v1.106.0 `tsnet/tsnet.go:976-977,988-989` (`s.TailscaleIPs()`).
+///
+/// Rejects unspecified placeholders (`0.0.0.0` / `::`) and rejects IPv6 when disabled or
+/// unassigned, returning [`InternalErrorKind::BadRequest`] before touching the netstack.
+fn select_local_ip(ips: (Ipv4Addr, Option<Ipv6Addr>), want_ipv6: bool) -> Result<IpAddr, Error> {
+    if want_ipv6 {
+        ips.1
+            .filter(|ip| !ip.is_unspecified())
+            .map(IpAddr::V6)
+            .ok_or(Error::Internal(InternalErrorKind::BadRequest))
+    } else {
+        (!ips.0.is_unspecified())
+            .then_some(IpAddr::V4(ips.0))
+            .ok_or(Error::Internal(InternalErrorKind::BadRequest))
+    }
+}
+
+/// Resolve a dial `host:port` string against an in-process node lookup, honoring `network.family`
+/// and `enable_ipv6`.
+///
+/// Mirrors Go v1.106.0 `net/tsdial/tsdial.go:421-435` (`resolveAddr`),
+/// `ipn/ipnlocal/resolve.go:59-76,114-143` (`resolveMagicDNS`, `nodeAddrForNetwork`), and
+/// `tsnet/dns_lookup.go:37-57` (trim, IPv4-mapped IPv6 unmapping, family check).
+async fn resolve_dial_addr_with<F, Fut>(
+    network: dial::Network,
+    addr: &str,
+    enable_ipv6: bool,
+    lookup_node: F,
+) -> Result<SocketAddr, Error>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: core::future::Future<Output = Result<Option<NodeInfo>, Error>>,
+{
+    let (host, port) = dial::split_host_port(addr)?;
+    if port == 0 {
+        return Err(Error::Internal(InternalErrorKind::BadRequest));
+    }
+
+    let host = host.trim();
+    if host.is_empty() {
+        return Err(Error::Internal(InternalErrorKind::BadRequest));
+    }
+
+    if network.family == dial::Family::V6 && !enable_ipv6 {
+        return Err(Error::Internal(InternalErrorKind::BadRequest));
+    }
+
+    // Parse IP literals directly, unmapping IPv4-mapped IPv6 (`::ffff:a.b.c.d` -> `a.b.c.d`)
+    // before checking family (Go v1.106.0 `tsnet/dns_lookup.go:51-57`).
+    let literal = host.strip_suffix('.').unwrap_or(host);
+    let ip: IpAddr = if let Ok(ip) = literal.parse::<IpAddr>() {
+        ip.to_canonical()
+    } else {
+        let node = lookup_node(host.to_owned())
+            .await?
+            .ok_or(Error::Internal(InternalErrorKind::BadRequest))?;
+        select_node_ip(&node, network.family, enable_ipv6)
+            .ok_or(Error::Internal(InternalErrorKind::BadRequest))?
+    };
+
+    if ip.is_unspecified() {
+        return Err(Error::Internal(InternalErrorKind::BadRequest));
+    }
+
+    dial::check_family(network.family, ip)?;
+
+    if ip.is_ipv6() && !enable_ipv6 {
+        return Err(Error::Internal(InternalErrorKind::BadRequest));
+    }
+
+    Ok((ip, port).into())
+}
+
+/// Resolve a `listen_packet` `host:port` string to the concrete bind [`SocketAddr`].
+async fn resolve_listen_packet_addr_with<F, Fut>(
+    network: &str,
+    addr: &str,
+    enable_ipv6: bool,
+    local_ip: F,
+) -> Result<SocketAddr, Error>
+where
+    F: FnOnce(bool) -> Fut,
+    Fut: core::future::Future<Output = Result<IpAddr, Error>>,
+{
+    let net = dial::parse_network(network)?;
+    if net.transport != dial::Transport::Udp {
+        return Err(Error::Internal(InternalErrorKind::BadRequest));
+    }
+    let (host, port) = dial::split_host_port(addr)?;
+
+    // ListenPacket requires a valid IP host (Go rejects a name here).
+    let trimmed = host.trim();
+    let ip: IpAddr = trimmed
+        .strip_suffix('.')
+        .unwrap_or(trimmed)
+        .parse::<IpAddr>()
+        .map_err(|_| Error::Internal(InternalErrorKind::BadRequest))?
+        .to_canonical();
+    dial::check_family(net.family, ip)?;
+
+    // A v6 bind (whether an explicit literal or an unspecified `[::]`) requires IPv6 to be
+    // provisioned — enforce the gate for BOTH cases.
+    if ip.is_ipv6() && !enable_ipv6 {
+        return Err(Error::Internal(InternalErrorKind::BadRequest));
+    }
+
+    // An unspecified bind host (`0.0.0.0` / `[::]`) means "this node's tailnet address" — of the
+    // SAME family as the requested address.
+    let bind_ip: IpAddr = if ip.is_unspecified() {
+        local_ip(ip.is_ipv6()).await?
+    } else {
+        ip
+    };
+
+    Ok((bind_ip, port).into())
+}
+
 #[cfg(test)]
 mod tests {
     use secrecy::ExposeSecret as _;
@@ -2446,5 +2557,322 @@ mod tests {
         // resolved key is the input verbatim; assert that too to pin the default-build behavior.
         #[cfg(not(feature = "identity-federation"))]
         assert_eq!(via_secret, Some(SAMPLE_KEY.to_string()));
+    }
+
+    fn node_with_addrs(hostname: &str, v4: Ipv4Addr, v6: Ipv6Addr) -> NodeInfo {
+        let mut node = peer_snapshot();
+        node.hostname = hostname.to_string();
+        node.tailnet_address = ts_control::TailnetAddress {
+            ipv4: ipnet::Ipv4Net::new(v4, 32).unwrap(),
+            ipv6: ipnet::Ipv6Net::new(v6, 128).unwrap(),
+        };
+        let mut addrs = Vec::new();
+        if !v4.is_unspecified() {
+            addrs.push(ipnet::IpNet::V4(node.tailnet_address.ipv4));
+        }
+        if !v6.is_unspecified() {
+            addrs.push(ipnet::IpNet::V6(node.tailnet_address.ipv6));
+        }
+        node.addresses = addrs;
+        node
+    }
+
+    fn dual_stack_peer() -> NodeInfo {
+        node_with_addrs(
+            "peer1",
+            Ipv4Addr::new(100, 64, 0, 2),
+            "fd7a:115c:a1e0::2".parse().unwrap(),
+        )
+    }
+
+    fn v6_only_peer() -> NodeInfo {
+        // Mirrors ts_control/src/node.rs:1319 synthesizing 0.0.0.0/32 when no v4 is on the wire.
+        node_with_addrs(
+            "v6only",
+            Ipv4Addr::UNSPECIFIED,
+            "fd7a:115c:a1e0::3".parse().unwrap(),
+        )
+    }
+
+    fn v4_only_peer() -> NodeInfo {
+        // Mirrors ts_control/src/node.rs:1327 synthesizing ::/128 when no v6 is on the wire.
+        node_with_addrs(
+            "v4only",
+            Ipv4Addr::new(100, 64, 0, 4),
+            Ipv6Addr::UNSPECIFIED,
+        )
+    }
+
+    #[tokio::test]
+    async fn resolve_dial_addr_named_dual_stack_peer_respects_family() {
+        let peer = dual_stack_peer();
+
+        // tcp6 / udp6 with enable_ipv6 = true -> IPv6 (Go v1.106.0 ipn/ipnlocal/resolve.go:127-129).
+        for net_str in ["tcp6", "udp6"] {
+            let net = dial::parse_network(net_str).unwrap();
+            let peer_clone = peer.clone();
+            let resolved =
+                resolve_dial_addr_with(net, "peer1:443", true, async |_| Ok(Some(peer_clone)))
+                    .await;
+            assert_eq!(
+                resolved,
+                Ok("[fd7a:115c:a1e0::2]:443".parse().unwrap()),
+                "{net_str} should resolve dual-stack peer to IPv6"
+            );
+        }
+
+        // tcp / udp / tcp4 / udp4 -> IPv4 preferred (Go v1.106.0 ipn/ipnlocal/resolve.go:124-126,130-133).
+        for net_str in ["tcp", "udp", "tcp4", "udp4"] {
+            let net = dial::parse_network(net_str).unwrap();
+            let peer_clone = peer.clone();
+            let resolved =
+                resolve_dial_addr_with(net, "peer1:443", true, async |_| Ok(Some(peer_clone)))
+                    .await;
+            assert_eq!(
+                resolved,
+                Ok("100.64.0.2:443".parse().unwrap()),
+                "{net_str} should prefer IPv4 on dual-stack peer"
+            );
+        }
+
+        // tcp6 / udp6 with enable_ipv6 = false -> BadRequest without touching node lookup.
+        for net_str in ["tcp6", "udp6"] {
+            let net = dial::parse_network(net_str).unwrap();
+            let resolved = resolve_dial_addr_with(net, "peer1:443", false, async |_| {
+                panic!("v6 dial with enable_ipv6=false should fail before node lookup");
+            })
+            .await;
+            assert_eq!(
+                resolved,
+                Err(Error::Internal(InternalErrorKind::BadRequest)),
+                "{net_str} with enable_ipv6=false must fail BadRequest"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_dial_addr_v6_only_peer_never_resolves_to_unspecified_v4() {
+        let peer = v6_only_peer();
+
+        // select_node_ipv4 (Device::resolve) must return None, never Some(0.0.0.0).
+        assert_eq!(select_node_ipv4(&peer), None);
+
+        // tcp / udp with enable_ipv6 = true -> falls back to IPv6 (Go v1.106.0 ipn/ipnlocal/resolve.go:134-141).
+        for net_str in ["tcp", "udp", "tcp6", "udp6"] {
+            let net = dial::parse_network(net_str).unwrap();
+            let peer_clone = peer.clone();
+            let resolved =
+                resolve_dial_addr_with(net, "v6only:443", true, async |_| Ok(Some(peer_clone)))
+                    .await;
+            assert_eq!(
+                resolved,
+                Ok("[fd7a:115c:a1e0::3]:443".parse().unwrap()),
+                "{net_str} on v6-only peer with enable_ipv6=true should resolve to IPv6"
+            );
+        }
+
+        // tcp4 / udp4 (any enable_ipv6) and tcp / udp with enable_ipv6 = false -> BadRequest.
+        for (net_str, v6_enabled) in [
+            ("tcp4", true),
+            ("udp4", true),
+            ("tcp4", false),
+            ("udp4", false),
+            ("tcp", false),
+            ("udp", false),
+        ] {
+            let net = dial::parse_network(net_str).unwrap();
+            let peer_clone = peer.clone();
+            let resolved = resolve_dial_addr_with(net, "v6only:443", v6_enabled, async |_| {
+                Ok(Some(peer_clone))
+            })
+            .await;
+            assert_eq!(
+                resolved,
+                Err(Error::Internal(InternalErrorKind::BadRequest)),
+                "{net_str} (enable_ipv6={v6_enabled}) on v6-only peer must fail BadRequest, not 0.0.0.0"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_dial_addr_v4_only_peer_never_resolves_to_unspecified_v6() {
+        let peer = v4_only_peer();
+
+        for net_str in ["tcp6", "udp6"] {
+            let net = dial::parse_network(net_str).unwrap();
+            let peer_clone = peer.clone();
+            let resolved =
+                resolve_dial_addr_with(net, "v4only:443", true, async |_| Ok(Some(peer_clone)))
+                    .await;
+            assert_eq!(
+                resolved,
+                Err(Error::Internal(InternalErrorKind::BadRequest)),
+                "{net_str} on v4-only peer must fail BadRequest, not [::]"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_dial_addr_unmaps_ipv4_mapped_v6_literals() {
+        // Go v1.106.0 tsnet/dns_lookup.go:51-57: unmap ::ffff:a.b.c.d before family check.
+        for (net_str, v6_enabled) in [
+            ("tcp", false),
+            ("tcp", true),
+            ("tcp4", false),
+            ("tcp4", true),
+            ("udp", false),
+            ("udp4", true),
+        ] {
+            let net = dial::parse_network(net_str).unwrap();
+            let resolved =
+                resolve_dial_addr_with(net, "[::ffff:100.64.0.1]:443", v6_enabled, async |_| {
+                    panic!("literal should not trigger node lookup")
+                })
+                .await;
+            assert_eq!(
+                resolved,
+                Ok("100.64.0.1:443".parse().unwrap()),
+                "{net_str} (enable_ipv6={v6_enabled}) should unmap ::ffff:100.64.0.1"
+            );
+        }
+
+        for net_str in ["tcp6", "udp6"] {
+            let net = dial::parse_network(net_str).unwrap();
+            let resolved =
+                resolve_dial_addr_with(net, "[::ffff:100.64.0.1]:443", true, async |_| {
+                    panic!("literal should not trigger node lookup")
+                })
+                .await;
+            assert_eq!(
+                resolved,
+                Err(Error::Internal(InternalErrorKind::BadRequest)),
+                "{net_str} must reject unmapped IPv4 literal ::ffff:100.64.0.1"
+            );
+        }
+
+        // Trailing dot and surrounding whitespace on literal hosts (Go tsnet/dns_lookup.go:37,51).
+        let net = dial::parse_network("tcp4").unwrap();
+        let resolved = resolve_dial_addr_with(net, " 100.64.0.1. :443", false, async |_| {
+            panic!("literal should not trigger node lookup")
+        })
+        .await;
+        assert_eq!(resolved, Ok("100.64.0.1:443".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn resolve_dial_addr_rejects_unspecified_remotes_and_port_zero() {
+        for (net_str, addr) in [
+            ("udp", "0.0.0.0:80"),
+            ("udp4", "0.0.0.0:80"),
+            ("udp", "[::]:80"),
+            ("udp6", "[::]:80"),
+            ("udp", "[::ffff:0.0.0.0]:80"),
+            ("udp", "100.64.0.2:0"),
+            ("tcp", "0.0.0.0:80"),
+            ("tcp", "100.64.0.2:0"),
+            ("tcp6", "[fd7a:115c:a1e0::2]:0"),
+            ("tcp", " :80"),
+        ] {
+            let net = dial::parse_network(net_str).unwrap();
+            let resolved = resolve_dial_addr_with(net, addr, true, async |_| {
+                panic!("literal should not trigger node lookup")
+            })
+            .await;
+            assert_eq!(
+                resolved,
+                Err(Error::Internal(InternalErrorKind::BadRequest)),
+                "{net_str} {addr} must be rejected at dial time"
+            );
+        }
+    }
+
+    #[test]
+    fn select_local_ip_enforces_enable_ipv6_and_rejects_placeholders() {
+        let dual_self = dual_stack_peer();
+        let v4_only_self = v4_only_peer();
+        let v6_only_self = v6_only_peer();
+
+        // Direct tcp_connect(v6_remote) with enable_ipv6 = false on a dual-stack self node must
+        // fail BadRequest instead of handing an unconfigured v6 source IP to netstack.
+        assert_eq!(
+            select_local_ip(tailscale_ips_from_node(&dual_self, false), true),
+            Err(Error::Internal(InternalErrorKind::BadRequest))
+        );
+        assert_eq!(
+            select_local_ip(tailscale_ips_from_node(&dual_self, false), false),
+            Ok(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 2)))
+        );
+
+        // Self node with synthesized `::` placeholder and enable_ipv6 = true must fail BadRequest
+        // for v6 dials/binds instead of binding wildcard `::`.
+        assert_eq!(
+            select_local_ip(tailscale_ips_from_node(&v4_only_self, true), true),
+            Err(Error::Internal(InternalErrorKind::BadRequest))
+        );
+        assert_eq!(
+            select_local_ip(tailscale_ips_from_node(&v4_only_self, true), false),
+            Ok(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 4)))
+        );
+
+        // Self node with synthesized `0.0.0.0` placeholder must fail BadRequest for v4 dials/binds.
+        assert_eq!(
+            select_local_ip(tailscale_ips_from_node(&v6_only_self, true), false),
+            Err(Error::Internal(InternalErrorKind::BadRequest))
+        );
+        assert_eq!(
+            select_local_ip(tailscale_ips_from_node(&v6_only_self, true), true),
+            Ok(IpAddr::V6("fd7a:115c:a1e0::3".parse().unwrap()))
+        );
+
+        // Dual-stack self with enable_ipv6 = true serves both families.
+        assert_eq!(
+            select_local_ip(tailscale_ips_from_node(&dual_self, true), true),
+            Ok(IpAddr::V6("fd7a:115c:a1e0::2".parse().unwrap()))
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_listen_packet_addr_enforces_local_family_and_unmapping() {
+        let v4_only_self = v4_only_peer();
+        let dual_self = dual_stack_peer();
+
+        // udp6 [::]:0 on an IPv4-only self node with enable_ipv6 = true must fail BadRequest,
+        // never bind wildcard `::`.
+        let res = resolve_listen_packet_addr_with("udp6", "[::]:0", true, async |want_v6| {
+            select_local_ip(tailscale_ips_from_node(&v4_only_self, true), want_v6)
+        })
+        .await;
+        assert_eq!(res, Err(Error::Internal(InternalErrorKind::BadRequest)));
+
+        // udp6 [::]:0 on a dual-stack self node with enable_ipv6 = true resolves to self's v6.
+        let res = resolve_listen_packet_addr_with("udp6", "[::]:5353", true, async |want_v6| {
+            select_local_ip(tailscale_ips_from_node(&dual_self, true), want_v6)
+        })
+        .await;
+        assert_eq!(res, Ok("[fd7a:115c:a1e0::2]:5353".parse().unwrap()));
+
+        // udp6 [::]:0 with enable_ipv6 = false fails BadRequest before querying local IP.
+        let res = resolve_listen_packet_addr_with("udp6", "[::]:0", false, async |_| {
+            panic!("should fail before local_ip lookup")
+        })
+        .await;
+        assert_eq!(res, Err(Error::Internal(InternalErrorKind::BadRequest)));
+
+        // IPv4-mapped IPv6 literal is unmapped before family check.
+        let res = resolve_listen_packet_addr_with(
+            "udp4",
+            "[::ffff:100.64.0.2]:5353",
+            false,
+            async |_| panic!("explicit IP should not query local_ip"),
+        )
+        .await;
+        assert_eq!(res, Ok("100.64.0.2:5353".parse().unwrap()));
+
+        let res =
+            resolve_listen_packet_addr_with("udp6", "[::ffff:100.64.0.2]:5353", true, async |_| {
+                panic!("should reject unmapped v4 on udp6")
+            })
+            .await;
+        assert_eq!(res, Err(Error::Internal(InternalErrorKind::BadRequest)));
     }
 }
