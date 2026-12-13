@@ -259,10 +259,10 @@ not applicable to an embedded userspace node (138 and 146 among them: each is an
 rate-limit handling on register, the map poll and map updates), and 137 with it, whose register-path
 caveat was 147's widening. The declaration stays 125; §B still holds it below 126.
 
-**Above the pin (148–152): transcription, three rows ported (148, 149 and 151), plus two prerequisites.** `ts_capabilityversion` now
+**Above the pin (148–152).** Three rows are ported (148, 149 and 151). The prerequisites for 152 are described below. `ts_capabilityversion` now
 carries the constants `V134` through `V152`, transcribed from upstream `tailcfg/tailcfg.go` at
 `v1.106.0` (where `CurrentCapabilityVersion = 152`). They document what each version means. None is
-declared, and row 152 is not assessed at this revision.
+declared. The runtime has the handshake selection rule for 152, which stays inactive at 125.
 
 | Version | Date | Upstream adds | Status here |
 |---|---|---|---|
@@ -271,18 +271,21 @@ declared, and row 152 is not assessed at this revision.
 | 150 | 2026-10-13 | Client handles app connectors with `"mode": "magicip"` as conn25 (ts `d8eae4648`: conn25 reads `tailscale.com/app-connectors`, and the classic app connector skips apps whose mode is not subnet) | **not applicable** — conn25 is not here, as in Go's `ts_omit_conn25` build, and neither is the classic app-connector data path, so a `magicip` app is never read as a subnet app and adds no DNS route. Same tests as row 143. `TestReconfigureAppConnector`'s subnet case is not parity: Go's classic connector configures `example.com` there and this client does not, the app-connector data-path gap `ts_control::Config::advertise_app_connector` records, which predates this row and is not what 150 changes |
 | 151 | 2026-11-13 | Client understands `nodecap.LogUploadAuth` for authenticated log uploads | **ported (the stripping; there is no log uploader)** — the attribute's `CapMap` value is a bearer token for uploading logs. Go caches it for its logtail uploader and then removes it from the netmap before anything observes it (`stripLogUploadAuth`, called first in `setNetMapLocked`, `ipn/ipnlocal/logauth.go:122`, `local.go:7728`), and strips even in a build without logtail. This port has no logtail, so it only strips. `ts_control::NODE_ATTR_LOG_UPLOAD_AUTH` names it. The map-poll decode builds the self node with `Node::from_self`, which drops it, so no `StateUpdate` carries it: not on a full netmap and not on a self-only frame that refreshes the token. `Status`, the netmap watch and node-attribute gates read that node. The `MapResponse` trace removes it from the self node's `CapMap` and `Capabilities`, and a frame that fails to decode is logged with the error's category and position only, because a `serde_json` message quotes the rejected value. The netmap cache removes it from the frame before writing, including from members that Go's `encoding/json` reads as the self node or its fields under another spelling (it matches field names case-insensitively) and this decoder ignores; a frame with such an object it cannot read is not written. Only the members it changes are re-encoded, so other values keep their exact text, and a frame without the token is cached byte for byte as before. Only the self node is stripped, as in Go. Tests port `TestLogUploadAuthNotPublished`: `from_self_drops_log_upload_auth_and_keeps_other_caps`, `log_upload_auth_is_stripped_before_any_state_update`, `log_upload_auth_not_published_matches_go` (`Status`, and the WhoIs builder) and `status_json_omits_the_log_upload_token` (LocalAPI), plus `decode_error_log_omits_the_rejected_value`, `the_cached_netmap_never_holds_the_log_upload_token`, `case_variant_self_fields_never_reach_the_cache`, `stripping_the_token_keeps_other_values_exactly`, `strip_log_upload_auth_removes_only_the_self_attribute`, `unreadable_self_members_are_never_cached` and `loading_the_cache_never_writes_it`. `TestUpdateLogUploadAuth`, `TestLogAuthCachePutAndToken`, `TestFormatAuthID` and the auth cases of `logtail`'s tests cover the token cache and the uploader, which do not exist here. Differences: this client's WhoIs resolves peers only, so Go's `WhoIs(self)` check is made on the WhoIs built from the self node; the token is not wiped from memory when it is dropped, which Go does not do either; and loading the cache never writes it: no released client wrote the token to disk, since control sends it only to clients declaring 151 or later |
 
-One prerequisite for ever declaring
-152 has landed: a peer whose wire `Node` has no `Cap` now reads as **0**, as in Go
+**Peer versions.** A peer whose wire `Node` has no `Cap` now reads as **0**, as in Go
 (`tailcfg.Node.Cap` is `omitzero`), instead of as this node's own declaration. Before, a peer that
 reported no version (a WireGuard-only peer such as a Mullvad exit node, or any node from an old
 control server) read as 125 and passed Go's `capVerIsRelayCapable` and `peerCanProxyDNS` version
 gates. With 152 declared it would also have passed the hybrid-handshake predicate
 (`ipn/ipnlocal/node_backend.go`: `peer.Cap() >= 152 && !peer.HasCap(nodecap.DisableHybridHandshakes)`)
 and been sent initiations it cannot answer. A `PeersChangedPatch` entry keeps Go's rule that an
-absent or zero `Cap` means "no change", and applies every nonzero value (`control/controlclient/map.go`). The kill switch
-(`nodecap.DisableHybridHandshakes`) gets its constant with the code that reads it.
+absent or zero `Cap` means "no change", and applies every nonzero value (`control/controlclient/map.go`).
 
-A second prerequisite has landed: a retried hybrid handshake is also sent over DERP when the peer
+**Handshake selection.** The runtime applies Go's predicate in `ts_runtime::dataplane::peer_uses_hybrid_handshakes`
+on each peer upsert. Only the peer's `CapMap` carries the switch
+(`ts_control::NODE_ATTR_DISABLE_HYBRID_HANDSHAKES`). Go peers read our advertised version too,
+so we also require our declaration to reach 152. At 125 every handshake stays classic.
+
+**Handshake retries.** A retried hybrid handshake is also sent over DERP when the peer
 is routed over a direct path, as Go does (`wgengine/magicsock/magicsock.go:1545-1584`,
 `endpoint.go:635-652` at `v1.106.0`). Without it, a direct path whose PMTU drops the 1348-byte
 initiation while the small disco pings still pass would stay trusted, and a hybrid peer behind it

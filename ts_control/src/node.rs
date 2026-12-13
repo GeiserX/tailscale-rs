@@ -38,6 +38,15 @@ pub type NodeCapMap = BTreeMap<String, Vec<String>>;
 /// in the frame it traces and caches.
 pub const NODE_ATTR_LOG_UPLOAD_AUTH: &str = "log-upload-auth";
 
+/// The node attribute that turns the hybrid post-quantum handshake off toward the node whose
+/// `CapMap` carries it (Go `nodecap.DisableHybridHandshakes`, `tailcfg/nodecap/nodecap.go`). It is a
+/// temporary "panic" switch, and the key is the full URL.
+///
+/// Go reads it on the **peer's** row only, through `Node.HasCap`, which looks at `CapMap` and
+/// ignores the legacy `Capabilities` list. Read it with [`Node::has_node_attr`].
+pub const NODE_ATTR_DISABLE_HYBRID_HANDSHAKES: &str =
+    "https://tailscale.com/cap/disable-hybrid-handshakes";
+
 /// Whether `addr` falls in a range Tailscale assigns to nodes: the CGNAT range for IPv4
 /// (`100.64.0.0/10`, excluding the ChromeOS VM carve-out `100.115.92.0/23`) and the Tailscale
 /// ULA for IPv6 (`fd7a:115c:a1e0::/48`).
