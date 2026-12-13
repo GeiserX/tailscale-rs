@@ -1356,12 +1356,18 @@ mod msg_impl {
         /// (Go `errTailnetLockNotActive`).
         #[message]
         pub async fn tka_force_local_disable(&mut self) -> Result<(), std::io::Error> {
+            let not_active =
+                || std::io::Error::new(std::io::ErrorKind::NotFound, "tailnet lock is not active");
+            // Go checks `b.tka == nil` before touching anything (`tailnet-lock.go:815-817`). Check
+            // first here too: stopping the task also drops the maps held for a first sync, which
+            // must not happen on a call that then refuses.
+            if self.authority.chain().verified().is_none() {
+                return Err(not_active());
+            }
             self.finish_tka_task().await;
+            // The stopped task may have committed a disablement; read the chain again.
             let Some(synced) = self.authority.chain().verified() else {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    "tailnet lock is not active",
-                ));
+                return Err(not_active());
             };
             let (id1, id2) = synced.authority.state_ids();
             let state_id = format!("{id1}:{id2}");
