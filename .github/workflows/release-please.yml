@@ -7,10 +7,10 @@
 #      crates inherit via `version.workspace = true`) and rewrites CHANGELOG.md.
 #   3. That PR is merged — by a human, or automatically (see "Auto-merge" below) —
 #      which makes release-please create the GitHub Release + push tag `v{version}`.
-#   4. This workflow then dispatches `release.yml` for that tag (the crates.io
-#      publish + binaries). It must dispatch explicitly: the tag is pushed with the
-#      runner token, and GitHub's recursion guard means a token tag push does NOT
-#      trigger `release.yml`'s `on: push: tags`, so the publish would never fire.
+#   4. This workflow then dispatches `release.yml` (the crates.io publish) and
+#      `release-binaries.yml` (the C library files) for that tag. It must dispatch
+#      explicitly: the tag is pushed with the runner token, and GitHub's recursion
+#      guard means a token tag push does NOT trigger their `on: push: tags`.
 #      (An explicit `workflow_dispatch` via the API is exempt from that guard, so the
 #      dispatch below DOES start the publish — proven by the v0.31–v0.34 releases.)
 #
@@ -103,12 +103,16 @@ jobs:
       # not let trigger further workflow runs — the recursion guard. release.yml keeps
       # its tag trigger for manual/CLI tag pushes, but a release-please release reaches
       # it only via this explicit dispatch.)
+      # release-binaries.yml has the same tag trigger and the same guard, so it is
+      # dispatched here too; without this the C library files never reach the release.
       - name: Dispatch publish for the new tag
         if: ${{ steps.release.outputs.release_created }}
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.release.outputs.tag_name }}
-        run: gh workflow run release.yml --repo "${GITHUB_REPOSITORY}" --ref "${TAG}"
+        run: |
+          gh workflow run release.yml --repo "${GITHUB_REPOSITORY}" --ref "${TAG}"
+          gh workflow run release-binaries.yml --repo "${GITHUB_REPOSITORY}" --ref "${TAG}" -f tag="${TAG}"
 
       # Use the current main for both the script and the complete set of pending notes.
       # The standing PR may already have consumed some of them on a previous run.
