@@ -95,6 +95,26 @@ Record breaking or significant changes here. All dates are UTC.
 * **runtime:** reconcile TUN host DNS on updates, expiry, and link changes ([#869](https://github.com/GeiserX/tailscale-rs/issues/869)) ([2301116](https://github.com/GeiserX/tailscale-rs/commit/2301116014d49c64e92f5c0bef39a7181ccb307c))
 * **runtime:** withdraw TUN host DNS at self-key expiry and gate the link-change reapply ([842248c](https://github.com/GeiserX/tailscale-rs/commit/842248cf77475944fc95eeba40fe41a9acedef30))
 
+<!-- changelog.d -->
+### Change details
+
+* **dial:** Select IPv4 or IPv6 addresses by network family when dialing named peers, ignore unspecified placeholders (`0.0.0.0` / `::`), unmap IPv4-mapped IPv6 literals, and enforce `enable_ipv6` and assigned source IPs in `tcp_connect`, `dial`, `dial_udp`, and `listen_packet`. The netstack interface no longer gets the `0.0.0.0` / `::` placeholder of an unassigned family.
+* **runtime:** The tunnel is withdrawn while this node's key is expired, while it re-authenticates
+  automatically, and while control reports the node removed. Every tunnel peer and every outbound
+  route is dropped, so once the withdrawal is applied no tunnel packet is encrypted for or accepted
+  from a peer (a packet already handed to UDP or DERP may still leave). A login URL on a live key
+  leaves the tunnel up. The runtime also judges its own key's expiry on a timer, so a key that
+  expires between two maps withdraws the tunnel without waiting for control. Only a control map
+  that carries a live self node restores the tunnel, under the key that map names. A peer whose
+  key expired while a snapshot waited is no longer installed from it.
+* **runtime:** Reconcile TUN host DNS on control updates, preference changes, key expiry, and major link changes, and report apply failures in status health.
+* **control:** A ping request with a ping type this client does not know no longer ends the map
+  poll. Control-to-node (c2n) pings are answered only when `c2n` is the sole type, as in Go.
+  Breaking: `PingType` adds `Unknown` and is now `#[non_exhaustive]`. Add a wildcard arm to
+  exhaustive matches.
+* **netstack:** Restrict automatic outbound TCP and UDP source selection to the node's own tailnet addresses so single-stack nodes fail immediately instead of dialing from `100.100.100.100` or hosted VIP service addresses.
+<!-- /changelog.d -->
+
 ## [0.66.0](https://github.com/GeiserX/tailscale-rs/compare/v0.65.0...v0.66.0) (2026-12-12)
 
 

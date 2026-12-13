@@ -1,1 +1,0 @@
-* **netstack:** Restrict automatic outbound TCP and UDP source selection to the node's own tailnet addresses so single-stack nodes fail immediately instead of dialing from `100.100.100.100` or hosted VIP service addresses.
