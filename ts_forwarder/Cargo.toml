@@ -26,7 +26,7 @@ ipnet.workspace = true
 bytes.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "process", "time", "sync", "io-util"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["full"] }

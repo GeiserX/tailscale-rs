@@ -59,6 +59,7 @@ mod all_port;
 mod class;
 mod dialer;
 mod forwarder;
+mod icmp_ping;
 mod ipv6_reject;
 mod port_gate;
 mod splice;
