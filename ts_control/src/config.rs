@@ -333,11 +333,18 @@ pub struct Config {
     /// The IPv4 peerAPI port this node binds to serve exit-node DoH (DNS-over-HTTPS) proxying for
     /// peers that select it as their exit node (`peerapi4` + `peerapi-dns-proxy` services).
     ///
-    /// When `Some(port)`, the runtime binds a peerAPI DoH server on this host's overlay IPv4
-    /// address at `port`, and registration / map requests advertise both the `peerapi4` service
-    /// (at `port`) and the `peerapi-dns-proxy` service (Go quirk: its advertised port is always
-    /// `1`) so peers know they can delegate DNS to us. When `None` (the default, fail-closed), no
-    /// peerAPI is run and no services are advertised — this node never offers DNS proxying.
+    /// Supported with the userspace netstack transport only ([`TransportMode::Netstack`]).
+    /// Combining `Some(port)` with [`TransportMode::Tun`] is rejected at runtime startup with
+    /// `UnsupportedInTunMode` so the node never advertises a peerAPI port that has no listener.
+    /// (Local Taildrop inbox access via [`taildrop_dir`](Config::taildrop_dir) without
+    /// `peerapi_port` still works in TUN mode.)
+    ///
+    /// When `Some(port)` in netstack mode, the runtime binds a peerAPI DoH server on this host's
+    /// overlay IPv4 address at `port`, and registration / map requests advertise both the
+    /// `peerapi4` service (at `port`) and the `peerapi-dns-proxy` service (Go quirk: its
+    /// advertised port is always `1`) so peers know they can delegate DNS to us. When `None` (the
+    /// default, fail-closed), no peerAPI is run and no services are advertised — this node never
+    /// offers DNS proxying.
     ///
     /// The DoH server always answers authoritative/overlay records (MagicDNS peer names,
     /// `ExtraRecords`, PTR); *recursive* resolution to real upstream resolvers is gated separately

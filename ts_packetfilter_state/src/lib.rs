@@ -34,15 +34,25 @@ pub fn rule_to_pf(rule: &pf_serde::FilterRule) -> Option<pf::Rule> {
         }
     }
 
-    let protos = rule
-        .ip_proto
-        .iter()
-        .copied()
-        .map(|proto| {
-            let proto: isize = proto.into();
-            pf::IpProto::from(proto as i64)
-        })
-        .collect::<Vec<_>>();
+    let protos = if rule.ip_proto.is_empty() {
+        // Go `MatchesFromFilterRules` (`wgengine/filter/tailcfg.go:50-51`): an empty protocol list
+        // defaults to TCP, UDP, ICMPv4 and ICMPv6.
+        pf_serde::IpProto::NULL_DEFAULTS
+            .iter()
+            .filter_map(|proto| proto.as_proto_number())
+            .map(|n| pf::IpProto::from(i64::from(n)))
+            .collect::<Vec<_>>()
+    } else {
+        // Go `MatchesFromFilterRules` (`wgengine/filter/tailcfg.go:52-60`): keep only valid IP
+        // protocol numbers in 0..=255 and drop out-of-range values without falling back to the
+        // default set.
+        rule.ip_proto
+            .iter()
+            .copied()
+            .filter_map(pf_serde::IpProto::as_proto_number)
+            .map(|n| pf::IpProto::from(i64::from(n)))
+            .collect::<Vec<_>>()
+    };
 
     let dsts = rule
         .dst_ports
@@ -228,6 +238,53 @@ mod test {
     const SRC: IpAddr = IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4));
     const DST: IpAddr = IpAddr::V4(Ipv4Addr::new(5, 6, 7, 8));
 
+    /// A source Go refuses (`10.0.0.1/8`, host bits set) is skipped, never masked to
+    /// `10.0.0.0/8`: the compiled rule must not admit `10.9.9.9`, while the valid source in the
+    /// same rule still matches (Go `MatchesFromFilterRules`, `wgengine/filter/tailcfg.go:62-71`).
+    #[test]
+    fn refused_source_is_skipped_not_widened() {
+        let rule = serde_json::from_str::<pf_serde::FilterRule>(
+            r#"{ "SrcIPs": ["10.0.0.1/8", "1.2.3.4"], "DstPorts": [{ "IP": "*", "Ports": { "First": 80, "Last": 80 } }] }"#,
+        )
+        .expect("decodes");
+        let rule = rule_to_pf(&rule).expect("network rule");
+
+        let packet = |src: IpAddr| pf::PacketInfo {
+            src,
+            dst: DST,
+            ip_proto: PROTO,
+            port: PORT,
+            l4: pf::L4Header::Unknown,
+        };
+        assert!(rule.matches(&packet(SRC), core::iter::empty::<&str>()));
+        assert!(!rule.matches(
+            &packet(IpAddr::V4(Ipv4Addr::new(10, 9, 9, 9))),
+            core::iter::empty::<&str>()
+        ));
+        assert!(!rule.matches(
+            &packet(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
+            core::iter::empty::<&str>()
+        ));
+    }
+
+    /// A rule whose only destination Go refuses matches nothing.
+    #[test]
+    fn rule_with_every_destination_refused_matches_nothing() {
+        let rule = serde_json::from_str::<pf_serde::FilterRule>(
+            r#"{ "SrcIPs": ["*"], "DstPorts": [{ "IP": "5.6.7.8/8", "Ports": { "First": 0, "Last": 65535 } }] }"#,
+        )
+        .expect("decodes");
+        let rule = rule_to_pf(&rule).expect("network rule");
+        let packet = pf::PacketInfo {
+            src: SRC,
+            dst: DST,
+            ip_proto: PROTO,
+            port: PORT,
+            l4: pf::L4Header::Unknown,
+        };
+        assert!(!rule.matches(&packet, core::iter::empty::<&str>()));
+    }
+
     /// `retain_cap_grants` keeps application-rule grants (which `rule_to_pf` drops), and `caps_for`
     /// unions the caps of every grant matching the `src -> dst` flow — Go `Filter.CapsWithValues`.
     #[test]
@@ -381,5 +438,125 @@ mod test {
             &pf_serde::Map::from_iter([(pf::CLEAR_MAP_KEY, None)]),
         );
         assert_eq!(filters.len(), 0);
+    }
+
+    /// Go `MatchesFromFilterRules` (`wgengine/filter/tailcfg.go:50-60`): drop protocol numbers
+    /// outside `0..=255`, keep boundary values `0` and `255`, and never fall back to the default
+    /// set when the input list was non-empty.
+    #[test]
+    fn rule_to_pf_drops_out_of_range_protocols_without_defaulting() {
+        let make_rule = |protos: Vec<IpProto>| {
+            pf_serde::FilterRule::Network(NetworkRule {
+                src_ips: vec![SrcIp::from(SRC)],
+                ip_proto: protos,
+                dst_ports: vec![DstPort {
+                    ports: PORT..=PORT,
+                    ip: DST.into(),
+                }],
+            })
+        };
+
+        // Mixed valid (including 0 and 255 boundaries) and out-of-range values.
+        let mixed = rule_to_pf(&make_rule(vec![
+            IpProto::new(-1),
+            IpProto::new(0),
+            IpProto::TCP,
+            IpProto::new(255),
+            IpProto::new(256),
+            IpProto::new(1000),
+        ]))
+        .expect("network rule");
+        assert_eq!(
+            mixed.protos,
+            vec![pf::IpProto::new(0), pf::IpProto::TCP, pf::IpProto::new(255)]
+        );
+
+        // Only out-of-range values: compiles to an empty list, NOT the default protocol set.
+        let all_oob =
+            rule_to_pf(&make_rule(vec![IpProto::new(-5), IpProto::new(256)])).expect("network");
+        assert!(
+            all_oob.protos.is_empty(),
+            "non-empty out-of-range IPProto must not fall back to defaults"
+        );
+
+        // Directly constructed empty list: defaults to ICMP, ICMPv6, TCP, UDP.
+        let empty = rule_to_pf(&make_rule(vec![])).expect("network");
+        assert_eq!(
+            empty.protos,
+            vec![
+                pf::IpProto::ICMP,
+                pf::IpProto::ICMPV6,
+                pf::IpProto::TCP,
+                pf::IpProto::UDP,
+            ]
+        );
+    }
+
+    /// Wire JSON round-trip through `ts_packetfilter_serde` into `rule_to_pf`: matches Go's
+    /// `MatchesFromFilterRules` for mixed out-of-range, all out-of-range, and omitted `IPProto`.
+    #[test]
+    fn wire_json_protocol_range_matches_go() {
+        let mixed_json = r#"{"SrcIPs":["1.2.3.4"],"IPProto":[-1,6,256,17],"DstPorts":[{"IP":"5.6.7.8","Ports":{"First":80,"Last":80}}]}"#;
+        let mixed_wire: pf_serde::FilterRule = serde_json::from_str(mixed_json).unwrap();
+        let mixed = rule_to_pf(&mixed_wire).expect("network rule");
+        assert_eq!(mixed.protos, vec![pf::IpProto::TCP, pf::IpProto::UDP]);
+
+        let oob_json = r#"{"SrcIPs":["1.2.3.4"],"IPProto":[256,999],"DstPorts":[{"IP":"5.6.7.8","Ports":{"First":80,"Last":80}}]}"#;
+        let oob_wire: pf_serde::FilterRule = serde_json::from_str(oob_json).unwrap();
+        let oob = rule_to_pf(&oob_wire).expect("network rule");
+        assert!(oob.protos.is_empty());
+
+        let mut filter = BTreeMap::new();
+        filter.insert("base".to_string(), vec![oob]);
+        assert!(
+            !filter.can_access(
+                &pf::PacketInfo {
+                    src: SRC,
+                    dst: DST,
+                    ip_proto: pf::IpProto::TCP,
+                    port: PORT,
+                    l4: pf::L4Header::Unknown,
+                },
+                []
+            ),
+            "all-out-of-range IPProto must not admit TCP"
+        );
+        assert!(
+            !filter.can_access(
+                &pf::PacketInfo {
+                    src: SRC,
+                    dst: DST,
+                    ip_proto: pf::IpProto::new(256),
+                    port: 0,
+                    l4: pf::L4Header::Unknown,
+                },
+                []
+            ),
+            "out-of-range protocol number must be dropped, not matched"
+        );
+    }
+
+    /// Go routes ICMP of the packet's family through `matchIPsOnly`
+    /// (`wgengine/filter/match.go:62-85`), which never reads `IPProto`. So a rule whose protocol
+    /// list is only out-of-range values (compiled to an empty list, `tailcfg.go:52-60`) still
+    /// admits ICMP to its destination, while TCP stays closed.
+    #[test]
+    fn empty_compiled_protocols_still_admit_family_icmp() {
+        let oob_json = r#"{"SrcIPs":["1.2.3.4"],"IPProto":[256],"DstPorts":[{"IP":"5.6.7.8","Ports":{"First":80,"Last":80}}]}"#;
+        let oob_wire: pf_serde::FilterRule = serde_json::from_str(oob_json).unwrap();
+        let oob = rule_to_pf(&oob_wire).expect("network rule");
+        assert!(oob.protos.is_empty());
+
+        let mut filter = BTreeMap::new();
+        filter.insert("base".to_string(), vec![oob]);
+        let packet = |ip_proto, port| pf::PacketInfo {
+            src: SRC,
+            dst: DST,
+            ip_proto,
+            port,
+            l4: pf::L4Header::Unknown,
+        };
+        assert!(filter.can_access(&packet(pf::IpProto::ICMP, 0), []));
+        assert!(!filter.can_access(&packet(pf::IpProto::TCP, PORT), []));
     }
 }

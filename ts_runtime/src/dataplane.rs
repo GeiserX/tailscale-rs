@@ -30,9 +30,10 @@ use crate::{
 /// Go measures idleness at its single TUN device, which every path — the OS stack in TUN mode, the
 /// userspace netstack in netstack mode, and forwarded exit/subnet flows — passes through. This tree
 /// has no single device, but it does have a single *seam*: every overlay transport writes to the
-/// dataplane through [`OverlayToDataplane::send`], and that is where the timestamp is taken. So the
-/// application netstack, the TUN pump and the forwarder netstack all feed one clock, exactly as they
-/// would all feed one `tstun.Wrapper` upstream.
+/// dataplane through [`OverlayToDataplane::send_async`] or [`OverlayToDataplane::try_send`], and
+/// that is where the timestamp is taken, once the batch is admitted. So the application netstack,
+/// the TUN pump and the forwarder netstack all feed one clock, exactly as they would all feed one
+/// `tstun.Wrapper` upstream.
 ///
 /// Only the **send** direction is recorded, which is what the consumer needs: the periodic STUN
 /// sweep exists to keep this node's NAT mapping open so peers can reach *us*, and it is our own
@@ -117,33 +118,57 @@ impl Default for DatapathActivity {
 /// than by remembering to call something.
 #[derive(Clone)]
 pub struct OverlayToDataplane {
-    tx: mpsc::UnboundedSender<Vec<PacketMut>>,
+    tx: ts_dataplane::async_tokio::BoundedDataplaneToOverlay,
     activity: DatapathActivity,
 }
 
 impl OverlayToDataplane {
-    /// Hand a batch of packets to the dataplane, noting the datapath activity.
+    /// Hand a batch of packets to the dataplane, waiting for room in the bounded queue.
     ///
-    /// The timestamp is taken only when the send succeeds: a closed channel means the dataplane is
-    /// gone (shutdown), and that is not the datapath carrying traffic. `Err` returns the batch, like
-    /// the underlying channel's `send`.
-    pub fn send(
+    /// The netstack and forwarder egress pumps and the TUN uplink pump await admission (Go
+    /// `wgengine/netstack/netstack.go:1088-1111`, `net/tstun/wrap.go:313,494-523`). Activity is
+    /// recorded only after the batch is admitted into the queue, never on shutdown or cancellation
+    /// while waiting.
+    pub async fn send_async(
         &self,
         packets: Vec<PacketMut>,
     ) -> Result<(), mpsc::error::SendError<Vec<PacketMut>>> {
-        let sent = self.tx.send(packets);
+        let sent = self.tx.send(packets).await;
         if sent.is_ok() {
             self.activity.note_send();
         }
         sent
     }
 
-    /// A send half feeding `activity`, paired with its receiver, so a test can drive the real
-    /// [`send`](Self::send) path (and thus the real activity recording) without standing up the
+    /// Try to hand a batch of packets to the dataplane without waiting.
+    ///
+    /// For best-effort replies made while handling packets (inline TCP and IPv6 rejections), which
+    /// must not wait behind the queue's reader. Distinguishes a full queue (`TrySendError::Full`)
+    /// from a closed dataplane (`TrySendError::Closed`), matching Go's `TryInjectOutbound`
+    /// (`net/tstun/wrap.go:1524-1538,535-547`). Activity is recorded only on `Ok(())`.
+    pub fn try_send(
+        &self,
+        packets: Vec<PacketMut>,
+    ) -> Result<(), mpsc::error::TrySendError<Vec<PacketMut>>> {
+        let sent = self.tx.try_send(packets);
+        if sent.is_ok() {
+            self.activity.note_send();
+        }
+        sent
+    }
+
+    /// Remaining free batch slots in the bounded queue, for test assertions without sleeps.
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.tx.capacity()
+    }
+
+    /// A send half feeding `activity`, paired with its bounded receiver, so a test can drive the
+    /// real send/backpressure path (and thus the real activity recording) without standing up the
     /// dataplane actor.
     #[cfg(test)]
-    pub(crate) fn for_test(activity: DatapathActivity) -> (Self, OverlayFromDataplane) {
-        let (tx, rx) = mpsc::unbounded_channel();
+    pub(crate) fn for_test(activity: DatapathActivity) -> (Self, mpsc::Receiver<Vec<PacketMut>>) {
+        let (tx, rx) = mpsc::channel(ts_dataplane::async_tokio::BOUNDED_OVERLAY_INPUT_CAPACITY);
         (Self { tx, activity }, rx)
     }
 }
@@ -272,7 +297,7 @@ pub struct UnderlayToDataplane {
 
 impl UnderlayToDataplane {
     /// Hand packets received from `peer` to the dataplane, noting the peer's traffic. As with
-    /// [`OverlayToDataplane::send`], nothing is noted when the dataplane has gone away.
+    /// [`OverlayToDataplane::send_async`], nothing is noted when the dataplane has gone away.
     pub fn send(
         &self,
         (peer, packets): (PeerId, Vec<PacketMut>),
@@ -412,7 +437,7 @@ impl DataplaneActor {
     pub async fn new_overlay_transport(
         &self,
     ) -> (OverlayTransportId, OverlayToDataplane, OverlayFromDataplane) {
-        let (id, tx, rx) = self.dataplane.new_overlay_transport().await;
+        let (id, tx, rx) = self.dataplane.new_bounded_overlay_transport().await;
         (
             id,
             OverlayToDataplane {

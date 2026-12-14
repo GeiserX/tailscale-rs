@@ -187,11 +187,15 @@ pub struct Config {
 
     /// Port of this node's peerAPI on its tailnet IPv4 address, or `None` (default) for none.
     ///
-    /// With a port set, the node advertises the `peerapi4` and `peerapi-dns-proxy` services. Go
-    /// clients using this node as their exit node then send all their DNS to its peerAPI DoH
-    /// endpoint (`/dns-query`); they assume any node of this capability version can do that, so an
-    /// exit node needs it for its users' DNS to work. Recursive answers require
-    /// [`forward_exit_egress`](Config::forward_exit_egress) and go to
+    /// Supported with the userspace netstack transport only. Setting `peerapi_port` together with
+    /// a TUN transport fails startup with `InternalErrorKind::UnsupportedInTunMode` so an unbound
+    /// port is never advertised.
+    ///
+    /// With a port set in netstack mode, the node advertises the `peerapi4` and
+    /// `peerapi-dns-proxy` services. Go clients using this node as their exit node then send all
+    /// their DNS to its peerAPI DoH endpoint (`/dns-query`); they assume any node of this
+    /// capability version can do that, so an exit node needs it for its users' DNS to work.
+    /// Recursive answers require [`forward_exit_egress`](Config::forward_exit_egress) and go to
     /// [`exit_node_dns`](Config::exit_node_dns) when set.
     pub peerapi_port: Option<u16>,
 
