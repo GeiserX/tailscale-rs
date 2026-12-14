@@ -3861,6 +3861,151 @@ mod tests {
         );
     }
 
+    /// wireguard-go's cryptokey-routing receive check (`device/receive.go`, the "disallowed source
+    /// address" drops, via `Peer.AllowedPeerSourceIP` in `device/allowedips.go:412`): a packet that
+    /// decrypts under one peer's session is dropped unless the longest-prefix allowed-IPs match for
+    /// its source address is that same peer. The packet filter and everything after it (node
+    /// capabilities, peerAPI, the forwarder) identify the sender by source address, so this check
+    /// is what stops a peer from speaking as another one.
+    ///
+    /// Run over a real WireGuard session, on both families, with the sender as the selected exit
+    /// node (so it owns `0.0.0.0/0` and `::/0`) and without: the default route lets it source
+    /// internet addresses, but never another peer's tailnet address or another peer's subnet, since
+    /// those more specific prefixes belong to that peer. This is the one inbound path for netstack
+    /// and TUN mode alike: both are overlay transports behind [`DataPlane::process_inbound_from`].
+    #[test]
+    fn a_peer_cannot_source_packets_from_another_peers_allowed_ips() {
+        use std::net::IpAddr;
+
+        let underlay: UnderlayTransportId = 0.into();
+        let overlay: OverlayTransportId = 7.into();
+        let wg_peer = ts_tunnel::PeerId(1);
+        let sender = PeerId(1);
+        let other = PeerId(2);
+
+        let a_v4: IpAddr = [100, 64, 0, 1].into();
+        let a_v6: IpAddr = "fd7a:115c:a1e0::1".parse().unwrap();
+        let b_v4: IpAddr = [100, 64, 0, 2].into();
+        let b_v6: IpAddr = "fd7a:115c:a1e0::2".parse().unwrap();
+        let c_v4: IpAddr = [100, 64, 0, 3].into();
+        let c_v6: IpAddr = "fd7a:115c:a1e0::3".parse().unwrap();
+        let c_subnet_host: IpAddr = [192, 168, 1, 5].into();
+        let internet_v4: IpAddr = [8, 8, 8, 8].into();
+        let internet_v6: IpAddr = "2001:4860:4860::8888".parse().unwrap();
+
+        // A UDP datagram from `src` to `dst`, with lengths that agree with its bytes.
+        let udp = |src: IpAddr, dst: IpAddr| -> PacketMut {
+            let mut l4 = udp_header(9);
+            l4[4..6].copy_from_slice(&8u16.to_be_bytes());
+            let buf = match (src, dst) {
+                (IpAddr::V4(s), IpAddr::V4(d)) => {
+                    let mut b = v4_packet(17, 0, false, &l4);
+                    b[12..16].copy_from_slice(&s.octets());
+                    b[16..20].copy_from_slice(&d.octets());
+                    b
+                }
+                (IpAddr::V6(s), IpAddr::V6(d)) => {
+                    let mut b = ipv6_udp_packet(&l4);
+                    b[8..24].copy_from_slice(&s.octets());
+                    b[24..40].copy_from_slice(&d.octets());
+                    b
+                }
+                _ => unreachable!("one family per packet"),
+            };
+            PacketMut::from(buf)
+        };
+
+        for a_is_exit in [true, false] {
+            let (a_static, b_static) = (NodeKeyPair::new(), NodeKeyPair::new());
+            let (mut a, mut b) = (
+                DataPlane::new(a_static.clone()),
+                DataPlane::new(b_static.clone()),
+            );
+            for (dp, key) in [(&mut a, b_static.public), (&mut b, a_static.public)] {
+                dp.wireguard.upsert_peer(
+                    wg_peer,
+                    ts_tunnel::PeerConfig {
+                        key,
+                        psk: [0u8; 32].into(),
+                        persistent_keepalive_interval: None,
+                        hybrid: false,
+                    },
+                );
+                dp.ur_out.table.insert(sender, underlay);
+            }
+
+            // B's allowed IPs, as the runtime's source filter builds them: A owns its own
+            // addresses (and the default routes when it is the selected exit node); C owns its
+            // addresses and its advertised subnet.
+            let mut src_filter = ts_bart::Table::default();
+            for prefix in ["100.64.0.1/32", "fd7a:115c:a1e0::1/128"] {
+                src_filter.insert(prefix.parse().unwrap(), sender);
+            }
+            if a_is_exit {
+                for prefix in ["0.0.0.0/0", "::/0"] {
+                    src_filter.insert(prefix.parse().unwrap(), sender);
+                }
+            }
+            for prefix in ["100.64.0.3/32", "fd7a:115c:a1e0::3/128", "192.168.1.0/24"] {
+                src_filter.insert(prefix.parse().unwrap(), other);
+            }
+            b.src_filter_in = Arc::new(src_filter);
+            b.packet_filter = Arc::new(AllowAll);
+            let mut local = ts_bart::Table::default();
+            for prefix in ["100.64.0.2/32", "fd7a:115c:a1e0::2/128"] {
+                local.insert(
+                    prefix.parse().unwrap(),
+                    or::inbound::RouteAction::ToOverlay(overlay),
+                );
+            }
+            b.or_in.swap(local);
+
+            // Bring the session up in both directions.
+            let take = |out: HashMap<(UnderlayTransportId, PeerId), Vec<PacketMut>>| {
+                out.into_values().flatten().collect::<Vec<_>>()
+            };
+            let init = a
+                .wireguard
+                .send([(wg_peer, vec![udp(a_v4, b_v4)])])
+                .to_peers
+                .remove(&wg_peer)
+                .expect("handshake initiation");
+            let resp = take(b.process_inbound(init).to_peers);
+            let from_a = take(a.process_inbound(resp).to_peers);
+            b.process_inbound(from_a);
+
+            let cases = [
+                ("A's own IPv4 address", a_v4, b_v4, true),
+                ("A's own IPv6 address", a_v6, b_v6, true),
+                ("C's IPv4 tailnet address", c_v4, b_v4, false),
+                ("C's IPv6 tailnet address", c_v6, b_v6, false),
+                ("a host in C's subnet route", c_subnet_host, b_v4, false),
+                ("an IPv4 internet address", internet_v4, b_v4, a_is_exit),
+                ("an IPv6 internet address", internet_v6, b_v6, a_is_exit),
+            ];
+            for (name, src, dst, delivered) in cases {
+                let sealed = a
+                    .wireguard
+                    .send([(wg_peer, vec![udp(src, dst)])])
+                    .to_peers
+                    .remove(&wg_peer)
+                    .expect("A has a session with B");
+                let got = b.process_inbound(sealed).to_local;
+                let sources = got
+                    .get(&overlay)
+                    .into_iter()
+                    .flatten()
+                    .map(|p| p.get_src_addr())
+                    .collect::<Vec<_>>();
+                let want = if delivered { vec![Some(src)] } else { vec![] };
+                assert_eq!(
+                    sources, want,
+                    "A (exit node: {a_is_exit}) sending from {name}: delivered must be {delivered}"
+                );
+            }
+        }
+    }
+
     /// Order regression: the advertisement must LEAD the traffic the same establishment released,
     /// not trail it.
     ///
