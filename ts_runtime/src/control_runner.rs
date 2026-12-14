@@ -1395,6 +1395,42 @@ mod msg_impl {
             deleg
         }
 
+        /// Forcibly disable Tailnet Lock locally and denylist the current authority's StateID so
+        /// future syncs refuse to re-bootstrap it (Go `TailnetLockForceLocalDisable`,
+        /// `ipn/ipnlocal/tailnet-lock.go:811-835`).
+        ///
+        /// Stops any in-flight authority task first, records `"{state_id1}:{state_id2}"` in the
+        /// node's `PersistState::disallowed_tka_state_ids` (published on `watch_key_state` so the
+        /// embedder persists it), removes the local chain from storage, and clears enforcement.
+        /// Returns `Err(io::ErrorKind::NotFound)` when no verified Tailnet Lock authority is active
+        /// (Go `errTailnetLockNotActive`).
+        #[message]
+        pub async fn tka_force_local_disable(&mut self) -> Result<(), std::io::Error> {
+            let not_active =
+                || std::io::Error::new(std::io::ErrorKind::NotFound, "tailnet lock is not active");
+            // Go checks `b.tka == nil` before touching anything (`tailnet-lock.go:815-817`). Check
+            // first here too: stopping the task also drops the maps held for a first sync, which
+            // must not happen on a call that then refuses.
+            if self.authority.chain().verified().is_none() {
+                return Err(not_active());
+            }
+            self.finish_tka_task().await;
+            // The stopped task may have committed a disablement; read the chain again.
+            let Some(synced) = self.authority.chain().verified() else {
+                return Err(not_active());
+            };
+            let (id1, id2) = synced.authority.state_ids();
+            let state_id = format!("{id1}:{id2}");
+            self.handoff.disallow_tka_state_id(state_id);
+            let change = self
+                .authority
+                .force_local_disable()
+                .await
+                .map_err(std::io::Error::other)?;
+            publish_authority_change(self.client.netmap_cache(), &self.tka_authority, change).await;
+            Ok(())
+        }
+
         /// Initialize Tailnet Lock with this node as the sole initial trusted key, gated by
         /// `disablement_secret` (Go `LocalClient.NetworkLockInit` — the "lock yourself in" case).
         ///
@@ -6675,7 +6711,7 @@ mod first_sync_hold_tests {
                 owner.start(
                     kind,
                     async move |current| {
-                        crate::tka_sync::sync_tka_with(&*control, node_key, current)
+                        crate::tka_sync::sync_tka_with(&*control, node_key, &[], current)
                             .await
                             .map(|synced| synced.map_or(SyncOutcome::NoGenesis, SyncOutcome::Chain))
                     },
