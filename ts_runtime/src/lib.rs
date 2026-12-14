@@ -92,7 +92,9 @@ pub use exit_node_suggest::{ExitNodeSuggestion, SuggestExitNodeError};
 pub use health::{
     HealthState, HealthTracker, Severity, UnhealthyState, UnhealthyStateAction, WarnableCode,
 };
-pub use ipn_bus::{IpnBusWatcher, Notify, NotifyWatchOpt};
+pub use ipn_bus::{
+    IpnBusResumeHandle, IpnBusWatcher, Notify, NotifyWatchOpt, PeerPatch, WatchError,
+};
 pub use status::{
     FileTarget, NetcheckReport, RegionLatency, Status, StatusNode, TailnetStatus, WhoIs,
 };
