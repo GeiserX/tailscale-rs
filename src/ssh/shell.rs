@@ -30,10 +30,7 @@
 use std::{
     future::Future,
     path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicU32, Ordering},
-    },
+    sync::{Arc, PoisonError},
     time::Duration,
 };
 
@@ -388,16 +385,64 @@ fn kill_shell_group(pid: u32) {
     }
 }
 
+/// PID of the live shell, cleared in the same critical section that reaps it.
+///
+/// A bare PID read and then signaled races the reaper: once `waitpid` has run, the kernel may hand
+/// the PID (and, with no members left, the process group ID) to an unrelated process. Every signal
+/// site therefore holds the lock across its `kill`, and [`ChildPid::reap`] holds it across the
+/// `waitpid` inside `Child::wait`'s poll and clears the PID before releasing it. Go keeps the same
+/// invariant by leaving the leader unreaped while it may still be signaled
+/// (`ssh/tailssh/monitor.go:68-71`). The lock is never held across an `.await`, so `Close` and
+/// `Signal` still never wait on the child's exit.
+#[derive(Debug)]
+struct ChildPid(std::sync::Mutex<u32>);
+
+impl ChildPid {
+    fn new(pid: u32) -> Self {
+        Self(std::sync::Mutex::new(pid))
+    }
+
+    /// Run `f` with the PID while the child is unreaped; do nothing once it has been reaped.
+    fn with_live(&self, f: impl FnOnce(u32)) {
+        let pid = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if *pid != 0 {
+            f(*pid);
+        }
+    }
+
+    /// Wait for the child to exit, reaping it and clearing the PID under the lock.
+    async fn reap(
+        &self,
+        child: &mut tokio::process::Child,
+    ) -> std::io::Result<std::process::ExitStatus> {
+        let mut wait = std::pin::pin!(child.wait());
+        std::future::poll_fn(|cx| {
+            let mut pid = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let polled = wait.as_mut().poll(cx);
+            if polled.is_ready() {
+                *pid = 0;
+            }
+            polled
+        })
+        .await
+    }
+
+    #[cfg(test)]
+    fn get(&self) -> u32 {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 /// Run the session's output pump and wait for the child to exit under the same termination
 /// supervisor (`max_duration` and recording `terminate` signal).
 ///
 /// If the PTY output ends or errors while the child is still running, both the deadline and the
 /// recording verdict remain active until `child.wait()` completes (Go
-/// `ssh/tailssh/tailssh.go:1464-1472, 1544-1587`). Once reaped, `child_pid` is cleared to `0` so
-/// concurrent signal/close paths never signal a recycled PID.
+/// `ssh/tailssh/tailssh.go:1464-1472, 1544-1587`). The child is reaped through [`ChildPid::reap`],
+/// so concurrent signal/close paths never signal a recycled PID.
 async fn supervise_session<NoticeFut>(
     child: &mut tokio::process::Child,
-    child_pid: &AtomicU32,
+    child_pid: &ChildPid,
     output: impl Future<Output = Option<String>>,
     terminate: Option<oneshot::Receiver<String>>,
     max_duration: Option<Duration>,
@@ -412,9 +457,7 @@ where
             if let Some(message) = output.await {
                 return Some(message);
             }
-            let status = child.wait().await;
-            child_pid.store(0, Ordering::Release);
-            exit_status = Some(status);
+            exit_status = Some(child_pid.reap(child).await);
             None
         };
         run_until_ended(work, terminate, max_duration).await
@@ -426,11 +469,7 @@ where
 
     match exit_status {
         Some(status) => status,
-        None => {
-            let status = child.wait().await;
-            child_pid.store(0, Ordering::Release);
-            status
-        }
+        None => child_pid.reap(child).await,
     }
 }
 
@@ -543,37 +582,31 @@ pub struct ShellHandler {
     /// The owned write half of the PTY master; client input is written here, and window-resize
     /// `TIOCSWINSZ` ioctls are issued through it.
     pty_write: OwnedWritePty,
-    /// Live PID of the spawned child shell (`0` once reaped by the output-pump task).
-    /// Stored as an atomic instead of sharing `Mutex<Child>` so `Close`/`Signal` never block on an
-    /// unbounded `child.wait().await`.
-    child_pid: Arc<AtomicU32>,
+    /// PID of the spawned child shell while it is unreaped, shared with the output-pump task.
+    /// Not a shared `Mutex<Child>`, so `Close`/`Signal` never block on an unbounded
+    /// `child.wait().await`.
+    child_pid: Arc<ChildPid>,
 }
 
 impl ShellHandler {
     /// Forward the numeric POSIX signal `signum` to the child shell, best-effort.
     fn signal_child(&self, signum: i32) {
-        let pid = self.child_pid.load(Ordering::Acquire);
-        if pid == 0 {
-            return;
-        }
         let Ok(signal) = nix::sys::signal::Signal::try_from(signum) else {
             tracing::debug!(signum, "ssh: unmapped signal; not forwarding");
             return;
         };
-        if let Err(e) =
-            nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as nix::libc::pid_t), signal)
-        {
-            tracing::debug!(error = %e, signum, "ssh: failed forwarding signal to shell");
-        }
+        self.child_pid.with_live(|pid| {
+            if let Err(e) =
+                nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as nix::libc::pid_t), signal)
+            {
+                tracing::debug!(error = %e, signum, "ssh: failed forwarding signal to shell");
+            }
+        });
     }
 
     /// Kill the child shell and its process group, best-effort. Used on channel close/EOF.
     fn kill_child(&self) {
-        let pid = self.child_pid.load(Ordering::Acquire);
-        if pid == 0 {
-            return;
-        }
-        kill_shell_group(pid);
+        self.child_pid.with_live(kill_shell_group);
     }
 }
 
@@ -697,7 +730,7 @@ impl ChannelHandler for ShellHandler {
         let mut child = cmd.spawn(pts).map_err(std::io::Error::other)?;
 
         let (mut pty_read, pty_write) = pty.into_split();
-        let child_pid = Arc::new(AtomicU32::new(child.id().unwrap_or(0)));
+        let child_pid = Arc::new(ChildPid::new(child.id().unwrap_or(0)));
 
         // Pump PTY output → SSH channel data, then report the child's exit status. Runs on the
         // shared tokio runtime so it lives independently of `handle_event` calls.
@@ -1226,7 +1259,7 @@ mod tests {
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
         let mut child = cmd.spawn().expect("spawn sh");
-        let child_pid = AtomicU32::new(child.id().expect("pid"));
+        let child_pid = ChildPid::new(child.id().expect("pid"));
         let status = tokio::time::timeout(
             Duration::from_millis(500),
             supervise_session(
@@ -1243,7 +1276,7 @@ mod tests {
         .expect("wait");
         use std::os::unix::process::ExitStatusExt as _;
         assert_eq!(status.signal(), Some(nix::libc::SIGKILL));
-        assert_eq!(child_pid.load(Ordering::Acquire), 0);
+        assert_eq!(child_pid.get(), 0);
     }
 
     /// Signaling/killing via `child_pid` must work while `supervise_session` is awaiting
@@ -1258,13 +1291,13 @@ mod tests {
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
         let mut child = cmd.spawn().expect("spawn sh");
-        let child_pid = Arc::new(AtomicU32::new(child.id().expect("pid")));
+        let child_pid = Arc::new(ChildPid::new(child.id().expect("pid")));
         let killer_pid = child_pid.clone();
         let killer = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(30)).await;
-            let pid = killer_pid.load(Ordering::Acquire);
+            let pid = killer_pid.get();
             assert_ne!(pid, 0);
-            kill_shell_group(pid);
+            killer_pid.with_live(kill_shell_group);
         });
         let status = tokio::time::timeout(
             Duration::from_secs(2),
@@ -1283,7 +1316,45 @@ mod tests {
         killer.await.expect("killer task");
         use std::os::unix::process::ExitStatusExt as _;
         assert_eq!(status.signal(), Some(nix::libc::SIGKILL));
-        assert_eq!(child_pid.load(Ordering::Acquire), 0);
+        assert_eq!(child_pid.get(), 0);
+    }
+
+    /// A signal site that holds the PID must finish before the reaper can `waitpid` the child, so
+    /// a PID read for `Close`/`Signal` can never name a process the kernel has already recycled.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn child_pid_is_not_reaped_while_a_signal_site_holds_it() {
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn sh");
+        let child_pid = Arc::new(ChildPid::new(child.id().expect("pid")));
+        let reaper_pid = child_pid.clone();
+        let (held_tx, held_rx) = oneshot::channel::<()>();
+        let reaper = tokio::spawn(async move {
+            held_rx.await.expect("signal site holds the pid");
+            reaper_pid.reap(&mut child).await
+        });
+        child_pid.with_live(|pid| {
+            let _ = held_tx.send(());
+            // Long enough for the child to exit and the reaper to try to reap it.
+            std::thread::sleep(Duration::from_millis(300));
+            // Still unreaped (at worst a zombie), so this PID is still the child's.
+            assert!(
+                nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as nix::libc::pid_t), None)
+                    .is_ok(),
+                "the child was reaped while a signal site held its pid"
+            );
+        });
+        let status = tokio::time::timeout(Duration::from_secs(10), reaper)
+            .await
+            .expect("reap must finish once the signal site releases the pid")
+            .expect("reaper task")
+            .expect("wait");
+        assert!(status.success());
+        assert_eq!(child_pid.get(), 0);
     }
 
     #[test]
