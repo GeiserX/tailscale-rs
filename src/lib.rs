@@ -1410,6 +1410,21 @@ impl Device {
         self.runtime.tka_disable(disablement_secret).await
     }
 
+    /// Forcibly disable Tailnet Lock locally and denylist the current authority's StateID so
+    /// subsequent syncs refuse to re-bootstrap the same lock (Go `TailnetLockForceLocalDisable`,
+    /// `ipn/ipnlocal/tailnet-lock.go:811-835`).
+    ///
+    /// Records `"{state_id1}:{state_id2}"` in [`PersistState::disallowed_tka_state_ids`](ts_keys::PersistState::disallowed_tka_state_ids)
+    /// (published via [`watch_key_state`](Device::watch_key_state) so the embedder persists it),
+    /// removes the local chain from storage, and clears enforcement.
+    ///
+    /// # Errors
+    /// [`std::io::ErrorKind::NotFound`] when Tailnet Lock is not active on this node;
+    /// another [`std::io::Error`] if removing the stored chain fails.
+    pub async fn tka_force_local_disable(&self) -> Result<(), std::io::Error> {
+        self.runtime.tka_force_local_disable().await
+    }
+
     /// Initialize Tailnet Lock for this tailnet with this node as the sole initial trusted key — the
     /// Rust analog of Go `LocalClient.NetworkLockInit` for the single-node "lock yourself in" case.
     ///
