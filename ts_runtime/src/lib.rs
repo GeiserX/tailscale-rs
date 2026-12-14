@@ -1236,23 +1236,31 @@ impl Runtime {
             .map_err(flatten_cert_send_err)
     }
 
-    /// Issue a real Let's Encrypt certificate for this node's MagicDNS `name` and return the
-    /// **PEM pair** `(cert_chain_pem, key_pem)` — the analog of Go's
+    /// Issue (or reuse from cache) a real Let's Encrypt certificate for this node's MagicDNS
+    /// `name` and return a dynamic [`ts_control::DomainCertResolver`] backed by the shared
+    /// [`ts_control::CertCache`]. Every TLS handshake resolves the latest cached certificate, so
+    /// background renewals take effect on new connections without restarting the listener. `acme`
+    /// feature.
+    #[cfg(feature = "acme")]
+    pub async fn listen_tls_resolver(
+        &self,
+        name: String,
+    ) -> Result<std::sync::Arc<ts_control::DomainCertResolver>, ts_control::CertError> {
+        self.control
+            .ask(control_runner::ListenTlsResolver { name })
+            .await
+            .map_err(flatten_cert_send_err)
+    }
+
+    /// Issue (or reuse from cache) a real Let's Encrypt certificate for this node's MagicDNS
+    /// `name` and return the **PEM pair** `(cert_chain_pem, key_pem)` — the analog of Go's
     /// `LocalClient.CertPairWithValidity`, for writing the daemon's on-disk `.crt` + `.key`
     /// (`tnet cert`). `acme` feature.
     ///
-    /// Same issuance as [`get_certificate`](Self::get_certificate) (one client-side ACME DNS-01
-    /// order, challenge published via the node's set-dns RPC) — only the result shape differs: this
-    /// returns the leaf+chain PEM and the leaf-key PEM instead of the opaque
-    /// [`CertifiedKey`](ts_control::tls::CertifiedKey). The second element is the **leaf private
-    /// key** PEM; it is never logged anywhere on this path.
-    ///
-    /// **`min_validity` (honest "always fresh").** Go's `CertPairWithValidity` reuses a cached cert
-    /// when it has at least `min_validity` of its lifetime left, and re-issues otherwise. This fork
-    /// has **no cert cache** — every call performs a fresh issuance — so `min_validity` is accepted
-    /// for signature compatibility but does not change behavior: a freshly issued cert (full
-    /// lifetime) trivially satisfies any `min_validity`. A reuse cache is separate future work; this
-    /// does NOT fake one.
+    /// Honors `min_validity` matching Go `feature/acme/cert.go:175-181`: returns the cached PEM
+    /// pair when it has at least `min_validity` remaining, or renews synchronously when remaining
+    /// validity is shorter. The second element is the **leaf private key** PEM; it is never logged
+    /// anywhere on this path.
     ///
     /// Mirrors [`get_certificate`](Self::get_certificate)'s error handling: the kameo
     /// delegated-reply send error is flattened — a handler error carries the real
@@ -1264,12 +1272,8 @@ impl Runtime {
         name: String,
         min_validity: Option<Duration>,
     ) -> Result<(String, String), ts_control::CertError> {
-        // No cert cache exists in this fork (every issuance is fresh), so `min_validity` is honored
-        // trivially by always issuing a full-lifetime cert. Bound (unused beyond this contract) so
-        // the parameter is explicitly accounted for rather than silently ignored.
-        let _ = min_validity;
         self.control
-            .ask(control_runner::GetCertPair { name })
+            .ask(control_runner::GetCertPair { name, min_validity })
             .await
             .map_err(flatten_cert_send_err)
     }

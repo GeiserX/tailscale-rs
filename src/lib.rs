@@ -1931,11 +1931,11 @@ impl Device {
     /// **secret key material**: it is never logged anywhere on this path — persist it to a `0600`
     /// file and never trace it.
     ///
-    /// **`min_validity` (honest "always fresh").** Go's `CertPairWithValidity` reuses a cached cert
-    /// when it has at least `min_validity` of its lifetime remaining, re-issuing otherwise. This
-    /// fork keeps **no cert cache** — every call issues fresh — so `min_validity` is accepted for
-    /// signature compatibility but does not alter behavior: a freshly issued (full-lifetime) cert
-    /// satisfies any `min_validity`. A reuse cache is separate future work; this does NOT fake one.
+    /// **`min_validity`.** Matches Go's `CertPairWithValidity` (`feature/acme/cert.go:175-181`):
+    /// reuses the cached certificate when it has at least `min_validity` of its lifetime
+    /// remaining, or renews synchronously otherwise. When `min_validity` is `None` (or zero),
+    /// returns the cached valid certificate and triggers background renewal if it is past 2/3 of
+    /// its lifetime.
     ///
     /// Fail-closed: returns a [`ts_control::CertError`] (never a self-signed or partial pair) on any
     /// ACME/HTTP failure. SaaS-only: a self-hosted control plane may 501 on set-dns, surfaced as
@@ -1952,21 +1952,28 @@ impl Device {
     /// Build a [`TlsAcceptor`] terminating TLS for `cfg.name` on the overlay (like `tsnet`'s
     /// `ListenTLS`).
     ///
-    /// Obtains the certificate via [`Device::get_certificate`] — so with the `acme` feature this
-    /// issues a real Let's Encrypt cert (when the control plane answers `set-dns`), and without it
-    /// (or when issuance is unavailable) it surfaces the same fail-closed
-    /// [`ts_control::CertError`] rather than ever serving a self-signed cert or downgrading to
-    /// plaintext. Terminate accepted overlay streams with [`ts_control::accept_tls`].
+    /// With the `acme` feature, obtains (or reuses from cache) a real Let's Encrypt cert and
+    /// backs the acceptor with a dynamic [`ts_control::DomainCertResolver`], so background
+    /// renewals at 2/3 of lifetime take effect for new handshakes without restarting the listener
+    /// (matching Go `tsnet/tsnet.go:1515` `GetCertificate`). Without `acme` (or when issuance is
+    /// unavailable), surfaces the same fail-closed [`ts_control::CertError`] rather than ever
+    /// serving a self-signed cert or downgrading to plaintext. Terminate accepted overlay streams
+    /// with [`ts_control::accept_tls`].
     pub async fn listen_tls(
         &self,
         cfg: &ts_control::ServeConfig,
     ) -> Result<TlsAcceptor, ts_control::CertError> {
-        // Route through Device::get_certificate (the acme-aware issuance path) rather than
-        // ts_control::listen_tls, which only knows the non-acme stub. Validate the serve config
-        // first (same fail-closed checks ts_control::listen_tls applies), then assemble the acceptor.
         cfg.validate()?;
-        let cert = self.get_certificate(&cfg.name).await?;
-        ts_control::tls_acceptor(cert)
+        #[cfg(feature = "acme")]
+        {
+            let resolver = self.runtime.listen_tls_resolver(cfg.name.clone()).await?;
+            ts_control::tls_acceptor_with_resolver(resolver)
+        }
+        #[cfg(not(feature = "acme"))]
+        {
+            let cert = self.get_certificate(&cfg.name).await?;
+            ts_control::tls_acceptor(cert)
+        }
     }
 
     /// The currently-stored Serve config (like `tsnet`'s `GetServeConfig`).
@@ -2121,12 +2128,12 @@ impl Device {
         ts_control::funnel_access(&me, cfg.port)?;
 
         // Gate 2 (fail-closed): obtain the node's `*.ts.net` cert via the ACME-aware path and build
-        // the TLS acceptor. A cert failure surfaces as FunnelError::Cert — never a plaintext listener.
-        let cert = self
-            .get_certificate(&cfg.name)
+        // a dynamically-renewing TLS acceptor. A cert failure surfaces as FunnelError::Cert — never
+        // a plaintext listener.
+        let acceptor = self
+            .listen_tls(cfg)
             .await
             .map_err(ts_control::FunnelError::Cert)?;
-        let acceptor = ts_control::tls_acceptor(cert).map_err(ts_control::FunnelError::Cert)?;
 
         // `opts.funnel_only` (reject tailnet-internal connections) is accepted for surface stability;
         // the ingress data path only ever carries relay-delivered public traffic, so there is no
