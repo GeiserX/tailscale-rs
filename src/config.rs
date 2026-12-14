@@ -609,12 +609,18 @@ pub async fn load_key_file(
     p: impl AsRef<Path>,
     bad_format: BadFormatBehavior,
 ) -> Result<PersistState, crate::Error> {
-    let p = p.as_ref();
+    load_key_file_guarded(p.as_ref(), bad_format, None).await
+}
 
+async fn load_key_file_guarded(
+    p: &Path,
+    bad_format: BadFormatBehavior,
+    guard: Option<std::sync::Arc<KeyFileLeaseGuard>>,
+) -> Result<PersistState, crate::Error> {
     tracing::trace!(key_file = %p.display(), "loading key file");
 
     let key_file = load_or_init::<KeyFile>(
-        &p,
+        p,
         Default::default,
         |x| match x {
             #[allow(deprecated)]
@@ -624,6 +630,7 @@ pub async fn load_key_file(
             _ => None,
         },
         bad_format,
+        guard,
     )
     .await?;
     Ok(key_file.key_state())
@@ -1123,6 +1130,7 @@ async fn load_or_init<KeyState>(
     default: impl FnOnce() -> KeyState,
     migrate: impl FnOnce(&KeyState) -> Option<KeyState>,
     bad_format_behavior: BadFormatBehavior,
+    guard: Option<std::sync::Arc<KeyFileLeaseGuard>>,
 ) -> Result<KeyState, crate::Error>
 where
     KeyState: serde::Serialize + serde::de::DeserializeOwned,
@@ -1130,13 +1138,20 @@ where
     let path = path.as_ref();
 
     // Go `paths.MkStateDir`: the directory holding the key file is created owner-only.
-    let dir = path.parent().unwrap().to_owned();
-    blocking(move || crate::state_file::mk_state_dir(&dir))
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "creating parent dirs for key file");
-            crate::Error::KeyFileWrite
-        })?;
+    let Some(dir) = path.parent().map(Path::to_owned) else {
+        tracing::error!(path = %path.display(), "key file path has no parent directory");
+        return Err(crate::Error::KeyFileWrite);
+    };
+    let dir_guard = guard.clone();
+    blocking(move || {
+        let _guard = dir_guard;
+        crate::state_file::mk_state_dir(&dir)
+    })
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "creating parent dirs for key file");
+        crate::Error::KeyFileWrite
+    })?;
 
     #[cfg(unix)]
     restrict_existing_key_file(path).await;
@@ -1145,7 +1160,7 @@ where
         Ok(contents) => match serde_json::from_slice::<KeyState>(&contents) {
             Ok(state) => {
                 if let Some(migrated) = migrate(&state) {
-                    match try_write(path, &migrated).await {
+                    match try_write_guarded(path, &migrated, guard.clone()).await {
                         Ok(_) => {
                             tracing::info!("migrated key file to new disco-less format");
                             return Ok(migrated);
@@ -1180,7 +1195,7 @@ where
     }
 
     let value = default();
-    try_write(path, &value).await?;
+    try_write_guarded(path, &value, guard).await?;
     Ok(value)
 }
 
@@ -1203,6 +1218,14 @@ async fn try_write(
     path: impl AsRef<Path>,
     value: &impl serde::Serialize,
 ) -> Result<(), crate::Error> {
+    try_write_guarded(path, value, None).await
+}
+
+async fn try_write_guarded(
+    path: impl AsRef<Path>,
+    value: &impl serde::Serialize,
+    guard: Option<std::sync::Arc<KeyFileLeaseGuard>>,
+) -> Result<(), crate::Error> {
     let path = path.as_ref().to_owned();
     let bytes = serde_json::to_vec(value).map_err(|e| {
         tracing::error!(error = %e, "serializing key state");
@@ -1213,12 +1236,17 @@ async fn try_write(
     // into a temporary file that is renamed over the old one, so a crash mid-write leaves the old
     // keys intact instead of a truncated file that forces a re-registration. The rename also
     // replaces an older file written with the process umask by an owner-only one.
-    blocking(move || crate::state_file::write_atomic(&path, &bytes))
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "saving key state");
-            crate::Error::KeyFileWrite
-        })
+    blocking(move || {
+        // Hold any active lease guard until the blocking write finishes, even if the async caller
+        // timed out or was dropped.
+        let _guard = guard;
+        crate::state_file::write_atomic(&path, &bytes)
+    })
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "saving key state");
+        crate::Error::KeyFileWrite
+    })
 }
 
 /// Run a blocking filesystem call off the async runtime, as `tokio::fs` does.
@@ -1226,6 +1254,250 @@ async fn blocking(f: impl FnOnce() -> std::io::Result<()> + Send + 'static) -> s
     tokio::task::spawn_blocking(f)
         .await
         .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+}
+
+// Go v1.106.0 `tsnet/tsnet.go:241-250` requires distinct state directories per instance and
+// `ipn/store/stores.go:211-227` serializes `FileStore.WriteState` behind a mutex. Reserve each
+// resolved key-file path in-process before boot I/O and hold the lease until the writer task and
+// every admitted blocking write finish.
+static OWNED_KEY_FILES: std::sync::Mutex<std::collections::BTreeSet<std::path::PathBuf>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+struct KeyFileLeaseGuard {
+    path: std::path::PathBuf,
+}
+
+impl Drop for KeyFileLeaseGuard {
+    fn drop(&mut self) {
+        OWNED_KEY_FILES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.path);
+    }
+}
+
+/// Exclusive in-process reservation of a resolved key-file path.
+///
+/// Resolving the path once prevents a later working-directory change from redirecting writes, and
+/// retaining the lease until the writer and every admitted blocking write complete prevents two
+/// device instances from overwriting the same key file out of order.
+pub struct KeyFileLease {
+    guard: std::sync::Arc<KeyFileLeaseGuard>,
+}
+
+impl KeyFileLease {
+    /// Resolve `path` to an absolute path and reserve it for exclusive use by one device.
+    ///
+    /// Returns [`crate::Error::KeyFileWrite`] when `path` is empty or has no parent directory,
+    /// [`crate::Error::KeyFileRead`] if the absolute path cannot be resolved, and
+    /// [`crate::Error::ProfileBusy`] if another device or in-flight writer still owns the path.
+    pub fn acquire(path: impl AsRef<Path>) -> Result<Self, crate::Error> {
+        let path = path.as_ref();
+        if path.as_os_str().is_empty() || path.parent().is_none() {
+            tracing::error!(path = %path.display(), "key file path has no parent directory");
+            return Err(crate::Error::KeyFileWrite);
+        }
+        let abs_path = std::path::absolute(path).map_err(|e| {
+            tracing::error!(error = %e, path = %path.display(), "resolving key file path");
+            crate::Error::KeyFileRead
+        })?;
+        let mut owned = OWNED_KEY_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        if !owned.insert(abs_path.clone()) {
+            return Err(crate::Error::ProfileBusy);
+        }
+        Ok(Self {
+            guard: std::sync::Arc::new(KeyFileLeaseGuard { path: abs_path }),
+        })
+    }
+
+    /// The resolved absolute path owned by this lease.
+    pub fn path(&self) -> &Path {
+        &self.guard.path
+    }
+
+    /// Load (or initialize) the key file at the leased absolute path, retaining the lease through
+    /// any admitted blocking filesystem writes.
+    pub async fn load(&self, bad_format: BadFormatBehavior) -> Result<PersistState, crate::Error> {
+        load_key_file_guarded(&self.guard.path, bad_format, Some(self.guard.clone())).await
+    }
+
+    /// Atomically persist `key_state` to the leased absolute path, retaining the lease until the
+    /// blocking write completes.
+    pub async fn save(&self, key_state: PersistState) -> Result<(), crate::Error> {
+        try_write_guarded(
+            &self.guard.path,
+            &KeyFileNew { key_state },
+            Some(self.guard.clone()),
+        )
+        .await
+    }
+
+    /// Spawn a serial background writer that commits each rotated identity published on `keys` to
+    /// the leased path until the sender closes.
+    ///
+    /// Mirrors Go `tsnet`'s default file store (`tsnet/tsnet.go:997-1004`,
+    /// `ipn/ipnlocal/profiles.go:563-572`, `ipn/store/stores.go:211-227`): one writer owns the
+    /// path, retries a failed save within a bounded budget without waiting for another update,
+    /// drops stale retries when a newer update supersedes them, and reports a final write failure
+    /// through [`shutdown_and_drain`].
+    pub fn spawn_writer(self, keys: tokio::sync::watch::Receiver<PersistState>) -> KeyFileWriter {
+        let failures = std::sync::Arc::new((
+            std::sync::atomic::AtomicU64::new(0),
+            tokio::sync::Notify::new(),
+        ));
+        let handle = tokio::spawn(run_key_file_writer(self, keys, failures.clone()));
+        KeyFileWriter { handle, failures }
+    }
+}
+
+/// Handle to a background key-file writer spawned by [`KeyFileLease::spawn_writer`].
+pub struct KeyFileWriter {
+    handle: tokio::task::JoinHandle<Result<(), crate::Error>>,
+    failures: std::sync::Arc<(std::sync::atomic::AtomicU64, tokio::sync::Notify)>,
+}
+
+impl KeyFileWriter {
+    /// Wait until at least one key-file save attempt has failed.
+    #[doc(hidden)]
+    pub async fn wait_for_failure(&self) {
+        loop {
+            let notified = self.failures.1.notified();
+            if self.failures.0.load(std::sync::atomic::Ordering::Acquire) > 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+const KEY_FILE_MAX_RETRIES: u32 = 5;
+const KEY_FILE_INITIAL_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
+
+async fn run_key_file_writer(
+    lease: KeyFileLease,
+    mut keys: tokio::sync::watch::Receiver<PersistState>,
+    failures: std::sync::Arc<(std::sync::atomic::AtomicU64, tokio::sync::Notify)>,
+) -> Result<(), crate::Error> {
+    let mut pending: Option<PersistState> = None;
+    let mut retry_count: u32 = 0;
+    let mut channel_closed = false;
+
+    loop {
+        if let Some(state) = pending.take() {
+            match lease.save(state.clone()).await {
+                Ok(()) => {
+                    retry_count = 0;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        attempt = retry_count + 1,
+                        "committing the rotated node key failed"
+                    );
+                    failures
+                        .0
+                        .fetch_add(1, std::sync::atomic::Ordering::Release);
+                    failures.1.notify_waiters();
+                    retry_count += 1;
+
+                    // If a newer update arrived while this save was in flight, supersede the
+                    // failed state immediately instead of retrying stale keys.
+                    if !channel_closed && keys.has_changed().unwrap_or(false) {
+                        pending = Some(keys.borrow_and_update().clone());
+                        retry_count = 0;
+                        continue;
+                    }
+
+                    if retry_count <= KEY_FILE_MAX_RETRIES {
+                        let shift = (retry_count - 1).min(4);
+                        let delay = KEY_FILE_INITIAL_RETRY_DELAY * (1u32 << shift);
+                        if channel_closed {
+                            tokio::time::sleep(delay).await;
+                            pending = Some(state);
+                        } else {
+                            tokio::select! {
+                                changed = keys.changed() => {
+                                    match changed {
+                                        Ok(()) => {
+                                            pending = Some(keys.borrow_and_update().clone());
+                                            retry_count = 0;
+                                        }
+                                        Err(_) => {
+                                            channel_closed = true;
+                                            pending = Some(state);
+                                        }
+                                    }
+                                }
+                                () = tokio::time::sleep(delay) => {
+                                    pending = Some(state);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
+                    // Retry budget exhausted for this state.
+                    if channel_closed {
+                        return Err(e);
+                    }
+
+                    // Park until either a newer update supersedes this state or the sender closes
+                    // (giving one final commit attempt on shutdown in case access returned).
+                    match keys.changed().await {
+                        Ok(()) => {
+                            pending = Some(keys.borrow_and_update().clone());
+                            retry_count = 0;
+                        }
+                        Err(_) => {
+                            channel_closed = true;
+                            pending = Some(state);
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+
+        if channel_closed {
+            return Ok(());
+        }
+
+        match keys.changed().await {
+            Ok(()) => {
+                pending = Some(keys.borrow_and_update().clone());
+                retry_count = 0;
+            }
+            Err(_) => {
+                channel_closed = true;
+            }
+        }
+    }
+}
+
+/// Run `shutdown`, then drain `writer` within the shared `timeout`.
+///
+/// The writer is only awaited after a completed shutdown so the runtime's key sender is already
+/// dropped and the writer exits after committing the final unseen rotation. Returns `false` if
+/// shutdown fails, if draining times out (leaving the writer's lease held until any admitted write
+/// completes), or if the final key-file save could not be committed.
+pub async fn shutdown_and_drain(
+    shutdown: impl std::future::Future<Output = bool>,
+    writer: Option<KeyFileWriter>,
+    timeout: Option<std::time::Duration>,
+) -> bool {
+    let deadline = timeout.and_then(|t| tokio::time::Instant::now().checked_add(t));
+    let stopped = shutdown.await;
+    let Some(writer) = writer.filter(|_| stopped) else {
+        return stopped;
+    };
+    let join = match deadline {
+        None => writer.handle.await,
+        Some(at) => match tokio::time::timeout_at(at, writer.handle).await {
+            Ok(res) => res,
+            Err(_) => return false,
+        },
+    };
+    matches!(join, Ok(Ok(())))
 }
 
 #[cfg(all(test, unix))]
@@ -1236,6 +1508,38 @@ mod key_file_permission_tests {
 
     /// The key file holds private keys, so it must be owner-only regardless of the umask, and an
     /// existing world-readable file from an older version must be tightened on load and on write.
+    #[tokio::test]
+    async fn empty_key_file_path_returns_error_not_panic() {
+        assert!(
+            load_key_file("", BadFormatBehavior::Error).await.is_err(),
+            "empty path must return an error instead of panicking"
+        );
+        assert!(
+            KeyFileLease::acquire("").is_err(),
+            "empty path must be rejected by KeyFileLease::acquire"
+        );
+    }
+
+    #[tokio::test]
+    async fn key_file_lease_resolves_relative_path_and_serializes_owners() {
+        let cwd = std::env::current_dir().expect("current dir");
+        let name = format!("ts-lease-rel-{}.json", std::process::id());
+        let rel = Path::new(&name);
+        let expected_abs = cwd.join(rel);
+
+        let lease = KeyFileLease::acquire(rel).expect("acquire relative lease");
+        assert_eq!(lease.path(), expected_abs.as_path());
+        assert_eq!(
+            KeyFileLease::acquire(&expected_abs).err(),
+            Some(crate::Error::ProfileBusy),
+            "absolute alias for the same leased file must be rejected"
+        );
+        drop(lease);
+
+        let lease2 = KeyFileLease::acquire(&expected_abs).expect("reacquire after drop");
+        drop(lease2);
+    }
+
     #[tokio::test]
     async fn key_file_is_written_owner_only() {
         let dir = std::env::temp_dir().join(format!("ts-keyfile-{}", std::process::id()));

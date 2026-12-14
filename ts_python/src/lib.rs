@@ -90,16 +90,12 @@ pub mod _internal {
         });
 
         future_into_py(py, async move {
-            let persist_path =
-                resolve_persist_path(key_file_path.as_deref().map(PathBuf::from), keys.is_some());
-
-            let mut config = if let Some(key_file_path) = key_file_path {
-                ts::Config::default_with_key_file(key_file_path)
-                    .await
-                    .map_err(py_value_err)?
-            } else {
-                ts::Config::default()
-            };
+            let (mut config, key_lease) = prepare_key_file_config(
+                key_file_path.as_deref().map(std::path::Path::new),
+                keys.is_some(),
+            )
+            .await
+            .map_err(py_value_err)?;
 
             config.client_name = Some("ts_python".to_owned());
             if let Some(control_server_url) = control_server_url {
@@ -159,8 +155,7 @@ pub mod _internal {
             let dev = ts::Device::new(&config, auth_key)
                 .await
                 .map_err(py_value_err)?;
-            let key_writer =
-                persist_path.map(|path| spawn_key_file_writer(path, dev.watch_key_state()));
+            let key_writer = key_lease.map(|lease| lease.spawn_writer(dev.watch_key_state()));
 
             Ok(Device {
                 dev: DeviceArc(ManuallyDrop::new(Arc::new(dev))),
@@ -185,61 +180,28 @@ impl Deref for DeviceArc {
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Decide whether rotated keys should be written back to `key_file_path`.
+/// Resolve, reserve, and load `key_file_path` when key-file persistence is active.
 ///
-/// Explicit `keys=` overrides the file's identity, so persistence is skipped (same rule as
-/// `tsnet`'s `configure` hook).
-fn resolve_persist_path(
-    key_file_path: Option<PathBuf>,
+/// Explicit `keys=` overrides the file's identity, so persistence and its destination lease are
+/// skipped (same rule as `tsnet`'s `configure` hook).
+async fn prepare_key_file_config(
+    key_file_path: Option<&std::path::Path>,
     has_explicit_keys: bool,
-) -> Option<PathBuf> {
-    if has_explicit_keys {
-        None
-    } else {
-        key_file_path
-    }
-}
-
-/// Persist each rotated identity published on `keys` to `path` until the sender closes.
-///
-/// Mirrors Go `tsnet`'s default file store (`tsnet/tsnet.go:997-1004`,
-/// `ipn/ipnlocal/profiles.go:563-572`, `ipn/store/stores.go:211-220`): one serial writer task
-/// atomically replaces `path` via [`ts::config::save_key_file`] so an older identity never
-/// overwrites a newer one. A failed write is logged and retried on the next update.
-fn spawn_key_file_writer(
-    path: PathBuf,
-    mut keys: tokio::sync::watch::Receiver<ts::keys::PersistState>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        while keys.changed().await.is_ok() {
-            let state = keys.borrow_and_update().clone();
-            if ts::config::save_key_file(&path, state).await.is_err() {
-                // `save_key_file` already logs the I/O error; keep watching so the next change
-                // retries.
-            }
+) -> Result<(ts::Config, Option<ts::config::KeyFileLease>), ts::Error> {
+    match (key_file_path, has_explicit_keys) {
+        (Some(path), false) => {
+            let lease = ts::config::KeyFileLease::acquire(path)?;
+            let key_state = lease.load(Default::default()).await?;
+            Ok((
+                ts::Config {
+                    key_state,
+                    ..Default::default()
+                },
+                Some(lease),
+            ))
         }
-    })
-}
-
-/// Run `shutdown`, then drain `writer` within the shared `timeout`.
-///
-/// The writer is only awaited after a completed shutdown so the runtime's key sender is already
-/// dropped and the writer exits after flushing the final unseen rotation.
-async fn shutdown_and_drain(
-    shutdown: impl std::future::Future<Output = bool>,
-    writer: Option<tokio::task::JoinHandle<()>>,
-    timeout: Option<Duration>,
-) -> bool {
-    let deadline = timeout.and_then(|t| tokio::time::Instant::now().checked_add(t));
-    let stopped = shutdown.await;
-    let Some(writer) = writer.filter(|_| stopped) else {
-        return stopped;
-    };
-    match deadline {
-        None => writer.await.is_ok(),
-        Some(at) => tokio::time::timeout_at(at, writer)
-            .await
-            .is_ok_and(|r| r.is_ok()),
+        (Some(path), true) => Ok((ts::Config::default_with_key_file(path).await?, None)),
+        (None, _) => Ok((ts::Config::default(), None)),
     }
 }
 
@@ -247,7 +209,7 @@ async fn shutdown_and_drain(
 #[pyclass(frozen, module = "tailscale")]
 pub struct Device {
     dev: DeviceArc,
-    key_writer: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    key_writer: Mutex<Option<ts::config::KeyFileWriter>>,
 }
 
 impl Drop for Device {
@@ -258,7 +220,7 @@ impl Drop for Device {
         let Some(dev) = Arc::into_inner(inner) else {
             return;
         };
-        let drain = shutdown_and_drain(
+        let drain = ts::config::shutdown_and_drain(
             dev.shutdown(Some(SHUTDOWN_TIMEOUT)),
             writer,
             Some(SHUTDOWN_TIMEOUT),
@@ -1055,16 +1017,41 @@ mod tests {
 
     #[test]
     fn explicit_keys_override_disables_key_file_persistence() {
-        let path = PathBuf::from("/tmp/keys.json");
-        assert_eq!(
-            resolve_persist_path(Some(path.clone()), false),
-            Some(path.clone())
-        );
-        assert_eq!(resolve_persist_path(Some(path), true), None);
-        assert_eq!(resolve_persist_path(None, false), None);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = unique_temp_dir("explicit-keys");
+            drop(std::fs::remove_dir_all(&dir));
+            let path = dir.join("keys.json");
+
+            let (_cfg, lease) = prepare_key_file_config(Some(&path), false)
+                .await
+                .expect("prepare with key file");
+            let lease = lease.expect("persistence acquires a lease");
+            assert!(lease.path().is_absolute());
+            assert_eq!(
+                prepare_key_file_config(Some(&path), false).await.err(),
+                Some(ts::Error::ProfileBusy)
+            );
+            drop(lease);
+
+            let (_cfg, lease) = prepare_key_file_config(Some(&path), true)
+                .await
+                .expect("prepare with explicit keys");
+            assert!(lease.is_none());
+
+            let (_cfg, lease) = prepare_key_file_config(None, false)
+                .await
+                .expect("prepare without key file");
+            assert!(lease.is_none());
+
+            drop(std::fs::remove_dir_all(&dir));
+        });
     }
 
-    fn unique_temp_dir(label: &str) -> PathBuf {
+    fn unique_temp_dir(label: &str) -> std::path::PathBuf {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
@@ -1085,11 +1072,13 @@ mod tests {
             drop(std::fs::remove_dir_all(&dir));
             let path = dir.join("keys.json");
 
-            let boot = ts::config::load_key_file(&path, Default::default())
+            let lease = ts::config::KeyFileLease::acquire(&path).expect("acquire lease");
+            let boot = lease
+                .load(Default::default())
                 .await
                 .expect("create fresh key file");
             let (tx, rx) = tokio::sync::watch::channel(boot.clone());
-            let writer = spawn_key_file_writer(path.clone(), rx);
+            let writer = lease.spawn_writer(rx);
 
             let mut rotated = boot.clone();
             rotated.rotate_node_key();
@@ -1102,9 +1091,20 @@ mod tests {
             drop(tx);
 
             assert!(
-                shutdown_and_drain(async { true }, Some(writer), Some(Duration::from_secs(5)))
-                    .await
+                ts::config::shutdown_and_drain(
+                    async { true },
+                    Some(writer),
+                    Some(Duration::from_secs(5))
+                )
+                .await
             );
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600);
+            }
 
             let on_disk = ts::config::load_key_file(&path, ts::config::BadFormatBehavior::Error)
                 .await
@@ -1115,13 +1115,6 @@ mod tests {
                 on_disk.machine_key.public_key(),
                 boot.machine_key.public_key()
             );
-
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-                assert_eq!(mode, 0o600);
-            }
 
             drop(std::fs::remove_dir_all(&dir));
         });
@@ -1138,18 +1131,20 @@ mod tests {
             drop(std::fs::remove_dir_all(&dir));
             let path = dir.join("keys.json");
 
-            let boot = ts::config::load_key_file(&path, Default::default())
+            let lease = ts::config::KeyFileLease::acquire(&path).expect("acquire lease");
+            let boot = lease
+                .load(Default::default())
                 .await
                 .expect("create fresh key file");
             let (tx, rx) = tokio::sync::watch::channel(boot.clone());
-            let writer = spawn_key_file_writer(path.clone(), rx);
+            let writer = lease.spawn_writer(rx);
 
             std::fs::remove_dir_all(&dir).unwrap();
 
             let mut k2 = boot.clone();
             k2.rotate_node_key();
             tx.send_replace(k2);
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            writer.wait_for_failure().await;
 
             std::fs::create_dir_all(&dir).unwrap();
             let mut k3 = boot.clone();
@@ -1159,8 +1154,12 @@ mod tests {
             drop(tx);
 
             assert!(
-                shutdown_and_drain(async { true }, Some(writer), Some(Duration::from_secs(5)))
-                    .await
+                ts::config::shutdown_and_drain(
+                    async { true },
+                    Some(writer),
+                    Some(Duration::from_secs(5))
+                )
+                .await
             );
 
             let on_disk = ts::config::load_key_file(&path, ts::config::BadFormatBehavior::Error)
@@ -1168,6 +1167,52 @@ mod tests {
                 .expect("reload key file after retry");
             assert_eq!(on_disk.node_key.public_key(), k3.node_key.public_key());
             assert_eq!(on_disk.old_node_key, None);
+
+            drop(std::fs::remove_dir_all(&dir));
+        });
+    }
+
+    #[test]
+    fn key_file_writer_retries_last_failed_rotation_without_another_update() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = unique_temp_dir("retry-last");
+            drop(std::fs::remove_dir_all(&dir));
+            let path = dir.join("keys.json");
+
+            let lease = ts::config::KeyFileLease::acquire(&path).expect("acquire lease");
+            let boot = lease
+                .load(Default::default())
+                .await
+                .expect("create fresh key file");
+            let (tx, rx) = tokio::sync::watch::channel(boot.clone());
+            let writer = lease.spawn_writer(rx);
+
+            std::fs::remove_dir_all(&dir).unwrap();
+            let mut k2 = boot.clone();
+            k2.rotate_node_key();
+            tx.send_replace(k2.clone());
+            writer.wait_for_failure().await;
+
+            std::fs::create_dir_all(&dir).unwrap();
+            drop(tx);
+
+            assert!(
+                ts::config::shutdown_and_drain(
+                    async { true },
+                    Some(writer),
+                    Some(Duration::from_secs(5))
+                )
+                .await
+            );
+
+            let on_disk = ts::config::load_key_file(&path, ts::config::BadFormatBehavior::Error)
+                .await
+                .expect("reload key file after retry");
+            assert_eq!(on_disk.node_key.public_key(), k2.node_key.public_key());
 
             drop(std::fs::remove_dir_all(&dir));
         });

@@ -42,19 +42,22 @@ pub fn config_from_erl(erl_config: &HashMap<Atom, Term>) -> NifResult<ConnectCon
     };
     let mut auth_key = None;
 
-    if let Some(value) = erl_config.get(&atoms::keys()) {
+    // The file's identity replaces any `keys:` when the device boots (see `connect`), so rotations
+    // of that same identity are what gets written back. Decode the path first so a malformed
+    // `keys:` does not block a call that supplies a key file.
+    let persist_path = match erl_config.get(&atoms::key_file_path()) {
+        Some(value) => Some(PathBuf::from(value.decode::<&str>()?)),
+        None => None,
+    };
+
+    if persist_path.is_none()
+        && let Some(value) = erl_config.get(&atoms::keys())
+    {
         config.key_state = value
             .decode::<Keystate>()?
             .try_into()
             .map_err(|_| rustler::Error::Atom("badkeys"))?;
     }
-
-    // The file's identity replaces any `keys:` when the device boots (see `connect`), so rotations
-    // of that same identity are what gets written back.
-    let persist_path = match erl_config.get(&atoms::key_file_path()) {
-        Some(value) => Some(PathBuf::from(value.decode::<&str>()?)),
-        None => None,
-    };
 
     if let Some(value) = erl_config.get(&atoms::control_url()) {
         config.control_server_url = value.decode::<&str>()?.parse().map_err(|e| {
