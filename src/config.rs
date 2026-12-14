@@ -11,13 +11,19 @@ use crate::keys::NodeState;
 /// The port mapper's options (see [`Config::port_mapper`]).
 pub use ts_control::PortMapperOptions;
 
-const CONTROL_URL_VAR: &str = "TS_CONTROL_URL";
+pub(crate) const CONTROL_URL_VAR: &str = "TS_CONTROL_URL";
 const HOSTNAME_VAR: &str = "TS_HOSTNAME";
-const AUTHKEY_VAR: &str = "TS_AUTH_KEY";
-const CLIENT_ID_VAR: &str = "TS_CLIENT_ID";
-const CLIENT_SECRET_VAR: &str = "TS_CLIENT_SECRET";
-const ID_TOKEN_VAR: &str = "TS_ID_TOKEN";
-const AUDIENCE_VAR: &str = "TS_AUDIENCE";
+pub(crate) const AUTHKEY_PRIMARY_VAR: &str = "TS_AUTHKEY";
+pub(crate) const AUTHKEY_VAR: &str = "TS_AUTH_KEY";
+pub(crate) const CLIENT_ID_VAR: &str = "TS_CLIENT_ID";
+pub(crate) const CLIENT_SECRET_VAR: &str = "TS_CLIENT_SECRET";
+pub(crate) const ID_TOKEN_VAR: &str = "TS_ID_TOKEN";
+pub(crate) const AUDIENCE_VAR: &str = "TS_AUDIENCE";
+
+/// Read a non-empty environment variable, treating empty strings as unset (Go `os.Getenv` parity).
+pub(crate) fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
 
 /// Config for connecting to Tailscale.
 pub struct Config {
@@ -470,7 +476,7 @@ pub struct Config {
     /// Pre-auth key for non-interactive registration (Go `tsnet.Server.AuthKey`). When set, used as
     /// the registration auth key. If it is an OAuth client secret (prefix `tskey-client-`) and the
     /// `identity-federation` feature is enabled, it is exchanged for an auth key before registration.
-    /// Falls back to the `TS_AUTH_KEY` env var (see [`auth_key_from_env`]). Defaults to `None`.
+    /// Falls back to `TS_AUTHKEY`, then `TS_AUTH_KEY` (see [`auth_key_from_env`]). Defaults to `None`.
     pub auth_key: Option<String>,
 
     /// OAuth client ID for workload-identity federation (Go `tsnet.Server.ClientID`). SaaS-only;
@@ -538,38 +544,40 @@ impl Config {
     ///
     /// - `control_server_url` from `TS_CONTROL_URL`
     /// - `requested_hostname` from `TS_HOSTNAME`
-    /// - `auth_key` from `TS_AUTH_KEY`
+    /// - `auth_key` from `TS_AUTHKEY`, falling back to `TS_AUTH_KEY`
     /// - `client_id` from `TS_CLIENT_ID`
     /// - `client_secret` from `TS_CLIENT_SECRET`
     /// - `id_token` from `TS_ID_TOKEN`
     /// - `audience` from `TS_AUDIENCE`
+    ///
+    /// Empty environment variables are treated as unset, matching Go's `tsnet/tsnet.go:795-838`.
     pub fn default_from_env() -> Config {
         let mut config = Config::default();
 
-        if let Ok(u) = std::env::var(CONTROL_URL_VAR) {
+        if let Some(u) = non_empty_env(CONTROL_URL_VAR) {
             match u.parse() {
                 Ok(u) => config.control_server_url = u,
                 Err(e) => {
                     tracing::error!(error = %e, "parsing {CONTROL_URL_VAR} (fall back to default value)");
                 }
             }
-        };
+        }
 
-        config.requested_hostname = std::env::var(HOSTNAME_VAR).ok();
+        config.requested_hostname = non_empty_env(HOSTNAME_VAR);
 
         if let Some(auth_key) = auth_key_from_env() {
             config.auth_key = Some(auth_key);
         }
-        if let Ok(client_id) = std::env::var(CLIENT_ID_VAR) {
+        if let Some(client_id) = non_empty_env(CLIENT_ID_VAR) {
             config.client_id = Some(client_id);
         }
-        if let Ok(client_secret) = std::env::var(CLIENT_SECRET_VAR) {
+        if let Some(client_secret) = non_empty_env(CLIENT_SECRET_VAR) {
             config.client_secret = Some(client_secret);
         }
-        if let Ok(id_token) = std::env::var(ID_TOKEN_VAR) {
+        if let Some(id_token) = non_empty_env(ID_TOKEN_VAR) {
             config.id_token = Some(id_token);
         }
-        if let Ok(audience) = std::env::var(AUDIENCE_VAR) {
+        if let Some(audience) = non_empty_env(AUDIENCE_VAR) {
             config.audience = Some(audience);
         }
 
@@ -591,9 +599,11 @@ impl Config {
     }
 }
 
-/// Load an auth key from the `TS_AUTH_KEY` environment variable.
+/// Load an auth key from `TS_AUTHKEY`, falling back to `TS_AUTH_KEY` (Go `tsnet/tsnet.go:799-802`).
+///
+/// Empty values are treated as unset.
 pub fn auth_key_from_env() -> Option<String> {
-    std::env::var(AUTHKEY_VAR).ok()
+    non_empty_env(AUTHKEY_PRIMARY_VAR).or_else(|| non_empty_env(AUTHKEY_VAR))
 }
 
 /// Load key state from a path on the filesystem, or create a file with a new key state if
@@ -1073,6 +1083,52 @@ mod tests {
                 mtu: Some(1280),
             })
         );
+    }
+
+    #[test]
+    fn env_authkey_and_empty_var_parity() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "config::tests::env_authkey_and_empty_var_child",
+                "--nocapture",
+            ])
+            .env("TS_AUTHKEY", "tskey-primary")
+            .env("TS_AUTH_KEY", "tskey-legacy")
+            .env("TS_CONTROL_URL", "https://headscale.example.com")
+            .env("TS_CLIENT_ID", "")
+            .env("TS_CLIENT_SECRET", "csecret-env")
+            .env("TS_ID_TOKEN", "idtok-env")
+            .env("TS_AUDIENCE", "aud-env")
+            .output()
+            .unwrap();
+        let report = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.status.success(), "{report}");
+        assert!(
+            report.contains("test result: ok. 1 passed; 0 failed"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn env_authkey_and_empty_var_child() {
+        assert_eq!(auth_key_from_env().as_deref(), Some("tskey-primary"));
+        let cfg = Config::default_from_env();
+        assert_eq!(cfg.auth_key.as_deref(), Some("tskey-primary"));
+        assert_eq!(
+            cfg.control_server_url.as_str(),
+            "https://headscale.example.com/"
+        );
+        assert_eq!(cfg.client_id, None, "empty TS_CLIENT_ID must be unset");
+        assert_eq!(cfg.client_secret.as_deref(), Some("csecret-env"));
+        assert_eq!(cfg.id_token.as_deref(), Some("idtok-env"));
+        assert_eq!(cfg.audience.as_deref(), Some("aud-env"));
     }
 }
 
