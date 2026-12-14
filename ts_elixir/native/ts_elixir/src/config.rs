@@ -1,10 +1,11 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, path::PathBuf};
 
 use rustler::{Atom, Encoder, NifResult, Term};
 
 mod atoms {
     rustler::atoms! {
         keys,
+        key_file_path,
         control_url,
         hostname,
         tags,
@@ -21,13 +22,20 @@ mod atoms {
     }
 }
 
-/// Load a [`tailscale::Config`] from the specified `erl_config`.
+/// Decoded options from an Elixir connect option map.
+pub struct ConnectConfig {
+    pub config: tailscale::Config,
+    pub auth_key: Option<String>,
+    /// Key-file path whose identity the device boots with and which every node key rotation is
+    /// written back to. It wins over `keys:`, as `connect/2` always did.
+    pub persist_path: Option<PathBuf>,
+}
+
+/// Load a [`ConnectConfig`] from the specified `erl_config`.
 ///
-/// `erl_config` is expected to be a keyword list. Any keys missing from the list will adopt
-/// default values.
-pub fn config_from_erl(
-    erl_config: &HashMap<Atom, Term>,
-) -> NifResult<(tailscale::Config, Option<String>)> {
+/// `erl_config` is expected to be a keyword list converted to a map. Any keys missing from the map
+/// will adopt default values.
+pub fn config_from_erl(erl_config: &HashMap<Atom, Term>) -> NifResult<ConnectConfig> {
     let mut config = tailscale::Config {
         client_name: Some("ts_elixir".to_owned()),
         ..Default::default()
@@ -40,6 +48,13 @@ pub fn config_from_erl(
             .try_into()
             .map_err(|_| rustler::Error::Atom("badkeys"))?;
     }
+
+    // The file's identity replaces any `keys:` when the device boots (see `connect`), so rotations
+    // of that same identity are what gets written back.
+    let persist_path = match erl_config.get(&atoms::key_file_path()) {
+        Some(value) => Some(PathBuf::from(value.decode::<&str>()?)),
+        None => None,
+    };
 
     if let Some(value) = erl_config.get(&atoms::control_url()) {
         config.control_server_url = value.decode::<&str>()?.parse().map_err(|e| {
@@ -107,7 +122,11 @@ pub fn config_from_erl(
         config.forward_exit_egress = value.decode()?;
     }
 
-    Ok((config, auth_key))
+    Ok(ConnectConfig {
+        config,
+        auth_key,
+        persist_path,
+    })
 }
 
 #[derive(rustler::NifStruct, Debug, Clone)]
