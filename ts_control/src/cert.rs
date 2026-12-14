@@ -23,57 +23,29 @@
 //! 3. node tells Let's Encrypt the challenge is ready; LE validates the TXT,
 //! 4. node finalizes the order and downloads the signed leaf + chain *from LE*,
 //! 5. node assembles a [`rustls::sign::CertifiedKey`] and serves it, renewing at
-//!    ~2/3 of lifetime (with ARI).
+//!    2/3 of lifetime (upstream also checks ARI first via `feature/acme/cert.go:188-196`,
+//!    falling back to 2/3 of lifetime when ARI is unavailable).
 //!
 //! (DNS-01 is used for `*.ts.net`; TLS-ALPN-01 is used for Funnel/BYO domains;
 //! HTTP-01 is not used.)
 //!
-//! ## Gap verdict for THIS fork (fail-closed seam, no fake cert)
+//! ## Status in this crate
 //!
-//! The control client in this crate (`ts_control::tokio`) implements exactly
-//! these control RPCs and **no others**:
+//! - **With the `acme` feature**: [`crate::acme`] implements the client-side ACME DNS-01
+//!   engine, [`crate::tokio::set_dns`] implements the `POST /machine/set-dns` Noise RPC, and
+//!   [`crate::cert_cache::CertCache`] caches issued certificates per domain, renews them in the
+//!   background at 2/3 of lifetime (`feature/acme/cert.go:234-252`) with exponential retry
+//!   backoff on failure, and serves renewed certificates to new handshakes via
+//!   [`crate::cert_cache::DomainCertResolver`] without restarting listeners. ACME Renewal
+//!   Information (ARI, `feature/acme/cert.go:307-341`) is not yet implemented, so renewal uses
+//!   Go's expiry-based 2/3 lifetime rule directly.
+//! - **Without the `acme` feature**: [`get_certificate`] remains **fail-closed**, returning
+//!   [`CertError::Unimplemented`] after the tailnet-name check — never self-signing and never
+//!   downgrading to plaintext.
 //!
-//! - `GET /key`            — control/Noise public key fetch ([`crate::tokio::connect`])
-//! - `POST /ts2021`        — Noise (ts2021) handshake upgrade
-//! - `POST /machine/register` — node registration ([`crate::tokio::register`])
-//! - `POST /machine/map`   — netmap stream + endpoint/derp updates
-//! - ping-response callback (`/machine/.../ping`)
-//!
-//! There is **no** `POST /machine/set-dns` client and **no** ACME engine. Neither
-//! the DNS-01 TXT publish RPC nor the LE-facing order/challenge/finalize state
-//! machine exists, so a node cannot obtain a publicly trusted cert for its
-//! `*.ts.net` name here.
-//!
-//! Because issuing a real cert is impossible and self-signing for production is
-//! forbidden (it would not be publicly trusted and would teach callers to expect
-//! a working `ListenTLS`), [`get_certificate`] returns
-//! [`CertError::Unimplemented`] naming exactly what is missing. This is
-//! **fail-closed**: no self-signed fallback, no plaintext downgrade.
-//!
-//! ## What a future implementation needs (so this seam can be filled in place)
-//!
-//! - A **client-side ACME engine** (talks to Let's Encrypt directly, not to
-//!   control): ACME account key + cert key generation (ECDSA P-256 via `rcgen`,
-//!   ring-only), JWS-signed order/authz/challenge/finalize, and leaf+chain
-//!   download. Renew at ~2/3 lifetime.
-//! - A `POST /machine/set-dns` Noise RPC client to publish the
-//!   `_acme-challenge.<name>` TXT record (body carries `NodeKey`; see step 2
-//!   above). Add it alongside the existing RPCs in [`crate::tokio`]
-//!   (`register.rs` is the template; the Noise transport is `connect.rs`).
-//! - Local ACME account-key persistence keyed to the node identity.
-//!
-//! **Deployment caveat (why this is currently stubbed, not built):** a
-//! self-hosted control plane target may return **HTTP 501
-//! NotImplemented** for `/machine/set-dns`. A client-side ACME engine therefore
-//! cannot complete a DNS-01 challenge against such a control plane — the issuance path
-//! is non-functional until the control plane grows `set-dns` + a real backing DNS zone
-//! (separate, out-of-repo work). Building the ACME engine here without that would
-//! be dead code against the actual control plane.
-//!
-//! Once both pieces land (and control answers `set-dns`), replace the
-//! [`CertError::Unimplemented`] branch in [`get_certificate`] with: open order ->
-//! publish TXT via `set-dns` -> finalize -> assemble [`CertifiedKey`] from the
-//! LE-returned chain + locally held key via [`certified_key_from_pem`].
+//! **Deployment caveat:** a self-hosted control plane target may return **HTTP 501
+//! NotImplemented** for `/machine/set-dns`, in which case DNS-01 issuance fails closed with
+//! [`CertError::Acme`] until the control plane implements `set-dns` and backs the DNS zone.
 
 use tokio_rustls::rustls::{
     pki_types::{CertificateDer, PrivateKeyDer},

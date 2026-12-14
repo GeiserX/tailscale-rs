@@ -159,7 +159,7 @@ async fn build_c2n_response(request: &Request<String>, config: &crate::Config) -
         _ => {}
     }
     // The remaining exact-path routes (`c2n` module), with the same method rules.
-    if let Some(response) = c2n::answer(request) {
+    if let Some(response) = c2n::answer(request, config.cert_cache.as_deref()) {
         return response;
     }
     // Then prefix handlers, exactly as Go walks `c2nPrefixHandlers` after both exact-match lookups
@@ -1064,6 +1064,82 @@ mod tests {
             let resp = build_c2n_response(&c2n_request(&raw), &config).await;
             assert_eq!(resp, want, "{ampersands} empty pairs before domain");
         }
+    }
+
+    /// `GET /tls-cert-status` with `acme` reads the live [`crate::CertCache`] (Go
+    /// `feature/acme/c2n.go:49-83`): `Missing` before issuance, `Valid` with UTC RFC3339
+    /// `NotBefore`/`NotAfter` while valid, and `Expired` once the clock passes `NotAfter`.
+    #[cfg(feature = "acme")]
+    #[tokio::test]
+    async fn c2n_tls_cert_status_reads_cert_cache() {
+        use std::sync::{Arc, RwLock};
+
+        use chrono::{DateTime, TimeDelta, TimeZone as _, Utc};
+
+        #[derive(Debug)]
+        struct TestClock(RwLock<DateTime<Utc>>);
+        impl crate::CertClock for TestClock {
+            fn now(&self) -> DateTime<Utc> {
+                *self.0.read().unwrap()
+            }
+        }
+
+        let nb = Utc.with_ymd_and_hms(2026, 2, 1, 12, 0, 0).unwrap();
+        let na = nb + TimeDelta::days(90);
+        let clock = Arc::new(TestClock(RwLock::new(nb + TimeDelta::days(1))));
+        let cache = Arc::new(crate::CertCache::with_clock(
+            Arc::clone(&clock) as Arc<dyn crate::CertClock>
+        ));
+        let config = crate::Config {
+            cert_cache: Some(Arc::clone(&cache)),
+            ..Default::default()
+        };
+
+        let raw = "GET /tls-cert-status?domain=node.tail.ts.net HTTP/1.1\r\nHost: c2n\r\n\r\n";
+
+        // Before insertion: Missing.
+        assert_eq!(
+            build_c2n_response(&c2n_request(raw), &config).await,
+            go_json("{\"Error\":\"no certificate\",\"Missing\":true}\n")
+        );
+
+        // Insert a valid cert for `node.tail.ts.net`.
+        let mut params = rcgen::CertificateParams::new(vec!["node.tail.ts.net".into()]).unwrap();
+        let epoch = rcgen::date_time_ymd(1970, 1, 1);
+        params.not_before = epoch + std::time::Duration::from_secs(nb.timestamp() as u64);
+        params.not_after = epoch + std::time::Duration::from_secs(na.timestamp() as u64);
+        let kp = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&kp).unwrap();
+        let cert_pem = cert.pem();
+        let key_pem = kp.serialize_pem();
+        let certified = Arc::new(
+            crate::certified_key_from_pem(cert_pem.as_bytes(), key_pem.as_bytes()).unwrap(),
+        );
+        cache
+            .insert(
+                "node.tail.ts.net",
+                crate::CertBundle {
+                    certified,
+                    cert_chain_pem: cert_pem,
+                    key_pem,
+                },
+            )
+            .unwrap();
+
+        // While valid: Valid + RFC3339 NotBefore / NotAfter.
+        assert_eq!(
+            build_c2n_response(&c2n_request(raw), &config).await,
+            go_json(
+                "{\"Valid\":true,\"NotBefore\":\"2026-02-01T12:00:00Z\",\"NotAfter\":\"2026-05-02T12:00:00Z\"}\n"
+            )
+        );
+
+        // Advance clock past NotAfter: Expired.
+        *clock.0.write().unwrap() = na + TimeDelta::seconds(1);
+        assert_eq!(
+            build_c2n_response(&c2n_request(raw), &config).await,
+            go_json("{\"Error\":\"cert expired\",\"Expired\":true}\n")
+        );
     }
 
     /// Go builds its 405 set in `ipn/ipnlocal/c2n.go:127-131`, before `cert.go:81` registers
