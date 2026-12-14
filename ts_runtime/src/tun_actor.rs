@@ -2379,11 +2379,17 @@ impl Message<WithdrawalCleanupRetry> for TunActor {
     type Reply = ();
 
     async fn handle(&mut self, msg: WithdrawalCleanupRetry, ctx: &mut Context<Self, Self::Reply>) {
-        if msg.generation != self.withdrawal_cleanup_gen || !self.withdrawal_retry_needed() {
+        if msg.generation != self.withdrawal_cleanup_gen {
             return;
         }
         self.withdrawal_cleanup_retry = None;
         self.withdrawal_cleanup_for_withdrawn = None;
+        if !self.withdrawal_retry_needed() {
+            // State changed outside a syncing handler (a self-key expiry wake): reset, so the
+            // next failure arms a fresh timer instead of seeing this finished one.
+            self.sync_withdrawal_cleanup_retry(ctx.actor_ref().downgrade());
+            return;
+        }
         if self.withdrawn {
             if self.route_apply_pending {
                 let exit_node_configured = self.env.exit_node().is_some();
@@ -7362,6 +7368,85 @@ mod tests {
                     .is_empty(),
                 "disabling exit_node while withdrawn must still clear the LAN cache"
             );
+        }
+
+        // Probe (rev947l): a self-key expiry wake that completes a pending DNS withdrawal must not
+        // leave a dead retry handle behind, or a later withdrawn route-cleanup failure is never
+        // retried by the timer.
+        #[tokio::test(start_paused = true)]
+        async fn expiry_wake_clearing_dns_pending_keeps_cleanup_retry_armable() {
+            let (actor, _env, prefs, _dns_health_rx, router_health_rx, _shutdown) =
+                spawn_tun_actor_with_health(true).await;
+            let (host, log) = FakeHostNet::pair();
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["tailnet.ts.net"]))))
+                .await
+                .unwrap();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            prefs
+                .exit_node
+                .send_replace(Some(ts_control::ExitNodeSelector::StableId(
+                    ts_control::StableNodeId("exit".to_owned()),
+                )));
+            let exit = super::tailnet_peer("exit", 2, "100.64.0.2", &["0.0.0.0/0"]);
+            let live = peer_state_with(&[&exit]);
+            let withdrawn = Arc::new(PeerState {
+                withdrawn: true,
+                ..(*live).clone()
+            });
+            async fn settle(d: Duration) {
+                tokio::time::advance(d).await;
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            actor.ask(live).await.unwrap();
+
+            // Withdrawal: routes go out, DNS revert fails -> DNS retry armed (1s).
+            log.lock()
+                .unwrap()
+                .dns_results
+                .push_back(Err("resolvectl busy".into()));
+            actor.ask(withdrawn.clone()).await.unwrap();
+
+            // The expiry wake reverts DNS before the timer fires.
+            actor
+                .ask(crate::tun_actor::SelfKeyExpiryWake)
+                .await
+                .unwrap();
+            assert!(
+                log.lock()
+                    .unwrap()
+                    .dns_calls
+                    .last()
+                    .unwrap()
+                    .nameservers
+                    .is_empty()
+            );
+            // The old timer fires with nothing left to do.
+            settle(Duration::from_secs(1)).await;
+
+            // Still withdrawn, a later route cleanup fails: the timer must retry it.
+            log.lock()
+                .unwrap()
+                .route_results
+                .push_back(Err("cleanup: 0.0.0.0/1: busy".into()));
+            actor.ask(withdrawn).await.unwrap();
+            assert!(router_health_rx.borrow().is_some());
+            let after = log.lock().unwrap().route_calls.len();
+            settle(Duration::from_secs(120)).await;
+            assert!(
+                log.lock().unwrap().route_calls.len() > after,
+                "withdrawn route cleanup failure must be retried by the timer"
+            );
+            assert!(router_health_rx.borrow().is_none());
         }
 
         // Killing the actor runs teardown exactly once and leaves no dangling host state.
