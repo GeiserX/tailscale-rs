@@ -129,6 +129,9 @@ where
 ///
 /// A `null` list is empty. A `null` entry is skipped: Go decodes it as `""`, which `parseIPSet`
 /// refuses. An entry that is not a string at all still fails the decode, as it does in Go.
+///
+/// A capability written with JSON escapes is skipped too. Go unescapes it and keeps the
+/// capability, but [`SrcIp::NodeCap`] borrows from the frame and an unescaped copy cannot.
 pub(crate) fn deserialize_skipping_invalid<'de, 'a, D>(
     deserializer: D,
 ) -> Result<alloc::vec::Vec<SrcIp<'a>>, D::Error>
@@ -155,13 +158,9 @@ where
             },
             Some(crate::CowStr(Cow::Owned(s))) => match IpRange::try_from(s.as_str()) {
                 Ok(range) => out.push(SrcIp::IpRange(range)),
+                // An escaped capability cannot borrow from the frame, so it is skipped: that only
+                // narrows the rule, where an error would reject the whole `MapResponse`.
                 Err(_) => {
-                    if s.starts_with("cap:") {
-                        return Err(serde::de::Error::invalid_type(
-                            serde::de::Unexpected::Str(&s),
-                            &"a borrowed capability string",
-                        ));
-                    }
                     tracing::warn!(
                         entry = s.as_str(),
                         "packet filter: skipping a SrcIPs entry that does not parse"

@@ -555,10 +555,17 @@ mod test {
             }]
         );
 
-        // Capability entries borrow from the input slice; an escaped capability cannot borrow.
-        assert!(
-            serde_json::from_str::<FilterRule>(r#"{ "SrcIPs": ["cap:a\u0041"], "DstPorts": [] }"#)
-                .is_err()
+        // Capability entries borrow from the input slice, so an escaped capability cannot be kept.
+        // Go unescapes it and keeps the capability; skipping it here only narrows the rule, where
+        // an error would reject the whole `MapResponse`.
+        let rule = serde_json::from_str::<FilterRule>(
+            r#"{ "SrcIPs": ["c\u0061p:a\u0041", "cap:\u0062", "100.64.0.1"], "DstPorts": [] }"#,
+        )
+        .expect("an escaped capability must be skipped, not fail the frame");
+        let rule = rule.into_network().expect("network rule");
+        assert_eq!(
+            rule.src_ips,
+            alloc::vec![SrcIp::from("100.64.0.1".parse::<IpAddr>().unwrap())]
         );
     }
 
