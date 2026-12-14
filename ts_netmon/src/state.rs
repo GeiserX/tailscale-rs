@@ -70,6 +70,19 @@ impl NetworkState {
         iface.prefixes.extend(prefix);
     }
 
+    /// IP addresses assigned to the current default-route interface, if known
+    /// (Go v1.106.0 `st.InterfaceIPs[st.DefaultRouteInterface]`,
+    /// wgengine/magicsock/magicsock.go:4082-4083).
+    pub fn default_route_ips(&self) -> Vec<IpAddr> {
+        let Some(name) = self.default_route.as_deref() else {
+            return Vec::new();
+        };
+        let Some(iface) = self.interfaces.get(name) else {
+            return Vec::new();
+        };
+        iface.prefixes.iter().map(|(ip, _)| *ip).collect()
+    }
+
     fn paths(&self) -> impl Iterator<Item = (&str, bool, IpAddr, u8)> {
         self.interfaces
             .iter()
@@ -186,5 +199,16 @@ mod tests {
             Some(Minor { viable: true })
         );
         assert_eq!(new.change(&old, Duration::from_secs(600)), Some(Major));
+    }
+
+    #[test]
+    fn default_route_ips_returns_only_default_interface_addresses() {
+        let state = online();
+        assert_eq!(
+            state.default_route_ips(),
+            vec!["192.0.2.1".parse::<IpAddr>().unwrap()]
+        );
+        let none = NetworkState::default();
+        assert!(none.default_route_ips().is_empty());
     }
 }

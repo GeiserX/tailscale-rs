@@ -357,6 +357,8 @@ pub struct DirectManager {
     /// `only-tcp-443` kick it.
     #[cfg(feature = "portmapper")]
     portmap: Option<crate::portmap::PortmapHandle>,
+    #[cfg(feature = "network-monitor")]
+    network_monitor: bool,
     #[allow(dead_code)]
     tasks: JoinSet<()>,
 }
@@ -437,9 +439,15 @@ impl DirectManager {
             Some(sock) => {
                 let r = sock.rebind().await;
                 self.portmap_note_rebind(sock);
+                if r.is_ok() {
+                    self.notify_derp_rebind().await;
+                }
                 r
             }
-            None => Ok(()),
+            None => {
+                self.notify_derp_rebind().await;
+                Ok(())
+            }
         }
     }
 
@@ -477,7 +485,9 @@ impl DirectManager {
     #[message]
     pub async fn rebind_and_reprobe(&self) -> Result<(), ts_magicsock::Error> {
         let Some(sock) = self.sock.as_ref() else {
-            // Inert / DERP-only: nothing to rebind or probe.
+            // Inert / DERP-only: no UDP socket to rebind, but active DERP connections still need
+            // the post-rebind check.
+            self.notify_derp_rebind().await;
             return Ok(());
         };
 
@@ -488,7 +498,12 @@ impl DirectManager {
         self.portmap_note_rebind(sock);
         rebound?;
 
-        // 2. Re-ping candidates now on the new socket (every best is None post-rebind, so this
+        // 2. Check active DERP connections against the default-route interface IPs (or ping them
+        //    if interface state is unavailable), matching Go `Conn.Rebind`
+        //    (wgengine/magicsock/magicsock.go:4079-4089, derp.go:915-942).
+        self.notify_derp_rebind().await;
+
+        // 3. Re-ping candidates now on the new socket (every best is None post-rebind, so this
         //    re-pings every candidate of every active peer under the normal cadence gates; idle
         //    peers wait for traffic). A send error is non-fatal: the periodic pinger backstops it.
         if let Err(e) = sock.send_pings().await {
@@ -547,6 +562,27 @@ impl DirectManager {
         }
         #[cfg(not(feature = "portmapper"))]
         let _ = sock;
+    }
+
+    /// Ask [`Multiderp`] to close DERP connections bound to an IP that left the default-route
+    /// interface and ping the rest (Go v1.106.0 `Conn.Rebind` -> `maybeCloseDERPsOnRebind`,
+    /// wgengine/magicsock/magicsock.go:4079-4089).
+    async fn notify_derp_rebind(&self) {
+        #[cfg(feature = "network-monitor")]
+        let local_ips = if self.network_monitor {
+            crate::netmon::default_route_ips().await
+        } else {
+            None
+        };
+        #[cfg(not(feature = "network-monitor"))]
+        let local_ips = None;
+        if let Err(e) = self
+            .multiderp
+            .tell(multiderp::RebindCheck { local_ips })
+            .await
+        {
+            tracing::trace!(error = %e, "notifying multiderp of rebind");
+        }
     }
 
     /// One immediate STUN sweep from the bound socket, gated like the periodic prober (skip while
@@ -1480,6 +1516,8 @@ impl kameo::Actor for DirectManager {
                     peer_activity: env.peer_activity.clone(),
                     #[cfg(feature = "portmapper")]
                     portmap: None,
+                    #[cfg(feature = "network-monitor")]
+                    network_monitor: env.network_monitor,
                     tasks,
                 });
             }
@@ -1607,6 +1645,8 @@ impl kameo::Actor for DirectManager {
             peer_activity: env.peer_activity.clone(),
             #[cfg(feature = "portmapper")]
             portmap,
+            #[cfg(feature = "network-monitor")]
+            network_monitor: env.network_monitor,
             tasks,
         })
     }

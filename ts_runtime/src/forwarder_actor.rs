@@ -287,23 +287,11 @@ impl kameo::Actor for ForwarderActor {
                     reject_budget.clone(),
                 )
             }
-            DialerChoice::HostExit if env.exit_node_dns.is_some() => spawn_forwarder(
-                &mut joinset,
-                channel.clone(),
-                routes,
-                ExitDnsDialer::new(HostExitDialer, env.exit_node_dns.expect("checked by guard")),
-                all_ports,
-                tcp_ports,
-                udp_ports,
-                netstack_down_tx.clone(),
-                reject_up.clone(),
-                reject_budget.clone(),
-            ),
             DialerChoice::HostExit => spawn_forwarder(
                 &mut joinset,
                 channel.clone(),
                 routes,
-                HostExitDialer,
+                ExitDnsDialer::with_resolver(HostExitDialer, env.exit_host_resolver()),
                 all_ports,
                 tcp_ports,
                 udp_ports,
@@ -397,7 +385,7 @@ impl kameo::Actor for ForwarderActor {
             all_ports,
             exit_egress = env.forward_exit_egress,
             exit_proxy = env.exit_proxy.is_some(),
-            exit_node_dns = ?env.exit_node_dns,
+            exit_node_dns = ?*env.exit_host_resolver().borrow(),
             dialer = ?choice,
             "forwarder started"
         );

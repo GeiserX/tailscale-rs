@@ -1594,6 +1594,15 @@ impl Device {
         self.runtime.accept_routes()
     }
 
+    /// Update [`Config::exit_node_dns`] for new redirected DNS flows and peerAPI DoH requests.
+    /// Use a trusted, operator-selected resolver. Host lookups remain disabled with an exit
+    /// proxy or without exit egress. `None` restores the default refusal of private DNS
+    /// destinations and the usual peerAPI fallback to tailnet resolvers. Existing sockets,
+    /// host DNS settings and the control connection are unaffected.
+    pub fn set_exit_node_dns(&self, resolver: Option<SocketAddr>) {
+        self.runtime.set_exit_node_dns(resolver);
+    }
+
     /// Toggle whether this node accepts the tailnet's DNS configuration at runtime, without
     /// recreating the [`Device`] — the equivalent of Go `tsnet`'s `LocalClient.EditPrefs(CorpDNS)` /
     /// `tailscale set --accept-dns`.

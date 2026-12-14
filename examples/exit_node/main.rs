@@ -9,7 +9,8 @@
 //!
 //! The auth key is read from a file (never argv or logs) and is only needed for the first
 //! registration; afterwards the identity in `--state-dir` is reused. Alternatively,
-//! `--interactive` prints a login URL to approve in a browser.
+//! `--interactive` prints a login URL to approve in a browser. Use a private local state
+//! directory, dedicated to one runner. The runner saves accepted node-key changes there.
 //!
 //! ```sh
 //! TS_RS_EXPERIMENT=this_is_unstable_software \
@@ -19,6 +20,10 @@
 //!
 //! The advertised route still has to be approved in the admin console (or by an `autoApprovers`
 //! policy) before peers can select this node.
+//!
+//! On Linux and macOS, building with `--features network-monitor` automatically enables
+//! direct-path recovery after link changes and refreshes the implicit exit DNS resolver
+//! from `/etc/resolv.conf` every 30 seconds. An explicit `--exit-dns` stays fixed.
 //!
 //! `--portmap-probe` runs a one-shot NAT-PMP/PCP check instead of the node, before any identity,
 //! state or control connection exists: it maps a dedicated test port on the LAN gateway, each
@@ -30,7 +35,7 @@
 //! cargo run --release --example exit_node -- --portmap-probe --portmap-hold 60
 //! ```
 
-use std::{error::Error, path::PathBuf, time::Duration};
+use std::{error::Error, net::SocketAddr, path::PathBuf, time::Duration};
 
 use clap::Parser;
 use tailscale::{Config, Device, RegistrationError, config::BadFormatBehavior};
@@ -38,10 +43,18 @@ use tailscale::{Config, Device, RegistrationError, config::BadFormatBehavior};
 use tokio::signal::unix::{SignalKind, signal};
 use tracing_subscriber::filter::LevelFilter;
 
+mod identity;
+
+// This standalone runner owns link recovery. Embedders still choose it through Config.
+const MONITOR_NETWORK: bool = cfg!(all(
+    feature = "network-monitor",
+    any(target_os = "linux", target_os = "macos")
+));
 #[derive(clap::Parser)]
 #[command(version, about)]
 struct Args {
-    /// Directory holding this node's persisted identity (`keys.json`). Created if missing.
+    /// Dedicated, writable local directory holding this node's identity (`keys.json`).
+    /// Created if missing. The runner holds `keys.lock` here until shutdown.
     #[arg(long, required_unless_present = "portmap_probe")]
     state_dir: Option<PathBuf>,
 
@@ -72,7 +85,8 @@ struct Args {
     no_advertise: bool,
 
     /// Resolver that answers exit-node users' DNS aimed at resolvers this node can't reach (their
-    /// LAN/hotspot resolver). Defaults to the first `nameserver` in /etc/resolv.conf.
+    /// LAN/hotspot resolver). Defaults to the first usable IPv4 nameserver in /etc/resolv.conf.
+    /// An explicit address stays fixed across network changes.
     #[arg(long)]
     exit_dns: Option<std::net::SocketAddr>,
 
@@ -172,6 +186,10 @@ struct Args {
 }
 
 impl Args {
+    fn refresh_exit_dns(&self) -> bool {
+        MONITOR_NETWORK && !self.no_advertise && !self.no_exit_dns && self.exit_dns.is_none()
+    }
+
     /// The node's port-mapper options: this runner's defaults are suppression of non-public
     /// external addresses and idle renewal with peers; the flags revert either to Go's behaviour.
     fn port_mapper_options(&self) -> tailscale::config::PortMapperOptions {
@@ -279,14 +297,20 @@ fn main() -> Result<(), Box<dyn Error>> {
         let code = run_portmap_probe(&args)?;
         std::process::exit(code);
     }
+    // Keep the lock until the runtime has joined even a slow blocking file replacement.
+    let state_dir = args
+        .state_dir
+        .as_deref()
+        .ok_or("--state-dir is required unless --portmap-probe is given")?;
+    let (key_file, _lock) = identity::acquire(state_dir)?;
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(args.worker_threads.max(1))
         .enable_all()
         .build()?
-        .block_on(run(args))
+        .block_on(run(args, key_file))
 }
 
-async fn run(args: Args) -> Result<(), Box<dyn Error>> {
+async fn run(args: Args, key_file: PathBuf) -> Result<(), Box<dyn Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::builder()
@@ -295,12 +319,6 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
         )
         .init();
 
-    let state_dir = args
-        .state_dir
-        .clone()
-        .ok_or("--state-dir is required unless --portmap-probe is given")?;
-    tokio::fs::create_dir_all(&state_dir).await?;
-    let key_file = state_dir.join("keys.json");
     let first_run = !tokio::fs::try_exists(&key_file).await?;
 
     let auth_key = match (&args.auth_key_file, first_run) {
@@ -313,8 +331,10 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
 
     let exit_dns = if args.no_exit_dns {
         None
+    } else if let Some(resolver) = args.exit_dns {
+        Some(resolver)
     } else {
-        args.exit_dns.or_else(system_resolver)
+        system_resolver().await
     };
     tracing::info!(?exit_dns, "exit-node DNS for unreachable resolvers");
 
@@ -337,13 +357,94 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
         peerapi_port: (args.peerapi_port != 0).then_some(args.peerapi_port),
         tcp_buffer_size: args.tcp_buffer_size,
         wireguard_listen_port: Some(args.port),
+        network_monitor: MONITOR_NETWORK,
         netmap_cache_dir: None,
         disable_port_mapper: args.no_portmapper,
         port_mapper: args.port_mapper_options(),
         ..Config::default()
     };
 
-    let dev = Device::new(&config, auth_key).await?;
+    // Catch service-manager stops during login, too. Every exit after Device::new
+    // (including a setup error) must stop the publisher, then drain the last update.
+    #[cfg(unix)]
+    let stop = {
+        let mut sigterm = signal(SignalKind::terminate())?;
+        let mut sigint = signal(SignalKind::interrupt())?;
+        async move {
+            tokio::select! {
+                _ = sigterm.recv() => {},
+                _ = sigint.recv() => {},
+            }
+            Ok::<(), std::io::Error>(())
+        }
+    };
+    #[cfg(not(unix))]
+    let stop = tokio::signal::ctrl_c();
+    tokio::pin!(stop);
+    let Some(dev) = start_or_stop(Device::new(&config, auth_key), &mut stop).await? else {
+        tracing::info!("stopped during startup");
+        return Ok(());
+    };
+    let mut writer = tokio::spawn(identity::persist(dev.watch_key_state(), key_file));
+    let mut early_exit = None;
+    let result = tokio::select! {
+        result = serve(&dev, &args, exit_dns) => result,
+        stopped = &mut stop => stopped.map_err(Into::into),
+        joined = &mut writer => {
+            // A failed registration publishes the reason, then closes the key channel.
+            // Keep that reason even if the writer finishes before the login waiter wakes.
+            let outcome = match (&joined, dev.device_state()) {
+                (_, tailscale::DeviceState::Failed(err)) => Err(err.into()),
+                (Ok(Ok(())), _) => Err("identity channel closed unexpectedly".into()),
+                _ => Ok(()),
+            };
+            early_exit = Some(joined);
+            outcome
+        }
+    };
+
+    tracing::info!("shutting down");
+    let clean = dev.shutdown(Some(Duration::from_secs(5))).await;
+    let drained = match early_exit {
+        Some(joined) => Ok(joined),
+        None => tokio::time::timeout(Duration::from_secs(5), writer).await,
+    };
+    // Keep panic payloads out of logs. If setup and draining both failed, surface both.
+    let saved: Result<(), Box<dyn Error>> = match drained {
+        Ok(Ok(saved)) => saved.map_err(Into::into),
+        Ok(Err(err)) if err.is_panic() => Err("identity writer panicked".into()),
+        Ok(Err(_)) => Err("identity writer cancelled".into()),
+        Err(_) => Err("timed out draining identity updates".into()),
+    };
+    if let Err(err) = &saved {
+        tracing::error!(%err, "could not finish saving the accepted identity");
+    }
+    tracing::info!(clean, "stopped");
+    result.and(saved)
+}
+
+/// Race device startup against the stop signal so a stop during `Device::new` exits promptly
+/// instead of waiting for startup (for example, an OAuth token exchange) to finish.
+async fn start_or_stop<D, E, F, S>(startup: F, stop: S) -> Result<Option<D>, Box<dyn Error>>
+where
+    F: Future<Output = Result<D, E>>,
+    E: Into<Box<dyn Error>>,
+    S: Future<Output = Result<(), std::io::Error>>,
+{
+    tokio::select! {
+        dev = startup => Ok(Some(dev.map_err(Into::into)?)),
+        stopped = stop => {
+            stopped?;
+            Ok(None)
+        }
+    }
+}
+
+async fn serve(
+    dev: &Device,
+    args: &Args,
+    exit_dns: Option<SocketAddr>,
+) -> Result<(), Box<dyn Error>> {
     // Interactive login: `wait_until_running` reports `NeedsLogin(url)` right away rather than
     // waiting, so show the URL and keep waiting until it is approved (or the hour runs out).
     let deadline =
@@ -386,33 +487,19 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
         });
     }
 
-    // Service managers stop a process with SIGTERM on Unix. Windows has no SIGTERM, so there the
-    // node stops on Ctrl-C alone.
-    #[cfg(unix)]
-    let mut sigterm = signal(SignalKind::terminate())?;
-    let terminate = async {
-        #[cfg(unix)]
-        sigterm.recv().await;
-        #[cfg(not(unix))]
-        std::future::pending::<()>().await;
-    };
-    tokio::pin!(terminate);
-    let mut ticker = (args.status_interval > 0)
-        .then(|| tokio::time::interval(Duration::from_secs(args.status_interval)));
-
-    loop {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => break,
-            _ = &mut terminate => break,
-            _ = async { ticker.as_mut().unwrap().tick().await }, if ticker.is_some() => {
-                log_status(&dev).await;
+    // Both loops are scoped to this device. Either signal in main cancels them, even during a read.
+    tokio::select! {
+        _ = watch_resolver(exit_dns, system_resolver, |next| dev.set_exit_node_dns(next)),
+            if args.refresh_exit_dns() => {},
+        _ = async {
+            let mut ticker = tokio::time::interval(Duration::from_secs(args.status_interval));
+            loop {
+                ticker.tick().await;
+                log_status(dev).await;
             }
-        }
+        }, if args.status_interval > 0 => {},
+        _ = std::future::pending::<()>() => {},
     }
-
-    tracing::info!("shutting down");
-    let clean = dev.shutdown(Some(Duration::from_secs(5))).await;
-    tracing::info!(clean, "stopped");
     Ok(())
 }
 
@@ -480,25 +567,73 @@ async fn log_status(dev: &Device) {
     }
 }
 
+const DNS_REFRESH: Duration = Duration::from_secs(30);
+const MAX_RESOLV_CONF_BYTES: u64 = 64 * 1024;
+const TAILSCALE_SERVICE_IP: std::net::Ipv4Addr = std::net::Ipv4Addr::new(100, 100, 100, 100);
+
+/// Poll independently of link events: DHCP can change DNS without changing the route, or
+/// publish it after the route has changed. Sleep after each read to avoid bursts on wake.
+async fn watch_resolver(
+    mut current: Option<SocketAddr>,
+    mut read: impl AsyncFnMut() -> Option<SocketAddr>,
+    mut apply: impl FnMut(Option<SocketAddr>),
+) {
+    loop {
+        tokio::time::sleep(DNS_REFRESH).await;
+        let next = read().await;
+        if next != current {
+            // Never keep using an old network's resolver after its configuration disappears.
+            apply(next);
+            current = next;
+            tracing::info!(
+                available = next.is_some(),
+                "system exit DNS resolver changed"
+            );
+        }
+    }
+}
+
+async fn system_resolver() -> Option<SocketAddr> {
+    let read = async {
+        let file = tokio::fs::File::open("/etc/resolv.conf").await.ok()?;
+        read_resolver(file).await
+    };
+    tokio::time::timeout(Duration::from_secs(2), read)
+        .await
+        .ok()
+        .flatten()
+}
+
 /// This host's resolver: the first IPv4 `nameserver` in /etc/resolv.conf (macOS keeps it current)
 /// that is not Tailscale's own. A host running tailscaled lists `100.100.100.100`; sending exit
 /// users' DNS there would hand it to that tailscaled, which Go's exit node avoids the same way
 /// (`HandlePeerDNSQuery`, net/dns/resolver/tsdns.go). Exit egress is IPv4-only, so an IPv6
 /// nameserver, `fd7a:115c:a1e0::53` included, is never picked.
-fn system_resolver() -> Option<std::net::SocketAddr> {
-    const TAILSCALE_SERVICE_IPS: [std::net::IpAddr; 2] = [
-        std::net::IpAddr::V4(std::net::Ipv4Addr::new(100, 100, 100, 100)),
-        std::net::IpAddr::V6(std::net::Ipv6Addr::new(
-            0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0x53,
-        )),
-    ];
-    let conf = std::fs::read_to_string("/etc/resolv.conf").ok()?;
-    conf.lines()
-        .filter_map(|l| l.trim().strip_prefix("nameserver"))
-        .filter_map(|ip| ip.trim().parse::<std::net::IpAddr>().ok())
-        .filter(|ip| ip.is_ipv4() && !TAILSCALE_SERVICE_IPS.contains(ip))
-        .map(|ip| std::net::SocketAddr::new(ip, 53))
-        .next()
+async fn read_resolver(file: impl tokio::io::AsyncRead + Unpin) -> Option<SocketAddr> {
+    use tokio::io::AsyncReadExt;
+    let mut conf = String::new();
+    let bytes = file
+        .take(MAX_RESOLV_CONF_BYTES + 1)
+        .read_to_string(&mut conf)
+        .await
+        .ok()?;
+    if bytes as u64 > MAX_RESOLV_CONF_BYTES {
+        return None;
+    }
+    conf.lines().find_map(|line| {
+        let mut fields = line.split(['#', ';']).next()?.split_ascii_whitespace();
+        if fields.next()? != "nameserver" {
+            return None;
+        }
+        let ip = fields.next()?.parse::<std::net::Ipv4Addr>().ok()?;
+        if fields.next().is_some()
+            || ip == TAILSCALE_SERVICE_IP
+            || !(1..224).contains(&ip.octets()[0])
+        {
+            return None;
+        }
+        Some(SocketAddr::from((ip, 53)))
+    })
 }
 
 /// One benchmark connection: `d` streams zeros to the client, `u` discards what it sends, `e`
@@ -537,6 +672,56 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Args, clap::Error> {
         Args::try_parse_from(std::iter::once("exit_node").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn monitor_build_refreshes_only_implicit_exit_dns() {
+        let refreshes = |extra: &[&str]| {
+            let mut args = vec!["--state-dir", "state"];
+            args.extend_from_slice(extra);
+            parse(&args).unwrap().refresh_exit_dns()
+        };
+        assert_eq!(
+            refreshes(&[]),
+            cfg!(feature = "network-monitor")
+                && cfg!(any(target_os = "linux", target_os = "macos"))
+        );
+        assert!(!refreshes(&["--no-advertise"]));
+        assert!(!refreshes(&["--no-exit-dns"]));
+        assert!(!refreshes(&["--exit-dns", "192.0.2.1:53"]));
+    }
+
+    #[tokio::test]
+    async fn system_resolver_selects_only_a_usable_ipv4_nameserver() {
+        let skipped = format!(
+            "# nameserver 192.0.2.1\nnameserver192.0.2.2\nnameserver ::1\n\
+            nameserver {TAILSCALE_SERVICE_IP}\nnameserver 192.0.2.3 junk\n"
+        );
+        assert_eq!(read_resolver(skipped.as_bytes()).await, None);
+        let mut conf = format!("{skipped} nameserver\t192.0.2.53 # first\nnameserver 192.0.2.54");
+        assert_eq!(
+            read_resolver(conf.as_bytes()).await,
+            Some("192.0.2.53:53".parse().unwrap())
+        );
+        conf.push_str(&" ".repeat(MAX_RESOLV_CONF_BYTES as usize));
+        assert_eq!(read_resolver(conf.as_bytes()).await, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resolver_refresh_handles_change_loss_and_recovery() {
+        let first = Some("192.0.2.53:53".parse().unwrap());
+        let next = Some("192.0.2.54:53".parse().unwrap());
+        let mut reads = [first, next, next, None, first].into_iter();
+        let mut changes = vec![];
+        let watch = watch_resolver(
+            first,
+            async || reads.next().unwrap(),
+            |dns| changes.push(dns),
+        );
+        // Five polls. Extra work such as an immediate poll would exhaust the reader.
+        let budget = DNS_REFRESH * 5 + Duration::from_secs(1);
+        assert!(tokio::time::timeout(budget, watch).await.is_err());
+        assert_eq!(changes, [next, None, first]);
     }
 
     /// The probe needs no state directory; the node still does.
@@ -663,5 +848,51 @@ mod tests {
                 .no_portmapper
         );
         assert!(parse(&["--portmap-probe", "--no-portmapper"]).is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_during_startup_interrupts_pending_device_creation() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let stop = async {
+            let _ = rx.await;
+            Ok(())
+        };
+        tokio::pin!(stop);
+        let trigger = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let _ = tx.send(());
+        });
+        let started = tokio::time::timeout(
+            Duration::from_secs(1),
+            start_or_stop(
+                std::future::pending::<Result<(), std::io::Error>>(),
+                &mut stop,
+            ),
+        )
+        .await
+        .expect("stop signal must interrupt pending startup")
+        .expect("clean stop returns Ok");
+        assert!(started.is_none());
+        trigger.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_completion_preserves_stop_future() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let stop = async {
+            let _ = rx.await;
+            Ok(())
+        };
+        tokio::pin!(stop);
+        let started = start_or_stop(std::future::ready(Ok::<_, std::io::Error>(42)), &mut stop)
+            .await
+            .unwrap();
+        assert_eq!(started, Some(42));
+        // The same pinned stop future remains usable for the post-startup select loop.
+        tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), &mut stop)
+            .await
+            .expect("stop future should resolve after startup")
+            .unwrap();
     }
 }
