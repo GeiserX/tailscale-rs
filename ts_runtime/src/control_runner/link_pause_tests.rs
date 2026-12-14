@@ -31,6 +31,7 @@ async fn runner(stack: &Stack) -> (ActorRef<ControlRunner>, ts_control::ControlH
             control_time: watch::Sender::new(None),
             epoch: watch::Sender::new(Epoch::initial()),
             tka_store: TkaChainStore::memory(),
+            health: crate::health::HealthTracker::new(),
             direct: stack.direct.clone(),
             multiderp: stack.multiderp.clone(),
             dataplane: stack.dataplane.clone(),
