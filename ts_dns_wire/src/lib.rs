@@ -286,6 +286,31 @@ pub fn decode_query(buf: &[u8]) -> Result<Query, DecodeError> {
     })
 }
 
+/// Decode the first question from any DNS message (query or response), following compression
+/// pointers as [`decode_query`] does. Returns `None` if `buf` is shorter than a DNS header,
+/// declares `QDCOUNT == 0`, or has a malformed or truncated question. The QR bit, transaction id
+/// and other header flags are ignored.
+pub fn decode_first_question(buf: &[u8]) -> Option<Question> {
+    if buf.len() < HEADER_LEN || u16::from_be_bytes([buf[4], buf[5]]) == 0 {
+        return None;
+    }
+    let mut off = HEADER_LEN;
+    let name = decode_name(buf, &mut off).ok()?;
+    let qtype_raw = read_u16(buf, &mut off).ok()?;
+    let qclass = read_u16(buf, &mut off).ok()?;
+    let qtype = match qtype_raw {
+        1 => QType::A,
+        28 => QType::Aaaa,
+        12 => QType::Ptr,
+        n => QType::Other(n),
+    };
+    Some(Question {
+        name: Name(name),
+        qtype,
+        qclass,
+    })
+}
+
 /// Whether two DNS messages (queries or responses) ask the same first question: the same name,
 /// compared label by label without regard to ASCII case, the same QTYPE and the same QCLASS. Names
 /// are decoded as [`decode_query`] decodes them, so a compression pointer in either question is
@@ -297,22 +322,17 @@ pub fn decode_query(buf: &[u8]) -> Result<Query, DecodeError> {
 /// may change its case). Comparing the decoded question keeps the extra anti-forgery check without
 /// rejecting replies Go accepts.
 pub fn same_question(a: &[u8], b: &[u8]) -> bool {
-    fn first_question(buf: &[u8]) -> Option<(Vec<String>, u16, u16)> {
-        if buf.len() < HEADER_LEN || u16::from_be_bytes([buf[4], buf[5]]) == 0 {
-            return None;
-        }
-        let mut off = HEADER_LEN;
-        let name = decode_name(buf, &mut off).ok()?;
-        let qtype = read_u16(buf, &mut off).ok()?;
-        let qclass = read_u16(buf, &mut off).ok()?;
-        Some((name, qtype, qclass))
-    }
-    match (first_question(a), first_question(b)) {
-        (Some((an, at, ac)), Some((bn, bt, bc))) => {
-            at == bt
-                && ac == bc
-                && an.len() == bn.len()
-                && an.iter().zip(&bn).all(|(x, y)| x.eq_ignore_ascii_case(y))
+    match (decode_first_question(a), decode_first_question(b)) {
+        (Some(aq), Some(bq)) => {
+            qtype_value(&aq.qtype) == qtype_value(&bq.qtype)
+                && aq.qclass == bq.qclass
+                && aq.name.0.len() == bq.name.0.len()
+                && aq
+                    .name
+                    .0
+                    .iter()
+                    .zip(&bq.name.0)
+                    .all(|(x, y)| x.eq_ignore_ascii_case(y))
         }
         _ => false,
     }
