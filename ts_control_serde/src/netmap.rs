@@ -748,6 +748,43 @@ mod test {
         assert!(resolver.bootstrap_resolution.is_empty());
     }
 
+    /// A packet filter entry Go's `parseIPSet` refuses (here a CIDR with host bits set) costs that
+    /// entry only. Go skips it and keeps the rest (`wgengine/filter/tailcfg.go:62-94`); failing the
+    /// decode here would reject the whole frame and restart the map poll on every netmap.
+    #[test]
+    fn bad_packet_filter_entry_keeps_the_frame() {
+        const TEST: &str = r#"{
+            "Seq": 1,
+            "PacketFilter": [
+                {
+                    "SrcIPs": ["10.0.0.1/8", "100.64.0.1"],
+                    "DstPorts": [
+                        { "IP": "10.0.0.1/8", "Ports": { "First": 22, "Last": 22 } },
+                        { "IP": "*", "Ports": { "First": 80, "Last": 80 } }
+                    ]
+                }
+            ],
+            "PacketFilters": {
+                "acl": [
+                    { "SrcIPs": ["*foo"], "DstPorts": [{ "IP": "*", "Ports": { "First": 0, "Last": 65535 } }] },
+                    { "SrcIPs": ["100.64.0.0/10"], "IPProto": [6], "DstPorts": [{ "IP": "100.64.0.2", "Ports": { "First": 443, "Last": 443 } }] }
+                ]
+            }
+        }"#;
+
+        let resp = serde_json::from_str::<MapResponse>(TEST).expect("frame must decode");
+        let base = resp.packet_filter.expect("PacketFilter present");
+        assert_eq!(base.len(), 1);
+        let base = base[0].as_network().unwrap();
+        assert_eq!(base.src_ips.len(), 1);
+        assert_eq!(base.dst_ports.len(), 1);
+
+        let acl = resp.packet_filters["acl"].as_ref().expect("chunk present");
+        assert_eq!(acl.len(), 2);
+        assert!(acl[0].as_network().unwrap().src_ips.is_empty());
+        assert_eq!(acl[1].as_network().unwrap().src_ips.len(), 1);
+    }
+
     /// `MapResponse.Health` (Go capver 24) must decode into the `health` vec. Control sends this as
     /// a JSON array of strings; previously the field didn't exist and the warnings were dropped.
     #[test]
