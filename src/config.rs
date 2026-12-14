@@ -1281,6 +1281,8 @@ impl Drop for KeyFileLeaseGuard {
 /// Resolving the path once prevents a later working-directory change from redirecting writes, and
 /// retaining the lease until the writer and every admitted blocking write complete prevents two
 /// device instances from overwriting the same key file out of order.
+// Support for the language bindings (ts_ffi, ts_elixir, ts_python), not a stable API.
+#[doc(hidden)]
 pub struct KeyFileLease {
     guard: std::sync::Arc<KeyFileLeaseGuard>,
 }
@@ -1351,6 +1353,8 @@ impl KeyFileLease {
 }
 
 /// Handle to a background key-file writer spawned by [`KeyFileLease::spawn_writer`].
+// Support for the language bindings (ts_ffi, ts_elixir, ts_python), not a stable API.
+#[doc(hidden)]
 pub struct KeyFileWriter {
     handle: tokio::task::JoinHandle<Result<(), crate::Error>>,
     failures: std::sync::Arc<(std::sync::atomic::AtomicU64, tokio::sync::Notify)>,
@@ -1480,6 +1484,8 @@ async fn run_key_file_writer(
 /// dropped and the writer exits after committing the final unseen rotation. Returns `false` if
 /// shutdown fails, if draining times out (leaving the writer's lease held until any admitted write
 /// completes), or if the final key-file save could not be committed.
+// Support for the language bindings (ts_ffi, ts_elixir, ts_python), not a stable API.
+#[doc(hidden)]
 pub async fn shutdown_and_drain(
     shutdown: impl std::future::Future<Output = bool>,
     writer: Option<KeyFileWriter>,
@@ -1506,8 +1512,6 @@ mod key_file_permission_tests {
 
     use super::*;
 
-    /// The key file holds private keys, so it must be owner-only regardless of the umask, and an
-    /// existing world-readable file from an older version must be tightened on load and on write.
     #[tokio::test]
     async fn empty_key_file_path_returns_error_not_panic() {
         assert!(
@@ -1540,6 +1544,8 @@ mod key_file_permission_tests {
         drop(lease2);
     }
 
+    /// The key file holds private keys, so it must be owner-only regardless of the umask, and an
+    /// existing world-readable file from an older version must be tightened on load and on write.
     #[tokio::test]
     async fn key_file_is_written_owner_only() {
         let dir = std::env::temp_dir().join(format!("ts-keyfile-{}", std::process::id()));
