@@ -1,7 +1,9 @@
 #![doc = include_str!("../README.md")]
 
 use std::{
+    mem::ManuallyDrop,
     net::{IpAddr, SocketAddr},
+    ops::Deref,
     path::PathBuf,
     sync::{Arc, Mutex, Once},
     time::Duration,
@@ -88,6 +90,9 @@ pub mod _internal {
         });
 
         future_into_py(py, async move {
+            let persist_path =
+                resolve_persist_path(key_file_path.as_deref().map(PathBuf::from), keys.is_some());
+
             let mut config = if let Some(key_file_path) = key_file_path {
                 ts::Config::default_with_key_file(key_file_path)
                     .await
@@ -154,16 +159,145 @@ pub mod _internal {
             let dev = ts::Device::new(&config, auth_key)
                 .await
                 .map_err(py_value_err)?;
+            let key_writer =
+                persist_path.map(|path| spawn_key_file_writer(path, dev.watch_key_state()));
 
-            Ok(Device { dev: Arc::new(dev) })
+            Ok(Device {
+                dev: DeviceArc(ManuallyDrop::new(Arc::new(dev))),
+                key_writer: Mutex::new(key_writer),
+            })
         })
+    }
+}
+
+/// Non-`Clone` wrapper around `ManuallyDrop<Arc<ts::Device>>` so `self.dev.clone()` resolves
+/// through `Deref` to `Arc::clone` while `Device::drop` can still reclaim the `Arc` by value and
+/// gracefully shut down the device before draining the key-file writer.
+struct DeviceArc(ManuallyDrop<Arc<ts::Device>>);
+
+impl Deref for DeviceArc {
+    type Target = Arc<ts::Device>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Decide whether rotated keys should be written back to `key_file_path`.
+///
+/// Explicit `keys=` overrides the file's identity, so persistence is skipped (same rule as
+/// `tsnet`'s `configure` hook).
+fn resolve_persist_path(
+    key_file_path: Option<PathBuf>,
+    has_explicit_keys: bool,
+) -> Option<PathBuf> {
+    if has_explicit_keys {
+        None
+    } else {
+        key_file_path
+    }
+}
+
+/// Persist each rotated identity published on `keys` to `path` until the sender closes.
+///
+/// Mirrors Go `tsnet`'s default file store (`tsnet/tsnet.go:997-1004`,
+/// `ipn/ipnlocal/profiles.go:563-572`, `ipn/store/stores.go:211-220`): one serial writer task
+/// atomically replaces `path` via [`ts::config::save_key_file`] so an older identity never
+/// overwrites a newer one. A failed write is logged and retried on the next update.
+fn spawn_key_file_writer(
+    path: PathBuf,
+    mut keys: tokio::sync::watch::Receiver<ts::keys::PersistState>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        while keys.changed().await.is_ok() {
+            let state = keys.borrow_and_update().clone();
+            if ts::config::save_key_file(&path, state).await.is_err() {
+                // `save_key_file` already logs the I/O error; keep watching so the next change
+                // retries.
+            }
+        }
+    })
+}
+
+/// Run `shutdown`, then drain `writer` within the shared `timeout`.
+///
+/// The writer is only awaited after a completed shutdown so the runtime's key sender is already
+/// dropped and the writer exits after flushing the final unseen rotation.
+async fn shutdown_and_drain(
+    shutdown: impl std::future::Future<Output = bool>,
+    writer: Option<tokio::task::JoinHandle<()>>,
+    timeout: Option<Duration>,
+) -> bool {
+    let deadline = timeout.and_then(|t| tokio::time::Instant::now().checked_add(t));
+    let stopped = shutdown.await;
+    let Some(writer) = writer.filter(|_| stopped) else {
+        return stopped;
+    };
+    match deadline {
+        None => writer.await.is_ok(),
+        Some(at) => tokio::time::timeout_at(at, writer)
+            .await
+            .is_ok_and(|r| r.is_ok()),
     }
 }
 
 /// Tailscale client.
 #[pyclass(frozen, module = "tailscale")]
 pub struct Device {
-    dev: Arc<ts::Device>,
+    dev: DeviceArc,
+    key_writer: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        let writer = self.key_writer.get_mut().ok().and_then(Option::take);
+        // SAFETY: `self.dev.0` is taken once here and never accessed again.
+        let inner = unsafe { ManuallyDrop::take(&mut self.dev.0) };
+        let Some(dev) = Arc::into_inner(inner) else {
+            return;
+        };
+        let drain = shutdown_and_drain(
+            dev.shutdown(Some(SHUTDOWN_TIMEOUT)),
+            writer,
+            Some(SHUTDOWN_TIMEOUT),
+        );
+        // In a `Mutex` so the wait below can borrow it while detached from Python.
+        let done = Mutex::new(spawn_drain(
+            pyo3_async_runtimes::tokio::get_runtime(),
+            drain,
+        ));
+        // A drop on a runtime thread (a future released the last handle) must not block it.
+        if tokio::runtime::Handle::try_current().is_err() {
+            // Python drops objects with the GIL held. Release it while waiting, so runtime tasks
+            // that complete Python futures can still take it. While the interpreter shuts down it
+            // cannot be attached to (and `attach` would panic here); the wait is bounded anyway.
+            let wait = || wait_drained(&done.lock().unwrap_or_else(|e| e.into_inner()));
+            if Python::try_attach(|py| py.detach(wait)).is_none() {
+                wait();
+            }
+        }
+    }
+}
+
+/// Run `drain` on `runtime` and report its result on the returned channel.
+fn spawn_drain(
+    runtime: &tokio::runtime::Runtime,
+    drain: impl std::future::Future<Output = bool> + Send + 'static,
+) -> std::sync::mpsc::Receiver<bool> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    runtime.spawn(async move {
+        let _ = tx.send(drain.await);
+    });
+    rx
+}
+
+/// Wait for a [`spawn_drain`] result, at most a little past [`SHUTDOWN_TIMEOUT`] of wall-clock
+/// time, so a runtime that cannot run its timers cannot hang the caller.
+fn wait_drained(done: &std::sync::mpsc::Receiver<bool>) -> bool {
+    done.recv_timeout(SHUTDOWN_TIMEOUT + Duration::from_secs(1))
+        .unwrap_or(false)
 }
 
 #[pymethods]
@@ -884,5 +1018,158 @@ mod tests {
     #[test]
     fn whois_addr_rejects_garbage() {
         assert!(parse_whois_addr("not-an-ip").is_err());
+    }
+
+    #[test]
+    fn drop_wait_is_bounded_when_the_drain_never_finishes() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let started = std::time::Instant::now();
+        let done = spawn_drain(&rt, std::future::pending());
+        assert!(!wait_drained(&done));
+        let waited = started.elapsed();
+        assert!(
+            waited >= SHUTDOWN_TIMEOUT,
+            "returned early after {waited:?}"
+        );
+        assert!(
+            waited < SHUTDOWN_TIMEOUT + Duration::from_secs(5),
+            "waited {waited:?}"
+        );
+        rt.shutdown_background();
+    }
+
+    #[test]
+    fn drop_wait_returns_the_drain_result() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        assert!(wait_drained(&spawn_drain(&rt, async { true })));
+        assert!(!wait_drained(&spawn_drain(&rt, async { false })));
+    }
+
+    #[test]
+    fn explicit_keys_override_disables_key_file_persistence() {
+        let path = PathBuf::from("/tmp/keys.json");
+        assert_eq!(
+            resolve_persist_path(Some(path.clone()), false),
+            Some(path.clone())
+        );
+        assert_eq!(resolve_persist_path(Some(path), true), None);
+        assert_eq!(resolve_persist_path(None, false), None);
+    }
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "ts-python-keysave-{label}-{}-{id}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn key_file_writer_commits_latest_rotation_and_drains() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = unique_temp_dir("commits");
+            drop(std::fs::remove_dir_all(&dir));
+            let path = dir.join("keys.json");
+
+            let boot = ts::config::load_key_file(&path, Default::default())
+                .await
+                .expect("create fresh key file");
+            let (tx, rx) = tokio::sync::watch::channel(boot.clone());
+            let writer = spawn_key_file_writer(path.clone(), rx);
+
+            let mut rotated = boot.clone();
+            rotated.rotate_node_key();
+            assert!(rotated.old_node_key.is_some());
+            tx.send_replace(rotated.clone());
+
+            let mut cleared = rotated.clone();
+            cleared.old_node_key = None;
+            tx.send_replace(cleared.clone());
+            drop(tx);
+
+            assert!(
+                shutdown_and_drain(async { true }, Some(writer), Some(Duration::from_secs(5)))
+                    .await
+            );
+
+            let on_disk = ts::config::load_key_file(&path, ts::config::BadFormatBehavior::Error)
+                .await
+                .expect("reload rotated key file");
+            assert_eq!(on_disk.node_key.public_key(), cleared.node_key.public_key());
+            assert_eq!(on_disk.old_node_key, None);
+            assert_eq!(
+                on_disk.machine_key.public_key(),
+                boot.machine_key.public_key()
+            );
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600);
+            }
+
+            drop(std::fs::remove_dir_all(&dir));
+        });
+    }
+
+    #[test]
+    fn key_file_writer_retries_after_transient_write_failure() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = unique_temp_dir("retry");
+            drop(std::fs::remove_dir_all(&dir));
+            let path = dir.join("keys.json");
+
+            let boot = ts::config::load_key_file(&path, Default::default())
+                .await
+                .expect("create fresh key file");
+            let (tx, rx) = tokio::sync::watch::channel(boot.clone());
+            let writer = spawn_key_file_writer(path.clone(), rx);
+
+            std::fs::remove_dir_all(&dir).unwrap();
+
+            let mut k2 = boot.clone();
+            k2.rotate_node_key();
+            tx.send_replace(k2);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut k3 = boot.clone();
+            k3.rotate_node_key();
+            k3.old_node_key = None;
+            tx.send_replace(k3.clone());
+            drop(tx);
+
+            assert!(
+                shutdown_and_drain(async { true }, Some(writer), Some(Duration::from_secs(5)))
+                    .await
+            );
+
+            let on_disk = ts::config::load_key_file(&path, ts::config::BadFormatBehavior::Error)
+                .await
+                .expect("reload key file after retry");
+            assert_eq!(on_disk.node_key.public_key(), k3.node_key.public_key());
+            assert_eq!(on_disk.old_node_key, None);
+
+            drop(std::fs::remove_dir_all(&dir));
+        });
     }
 }
