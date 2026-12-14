@@ -525,6 +525,16 @@ pub struct Config {
     #[serde(default)]
     pub advertise_services: Vec<String>,
 
+    /// Live registry of VIP services hosted via `Device::listen_service`, shared (`Arc`) with the
+    /// runtime (mirroring Go's `tsnet.Server.advertiseService` + `ServeConfig.Services`,
+    /// `tsnet/tsnet.go:1870-1936`, `ipn/ipnlocal/serve.go:529-559`).
+    ///
+    /// Merged into [`Self::advertised_vip_services`] alongside [`Self::advertise_services`] so
+    /// listening on a service advertises it with its real TCP ports and closing the last listener
+    /// withdraws it. Not serialized — process-local runtime state, not persisted configuration.
+    #[serde(skip, default)]
+    pub hosted_services: std::sync::Arc<crate::HostedServices>,
+
     /// Whether to advertise this node as an **app connector** (Go `Prefs.AppConnector.Advertise` /
     /// `tailscale set --advertise-connector`). When `true`, this *is* read inside `ts_control`: it
     /// sets `HostInfo.AppConnector = Some(true)` on registration and every map request, mirroring Go's
@@ -856,22 +866,25 @@ impl Config {
         ]
     }
 
-    /// The validated set of VIP services this node advertises that it hosts, derived from
-    /// [`advertise_services`](Config::advertise_services), mirroring Go's
+    /// The validated set of VIP services this node advertises that it hosts, combining static
+    /// [`advertise_services`](Config::advertise_services) and live
+    /// [`hosted_services`](Config::hosted_services) (`Device::listen_service`), mirroring Go's
     /// `vipServicesFromPrefsLocked` (`ipn/ipnlocal/serve.go:529-559`).
     ///
     /// Every entry in [`Self::advertise_services`] is validated through
     /// [`validate_service_name`](crate::validate_service_name) (fail-closed: a name that is not a
-    /// well-formed `svc:<dns-label>` is dropped with a warning, never advertised). Surviving names
-    /// are deduplicated and sorted by name, left with empty `ports` (serializing as `"Ports":null`
-    /// like Go's nil `[]ProtoPortRange` slice), and marked active. The result is the canonical
-    /// input to both [`services_hash`] and the c2n `/vip-services` response. An empty config yields
-    /// an empty `Vec` (advertise nothing — the hash is `""`).
+    /// well-formed `svc:<dns-label>` is dropped with a warning, never advertised). Live listeners
+    /// in [`Self::hosted_services`] contribute their coalesced TCP port ranges
+    /// (`ipn/serve.go:971-1003`); static-only entries keep empty `ports` (serializing as
+    /// `"Ports":null` like Go's nil `[]ProtoPortRange` slice). Surviving entries are deduplicated,
+    /// sorted by name, and marked active. The result is the canonical input to both
+    /// [`services_hash`] and the c2n `/vip-services` response. An empty config with no live
+    /// listeners yields an empty `Vec` (advertise nothing — the hash is `""`).
     pub fn advertised_vip_services(&self) -> Vec<ts_control_serde::VipServiceOwned> {
-        use alloc::collections::BTreeSet;
-        use ts_control_serde::VipServiceOwned;
+        use alloc::collections::BTreeMap;
+        use ts_control_serde::{ProtoPortRange, VipServiceOwned};
 
-        let mut names = BTreeSet::new();
+        let mut services: BTreeMap<String, Vec<ProtoPortRange>> = BTreeMap::new();
         for name in &self.advertise_services {
             if crate::validate_service_name(name).is_none() {
                 tracing::warn!(
@@ -880,14 +893,18 @@ impl Config {
                 );
                 continue;
             }
-            names.insert(name.as_str());
+            services.entry(name.clone()).or_default();
         }
 
-        names
+        for (name, ports) in self.hosted_services.snapshot() {
+            services.insert(name, ports);
+        }
+
+        services
             .into_iter()
-            .map(|name| VipServiceOwned {
-                name: name.to_owned(),
-                ports: Vec::new(),
+            .map(|(name, ports)| VipServiceOwned {
+                name,
+                ports,
                 active: true,
             })
             .collect()
@@ -968,6 +985,7 @@ impl Default for Config {
             wire_ingress: false,
             ingress_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             advertise_services: Vec::new(),
+            hosted_services: std::sync::Arc::new(crate::HostedServices::new()),
             advertise_app_connector: false,
             auto_update_apply: None,
             auto_update_check: false,
@@ -1295,6 +1313,121 @@ mod tests {
         assert_eq!(
             services_hash(&ranges),
             "da148e3c34d8beec888343fb485afb2de8dbb78d54da854bfc81e13039e6e873"
+        );
+    }
+
+    #[test]
+    fn advertised_vip_services_tracks_live_hosted_services_and_ports() {
+        let cfg = Config::default();
+        assert!(cfg.advertised_vip_services().is_empty());
+        assert_eq!(services_hash(&cfg.advertised_vip_services()), "");
+
+        // Registering a live listener advertises the service with its real TCP port, matching Go's
+        // known-answer ServicesHash for `[{"Name":"svc:samba","Ports":["tcp:445"],"Active":true}]\n`.
+        let g_samba = cfg.hosted_services.register("svc:samba", 445).unwrap();
+        let svcs = cfg.advertised_vip_services();
+        assert_eq!(
+            svcs,
+            vec![ts_control_serde::VipServiceOwned {
+                name: "svc:samba".to_owned(),
+                ports: vec![ts_control_serde::ProtoPortRange {
+                    proto: 6,
+                    first: 445,
+                    last: 445,
+                }],
+                active: true,
+            }]
+        );
+        assert_eq!(
+            services_hash(&svcs),
+            "b3948d106a676095000b3b6ec50f488780ffa6285e3732ea194fb7d0206b2681"
+        );
+
+        // Contiguous ports coalesce into a single TCP range (`ipn/serve.go:989-1001`).
+        let g_446 = cfg.hosted_services.register("svc:samba", 446).unwrap();
+        assert_eq!(
+            cfg.advertised_vip_services()[0].ports,
+            vec![ts_control_serde::ProtoPortRange {
+                proto: 6,
+                first: 445,
+                last: 446,
+            }]
+        );
+
+        // Closing one listener keeps the remaining port advertised; closing the last withdraws it.
+        drop(g_446);
+        assert_eq!(
+            cfg.advertised_vip_services()[0].ports,
+            vec![ts_control_serde::ProtoPortRange {
+                proto: 6,
+                first: 445,
+                last: 445,
+            }]
+        );
+        drop(g_samba);
+        assert!(cfg.advertised_vip_services().is_empty());
+        assert_eq!(services_hash(&cfg.advertised_vip_services()), "");
+    }
+
+    #[test]
+    fn advertised_vip_services_merges_static_and_dynamic() {
+        let cfg = Config {
+            advertise_services: vec!["svc:web".to_owned(), "svc:static".to_owned()],
+            ..Default::default()
+        };
+        let g_web = cfg.hosted_services.register("svc:web", 443).unwrap();
+        let g_dyn = cfg.hosted_services.register("svc:dyn", 8080).unwrap();
+
+        let svcs = cfg.advertised_vip_services();
+        assert_eq!(
+            svcs,
+            vec![
+                ts_control_serde::VipServiceOwned {
+                    name: "svc:dyn".to_owned(),
+                    ports: vec![ts_control_serde::ProtoPortRange {
+                        proto: 6,
+                        first: 8080,
+                        last: 8080,
+                    }],
+                    active: true,
+                },
+                ts_control_serde::VipServiceOwned {
+                    name: "svc:static".to_owned(),
+                    ports: vec![],
+                    active: true,
+                },
+                ts_control_serde::VipServiceOwned {
+                    name: "svc:web".to_owned(),
+                    ports: vec![ts_control_serde::ProtoPortRange {
+                        proto: 6,
+                        first: 443,
+                        last: 443,
+                    }],
+                    active: true,
+                },
+            ]
+        );
+
+        // Dropping the listener on a statically advertised service drops its ports back to empty
+        // (`null`) while keeping the static advertisement; dropping a dynamic-only service
+        // withdraws it completely.
+        drop(g_web);
+        drop(g_dyn);
+        let after = cfg.advertised_vip_services();
+        assert_eq!(
+            after,
+            vec![
+                ts_control_serde::VipServiceOwned {
+                    name: "svc:static".to_owned(),
+                    ports: vec![],
+                    active: true,
+                },
+                ts_control_serde::VipServiceOwned {
+                    name: "svc:web".to_owned(),
+                    ports: vec![],
+                    active: true,
+                },
+            ]
         );
     }
 

@@ -1216,7 +1216,7 @@ impl Server {
         let fqdn = dev
             .self_node()
             .await
-            .map(|n| n.fqdn(false))
+            .map(|n| ts_control::service_fqdn(&n, name))
             .unwrap_or_default();
         Ok(ServiceListener { inner, fqdn })
     }
