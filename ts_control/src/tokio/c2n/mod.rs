@@ -1,25 +1,24 @@
 //! The c2n routes this engine answers beyond `/echo`, `GET /vip-services` and the
 //! `/remoteapi/localapi/` prefix, which [`super`] handles itself.
 //!
-//! Each one is a port of a Go v1.106.0 handler that a `tsnet` node registers. Each gives the answer
-//! Go gives when the backend has nothing behind the route, because this engine has nothing behind
-//! it either:
+//! Each one is a port of a Go v1.106.0 handler that a `tsnet` node registers:
 //!
 //! | Route | Go source | Answer here |
 //! |---|---|---|
 //! | `POST /logtail/flush` | `ipn/ipnlocal/c2n.go:48`, `:170` | `500 no log flusher wired up`: this engine uploads no logs, as a `tsnet` server without logtail (`tsnet/tsnet.go:1017`) |
 //! | `POST /sockstats` | `c2n.go:51`, `:320` | `500 no sockstatLogger`: this engine keeps no socket statistics |
 //! | `/debug/pprof/heap`, `/debug/pprof/allocs` | `c2n.go:55-56`, `:307` | `501 not implemented`: Go's answer where `c2n_pprof.go` is not built (js, wasm); a Rust process has no Go heap profile |
+//! | `/debug/metrics` | `c2n.go:60`, `:265-272` | `200 OK` (`text/plain`) with `ts_metrics::write_prometheus()`, matching Go `clientmetric.WritePrometheusExpositionFormat` (`util/clientmetric/clientmetric.go:296-306`) |
 //! | `/debug/logheap` | `c2n.go:62`, `:296` | `501 not implemented`, for the same reason |
 //! | `GET /tls-cert-status` | `ipn/ipnlocal/cert.go:81`, `feature/acme/c2n.go:28` | with the `acme` feature, Go's ACME handler over an empty cert store (this engine caches no certificate); without it, Go's `ts_omit_acme` answer `{"Missing":true}` |
 //!
 //! Go routes this engine leaves out answer `400 unknown c2n path`, like any path Go does not
 //! register:
 //!
-//! - `/debug/goroutines`, `/debug/prefs`, `/debug/metrics`, `/debug/component-logging`,
-//!   `/debug/netmap` and `/debug/health` (`c2n.go:58-64`) need state the c2n responder cannot reach
-//!   (live prefs, metrics, a health tracker, Go's netmap struct) or have no Rust meaning
-//!   (goroutines). A body with made-up or empty values would read as fact.
+//! - `/debug/goroutines`, `/debug/prefs`, `/debug/component-logging`,
+//!   `/debug/netmap` and `/debug/health` (`c2n.go:58-59,61,63-64`) need state the c2n responder
+//!   cannot reach (live prefs, a health tracker, Go's netmap struct, a runtime log-level switch)
+//!   or have no Rust meaning (goroutines). A body with made-up or empty values would read as fact.
 //! - `POST /netfilter-kind` (`c2n.go:67`, Linux only) edits a pref for the OS router. This engine
 //!   runs in user space and has no netfilter to switch.
 //! - `/ssh/usernames`, `GET /posture/identity`, `GET /conn25/state`,
@@ -71,6 +70,11 @@ const ROUTES: &[Route] = &[
     },
     Route {
         method: None,
+        path: "/debug/metrics",
+        handler: debug_metrics,
+    },
+    Route {
+        method: None,
         path: "/debug/logheap",
         handler: |_| NOT_IMPLEMENTED.into(),
     },
@@ -115,6 +119,14 @@ pub(super) fn answer(request: &Request<String>) -> Option<String> {
 /// `cert.go:81` registers the TLS route later, so it never enters the 405 set.
 pub(super) fn in_bad_method_set(path: &str) -> bool {
     path != TLS_CERT_STATUS && ROUTES.iter().any(|route| route.path == path)
+}
+
+/// `/debug/metrics` (any method): Go `handleC2NDebugMetrics` (`ipn/ipnlocal/c2n.go:265-272`).
+/// Sets `Content-Type: text/plain` and writes the process-global client metric registry in
+/// Prometheus text exposition format (`util/clientmetric/clientmetric.go:296-306`).
+fn debug_metrics(_: &Request<String>) -> String {
+    let body = ts_metrics::write_prometheus();
+    format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain\r\n\r\n{body}")
 }
 
 /// `GET /tls-cert-status` without the `acme` feature: Go `ipn/ipnlocal/cert.go:81-88` with no ACME
@@ -429,8 +441,63 @@ mod tests {
         assert!(in_bad_method_set("/logtail/flush"));
         assert!(!in_bad_method_set("/tls-cert-status"));
         assert!(answer(&get("/debug/pprof/heap")).is_some());
+        assert!(answer(&get("/debug/metrics")).is_some());
         assert!(answer(&get("/debug/pprof/goroutine")).is_none());
         assert!(!in_bad_method_set("/debug/pprof/goroutine"));
         assert!(!in_bad_method_set("/echo"), "the caller owns /echo");
+    }
+
+    /// `/debug/metrics` is registered without a method (`ipn/ipnlocal/c2n.go:60`) and writes the
+    /// process-global `ts_metrics` registry in Go's Prometheus exposition format
+    /// (`ipn/ipnlocal/c2n.go:265-272`, `util/clientmetric/clientmetric.go:296-306`).
+    #[tokio::test]
+    async fn debug_metrics_exports_prometheus_for_every_method() {
+        let counter = ts_metrics::Metric::new_counter("c2n_debug_metrics_test_counter");
+        let gauge = ts_metrics::Metric::new_gauge("c2n_debug_metrics_test_gauge");
+        counter.add(7);
+        gauge.set(-3);
+
+        let config = crate::Config::default();
+        let expected_preamble =
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain\r\n\r\n";
+
+        for raw in [
+            "GET /debug/metrics HTTP/1.1\r\nHost: c2n\r\n\r\n",
+            "POST /debug/metrics HTTP/1.1\r\nHost: c2n\r\n\r\n",
+            "HEAD /debug/metrics HTTP/1.1\r\nHost: c2n\r\n\r\n",
+            "PUT /debug/metrics HTTP/1.1\r\nHost: c2n\r\n\r\n",
+            "DELETE /debug/metrics HTTP/1.1\r\nHost: c2n\r\n\r\n",
+            "GET /debug/metrics?ignored=1 HTTP/1.1\r\nHost: c2n\r\n\r\n",
+        ] {
+            let req = ts_http_util::http1::parse_request(raw.as_bytes()).unwrap();
+            let resp = super::super::build_c2n_response(&req, &config).await;
+            let body = resp
+                .strip_prefix(expected_preamble)
+                .unwrap_or_else(|| panic!("unexpected headers for {raw:?}: {resp:?}"));
+            let counter_block =
+                "# TYPE c2n_debug_metrics_test_counter counter\nc2n_debug_metrics_test_counter 7\n";
+            let gauge_block =
+                "# TYPE c2n_debug_metrics_test_gauge gauge\nc2n_debug_metrics_test_gauge -3\n";
+            let counter_pos = body
+                .find(counter_block)
+                .unwrap_or_else(|| panic!("missing counter in {body:?}"));
+            let gauge_pos = body
+                .find(gauge_block)
+                .unwrap_or_else(|| panic!("missing gauge in {body:?}"));
+            assert!(
+                counter_pos < gauge_pos,
+                "metrics must be sorted by name: {body:?}"
+            );
+        }
+
+        // Subpaths under `/debug/metrics` are not registered and stay 400.
+        let subpath_req = ts_http_util::http1::parse_request(
+            b"GET /debug/metrics/extra HTTP/1.1\r\nHost: c2n\r\n\r\n",
+        )
+        .unwrap();
+        assert_eq!(
+            super::super::build_c2n_response(&subpath_req, &config).await,
+            super::super::C2N_PATH_UNKNOWN
+        );
     }
 }

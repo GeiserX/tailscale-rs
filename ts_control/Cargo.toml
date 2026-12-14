@@ -23,6 +23,9 @@ ts_control_serde.workspace = true
 ts_dynbitset.workspace = true
 ts_http_util.workspace = true
 ts_keys.workspace = true
+# Process-global client metrics registry (Go `util/clientmetric`) for the c2n `/debug/metrics`
+# handler (`async_tokio` only). No cycle: `ts_metrics` depends on no crate of this workspace.
+ts_metrics = { workspace = true, optional = true }
 ts_netns.workspace = true
 ts_nodecapability = { workspace = true, features = ["serde"] }
 ts_packet.workspace = true
@@ -124,6 +127,7 @@ async_tokio = [
     "dep:tokio",
     "dep:tokio-stream",
     "dep:rand",
+    "dep:ts_metrics",
     "dep:ts_tka",
 ]
 
