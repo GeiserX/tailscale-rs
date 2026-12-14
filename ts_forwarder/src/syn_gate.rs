@@ -61,6 +61,10 @@ impl Limits {
     }
 }
 
+/// How long an expired handshake waits before it offers its reset to a full
+/// ingress queue again.
+const RESET_RETRY: Duration = Duration::from_millis(10);
+
 type Key = (SocketAddr, SocketAddr);
 struct Handoff {
     expected_seq: u32,
@@ -396,17 +400,23 @@ impl Owner {
                     // Reset it while the entry still blocks a new SYN. A SYN the
                     // port gate still holds for a cold port is taken back
                     // instead: a reset would pass it, and the SYN would open
-                    // the socket once the listener is up.
+                    // the socket once the listener is up. A full ingress queue
+                    // refuses the reset: keep the entry and retry, as nothing
+                    // else removes the socket.
                     Err(_) => {
                         let reset = reset_half_open(peer4, dst4, next);
-                        let sent = match &gate {
-                            Some(gate) => gate
-                                .withdraw_or_ingress(&syn, &reset)
-                                .is_none_or(|admit| admit != Admit::Dropped),
-                            None => ingress.try_send(&reset),
-                        };
-                        if !sent {
-                            tracing::debug!(%peer4, %dst4, "expired handshake: ingress full, half-open socket not reset");
+                        loop {
+                            let sent = match &gate {
+                                Some(gate) => gate
+                                    .withdraw_or_ingress(&syn, &reset)
+                                    .is_none_or(|admit| admit != Admit::Dropped),
+                                None => ingress.try_send(&reset),
+                            };
+                            if sent {
+                                break;
+                            }
+                            tracing::debug!(%peer4, %dst4, "expired handshake: ingress full, retrying the reset");
+                            tokio::time::sleep(RESET_RETRY).await;
                         }
                     }
                 }
@@ -770,6 +780,65 @@ mod tests {
         );
         check_half_open_reset(&h.wire.rx.try_recv().expect("half-open reset"));
         h.empty();
+    }
+
+    // The reset is the only thing that removes the half-open socket. While a
+    // full ingress queue refuses it, the entry must keep the four-tuple, so a
+    // new SYN cannot take a handoff that a late ACK would give the old socket.
+    #[tokio::test]
+    async fn syn_gate_holds_the_tuple_until_the_reset_is_queued() {
+        use tokio::io::AsyncReadExt;
+        let (pipe, mut wire) = WakingPipe::bounded(1);
+        let (tx, mut calls) = mpsc::unbounded_channel();
+        let owner = Owner::default();
+        let gate = owner.gate(
+            Arc::new(Script(tx)),
+            tokio::sync::watch::channel(RouteTable::new(["192.0.2.0/24".parse().unwrap()])).1,
+            &PortSpec::Ports(vec![443]),
+            None,
+            pipe.tx.clone(),
+            Arc::new(|_| {}),
+            Limits {
+                handshake: Duration::ZERO,
+                ..Limits::new(false)
+            },
+        );
+        owner
+            .listeners(Arc::new(Script(mpsc::unbounded_channel().0)))
+            .registered(443);
+        assert!(gate.consume(&syn(1234)));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        calls.recv().await.unwrap().send(Ok(backend)).unwrap();
+
+        // The released SYN fills the queue, so the reset cannot follow it yet.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(lock(&owner.state).flows.len(), 1, "the tuple was released");
+        assert!(
+            gate.consume(&syn(1234)),
+            "a new SYN must wait for the reset"
+        );
+        assert!(calls.try_recv().is_err());
+
+        // Once the stack takes the SYN, the reset follows and the tuple is free.
+        assert_eq!(&wire.rx.recv_async().await.unwrap()[..], &syn(1234));
+        check_half_open_reset(
+            &timeout(Duration::from_secs(5), wire.rx.recv_async())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        assert_eq!(
+            timeout(Duration::from_secs(5), server.read(&mut [0]))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        assert!(lock(&owner.state).flows.is_empty());
     }
 
     // In all-port mode the port gate holds the released SYN until the cold
