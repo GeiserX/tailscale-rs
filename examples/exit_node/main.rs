@@ -380,12 +380,16 @@ async fn run(args: Args, key_file: PathBuf) -> Result<(), Box<dyn Error>> {
     };
     #[cfg(not(unix))]
     let stop = tokio::signal::ctrl_c();
-    let dev = Device::new(&config, auth_key).await?;
+    tokio::pin!(stop);
+    let Some(dev) = start_or_stop(Device::new(&config, auth_key), &mut stop).await? else {
+        tracing::info!("stopped during startup");
+        return Ok(());
+    };
     let mut writer = tokio::spawn(identity::persist(dev.watch_key_state(), key_file));
     let mut early_exit = None;
     let result = tokio::select! {
         result = serve(&dev, &args, exit_dns) => result,
-        stopped = stop => stopped.map_err(Into::into),
+        stopped = &mut stop => stopped.map_err(Into::into),
         joined = &mut writer => {
             // A failed registration publishes the reason, then closes the key channel.
             // Keep that reason even if the writer finishes before the login waiter wakes.
@@ -417,6 +421,23 @@ async fn run(args: Args, key_file: PathBuf) -> Result<(), Box<dyn Error>> {
     }
     tracing::info!(clean, "stopped");
     result.and(saved)
+}
+
+/// Race device startup against the stop signal so a stop during `Device::new` exits promptly
+/// instead of waiting for startup (for example, an OAuth token exchange) to finish.
+async fn start_or_stop<D, E, F, S>(startup: F, stop: S) -> Result<Option<D>, Box<dyn Error>>
+where
+    F: Future<Output = Result<D, E>>,
+    E: Into<Box<dyn Error>>,
+    S: Future<Output = Result<(), std::io::Error>>,
+{
+    tokio::select! {
+        dev = startup => Ok(Some(dev.map_err(Into::into)?)),
+        stopped = stop => {
+            stopped?;
+            Ok(None)
+        }
+    }
 }
 
 async fn serve(
@@ -827,5 +848,51 @@ mod tests {
                 .no_portmapper
         );
         assert!(parse(&["--portmap-probe", "--no-portmapper"]).is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_during_startup_interrupts_pending_device_creation() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let stop = async {
+            let _ = rx.await;
+            Ok(())
+        };
+        tokio::pin!(stop);
+        let trigger = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let _ = tx.send(());
+        });
+        let started = tokio::time::timeout(
+            Duration::from_secs(1),
+            start_or_stop(
+                std::future::pending::<Result<(), std::io::Error>>(),
+                &mut stop,
+            ),
+        )
+        .await
+        .expect("stop signal must interrupt pending startup")
+        .expect("clean stop returns Ok");
+        assert!(started.is_none());
+        trigger.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_completion_preserves_stop_future() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let stop = async {
+            let _ = rx.await;
+            Ok(())
+        };
+        tokio::pin!(stop);
+        let started = start_or_stop(std::future::ready(Ok::<_, std::io::Error>(42)), &mut stop)
+            .await
+            .unwrap();
+        assert_eq!(started, Some(42));
+        // The same pinned stop future remains usable for the post-startup select loop.
+        tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), &mut stop)
+            .await
+            .expect("stop future should resolve after startup")
+            .unwrap();
     }
 }
