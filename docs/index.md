@@ -88,13 +88,12 @@ The full program, the dependency lines and the plain `Device` API without the fa
 - Using subnet routers and exit nodes (opt-in), including recursive DNS through an exit node, with the exit node changeable at runtime.
 - Automatic node-key rotation and reauthentication on key expiry on unlocked tailnets when a usable auth key is retained.
 - Tailscale Serve handlers, and Tailnet Lock peer signature enforcement (partial).
-- Acting as a subnet router or exit node, Taildrop, Funnel's client leg, and an SSH server with a login shell and policy-driven session recording.
+- Acting as a subnet router or exit node, Taildrop, Funnel's client leg, and an SSH server with a login shell, check mode and policy-driven session recording.
 
 The full list, with what is coming and what is not supported, is on [Status](status.md). What is still missing against Go, area by area, and the open backlog are in the [parity roadmap](https://github.com/GeiserX/tailscale-rs/blob/main/docs/PARITY_ROADMAP.md#gap-audit-and-open-backlog-at-wind-down-2026-10-14). How a node reaches the control plane and its peers is on [How it works](how-it-works.md).
 
 ## What it does not do yet
 
-- Forward exactly like Go as an exit node or subnet router: a forwarded connection to a dead backend is closed instead of refused.
 - Renew an HTTPS certificate while a TLS listener runs.
 - Peer relays as a client, private DERP relays and Taildrive.
 - Birthday-paradox port spraying for symmetric NATs. Hard-NAT `Stun4LocalPort` candidates are implemented, but behind some NATs a flow stays relayed through DERP, which caps its throughput.
