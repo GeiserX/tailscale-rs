@@ -2401,13 +2401,15 @@ impl Message<WithdrawalCleanupRetry> for TunActor {
             }
         } else {
             // Live recovery from a clean (or prior) withdrawal previously failed to add a required
-            // route. Re-apply the CURRENT live routes and restore host DNS only once they go in.
+            // route. Re-apply the CURRENT live routes; reconcile DNS once routes go in, or on
+            // every wake while a DNS withdrawal is still pending (the DNS gate keeps host DNS
+            // withdrawn until `routes_withdrawn` clears).
             let routes_were_withdrawn = self.routes_withdrawn;
             let exit_node_configured = self.env.exit_node().is_some();
             if let Some(Err(e)) = self.apply_host_routes(exit_node_configured) {
                 log_resteer_failure(&e);
             }
-            if routes_were_withdrawn && !self.routes_withdrawn {
+            if (routes_were_withdrawn && !self.routes_withdrawn) || self.dns_withdraw_pending {
                 self.reconcile_host_dns();
             }
         }
@@ -7280,6 +7282,111 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(log.lock().unwrap().route_calls.len(), after_failed_live + 2);
+        }
+
+        // If withdrawal succeeded for routes but DNS revert failed, and the subsequent live
+        // snapshot fails both route recovery and DNS revert, the live-recovery timer must still
+        // reconcile DNS on each wake while `dns_withdraw_pending` is set (even when route recovery
+        // keeps failing), keeping host DNS withdrawn until the live routes go in and then
+        // applying live DNS.
+        #[tokio::test(start_paused = true)]
+        async fn live_recovery_timer_retries_pending_dns_withdrawal_while_routes_fail() {
+            let (actor, _env, prefs, dns_health_rx, router_health_rx, _shutdown) =
+                spawn_tun_actor_with_health(true).await;
+            let (host, log) = FakeHostNet::pair();
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["tailnet.ts.net"]))))
+                .await
+                .unwrap();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            prefs
+                .exit_node
+                .send_replace(Some(ts_control::ExitNodeSelector::StableId(
+                    ts_control::StableNodeId("exit".to_owned()),
+                )));
+            let exit = super::tailnet_peer("exit", 2, "100.64.0.2", &["0.0.0.0/0"]);
+            let live = peer_state_with(&[&exit]);
+            let withdrawn = Arc::new(PeerState {
+                withdrawn: true,
+                ..(*live).clone()
+            });
+            let dns_on = |log: &Arc<Mutex<FakeHostLog>>| {
+                !log.lock()
+                    .unwrap()
+                    .dns_calls
+                    .last()
+                    .unwrap()
+                    .nameservers
+                    .is_empty()
+            };
+            async fn settle(d: Duration) {
+                tokio::time::advance(d).await;
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+            }
+
+            // Start live (routes + DNS installed).
+            actor.ask(live.clone()).await.unwrap();
+            assert!(dns_on(&log));
+
+            // Withdraw: routes withdraw cleanly, but DNS revert fails.
+            log.lock()
+                .unwrap()
+                .dns_results
+                .push_back(Err("resolvectl busy".into()));
+            actor.ask(withdrawn).await.unwrap();
+            assert!(router_health_rx.borrow().is_none());
+            assert!(dns_health_rx.borrow().is_some());
+
+            // Live snapshot arrives: route recovery fails AND DNS revert fails again.
+            {
+                let mut l = log.lock().unwrap();
+                l.route_results.push_back(Err("netlink busy".into()));
+                l.dns_results.push_back(Err("resolvectl still busy".into()));
+                // Next wake: route recovery still fails, while DNS revert can now succeed.
+                l.route_results.push_back(Err("netlink still busy".into()));
+            }
+            actor.ask(live).await.unwrap();
+            assert!(router_health_rx.borrow().is_some());
+            assert!(dns_health_rx.borrow().is_some());
+            let dns_calls_before_wake = log.lock().unwrap().dns_calls.len();
+
+            // At 1s, live-recovery timer wakes: route retry still fails, but pending DNS
+            // withdrawal must be reconciled now, clearing DNS health while keeping DNS withdrawn.
+            settle(Duration::from_secs(1)).await;
+            assert!(
+                router_health_rx.borrow().is_some(),
+                "route error still persists on first wake"
+            );
+            assert!(
+                log.lock().unwrap().dns_calls.len() > dns_calls_before_wake,
+                "live-recovery timer must retry pending DNS withdrawal even when routes fail"
+            );
+            assert!(
+                !dns_on(&log),
+                "host DNS must stay withdrawn until the live service route is installed"
+            );
+            assert!(
+                dns_health_rx.borrow().is_none(),
+                "DNS health warning must clear once the pending DNS revert succeeds"
+            );
+
+            // At +2s, live-recovery timer wakes again: route retry succeeds and live DNS applies.
+            settle(Duration::from_secs(2)).await;
+            assert!(router_health_rx.borrow().is_none());
+            assert!(dns_health_rx.borrow().is_none());
+            assert!(
+                dns_on(&log),
+                "live host DNS must apply once live routes succeed"
+            );
         }
 
         // Withdrawal builds the empty route set directly without scanning LAN subnets or folding
