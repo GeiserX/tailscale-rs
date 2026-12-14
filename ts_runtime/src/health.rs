@@ -1244,6 +1244,49 @@ mod tests {
         );
     }
 
+    /// A host-route apply failure raises Go's legacy `router` warnable with the bare error, once,
+    /// next to the host-DNS ones, and clears when routes apply again (Go
+    /// `health/health.go:167,182-194,564`, `wgengine/userspace.go:916-919`).
+    #[test]
+    fn router_health_cell_raises_and_clears_the_legacy_router_warnable() {
+        let tracker = HealthTracker::with_clock(Arc::new(ManualClock::new()));
+        let (dns_tx, dns_rx) = watch::channel(None);
+        let (router_tx, router_rx) = watch::channel(None);
+        tracker.attach_dns_health(dns_rx);
+        tracker.attach_router_health(router_rx);
+        assert!(tracker.strings().is_empty());
+
+        router_tx.send_replace(Some("router failed".to_string()));
+        let state = tracker.current_state();
+        assert_eq!(state.warnings.len(), 1);
+        let router = &state.warnings[codes::ROUTER];
+        assert_eq!(router.text, "router failed");
+        assert_eq!(router.title, "");
+        assert_eq!(
+            router.args.get(ARG_LEGACY_ERROR),
+            Some(&"router failed".to_string())
+        );
+        assert_eq!(tracker.strings(), vec!["router failed".to_string()]);
+
+        dns_tx.send_replace(Some(format!("{DNS_SET_OS_CONFIG_FAILED_PREFIX}dns failed")));
+        assert_eq!(
+            tracker.strings(),
+            vec![
+                "dns failed".to_string(),
+                format!("{DNS_SET_OS_CONFIG_FAILED_PREFIX}dns failed"),
+                "router failed".to_string(),
+            ]
+        );
+
+        router_tx.send_replace(None);
+        let state = tracker.current_state();
+        assert!(!state.warnings.contains_key(codes::ROUTER));
+        assert_eq!(state.warnings.len(), 2);
+
+        dns_tx.send_replace(None);
+        assert!(tracker.strings().is_empty());
+    }
+
     /// Byte-exact against Go v1.106.0: the JSON `encoding/json` writes for these two states and
     /// the ETag `UnhealthyState.withETag` computes (`health/state.go:57-76`), taken from a Go
     /// program that declares the same struct. Covers a fractional `BrokenSince` (Go trims the
