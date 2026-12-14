@@ -71,8 +71,9 @@ pub use cert_cache::{
 };
 #[doc(inline)]
 pub use config::{
-    Config, DEFAULT_CONTROL_SERVER, DEFAULT_PERSISTENT_KEEPALIVE, ExitProxyConfig, ExitProxyScheme,
-    LocalApi, PortMapperOptions, TransportMode, TunConfig, exit_node_routes, services_hash,
+    Config, ConfigError, DEFAULT_CONTROL_SERVER, DEFAULT_PERSISTENT_KEEPALIVE, ExitProxyConfig,
+    ExitProxyScheme, LocalApi, PortMapperOptions, TransportMode, TunConfig, exit_node_routes,
+    services_hash,
 };
 pub use control_dialer::{ControlDialer, TcpDialer, complete_connection};
 pub use derp::{Map as DerpMap, Region as DerpRegion, convert_derp_map};
@@ -169,6 +170,10 @@ pub enum Error {
     /// [`MachineNotAuthorized`](Self::MachineNotAuthorized) which carries a URL for interactive login.
     #[error("machine awaiting admin approval to join tailnet (no interactive auth URL)")]
     NeedsMachineAuth,
+
+    /// The caller supplied an invalid or unsupported configuration.
+    #[error("invalid configuration: {0}")]
+    InvalidConfig(#[from] ConfigError),
 
     /// The user supplied an invalid URL.
     #[error("invalid URL: {0}")]

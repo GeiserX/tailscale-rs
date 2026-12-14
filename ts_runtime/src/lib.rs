@@ -306,6 +306,8 @@ impl Runtime {
         auth_key: Option<String>,
         keys: ts_keys::NodeState,
     ) -> Result<Self, Error> {
+        config.validate()?;
+
         // PeerAPI runs only on the userspace netstack (`MagicDnsActor`), which TUN mode does not
         // spawn, yet control advertises `peerapi4` from the config alone. Go advertises only
         // listeners that bound (`ipn/ipnlocal/local.go:6026-6046,6852-6888`), so refuse the
@@ -2344,6 +2346,48 @@ mod tests {
             "a held directory is busy"
         );
         assert!(!dialled, "control was never dialled");
+    }
+
+    #[tokio::test]
+    async fn advertise_app_connector_stops_the_start_before_control() {
+        let control = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = control.local_addr().unwrap();
+        let connections = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+        let counter = connections.clone();
+        let accept_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = control.accept().await {
+                counter.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+
+        let config = ts_control::Config {
+            server_url: format!("http://{addr}").parse().unwrap(),
+            allow_http_key_fetch: true,
+            advertise_app_connector: true,
+            ..Default::default()
+        };
+        let res = Runtime::spawn(config, None, ts_keys::NodeState::generate()).await;
+        tokio::task::yield_now().await;
+        accept_task.abort();
+
+        let err = match res {
+            Ok(_) => panic!("Runtime::spawn must reject advertise_app_connector = true"),
+            Err(err) => err,
+        };
+        assert_eq!(
+            err.kind,
+            ErrorKind::InvalidConfig(ts_control::ConfigError::AppConnectorUnsupported)
+        );
+        assert!(
+            err.to_string().contains("advertise_app_connector"),
+            "error should be actionable: {err}"
+        );
+        assert_eq!(
+            connections.load(core::sync::atomic::Ordering::SeqCst),
+            0,
+            "control was never dialled"
+        );
     }
 
     /// CodeRabbit on #740: a profile path that cannot be made absolute (here an empty one) stays

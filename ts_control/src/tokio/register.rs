@@ -231,13 +231,12 @@ pub(super) fn register_hostinfo<'a>(
         // capver-113 Funnel "wire me up server-side" signal. IngressEnabled stays false:
         // listen_funnel is fail-closed in this fork, so no Funnel endpoint ever goes live.
         wire_ingress: config.wire_ingress,
-        // App-connector advertise (Go `Prefs.AppConnector.Advertise` ->
-        // `hi.AppConnector.Set(advertise)`, called UNCONDITIONALLY): always send the key —
-        // `true` -> `AppConnector:true`, `false` (default) -> `AppConnector:false` (Go's `.Set(false)`
-        // is a non-empty `opt.Bool` that marshals to `false`, NOT omitted). `Some(value)` here so a
-        // default node's wire bytes match Go's; omitting it would be a not-tailscaled tell.
-        // Advertise the capability bool only; the data path is separate.
-        app_connector: Some(config.advertise_app_connector),
+        // Go `ipn/ipnlocal/local.go:3303,6305` sets `Hostinfo.AppConnector` from the live
+        // connector (`b.appConnector != nil`). This engine has no app connector (classic or
+        // conn25), so register never advertises `true` and always sends explicit `false` (Go's
+        // `.Set(false)` is a non-empty `opt.Bool` that marshals to `AppConnector:false`, not
+        // omitted). `Config::validate` rejects `advertise_app_connector = true` before connecting.
+        app_connector: Some(false),
         // Auto-update-apply advertise (Go `Prefs.AutoUpdate.Apply` -> `hi.AllowsUpdate`): the node
         // accepts admin-console remote update triggers. This fork runs no updater; advertise only.
         allows_update: config.auto_update_apply == Some(true),
