@@ -733,10 +733,14 @@ impl PeerLookup<DiscoPublicKey, PeerId> for DiscoPeerLookup {
 ///
 /// A simplified [`crate::multiderp::run_derp_once`]: no reconnect or home-derp logic, because
 /// the single UDP socket is always bound and never needs re-establishment.
+///
+/// A send that finds no trusted path ([`ts_magicsock::Error::NoPath`]) drops its packets and
+/// raises `path_lost`, so the route updater moves the peer back to DERP at once.
 async fn run_direct(
     transport: impl UnderlayTransport<PeerKey = PeerId, Error = ts_magicsock::Error>,
     mut from_dataplane: UnderlayFromDataplane,
     to_dataplane: UnderlayToDataplane,
+    path_lost: Arc<tokio::sync::Notify>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
     // The WG core is a single owner even without RX batching. With the opt-in RX batching
@@ -775,8 +779,10 @@ async fn run_direct(
                     break;
                 };
 
-                if let Err(e) = transport.send([from_net]).await {
-                    tracing::trace!(error = %e, "sending direct packet");
+                match transport.send([from_net]).await {
+                    Ok(()) => {}
+                    Err(ts_magicsock::Error::NoPath) => path_lost.notify_one(),
+                    Err(e) => tracing::trace!(error = %e, "sending direct packet"),
                 }
             }
         }
@@ -1483,6 +1489,7 @@ impl kameo::Actor for DirectManager {
             transport,
             from_dataplane,
             to_dataplane,
+            env.send_path_lost.clone(),
             env.shutdown.clone(),
         ));
         tasks.spawn(run_pinger(sock.clone(), env.shutdown.clone()));
@@ -1914,6 +1921,54 @@ mod tests {
 
     use super::*;
     use crate::peer_tracker::PeerDb;
+
+    /// A direct underlay whose every send finds no trusted path, as after a peer's relay or
+    /// direct trust lapses before the route rebuild that moves it back to DERP.
+    struct NoPathTransport;
+
+    impl UnderlayTransport for NoPathTransport {
+        type PeerKey = PeerId;
+        type Error = ts_magicsock::Error;
+
+        async fn send(
+            &self,
+            _: impl ts_transport::BatchSendIter<PeerId>,
+        ) -> Result<(), ts_magicsock::Error> {
+            Err(ts_magicsock::Error::NoPath)
+        }
+
+        async fn recv(
+            &self,
+        ) -> impl ts_transport::BatchRecvIter<PeerId, Error = ts_magicsock::Error> {
+            std::future::pending::<
+                Vec<Result<(PeerId, Vec<ts_packet::PacketMut>), ts_magicsock::Error>>,
+            >()
+            .await
+        }
+    }
+
+    /// A send with no trusted path asks the route updater for a rebuild at once, instead of
+    /// leaving the peer on the magicsock route until the next periodic tick.
+    #[tokio::test]
+    async fn a_send_with_no_path_asks_for_a_route_rebuild() {
+        let (from_dataplane, tx) = UnderlayFromDataplane::for_test(PeerActivity::default());
+        let (to_dataplane, _rx) = UnderlayToDataplane::for_test(PeerActivity::default());
+        let path_lost = Arc::new(tokio::sync::Notify::new());
+        let (_shutdown_tx, shutdown) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(run_direct(
+            NoPathTransport,
+            from_dataplane,
+            to_dataplane,
+            path_lost.clone(),
+            shutdown,
+        ));
+        tx.send((PeerId(1), vec![ts_packet::PacketMut::from(vec![0u8])]))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), path_lost.notified())
+            .await
+            .expect("no route rebuild requested");
+        task.abort();
+    }
 
     #[tokio::test]
     async fn receive_handoff_bounds_chunks_and_preserves_peer_fifo_and_tails() {

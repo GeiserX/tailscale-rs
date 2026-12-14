@@ -505,11 +505,12 @@ last one.
   relay leg as Go's `PeerStatus.PeerRelay` (`endpoint.go:2274-2279`):
   `StatusNode::peer_relay`, in `epAddr.String` form (`endpoint.go:2065-2070`), for a peer with no
   trusted direct address. Differences kept: Rust holds separate trusted direct and relay paths where
-  Go keeps one `bestAddr`; and promotion and demotion wait for the next route rebuild, which samples
-  readiness on a two-second tick, with actor scheduling and publication time on top. In that window a
-  peer whose last trusted path lapsed has its packets dropped (`Error::NoPath`), where Go sends to
-  the untrusted address and DERP at once (`endpoint.go:649-651`); a direct-only peer had the same
-  window before this change. On a disco-key rotation the old key's relay path is dropped with the
+  Go keeps one `bestAddr`; and promotion waits for the next route rebuild, which samples readiness on
+  a two-second tick. Demotion does not wait for the tick: the first send that finds no trusted path
+  (`Error::NoPath`) drops its packets and raises `Env::send_path_lost`, and the route updater rebuilds
+  at once. Only the packets sent between the lapse and that rebuild's publication (actor scheduling
+  and publication time) are dropped, where Go sends to the untrusted address and DERP at once
+  (`endpoint.go:649-651`). The same holds for a direct-only peer. On a disco-key rotation the old key's relay path is dropped with the
   old key (`retain_peers`), where Go keeps its `bestAddr`, relay or not, untrusted until a new pong
   (`changedActiveDiscoLocked`, `endpoint.go:1721-1724`). The rotated peer needs a new relay
   confirmation, which costs nothing a send could use: an untrusted path carries no data here, and

@@ -445,6 +445,13 @@ pub struct Env {
     /// peers with traffic, as Go magicsock does.
     pub peer_activity: crate::dataplane::PeerActivity,
 
+    /// Raised by the direct underlay when a send to a peer it carries finds no trusted path: the
+    /// peer's direct or peer-relay trust lapsed since the last route rebuild. The route updater
+    /// rebuilds at once instead of at its next periodic tick, so the peer moves back to DERP
+    /// without waiting up to the full interval. A [`Notify`](tokio::sync::Notify) holds one
+    /// permit, so a burst of failed sends asks for one rebuild.
+    pub send_path_lost: Arc<tokio::sync::Notify>,
+
     /// Orders the bus inputs the peer tracker takes against one another: a map's legacy
     /// `StateUpdate` and its `Install` are published under it as a pair, and the TSMP and observed
     /// disco keys one at a time, so no disco key lands between a map's two messages. The tracker
@@ -613,6 +620,7 @@ impl Env {
             datapath_activity: crate::dataplane::DatapathActivity::new(),
             // No traffic with any peer yet.
             peer_activity: crate::dataplane::PeerActivity::default(),
+            send_path_lost: Arc::default(),
             tracker_inputs: Arc::default(),
             clock_offset: Arc::new(watch::Sender::new(chrono::TimeDelta::zero())),
         };
