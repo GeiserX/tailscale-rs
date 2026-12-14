@@ -11,7 +11,7 @@ name: Docs
 # artifacthub-repo.yml): Pumperly, LynxPrompt, genieacs-container. Those use
 # docs-pages-helm.yml instead.
 #
-# Pull requests that touch the docs run the strict build and the site check,
+# Train and release pull requests run the strict build and the site check,
 # so a broken link, a missing page or an unreachable page fails the check
 # instead of reaching the site. A push to main deploys, and only after the
 # same build has passed.
@@ -32,20 +32,24 @@ on:
       # docker-compose.yml, .env.example): a change to it must rebuild the
       # site, and a rename must fail the build.
   # No paths filter on pull requests, on purpose: a check skipped by a path
-  # filter stays Pending and blocks the merge once it is a required check
-  # (repos.md step 5 makes green checks required). The build takes seconds.
+  # filter stays Pending and blocks the merge, and `build (strict)` is a
+  # required check. The build job skips itself on ordinary pull requests
+  # instead (see its `if:`): a job skipped by `if:` reports success, so the
+  # required check is met without taking a runner.
   pull_request:
   workflow_dispatch:
 
-# One run at a time per ref, never cancelled. GitHub keeps one running and one
-# pending run per group, and a run that joins later replaces the pending one.
-# Runs join in the order GitHub queues them, which is not promised to be push
-# order, so a newer push is likely, not certain, to deploy last.
+# One run at a time per ref. GitHub keeps one running and one pending run per
+# group, and a run that joins later replaces the pending one. Runs join in the
+# order GitHub queues them, which is not promised to be push order, so a newer
+# push is likely, not certain, to deploy last.
 # Locking only the deploy job is not enough: an older push whose build finishes
-# later could deploy last and publish a stale site. Pull requests get their own group.
+# later could deploy last and publish a stale site. Pull requests get their own
+# group, and only pull request runs are cancelled by a newer push: a run on
+# main is never cancelled.
 concurrency:
   group: pages-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -53,6 +57,14 @@ permissions:
 jobs:
   build:
     name: build (strict)
+    # Runs on push to main (docs changes only, see `paths` above), on manual
+    # dispatch, and on pull requests from batch trains (`batch/*`) and release
+    # PRs (`release-please--*`). An ordinary pull request skips it: the train
+    # that lands it runs the full build, changelog check and site check first.
+    if: >-
+      github.event_name != 'pull_request'
+      || startsWith(github.head_ref, 'batch/')
+      || startsWith(github.head_ref, 'release-please--')
     # Public repo: GitHub-hosted runners are free and unlimited here, and the
     # job runs on pull requests, so it must never touch a self-hosted runner.
     runs-on: ubuntu-latest
