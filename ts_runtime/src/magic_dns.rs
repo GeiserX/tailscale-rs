@@ -659,6 +659,12 @@ pub(crate) fn decide(view: &DnsView, buf: &[u8]) -> Option<Decision> {
             // tailnet names fail closed to NXDOMAIN inside `forward_or_nxdomain`.
             _ => forward_or_nxdomain(view, &canon, buf, id, q, rd),
         },
+        QType::Ptr if has_rdns_bonjour_prefix(&canon) => {
+            // Go v1.106.0 net/dns/resolver/tsdns.go:1447-1450 delegates Bonjour PTR queries out
+            // of `respondReverse` to `forwarder.forward`, which answers them locally with
+            // NXDOMAIN (`forwarder.go:1370-1382`).
+            Decision::Reply(nxdomain_for_query(buf, id, q))
+        }
         QType::Ptr => match q.name.ptr_to_ipv4() {
             Some(octets) => {
                 let v4: Ipv4Addr = octets.into();
@@ -741,7 +747,18 @@ fn forward_or_nxdomain(
         return Decision::Reply(nxdomain(canon));
     }
 
-    let (resolvers, recursive) = match view.route_for(canon) {
+    let route = view.route_for(canon);
+
+    // Go v1.106.0 net/dns/resolver/forwarder.go:1366-1382: the forwarder answers a Bonjour browse
+    // query with NXDOMAIN before it looks for an upstream, so the name never leaves the node, not
+    // even to an exit node's DoH proxy. A name under a negative route is the exception: Go's
+    // `resolveLocal` answers a name under a local domain itself (tsdns.go:803-810, the
+    // authoritative NXDOMAIN with SOA below), so it never reaches the forwarder.
+    if has_rdns_bonjour_prefix(canon) && !matches!(route, Upstreams::Block) {
+        return Decision::Reply(nxdomain_for_query(buf, id, q));
+    }
+
+    let (resolvers, recursive) = match route {
         Upstreams::Route(resolvers) => (resolvers, false),
         Upstreams::Recursive(resolvers) => (resolvers, true),
         // A negative split-DNS route is authoritative-absent (Go answers it from Hosts): NXDOMAIN.
@@ -798,6 +815,40 @@ fn servfail_for_query(buf: &[u8], id: u16, q: &ts_dns_wire::Question) -> Vec<u8>
         *hi = 0x80 | (query_hi & 0x78) | 0x04 | (query_hi & 0x03);
         // RA (0x80), AD (0x20) and CD (0x10) as sent; Z (0x40) dropped; RCODE = SERVFAIL.
         *lo = (query_lo & 0xB0) | RCODE_SERVFAIL;
+    }
+    resp
+}
+
+/// Whether `canon` (lowercased, no trailing dot) carries one of the five RFC 6763 Bonjour
+/// service-discovery prefixes (`b`, `db`, `r`, `dr`, `lb` followed by `._dns-sd._udp.`).
+///
+/// Matches Go v1.106.0 `net/dns/resolver/tsdns.go:1324-1347` (`hasRDNSBonjourPrefix`).
+fn has_rdns_bonjour_prefix(canon: &str) -> bool {
+    let Some((base, rest)) = canon.split_once('.') else {
+        return false;
+    };
+    if !matches!(base, "b" | "db" | "r" | "dr" | "lb") {
+        return false;
+    }
+    rest == "_dns-sd._udp" || rest.starts_with("_dns-sd._udp.")
+}
+
+/// The NXDOMAIN the forwarder synthesizes for Bonjour browse queries (`_dns-sd._udp.*`).
+///
+/// Go v1.106.0 `net/dns/resolver/forwarder.go:1631-1652` (`nxDomainResponse`) builds it from the
+/// query's parsed header: ID, opcode, AA, TC, RD, AD and CD stay as the client sent them, QR is
+/// set, RA mirrors RD, Z is cleared (no `dnsmessage.Header` field), RCODE is NXDOMAIN (3), and
+/// the question is echoed with no answers or SOA (`TestNXDOMAINIncludesQuestion`,
+/// `forwarder_test.go:2165-2203`).
+fn nxdomain_for_query(buf: &[u8], id: u16, q: &ts_dns_wire::Question) -> Vec<u8> {
+    const RCODE_NXDOMAIN: u8 = 3;
+    let mut resp = ts_dns_wire::encode_query(id, &q.name, &q.qtype, q.qclass);
+    if let ([_, _, hi, lo, ..], [_, _, query_hi, query_lo, ..]) = (resp.as_mut_slice(), buf) {
+        // QR | opcode (0x78) | AA, TC and RD (0x07) as sent.
+        *hi = 0x80 | (query_hi & 0x7F);
+        // RA mirrors RD; AD (0x20) and CD (0x10) as sent; Z (0x40) dropped; RCODE = NXDOMAIN.
+        let ra = if query_hi & 0x01 != 0 { 0x80 } else { 0 };
+        *lo = ra | (query_lo & 0x30) | RCODE_NXDOMAIN;
     }
     resp
 }
@@ -6444,5 +6495,149 @@ mod tests {
         let (_, rcode, ancount) = parse_header(&resp);
         assert_eq!((rcode, ancount), (0, 0), "NODATA");
         assert_eq!(nscount(&resp), 0, "no zone contains a single-label name");
+    }
+
+    // ---- S6: Bonjour browse names (_dns-sd._udp.*) ----
+
+    #[test]
+    fn bonjour_browse_names_return_local_nxdomain_and_never_forward() {
+        let mut routes = std::collections::BTreeMap::new();
+        routes.insert("example.org".to_string(), vec![udp("192.0.2.53:53")]);
+        let view = view_with_routes(routes, vec![udp("192.0.2.54:53")], vec![]);
+
+        // Go v1.106.0 net/dns/resolver/tsdns_test.go:1232-1251 + forwarder_test.go:2165-2203.
+        for prefix in ["b", "db", "r", "dr", "lb", "LB"] {
+            for (domain, qtype) in [
+                (
+                    &[
+                        prefix, "_dns-sd", "_udp", "0", "10", "20", "172", "in-addr", "arpa",
+                    ][..],
+                    12,
+                ),
+                (&[prefix, "_dns-sd", "_udp", "example", "org"][..], 12),
+                (&[prefix, "_dns-sd", "_udp", "example", "org"][..], 1),
+                (&[prefix, "_dns-sd", "_udp", "example", "org"][..], 16),
+                (&[prefix, "_dns-sd", "_udp", "user", "ts", "net"][..], 12),
+            ] {
+                let mut query = build_query(0x710, domain, qtype, 1);
+                query[2] |= 0x01; // RD=1
+                let resp = match decide(&view, &query).expect("decides") {
+                    Decision::Reply(resp) => resp,
+                    Decision::Forward { .. } => {
+                        panic!("Bonjour browse query {domain:?} qtype={qtype} must not forward")
+                    }
+                };
+                let (id, rcode, ancount) = parse_header(&resp);
+                assert_eq!(id, 0x710);
+                assert_eq!(rcode, 3, "NXDOMAIN for {domain:?}");
+                assert_eq!(ancount, 0);
+                assert_eq!(nscount(&resp), 0, "forwarder NXDOMAIN carries no SOA");
+                assert_eq!(
+                    u16::from_be_bytes([resp[4], resp[5]]),
+                    1,
+                    "NXDOMAIN must echo the question (Go #13511)"
+                );
+                // Go forwarder.go:1639-1642: QR=1, AA=0, RD=1, RA=1, RCODE=3.
+                assert_eq!(resp[2] & 0x85, 0x81, "QR=1, AA=0, RD=1");
+                assert_eq!(resp[3] & 0x8F, 0x83, "RA=1, RCODE=NXDOMAIN");
+            }
+        }
+
+        // With RD=0, RA stays 0 (matches Go forwarder_test.go:2165-2203).
+        let rd0 = build_query(0x713, &["lb", "_dns-sd", "_udp", "example", "org"], 12, 1);
+        let Decision::Reply(resp) = decide(&view, &rd0).expect("decides") else {
+            panic!("must not forward");
+        };
+        assert_eq!(resp[2], 0x80, "QR=1, AA=0, RD=0");
+        assert_eq!(resp[3], 0x03, "RA=0, RCODE=NXDOMAIN");
+    }
+
+    #[test]
+    fn bonjour_browse_names_return_nxdomain_even_without_upstream_resolvers() {
+        let view = view_with_routes(std::collections::BTreeMap::new(), vec![], vec![]);
+        let query = build_query(0x711, &["lb", "_dns-sd", "_udp", "example", "org"], 12, 1);
+        let resp = match decide(&view, &query).expect("decides") {
+            Decision::Reply(resp) => resp,
+            Decision::Forward { .. } => panic!("must not forward"),
+        };
+        assert_eq!(
+            parse_header(&resp).1,
+            3,
+            "NXDOMAIN (not SERVFAIL) before upstream lookup, matching Go forwarder.go:1370-1399"
+        );
+    }
+
+    /// A Bonjour name under a negative split-DNS route is answered by Go's `resolveLocal`
+    /// (net/dns/resolver/tsdns.go:803-810) before the forwarder's Bonjour drop: an authoritative
+    /// NXDOMAIN with the zone's SOA. A Bonjour PTR skips `resolveLocalReverse` instead
+    /// (tsdns.go:1446-1450), so it still gets the forwarder's bare NXDOMAIN.
+    #[test]
+    fn bonjour_name_under_a_negative_route_is_answered_by_the_local_zone() {
+        let mut routes = std::collections::BTreeMap::new();
+        routes.insert("corp.example".to_string(), vec![]);
+        let view = view_with_routes(routes, vec![udp("192.0.2.54:53")], vec![]);
+
+        let a = build_query(0x720, &["b", "_dns-sd", "_udp", "corp", "example"], 1, 1);
+        let Decision::Reply(resp) = decide(&view, &a).expect("decides") else {
+            panic!("a name under a negative route must not forward");
+        };
+        assert_eq!(parse_header(&resp).1, 3, "NXDOMAIN");
+        assert_ne!(resp[2] & 0x04, 0, "AA: answered by the local zone");
+        assert_eq!(nscount(&resp), 1, "with the zone's SOA");
+
+        let ptr = build_query(0x721, &["b", "_dns-sd", "_udp", "corp", "example"], 12, 1);
+        let Decision::Reply(resp) = decide(&view, &ptr).expect("decides") else {
+            panic!("a Bonjour PTR must not forward");
+        };
+        assert_eq!(parse_header(&resp).1, 3, "NXDOMAIN");
+        assert_eq!(resp[2] & 0x04, 0, "AA clear: the forwarder's reply");
+        assert_eq!(nscount(&resp), 0, "no SOA");
+    }
+
+    /// Go's forwarder matches the lowercased name (forwarder.go:1622-1623 `rawNameToLower`), takes
+    /// the root domain too (`b._dns-sd._udp.`, tsdns.go:1335-1346), ignores the class, and echoes
+    /// the question exactly as sent (forwarder.go:1646-1647).
+    #[test]
+    fn bonjour_match_is_case_blind_covers_the_root_and_echoes_the_question() {
+        let view = view_with_routes(
+            std::collections::BTreeMap::new(),
+            vec![udp("192.0.2.54:53")],
+            vec![],
+        );
+        for (labels, qclass) in [
+            (&["DB", "_DNS-SD", "_UDP", "Example", "ORG"][..], 1),
+            (&["b", "_dns-sd", "_udp"][..], 1),
+            (&["lb", "_dns-sd", "_udp", "example", "org"][..], 255),
+        ] {
+            let query = build_query(0x722, labels, 12, qclass);
+            let Decision::Reply(resp) = decide(&view, &query).expect("decides") else {
+                panic!("Bonjour name {labels:?} class {qclass} must not forward");
+            };
+            assert_eq!(parse_header(&resp).1, 3, "NXDOMAIN for {labels:?}");
+            assert_eq!(resp[12..], query[12..], "question echoed byte for byte");
+        }
+    }
+
+    #[test]
+    fn non_bonjour_dns_sd_names_still_forward() {
+        let view = view_with_routes(
+            std::collections::BTreeMap::new(),
+            vec![udp("192.0.2.54:53")],
+            vec![],
+        );
+        for domain in [
+            &[
+                "qq", "_dns-sd", "_udp", "0", "10", "20", "172", "in-addr", "arpa",
+            ][..],
+            &["b", "_dns-sd", "_tcp", "example", "org"][..],
+            &["_dns-sd", "_udp", "example", "org"][..],
+            &["b", "_dns-sd", "_udpx", "example", "org"][..],
+        ] {
+            let query = build_query(0x712, domain, 12, 1);
+            assert!(
+                matches!(decide(&view, &query), Some(Decision::Forward { .. })),
+                "non-Bonjour name {domain:?} must still forward"
+            );
+        }
     }
 }
