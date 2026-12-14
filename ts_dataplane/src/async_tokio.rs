@@ -9,8 +9,15 @@ use ts_tunnel::NodeKeyPair;
 
 use crate::{EventResult, InboundResult, OutboundResult};
 
+/// Depth of the bounded overlay-to-dataplane input queue: one queued batch, matching Go's
+/// single-slot injection queue (`net/tstun/wrap.go:313`).
+pub const BOUNDED_OVERLAY_INPUT_CAPACITY: usize = 1;
+
 /// Queue for packets leaving the data plane "up" into an overlay transport.
 pub type DataplaneToOverlay = mpsc::UnboundedSender<Vec<PacketMut>>;
+
+/// Bounded queue for packets entering the data plane "down" from a runtime overlay transport.
+pub type BoundedDataplaneToOverlay = mpsc::Sender<Vec<PacketMut>>;
 
 /// Queue for packets entering the data plane "down" from an overlay transport.
 pub type DataplaneFromOverlay = mpsc::UnboundedReceiver<Vec<PacketMut>>;
@@ -44,6 +51,7 @@ pub struct DataPlane {
 
     underlay_down: DataplaneToUnderlay,
     overlay_up: DataplaneToOverlay,
+    bounded_overlay_up: BoundedDataplaneToOverlay,
 
     next_underlay_transport: AtomicU32,
     next_overlay_transport: AtomicU32,
@@ -69,6 +77,8 @@ struct CoreState {
 struct PollState {
     /// Queue for packets entering the data plane ("coming down") from overlay transports.
     from_overlay: DataplaneFromOverlay,
+    /// Bounded queue for packets entering the data plane from runtime overlay transports.
+    from_overlay_bounded: mpsc::Receiver<Vec<PacketMut>>,
     /// Queue for packets entering the data plane ("coming up") from underlay transports.
     from_underlay: DataplaneFromUnderlay,
 }
@@ -80,6 +90,8 @@ impl DataPlane {
     /// otherwise all it can do is drop packets.
     pub fn new(my_key: NodeKeyPair) -> Self {
         let (overlay_up, overlay_down) = mpsc::unbounded_channel();
+        let (bounded_overlay_up, bounded_overlay_down) =
+            mpsc::channel(BOUNDED_OVERLAY_INPUT_CAPACITY);
         let (underlay_down, underlay_up) = mpsc::unbounded_channel();
 
         let sync = crate::DataPlane::new(my_key);
@@ -87,6 +99,7 @@ impl DataPlane {
         Self {
             underlay_down,
             overlay_up,
+            bounded_overlay_up,
 
             next_overlay_transport: Default::default(),
             next_underlay_transport: Default::default(),
@@ -102,6 +115,7 @@ impl DataPlane {
 
             poll_state: Mutex::new(PollState {
                 from_overlay: overlay_down,
+                from_overlay_bounded: bounded_overlay_down,
                 from_underlay: underlay_up,
             }),
         }
@@ -132,10 +146,7 @@ impl DataPlane {
         (id, rx, self.underlay_down.clone())
     }
 
-    /// Allocate a new overlay transport.
-    pub async fn new_overlay_transport(
-        &self,
-    ) -> (OverlayTransportId, DataplaneToOverlay, DataplaneFromOverlay) {
+    async fn register_overlay_transport(&self) -> (OverlayTransportId, DataplaneFromOverlay) {
         let id = self
             .next_overlay_transport
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -150,7 +161,32 @@ impl DataPlane {
 
         self.transports_changed.notify_waiters();
 
+        (id, rx)
+    }
+
+    /// Allocate a new overlay transport.
+    pub async fn new_overlay_transport(
+        &self,
+    ) -> (OverlayTransportId, DataplaneToOverlay, DataplaneFromOverlay) {
+        let (id, rx) = self.register_overlay_transport().await;
         (id, self.overlay_up.clone(), rx)
+    }
+
+    /// Allocate a new overlay transport whose outbound queue into the data plane is bounded.
+    ///
+    /// Existing embedders that call [`new_overlay_transport`](Self::new_overlay_transport) keep
+    /// their unbounded sender. The runtime uses this bounded input so a stalled dataplane applies
+    /// backpressure instead of absorbing overlay batches without limit
+    /// (Go `net/tstun/wrap.go:313,494-523`).
+    pub async fn new_bounded_overlay_transport(
+        &self,
+    ) -> (
+        OverlayTransportId,
+        BoundedDataplaneToOverlay,
+        DataplaneFromOverlay,
+    ) {
+        let (id, rx) = self.register_overlay_transport().await;
+        (id, self.bounded_overlay_up.clone(), rx)
     }
 
     /// Install (`Some`) or clear (`None`) the sink that receives peer disco keys learned from TSMP
@@ -200,12 +236,19 @@ impl DataPlane {
 
             let PollState {
                 from_overlay: overlay_down,
+                from_overlay_bounded: overlay_down_bounded,
                 from_underlay: underlay_up,
-                ..
             } = &mut *poll_state;
 
             tokio::select! {
                 overlay_pkts = overlay_down.recv() => {
+                    let overlay_pkts = overlay_pkts.unwrap();
+                    tracing::trace!(n_overlay_pkts = overlay_pkts.len());
+
+                    SelectResult::OverlayDown(overlay_pkts)
+                }
+
+                overlay_pkts = overlay_down_bounded.recv() => {
                     let overlay_pkts = overlay_pkts.unwrap();
                     tracing::trace!(n_overlay_pkts = overlay_pkts.len());
 
@@ -562,6 +605,47 @@ mod tests {
                     "closed {closed:?}: {id:?} gets its batch"
                 );
             }
+        }
+    }
+
+    /// The bounded runtime overlay input stops admitting batches past its one-slot bound while
+    /// preserving the public unbounded transport API for existing embedders.
+    #[test]
+    fn bounded_overlay_transport_bounds_input_while_unbounded_stays_open() {
+        let dp = DataPlane::new(NodeKeyPair::new());
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+
+        let (bounded_id, bounded_tx, _bounded_rx) = {
+            let fut = std::pin::pin!(dp.new_bounded_overlay_transport());
+            match fut.poll(&mut cx) {
+                std::task::Poll::Ready(t) => t,
+                std::task::Poll::Pending => panic!("uncontended lock must resolve immediately"),
+            }
+        };
+        let (unbounded_id, unbounded_tx, _unbounded_rx) = {
+            let fut = std::pin::pin!(dp.new_overlay_transport());
+            match fut.poll(&mut cx) {
+                std::task::Poll::Ready(t) => t,
+                std::task::Poll::Pending => panic!("uncontended lock must resolve immediately"),
+            }
+        };
+        assert_ne!(bounded_id, unbounded_id);
+
+        let batch = || vec![PacketMut::from(&[0x45, 0, 0, 20][..])];
+        for _ in 0..BOUNDED_OVERLAY_INPUT_CAPACITY {
+            assert!(bounded_tx.try_send(batch()).is_ok());
+        }
+        assert!(
+            matches!(
+                bounded_tx.try_send(batch()),
+                Err(mpsc::error::TrySendError::Full(_))
+            ),
+            "bounded overlay input must refuse batches past its capacity"
+        );
+
+        // The public unbounded transport API remains unbounded.
+        for _ in 0..4 {
+            assert!(unbounded_tx.send(batch()).is_ok());
         }
     }
 }

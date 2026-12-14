@@ -47,6 +47,61 @@ pub struct PacketfilterUpdater {
     /// [`unlocked_nodes_permitted`](Self::unlocked_nodes_permitted) out to
     /// [`Runtime::status`](crate::Runtime::status), which reports it as a health warning.
     invalid_filter_tx: InvalidPacketFilterTx,
+    /// Self node's single-IP addresses and non-empty capabilities (Go `nodeBackend.nodeByAddr` +
+    /// `Node.CapMap`).
+    self_node_caps: Option<NodeCapEntry>,
+    /// Known peers' single-IP addresses, non-empty capabilities, and unsigned flag, keyed by
+    /// [`ts_control::NodeId`] so deltas, removals, and `PeerChange` patches update in place.
+    peer_caps: std::collections::BTreeMap<ts_control::NodeId, NodeCapEntry>,
+    /// Every capability name a `cap:` source of the compiled filter names. The source-IP table
+    /// keeps only these, so a packet from a peer holding many capabilities carries at most the few
+    /// the ACL can test into the per-packet match (Go only calls `hasCap` for a rule's `SrcCaps`,
+    /// `wgengine/filter/match.go:44-53`).
+    rule_caps: std::collections::BTreeSet<String>,
+    /// Pre-built source-IP capability table embedded in the published
+    /// [`ts_packetfilter::NodeCapsFilter`]. Rebuilt only when self or peer cap state, or the set of
+    /// capabilities the filter names, changes. Empty when no tracked node holds a capability the
+    /// filter names; the published filter is then not wrapped at all.
+    src_caps: Arc<ts_packetfilter::NodeCapTable>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct NodeCapEntry {
+    addrs: Vec<std::net::IpAddr>,
+    caps: Arc<[String]>,
+    unsigned_peer_api_only: bool,
+}
+
+impl NodeCapEntry {
+    fn from_node(node: &ts_control::Node) -> Self {
+        // Go `nodeBackend.updateNodeByAddrLocked` (`ipn/ipnlocal/node_backend.go:756-762`):
+        // only single-IP prefixes (`/32`, `/128`) in `Node.Addresses` index the node.
+        // Deduplicate so one node listing an address twice still counts as a single claimant.
+        let mut addrs: Vec<std::net::IpAddr> = node
+            .addresses
+            .iter()
+            .filter(|pfx| pfx.prefix_len() == pfx.max_prefix_len())
+            .map(ipnet::IpNet::addr)
+            .collect();
+        addrs.sort_unstable();
+        addrs.dedup();
+        Self {
+            addrs,
+            caps: non_empty_caps(&node.cap_map),
+            unsigned_peer_api_only: node.unsigned_peer_api_only,
+        }
+    }
+}
+
+fn non_empty_caps(cap_map: &ts_control::NodeCapMap) -> Arc<[String]> {
+    // Go `LocalBackend.srcIPHasCapForFilter` (`ipn/ipnlocal/local.go:9645-9649`): an empty
+    // capability name never matches.
+    cap_map
+        .keys()
+        .filter(|cap| !cap.is_empty())
+        .cloned()
+        .collect::<Vec<_>>()
+        .into()
 }
 
 /// The text of the health warning raised while control's packet filter is rejected for granting an
@@ -124,6 +179,10 @@ impl kameo::Actor for PacketfilterUpdater {
             unlocked_allowed_ips: Default::default(),
             unlocked_nodes_permitted: false,
             invalid_filter_tx,
+            self_node_caps: None,
+            peer_caps: Default::default(),
+            rule_caps: Default::default(),
+            src_caps: Arc::new(ts_packetfilter::NodeCapTable::new()),
         })
     }
 }
@@ -140,8 +199,16 @@ impl PacketfilterUpdater {
             // dropped packet is still reported to the peer as a shields-up drop rather than an ACL
             // one.
             self.wrap_for_publication(ts_packetfilter::HashbrownFilter::default())
-        } else {
+        } else if self.src_caps.is_empty() {
+            // No source address holds a capability the filter names, so every `cap:` source is
+            // already unmatchable: publish the filter bare and keep the per-packet lookup off the
+            // path entirely.
             self.wrap_for_publication(self.pf_state.clone())
+        } else {
+            self.wrap_for_publication(ts_packetfilter::NodeCapsFilter::new(
+                self.pf_state.clone(),
+                Arc::clone(&self.src_caps),
+            ))
         }
     }
 
@@ -184,6 +251,12 @@ impl PacketfilterUpdater {
             }
             ts_control::PeerUpdate::Delta { upsert, remove }
             | ts_control::PeerUpdate::Rebuild { upsert, remove, .. } => {
+                // Remove first, then upsert: Go applies `PeersRemoved` before `PeersChanged`
+                // (`control/controlclient/map.go:582-589`), and `Rebuild` is defined as remove then
+                // upsert. An id in both lists is still a peer afterwards.
+                for id in remove {
+                    self.unlocked_allowed_ips.remove(id);
+                }
                 for peer in upsert {
                     if peer.unsigned_peer_api_only {
                         self.unlocked_allowed_ips
@@ -192,9 +265,6 @@ impl PacketfilterUpdater {
                         // A peer that control has since signed is no longer unlocked.
                         self.unlocked_allowed_ips.remove(&peer.id);
                     }
-                }
-                for id in remove {
-                    self.unlocked_allowed_ips.remove(id);
                 }
             }
         }
@@ -236,6 +306,136 @@ impl PacketfilterUpdater {
         self.invalid_filter_tx.send_replace(permitted);
         true
     }
+
+    /// Update tracked self and peer node capabilities from `state_update`. Returns whether any
+    /// tracked entry changed; [`rebuild_src_caps`](Self::rebuild_src_caps) turns them into the
+    /// published table.
+    ///
+    /// Mirrors the inputs of Go's `nodeBackend.updateNodeByAddrLocked`
+    /// (`ipn/ipnlocal/node_backend.go:749-771`): the self node and the peer set, kept in step with
+    /// full sets, deltas, removals and `PeerChange` patches.
+    fn track_node_caps(&mut self, state_update: &ts_control::StateUpdate) -> bool {
+        let mut dirty = false;
+
+        if let Some(self_node) = state_update.node.as_ref() {
+            let entry = NodeCapEntry::from_node(self_node);
+            if self.self_node_caps.as_ref() != Some(&entry) {
+                self.self_node_caps = Some(entry);
+                dirty = true;
+            }
+        }
+
+        if let Some(peer_update) = state_update.peer_update.as_ref() {
+            match peer_update {
+                ts_control::PeerUpdate::Full(peers) => {
+                    let next: std::collections::BTreeMap<_, _> = peers
+                        .iter()
+                        .map(|peer| (peer.id, NodeCapEntry::from_node(peer)))
+                        .collect();
+                    if self.peer_caps != next {
+                        self.peer_caps = next;
+                        dirty = true;
+                    }
+                }
+                ts_control::PeerUpdate::Delta { upsert, remove }
+                | ts_control::PeerUpdate::Rebuild { upsert, remove, .. } => {
+                    // Remove first, then upsert: Go applies `PeersRemoved` before `PeersChanged`
+                    // (`control/controlclient/map.go:582-589`), and `Rebuild` is defined as remove
+                    // then upsert. An id in both lists is still a peer afterwards.
+                    for id in remove {
+                        if self.peer_caps.remove(id).is_some() {
+                            dirty = true;
+                        }
+                    }
+                    for peer in upsert {
+                        let entry = NodeCapEntry::from_node(peer);
+                        if self.peer_caps.get(&peer.id) != Some(&entry) {
+                            self.peer_caps.insert(peer.id, entry);
+                            dirty = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Go `mapSession.updateStateFromResponse` applies `PeersChangedPatch` after the peer
+        // set (`control/controlclient/map.go:621`). A patch for an unknown id creates nothing.
+        for patch in &state_update.peer_patches {
+            if let Some(cap_map) = &patch.cap_map
+                && let Some(entry) = self.peer_caps.get_mut(&patch.id)
+            {
+                let next_caps = non_empty_caps(cap_map);
+                if entry.caps != next_caps {
+                    entry.caps = next_caps;
+                    dirty = true;
+                }
+            }
+        }
+
+        dirty
+    }
+
+    /// Collect every capability name a `cap:` source of the compiled filter names.
+    fn collect_rule_caps(&self) -> std::collections::BTreeSet<String> {
+        self.pf_state
+            .0
+            .values()
+            .flatten()
+            .flat_map(|rule| rule.src.caps.iter())
+            .filter(|cap| !cap.is_empty())
+            .cloned()
+            .collect()
+    }
+
+    /// Rebuild [`src_caps`](Self::src_caps) from the tracked nodes, returning whether it changed.
+    ///
+    /// Go `nodeBackend.updateNodeByAddrLocked` (`ipn/ipnlocal/node_backend.go:749-771`) indexes
+    /// each single-IP address to the last node listing it, and `LocalBackend.srcIPHasCapForFilter`
+    /// (`ipn/ipnlocal/local.go:9644-9660`) answers from that node (denying when
+    /// `UnsignedPeerAPIOnly` or lacking the cap). Because our inbound source filter
+    /// (`src_filter.rs`) builds over `PeerDb`'s `HashMap` and may select a different owner than
+    /// ascending-ID order when two nodes claim the same address, we fail closed and withhold
+    /// capability grants for any address claimed by more than one node, keeping grants only for
+    /// unambiguous signed sources. Only the capabilities the filter names are kept; the answer for
+    /// every other name is "no" either way (`wgengine/filter/match.go:42-54`).
+    fn rebuild_src_caps(&mut self) -> bool {
+        let rule_caps = &self.rule_caps;
+        let mut claimant_count: std::collections::HashMap<std::net::IpAddr, usize> =
+            std::collections::HashMap::new();
+        for entry in self.self_node_caps.iter().chain(self.peer_caps.values()) {
+            for &addr in &entry.addrs {
+                *claimant_count.entry(addr).or_insert(0) += 1;
+            }
+        }
+
+        let mut table = ts_packetfilter::NodeCapTable::new();
+        for entry in self.self_node_caps.iter().chain(self.peer_caps.values()) {
+            if entry.unsigned_peer_api_only {
+                continue;
+            }
+            let held: Vec<String> = entry
+                .caps
+                .iter()
+                .filter(|cap| rule_caps.contains(cap.as_str()))
+                .cloned()
+                .collect();
+            if held.is_empty() {
+                continue;
+            }
+            let held: Arc<[String]> = held.into();
+            for &addr in &entry.addrs {
+                if claimant_count.get(&addr).copied().unwrap_or(0) == 1 {
+                    table.insert(addr, Arc::clone(&held));
+                }
+            }
+        }
+
+        if table == *self.src_caps {
+            return false;
+        }
+        self.src_caps = Arc::new(table);
+        true
+    }
 }
 
 impl Message<Arc<ts_control::StateUpdate>> for PacketfilterUpdater {
@@ -265,6 +465,7 @@ impl Message<Arc<ts_control::StateUpdate>> for PacketfilterUpdater {
         // Track the unlocked peers *before* judging the filter: a single response carries both, and
         // a filter compiled against last response's peer set is exactly the gap this check closes.
         let peers_changed = self.track_unlocked_peers(&state_update);
+        let caps_dirty = self.track_node_caps(&state_update);
 
         let filter_changed = match &state_update.packetfilter {
             Some((pf_ruleset, pf_map)) => {
@@ -275,15 +476,28 @@ impl Message<Arc<ts_control::StateUpdate>> for PacketfilterUpdater {
             None => false,
         };
 
-        if !filter_changed && !peers_changed {
+        // The capability table depends on both the nodes and the names the filter tests.
+        if filter_changed {
+            self.rule_caps = self.collect_rule_caps();
+        }
+        let caps_changed = (caps_dirty || filter_changed) && self.rebuild_src_caps();
+
+        if !filter_changed && !peers_changed && !caps_changed {
             return;
         }
 
         // Go re-runs this whenever either side moves, so a netmap that only *adds* an unlocked peer
         // invalidates a filter that was fine when it was compiled.
-        let verdict_changed = self.reassess_unlocked_nodes();
+        let verdict_changed = if filter_changed || peers_changed {
+            self.reassess_unlocked_nodes()
+        } else {
+            false
+        };
 
-        if !filter_changed && !verdict_changed {
+        // Republish on a caps-only update only once a filter has already been compiled, so
+        // `live_filter_tx` stays `None` until control sends a packet filter.
+        let republish_for_caps = caps_changed && self.live_filter_tx.borrow().is_some();
+        if !filter_changed && !verdict_changed && !republish_for_caps {
             return;
         }
 
@@ -779,5 +993,766 @@ mod unlocked_node_tests {
             !*health_rx.borrow(),
             "the warning clears once the filter is acceptable again (Go `SetHealthy`)"
         );
+    }
+}
+
+#[cfg(test)]
+mod node_cap_tests {
+    //! Go parity tests for `LocalBackend.srcIPHasCapForFilter` (`ipn/ipnlocal/local.go:9644-9660`)
+    //! and `nodeBackend.updateNodeByAddrLocked` (`ipn/ipnlocal/node_backend.go:749-771`), driven
+    //! through the production `PacketfilterUpdater` and its published `PacketFilterState`.
+
+    use std::sync::Arc;
+
+    use kameo::actor::Spawn;
+    use tokio::sync::watch;
+    use ts_control::{Node, NodeCapMap, PeerChange, StableNodeId, TailnetAddress};
+    use ts_packetfilter::FilterExt;
+
+    use super::*;
+
+    fn forwarder_cfg() -> crate::env::ForwarderConfig {
+        crate::env::ForwarderConfig {
+            accept_routes: false,
+            accept_dns: true,
+            exit_node: None,
+            exit_node_allow_lan_access: false,
+            forward_routes: vec![],
+            forward_tcp_ports: vec![],
+            forward_udp_ports: vec![],
+            forward_all_ports: false,
+            forward_exit_egress: false,
+            block_incoming: false,
+            exit_proxy: None,
+            exit_node_dns: None,
+            peerapi_port: None,
+            taildrop_dir: None,
+            enable_ipv6: false,
+            wireguard_listen_port: None,
+            network_monitor: false,
+            port_mapper: None,
+            persistent_keepalive_interval: None,
+            ingress_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    fn spawn_updater() -> (
+        ActorRef<PacketfilterUpdater>,
+        LiveFilterRx,
+        InvalidPacketFilterRx,
+    ) {
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let env =
+            crate::env::Env::new(ts_keys::NodeState::generate(), shutdown_rx, forwarder_cfg());
+        let (cap_grants_tx, _cap_grants_rx) = watch::channel(Default::default());
+        let (filter_tx, filter_rx) = watch::channel(None);
+        let (health_tx, health_rx) = watch::channel(false);
+        let updater = PacketfilterUpdater::spawn((env, cap_grants_tx, filter_tx, health_tx));
+        (updater, filter_rx, health_rx)
+    }
+
+    fn node_with_caps(id: i64, addr: &str, caps: &[&str], unsigned: bool) -> Node {
+        let pfx: ipnet::IpNet = addr.parse().unwrap();
+        let mut cap_map = NodeCapMap::new();
+        for &c in caps {
+            cap_map.insert(c.to_string(), vec![]);
+        }
+        Node {
+            id,
+            stable_id: StableNodeId(format!("n{id}")),
+            hostname: format!("peer{id}"),
+            user_id: 0,
+            tailnet: None,
+            tags: vec![],
+            addresses: vec![pfx],
+            tailnet_address: TailnetAddress {
+                ipv4: "100.64.0.1/32".parse().unwrap(),
+                ipv6: "fd7a::1/128".parse().unwrap(),
+            },
+            node_key: [0u8; 32].into(),
+            node_key_expiry: None,
+            expired: false,
+            online: None,
+            last_seen: None,
+            key_signature: vec![],
+            machine_key: None,
+            disco_key: None,
+            accepted_routes: vec![pfx],
+            underlay_addresses: vec![],
+            derp_region: None,
+            cap: Default::default(),
+            cap_map,
+            peerapi_port: None,
+            peerapi_dns_proxy: false,
+            is_wireguard_only: false,
+            exit_node_dns_resolvers: vec![],
+            stable_tailnet_id: None,
+            peer_relay: false,
+            ssh_host_keys: vec![],
+            service_vips: Default::default(),
+            unsigned_peer_api_only: unsigned,
+            extra: Default::default(),
+        }
+    }
+
+    fn cap_tcp_rule(cap: &str) -> ts_packetfilter::Rule {
+        ts_packetfilter::Rule {
+            src: ts_packetfilter::SrcMatch {
+                pfxs: vec![],
+                caps: vec![cap.to_string()],
+            },
+            protos: vec![ts_packetfilter::IpProto::TCP],
+            dst: vec![ts_packetfilter::DstMatch {
+                ports: 22..=22,
+                ips: vec!["100.64.0.1/32".parse().unwrap()],
+            }],
+        }
+    }
+
+    fn base_update() -> ts_control::StateUpdate {
+        ts_control::StateUpdate {
+            session_handle: None,
+            seq: 0,
+            keep_alive: false,
+            derp: None,
+            node: None,
+            peer_update: None,
+            peer_patches: Vec::new(),
+            user_profiles: Vec::new(),
+            ping: None,
+            packetfilter: None,
+            cap_grants: None,
+            pop_browser_url: None,
+            dial_plan: None,
+            dns_config: None,
+            ssh_policy: None,
+            tka: None,
+            online_change: Default::default(),
+            peer_seen_change: Default::default(),
+            control_time: None,
+            netmap_cache: None,
+        }
+    }
+
+    fn admits_tcp(filter_rx: &LiveFilterRx, src: &str) -> bool {
+        let filter = filter_rx.borrow().clone().expect("a filter was published");
+        filter.0.can_access(
+            &ts_packetfilter::PacketInfo {
+                src: src.parse().unwrap(),
+                dst: "100.64.0.1".parse().unwrap(),
+                ip_proto: ts_packetfilter::IpProto::TCP,
+                port: 22,
+                l4: ts_packetfilter::L4Header::Unknown,
+            },
+            core::iter::empty(),
+        )
+    }
+
+    fn admits_icmp(filter_rx: &LiveFilterRx, src: &str) -> bool {
+        let filter = filter_rx.borrow().clone().expect("a filter was published");
+        filter.0.can_access(
+            &ts_packetfilter::PacketInfo {
+                src: src.parse().unwrap(),
+                dst: "100.64.0.1".parse().unwrap(),
+                ip_proto: ts_packetfilter::IpProto::ICMP,
+                port: 0,
+                l4: ts_packetfilter::L4Header::Unknown,
+            },
+            core::iter::empty(),
+        )
+    }
+
+    async fn deliver(
+        updater: &ActorRef<PacketfilterUpdater>,
+        filter_rx: &mut LiveFilterRx,
+        update: ts_control::StateUpdate,
+    ) {
+        filter_rx.mark_unchanged();
+        updater
+            .tell(Arc::new(update))
+            .await
+            .expect("netmap delivered");
+        tokio::time::timeout(std::time::Duration::from_secs(5), filter_rx.changed())
+            .await
+            .expect("updater republished within five seconds")
+            .expect("live-filter cell is still open");
+    }
+
+    /// Port of Go's `TestPacketFilterUnsignedPeerCap` (`ipn/ipnlocal/local_test.go:9010-9044`):
+    /// a signed peer holding `cap-X` is admitted; an `UnsignedPeerAPIOnly` peer holding `cap-X`
+    /// is dropped without invalidating the whole filter; a signed peer lacking `cap-X` and an
+    /// unknown source IP are dropped.
+    #[tokio::test]
+    async fn cap_sourced_rule_admits_signed_peer_and_drops_unsigned_or_missing() {
+        let (updater, mut filter_rx, health_rx) = spawn_updater();
+
+        let mut upd = base_update();
+        upd.peer_update = Some(ts_control::PeerUpdate::Full(vec![
+            node_with_caps(2, "100.64.0.2/32", &["cap-X"], false),
+            node_with_caps(3, "100.64.0.3/32", &["cap-X"], true),
+            node_with_caps(4, "100.64.0.4/32", &[], false),
+        ]));
+        upd.packetfilter = Some((Some(vec![cap_tcp_rule("cap-X")]), Default::default()));
+        deliver(&updater, &mut filter_rx, upd).await;
+
+        assert!(admits_tcp(&filter_rx, "100.64.0.2"), "signed peer with cap");
+        assert!(
+            admits_icmp(&filter_rx, "100.64.0.2"),
+            "signed peer with cap gets ICMP (Go matchIPsOnly)"
+        );
+        assert!(
+            !admits_tcp(&filter_rx, "100.64.0.3"),
+            "UnsignedPeerAPIOnly peer must never match by capability"
+        );
+        assert!(!admits_icmp(&filter_rx, "100.64.0.3"));
+        assert!(!admits_tcp(&filter_rx, "100.64.0.4"), "peer without cap");
+        assert!(!admits_tcp(&filter_rx, "100.64.0.99"), "unknown source IP");
+        assert!(
+            health_warnings(*health_rx.borrow()).is_empty(),
+            "cap-only rule with unsigned peer does not invalidate the whole filter"
+        );
+    }
+
+    /// A rule carrying both `Srcs` prefixes and `SrcCaps` still admits on the prefix when the
+    /// source node does not hold the capability.
+    #[tokio::test]
+    async fn prefix_and_cap_rule_matches_either() {
+        let (updater, mut filter_rx, _health_rx) = spawn_updater();
+
+        let mut rule = cap_tcp_rule("cap-X");
+        rule.src.pfxs.push("100.64.0.4/32".parse().unwrap());
+
+        let mut upd = base_update();
+        upd.peer_update = Some(ts_control::PeerUpdate::Full(vec![
+            node_with_caps(2, "100.64.0.2/32", &["cap-X"], false),
+            node_with_caps(4, "100.64.0.4/32", &[], false),
+        ]));
+        upd.packetfilter = Some((Some(vec![rule]), Default::default()));
+        deliver(&updater, &mut filter_rx, upd).await;
+
+        assert!(admits_tcp(&filter_rx, "100.64.0.2"), "matched by cap");
+        assert!(admits_tcp(&filter_rx, "100.64.0.4"), "matched by prefix");
+        assert!(!admits_tcp(&filter_rx, "100.64.0.5"), "matched by neither");
+    }
+
+    /// Go `LocalBackend.srcIPHasCapForFilter` (`ipn/ipnlocal/local.go:9645-9649`): an empty
+    /// capability name matches nothing even if present in both the rule and the node's cap map.
+    #[tokio::test]
+    async fn empty_cap_name_never_matches() {
+        let (updater, mut filter_rx, _health_rx) = spawn_updater();
+
+        let mut upd = base_update();
+        upd.peer_update = Some(ts_control::PeerUpdate::Full(vec![node_with_caps(
+            2,
+            "100.64.0.2/32",
+            &[""],
+            false,
+        )]));
+        upd.packetfilter = Some((Some(vec![cap_tcp_rule("")]), Default::default()));
+        deliver(&updater, &mut filter_rx, upd).await;
+
+        assert!(!admits_tcp(&filter_rx, "100.64.0.2"));
+    }
+
+    /// Mid-session capability changes (`PeerChange` patches, peer deltas toggling
+    /// `unsigned_peer_api_only`, and peer removal) republish the filter and take effect without
+    /// control resending the packet filter.
+    #[tokio::test]
+    async fn mid_session_cap_updates_republish_filter() {
+        let (updater, mut filter_rx, _health_rx) = spawn_updater();
+
+        // Start: peer 2 has no cap.
+        let mut upd = base_update();
+        upd.peer_update = Some(ts_control::PeerUpdate::Full(vec![node_with_caps(
+            2,
+            "100.64.0.2/32",
+            &[],
+            false,
+        )]));
+        upd.packetfilter = Some((Some(vec![cap_tcp_rule("cap-X")]), Default::default()));
+        deliver(&updater, &mut filter_rx, upd).await;
+        assert!(!admits_tcp(&filter_rx, "100.64.0.2"));
+
+        // Patch adds cap-X.
+        let mut grant_patch = base_update();
+        grant_patch.peer_patches = vec![PeerChange {
+            id: 2,
+            derp_region: None,
+            cap: None,
+            cap_map: Some([("cap-X".to_string(), vec![])].into_iter().collect()),
+            underlay_addresses: None,
+            node_key: None,
+            key_signature: None,
+            disco_key: None,
+            node_key_expiry: None,
+            online: None,
+            last_seen: None,
+        }];
+        deliver(&updater, &mut filter_rx, grant_patch).await;
+        assert!(
+            admits_tcp(&filter_rx, "100.64.0.2"),
+            "PeerChange cap_map addition must take effect immediately"
+        );
+
+        // Patch clears cap_map to empty.
+        let mut revoke_patch = base_update();
+        revoke_patch.peer_patches = vec![PeerChange {
+            id: 2,
+            derp_region: None,
+            cap: None,
+            cap_map: Some(NodeCapMap::new()),
+            underlay_addresses: None,
+            node_key: None,
+            key_signature: None,
+            disco_key: None,
+            node_key_expiry: None,
+            online: None,
+            last_seen: None,
+        }];
+        deliver(&updater, &mut filter_rx, revoke_patch).await;
+        assert!(
+            !admits_tcp(&filter_rx, "100.64.0.2"),
+            "PeerChange empty cap_map must revoke capability"
+        );
+
+        // Delta restores cap-X.
+        let mut delta_grant = base_update();
+        delta_grant.peer_update = Some(ts_control::PeerUpdate::Delta {
+            upsert: vec![node_with_caps(2, "100.64.0.2/32", &["cap-X"], false)],
+            remove: vec![],
+        });
+        deliver(&updater, &mut filter_rx, delta_grant).await;
+        assert!(admits_tcp(&filter_rx, "100.64.0.2"));
+
+        // Delta marks peer unsigned -> capability withheld.
+        let mut delta_unsigned = base_update();
+        delta_unsigned.peer_update = Some(ts_control::PeerUpdate::Delta {
+            upsert: vec![node_with_caps(2, "100.64.0.2/32", &["cap-X"], true)],
+            remove: vec![],
+        });
+        deliver(&updater, &mut filter_rx, delta_unsigned).await;
+        assert!(!admits_tcp(&filter_rx, "100.64.0.2"));
+
+        // Delta signs peer again, then removes it.
+        let mut delta_signed = base_update();
+        delta_signed.peer_update = Some(ts_control::PeerUpdate::Delta {
+            upsert: vec![node_with_caps(2, "100.64.0.2/32", &["cap-X"], false)],
+            remove: vec![],
+        });
+        deliver(&updater, &mut filter_rx, delta_signed).await;
+        assert!(admits_tcp(&filter_rx, "100.64.0.2"));
+
+        let mut delta_remove = base_update();
+        delta_remove.peer_update = Some(ts_control::PeerUpdate::Delta {
+            upsert: vec![],
+            remove: vec![2],
+        });
+        deliver(&updater, &mut filter_rx, delta_remove).await;
+        assert!(!admits_tcp(&filter_rx, "100.64.0.2"));
+    }
+
+    /// Go `nodeBackend.updateNodeByAddrLocked` (`ipn/ipnlocal/node_backend.go:756-770`): only
+    /// single-IP prefixes (`/32`, `/128`) are indexed, and self is indexed alongside peers.
+    #[tokio::test]
+    async fn indexes_self_and_ignores_non_single_ip_prefixes() {
+        let (updater, mut filter_rx, _health_rx) = spawn_updater();
+
+        let mut upd = base_update();
+        upd.node = Some(node_with_caps(1, "100.64.0.1/32", &["cap-self"], false));
+        upd.peer_update = Some(ts_control::PeerUpdate::Full(vec![node_with_caps(
+            5,
+            "100.64.5.0/24",
+            &["cap-subnet"],
+            false,
+        )]));
+        upd.packetfilter = Some((
+            Some(vec![cap_tcp_rule("cap-self"), cap_tcp_rule("cap-subnet")]),
+            Default::default(),
+        ));
+        deliver(&updater, &mut filter_rx, upd).await;
+
+        assert!(admits_tcp(&filter_rx, "100.64.0.1"), "self /32 is indexed");
+        assert!(
+            !admits_tcp(&filter_rx, "100.64.5.1"),
+            "non-single-IP /24 prefix in Node.addresses must not be indexed"
+        );
+    }
+
+    /// When control's filter is rejected wholesale (`unlocked_nodes_permitted`), even a signed peer
+    /// matching a separate `cap:`-sourced rule is denied.
+    #[tokio::test]
+    async fn invalidated_filter_stays_deny_all_for_cap_peers() {
+        let (updater, mut filter_rx, health_rx) = spawn_updater();
+
+        let prefix_rule_hitting_unlocked = ts_packetfilter::Rule {
+            src: ts_packetfilter::SrcMatch {
+                pfxs: vec!["100.64.0.9/32".parse().unwrap()],
+                caps: vec![],
+            },
+            protos: vec![ts_packetfilter::IpProto::TCP],
+            dst: vec![ts_packetfilter::DstMatch {
+                ports: 22..=22,
+                ips: vec!["100.64.0.1/32".parse().unwrap()],
+            }],
+        };
+
+        let mut upd = base_update();
+        upd.peer_update = Some(ts_control::PeerUpdate::Full(vec![
+            node_with_caps(2, "100.64.0.2/32", &["cap-X"], false),
+            node_with_caps(9, "100.64.0.9/32", &[], true),
+        ]));
+        upd.packetfilter = Some((
+            Some(vec![cap_tcp_rule("cap-X"), prefix_rule_hitting_unlocked]),
+            Default::default(),
+        ));
+        deliver(&updater, &mut filter_rx, upd).await;
+
+        assert!(*health_rx.borrow());
+        assert!(!admits_tcp(&filter_rx, "100.64.0.2"));
+        assert!(!admits_tcp(&filter_rx, "100.64.0.9"));
+    }
+
+    /// A no-op message: `ask`ing it returns only after every earlier message was handled, so a
+    /// test can read the published filter after an update that must *not* republish it.
+    struct Barrier;
+
+    impl Message<Barrier> for PacketfilterUpdater {
+        type Reply = ();
+        async fn handle(&mut self, _: Barrier, _: &mut Context<Self, ()>) {}
+    }
+
+    async fn deliver_quiet(
+        updater: &ActorRef<PacketfilterUpdater>,
+        update: ts_control::StateUpdate,
+    ) {
+        updater
+            .tell(Arc::new(update))
+            .await
+            .expect("netmap delivered");
+        updater.ask(Barrier).await.expect("barrier handled");
+    }
+
+    fn admits_tcp_from_to(filter_rx: &LiveFilterRx, src: &str, dst: &str) -> bool {
+        let filter = filter_rx.borrow().clone().expect("a filter was published");
+        filter.0.can_access(
+            &ts_packetfilter::PacketInfo {
+                src: src.parse().unwrap(),
+                dst: dst.parse().unwrap(),
+                ip_proto: ts_packetfilter::IpProto::TCP,
+                port: 22,
+                l4: ts_packetfilter::L4Header::Unknown,
+            },
+            core::iter::empty(),
+        )
+    }
+
+    /// When more than one peer claims the same single-IP address, the inbound source filter
+    /// (`src_filter.rs`, built over a `HashMap`) and the capability table can assign that address
+    /// to different peers. Withhold capability grants for any ambiguous address so a peer without
+    /// the capability (or an unsigned peer) can never inherit another claimant's cap-only rule,
+    /// while unambiguous signed peers keep their grants and removing the conflict restores them.
+    #[tokio::test]
+    async fn shared_address_withholds_capabilities_until_unambiguous() {
+        let (updater, mut filter_rx, _health_rx) = spawn_updater();
+
+        // Lower-id peer holds cap-X, higher-id peer does not; peer 3 is unambiguous.
+        let mut upd = base_update();
+        upd.peer_update = Some(ts_control::PeerUpdate::Full(vec![
+            node_with_caps(2, "100.64.0.2/32", &["cap-X"], false),
+            node_with_caps(3, "100.64.0.3/32", &["cap-X"], false),
+            node_with_caps(7, "100.64.0.2/32", &[], false),
+        ]));
+        upd.packetfilter = Some((Some(vec![cap_tcp_rule("cap-X")]), Default::default()));
+        deliver(&updater, &mut filter_rx, upd).await;
+        assert!(
+            !admits_tcp(&filter_rx, "100.64.0.2"),
+            "ambiguous address must not receive capability grants"
+        );
+        assert!(
+            admits_tcp(&filter_rx, "100.64.0.3"),
+            "unambiguous signed peer keeps its capability grant"
+        );
+
+        // Reversed: unsigned lower-id peer 2 and signed higher-id peer 7 with cap-X both claim
+        // 100.64.0.2/32. If the source filter picks peer 2, peer 2 must not match a cap-X rule.
+        let mut swap = base_update();
+        swap.peer_update = Some(ts_control::PeerUpdate::Full(vec![
+            node_with_caps(2, "100.64.0.2/32", &[], true),
+            node_with_caps(3, "100.64.0.3/32", &["cap-X"], false),
+            node_with_caps(7, "100.64.0.2/32", &["cap-X"], false),
+        ]));
+        deliver_quiet(&updater, swap).await;
+        assert!(
+            !admits_tcp(&filter_rx, "100.64.0.2"),
+            "unsigned claimant must not inherit higher-id peer's capability on a shared address"
+        );
+        assert!(
+            admits_tcp(&filter_rx, "100.64.0.3"),
+            "unambiguous signed peer still keeps its capability grant"
+        );
+
+        // Removing the conflicting peer makes 100.64.0.2/32 unambiguous again.
+        let mut resolved = base_update();
+        resolved.peer_update = Some(ts_control::PeerUpdate::Delta {
+            upsert: vec![],
+            remove: vec![2],
+        });
+        deliver(&updater, &mut filter_rx, resolved).await;
+        assert!(
+            admits_tcp(&filter_rx, "100.64.0.2"),
+            "once only one signed peer claims the address, its capability applies"
+        );
+
+        // A single peer listing the same /32 twice is still one claimant, not ambiguous.
+        let mut dup_self_addr = node_with_caps(7, "100.64.0.2/32", &["cap-X"], false);
+        dup_self_addr
+            .addresses
+            .push("100.64.0.2/32".parse().unwrap());
+        let mut dup = base_update();
+        dup.peer_update = Some(ts_control::PeerUpdate::Full(vec![dup_self_addr]));
+        deliver_quiet(&updater, dup).await;
+        assert!(
+            admits_tcp(&filter_rx, "100.64.0.2"),
+            "duplicate address within one node is not ambiguous"
+        );
+    }
+
+    /// Self is indexed first and peers after it (`node_backend.go:763-769`), so a peer that
+    /// claims one of this node's addresses decides that address, never the self node's caps.
+    #[tokio::test]
+    async fn peer_claiming_a_self_address_does_not_inherit_self_caps() {
+        let (updater, mut filter_rx, _health_rx) = spawn_updater();
+
+        let mut upd = base_update();
+        upd.node = Some(node_with_caps(1, "100.64.0.1/32", &["cap-X"], false));
+        upd.peer_update = Some(ts_control::PeerUpdate::Full(vec![node_with_caps(
+            2,
+            "100.64.0.1/32",
+            &[],
+            false,
+        )]));
+        upd.packetfilter = Some((Some(vec![cap_tcp_rule("cap-X")]), Default::default()));
+        deliver(&updater, &mut filter_rx, upd).await;
+        assert!(!admits_tcp(&filter_rx, "100.64.0.1"));
+    }
+
+    /// A peer that moves address loses the capability on the old one, and a peer removed while
+    /// another takes its address in the same delta leaves nothing behind.
+    #[tokio::test]
+    async fn address_change_and_reuse_leave_no_stale_capability() {
+        let (updater, mut filter_rx, _health_rx) = spawn_updater();
+
+        let mut upd = base_update();
+        upd.peer_update = Some(ts_control::PeerUpdate::Full(vec![node_with_caps(
+            2,
+            "100.64.0.2/32",
+            &["cap-X"],
+            false,
+        )]));
+        upd.packetfilter = Some((Some(vec![cap_tcp_rule("cap-X")]), Default::default()));
+        deliver(&updater, &mut filter_rx, upd).await;
+        assert!(admits_tcp(&filter_rx, "100.64.0.2"));
+
+        let mut moved = base_update();
+        moved.peer_update = Some(ts_control::PeerUpdate::Delta {
+            upsert: vec![node_with_caps(2, "100.64.0.20/32", &["cap-X"], false)],
+            remove: vec![],
+        });
+        deliver(&updater, &mut filter_rx, moved).await;
+        assert!(
+            !admits_tcp(&filter_rx, "100.64.0.2"),
+            "old address is stale"
+        );
+        assert!(admits_tcp(&filter_rx, "100.64.0.20"));
+
+        let mut reused = base_update();
+        reused.peer_update = Some(ts_control::PeerUpdate::Delta {
+            upsert: vec![node_with_caps(3, "100.64.0.20/32", &[], false)],
+            remove: vec![2],
+        });
+        deliver(&updater, &mut filter_rx, reused).await;
+        assert!(
+            !admits_tcp(&filter_rx, "100.64.0.20"),
+            "a new peer on a removed peer's address gets none of its capabilities"
+        );
+    }
+
+    /// Go applies `PeersRemoved` before `PeersChanged` (`control/controlclient/map.go:582-589`),
+    /// so a delta that removes and re-adds the same id leaves the re-added node in place.
+    #[tokio::test]
+    async fn delta_removing_and_upserting_one_id_keeps_the_upsert() {
+        let (updater, mut filter_rx, _health_rx) = spawn_updater();
+
+        let mut upd = base_update();
+        upd.peer_update = Some(ts_control::PeerUpdate::Full(vec![node_with_caps(
+            2,
+            "100.64.0.2/32",
+            &[],
+            false,
+        )]));
+        upd.packetfilter = Some((Some(vec![cap_tcp_rule("cap-X")]), Default::default()));
+        deliver(&updater, &mut filter_rx, upd).await;
+        assert!(!admits_tcp(&filter_rx, "100.64.0.2"));
+
+        let mut readd = base_update();
+        readd.peer_update = Some(ts_control::PeerUpdate::Delta {
+            upsert: vec![node_with_caps(2, "100.64.0.2/32", &["cap-X"], false)],
+            remove: vec![2],
+        });
+        deliver(&updater, &mut filter_rx, readd).await;
+        assert!(admits_tcp(&filter_rx, "100.64.0.2"));
+    }
+
+    /// The same ordering for the unlocked-peer check: an `UnsignedPeerAPIOnly` peer removed and
+    /// re-added in one delta is still unlocked, so a filter granting it access stays rejected.
+    #[tokio::test]
+    async fn delta_removing_and_upserting_an_unlocked_peer_still_invalidates() {
+        let (updater, mut filter_rx, health_rx) = spawn_updater();
+
+        let prefix_rule = ts_packetfilter::Rule {
+            src: ts_packetfilter::SrcMatch {
+                pfxs: vec!["100.64.0.9/32".parse().unwrap()],
+                caps: vec![],
+            },
+            protos: vec![ts_packetfilter::IpProto::TCP],
+            dst: vec![ts_packetfilter::DstMatch {
+                ports: 22..=22,
+                ips: vec!["100.64.0.1/32".parse().unwrap()],
+            }],
+        };
+        let mut upd = base_update();
+        upd.packetfilter = Some((Some(vec![prefix_rule]), Default::default()));
+        deliver(&updater, &mut filter_rx, upd).await;
+        assert!(!*health_rx.borrow());
+        assert!(admits_tcp(&filter_rx, "100.64.0.9"));
+
+        let mut readd = base_update();
+        readd.peer_update = Some(ts_control::PeerUpdate::Delta {
+            upsert: vec![node_with_caps(9, "100.64.0.9/32", &[], true)],
+            remove: vec![9],
+        });
+        deliver(&updater, &mut filter_rx, readd).await;
+        assert!(*health_rx.borrow(), "the re-added unlocked peer is tracked");
+        assert!(!admits_tcp(&filter_rx, "100.64.0.9"));
+    }
+
+    /// IPv6 `/128` addresses index the node like IPv4 `/32`; a wider IPv6 prefix does not.
+    #[tokio::test]
+    async fn ipv6_single_addresses_are_indexed() {
+        let (updater, mut filter_rx, _health_rx) = spawn_updater();
+
+        let mut v6_peer = node_with_caps(2, "100.64.0.2/32", &["cap-X"], false);
+        v6_peer
+            .addresses
+            .push("fd7a:115c:a1e0::2/128".parse().unwrap());
+        let wide_peer = node_with_caps(3, "fd7a:115c:a1e0:1::/64", &["cap-X"], false);
+
+        let mut rule = cap_tcp_rule("cap-X");
+        rule.dst[0]
+            .ips
+            .push("fd7a:115c:a1e0::1/128".parse().unwrap());
+
+        let mut upd = base_update();
+        upd.peer_update = Some(ts_control::PeerUpdate::Full(vec![v6_peer, wide_peer]));
+        upd.packetfilter = Some((Some(vec![rule]), Default::default()));
+        deliver(&updater, &mut filter_rx, upd).await;
+
+        assert!(admits_tcp_from_to(
+            &filter_rx,
+            "fd7a:115c:a1e0::2",
+            "fd7a:115c:a1e0::1"
+        ));
+        assert!(admits_tcp(&filter_rx, "100.64.0.2"));
+        assert!(!admits_tcp_from_to(
+            &filter_rx,
+            "fd7a:115c:a1e0:1::5",
+            "fd7a:115c:a1e0::1"
+        ));
+    }
+
+    /// Capability names compare exactly (Go `CapMap.Contains`, `tailcfg/tailcfg.go:589-591`):
+    /// no case folding, no prefix match.
+    #[tokio::test]
+    async fn capability_names_compare_exactly() {
+        let (updater, mut filter_rx, _health_rx) = spawn_updater();
+
+        let mut upd = base_update();
+        upd.peer_update = Some(ts_control::PeerUpdate::Full(vec![
+            node_with_caps(2, "100.64.0.2/32", &["cap-x"], false),
+            node_with_caps(3, "100.64.0.3/32", &["cap"], false),
+            node_with_caps(4, "100.64.0.4/32", &["cap-X2"], false),
+            node_with_caps(5, "100.64.0.5/32", &["cap-X"], false),
+        ]));
+        upd.packetfilter = Some((Some(vec![cap_tcp_rule("cap-X")]), Default::default()));
+        deliver(&updater, &mut filter_rx, upd).await;
+
+        assert!(!admits_tcp(&filter_rx, "100.64.0.2"));
+        assert!(!admits_tcp(&filter_rx, "100.64.0.3"));
+        assert!(!admits_tcp(&filter_rx, "100.64.0.4"));
+        assert!(admits_tcp(&filter_rx, "100.64.0.5"));
+    }
+
+    /// The table keeps only the names the filter tests, so it must follow the filter: a new
+    /// filter naming a capability a peer already holds grants it, and one that stops naming it
+    /// revokes it, with no peer change in between.
+    #[tokio::test]
+    async fn filter_changes_re_resolve_held_capabilities() {
+        let (updater, mut filter_rx, _health_rx) = spawn_updater();
+
+        let mut upd = base_update();
+        upd.peer_update = Some(ts_control::PeerUpdate::Full(vec![node_with_caps(
+            2,
+            "100.64.0.2/32",
+            &["cap-X"],
+            false,
+        )]));
+        upd.packetfilter = Some((Some(vec![cap_tcp_rule("cap-Y")]), Default::default()));
+        deliver(&updater, &mut filter_rx, upd).await;
+        assert!(!admits_tcp(&filter_rx, "100.64.0.2"));
+
+        let mut grant = base_update();
+        grant.packetfilter = Some((Some(vec![cap_tcp_rule("cap-X")]), Default::default()));
+        deliver(&updater, &mut filter_rx, grant).await;
+        assert!(admits_tcp(&filter_rx, "100.64.0.2"));
+
+        let mut revoke = base_update();
+        revoke.packetfilter = Some((Some(vec![cap_tcp_rule("cap-Y")]), Default::default()));
+        deliver(&updater, &mut filter_rx, revoke).await;
+        assert!(!admits_tcp(&filter_rx, "100.64.0.2"));
+    }
+
+    /// A capability change the filter does not test leaves the published filter alone: no
+    /// republish, and prefix rules answer as before.
+    #[tokio::test]
+    async fn untested_capability_changes_do_not_republish() {
+        let (updater, mut filter_rx, _health_rx) = spawn_updater();
+
+        let mut rule = cap_tcp_rule("cap-X");
+        rule.src.caps.clear();
+        rule.src.pfxs.push("100.64.0.4/32".parse().unwrap());
+
+        let mut upd = base_update();
+        upd.peer_update = Some(ts_control::PeerUpdate::Full(vec![node_with_caps(
+            2,
+            "100.64.0.2/32",
+            &[],
+            false,
+        )]));
+        upd.packetfilter = Some((Some(vec![rule]), Default::default()));
+        deliver(&updater, &mut filter_rx, upd).await;
+        filter_rx.mark_unchanged();
+
+        let mut caps_only = base_update();
+        caps_only.peer_update = Some(ts_control::PeerUpdate::Delta {
+            upsert: vec![node_with_caps(2, "100.64.0.2/32", &["cap-X"], false)],
+            remove: vec![],
+        });
+        deliver_quiet(&updater, caps_only).await;
+        assert!(
+            !filter_rx.has_changed().unwrap(),
+            "a capability no rule names must not republish the filter"
+        );
+        assert!(admits_tcp(&filter_rx, "100.64.0.4"));
+        assert!(!admits_tcp(&filter_rx, "100.64.0.2"));
     }
 }
