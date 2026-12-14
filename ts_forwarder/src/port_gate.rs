@@ -201,6 +201,24 @@ impl PortGate {
         }
     }
 
+    /// Take `held` back if it still waits for its port's listener, so the
+    /// netstack never sees it, and return `None`. Otherwise offer `instead`
+    /// (a reset for the state `held` already created) and return what
+    /// happened to it. One lock covers both, so `mark_open` cannot release
+    /// `held` in between.
+    pub(crate) fn withdraw_or_ingress(&self, held: &[u8], instead: &[u8]) -> Option<Admit> {
+        let mut inner = self.lock();
+        if let Some((proto, port, _)) = classify(held)
+            && let Some(queue) = inner.held.get_mut(&(proto, port))
+            && let Some(i) = queue.iter().position(|p| p[..] == *held)
+        {
+            let len = queue.remove(i).len();
+            inner.held_bytes -= len;
+            return None;
+        }
+        Some(inner.pass(instead, None))
+    }
+
     /// Listener `port_ref` is registered: release its held packets, then open the port. Ignored
     /// unless that exact generation is still opening.
     ///
