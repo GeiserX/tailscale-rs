@@ -286,7 +286,11 @@ impl HostGuard {
     /// event that reconciles it does not reinstall the enabled config. An explicitly empty
     /// config stays empty either way. Returns `true` when the reapply succeeded (or nothing was
     /// desired yet).
-    fn reapply_dns(&mut self, withdraw: bool, dns_health_tx: &watch::Sender<Option<String>>) -> bool {
+    fn reapply_dns(
+        &mut self,
+        withdraw: bool,
+        dns_health_tx: &watch::Sender<Option<String>>,
+    ) -> bool {
         let Some(mut desired) = self.last_desired_dns.clone() else {
             return true;
         };
@@ -7076,13 +7080,19 @@ mod tests {
             settle(Duration::from_secs(1)).await;
             assert!(router_health_rx.borrow().is_none());
             assert!(dns_health_rx.borrow().is_some());
-            assert_eq!(log.lock().unwrap().route_calls.len(), routes_after_withdraw + 1);
+            assert_eq!(
+                log.lock().unwrap().route_calls.len(),
+                routes_after_withdraw + 1
+            );
             assert_eq!(log.lock().unwrap().dns_calls.len(), dns_after_withdraw + 1);
 
             // Second retry at +2s: DNS revert succeeds; routes are not redundantly re-applied.
             settle(Duration::from_secs(2)).await;
             assert!(dns_health_rx.borrow().is_none());
-            assert_eq!(log.lock().unwrap().route_calls.len(), routes_after_withdraw + 1);
+            assert_eq!(
+                log.lock().unwrap().route_calls.len(),
+                routes_after_withdraw + 1
+            );
             assert_eq!(log.lock().unwrap().dns_calls.len(), dns_after_withdraw + 2);
             assert!(
                 log.lock()
@@ -7111,7 +7121,10 @@ mod tests {
 
             settle(Duration::from_secs(1)).await;
             assert!(dns_health_rx.borrow().is_none());
-            assert_eq!(log.lock().unwrap().dns_calls.len(), dns_before_solo_retry + 1);
+            assert_eq!(
+                log.lock().unwrap().dns_calls.len(),
+                dns_before_solo_retry + 1
+            );
 
             // Case 3: Going live cancels a pending DNS withdrawal retry.
             actor.ask(live.clone()).await.unwrap();
@@ -7145,7 +7158,7 @@ mod tests {
         // succeed, while still ignoring stale-generation retry messages.
         #[tokio::test(start_paused = true)]
         async fn failed_live_recovery_after_withdrawal_retries_with_bounded_backoff_and_restores_dns()
-        {
+         {
             let (actor, _env, prefs, dns_health_rx, router_health_rx, _shutdown) =
                 spawn_tun_actor_with_health(true).await;
             let (host, log) = FakeHostNet::pair();
@@ -7269,7 +7282,7 @@ mod tests {
         // withdrawn.
         #[tokio::test]
         async fn withdrawn_route_apply_skips_lan_scan_and_still_clears_lan_cache_when_exit_disabled()
-        {
+         {
             let lan_a: ipnet::Ipv4Net = "192.168.77.0/24".parse().unwrap();
             let lan_b: ipnet::Ipv4Net = "192.168.88.0/24".parse().unwrap();
             let (actor, _env, prefs, _dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
