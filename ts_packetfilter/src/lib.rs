@@ -228,6 +228,69 @@ impl<F: Filter> Filter for ShieldsUpFilter<F> {
     }
 }
 
+/// Alias representing a map from single-IP node address to the non-empty node capabilities held by
+/// that node (Go `nodeBackend.nodeByAddr` + `Node.CapMap`, `ipn/ipnlocal/node_backend.go:749-771`,
+/// `ipn/ipnlocal/local.go:9644-9660`).
+pub type NodeCapTable = hashbrown::HashMap<IpAddr, alloc::sync::Arc<[String]>>;
+
+/// A [`Filter`] wrapper that resolves each packet's source IP to the node capabilities held by
+/// that node (Go `LocalBackend.srcIPHasCapForFilter`, `ipn/ipnlocal/local.go:9644-9660`),
+/// chaining them onto any caller-supplied capabilities before delegating to `inner`.
+///
+/// Embedding the source-IP capability table inside the filter mirrors Go's
+/// `filter.New(packetFilter, b.srcIPHasCapForFilter, ...)` (`ipn/ipnlocal/local.go:3724`): every
+/// consumer of the published filter (the inbound dataplane and the peerAPI DoH gate) evaluates
+/// `cap:`-sourced ACL rules against the same node capabilities without threading peer state
+/// through each call site.
+///
+/// Empty capability names are never yielded, matching Go's explicit `if cap == "" { return false }`
+/// guard (`ipn/ipnlocal/local.go:9645-9649`).
+#[derive(Debug, Clone)]
+pub struct NodeCapsFilter<F> {
+    /// The underlying filter consulted with the resolved node capabilities.
+    pub inner: F,
+    /// Map from single-IP node address to the capabilities held by that node.
+    /// `UnsignedPeerAPIOnly` peers must be omitted by the builder.
+    pub src_caps: alloc::sync::Arc<NodeCapTable>,
+}
+
+impl<F> NodeCapsFilter<F> {
+    /// Wrap `inner` so every lookup resolves `info.src` against `src_caps`.
+    pub fn new(inner: F, src_caps: alloc::sync::Arc<NodeCapTable>) -> Self {
+        Self { inner, src_caps }
+    }
+}
+
+impl<F: Filter> Filter for NodeCapsFilter<F> {
+    fn match_for(&self, info: &PacketInfo, caps: CapIter) -> Option<&str> {
+        let extra = self
+            .src_caps
+            .get(&info.src)
+            .map(alloc::sync::Arc::as_ref)
+            .unwrap_or(&[]);
+        let mut combined = core::iter::from_fn(|| caps.next())
+            .chain(extra.iter().map(String::as_str))
+            .filter(|c| !c.is_empty());
+        self.inner.match_for(info, &mut combined)
+    }
+
+    fn matches(&self, info: &PacketInfo, caps: CapIter) -> bool {
+        let extra = self
+            .src_caps
+            .get(&info.src)
+            .map(alloc::sync::Arc::as_ref)
+            .unwrap_or(&[]);
+        let mut combined = core::iter::from_fn(|| caps.next())
+            .chain(extra.iter().map(String::as_str))
+            .filter(|c| !c.is_empty());
+        self.inner.matches(info, &mut combined)
+    }
+
+    fn shields_up(&self) -> bool {
+        self.inner.shields_up()
+    }
+}
+
 /// Alias representing a BTreeMap-based filter.
 pub type BTreeFilter = BTreeMap<String, Ruleset>;
 
@@ -432,5 +495,91 @@ mod shields_tests {
         assert!(!AllowAll.shields_up());
         assert!(!DropAllFilter.shields_up());
         assert!(!BTreeFilter::new().shields_up());
+    }
+}
+
+#[cfg(test)]
+mod node_caps_tests {
+    use alloc::{sync::Arc, vec};
+
+    use super::*;
+
+    fn cap_rule(cap: &str) -> Rule {
+        Rule {
+            src: SrcMatch {
+                pfxs: vec![],
+                caps: vec![cap.into()],
+            },
+            protos: vec![IpProto::TCP],
+            dst: vec![DstMatch {
+                ports: 22..=22,
+                ips: vec!["100.64.0.1/32".parse().unwrap()],
+            }],
+        }
+    }
+
+    fn pkt(src: &str) -> PacketInfo {
+        PacketInfo {
+            src: src.parse().unwrap(),
+            dst: "100.64.0.1".parse().unwrap(),
+            ip_proto: IpProto::TCP,
+            port: 22,
+            l4: L4Header::Unknown,
+        }
+    }
+
+    #[test]
+    fn resolves_source_ip_caps_and_denies_unknown_sources() {
+        let mut inner = HashbrownFilter::new();
+        inner.insert("base".into(), vec![cap_rule("tailscale.com/cap/ssh")]);
+
+        let mut table = NodeCapTable::new();
+        table.insert(
+            "100.64.0.2".parse().unwrap(),
+            Arc::from([String::from("tailscale.com/cap/ssh")]),
+        );
+
+        let filter = NodeCapsFilter::new(inner, Arc::new(table));
+        assert!(filter.can_access(&pkt("100.64.0.2"), []));
+        assert_eq!(
+            filter.match_for(&pkt("100.64.0.2"), &mut core::iter::empty()),
+            Some("base")
+        );
+        assert!(!filter.can_access(&pkt("100.64.0.3"), []));
+        assert_eq!(
+            filter.match_for(&pkt("100.64.0.3"), &mut core::iter::empty()),
+            None
+        );
+    }
+
+    #[test]
+    fn chains_caller_supplied_caps_and_drops_empty_cap_names() {
+        let mut inner = HashbrownFilter::new();
+        inner.insert("empty".into(), vec![cap_rule("")]);
+        inner.insert("named".into(), vec![cap_rule("cap-from-caller")]);
+
+        let mut table = NodeCapTable::new();
+        table.insert("100.64.0.2".parse().unwrap(), Arc::from([String::from("")]));
+
+        let filter = NodeCapsFilter::new(inner, Arc::new(table));
+        // Go `ipn/ipnlocal/local.go:9645-9649`: an empty cap name never matches.
+        assert!(!filter.can_access(&pkt("100.64.0.2"), [""]));
+        assert!(filter.can_access(&pkt("100.64.0.2"), ["cap-from-caller"]));
+    }
+
+    #[test]
+    fn delegates_shields_up_to_inner_filter() {
+        let table = Arc::new(NodeCapTable::new());
+        let plain = NodeCapsFilter::new(HashbrownFilter::new(), Arc::clone(&table));
+        assert!(!plain.shields_up());
+
+        let shielded = NodeCapsFilter::new(
+            ShieldsUpFilter {
+                inner: HashbrownFilter::new(),
+                self_addrs: vec![],
+            },
+            table,
+        );
+        assert!(shielded.shields_up());
     }
 }
