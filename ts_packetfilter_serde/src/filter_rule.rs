@@ -473,6 +473,93 @@ mod test {
             )
             .is_err()
         );
+        assert!(
+            serde_json::from_str::<FilterRule>(
+                r#"{ "SrcIPs": [], "DstPorts": [{ "IP": 123, "Ports": { "First": 80, "Last": 80 } }] }"#
+            )
+            .is_err()
+        );
+    }
+
+    /// Go `encoding/json` decodes `null` elements of `[]tailcfg.NetPortRange` (`tailcfg/tailcfg.go:1776`)
+    /// as the zero struct (`IP == ""`), which `MatchesFromFilterRules` (`wgengine/filter/tailcfg.go:75-83`)
+    /// then skips via `parseIPSet("")`. A null list stays `None` (so an app rule with `"DstPorts": null`
+    /// still decodes as `Application`), while a list of only `null` elements stays `Some(empty)` (a
+    /// network rule with no destinations).
+    #[test]
+    fn dst_ports_skips_null_entries() {
+        let rule = serde_json::from_str::<FilterRule>(
+            r#"{ "SrcIPs": ["*"], "DstPorts": [null, { "IP": "100.64.0.2", "Ports": { "First": 80, "Last": 80 } }] }"#,
+        )
+        .expect("null DstPorts element must be skipped");
+        let rule = rule.into_network().expect("network rule");
+        assert_eq!(
+            rule.dst_ports,
+            alloc::vec![DstPort {
+                ip: "100.64.0.2".try_into().unwrap(),
+                ports: 80..=80,
+            }]
+        );
+
+        let all_null =
+            serde_json::from_str::<FilterRule>(r#"{ "SrcIPs": ["*"], "DstPorts": [null] }"#)
+                .expect("all-null DstPorts must stay a network rule with empty destinations");
+        let all_null = all_null.into_network().expect("network rule");
+        assert!(all_null.dst_ports.is_empty());
+
+        let app_with_null_list = serde_json::from_str::<FilterRule>(
+            r#"{ "SrcIPs": ["*"], "DstPorts": null, "CapGrant": [] }"#,
+        )
+        .expect("null DstPorts list must stay None for app rules");
+        assert!(app_with_null_list.is_app());
+
+        assert!(
+            serde_json::from_str::<FilterRule>(
+                r#"{ "SrcIPs": [], "DstPorts": [null, { "IP": "*", "Ports": "all" }] }"#
+            )
+            .is_err()
+        );
+    }
+
+    /// Go `encoding/json` unescapes JSON strings in `FilterRule.SrcIPs` (`tailcfg/tailcfg.go:1753`)
+    /// and `NetPortRange.IP` (`tailcfg/tailcfg.go:1600`) before `MatchesFromFilterRules`
+    /// (`wgengine/filter/tailcfg.go:62-97`) calls `parseIPSet`. Escaped invalid strings must be
+    /// skipped rather than failing borrowed-string deserialization, and escaped valid IPs must parse.
+    #[test]
+    fn escaped_strings_in_src_ips_and_dst_ports() {
+        let rule = serde_json::from_str::<FilterRule>(
+            r#"{
+                "SrcIPs": ["bad\nentry", "a\u0041", "100.64.0.1", "100.64.0.\u0032", "cap:tailscale.com/x"],
+                "DstPorts": [
+                    { "IP": "bad\nentry", "Ports": { "First": 80, "Last": 80 } },
+                    { "IP": "a\u0041", "Ports": { "First": 80, "Last": 80 } },
+                    { "IP": "100.64.0.\u0032", "Ports": { "First": 443, "Last": 443 } }
+                ]
+            }"#,
+        )
+        .expect("escaped invalid strings must be skipped and escaped valid IPs must parse");
+        let rule = rule.into_network().expect("network rule");
+        assert_eq!(
+            rule.src_ips,
+            alloc::vec![
+                SrcIp::from("100.64.0.1".parse::<IpAddr>().unwrap()),
+                SrcIp::from("100.64.0.2".parse::<IpAddr>().unwrap()),
+                SrcIp::NodeCap("tailscale.com/x"),
+            ]
+        );
+        assert_eq!(
+            rule.dst_ports,
+            alloc::vec![DstPort {
+                ip: "100.64.0.2".try_into().unwrap(),
+                ports: 443..=443,
+            }]
+        );
+
+        // Capability entries borrow from the input slice; an escaped capability cannot borrow.
+        assert!(
+            serde_json::from_str::<FilterRule>(r#"{ "SrcIPs": ["cap:a\u0041"], "DstPorts": [] }"#)
+                .is_err()
+        );
     }
 
     /// A whole filter (`MapResponse.PacketFilter`, and a `PacketFilters` chunk): one bad entry

@@ -136,23 +136,47 @@ where
     'de: 'a,
     D: serde::Deserializer<'de>,
 {
+    use alloc::borrow::Cow;
     use serde::Deserialize as _;
 
-    let entries =
-        Option::<alloc::vec::Vec<Option<&'de str>>>::deserialize(deserializer)?.unwrap_or_default();
-    Ok(entries
-        .into_iter()
-        .filter_map(|entry| {
-            let parsed = entry.and_then(|s| SrcIp::try_from(s).ok());
-            if parsed.is_none() {
+    let entries = Option::<alloc::vec::Vec<Option<crate::CowStr<'de>>>>::deserialize(deserializer)?
+        .unwrap_or_default();
+    let mut out = alloc::vec::Vec::with_capacity(entries.len());
+    for entry in entries {
+        match entry {
+            Some(crate::CowStr(Cow::Borrowed(s))) => match SrcIp::try_from(s) {
+                Ok(parsed) => out.push(parsed),
+                Err(_) => {
+                    tracing::warn!(
+                        entry = s,
+                        "packet filter: skipping a SrcIPs entry that does not parse"
+                    );
+                }
+            },
+            Some(crate::CowStr(Cow::Owned(s))) => match IpRange::try_from(s.as_str()) {
+                Ok(range) => out.push(SrcIp::IpRange(range)),
+                Err(_) => {
+                    if s.starts_with("cap:") {
+                        return Err(serde::de::Error::invalid_type(
+                            serde::de::Unexpected::Str(&s),
+                            &"a borrowed capability string",
+                        ));
+                    }
+                    tracing::warn!(
+                        entry = s.as_str(),
+                        "packet filter: skipping a SrcIPs entry that does not parse"
+                    );
+                }
+            },
+            None => {
                 tracing::warn!(
-                    entry = entry.unwrap_or("null"),
+                    entry = "null",
                     "packet filter: skipping a SrcIPs entry that does not parse"
                 );
             }
-            parsed
-        })
-        .collect())
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

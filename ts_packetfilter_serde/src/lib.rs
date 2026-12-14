@@ -42,3 +42,56 @@ where
     use serde::Deserialize as _;
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
+
+/// A JSON string that borrows when unescaped and allocates when unescaping is required.
+///
+/// Using `Option<&'de str>` directly rejects escaped strings such as `"bad\nentry"` or
+/// `"a\u0041"` before invalid-entry filtering can run. `CowStr` preserves zero-copy borrowing
+/// for unescaped entries (including `SrcIp::NodeCap(&'a str)`) while allowing escaped strings to
+/// be decoded and parsed or skipped, and still rejects non-string JSON tokens.
+pub(crate) struct CowStr<'de>(pub alloc::borrow::Cow<'de, str>);
+
+impl core::ops::Deref for CowStr<'_> {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<'de, 'a> serde::Deserialize<'de> for CowStr<'a>
+where
+    'de: 'a,
+{
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = CowStr<'de>;
+
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("a string")
+            }
+
+            fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> {
+                Ok(CowStr(alloc::borrow::Cow::Borrowed(v)))
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(CowStr(alloc::borrow::Cow::Owned(
+                    alloc::string::String::from(v),
+                )))
+            }
+
+            fn visit_string<E>(self, v: alloc::string::String) -> Result<Self::Value, E> {
+                Ok(CowStr(alloc::borrow::Cow::Owned(v)))
+            }
+        }
+
+        deserializer.deserialize_str(Visitor)
+    }
+}
