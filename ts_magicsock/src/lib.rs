@@ -55,6 +55,6 @@ pub use path::{LearnedCandidates, PeerPaths, SESSION_ACTIVE_TIMEOUT, TRUST_DURAT
 pub use receive_batch::{Snapshot as ReceiveBatchSnapshot, snapshot as receive_batch_snapshot};
 pub use relay::RelayServerEndpoint;
 pub use sock::{
-    BindingVerifier, DerpSource, DirectTransport, MagicSock, PeerCapVersionLookup, ReceivedData,
-    RelayedDisco,
+    BindingVerifier, DerpSource, DirectTransport, MagicSock, PeerCapVersionLookup, RebindRequest,
+    ReceivedData, RelayedDisco,
 };

@@ -173,6 +173,10 @@ fn stun_probe_delay() -> Duration {
 /// only publish when the set actually differs from what we last advertised.
 const ADVERTISE_INTERVAL: Duration = Duration::from_secs(5);
 
+/// Minimum interval between error-driven socket rebinds (Go v1.106.0 `errRebindInterval`,
+/// wgengine/magicsock/magicsock.go:1808).
+const ERR_REBIND_INTERVAL: Duration = Duration::from_secs(5);
+
 /// Our magicsock candidate endpoints, published for [`crate::control_runner::ControlRunner`] to
 /// forward to the control server so peers can learn where to attempt direct connections.
 ///
@@ -1392,6 +1396,9 @@ impl kameo::Actor for DirectManager {
         // The self node, for control's `debug-always-stun` knob — the only override on the periodic
         // sweep's idle stop. Peers arrive via `PeerState`; the cap map does not.
         env.subscribe::<Arc<ts_control::StateUpdate>>(&slf).await?;
+        // A broken DERP connection may mean our network conditions changed (Go v1.106.0
+        // `c.ReSTUN("derp-recv-error")`, wgengine/magicsock/derp.go:586-588).
+        env.subscribe::<multiderp::DerpRecvError>(&slf).await?;
 
         let peer_db: Arc<RwLock<Option<Arc<PeerDb>>>> = Default::default();
         // Off until control says otherwise: the attribute is a debugging escape hatch, and its
@@ -1493,6 +1500,11 @@ impl kameo::Actor for DirectManager {
             env.shutdown.clone(),
         ));
         tasks.spawn(run_pinger(sock.clone(), env.shutdown.clone()));
+        tasks.spawn(run_error_rebind_loop(
+            sock.clone(),
+            slf.clone(),
+            env.shutdown.clone(),
+        ));
         // The port mapper's facets for the advertiser. Without a port mapper the sender is
         // dropped here and the advertiser keeps its tick only (facets stay `None`).
         let (port_map_tx, port_map_rx) = tokio::sync::watch::channel(None);
@@ -1597,6 +1609,98 @@ impl kameo::Actor for DirectManager {
             portmap,
             tasks,
         })
+    }
+}
+
+impl Message<multiderp::DerpRecvError> for DirectManager {
+    type Reply = ();
+
+    async fn handle(
+        &mut self,
+        msg: multiderp::DerpRecvError,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) {
+        tracing::debug!(
+            region_id = %msg.region,
+            "derp receive error; triggering ReSTUN",
+        );
+        if let Err(e) = self.re_stun().await {
+            tracing::trace!(error = %e, "ReSTUN after derp receive error");
+        }
+    }
+}
+
+/// Listen for error-driven rebind requests from [`MagicSock`] and drive
+/// [`DirectManager::rebind_and_reprobe`], throttled to at most once per [`ERR_REBIND_INTERVAL`]
+/// (Go v1.106.0 `maybeRebind`, wgengine/magicsock/magicsock.go:1686-1700,1808).
+async fn run_error_rebind_loop(
+    sock: Arc<MagicSock>,
+    direct: ActorRef<DirectManager>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    let rx = sock.subscribe_rebind_wanted();
+    run_error_rebind_with(
+        rx,
+        move || sock.socket_generation(),
+        move |reason| {
+            let direct = direct.clone();
+            async move {
+                if let Err(e) = direct.ask(RebindAndReprobe).await {
+                    tracing::warn!(error = %e, reason, "error-driven rebind-and-reprobe failed");
+                }
+            }
+        },
+        shutdown,
+    )
+    .await;
+}
+
+async fn run_error_rebind_with<F, Fut>(
+    mut rebind_rx: tokio::sync::watch::Receiver<Option<ts_magicsock::RebindRequest>>,
+    current_gen: impl Fn() -> u64,
+    mut do_rebind: F,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) where
+    F: FnMut(&'static str) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let mut last_rebind: Option<tokio::time::Instant> = None;
+    while !*shutdown.borrow() {
+        let changed = tokio::select! {
+            biased;
+            _ = shutdown.changed() => break,
+            changed = rebind_rx.changed() => changed,
+        };
+        if changed.is_err() {
+            break;
+        }
+        let Some(req) = *rebind_rx.borrow_and_update() else {
+            continue;
+        };
+        if current_gen() != req.generation {
+            tracing::trace!(
+                reason = req.reason,
+                req_gen = req.generation,
+                "ignoring error-driven rebind for stale socket generation",
+            );
+            continue;
+        }
+        let now = tokio::time::Instant::now();
+        if let Some(prev) = last_rebind
+            && now.saturating_duration_since(prev) < ERR_REBIND_INTERVAL
+        {
+            tracing::trace!(
+                reason = req.reason,
+                "not performing error-driven rebind due to throttle",
+            );
+            continue;
+        }
+        last_rebind = Some(now);
+        tracing::info!(
+            reason = req.reason,
+            "magicsock: performing rebind due to socket error",
+        );
+        do_rebind(req.reason).await;
     }
 }
 
@@ -3862,5 +3966,107 @@ mod tests {
 
         stop.send(true).unwrap();
         kicker.await.unwrap();
+    }
+
+    /// Error-driven rebinds fire at t = 0 s, are throttled just under 5 s, fire again at 5 s,
+    /// ignore stale socket generations, and never trigger on `EHOSTUNREACH` (Go v1.106.0
+    /// `maybeRebind` / `errRebindInterval`, wgengine/magicsock/magicsock.go:1686-1700,1808).
+    #[tokio::test(start_paused = true)]
+    async fn error_rebind_throttles_at_5s_and_ignores_stale_generation() {
+        let sock = Arc::new(
+            MagicSock::bind(
+                "127.0.0.1:0".parse().unwrap(),
+                DiscoPrivateKey::random(),
+                NodePrivateKey::random().public_key(),
+            )
+            .await
+            .unwrap(),
+        );
+        let peer = DiscoPrivateKey::random().public_key();
+        let peer_addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        sock.confirm_direct_path_for_test(peer, peer_addr);
+
+        let (rebound_tx, mut rebound_rx) = tokio::sync::mpsc::unbounded_channel::<&'static str>();
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let sock_for_loop = sock.clone();
+        let rx = sock.subscribe_rebind_wanted();
+        let task = tokio::spawn(run_error_rebind_with(
+            rx,
+            {
+                let sock = sock_for_loop.clone();
+                move || sock.socket_generation()
+            },
+            move |reason| {
+                let sock = sock_for_loop.clone();
+                let rebound_tx = rebound_tx.clone();
+                async move {
+                    sock.rebind().await.unwrap();
+                    let _ = rebound_tx.send(reason);
+                }
+            },
+            stop_rx,
+        ));
+        // Let the loop subscribe before injecting errors.
+        tokio::task::yield_now().await;
+
+        // EHOSTUNREACH must never trigger a global socket rebind.
+        sock.set_injected_write_error_for_test(Some(std::io::ErrorKind::HostUnreachable));
+        assert!(sock.send_wireguard(&peer, b"wg").await.is_err());
+        tokio::task::yield_now().await;
+        assert!(rebound_rx.try_recv().is_err());
+        assert_eq!(sock.socket_generation(), 1);
+
+        // t = 0 s: EPERM triggers the first rebind (generation 1 -> 2).
+        sock.confirm_direct_path_for_test(peer, peer_addr);
+        sock.set_injected_write_error_for_test(Some(std::io::ErrorKind::PermissionDenied));
+        assert!(sock.send_wireguard(&peer, b"wg").await.is_err());
+        assert_eq!(rebound_rx.recv().await, Some("operation-not-permitted"));
+        assert_eq!(sock.socket_generation(), 2);
+
+        // t = 4.999 s (just under 5 s): another EPERM on generation 2 is throttled.
+        tokio::time::advance(Duration::from_millis(4999)).await;
+        sock.confirm_direct_path_for_test(peer, peer_addr);
+        assert!(sock.send_wireguard(&peer, b"wg").await.is_err());
+        tokio::task::yield_now().await;
+        assert!(rebound_rx.try_recv().is_err());
+        assert_eq!(sock.socket_generation(), 2);
+
+        // t = 5.000 s: EPIPE on generation 2 triggers the second rebind (generation 2 -> 3).
+        tokio::time::advance(Duration::from_millis(1)).await;
+        sock.set_injected_write_error_for_test(Some(std::io::ErrorKind::BrokenPipe));
+        assert!(sock.send_wireguard(&peer, b"wg").await.is_err());
+        assert_eq!(rebound_rx.recv().await, Some("broken-pipe"));
+        assert_eq!(sock.socket_generation(), 3);
+
+        // Stale socket generation is ignored even after the 5 s throttle elapses.
+        tokio::time::advance(Duration::from_secs(6)).await;
+        let (stale_tx, stale_rx) = tokio::sync::watch::channel(None);
+        let (stale_rebound_tx, mut stale_rebound_rx) =
+            tokio::sync::mpsc::unbounded_channel::<&'static str>();
+        let (stop2_tx, stop2_rx) = tokio::sync::watch::channel(false);
+        let stale_task = tokio::spawn(run_error_rebind_with(
+            stale_rx,
+            || 2,
+            move |reason| {
+                let stale_rebound_tx = stale_rebound_tx.clone();
+                async move {
+                    let _ = stale_rebound_tx.send(reason);
+                }
+            },
+            stop2_rx,
+        ));
+        tokio::task::yield_now().await;
+        stale_tx.send_replace(Some(ts_magicsock::RebindRequest {
+            seq: 1,
+            generation: 1,
+            reason: "operation-not-permitted",
+        }));
+        tokio::task::yield_now().await;
+        assert!(stale_rebound_rx.try_recv().is_err());
+
+        stop_tx.send(true).unwrap();
+        stop2_tx.send(true).unwrap();
+        task.await.unwrap();
+        stale_task.await.unwrap();
     }
 }
