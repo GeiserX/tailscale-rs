@@ -20,6 +20,7 @@
 use std::{
     ffi::{self, CStr, CString, c_char},
     net::SocketAddr,
+    path::PathBuf,
     sync::{LazyLock, Once},
     time::Duration,
 };
@@ -82,7 +83,64 @@ static TOKIO_RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
 ///
 /// A device is the unit of identity in a tailnet; it has a tailnet IP and can send and
 /// receive IP datagrams to other peers.
-pub struct device(tailscale::Device);
+pub struct device(tailscale::Device, Option<tokio::task::JoinHandle<()>>);
+
+/// Maximum time [`ts_deinit`] and [`ts_server_free`] wait for device shutdown and key-file writer
+/// drain before returning.
+pub(crate) const DEINIT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Persist each rotated identity published on `keys` to `path` until the sender closes.
+///
+/// Mirrors Go `tsnet`'s default file store (`tsnet/tsnet.go:997-1004`,
+/// `ipn/ipnlocal/profiles.go:563-572`, `ipn/store/stores.go:211-220`): one serial writer task
+/// atomically replaces `path` via [`tailscale::config::save_key_file`] so an older identity never
+/// overwrites a newer one. A failed write is logged and retried on the next update.
+pub(crate) fn spawn_key_file_writer(
+    path: PathBuf,
+    mut keys: tokio::sync::watch::Receiver<ts_keys::PersistState>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        while keys.changed().await.is_ok() {
+            let state = keys.borrow_and_update().clone();
+            if let Err(e) = tailscale::config::save_key_file(&path, state).await {
+                tracing::warn!(
+                    error = %e,
+                    "committing the rotated node key failed; the next change retries"
+                );
+            }
+        }
+    })
+}
+
+/// The configuration [`ts_init_from_key_file`] boots with: `path`'s full identity, refusing a file
+/// it cannot parse, and the same `ts_ffi` client name the [`ts_init`] path reports.
+async fn key_file_config(path: &std::path::Path) -> Result<tailscale::Config, tailscale::Error> {
+    let mut config = tailscale::Config::default_with_key_file(path).await?;
+    config.client_name = Some("ts_ffi".to_owned());
+    Ok(config)
+}
+
+/// Run `shutdown`, then drain `writer` within the shared `timeout`.
+///
+/// The writer is only awaited after a completed shutdown so the runtime's key sender is already
+/// dropped and the writer exits after flushing the final unseen rotation.
+pub(crate) async fn shutdown_and_drain(
+    shutdown: impl std::future::Future<Output = bool>,
+    writer: Option<tokio::task::JoinHandle<()>>,
+    timeout: Option<Duration>,
+) -> bool {
+    let deadline = timeout.and_then(|t| tokio::time::Instant::now().checked_add(t));
+    let stopped = shutdown.await;
+    let Some(writer) = writer.filter(|_| stopped) else {
+        return stopped;
+    };
+    match deadline {
+        None => writer.await.is_ok(),
+        Some(at) => tokio::time::timeout_at(at, writer)
+            .await
+            .is_ok_and(|r| r.is_ok()),
+    }
+}
 
 static TRACING_ONCE: Once = Once::new();
 
@@ -140,7 +198,7 @@ pub unsafe extern "C" fn ts_init(
         };
 
         match TOKIO_RUNTIME.block_on(tailscale::Device::new(&config, auth_token)) {
-            Ok(dev) => Some(Box::new(device(dev))),
+            Ok(dev) => Some(Box::new(device(dev, None))),
             Err(e) => {
                 tracing::error!(err = %e, "ts_init failed");
                 None
@@ -150,7 +208,8 @@ pub unsafe extern "C" fn ts_init(
 }
 
 /// Initialize a new Tailscale device with a default configuration using the given key file for the
-/// key state. The file is created with new keys if it doesn't exist.
+/// key state. The file is created with new keys if it doesn't exist, and any subsequent node key
+/// rotation accepted by control is persisted back to the same file.
 ///
 /// `auth_token` is an optional auth token (you may pass `NULL`) that is used to authenticate the
 /// device if required. If you pass `NULL`, the credentials in `key_file` must already be
@@ -166,28 +225,61 @@ pub unsafe extern "C" fn ts_init_from_key_file(
     auth_token: *const c_char,
 ) -> Option<Box<device>> {
     ffi_guard(move || {
-        let mut state = keys::persisted_key_state::default();
+        ts_init_tracing();
 
-        // SAFETY: CStr invariants maintained by function precondition
-        if unsafe { keys::ts_load_key_file(key_file, false, &mut state) } < 0 {
+        if key_file.is_null() {
+            tracing::error!("ts_init_from_key_file: key_file is null");
             return None;
         }
 
-        let config = config::config {
-            key_state: Some(&mut state),
-            ..Default::default()
+        // SAFETY: CStr invariants maintained by function precondition.
+        let Some(path_str) = (unsafe { util::str(key_file) }) else {
+            tracing::error!("ts_init_from_key_file: key_file is not valid UTF-8");
+            return None;
+        };
+        let path = PathBuf::from(path_str);
+
+        let auth_token = if auth_token.is_null() {
+            None
+        } else {
+            // SAFETY: CStr invariants maintained by function precondition.
+            unsafe { util::str(auth_token).map(ToOwned::to_owned) }
         };
 
-        // SAFETY: `auth_token` meets the CStr invariants by this function precondition. `config` is
-        // safely default-initialized, except for key state, which has no safety requirements.
-        unsafe { ts_init(Some(&config), auth_token) }
+        TOKIO_RUNTIME.block_on(async move {
+            let config = match key_file_config(&path).await {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    tracing::error!(err = %e, "ts_init_from_key_file: loading key file failed");
+                    return None;
+                }
+            };
+
+            let dev = match tailscale::Device::new(&config, auth_token).await {
+                Ok(dev) => dev,
+                Err(e) => {
+                    tracing::error!(err = %e, "ts_init_from_key_file failed");
+                    return None;
+                }
+            };
+
+            let writer = spawn_key_file_writer(path, dev.watch_key_state());
+            Some(Box::new(device(dev, Some(writer))))
+        })
     })
 }
 
-/// Deinitialize and shut down a Tailscale device.
+/// Deinitialize and shut down a Tailscale device, draining any pending key-file write.
 #[unsafe(no_mangle)]
 pub extern "C" fn ts_deinit(dev: Box<device>) {
-    ffi_guard(move || drop(dev))
+    ffi_guard(move || {
+        let device(inner, key_writer) = *dev;
+        TOKIO_RUNTIME.block_on(shutdown_and_drain(
+            inner.shutdown(Some(DEINIT_SHUTDOWN_TIMEOUT)),
+            key_writer,
+            Some(DEINIT_SHUTDOWN_TIMEOUT),
+        ));
+    })
 }
 
 /// Get the IPv4 address of the Tailscale node, blocking until it's available.
@@ -653,4 +745,162 @@ pub unsafe extern "C" fn ts_send_file(
             }
         })
     })
+}
+
+#[cfg(test)]
+mod key_writer_tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "ts-ffi-keysave-{label}-{}-{id}",
+            std::process::id()
+        ))
+    }
+
+    #[tokio::test]
+    async fn key_file_writer_commits_latest_rotation_and_drains() {
+        let dir = unique_temp_dir("commits");
+        drop(std::fs::remove_dir_all(&dir));
+        let path = dir.join("keys.json");
+
+        let boot = tailscale::config::load_key_file(&path, Default::default())
+            .await
+            .expect("create fresh key file");
+        let (tx, rx) = tokio::sync::watch::channel(boot.clone());
+        let writer = spawn_key_file_writer(path.clone(), rx);
+
+        let mut rotated = boot.clone();
+        rotated.rotate_node_key();
+        assert!(rotated.old_node_key.is_some());
+        tx.send_replace(rotated.clone());
+
+        let mut cleared = rotated.clone();
+        cleared.old_node_key = None;
+        tx.send_replace(cleared.clone());
+        drop(tx);
+
+        assert!(
+            shutdown_and_drain(async { true }, Some(writer), Some(Duration::from_secs(5))).await
+        );
+
+        let on_disk =
+            tailscale::config::load_key_file(&path, tailscale::config::BadFormatBehavior::Error)
+                .await
+                .expect("reload rotated key file");
+        assert_eq!(on_disk.node_key.public_key(), cleared.node_key.public_key());
+        assert_eq!(on_disk.old_node_key, None);
+        assert_eq!(
+            on_disk.machine_key.public_key(),
+            boot.machine_key.public_key()
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[tokio::test]
+    async fn key_file_writer_retries_after_transient_write_failure() {
+        let dir = unique_temp_dir("retry");
+        drop(std::fs::remove_dir_all(&dir));
+        let path = dir.join("keys.json");
+
+        let boot = tailscale::config::load_key_file(&path, Default::default())
+            .await
+            .expect("create fresh key file");
+        let (tx, rx) = tokio::sync::watch::channel(boot.clone());
+        let writer = spawn_key_file_writer(path.clone(), rx);
+
+        // Remove the parent directory so the first rotation save fails.
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let mut k2 = boot.clone();
+        k2.rotate_node_key();
+        tx.send_replace(k2);
+        // Yield so the writer observes k2 and hits the missing directory.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Recreate the directory and publish a third key; the writer must recover and persist it.
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut k3 = boot.clone();
+        k3.rotate_node_key();
+        k3.old_node_key = None;
+        tx.send_replace(k3.clone());
+        drop(tx);
+
+        assert!(
+            shutdown_and_drain(async { true }, Some(writer), Some(Duration::from_secs(5))).await
+        );
+
+        let on_disk =
+            tailscale::config::load_key_file(&path, tailscale::config::BadFormatBehavior::Error)
+                .await
+                .expect("reload key file after retry");
+        assert_eq!(on_disk.node_key.public_key(), k3.node_key.public_key());
+        assert_eq!(on_disk.old_node_key, None);
+
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[tokio::test]
+    async fn shutdown_and_drain_returns_false_without_waiting_when_shutdown_fails() {
+        let dir = unique_temp_dir("timeout");
+        let path = dir.join("keys.json");
+        let (tx, rx) = tokio::sync::watch::channel(ts_keys::PersistState::default());
+        let writer = spawn_key_file_writer(path, rx);
+
+        // `tx` is still alive, so awaiting `writer` would block until timeout if `shutdown_and_drain`
+        // did not short-circuit on `stopped == false`.
+        let stopped =
+            shutdown_and_drain(async { false }, Some(writer), Some(Duration::from_secs(5))).await;
+        assert!(!stopped);
+
+        drop(tx);
+    }
+
+    #[tokio::test]
+    async fn key_file_config_keeps_the_ffi_client_name_and_the_whole_identity() {
+        let dir = unique_temp_dir("config");
+        drop(std::fs::remove_dir_all(&dir));
+        let path = dir.join("keys.json");
+
+        let created = tailscale::config::load_key_file(&path, Default::default())
+            .await
+            .expect("create fresh key file");
+        let config = key_file_config(&path).await.expect("load key file config");
+        // The `ts_init` path names the client `ts_ffi` by default; the key-file path must too.
+        assert_eq!(config.client_name.as_deref(), Some("ts_ffi"));
+        assert_eq!(
+            config.key_state.node_key.public_key(),
+            created.node_key.public_key()
+        );
+        assert_eq!(
+            config.key_state.machine_key.public_key(),
+            created.machine_key.public_key()
+        );
+
+        // A file that does not parse is refused, never replaced with fresh keys.
+        std::fs::write(&path, b"not json").unwrap();
+        assert!(key_file_config(&path).await.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"not json");
+
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn init_from_key_file_rejects_null_path() {
+        // SAFETY: passing NULL is explicitly guarded by `ts_init_from_key_file`.
+        let dev = unsafe { ts_init_from_key_file(std::ptr::null(), std::ptr::null()) };
+        assert!(dev.is_none());
+    }
 }

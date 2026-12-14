@@ -314,15 +314,18 @@ pub extern "C" fn ts_local_client_credential(lc: &local_client) -> *mut c_char {
     ffi_guard(move || into_c_string(lc.0.credential().to_owned()))
 }
 
-/// Free the server, tearing down the loopback SOCKS5 proxy + LocalAPI HTTP server and shutting the
-/// wrapped device down (the `Server`'s drop stops the accept loops and releases the bound ports).
-/// Passing `NULL` is a no-op.
+/// Free the server, tearing down the loopback SOCKS5 proxy + LocalAPI HTTP server, shutting the
+/// wrapped device down, and draining any pending key-file write. Passing `NULL` is a no-op.
 ///
 /// Any [`local_client`] handles obtained from this server are inert afterward; free them separately
 /// with [`ts_local_client_free`].
 #[unsafe(no_mangle)]
 pub extern "C" fn ts_server_free(srv: Option<Box<server>>) {
-    ffi_guard(move || drop(srv))
+    ffi_guard(move || {
+        if let Some(srv) = srv {
+            TOKIO_RUNTIME.block_on(srv.0.close(Some(crate::DEINIT_SHUTDOWN_TIMEOUT)));
+        }
+    })
 }
 
 /// Free a [`local_client`] handle. Does not stop the LocalAPI server (that lives for the
