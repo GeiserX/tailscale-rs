@@ -16,11 +16,21 @@ use crate::{
 /// In the Go codebase, this struct is named `RegisterResponseAuth` and contains another field
 /// named `Oauth2Token`; this field was only used for Tailscale v1.66 and earlier on Android, so
 /// is not present in `tailscale-rs`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct RegisterAuth<'a> {
     /// A Tailscale auth key that can register a node to a specific Tailnet.
     pub auth_key: &'a str,
+}
+
+/// The auth key is a secret, so `Debug` (and so the `Debug` of a [`RegisterRequest`]) never prints
+/// it.
+impl core::fmt::Debug for RegisterAuth<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("RegisterAuth")
+            .field("auth_key", &"<redacted>")
+            .finish()
+    }
 }
 
 impl<'a> From<&'a str> for RegisterAuth<'a> {
@@ -183,6 +193,21 @@ mod tests {
     use ts_keys::NodePublicKey;
 
     use super::*;
+
+    /// The auth key never shows in `Debug`, on its own or inside a request, while the wire form
+    /// still carries it.
+    #[test]
+    fn register_auth_debug_redacts_the_key() {
+        let req = RegisterRequest {
+            auth: Some(RegisterAuth::from("tskey-auth-SECRET--TLsig-priv")),
+            ..Default::default()
+        };
+        let dbg = format!("{req:?}");
+        assert!(dbg.contains("<redacted>"), "{dbg}");
+        assert!(!dbg.contains("SECRET"), "Debug leaks the auth key: {dbg}");
+        let wire = serde_json::to_value(&req).unwrap();
+        assert_eq!(wire["Auth"]["AuthKey"], "tskey-auth-SECRET--TLsig-priv");
+    }
 
     /// The `old_node_key` field MUST serialize under the wire name `OldNodeKey` (PascalCase) with
     /// the `nodekey:`+hex string Display form. If the rename/casing drifts, Go control treats a
