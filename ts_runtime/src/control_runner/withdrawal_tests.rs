@@ -144,6 +144,16 @@ impl Message<CurrentLogin> for ControlRunner {
     }
 }
 
+/// Replaces the runner's enforced Tailnet Lock authority for tests.
+struct SetTkaAuthority(Option<Arc<ts_tka::Authority>>);
+
+impl Message<SetTkaAuthority> for ControlRunner {
+    type Reply = ();
+    async fn handle(&mut self, msg: SetTkaAuthority, _: &mut Context<Self, Self::Reply>) {
+        self.tka_authority.send_replace(msg.0);
+    }
+}
+
 struct Rig {
     runner: ActorRef<ControlRunner>,
     dataplane: ActorRef<DataplaneActor>,
@@ -525,7 +535,12 @@ fn row(stable: &str, id: i64, key: u8) -> Node {
 }
 
 /// A status carrying a session-opening map, as the control client sends it.
-fn map_status(epoch: Epoch, self_node: Node, peers: &[Node], lock: Option<TkaStatus>) -> Status {
+fn map_status(
+    epoch: Epoch,
+    self_node: impl Into<Arc<Node>>,
+    peers: &[Node],
+    lock: Option<TkaStatus>,
+) -> Status {
     Status {
         source: StatusSource::Client,
         epoch,
@@ -539,7 +554,7 @@ fn map_status(epoch: Epoch, self_node: Node, peers: &[Node], lock: Option<TkaSta
             change: MapChange::Rebuild {
                 open: SessionOpen::Fresh,
                 map: Arc::new(FoldedMap {
-                    self_node: Some(Arc::new(self_node)),
+                    self_node: Some(self_node.into()),
                     peers: Arc::new(
                         peers
                             .iter()
@@ -1180,6 +1195,11 @@ async fn the_self_timer_does_not_clear_a_removal() {
     rig.status(rig.removed()).await;
     rig.state(DeviceState::NodeRemoved).await;
     assert_eq!(rig.blocks().await, 1);
+    assert_eq!(
+        rig.runner.ask(TimerState).await.unwrap().2,
+        Some(at(70)),
+        "the removal left the timer armed"
+    );
 
     tokio::time::advance(Duration::from_secs(71)).await;
     rig.settle().await;
@@ -1189,11 +1209,49 @@ async fn the_self_timer_does_not_clear_a_removal() {
         "self-expiry timer should be disarmed after firing"
     );
     assert_eq!(
+        rig.runner.ask(TimerState).await.unwrap().2,
+        None,
+        "the due wake was handled"
+    );
+    assert_eq!(
         *rig.state.borrow(),
         DeviceState::NodeRemoved,
         "the timer fired and left it"
     );
     assert_eq!(rig.blocks().await, 1, "no block of its own");
+}
+
+/// Go judges the self key on every netmap, not only on one that restates the self node
+/// (`ipn/ipnlocal/local.go:1995-2000`). After the wall clock steps past the expiry, a map that
+/// changes only the peers withdraws the tunnel, though the timer's monotonic sleep has not ended.
+#[tokio::test(start_paused = true)]
+async fn a_map_without_the_self_node_judges_it_after_a_forward_wall_step() {
+    let _clock = test_clock::install(at(0));
+    let rig = Rig::start().await;
+    let me = Arc::new(rig.self_node(rig.own, Some(at(3600))));
+    rig.status(map_status(E0, me.clone(), &[row("a", 2, 2)], None))
+        .await;
+    rig.state(DeviceState::Running).await;
+    rig.routes(&[("a", 2)]).await;
+    assert!(rig.up("a", 2, 2).await);
+    assert_eq!(rig.blocks().await, 0);
+
+    // The wall clock is past the expiry; tokio's clock, which the timer sleeps on, is not.
+    let _stepped = test_clock::install(at(7200));
+    let mut next = map_status(E0, me, &[row("a", 2, 2), row("b", 3, 3)], None);
+    if let Some(MapUpdate {
+        change: MapChange::Rebuild { open, .. },
+        ..
+    }) = next.map.as_mut()
+    {
+        // The same session, so the projection leaves the unchanged self node out.
+        *open = SessionOpen::Continuing;
+    }
+    rig.status(next).await;
+    rig.state(DeviceState::Expired).await;
+    assert_eq!(rig.blocks().await, 1);
+    assert_eq!(rig.runner.ask(TimerState).await.unwrap().2, None);
+    assert!(rig.down("a", 2).await && rig.down("b", 3).await);
 }
 
 /// A cached netmap is replayed under the local clock: a self key that is already expired
@@ -1986,25 +2044,17 @@ mod held {
     async fn registration_ready_with_the_deadline_is_never_running() {
         let _clock = test_clock::install(at(0));
         let (release, hold) = tokio::sync::oneshot::channel();
+        crate::backend::PUBLISHED.with_borrow_mut(Vec::clear);
         let rig = held_rig("tied", hold).await;
-        let mut seen = rig.state.clone();
-        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let recorder = {
-            let log = log.clone();
-            tokio::spawn(async move {
-                while seen.changed().await.is_ok() {
-                    log.lock().unwrap().push(seen.borrow_and_update().clone());
-                }
-            })
-        };
         release.send(true).unwrap();
         tokio::time::advance(Duration::from_secs(71)).await;
         rig.runner.wait_for_startup().await;
         rig.settle().await;
-        recorder.abort();
         assert_eq!(rig.blocks().await, 1);
         assert_eq!(*rig.state.borrow(), DeviceState::Expired);
-        assert!(!log.lock().unwrap().contains(&DeviceState::Running));
+        // The log sees the backend's writes: the final state is in it.
+        assert!(published().contains(&DeviceState::Expired));
+        assert!(!published().contains(&DeviceState::Running));
     }
 
     /// Registration that ends after the wall clock stepped past the deadline, while the monotonic
@@ -2014,26 +2064,24 @@ mod held {
     async fn registration_winning_after_a_forward_wall_step_is_never_running() {
         let _clock = test_clock::install(at(0));
         let (release, hold) = tokio::sync::oneshot::channel();
+        crate::backend::PUBLISHED.with_borrow_mut(Vec::clear);
         let rig = held_rig("forward", hold).await;
-        let mut seen = rig.state.clone();
-        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let recorder = {
-            let log = log.clone();
-            tokio::spawn(async move {
-                while seen.changed().await.is_ok() {
-                    log.lock().unwrap().push(seen.borrow_and_update().clone());
-                }
-            })
-        };
         // The wall clock is past the deadline; tokio's clock, which the wait sleeps on, is not.
         let _stepped = test_clock::install(at(100));
         release.send(true).unwrap();
         rig.runner.wait_for_startup().await;
         rig.settle().await;
-        recorder.abort();
         assert_eq!(rig.blocks().await, 1);
         assert_eq!(*rig.state.borrow(), DeviceState::Expired);
-        assert!(!log.lock().unwrap().contains(&DeviceState::Running));
+        // The log sees the backend's writes: the final state is in it.
+        assert!(published().contains(&DeviceState::Expired));
+        assert!(!published().contains(&DeviceState::Running));
+    }
+
+    /// Every state the backend wrote on this thread, including one a later write replaced before
+    /// any receiver polled the cell.
+    fn published() -> Vec<DeviceState> {
+        crate::backend::PUBLISHED.with_borrow(Clone::clone)
     }
 
     /// A rig whose registration is held, with a cached self expiring in 60 s and its peer replayed.
@@ -2074,4 +2122,78 @@ fn an_unrepresentable_expiry_has_no_deadline() {
     let far = chrono::DateTime::<chrono::Utc>::MAX_UTC;
     assert!(super::expiry_deadline(node(far), now).is_none());
     assert!(super::expiry_deadline(node(at(60)), now).is_some());
+}
+
+/// An omitted-self map arriving after a forward wall-clock step blocks immediately, but keeps the
+/// pending expiry wake armed when enforced Tailnet Lock is what prevents automatic reauth. Once
+/// verified disablement clears the authority before the wake fires, the wake rechecks the lock and
+/// starts automatic reauth without publishing a second `Block`.
+#[tokio::test(start_paused = true)]
+async fn omitted_self_map_keeps_expiry_wake_when_tka_blocks_reauth() {
+    use ed25519_dalek::SigningKey;
+
+    let _clock = test_clock::install(at(0));
+    let rig = Rig::with(Setup {
+        auth_key: true,
+        open_commands: true,
+        ..Setup::default()
+    })
+    .await;
+
+    let me = Arc::new(rig.self_node(rig.own, Some(at(60))));
+    rig.status(map_status(E0, me.clone(), &[], None)).await;
+    rig.state(DeviceState::Running).await;
+    assert_eq!(rig.runner.ask(TimerState).await.unwrap().2, Some(at(70)));
+
+    // Enforce a verified Tailnet Lock authority on the runner.
+    let signer = SigningKey::from_bytes(&[7u8; 32]);
+    let key = ts_tka::AumKey {
+        kind: ts_tka::KeyKind::Ed25519,
+        votes: 1,
+        public: signer.verifying_key().to_bytes().to_vec(),
+        meta: Vec::new(),
+    };
+    let mut genesis = ts_tka::Aum::new_genesis_checkpoint(vec![key], vec![vec![0x11; 32]])
+        .expect("a genesis checkpoint");
+    genesis.sign(&signer);
+    let oldest = genesis.hash();
+    let store = ts_tka::MemAumStore::from_aums([genesis]);
+    let blob = crate::tka_sync::encode_chain(&store, oldest).expect("encode");
+    let synced = crate::tka_sync::synced_from_encoded_chain(&blob).expect("verified chain");
+    rig.runner
+        .ask(SetTkaAuthority(Some(synced.authority)))
+        .await
+        .unwrap();
+
+    // Forward wall-clock step past expiry while tokio's monotonic sleep is still running.
+    let _stepped = test_clock::install(at(100));
+
+    // A continuing map with the unchanged self node projects `StateUpdate.node = None`.
+    let mut continuing = map_status(E0, me, &[], None);
+    if let Some(ref mut map) = continuing.map
+        && let MapChange::Rebuild { ref mut open, .. } = map.change
+    {
+        *open = SessionOpen::Continuing;
+    }
+    rig.status(continuing).await;
+    rig.state(DeviceState::Expired).await;
+    assert_eq!(rig.blocks().await, 1, "expired map blocks at once");
+    assert_eq!(
+        rig.runner.ask(TimerState).await.unwrap().2,
+        Some(at(70)),
+        "pending expiry wake must stay armed while Tailnet Lock blocks reauth"
+    );
+
+    // Verified disablement clears the authority before the original wake fires.
+    rig.runner.ask(SetTkaAuthority(None)).await.unwrap();
+
+    // Original wake fires: rechecks the lock and triggers automatic reauth with no second Block.
+    tokio::time::advance(Duration::from_secs(71)).await;
+    rig.settle().await;
+    rig.state(DeviceState::Reauthenticating).await;
+    assert_eq!(
+        rig.blocks().await,
+        1,
+        "already-blocked backend must not publish a second Block"
+    );
 }

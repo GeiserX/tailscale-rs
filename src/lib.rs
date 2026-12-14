@@ -1546,10 +1546,13 @@ impl Device {
     /// (`--exit-node-allow-lan-access` / Go `Prefs.ExitNodeAllowLANAccess`), without recreating
     /// the [`Device`].
     ///
-    /// `Ok` means the preference is stored and handed to the runtime; an error means the runtime
-    /// could not take it. It does not confirm the host routes: in TUN mode they are applied
-    /// right after, and a host that refuses them leaves the TUN unrouted (fail-closed) with the
-    /// error logged, as for every other route change.
+    /// `Ok` means the preference is stored and republished to the runtime; an error means the
+    /// republish failed and the previous preference is kept. It does not confirm the host routes:
+    /// in TUN mode they are applied right after. If the host refuses a required route, the error
+    /// is logged, the previous host routes stay, and the next update tries again, as for every
+    /// other route change. Individual LAN routes (`allow = false`) and Linux throw routes
+    /// (`allow = true`) are best effort: if the host refuses one, it is logged and skipped
+    /// without failing the rest of the apply, so a refused LAN route leaves that subnet local.
     pub async fn set_exit_node_allow_lan_access(&self, allow: bool) -> Result<(), Error> {
         self.runtime
             .set_exit_node_allow_lan_access(allow)

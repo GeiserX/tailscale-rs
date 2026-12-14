@@ -205,6 +205,11 @@ pub struct Runtime {
     /// `net/dns/manager.go:325-333`, `wgengine/userspace.go:947-948`). `None` when healthy or in
     /// netstack mode. Read by [`Runtime::status`] to fill [`Status::health`].
     dns_health_rx: watch::Receiver<Option<String>>,
+    /// Receiver for the host route apply health warning, fed by `TunActor` (Go v1.106.0
+    /// `wgengine/userspace.go:916-918`, `SetRouterHealth`). Holds the bare error, the text of Go's
+    /// legacy `router` warnable. `None` when healthy or in netstack mode. Read by
+    /// [`Runtime::status`] to fill [`Status::health`].
+    router_health_rx: watch::Receiver<Option<String>>,
     /// Live advertised-route preference (explicit subnet routes + the exit-node flag), seeded from
     /// the startup config. [`Runtime::set_advertise_routes`] and [`set_advertise_exit_node`] each
     /// mutate their part under this lock then re-send the composed set, so the two compose.
@@ -467,8 +472,9 @@ impl Runtime {
         let (live_filter_tx, live_filter_rx) = watch::channel(None);
         let (invalid_filter_tx, invalid_filter_rx) = watch::channel(false);
         let (dns_health_tx, dns_health_rx) = watch::channel::<Option<String>>(None);
+        let (router_health_tx, router_health_rx) = watch::channel::<Option<String>>(None);
         #[cfg(not(feature = "tun"))]
-        drop(dns_health_tx);
+        drop((dns_health_tx, router_health_tx));
         let packetfilter = packetfilter::PacketfilterUpdater::spawn((
             env.clone(),
             cap_grants_tx,
@@ -570,6 +576,7 @@ impl Runtime {
                     // host routing table is re-steered live (no device rebuild needed).
                     forwarder_channel.clone(),
                     dns_health_tx,
+                    router_health_tx,
                 ));
                 security.watch(&tun);
                 security.ready(&tun).await?;
@@ -698,6 +705,7 @@ impl Runtime {
             cap_grants_rx,
             invalid_filter_rx,
             dns_health_rx,
+            router_health_rx,
             advertise,
             prev_suggestion: std::sync::Mutex::new(None),
             taildrop_reaper,
@@ -916,6 +924,7 @@ impl Runtime {
                 control_connected,
                 status_behind,
                 self.dns_health_rx.borrow().as_deref(),
+                self.router_health_rx.borrow().as_deref(),
             ),
         ))
     }
@@ -1483,21 +1492,28 @@ impl Runtime {
     /// `ipn/ipnlocal/local.go:6978-6997`), without recreating the device.
     ///
     /// `Ok` means the preference is stored and the peer state was republished to the actors
-    /// that apply it; an error means the republish did not happen. It does not confirm the host
-    /// routes: in TUN mode the TUN actor applies them afterwards, logs a failure, and keeps the
-    /// TUN unrouted (fail-closed) when the host refuses them, as on every other route change.
+    /// that apply it; an error means the republish failed and the previous preference is kept. It
+    /// does not confirm the host routes: in TUN mode the TUN actor applies them afterwards. If the
+    /// host refuses a required route, it logs the error, keeps the previous host routes, and tries
+    /// again on the next update, as on every other route change. Individual LAN routes
+    /// (`allow = false`) and Linux throw routes (`allow = true`) are best effort: if the host
+    /// refuses one, it is logged and skipped without failing the rest of the apply, so a refused
+    /// LAN route leaves that subnet local.
     pub async fn set_exit_node_allow_lan_access(&self, allow: bool) -> Result<(), Error> {
-        self.exit_node_allow_lan_access_tx.send_replace(allow);
-        self.peer_tracker
-            .upgrade()
-            .ok_or(Error {
-                kind: ErrorKind::ActorGone,
-                target_actor: None,
-                message_ty: None,
-            })?
+        let peer_tracker = self.peer_tracker.upgrade().ok_or(Error {
+            kind: ErrorKind::ActorGone,
+            target_actor: None,
+            message_ty: None,
+        })?;
+        let previous = self.exit_node_allow_lan_access_tx.send_replace(allow);
+        let result = peer_tracker
             .ask(peer_tracker::RepublishState)
             .await
-            .map_err(Into::into)
+            .map_err(Into::into);
+        if result.is_err() {
+            self.exit_node_allow_lan_access_tx.send_replace(previous);
+        }
+        result
     }
 
     /// The LAN-access preference last set (see [`Self::set_exit_node_allow_lan_access`]). It
@@ -2840,5 +2856,40 @@ mod tests {
             flatten_tka_send_err(e),
             ts_control::TkaSyncError::Unsupported
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn set_exit_node_allow_lan_access_keeps_previous_preference_on_error() {
+        let refused = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let config = ts_control::Config {
+            server_url: format!("http://{refused}").parse().unwrap(),
+            disable_port_mapper: true,
+            ..Default::default()
+        };
+        let runtime = Runtime::spawn(config, None, ts_keys::NodeState::generate())
+            .await
+            .expect("the runtime starts");
+        assert!(!runtime.exit_node_allow_lan_access());
+
+        let pt = runtime.peer_tracker.upgrade().expect("peer_tracker alive");
+        pt.kill();
+        pt.wait_for_shutdown().await;
+
+        let err = runtime.set_exit_node_allow_lan_access(true).await;
+        assert!(
+            err.is_err(),
+            "republish must fail when peer_tracker is gone"
+        );
+        assert!(
+            !runtime.exit_node_allow_lan_access(),
+            "a failed setter must not leave the new preference stored"
+        );
+        runtime
+            .graceful_shutdown(Some(Duration::from_secs(5)))
+            .await;
     }
 }
