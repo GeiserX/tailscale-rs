@@ -72,6 +72,12 @@ const MAX_POLL_TRIES: usize = 30;
 /// Default delay between polls when the server sends no `Retry-After` header.
 const DEFAULT_POLL_DELAY: Duration = Duration::from_secs(2);
 
+/// Longest single wait honored from a server `Retry-After` while polling (10 minutes).
+///
+/// Go waits for whatever `Retry-After` the CA sends. The cap only stops one huge or hostile value
+/// from parking a renewal for days; with [`MAX_POLL_TRIES`] it bounds the total poll wait.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(10 * 60);
+
 /// Per-request timeout for a single ACME HTTP round-trip (connect + send + read response).
 ///
 /// Mirrors `set_dns`'s `SET_DNS_TIMEOUT`: each individual call to Let's Encrypt is bounded so a
@@ -649,8 +655,8 @@ pub async fn issue_certificate(
 /// Poll `url` (POST-as-GET) until its JSON `status` is `valid`, returning the final JSON.
 ///
 /// Errors on `status: "invalid"`, on exhausting [`MAX_POLL_TRIES`], or on HTTP failure. Honors a
-/// `Retry-After` header (seconds) when present, else waits [`DEFAULT_POLL_DELAY`]. `what` names the
-/// resource for error messages.
+/// `Retry-After` header (seconds, capped at [`MAX_RETRY_AFTER`]) when present, else waits
+/// [`DEFAULT_POLL_DELAY`]. `what` names the resource for error messages.
 async fn poll_status(
     session: &mut Session,
     account_key: &AcmeAccountKey,
@@ -662,10 +668,7 @@ async fn poll_status(
         if !resp.status.is_success() {
             return Err(status_err(what, &resp));
         }
-        let retry_after = resp
-            .header("retry-after")
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .map(Duration::from_secs);
+        let delay = poll_delay(resp.header("retry-after").as_deref());
         let value: Value = serde_json::from_slice(&resp.body)
             .map_err(|e| CertError::Acme(format!("{what} poll JSON: {e}")))?;
         match value.get("status").and_then(Value::as_str) {
@@ -674,13 +677,23 @@ async fn poll_status(
                 return Err(CertError::Acme(format!("{what} became invalid: {value}")));
             }
             _ => {
-                tokio::time::sleep(retry_after.unwrap_or(DEFAULT_POLL_DELAY)).await;
+                tokio::time::sleep(delay).await;
             }
         }
     }
     Err(CertError::Acme(format!(
         "{what} did not reach valid within {MAX_POLL_TRIES} polls"
     )))
+}
+
+/// Delay before the next poll: the `Retry-After` header (seconds) when present, capped at
+/// [`MAX_RETRY_AFTER`], else [`DEFAULT_POLL_DELAY`].
+fn poll_delay(retry_after: Option<&str>) -> Duration {
+    retry_after
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map_or(DEFAULT_POLL_DELAY, |secs| {
+            Duration::from_secs(secs).min(MAX_RETRY_AFTER)
+        })
 }
 
 /// Wrap a non-2xx response's status + truncated body preview in [`CertError::Acme`].
@@ -987,6 +1000,21 @@ mod tests {
     // from: directory parsing, the nonce-carry of `Session`, header extraction (the `Replay-Nonce` /
     // `Location` / `Retry-After` reads), and error formatting. We cover those below. (The JWS/JWK/
     // DNS-01 builders and the response-size cap are already covered by the tests above.)
+
+    /// A server `Retry-After` is honored up to [`MAX_RETRY_AFTER`], so one huge or hostile value
+    /// cannot park a renewal for days; the total wait stays bounded by [`MAX_POLL_TRIES`].
+    #[test]
+    fn poll_delay_honors_and_caps_retry_after() {
+        assert_eq!(poll_delay(None), DEFAULT_POLL_DELAY);
+        assert_eq!(poll_delay(Some("not a number")), DEFAULT_POLL_DELAY);
+        assert_eq!(poll_delay(Some(" 7 ")), Duration::from_secs(7));
+        assert_eq!(poll_delay(Some("360")), Duration::from_secs(360));
+        assert_eq!(poll_delay(Some("86400")), Duration::from_secs(10 * 60));
+        assert_eq!(
+            poll_delay(Some("18446744073709551615")),
+            Duration::from_secs(10 * 60)
+        );
+    }
 
     /// `parse_directory` extracts exactly the three endpoint URLs the flow uses, ignoring extras.
     #[test]
