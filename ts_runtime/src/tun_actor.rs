@@ -179,8 +179,13 @@ pub struct TunActor {
     /// retry).
     route_apply_pending: bool,
 
-    /// Pending bounded-backoff retry task for failed withdrawal route cleanup; aborted on drop,
-    /// after cleanup succeeds, or when the tunnel becomes live.
+    /// The last host DNS withdrawal (`apply_dns` with an empty config) returned an error, so
+    /// bounded-backoff retries must re-attempt reverting host DNS while the tunnel stays withdrawn
+    /// even if route cleanup already succeeded.
+    dns_withdraw_pending: bool,
+
+    /// Pending bounded-backoff retry task for failed withdrawal route/DNS cleanup; aborted on
+    /// drop, after cleanup succeeds, or when the tunnel becomes live.
     withdrawal_cleanup_retry: Option<AbortOnDrop>,
 
     /// Exponential backoff attempt counter for pending withdrawal route cleanup retries.
@@ -253,17 +258,17 @@ impl HostGuard {
 
     /// Reconcile host DNS toward `desired`. Applies only when `desired` differs from the last
     /// successful apply (Go v1.106.0 `wgengine/userspace.go:858`). Passing an empty config
-    /// withdraws host DNS.
+    /// withdraws host DNS. Returns `true` when `desired` is in place (or already applied).
     fn reconcile_dns(
         &mut self,
         desired: ts_host_net::HostDns,
         dns_health_tx: &watch::Sender<Option<String>>,
-    ) {
+    ) -> bool {
         self.last_desired_dns = Some(desired.clone());
         if self.last_applied_dns.as_ref() == Some(&desired) {
-            return;
+            return true;
         }
-        self.apply_dns_now(desired, dns_health_tx);
+        self.apply_dns_now(desired, dns_health_tx)
     }
 
     /// Unconditionally re-apply the last desired host DNS config after a major link change
@@ -273,28 +278,30 @@ impl HostGuard {
     /// `withdraw` is the live gate (an expired self key or `accept_dns` off): it empties the
     /// config before the reapply, so a link change that lands between the gate closing and the
     /// event that reconciles it does not reinstall the enabled config. An explicitly empty
-    /// config stays empty either way.
-    fn reapply_dns(&mut self, withdraw: bool, dns_health_tx: &watch::Sender<Option<String>>) {
+    /// config stays empty either way. Returns `true` when the reapply succeeded (or nothing was
+    /// desired yet).
+    fn reapply_dns(&mut self, withdraw: bool, dns_health_tx: &watch::Sender<Option<String>>) -> bool {
         let Some(mut desired) = self.last_desired_dns.clone() else {
-            return;
+            return true;
         };
         if withdraw {
             desired.nameservers.clear();
             desired.match_domains.clear();
             self.last_desired_dns = Some(desired.clone());
         }
-        self.apply_dns_now(desired, dns_health_tx);
+        self.apply_dns_now(desired, dns_health_tx)
     }
 
     fn apply_dns_now(
         &mut self,
         desired: ts_host_net::HostDns,
         dns_health_tx: &watch::Sender<Option<String>>,
-    ) {
+    ) -> bool {
         match self.host.apply_dns(&desired) {
             Ok(()) => {
                 self.last_applied_dns = Some(desired);
                 dns_health_tx.send_replace(None);
+                true
             }
             Err(e) => {
                 // Backend rolled back on error; drop last_applied_dns so the next event retries
@@ -306,6 +313,7 @@ impl HostGuard {
                 dns_health_tx.send_replace(Some(format!(
                     "Tailscale failed to set the DNS configuration of your device: {e}"
                 )));
+                false
             }
         }
     }
@@ -1824,8 +1832,10 @@ impl TunActor {
     /// This is also the hook point for future key-expiry / node-removal engine-block withdrawal
     /// (Go v1.106.0 `ipn/ipnlocal/local.go:7199-7204`).
     fn reconcile_host_dns_with(&mut self, desired: ts_host_net::HostDns) {
+        let is_withdraw = desired.nameservers.is_empty() && desired.match_domains.is_empty();
         if let Some(guard) = self.host_guard.as_mut() {
-            guard.reconcile_dns(desired, &self.dns_health_tx);
+            let ok = guard.reconcile_dns(desired, &self.dns_health_tx);
+            self.dns_withdraw_pending = is_withdraw && !ok;
         }
     }
 
@@ -1985,6 +1995,7 @@ impl kameo::Actor for TunActor {
             withdrawn: false,
             routes_withdrawn: false,
             route_apply_pending: false,
+            dns_withdraw_pending: false,
             withdrawal_cleanup_retry: None,
             withdrawal_cleanup_attempt: 0,
             withdrawal_cleanup_gen: 0,
@@ -2034,6 +2045,7 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
         // ipn/ipnlocal/local.go:6455,6539; wgengine/userspace.go:858,913-951) and return.
         if self.host_guard.is_some() {
             self.reconcile_host_dns();
+            self.sync_withdrawal_cleanup_retry(ctx.actor_ref().downgrade());
             return;
         }
 
@@ -2136,8 +2148,8 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
         // Retain the device identity for route and DNS updates on every `PeerState` / `StateUpdate`.
         self.if_name = Some(if_name);
         self.host_guard = Some(HostGuard::new(host));
-        self.sync_withdrawal_cleanup_retry(ctx.actor_ref().downgrade());
         self.reconcile_host_dns();
+        self.sync_withdrawal_cleanup_retry(ctx.actor_ref().downgrade());
 
         // UP: device -> {in-datapath MagicDNS responder | dataplane}.
         let dev_up = device.clone();
@@ -2252,7 +2264,8 @@ impl Message<crate::MajorLinkChange> for TunActor {
             || is_self_expired(self.self_node.as_deref(), now_unix_secs())
             || !self.env.accept_dns();
         if let Some(guard) = self.host_guard.as_mut() {
-            guard.reapply_dns(withdraw, &self.dns_health_tx);
+            let ok = guard.reapply_dns(withdraw, &self.dns_health_tx);
+            self.dns_withdraw_pending = withdraw && !ok;
         }
 
         // A new network can bring new LAN subnets. With an exit node and LAN access, re-scan
@@ -2275,12 +2288,12 @@ impl Message<crate::MajorLinkChange> for TunActor {
             if let Some(Err(e)) = self.apply_host_routes(exit_node_configured) {
                 log_resteer_failure(&e);
             }
-            self.sync_withdrawal_cleanup_retry(ctx.actor_ref().downgrade());
             // The routes of a live snapshot went in after a failed recovery: DNS may follow.
             if routes_were_withdrawn && !self.routes_withdrawn {
                 self.reconcile_host_dns();
             }
         }
+        self.sync_withdrawal_cleanup_retry(ctx.actor_ref().downgrade());
     }
 }
 
@@ -2351,14 +2364,19 @@ impl Message<WithdrawalCleanupRetry> for TunActor {
     async fn handle(&mut self, msg: WithdrawalCleanupRetry, ctx: &mut Context<Self, Self::Reply>) {
         if msg.generation != self.withdrawal_cleanup_gen
             || !self.withdrawn
-            || !self.route_apply_pending
+            || !(self.route_apply_pending || self.dns_withdraw_pending)
         {
             return;
         }
         self.withdrawal_cleanup_retry = None;
-        let exit_node_configured = self.env.exit_node().is_some();
-        if let Some(Err(e)) = self.apply_host_routes(exit_node_configured) {
-            log_resteer_failure(&e);
+        if self.route_apply_pending {
+            let exit_node_configured = self.env.exit_node().is_some();
+            if let Some(Err(e)) = self.apply_host_routes(exit_node_configured) {
+                log_resteer_failure(&e);
+            }
+        }
+        if self.dns_withdraw_pending {
+            self.reconcile_host_dns();
         }
         self.sync_withdrawal_cleanup_retry(ctx.actor_ref().downgrade());
     }
@@ -2401,14 +2419,17 @@ impl TunActor {
         self.self_expiry_wake = Some(AbortOnDrop(task.abort_handle()));
     }
 
-    /// Arm or cancel the bounded-backoff retry for pending withdrawal route cleanup.
+    /// Arm or cancel the bounded-backoff retry for pending withdrawal route or DNS cleanup.
     ///
-    /// Runs only while the tunnel is withdrawn, the last route apply returned an error, and the
-    /// host guard is installed. Cancels and bumps [`Self::withdrawal_cleanup_gen`] as soon as
-    /// cleanup succeeds or the tunnel becomes live, so a stale queued retry cannot apply a
+    /// Runs only while the tunnel is withdrawn, route cleanup or DNS withdrawal is still pending,
+    /// and the host guard is installed. Cancels and bumps [`Self::withdrawal_cleanup_gen`] as soon
+    /// as both succeed or the tunnel becomes live, so a stale queued retry cannot apply a
     /// withdrawn configuration.
     fn sync_withdrawal_cleanup_retry(&mut self, slf: kameo::actor::WeakActorRef<Self>) {
-        if !self.withdrawn || !self.route_apply_pending || self.host_guard.is_none() {
+        if !self.withdrawn
+            || !(self.route_apply_pending || self.dns_withdraw_pending)
+            || self.host_guard.is_none()
+        {
             self.withdrawal_cleanup_retry = None;
             self.withdrawal_cleanup_attempt = 0;
             self.withdrawal_cleanup_gen = self.withdrawal_cleanup_gen.wrapping_add(1);
@@ -6946,6 +6967,130 @@ mod tests {
                 log.lock().unwrap().route_calls.len(),
                 after_withdraw + 1,
                 "a withdrawal after a live transition must re-arm the cleanup retry"
+            );
+        }
+
+        // A failed DNS revert while withdrawn must retry with bounded backoff even after route
+        // cleanup succeeds (or when only DNS revert failed), and stop once the revert succeeds or
+        // the tunnel becomes live.
+        #[tokio::test(start_paused = true)]
+        async fn pending_dns_withdrawal_retries_with_bounded_backoff_until_success_or_live() {
+            let (actor, _env, prefs, dns_health_rx, router_health_rx, _shutdown) =
+                spawn_tun_actor_with_health(true).await;
+            let (host, log) = FakeHostNet::pair();
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["tailnet.ts.net"]))))
+                .await
+                .unwrap();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            prefs
+                .exit_node
+                .send_replace(Some(ts_control::ExitNodeSelector::StableId(
+                    ts_control::StableNodeId("exit".to_owned()),
+                )));
+            let exit = super::tailnet_peer("exit", 2, "100.64.0.2", &["0.0.0.0/0"]);
+            let live = peer_state_with(&[&exit]);
+            let withdrawn = Arc::new(PeerState {
+                withdrawn: true,
+                ..(*live).clone()
+            });
+            async fn settle(d: Duration) {
+                tokio::time::advance(d).await;
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+            }
+
+            actor.ask(live.clone()).await.unwrap();
+            assert!(dns_health_rx.borrow().is_none());
+
+            // Case 1: Both route cleanup and DNS revert fail on withdrawal. First retry clears
+            // route cleanup while DNS revert still fails; second retry reverts DNS without
+            // re-applying routes.
+            {
+                let mut l = log.lock().unwrap();
+                l.route_results
+                    .push_back(Err("cleanup: 0.0.0.0/1: busy".into()));
+                l.dns_results.push_back(Err("resolvectl busy".into()));
+                l.dns_results.push_back(Err("resolvectl still busy".into()));
+            }
+            actor.ask(withdrawn.clone()).await.unwrap();
+            assert!(router_health_rx.borrow().is_some());
+            assert!(dns_health_rx.borrow().is_some());
+            let routes_after_withdraw = log.lock().unwrap().route_calls.len();
+            let dns_after_withdraw = log.lock().unwrap().dns_calls.len();
+
+            // First retry at 1s: route cleanup succeeds, DNS revert still fails.
+            settle(Duration::from_secs(1)).await;
+            assert!(router_health_rx.borrow().is_none());
+            assert!(dns_health_rx.borrow().is_some());
+            assert_eq!(log.lock().unwrap().route_calls.len(), routes_after_withdraw + 1);
+            assert_eq!(log.lock().unwrap().dns_calls.len(), dns_after_withdraw + 1);
+
+            // Second retry at +2s: DNS revert succeeds; routes are not redundantly re-applied.
+            settle(Duration::from_secs(2)).await;
+            assert!(dns_health_rx.borrow().is_none());
+            assert_eq!(log.lock().unwrap().route_calls.len(), routes_after_withdraw + 1);
+            assert_eq!(log.lock().unwrap().dns_calls.len(), dns_after_withdraw + 2);
+            assert!(
+                log.lock()
+                    .unwrap()
+                    .dns_calls
+                    .last()
+                    .unwrap()
+                    .nameservers
+                    .is_empty()
+            );
+
+            // No more retries once DNS revert succeeded.
+            settle(Duration::from_secs(120)).await;
+            assert_eq!(log.lock().unwrap().dns_calls.len(), dns_after_withdraw + 2);
+
+            // Case 2: Route withdrawal succeeds immediately, but DNS revert alone fails.
+            actor.ask(live.clone()).await.unwrap();
+            log.lock()
+                .unwrap()
+                .dns_results
+                .push_back(Err("resolvectl timeout".into()));
+            actor.ask(withdrawn.clone()).await.unwrap();
+            assert!(router_health_rx.borrow().is_none());
+            assert!(dns_health_rx.borrow().is_some());
+            let dns_before_solo_retry = log.lock().unwrap().dns_calls.len();
+
+            settle(Duration::from_secs(1)).await;
+            assert!(dns_health_rx.borrow().is_none());
+            assert_eq!(log.lock().unwrap().dns_calls.len(), dns_before_solo_retry + 1);
+
+            // Case 3: Going live cancels a pending DNS withdrawal retry.
+            actor.ask(live.clone()).await.unwrap();
+            log.lock()
+                .unwrap()
+                .dns_results
+                .push_back(Err("resolvectl busy".into()));
+            actor.ask(withdrawn).await.unwrap();
+            assert!(dns_health_rx.borrow().is_some());
+
+            actor.ask(live).await.unwrap();
+            assert!(dns_health_rx.borrow().is_none());
+            let dns_after_live = log.lock().unwrap().dns_calls.len();
+            settle(Duration::from_secs(120)).await;
+            assert_eq!(log.lock().unwrap().dns_calls.len(), dns_after_live);
+            assert!(
+                !log.lock()
+                    .unwrap()
+                    .dns_calls
+                    .last()
+                    .unwrap()
+                    .nameservers
+                    .is_empty(),
+                "live DNS must remain intact after cancelling pending DNS withdrawal retry"
             );
         }
 
