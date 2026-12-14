@@ -20,13 +20,15 @@ defmodule Tailscale.Keystate do
           machine: private_key(),
           node: private_key(),
           disco: private_key(),
-          network_lock: private_key()
+          network_lock: private_key(),
+          disallowed_tka_state_ids: [String.t()]
         }
 
   defstruct [
     :machine,
     :node,
     :disco,
-    :network_lock
+    :network_lock,
+    disallowed_tka_state_ids: []
   ]
 end

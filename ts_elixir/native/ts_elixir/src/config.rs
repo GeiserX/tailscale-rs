@@ -138,6 +138,7 @@ pub struct Keystate {
     pub machine: Vec<u8>,
     pub node: Vec<u8>,
     pub network_lock: Vec<u8>,
+    pub disallowed_tka_state_ids: Vec<String>,
 }
 
 impl From<tailscale::keys::PersistState> for Keystate {
@@ -146,6 +147,7 @@ impl From<tailscale::keys::PersistState> for Keystate {
             machine: value.machine_key.to_bytes().into(),
             node: value.node_key.to_bytes().into(),
             network_lock: value.network_lock_key.to_bytes().into(),
+            disallowed_tka_state_ids: value.disallowed_tka_state_ids,
         }
     }
 }
@@ -167,7 +169,7 @@ impl TryFrom<Keystate> for tailscale::keys::PersistState {
             network_lock_key: key(value.network_lock)?,
             old_node_key: None,
             acme_account_key: None,
-            disallowed_tka_state_ids: Vec::new(),
+            disallowed_tka_state_ids: value.disallowed_tka_state_ids,
         })
     }
 }
@@ -199,4 +201,23 @@ fn rotate_node_key(env: rustler::Env<'_>, keys: Term) -> impl Encoder {
     state.rotate_node_key();
 
     (crate::atoms::ok(), Keystate::from(state)).encode(env)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keystate_round_trip_preserves_disallowed_tka_state_ids() {
+        let original = tailscale::keys::PersistState {
+            disallowed_tka_state_ids: vec!["11:22".to_string(), "33:44".to_string()],
+            ..Default::default()
+        };
+        let erl_ks = Keystate::from(original);
+        let round_trip = tailscale::keys::PersistState::try_from(erl_ks).expect("valid keys");
+        assert_eq!(
+            round_trip.disallowed_tka_state_ids,
+            vec!["11:22".to_string(), "33:44".to_string()]
+        );
+    }
 }

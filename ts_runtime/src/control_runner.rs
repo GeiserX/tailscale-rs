@@ -1747,7 +1747,7 @@ mod msg_impl {
                     let result = cache
                         .get_or_issue(&name, None, &issuer)
                         .await
-                        .map(|_| cache.resolver_for(&name));
+                        .and_then(|_| cache.resolver_for(&name));
                     replier.send(result);
                 });
             }
@@ -1801,12 +1801,14 @@ mod msg_impl {
 /// "Lock yourself in": the genesis trusts only this node's network-lock key (votes 1) and stores one
 /// DisablementValue = `disablement_value(secret)`. On a non-empty `NeedSignatures` (multi-node
 /// tailnet needing re-signs) it returns [`TkaSyncError::Unsupported`] — the single-node subset.
-async fn tka_init_run(
-    config: &ts_control::Config,
+/// Build and sign a genesis `Checkpoint` AUM for a new Tailnet Lock trusting this node's
+/// network-lock key, with fresh random 128-bit `(state_id1, state_id2)` (Go
+/// `ipn/ipnlocal/tailnet-lock.go:720-734`) so re-initializing a lock after a local disable never
+/// collides with the old authority's disallowed state ID.
+fn build_genesis_aum(
     keys: &ts_keys::NodeState,
-    disablement_secret: Vec<u8>,
-) -> Result<(), TkaSyncError> {
-    // Build the genesis: this node's NL public key as the sole trusted key, one disablement value.
+    disablement_secret: &[u8],
+) -> Result<ts_tka::Aum, TkaSyncError> {
     let nl_public = keys.network_lock_keys.public.to_bytes().to_vec();
     let genesis_key = ts_tka::AumKey {
         kind: ts_tka::KeyKind::Ed25519,
@@ -1814,12 +1816,28 @@ async fn tka_init_run(
         public: nl_public,
         meta: Vec::new(),
     };
-    let dvalue = ts_tka::disablement_value(&disablement_secret).to_vec();
+    let dvalue = ts_tka::disablement_value(disablement_secret).to_vec();
     let mut genesis = ts_tka::Aum::new_genesis_checkpoint(vec![genesis_key], vec![dvalue])
         // A malformed genesis is a local construction bug, not a transient RPC failure — surface it as a
         // coarse internal error rather than NetworkError (which would invite a pointless retry).
         .map_err(|_| TkaSyncError::Internal(ts_control::TkaSyncInternalErrorKind::SerDe))?;
+    let entropy: [u8; 16] = rand::random();
+    if let Some(state) = genesis.state.as_mut() {
+        state.state_id1 = u64::from_le_bytes(entropy[..8].try_into().unwrap_or([0; 8]));
+        state.state_id2 = u64::from_le_bytes(entropy[8..].try_into().unwrap_or([0; 8]));
+    }
     genesis.sign(&keys.network_lock_keys.private.signing_key());
+    Ok(genesis)
+}
+
+async fn tka_init_run(
+    config: &ts_control::Config,
+    keys: &ts_keys::NodeState,
+    disablement_secret: Vec<u8>,
+) -> Result<(), TkaSyncError> {
+    // Build the genesis: this node's NL public key as the sole trusted key, one disablement value,
+    // and fresh random state IDs matching Go `NetworkLockInit` (`tailnet-lock.go:720-734`).
+    let genesis = build_genesis_aum(keys, &disablement_secret)?;
 
     // Phase 1: submit the genesis. node_key + version are stamped by the RPC client from `keys`.
     let begin_req = ts_control::TkaInitBeginRequest {
@@ -3101,10 +3119,9 @@ impl Message<Status> for ControlRunner {
             tracing::debug!("dropping a control status from an earlier epoch or login goal");
             return;
         }
-        self.params.health.set_in_map_poll(st.in_map_poll);
-        self.params
-            .health
-            .set_control_status_behind(self.client.handle().status_consumer_behind());
+        // Sample map-poll liveness and backpressure solely from the live `ControlHandle` so a
+        // queued `Status` from an earlier disconnect can never overwrite a resumed map poll.
+        self.params.health.sync_control();
         if let Some(auth) = &st.auth {
             self.on_auth(auth.kind.clone());
         }
@@ -7803,7 +7820,11 @@ mod status_handoff_tests {
         );
         assert_eq!(health.strings().len(), 3);
 
-        // Release startup and verify map-poll disconnect observes the 10 s + 8 min grace delay.
+        // Release startup: `ControlRunner` attaches the `ControlHandle`, which is the single
+        // authoritative source for map-poll health. Because `unstarted_for_test` is never
+        // connected (`is_connected() == false`), a queued `Status` carrying `in_map_poll: true`
+        // cannot override it, and `not-in-map-poll` becomes visible after the 8-minute
+        // `TimeToVisible` threshold (`health/health.go:1177-1182`).
         hold_tx.send(true).expect("runner waiting on hold");
         runner.wait_for_startup().await;
         invalid_filter_tx.send_replace(false);
@@ -7816,18 +7837,10 @@ mod status_handoff_tests {
         ));
         let map = map_status(None, &node);
         runner.ask(map.clone()).await.unwrap();
-        assert!(health.strings().is_empty());
-
-        let disconnected = Status {
-            in_map_poll: false,
-            map: None,
-            ..map.clone()
-        };
-        runner.ask(disconnected).await.unwrap();
-        clock.advance(Duration::from_secs(10 + 7 * 60 + 59));
+        clock.advance(Duration::from_secs(7 * 60 + 59));
         assert!(
             health.strings().is_empty(),
-            "not-in-map-poll must stay hidden before 10s + 8m"
+            "not-in-map-poll must stay hidden before 8m"
         );
         clock.advance(Duration::from_secs(1));
         assert!(
@@ -7835,12 +7848,25 @@ mod status_handoff_tests {
                 .current_state()
                 .warnings
                 .contains_key(crate::health::codes::NOT_IN_MAP_POLL),
-            "not-in-map-poll must become visible at 10s + 8m"
+            "not-in-map-poll must become visible at 8m"
         );
+    }
 
-        // Reconnect clears it.
-        runner.ask(map).await.unwrap();
-        assert!(health.strings().is_empty());
+    /// Each newly initialized Tailnet Lock genesis must carry distinct random `(state_id1,
+    /// state_id2)` (Go `ipn/ipnlocal/tailnet-lock.go:720-734`), so disabling one lock locally
+    /// never blocks bootstrapping a fresh lock created by this client.
+    #[test]
+    fn build_genesis_aum_generates_distinct_state_ids() {
+        let keys = ts_keys::NodeState::generate();
+        let g1 = build_genesis_aum(&keys, b"secret-one").expect("first genesis");
+        let g2 = build_genesis_aum(&keys, b"secret-two").expect("second genesis");
+        let s1 = g1.state.as_ref().expect("genesis 1 state");
+        let s2 = g2.state.as_ref().expect("genesis 2 state");
+        let id1 = (s1.state_id1, s1.state_id2);
+        let id2 = (s2.state_id1, s2.state_id2);
+        assert_ne!(id1, (0, 0), "first genesis must not reuse 0:0");
+        assert_ne!(id2, (0, 0), "second genesis must not reuse 0:0");
+        assert_ne!(id1, id2, "fresh locks must receive distinct state IDs");
     }
 
     /// A map-bearing status sent to the runner hands the engine its `Persist` key once the map's
