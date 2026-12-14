@@ -76,12 +76,15 @@ impl NodeCapEntry {
     fn from_node(node: &ts_control::Node) -> Self {
         // Go `nodeBackend.updateNodeByAddrLocked` (`ipn/ipnlocal/node_backend.go:756-762`):
         // only single-IP prefixes (`/32`, `/128`) in `Node.Addresses` index the node.
-        let addrs = node
+        // Deduplicate so one node listing an address twice still counts as a single claimant.
+        let mut addrs: Vec<std::net::IpAddr> = node
             .addresses
             .iter()
             .filter(|pfx| pfx.prefix_len() == pfx.max_prefix_len())
             .map(ipnet::IpNet::addr)
             .collect();
+        addrs.sort_unstable();
+        addrs.dedup();
         Self {
             addrs,
             caps: non_empty_caps(&node.cap_map),
@@ -387,41 +390,44 @@ impl PacketfilterUpdater {
     /// Rebuild [`src_caps`](Self::src_caps) from the tracked nodes, returning whether it changed.
     ///
     /// Go `nodeBackend.updateNodeByAddrLocked` (`ipn/ipnlocal/node_backend.go:749-771`) indexes
-    /// each single-IP address to the *last* node listing it, self first and then the peers in id
-    /// order, and `LocalBackend.srcIPHasCapForFilter` (`ipn/ipnlocal/local.go:9644-9660`) then
-    /// answers from that one node: no capability when it is `UnsignedPeerAPIOnly` or lacks the
-    /// name. So a later node always overwrites the entry, including with "nothing". Only the
-    /// capabilities the filter names are kept; the answer for every other name is "no" either way.
+    /// each single-IP address to the last node listing it, and `LocalBackend.srcIPHasCapForFilter`
+    /// (`ipn/ipnlocal/local.go:9644-9660`) answers from that node (denying when
+    /// `UnsignedPeerAPIOnly` or lacking the cap). Because our inbound source filter
+    /// (`src_filter.rs`) builds over `PeerDb`'s `HashMap` and may select a different owner than
+    /// ascending-ID order when two nodes claim the same address, we fail closed and withhold
+    /// capability grants for any address claimed by more than one node, keeping grants only for
+    /// unambiguous signed sources. Only the capabilities the filter names are kept; the answer for
+    /// every other name is "no" either way (`wgengine/filter/match.go:42-54`).
     fn rebuild_src_caps(&mut self) -> bool {
         let rule_caps = &self.rule_caps;
+        let mut claimant_count: std::collections::HashMap<std::net::IpAddr, usize> =
+            std::collections::HashMap::new();
+        for entry in self.self_node_caps.iter().chain(self.peer_caps.values()) {
+            for &addr in &entry.addrs {
+                *claimant_count.entry(addr).or_insert(0) += 1;
+            }
+        }
+
         let mut table = ts_packetfilter::NodeCapTable::new();
-        let mut apply_entry = |entry: &NodeCapEntry| {
-            let held: Vec<String> = if entry.unsigned_peer_api_only {
-                Vec::new()
-            } else {
-                entry
-                    .caps
-                    .iter()
-                    .filter(|cap| rule_caps.contains(cap.as_str()))
-                    .cloned()
-                    .collect()
-            };
+        for entry in self.self_node_caps.iter().chain(self.peer_caps.values()) {
+            if entry.unsigned_peer_api_only {
+                continue;
+            }
+            let held: Vec<String> = entry
+                .caps
+                .iter()
+                .filter(|cap| rule_caps.contains(cap.as_str()))
+                .cloned()
+                .collect();
             if held.is_empty() {
-                for addr in &entry.addrs {
-                    table.remove(addr);
-                }
-            } else {
-                let held: Arc<[String]> = held.into();
-                for &addr in &entry.addrs {
+                continue;
+            }
+            let held: Arc<[String]> = held.into();
+            for &addr in &entry.addrs {
+                if claimant_count.get(&addr).copied().unwrap_or(0) == 1 {
                     table.insert(addr, Arc::clone(&held));
                 }
             }
-        };
-        if let Some(self_entry) = &self.self_node_caps {
-            apply_entry(self_entry);
-        }
-        for peer_entry in self.peer_caps.values() {
-            apply_entry(peer_entry);
         }
 
         if table == *self.src_caps {
@@ -1440,42 +1446,75 @@ mod node_cap_tests {
         )
     }
 
-    /// Go `nodeBackend.updateNodeByAddrLocked` (`ipn/ipnlocal/node_backend.go:756-770`) maps an
-    /// address to the *last* node listing it, peers in id order. Whichever node that is decides
-    /// the answer, including "no capability": a lower-id peer's capability never leaks onto an
-    /// address a later peer also claims.
+    /// When more than one peer claims the same single-IP address, the inbound source filter
+    /// (`src_filter.rs`, built over a `HashMap`) and the capability table can assign that address
+    /// to different peers. Withhold capability grants for any ambiguous address so a peer without
+    /// the capability (or an unsigned peer) can never inherit another claimant's cap-only rule,
+    /// while unambiguous signed peers keep their grants and removing the conflict restores them.
     #[tokio::test]
-    async fn shared_address_resolves_to_the_last_peer_only() {
+    async fn shared_address_withholds_capabilities_until_unambiguous() {
         let (updater, mut filter_rx, _health_rx) = spawn_updater();
 
+        // Lower-id peer holds cap-X, higher-id peer does not; peer 3 is unambiguous.
         let mut upd = base_update();
         upd.peer_update = Some(ts_control::PeerUpdate::Full(vec![
             node_with_caps(2, "100.64.0.2/32", &["cap-X"], false),
+            node_with_caps(3, "100.64.0.3/32", &["cap-X"], false),
             node_with_caps(7, "100.64.0.2/32", &[], false),
         ]));
         upd.packetfilter = Some((Some(vec![cap_tcp_rule("cap-X")]), Default::default()));
         deliver(&updater, &mut filter_rx, upd).await;
         assert!(
             !admits_tcp(&filter_rx, "100.64.0.2"),
-            "the higher-id peer without the capability owns the address"
+            "ambiguous address must not receive capability grants"
+        );
+        assert!(
+            admits_tcp(&filter_rx, "100.64.0.3"),
+            "unambiguous signed peer keeps its capability grant"
         );
 
+        // Reversed: unsigned lower-id peer 2 and signed higher-id peer 7 with cap-X both claim
+        // 100.64.0.2/32. If the source filter picks peer 2, peer 2 must not match a cap-X rule.
         let mut swap = base_update();
         swap.peer_update = Some(ts_control::PeerUpdate::Full(vec![
-            node_with_caps(2, "100.64.0.2/32", &[], false),
+            node_with_caps(2, "100.64.0.2/32", &[], true),
+            node_with_caps(3, "100.64.0.3/32", &["cap-X"], false),
             node_with_caps(7, "100.64.0.2/32", &["cap-X"], false),
         ]));
-        deliver(&updater, &mut filter_rx, swap).await;
-        assert!(admits_tcp(&filter_rx, "100.64.0.2"));
+        deliver_quiet(&updater, swap).await;
+        assert!(
+            !admits_tcp(&filter_rx, "100.64.0.2"),
+            "unsigned claimant must not inherit higher-id peer's capability on a shared address"
+        );
+        assert!(
+            admits_tcp(&filter_rx, "100.64.0.3"),
+            "unambiguous signed peer still keeps its capability grant"
+        );
 
-        // The later peer is unsigned: it owns the address, so nobody's capability applies there.
-        let mut unsigned_last = base_update();
-        unsigned_last.peer_update = Some(ts_control::PeerUpdate::Full(vec![
-            node_with_caps(2, "100.64.0.2/32", &["cap-X"], false),
-            node_with_caps(7, "100.64.0.2/32", &["cap-X"], true),
-        ]));
-        deliver(&updater, &mut filter_rx, unsigned_last).await;
-        assert!(!admits_tcp(&filter_rx, "100.64.0.2"));
+        // Removing the conflicting peer makes 100.64.0.2/32 unambiguous again.
+        let mut resolved = base_update();
+        resolved.peer_update = Some(ts_control::PeerUpdate::Delta {
+            upsert: vec![],
+            remove: vec![2],
+        });
+        deliver(&updater, &mut filter_rx, resolved).await;
+        assert!(
+            admits_tcp(&filter_rx, "100.64.0.2"),
+            "once only one signed peer claims the address, its capability applies"
+        );
+
+        // A single peer listing the same /32 twice is still one claimant, not ambiguous.
+        let mut dup_self_addr = node_with_caps(7, "100.64.0.2/32", &["cap-X"], false);
+        dup_self_addr
+            .addresses
+            .push("100.64.0.2/32".parse().unwrap());
+        let mut dup = base_update();
+        dup.peer_update = Some(ts_control::PeerUpdate::Full(vec![dup_self_addr]));
+        deliver_quiet(&updater, dup).await;
+        assert!(
+            admits_tcp(&filter_rx, "100.64.0.2"),
+            "duplicate address within one node is not ambiguous"
+        );
     }
 
     /// Self is indexed first and peers after it (`node_backend.go:763-769`), so a peer that
