@@ -1,0 +1,1 @@
+* **runtime:** In TUN mode, serve MagicDNS over UDP and TCP on the IPv6 service address `fd7a:115c:a1e0::53` in addition to `100.100.100.100`, resetting unserved IPv6 TCP ports and validating RFC 8200 transport checksums. OS route and resolver registration for the IPv6 service address will follow in a separate change.
