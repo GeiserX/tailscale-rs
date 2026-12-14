@@ -158,6 +158,81 @@ fn is_bad_endpoint_error(error: &Error) -> bool {
     matches!(error, Error::Io(e) if e.kind() == std::io::ErrorKind::HostUnreachable)
 }
 
+/// An error-driven rebind request raised by [`MagicSock`] when a UDP write or read returns an OS
+/// error known to be healed by rebinding the socket (Go v1.106.0 `maybeRebindOnWriteError` /
+/// `maybeRebindOnReadError`, wgengine/magicsock/magicsock.go:1666-1682).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RebindRequest {
+    /// Monotonic sequence number so distinct requests on the same socket generation wake a `watch`
+    /// receiver.
+    pub seq: u64,
+    /// Socket generation that experienced the error; consumers ignore requests whose generation no
+    /// longer matches [`MagicSock::socket_generation`].
+    pub generation: u64,
+    /// Short diagnostic reason matching Go's reason strings (`"broken-pipe"`,
+    /// `"operation-not-permitted"`, `"bad-socket"`).
+    pub reason: &'static str,
+}
+
+/// Classify a UDP write error for error-driven rebind (Go v1.106.0 `shouldRebind`,
+/// wgengine/magicsock/magicsock_notplan9.go:17-33; `neterror.IsClosedPipeError`,
+/// net/neterror/neterror_unix.go:22-32).
+fn should_rebind_on_write_error(err: &std::io::Error) -> Option<&'static str> {
+    use std::io::ErrorKind;
+    match err.raw_os_error() {
+        // An OS error: match the exact codes Go matches, never a whole `ErrorKind`. On Windows
+        // `PermissionDenied` is WSAEACCES (a refused broadcast or a firewall), and Go never
+        // rebinds there: its `syscall.EPERM` and `ENOTCONN` are invented values no Winsock call
+        // returns. Its Windows closed-pipe code is ERROR_NO_DATA (net/neterror/neterror_windows.go:22-28).
+        #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+        Some(code) if code == libc::EPIPE || code == libc::ENOTCONN => Some("broken-pipe"),
+        #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+        Some(code) if code == libc::EPERM => Some("operation-not-permitted"),
+        #[cfg(target_os = "windows")]
+        Some(232) => Some("broken-pipe"),
+        Some(_) => None,
+        // A library error with no OS code: Go's `fs.ErrClosed` / `io.ErrClosedPipe` arm, plus the
+        // kinds the offline tests inject.
+        None => match err.kind() {
+            ErrorKind::BrokenPipe | ErrorKind::NotConnected => Some("broken-pipe"),
+            ErrorKind::PermissionDenied => Some("operation-not-permitted"),
+            _ => None,
+        },
+    }
+}
+
+/// Classify a UDP read error for error-driven rebind (Go v1.106.0 `maybeRebindOnReadError`,
+/// wgengine/magicsock/magicsock.go:1676-1682; `neterror.IsBadSocketError`,
+/// net/neterror/neterror_unix.go:15-19).
+fn should_rebind_on_read_error(err: &std::io::Error) -> Option<&'static str> {
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    {
+        if matches!(
+            err.raw_os_error(),
+            Some(code) if code == libc::EBADF || code == libc::ENOTSOCK
+        ) {
+            return Some("bad-socket");
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        // WSAEBADF (10009) / WSAENOTSOCK (10038).
+        if matches!(err.raw_os_error(), Some(10009 | 10038)) {
+            return Some("bad-socket");
+        }
+    }
+    #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "windows")))]
+    let _ = err;
+    None
+}
+
+/// The currently bound UDP socket paired with its monotonic generation number.
+#[derive(Clone)]
+struct BoundSocket {
+    udp: Arc<UdpSocket>,
+    generation: u64,
+}
+
 /// Bind a fresh underlay UDP socket for [`MagicSock::rebind`], preferring `prefer_port` (so the
 /// advertised endpoint stays stable across a link change) and falling back to an ephemeral port if
 /// it's taken. Honors the same family rule as the original bind: IPv4-only `0.0.0.0` by default
@@ -341,7 +416,14 @@ pub struct MagicSock {
     /// on it, so instead the channel's change wakes the parked receive, which lets its clone go,
     /// and [`sock`](Self::sock) waits for the new socket to be published. Datagrams that arrive in
     /// the gap are lost, as in Go.
-    sock: tokio::sync::watch::Sender<Option<Arc<UdpSocket>>>,
+    sock: tokio::sync::watch::Sender<Option<BoundSocket>>,
+    /// Monotonic generation of the current bound socket (starts at 1; incremented on each
+    /// successful [`rebind`](Self::rebind)). Used to ignore error-driven rebind requests raised by
+    /// an already-replaced socket.
+    sock_gen: std::sync::atomic::AtomicU64,
+    /// Coalescing signal raised after a write or read fails with an error known to be healed by
+    /// rebinding the socket (Go `maybeRebindOnWriteError` / `maybeRebindOnReadError`).
+    rebind_wanted: tokio::sync::watch::Sender<Option<RebindRequest>>,
     /// The address `sock` is bound to, kept beside it so [`local_addr`](Self::local_addr) and
     /// [`sends_ipv6`](Self::sends_ipv6) answer without waiting out a rebind's gap (Go caches the
     /// port the same way, `RebindingUDPConn.port`). Updated by every publish of `sock`.
@@ -547,6 +629,11 @@ pub struct MagicSock {
     /// release build.
     #[cfg(test)]
     unreachable: Mutex<std::collections::HashSet<SocketAddr>>,
+    /// Test-only: injected write error returned by [`send_udp`](Self::send_udp) before touching
+    /// the OS socket, so offline tests can exercise error-driven rebind classification and
+    /// throttling deterministically.
+    #[cfg(any(test, feature = "test-util"))]
+    injected_write_error: Mutex<Option<std::io::ErrorKind>>,
 }
 
 /// Test-only: the sending half of [`MagicSock::relay_send_tap`], as `(destination, bytes)`.
@@ -592,7 +679,12 @@ impl MagicSock {
         let (connected, connected_rx) = ConnectedSockets::new(settings);
         let bound_addr = sock.local_addr()?;
         Ok(Self {
-            sock: tokio::sync::watch::Sender::new(Some(Arc::new(sock))),
+            sock: tokio::sync::watch::Sender::new(Some(BoundSocket {
+                udp: Arc::new(sock),
+                generation: 1,
+            })),
+            sock_gen: std::sync::atomic::AtomicU64::new(1),
+            rebind_wanted: tokio::sync::watch::Sender::new(None),
             bound_addr: Mutex::new(bound_addr),
             rebinding: tokio::sync::Mutex::new(()),
             connected: Mutex::new(connected),
@@ -633,6 +725,8 @@ impl MagicSock {
             relay_send_tap: Mutex::new(None),
             #[cfg(test)]
             unreachable: Mutex::default(),
+            #[cfg(any(test, feature = "test-util"))]
+            injected_write_error: Mutex::new(None),
         })
     }
 
@@ -648,6 +742,10 @@ impl MagicSock {
     /// publish a socket, as Go parks its receive funcs on a conn that blocks forever "for a future
     /// in which we get a link change and we can try binding again".
     async fn sock(&self) -> Arc<UdpSocket> {
+        self.sock_with_gen().await.udp
+    }
+
+    async fn sock_with_gen(&self) -> BoundSocket {
         let mut rx = self.sock.subscribe();
         Self::bound_socket(&mut rx).await
     }
@@ -655,8 +753,8 @@ impl MagicSock {
     /// [`sock`](Self::sock) through a receiver the caller keeps, so the receiver has seen the
     /// socket it returns and `changed()` on it fires only for the next swap.
     async fn bound_socket(
-        rx: &mut tokio::sync::watch::Receiver<Option<Arc<UdpSocket>>>,
-    ) -> Arc<UdpSocket> {
+        rx: &mut tokio::sync::watch::Receiver<Option<BoundSocket>>,
+    ) -> BoundSocket {
         let bound = rx
             .wait_for(Option::is_some)
             .await
@@ -664,6 +762,53 @@ impl MagicSock {
         bound
             .clone()
             .expect("wait_for returns only once a socket is published")
+    }
+
+    /// Monotonic generation of the currently bound underlay socket (starts at 1 and increments on
+    /// every successful [`rebind`](Self::rebind)).
+    pub fn socket_generation(&self) -> u64 {
+        self.sock_gen.load(Ordering::Acquire)
+    }
+
+    /// Subscribe to coalesced error-driven rebind requests raised when a UDP write or read
+    /// encounters an error known to be healed by rebinding the socket (Go v1.106.0
+    /// `maybeRebindOnWriteError` / `maybeRebindOnReadError`,
+    /// wgengine/magicsock/magicsock.go:1666-1682).
+    pub fn subscribe_rebind_wanted(&self) -> tokio::sync::watch::Receiver<Option<RebindRequest>> {
+        self.rebind_wanted.subscribe()
+    }
+
+    /// Test-only: inject a synthetic write error on the private `send_udp` so offline tests
+    /// can drive error-driven rebind classification and throttling without real OS faults.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn set_injected_write_error_for_test(&self, err: Option<std::io::ErrorKind>) {
+        *lock(&self.injected_write_error) = err;
+    }
+
+    fn raise_rebind_wanted(&self, reason: &'static str, generation: u64) {
+        if self.sock_gen.load(Ordering::Acquire) != generation {
+            return;
+        }
+        self.rebind_wanted.send_modify(|slot| {
+            let seq = slot.map_or(1, |r| r.seq.wrapping_add(1));
+            *slot = Some(RebindRequest {
+                seq,
+                generation,
+                reason,
+            });
+        });
+    }
+
+    fn note_write_error(&self, err: &std::io::Error, generation: u64) {
+        if let Some(reason) = should_rebind_on_write_error(err) {
+            self.raise_rebind_wanted(reason, generation);
+        }
+    }
+
+    fn note_read_error(&self, err: &std::io::Error, generation: u64) {
+        if let Some(reason) = should_rebind_on_read_error(err) {
+            self.raise_rebind_wanted(reason, generation);
+        }
     }
 
     /// Write one datagram to the bound underlay socket — the chokepoint every *data-path* UDP send
@@ -691,7 +836,17 @@ impl MagicSock {
         if lock(&self.unreachable).contains(&addr) {
             return Err(Error::Io(std::io::ErrorKind::HostUnreachable.into()));
         }
-        let sock = self.sock().await;
+        #[cfg(any(test, feature = "test-util"))]
+        if let Some(kind) = *lock(&self.injected_write_error) {
+            let err = std::io::Error::from(kind);
+            let generation = self.socket_generation();
+            self.note_write_error(&err, generation);
+            return Err(Error::Io(err));
+        }
+        let BoundSocket {
+            udp: sock,
+            generation,
+        } = self.sock_with_gen().await;
         let connected = {
             let mut c = lock(&self.connected);
             if c.enabled() {
@@ -712,7 +867,13 @@ impl MagicSock {
                 }
             }
         }
-        sock.send_to(buf, addr).await?;
+        if let Err(e) = sock.send_to(buf, addr).await {
+            // Release our Arc clone of the failed socket before signaling a rebind so
+            // `rebind`'s `wait_for_release` never blocks on this send.
+            drop(sock);
+            self.note_write_error(&e, generation);
+            return Err(e.into());
+        }
         self.note_shared_sent(addr, buf.len(), &sock);
         Ok(true)
     }
@@ -731,7 +892,7 @@ impl MagicSock {
             .sock
             .borrow()
             .as_ref()
-            .is_some_and(|s| Arc::ptr_eq(s, sock));
+            .is_some_and(|s| Arc::ptr_eq(&s.udp, sock));
         if current {
             c.note_sent(addr, len, sock);
         }
@@ -822,7 +983,7 @@ impl MagicSock {
             // lets its clone go; a send in flight finishes on its clone. The socket closes, and
             // its port is free, when the last clone is dropped, so wait for that before binding.
             if let Some(old) = self.sock.send_replace(None) {
-                self.wait_for_release(old).await;
+                self.wait_for_release(old.udp).await;
             }
             match rebind_socket(current_port, want_v6, false).await {
                 Ok(s) => s,
@@ -844,7 +1005,11 @@ impl MagicSock {
         if let Ok(addr) = new_sock.local_addr() {
             *lock(&self.bound_addr) = addr;
         }
-        self.sock.send_replace(Some(Arc::new(new_sock)));
+        let next_gen = self.sock_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        self.sock.send_replace(Some(BoundSocket {
+            udp: Arc::new(new_sock),
+            generation: next_gen,
+        }));
         // Connected sockets were bound to the old socket's address; start over.
         lock(&self.connected).clear();
 
@@ -2189,10 +2354,20 @@ impl MagicSock {
             return Ok(());
         }
         let mut rebound = self.sock.subscribe();
-        let sock = Self::bound_socket(&mut rebound).await;
+        let BoundSocket {
+            udp: sock,
+            generation,
+        } = Self::bound_socket(&mut rebound).await;
         if let Some(receiver) = &mut state.receiver {
             let (batch, shared) = tokio::select! {
-                r = receiver.recv(&sock, None) => (crate::receive_batch::Received::Batch(r?), true),
+                r = receiver.recv(&sock, None) => match r {
+                    Ok(batch) => (crate::receive_batch::Received::Batch(batch), true),
+                    Err(e) => {
+                        drop(sock);
+                        self.note_read_error(&e, generation);
+                        return Err(e.into());
+                    }
+                },
                 Some(batch) = state.connected.recv() => (batch, false),
                 _ = rebound.changed() => return Ok(()),
             };
@@ -2204,9 +2379,13 @@ impl MagicSock {
         } else {
             let buf = &mut state.ordinary_buffer;
             let (batch, shared) = tokio::select! {
-                r = sock.recv_from(buf) => {
-                    let (n, from) = r?;
-                    (crate::receive_batch::Received::One((PacketMut::from(&buf[..n]), from)), true)
+                r = sock.recv_from(buf) => match r {
+                    Ok((n, from)) => (crate::receive_batch::Received::One((PacketMut::from(&buf[..n]), from)), true),
+                    Err(e) => {
+                        drop(sock);
+                        self.note_read_error(&e, generation);
+                        return Err(e.into());
+                    }
                 },
                 Some(batch) = state.connected.recv() => (batch, false),
                 _ = rebound.changed() => return Ok(()),
@@ -11651,5 +11830,111 @@ mod tests {
         let (_, wire) = sends.try_recv().expect("a relayed ping must be sent");
         let ping = expect_relay_frame(&wire, fx.vni, false);
         assert_eq!(ping_node_key(ping, &fx.peer), Some(new));
+    }
+
+    /// Go v1.106.0 `shouldRebind` (wgengine/magicsock/magicsock_notplan9.go:17-33) and
+    /// `neterror.IsBadSocketError` (net/neterror/neterror_unix.go:15-32): only EPIPE, ENOTCONN,
+    /// and EPERM trigger write-error rebind, and only EBADF/ENOTSOCK trigger read-error rebind.
+    #[test]
+    fn socket_error_classification_matches_go() {
+        assert_eq!(
+            should_rebind_on_write_error(&std::io::Error::from(std::io::ErrorKind::BrokenPipe)),
+            Some("broken-pipe")
+        );
+        assert_eq!(
+            should_rebind_on_write_error(&std::io::Error::from(std::io::ErrorKind::NotConnected)),
+            Some("broken-pipe")
+        );
+        assert_eq!(
+            should_rebind_on_write_error(&std::io::Error::from(
+                std::io::ErrorKind::PermissionDenied
+            )),
+            Some("operation-not-permitted")
+        );
+        for kind in [
+            std::io::ErrorKind::HostUnreachable,
+            std::io::ErrorKind::NetworkUnreachable,
+            std::io::ErrorKind::ConnectionRefused,
+            std::io::ErrorKind::WouldBlock,
+        ] {
+            assert_eq!(
+                should_rebind_on_write_error(&std::io::Error::from(kind)),
+                None,
+                "{kind:?} must not trigger a write-error rebind"
+            );
+        }
+
+        #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+        {
+            assert_eq!(
+                should_rebind_on_write_error(&std::io::Error::from_raw_os_error(libc::EPERM)),
+                Some("operation-not-permitted")
+            );
+            for code in [libc::EPIPE, libc::ENOTCONN] {
+                assert_eq!(
+                    should_rebind_on_write_error(&std::io::Error::from_raw_os_error(code)),
+                    Some("broken-pipe")
+                );
+            }
+            assert_eq!(
+                should_rebind_on_write_error(&std::io::Error::from_raw_os_error(libc::EACCES)),
+                None,
+                "EACCES is distinct from EPERM and must not trigger a rebind"
+            );
+            assert_eq!(
+                should_rebind_on_read_error(&std::io::Error::from_raw_os_error(libc::EBADF)),
+                Some("bad-socket")
+            );
+            assert_eq!(
+                should_rebind_on_read_error(&std::io::Error::from_raw_os_error(libc::ENOTSOCK)),
+                Some("bad-socket")
+            );
+            assert_eq!(
+                should_rebind_on_read_error(&std::io::Error::from_raw_os_error(libc::EHOSTUNREACH)),
+                None
+            );
+        }
+    }
+
+    /// An injected EPERM/EPIPE/ENOTCONN write error raises a `RebindRequest` for the current
+    /// socket generation; `HostUnreachable` never raises one; and stale socket generations are
+    /// ignored after `rebind()`.
+    #[tokio::test]
+    async fn write_errors_signal_rebind_wanted_and_ignore_stale_generations() {
+        let sock = MagicSock::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            DiscoPrivateKey::random(),
+            ts_keys::NodePrivateKey::random().public_key(),
+        )
+        .await
+        .unwrap();
+        let mut rx = sock.subscribe_rebind_wanted();
+        let dest: SocketAddr = "127.0.0.1:9".parse().unwrap();
+
+        // EHOSTUNREACH must never trigger a global socket rebind.
+        sock.set_injected_write_error_for_test(Some(std::io::ErrorKind::HostUnreachable));
+        assert!(sock.send_udp(b"pkt", dest).await.is_err());
+        assert_eq!(*rx.borrow(), None);
+
+        // EPERM raises a rebind request for generation 1.
+        sock.set_injected_write_error_for_test(Some(std::io::ErrorKind::PermissionDenied));
+        assert!(sock.send_udp(b"pkt", dest).await.is_err());
+        let req = rx.borrow_and_update().expect("rebind wanted on EPERM");
+        assert_eq!(req.generation, 1);
+        assert_eq!(req.reason, "operation-not-permitted");
+
+        // After a rebind bumps the generation to 2, a late error on generation 1 is ignored.
+        sock.rebind().await.unwrap();
+        assert_eq!(sock.socket_generation(), 2);
+        sock.note_write_error(&std::io::Error::from(std::io::ErrorKind::BrokenPipe), 1);
+        assert_eq!(rx.borrow().unwrap().seq, req.seq);
+
+        // An error on the live generation 2 raises a fresh request.
+        sock.set_injected_write_error_for_test(Some(std::io::ErrorKind::BrokenPipe));
+        assert!(sock.send_udp(b"pkt", dest).await.is_err());
+        let req2 = rx.borrow_and_update().expect("rebind wanted on EPIPE");
+        assert_eq!(req2.generation, 2);
+        assert_eq!(req2.reason, "broken-pipe");
+        assert!(req2.seq > req.seq);
     }
 }
