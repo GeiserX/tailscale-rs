@@ -1412,6 +1412,17 @@ mod replay {
     /// circuit breaker before a map for the new key decides.
     #[tokio::test(start_paused = true)]
     async fn old_key_expired_maps_after_the_login_result_do_not_trip_the_breaker() {
+        old_key_expired_maps_after(AuthKind::Succeeded).await;
+    }
+
+    /// A login that waits for admin approval has committed the new key as well, so the old
+    /// poll's queued maps must not trip the breaker while the node waits.
+    #[tokio::test(start_paused = true)]
+    async fn old_key_expired_maps_while_awaiting_approval_do_not_trip_the_breaker() {
+        old_key_expired_maps_after(AuthKind::NeedsMachineApproval).await;
+    }
+
+    async fn old_key_expired_maps_after(kind: AuthKind) {
         let _clock = test_clock::install(at(0));
         let rig = Rig::with(Setup {
             auth_key: true,
@@ -1429,16 +1440,19 @@ mod replay {
         rig.status(Status {
             auth: Some(AuthOutcome {
                 login_gen: login_b,
-                kind: AuthKind::Succeeded,
+                kind: kind.clone(),
             }),
-            ..rig.login_result(AuthKind::Succeeded)
+            ..rig.login_result(kind)
         })
         .await;
+        rig.settle().await;
+        let waiting = rig.state.borrow().clone();
+        assert_ne!(waiting, DeviceState::Expired);
 
         for _ in 0..crate::control_runner::MAX_REAUTH_ATTEMPTS + 1 {
             rig.map(E0, Some(at(-60)), &peers).await;
             rig.settle().await;
-            assert_eq!(*rig.state.borrow(), DeviceState::Reauthenticating);
+            assert_eq!(*rig.state.borrow(), waiting);
             assert_eq!(
                 rig.runner.ask(CurrentLogin).await.unwrap().0,
                 login_b,
