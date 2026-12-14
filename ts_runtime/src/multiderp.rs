@@ -924,6 +924,12 @@ where
     const INACTIVITY_TIMEOUT: Duration = Duration::from_secs(60);
 
     loop {
+        // Clear `connected` before each dial attempt so an intentional inner-loop close
+        // (rebind or inactivity) followed by a failed redial does not leave `connected == true`
+        // and trick `region_worker` into publishing a spurious `DerpRecvError` ReSTUN
+        // (Go v1.106.0 `maybeCloseDERPsOnRebind` / `runDerpReader`, derp.go:571-588,915-956).
+        *connected = false;
+
         let (pending, pending_disco) = wait_to_dial(home_derp_rx, from_dataplane, disco_rx).await;
 
         // Snapshot the current rebind generation before dialing: a rebind that arrives *during*
@@ -3719,6 +3725,132 @@ mod tests {
         assert_eq!(pings.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(closed.load(std::sync::atomic::Ordering::SeqCst), 1);
         task.abort();
+    }
+
+    /// A rebind-driven close followed by a failed redial must not publish [`DerpRecvError`]:
+    /// the prior connection was closed intentionally by rebind, not broken on receive, and the
+    /// redial never established (Go v1.106.0 `maybeCloseDERPsOnRebind` / `runDerpReader`,
+    /// wgengine/magicsock/derp.go:571-588,915-956).
+    #[tokio::test(start_paused = true)]
+    async fn rebind_close_then_failed_redial_does_not_publish_derp_recv_error() {
+        struct RecvErrSink(mpsc::UnboundedSender<DerpRecvError>);
+        impl kameo::Actor for RecvErrSink {
+            type Args = mpsc::UnboundedSender<DerpRecvError>;
+            type Error = crate::Error;
+            async fn on_start(args: Self::Args, _slf: ActorRef<Self>) -> Result<Self, Self::Error> {
+                Ok(Self(args))
+            }
+        }
+        impl Message<DerpRecvError> for RecvErrSink {
+            type Reply = ();
+            async fn handle(&mut self, msg: DerpRecvError, _ctx: &mut Context<Self, Self::Reply>) {
+                let _ = self.0.send(msg);
+            }
+        }
+
+        let (env, shutdown_tx) = crate::peer_tracker::tka_tests::test_env_with_shutdown();
+        let (err_tx, mut err_rx) = mpsc::unbounded_channel();
+        use kameo::actor::Spawn as _;
+        let sink = RecvErrSink::spawn(err_tx);
+        env.subscribe::<DerpRecvError>(&sink).await.unwrap();
+
+        let (_config_tx, config_rx) = watch::channel(RegionConfig {
+            region: Some(region_on(9, "a.example")),
+            withdrawals: 0,
+            keys: Arc::new(NodeKeyPair::new()),
+        });
+        let (_home_tx, home_rx) = watch::channel(true);
+        let activity = crate::dataplane::PeerActivity::default();
+        let (up, _route) = UnderlayFromDataplane::for_test(activity.clone());
+        let (down, _received) = UnderlayToDataplane::for_test(activity);
+        let (_disco_tx, disco_rx) = mpsc::channel(8);
+        let (rebind_tx, rebind_rx) = watch::channel(RebindSignal::default());
+
+        let peer_db = Arc::new(RwLock::new(None));
+        let direct_sock = Arc::new(RwLock::new(None));
+        let observed_routes = Arc::new(RwLock::new(HashMap::new()));
+        let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let pings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let closed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (dial_tx, mut dial_rx) = mpsc::unbounded_channel::<usize>();
+
+        let task = tokio::spawn(region_worker(
+            region_id(9),
+            RegionQueues {
+                config: config_rx,
+                spawned_after: 0,
+                shutdown: env.shutdown.clone(),
+                up,
+                down,
+                home_derp: home_rx,
+                disco: disco_rx,
+                recv_error_env: Some(env),
+                rebind_check: rebind_rx,
+                connected: false,
+            },
+            async move |_region: &DerpRegion, _keys: &NodeKeyPair, queues: &mut RegionQueues| {
+                let dials = dials.clone();
+                let pings = pings.clone();
+                let closed = closed.clone();
+                let dial_tx = dial_tx.clone();
+                run_derp_once_with(
+                    region_id(9),
+                    &queues.down,
+                    &mut queues.up,
+                    &mut queues.home_derp,
+                    &mut queues.disco,
+                    &mut queues.rebind_check,
+                    &mut queues.connected,
+                    &peer_db,
+                    &direct_sock,
+                    &observed_routes,
+                    move || {
+                        let n = dials.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                        let _ = dial_tx.send(n);
+                        let pings = pings.clone();
+                        let closed = closed.clone();
+                        async move {
+                            if n == 1 {
+                                Ok(FakeDerpSession {
+                                    local_addr: Some("192.0.2.1:50000".parse().unwrap()),
+                                    ping: FakePing::Answer,
+                                    pings,
+                                    closed,
+                                })
+                            } else {
+                                Err(ts_derp::Error::IoFailure(std::io::Error::other(
+                                    "redial failed after rebind",
+                                )))
+                            }
+                        }
+                    },
+                )
+                .await
+            },
+        ));
+
+        // Dial 1 connects cleanly.
+        assert_eq!(dial_rx.recv().await, Some(1));
+
+        // Rebind moves the default route off 192.0.2.1: closes session 1 and redials.
+        rebind_tx.send_modify(|sig| {
+            sig.generation += 1;
+            sig.local_ips = Some(vec!["198.51.100.2".parse().unwrap()]);
+        });
+
+        // Dial 2 runs immediately and fails.
+        assert_eq!(dial_rx.recv().await, Some(2));
+        // Let region_worker process the Err and publish if it wrongly considers the connection live.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            err_rx.try_recv().is_err(),
+            "failed redial after rebind-driven close must not publish DerpRecvError",
+        );
+
+        shutdown_tx.send(true).unwrap();
+        task.await.unwrap();
     }
 }
 
