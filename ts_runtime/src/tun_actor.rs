@@ -6880,6 +6880,75 @@ mod tests {
             assert_eq!(log.lock().unwrap().route_calls.len(), after_live);
         }
 
+        // Going live while a withdrawal cleanup retry is armed must cancel it, even when the live
+        // apply itself leaves cleanup pending; otherwise a later failed withdrawal never re-arms.
+        #[tokio::test(start_paused = true)]
+        async fn live_transition_cancels_withdrawal_retry_so_next_withdrawal_rearms() {
+            let (actor, _env, prefs, _dns_health_rx, _router_health_rx, _shutdown) =
+                spawn_tun_actor_with_health(true).await;
+            let (host, log) = FakeHostNet::pair();
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["tailnet.ts.net"]))))
+                .await
+                .unwrap();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            prefs
+                .exit_node
+                .send_replace(Some(ts_control::ExitNodeSelector::StableId(
+                    ts_control::StableNodeId("exit".to_owned()),
+                )));
+            let exit = super::tailnet_peer("exit", 2, "100.64.0.2", &["0.0.0.0/0"]);
+            let live = peer_state_with(&[&exit]);
+            let withdrawn = Arc::new(PeerState {
+                withdrawn: true,
+                ..(*live).clone()
+            });
+            async fn settle(d: Duration) {
+                tokio::time::advance(d).await;
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            actor.ask(live.clone()).await.unwrap();
+
+            // Withdrawal cleanup fails: retry armed.
+            log.lock()
+                .unwrap()
+                .route_results
+                .push_back(Err("cleanup: 0.0.0.0/1: busy".into()));
+            actor.ask(withdrawn.clone()).await.unwrap();
+            // Live recovery also leaves cleanup pending (RouteCleanup), before the retry fires.
+            log.lock()
+                .unwrap()
+                .route_results
+                .push_back(Err("cleanup: 0.0.0.0/1: busy".into()));
+            actor.ask(live.clone()).await.unwrap();
+            let after_live = log.lock().unwrap().route_calls.len();
+            settle(Duration::from_secs(5)).await;
+            assert_eq!(log.lock().unwrap().route_calls.len(), after_live);
+
+            // A new failed withdrawal must arm a fresh retry that fires after the initial backoff.
+            log.lock()
+                .unwrap()
+                .route_results
+                .push_back(Err("cleanup: 0.0.0.0/1: busy".into()));
+            actor.ask(withdrawn).await.unwrap();
+            let after_withdraw = log.lock().unwrap().route_calls.len();
+            settle(Duration::from_secs(1)).await;
+            assert_eq!(
+                log.lock().unwrap().route_calls.len(),
+                after_withdraw + 1,
+                "a withdrawal after a live transition must re-arm the cleanup retry"
+            );
+        }
+
         // Killing the actor runs teardown exactly once and leaves no dangling host state.
         #[tokio::test]
         async fn shutdown_tears_down_host_net_once() {
