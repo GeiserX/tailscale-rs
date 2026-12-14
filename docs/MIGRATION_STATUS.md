@@ -41,7 +41,7 @@ Verdict legend: **PRESENT** = works, no material gap · **PARTIAL** = works with
 | SSH server | **PARTIAL** | login-shell PTY, check mode (`HoldAndDelegate`, #849) and policy-driven session recording work; nonzero `SessionDuration` limits are still refused | `tsr-v5gw` (no exec/SFTP/port-forward; userLogin principals) |
 | Exit nodes / subnet routes (using and being) | **PARTIAL** | accept-routes + exit-node + `suggest_exit_node` shipped. Being one ships too: `advertise_routes`, `advertise_exit_node`, `forward_exit_egress`, `exit_proxy` (`src/config.rs:109`, `:118`, `:155`, `:174`) and runtime setters (`src/lib.rs:1574`, `:1592`), served by `ts_forwarder`. The forwarder refuses a dead backend with RST (#841) and relays no ICMP echo (2026-10-14 row N4) | row N4 has no bead |
 | netmon / link-change | **PARTIAL** | opt-in Linux netlink and macOS PF_ROUTE event sources, supervisor + debouncer + rebind/re-probe shipped (#833); off by default, other platforms unsupported | — |
-| App-connector / 4via6 | **ABSENT** | advertise-bool only (`HostInfo.AppConnector`); no domain-routing data path | `tsr-o7m8` |
+| App-connector / 4via6 | **ABSENT** | `advertise_app_connector = true` rejected before connecting; no classic or conn25 data path (clients cannot reach conn25 apps, as in Go `tsnet`) | `tsr-o7m8` |
 | ACME / cert | **PARTIAL** | full issuance works, but nothing renews: each TLS listener holds the one certificate it got at start (2026-10-14 row R1) | `tsr-pyc9` (no cert cache → re-issues, rate-limit risk); renewal has no bead |
 
 ```mermaid

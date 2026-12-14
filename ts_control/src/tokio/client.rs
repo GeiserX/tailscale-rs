@@ -226,6 +226,7 @@ impl AsyncControlClient {
         auth_key: Option<&str>,
         followup: Option<&Url>,
     ) -> Result<(), Error> {
+        config.validate()?;
         let control_url = &config.server_url;
 
         let h2_client = crate::tokio::connect(
@@ -268,6 +269,7 @@ impl AsyncControlClient {
         epoch: Epoch,
         login_gen: LoginGen,
     ) -> Result<(Self, StatusReceiver, Sideband), Error> {
+        config.validate()?;
         let control_url = &config.server_url;
         let connector = Connector::dial(config, node_keys);
         let h2_client = connector.connect().await?;
@@ -2459,9 +2461,12 @@ fn with_hostinfo<'a>(
                 .ingress_active
                 .load(core::sync::atomic::Ordering::Relaxed),
         )
-        // App-connector advertise (Go `Prefs.AppConnector.Advertise` -> `Hostinfo.AppConnector`)
-        // and auto-update-apply advertise (Go `Prefs.AutoUpdate.Apply` -> `Hostinfo.AllowsUpdate`).
-        .app_connector(config.advertise_app_connector)
+        // Go `ipn/ipnlocal/local.go:3303,6305` sets `Hostinfo.AppConnector` from the live
+        // connector (`b.appConnector != nil`). This engine has no app connector (classic or
+        // conn25), so map requests never advertise `true` and always send explicit `false`
+        // (`Config::validate` rejects `advertise_app_connector = true` before connecting).
+        // Auto-update-apply advertise follows Go `Prefs.AutoUpdate.Apply` -> `Hostinfo.AllowsUpdate`.
+        .app_connector(false)
         .allows_update(config.auto_update_apply == Some(true))
         // Go `hi.RemoteConfig`: the pref and a registered `/remoteapi/localapi/*` handler.
         .remote_config(config.advertises_remote_config())
@@ -3150,7 +3155,7 @@ mod tests {
             tags: vec!["tag:web".to_owned()],
             peerapi_port: Some(4242),
             wire_ingress: true,
-            advertise_app_connector: true,
+            advertise_app_connector: false,
             auto_update_apply: Some(true),
             remote_config: true,
             local_api: Some(Arc::new(NoLocalApiCalls)),
@@ -3181,9 +3186,106 @@ mod tests {
         );
         assert_eq!(hi.services_hash, "services-hash");
         assert!(hi.wire_ingress);
-        assert_eq!(hi.app_connector, Some(true));
+        assert_eq!(hi.app_connector, Some(false));
         assert!(hi.allows_update);
         assert!(hi.remote_config);
+    }
+
+    /// Direct control client entry points (`check_auth`, `start_registered`, `connect`) reject
+    /// `advertise_app_connector = true` with an actionable config error before any connection or
+    /// request is sent to control.
+    #[tokio::test]
+    async fn direct_entry_points_reject_advertise_app_connector_before_control() {
+        let control = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = control.local_addr().unwrap();
+        let connections = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+        let counter = connections.clone();
+        let accept_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = control.accept().await {
+                counter.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+
+        let config = crate::Config {
+            server_url: format!("http://{addr}").parse().unwrap(),
+            allow_http_key_fetch: true,
+            advertise_app_connector: true,
+            ..Default::default()
+        };
+        let node_keys = ts_keys::NodeState::generate();
+
+        let err = AsyncControlClient::check_auth(&config, &node_keys, None, None)
+            .await
+            .expect_err("check_auth must reject advertise_app_connector = true");
+        assert_eq!(
+            err,
+            Error::InvalidConfig(crate::ConfigError::AppConnectorUnsupported)
+        );
+        assert!(
+            err.to_string().contains("advertise_app_connector"),
+            "error should be actionable: {err}"
+        );
+
+        let err = AsyncControlClient::start_registered(
+            &config,
+            &node_keys,
+            None,
+            Epoch::initial(),
+            LoginGen::next(),
+        )
+        .await
+        .expect_err("start_registered must reject advertise_app_connector = true");
+        assert_eq!(
+            err,
+            Error::InvalidConfig(crate::ConfigError::AppConnectorUnsupported)
+        );
+
+        let (auth_url_tx, _auth_url_rx) = watch::channel(None);
+        let err = match AsyncControlClient::connect(&config, &node_keys, None, auth_url_tx).await {
+            Ok(_) => panic!("connect must reject advertise_app_connector = true"),
+            Err(err) => err,
+        };
+        assert_eq!(
+            err,
+            Error::InvalidConfig(crate::ConfigError::AppConnectorUnsupported)
+        );
+
+        tokio::task::yield_now().await;
+        accept_task.abort();
+        assert_eq!(
+            connections.load(core::sync::atomic::Ordering::SeqCst),
+            0,
+            "no connection or request may reach control"
+        );
+    }
+
+    /// Even if a caller reaches the register or map Hostinfo builders directly with
+    /// `advertise_app_connector = true`, neither ever advertises `true` (explicit `false` stays).
+    #[test]
+    fn register_and_map_never_advertise_app_connector_true() {
+        let node_keys = ts_keys::NodeState::generate();
+        let config = crate::Config {
+            advertise_app_connector: true,
+            ..Default::default()
+        };
+        let carried = CarriedNodeState::default();
+        let client_name = config.format_client_name();
+        let host = crate::hostinfo::HostInfoData::detect();
+
+        let reg_hi =
+            crate::tokio::register::register_hostinfo(&config, &carried, &client_name, &host, "");
+        assert_eq!(reg_hi.app_connector, Some(false));
+
+        let map_req = with_hostinfo(
+            MapRequestBuilder::new(&node_keys),
+            &config,
+            &client_name,
+            &host,
+            "",
+        )
+        .build();
+        assert_eq!(map_req.host_info.unwrap().app_connector, Some(false));
     }
 
     /// A LocalAPI for a config whose Hostinfo is built but whose c2n proxy is never called.
@@ -3649,22 +3751,20 @@ mod nodeattr_inert_tests {
     /// node's `tailscale.com/app-connectors` attribute (`"mode": "magicip"` for conn25, since 150),
     /// in `tailscale.com/app-connectors-experimental` (the name before 150) and in
     /// `tailscale.com/app-connectors-experimental-ippools`. This client has no conn25, as Go's
-    /// `ts_omit_conn25` build, and no app-connector data path, so it must ignore all of them.
-    /// (Go's classic connector would configure the subnet-mode apps of a node that advertises
-    /// itself; this client never has: `crate::Config::advertise_app_connector` sets
-    /// `Hostinfo.AppConnector` only.)
+    /// `ts_omit_conn25` build (and Go `tsnet`), and no app-connector data path, so it rejects
+    /// `advertise_app_connector = true` before connecting and ignores all app-connector attributes
+    /// with advertising off.
     ///
     /// The Go tests' assertions inverted (Go `TestAppDNSRoutes`, `TestExtraDNSRoutesHook`,
     /// `TestConfigFromNodeView`, `TestReconfigureAppConnector`): for each of their self nodes,
-    /// with the node advertising itself as an app connector and not (Go `Prefs.AppConnector`):
+    /// with advertising off (`advertise_app_connector = false`):
     ///
     /// - the update's DNS configuration is the one control sent, no split-DNS route added, the
     ///   same as for the node without the attributes;
     /// - the self node is that node's, the attributes carried in its `CapMap` as sent and nothing
     ///   else changed;
     /// - every register and map request has the `Hostinfo` it has without the attributes, and
-    ///   `Hostinfo.AppConnector` follows the node's own setting only (Go's
-    ///   `TestReconfigureAppConnector` checks the same of `b.hostinfo.AppConnector`);
+    ///   `Hostinfo.AppConnector` stays `false`;
     /// - all of this on a reconnect that sends them again, and on one after control stops sending
     ///   them, so nothing learned from them is kept.
     #[tokio::test(start_paused = true)]
@@ -3698,67 +3798,66 @@ mod nodeattr_inert_tests {
                 .to_string()
             };
 
-        for advertise in [false, true] {
-            let config = crate::Config {
-                advertise_app_connector: advertise,
-                ..Default::default()
-            };
-            let node_keys = ts_keys::NodeState::generate();
-            for case in &cases {
-                let tags = case.tags.clone().unwrap_or_default();
-                let (plain, attributed) = (frame(&tags, None), frame(&tags, Some(&case.cap_map)));
-                // One client always without the attributes, and one that gets them on two polls
-                // (a reconnect) and then loses them: a client that learned anything from them
-                // would show it in a later poll's requests.
-                let (mut without_client, mut with_client) = (Client::default(), Client::default());
-                for (poll, attributes) in [(1, true), (2, true), (3, false)] {
-                    let without = without_client.poll(&config, &node_keys, &plain).await;
-                    let with = with_client
-                        .poll(
-                            &config,
-                            &node_keys,
-                            if attributes { &attributed } else { &plain },
-                        )
-                        .await;
-                    let name = format!("{} (advertise {advertise}, poll {poll})", case.name);
+        let config = crate::Config {
+            advertise_app_connector: false,
+            ..Default::default()
+        };
+        assert_eq!(config.validate(), Ok(()));
+        let node_keys = ts_keys::NodeState::generate();
+        for case in &cases {
+            let tags = case.tags.clone().unwrap_or_default();
+            let (plain, attributed) = (frame(&tags, None), frame(&tags, Some(&case.cap_map)));
+            // One client always without the attributes, and one that gets them on two polls
+            // (a reconnect) and then loses them: a client that learned anything from them
+            // would show it in a later poll's requests.
+            let (mut without_client, mut with_client) = (Client::default(), Client::default());
+            for (poll, attributes) in [(1, true), (2, true), (3, false)] {
+                let without = without_client.poll(&config, &node_keys, &plain).await;
+                let with = with_client
+                    .poll(
+                        &config,
+                        &node_keys,
+                        if attributes { &attributed } else { &plain },
+                    )
+                    .await;
+                let name = format!("{} (poll {poll})", case.name);
 
-                    let dns = |poll: &Poll| {
-                        let mut configs = poll.updates.iter().filter_map(|u| u.dns_config.clone());
-                        configs.next().expect("a DNS configuration")
-                    };
-                    assert_eq!(dns(&with), dns(&without), "{name}");
-                    assert_eq!(dns(&with).routes.len(), 1, "{name}: only control's route");
+                let dns = |poll: &Poll| {
+                    let mut configs = poll.updates.iter().filter_map(|u| u.dns_config.clone());
+                    configs.next().expect("a DNS configuration")
+                };
+                assert_eq!(dns(&with), dns(&without), "{name}");
+                assert_eq!(dns(&with).routes.len(), 1, "{name}: only control's route");
 
-                    let mut node = with.self_node().clone();
-                    let carried = core::mem::take(&mut node.cap_map);
-                    assert_eq!(&node, without.self_node(), "{name}");
-                    let sent: BTreeMap<String, serde_json::Value> = if attributes {
-                        case.cap_map
+                let mut node = with.self_node().clone();
+                let carried = core::mem::take(&mut node.cap_map);
+                assert_eq!(&node, without.self_node(), "{name}");
+                let sent: BTreeMap<String, serde_json::Value> = if attributes {
+                    case.cap_map
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect()
+                } else {
+                    BTreeMap::new()
+                };
+                let carried: BTreeMap<String, serde_json::Value> = carried
+                    .into_iter()
+                    .map(|(k, values)| {
+                        let values: Vec<serde_json::Value> = values
                             .iter()
-                            .map(|(k, v)| (k.clone(), v.clone()))
-                            .collect()
-                    } else {
-                        BTreeMap::new()
-                    };
-                    let carried: BTreeMap<String, serde_json::Value> = carried
-                        .into_iter()
-                        .map(|(k, values)| {
-                            let values: Vec<serde_json::Value> = values
-                                .iter()
-                                .map(|v| serde_json::from_str(v).unwrap())
-                                .collect();
-                            (k, values.into())
-                        })
-                        .collect();
-                    assert_eq!(carried, sent, "{name}");
+                            .map(|v| serde_json::from_str(v).unwrap())
+                            .collect();
+                        (k, values.into())
+                    })
+                    .collect();
+                assert_eq!(carried, sent, "{name}");
 
-                    assert_eq!(with.host_infos(), without.host_infos(), "{name}");
-                    for (path, host_info) in with.host_infos() {
-                        assert_eq!(
-                            host_info["AppConnector"], advertise,
-                            "{name}: {path} {host_info}"
-                        );
-                    }
+                assert_eq!(with.host_infos(), without.host_infos(), "{name}");
+                for (path, host_info) in with.host_infos() {
+                    assert_eq!(
+                        host_info["AppConnector"], false,
+                        "{name}: {path} {host_info}"
+                    );
                 }
             }
         }
