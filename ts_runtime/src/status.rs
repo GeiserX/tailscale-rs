@@ -404,7 +404,35 @@ pub(crate) fn node_ips(node: &Node) -> impl Iterator<Item = IpAddr> + '_ {
 
 /// The Tailscale Funnel ingress peer capability, the one capability an unsigned peer may hold (Go
 /// `tailcfg.PeerCapabilityIngress`, `tailcfg/peercap/peercap.go:40`).
-const PEER_CAPABILITY_INGRESS: &str = "https://tailscale.com/cap/ingress";
+pub(crate) const PEER_CAPABILITY_INGRESS: &str = "https://tailscale.com/cap/ingress";
+
+/// The flow-scoped capability map for a connection from `src` (resolved to `peer`) talking to this
+/// node (`self_node`), mirroring Go `nodeBackend.peerCapsLocked`
+/// (`ipn/ipnlocal/node_backend.go:455-479`) and `Filter.CapsWithValues`
+/// (`wgengine/filter/filter.go:410-435`).
+///
+/// Unmaps IPv4-mapped IPv6 sources (Go `netaddr.Unmap`, `ipn/ipnlocal/peerapi.go:210`), selects the
+/// first single-IP self address of `src`'s IP family, evaluates IP-prefix sources only (Go v1.106.0
+/// `capMatchesFunc` drops `SrcCaps`, `wgengine/filter/filter.go:292-312`), ignores empty capability
+/// names (`wgengine/filter/filter.go:424`), and clamps an `UnsignedPeerAPIOnly` peer to
+/// [`PEER_CAPABILITY_INGRESS`] only (`capsAllowedForUnsignedPeer`,
+/// `ipn/ipnlocal/node_backend.go:448-453`).
+pub(crate) fn peer_caps_for_src(
+    grants: &[ts_packetfilter_state::CapGrant],
+    src: IpAddr,
+    peer: &Node,
+    self_node: &Node,
+) -> BTreeMap<String, Vec<String>> {
+    let src = src.to_canonical();
+    let Some(dst) = node_ips(self_node).find(|ip| ip.is_ipv4() == src.is_ipv4()) else {
+        return BTreeMap::new();
+    };
+    let mut caps = ts_packetfilter_state::caps_for(grants, src, dst, |_| false);
+    caps.retain(|cap, _| {
+        !cap.is_empty() && (!peer.unsigned_peer_api_only || cap == PEER_CAPABILITY_INGRESS)
+    });
+    caps
+}
 
 /// The flow-scoped capability map of a WhoIs answer for `node`: what `node` may do to this node
 /// (`self_node`), Go `nodeBackend.peerCapsLocked` (`ipn/ipnlocal/node_backend.go:455-479`) as
@@ -421,16 +449,7 @@ pub(crate) fn whois_cap_map(
     let Some(src) = node.addresses.first().map(ipnet::IpNet::addr) else {
         return BTreeMap::new();
     };
-    let Some(dst) = node_ips(self_node).find(|ip| ip.is_ipv4() == src.is_ipv4()) else {
-        return BTreeMap::new();
-    };
-    // Go v1.106.0 capMatchesFunc drops SrcCaps. CapsWithValues checks source IP prefixes
-    // alone and ignores empty capability names (wgengine/filter/filter.go:292-311,410-434).
-    let mut caps = ts_packetfilter_state::caps_for(grants, src, dst, |_| false);
-    caps.retain(|cap, _| {
-        !cap.is_empty() && (!node.unsigned_peer_api_only || cap == PEER_CAPABILITY_INGRESS)
-    });
-    caps
+    peer_caps_for_src(grants, src, node, self_node)
 }
 
 /// A measured-latency entry for one DERP region in a [`NetcheckReport`].
