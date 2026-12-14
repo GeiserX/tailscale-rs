@@ -1813,7 +1813,7 @@ mod tests {
 
         // Round 1 stops to display the second hold's instructions (without overwriting them).
         let round2 = resolve_hold_with_initial(
-            initial_hold,
+            initial_hold.clone(),
             &initial_recording,
             &vars(),
             &control,
@@ -1824,7 +1824,8 @@ mod tests {
         assert_eq!(round2.recording_refusal_message, "approve again");
         assert!(round2.recorders.is_empty());
 
-        // PendingCheck preserves initial_recording across the keyboard-interactive exchange.
+        // PendingCheck preserves initial_action (and thus its recording config) across the
+        // keyboard-interactive exchange.
         let ctx = super::ChannelContext {
             accept: round2,
             ssh_user: "alice".to_owned(),
@@ -1832,13 +1833,14 @@ mod tests {
             src_node: None,
             conn_id: String::new(),
         };
-        let (pending, _) = super::PendingCheck::offer(ctx, initial_recording, true);
+        let (pending, _) = super::PendingCheck::offer(ctx, initial_hold, true);
 
         // Round 2 follows the message-free third hold to the final accept and restores action0's
         // recording config.
+        let round2_initial_recording = InitialRecording::from_accept(&pending.initial_action);
         let final_accept = resolve_hold_with_initial(
             pending.context.accept,
-            &pending.initial_recording,
+            &round2_initial_recording,
             &vars(),
             &control,
             std::future::pending(),
