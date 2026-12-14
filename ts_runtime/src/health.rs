@@ -483,11 +483,6 @@ struct WarningState {
     args: Args,
 }
 
-struct ControlInput {
-    handle: ts_control::ControlHandle,
-    last_connected: bool,
-}
-
 struct TrackerInner {
     clock: Arc<dyn HealthClock>,
     warnables: BTreeMap<&'static str, WarningState>,
@@ -500,7 +495,8 @@ struct TrackerInner {
     /// Go `health/health.go:84,724-736,1177`.
     last_map_poll_ended_at: Option<(Instant, DateTime<Utc>)>,
     /// Non-blocking control handle attached once `ControlRunner` finishes registration.
-    control: Option<ControlInput>,
+    /// Single authoritative source for map-poll liveness and status-consumer-behind state.
+    control: Option<ts_control::ControlHandle>,
     /// Optional watch receiver mirroring the packet-filter rejection flag.
     invalid_filter_rx: Option<watch::Receiver<bool>>,
     /// Optional watch receiver mirroring the host-DNS apply error.
@@ -601,6 +597,15 @@ impl TrackerInner {
     fn set_in_map_poll(&mut self, in_map_poll: bool) {
         let now_mono = self.clock.now();
         let now_wall = self.clock.wall();
+        self.set_in_map_poll_at(in_map_poll, now_mono, now_wall);
+    }
+
+    fn set_in_map_poll_at(
+        &mut self,
+        in_map_poll: bool,
+        now_mono: Instant,
+        now_wall: DateTime<Utc>,
+    ) {
         self.map_poll_tracked = true;
         if in_map_poll {
             self.in_map_poll = true;
@@ -632,8 +637,10 @@ impl TrackerInner {
                 // (or >= 10 s so that `ended + 10s + 8m` is the exact visibility threshold).
                 if now_mono.saturating_duration_since(ended_mono) >= NOT_IN_MAP_POLL_GRACE {
                     let trigger_mono = ended_mono + NOT_IN_MAP_POLL_GRACE;
-                    let trigger_wall =
-                        ended_wall + TimeDelta::from_std(NOT_IN_MAP_POLL_GRACE).unwrap_or_default();
+                    let trigger_wall = TimeDelta::from_std(NOT_IN_MAP_POLL_GRACE)
+                        .ok()
+                        .and_then(|delta| ended_wall.checked_add_signed(delta))
+                        .unwrap_or(ended_wall);
                     self.set_unhealthy_at(
                         &NOT_IN_MAP_POLL,
                         Args::new(),
@@ -644,6 +651,26 @@ impl TrackerInner {
                     self.set_healthy(&NOT_IN_MAP_POLL);
                 }
             }
+        }
+    }
+
+    /// Reconcile map-poll liveness and status-consumer-behind state from the attached
+    /// `ControlHandle` (the single authoritative live source).
+    fn sync_control_inner(&mut self, now_mono: Instant, now_wall: DateTime<Utc>) {
+        let Some((connected, behind)) = self
+            .control
+            .as_ref()
+            .map(|handle| (handle.is_connected(), handle.status_consumer_behind()))
+        else {
+            return;
+        };
+        if !self.map_poll_tracked || self.in_map_poll != connected {
+            self.set_in_map_poll_at(connected, now_mono, now_wall);
+        }
+        if behind {
+            self.set_unhealthy_at(&CONTROL_STATUS_BEHIND, Args::new(), now_mono, now_wall);
+        } else {
+            self.set_healthy(&CONTROL_STATUS_BEHIND);
         }
     }
 
@@ -671,33 +698,15 @@ impl TrackerInner {
             self.apply_router_health(router_err.as_deref(), now_mono, now_wall);
         }
 
-        let control_sample = self.control.as_mut().map(|ctrl| {
-            let connected = ctrl.handle.is_connected();
-            let connected_changed = ctrl.last_connected != connected;
-            if connected_changed {
-                ctrl.last_connected = connected;
-            }
-            let behind = ctrl.handle.status_consumer_behind();
-            (connected_changed.then_some(connected), behind)
-        });
-        if let Some((connected_update, behind)) = control_sample {
-            if let Some(connected) = connected_update {
-                self.set_in_map_poll(connected);
-            }
-            if behind {
-                self.set_unhealthy_at(&CONTROL_STATUS_BEHIND, Args::new(), now_mono, now_wall);
-            } else {
-                self.set_healthy(&CONTROL_STATUS_BEHIND);
-            }
-        }
-
+        self.sync_control_inner(now_mono, now_wall);
         self.evaluate_not_in_map_poll(now_mono, now_wall);
     }
 
     /// Reports whether `code` is effectively healthy because it is either unset or suppressed by an
-    /// unhealthy dependency (Go `health/state.go:187-205`).
-    fn is_effectively_healthy(&self, code: &str, depth: usize) -> bool {
-        if depth > 8 {
+    /// unhealthy dependency (Go `health/state.go:187-205`). Tracks codes on the active recursion
+    /// path so cycles terminate without truncating arbitrarily deep acyclic chains.
+    fn is_effectively_healthy<'a>(&self, code: &'a str, visiting: &mut Vec<&'a str>) -> bool {
+        if visiting.contains(&code) {
             return true;
         }
         let Some(ws) = self.warnables.get(code) else {
@@ -706,12 +715,14 @@ impl TrackerInner {
         if code != codes::WARMING_UP && self.warnables.contains_key(codes::WARMING_UP) {
             return true;
         }
-        for dep in ws.warnable.depends_on {
-            if !self.is_effectively_healthy(dep, depth + 1) {
-                return true;
-            }
-        }
-        false
+        visiting.push(code);
+        let suppressed = ws
+            .warnable
+            .depends_on
+            .iter()
+            .any(|dep| !self.is_effectively_healthy(dep, visiting));
+        visiting.pop();
+        suppressed
     }
 }
 
@@ -823,20 +834,22 @@ impl HealthTracker {
     /// without blocking on the control actor.
     pub(crate) fn attach_control_handle(&self, handle: ts_control::ControlHandle) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let connected = handle.is_connected();
-        let behind = handle.status_consumer_behind();
-        inner.control = Some(ControlInput {
-            handle,
-            last_connected: connected,
-        });
-        inner.set_in_map_poll(connected);
+        inner.control = Some(handle);
         let now_mono = inner.clock.now();
         let now_wall = inner.clock.wall();
-        if behind {
-            inner.set_unhealthy_at(&CONTROL_STATUS_BEHIND, Args::new(), now_mono, now_wall);
-        } else {
-            inner.set_healthy(&CONTROL_STATUS_BEHIND);
-        }
+        inner.sync_control_inner(now_mono, now_wall);
+        inner.evaluate_not_in_map_poll(now_mono, now_wall);
+    }
+
+    /// Re-sample the attached [`ControlHandle`](ts_control::ControlHandle)'s live connection and
+    /// backpressure flags so `ControlRunner` never overwrites map-poll health with a stale queued
+    /// `Status` boolean.
+    pub(crate) fn sync_control(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let now_mono = inner.clock.now();
+        let now_wall = inner.clock.wall();
+        inner.sync_control_inner(now_mono, now_wall);
+        inner.evaluate_not_in_map_poll(now_mono, now_wall);
     }
 
     /// Attach the packet-filter rejection watch receiver. Reads sample it, and a follower task
@@ -893,19 +906,35 @@ impl HealthTracker {
     ///
     /// Never blocks on any actor or I/O.
     pub fn current_state(&self) -> HealthState {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.sync_inputs();
-        let now = inner.clock.now();
-        let mut warnings = BTreeMap::new();
-        for (&code, ws) in &inner.warnables {
-            if !ws.warnable.is_visible(ws.broken_since_mono, now) {
-                continue;
-            }
-            if inner.is_effectively_healthy(code, 0) {
-                continue;
-            }
-            warnings.insert(code.to_string(), ws.warnable.unhealthy_state(ws));
-        }
+        let selected: Vec<WarningState> = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.sync_inputs();
+            let now = inner.clock.now();
+            let mut visiting = Vec::new();
+            inner
+                .warnables
+                .iter()
+                .filter_map(|(&code, ws)| {
+                    if !ws.warnable.is_visible(ws.broken_since_mono, now) {
+                        return None;
+                    }
+                    visiting.clear();
+                    if inner.is_effectively_healthy(code, &mut visiting) {
+                        return None;
+                    }
+                    Some(ws.clone())
+                })
+                .collect()
+        };
+        let warnings = selected
+            .into_iter()
+            .map(|ws| {
+                (
+                    ws.warnable.code.to_string(),
+                    ws.warnable.unhealthy_state(&ws),
+                )
+            })
+            .collect();
         HealthState { warnings }
     }
 
@@ -1377,5 +1406,152 @@ mod tests {
             state.warnings[codes::INVALID_PACKET_FILTER].broken_since,
             Some(changed_at)
         );
+    }
+
+    /// Wall-clock addition at `DateTime::<Utc>::MAX_UTC` must not panic when the 10-second
+    /// `not-in-map-poll` grace elapses.
+    #[test]
+    fn grace_deadline_wall_clock_max_utc_does_not_panic() {
+        struct MaxUtcClock {
+            mono: std::sync::Mutex<Instant>,
+        }
+        impl HealthClock for MaxUtcClock {
+            fn now(&self) -> Instant {
+                *self.mono.lock().unwrap()
+            }
+            fn wall(&self) -> DateTime<Utc> {
+                DateTime::<Utc>::MAX_UTC
+            }
+        }
+        let clock = Arc::new(MaxUtcClock {
+            mono: std::sync::Mutex::new(Instant::now()),
+        });
+        let tracker = HealthTracker::with_clock(clock.clone());
+        tracker.set_in_map_poll(true);
+        tracker.set_in_map_poll(false);
+        *clock.mono.lock().unwrap() += NOT_IN_MAP_POLL_GRACE + Duration::from_secs(1);
+        let _state = tracker.current_state();
+        assert!(tracker.is_unhealthy(codes::NOT_IN_MAP_POLL));
+    }
+
+    /// A 10-warning acyclic dependency chain `W0 -> W1 -> ... -> W9` must suppress `W0` (not flip
+    /// parity at depth 8), and a cycle `C1 <-> C2` must terminate without recursing forever.
+    #[test]
+    fn deep_acyclic_dependency_chain_suppresses_root_and_cycle_terminates() {
+        static W9: Warnable = Warnable {
+            code: "test-chain-9",
+            severity: Severity::Low,
+            title: "9",
+            text: |_| "9".to_string(),
+            depends_on: &[],
+            impacts_connectivity: false,
+            time_to_visible: Duration::ZERO,
+        };
+        static W8: Warnable = Warnable {
+            code: "test-chain-8",
+            depends_on: &["test-chain-9"],
+            ..W9
+        };
+        static W7: Warnable = Warnable {
+            code: "test-chain-7",
+            depends_on: &["test-chain-8"],
+            ..W9
+        };
+        static W6: Warnable = Warnable {
+            code: "test-chain-6",
+            depends_on: &["test-chain-7"],
+            ..W9
+        };
+        static W5: Warnable = Warnable {
+            code: "test-chain-5",
+            depends_on: &["test-chain-6"],
+            ..W9
+        };
+        static W4: Warnable = Warnable {
+            code: "test-chain-4",
+            depends_on: &["test-chain-5"],
+            ..W9
+        };
+        static W3: Warnable = Warnable {
+            code: "test-chain-3",
+            depends_on: &["test-chain-4"],
+            ..W9
+        };
+        static W2: Warnable = Warnable {
+            code: "test-chain-2",
+            depends_on: &["test-chain-3"],
+            ..W9
+        };
+        static W1: Warnable = Warnable {
+            code: "test-chain-1",
+            depends_on: &["test-chain-2"],
+            ..W9
+        };
+        static W0: Warnable = Warnable {
+            code: "test-chain-0",
+            depends_on: &["test-chain-1"],
+            ..W9
+        };
+
+        let tracker = HealthTracker::new();
+        for w in [&W0, &W1, &W2, &W3, &W4, &W5, &W6, &W7, &W8, &W9] {
+            tracker.set_unhealthy(w, Args::new());
+        }
+        let state = tracker.current_state();
+        assert!(
+            !state.warnings.contains_key("test-chain-0"),
+            "W0 has 9 hops to W9 (odd depth) so it must be suppressed"
+        );
+        assert!(state.warnings.contains_key("test-chain-9"));
+
+        // Cycle termination check.
+        static C1: Warnable = Warnable {
+            code: "test-cycle-1",
+            depends_on: &["test-cycle-2"],
+            ..W9
+        };
+        static C2: Warnable = Warnable {
+            code: "test-cycle-2",
+            depends_on: &["test-cycle-1"],
+            ..W9
+        };
+        let cycle_tracker = HealthTracker::new();
+        cycle_tracker.set_unhealthy(&C1, Args::new());
+        cycle_tracker.set_unhealthy(&C2, Args::new());
+        drop(cycle_tracker.current_state());
+    }
+
+    /// A `Warnable::text` formatter that calls back into the same `HealthTracker` must not
+    /// deadlock (the tracker lock is released before formatting).
+    #[test]
+    fn formatter_reentering_tracker_does_not_deadlock() {
+        use std::sync::OnceLock;
+        static REENTRANT_TRACKER: OnceLock<HealthTracker> = OnceLock::new();
+        static REENTRANT: Warnable = Warnable {
+            code: "test-reentrant",
+            severity: Severity::Low,
+            title: "reentrant",
+            text: |_| {
+                let t = REENTRANT_TRACKER.get().unwrap();
+                format!("unhealthy={}", t.is_unhealthy("test-reentrant"))
+            },
+            depends_on: &[],
+            impacts_connectivity: false,
+            time_to_visible: Duration::ZERO,
+        };
+        let tracker = HealthTracker::new();
+        drop(REENTRANT_TRACKER.set(tracker.clone()));
+        tracker.set_unhealthy(&REENTRANT, Args::new());
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t = tracker.clone();
+        std::thread::spawn(move || {
+            let state = t.current_state();
+            drop(tx.send(state.warnings["test-reentrant"].text.clone()));
+        });
+        let text = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("current_state deadlocked when formatter called is_unhealthy");
+        assert_eq!(text, "unhealthy=true");
     }
 }

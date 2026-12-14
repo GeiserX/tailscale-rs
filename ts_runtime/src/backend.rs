@@ -271,6 +271,7 @@ impl Backend {
     /// without advancing `reauth_attempts`, clearing `auth_url`, or replacing the pending rotation.
     pub(crate) fn on_old_key_expired_map(&mut self) {
         self.node_removed = false;
+        self.health.set_node_removed(false);
         self.publish_if_modified();
     }
 
@@ -984,5 +985,17 @@ mod tests {
             panic!("the client is gone");
         };
         assert!(b.blocked());
+    }
+
+    #[test]
+    fn on_old_key_expired_map_clears_health_node_removed() {
+        let (mut b, _rx, _erx, _) = registered();
+        b.on_poll_error(&StatusError::NodeRemoved);
+        assert!(b.health.is_unhealthy(crate::health::codes::NODE_REMOVED));
+        b.on_old_key_expired_map();
+        assert!(
+            !b.health.is_unhealthy(crate::health::codes::NODE_REMOVED),
+            "expired old-key map proves the node still exists and must clear NODE_REMOVED health"
+        );
     }
 }
