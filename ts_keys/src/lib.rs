@@ -72,14 +72,37 @@ create_x25519_keypair_types!(
 
 create_ed25519_keypair_types!(
     /// The Ed25519 public key of a Tailscale node for use with Tailnet Lock.
+    ///
+    /// Accepts both the wire prefix (`nlpub:<hex>`) and the CLI prefix (`tlpub:<hex>`) when
+    /// parsing, and emits `nlpub:<hex>` on `Display`/`Serialize` (Go `types/key/tl.go:28,35,155-171`).
     NetworkLockPublicKey,
-    "nlpub",
+    "nlpub" | "tlpub",
     /// The Ed25519 private key of a Tailscale node for use with Tailnet Lock.
     NetworkLockPrivateKey,
     "nlpriv",
     /// The Ed25519 public/private key pair of a Tailscale node for use with Tailnet Lock.
     NetworkLockKeyPair
 );
+
+impl NetworkLockPublicKey {
+    /// The CLI prefix used for Tailnet Lock public keys (`tlpub:`), matching Go
+    /// `tlPublicHexPrefixCLI` (`types/key/tl.go:35`).
+    pub const CLI_KEY_PREFIX: &'static str = "tlpub";
+
+    /// Format this key in the `tlpub:<hex>` CLI form (Go `TLPublic.CLIString`,
+    /// `types/key/tl.go:177-179`). Both `tlpub:<hex>` and `nlpub:<hex>` parse back via `FromStr`
+    /// and `Deserialize`.
+    pub fn cli_string(&self) -> alloc::string::String {
+        use core::fmt::Write as _;
+        let mut out = alloc::string::String::with_capacity(Self::KEY_LEN_FULL_STR);
+        out.push_str(Self::CLI_KEY_PREFIX);
+        out.push(':');
+        for b in self.0 {
+            let _ = write!(out, "{b:02x}");
+        }
+        out
+    }
+}
 
 create_x25519_keypair_types!(
     /// The X25519 public key of a Tailscale node.
@@ -260,6 +283,25 @@ mod debug_redaction_tests {
             "a non-ASCII body must be a parse error, not a panic"
         );
     }
+
+    /// Go `parseHex` (`types/key/util.go:70-101`) takes only `0-9a-fA-F`, so a `+` in a key body
+    /// is refused, though `u8::from_str_radix("+f", 16)` is `Ok(15)`. Upper case is accepted, as
+    /// Go's `fromHexChar` accepts it.
+    #[test]
+    fn key_body_takes_only_hex_digits_like_go() {
+        use core::str::FromStr;
+
+        let plus = alloc::format!("nodekey:+f{}", "0".repeat(62));
+        assert_eq!(
+            NodePublicKey::from_str(&plus),
+            Err(super::ParseError::InvalidFormat)
+        );
+        let upper = alloc::format!("nodekey:{}", "AB".repeat(32));
+        assert_eq!(
+            NodePublicKey::from_str(&upper).map(|k| k.to_bytes()),
+            Ok([0xab; 32])
+        );
+    }
 }
 
 #[cfg(all(test, feature = "serde"))]
@@ -353,5 +395,54 @@ mod nl_tests {
         let ed = NetworkLockPrivateKey::from(seed).public_key().to_bytes();
         let x = x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(seed)).to_bytes();
         assert_ne!(ed, x);
+    }
+
+    /// Go `types/key/tl.go:152-179` (`TLPublic.UnmarshalText` / `MarshalText` / `CLIString`):
+    /// `NetworkLockPublicKey` parses both `nlpub:<hex>` and `tlpub:<hex>`, emits `nlpub:<hex>` on
+    /// `Display`/`Serialize`, and emits `tlpub:<hex>` from `cli_string()`. `NetworkLockPrivateKey`
+    /// only accepts `nlpriv:<hex>` (no `tlpriv:` alias in Go `types/key/tl.go:74-76`).
+    #[test]
+    fn nl_public_accepts_tlpub_prefix_like_go() {
+        let seed = [0x42u8; 32];
+        let sk = NetworkLockPrivateKey::from(seed);
+        let pk = sk.public_key();
+        let nl_str = alloc::format!("{pk}");
+        let hex_body = nl_str.strip_prefix("nlpub:").expect("nlpub prefix");
+        let tl_str = alloc::format!("tlpub:{hex_body}");
+
+        assert_eq!(pk.cli_string(), tl_str);
+        assert_eq!(NetworkLockPublicKey::from_str(&tl_str), Ok(pk));
+        assert_eq!(
+            serde_json::from_str::<NetworkLockPublicKey>(&alloc::format!("\"{tl_str}\"")).unwrap(),
+            pk
+        );
+        assert_eq!(
+            serde_json::to_string(&pk).unwrap(),
+            alloc::format!("\"{nl_str}\""),
+            "wire serialization stays nlpub: to match Go MarshalText"
+        );
+
+        let tl_priv = alloc::format!(
+            "tlpriv:{}",
+            alloc::format!("{sk}")
+                .strip_prefix("nlpriv:")
+                .expect("nlpriv prefix")
+        );
+        assert_eq!(
+            NetworkLockPrivateKey::from_str(&tl_priv),
+            Err(super::ParseError::BadPrefix)
+        );
+        assert_eq!(
+            NetworkLockPublicKey::from_str(&alloc::format!("xlpub:{hex_body}")),
+            Err(super::ParseError::BadPrefix)
+        );
+        assert_eq!(
+            NetworkLockPublicKey::from_str("tlpub:abcd"),
+            Err(super::ParseError::WrongLength)
+        );
+        assert_eq!(
+            NetworkLockPublicKey::from_str(&alloc::format!("tlpub:{}", "z".repeat(64))),
+            Err(super::ParseError::InvalidFormat)
+        );
     }
 }
