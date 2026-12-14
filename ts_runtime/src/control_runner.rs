@@ -2876,7 +2876,17 @@ impl ControlRunner {
             let now = local_now();
             if node.key_expired_at_unix(now.timestamp()) {
                 let was_blocked = self.backend.blocked();
-                self.self_expiry.cancel();
+                // Keep the pending expiry wake when enforced Tailnet Lock is the only reason
+                // automatic reauth cannot run yet: this map may start a verified disablement
+                // below, and the original wake can then recheck the lock and trigger reauth
+                // without sending a second `Block` while the backend is already blocked.
+                let tka_blocks_reauth = self.tka_authority.borrow().is_some()
+                    && self.params.auth_key.is_some()
+                    && self.self_node.borrow().is_some()
+                    && self.params.config.reauth_on_expiry;
+                if !tka_blocks_reauth {
+                    self.self_expiry.cancel();
+                }
                 self.judge_self(&node, false, now);
                 self.block_if_flipped(was_blocked).await;
             }
