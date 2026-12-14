@@ -6,7 +6,23 @@ on:
       - main
     tags:
       - 'v*'
+    # Runs only when this binding's inputs change. Path filters do not apply to tag pushes, so a
+    # release tag still runs it.
+    paths:
+      - 'ts_python/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.github/actions/setup-rust/**'
+      - '.github/workflows/python.yml'
   pull_request:
+    paths:
+      - 'ts_python/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.github/actions/setup-rust/**'
+      - '.github/workflows/python.yml'
   workflow_dispatch:
     inputs:
       python_environment:
@@ -20,6 +36,12 @@ on:
         options:
           - 'pypi'
           - 'testpypi'
+
+# Collapse superseded runs of the same pull request. Pushes to main, tags and dispatches are never
+# cancelled: only a newer push to the same PR branch replaces an older PR run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
