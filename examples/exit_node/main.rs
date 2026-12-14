@@ -9,7 +9,8 @@
 //!
 //! The auth key is read from a file (never argv or logs) and is only needed for the first
 //! registration; afterwards the identity in `--state-dir` is reused. Alternatively,
-//! `--interactive` prints a login URL to approve in a browser.
+//! `--interactive` prints a login URL to approve in a browser. Use a private local state
+//! directory, dedicated to one runner. The runner saves accepted node-key changes there.
 //!
 //! ```sh
 //! TS_RS_EXPERIMENT=this_is_unstable_software \
@@ -38,10 +39,13 @@ use tailscale::{Config, Device, RegistrationError, config::BadFormatBehavior};
 use tokio::signal::unix::{SignalKind, signal};
 use tracing_subscriber::filter::LevelFilter;
 
+mod identity;
+
 #[derive(clap::Parser)]
 #[command(version, about)]
 struct Args {
-    /// Directory holding this node's persisted identity (`keys.json`). Created if missing.
+    /// Dedicated, writable local directory holding this node's identity (`keys.json`).
+    /// Created if missing. The runner holds `keys.lock` here until shutdown.
     #[arg(long, required_unless_present = "portmap_probe")]
     state_dir: Option<PathBuf>,
 
@@ -279,14 +283,20 @@ fn main() -> Result<(), Box<dyn Error>> {
         let code = run_portmap_probe(&args)?;
         std::process::exit(code);
     }
+    // Keep the lock until the runtime has joined even a slow blocking file replacement.
+    let state_dir = args
+        .state_dir
+        .as_deref()
+        .ok_or("--state-dir is required unless --portmap-probe is given")?;
+    let (key_file, _lock) = identity::acquire(state_dir)?;
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(args.worker_threads.max(1))
         .enable_all()
         .build()?
-        .block_on(run(args))
+        .block_on(run(args, key_file))
 }
 
-async fn run(args: Args) -> Result<(), Box<dyn Error>> {
+async fn run(args: Args, key_file: PathBuf) -> Result<(), Box<dyn Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::builder()
@@ -295,12 +305,6 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
         )
         .init();
 
-    let state_dir = args
-        .state_dir
-        .clone()
-        .ok_or("--state-dir is required unless --portmap-probe is given")?;
-    tokio::fs::create_dir_all(&state_dir).await?;
-    let key_file = state_dir.join("keys.json");
     let first_run = !tokio::fs::try_exists(&key_file).await?;
 
     let auth_key = match (&args.auth_key_file, first_run) {
@@ -343,7 +347,62 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
         ..Config::default()
     };
 
+    // Catch service-manager stops during login, too. Every exit after Device::new
+    // (including a setup error) must stop the publisher, then drain the last update.
+    #[cfg(unix)]
+    let stop = {
+        let mut sigterm = signal(SignalKind::terminate())?;
+        let mut sigint = signal(SignalKind::interrupt())?;
+        async move {
+            tokio::select! {
+                _ = sigterm.recv() => {},
+                _ = sigint.recv() => {},
+            }
+            Ok::<(), std::io::Error>(())
+        }
+    };
+    #[cfg(not(unix))]
+    let stop = tokio::signal::ctrl_c();
     let dev = Device::new(&config, auth_key).await?;
+    let mut writer = tokio::spawn(identity::persist(dev.watch_key_state(), key_file));
+    let mut early_exit = None;
+    let result = tokio::select! {
+        result = serve(&dev, &args) => result,
+        stopped = stop => stopped.map_err(Into::into),
+        joined = &mut writer => {
+            // A failed registration publishes the reason, then closes the key channel.
+            // Keep that reason even if the writer finishes before the login waiter wakes.
+            let outcome = match (&joined, dev.device_state()) {
+                (_, tailscale::DeviceState::Failed(err)) => Err(err.into()),
+                (Ok(Ok(())), _) => Err("identity channel closed unexpectedly".into()),
+                _ => Ok(()),
+            };
+            early_exit = Some(joined);
+            outcome
+        }
+    };
+
+    tracing::info!("shutting down");
+    let clean = dev.shutdown(Some(Duration::from_secs(5))).await;
+    let drained = match early_exit {
+        Some(joined) => Ok(joined),
+        None => tokio::time::timeout(Duration::from_secs(5), writer).await,
+    };
+    // Keep panic payloads out of logs. If setup and draining both failed, surface both.
+    let saved: Result<(), Box<dyn Error>> = match drained {
+        Ok(Ok(saved)) => saved.map_err(Into::into),
+        Ok(Err(err)) if err.is_panic() => Err("identity writer panicked".into()),
+        Ok(Err(_)) => Err("identity writer cancelled".into()),
+        Err(_) => Err("timed out draining identity updates".into()),
+    };
+    if let Err(err) = &saved {
+        tracing::error!(%err, "could not finish saving the accepted identity");
+    }
+    tracing::info!(clean, "stopped");
+    result.and(saved)
+}
+
+async fn serve(dev: &Device, args: &Args) -> Result<(), Box<dyn Error>> {
     // Interactive login: `wait_until_running` reports `NeedsLogin(url)` right away rather than
     // waiting, so show the URL and keep waiting until it is approved (or the hour runs out).
     let deadline =
@@ -386,34 +445,14 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
         });
     }
 
-    // Service managers stop a process with SIGTERM on Unix. Windows has no SIGTERM, so there the
-    // node stops on Ctrl-C alone.
-    #[cfg(unix)]
-    let mut sigterm = signal(SignalKind::terminate())?;
-    let terminate = async {
-        #[cfg(unix)]
-        sigterm.recv().await;
-        #[cfg(not(unix))]
-        std::future::pending::<()>().await;
-    };
-    tokio::pin!(terminate);
-    let mut ticker = (args.status_interval > 0)
-        .then(|| tokio::time::interval(Duration::from_secs(args.status_interval)));
-
-    loop {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => break,
-            _ = &mut terminate => break,
-            _ = async { ticker.as_mut().unwrap().tick().await }, if ticker.is_some() => {
-                log_status(&dev).await;
-            }
-        }
+    if args.status_interval == 0 {
+        return std::future::pending().await;
     }
-
-    tracing::info!("shutting down");
-    let clean = dev.shutdown(Some(Duration::from_secs(5))).await;
-    tracing::info!(clean, "stopped");
-    Ok(())
+    let mut ticker = tokio::time::interval(Duration::from_secs(args.status_interval));
+    loop {
+        ticker.tick().await;
+        log_status(dev).await;
+    }
 }
 
 async fn log_status(dev: &Device) {
