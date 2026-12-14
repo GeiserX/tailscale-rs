@@ -1252,11 +1252,11 @@ impl Server {
     ///
     /// The `name` is checked at the facade boundary first — a non-tailnet (`*.ts.net`) name is
     /// [`ts_control::CertError::NotTailnetName`] before any device start (anti-leak: this fork never
-    /// mints certs for off-tailnet names). `min_validity` is accepted for Go signature parity but does
-    /// not change behavior: this fork keeps no cert cache and always issues fresh, so a freshly issued
-    /// (full-lifetime) cert satisfies any `min_validity` (see [`Device::cert_pair`]). The second tuple
-    /// element is **secret key material** — persist it to a `0600` file and never log it. Fail-closed
-    /// and ring-only, like [`Server::listen_tls`].
+    /// mints certs for off-tailnet names). `min_validity` honors Go's `CertPairWithValidity`
+    /// semantics (`feature/acme/cert.go:175-181`): returns the cached pair when it has at least
+    /// `min_validity` left, or renews synchronously otherwise (see [`Device::cert_pair`]). The
+    /// second tuple element is **secret key material** — persist it to a `0600` file and never log
+    /// it. Fail-closed and ring-only, like [`Server::listen_tls`].
     #[cfg(feature = "acme")]
     pub async fn cert_pair(
         &self,

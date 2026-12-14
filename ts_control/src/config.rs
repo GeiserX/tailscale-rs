@@ -688,6 +688,12 @@ pub struct Config {
     /// `None` after a serde round-trip.
     #[serde(skip, default)]
     pub local_api: Option<std::sync::Arc<dyn LocalApi>>,
+
+    /// Shared per-domain TLS certificate cache read by c2n `GET /tls-cert-status`
+    /// (`feature/acme/c2n.go:28-83`), or `None` when no cache is attached.
+    #[cfg(feature = "async_tokio")]
+    #[serde(skip, default)]
+    pub cert_cache: Option<std::sync::Arc<crate::cert_cache::CertCache>>,
 }
 
 /// This node's LocalAPI, as reachable by the control plane through the c2n
@@ -974,6 +980,8 @@ impl Default for Config {
             exit_node_allow_lan_access: false,
             remote_config: false,
             local_api: None,
+            #[cfg(feature = "async_tokio")]
+            cert_cache: None,
             reauth_on_expiry: default_true(),
             allow_http_key_fetch: false,
         }

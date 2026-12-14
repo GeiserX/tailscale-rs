@@ -131,6 +131,16 @@ pub struct ControlRunner {
     /// key, and maps the old poll queued may still follow. It clears when a map judges another
     /// key, the old key is no longer expired, the login is rejected, or the epoch changes.
     pending_reauth_key: Option<ts_keys::NodePublicKey>,
+    /// Per-domain TLS certificate cache shared with c2n `GET /tls-cert-status` and all
+    /// `DomainCertResolver` listeners built from this runner (`acme` feature).
+    #[cfg(feature = "acme")]
+    cert_cache: Arc<ts_control::CertCache>,
+    /// Latest node keys for background ACME `set-dns` renewals (`acme` feature).
+    #[cfg(feature = "acme")]
+    cert_keys: Arc<std::sync::RwLock<Arc<ts_keys::NodeState>>>,
+    /// Background certificate renewal task handle; cancelled on `on_stop` / `Drop`.
+    #[cfg(feature = "acme")]
+    cert_renewal: ts_control::CertRenewalHandle,
 }
 
 /// The number of consecutive failed automatic-reauth attempts after which the runner gives up
@@ -280,6 +290,15 @@ impl kameo::Actor for ControlRunner {
     type Error = ControlRunnerError;
 
     async fn on_start(mut params: Params, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
+        // Attach the shared TLS cert cache to `params.config` before constructing the control
+        // client so c2n `GET /tls-cert-status` reads the same cache that certificate issuance and
+        // background renewal populate (Go `feature/acme/c2n.go:28-83`).
+        #[cfg(feature = "acme")]
+        let cert_cache = params
+            .config
+            .cert_cache
+            .get_or_insert_with(|| Arc::new(ts_control::CertCache::new()))
+            .clone();
         // The Tailnet-Lock chain is opened and verified on its own, before the cached netmap is
         // replayed and before control answers, as Go opens a profile's authority apart from its
         // netmap cache: a verified chain enforces from the first netmap on, cached or live, even
@@ -632,6 +651,14 @@ impl kameo::Actor for ControlRunner {
             params.key_tx.clone(),
         );
 
+        #[cfg(feature = "acme")]
+        let cert_keys = Arc::new(std::sync::RwLock::new(handoff.keys().clone()));
+        #[cfg(feature = "acme")]
+        let cert_renewal = cert_cache.spawn_renewal_loop(Arc::new(AcmeSetDnsIssuer {
+            config: params.config.clone(),
+            keys: Arc::clone(&cert_keys),
+        }));
+
         let mut runner = Self {
             client,
             backend,
@@ -654,6 +681,12 @@ impl kameo::Actor for ControlRunner {
             self_expiry: SelfExpiryTimer::default(),
             handoff,
             pending_reauth_key: None,
+            #[cfg(feature = "acme")]
+            cert_cache,
+            #[cfg(feature = "acme")]
+            cert_keys,
+            #[cfg(feature = "acme")]
+            cert_renewal,
         };
         // A cached self node is judged on the deadline the replay left, however long registration
         // took. When start-up already published the block for it, its verdict is already taken.
@@ -676,6 +709,8 @@ impl kameo::Actor for ControlRunner {
         _: kameo::error::ActorStopReason,
     ) -> Result<(), Self::Error> {
         self.self_expiry.cancel();
+        #[cfg(feature = "acme")]
+        self.cert_renewal.cancel();
         self.authority.finish().await;
         Ok(())
     }
@@ -1629,10 +1664,18 @@ mod msg_impl {
             let (deleg, replier) = ctx.reply_sender();
 
             if let Some(replier) = replier {
-                let config = self.params.config.clone();
-                let keys = self.handoff.keys().clone();
+                *self.cert_keys.write().unwrap_or_else(|e| e.into_inner()) =
+                    self.handoff.keys().clone();
+                let cache = Arc::clone(&self.cert_cache);
+                let issuer = AcmeSetDnsIssuer {
+                    config: self.params.config.clone(),
+                    keys: Arc::clone(&self.cert_keys),
+                };
                 tokio::spawn(async move {
-                    let result = issue_certificate(&config, &keys, &name).await;
+                    let result = cache
+                        .get_or_issue(&name, None, &issuer)
+                        .await
+                        .map(|bundle| (*bundle.certified).clone());
                     replier.send(result);
                 });
             }
@@ -1640,31 +1683,73 @@ mod msg_impl {
             deleg
         }
 
-        /// Issue a real Let's Encrypt certificate for this node's MagicDNS `name` and return the
-        /// **PEM pair** — `(cert_chain_pem, key_pem)` — for writing the on-disk `.crt` + `.key`
-        /// (the daemon's `tnet cert`, Go's `LocalClient.CertPair`). `acme` feature.
+        /// Issue (or reuse from cache) a real Let's Encrypt certificate for this node's MagicDNS
+        /// `name` and return a dynamic [`ts_control::DomainCertResolver`] backed by the shared
+        /// [`ts_control::CertCache`]. Every TLS handshake resolves the latest cached certificate,
+        /// so background renewals take effect without restarting the listener. `acme` feature.
+        #[message(ctx)]
+        pub fn listen_tls_resolver(
+            &self,
+            ctx: &mut Context<
+                Self,
+                DelegatedReply<Result<Arc<ts_control::DomainCertResolver>, ts_control::CertError>>,
+            >,
+            name: String,
+        ) -> DelegatedReply<Result<Arc<ts_control::DomainCertResolver>, ts_control::CertError>>
+        {
+            let (deleg, replier) = ctx.reply_sender();
+
+            if let Some(replier) = replier {
+                *self.cert_keys.write().unwrap_or_else(|e| e.into_inner()) =
+                    self.handoff.keys().clone();
+                let cache = Arc::clone(&self.cert_cache);
+                let issuer = AcmeSetDnsIssuer {
+                    config: self.params.config.clone(),
+                    keys: Arc::clone(&self.cert_keys),
+                };
+                tokio::spawn(async move {
+                    let result = cache
+                        .get_or_issue(&name, None, &issuer)
+                        .await
+                        .map(|_| cache.resolver_for(&name));
+                    replier.send(result);
+                });
+            }
+
+            deleg
+        }
+
+        /// Issue (or reuse from cache) a real Let's Encrypt certificate for this node's MagicDNS
+        /// `name` and return the **PEM pair** — `(cert_chain_pem, key_pem)` — for writing the
+        /// on-disk `.crt` + `.key` (the daemon's `tnet cert`, Go's
+        /// `LocalClient.CertPairWithValidity`). `acme` feature.
         ///
-        /// Identical issuance to [`get_certificate`] (same client-side ACME
-        /// DNS-01 flow, same set-dns publish, same account-key handling), only the *shape* of the
-        /// result differs: this surfaces the raw chain + leaf-key PEMs instead of the opaque
-        /// [`CertifiedKey`](ts_control::tls::CertifiedKey). The leaf **private key** PEM is the
-        /// second tuple element and is NEVER logged — the spawned task sends it straight back to the
-        /// replier. SaaS-only: against a self-hosted control plane the set-dns publish 501s.
-        ///
-        /// [`get_certificate`]: ControlRunner::get_certificate
+        /// Honors `min_validity` matching Go `feature/acme/cert.go:175-181`: returns the cached
+        /// PEM pair when it has at least `min_validity` remaining, or renews synchronously when
+        /// remaining validity is shorter. The leaf **private key** PEM is the second tuple element
+        /// and is NEVER logged.
         #[message(ctx)]
         pub fn get_cert_pair(
             &self,
             ctx: &mut Context<Self, DelegatedReply<CertPairReply>>,
             name: String,
+            min_validity: Option<core::time::Duration>,
         ) -> DelegatedReply<CertPairReply> {
             let (deleg, replier) = ctx.reply_sender();
 
             if let Some(replier) = replier {
-                let config = self.params.config.clone();
-                let keys = self.handoff.keys().clone();
+                *self.cert_keys.write().unwrap_or_else(|e| e.into_inner()) =
+                    self.handoff.keys().clone();
+                let cache = Arc::clone(&self.cert_cache);
+                let issuer = AcmeSetDnsIssuer {
+                    config: self.params.config.clone(),
+                    keys: Arc::clone(&self.cert_keys),
+                };
                 tokio::spawn(async move {
-                    let result = issue_cert_pair(&config, &keys, &name).await;
+                    let result = cache
+                        .get_or_issue(&name, min_validity, &issuer)
+                        .await
+                        .map(|bundle| (bundle.cert_chain_pem, bundle.key_pem));
                     replier.send(result);
                 });
             }
@@ -1743,41 +1828,37 @@ async fn tka_init_run(
     .map(|_response| ())
 }
 
-/// Load or generate the ACME account key, then issue a cert for `name` via set-dns DNS-01,
-/// returning just the ready-to-serve [`CertifiedKey`](ts_control::tls::CertifiedKey) (the
-/// `get_certificate` / `ListenTLS` path).
-///
-/// Thin wrapper over [`issue_cert_pair`] that drops the PEMs — one issuance, this caller just
-/// doesn't need the on-disk pair. See [`issue_cert_pair`] for the account-key handling.
+/// [`ts_control::CertIssuer`] backed by the ACME DNS-01 engine and this node's `POST /machine/set-dns`
+/// RPC (`acme` feature). Reads the latest node keys on every issuance so key rotations are picked up
+/// by background renewals.
 #[cfg(feature = "acme")]
-async fn issue_certificate(
-    config: &ts_control::Config,
-    keys: &ts_keys::NodeState,
-    name: &str,
-) -> Result<ts_control::tls::CertifiedKey, ts_control::CertError> {
-    issue_cert_pair_inner(config, keys, name)
-        .await
-        .map(|issued| issued.certified)
+struct AcmeSetDnsIssuer {
+    config: ts_control::Config,
+    keys: Arc<std::sync::RwLock<Arc<ts_keys::NodeState>>>,
 }
 
-/// Load or generate the ACME account key, then issue a cert for `name` via set-dns DNS-01,
-/// returning the **PEM pair** `(cert_chain_pem, key_pem)` for the daemon's on-disk `.crt`/`.key`
-/// (`tnet cert`, Go `LocalClient.CertPair`).
-///
-/// Same single issuance as [`issue_certificate`]; only the result shape differs. The leaf
-/// **private key** PEM is the second element and is NEVER logged here.
 #[cfg(feature = "acme")]
-async fn issue_cert_pair(
-    config: &ts_control::Config,
-    keys: &ts_keys::NodeState,
-    name: &str,
-) -> Result<(String, String), ts_control::CertError> {
-    issue_cert_pair_inner(config, keys, name)
-        .await
-        .map(|issued| (issued.cert_chain_pem, issued.key_pem))
+impl ts_control::CertIssuer for AcmeSetDnsIssuer {
+    fn issue(
+        &self,
+        domain: &str,
+    ) -> std::pin::Pin<
+        Box<
+            dyn core::future::Future<Output = Result<ts_control::CertBundle, ts_control::CertError>>
+                + Send
+                + '_,
+        >,
+    > {
+        let domain = domain.to_string();
+        Box::pin(async move {
+            let keys = self.keys.read().unwrap_or_else(|e| e.into_inner()).clone();
+            let issued = issue_cert_pair_inner(&self.config, &keys, &domain).await?;
+            Ok(ts_control::CertBundle::from(issued))
+        })
+    }
 }
 
-/// Shared issuance core for [`issue_certificate`] and [`issue_cert_pair`]: load (or generate) the
+/// Shared issuance core for [`AcmeSetDnsIssuer`]: load (or generate) the
 /// ACME account key, target Let's Encrypt production, and run one DNS-01 issuance, returning the
 /// full [`IssuedCert`](ts_control::acme::IssuedCert) so each caller projects out what it needs (one
 /// ACME order, two consumers).
@@ -3002,7 +3083,15 @@ impl Message<Status> for ControlRunner {
             self.block_if_flipped(was_blocked).await;
         }
         let epoch = self.backend.epoch();
-        if let Some(m) = status_map(&mut self.handoff, &mut self.legacy, epoch, st) {
+        let taken = status_map(&mut self.handoff, &mut self.legacy, epoch, st);
+        // Background certificate renewals run long after any cert call, so they must see the node
+        // key a `Persist` just rotated in, not the one the last cert call copied.
+        #[cfg(feature = "acme")]
+        {
+            *self.cert_keys.write().unwrap_or_else(|e| e.into_inner()) =
+                self.handoff.keys().clone();
+        }
+        if let Some(m) = taken {
             let folded = m.install.map.clone();
             self.on_map_frame(m.update, m.install, folded.tka.as_ref(), m.self_key, ctx)
                 .await;
