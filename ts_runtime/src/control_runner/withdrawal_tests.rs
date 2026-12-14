@@ -144,6 +144,16 @@ impl Message<CurrentLogin> for ControlRunner {
     }
 }
 
+/// Replaces the runner's enforced Tailnet Lock authority for tests.
+struct SetTkaAuthority(Option<Arc<ts_tka::Authority>>);
+
+impl Message<SetTkaAuthority> for ControlRunner {
+    type Reply = ();
+    async fn handle(&mut self, msg: SetTkaAuthority, _: &mut Context<Self, Self::Reply>) {
+        self.tka_authority.send_replace(msg.0);
+    }
+}
+
 struct Rig {
     runner: ActorRef<ControlRunner>,
     dataplane: ActorRef<DataplaneActor>,
@@ -2112,4 +2122,78 @@ fn an_unrepresentable_expiry_has_no_deadline() {
     let far = chrono::DateTime::<chrono::Utc>::MAX_UTC;
     assert!(super::expiry_deadline(node(far), now).is_none());
     assert!(super::expiry_deadline(node(at(60)), now).is_some());
+}
+
+/// An omitted-self map arriving after a forward wall-clock step blocks immediately, but keeps the
+/// pending expiry wake armed when enforced Tailnet Lock is what prevents automatic reauth. Once
+/// verified disablement clears the authority before the wake fires, the wake rechecks the lock and
+/// starts automatic reauth without publishing a second `Block`.
+#[tokio::test(start_paused = true)]
+async fn omitted_self_map_keeps_expiry_wake_when_tka_blocks_reauth() {
+    use ed25519_dalek::SigningKey;
+
+    let _clock = test_clock::install(at(0));
+    let rig = Rig::with(Setup {
+        auth_key: true,
+        open_commands: true,
+        ..Setup::default()
+    })
+    .await;
+
+    let me = Arc::new(rig.self_node(rig.own, Some(at(60))));
+    rig.status(map_status(E0, me.clone(), &[], None)).await;
+    rig.state(DeviceState::Running).await;
+    assert_eq!(rig.runner.ask(TimerState).await.unwrap().2, Some(at(70)));
+
+    // Enforce a verified Tailnet Lock authority on the runner.
+    let signer = SigningKey::from_bytes(&[7u8; 32]);
+    let key = ts_tka::AumKey {
+        kind: ts_tka::KeyKind::Ed25519,
+        votes: 1,
+        public: signer.verifying_key().to_bytes().to_vec(),
+        meta: Vec::new(),
+    };
+    let mut genesis = ts_tka::Aum::new_genesis_checkpoint(vec![key], vec![vec![0x11; 32]])
+        .expect("a genesis checkpoint");
+    genesis.sign(&signer);
+    let oldest = genesis.hash();
+    let store = ts_tka::MemAumStore::from_aums([genesis]);
+    let blob = crate::tka_sync::encode_chain(&store, oldest).expect("encode");
+    let synced = crate::tka_sync::synced_from_encoded_chain(&blob).expect("verified chain");
+    rig.runner
+        .ask(SetTkaAuthority(Some(synced.authority)))
+        .await
+        .unwrap();
+
+    // Forward wall-clock step past expiry while tokio's monotonic sleep is still running.
+    let _stepped = test_clock::install(at(100));
+
+    // A continuing map with the unchanged self node projects `StateUpdate.node = None`.
+    let mut continuing = map_status(E0, me, &[], None);
+    if let Some(ref mut map) = continuing.map
+        && let MapChange::Rebuild { ref mut open, .. } = map.change
+    {
+        *open = SessionOpen::Continuing;
+    }
+    rig.status(continuing).await;
+    rig.state(DeviceState::Expired).await;
+    assert_eq!(rig.blocks().await, 1, "expired map blocks at once");
+    assert_eq!(
+        rig.runner.ask(TimerState).await.unwrap().2,
+        Some(at(70)),
+        "pending expiry wake must stay armed while Tailnet Lock blocks reauth"
+    );
+
+    // Verified disablement clears the authority before the original wake fires.
+    rig.runner.ask(SetTkaAuthority(None)).await.unwrap();
+
+    // Original wake fires: rechecks the lock and triggers automatic reauth with no second Block.
+    tokio::time::advance(Duration::from_secs(71)).await;
+    rig.settle().await;
+    rig.state(DeviceState::Reauthenticating).await;
+    assert_eq!(
+        rig.blocks().await,
+        1,
+        "already-blocked backend must not publish a second Block"
+    );
 }
