@@ -157,6 +157,9 @@ pub struct Runtime {
     /// updater) and the region-code map would be unreachable.
     multiderp: ActorRef<Multiderp>,
     env: Env,
+    /// Shared live VIP-service registry, cloned from `ts_control::Config::hosted_services` so
+    /// `Device::listen_service` can advertise and withdraw service ports dynamically.
+    hosted_services: Arc<ts_control::HostedServices>,
     shutdown: watch::Sender<bool>,
     _security: security::SecurityGuard,
     /// Sender side of the exit-node selector `watch` cell. Held privately here (not on the cloned
@@ -371,6 +374,7 @@ impl Runtime {
         // so they are retained privately on the `Runtime`, while only the `Receiver`s (the readers'
         // contract) live on the cloned `Env`. Initial values come from `ForwarderConfig`.
         // Environment knobs are read once, here (Go caches its `envknob`s too).
+        let hosted_services = config.hosted_services.clone();
         let mut forwarding = env::ForwarderConfig::from_control_config(&config);
         forwarding.apply_env_knobs(|k| std::env::var(k).ok());
         let (env, pref_cells) = Env::new_with_runtime_txs(keys, shutdown_rx, forwarding);
@@ -722,6 +726,7 @@ impl Runtime {
             multiderp,
             netstack,
             env,
+            hosted_services,
             shutdown: shutdown_tx,
             _security: security,
             exit_node_tx: pref_cells.exit_node,
@@ -795,6 +800,13 @@ impl Runtime {
                 message_ty: None,
             })?
             .register(cb))
+    }
+
+    /// Shared live VIP-service registry, mirroring `ts_control::Config::hosted_services`.
+    /// `Device::listen_service` registers each bound `(service, port)` here and withdraws it on
+    /// listener drop.
+    pub fn hosted_services(&self) -> Arc<ts_control::HostedServices> {
+        Arc::clone(&self.hosted_services)
     }
 
     /// Get a channel to send commands to the netstack.

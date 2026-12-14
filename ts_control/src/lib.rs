@@ -98,7 +98,12 @@ pub use serve::{
     parse_redirect_with_code, tls_acceptor, tls_acceptor_with_resolver,
     validate_serve_config_update,
 };
-pub use service::{ServiceError, ServiceMode, resolve_service_listen};
+#[cfg(feature = "async_tokio")]
+pub use service::advertise_and_resolve_service_listen;
+pub use service::{
+    HostedServiceGuard, HostedServices, ServiceError, ServiceMode, resolve_service_listen,
+    service_fqdn, service_port_ranges,
+};
 pub use ssh_policy::{
     SshAccept, SshAction, SshConnIdentity, SshDecision, SshDenyReason, SshPolicy, SshPrincipal,
     SshRecorderFailureAction, SshRule,

@@ -1,3 +1,4 @@
+use alloc::boxed::Box;
 use core::{
     fmt::{Debug, Formatter},
     net::SocketAddr,
@@ -12,6 +13,7 @@ pub struct TcpListener {
     pub(crate) handle: netcore::TcpListenerHandle,
     pub(crate) endpoint: SocketAddr,
     pub(crate) sender: netcore::Channel,
+    pub(crate) on_drop: Option<Box<dyn FnOnce() + Send + Sync>>,
 }
 
 impl Debug for TcpListener {
@@ -75,10 +77,21 @@ impl TcpListener {
     pub const fn local_addr(&self) -> SocketAddr {
         self.endpoint
     }
+
+    /// Attach a callback to run once when this listener is dropped (used by `Device::listen_service`
+    /// to withdraw the service port advertisement on listener close).
+    #[doc(hidden)]
+    pub fn with_on_drop(mut self, on_drop: impl FnOnce() + Send + Sync + 'static) -> Self {
+        self.on_drop = Some(Box::new(on_drop));
+        self
+    }
 }
 
 impl Drop for TcpListener {
     fn drop(&mut self) {
+        if let Some(on_drop) = self.on_drop.take() {
+            on_drop();
+        }
         if let Err(e) = self.sender.request_nonblocking(
             None,
             tcp::listen::Command::Close {

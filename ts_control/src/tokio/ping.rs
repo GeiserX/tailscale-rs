@@ -1280,6 +1280,61 @@ mod tests {
         assert_eq!(services[0]["Name"].as_str().unwrap(), "svc:good");
     }
 
+    #[test]
+    fn vip_services_response_reflects_live_hosted_services_and_withdrawal() {
+        let config = crate::Config::default();
+
+        // Initially empty.
+        let (_, json) = parse_response(&build_vip_services_response(&config));
+        assert!(json["VIPServices"].as_array().unwrap().is_empty());
+        assert_eq!(json["ServicesHash"].as_str().unwrap(), "");
+
+        // Listening on svc:samba:445 advertises it with real TCP port and Go KAT ServicesHash.
+        let g1 = config.hosted_services.register("svc:samba", 445).unwrap();
+        let resp = build_vip_services_response(&config);
+        let (status, json) = parse_response(&resp);
+        assert_eq!(status, "HTTP/1.1 200 OK");
+        assert_eq!(
+            json["VIPServices"],
+            serde_json::json!([{
+                "Name": "svc:samba",
+                "Ports": ["tcp:445"],
+                "Active": true,
+            }])
+        );
+        assert_eq!(
+            json["ServicesHash"].as_str().unwrap(),
+            "b3948d106a676095000b3b6ec50f488780ffa6285e3732ea194fb7d0206b2681"
+        );
+
+        // Adding a second port updates the c2n response and hash; closing it restores the first.
+        let g2 = config.hosted_services.register("svc:samba", 8445).unwrap();
+        let (_, json_two) = parse_response(&build_vip_services_response(&config));
+        assert_eq!(
+            json_two["VIPServices"],
+            serde_json::json!([{
+                "Name": "svc:samba",
+                "Ports": ["tcp:445", "tcp:8445"],
+                "Active": true,
+            }])
+        );
+        assert_ne!(
+            json_two["ServicesHash"].as_str().unwrap(),
+            json["ServicesHash"].as_str().unwrap()
+        );
+
+        drop(g2);
+        let (_, json_one) = parse_response(&build_vip_services_response(&config));
+        assert_eq!(json_one["VIPServices"], json["VIPServices"]);
+        assert_eq!(json_one["ServicesHash"], json["ServicesHash"]);
+
+        // Dropping the last listener withdraws the service completely.
+        drop(g1);
+        let (_, json_empty) = parse_response(&build_vip_services_response(&config));
+        assert!(json_empty["VIPServices"].as_array().unwrap().is_empty());
+        assert_eq!(json_empty["ServicesHash"].as_str().unwrap(), "");
+    }
+
     /// The map poll answers a c2n ping while its post-connect update may still be in flight, and
     /// does not poll the update's future while it answers. The c2n answer's `POST` must not wait
     /// for that request: with the HTTP/2 client's lock held until a response was read, a ping in

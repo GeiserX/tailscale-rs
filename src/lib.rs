@@ -2186,15 +2186,25 @@ impl Device {
     ///
     /// **Fail-closed.** Mirrors Go `tsnet.Server.ListenService`'s preconditions, enforced from this
     /// node's own netmap state ([`ts_control::resolve_service_listen`]): the `name` must be a valid
-    /// `svc:<dns-label>`, this node must be **tagged** (Go `ErrUntaggedServiceHost`), and control
-    /// must have assigned the service a VIP address on this node (delivered via the `service-host`
-    /// node-capability — see [`ts_control::Node::service_addresses`]). Any unmet precondition
-    /// returns a typed [`ts_control::ServiceError`] before binding anything.
+    /// `svc:<dns-label>`, the port must not be 0, and this node must be **tagged** (Go
+    /// `ErrUntaggedServiceHost`). A failed precondition returns a typed
+    /// [`ts_control::ServiceError`] before anything is advertised or bound.
     ///
-    /// When all hold, this binds a [`tcp_listen`][Device::tcp_listen] on the service VIP and the
-    /// configured `mode` port over the **overlay netstack** (never a host socket) and returns the
-    /// listener. The netstack already accepts packets for control-assigned VIPs (they are injected
-    /// alongside the node's own tailnet address), so the listener is reachable by tailnet peers.
+    /// When they hold, this first advertises `(name, mode.port())` in the node's VIP services (Go
+    /// `advertiseService` plus `ServeConfig.Services[name].TCP`, `tsnet/tsnet.go:1983-2067`,
+    /// `ipn/ipnlocal/serve.go:529-559`). Control assigns the service a VIP (the `service-host`
+    /// node capability, [`ts_control::Node::service_addresses`]) only after a host advertises it,
+    /// so this then **waits** for that VIP when it is not there yet. It has no deadline: wrap the
+    /// call in a timeout if you need one. To host several ports of one service, start the
+    /// `listen_service` calls concurrently, because control may wait for all of a service's ports
+    /// before it assigns the VIP. Once the VIP is known, this binds a
+    /// [`tcp_listen`][Device::tcp_listen] on the VIP and port over the **overlay netstack** (never a
+    /// host socket) and returns the listener.
+    ///
+    /// Dropping the listener, or the future before it resolves, withdraws its port, and withdraws
+    /// the service when it was the last listener for it (Go `ServiceListener.Close`,
+    /// `tsnet/tsnet.go:1836-1936`). A second listener on the same service and port while the first
+    /// is live is refused (`tsnet/tsnet.go:2017-2023`).
     ///
     /// The `Tun`/L3 service mode is unsupported (a TODO in upstream tsnet); only TCP/HTTP modes
     /// (which bind the same VIP:port at the listen layer) are offered. Returns an error in TUN
@@ -2204,14 +2214,25 @@ impl Device {
         name: &str,
         mode: ts_control::ServiceMode,
     ) -> Result<netstack::TcpListener, ts_control::ServiceError> {
-        let me = self
-            .self_node()
+        let mut self_node = self
+            .runtime
+            .control
+            .ask(ts_runtime::control_runner::WatchSelfNode)
             .await
             .map_err(|e| ts_control::ServiceError::Listen(e.to_string()))?;
-        let listen_addr = ts_control::resolve_service_listen(&me, name, mode, self.enable_ipv6)?;
-        self.tcp_listen(listen_addr)
+        let (listen_addr, guard) = ts_control::advertise_and_resolve_service_listen(
+            &mut self_node,
+            &self.runtime.hosted_services(),
+            name,
+            mode,
+            self.enable_ipv6,
+        )
+        .await?;
+        let listener = self
+            .tcp_listen(listen_addr)
             .await
-            .map_err(|e| ts_control::ServiceError::Listen(e.to_string()))
+            .map_err(|e| ts_control::ServiceError::Listen(e.to_string()))?;
+        Ok(listener.with_on_drop(move || drop(guard)))
     }
 
     /// Attempt to gracefully shut down this device's runtime.
