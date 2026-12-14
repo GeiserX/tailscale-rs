@@ -41,14 +41,17 @@ impl<'a, 'de: 'a> serde::Deserialize<'de> for FilterRule<'a> {
                 rename = "SrcIPs",
                 borrow,
                 default,
-                deserialize_with = "crate::null_to_default"
+                deserialize_with = "crate::srcip::deserialize_skipping_invalid"
             )]
             src_ips: Vec<SrcIp<'a>>,
 
             // network fields:
             #[serde(rename = "IPProto", default)]
             ip_proto: Option<Vec<IpProto>>,
-            #[serde(default)]
+            #[serde(
+                default,
+                deserialize_with = "crate::dst_port::deserialize_skipping_invalid"
+            )]
             dst_ports: Option<Vec<DstPort>>,
 
             // app field:
@@ -109,7 +112,7 @@ pub struct NetworkRule<'a> {
         rename = "SrcIPs",
         borrow,
         default,
-        deserialize_with = "crate::null_to_default"
+        deserialize_with = "crate::srcip::deserialize_skipping_invalid"
     )]
     pub src_ips: Vec<SrcIp<'a>>,
 
@@ -123,6 +126,7 @@ pub struct NetworkRule<'a> {
     pub ip_proto: Vec<IpProto>,
 
     /// IP ranges and ports that match for this rule.
+    #[serde(deserialize_with = "crate::dst_port::deserialize_list_skipping_invalid")]
     pub dst_ports: Vec<DstPort>,
 }
 
@@ -149,7 +153,7 @@ pub struct AppRule<'a> {
         rename = "SrcIPs",
         borrow,
         default,
-        deserialize_with = "crate::null_to_default"
+        deserialize_with = "crate::srcip::deserialize_skipping_invalid"
     )]
     pub src_ips: Vec<SrcIp<'a>>,
 
@@ -355,6 +359,236 @@ mod test {
         assert!(app.src_ips.is_empty());
         assert_eq!(app.cap_grant.len(), 1);
         assert!(app.cap_grant[0].dsts.is_empty());
+    }
+
+    /// Go `MatchesFromFilterRules` (`wgengine/filter/tailcfg.go:62-94`): an entry `parseIPSet`
+    /// refuses is skipped, and the rest of the rule stays. Nothing is widened: `10.0.0.1/8` is
+    /// dropped, not masked to `10.0.0.0/8`.
+    #[test]
+    fn network_rule_skips_entries_go_refuses() {
+        let rule = serde_json::from_str::<FilterRule>(
+            r#"{
+                "SrcIPs": ["10.0.0.1/8", "100.64.0.1", null, "*foo", "010.0.0.0/8", "cap:x", "2001:db8::1/64", "fd7a::/48"],
+                "IPProto": [6],
+                "DstPorts": [
+                    { "IP": "10.0.0.1/8", "Ports": { "First": 22, "Last": 22 } },
+                    { "IP": "cap:tailscale.com/x", "Ports": { "First": 1, "Last": 2 } },
+                    { "IP": null, "Ports": { "First": 3, "Last": 4 } },
+                    { "IP": "10.0.0.9-10.0.0.1", "Ports": { "First": 5, "Last": 6 } },
+                    { "IP": "100.64.0.2", "Ports": { "First": 80, "Last": 80 } },
+                    { "IP": "2001:db8::/64", "Ports": { "First": 443, "Last": 443 } }
+                ]
+            }"#,
+        )
+        .expect("a rule with bad entries must still decode");
+        let rule = rule.into_network().expect("still a network rule");
+
+        assert_eq!(
+            rule.src_ips,
+            alloc::vec![
+                SrcIp::from("100.64.0.1".parse::<IpAddr>().unwrap()),
+                SrcIp::NodeCap("x"),
+                SrcIp::from("fd7a::/48".parse::<IpNet>().unwrap()),
+            ]
+        );
+        assert_eq!(rule.ip_proto, alloc::vec![IpProto::from(6isize)]);
+        assert_eq!(
+            rule.dst_ports,
+            alloc::vec![
+                DstPort {
+                    ip: "100.64.0.2".try_into().unwrap(),
+                    ports: 80..=80,
+                },
+                DstPort {
+                    ip: "2001:db8::/64".try_into().unwrap(),
+                    ports: 443..=443,
+                },
+            ]
+        );
+    }
+
+    /// Every `DstPorts` entry refused leaves a network rule with no destinations, which matches
+    /// nothing (Go keeps the `Match` with empty `Dsts`). It must not turn into an application
+    /// rule or an "ambiguous" decode error.
+    #[test]
+    fn network_rule_with_every_dst_refused_stays_network() {
+        let rule = serde_json::from_str::<FilterRule>(
+            r#"{ "SrcIPs": ["*"], "DstPorts": [{ "IP": "10.0.0.1/8", "Ports": { "First": 0, "Last": 65535 } }] }"#,
+        )
+        .expect("decodes");
+        let rule = rule.into_network().expect("network rule");
+        assert!(rule.dst_ports.is_empty());
+        assert_eq!(rule.src_ips, alloc::vec![SrcIp::from(IpRange::Wildcard)]);
+    }
+
+    #[test]
+    fn app_rule_skips_src_entries_go_refuses() {
+        let rule = serde_json::from_str::<FilterRule>(
+            r#"{ "SrcIPs": ["10.0.0.1/8", "100.64.0.0/10"], "CapGrant": [{ "Dsts": ["100.99.0.0/16"], "CapMap": { "tailscale.com/cap/x": null } }] }"#,
+        )
+        .expect("decodes");
+        let rule = rule.into_app().expect("application rule");
+        assert_eq!(
+            rule.src_ips,
+            alloc::vec![SrcIp::from("100.64.0.0/10".parse::<IpNet>().unwrap())]
+        );
+        assert_eq!(rule.cap_grant.len(), 1);
+    }
+
+    /// The typed rules decode the same way as the wire rule.
+    #[test]
+    fn typed_rules_skip_entries_go_refuses() {
+        let net = serde_json::from_str::<NetworkRule>(
+            r#"{ "SrcIPs": ["*foo", "1.2.3.4"], "DstPorts": [{ "IP": "10.0.0.0/08", "Ports": { "First": 1, "Last": 1 } }, { "IP": "*", "Ports": { "First": 2, "Last": 2 } }] }"#,
+        )
+        .expect("decodes");
+        assert_eq!(
+            net.src_ips,
+            alloc::vec![SrcIp::from("1.2.3.4".parse::<IpAddr>().unwrap())]
+        );
+        assert_eq!(
+            net.dst_ports,
+            alloc::vec![DstPort {
+                ip: IpRange::Wildcard,
+                ports: 2..=2,
+            }]
+        );
+
+        let app =
+            serde_json::from_str::<AppRule>(r#"{ "SrcIPs": ["10.0.0.1/8"], "CapGrant": [] }"#)
+                .expect("decodes");
+        assert!(app.src_ips.is_empty());
+    }
+
+    /// What Go's JSON decode itself refuses still fails: a `SrcIPs` entry that is not a string,
+    /// and a `DstPorts` entry whose `Ports` is malformed.
+    #[test]
+    fn non_string_entries_still_fail() {
+        assert!(
+            serde_json::from_str::<FilterRule>(r#"{ "SrcIPs": [1], "DstPorts": [] }"#).is_err()
+        );
+        assert!(
+            serde_json::from_str::<FilterRule>(
+                r#"{ "SrcIPs": [], "DstPorts": [{ "IP": "*", "Ports": "all" }] }"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<FilterRule>(
+                r#"{ "SrcIPs": [], "DstPorts": [{ "IP": 123, "Ports": { "First": 80, "Last": 80 } }] }"#
+            )
+            .is_err()
+        );
+    }
+
+    /// Go `encoding/json` decodes `null` elements of `[]tailcfg.NetPortRange` (`tailcfg/tailcfg.go:1776`)
+    /// as the zero struct (`IP == ""`), which `MatchesFromFilterRules` (`wgengine/filter/tailcfg.go:75-83`)
+    /// then skips via `parseIPSet("")`. A null list stays `None` (so an app rule with `"DstPorts": null`
+    /// still decodes as `Application`), while a list of only `null` elements stays `Some(empty)` (a
+    /// network rule with no destinations).
+    #[test]
+    fn dst_ports_skips_null_entries() {
+        let rule = serde_json::from_str::<FilterRule>(
+            r#"{ "SrcIPs": ["*"], "DstPorts": [null, { "IP": "100.64.0.2", "Ports": { "First": 80, "Last": 80 } }] }"#,
+        )
+        .expect("null DstPorts element must be skipped");
+        let rule = rule.into_network().expect("network rule");
+        assert_eq!(
+            rule.dst_ports,
+            alloc::vec![DstPort {
+                ip: "100.64.0.2".try_into().unwrap(),
+                ports: 80..=80,
+            }]
+        );
+
+        let all_null =
+            serde_json::from_str::<FilterRule>(r#"{ "SrcIPs": ["*"], "DstPorts": [null] }"#)
+                .expect("all-null DstPorts must stay a network rule with empty destinations");
+        let all_null = all_null.into_network().expect("network rule");
+        assert!(all_null.dst_ports.is_empty());
+
+        let app_with_null_list = serde_json::from_str::<FilterRule>(
+            r#"{ "SrcIPs": ["*"], "DstPorts": null, "CapGrant": [] }"#,
+        )
+        .expect("null DstPorts list must stay None for app rules");
+        assert!(app_with_null_list.is_app());
+
+        assert!(
+            serde_json::from_str::<FilterRule>(
+                r#"{ "SrcIPs": [], "DstPorts": [null, { "IP": "*", "Ports": "all" }] }"#
+            )
+            .is_err()
+        );
+    }
+
+    /// Go `encoding/json` unescapes JSON strings in `FilterRule.SrcIPs` (`tailcfg/tailcfg.go:1753`)
+    /// and `NetPortRange.IP` (`tailcfg/tailcfg.go:1600`) before `MatchesFromFilterRules`
+    /// (`wgengine/filter/tailcfg.go:62-97`) calls `parseIPSet`. Escaped invalid strings must be
+    /// skipped rather than failing borrowed-string deserialization, and escaped valid IPs must parse.
+    #[test]
+    fn escaped_strings_in_src_ips_and_dst_ports() {
+        let rule = serde_json::from_str::<FilterRule>(
+            r#"{
+                "SrcIPs": ["bad\nentry", "a\u0041", "100.64.0.1", "100.64.0.\u0032", "cap:tailscale.com/x"],
+                "DstPorts": [
+                    { "IP": "bad\nentry", "Ports": { "First": 80, "Last": 80 } },
+                    { "IP": "a\u0041", "Ports": { "First": 80, "Last": 80 } },
+                    { "IP": "100.64.0.\u0032", "Ports": { "First": 443, "Last": 443 } }
+                ]
+            }"#,
+        )
+        .expect("escaped invalid strings must be skipped and escaped valid IPs must parse");
+        let rule = rule.into_network().expect("network rule");
+        assert_eq!(
+            rule.src_ips,
+            alloc::vec![
+                SrcIp::from("100.64.0.1".parse::<IpAddr>().unwrap()),
+                SrcIp::from("100.64.0.2".parse::<IpAddr>().unwrap()),
+                SrcIp::NodeCap("tailscale.com/x"),
+            ]
+        );
+        assert_eq!(
+            rule.dst_ports,
+            alloc::vec![DstPort {
+                ip: "100.64.0.2".try_into().unwrap(),
+                ports: 443..=443,
+            }]
+        );
+
+        // Capability entries borrow from the input slice, so an escaped capability cannot be kept.
+        // Go unescapes it and keeps the capability; skipping it here only narrows the rule, where
+        // an error would reject the whole `MapResponse`.
+        let rule = serde_json::from_str::<FilterRule>(
+            r#"{ "SrcIPs": ["c\u0061p:a\u0041", "cap:\u0062", "100.64.0.1"], "DstPorts": [] }"#,
+        )
+        .expect("an escaped capability must be skipped, not fail the frame");
+        let rule = rule.into_network().expect("network rule");
+        assert_eq!(
+            rule.src_ips,
+            alloc::vec![SrcIp::from("100.64.0.1".parse::<IpAddr>().unwrap())]
+        );
+    }
+
+    /// A whole filter (`MapResponse.PacketFilter`, and a `PacketFilters` chunk): one bad entry
+    /// costs that entry only; every rule survives.
+    #[test]
+    fn whole_filter_survives_a_bad_entry() {
+        const FILTER: &str = r#"[
+            { "SrcIPs": ["10.0.0.1/8"], "DstPorts": [{ "IP": "*", "Ports": { "First": 22, "Last": 22 } }] },
+            { "SrcIPs": ["100.64.0.0/10"], "DstPorts": [{ "IP": "10.0.0.1/8", "Ports": { "First": 80, "Last": 80 } }, { "IP": "100.64.0.1", "Ports": { "First": 80, "Last": 80 } }] },
+            { "SrcIPs": ["*"], "CapGrant": [{ "Dsts": ["100.64.0.1/32"], "CapMap": {} }] }
+        ]"#;
+
+        let rules = serde_json::from_str::<crate::Ruleset>(FILTER).expect("filter decodes");
+        assert_eq!(rules.len(), 3);
+        assert!(rules[0].as_network().unwrap().src_ips.is_empty());
+        assert_eq!(rules[1].as_network().unwrap().dst_ports.len(), 1);
+        assert!(rules[2].is_app());
+
+        let map_json = std::format!(r#"{{ "base": {FILTER}, "gone": null }}"#);
+        let map = serde_json::from_str::<crate::Map>(&map_json).expect("filter map decodes");
+        assert_eq!(map["base"].as_ref().unwrap().len(), 3);
+        assert!(map["gone"].is_none());
     }
 
     #[test]
