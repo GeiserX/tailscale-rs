@@ -3797,6 +3797,55 @@ mod tests {
         fake.teardown(&mut host);
     }
 
+    /// Once an apply commits a configuration without a fallback throw's prefix, the fallback is
+    /// forgotten: a later failed apply must not restore the displaced TUN route, because the
+    /// committed configuration no longer routes that prefix.
+    #[test]
+    fn committed_apply_forgets_fallback_throw_before_later_rollback() {
+        let p = "192.168.1.0/24";
+        let r = "10.9.0.0/16";
+        let fake = FakeIp::default();
+        let mut host = LinuxHostNet::new();
+
+        // Live exit configuration with TUN route P.
+        let mut initial = exit_routes();
+        initial.lan_routes = vec![p.parse().unwrap()];
+        fake.apply(&mut host, &initial, true).unwrap();
+        fake.take();
+
+        // A failed update leaves throw P as the fallback for the TUN route it displaced.
+        *fake.fail_routes.borrow_mut() = vec![r, p];
+        let mut fail_with_p = exit_routes();
+        fail_with_p.local_routes = vec![p.parse().unwrap()];
+        fail_with_p.routed.push(r.parse().unwrap());
+        assert!(fake.apply(&mut host, &fail_with_p, true).is_err());
+        assert_eq!(fake.kernel_entry(p), Some("throw"));
+        fake.take();
+
+        // A committed configuration without P removes the fallback throw.
+        fake.fail_routes.borrow_mut().clear();
+        fake.apply(&mut host, &exit_routes(), true).unwrap();
+        assert_eq!(fake.kernel_entry(p), None);
+        fake.take();
+
+        // A later failed update must roll back to that committed configuration, with no route
+        // for P in table 52.
+        *fake.fail_routes.borrow_mut() = vec![r];
+        let mut fail_r = exit_routes();
+        fail_r.routed.push(r.parse().unwrap());
+        assert!(fake.apply(&mut host, &fail_r, true).is_err());
+        assert_eq!(
+            fake.kernel_entry(p),
+            None,
+            "rollback must not restore a TUN route the committed configuration dropped"
+        );
+        let (tracked_tun, tracked_throw) = host.tracked();
+        assert!(!tracked_tun.contains(&p.parse().unwrap()));
+        assert!(!tracked_throw.contains(&p.parse().unwrap()));
+
+        fake.teardown(&mut host);
+    }
+
     /// Changing the interface name while routes are installed is rejected before touching throw
     /// routes or rolling back onto the rejected interface.
     #[test]
