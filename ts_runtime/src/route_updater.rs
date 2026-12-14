@@ -41,7 +41,8 @@ use crate::{
 /// Direct and peer-relay paths are confirmed/expired asynchronously by the disco machinery, so we
 /// poll on this interval to move peers onto the magicsock transport once one is trusted and
 /// (critically) back to DERP once neither is. Matched to the disco pinger interval;
-/// `TRUST_DURATION` (6.5s) is the actual bound on staleness.
+/// `TRUST_DURATION` (6.5s) is the actual bound on staleness. A send that finds no trusted path
+/// also triggers a recompute at once ([`Env::send_path_lost`]).
 const RECOMPUTE_INTERVAL: Duration = Duration::from_secs(2);
 
 pub struct RouteUpdater {
@@ -115,14 +116,19 @@ impl kameo::Actor for RouteUpdater {
             }
         };
 
-        // Periodically poke ourselves to re-evaluate direct-path availability. Holds a weak
-        // ref so the loop exits once the actor is gone.
+        // Periodically poke ourselves to re-evaluate direct-path availability, and at once when
+        // the direct underlay found no trusted path for a send ([`Env::send_path_lost`]). Holds a
+        // weak ref so the loop exits once the actor is gone.
         let weak = actor_ref.downgrade();
+        let path_lost = env.send_path_lost.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(RECOMPUTE_INTERVAL);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
-                interval.tick().await;
+                tokio::select! {
+                    _ = interval.tick() => {}
+                    () = path_lost.notified() => {}
+                }
                 let Some(aref) = weak.upgrade() else {
                     break;
                 };

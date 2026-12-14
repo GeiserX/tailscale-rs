@@ -2094,8 +2094,9 @@ impl MagicSock {
     /// Send a batch of WireGuard datagrams to `peer`: [`send_wireguard`](Self::send_wireguard) for
     /// each, except that on a direct path with a connected socket and batched I/O enabled they go
     /// out in as few `sendmsg_x` calls as possible. A packet the batch path couldn't send falls back
-    /// to the per-packet path. Errors are as for `send_wireguard`, with [`Error::NoPath`] already
-    /// handled (the batch is dropped until the route layer moves the peer to DERP).
+    /// to the per-packet path. Errors are as for `send_wireguard`: with [`Error::NoPath`] the rest
+    /// of the batch is dropped (fail-closed), and the caller asks the route layer to move the peer
+    /// to DERP.
     pub async fn send_wireguard_batch<P: AsRef<[u8]>>(
         &self,
         peer: &DiscoPublicKey,
@@ -2132,11 +2133,11 @@ impl MagicSock {
         for p in rest {
             match self.send_wireguard(peer, p.as_ref()).await {
                 Ok(()) => {}
-                // No trusted path, direct or peer relay: drop, fail-closed; the route layer moves
-                // the peer to DERP on its next rebuild.
+                // No trusted path, direct or peer relay: drop, fail-closed, and report it so the
+                // caller can move the peer to DERP.
                 Err(Error::NoPath) => {
                     tracing::trace!(%peer, "no trusted direct or peer-relay path, dropping");
-                    return Ok(());
+                    return Err(Error::NoPath);
                 }
                 Err(e) => return Err(e),
             }
@@ -3914,11 +3915,20 @@ impl UnderlayTransport for DirectTransport {
         &self,
         packet_batch: impl BatchSendIter<Self::PeerKey>,
     ) -> Result<(), Self::Error> {
+        // No trusted path drops that peer's packets (fail-closed; we never dial the host network
+        // directly) and is reported after the other peers' packets are sent, so the caller can
+        // move the peer to DERP.
+        let mut no_path = false;
         for (peer, pkts) in packet_batch.batch_iter() {
-            // No direct path drops the batch here (fail-closed); the route layer keeps this peer on
-            // DERP and we never dial the host network directly.
             let pkts: Vec<_> = pkts.into_iter().collect();
-            self.inner.send_wireguard_batch(&peer, &pkts).await?;
+            match self.inner.send_wireguard_batch(&peer, &pkts).await {
+                Ok(()) => {}
+                Err(Error::NoPath) => no_path = true,
+                Err(e) => return Err(e),
+            }
+        }
+        if no_path {
+            return Err(Error::NoPath);
         }
         Ok(())
     }
@@ -9173,6 +9183,20 @@ mod tests {
 
         let unknown = DiscoPrivateKey::random().public_key();
         let err = a.send_wireguard(&unknown, b"x").await.unwrap_err();
+        assert!(matches!(err, Error::NoPath), "got {err:?}");
+
+        // The batch path and the transport report it too, not a silent success: the runtime
+        // moves the peer to DERP at once on it instead of at its next route rebuild.
+        let err = a
+            .send_wireguard_batch(&unknown, &[b"x", b"y"])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::NoPath), "got {err:?}");
+        let transport = DirectTransport::new(Arc::new(a));
+        let err = transport
+            .send([(unknown, vec![PacketMut::from(&b"x"[..])])])
+            .await
+            .unwrap_err();
         assert!(matches!(err, Error::NoPath), "got {err:?}");
     }
 
