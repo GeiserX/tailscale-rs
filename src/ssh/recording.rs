@@ -455,46 +455,20 @@ impl SessionRecording {
         let (terminate_tx, terminate_rx) = oneshot::channel();
         // Dropped together with the recording when the session ends, which is how the watcher
         // below tells "the recorder hung up on a live session" from "the session is simply over".
-        let (alive_tx, mut alive_rx) = oneshot::channel::<()>();
+        let (alive_tx, alive_rx) = oneshot::channel::<()>();
         let action = upload_failure_action(on_failure);
         let terminate_message = match &action {
             UploadFailure::Terminate(message) => Some(message.clone()),
             UploadFailure::FailOpen => None,
         };
         let recorder = upload.recorder;
-        let done = upload.done;
-        tokio::spawn(async move {
-            let err = match done.await {
-                // The upload ended cleanly. Go checks the session's context here: if the session
-                // is already over this is just the end of the recording, and only an upload that
-                // ends *while the session runs* is a failure ("recording upload ended before the
-                // SSH session") — the recorder stopped recording a session that is still going.
-                Ok(Ok(())) => {
-                    if matches!(
-                        alive_rx.try_recv(),
-                        Err(oneshot::error::TryRecvError::Closed)
-                    ) {
-                        tracing::debug!(%recorder, "recording: finished uploading recording");
-                        return;
-                    }
-                    "recording upload ended before the SSH session".to_string()
-                }
-                Ok(Err(e)) => e,
-                // The upload task went away without reporting; nothing to act on.
-                Err(_) => return,
-            };
-            match action {
-                UploadFailure::Terminate(message) => {
-                    tracing::warn!(%recorder, error = %err, "recording: error uploading recording (closing session)");
-                    if terminate_tx.send(message).is_err() {
-                        tracing::debug!(%recorder, "recording: session ended before it could be terminated");
-                    }
-                }
-                UploadFailure::FailOpen => {
-                    tracing::warn!(%recorder, error = %err, "recording: error uploading recording (failing open)");
-                }
-            }
-        });
+        tokio::spawn(watch_upload(
+            upload.done,
+            alive_rx,
+            action,
+            terminate_tx,
+            recorder,
+        ));
 
         Ok(Some(Self {
             start: Instant::now(),
@@ -542,6 +516,51 @@ impl SessionRecording {
             self.stopped = true;
         }
         Ok(())
+    }
+}
+
+/// Watch one upload until it ends, and apply `onRecordingFailure` when it ends while the session
+/// still runs. Port of the goroutine in Go `sshSession.startNewRecording`
+/// (ssh/tailssh/tailssh.go:1905-1940).
+///
+/// `alive` closes when the session's [`SessionRecording`] is dropped. `terminate` carries the
+/// policy's message to the session's output pump.
+async fn watch_upload(
+    done: oneshot::Receiver<Result<(), String>>,
+    mut alive: oneshot::Receiver<()>,
+    action: UploadFailure,
+    terminate: oneshot::Sender<String>,
+    recorder: SocketAddr,
+) {
+    let err = match done.await {
+        Ok(Err(e)) => e,
+        // The upload ended cleanly (`Ok(Ok(()))`), or its task went away without a result
+        // (`Err(_)`: it panicked or was dropped). Go reads both as a nil error and checks the
+        // session's context: if the session is already over this is just the end of the
+        // recording, and only an upload that ends *while the session runs* is a failure. A task
+        // that vanished must never fail open on a policy that says terminate.
+        clean => {
+            if matches!(alive.try_recv(), Err(oneshot::error::TryRecvError::Closed)) {
+                tracing::debug!(%recorder, "recording: finished uploading recording");
+                return;
+            }
+            if clean.is_ok() {
+                "recording upload ended before the SSH session".to_string()
+            } else {
+                "recording upload task ended without a result".to_string()
+            }
+        }
+    };
+    match action {
+        UploadFailure::Terminate(message) => {
+            tracing::warn!(%recorder, error = %err, "recording: error uploading recording (closing session)");
+            if terminate.send(message).is_err() {
+                tracing::debug!(%recorder, "recording: session ended before it could be terminated");
+            }
+        }
+        UploadFailure::FailOpen => {
+            tracing::warn!(%recorder, error = %err, "recording: error uploading recording (failing open)");
+        }
     }
 }
 
@@ -1489,6 +1508,47 @@ mod tests {
         assert!(rec.stopped, "no further cast lines are attempted");
         // And it stays fail-open: later output is still passed through without error.
         rec.record_output(b"still alive").await.expect("fail-open");
+    }
+
+    /// An upload task that goes away without reporting a result, while the session still runs,
+    /// is an upload failure: a policy that says terminate ends the session (Go reads the closed
+    /// error channel as "upload ended before the SSH session", ssh/tailssh/tailssh.go:1905-1913).
+    /// Once the session is over, the same drop is just the end of the recording.
+    #[tokio::test]
+    async fn a_vanished_upload_task_terminates_a_live_session() {
+        let terminate = || UploadFailure::Terminate("recording lost".to_string());
+
+        // Session alive: the message reaches the session.
+        let (done_tx, done_rx) = oneshot::channel::<Result<(), String>>();
+        let (_alive_tx, alive_rx) = oneshot::channel::<()>();
+        let (term_tx, term_rx) = oneshot::channel();
+        drop(done_tx);
+        watch_upload(done_rx, alive_rx, terminate(), term_tx, recorder_addr()).await;
+        assert_eq!(term_rx.await.as_deref(), Ok("recording lost"));
+
+        // Session already over: nothing to terminate.
+        let (done_tx, done_rx) = oneshot::channel::<Result<(), String>>();
+        let (alive_tx, alive_rx) = oneshot::channel::<()>();
+        let (term_tx, term_rx) = oneshot::channel();
+        drop(alive_tx);
+        drop(done_tx);
+        watch_upload(done_rx, alive_rx, terminate(), term_tx, recorder_addr()).await;
+        assert!(term_rx.await.is_err(), "an ended session is not terminated");
+
+        // Fail-open policy: the session keeps running.
+        let (done_tx, done_rx) = oneshot::channel::<Result<(), String>>();
+        let (_alive_tx, alive_rx) = oneshot::channel::<()>();
+        let (term_tx, term_rx) = oneshot::channel();
+        drop(done_tx);
+        watch_upload(
+            done_rx,
+            alive_rx,
+            UploadFailure::FailOpen,
+            term_tx,
+            recorder_addr(),
+        )
+        .await;
+        assert!(term_rx.await.is_err(), "fail-open never terminates");
     }
 
     /// Read a whole `hyper` request body.
