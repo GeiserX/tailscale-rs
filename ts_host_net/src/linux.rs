@@ -579,6 +579,10 @@ mod imp {
         installed_routes: InstalledRoutes,
         /// `throw` routes in table 52 for `HostRoutes::local_routes`.
         throw_routes: InstalledRoutes,
+        /// Throw routes belonging to the last applied configuration (separate from
+        /// `throw_routes.installed()`, which may also contain leftovers from a failed rollback
+        /// delete that must be retried rather than preserved).
+        applied_throws: Vec<IpNet>,
         /// Displaced throw routes whose rollback restore failed and that must stay retryable
         /// across applies until restored or no longer needed by a successful apply (Go retries
         /// every missing LocalRoute in `cidrDiff`, `wgengine/router/osrouter/router_linux.go:470-474,1882-1892`).
@@ -604,6 +608,7 @@ mod imp {
             Self {
                 installed_routes: InstalledRoutes::default(),
                 throw_routes: InstalledRoutes::default(),
+                applied_throws: Vec::new(),
                 pending_throw_restores: Vec::new(),
                 policy_routing: None,
                 policy_routing_v6: None,
@@ -759,7 +764,7 @@ mod imp {
             // matter in table 52 (Go addThrowRoute returns early without rules, :1220-1222).
             // The old throws stay until the routes are in, so a failed route update keeps the
             // previous LAN exceptions next to the previous routes.
-            let previous_throws = self.throw_routes.installed().to_vec();
+            let installed_throws = self.throw_routes.installed().to_vec();
             if policy_routing {
                 // Retry any displaced throw whose rollback restore failed while it remains
                 // desired, without clearing ordinary best-effort LAN refusals.
@@ -768,7 +773,7 @@ mod imp {
                 // TUN update deletes it, as Go's `RouteReplace` does (router_linux.go:1229-1233),
                 // so the prefix never goes without a route in between. A failed update puts the
                 // TUN route back below.
-                let both: Vec<IpNet> = local.iter().chain(&previous_throws).copied().collect();
+                let both: Vec<IpNet> = local.iter().chain(&installed_throws).copied().collect();
                 match self.throw_routes.apply_sets(
                     &routes.if_name,
                     &[],
@@ -803,7 +808,7 @@ mod imp {
                         ops.route_add_new(iface, net, table)
                     } else {
                         let res = ops.route_add(iface, net, table);
-                        if policy_routing && res.is_ok() && previous_throws.contains(net) {
+                        if policy_routing && res.is_ok() && installed_throws.contains(net) {
                             replaced_throws.push(*net);
                         }
                         res
@@ -825,6 +830,7 @@ mod imp {
                     // tracking the TUN route.
                     self.installed_routes.forget(self.throw_routes.installed());
                     self.throw_routes.teardown(|_, net| ops.throw_del(net));
+                    self.applied_throws.clear();
                     self.pending_throw_restores.clear();
                     Err(e)
                 }
@@ -862,7 +868,7 @@ mod imp {
                             let mut kept_throws = Vec::new();
                             let mut restored = Vec::new();
                             for net in self.throw_routes.installed().to_vec() {
-                                if previous_throws.contains(&net)
+                                if installed_throws.contains(&net)
                                     || !self.installed_routes.installed().contains(&net)
                                 {
                                     continue;
@@ -877,11 +883,13 @@ mod imp {
                                 }
                             }
                             self.throw_routes.forget(&restored);
-                            // Keep throws from the previous configuration, including pending
-                            // rollback restores that belong to it, while never overwriting a TUN
-                            // route that survived rollback.
-                            previous_throws
-                                .into_iter()
+                            // Keep throws from the last applied configuration (including pending
+                            // rollback restores that belong to it), while never overwriting a TUN
+                            // route that survived rollback, and never preserving a leftover throw
+                            // whose earlier rollback delete failed.
+                            self.applied_throws
+                                .iter()
+                                .copied()
                                 .chain(self.pending_throw_restores.iter().copied())
                                 .filter(|net| !self.installed_routes.installed().contains(net))
                                 .chain(kept_throws)
@@ -900,6 +908,14 @@ mod imp {
                             self.pending_throw_restores.retain(|net| {
                                 keep.contains(net) && !self.throw_routes.installed().contains(net)
                             });
+                            self.applied_throws = keep
+                                .iter()
+                                .copied()
+                                .filter(|net| {
+                                    self.throw_routes.installed().contains(net)
+                                        || self.pending_throw_restores.contains(net)
+                                })
+                                .collect();
                         } else {
                             // A displaced throw whose rollback restore failed must stay retryable
                             // across later applies until it is restored or a successful apply no
@@ -908,7 +924,8 @@ mod imp {
                             self.pending_throw_restores
                                 .retain(|net| !self.throw_routes.installed().contains(net));
                             for net in &replaced_throws {
-                                if !self.throw_routes.installed().contains(net)
+                                if self.applied_throws.contains(net)
+                                    && !self.throw_routes.installed().contains(net)
                                     && !self.pending_throw_restores.contains(net)
                                 {
                                     self.pending_throw_restores.push(*net);
@@ -1041,6 +1058,7 @@ mod imp {
             self.installed_routes
                 .teardown(|iface, net| ops.route_del(iface, net, table));
             self.throw_routes.teardown(|_, net| ops.throw_del(net));
+            self.applied_throws.clear();
             self.pending_throw_restores.clear();
             if self.installed_routes.is_empty()
                 && self.throw_routes.is_empty()
@@ -3594,6 +3612,57 @@ mod tests {
         fake.apply(&mut host, &drop_r, true).unwrap();
         assert_eq!(fake.kernel_entry(p), None);
         assert_eq!(fake.kernel_entry(q), Some("throw"));
+    }
+
+    /// A new throw Q whose rollback delete failed must not be treated as part of the last applied
+    /// configuration on a subsequent failed update: once deletion succeeds, rollback must remove Q
+    /// while preserving throws that belong to the last applied configuration.
+    #[test]
+    fn failed_rollback_throw_delete_is_not_preserved_as_previous_config() {
+        let p = "192.168.1.0/24";
+        let q = "192.168.2.0/24";
+        let mut fake = FakeIp::default();
+        let mut host = LinuxHostNet::new();
+
+        // Last applied configuration has throw P.
+        let mut applied = exit_routes();
+        applied.local_routes = vec![p.parse().unwrap()];
+        fake.apply(&mut host, &applied, true).unwrap();
+        assert_eq!(fake.kernel_entry(p), Some("throw"));
+        fake.take();
+
+        // Next update adds throw Q and fails an unrelated required TUN add; rollback tries to
+        // delete Q, but throw-del Q fails, leaving Q tracked in installed throws.
+        fake.fail_route = Some("10.9.0.0/16");
+        fake.fail_throw_del = Some(q);
+        let mut fail_with_q = applied.clone();
+        fail_with_q.local_routes.push(q.parse().unwrap());
+        fail_with_q.routed.push("10.9.0.0/16".parse().unwrap());
+        assert!(fake.apply(&mut host, &fail_with_q, true).is_err());
+        assert_eq!(fake.kernel_entry(p), Some("throw"));
+        assert_eq!(fake.kernel_entry(q), Some("throw"));
+        fake.take();
+
+        // Throw deletion can now succeed. The next update omits Q and still fails the required
+        // TUN add: rollback must retry deleting Q instead of preserving it, while keeping P.
+        fake.fail_throw_del = None;
+        let mut fail_without_q = applied.clone();
+        fail_without_q.routed.push("10.9.0.0/16".parse().unwrap());
+        assert!(fake.apply(&mut host, &fail_without_q, true).is_err());
+        assert_eq!(
+            fake.kernel_entry(p),
+            Some("throw"),
+            "last-applied throw P must stay preserved on rollback"
+        );
+        assert_eq!(
+            fake.kernel_entry(q),
+            None,
+            "leftover throw Q from a failed rollback must be deleted once deletion succeeds"
+        );
+        let (_, tracked_throw) = host.tracked();
+        assert!(tracked_throw.contains(&p.parse().unwrap()));
+        assert!(!tracked_throw.contains(&q.parse().unwrap()));
+        fake.teardown(&mut host);
     }
 
     /// Changing the interface name while routes are installed is rejected before touching throw
