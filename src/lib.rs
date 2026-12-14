@@ -161,7 +161,9 @@ pub use ts_control::UserProfile;
 #[doc(inline)]
 pub use ts_control::tls::{CertifiedKey, TlsAcceptor, TlsStream};
 #[doc(inline)]
-pub use ts_control::{CertError, MISSING_CERT_RPC, ServeConfig, ServeState, ServeTarget};
+pub use ts_control::{
+    CertError, ConfigError, MISSING_CERT_RPC, ServeConfig, ServeState, ServeTarget,
+};
 /// The netmap DNS configuration returned by [`Device::dns_config`] (Go `netmap.NetworkMap.DNS`).
 #[doc(inline)]
 pub use ts_control::{DnsConfig, DnsResolver, ExtraRecord};
@@ -418,6 +420,7 @@ impl Device {
     /// ```
     pub async fn new(config: &Config, auth_key: Option<String>) -> Result<Self, Error> {
         check_magic_env()?;
+        config.validate()?;
 
         // Resolve the effective registration auth key. The explicit `auth_key` argument wins; if it
         // is `None`, fall back to `config.auth_key` (Go `tsnet.Server.AuthKey`). When the
@@ -2519,6 +2522,48 @@ mod tests {
             wait.poll(&mut cx),
             std::task::Poll::Ready(Err(Error::Internal(InternalErrorKind::BadRequest)))
         ));
+    }
+
+    #[tokio::test]
+    async fn device_new_rejects_advertise_app_connector_before_control() {
+        let control = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = control.local_addr().unwrap();
+        let connections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = connections.clone();
+        let accept_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = control.accept().await {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+
+        let config = Config {
+            control_server_url: format!("http://{addr}").parse().unwrap(),
+            allow_http_key_fetch: true,
+            advertise_app_connector: true,
+            ..Default::default()
+        };
+        let res = Device::new(&config, None).await;
+        tokio::task::yield_now().await;
+        accept_task.abort();
+
+        let err = match res {
+            Ok(_) => panic!("Device::new must reject advertise_app_connector = true"),
+            Err(err) => err,
+        };
+        assert_eq!(
+            err,
+            Error::InvalidConfig(ConfigError::AppConnectorUnsupported)
+        );
+        assert!(
+            err.to_string().contains("advertise_app_connector"),
+            "error should be actionable: {err}"
+        );
+        assert_eq!(
+            connections.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "control was never dialled"
+        );
     }
 
     /// A minimal peer record with a usable IPv4 peerAPI — the shape [`Device::peer_by_name`] and

@@ -536,16 +536,19 @@ pub struct Config {
     pub hosted_services: std::sync::Arc<crate::HostedServices>,
 
     /// Whether to advertise this node as an **app connector** (Go `Prefs.AppConnector.Advertise` /
-    /// `tailscale set --advertise-connector`). When `true`, this *is* read inside `ts_control`: it
-    /// sets `HostInfo.AppConnector = Some(true)` on registration and every map request, mirroring Go's
-    /// `applyPrefsToHostinfoLocked` (`hi.AppConnector.Set(prefs.AppConnector().Advertise)`).
+    /// `tailscale set --advertise-connector`). Defaults to `false`.
     ///
-    /// Advertising the bool is the **faithful engine minimum** — exactly the boundary Go draws. The
-    /// actual app-connector *data path* (control pushing the connector's domain routes, the 4via6
-    /// domain→route mapping, the per-domain DNS observation that learns target IPs) is a separate
-    /// subsystem this fork does not implement; advertising the capability without that data path is
-    /// identical in effect to Go advertising it before control has assigned any domains. Defaults to
-    /// `false` (fail-closed): a node offers itself as an app connector only when explicitly opted in.
+    /// **Unsupported:** setting this to `true` is rejected by [`Config::validate`] (and every
+    /// client, runtime, and facade entry point) with [`ConfigError::AppConnectorUnsupported`]
+    /// before any request is sent to control. Go distinguishes live connector state from requested
+    /// preferences (`ipn/ipnlocal/local.go:3303,6298-6306,7111`) and only advertises
+    /// `HostInfo.AppConnector = true` when a connector is running (`b.appConnector != nil`). This
+    /// engine does not implement the app-connector data path (classic or conn25), so register and
+    /// map requests never advertise `true` and always send explicit `AppConnector: false`.
+    ///
+    /// Note that conn25 (`"mode": "magicip"`) client routing is selected separately from this
+    /// setting (Go `feature/conn25/conn25.go:787-809`); because this engine omits `conn25` (as Go
+    /// `tsnet` does), clients built on it cannot reach conn25 apps either.
     #[serde(default)]
     pub advertise_app_connector: bool,
 
@@ -767,6 +770,21 @@ pub trait LocalApi: Send + Sync {
 }
 
 impl Config {
+    /// Validate this configuration before connecting to control.
+    ///
+    /// Rejects [`advertise_app_connector`](Self::advertise_app_connector) `= true` with
+    /// [`ConfigError::AppConnectorUnsupported`]. Go distinguishes live connector state from
+    /// requested preferences (`ipn/ipnlocal/local.go:3303,6298-6306,7111`) and only advertises
+    /// `Hostinfo.AppConnector = true` when a connector is running (`b.appConnector != nil`). This
+    /// engine has no app-connector data path (classic or conn25), so it refuses the unsupported
+    /// request before sending any traffic to control.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.advertise_app_connector {
+            return Err(ConfigError::AppConnectorUnsupported);
+        }
+        Ok(())
+    }
+
     /// Whether this node advertises `Hostinfo.RemoteConfig` (capability version 142): the
     /// [`remote_config`](Config::remote_config) pref is on **and** the [`LocalApi`] installed on
     /// [`local_api`](Config::local_api) declares
@@ -1002,6 +1020,18 @@ impl Default for Config {
             allow_http_key_fetch: false,
         }
     }
+}
+
+/// Configuration validation error returned before connecting to control.
+#[non_exhaustive]
+#[derive(Debug, thiserror::Error, Clone, Copy, Eq, PartialEq)]
+pub enum ConfigError {
+    /// `advertise_app_connector = true` was configured, but this engine does not implement an
+    /// app connector (classic or conn25) and refuses to advertise a connector it cannot serve.
+    #[error(
+        "advertise_app_connector = true is not supported: this engine does not implement an app connector (classic or conn25); set advertise_app_connector = false"
+    )]
+    AppConnectorUnsupported,
 }
 
 /// The default-route pair an exit node advertises: `0.0.0.0/0` and `::/0`.
@@ -1450,48 +1480,47 @@ mod tests {
         assert!(!cfg.exit_node_allow_lan_access);
     }
 
-    /// End-to-end: a `Config` with `advertise_app_connector` / `auto_update_apply` set drives the
-    /// `HostInfo.AppConnector` / `HostInfo.AllowsUpdate` wire fields through the SAME expressions the
-    /// streaming map request (`client.rs`) and registration (`register.rs`) use. Guards that the
-    /// advertise fields reach the wire, and that the default config omits both keys.
+    /// End-to-end: `Config` drives `HostInfo.AppConnector` (always explicit `false`) and
+    /// `HostInfo.AllowsUpdate` through the SAME expressions the streaming map request (`client.rs`)
+    /// and registration (`register.rs`) use.
     #[test]
     fn advertise_prefs_drive_host_info_wire_fields() {
         use crate::map_request_builder::MapRequestBuilder;
 
         let node_state = ts_keys::NodeState::generate();
 
-        // Advertising config: mirrors `.app_connector(config.advertise_app_connector)` and
-        // `.allows_update(config.auto_update_apply == Some(true))` from client.rs.
+        // Auto-update advertising config (app connector stays off, validated Ok).
         let cfg = Config {
-            advertise_app_connector: true,
+            advertise_app_connector: false,
             auto_update_apply: Some(true),
             ..Default::default()
         };
+        assert_eq!(cfg.validate(), Ok(()));
         let req = MapRequestBuilder::new(&node_state)
-            .app_connector(cfg.advertise_app_connector)
+            .app_connector(false)
             .allows_update(cfg.auto_update_apply == Some(true))
             .build();
         let hi = req.host_info.unwrap();
-        assert_eq!(hi.app_connector, Some(true));
+        assert_eq!(hi.app_connector, Some(false));
         assert!(hi.allows_update);
         let v = serde_json::to_value(&hi).unwrap();
         assert_eq!(
             v.get("AppConnector").and_then(serde_json::Value::as_bool),
-            Some(true)
+            Some(false)
         );
         assert_eq!(
             v.get("AllowsUpdate").and_then(serde_json::Value::as_bool),
             Some(true)
         );
 
-        // Default config (advertise off): `AppConnector` is sent as `false` (Go calls
-        // `hi.AppConnector.Set(advertise)` unconditionally, and `.Set(false)` marshals to `false`, not
-        // omitted), while `AllowsUpdate` (a plain `omitzero` bool) IS omitted when false. This
-        // asymmetry matches Go's wire bytes exactly: a default node sends `AppConnector:false` but no
-        // `AllowsUpdate` key.
+        // Default config (advertise off): `AppConnector` is sent as `false` (Go's `.Set(false)`
+        // marshals to `false`, not omitted), while `AllowsUpdate` (a plain `omitzero` bool) IS
+        // omitted when false. This asymmetry matches Go's wire bytes exactly: a default node sends
+        // `AppConnector:false` but no `AllowsUpdate` key.
         let cfg = Config::default();
+        assert_eq!(cfg.validate(), Ok(()));
         let req = MapRequestBuilder::new(&node_state)
-            .app_connector(cfg.advertise_app_connector)
+            .app_connector(false)
             .allows_update(cfg.auto_update_apply == Some(true))
             .build();
         let hi = req.host_info.unwrap();
@@ -1558,6 +1587,30 @@ mod tests {
         assert_eq!(
             cfg.advertised_routes(),
             vec![v4("0.0.0.0/0"), v4("10.0.0.0/24"), v6("::/0")]
+        );
+    }
+
+    #[test]
+    fn validate_rejects_advertise_app_connector() {
+        // Default (unset) and explicit false stay allowed.
+        assert_eq!(Config::default().validate(), Ok(()));
+        let explicit_false = Config {
+            advertise_app_connector: false,
+            ..Default::default()
+        };
+        assert_eq!(explicit_false.validate(), Ok(()));
+
+        // Explicit true is rejected with an actionable error.
+        let enabled = Config {
+            advertise_app_connector: true,
+            ..Default::default()
+        };
+        let err = enabled.validate().unwrap_err();
+        assert_eq!(err, ConfigError::AppConnectorUnsupported);
+        let msg = err.to_string();
+        assert!(
+            msg.contains("advertise_app_connector"),
+            "error message should name the offending field: {msg}"
         );
     }
 }
