@@ -7,20 +7,28 @@ use std::{
 
 use crate::{TOKIO_RUNTIME, ffi_guard};
 
+/// The public halves of a key state's (machine, node, network-lock) keys.
 type KeyTuple = ([u8; 32], [u8; 32], [u8; 32]);
 
 /// Side table carrying `disallowed_tka_state_ids` for key states loaded through
 /// [`ts_load_key_file`] without changing the stack-allocated C ABI of [`persisted_key_state`].
+///
+/// Keyed by the derived public keys, never the private bytes, so the table does not keep a static
+/// copy of secrets the private key types zeroize on drop. One entry per loaded identity with a
+/// non-empty list; an identity with the same three keys is the same node, so sharing is correct.
 fn disallowed_tka_map() -> &'static Mutex<HashMap<KeyTuple, Vec<String>>> {
     static MAP: OnceLock<Mutex<HashMap<KeyTuple, Vec<String>>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn key_tuple(ks: &persisted_key_state) -> KeyTuple {
+    let machine: ts_keys::MachinePrivateKey = (&ks.machine_private_key).into();
+    let node: ts_keys::NodePrivateKey = (&ks.node_private_key).into();
+    let network_lock: ts_keys::NetworkLockPrivateKey = (&ks.network_lock_private_key).into();
     (
-        ks.machine_private_key.0,
-        ks.node_private_key.0,
-        ks.network_lock_private_key.0,
+        machine.public_key().to_bytes(),
+        node.public_key().to_bytes(),
+        network_lock.public_key().to_bytes(),
     )
 }
 
@@ -251,5 +259,35 @@ mod tests {
         );
 
         drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// The process-wide side table must never retain private-key bytes: the private key types
+    /// zeroize on drop, and a static copy would keep the secrets alive for the process lifetime.
+    #[test]
+    fn disallowed_tka_side_table_holds_no_private_key_bytes() {
+        let original = ts_keys::PersistState {
+            disallowed_tka_state_ids: vec!["55:66".to_string()],
+            ..Default::default()
+        };
+        let secrets = [
+            original.machine_key.to_bytes(),
+            original.node_key.to_bytes(),
+            original.network_lock_key.to_bytes(),
+        ];
+        let ks = persisted_key_state::from(original);
+
+        {
+            let map = disallowed_tka_map()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (a, b, c) in map.keys() {
+                for k in [a, b, c] {
+                    assert!(!secrets.contains(k), "side table key holds a private key");
+                }
+            }
+        }
+
+        let back = ts_keys::PersistState::from(&ks);
+        assert_eq!(back.disallowed_tka_state_ids, vec!["55:66".to_string()]);
     }
 }
