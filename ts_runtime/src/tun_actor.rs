@@ -5881,7 +5881,8 @@ mod tests {
                     ingress_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 },
             );
-            let (up, down) = OverlayToDataplane::for_test(env.datapath_activity.clone());
+            let (up, _up_rx) = OverlayToDataplane::for_test(env.datapath_activity.clone());
+            let (_down_tx, down) = tokio::sync::mpsc::unbounded_channel();
             let (ns, _pipe) = netstack::piped(netstack::netcore::Config::default());
             let channel = ns.command_channel();
             let (dns_health_tx, dns_health_rx) = watch::channel(None);
