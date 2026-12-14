@@ -142,13 +142,8 @@ impl Flow {
                 send,
             }),
         );
-        // Preserve all TCP options. This runs outside the ingress pump's
-        // batch, so the send must wake the stack itself.
-        let released = match gate {
-            Some(gate) => gate.ingress(&syn) != Admit::Dropped,
-            None => ingress.try_send(&syn),
-        };
-        released.then_some((real, rx))
+        // Preserve all TCP options.
+        inject(gate.as_ref(), &ingress, &syn).then_some((real, rx))
     }
 
     // Go wgengine/netstack/netstack.go:1721-1727. The separate buffer limits
@@ -171,6 +166,29 @@ impl Drop for Flow {
         state.flows.remove(&self.key);
         release(&mut state.ports, self.key.1.port());
     }
+}
+
+/// Hand a packet to the stack outside the ingress pump's batch, so the send
+/// must wake the stack itself.
+fn inject(gate: Option<&PortGate>, ingress: &WakingPipeSender, packet: &[u8]) -> bool {
+    match gate {
+        Some(gate) => gate.ingress(packet) != Admit::Dropped,
+        None => ingress.try_send(packet),
+    }
+}
+
+/// A reset from the peer for the half-open socket that the released SYN
+/// created. `seq` is the peer's ISN + 1, which the socket still expects while
+/// it waits for the final handshake ACK.
+fn reset_half_open(peer: SocketAddrV4, dst: SocketAddrV4, seq: u32) -> Vec<u8> {
+    let builder = etherparse::PacketBuilder::ipv4(peer.ip().octets(), dst.ip().octets(), 64)
+        .tcp(peer.port(), dst.port(), seq, 0)
+        .rst();
+    let mut packet = Vec::with_capacity(builder.size(0));
+    builder
+        .write(&mut packet, &[])
+        .expect("fixed-size IPv4 TCP reset");
+    packet
 }
 
 type AdmitSyn = dyn Fn(SocketAddrV4, SocketAddrV4, u32, &[u8]) -> bool + Send + Sync;
@@ -337,7 +355,16 @@ impl Owner {
             let syn = bytes.to_vec();
             tasks.spawn(async move {
                 let Some((real, rx)) = flow
-                    .open(dialer, class, ready, limits, gate, ingress, syn, ack)
+                    .open(
+                        dialer,
+                        class,
+                        ready,
+                        limits,
+                        gate.clone(),
+                        ingress.clone(),
+                        syn,
+                        ack,
+                    )
                     .await
                 else {
                     drop(flow);
@@ -345,9 +372,20 @@ impl Owner {
                     return;
                 };
                 drop(refuse);
-                if let Ok(Ok(overlay)) = timeout(limits.handshake, rx).await {
-                    flow.established();
-                    tcp::splice(overlay, real).await;
+                match timeout(limits.handshake, rx).await {
+                    Ok(Ok(overlay)) => {
+                        flow.established();
+                        tcp::splice(overlay, real).await;
+                    }
+                    // The peer's own reset already reached the stack.
+                    Ok(Err(_)) => {}
+                    // The released SYN left a half-open socket in the stack. If
+                    // it outlived this entry, a late ACK would establish it and
+                    // `accept` would hand it to the next flow on this four-tuple.
+                    // Reset it while the entry still blocks a new SYN.
+                    Err(_) => {
+                        inject(gate.as_ref(), &ingress, &reset_half_open(peer4, dst4, ack));
+                    }
                 }
             });
             true
@@ -647,9 +685,120 @@ mod tests {
                 .unwrap(),
             0
         );
+        if !peer_reset {
+            // The expired handshake must not leave its half-open socket behind
+            // for a late ACK to establish and hand to the next flow.
+            check_half_open_reset(&h.wire.rx.try_recv().expect("half-open reset"));
+        }
         assert!(h.calls.try_recv().is_err());
         assert!(h.wire.rx.try_recv().is_none());
         h.empty();
+    }
+
+    fn check_half_open_reset(packet: &[u8]) {
+        let ip = Ipv4Packet::new_checked(packet).unwrap();
+        assert!(ip.verify_checksum());
+        assert_eq!(ip.src_addr().octets(), [100, 64, 0, 1]);
+        assert_eq!(ip.dst_addr().octets(), [192, 0, 2, 1]);
+        let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+        assert!(tcp.verify_checksum(&ip.src_addr().into(), &ip.dst_addr().into()));
+        assert!(
+            tcp.rst() && !tcp.ack() && !tcp.syn() && !tcp.fin(),
+            "expected RST, got {tcp}"
+        );
+        assert_eq!((tcp.src_port(), tcp.dst_port()), (1234, 443));
+        // syn() uses ISN u32::MAX, so the socket expects sequence number 0.
+        assert_eq!(tcp.seq_number().0, 0);
+    }
+
+    // A late final ACK must not establish the half-open socket of a handshake
+    // whose gate entry expired: `accept` would hand it to the next flow on the
+    // same four-tuple.
+    #[tokio::test]
+    async fn syn_gate_expired_handshake_leaves_nothing_to_accept() {
+        use tokio::io::AsyncReadExt;
+        use ts_netstack_smoltcp::{
+            CreateSocket, Netstack, WakingPipeDev,
+            netcore::{self, HasChannel, NetstackControl, smoltcp::phy::Medium},
+        };
+
+        let (mut wire, stack_pipe) = WakingPipe::new(None);
+        let mut stack = Netstack::new(
+            WakingPipeDev {
+                pipe: stack_pipe,
+                mtu: 1500,
+                medium: Medium::Ip,
+            },
+            netcore::Config::default(),
+        );
+        let channel = stack.command_channel();
+        tokio::spawn(async move { stack.run_tokio().await });
+        channel.set_any_ip(true).await.unwrap();
+        let listener = channel
+            .tcp_listen("0.0.0.0:443".parse().unwrap())
+            .await
+            .unwrap();
+
+        let (tx, mut calls) = mpsc::unbounded_channel();
+        let owner = Owner::default();
+        let gate = owner.gate(
+            Arc::new(Script(tx)),
+            tokio::sync::watch::channel(RouteTable::new(["192.0.2.0/24".parse().unwrap()])).1,
+            &PortSpec::Ports(vec![443]),
+            None,
+            wire.tx.clone(),
+            Arc::new(|_| {}),
+            Limits {
+                handshake: Duration::from_millis(300),
+                ..Limits::new(false)
+            },
+        );
+        owner
+            .listeners(Arc::new(Script(mpsc::unbounded_channel().0)))
+            .registered(443);
+
+        assert!(gate.consume(&syn(1234)));
+        let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let real = TcpStream::connect(backend.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut server, _) = backend.accept().await.unwrap();
+        calls.recv().await.unwrap().send(Ok(real)).unwrap();
+
+        // The released SYN reaches the stack, which answers with a SYN-ACK.
+        let synack = timeout(Duration::from_secs(5), wire.rx.recv_async())
+            .await
+            .unwrap()
+            .unwrap();
+        let ip = Ipv4Packet::new_checked(&synack[..]).unwrap();
+        let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+        assert!(tcp.syn() && tcp.ack(), "expected SYN-ACK, got {tcp}");
+        let server_isn = tcp.seq_number().0 as u32;
+
+        // The handshake times out and the backend is closed.
+        assert_eq!(
+            timeout(Duration::from_secs(5), server.read(&mut [0]))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+
+        // Only now does the peer's final ACK arrive.
+        let mut ack = Vec::new();
+        etherparse::PacketBuilder::ipv4([100, 64, 0, 1], [192, 0, 2, 1], 64)
+            .tcp(1234, 443, 0, 1000)
+            .ack(server_isn.wrapping_add(1))
+            .write(&mut ack, &[])
+            .unwrap();
+        assert!(!gate.consume(&ack));
+        assert!(wire.tx.try_send(&ack));
+        assert!(
+            timeout(Duration::from_secs(1), listener.accept())
+                .await
+                .is_err(),
+            "the expired handshake's socket was established"
+        );
     }
 
     #[tokio::test]
