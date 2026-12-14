@@ -238,6 +238,53 @@ mod test {
     const SRC: IpAddr = IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4));
     const DST: IpAddr = IpAddr::V4(Ipv4Addr::new(5, 6, 7, 8));
 
+    /// A source Go refuses (`10.0.0.1/8`, host bits set) is skipped, never masked to
+    /// `10.0.0.0/8`: the compiled rule must not admit `10.9.9.9`, while the valid source in the
+    /// same rule still matches (Go `MatchesFromFilterRules`, `wgengine/filter/tailcfg.go:62-71`).
+    #[test]
+    fn refused_source_is_skipped_not_widened() {
+        let rule = serde_json::from_str::<pf_serde::FilterRule>(
+            r#"{ "SrcIPs": ["10.0.0.1/8", "1.2.3.4"], "DstPorts": [{ "IP": "*", "Ports": { "First": 80, "Last": 80 } }] }"#,
+        )
+        .expect("decodes");
+        let rule = rule_to_pf(&rule).expect("network rule");
+
+        let packet = |src: IpAddr| pf::PacketInfo {
+            src,
+            dst: DST,
+            ip_proto: PROTO,
+            port: PORT,
+            l4: pf::L4Header::Unknown,
+        };
+        assert!(rule.matches(&packet(SRC), core::iter::empty::<&str>()));
+        assert!(!rule.matches(
+            &packet(IpAddr::V4(Ipv4Addr::new(10, 9, 9, 9))),
+            core::iter::empty::<&str>()
+        ));
+        assert!(!rule.matches(
+            &packet(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
+            core::iter::empty::<&str>()
+        ));
+    }
+
+    /// A rule whose only destination Go refuses matches nothing.
+    #[test]
+    fn rule_with_every_destination_refused_matches_nothing() {
+        let rule = serde_json::from_str::<pf_serde::FilterRule>(
+            r#"{ "SrcIPs": ["*"], "DstPorts": [{ "IP": "5.6.7.8/8", "Ports": { "First": 0, "Last": 65535 } }] }"#,
+        )
+        .expect("decodes");
+        let rule = rule_to_pf(&rule).expect("network rule");
+        let packet = pf::PacketInfo {
+            src: SRC,
+            dst: DST,
+            ip_proto: PROTO,
+            port: PORT,
+            l4: pf::L4Header::Unknown,
+        };
+        assert!(!rule.matches(&packet, core::iter::empty::<&str>()));
+    }
+
     /// `retain_cap_grants` keeps application-rule grants (which `rule_to_pf` drops), and `caps_for`
     /// unions the caps of every grant matching the `src -> dst` flow — Go `Filter.CapsWithValues`.
     #[test]

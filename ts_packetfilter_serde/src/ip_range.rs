@@ -12,7 +12,7 @@ use nom::{
     branch::alt,
     bytes::is_not,
     character::char,
-    combinator::{rest, value},
+    combinator::{all_consuming, rest, value},
     sequence::separated_pair,
 };
 
@@ -142,17 +142,18 @@ impl<'a> TryFrom<&'a str> for IpRange {
     type Error = nom::error::Error<&'a str>;
 
     fn try_from(s: &'a str) -> Result<Self, Self::Error> {
-        let (rest, val) = Self::parser().parse_complete(s).finish()?;
-
-        debug_assert!(rest.is_empty());
-
-        Ok(val)
+        all_consuming(Self::parser())
+            .parse_complete(s)
+            .finish()
+            .map(|(_, val)| val)
     }
 }
 
+/// Go `parseIPSet` (`wgengine/filter/tailcfg.go:139-145`) takes the wildcard only when the whole
+/// entry is `*`. Anything after it (`*foo`) must fail, never widen to every address.
 #[inline]
 fn parse_wildcard(s: &str) -> IResult<&str, IpRange> {
-    value(IpRange::Wildcard, char('*')).parse_complete(s)
+    value(IpRange::Wildcard, all_consuming(char('*'))).parse_complete(s)
 }
 
 fn parse_range(s: &str) -> IResult<&str, IpRange> {
@@ -161,18 +162,40 @@ fn parse_range(s: &str) -> IResult<&str, IpRange> {
         char('-'),
         rest.map_res(IpAddr::from_str),
     )
-    .map_opt(|(x, y)| (x.is_ipv4() == y.is_ipv4()).then_some((x, y)))
+    // Go `netipx.IPRange.IsValid` (`wgengine/filter/tailcfg.go:173-176`): both ends of one
+    // family, and the start not after the end.
+    .map_opt(|(x, y)| (x.is_ipv4() == y.is_ipv4() && x <= y).then_some((x, y)))
     .map(|(x, y)| IpRange::Range(RangeInclusive::new(x, y)))
     .parse_complete(s)
 }
 
 fn parse_prefix(s: &str) -> IResult<&str, IpRange> {
-    alt((
-        rest.map_res(IpNet::from_str),
-        rest.map_res(IpAddr::from_str).map(IpNet::from),
-    ))
-    .map(|n| IpRange::Prefix(n.trunc()))
-    .parse_complete(s)
+    rest.map_opt(prefix_from_str)
+        .map(IpRange::Prefix)
+        .parse_complete(s)
+}
+
+/// Go `parseIPSet` for a CIDR or a bare address (`wgengine/filter/tailcfg.go:147-157` and
+/// `:179-183`).
+///
+/// A CIDR goes through `netip.ParsePrefix`, so the address is a strict one (no IPv4 octet with a
+/// leading zero, no IPv6 zone) and the length is plain decimal with no sign and no leading zero.
+/// `ipnet`'s own parser accepts `010.0.0.0/8` and `10.0.0.0/08`, so it is not used here. A CIDR
+/// with host bits set (`10.0.0.1/8`) is refused, never masked: masking would widen the entry to
+/// the whole network.
+fn prefix_from_str(s: &str) -> Option<IpNet> {
+    let Some((addr, len)) = s.split_once('/') else {
+        return IpAddr::from_str(s).ok().map(IpNet::from);
+    };
+    let addr = IpAddr::from_str(addr).ok()?;
+    if len.is_empty()
+        || !len.bytes().all(|b| b.is_ascii_digit())
+        || (len.len() > 1 && len.starts_with('0'))
+    {
+        return None;
+    }
+    let net = IpNet::new(addr, len.parse().ok()?).ok()?;
+    (net == net.trunc()).then_some(net)
 }
 
 impl serde::Serialize for IpRange {
@@ -209,6 +232,72 @@ mod test {
     use proptest::prelude::*;
 
     use super::*;
+
+    #[test]
+    fn rejects_prefixes_with_host_bits() {
+        // Go's parseIPSet rejects these instead of masking them.
+        assert!(IpRange::try_from("10.0.0.1/8").is_err());
+        assert!(IpRange::try_from("2001:db8::1/64").is_err());
+    }
+
+    /// Everything Go's `parseIPSet` refuses (`wgengine/filter/tailcfg.go:134-184`), checked
+    /// against `netip.ParsePrefix`/`ParseAddr` and `netipx.IPRange.IsValid`. Each of these used to
+    /// parse here, most of them into a range wider than the entry.
+    #[test]
+    fn rejects_what_go_parse_ip_set_rejects() {
+        for input in [
+            "*foo",
+            "**",
+            "010.0.0.0/8",
+            "10.0.0.0/08",
+            "10.0.0.0/+8",
+            "10.0.0.0/",
+            "10.0.0.0/33",
+            "2001:db8::/064",
+            "2001:db8::/129",
+            "fe80::%eth0/64",
+            "010.0.0.1",
+            "10.0.0.9-10.0.0.1",
+            "2001:db8::9-2001:db8::1",
+            "1.2.3.4-1.2.3.5/32",
+            "cap:tailscale.com/x",
+            "",
+        ] {
+            assert!(
+                IpRange::try_from(input).is_err(),
+                "{input:?} must not parse"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_single_address_ranges() {
+        assert_eq!(
+            IpRange::try_from("10.0.0.1-10.0.0.1").unwrap(),
+            IpRange::Range("10.0.0.1".parse().unwrap()..="10.0.0.1".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn accepts_masked_prefixes_and_bare_ips() {
+        let cases = [
+            ("10.0.0.0/8", "10.0.0.0/8"),
+            ("10.0.0.1", "10.0.0.1/32"),
+            ("2001:db8::/64", "2001:db8::/64"),
+            ("2001:db8::1", "2001:db8::1/128"),
+            ("0.0.0.0/0", "0.0.0.0/0"),
+            ("::/0", "::/0"),
+            ("10.0.0.1/32", "10.0.0.1/32"),
+            ("::ffff:10.0.0.0/104", "::ffff:10.0.0.0/104"),
+        ];
+
+        for (input, expected) in cases {
+            assert_eq!(
+                IpRange::try_from(input).unwrap(),
+                IpRange::Prefix(expected.parse().unwrap())
+            );
+        }
+    }
 
     #[test]
     fn valid_src_ip() {
