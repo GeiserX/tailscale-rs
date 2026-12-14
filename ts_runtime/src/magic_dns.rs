@@ -2068,16 +2068,23 @@ pub struct DnsQueryResult {
 }
 
 impl kameo::Actor for MagicDnsActor {
-    type Args = (Env, Channel, crate::packetfilter::LiveFilterRx);
+    type Args = (
+        Env,
+        Channel,
+        crate::packetfilter::LiveFilterRx,
+        watch::Receiver<crate::packetfilter::CapGrants>,
+    );
     type Error = Error;
 
     /// `filter_rx` is the live compiled packet filter for the peerAPI DoH source gate
-    /// (`peerapi_doh::dns_source_allowed`, Go `isPeerAPIDNSAllowed`), handed in from
-    /// `Runtime::spawn` rather than subscribed to here. It is deliberately not part of [`DnsView`]:
-    /// it is not DNS data and it updates on its own cadence (a netmap can carry a new filter without
-    /// a new DNS config, and the other way round).
+    /// (`peerapi_doh::dns_source_allowed`, Go `isPeerAPIDNSAllowed`), and `cap_grants_rx` is the
+    /// live retained application-rule peer-capability grants for the peerAPI handler gates
+    /// (`peerapi::gate_taildrop`, `peerapi::gate_ingress`, Go `nodeBackend.PeerCaps`), handed in
+    /// from `Runtime::spawn` rather than subscribed to here. Neither is part of [`DnsView`]: they
+    /// are not DNS data and update on their own cadence (a netmap can carry a new filter without a
+    /// new DNS config, and the other way round).
     async fn on_start(
-        (env, channel, filter_rx): Self::Args,
+        (env, channel, filter_rx, cap_grants_rx): Self::Args,
         slf: ActorRef<Self>,
     ) -> Result<Self, Self::Error> {
         env.subscribe::<Arc<ts_control::StateUpdate>>(&slf).await?;
@@ -2131,6 +2138,7 @@ impl kameo::Actor for MagicDnsActor {
                 listener,
                 view_rx,
                 filter_rx,
+                cap_grants_rx,
                 env.forward_exit_egress,
                 env.exit_host_resolver(),
                 env.taildrop_store.clone(),

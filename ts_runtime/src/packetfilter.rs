@@ -27,6 +27,10 @@ pub struct PacketfilterUpdater {
     /// on the bus (no replay), but `Runtime::whois` needs the *current* grants on demand, so they
     /// ride a `watch` cell whose receiver `Runtime` holds — mirroring `active_exit_rx`/`state_rx`.
     cap_grants_tx: watch::Sender<CapGrants>,
+    /// The cap-grants control's latest packet filter carried. Kept even while
+    /// [`effective_cap_grants`](Self::effective_cap_grants) withholds them, so they come back when
+    /// the filter is accepted again.
+    retained_cap_grants: CapGrants,
     /// Sender for the live compiled filter the peerAPI DoH source gate reads on demand
     /// ([`LiveFilterRx`]). Written here, at the point of compilation, rather than by a bus
     /// subscriber downstream: the bus has no replay (see [`LiveFilterRx`]), so this cell is what the
@@ -120,6 +124,7 @@ impl kameo::Actor for PacketfilterUpdater {
             pf_state: Default::default(),
             self_addrs: Vec::new(),
             cap_grants_tx,
+            retained_cap_grants: Default::default(),
             live_filter_tx,
             unlocked_allowed_ips: Default::default(),
             unlocked_nodes_permitted: false,
@@ -142,6 +147,23 @@ impl PacketfilterUpdater {
             self.wrap_for_publication(ts_packetfilter::HashbrownFilter::default())
         } else {
             self.wrap_for_publication(self.pf_state.clone())
+        }
+    }
+
+    /// The cap-grants to publish to WhoIs and the peerAPI handler gates. In Go a peer's
+    /// capabilities come from the installed filter itself (`nodeBackend.peerCapsLocked` calls
+    /// `filt.CapsWithValues`, `ipn/ipnlocal/node_backend.go:455-479`), so when that filter is built
+    /// without control's rules it carries no capabilities either: the deny-all that replaces a
+    /// filter granting an unlocked peer access (`packetFilter = nil`,
+    /// `ipn/ipnlocal/local.go:3636-3638`, then `filter.New(nil, ...)`) and the shields-up filter
+    /// (`filter.NewShieldsUpFilter`, `ipn/ipnlocal/local.go:3719-3721`,
+    /// `wgengine/filter/filter.go:208-216`). Withhold the grants in both cases, so a rejected
+    /// filter cannot still award `file-send` or `ingress`.
+    fn effective_cap_grants(&self) -> CapGrants {
+        if self.unlocked_nodes_permitted || self.env.block_incoming {
+            CapGrants::default()
+        } else {
+            self.retained_cap_grants.clone()
         }
     }
 
@@ -255,12 +277,16 @@ impl Message<Arc<ts_control::StateUpdate>> for PacketfilterUpdater {
             self.self_addrs = self_node_addresses(self_node, self.env.enable_ipv6);
         }
 
-        // Surface the retained cap-grants for flow-scoped WhoIs. They ride the same response as the
-        // compiled filter (`Some` exactly when `packetfilter` is `Some`), so update the cell here —
-        // `send_replace` keeps the latest current even with no active receiver.
-        if let Some(grants) = &state_update.cap_grants {
-            self.cap_grants_tx.send_replace(Arc::new(grants.clone()));
-        }
+        // Retain the cap-grants for flow-scoped WhoIs and the peerAPI gates. They ride the same
+        // response as the compiled filter (`Some` exactly when `packetfilter` is `Some`). They are
+        // published below, once this response's filter verdict is known.
+        let grants_changed = match &state_update.cap_grants {
+            Some(grants) => {
+                self.retained_cap_grants = Arc::new(grants.clone());
+                true
+            }
+            None => false,
+        };
 
         // Track the unlocked peers *before* judging the filter: a single response carries both, and
         // a filter compiled against last response's peer set is exactly the gap this check closes.
@@ -276,12 +302,22 @@ impl Message<Arc<ts_control::StateUpdate>> for PacketfilterUpdater {
         };
 
         if !filter_changed && !peers_changed {
+            if grants_changed {
+                self.cap_grants_tx.send_replace(self.effective_cap_grants());
+            }
             return;
         }
 
         // Go re-runs this whenever either side moves, so a netmap that only *adds* an unlocked peer
         // invalidates a filter that was fine when it was compiled.
         let verdict_changed = self.reassess_unlocked_nodes();
+
+        // `send_replace` keeps the latest current even with no active receiver. Written before the
+        // filter cell, so a reader that sees the new filter never pairs it with the grants of a
+        // filter that was rejected.
+        if grants_changed || verdict_changed {
+            self.cap_grants_tx.send_replace(self.effective_cap_grants());
+        }
 
         if !filter_changed && !verdict_changed {
             return;
@@ -779,5 +815,119 @@ mod unlocked_node_tests {
             !*health_rx.borrow(),
             "the warning clears once the filter is acceptable again (Go `SetHealthy`)"
         );
+    }
+
+    /// A filter control sent with a `file-send` grant to `100.64.0.0/24`.
+    fn netmap_with_grant(
+        peer_update: Option<ts_control::PeerUpdate>,
+    ) -> Arc<ts_control::StateUpdate> {
+        let mut update =
+            Arc::try_unwrap(netmap(peer_update, Some(vec![tcp_rule("100.64.0.0/24")]))).unwrap();
+        update.cap_grants = Some(vec![ts_packetfilter_state::CapGrant {
+            src_pfxs: vec!["100.64.0.0/24".parse().unwrap()],
+            src_node_caps: Vec::new(),
+            dst_pfxs: vec!["100.64.0.1/32".parse().unwrap()],
+            caps: [("https://tailscale.com/cap/file-send".to_owned(), Vec::new())].into(),
+        }]);
+        Arc::new(update)
+    }
+
+    /// Stand up the production updater with `block_incoming` as given, returning the live-filter
+    /// and cap-grant cells it writes.
+    fn updater_with_grants(
+        block_incoming: bool,
+    ) -> (
+        ActorRef<PacketfilterUpdater>,
+        LiveFilterRx,
+        watch::Receiver<CapGrants>,
+    ) {
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let cfg = crate::env::ForwarderConfig {
+            block_incoming,
+            ..forwarder_cfg()
+        };
+        let env = crate::env::Env::new(ts_keys::NodeState::generate(), shutdown_rx, cfg);
+        let (cap_grants_tx, cap_grants_rx) = watch::channel(Default::default());
+        let (filter_tx, filter_rx) = watch::channel(None);
+        let (health_tx, _health_rx) = watch::channel(false);
+        let updater = PacketfilterUpdater::spawn((env, cap_grants_tx, filter_tx, health_tx));
+        (updater, filter_rx, cap_grants_rx)
+    }
+
+    /// Go reads a peer's capabilities out of the installed filter (`nodeBackend.peerCapsLocked`,
+    /// `ipn/ipnlocal/node_backend.go:455-479`). The deny-all that replaces a filter granting an
+    /// unlocked peer access is built from no rules (`ipn/ipnlocal/local.go:3636-3638`), so it awards
+    /// no capability either. The grants come back with the filter once the peer is gone.
+    #[tokio::test]
+    async fn a_rejected_filter_withholds_its_cap_grants_until_it_is_accepted_again() {
+        let (updater, mut filter_rx, grants_rx) = updater_with_grants(false);
+
+        deliver(
+            &updater,
+            &mut filter_rx,
+            netmap_with_grant(Some(ts_control::PeerUpdate::Full(vec![peer(9, false)]))),
+        )
+        .await;
+        assert_eq!(
+            grants_rx.borrow().len(),
+            1,
+            "an accepted filter's grants are published"
+        );
+
+        deliver(
+            &updater,
+            &mut filter_rx,
+            netmap(
+                Some(ts_control::PeerUpdate::Delta {
+                    upsert: vec![peer(9, true)],
+                    remove: vec![],
+                }),
+                None,
+            ),
+        )
+        .await;
+        assert!(!admits(&filter_rx, "100.64.0.9"));
+        assert!(
+            grants_rx.borrow().is_empty(),
+            "a rejected filter must not still award capabilities"
+        );
+
+        // A new filter in the same rejected state carries grants too: they stay withheld.
+        deliver(&updater, &mut filter_rx, netmap_with_grant(None)).await;
+        assert!(grants_rx.borrow().is_empty());
+
+        deliver(
+            &updater,
+            &mut filter_rx,
+            netmap(
+                Some(ts_control::PeerUpdate::Delta {
+                    upsert: vec![],
+                    remove: vec![9],
+                }),
+                None,
+            ),
+        )
+        .await;
+        assert!(admits(&filter_rx, "100.64.0.9"));
+        assert_eq!(
+            grants_rx.borrow().len(),
+            1,
+            "the retained grants return with the filter, without control resending them"
+        );
+    }
+
+    /// Go's shields-up filter is built from no rules (`filter.NewShieldsUpFilter`,
+    /// `wgengine/filter/filter.go:208-216`, installed at `ipn/ipnlocal/local.go:3719-3721`), so a
+    /// shielded node reports no peer capabilities.
+    #[tokio::test]
+    async fn shields_up_publishes_no_cap_grants() {
+        let (updater, mut filter_rx, grants_rx) = updater_with_grants(true);
+        deliver(
+            &updater,
+            &mut filter_rx,
+            netmap_with_grant(Some(ts_control::PeerUpdate::Full(vec![peer(9, false)]))),
+        )
+        .await;
+        assert!(grants_rx.borrow().is_empty());
     }
 }
