@@ -1407,6 +1407,58 @@ mod replay {
         rig.state(DeviceState::Expired).await;
     }
 
+    /// Expired maps for the old key A that the old poll queued are not the new login's failures,
+    /// even when they are handled after that login's result: they must not trip the re-auth
+    /// circuit breaker before a map for the new key decides.
+    #[tokio::test(start_paused = true)]
+    async fn old_key_expired_maps_after_the_login_result_do_not_trip_the_breaker() {
+        let _clock = test_clock::install(at(0));
+        let rig = Rig::with(Setup {
+            auth_key: true,
+            open_commands: true,
+            ..Setup::default()
+        })
+        .await;
+        let peers = [row("a", 2, 2)];
+        rig.map(E0, Some(at(600)), &peers).await;
+        rig.state(DeviceState::Running).await;
+
+        rig.map(E0, Some(at(-60)), &peers).await;
+        rig.state(DeviceState::Reauthenticating).await;
+        let login_b = rig.runner.ask(CurrentLogin).await.unwrap().0;
+        rig.status(Status {
+            auth: Some(AuthOutcome {
+                login_gen: login_b,
+                kind: AuthKind::Succeeded,
+            }),
+            ..rig.login_result(AuthKind::Succeeded)
+        })
+        .await;
+
+        for _ in 0..crate::control_runner::MAX_REAUTH_ATTEMPTS + 1 {
+            rig.map(E0, Some(at(-60)), &peers).await;
+            rig.settle().await;
+            assert_eq!(*rig.state.borrow(), DeviceState::Reauthenticating);
+            assert_eq!(
+                rig.runner.ask(CurrentLogin).await.unwrap().0,
+                login_b,
+                "an old-key map must not start another rotation"
+            );
+            assert!(rig.last().withdrawn);
+        }
+
+        // The new key's own map restores the device.
+        let key_b = ts_keys::NodeKeyPair::new().public;
+        rig.status(map_status(
+            E0,
+            rig.self_node(key_b, Some(at(600))),
+            &peers,
+            None,
+        ))
+        .await;
+        rig.state(DeviceState::Running).await;
+    }
+
     /// A cache without a self node says nothing about the key: nothing is stamped.
     #[tokio::test(start_paused = true)]
     async fn a_cache_with_no_self_node_is_not_stamped() {
