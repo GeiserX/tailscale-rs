@@ -823,9 +823,11 @@ mod imp {
             };
             // Old throws a TUN route replaced in table 52 during this apply (`route replace`).
             let replaced_throws = std::cell::RefCell::new(Vec::new());
-            // Fallback throws restored atomically during rollback of a newly added TUN route.
-            let mut restored_fallback_throws = Vec::new();
+            // Throws (fallback or displaced committed) restored atomically during rollback of a
+            // newly added TUN route.
+            let mut restored_throws = Vec::new();
             let fallback_throws = &self.fallback_throws;
+            let applied_throws = &self.applied_throws;
             let result = self.installed_routes.apply(
                 routes,
                 include_v6,
@@ -841,14 +843,20 @@ mod imp {
                     }
                 },
                 |iface, net| {
-                    // Rollback of a newly added TUN route for a fallback prefix replaces it with
-                    // its fallback throw atomically via `route replace` instead of deleting the
-                    // route and leaving table 52 empty for that prefix. If the throw add fails,
-                    // `apply_sets` keeps the TUN route tracked, so table 52 still holds a route.
-                    if policy_routing && !added_rules && fallback_throws.contains(net) {
+                    // Rollback of a newly added TUN route for a fallback prefix or a displaced
+                    // committed throw replaces it with its throw atomically via `route replace`
+                    // instead of deleting the route and leaving table 52 empty for that prefix. If
+                    // the throw add fails, `apply_sets` keeps the TUN route tracked, so table 52
+                    // still holds a specific route rather than falling through to an exit default.
+                    if policy_routing
+                        && !added_rules
+                        && (fallback_throws.contains(net)
+                            || (applied_throws.contains(net)
+                                && replaced_throws.borrow().contains(net)))
+                    {
                         let res = ops.throw_add(net);
                         if res.is_ok() {
-                            restored_fallback_throws.push(*net);
+                            restored_throws.push(*net);
                         }
                         res
                     } else {
@@ -857,10 +865,10 @@ mod imp {
                 },
             );
             let mut replaced_throws = replaced_throws.into_inner();
-            for net in &restored_fallback_throws {
+            for net in &restored_throws {
                 self.throw_routes.record(&routes.if_name, *net);
             }
-            replaced_throws.retain(|net| !restored_fallback_throws.contains(net));
+            replaced_throws.retain(|net| !restored_throws.contains(net));
             // A cleanup failure leaves the new routes in, as a success does.
             let routes_in = matches!(result, Ok(()) | Err(HostNetError::RouteCleanup(_)));
             match result {
@@ -927,7 +935,7 @@ mod imp {
                                 if self.installed_routes.installed().contains(&net) {
                                     continue;
                                 }
-                                if restored_fallback_throws.contains(&net) {
+                                if restored_throws.contains(&net) {
                                     remaining_fallbacks.push(net);
                                     continue;
                                 }
@@ -943,14 +951,21 @@ mod imp {
                                 }
                             }
                             self.fallback_throws = remaining_fallbacks;
-                            // A new throw replaced a TUN route the rollback still tracks. Put
-                            // the TUN route back over it with `route replace`, so the prefix keeps
-                            // a route in table 52. If that fails, keep the throw as a fallback and
-                            // stop tracking the TUN route, so a later apply retries restoring it.
+                            // A new throw replaced a TUN route the rollback still tracks. If the
+                            // throw is a pending restore of a committed throw, it replaced a
+                            // leftover rollback TUN route: keep the restored throw and forget the
+                            // TUN route. Otherwise put the committed TUN route back over the new
+                            // throw with `route replace`, so the prefix keeps a route in table 52.
+                            // If that fails, keep the throw as a fallback and stop tracking the
+                            // TUN route, so a later apply retries restoring it.
                             for net in self.throw_routes.installed().to_vec() {
                                 if installed_throws.contains(&net)
                                     || !self.installed_routes.installed().contains(&net)
                                 {
+                                    continue;
+                                }
+                                if self.pending_throw_restores.contains(&net) {
+                                    self.installed_routes.forget(&[net]);
                                     continue;
                                 }
                                 match ops.route_add(&routes.if_name, &net, table) {
@@ -3033,18 +3048,18 @@ mod tests {
             [
                 "route-add tun0 192.168.1.0/24 table 52",
                 "route-add tun0 10.9.0.0/16 table 52",
-                "route-del tun0 192.168.1.0/24 table 52",
                 "throw-add 192.168.1.0/24",
             ]
         );
     }
 
-    /// If rollback cannot delete the TUN route that overwrote a throw, the throw is not restored
-    /// over it, but it is no longer counted as installed either: once that TUN route goes, the
-    /// next apply that wants the LAN exception adds the throw again.
+    /// If rollback cannot restore a displaced committed throw over the newly added TUN route, the
+    /// TUN route stays tracked in table 52 and the throw is forgotten. Once the transient throw
+    /// error clears, the next apply that wants the LAN exception adds the throw again and forgets
+    /// the overwritten TUN route even if `route-del` fails (`RouteCleanup`).
     #[test]
     fn failed_rollback_over_an_overwritten_throw_restores_it_later() {
-        let fake = FakeIp {
+        let mut fake = FakeIp {
             fail_route: Some("10.9.0.0/16"),
             ..FakeIp::default()
         };
@@ -3055,7 +3070,7 @@ mod tests {
         fake.apply(&mut host, &desired, true).unwrap();
         fake.take();
 
-        fake.fail_route_del.set(Some("192.168.1.0/24"));
+        fake.fail_throw = Some("192.168.1.0/24");
         desired.routed.push("192.168.1.0/24".parse().unwrap());
         desired.routed.push("10.9.0.0/16".parse().unwrap());
         assert!(fake.apply(&mut host, &desired, true).is_err());
@@ -3064,27 +3079,16 @@ mod tests {
             [
                 "route-add tun0 192.168.1.0/24 table 52",
                 "route-add tun0 10.9.0.0/16 table 52",
-                "route-del tun0 192.168.1.0/24 table 52",
-            ]
-        );
-
-        // A failing next update that wants the prefix as a LAN throw puts the still-tracked
-        // TUN route back over the new throw, so table 52 never loses the prefix.
-        let mut next_fail = lan_only.clone();
-        next_fail.routed.push("10.9.0.0/16".parse().unwrap());
-        assert!(fake.apply(&mut host, &next_fail, true).is_err());
-        assert_eq!(
-            fake.take(),
-            [
                 "throw-add 192.168.1.0/24",
-                "route-add tun0 10.9.0.0/16 table 52",
-                "route-add tun0 192.168.1.0/24 table 52",
             ]
         );
+        assert_eq!(fake.kernel_entry("192.168.1.0/24"), Some("unicast"));
 
         // A route cleanup failure after `throw-add` already replaced the TUN route in table 52
         // keeps the throw and stops tracking the overwritten TUN route, so a later switch back
         // to TUN re-adds it instead of deleting the throw and leaving table 52 empty.
+        fake.fail_throw = None;
+        fake.fail_route_del.set(Some("192.168.1.0/24"));
         assert!(matches!(
             fake.apply(&mut host, &lan_only, true),
             Err(HostNetError::RouteCleanup(_))
@@ -3418,11 +3422,11 @@ mod tests {
         );
     }
 
-    /// When a TUN route overwrites a tracked throw and a later required add fails, rollback
-    /// deletes the TUN route and tries to restore the throw. If that restore fails, the throw
-    /// must stay retryable on the next update instead of being permanently refused (Go retries
-    /// every missing LocalRoute in `cidrDiff`, router_linux.go:470-474,1882-1892). If rollback
-    /// could not delete the TUN route, the surviving TUN route is never overwritten by a throw.
+    /// When a TUN route overwrites a tracked committed throw and a later required add fails,
+    /// rollback replaces TUN P with throw P atomically. If that restore fails, TUN P stays
+    /// installed and tracked in table 52 and the throw stays retryable on the next update instead
+    /// of being permanently refused (Go retries every missing LocalRoute in `cidrDiff`,
+    /// router_linux.go:470-474,1882-1892).
     #[test]
     fn failed_rollback_throw_restore_is_retried_on_next_apply() {
         let p = "192.168.1.0/24";
@@ -3433,15 +3437,15 @@ mod tests {
         fake.apply(&mut host, &lan_local, true).unwrap();
         fake.take();
 
-        // Required add of 10.9.0.0/16 fails after TUN P replaced throw P; rollback deletes TUN P
-        // and fails to restore throw P.
+        // Required add of 10.9.0.0/16 fails after TUN P replaced throw P; atomic rollback fails to
+        // restore throw P, so TUN P stays in table 52 and tracked rather than leaving a gap.
         fake.fail_route = Some("10.9.0.0/16");
         fake.fail_throw = Some(p);
         let mut failing_tun = exit_routes();
         failing_tun.routed.push(p.parse().unwrap());
         failing_tun.routed.push("10.9.0.0/16".parse().unwrap());
         assert!(fake.apply(&mut host, &failing_tun, true).is_err());
-        assert_eq!(fake.kernel_entry(p), None);
+        assert_eq!(fake.kernel_entry(p), Some("unicast"));
         fake.take();
 
         // Once the transient throw error clears, the next apply wanting P as a local exception
@@ -3449,19 +3453,26 @@ mod tests {
         fake.fail_route = None;
         fake.fail_throw = None;
         fake.apply(&mut host, &lan_local, true).unwrap();
-        assert_eq!(fake.take(), [format!("throw-add {p}")]);
+        assert_eq!(
+            fake.take(),
+            [
+                format!("throw-add {p}"),
+                format!("route-del tun0 {p} table 52"),
+            ]
+        );
         assert_eq!(fake.kernel_entry(p), Some("throw"));
 
-        // If rollback could not delete TUN P, do not replace that surviving TUN route with a throw.
+        // Because rollback restores committed throw P via `throw-add` (`route replace`) without
+        // deleting TUN P first, a `route-del` failure on P does not block restoring the throw.
         fake.fail_route = Some("10.9.0.0/16");
         fake.fail_route_del.set(Some(p));
         assert!(fake.apply(&mut host, &failing_tun, true).is_err());
         let log = fake.take();
         assert!(
-            !log.contains(&format!("throw-add {p}")),
-            "must not overwrite surviving TUN route: {log:?}"
+            log.contains(&format!("throw-add {p}")),
+            "atomic rollback must restore committed throw P without route-del: {log:?}"
         );
-        assert_eq!(fake.kernel_entry(p), Some("unicast"));
+        assert_eq!(fake.kernel_entry(p), Some("throw"));
     }
 
     /// A displaced throw whose rollback restore failed must stay retryable across multiple
@@ -3480,22 +3491,29 @@ mod tests {
         assert_eq!(fake.kernel_entry(p), Some("throw"));
         fake.take();
 
-        // Displace throw P with a required TUN route, then fail a later required add so rollback
-        // deletes TUN P and fails to restore throw P.
+        // Displace throw P with a required TUN route, then fail a later required add while
+        // throw-add P fails so atomic rollback keeps TUN P tracked and leaves P pending.
         fake.fail_route = Some("10.9.0.0/16");
         fake.fail_throw = Some(p);
         let mut failing_tun = exit_routes();
         failing_tun.routed.push(p.parse().unwrap());
         failing_tun.routed.push("10.9.0.0/16".parse().unwrap());
         assert!(fake.apply(&mut host, &failing_tun, true).is_err());
-        assert_eq!(fake.kernel_entry(p), None);
+        assert_eq!(fake.kernel_entry(p), Some("unicast"));
         fake.take();
 
         // Next apply wants P while throw-add P still fails. Required routes succeed, so the apply
-        // returns Ok(()), and P is retried and fails again.
+        // returns Ok(()): P's throw-add is retried and fails again, and the leftover TUN P is
+        // removed.
         fake.fail_route = None;
         fake.apply(&mut host, &lan_local, true).unwrap();
-        assert_eq!(fake.take(), [format!("throw-add {p}")]);
+        assert_eq!(
+            fake.take(),
+            [
+                format!("throw-add {p}"),
+                format!("route-del tun0 {p} table 52"),
+            ]
+        );
         assert_eq!(fake.kernel_entry(p), None);
 
         // Once the transient throw error clears, an identical apply must still retry and restore P.
@@ -3509,7 +3527,7 @@ mod tests {
         fake.fail_route = Some("10.9.0.0/16");
         fake.fail_throw = Some(p);
         assert!(fake.apply(&mut host, &failing_tun, true).is_err());
-        assert_eq!(fake.kernel_entry(p), None);
+        assert_eq!(fake.kernel_entry(p), Some("unicast"));
         fake.take();
 
         fake.fail_route = None;
@@ -3549,14 +3567,14 @@ mod tests {
         fake.take();
 
         // Displace throw P with a required TUN route, then fail an unrelated required add while
-        // throw-add P fails so rollback deletes TUN P and leaves P pending.
+        // throw-add P fails so atomic rollback keeps TUN P tracked and leaves P pending.
         fake.fail_route = Some("10.9.0.0/16");
         fake.fail_throw = Some(p);
         let mut failing_displace = exit_routes();
         failing_displace.routed.push(p.parse().unwrap());
         failing_displace.routed.push("10.9.0.0/16".parse().unwrap());
         assert!(fake.apply(&mut host, &failing_displace, true).is_err());
-        assert_eq!(fake.kernel_entry(p), None);
+        assert_eq!(fake.kernel_entry(p), Some("unicast"));
         fake.take();
 
         // Throw-add P now succeeds, while the unrelated required TUN add still fails. Include a
@@ -3585,10 +3603,10 @@ mod tests {
         fake.teardown(&mut host);
     }
 
-    /// When a required TUN add displaces a LAN throw for P and rollback cannot delete TUN P, the
-    /// surviving TUN route must not be overwritten, and P's restoration obligation must still be
-    /// recorded in `pending_throw_restores` so a later transient throw-add failure does not
-    /// permanently cache P as refused.
+    /// When a required TUN add displaces a LAN throw for P and atomic rollback's `throw-add` fails
+    /// so TUN P survives rollback, P's restoration obligation must still be recorded in
+    /// `pending_throw_restores` so a later transient throw-add failure does not permanently cache
+    /// P as refused.
     #[test]
     fn displaced_throw_stays_retryable_when_rollback_keeps_surviving_tun_route() {
         let p = "192.168.1.0/24";
@@ -3602,28 +3620,26 @@ mod tests {
         fake.take();
 
         // Displace throw P with a required TUN route, fail an unrelated required add, and fail
-        // rollback deletion of TUN P so TUN P survives rollback.
+        // atomic rollback's throw-add so TUN P survives rollback.
         fake.fail_route = Some("10.9.0.0/16");
-        fake.fail_route_del.set(Some(p));
+        fake.fail_throw = Some(p);
         let mut failing_displace = exit_routes();
         failing_displace.routed.push(p.parse().unwrap());
         failing_displace.routed.push("10.9.0.0/16".parse().unwrap());
         assert!(fake.apply(&mut host, &failing_displace, true).is_err());
         let log = fake.take();
         assert!(
-            !log.contains(&format!("throw-add {p}")),
-            "must not overwrite surviving TUN route: {log:?}"
+            !log.contains(&format!("route-del tun0 {p} table 52")),
+            "atomic rollback must not delete TUN P before restoring throw: {log:?}"
         );
         assert_eq!(fake.kernel_entry(p), Some("unicast"));
         let (tracked_tun, tracked_throw) = host.tracked();
         assert!(tracked_tun.contains(&p.parse().unwrap()));
         assert!(!tracked_throw.contains(&p.parse().unwrap()));
 
-        // Next apply wants P as a LAN exception again: TUN P deletes cleanly, but throw-add P
-        // fails transiently.
+        // Next apply wants P as a LAN exception again: TUN P deletes cleanly, while throw-add P
+        // still fails transiently.
         fake.fail_route = None;
-        fake.fail_route_del.set(None);
-        fake.fail_throw = Some(p);
         fake.apply(&mut host, &lan_local, true).unwrap();
         assert_eq!(fake.kernel_entry(p), None);
         fake.take();
@@ -3961,6 +3977,86 @@ mod tests {
 
         fake.fail_throw = None;
         fake.fail_routes.borrow_mut().clear();
+        fake.teardown(&mut host);
+    }
+
+    /// Rollback of a newly added TUN route that displaced a committed LAN throw replaces it
+    /// atomically via `throw-add` (`route replace`) without deleting TUN P first, so table 52
+    /// never loses a specific route for P. If `throw-add` fails, TUN P stays installed and
+    /// tracked while P's throw restoration stays pending for the next apply. Plain new TUN
+    /// additions still use the delete path.
+    #[test]
+    fn rollback_of_displaced_committed_throw_replaces_atomically_and_keeps_tun_on_failure() {
+        let p = "192.168.1.0/24";
+        let s = "10.8.0.0/16";
+        let r = "10.9.0.0/16";
+        let mut fake = FakeIp::default();
+        let mut host = LinuxHostNet::new();
+
+        let mut lan_local = exit_routes();
+        lan_local.local_routes = vec![p.parse().unwrap()];
+        fake.apply(&mut host, &lan_local, true).unwrap();
+        assert_eq!(fake.kernel_entry(p), Some("throw"));
+        fake.take();
+
+        // Case 1: throw-add succeeds during rollback -> atomic replace (no route-del for P),
+        // no gap in table 52, while plain new TUN route S is still deleted via route-del.
+        *fake.watch.borrow_mut() = Some((p.to_owned(), false));
+        fake.fail_route = Some(r);
+        let mut failing_tun = exit_routes();
+        failing_tun.routed.push(p.parse().unwrap());
+        failing_tun.routed.push(s.parse().unwrap());
+        failing_tun.routed.push(r.parse().unwrap());
+        assert!(fake.apply(&mut host, &failing_tun, true).is_err());
+        let log = fake.take();
+        assert!(
+            !log.contains(&format!("route-del tun0 {p} table 52")),
+            "displaced committed throw P must be restored atomically without route-del: {log:?}"
+        );
+        assert!(
+            log.contains(&format!("route-del tun0 {s} table 52")),
+            "plain new TUN addition S must keep the delete path: {log:?}"
+        );
+        assert!(
+            !fake.watch.borrow().as_ref().unwrap().1,
+            "table 52 must never have a gap for committed throw P during rollback"
+        );
+        assert_eq!(fake.kernel_entry(p), Some("throw"));
+        assert_eq!(fake.kernel_entry(s), None);
+
+        // Case 2: throw-add fails during rollback -> TUN P stays in table 52 and tracked (never
+        // falling through to the exit default), while S is still deleted and P stays pending.
+        *fake.watch.borrow_mut() = Some((p.to_owned(), false));
+        fake.fail_throw = Some(p);
+        assert!(fake.apply(&mut host, &failing_tun, true).is_err());
+        let log = fake.take();
+        assert!(
+            !log.contains(&format!("route-del tun0 {p} table 52")),
+            "failed atomic restore must not delete TUN P: {log:?}"
+        );
+        assert!(
+            log.contains(&format!("route-del tun0 {s} table 52")),
+            "plain new TUN addition S must still be deleted: {log:?}"
+        );
+        assert!(
+            !fake.watch.borrow().as_ref().unwrap().1,
+            "table 52 must never have a gap for P when rollback throw-add fails"
+        );
+        assert_eq!(fake.kernel_entry(p), Some("unicast"));
+        assert_eq!(fake.kernel_entry(s), None);
+        let (tracked_tun, tracked_throw) = host.tracked();
+        assert!(tracked_tun.contains(&p.parse().unwrap()));
+        assert!(!tracked_throw.contains(&p.parse().unwrap()));
+
+        // Once the transient throw error clears, the next apply wanting P as a local exception
+        // restores the throw atomically and drops TUN P tracking.
+        fake.fail_route = None;
+        fake.fail_throw = None;
+        fake.apply(&mut host, &lan_local, true).unwrap();
+        assert_eq!(fake.kernel_entry(p), Some("throw"));
+        let (tracked_tun, tracked_throw) = host.tracked();
+        assert!(!tracked_tun.contains(&p.parse().unwrap()));
+        assert!(tracked_throw.contains(&p.parse().unwrap()));
         fake.teardown(&mut host);
     }
 
