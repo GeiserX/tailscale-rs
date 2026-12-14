@@ -190,14 +190,17 @@ use ts_netstack_smoltcp::{CreateSocket, netcore::Channel};
 pub use ts_runtime::fallback_tcp::{
     FallbackConnFuture, FallbackConnHandler, FallbackDecision, FallbackTcpHandle,
 };
+#[doc(inline)]
+pub use ts_runtime::health;
 use ts_runtime::peer_tracker::PeerRefresh;
 #[doc(inline)]
 pub use ts_runtime::taildrop::WaitingFile;
 #[doc(inline)]
 pub use ts_runtime::{
-    DeviceState, DnsQueryResult, ExitNodeSuggestion, FileTarget, IpnBusWatcher, NetcheckReport,
-    Notify, NotifyWatchOpt, PortMapFacets, PortMapStatus, RegionLatency, RegistrationError, Status,
-    StatusNode, TailnetStatus, TkaLogEntry, WhoIs,
+    DeviceState, DnsQueryResult, ExitNodeSuggestion, FileTarget, HealthState, IpnBusWatcher,
+    NetcheckReport, Notify, NotifyWatchOpt, PortMapFacets, PortMapStatus, RegionLatency,
+    RegistrationError, Severity, Status, StatusNode, TailnetStatus, TkaLogEntry, UnhealthyState,
+    UnhealthyStateAction, WarnableCode, WhoIs,
 };
 /// The interactive-login URL type returned by [`Device::pop_browser_url`].
 #[doc(inline)]
@@ -1743,6 +1746,31 @@ impl Device {
     /// `Expired` / `Failed`).
     pub fn device_state(&self) -> DeviceState {
         self.runtime.device_state()
+    }
+
+    /// Visible health warning texts (Go `health.Tracker.Strings`, `health/health.go:999-1046`).
+    ///
+    /// Non-blocking: reads the engine's health tracker directly without awaiting the control actor,
+    /// so it works in every [`DeviceState`] including before registration completes.
+    pub fn health(&self) -> Vec<String> {
+        self.runtime.health()
+    }
+
+    /// Structured snapshot of all visible, non-dependency-suppressed health warnings
+    /// (Go `health.Tracker.CurrentState`, `health/state.go:123-170`).
+    ///
+    /// Serializes to Go's `health.State` JSON shape (`{"Warnings": ...}`). Non-blocking.
+    pub fn health_state(&self) -> HealthState {
+        self.runtime.health_state()
+    }
+
+    /// Whether control has reported this node as removed and no subsequent netmap has cleared it
+    /// (Go `ipn/ipnlocal/local.go:1912-1934,1954-1958,2002`).
+    ///
+    /// Non-blocking. Remains `true` even while [`device_state`](Self::device_state) transitions to
+    /// [`DeviceState::NeedsLogin`] with a fresh interactive login URL.
+    pub fn is_node_removed(&self) -> bool {
+        self.runtime.is_node_removed()
     }
 
     /// Watch the device connection-[`DeviceState`], reacting push-style to control connection
