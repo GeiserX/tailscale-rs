@@ -126,7 +126,10 @@ pub struct ControlRunner {
     handoff: crate::key_handoff::KeyHandoff,
     /// The expired self node key that triggered an in-flight automatic re-auth rotation. While
     /// set, repeated expired maps for this same old key keep the tunnel blocked without advancing
-    /// the re-auth circuit breaker or replacing the pending trial key's login goal.
+    /// the re-auth circuit breaker or replacing the pending trial key's login goal. A successful
+    /// login result, or one that waits for admin approval, does not clear it: both commit the new
+    /// key, and maps the old poll queued may still follow. It clears when a map judges another
+    /// key, the old key is no longer expired, the login is rejected, or the epoch changes.
     pending_reauth_key: Option<ts_keys::NodePublicKey>,
 }
 
@@ -2745,12 +2748,12 @@ impl ControlRunner {
                 tracing::info!(auth_url = %url, "control asks to authorize this machine again");
                 self.backend.on_auth_url(url);
             }
-            AuthKind::Succeeded => {
-                self.pending_reauth_key = None;
-                tracing::info!("login finished");
-            }
+            // The rotation stays pending until a map judges another key or the old key
+            // recovers ([`Self::judge_self`]): the old poll may still have expired maps for the
+            // old key queued behind this result, and they are not the new login's failures.
+            // A result that waits for approval commits the new key too, so the same holds.
+            AuthKind::Succeeded => tracing::info!("login finished"),
             AuthKind::NeedsMachineApproval => {
-                self.pending_reauth_key = None;
                 tracing::info!("machine awaiting admin approval to join the tailnet");
             }
             AuthKind::Rejected(reason) => {
