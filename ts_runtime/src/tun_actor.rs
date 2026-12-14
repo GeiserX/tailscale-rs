@@ -179,6 +179,17 @@ pub struct TunActor {
     /// retry).
     route_apply_pending: bool,
 
+    /// Pending bounded-backoff retry task for failed withdrawal route cleanup; aborted on drop,
+    /// after cleanup succeeds, or when the tunnel becomes live.
+    withdrawal_cleanup_retry: Option<AbortOnDrop>,
+
+    /// Exponential backoff attempt counter for pending withdrawal route cleanup retries.
+    withdrawal_cleanup_attempt: u32,
+
+    /// Generation counter for [`WithdrawalCleanupRetry`] messages so a retry already queued in
+    /// the actor mailbox when cleanup succeeds or the tunnel becomes live is ignored.
+    withdrawal_cleanup_gen: u64,
+
     /// The latest MagicDNS view, shared with the UP pump's in-datapath responder. Built here from
     /// the same control `StateUpdate` / peer `PeerState` the actor already subscribes to, mirroring
     /// [`MagicDnsActor`](crate::magic_dns)'s view construction. The UP task holds the receiver and
@@ -1974,6 +1985,9 @@ impl kameo::Actor for TunActor {
             withdrawn: false,
             routes_withdrawn: false,
             route_apply_pending: false,
+            withdrawal_cleanup_retry: None,
+            withdrawal_cleanup_attempt: 0,
+            withdrawal_cleanup_gen: 0,
             dns_view,
             channel,
             #[cfg(test)]
@@ -2122,6 +2136,7 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
         // Retain the device identity for route and DNS updates on every `PeerState` / `StateUpdate`.
         self.if_name = Some(if_name);
         self.host_guard = Some(HostGuard::new(host));
+        self.sync_withdrawal_cleanup_retry(ctx.actor_ref().downgrade());
         self.reconcile_host_dns();
 
         // UP: device -> {in-datapath MagicDNS responder | dataplane}.
@@ -2164,7 +2179,7 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
 impl Message<Arc<PeerState>> for TunActor {
     type Reply = ();
 
-    async fn handle(&mut self, state: Arc<PeerState>, _ctx: &mut Context<Self, Self::Reply>) {
+    async fn handle(&mut self, state: Arc<PeerState>, ctx: &mut Context<Self, Self::Reply>) {
         // Store the latest peer db so the host-FIB peer-route fold can be (re)computed: on the next
         // device build (if the device isn't up yet) and on this re-apply path (if it is).
         self.peers = Some(state.peers.clone());
@@ -2222,17 +2237,14 @@ impl Message<Arc<PeerState>> for TunActor {
                 log_resteer_failure(&e);
             }
         }
+        self.sync_withdrawal_cleanup_retry(ctx.actor_ref().downgrade());
     }
 }
 
 impl Message<crate::MajorLinkChange> for TunActor {
     type Reply = ();
 
-    async fn handle(
-        &mut self,
-        _msg: crate::MajorLinkChange,
-        _ctx: &mut Context<Self, Self::Reply>,
-    ) {
+    async fn handle(&mut self, _msg: crate::MajorLinkChange, ctx: &mut Context<Self, Self::Reply>) {
         // The same live gates `reconcile_host_dns` applies (Go v1.106.0
         // `ipn/ipnlocal/node_backend.go:1515-1517,1587-1589`).
         let withdraw = self.withdrawn
@@ -2263,6 +2275,7 @@ impl Message<crate::MajorLinkChange> for TunActor {
             if let Some(Err(e)) = self.apply_host_routes(exit_node_configured) {
                 log_resteer_failure(&e);
             }
+            self.sync_withdrawal_cleanup_retry(ctx.actor_ref().downgrade());
             // The routes of a live snapshot went in after a failed recovery: DNS may follow.
             if routes_were_withdrawn && !self.routes_withdrawn {
                 self.reconcile_host_dns();
@@ -2321,6 +2334,36 @@ impl Message<SelfKeyExpiryWake> for TunActor {
     }
 }
 
+/// Bounded backoff for retrying failed withdrawal route cleanup when no link or peer-state event
+/// arrives (initial 1s, doubling up to 60s).
+const WITHDRAWAL_CLEANUP_RETRY_INITIAL: std::time::Duration = std::time::Duration::from_secs(1);
+const WITHDRAWAL_CLEANUP_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Scheduled retry for a withdrawn route apply that previously returned an error (for example
+/// `RouteCleanup` left an exit `/1` installed while the tunnel is withdrawn).
+struct WithdrawalCleanupRetry {
+    generation: u64,
+}
+
+impl Message<WithdrawalCleanupRetry> for TunActor {
+    type Reply = ();
+
+    async fn handle(&mut self, msg: WithdrawalCleanupRetry, ctx: &mut Context<Self, Self::Reply>) {
+        if msg.generation != self.withdrawal_cleanup_gen
+            || !self.withdrawn
+            || !self.route_apply_pending
+        {
+            return;
+        }
+        self.withdrawal_cleanup_retry = None;
+        let exit_node_configured = self.env.exit_node().is_some();
+        if let Some(Err(e)) = self.apply_host_routes(exit_node_configured) {
+            log_resteer_failure(&e);
+        }
+        self.sync_withdrawal_cleanup_retry(ctx.actor_ref().downgrade());
+    }
+}
+
 /// Aborts its task when dropped.
 struct AbortOnDrop(tokio::task::AbortHandle);
 
@@ -2356,6 +2399,38 @@ impl TunActor {
             }
         });
         self.self_expiry_wake = Some(AbortOnDrop(task.abort_handle()));
+    }
+
+    /// Arm or cancel the bounded-backoff retry for pending withdrawal route cleanup.
+    ///
+    /// Runs only while the tunnel is withdrawn, the last route apply returned an error, and the
+    /// host guard is installed. Cancels and bumps [`Self::withdrawal_cleanup_gen`] as soon as
+    /// cleanup succeeds or the tunnel becomes live, so a stale queued retry cannot apply a
+    /// withdrawn configuration.
+    fn sync_withdrawal_cleanup_retry(&mut self, slf: kameo::actor::WeakActorRef<Self>) {
+        if !self.withdrawn || !self.route_apply_pending || self.host_guard.is_none() {
+            self.withdrawal_cleanup_retry = None;
+            self.withdrawal_cleanup_attempt = 0;
+            self.withdrawal_cleanup_gen = self.withdrawal_cleanup_gen.wrapping_add(1);
+            return;
+        }
+        if self.withdrawal_cleanup_retry.is_some() {
+            return;
+        }
+        let factor = 1u32 << self.withdrawal_cleanup_attempt.min(6);
+        let delay = WITHDRAWAL_CLEANUP_RETRY_INITIAL
+            .saturating_mul(factor)
+            .min(WITHDRAWAL_CLEANUP_RETRY_MAX);
+        self.withdrawal_cleanup_attempt = self.withdrawal_cleanup_attempt.saturating_add(1);
+        self.withdrawal_cleanup_gen = self.withdrawal_cleanup_gen.wrapping_add(1);
+        let generation = self.withdrawal_cleanup_gen;
+        let task = tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            if let Some(actor) = slf.upgrade() {
+                actor.tell(WithdrawalCleanupRetry { generation }).await.ok();
+            }
+        });
+        self.withdrawal_cleanup_retry = Some(AbortOnDrop(task.abort_handle()));
     }
 }
 
@@ -6654,6 +6729,155 @@ mod tests {
             // Once cleanup succeeds, later MajorLinkChange events do not trigger redundant applies.
             actor.ask(MajorLinkChange).await.unwrap();
             assert_eq!(log.lock().unwrap().route_calls.len(), after_recovery + 1);
+        }
+
+        // A transient failure deleting a route during withdrawal must retry on a bounded backoff
+        // even without any link or peer-state change, stop once cleanup succeeds, and cancel
+        // without applying withdrawn routes if the tunnel becomes live first.
+        #[tokio::test(start_paused = true)]
+        async fn pending_withdrawal_cleanup_retries_with_bounded_backoff_until_success_or_live() {
+            let (actor, _env, prefs, _dns_health_rx, router_health_rx, _shutdown) =
+                spawn_tun_actor_with_health(true).await;
+            let (host, log) = FakeHostNet::pair();
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["tailnet.ts.net"]))))
+                .await
+                .unwrap();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            prefs
+                .exit_node
+                .send_replace(Some(ts_control::ExitNodeSelector::StableId(
+                    ts_control::StableNodeId("exit".to_owned()),
+                )));
+            let exit = super::tailnet_peer("exit", 2, "100.64.0.2", &["0.0.0.0/0"]);
+            let live = peer_state_with(&[&exit]);
+            let withdrawn = Arc::new(PeerState {
+                withdrawn: true,
+                ..(*live).clone()
+            });
+            let dns_on = |log: &Arc<Mutex<FakeHostLog>>| {
+                !log.lock()
+                    .unwrap()
+                    .dns_calls
+                    .last()
+                    .unwrap()
+                    .nameservers
+                    .is_empty()
+            };
+
+            actor.ask(live.clone()).await.unwrap();
+            assert!(dns_on(&log));
+
+            // Withdrawal fails to delete 0.0.0.0/1 (`RouteCleanup`), and the first scheduled retry
+            // also fails; the second retry succeeds — with no MajorLinkChange or PeerState.
+            {
+                let mut l = log.lock().unwrap();
+                l.route_results
+                    .push_back(Err("cleanup: 0.0.0.0/1: busy".into()));
+                l.route_results
+                    .push_back(Err("cleanup: 0.0.0.0/1: still busy".into()));
+            }
+            actor.ask(withdrawn.clone()).await.unwrap();
+            assert!(!dns_on(&log));
+            let after_withdraw = log.lock().unwrap().route_calls.len();
+
+            // Before the initial 1s backoff elapses, no retry has fired yet.
+            tokio::time::advance(Duration::from_millis(500)).await;
+            tokio::task::yield_now().await;
+            assert_eq!(log.lock().unwrap().route_calls.len(), after_withdraw);
+
+            // At 1s, the first retry runs and fails.
+            tokio::time::advance(Duration::from_millis(500)).await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                log.lock().unwrap().route_calls.len(),
+                after_withdraw + 1,
+                "first withdrawal cleanup retry must fire after initial backoff"
+            );
+            assert_eq!(
+                router_health_rx.borrow().as_deref(),
+                Some("route cleanup failed: 0.0.0.0/1: still busy")
+            );
+
+            // Backoff doubles to 2s: 1s later is too early.
+            tokio::time::advance(Duration::from_secs(1)).await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(log.lock().unwrap().route_calls.len(), after_withdraw + 1);
+
+            // At 2s after the first retry, the second retry runs and succeeds.
+            tokio::time::advance(Duration::from_secs(1)).await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                log.lock().unwrap().route_calls.len(),
+                after_withdraw + 2,
+                "second withdrawal cleanup retry must fire after doubled backoff"
+            );
+            assert!(router_health_rx.borrow().is_none());
+            assert!(!dns_on(&log));
+
+            // Once cleanup succeeds, advancing time must not schedule further retries.
+            tokio::time::advance(Duration::from_secs(120)).await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                log.lock().unwrap().route_calls.len(),
+                after_withdraw + 2,
+                "withdrawal cleanup retries must stop after success"
+            );
+
+            // Now arm a withdrawal cleanup retry and transition back to live before it fires:
+            // the retry must be cancelled and never apply withdrawn routes over the live state.
+            actor.ask(live.clone()).await.unwrap();
+            assert!(dns_on(&log));
+            log.lock()
+                .unwrap()
+                .route_results
+                .push_back(Err("cleanup: 0.0.0.0/1: busy".into()));
+            actor.ask(withdrawn).await.unwrap();
+            assert!(!dns_on(&log));
+
+            actor.ask(live).await.unwrap();
+            assert!(dns_on(&log));
+            let after_live = log.lock().unwrap().route_calls.len();
+
+            tokio::time::advance(Duration::from_secs(120)).await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            {
+                let l = log.lock().unwrap();
+                assert_eq!(
+                    l.route_calls.len(),
+                    after_live,
+                    "live transition must cancel pending withdrawal cleanup retry"
+                );
+                assert!(
+                    !l.route_calls.last().unwrap().routed.is_empty(),
+                    "live routes must remain intact"
+                );
+            }
+            assert!(dns_on(&log));
+
+            // Even a stale retry message already queued before going live must be ignored.
+            actor
+                .ask(crate::tun_actor::WithdrawalCleanupRetry { generation: 1 })
+                .await
+                .unwrap();
+            assert_eq!(log.lock().unwrap().route_calls.len(), after_live);
         }
 
         // Killing the actor runs teardown exactly once and leaves no dangling host state.
