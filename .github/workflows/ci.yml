@@ -25,11 +25,12 @@ on:
           # - staging
           - prod
 
-# Collapse redundant runs of the same ref (e.g. rapid pushes to a PR branch). `cancel-in-progress`
-# is deliberately gated OFF for tag refs so an in-flight publish run is never cancelled mid-release.
+# Collapse redundant runs of the same pull request (rapid pushes to a PR branch). Only pull request
+# runs are cancelled: a push to main, a tag or a dispatch always runs to the end, so main keeps a
+# result for every commit and an in-flight publish run is never cancelled mid-release.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always

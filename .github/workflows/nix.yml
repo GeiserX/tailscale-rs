@@ -4,7 +4,30 @@ on:
   push:
     branches:
       - main
+    # Runs only when the flake or the Cargo workspace manifests change.
+    paths:
+      - 'flake.nix'
+      - 'flake.lock'
+      - 'nix/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/nix.yml'
   pull_request:
+    paths:
+      - 'flake.nix'
+      - 'flake.lock'
+      - 'nix/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/nix.yml'
+
+# Collapse superseded runs of the same pull request. Pushes to main, tags and dispatches are never
+# cancelled: only a newer push to the same PR branch replaces an older PR run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   check:
