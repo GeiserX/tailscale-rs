@@ -2,6 +2,8 @@ name: release-binaries
 
 # Build the C FFI library (`libtailscalers.{a,so,dylib}` + the cbindgen-generated `tailscale.h`)
 # for each supported platform and attach them to the GitHub Release for the pushed `v*` tag.
+# release-please's tag push starts no workflows, so `release-please.yml` dispatches this one
+# with the `tag` input after it cuts a release.
 #
 # tsnet (Go) ships as a library, so the Rust equivalent is the `tailscale-rs` crate on crates.io
 # (handled separately). THIS workflow serves the fork's *additional* C-binding consumers, who need
