@@ -422,7 +422,7 @@ mod tests {
         let config = crate::Config::default();
         for raw in [
             "GET /debug/goroutines HTTP/1.1\r\nHost: c2n\r\n\r\n",
-            "GET /debug/metrics HTTP/1.1\r\nHost: c2n\r\n\r\n",
+            "GET /debug/prefs HTTP/1.1\r\nHost: c2n\r\n\r\n",
             "POST /netfilter-kind HTTP/1.1\r\nHost: c2n\r\n\r\n",
             "GET /not-a-real-path HTTP/1.1\r\nHost: c2n\r\n\r\n",
             "GET / HTTP/1.1\r\nHost: c2n\r\n\r\n",
@@ -1104,7 +1104,6 @@ mod tests {
             ("GET /debug/pprof/allocs", &heap),             // c2n.go:56
             ("GET /debug/goroutines", unknown),             // c2n.go:58
             ("GET /debug/prefs", unknown),                  // c2n.go:59
-            ("GET /debug/metrics", unknown),                // c2n.go:60
             ("GET /debug/component-logging", unknown),      // c2n.go:61
             ("GET /debug/logheap", &heap),                  // c2n.go:62
             ("GET /debug/netmap", unknown),                 // c2n.go:63
@@ -1128,6 +1127,19 @@ mod tests {
             let resp = build_c2n_response(&c2n_request(&raw), &config).await;
             assert_eq!(resp, *expected, "{line}");
         }
+        // c2n.go:60 — body is the process-global `ts_metrics` snapshot, so verify Go's status and
+        // headers here (the Prometheus body lines are asserted in `c2n::tests`).
+        let metrics_resp = build_c2n_response(
+            &c2n_request("GET /debug/metrics HTTP/1.1\r\nHost: c2n\r\n\r\n"),
+            &config,
+        )
+        .await;
+        assert!(
+            metrics_resp.starts_with(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain\r\n\r\n"
+            ),
+            "GET /debug/metrics: {metrics_resp:?}"
+        );
     }
 
     /// Split the HTTP/1.1 response built by [`build_vip_services_response`] into its status line and
