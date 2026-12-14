@@ -1,0 +1,635 @@
+//! Subnet-route IPv4 ICMP Echo relay (Go `wgengine/netstack/netstack.go:1417-1602`,
+//! `netstack_userping.go:26-73`).
+//!
+//! When a peer pings an IPv4 address behind an advertised subnet route, the forwarder intercepts
+//! the ICMP Echo Request before smoltcp's `any_ip` stack can synthesize a fake local reply, runs a
+//! bounded system ping to the target, and injects the pre-built ICMP Echo Reply back to the peer
+//! only if the real host responds.
+//!
+//! Anti-leak: only [`FlowClass::Subnet`] destinations are ever pinged, and only when the forwarder's
+//! dialer sends subnet flows from this host ([`crate::RealDialer::relays_subnet_ping`]); a proxy
+//! dialer never pings. Exit-node (`0.0.0.0/0`) and unadvertised destinations are consumed and
+//! silently dropped without invoking the host ping binary, and Tailscale CGNAT (`100.64.0.0/10`)
+//! destinations are not intercepted (Go `netstack.go:1595`). Go also relays exit-node pings
+//! (`netstack.go:1372`); this port refuses them as it refuses direct exit dials.
+
+use std::{
+    future::Future,
+    net::Ipv4Addr,
+    pin::Pin,
+    process::Stdio,
+    sync::{Arc, Mutex, Weak},
+    time::{Duration, Instant},
+};
+
+use tokio::{
+    sync::{Semaphore, watch},
+    task::JoinSet,
+    time::timeout,
+};
+use ts_netstack_smoltcp::netcore::smoltcp::{
+    phy::ChecksumCapabilities,
+    wire::{Icmpv4Packet, Icmpv4Repr, IpProtocol, Ipv4Packet, Ipv4Repr},
+};
+
+use crate::{FlowClass, RouteTable};
+
+/// Maximum concurrent system ping commands (Go `wgengine/netstack/netstack.go:1417`).
+pub(crate) const MAX_CONCURRENT_PINGS: usize = 20;
+
+/// Per-ping timeout (Go `wgengine/netstack/netstack.go:1455`).
+pub(crate) const PING_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Extra time the ping process gets past its own timeout before it is killed. The timeout flags
+/// already bound it (Go runs it with no outer limit); this only reaps a ping that ignores them.
+const PING_KILL_GRACE: Duration = Duration::from_secs(2);
+
+/// Failure faster than this suggests a problem running the ping command itself rather than an
+/// unreachable host (Go `wgengine/netstack/netstack.go:1458-1466`).
+const FAST_FAIL_LOG_THRESHOLD: Duration = Duration::from_millis(500);
+
+pub(crate) type Reply = Arc<dyn Fn(Vec<u8>) + Send + Sync>;
+pub(crate) type PingFn =
+    Arc<dyn Fn(Ipv4Addr, Duration) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
+
+/// Validated IPv4 ICMP Echo Request and its pre-built Echo Reply packet.
+pub(crate) struct ParsedEcho {
+    pub(crate) dst: Ipv4Addr,
+    pub(crate) pong: Vec<u8>,
+}
+
+/// Returns true for Tailscale CGNAT addresses (`100.64.0.0/10`), matching Go `tsaddr.IsTailscaleIP`
+/// (`wgengine/netstack/netstack.go:1595`).
+pub(crate) fn is_tailscale_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    a == 100 && (b & 0xc0) == 64
+}
+
+/// Parse an IPv4 ICMP Echo Request and build the corresponding Echo Reply (Go
+/// `wgengine/netstack/netstack.go:1505-1509`). Returns `None` for non-echo ICMP, malformed or
+/// fragmented packets, invalid checksums, or non-unicast endpoints.
+pub(crate) fn parse_echo_request(packet: &[u8]) -> Option<ParsedEcho> {
+    let ip = Ipv4Packet::new_checked(packet).ok()?;
+    if ip.version() != 4
+        || ip.next_header() != IpProtocol::Icmp
+        || ip.frag_offset() != 0
+        || ip.more_frags()
+        || !ip.verify_checksum()
+    {
+        return None;
+    }
+    let src = ip.src_addr();
+    let dst = ip.dst_addr();
+    if src.is_unspecified()
+        || src.is_multicast()
+        || src.is_broadcast()
+        || dst.is_unspecified()
+        || dst.is_multicast()
+        || dst.is_broadcast()
+    {
+        return None;
+    }
+    let icmp = Icmpv4Packet::new_checked(ip.payload()).ok()?;
+    let Icmpv4Repr::EchoRequest {
+        ident,
+        seq_no,
+        data,
+    } = Icmpv4Repr::parse(&icmp, &ChecksumCapabilities::default()).ok()?
+    else {
+        return None;
+    };
+
+    let reply_icmp = Icmpv4Repr::EchoReply {
+        ident,
+        seq_no,
+        data,
+    };
+    let reply_ip = Ipv4Repr {
+        src_addr: dst,
+        dst_addr: src,
+        next_header: IpProtocol::Icmp,
+        payload_len: reply_icmp.buffer_len(),
+        hop_limit: 64,
+    };
+    let ident = ip.ident();
+    let mut pong = vec![0u8; reply_ip.buffer_len() + reply_icmp.buffer_len()];
+    let mut out_ip = Ipv4Packet::new_unchecked(&mut pong);
+    reply_ip.emit(&mut out_ip, &ChecksumCapabilities::default());
+    // Go `net/packet/ip4.go:66-69` flips the request's IP ID, so distinct requests get distinct
+    // reply IDs.
+    out_ip.set_ident(!ident);
+    out_ip.fill_checksum();
+    let mut out_icmp = Icmpv4Packet::new_unchecked(out_ip.payload_mut());
+    reply_icmp.emit(&mut out_icmp, &ChecksumCapabilities::default());
+
+    Some(ParsedEcho { dst, pong })
+}
+
+/// One system ping invocation.
+#[derive(Debug, PartialEq, Eq)]
+struct PingCommand {
+    program: &'static str,
+    args: Vec<String>,
+    /// Windows `ping` exits 0 for a "Destination host unreachable" reply from a router, so its
+    /// output must name `dst` as the replier (Go `netstack_userping.go:33-37`).
+    check_output: bool,
+}
+
+/// The `ping` command Go runs on `os` (Go `wgengine/netstack/netstack_userping.go:29-71`; the
+/// flags are Go's, fixed for its 3 s budget). Go pings from an unprivileged ICMP socket on Apple
+/// platforms (`netstack_userping_apple.go`); there this runs the system `ping`, which needs no
+/// privilege on macOS.
+fn ping_command(os: &str, dst: Ipv4Addr) -> PingCommand {
+    let (program, args): (&'static str, &[&str]) = match os {
+        "windows" => ("ping", &["-n", "1", "-w", "3000"]),
+        // Go: "2000 ms is actually 1 second + 2,000 milliseconds extra for 3 seconds total".
+        "freebsd" => ("ping", &["-c", "1", "-W", "2000"]),
+        "openbsd" => ("ping", &["-c", "1", "-w", "3"]),
+        "android" => ("/system/bin/ping", &["-c", "1", "-w", "3"]),
+        // macOS `-W` is in milliseconds.
+        "macos" | "ios" => ("ping", &["-c", "1", "-W", "3000"]),
+        _ => ("ping", &["-c", "1", "-W", "3"]),
+    };
+    let mut args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+    // The only peer-controlled argument: a parsed IPv4 address, digits and dots only, last, and
+    // never a shell word.
+    args.push(dst.to_string());
+    PingCommand {
+        program,
+        args,
+        check_output: os == "windows",
+    }
+}
+
+/// Whether Windows `ping` output shows a reply from `ip` (Go
+/// `wgengine/netstack/netstack.go:2489-2513`): a line with ` <ip>: ` followed by three `=` signs,
+/// the second of which may be `<` for a sub-millisecond time. Works for any output language.
+fn windows_ping_output_is_success(ip: Ipv4Addr, out: &[u8]) -> bool {
+    let sub = format!(" {ip}: ");
+    let sub = sub.as_bytes();
+    let eq_signs = |rest: &[u8]| {
+        rest.iter().fold(0usize, |n, &b| {
+            if b == b'=' || (b == b'<' && n == 1) {
+                n + 1
+            } else {
+                n
+            }
+        })
+    };
+    out.split(|&b| b == b'\n').any(|line| {
+        line.windows(sub.len())
+            .position(|w| w == sub)
+            .is_some_and(|i| eq_signs(&line[i + sub.len()..]) == 3)
+    })
+}
+
+/// Run one bounded non-privileged system ping against `dst`.
+pub(crate) fn system_ping_fn() -> PingFn {
+    Arc::new(|dst, limit| {
+        Box::pin(async move {
+            let ping = ping_command(std::env::consts::OS, dst);
+            let started = Instant::now();
+            let mut cmd = tokio::process::Command::new(ping.program);
+            cmd.args(&ping.args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            // Killed (and reaped by tokio) on timeout, or when the forwarder drops this task.
+            let result = match timeout(limit + PING_KILL_GRACE, cmd.output()).await {
+                Ok(Ok(out)) if !out.status.success() => Err(format!("{}", out.status)),
+                Ok(Ok(out))
+                    if ping.check_output && !windows_ping_output_is_success(dst, &out.stdout) =>
+                {
+                    Err("unsuccessful ICMP reply received".to_owned())
+                }
+                Ok(Ok(_)) => Ok(()),
+                Ok(Err(e)) => Err(e.to_string()),
+                Err(_) => Err("timed out".to_owned()),
+            };
+            match result {
+                Ok(()) => true,
+                Err(error) => {
+                    let elapsed = started.elapsed();
+                    // Go logs only fast failures: a slow one is just a host that is down.
+                    if elapsed < FAST_FAIL_LOG_THRESHOLD {
+                        tracing::debug!(%dst, %error, ?elapsed, "subnet system ping failed quickly");
+                    }
+                    false
+                }
+            }
+        })
+    })
+}
+
+/// Relays IPv4 ICMP Echo Requests for advertised subnet routes via bounded system pings.
+pub(crate) struct PingRelay {
+    routes: watch::Receiver<RouteTable>,
+    tasks: Weak<Mutex<JoinSet<()>>>,
+    reply: Reply,
+    sem: Arc<Semaphore>,
+    /// `None` when the dialer does not allow a host ping: subnet echoes are consumed unanswered.
+    ping: Option<PingFn>,
+}
+
+impl PingRelay {
+    pub(crate) fn new(
+        routes: watch::Receiver<RouteTable>,
+        tasks: Weak<Mutex<JoinSet<()>>>,
+        reply: Reply,
+        ping: Option<PingFn>,
+    ) -> Self {
+        Self::with_capacity(routes, tasks, reply, ping, MAX_CONCURRENT_PINGS)
+    }
+
+    fn with_capacity(
+        routes: watch::Receiver<RouteTable>,
+        tasks: Weak<Mutex<JoinSet<()>>>,
+        reply: Reply,
+        ping: Option<PingFn>,
+        max_concurrent: usize,
+    ) -> Self {
+        Self {
+            routes,
+            tasks,
+            reply,
+            sem: Arc::new(Semaphore::new(max_concurrent)),
+            ping,
+        }
+    }
+
+    /// Inspect an inbound IPv4 packet. Returns `true` if the packet was consumed by the ping
+    /// relay (relayed, rate-limited, or dropped because it targeted an unadvertised or exit-node
+    /// destination); returns `false` for non-echo packets and Tailscale CGNAT destinations.
+    pub(crate) fn consume(&self, packet: &[u8]) -> bool {
+        let Some(parsed) = parse_echo_request(packet) else {
+            return false;
+        };
+        // Go wgengine/netstack/netstack.go:1595: do not handle pings to Tailscale IPs here.
+        if is_tailscale_ipv4(parsed.dst) {
+            return false;
+        }
+        // Anti-leak: only relay advertised subnet routes, never exit-node (0.0.0.0/0) or
+        // unadvertised destinations. Still consume the packet so smoltcp's `any_ip` stack does
+        // not synthesize a fake echo reply.
+        if self.routes.borrow().classify(parsed.dst.into()) != Some(FlowClass::Subnet) {
+            return true;
+        }
+        let Some(ping) = &self.ping else {
+            return true;
+        };
+        let Ok(permit) = self.sem.clone().try_acquire_owned() else {
+            return true;
+        };
+        let Some(tasks) = self.tasks.upgrade() else {
+            return true;
+        };
+        let mut set = tasks.lock().unwrap_or_else(|e| e.into_inner());
+        while set.try_join_next().is_some() {}
+        let ping = ping.clone();
+        let reply = self.reply.clone();
+        let dst = parsed.dst;
+        let pong = parsed.pong;
+        set.spawn(async move {
+            let _permit = permit;
+            if (ping)(dst, PING_TIMEOUT).await {
+                (reply)(pong);
+            }
+        });
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::sync::{mpsc, oneshot};
+
+    use super::*;
+
+    fn echo_request(src: [u8; 4], dst: [u8; 4], ident: u16, seq: u16, payload: &[u8]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        etherparse::PacketBuilder::ipv4(src, dst, 64)
+            .icmpv4_echo_request(ident, seq)
+            .write(&mut buf, payload)
+            .unwrap();
+        buf
+    }
+
+    struct TestRelay {
+        _tasks: Arc<Mutex<JoinSet<()>>>,
+        relay: PingRelay,
+        replies: mpsc::UnboundedReceiver<Vec<u8>>,
+    }
+
+    fn test_relay(routes: RouteTable, max_concurrent: usize, ping: PingFn) -> TestRelay {
+        let tasks = Arc::new(Mutex::new(JoinSet::new()));
+        let (_, routes_rx) = watch::channel(routes);
+        let (reply_tx, replies) = mpsc::unbounded_channel();
+        let relay = PingRelay::with_capacity(
+            routes_rx,
+            Arc::downgrade(&tasks),
+            Arc::new(move |pkt| {
+                drop(reply_tx.send(pkt));
+            }),
+            Some(ping),
+            max_concurrent,
+        );
+        TestRelay {
+            _tasks: tasks,
+            relay,
+            replies,
+        }
+    }
+
+    #[tokio::test]
+    async fn subnet_echo_relayed_when_ping_succeeds() {
+        let routes = RouteTable::new(["192.0.2.0/24".parse().unwrap()]);
+        let TestRelay {
+            _tasks,
+            relay,
+            mut replies,
+        } = test_relay(
+            routes,
+            MAX_CONCURRENT_PINGS,
+            Arc::new(|dst, _| Box::pin(async move { dst == Ipv4Addr::new(192, 0, 2, 42) })),
+        );
+
+        let mut req = echo_request([100, 64, 0, 1], [192, 0, 2, 42], 0xabcd, 9, b"hello-icmp");
+        let mut req_ip = Ipv4Packet::new_unchecked(&mut req);
+        req_ip.set_ident(0x1234);
+        req_ip.fill_checksum();
+        assert!(relay.consume(&req));
+
+        let pong = timeout(Duration::from_secs(2), replies.recv())
+            .await
+            .expect("timed out waiting for pong")
+            .expect("reply channel closed");
+        let ip = Ipv4Packet::new_checked(&pong).unwrap();
+        assert!(ip.verify_checksum());
+        assert_eq!(ip.src_addr(), Ipv4Addr::new(192, 0, 2, 42));
+        assert_eq!(ip.dst_addr(), Ipv4Addr::new(100, 64, 0, 1));
+        assert_eq!(ip.next_header(), IpProtocol::Icmp);
+        assert_eq!(ip.hop_limit(), 64, "Go net/packet/ip4.go:49");
+        assert_eq!(
+            ip.ident(),
+            !0x1234,
+            "Go net/packet/ip4.go:66-69 flips the request IP ID"
+        );
+        let icmp = Icmpv4Packet::new_checked(ip.payload()).unwrap();
+        let repr = Icmpv4Repr::parse(&icmp, &ChecksumCapabilities::default()).unwrap();
+        assert_eq!(
+            repr,
+            Icmpv4Repr::EchoReply {
+                ident: 0xabcd,
+                seq_no: 9,
+                data: b"hello-icmp",
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn subnet_echo_silent_when_ping_fails() {
+        let routes = RouteTable::new(["192.0.2.0/24".parse().unwrap()]);
+        let (done_tx, done_rx) = oneshot::channel();
+        let done_tx = Arc::new(Mutex::new(Some(done_tx)));
+        let TestRelay {
+            _tasks,
+            relay,
+            mut replies,
+        } = test_relay(
+            routes,
+            MAX_CONCURRENT_PINGS,
+            Arc::new(move |_, _| {
+                let done_tx = done_tx.clone();
+                Box::pin(async move {
+                    if let Some(tx) = done_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    false
+                })
+            }),
+        );
+
+        let req = echo_request([100, 64, 0, 1], [192, 0, 2, 99], 1, 1, b"down");
+        assert!(relay.consume(&req));
+        done_rx.await.unwrap();
+        tokio::task::yield_now().await;
+        assert!(
+            replies.try_recv().is_err(),
+            "failed ping must not inject a reply"
+        );
+    }
+
+    #[tokio::test]
+    async fn exit_node_and_unadvertised_echo_dropped_without_ping() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = calls.clone();
+        // Advertise only 0.0.0.0/0 (exit node), no subnet route.
+        let routes = RouteTable::new(["0.0.0.0/0".parse().unwrap()]);
+        let TestRelay {
+            _tasks,
+            relay,
+            mut replies,
+        } = test_relay(
+            routes,
+            MAX_CONCURRENT_PINGS,
+            Arc::new(move |_, _| {
+                calls_cb.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { true })
+            }),
+        );
+
+        let exit_req = echo_request([100, 64, 0, 1], [8, 8, 8, 8], 1, 1, b"exit");
+        assert!(
+            relay.consume(&exit_req),
+            "exit-node echo must be consumed so smoltcp does not forge a reply"
+        );
+        tokio::task::yield_now().await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "exit-node echo must never invoke host system ping"
+        );
+        assert!(replies.try_recv().is_err());
+
+        // Empty route table: unadvertised destination must also be consumed without pinging.
+        let TestRelay {
+            _tasks: _tasks2,
+            relay: relay2,
+            replies: mut replies2,
+        } = test_relay(
+            RouteTable::default(),
+            MAX_CONCURRENT_PINGS,
+            Arc::new(move |_, _| {
+                Box::pin(async {
+                    panic!("unadvertised echo must not invoke system ping");
+                })
+            }),
+        );
+        assert!(relay2.consume(&exit_req));
+        tokio::task::yield_now().await;
+        assert!(replies2.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn tailscale_cgnat_echo_not_intercepted() {
+        let routes = RouteTable::new(["100.64.0.0/10".parse().unwrap()]);
+        let TestRelay {
+            _tasks,
+            relay,
+            replies: _,
+        } = test_relay(
+            routes,
+            MAX_CONCURRENT_PINGS,
+            Arc::new(|_, _| Box::pin(async { panic!("CGNAT IP must not be pinged") })),
+        );
+        let req = echo_request([100, 64, 0, 1], [100, 64, 0, 2], 1, 1, b"ts");
+        assert!(!relay.consume(&req));
+    }
+
+    #[tokio::test]
+    async fn concurrent_ping_cap_drops_excess_requests() {
+        let routes = RouteTable::new(["192.0.2.0/24".parse().unwrap()]);
+        let (tx, mut rx) = mpsc::unbounded_channel::<oneshot::Sender<bool>>();
+        let TestRelay {
+            _tasks,
+            relay,
+            mut replies,
+        } = test_relay(
+            routes,
+            1,
+            Arc::new(move |_, _| {
+                let tx = tx.clone();
+                Box::pin(async move {
+                    let (reply_tx, reply_rx) = oneshot::channel();
+                    drop(tx.send(reply_tx));
+                    reply_rx.await.unwrap_or(false)
+                })
+            }),
+        );
+
+        let first = echo_request([100, 64, 0, 1], [192, 0, 2, 1], 1, 1, b"1");
+        let second = echo_request([100, 64, 0, 1], [192, 0, 2, 2], 1, 2, b"2");
+        assert!(relay.consume(&first));
+        let first_ping = timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        // Second request hits the cap of 1 and is silently dropped without starting a ping.
+        assert!(relay.consume(&second));
+        assert!(rx.try_recv().is_err());
+
+        first_ping.send(true).unwrap();
+        let _pong = timeout(Duration::from_secs(2), replies.recv())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn non_echo_and_corrupt_icmp_not_consumed() {
+        let routes = RouteTable::new(["192.0.2.0/24".parse().unwrap()]);
+        let TestRelay {
+            _tasks,
+            relay,
+            replies: _,
+        } = test_relay(
+            routes,
+            MAX_CONCURRENT_PINGS,
+            Arc::new(|_, _| Box::pin(async { panic!("must not ping") })),
+        );
+        let mut reply_pkt = Vec::new();
+        etherparse::PacketBuilder::ipv4([100, 64, 0, 1], [192, 0, 2, 1], 64)
+            .icmpv4_echo_reply(1, 1)
+            .write(&mut reply_pkt, b"reply")
+            .unwrap();
+        assert!(!relay.consume(&reply_pkt));
+
+        let mut bad_csum = echo_request([100, 64, 0, 1], [192, 0, 2, 1], 1, 1, b"corrupt");
+        *bad_csum.last_mut().unwrap() ^= 0xff;
+        assert!(!relay.consume(&bad_csum));
+    }
+
+    #[tokio::test]
+    async fn subnet_echo_consumed_without_ping_when_dialer_forbids_it() {
+        let tasks = Arc::new(Mutex::new(JoinSet::new()));
+        let (_routes_tx, routes) =
+            watch::channel(RouteTable::new(["192.0.2.0/24".parse().unwrap()]));
+        let (reply_tx, mut replies) = mpsc::unbounded_channel();
+        let relay = PingRelay::new(
+            routes,
+            Arc::downgrade(&tasks),
+            Arc::new(move |pkt| drop(reply_tx.send(pkt))),
+            None,
+        );
+        let req = echo_request([100, 64, 0, 1], [192, 0, 2, 42], 1, 1, b"proxy");
+        assert!(
+            relay.consume(&req),
+            "a subnet echo must still be consumed so the stack cannot answer it"
+        );
+        assert!(tasks.lock().unwrap().is_empty(), "no ping task may start");
+        tokio::task::yield_now().await;
+        assert!(replies.try_recv().is_err());
+    }
+
+    /// Go `wgengine/netstack/netstack_userping.go:29-71`.
+    #[test]
+    fn ping_command_matches_go_per_platform() {
+        let dst = Ipv4Addr::new(192, 0, 2, 7);
+        let cmd = |os| {
+            let c = ping_command(os, dst);
+            (c.program, c.args.join(" "), c.check_output)
+        };
+        assert_eq!(
+            cmd("windows"),
+            ("ping", "-n 1 -w 3000 192.0.2.7".into(), true)
+        );
+        assert_eq!(
+            cmd("freebsd"),
+            ("ping", "-c 1 -W 2000 192.0.2.7".into(), false)
+        );
+        assert_eq!(
+            cmd("openbsd"),
+            ("ping", "-c 1 -w 3 192.0.2.7".into(), false)
+        );
+        assert_eq!(
+            cmd("android"),
+            ("/system/bin/ping", "-c 1 -w 3 192.0.2.7".into(), false)
+        );
+        assert_eq!(cmd("linux"), ("ping", "-c 1 -W 3 192.0.2.7".into(), false));
+        assert_eq!(cmd("netbsd"), ("ping", "-c 1 -W 3 192.0.2.7".into(), false));
+        assert_eq!(
+            cmd("macos"),
+            ("ping", "-c 1 -W 3000 192.0.2.7".into(), false)
+        );
+    }
+
+    /// Go `wgengine/netstack/netstack_userping_test.go`.
+    #[test]
+    fn windows_ping_output_needs_a_reply_from_the_target() {
+        let ip = Ipv4Addr::new(10, 0, 0, 1);
+        let success = "Pinging 10.0.0.1 with 32 bytes of data:\r\n\
+            Reply from 10.0.0.1: bytes=32 time=7ms TTL=64\r\n\r\n\
+            Ping statistics for 10.0.0.1:\r\n\
+            \tPackets: Sent = 1, Received = 1, Lost = 0 (0% loss),\r\n";
+        assert!(windows_ping_output_is_success(ip, success.as_bytes()));
+        let sub_ms = "Pinging 10.0.0.1 with 32 bytes of data:\n\
+            Reply from 10.0.0.1: bytes=32 time<1ms TTL=64\n";
+        assert!(windows_ping_output_is_success(ip, sub_ms.as_bytes()));
+        let german = "Ping wird ausgef\u{fc}hrt f\u{fc}r 10.0.0.1 mit 32 Bytes Daten:\n\
+            Antwort von from 10.0.0.1: Bytes=32 Zeit=7ms TTL=64\n\n\
+            Ping-Statistik f\u{fc}r 10.0.0.1:\n\
+            \tPakete: Gesendet = 4, Empfangen = 4, Verloren = 0 (0% Verlust),\n";
+        assert!(windows_ping_output_is_success(ip, german.as_bytes()));
+        let unreachable = "Pinging 10.0.0.6 with 32 bytes of data:\n\
+            Reply from 10.0.108.189: Destination host unreachable\n\n\
+            Ping statistics for 10.0.0.6:\n\
+            \tPackets: Sent = 1, Received = 1, Lost = 0 (0% loss),\n";
+        assert!(!windows_ping_output_is_success(
+            Ipv4Addr::new(10, 0, 0, 6),
+            unreachable.as_bytes()
+        ));
+    }
+}
