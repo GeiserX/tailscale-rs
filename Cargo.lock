@@ -2482,6 +2482,7 @@ name = "geiserx_ts_tka"
 version = "0.67.0"
 dependencies = [
  "argon2",
+ "base64 0.22.1",
  "blake2 0.10.6",
  "ed25519-dalek 2.2.0",
  "ed25519-zebra",
