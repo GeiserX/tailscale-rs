@@ -119,7 +119,7 @@ pub(crate) async fn serve(
     view_rx: watch::Receiver<Arc<DnsView>>,
     filter_rx: LiveFilterRx,
     forward_exit_egress: bool,
-    host_resolver: Option<SocketAddr>,
+    host_resolver: watch::Receiver<Option<SocketAddr>>,
     taildrop: Option<Arc<TaildropStore>>,
     funnel_ingress: FunnelIngressSlot,
 ) {
@@ -148,6 +148,8 @@ pub(crate) async fn serve(
         let channel = channel.clone();
         let view_rx = view_rx.clone();
         let filter_rx = filter_rx.clone();
+        // One request per connection. Never hold the watch guard during network I/O.
+        let host_resolver = *host_resolver.borrow();
         let taildrop = taildrop.clone();
         let funnel_ingress = funnel_ingress.clone();
         tokio::spawn(async move {
