@@ -1473,6 +1473,51 @@ mod replay {
         rig.state(DeviceState::Running).await;
     }
 
+    /// The pass for old-key maps ends once a map judges the new key: expired maps for the new
+    /// key count against the re-auth breaker again, so a new key that is expired too ends in
+    /// `Expired` instead of waiting forever.
+    #[tokio::test(start_paused = true)]
+    async fn expired_maps_for_the_new_key_still_trip_the_breaker() {
+        let _clock = test_clock::install(at(0));
+        let rig = Rig::with(Setup {
+            auth_key: true,
+            open_commands: true,
+            ..Setup::default()
+        })
+        .await;
+        let peers = [row("a", 2, 2)];
+        rig.map(E0, Some(at(600)), &peers).await;
+        rig.state(DeviceState::Running).await;
+        rig.map(E0, Some(at(-60)), &peers).await;
+        rig.state(DeviceState::Reauthenticating).await;
+        let login_b = rig.runner.ask(CurrentLogin).await.unwrap().0;
+        rig.status(Status {
+            auth: Some(AuthOutcome {
+                login_gen: login_b,
+                kind: AuthKind::Succeeded,
+            }),
+            ..rig.login_result(AuthKind::Succeeded)
+        })
+        .await;
+        rig.map(E0, Some(at(-60)), &peers).await;
+        rig.settle().await;
+        assert_eq!(*rig.state.borrow(), DeviceState::Reauthenticating);
+
+        let key_b = ts_keys::NodeKeyPair::new().public;
+        // The rotation to B was attempt 1.
+        for _ in 1..crate::control_runner::MAX_REAUTH_ATTEMPTS {
+            rig.status(map_status(
+                E0,
+                rig.self_node(key_b, Some(at(-60))),
+                &peers,
+                None,
+            ))
+            .await;
+            rig.settle().await;
+        }
+        rig.state(DeviceState::Expired).await;
+    }
+
     /// A cache without a self node says nothing about the key: nothing is stamped.
     #[tokio::test(start_paused = true)]
     async fn a_cache_with_no_self_node_is_not_stamped() {
