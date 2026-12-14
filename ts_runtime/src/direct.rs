@@ -3385,8 +3385,9 @@ mod tests {
 
     /// Traffic resuming re-opens the gate immediately, with no netmap change and no waiting for
     /// control — the property that keeps the idle stop from costing connectivity. The reset goes
-    /// through the production seam ([`OverlayToDataplane::send`], the one call every datapath send
-    /// from the netstack, the TUN pump and the forwarder makes), not through a test-only poke.
+    /// through the production seam ([`OverlayToDataplane::try_send`], which records activity on
+    /// admission exactly as `send_async` does for the netstack, TUN and forwarder pumps), not
+    /// through a test-only poke.
     #[test]
     fn traffic_resuming_restarts_the_sweep_without_a_netmap_change() {
         let disco = DiscoPrivateKey::random().public_key();
@@ -3403,8 +3404,8 @@ mod tests {
         // One packet out of the datapath, through the real overlay->dataplane send. `_down` is held
         // so the channel stays open and the send actually succeeds.
         let (up, _down) = crate::dataplane::OverlayToDataplane::for_test(activity.clone());
-        up.send(vec![ts_packet::PacketMut::from(vec![0u8; 20])])
-            .expect("the dataplane receiver is still alive");
+        up.try_send(vec![ts_packet::PacketMut::from(vec![0u8; 20])])
+            .expect("the dataplane receiver is still alive and has room");
 
         assert!(
             should_do_periodic_restun(&with_peer, &activity, &no_override),
