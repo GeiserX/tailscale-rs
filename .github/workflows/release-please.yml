@@ -103,16 +103,22 @@ jobs:
       # not let trigger further workflow runs — the recursion guard. release.yml keeps
       # its tag trigger for manual/CLI tag pushes, but a release-please release reaches
       # it only via this explicit dispatch.)
-      # release-binaries.yml has the same tag trigger and the same guard, so it is
-      # dispatched here too; without this the C library files never reach the release.
+      # release-binaries.yml has the same tag trigger and the same guard when the tag is
+      # pushed with the built-in token, so dispatch it only when HAS_RELEASE_PAT is false
+      # (a PAT-pushed tag already triggers release-binaries.yml via on: push: tags).
       - name: Dispatch publish for the new tag
         if: ${{ steps.release.outputs.release_created }}
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.release.outputs.tag_name }}
-        run: |
-          gh workflow run release.yml --repo "${GITHUB_REPOSITORY}" --ref "${TAG}"
-          gh workflow run release-binaries.yml --repo "${GITHUB_REPOSITORY}" --ref "${TAG}" -f tag="${TAG}"
+        run: gh workflow run release.yml --repo "${GITHUB_REPOSITORY}" --ref "${TAG}"
+
+      - name: Dispatch binary build for the new tag
+        if: ${{ steps.release.outputs.release_created && env.HAS_RELEASE_PAT != 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.release.outputs.tag_name }}
+        run: gh workflow run release-binaries.yml --repo "${GITHUB_REPOSITORY}" --ref "${TAG}" -f tag="${TAG}"
 
       # Use the current main for both the script and the complete set of pending notes.
       # The standing PR may already have consumed some of them on a previous run.
