@@ -302,7 +302,7 @@ except two: #616 replaced #600 by taking the fix from smoltcp 0.14.0, and #604 c
 | `tsr-3l78` | P3 | bug | open | magic-dns: DoH/DoT/HttpWireguard upstream resolvers parsed-then-dropped, encrypted-upstream split-DNS silently ignored |
 | `tsr-4obf` | P3 | bug | open | packetfilter: IPv6 fragment-extension-header handling (decode6 parity; moot while IPv4-only) |
 | `tsr-51o6` | P3 | bug | open | ts_magicsock counters_call_me_maybe_accept_vs_reject flakes under full-workspace parallel test |
-| `tsr-84mh` | P3 | bug | open | control: ServicesHash not byte-equal to Go vipServiceHash (missing trailing newline + Ports null-vs-[*]) |
+| `tsr-84mh` | P3 | bug | done | control: ServicesHash byte-equal to Go vipServiceHash (trailing newline, nil Ports as `null`, sorted and deduplicated names; Go-computed known answers in `ts_control/src/config.rs`) |
 | `tsr-a9x4` | P3 | bug | open | magicsock/disco: peer relays (CallMeMaybeVia + Geneve data path) absent, double-hard-NAT pairs stay on DERP (EPIC) |
 | `tsr-ajyc` | P3 | bug | open | hostinfo: fill best-effort Distro/DistroVersion/DistroCodeName + Cloud + Container/Env to fully match Go hostinfo.New |
 | `tsr-am9.11` | P3 | task | open | Funnel public ingress relay leg (DERP TCPHandlerForIngress) |

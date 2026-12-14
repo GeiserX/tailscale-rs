@@ -182,6 +182,27 @@ impl<'de> Deserialize<'de> for ProtoPortRange {
     }
 }
 
+/// Serialize an empty `Vec<ProtoPortRange>` as JSON `null` and a non-empty one as a JSON array,
+/// matching Go's `[]ProtoPortRange` where `nil` marshals as `null` (`ipn/ipnlocal/serve.go:544-548`,
+/// `tailcfg/tailcfg.go:1100`).
+fn serialize_ports_go<S: serde::Serializer>(
+    ports: &[ProtoPortRange],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    if ports.is_empty() {
+        serializer.serialize_none()
+    } else {
+        ports.serialize(serializer)
+    }
+}
+
+/// Deserialize a JSON array, `null`, or missing `Ports` field into `Vec<ProtoPortRange>`.
+fn deserialize_ports_go<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<ProtoPortRange>, D::Error> {
+    Ok(Option::<Vec<ProtoPortRange>>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// A Tailscale VIP service definition as fetched from control (`tailcfg.VIPService`).
 ///
 /// This is the *definition* of a service (name, advertised port ranges, active flag); the
@@ -193,7 +214,11 @@ pub struct VipService<'a> {
     #[serde(borrow)]
     pub name: ServiceName<'a>,
     /// The protocol/port ranges this service is advertised on.
-    #[serde(default)]
+    #[serde(
+        default,
+        serialize_with = "serialize_ports_go",
+        deserialize_with = "deserialize_ports_go"
+    )]
     pub ports: Vec<ProtoPortRange>,
     /// Whether the service is currently active.
     #[serde(default)]
@@ -209,8 +234,13 @@ pub struct VipService<'a> {
 pub struct VipServiceOwned {
     /// The `svc:`-prefixed service name (owned).
     pub name: String,
-    /// The protocol/port ranges this service is advertised on.
-    #[serde(default)]
+    /// The protocol/port ranges this service is advertised on. Empty serializes as `null` to match
+    /// Go's `nil` `[]ProtoPortRange` slice.
+    #[serde(
+        default,
+        serialize_with = "serialize_ports_go",
+        deserialize_with = "deserialize_ports_go"
+    )]
     pub ports: Vec<ProtoPortRange>,
     /// Whether the service is currently active.
     #[serde(default)]
@@ -512,6 +542,22 @@ mod tests {
         assert_eq!(svc["Ports"][0], "tcp:445");
         assert_eq!(svc["Active"], true);
         assert_eq!(value["ServicesHash"], "abc123");
+    }
+
+    #[test]
+    fn vip_service_owned_empty_ports_serializes_and_deserializes_as_null() {
+        use alloc::string::ToString;
+
+        let svc = VipServiceOwned {
+            name: "svc:samba".to_string(),
+            ports: alloc::vec![],
+            active: true,
+        };
+        let json = serde_json::to_string(&svc).unwrap();
+        assert_eq!(json, r#"{"Name":"svc:samba","Ports":null,"Active":true}"#);
+
+        let back: VipServiceOwned = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, svc);
     }
 
     #[test]
