@@ -7370,7 +7370,7 @@ mod tests {
             );
         }
 
-        // Probe (rev947l): a self-key expiry wake that completes a pending DNS withdrawal must not
+        // A self-key expiry wake that completes a pending DNS withdrawal must not
         // leave a dead retry handle behind, or a later withdrawn route-cleanup failure is never
         // retried by the timer.
         #[tokio::test(start_paused = true)]
