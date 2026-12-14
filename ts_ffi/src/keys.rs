@@ -16,6 +16,9 @@ type KeyTuple = ([u8; 32], [u8; 32], [u8; 32]);
 /// Keyed by the derived public keys, never the private bytes, so the table does not keep a static
 /// copy of secrets the private key types zeroize on drop. One entry per loaded identity with a
 /// non-empty list; an identity with the same three keys is the same node, so sharing is correct.
+/// Entries are merged monotonically (deduplicated union in stable order, never dropping previously
+/// recorded IDs) so loading an older or less-restricted key file for the same identity cannot
+/// erase restrictions held by another loaded state.
 fn disallowed_tka_map() -> &'static Mutex<HashMap<KeyTuple, Vec<String>>> {
     static MAP: OnceLock<Mutex<HashMap<KeyTuple, Vec<String>>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
@@ -33,14 +36,17 @@ fn key_tuple(ks: &persisted_key_state) -> KeyTuple {
 }
 
 fn record_disallowed_tka_ids(ks: &persisted_key_state, ids: Vec<String>) {
+    if ids.is_empty() {
+        return;
+    }
     let mut map = disallowed_tka_map()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let tuple = key_tuple(ks);
-    if ids.is_empty() {
-        map.remove(&tuple);
-    } else {
-        map.insert(tuple, ids);
+    let entry = map.entry(key_tuple(ks)).or_default();
+    for id in ids {
+        if !entry.contains(&id) {
+            entry.push(id);
+        }
     }
 }
 
@@ -289,5 +295,104 @@ mod tests {
 
         let back = ts_keys::PersistState::from(&ks);
         assert_eq!(back.disallowed_tka_state_ids, vec!["55:66".to_string()]);
+    }
+
+    #[test]
+    fn loading_older_key_file_does_not_drop_disallowed_tka_state_ids() {
+        let dir = std::env::temp_dir().join(format!(
+            "ts_ffi_disallowed_tka_merge_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path_a = dir.join("keys_a.json");
+        let path_b = dir.join("keys_b.json");
+        let path_c = dir.join("keys_c.json");
+
+        let state_a = ts_keys::PersistState {
+            disallowed_tka_state_ids: vec!["11:22".to_string(), "33:44".to_string()],
+            ..Default::default()
+        };
+        let machine_bytes = state_a.machine_key.to_bytes();
+        let node_bytes = state_a.node_key.to_bytes();
+        let nl_bytes = state_a.network_lock_key.to_bytes();
+
+        let state_b = ts_keys::PersistState {
+            machine_key: machine_bytes.into(),
+            node_key: node_bytes.into(),
+            network_lock_key: nl_bytes.into(),
+            old_node_key: None,
+            acme_account_key: None,
+            disallowed_tka_state_ids: Vec::new(),
+        };
+        let state_c = ts_keys::PersistState {
+            machine_key: machine_bytes.into(),
+            node_key: node_bytes.into(),
+            network_lock_key: nl_bytes.into(),
+            old_node_key: None,
+            acme_account_key: None,
+            disallowed_tka_state_ids: vec!["33:44".to_string(), "55:66".to_string()],
+        };
+
+        TOKIO_RUNTIME
+            .block_on(tailscale::config::save_key_file(&path_a, state_a))
+            .unwrap();
+        TOKIO_RUNTIME
+            .block_on(tailscale::config::save_key_file(&path_b, state_b))
+            .unwrap();
+        TOKIO_RUNTIME
+            .block_on(tailscale::config::save_key_file(&path_c, state_c))
+            .unwrap();
+
+        let c_path_a = CString::new(path_a.to_str().unwrap()).unwrap();
+        let c_path_b = CString::new(path_b.to_str().unwrap()).unwrap();
+        let c_path_c = CString::new(path_c.to_str().unwrap()).unwrap();
+
+        let mut loaded_a = persisted_key_state::default();
+        let mut loaded_b = persisted_key_state::default();
+        let mut loaded_c = persisted_key_state::default();
+
+        // SAFETY: all paths are valid NUL-terminated C strings.
+        assert_eq!(
+            unsafe { ts_load_key_file(c_path_a.as_ptr(), false, &mut loaded_a) },
+            0
+        );
+        // Loading an older file with the same identity and an empty list must not erase A's IDs.
+        assert_eq!(
+            unsafe { ts_load_key_file(c_path_b.as_ptr(), false, &mut loaded_b) },
+            0
+        );
+
+        let cfg_after_b = crate::config::config {
+            key_state: Some(&mut loaded_a),
+            ..Default::default()
+        };
+        // SAFETY: all pointer fields in `cfg_after_b` are null.
+        let ts_cfg_after_b = unsafe { cfg_after_b.to_ts_config() };
+        assert_eq!(
+            ts_cfg_after_b.key_state.disallowed_tka_state_ids,
+            vec!["11:22".to_string(), "33:44".to_string()]
+        );
+
+        // Loading a file with a subset plus a new ID must merge without dropping earlier IDs.
+        assert_eq!(
+            unsafe { ts_load_key_file(c_path_c.as_ptr(), false, &mut loaded_c) },
+            0
+        );
+        let cfg_after_c = crate::config::config {
+            key_state: Some(&mut loaded_a),
+            ..Default::default()
+        };
+        // SAFETY: all pointer fields in `cfg_after_c` are null.
+        let ts_cfg_after_c = unsafe { cfg_after_c.to_ts_config() };
+        assert_eq!(
+            ts_cfg_after_c.key_state.disallowed_tka_state_ids,
+            vec![
+                "11:22".to_string(),
+                "33:44".to_string(),
+                "55:66".to_string(),
+            ]
+        );
+
+        drop(std::fs::remove_dir_all(&dir));
     }
 }
