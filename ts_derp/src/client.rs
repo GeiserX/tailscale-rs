@@ -1,10 +1,10 @@
-use core::fmt;
+use core::{fmt, net::SocketAddr};
 
 use crypto_box::aead::{Aead, AeadCore, AeadMutInPlace, OsRng};
 use futures::{SinkExt, StreamExt};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf},
-    sync::Mutex,
+    sync::{Mutex, oneshot},
     time,
 };
 use tokio_util::codec::{Decoder, FramedRead, FramedWrite};
@@ -14,7 +14,7 @@ use ts_packet::PacketMut;
 use ts_transport::{BatchRecvIter, BatchSendIter, UnderlayTransport};
 use url::Url;
 
-use std::{io, time::Instant};
+use std::{collections::HashMap, io, time::Instant};
 
 use crate::{
     Error, ServerConnInfo, frame,
@@ -117,6 +117,29 @@ pub struct Client<Io> {
     ///
     /// [`allow_n`]: crate::rate_limit::RateLimiter::allow_n
     rate_limiter: std::sync::Mutex<Option<RateLimiter>>,
+    /// Local TCP socket address captured at dial time, if this client was created over TCP
+    /// (Go v1.106.0 `derphttp.Client.LocalAddr`, derp/derphttp/derphttp_client.go:1095-1105).
+    local_addr: Option<SocketAddr>,
+    /// In-flight client-initiated DERP pings keyed by their 8-byte payload, resolved when
+    /// [`recv_one`](Self::recv_one) reads the matching `FrameType::Pong`
+    /// (Go v1.106.0 `derphttp.Client.Ping`, derp/derphttp/derphttp_client.go:1053-1074).
+    pending_pings: std::sync::Mutex<HashMap<[u8; 8], oneshot::Sender<()>>>,
+}
+
+/// Unregisters an in-flight DERP ping from [`Client::pending_pings`] on drop so timeouts, errors,
+/// and cancellations never leak entries.
+struct PendingPingGuard<'a> {
+    pending: &'a std::sync::Mutex<HashMap<[u8; 8], oneshot::Sender<()>>>,
+    payload: [u8; 8],
+}
+
+impl Drop for PendingPingGuard<'_> {
+    fn drop(&mut self) {
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.payload);
+    }
 }
 
 /// The longest a DERP connect may take, from the first DNS lookup through TCP, TLS, the HTTP
@@ -145,17 +168,18 @@ async fn connect_step<T>(
 async fn connect_until<'c>(
     region: impl IntoIterator<Item = &'c ServerConnInfo>,
     deadline: time::Instant,
-) -> Result<Option<DefaultIo>, Error> {
+) -> Result<Option<(DefaultIo, Option<SocketAddr>)>, Error> {
     connect_step(Some(deadline), connect_unbounded(region)).await
 }
 
 async fn connect_unbounded<'c>(
     region: impl IntoIterator<Item = &'c ServerConnInfo>,
-) -> Result<Option<DefaultIo>, Error> {
+) -> Result<Option<(DefaultIo, Option<SocketAddr>)>, Error> {
     // A TLS-setup failure is a transient (`dial::Error::Io`); propagate it as `Err` so the caller's
     // reconnect loop retries, rather than `.unwrap()`-panicking and killing the region task. A
     // reachable-but-unconnectable region is still `Ok(None)`.
-    let Some((conn, _, addr)) = crate::dial::dial_region_tls(region).await? else {
+    let Some((conn, _, addr, local_addr)) = crate::dial::dial_region_tls_with_local(region).await?
+    else {
         return Ok(None);
     };
 
@@ -172,7 +196,7 @@ async fn connect_unbounded<'c>(
         .map_err(tokio::io::Error::other)
         .map_err(Error::from)?;
 
-    Ok(Some(upgraded))
+    Ok(Some((upgraded, local_addr)))
 }
 
 impl<Io> Client<Io>
@@ -182,7 +206,7 @@ where
     /// Perform a derp handshake over the given transport and return a [`Client`].
     #[tracing::instrument(skip_all)]
     pub async fn handshake(conn: Io, node_keypair: &NodeKeyPair) -> Result<Self, Error> {
-        Self::handshake_until(conn, node_keypair, None).await
+        Self::handshake_until(conn, node_keypair, None, None).await
     }
 
     /// [`handshake`](Self::handshake), with the server key read and the client info write failing
@@ -194,6 +218,7 @@ where
         conn: Io,
         node_keypair: &NodeKeyPair,
         deadline: Option<time::Instant>,
+        local_addr: Option<SocketAddr>,
     ) -> Result<Self, Error> {
         let (read_conn, write_conn) = tokio::io::split(conn);
 
@@ -258,7 +283,55 @@ where
             read_conn: Mutex::new(fr),
             write_conn: Mutex::new(fw),
             rate_limiter: std::sync::Mutex::new(rate_limiter),
+            local_addr,
+            pending_pings: std::sync::Mutex::new(HashMap::new()),
         })
+    }
+
+    /// The local TCP address of the underlying connection, if captured at dial time
+    /// (Go v1.106.0 `derphttp.Client.LocalAddr`, derp/derphttp/derphttp_client.go:1095-1105).
+    pub fn local_addr(&self) -> Option<SocketAddr> {
+        self.local_addr
+    }
+
+    /// Attach a local socket address to this client (for custom transports or tests).
+    pub fn with_local_addr(mut self, local_addr: Option<SocketAddr>) -> Self {
+        self.local_addr = local_addr;
+        self
+    }
+
+    /// Send a DERP `Ping` frame and wait up to `timeout` for the server's matching `Pong`
+    /// (Go v1.106.0 `derphttp.Client.Ping`, derp/derphttp/derphttp_client.go:1053-1074).
+    ///
+    /// Another task must be concurrently calling [`recv_one`](Self::recv_one) (or
+    /// `UnderlayTransport::recv`) on this client to read incoming frames and resolve the pong.
+    pub async fn ping(&self, timeout: time::Duration) -> Result<(), Error> {
+        let deadline = time::Instant::now() + timeout;
+        let nonce = crypto_box::SalsaBox::generate_nonce(&mut OsRng);
+        let payload: [u8; 8] = nonce[..8].try_into().expect("nonce is 24 bytes");
+
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut pending = self
+                .pending_pings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pending.insert(payload, tx);
+        }
+        let _guard = PendingPingGuard {
+            pending: &self.pending_pings,
+            payload,
+        };
+
+        connect_step(Some(deadline), self.send_frame(&Ping { payload })).await?;
+
+        match crate::dial::before_deadline(deadline, rx).await {
+            Some(Ok(())) => Ok(()),
+            Some(Err(_)) => {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "derp ping waiter closed").into())
+            }
+            None => Err(io::Error::new(io::ErrorKind::TimedOut, "derp ping timed out").into()),
+        }
     }
 
     /// Send a data packet to a nodekey on the derp server.
@@ -347,6 +420,24 @@ where
                     self.send_frame(&pong).await?;
 
                     tracing::trace!(payload = ?pong.payload, "pong");
+                }
+                FrameType::Pong => {
+                    // Go v1.106.0 derp/derp_client.go:750-758, derphttp_client.go:1053-1074.
+                    let Some((&pong, _)) = frame.as_type::<frame::Pong>() else {
+                        tracing::warn!("dropping short derp pong frame");
+                        continue;
+                    };
+
+                    tracing::trace!(payload = ?pong.payload, "received pong");
+
+                    let waiter = self
+                        .pending_pings
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&pong.payload);
+                    if let Some(tx) = waiter {
+                        let _ = tx.send(());
+                    }
                 }
                 FrameType::PeerGone => {
                     // Wire body: a 32-byte peer key, optionally followed by a 1-byte reason code.
@@ -450,14 +541,14 @@ impl Client<DefaultIo> {
         // One deadline for the dial, TLS, the HTTP upgrade and the key exchange, as Go's
         // `connectLocked` has (derp/derphttp/derphttp_client.go:414-419).
         let deadline = time::Instant::now() + CONNECT_TIMEOUT;
-        let conn = connect_until(region, deadline).await?.ok_or_else(|| {
+        let (conn, local_addr) = connect_until(region, deadline).await?.ok_or_else(|| {
             Error::IoFailure(std::io::Error::new(
                 std::io::ErrorKind::ConnectionRefused,
                 "no derp server in region was reachable",
             ))
         })?;
 
-        Client::handshake_until(conn, node_keypair, Some(deadline)).await
+        Client::handshake_until(conn, node_keypair, Some(deadline), local_addr).await
     }
 }
 
@@ -571,6 +662,8 @@ mod tests {
             write_conn: Mutex::new(FramedWrite::new(write_conn, frame::Codec)),
             // These recv/control-frame tests don't exercise the send rate-limit; no limiter.
             rate_limiter: std::sync::Mutex::new(None),
+            local_addr: None,
+            pending_pings: std::sync::Mutex::new(HashMap::new()),
         };
         (client, server_io)
     }
@@ -623,7 +716,7 @@ mod tests {
         let start = time::Instant::now();
         let result = time::timeout(
             Duration::from_secs(121),
-            Client::handshake_until(client, &keys, Some(start + CONNECT_TIMEOUT)),
+            Client::handshake_until(client, &keys, Some(start + CONNECT_TIMEOUT), None),
         )
         .await
         .expect("server stopped responding after the greeting");
@@ -641,7 +734,7 @@ mod tests {
         let start = time::Instant::now();
         let result = time::timeout(
             Duration::from_secs(60),
-            Client::handshake_until(client, &keys, Some(start + CONNECT_TIMEOUT)),
+            Client::handshake_until(client, &keys, Some(start + CONNECT_TIMEOUT), None),
         )
         .await
         .expect("a silent server must not hang the handshake");
@@ -656,7 +749,7 @@ mod tests {
         let keys = NodeKeyPair::new();
         let start = time::Instant::now();
         let deadline = start + CONNECT_TIMEOUT;
-        let mut handshake = Box::pin(Client::handshake_until(client, &keys, Some(deadline)));
+        let mut handshake = Box::pin(Client::handshake_until(client, &keys, Some(deadline), None));
         assert!(futures::poll!(&mut handshake).is_pending());
         time::advance(Duration::from_secs(9)).await;
         send_server_key(&mut server).await;
@@ -672,7 +765,7 @@ mod tests {
         let (client, mut server) = tokio::io::duplex(4096);
         let keys = NodeKeyPair::new();
         let deadline = time::Instant::now() + CONNECT_TIMEOUT;
-        let mut handshake = Box::pin(Client::handshake_until(client, &keys, Some(deadline)));
+        let mut handshake = Box::pin(Client::handshake_until(client, &keys, Some(deadline), None));
         assert!(futures::poll!(&mut handshake).is_pending());
         time::advance(CONNECT_TIMEOUT + Duration::from_secs(1)).await;
         send_server_key(&mut server).await;
@@ -1103,6 +1196,101 @@ mod tests {
         assert!(
             got.is_err(),
             "Client::connect on an unreachable region must be Err, not a panic or Ok"
+        );
+    }
+
+    /// Client-initiated `ping` resolves `Ok(())` when the server echoes the matching 8-byte
+    /// `Pong` while `recv_one` is reading (Go v1.106.0 `derphttp.Client.Ping`,
+    /// derp/derphttp/derphttp_client.go:1053-1074).
+    #[tokio::test(start_paused = true)]
+    async fn ping_succeeds_when_matching_pong_arrives() {
+        let (client, server_io) = client_pair();
+        let client = std::sync::Arc::new(client);
+        let (server_read, server_write) = tokio::io::split(server_io);
+        let mut server_fr = FramedRead::new(server_read, frame::Codec);
+        let mut server_fw = FramedWrite::new(server_write, frame::Codec);
+
+        let reader = tokio::spawn({
+            let client = client.clone();
+            async move {
+                drop(client.recv_one().await);
+            }
+        });
+
+        let server = tokio::spawn(async move {
+            let frame = server_fr.next().await.unwrap().unwrap();
+            let (ping, _) = frame
+                .get()
+                .as_type::<Ping>()
+                .expect("client must send a Ping frame");
+            let pong: frame::Pong = (*ping).into();
+            server_fw
+                .send(RawFrame::from_body(&pong, 0).unwrap())
+                .await
+                .unwrap();
+        });
+
+        client
+            .ping(Duration::from_secs(3))
+            .await
+            .expect("matching pong must resolve ping");
+        server.await.unwrap();
+        reader.abort();
+        assert!(
+            client.pending_pings.lock().unwrap().is_empty(),
+            "completed ping must not leave an entry in pending_pings"
+        );
+    }
+
+    /// A `Pong` with a different payload must not satisfy an in-flight `ping`, which times out
+    /// at the deadline and cleans up its waiter.
+    #[tokio::test(start_paused = true)]
+    async fn ping_ignores_mismatched_pong_and_times_out() {
+        let (client, server_io) = client_pair();
+        let client = std::sync::Arc::new(client);
+        let (server_read, server_write) = tokio::io::split(server_io);
+        let mut server_fr = FramedRead::new(server_read, frame::Codec);
+        let mut server_fw = FramedWrite::new(server_write, frame::Codec);
+
+        let reader = tokio::spawn({
+            let client = client.clone();
+            async move {
+                drop(client.recv_one().await);
+            }
+        });
+
+        let server = tokio::spawn(async move {
+            let frame = server_fr.next().await.unwrap().unwrap();
+            let (ping, _) = frame
+                .get()
+                .as_type::<Ping>()
+                .expect("client must send a Ping frame");
+            let mut wrong = ping.payload;
+            wrong[0] ^= 0xff;
+            let pong = frame::Pong { payload: wrong };
+            server_fw
+                .send(RawFrame::from_body(&pong, 0).unwrap())
+                .await
+                .unwrap();
+            // Keep the server half open until the ping times out.
+            std::future::pending::<()>().await;
+        });
+
+        let start = time::Instant::now();
+        let err = client
+            .ping(Duration::from_secs(3))
+            .await
+            .expect_err("mismatched pong must not resolve ping");
+        assert!(
+            matches!(err, Error::IoFailure(ref io) if io.kind() == io::ErrorKind::TimedOut),
+            "expected TimedOut, got {err:?}"
+        );
+        assert_eq!(start.elapsed(), Duration::from_secs(3));
+        server.abort();
+        reader.abort();
+        assert!(
+            client.pending_pings.lock().unwrap().is_empty(),
+            "timed-out ping must clean up pending_pings"
         );
     }
 }

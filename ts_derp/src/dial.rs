@@ -54,10 +54,31 @@ pub async fn dial_region_tls<'c>(
     )>,
     Error,
 > {
+    Ok(dial_region_tls_with_local(servers)
+        .await?
+        .map(|(tls_conn, server, remote_addr, _local_addr)| (tls_conn, server, remote_addr)))
+}
+
+/// Like [`dial_region_tls`], also returning the underlying TCP socket's local address (if known)
+/// so the caller can detect after a network rebind whether the connection is bound to an address
+/// that left the default-route interface (Go v1.106.0 `derphttp.Client.LocalAddr`,
+/// derp/derphttp/derphttp_client.go:1095-1105).
+pub(crate) async fn dial_region_tls_with_local<'c>(
+    servers: impl IntoIterator<Item = &'c ServerConnInfo>,
+) -> Result<
+    Option<(
+        impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        &'c ServerConnInfo,
+        SocketAddr,
+        Option<SocketAddr>,
+    )>,
+    Error,
+> {
     let Some((conn, server)) = dial_region_tcp(servers).await else {
         return Ok(None);
     };
     let remote_addr = conn.peer_addr()?;
+    let local_addr = conn.local_addr().ok();
 
     let tls_conn = match &server.tls_validation_config {
         TlsValidationConfig::CommonName { common_name } => {
@@ -103,7 +124,7 @@ pub async fn dial_region_tls<'c>(
         }
     };
 
-    Ok(Some((tls_conn, server, remote_addr)))
+    Ok(Some((tls_conn, server, remote_addr, local_addr)))
 }
 
 /// How long one server gets to accept a TCP connection before the next server is tried. This
