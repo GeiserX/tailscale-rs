@@ -60,6 +60,14 @@ pub trait ChannelHandler: Sized {
     /// [`SessionRecording`][crate::ssh::recording::SessionRecording].
     const RECORDS_SESSION: bool = false;
 
+    /// Whether this handler enforces [`SshAccept::session_duration_nanos`] by terminating the
+    /// session when the deadline elapses (Go `ssh/tailssh/tailssh.go:1464-1472`).
+    ///
+    /// **This is a fail-closed gate, not a hint.** A policy action with a positive
+    /// `sessionDuration` is refused for any handler that leaves this `false`, so a session never
+    /// outlives its authorized cap.
+    const ENFORCES_SESSION_DURATION: bool = false;
+
     /// Construct a new per-channel handler.
     ///
     /// `ctx` carries the single fail-closed authorization decision made in
@@ -105,8 +113,9 @@ pub trait ChannelHandler: Sized {
 /// connection is refused **fail-closed** rather than silently run without the recording the
 /// policy demanded (see [`auth_none`]).
 ///
-/// A nonzero session duration is refused because handlers cannot guarantee
-/// termination at the deadline.
+/// A positive session duration is honored by handlers that declare
+/// [`ChannelHandler::ENFORCES_SESSION_DURATION`] (such as [`ShellHandler`][crate::ssh::ShellHandler]);
+/// other handlers refuse it fail-closed. Negative durations are always refused.
 ///
 /// A "check" rule (`holdAndDelegate`) is held while control decides: the server fetches the next
 /// action from control with its [`SshActionFetcher`] and follows it (Go `clientAuth`). A server
@@ -500,8 +509,9 @@ impl PendingCheck {
 ///
 /// Returns `Some(message)` when the accepted session must be **refused**:
 ///
-/// * a nonzero duration requires per-session termination (Go ssh/tailssh/tailssh.go:1464-1472).
-///   Dropping a channel handler cannot reliably stop its child processes;
+/// * a negative duration is always invalid, and a positive duration requires per-session
+///   termination (Go `ssh/tailssh/tailssh.go:1464-1472`) — refused when `handler_enforces_duration`
+///   is `false`;
 /// * the accept still carries a `holdAndDelegate` URL — a held decision that was never resolved
 ///   (resolution clears it, so this only trips when the server could not ask control); or
 /// * the rule demands session recording and `handler_records` is `false`, i.e. the configured
@@ -515,8 +525,14 @@ impl PendingCheck {
 /// The message is the policy's
 /// [`recording_refusal_message`][crate::ssh::SshAccept::recording_refusal_message] when non-empty,
 /// else [`DEFAULT_UNSUPPORTED_REFUSAL`].
-fn unsupported_action_refusal(accept: &SshAccept, handler_records: bool) -> Option<String> {
-    let unsupported = accept.session_duration_nanos.unwrap_or_default() != 0
+fn unsupported_action_refusal(
+    accept: &SshAccept,
+    handler_records: bool,
+    handler_enforces_duration: bool,
+) -> Option<String> {
+    let duration = accept.session_duration_nanos.unwrap_or_default();
+    let duration_unsupported = duration < 0 || (duration > 0 && !handler_enforces_duration);
+    let unsupported = duration_unsupported
         || !accept.hold_and_delegate.is_empty()
         || (!accept.recorders.is_empty() && !handler_records);
     if !unsupported {
@@ -671,8 +687,13 @@ impl<H: ChannelHandler> ChannelServer<H> {
                 return Ok(self.offer_check(ctx, initial_recording, interactive));
             }
         }
-        // Gate the final action, including any recording obligation inherited or added by control.
-        if let Some(message) = unsupported_action_refusal(&ctx.accept, H::RECORDS_SESSION) {
+        // Gate the final action, including any recording obligation or duration cap inherited or
+        // added by control.
+        if let Some(message) = unsupported_action_refusal(
+            &ctx.accept,
+            H::RECORDS_SESSION,
+            H::ENFORCES_SESSION_DURATION,
+        ) {
             tracing::warn!(%message, "ssh: policy requires an unsupported capability");
             return Ok(Auth::reject());
         }
@@ -1153,12 +1174,16 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn delegated_session_limit_is_refused_unless_unlimited() {
-        for (body, limited) in [
-            (r#"{"accept":true,"sessionDuration":60000000000}"#, true),
-            (r#"{"accept":true,"sessionDuration":-1}"#, true),
-            (r#"{"accept":true,"sessionDuration":0}"#, false),
-            (r#"{"accept":true}"#, false),
+    async fn delegated_session_limit_is_gated_on_handler_support_and_sign() {
+        for (body, refused_when_enforced, refused_when_not_enforced) in [
+            (
+                r#"{"accept":true,"sessionDuration":60000000000}"#,
+                false,
+                true,
+            ),
+            (r#"{"accept":true,"sessionDuration":-1}"#, true, true),
+            (r#"{"accept":true,"sessionDuration":0}"#, false, false),
+            (r#"{"accept":true}"#, false, false),
         ] {
             let control = FakeControl::new(vec![ok(body)]);
             let action = resolve_hold(held(FIRST), &vars(), &control, std::future::pending())
@@ -1166,8 +1191,14 @@ mod tests {
                 .unwrap();
             for records in [false, true] {
                 assert_eq!(
-                    unsupported_action_refusal(&action, records).is_some(),
-                    limited
+                    unsupported_action_refusal(&action, records, true).is_some(),
+                    refused_when_enforced,
+                    "body={body} enforces=true"
+                );
+                assert_eq!(
+                    unsupported_action_refusal(&action, records, false).is_some(),
+                    refused_when_not_enforced,
+                    "body={body} enforces=false"
                 );
             }
         }
@@ -1443,12 +1474,12 @@ mod tests {
     fn recording_demand_is_gated_on_handler_support() {
         let a = accept(&["192.0.2.10:8080"], "", "recording required by policy");
         assert_eq!(
-            unsupported_action_refusal(&a, true),
+            unsupported_action_refusal(&a, true, false),
             None,
             "a recording-capable handler must be allowed to start and record the session"
         );
         assert_eq!(
-            unsupported_action_refusal(&a, false),
+            unsupported_action_refusal(&a, false, false),
             Some("recording required by policy".to_string()),
             "a handler that cannot record must not run a session the policy says to record"
         );
@@ -1460,11 +1491,13 @@ mod tests {
     fn hold_and_delegate_is_refused_for_every_handler() {
         let a = accept(&[], "https://control.example/ssh/action/xyz", "");
         for handler_records in [true, false] {
-            assert_eq!(
-                unsupported_action_refusal(&a, handler_records),
-                Some(DEFAULT_UNSUPPORTED_REFUSAL.to_string()),
-                "holdAndDelegate must be refused (handler_records={handler_records})"
-            );
+            for enforces_duration in [true, false] {
+                assert_eq!(
+                    unsupported_action_refusal(&a, handler_records, enforces_duration),
+                    Some(DEFAULT_UNSUPPORTED_REFUSAL.to_string()),
+                    "holdAndDelegate must be refused (handler_records={handler_records})"
+                );
+            }
         }
     }
 
@@ -1473,12 +1506,12 @@ mod tests {
     #[test]
     fn normal_accept_is_not_refused() {
         assert_eq!(
-            unsupported_action_refusal(&accept(&[], "", ""), false),
+            unsupported_action_refusal(&accept(&[], "", ""), false, false),
             None
         );
         // Even a stray non-empty message never forces a refusal when nothing is demanded.
         assert_eq!(
-            unsupported_action_refusal(&accept(&[], "", "ignored"), false),
+            unsupported_action_refusal(&accept(&[], "", "ignored"), false, false),
             None
         );
     }
@@ -1514,11 +1547,11 @@ mod tests {
         assert_eq!(orf.terminate_session_with_message, "recording lost");
         assert_eq!(orf.notify_url, "https://control.example/notify");
         assert_eq!(
-            unsupported_action_refusal(&got, false),
+            unsupported_action_refusal(&got, false, false),
             Some("recording required by initial rule".to_string()),
             "a non-recording handler must still refuse with the inherited message"
         );
-        assert_eq!(unsupported_action_refusal(&got, true), None);
+        assert_eq!(unsupported_action_refusal(&got, true, false), None);
     }
 
     /// Across chained holds (including keyboard-interactive rounds that carry a second hold
