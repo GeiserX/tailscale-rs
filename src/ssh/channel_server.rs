@@ -731,24 +731,166 @@ struct NoChannel;
 struct ChannelState {
     channel: ChannelId,
     tx: UnboundedSender<Request>,
+    /// Out-of-band shutdown signal separate from `tx` so dropping the channel cancels pending
+    /// initialization or any blocked in-flight event immediately without waiting for queued events
+    /// to drain.
+    shutdown: tokio::sync::watch::Sender<bool>,
     joinset: JoinSet<()>,
 }
 
-/// Dropping a channel's state, on a channel close or when the connection ends, delivers
-/// [`ChannelEvent::Close`] to its handler and lets the handler task finish instead of aborting it.
+/// Dropping a channel's state, on a channel close or when the connection ends, signals shutdown
+/// out-of-band so the worker cancels pending init or any blocked in-flight event, delivers
+/// [`ChannelEvent::Close`] if the handler already started, and returns instead of being aborted.
 ///
 /// An aborted task never sees the close, so its session (a shell, say) would outlive the
 /// connection. Go ends every session when its connection goes away: the session context is
-/// canceled and the PTY closed (ssh/tailssh/tailssh.go:1090-1105, 1380-1408).
+/// canceled separately from the data streams and cancels both startup and running I/O
+/// (ssh/tailssh/tailssh.go:1090-1105, 1380-1408, 1525-1543; sessmonitor.go:83-85).
 impl Drop for ChannelState {
     fn drop(&mut self) {
-        self.send(ChannelEvent::Close);
-        // The task drains the queued close, then sees the sender gone and returns.
+        let _ = self.shutdown.send(true);
+        // The task observes shutdown immediately, cancels pending init or in-flight work, runs
+        // Close cleanup if initialized, and returns.
         self.joinset.detach_all();
     }
 }
 
+trait EventHandler: Send {
+    type Error: Into<std::io::Error> + Send;
+
+    fn handle_event(
+        &mut self,
+        event: &ChannelEvent,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+}
+
+struct HandlerAdapter<H>(H);
+
+impl<H> EventHandler for HandlerAdapter<H>
+where
+    H: ChannelHandler + Send,
+    H::Error: Send,
+{
+    type Error = H::Error;
+
+    fn handle_event(
+        &mut self,
+        event: &ChannelEvent,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        self.0.handle_event(event)
+    }
+}
+
+async fn wait_shutdown(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    drop(rx.wait_for(|&closed| closed).await);
+}
+
+async fn run_channel_worker<H, InitFut, CloseFut>(
+    channel_id: ChannelId,
+    mut rx: mpsc::UnboundedReceiver<Request>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    init: InitFut,
+    close_channel: impl FnOnce() -> CloseFut,
+) where
+    H: EventHandler,
+    InitFut: Future<Output = Result<H, H::Error>>,
+    CloseFut: Future<Output = ()>,
+{
+    let mut handler = tokio::select! {
+        biased;
+        () = wait_shutdown(&mut shutdown_rx) => {
+            tracing::debug!(?channel_id, "channel closed during handler init");
+            return;
+        }
+        res = init => match res {
+            Ok(handler) => handler,
+            Err(e) => {
+                let e = e.into();
+                tracing::error!(error = %e, %channel_id, "spawning channel handler");
+                close_channel().await;
+                return;
+            }
+        }
+    };
+
+    if *shutdown_rx.borrow() {
+        if let Err(e) = handler.handle_event(&ChannelEvent::Close).await {
+            let e = e.into();
+            tracing::error!(error = %e, %channel_id, "handling close after init");
+        }
+        tracing::debug!(?channel_id, "closed");
+        return;
+    }
+
+    loop {
+        let evt = tokio::select! {
+            biased;
+            () = wait_shutdown(&mut shutdown_rx) => {
+                if let Err(e) = handler.handle_event(&ChannelEvent::Close).await {
+                    let e = e.into();
+                    tracing::error!(error = %e, %channel_id, "handling close");
+                }
+                break;
+            }
+            next = rx.recv() => match next {
+                Some((_channel, evt)) => evt,
+                None => break,
+            }
+        };
+
+        let result = tokio::select! {
+            biased;
+            () = wait_shutdown(&mut shutdown_rx) => {
+                if let Err(e) = handler.handle_event(&ChannelEvent::Close).await {
+                    let e = e.into();
+                    tracing::error!(error = %e, %channel_id, "handling close");
+                }
+                break;
+            }
+            res = handler.handle_event(&evt) => res,
+        };
+
+        if let Err(e) = result {
+            let e = e.into();
+            tracing::error!(error = %e, %channel_id, ?evt, "handling event");
+            close_channel().await;
+            break;
+        }
+    }
+
+    tracing::debug!(?channel_id, "closed");
+}
+
 impl ChannelState {
+    #[cfg(test)]
+    fn spawn_worker<H, InitFut, CloseFut>(
+        channel_id: ChannelId,
+        init: InitFut,
+        close_channel: impl FnOnce() -> CloseFut + Send + 'static,
+    ) -> Self
+    where
+        H: EventHandler + 'static,
+        InitFut: Future<Output = Result<H, H::Error>> + Send + 'static,
+        CloseFut: Future<Output = ()> + Send + 'static,
+    {
+        let (tx, rx) = mpsc::unbounded_channel::<Request>();
+        let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+        let mut joinset = JoinSet::new();
+        joinset.spawn(run_channel_worker(
+            channel_id,
+            rx,
+            shutdown_rx,
+            init,
+            close_channel,
+        ));
+        Self {
+            channel: channel_id,
+            tx,
+            shutdown,
+            joinset,
+        }
+    }
+
     fn send(&self, event: ChannelEvent) {
         if self.tx.send((self.channel, event)).is_err() {
             tracing::error!(channel = %self.channel, "failed to send event");
@@ -1051,46 +1193,32 @@ where
             return Ok(());
         }
 
-        let (tx, mut rx) = mpsc::unbounded_channel::<Request>();
+        let (tx, rx) = mpsc::unbounded_channel::<Request>();
+        let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
         let mut joinset = JoinSet::new();
 
         let (channel_id, session_handle) = (channel.id(), session.handle());
+        let close_handle = session_handle.clone();
         let dev = self.dev.clone();
 
         joinset.spawn(async move {
             let rt = tokio::runtime::Handle::current();
-
-            let mut handler = match H::new(rt, channel_id, session_handle.clone(), dev, &ctx).await
-            {
-                Ok(handler) => handler,
-                Err(e) => {
-                    let e = e.into();
-                    tracing::error!(error = %e, %channel_id, "spawning channel handler");
-
-                    if session_handle.close(channel_id).await.is_err() {
-                        tracing::error!("failed closing channel after handler init error");
-                    };
-
-                    return;
-                }
-            };
-
-            while let Some((_channel, evt)) = rx.recv().await {
-                let result = handler.handle_event(&evt).await;
-
-                if let Err(e) = result {
-                    let e = e.into();
-                    tracing::error!(error = %e, %channel_id, ?evt, "handling event");
-
-                    if session_handle.close(channel_id).await.is_err() {
-                        tracing::error!("failed closing channel after event handler error");
-                    };
-
-                    break;
-                }
-            }
-
-            tracing::debug!(?channel_id, "closed");
+            run_channel_worker(
+                channel_id,
+                rx,
+                shutdown_rx,
+                async move {
+                    H::new(rt, channel_id, session_handle, dev, &ctx)
+                        .await
+                        .map(HandlerAdapter)
+                },
+                async move || {
+                    if close_handle.close(channel_id).await.is_err() {
+                        tracing::error!("failed closing channel after handler error");
+                    }
+                },
+            )
+            .await;
         });
 
         self.channel_state.insert(
@@ -1098,6 +1226,7 @@ where
             ChannelState {
                 channel: channel.id(),
                 tx,
+                shutdown,
                 joinset,
             },
         );
@@ -1970,32 +2099,173 @@ mod tests {
     #[tokio::test]
     async fn dropped_channel_state_delivers_close_to_the_handler() {
         use russh::keys::ssh_encoding::Decode as _;
+        use tokio::sync::oneshot;
 
-        let channel = russh::ChannelId::decode(&mut &[0u8, 0, 0, 7][..]).unwrap();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<super::Request>();
-        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
-        let mut joinset = tokio::task::JoinSet::new();
-        joinset.spawn(async move {
-            let mut seen = Vec::new();
-            while let Some((_, event)) = rx.recv().await {
+        struct RecordingHandler {
+            eof_seen: Option<oneshot::Sender<()>>,
+            done: Option<oneshot::Sender<Vec<String>>>,
+            seen: Vec<String>,
+        }
+
+        impl super::EventHandler for RecordingHandler {
+            type Error = std::io::Error;
+
+            async fn handle_event(
+                &mut self,
+                event: &super::ChannelEvent,
+            ) -> Result<(), Self::Error> {
                 // A handler's close does real work (killing a shell) before it returns.
                 tokio::task::yield_now().await;
-                seen.push(format!("{event:?}"));
+                self.seen.push(format!("{event:?}"));
+                match event {
+                    super::ChannelEvent::Eof => {
+                        if let Some(tx) = self.eof_seen.take() {
+                            let _ = tx.send(());
+                        }
+                    }
+                    super::ChannelEvent::Close => {
+                        if let Some(tx) = self.done.take() {
+                            drop(tx.send(std::mem::take(&mut self.seen)));
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(())
             }
-            drop(seen_tx.send(seen));
-        });
-        let state = super::ChannelState {
+        }
+
+        let channel = russh::ChannelId::decode(&mut &[0u8, 0, 0, 7][..]).unwrap();
+        let (eof_tx, eof_rx) = oneshot::channel();
+        let (seen_tx, seen_rx) = oneshot::channel();
+        let state = super::ChannelState::spawn_worker(
             channel,
-            tx,
-            joinset,
-        };
+            async move {
+                Ok(RecordingHandler {
+                    eof_seen: Some(eof_tx),
+                    done: Some(seen_tx),
+                    seen: Vec::new(),
+                })
+            },
+            async || {},
+        );
         state.send(super::ChannelEvent::Eof);
+        eof_rx.await.expect("Eof must be processed before drop");
         drop(state);
         let seen = tokio::time::timeout(std::time::Duration::from_secs(5), seen_rx)
             .await
             .expect("the handler must run to completion")
             .expect("the handler must not be aborted");
         assert_eq!(seen, ["Eof", "Close"]);
+    }
+
+    #[tokio::test]
+    async fn dropped_channel_state_interrupts_blocked_event_and_delivers_close() {
+        use russh::keys::ssh_encoding::Decode as _;
+        use tokio::sync::oneshot;
+
+        struct BlockingHandler {
+            entered: Option<oneshot::Sender<()>>,
+            closed: Option<oneshot::Sender<()>>,
+        }
+
+        impl super::EventHandler for BlockingHandler {
+            type Error = std::io::Error;
+
+            async fn handle_event(
+                &mut self,
+                event: &super::ChannelEvent,
+            ) -> Result<(), Self::Error> {
+                match event {
+                    super::ChannelEvent::Data(_) => {
+                        if let Some(tx) = self.entered.take() {
+                            let _ = tx.send(());
+                        }
+                        std::future::pending::<()>().await;
+                        Ok(())
+                    }
+                    super::ChannelEvent::Close => {
+                        if let Some(tx) = self.closed.take() {
+                            let _ = tx.send(());
+                        }
+                        Ok(())
+                    }
+                    _ => Ok(()),
+                }
+            }
+        }
+
+        let channel = russh::ChannelId::decode(&mut &[0u8, 0, 0, 8][..]).unwrap();
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (closed_tx, closed_rx) = oneshot::channel();
+        let state = super::ChannelState::spawn_worker(
+            channel,
+            async move {
+                Ok(BlockingHandler {
+                    entered: Some(entered_tx),
+                    closed: Some(closed_tx),
+                })
+            },
+            async || {},
+        );
+        state.send(super::ChannelEvent::Data(b"blocked".to_vec()));
+        entered_rx.await.expect("handler must enter blocked Data");
+        drop(state);
+
+        tokio::time::timeout(std::time::Duration::from_millis(200), closed_rx)
+            .await
+            .expect("shutdown must interrupt blocked event and deliver Close")
+            .expect("handler must deliver Close");
+    }
+
+    #[tokio::test]
+    async fn dropped_channel_state_cancels_pending_init_before_spawn() {
+        use russh::keys::ssh_encoding::Decode as _;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        use tokio::sync::oneshot;
+
+        struct DummyHandler;
+
+        impl super::EventHandler for DummyHandler {
+            type Error = std::io::Error;
+
+            async fn handle_event(
+                &mut self,
+                _event: &super::ChannelEvent,
+            ) -> Result<(), Self::Error> {
+                Ok(())
+            }
+        }
+
+        let channel = russh::ChannelId::decode(&mut &[0u8, 0, 0, 9][..]).unwrap();
+        let (started_tx, started_rx) = oneshot::channel();
+        let (gate_tx, gate_rx) = oneshot::channel::<()>();
+        let spawned = Arc::new(AtomicBool::new(false));
+        let spawned_bg = spawned.clone();
+
+        let state = super::ChannelState::spawn_worker(
+            channel,
+            async move {
+                let _ = started_tx.send(());
+                let _ = gate_rx.await;
+                spawned_bg.store(true, Ordering::SeqCst);
+                Ok(DummyHandler)
+            },
+            async || {},
+        );
+
+        started_rx.await.expect("init must start");
+        drop(state);
+        tokio::task::yield_now().await;
+        let _ = gate_tx.send(());
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        assert!(
+            !spawned.load(Ordering::SeqCst),
+            "pending init must be cancelled on drop before spawning the shell"
+        );
     }
 
     #[test]
