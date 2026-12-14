@@ -121,6 +121,7 @@ where
             sender: self.command_channel(),
             handle,
             endpoint,
+            on_drop: None,
         })
     }
 
@@ -137,6 +138,7 @@ where
             sender: self.command_channel(),
             handle,
             endpoint,
+            on_drop: None,
         })
     }
 
