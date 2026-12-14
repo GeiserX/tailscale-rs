@@ -1795,12 +1795,6 @@ mod msg_impl {
     }
 }
 
-/// The `tka_init` body (the genesis-build + two-phase init/begin→init/finish choreography),
-/// factored out of the actor handler so it runs in the spawned task. See [`ControlRunner::tka_init`].
-///
-/// "Lock yourself in": the genesis trusts only this node's network-lock key (votes 1) and stores one
-/// DisablementValue = `disablement_value(secret)`. On a non-empty `NeedSignatures` (multi-node
-/// tailnet needing re-signs) it returns [`TkaSyncError::Unsupported`] — the single-node subset.
 /// Build and sign a genesis `Checkpoint` AUM for a new Tailnet Lock trusting this node's
 /// network-lock key, with fresh random 128-bit `(state_id1, state_id2)` (Go
 /// `ipn/ipnlocal/tailnet-lock.go:720-734`) so re-initializing a lock after a local disable never
@@ -1830,6 +1824,12 @@ fn build_genesis_aum(
     Ok(genesis)
 }
 
+/// The `tka_init` body (the genesis-build + two-phase init/begin→init/finish choreography),
+/// factored out of the actor handler so it runs in the spawned task. See [`ControlRunner::tka_init`].
+///
+/// "Lock yourself in": the genesis trusts only this node's network-lock key (votes 1) and stores one
+/// DisablementValue = `disablement_value(secret)`. On a non-empty `NeedSignatures` (multi-node
+/// tailnet needing re-signs) it returns [`TkaSyncError::Unsupported`] — the single-node subset.
 async fn tka_init_run(
     config: &ts_control::Config,
     keys: &ts_keys::NodeState,
