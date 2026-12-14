@@ -1,9 +1,49 @@
 use std::{
+    collections::HashMap,
     ffi,
     ffi::{CStr, c_char},
+    sync::{Mutex, OnceLock},
 };
 
 use crate::{TOKIO_RUNTIME, ffi_guard};
+
+type KeyTuple = ([u8; 32], [u8; 32], [u8; 32]);
+
+/// Side table carrying `disallowed_tka_state_ids` for key states loaded through
+/// [`ts_load_key_file`] without changing the stack-allocated C ABI of [`persisted_key_state`].
+fn disallowed_tka_map() -> &'static Mutex<HashMap<KeyTuple, Vec<String>>> {
+    static MAP: OnceLock<Mutex<HashMap<KeyTuple, Vec<String>>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn key_tuple(ks: &persisted_key_state) -> KeyTuple {
+    (
+        ks.machine_private_key.0,
+        ks.node_private_key.0,
+        ks.network_lock_private_key.0,
+    )
+}
+
+fn record_disallowed_tka_ids(ks: &persisted_key_state, ids: Vec<String>) {
+    let mut map = disallowed_tka_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let tuple = key_tuple(ks);
+    if ids.is_empty() {
+        map.remove(&tuple);
+    } else {
+        map.insert(tuple, ids);
+    }
+}
+
+fn lookup_disallowed_tka_ids(ks: &persisted_key_state) -> Vec<String> {
+    disallowed_tka_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key_tuple(ks))
+        .cloned()
+        .unwrap_or_default()
+}
 
 /// A Tailscale cryptographic key.
 #[derive(Default)]
@@ -101,18 +141,21 @@ impl From<&persisted_key_state> for ts_keys::PersistState {
             node_key: (&value.node_private_key).into(),
             old_node_key: None,
             acme_account_key: None,
-            disallowed_tka_state_ids: Vec::new(),
+            disallowed_tka_state_ids: lookup_disallowed_tka_ids(value),
         }
     }
 }
 
 impl From<ts_keys::PersistState> for persisted_key_state {
     fn from(value: ts_keys::PersistState) -> Self {
-        Self {
+        let disallowed = value.disallowed_tka_state_ids;
+        let out = Self {
             machine_private_key: value.machine_key.into(),
             network_lock_private_key: value.network_lock_key.into(),
             node_private_key: value.node_key.into(),
-        }
+        };
+        record_disallowed_tka_ids(&out, disallowed);
+        out
     }
 }
 
@@ -167,4 +210,46 @@ pub unsafe extern "C" fn ts_load_key_file(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::CString;
+
+    use super::*;
+
+    #[test]
+    fn load_key_file_preserves_disallowed_tka_state_ids() {
+        let dir =
+            std::env::temp_dir().join(format!("ts_ffi_disallowed_tka_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("keys.json");
+
+        let original = ts_keys::PersistState {
+            disallowed_tka_state_ids: vec!["11:22".to_string()],
+            ..Default::default()
+        };
+        TOKIO_RUNTIME
+            .block_on(tailscale::config::save_key_file(&path, original))
+            .unwrap();
+
+        let c_path = CString::new(path.to_str().unwrap()).unwrap();
+        let mut loaded = persisted_key_state::default();
+        // SAFETY: `c_path` is a valid NUL-terminated C string.
+        let rc = unsafe { ts_load_key_file(c_path.as_ptr(), false, &mut loaded) };
+        assert_eq!(rc, 0);
+
+        let cfg = crate::config::config {
+            key_state: Some(&mut loaded),
+            ..Default::default()
+        };
+        // SAFETY: all pointer fields in `cfg` are null.
+        let ts_cfg = unsafe { cfg.to_ts_config() };
+        assert_eq!(
+            ts_cfg.key_state.disallowed_tka_state_ids,
+            vec!["11:22".to_string()]
+        );
+
+        drop(std::fs::remove_dir_all(&dir));
+    }
 }

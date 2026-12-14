@@ -166,21 +166,42 @@ pub unsafe extern "C" fn ts_init_from_key_file(
     auth_token: *const c_char,
 ) -> Option<Box<device>> {
     ffi_guard(move || {
-        let mut state = keys::persisted_key_state::default();
+        // SAFETY: `key_file` meets the CStr invariants by this function's precondition.
+        let path = match unsafe { util::str(key_file) } {
+            Some(s) => s,
+            None => {
+                tracing::error!("ts_init_from_key_file: invalid key_file path");
+                return None;
+            }
+        };
 
-        // SAFETY: CStr invariants maintained by function precondition
-        if unsafe { keys::ts_load_key_file(key_file, false, &mut state) } < 0 {
-            return None;
-        }
+        let key_state = match TOKIO_RUNTIME.block_on(tailscale::config::load_key_file(
+            path,
+            tailscale::config::BadFormatBehavior::Error,
+        )) {
+            Ok(state) => state,
+            Err(e) => {
+                tracing::error!(error = %e, "ts_init_from_key_file: loading key file");
+                return None;
+            }
+        };
 
-        let config = config::config {
-            key_state: Some(&mut state),
+        let cfg = tailscale::Config {
+            key_state,
+            client_name: Some("ts_ffi".to_owned()),
             ..Default::default()
         };
 
-        // SAFETY: `auth_token` meets the CStr invariants by this function precondition. `config` is
-        // safely default-initialized, except for key state, which has no safety requirements.
-        unsafe { ts_init(Some(&config), auth_token) }
+        // SAFETY: `auth_token` meets the CStr invariants by this function's precondition.
+        let auth_token = unsafe { util::str(auth_token) }.map(ToOwned::to_owned);
+
+        match TOKIO_RUNTIME.block_on(tailscale::Device::new(&cfg, auth_token)) {
+            Ok(dev) => Some(Box::new(device(dev))),
+            Err(e) => {
+                tracing::error!(err = %e, "ts_init_from_key_file failed");
+                None
+            }
+        }
     })
 }
 
