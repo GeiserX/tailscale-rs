@@ -184,11 +184,17 @@ pub struct TunActor {
     /// even if route cleanup already succeeded.
     dns_withdraw_pending: bool,
 
-    /// Pending bounded-backoff retry task for failed withdrawal route/DNS cleanup; aborted on
-    /// drop, after cleanup succeeds, or when the tunnel becomes live.
+    /// Pending bounded-backoff retry task for failed withdrawal route/DNS cleanup or failed live
+    /// recovery from withdrawal; aborted on drop, after recovery/cleanup succeeds, or on mode
+    /// transition.
     withdrawal_cleanup_retry: Option<AbortOnDrop>,
 
-    /// Exponential backoff attempt counter for pending withdrawal route cleanup retries.
+    /// Whether the currently armed retry task was scheduled for withdrawn cleanup (`Some(true)`)
+    /// or live recovery from withdrawal (`Some(false)`), so a transition between the two cancels
+    /// the old timer, bumps [`Self::withdrawal_cleanup_gen`], and resets backoff.
+    withdrawal_cleanup_for_withdrawn: Option<bool>,
+
+    /// Exponential backoff attempt counter for pending withdrawal cleanup / live-recovery retries.
     withdrawal_cleanup_attempt: u32,
 
     /// Generation counter for [`WithdrawalCleanupRetry`] messages so a retry already queued in
@@ -1997,6 +2003,7 @@ impl kameo::Actor for TunActor {
             route_apply_pending: false,
             dns_withdraw_pending: false,
             withdrawal_cleanup_retry: None,
+            withdrawal_cleanup_for_withdrawn: None,
             withdrawal_cleanup_attempt: 0,
             withdrawal_cleanup_gen: 0,
             dns_view,
@@ -2362,21 +2369,32 @@ impl Message<WithdrawalCleanupRetry> for TunActor {
     type Reply = ();
 
     async fn handle(&mut self, msg: WithdrawalCleanupRetry, ctx: &mut Context<Self, Self::Reply>) {
-        if msg.generation != self.withdrawal_cleanup_gen
-            || !self.withdrawn
-            || !(self.route_apply_pending || self.dns_withdraw_pending)
-        {
+        if msg.generation != self.withdrawal_cleanup_gen || !self.withdrawal_retry_needed() {
             return;
         }
         self.withdrawal_cleanup_retry = None;
-        if self.route_apply_pending {
+        self.withdrawal_cleanup_for_withdrawn = None;
+        if self.withdrawn {
+            if self.route_apply_pending {
+                let exit_node_configured = self.env.exit_node().is_some();
+                if let Some(Err(e)) = self.apply_host_routes(exit_node_configured) {
+                    log_resteer_failure(&e);
+                }
+            }
+            if self.dns_withdraw_pending {
+                self.reconcile_host_dns();
+            }
+        } else {
+            // Live recovery from a clean (or prior) withdrawal previously failed to add a required
+            // route. Re-apply the CURRENT live routes and restore host DNS only once they go in.
+            let routes_were_withdrawn = self.routes_withdrawn;
             let exit_node_configured = self.env.exit_node().is_some();
             if let Some(Err(e)) = self.apply_host_routes(exit_node_configured) {
                 log_resteer_failure(&e);
             }
-        }
-        if self.dns_withdraw_pending {
-            self.reconcile_host_dns();
+            if routes_were_withdrawn && !self.routes_withdrawn {
+                self.reconcile_host_dns();
+            }
         }
         self.sync_withdrawal_cleanup_retry(ctx.actor_ref().downgrade());
     }
@@ -2419,24 +2437,44 @@ impl TunActor {
         self.self_expiry_wake = Some(AbortOnDrop(task.abort_handle()));
     }
 
-    /// Arm or cancel the bounded-backoff retry for pending withdrawal route or DNS cleanup.
+    /// Whether withdrawn cleanup (routes or host DNS) or failed live recovery from withdrawal
+    /// still needs bounded-backoff retries.
+    fn withdrawal_retry_needed(&self) -> bool {
+        if self.host_guard.is_none() {
+            return false;
+        }
+        if self.withdrawn {
+            self.route_apply_pending || self.dns_withdraw_pending
+        } else {
+            self.routes_withdrawn && self.route_apply_pending
+        }
+    }
+
+    /// Arm or cancel the bounded-backoff retry for pending withdrawal route/DNS cleanup or failed
+    /// live recovery from withdrawal.
     ///
-    /// Runs only while the tunnel is withdrawn, route cleanup or DNS withdrawal is still pending,
-    /// and the host guard is installed. Cancels and bumps [`Self::withdrawal_cleanup_gen`] as soon
-    /// as both succeed or the tunnel becomes live, so a stale queued retry cannot apply a
-    /// withdrawn configuration.
+    /// Runs while the host guard is installed and either:
+    /// - the tunnel is withdrawn with pending route cleanup or DNS withdrawal, or
+    /// - the tunnel is live while routes are still withdrawn (`routes_withdrawn`) and
+    ///   `route_apply_pending` is set after a failed live recovery.
+    ///
+    /// Cancels and bumps [`Self::withdrawal_cleanup_gen`] when neither condition holds or when
+    /// transitioning between withdrawn cleanup and live recovery, so a stale queued retry cannot
+    /// apply the wrong configuration.
     fn sync_withdrawal_cleanup_retry(&mut self, slf: kameo::actor::WeakActorRef<Self>) {
-        if !self.withdrawn
-            || !(self.route_apply_pending || self.dns_withdraw_pending)
-            || self.host_guard.is_none()
-        {
+        if !self.withdrawal_retry_needed() {
             self.withdrawal_cleanup_retry = None;
+            self.withdrawal_cleanup_for_withdrawn = None;
             self.withdrawal_cleanup_attempt = 0;
             self.withdrawal_cleanup_gen = self.withdrawal_cleanup_gen.wrapping_add(1);
             return;
         }
         if self.withdrawal_cleanup_retry.is_some() {
-            return;
+            if self.withdrawal_cleanup_for_withdrawn == Some(self.withdrawn) {
+                return;
+            }
+            self.withdrawal_cleanup_retry = None;
+            self.withdrawal_cleanup_attempt = 0;
         }
         let factor = 1u32 << self.withdrawal_cleanup_attempt.min(6);
         let delay = WITHDRAWAL_CLEANUP_RETRY_INITIAL
@@ -2444,6 +2482,7 @@ impl TunActor {
             .min(WITHDRAWAL_CLEANUP_RETRY_MAX);
         self.withdrawal_cleanup_attempt = self.withdrawal_cleanup_attempt.saturating_add(1);
         self.withdrawal_cleanup_gen = self.withdrawal_cleanup_gen.wrapping_add(1);
+        self.withdrawal_cleanup_for_withdrawn = Some(self.withdrawn);
         let generation = self.withdrawal_cleanup_gen;
         let task = tokio::spawn(async move {
             tokio::time::sleep(delay).await;
@@ -7092,6 +7131,131 @@ mod tests {
                     .is_empty(),
                 "live DNS must remain intact after cancelling pending DNS withdrawal retry"
             );
+        }
+
+        // If the first live snapshot after a clean withdrawal fails to add a required route, the
+        // tunnel stays live with withdrawn routes and DNS. Bounded-backoff retries must stay armed
+        // and apply the current live routes until they go in, restoring host DNS only once routes
+        // succeed, while still ignoring stale-generation retry messages.
+        #[tokio::test(start_paused = true)]
+        async fn failed_live_recovery_after_withdrawal_retries_with_bounded_backoff_and_restores_dns()
+        {
+            let (actor, _env, prefs, dns_health_rx, router_health_rx, _shutdown) =
+                spawn_tun_actor_with_health(true).await;
+            let (host, log) = FakeHostNet::pair();
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["tailnet.ts.net"]))))
+                .await
+                .unwrap();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            prefs
+                .exit_node
+                .send_replace(Some(ts_control::ExitNodeSelector::StableId(
+                    ts_control::StableNodeId("exit".to_owned()),
+                )));
+            let exit = super::tailnet_peer("exit", 2, "100.64.0.2", &["0.0.0.0/0"]);
+            let live = peer_state_with(&[&exit]);
+            let withdrawn = Arc::new(PeerState {
+                withdrawn: true,
+                ..(*live).clone()
+            });
+            let dns_on = |log: &Arc<Mutex<FakeHostLog>>| {
+                !log.lock()
+                    .unwrap()
+                    .dns_calls
+                    .last()
+                    .unwrap()
+                    .nameservers
+                    .is_empty()
+            };
+            async fn settle(d: Duration) {
+                tokio::time::advance(d).await;
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+            }
+
+            // Start live, then perform a clean withdrawal.
+            actor.ask(live.clone()).await.unwrap();
+            assert!(dns_on(&log));
+            actor.ask(withdrawn).await.unwrap();
+            assert!(!dns_on(&log));
+            assert!(router_health_rx.borrow().is_none());
+
+            // Live recovery fails required route add twice (initial + first retry), then succeeds
+            // on the second retry — with no MajorLinkChange or PeerState.
+            {
+                let mut l = log.lock().unwrap();
+                l.route_results.push_back(Err("netlink busy".into()));
+                l.route_results.push_back(Err("netlink still busy".into()));
+            }
+            actor.ask(live).await.unwrap();
+            assert!(!dns_on(&log), "DNS must stay withdrawn while routes fail");
+            assert!(router_health_rx.borrow().is_some());
+            let after_failed_live = log.lock().unwrap().route_calls.len();
+
+            // Before 1s, no retry has fired yet.
+            settle(Duration::from_millis(500)).await;
+            assert_eq!(log.lock().unwrap().route_calls.len(), after_failed_live);
+
+            // At 1s, first retry fires with CURRENT LIVE routes and fails; DNS stays withdrawn.
+            settle(Duration::from_millis(500)).await;
+            {
+                let l = log.lock().unwrap();
+                assert_eq!(
+                    l.route_calls.len(),
+                    after_failed_live + 1,
+                    "first live-recovery retry must fire after initial backoff"
+                );
+                assert!(
+                    !l.route_calls.last().unwrap().routed.is_empty(),
+                    "live-recovery retry must apply current live routes, not withdrawn ones"
+                );
+            }
+            assert!(
+                !dns_on(&log),
+                "DNS must remain withdrawn after a failed live-recovery retry"
+            );
+
+            // Backoff doubles to 2s: 1s later is too early.
+            settle(Duration::from_secs(1)).await;
+            assert_eq!(log.lock().unwrap().route_calls.len(), after_failed_live + 1);
+
+            // At +2s, second retry fires with live routes and succeeds; host DNS is restored.
+            settle(Duration::from_secs(1)).await;
+            {
+                let l = log.lock().unwrap();
+                assert_eq!(
+                    l.route_calls.len(),
+                    after_failed_live + 2,
+                    "second live-recovery retry must fire after doubled backoff"
+                );
+                assert!(!l.route_calls.last().unwrap().routed.is_empty());
+            }
+            assert!(router_health_rx.borrow().is_none());
+            assert!(dns_health_rx.borrow().is_none());
+            assert!(
+                dns_on(&log),
+                "host DNS must be restored once live routes go in"
+            );
+
+            // No further retries once live routes are installed.
+            settle(Duration::from_secs(120)).await;
+            assert_eq!(log.lock().unwrap().route_calls.len(), after_failed_live + 2);
+
+            // Stale-generation retry message is ignored.
+            actor
+                .ask(crate::tun_actor::WithdrawalCleanupRetry { generation: 0 })
+                .await
+                .unwrap();
+            assert_eq!(log.lock().unwrap().route_calls.len(), after_failed_live + 2);
         }
 
         // Killing the actor runs teardown exactly once and leaves no dangling host state.
