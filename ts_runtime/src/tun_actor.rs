@@ -695,11 +695,11 @@ pub(crate) fn host_routes_from_node(
 /// (v1.106.0 `ipn/ipnlocal/local.go:7199-7204`), so no tailnet, subnet, exit or service route
 /// stays. Host traffic then follows the host's own routes until the block lifts. The interface
 /// keeps its own address, which routes nothing else into it.
-fn withdrawn_host_routes(routes: ts_host_net::HostRoutes) -> ts_host_net::HostRoutes {
+fn withdrawn_host_routes(node: &ts_control::Node, if_name: String) -> ts_host_net::HostRoutes {
     ts_host_net::HostRoutes {
-        if_name: routes.if_name,
-        self_v4: routes.self_v4,
-        self_v6: routes.self_v6,
+        if_name,
+        self_v4: node.tailnet_address.ipv4,
+        self_v6: Some(node.tailnet_address.ipv6),
         routed: Vec::new(),
         routed_v6: Vec::new(),
         lan_routes: Vec::new(),
@@ -1900,28 +1900,32 @@ impl TunActor {
         };
         self.host_guard.as_ref()?;
         // Even an unchanged snapshot can retry a failed route deletion on this interface.
-        // The one-CGNAT decision is re-resolved on every apply rather than carried over from
-        // the build path, like Go's per-reconfig `shouldUseOneCGNATRoute`: the attribute can
-        // change under a new netmap, and another CGNAT interface may have come or gone since
-        // the device was built.
-        let one_cgnat_route = one_cgnat_route_for(&self_node, &if_name);
-        let lan_subnets = self.lan_subnets_for_apply(&if_name, exit_node_configured);
-        let exit_routes = exit_node_configured.then_some(ExitNodeHostRoutes {
-            allow_lan_access: self.env.exit_node_allow_lan_access(),
-            lan_subnets: &lan_subnets,
-        });
-        let routes = host_routes_from_node(
-            &self_node,
-            self.peers.as_deref(),
-            if_name,
-            self.env.accept_routes(),
-            exit_routes,
-            one_cgnat_route,
-        );
+        // While withdrawn, construct the empty route set directly from the interface and self
+        // addresses without scanning LAN interfaces or folding peer host routes.
         let routes = if self.withdrawn {
-            withdrawn_host_routes(routes)
+            if !exit_node_configured {
+                self.last_lan_subnets.clear();
+            }
+            withdrawn_host_routes(&self_node, if_name)
         } else {
-            routes
+            // The one-CGNAT decision is re-resolved on every apply rather than carried over from
+            // the build path, like Go's per-reconfig `shouldUseOneCGNATRoute`: the attribute can
+            // change under a new netmap, and another CGNAT interface may have come or gone since
+            // the device was built.
+            let one_cgnat_route = one_cgnat_route_for(&self_node, &if_name);
+            let lan_subnets = self.lan_subnets_for_apply(&if_name, exit_node_configured);
+            let exit_routes = exit_node_configured.then_some(ExitNodeHostRoutes {
+                allow_lan_access: self.env.exit_node_allow_lan_access(),
+                lan_subnets: &lan_subnets,
+            });
+            host_routes_from_node(
+                &self_node,
+                self.peers.as_deref(),
+                if_name,
+                self.env.accept_routes(),
+                exit_routes,
+                one_cgnat_route,
+            )
         };
         let result = self
             .host_guard
@@ -2113,29 +2117,31 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
         // router instead of leaking out the host's local network.
         let accept_routes = self.env.accept_routes();
         let exit_node_configured = self.env.exit_node().is_some();
-        let lan_subnets = self.lan_subnets_for_apply(&if_name, exit_node_configured);
-        let exit_routes = exit_node_configured.then_some(ExitNodeHostRoutes {
-            allow_lan_access: self.env.exit_node_allow_lan_access(),
-            lan_subnets: &lan_subnets,
-        });
-        // One `/10` instead of per-peer `/32`s: control's attribute, else the platform default
-        // (macOS/Android look for another interface already using the CGNAT range). Go
-        // `shouldUseOneCGNATRoute`. The interface probe is deliberately not cached: it runs once
-        // per host-FIB apply, which is a peer/netmap change, and a stale answer would outlive the
-        // interface that justified it.
-        let one_cgnat_route = one_cgnat_route_for(self_node, &if_name);
-        let routes = host_routes_from_node(
-            self_node,
-            self.peers.as_deref(),
-            if_name.clone(),
-            accept_routes,
-            exit_routes,
-            one_cgnat_route,
-        );
         let routes = if self.withdrawn {
-            withdrawn_host_routes(routes)
+            if !exit_node_configured {
+                self.last_lan_subnets.clear();
+            }
+            withdrawn_host_routes(self_node, if_name.clone())
         } else {
-            routes
+            let lan_subnets = self.lan_subnets_for_apply(&if_name, exit_node_configured);
+            let exit_routes = exit_node_configured.then_some(ExitNodeHostRoutes {
+                allow_lan_access: self.env.exit_node_allow_lan_access(),
+                lan_subnets: &lan_subnets,
+            });
+            // One `/10` instead of per-peer `/32`s: control's attribute, else the platform default
+            // (macOS/Android look for another interface already using the CGNAT range). Go
+            // `shouldUseOneCGNATRoute`. The interface probe is deliberately not cached: it runs once
+            // per host-FIB apply, which is a peer/netmap change, and a stale answer would outlive the
+            // interface that justified it.
+            let one_cgnat_route = one_cgnat_route_for(self_node, &if_name);
+            host_routes_from_node(
+                self_node,
+                self.peers.as_deref(),
+                if_name.clone(),
+                accept_routes,
+                exit_routes,
+                one_cgnat_route,
+            )
         };
         let applied = host.apply_routes(&routes);
         set_router_health(&self.router_health_tx, applied.as_ref().err());
@@ -7256,6 +7262,93 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(log.lock().unwrap().route_calls.len(), after_failed_live + 2);
+        }
+
+        // Withdrawal builds the empty route set directly without scanning LAN subnets or folding
+        // peer routes, while still clearing the LAN cache if the exit node is disabled while
+        // withdrawn.
+        #[tokio::test]
+        async fn withdrawn_route_apply_skips_lan_scan_and_still_clears_lan_cache_when_exit_disabled()
+        {
+            let lan_a: ipnet::Ipv4Net = "192.168.77.0/24".parse().unwrap();
+            let lan_b: ipnet::Ipv4Net = "192.168.88.0/24".parse().unwrap();
+            let (actor, _env, prefs, _dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let (host, log) = FakeHostNet::pair();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            let selector =
+                ts_control::ExitNodeSelector::StableId(ts_control::StableNodeId("exit".to_owned()));
+            prefs.exit_node.send_replace(Some(selector.clone()));
+            prefs.exit_node_allow_lan_access.send_replace(true);
+            let exit_peer = super::tailnet_peer("exit", 2, "100.64.0.2", &["0.0.0.0/0"]);
+            let live = peer_state_with(&[&exit_peer]);
+            let withdrawn = Arc::new(PeerState {
+                withdrawn: true,
+                ..(*live).clone()
+            });
+
+            // Live apply caches lan_a.
+            actor
+                .ask(super::super::SetLanSubnetsForTest(vec![ipnet::IpNet::V4(
+                    lan_a,
+                )]))
+                .await
+                .unwrap();
+            actor.ask(live.clone()).await.unwrap();
+            assert_eq!(
+                log.lock().unwrap().route_calls.last().unwrap().local_routes,
+                vec![lan_a]
+            );
+
+            // Change the mock scan output to lan_b, then withdraw. Withdrawal must not run the
+            // live LAN scan / peer fold, so last_lan_subnets remains lan_a.
+            actor
+                .ask(super::super::SetLanSubnetsForTest(vec![ipnet::IpNet::V4(
+                    lan_b,
+                )]))
+                .await
+                .unwrap();
+            actor.ask(withdrawn.clone()).await.unwrap();
+            assert!(
+                log.lock()
+                    .unwrap()
+                    .route_calls
+                    .last()
+                    .unwrap()
+                    .routed
+                    .is_empty()
+            );
+
+            // Recover with a failing LAN scan: cached lan_a proves withdrawal skipped the scan.
+            actor.ask(super::super::FailLanScanForTest).await.unwrap();
+            actor.ask(live.clone()).await.unwrap();
+            assert_eq!(
+                log.lock().unwrap().route_calls.last().unwrap().local_routes,
+                vec![lan_a],
+                "withdrawal must skip live LAN scanning and preserve the cached LAN subnets"
+            );
+
+            // Disabling the exit node while withdrawn must still invalidate the LAN cache.
+            prefs.exit_node.send_replace(None);
+            actor.ask(withdrawn).await.unwrap();
+            prefs.exit_node.send_replace(Some(selector));
+            actor.ask(live).await.unwrap();
+            assert!(
+                log.lock()
+                    .unwrap()
+                    .route_calls
+                    .last()
+                    .unwrap()
+                    .local_routes
+                    .is_empty(),
+                "disabling exit_node while withdrawn must still clear the LAN cache"
+            );
         }
 
         // Killing the actor runs teardown exactly once and leaves no dangling host state.
