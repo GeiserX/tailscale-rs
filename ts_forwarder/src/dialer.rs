@@ -6,6 +6,7 @@ use std::{
 };
 
 use ipnet::Ipv4Net;
+use tokio::sync::watch;
 
 use crate::class::FlowClass;
 
@@ -199,12 +200,18 @@ impl RealDialer for HostExitDialer {
 #[derive(Clone, Debug)]
 pub struct ExitDnsDialer<D> {
     inner: D,
-    upstream: SocketAddr,
+    upstream: watch::Receiver<Option<SocketAddr>>,
 }
 
 impl<D> ExitDnsDialer<D> {
     /// Wrap `inner`, answering redirected DNS from `upstream` (e.g. this host's own resolver).
     pub fn new(inner: D, upstream: SocketAddr) -> Self {
+        Self::with_resolver(inner, watch::channel(Some(upstream)).1)
+    }
+
+    /// Sample the trusted host resolver once per eligible new flow. A missing resolver
+    /// leaves the original destination and flow class subject to the inner dialer's policy.
+    pub fn with_resolver(inner: D, upstream: watch::Receiver<Option<SocketAddr>>) -> Self {
         Self { inner, upstream }
     }
 
@@ -217,6 +224,11 @@ impl<D> ExitDnsDialer<D> {
             && exit_dst_is_forbidden(dst)
             && is_unicast(dst.ip())
     }
+
+    // Copy before awaiting the dial so resolver updates never wait for network I/O.
+    fn upstream(&self) -> Option<SocketAddr> {
+        *self.upstream.borrow()
+    }
 }
 
 impl<D: RealDialer> RealDialer for ExitDnsDialer<D> {
@@ -225,21 +237,22 @@ impl<D: RealDialer> RealDialer for ExitDnsDialer<D> {
         class: FlowClass,
         dst: SocketAddr,
     ) -> Result<tokio::net::TcpStream, DialError> {
-        if self.redirect(class, dst) {
-            tracing::debug!(%dst, upstream = %self.upstream, "exit DNS over TCP redirected to upstream");
+        if self.redirect(class, dst)
+            && let Some(upstream) = self.upstream()
+        {
+            tracing::debug!(%dst, %upstream, "exit DNS over TCP redirected to upstream");
             // `upstream` is operator-chosen, not peer-chosen, so it isn't an exit destination.
-            return self.inner.dial_tcp(FlowClass::Subnet, self.upstream).await;
+            return self.inner.dial_tcp(FlowClass::Subnet, upstream).await;
         }
         self.inner.dial_tcp(class, dst).await
     }
 
     async fn dial_udp(&self, class: FlowClass, dst: SocketAddr) -> Result<DialedUdp, DialError> {
-        if self.redirect(class, dst) {
-            tracing::debug!(%dst, upstream = %self.upstream, "exit DNS redirected to upstream");
-            let mut dialed = self
-                .inner
-                .dial_udp(FlowClass::Subnet, self.upstream)
-                .await?;
+        if self.redirect(class, dst)
+            && let Some(upstream) = self.upstream()
+        {
+            tracing::debug!(%dst, %upstream, "exit DNS redirected to upstream");
+            let mut dialed = self.inner.dial_udp(FlowClass::Subnet, upstream).await?;
             dialed.spoof_src = dst.ip();
             return Ok(dialed);
         }
@@ -849,6 +862,45 @@ mod tests {
         let mut b = [0u8; 16];
         let (n, _) = upstream.recv_from(&mut b).await.unwrap();
         assert_eq!(&b[..n], b"query");
+    }
+
+    #[tokio::test]
+    async fn exit_dns_follows_resolver_changes_for_new_flows_only() {
+        let (tx, rx) = watch::channel(None);
+        let d = ExitDnsDialer::with_resolver(HostExitDialer, rx);
+        let asked: SocketAddr = "127.0.0.2:53".parse().unwrap();
+        let class = FlowClass::ExitNode;
+        assert!(matches!(
+            d.dial_udp(class, asked).await,
+            Err(DialError::ForbiddenDestination(_))
+        ));
+
+        let first = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        tx.send_replace(Some(first.local_addr().unwrap()));
+        let old = d.dial_udp(class, asked).await.unwrap();
+        let second = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let next = second.local_addr().unwrap();
+        tx.send_replace(Some(next));
+        assert_eq!(
+            d.dial_tcp(class, asked).await.unwrap().peer_addr().unwrap(),
+            next
+        );
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        tx.send_replace(Some(udp.local_addr().unwrap()));
+        let new = d.dial_udp(class, asked).await.unwrap();
+        assert_eq!(new.sock.peer_addr().unwrap(), udp.local_addr().unwrap());
+        assert_eq!(new.spoof_src, asked.ip());
+
+        tx.send_replace(None);
+        assert_eq!(old.sock.peer_addr().unwrap(), first.local_addr().unwrap());
+        assert!(matches!(
+            d.dial_tcp(class, asked).await,
+            Err(DialError::ForbiddenDestination(_))
+        ));
+        assert!(matches!(
+            d.dial_udp(class, asked).await,
+            Err(DialError::ForbiddenDestination(_))
+        ));
     }
 
     /// Only DNS to forbidden resolvers is redirected: other ports stay forbidden, and DNS to a
