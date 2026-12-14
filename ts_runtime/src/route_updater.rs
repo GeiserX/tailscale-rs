@@ -17,7 +17,7 @@ use std::{
 };
 
 use kameo::{
-    actor::ActorRef,
+    actor::{ActorRef, WeakActorRef},
     message::{Context, Message},
 };
 use tokio::sync::watch;
@@ -116,27 +116,11 @@ impl kameo::Actor for RouteUpdater {
             }
         };
 
-        // Periodically poke ourselves to re-evaluate direct-path availability, and at once when
-        // the direct underlay found no trusted path for a send ([`Env::send_path_lost`]). Holds a
-        // weak ref so the loop exits once the actor is gone.
-        let weak = actor_ref.downgrade();
-        let path_lost = env.send_path_lost.clone();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(RECOMPUTE_INTERVAL);
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    _ = interval.tick() => {}
-                    () = path_lost.notified() => {}
-                }
-                let Some(aref) = weak.upgrade() else {
-                    break;
-                };
-                if aref.tell(RecomputeRoutes).await.is_err() {
-                    break;
-                }
-            }
-        });
+        spawn_recompute_ticker(
+            actor_ref.downgrade(),
+            env.send_path_lost.clone(),
+            RECOMPUTE_INTERVAL,
+        );
 
         Ok(Self {
             multiderp,
@@ -151,6 +135,36 @@ impl kameo::Actor for RouteUpdater {
             active_exit_tx,
         })
     }
+}
+
+/// Ask `updater` to recompute routes every `every`, to re-evaluate direct-path availability, and
+/// at once when the direct underlay found no trusted path for a send (`path_lost`, from
+/// [`Env::send_path_lost`]). Each recompute is awaited before the next wait, so the one permit
+/// that `Notify` stores folds every lost send during a rebuild into one follow-up rebuild. Holds
+/// a weak ref, so the loop ends once the actor is gone.
+fn spawn_recompute_ticker<A>(
+    updater: WeakActorRef<A>,
+    path_lost: Arc<tokio::sync::Notify>,
+    every: Duration,
+) where
+    A: Message<RecomputeRoutes, Reply = ()>,
+{
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(every);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = interval.tick() => {}
+                () = path_lost.notified() => {}
+            }
+            let Some(aref) = updater.upgrade() else {
+                break;
+            };
+            if aref.ask(RecomputeRoutes).await.is_err() {
+                break;
+            }
+        }
+    });
 }
 
 #[derive(Clone)]
@@ -558,6 +572,55 @@ impl Message<Arc<ts_control::StateUpdate>> for RouteUpdater {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Counts rebuilds, each taking 100 ms.
+    struct SlowRebuild(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl kameo::Actor for SlowRebuild {
+        type Args = Arc<std::sync::atomic::AtomicUsize>;
+        type Error = Error;
+        async fn on_start(count: Self::Args, _: ActorRef<Self>) -> Result<Self, Self::Error> {
+            Ok(Self(count))
+        }
+    }
+
+    impl Message<RecomputeRoutes> for SlowRebuild {
+        type Reply = ();
+        async fn handle(&mut self, _: RecomputeRoutes, _: &mut Context<Self, Self::Reply>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// A lost send asks for a rebuild long before the next tick, and a burst of them during a
+    /// rebuild asks for one more rebuild, not one per lost send.
+    #[tokio::test(start_paused = true)]
+    async fn lost_sends_during_a_rebuild_ask_for_one_more() {
+        use kameo::actor::Spawn;
+        use std::sync::atomic::Ordering;
+
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let updater = SlowRebuild::spawn(count.clone());
+        let path_lost = Arc::new(tokio::sync::Notify::new());
+        spawn_recompute_ticker(
+            updater.downgrade(),
+            path_lost.clone(),
+            Duration::from_secs(3600),
+        );
+        // The first tick fires at once.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        for _ in 0..10 {
+            path_lost.notify_one();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            2,
+            "a burst of lost sends must fold into one rebuild"
+        );
+    }
 
     #[test]
     fn send_ready_peers_are_upgraded_others_keep_derp() {

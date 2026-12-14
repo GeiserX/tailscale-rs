@@ -3917,7 +3917,8 @@ impl UnderlayTransport for DirectTransport {
     ) -> Result<(), Self::Error> {
         // No trusted path drops that peer's packets (fail-closed; we never dial the host network
         // directly) and is reported after the other peers' packets are sent, so the caller can
-        // move the peer to DERP.
+        // move the peer to DERP. Any other error ends the batch at once and wins over an earlier
+        // peer's `NoPath`; the runtime sends one peer per batch, so the two never meet there.
         let mut no_path = false;
         for (peer, pkts) in packet_batch.batch_iter() {
             let pkts: Vec<_> = pkts.into_iter().collect();
@@ -9271,6 +9272,24 @@ mod tests {
         let data: Vec<_> = pkts.into_iter().collect();
         assert_eq!(data.len(), 1);
         assert_eq!(data[0].as_ref(), b"hello-transport");
+
+        // A peer with no trusted path does not stop the batch: B still gets its packet, and the
+        // send reports `NoPath` for the other peer.
+        let unknown = DiscoPrivateKey::random().public_key();
+        let err = a_xport
+            .send([
+                (unknown, vec![PacketMut::from(&b"lost"[..])]),
+                (b_disco.public_key(), vec![PacketMut::from(&b"after"[..])]),
+            ])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::NoPath), "got {err:?}");
+        let batch = tokio::time::timeout(std::time::Duration::from_secs(2), b_xport.recv())
+            .await
+            .expect("B's packet after the no-path peer was not sent");
+        let (_, pkts) = batch.batch_iter().next().unwrap().unwrap();
+        let data: Vec<_> = pkts.into_iter().collect();
+        assert_eq!(data[0].as_ref(), b"after");
     }
 
     /// With NO binding verifier installed the socket fails closed: an inbound disco ping is
