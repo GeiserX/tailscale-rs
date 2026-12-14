@@ -78,6 +78,7 @@ impl TryFrom<&Keystate> for tailscale::keys::PersistState {
             network_lock_key: key(&value.network_lock)?,
             old_node_key: None,
             acme_account_key: None,
+            disallowed_tka_state_ids: Vec::new(),
         })
     }
 }

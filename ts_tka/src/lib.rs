@@ -804,6 +804,9 @@ pub struct Authority {
     /// prefill `state_at[head]` in [`inform_at`](Self::inform_at) as Go's `a.state` does
     /// (`tka/tka.go:592-594`). `None` only for authorities constructed via [`from_state`](Self::from_state).
     replay_state: Option<ReplayState>,
+    /// The authority's StateID pair (Go `State.StateID1`, `State.StateID2`), fixed for the
+    /// lifetime of the authority (`tka/tka.go:732-734`).
+    state_id: (u64, u64),
 }
 
 impl Authority {
@@ -824,6 +827,7 @@ impl Authority {
             state,
             disablement_values: Vec::new(),
             replay_state: None,
+            state_id: (0, 0),
         }
     }
 
@@ -832,8 +836,18 @@ impl Authority {
             head,
             state: state.to_state(),
             disablement_values: state.disablement_values.clone(),
+            state_id: state.state_id,
             replay_state: Some(state),
         }
+    }
+
+    /// The authority's `(state_id1, state_id2)` pair (Go `Authority.StateIDs`, `tka/tka.go:732-734`).
+    ///
+    /// Fixed for the lifetime of the authority and formatted as `"{id1}:{id2}"` when recording a
+    /// locally force-disabled authority in `PersistState::disallowed_tka_state_ids` (Go
+    /// `ipn/ipnlocal/tailnet-lock.go:550,820-821`).
+    pub fn state_ids(&self) -> (u64, u64) {
+        self.state_id
     }
 
     /// Whether `secret` is a disablement secret of this authority (Go `Authority.ValidDisablement`
@@ -8699,5 +8713,20 @@ mod tests {
             .expect("head-chain fastpath handles >2000 linear AUMs");
         assert_eq!(advanced.head(), batch.last().expect("non-empty").hash());
         assert_eq!(store.len(), 2051);
+    }
+
+    #[test]
+    fn authority_exposes_state_ids() {
+        let mut g = signed_checkpoint_genesis(&[1], 101);
+        g.state.as_mut().expect("checkpoint").state_id2 = 202;
+        g.signatures.clear();
+        sign_aum(&mut g, &[1]);
+
+        let verified =
+            Authority::from_verified_chain(VerifiedAumChain::verify(&[g.clone()]).unwrap());
+        assert_eq!(verified.state_ids(), (101, 202));
+
+        let unverified = Authority::from_chain(&[g]).unwrap();
+        assert_eq!(unverified.state_ids(), (101, 202));
     }
 }

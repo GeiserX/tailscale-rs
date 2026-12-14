@@ -86,6 +86,19 @@ impl KeyHandoff {
         self.key_tx.send_replace(PersistState::from(&*self.keys));
     }
 
+    /// Record a locally force-disabled Tailnet Lock state ID (`"<id1>:<id2>"`) on the node's
+    /// persisted state and publish it on `key_tx` so embedders commit it to disk (Go
+    /// `TailnetLockForceLocalDisable`, `ipn/ipnlocal/tailnet-lock.go:820-828`).
+    pub(crate) fn disallow_tka_state_id(&mut self, state_id: String) {
+        if self.keys.disallowed_tka_state_ids.contains(&state_id) {
+            return;
+        }
+        let mut keys = (*self.keys).clone();
+        keys.disallowed_tka_state_ids.push(state_id);
+        self.keys = Arc::new(keys);
+        self.key_tx.send_replace(PersistState::from(&*self.keys));
+    }
+
     /// Hand the engine the latest `Persist` key right after the bus took a map whose own self node
     /// key (the folded map's) is that key, if the engine is not on it yet. This is Go's
     /// `authReconfig` rule (`ipn/ipnlocal/local.go:6486-6489`): the engine key is the current
@@ -986,6 +999,30 @@ pub(crate) mod tests {
         assert_eq!(
             a.delivered(Duration::from_secs(20)).await.as_deref(),
             Some(&b"back"[..])
+        );
+    }
+
+    #[tokio::test]
+    async fn disallow_tka_state_id_publishes_and_survives_key_rotation() {
+        let mut stack = Stack::start().await;
+        stack.handoff.disallow_tka_state_id("10:20".into());
+        assert_eq!(stack.handoff.keys().disallowed_tka_state_ids, ["10:20"]);
+        assert_eq!(
+            stack.key_rx.borrow_and_update().disallowed_tka_state_ids,
+            ["10:20"]
+        );
+
+        // Idempotent: a second call with the same ID does not duplicate or re-publish.
+        stack.handoff.disallow_tka_state_id("10:20".into());
+        assert_eq!(stack.handoff.keys().disallowed_tka_state_ids, ["10:20"]);
+
+        // Adopting a rotated Persist preserves disallowed_tka_state_ids.
+        let rotated = Persist::new(Arc::new(NodeKeyPair::new()), None);
+        stack.handoff.adopt(Some(&rotated));
+        assert_eq!(stack.handoff.keys().disallowed_tka_state_ids, ["10:20"]);
+        assert_eq!(
+            stack.key_rx.borrow_and_update().disallowed_tka_state_ids,
+            ["10:20"]
         );
     }
 }

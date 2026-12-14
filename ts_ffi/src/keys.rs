@@ -101,6 +101,7 @@ impl From<&persisted_key_state> for ts_keys::PersistState {
             node_key: (&value.node_private_key).into(),
             old_node_key: None,
             acme_account_key: None,
+            disallowed_tka_state_ids: Vec::new(),
         }
     }
 }
