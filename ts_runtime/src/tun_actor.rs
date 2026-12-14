@@ -2294,13 +2294,12 @@ impl Message<crate::MajorLinkChange> for TunActor {
         let exit_node_configured = self.env.exit_node().is_some();
         let rescan_lan = exit_node_configured && self.env.exit_node_allow_lan_access();
         let retry_recovery = self.routes_withdrawn && !self.withdrawn;
+        // The last scan found the old network's subnets. Clear the cache on every major link
+        // change (even with LAN access off or no rescan), so a failed scan on the new network
+        // gives no stale LAN exception, as Go does when its scan fails
+        // (`ipn/ipnlocal/local.go:6978-6986`).
+        self.last_lan_subnets.clear();
         if rescan_lan || retry_recovery || self.route_apply_pending {
-            if rescan_lan {
-                // The last scan found the old network's subnets. If the scan on the new network
-                // fails, give it no LAN exception, as Go does when its scan fails
-                // (`ipn/ipnlocal/local.go:6978-6986`).
-                self.last_lan_subnets.clear();
-            }
             let routes_were_withdrawn = self.routes_withdrawn;
             if let Some(Err(e)) = self.apply_host_routes(exit_node_configured) {
                 log_resteer_failure(&e);
@@ -7872,6 +7871,75 @@ mod tests {
             prefs.exit_node_allow_lan_access.send_replace(false);
             actor.ask(MajorLinkChange).await.unwrap();
             assert_eq!(log.lock().unwrap().route_calls.len(), 3);
+        }
+
+        // A major link change while LAN access is off must still invalidate the cached LAN
+        // subnets so enabling LAN access later on the new network with a failing scan does not
+        // install throw routes for the previous network's LAN.
+        #[tokio::test]
+        async fn major_link_change_with_lan_access_off_clears_cached_lan_subnets() {
+            let lan_a: ipnet::Ipv4Net = "192.168.77.0/24".parse().unwrap();
+            let lan_b: ipnet::Ipv4Net = "10.20.30.0/24".parse().unwrap();
+            let (actor, _env, prefs, _dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let (host, log) = FakeHostNet::pair();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            let selector =
+                ts_control::ExitNodeSelector::StableId(ts_control::StableNodeId("exit".to_owned()));
+            prefs.exit_node.send_replace(Some(selector));
+            prefs.exit_node_allow_lan_access.send_replace(false);
+            let exit_peer = super::tailnet_peer("exit", 2, "100.64.0.2", &["0.0.0.0/0"]);
+            actor
+                .ask(super::super::SetLanSubnetsForTest(vec![ipnet::IpNet::V4(
+                    lan_a,
+                )]))
+                .await
+                .unwrap();
+            actor.ask(peer_state_with(&[&exit_peer])).await.unwrap();
+            assert_eq!(
+                log.lock().unwrap().route_calls.last().unwrap().lan_routes,
+                vec![lan_a]
+            );
+
+            // Move to a new network while LAN access is off: no rescan runs, but the cached
+            // subnets from the old network must be invalidated.
+            actor.ask(MajorLinkChange).await.unwrap();
+
+            // Enable LAN access on the new network with a failing scan: must not reuse lan_a.
+            prefs.exit_node_allow_lan_access.send_replace(true);
+            actor.ask(super::super::FailLanScanForTest).await.unwrap();
+            actor.ask(peer_state_with(&[&exit_peer])).await.unwrap();
+            assert!(
+                log.lock()
+                    .unwrap()
+                    .route_calls
+                    .last()
+                    .unwrap()
+                    .local_routes
+                    .is_empty(),
+                "stale LAN subnets from before MajorLinkChange must not become local_routes"
+            );
+
+            // Without a link change, a failed scan still reuses the current network's cache.
+            actor
+                .ask(super::super::SetLanSubnetsForTest(vec![ipnet::IpNet::V4(
+                    lan_b,
+                )]))
+                .await
+                .unwrap();
+            actor.ask(peer_state_with(&[&exit_peer])).await.unwrap();
+            actor.ask(super::super::FailLanScanForTest).await.unwrap();
+            actor.ask(peer_state_with(&[&exit_peer])).await.unwrap();
+            assert_eq!(
+                log.lock().unwrap().route_calls.last().unwrap().local_routes,
+                vec![lan_b]
+            );
         }
 
         // Go v1.106.0 wgengine/userspace.go:913-921: a failed router.Set is logged and the engine
