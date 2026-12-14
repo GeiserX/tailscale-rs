@@ -366,10 +366,45 @@ async fn fetch_delegated_action(fetcher: &dyn SshActionFetcher, target: &str) ->
     }
 }
 
+/// Initial rule's recording obligation (`action0`), preserved across `holdAndDelegate` hops and
+/// keyboard-interactive rounds so a delegated accept without `recorders` inherits it (Go
+/// `recordingConfig`, `ssh/tailssh/tailssh.go:1630-1644`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InitialRecording {
+    recorders: Vec<SocketAddr>,
+    on_recording_failure: Option<ts_control::SshRecorderFailureAction>,
+}
+
+impl InitialRecording {
+    fn from_accept(accept: &SshAccept) -> Self {
+        Self {
+            recorders: accept.recorders.clone(),
+            on_recording_failure: accept.on_recording_failure.clone(),
+        }
+    }
+
+    /// Apply Go `recordingConfig(initial, final)` (`ssh/tailssh/tailssh.go:1638-1644`): a
+    /// non-empty `final.recorders` overrides both `recorders` and `on_recording_failure`;
+    /// otherwise `initial`'s recording config is inherited.
+    fn apply_to(&self, final_accept: &mut SshAccept) {
+        if !final_accept.recorders.is_empty() {
+            return;
+        }
+        final_accept.recorders = self.recorders.clone();
+        final_accept.on_recording_failure = self.on_recording_failure.clone();
+        if let Some(orf) = &self.on_recording_failure
+            && !orf.reject_session_with_message.is_empty()
+        {
+            final_accept.recording_refusal_message = orf.reject_session_with_message.clone();
+        }
+    }
+}
+
 /// Fetch until there is a terminal action or new instructions to show.
 /// Each hop gets its own deadline, as in Go ssh/tailssh/tailssh.go:510-553.
 async fn resolve_hold(
     mut held: SshAccept,
+    initial_recording: &InitialRecording,
     vars: &DelegateUrlVars,
     fetcher: &dyn SshActionFetcher,
     client_gone: impl Future<Output = ()>,
@@ -396,10 +431,11 @@ async fn resolve_hold(
             )
         })?;
         match held.after_delegate(&action) {
-            SshDecision::Accept(next)
-                if next.hold_and_delegate.is_empty()
-                    || !next.recording_refusal_message.is_empty() =>
-            {
+            SshDecision::Accept(mut next) if next.hold_and_delegate.is_empty() => {
+                initial_recording.apply_to(&mut next);
+                return Ok(next);
+            }
+            SshDecision::Accept(next) if !next.recording_refusal_message.is_empty() => {
                 return Ok(next);
             }
             SshDecision::Accept(next) => held = next,
@@ -423,6 +459,7 @@ fn check_instructions(message: String) -> Auth {
 
 struct PendingCheck {
     context: ChannelContext,
+    initial_recording: InitialRecording,
     awaiting_reply: bool,
 }
 
@@ -431,7 +468,11 @@ impl PendingCheck {
         self.context.ssh_user == user && self.awaiting_reply == reply
     }
 
-    fn offer(context: ChannelContext, interactive: bool) -> (Self, Auth) {
+    fn offer(
+        context: ChannelContext,
+        initial_recording: InitialRecording,
+        interactive: bool,
+    ) -> (Self, Auth) {
         let auth = if interactive {
             check_instructions(context.accept.recording_refusal_message.clone())
         } else {
@@ -445,6 +486,7 @@ impl PendingCheck {
         (
             Self {
                 context,
+                initial_recording,
                 awaiting_reply: interactive,
             },
             auth,
@@ -558,8 +600,13 @@ pub enum ChannelEvent {
 }
 
 impl<H: ChannelHandler> ChannelServer<H> {
-    fn offer_check(&mut self, ctx: ChannelContext, interactive: bool) -> Auth {
-        let (pending, auth) = PendingCheck::offer(ctx, interactive);
+    fn offer_check(
+        &mut self,
+        ctx: ChannelContext,
+        initial_recording: InitialRecording,
+        interactive: bool,
+    ) -> Auth {
+        let (pending, auth) = PendingCheck::offer(ctx, initial_recording, interactive);
         self.pending = Some(pending);
         auth
     }
@@ -567,6 +614,7 @@ impl<H: ChannelHandler> ChannelServer<H> {
     async fn poll_check(
         &self,
         ctx: &ChannelContext,
+        initial_recording: &InitialRecording,
         held: &tokio::sync::watch::Sender<bool>,
     ) -> Result<SshAccept, String> {
         let fetcher = self.delegate.as_deref().ok_or("missing control fetcher")?;
@@ -585,12 +633,20 @@ impl<H: ChannelHandler> ChannelServer<H> {
             ssh_user: ctx.ssh_user.clone(),
             local_user: ctx.accept.local_user.clone(),
         };
-        resolve_hold(ctx.accept.clone(), &vars, fetcher, held.closed()).await
+        resolve_hold(
+            ctx.accept.clone(),
+            initial_recording,
+            &vars,
+            fetcher,
+            held.closed(),
+        )
+        .await
     }
 
     async fn finish_auth(
         &mut self,
         mut ctx: ChannelContext,
+        initial_recording: InitialRecording,
         interactive: bool,
     ) -> std::io::Result<Auth> {
         if !ctx.accept.hold_and_delegate.is_empty() {
@@ -598,7 +654,7 @@ impl<H: ChannelHandler> ChannelServer<H> {
                 return Ok(Auth::reject());
             };
             held.send_replace(true);
-            let result = self.poll_check(&ctx, held).await;
+            let result = self.poll_check(&ctx, &initial_recording, held).await;
             // On disconnect or overflow, stop russh instead of letting it
             // process queued auth attempts (Go tailssh.go:1074-1085).
             if held.send(false).is_err() {
@@ -612,10 +668,10 @@ impl<H: ChannelHandler> ChannelServer<H> {
                 }
             }
             if !ctx.accept.hold_and_delegate.is_empty() {
-                return Ok(self.offer_check(ctx, interactive));
+                return Ok(self.offer_check(ctx, initial_recording, interactive));
             }
         }
-        // Gate the final action, including any recording obligation added by control.
+        // Gate the final action, including any recording obligation inherited or added by control.
         if let Some(message) = unsupported_action_refusal(&ctx.accept, H::RECORDS_SESSION) {
             tracing::warn!(%message, "ssh: policy requires an unsupported capability");
             return Ok(Auth::reject());
@@ -647,6 +703,7 @@ where
                 return Ok(Auth::reject());
             }
         };
+        let initial_recording = InitialRecording::from_accept(&accept);
         let ctx = ChannelContext {
             accept,
             ssh_user: user.to_string(),
@@ -657,9 +714,9 @@ where
         if !ctx.accept.hold_and_delegate.is_empty()
             && !ctx.accept.recording_refusal_message.is_empty()
         {
-            return Ok(self.offer_check(ctx, false));
+            return Ok(self.offer_check(ctx, initial_recording, false));
         }
-        Ok(self.finish_auth(ctx, false).await?)
+        Ok(self.finish_auth(ctx, initial_recording, false).await?)
     }
 
     async fn auth_keyboard_interactive<'a>(
@@ -678,9 +735,11 @@ where
             if answers.next().is_some() {
                 return Ok(Auth::reject());
             }
-            return Ok(self.finish_auth(check.context, true).await?);
+            return Ok(self
+                .finish_auth(check.context, check.initial_recording, true)
+                .await?);
         }
-        Ok(self.offer_check(check.context, true))
+        Ok(self.offer_check(check.context, check.initial_recording, true))
     }
 
     async fn channel_open_session(
@@ -877,11 +936,22 @@ mod tests {
     use std::{collections::VecDeque, future::Future, net::IpAddr, pin::Pin, sync::Mutex};
 
     use super::{
-        DEFAULT_UNSUPPORTED_REFUSAL, DELEGATE_FETCH_TIMEOUT, DelegateUrlVars,
+        DEFAULT_UNSUPPORTED_REFUSAL, DELEGATE_FETCH_TIMEOUT, DelegateUrlVars, InitialRecording,
         MAX_CHANNELS_PER_CONN, SshActionFetcher, SshActionResponse, at_channel_cap,
-        delegate_target, expand_delegate_url, resolve_hold, unsupported_action_refusal,
+        delegate_target, expand_delegate_url, resolve_hold as resolve_hold_with_initial,
+        unsupported_action_refusal,
     };
     use crate::ssh::SshAccept;
+
+    async fn resolve_hold(
+        held: SshAccept,
+        vars: &DelegateUrlVars,
+        fetcher: &dyn SshActionFetcher,
+        client_gone: impl Future<Output = ()>,
+    ) -> Result<SshAccept, String> {
+        let initial = InitialRecording::from_accept(&held);
+        resolve_hold_with_initial(held, &initial, vars, fetcher, client_gone).await
+    }
 
     /// A fake control: each `get` takes the next scripted answer; once the script is empty it
     /// never answers, as a long poll that control has not decided yet.
@@ -1045,7 +1115,8 @@ mod tests {
             src_node: None,
             conn_id: String::new(),
         };
-        let (check, auth) = PendingCheck::offer(ctx, false);
+        let initial = InitialRecording::from_accept(&ctx.accept);
+        let (check, auth) = PendingCheck::offer(ctx, initial, false);
         let Auth::Reject {
             proceed_with_methods: Some(methods),
             partial_success: false,
@@ -1057,7 +1128,7 @@ mod tests {
         assert!(check.matches("alice", false));
         assert!(!check.matches("bob", false));
         assert!(!check.matches("alice", true));
-        let (check, auth) = PendingCheck::offer(check.context, true);
+        let (check, auth) = PendingCheck::offer(check.context, check.initial_recording, true);
         assert!(matches!(auth, Auth::Partial { .. }));
         assert!(check.matches("alice", true));
         assert!(!check.matches("bob", true));
@@ -1409,6 +1480,139 @@ mod tests {
         assert_eq!(
             unsupported_action_refusal(&accept(&[], "", "ignored"), false),
             None
+        );
+    }
+
+    /// Go `recordingConfig(action0, finalAction)` (`ssh/tailssh/tailssh.go:1630-1644`):
+    /// when the initial check rule demands session recording and control's delegated accept omits
+    /// `recorders`, the final accept must inherit the initial rule's recorders and failure policy
+    /// rather than silently dropping them.
+    #[tokio::test(start_paused = true)]
+    async fn check_approve_inherits_initial_recording_config_when_delegated_omits_recorders() {
+        let mut initial_hold = held(FIRST);
+        initial_hold.recorders = vec!["192.0.2.10:8080".parse().unwrap()];
+        initial_hold.on_recording_failure = Some(ts_control::SshRecorderFailureAction {
+            reject_session_with_message: "recording required by initial rule".to_string(),
+            terminate_session_with_message: "recording lost".to_string(),
+            notify_url: "https://control.example/notify".to_string(),
+        });
+
+        let control = FakeControl::new(vec![ok(r#"{"accept":true}"#)]);
+        let got = resolve_hold(initial_hold, &vars(), &control, std::future::pending())
+            .await
+            .expect("approved");
+
+        assert_eq!(got.recorders, vec!["192.0.2.10:8080".parse().unwrap()]);
+        let orf = got
+            .on_recording_failure
+            .as_ref()
+            .expect("initial onRecordingFailure must be inherited");
+        assert_eq!(
+            orf.reject_session_with_message,
+            "recording required by initial rule"
+        );
+        assert_eq!(orf.terminate_session_with_message, "recording lost");
+        assert_eq!(orf.notify_url, "https://control.example/notify");
+        assert_eq!(
+            unsupported_action_refusal(&got, false),
+            Some("recording required by initial rule".to_string()),
+            "a non-recording handler must still refuse with the inherited message"
+        );
+        assert_eq!(unsupported_action_refusal(&got, true), None);
+    }
+
+    /// Across chained holds (including keyboard-interactive rounds that carry a second hold
+    /// message without repeating `recorders`), `action0`'s recording config survives to the final
+    /// accept (Go `ssh/tailssh/tailssh.go:1630-1644`).
+    #[tokio::test(start_paused = true)]
+    async fn check_chained_hold_preserves_initial_recording_config_across_rounds() {
+        let mut initial_hold = held(FIRST);
+        initial_hold.recorders = vec!["192.0.2.10:8080".parse().unwrap()];
+        initial_hold.on_recording_failure = Some(ts_control::SshRecorderFailureAction {
+            reject_session_with_message: "must record".to_string(),
+            ..Default::default()
+        });
+        let initial_recording = InitialRecording::from_accept(&initial_hold);
+
+        let control = FakeControl::new(vec![
+            ok(
+                r#"{"holdAndDelegate":"https://unused/machine/ssh/action/2","message":"approve again"}"#,
+            ),
+            ok(r#"{"holdAndDelegate":"https://unused/machine/ssh/action/3"}"#),
+            ok(r#"{"accept":true}"#),
+        ]);
+
+        // Round 1 stops to display the second hold's instructions (without overwriting them).
+        let round2 = resolve_hold_with_initial(
+            initial_hold,
+            &initial_recording,
+            &vars(),
+            &control,
+            std::future::pending(),
+        )
+        .await
+        .expect("second hold with instructions");
+        assert_eq!(round2.recording_refusal_message, "approve again");
+        assert!(round2.recorders.is_empty());
+
+        // PendingCheck preserves initial_recording across the keyboard-interactive exchange.
+        let ctx = super::ChannelContext {
+            accept: round2,
+            ssh_user: "alice".to_owned(),
+            remote: "192.0.2.1:1234".parse().unwrap(),
+            src_node: None,
+            conn_id: String::new(),
+        };
+        let (pending, _) = super::PendingCheck::offer(ctx, initial_recording, true);
+
+        // Round 2 follows the message-free third hold to the final accept and restores action0's
+        // recording config.
+        let final_accept = resolve_hold_with_initial(
+            pending.context.accept,
+            &pending.initial_recording,
+            &vars(),
+            &control,
+            std::future::pending(),
+        )
+        .await
+        .expect("approved on third hop");
+
+        assert_eq!(
+            final_accept.recorders,
+            vec!["192.0.2.10:8080".parse().unwrap()]
+        );
+        assert_eq!(
+            final_accept
+                .on_recording_failure
+                .as_ref()
+                .map(|f| f.reject_session_with_message.as_str()),
+            Some("must record")
+        );
+    }
+
+    /// When control's final accept supplies a non-empty `recorders` list, it overrides both
+    /// `recorders` and `onRecordingFailure` from the initial rule (Go
+    /// `ssh/tailssh/tailssh.go:1640-1642`).
+    #[tokio::test(start_paused = true)]
+    async fn check_approve_with_delegated_recorders_overrides_initial_recording_config() {
+        let mut initial_hold = held(FIRST);
+        initial_hold.recorders = vec!["192.0.2.10:8080".parse().unwrap()];
+        initial_hold.on_recording_failure = Some(ts_control::SshRecorderFailureAction {
+            reject_session_with_message: "initial reject".to_string(),
+            ..Default::default()
+        });
+
+        let control = FakeControl::new(vec![ok(
+            r#"{"accept":true,"recorders":["192.0.2.20:9000"]}"#,
+        )]);
+        let got = resolve_hold(initial_hold, &vars(), &control, std::future::pending())
+            .await
+            .expect("approved");
+
+        assert_eq!(got.recorders, vec!["192.0.2.20:9000".parse().unwrap()]);
+        assert_eq!(
+            got.on_recording_failure, None,
+            "a delegated recorder override replaces initial onRecordingFailure too"
         );
     }
 }
