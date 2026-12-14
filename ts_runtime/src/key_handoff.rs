@@ -831,7 +831,8 @@ pub(crate) mod tests {
 
         // Under the start-up key, A reaches B.
         a.overlay
-            .send(vec![udp([100, 64, 0, 1], [100, 64, 0, 2], b"before")])
+            .send_async(vec![udp([100, 64, 0, 1], [100, 64, 0, 2], b"before")])
+            .await
             .unwrap();
         assert_eq!(
             b.delivered(Duration::from_secs(10)).await.as_deref(),
@@ -844,7 +845,8 @@ pub(crate) mod tests {
         let seen = a.inbound.load(std::sync::atomic::Ordering::SeqCst);
         b.set_peer(Some(b_peer), &mut b_db, new.public, 1).await;
         b.overlay
-            .send(vec![udp([100, 64, 0, 2], [100, 64, 0, 1], b"to K")])
+            .send_async(vec![udp([100, 64, 0, 2], [100, 64, 0, 1], b"to K")])
+            .await
             .unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
             while a.inbound.load(std::sync::atomic::Ordering::SeqCst) == seen {
@@ -874,7 +876,8 @@ pub(crate) mod tests {
         assert_eq!(a_stack.engine_keys().await, [new.public; 4]);
         // Then the session carries A's own packet too.
         a.overlay
-            .send(vec![udp([100, 64, 0, 1], [100, 64, 0, 2], b"after")])
+            .send_async(vec![udp([100, 64, 0, 1], [100, 64, 0, 2], b"after")])
+            .await
             .unwrap();
         assert_eq!(
             b.delivered(Duration::from_secs(10)).await.as_deref(),
@@ -903,7 +906,8 @@ pub(crate) mod tests {
         b.set_peer(None, &mut b_db, a_key, 1).await;
 
         a.overlay
-            .send(vec![udp([100, 64, 0, 1], [100, 64, 0, 2], b"before")])
+            .send_async(vec![udp([100, 64, 0, 1], [100, 64, 0, 2], b"before")])
+            .await
             .unwrap();
         assert_eq!(
             b.delivered(Duration::from_secs(10)).await.as_deref(),
@@ -940,7 +944,8 @@ pub(crate) mod tests {
             .await
             .unwrap();
         a.overlay
-            .send(vec![udp([100, 64, 0, 1], [100, 64, 0, 2], b"while")])
+            .send_async(vec![udp([100, 64, 0, 1], [100, 64, 0, 2], b"while")])
+            .await
             .unwrap();
         tokio::time::timeout(Duration::from_secs(5), outbound_rx.recv())
             .await
@@ -952,7 +957,8 @@ pub(crate) mod tests {
             .unwrap();
         let seen = a.inbound.load(std::sync::atomic::Ordering::SeqCst);
         b.overlay
-            .send(vec![udp([100, 64, 0, 2], [100, 64, 0, 1], b"while")])
+            .send_async(vec![udp([100, 64, 0, 2], [100, 64, 0, 1], b"while")])
+            .await
             .unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
             while a.inbound.load(std::sync::atomic::Ordering::SeqCst) == seen {
@@ -966,14 +972,16 @@ pub(crate) mod tests {
         // sent after recovery: neither A's withdrawn-time packet nor B's old ciphertext is delivered.
         a.dataplane.ask(snapshot(false)).await.unwrap();
         a.overlay
-            .send(vec![udp([100, 64, 0, 1], [100, 64, 0, 2], b"after")])
+            .send_async(vec![udp([100, 64, 0, 1], [100, 64, 0, 2], b"after")])
+            .await
             .unwrap();
         assert_eq!(
             b.delivered(Duration::from_secs(20)).await.as_deref(),
             Some(&b"after"[..])
         );
         b.overlay
-            .send(vec![udp([100, 64, 0, 2], [100, 64, 0, 1], b"back")])
+            .send_async(vec![udp([100, 64, 0, 2], [100, 64, 0, 1], b"back")])
+            .await
             .unwrap();
         assert_eq!(
             a.delivered(Duration::from_secs(20)).await.as_deref(),

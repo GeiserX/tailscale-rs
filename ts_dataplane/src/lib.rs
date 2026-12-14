@@ -671,7 +671,8 @@ fn inbound_filter_verdict(
         return true;
     }
 
-    // TODO(npry): wire in nodecaps
+    // No capabilities from here: the runtime publishes a filter that resolves the source's node
+    // capabilities itself (`ts_packetfilter::NodeCapsFilter`, Go `LocalBackend.srcIPHasCapForFilter`).
     let caps = [];
     let verdict = filter.can_access(&info, caps);
     tracing::trace!(?info, ?caps, verdict);
