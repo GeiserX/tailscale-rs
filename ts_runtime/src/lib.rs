@@ -88,7 +88,9 @@ pub use device_state::{DeviceState, RegistrationError};
 pub(crate) use env::Env;
 pub use error::{Error, ErrorKind};
 pub use exit_node_suggest::{ExitNodeSuggestion, SuggestExitNodeError};
-pub use ipn_bus::{IpnBusWatcher, Notify, NotifyWatchOpt};
+pub use ipn_bus::{
+    IpnBusResumeHandle, IpnBusWatcher, Notify, NotifyWatchOpt, PeerPatch, WatchError,
+};
 pub use status::{
     FileTarget, NetcheckReport, RegionLatency, Status, StatusNode, TailnetStatus, WhoIs,
 };

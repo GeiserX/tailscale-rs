@@ -195,9 +195,9 @@ use ts_runtime::peer_tracker::PeerRefresh;
 pub use ts_runtime::taildrop::WaitingFile;
 #[doc(inline)]
 pub use ts_runtime::{
-    DeviceState, DnsQueryResult, ExitNodeSuggestion, FileTarget, IpnBusWatcher, NetcheckReport,
-    Notify, NotifyWatchOpt, PortMapFacets, PortMapStatus, RegionLatency, RegistrationError, Status,
-    StatusNode, TailnetStatus, TkaLogEntry, WhoIs,
+    DeviceState, DnsQueryResult, ExitNodeSuggestion, FileTarget, IpnBusResumeHandle, IpnBusWatcher,
+    NetcheckReport, Notify, NotifyWatchOpt, PeerPatch, PortMapFacets, PortMapStatus, RegionLatency,
+    RegistrationError, Status, StatusNode, TailnetStatus, TkaLogEntry, WatchError, WhoIs,
 };
 /// The interactive-login URL type returned by [`Device::pop_browser_url`].
 #[doc(inline)]
