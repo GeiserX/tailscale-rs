@@ -232,6 +232,37 @@ pub(crate) struct PingRelay {
     ping: Option<PingFn>,
 }
 
+/// Returns `true` if `packet` is a fragmented IPv4 ICMP packet targeting a non-CGNAT address
+/// that could be (or continue) an ICMP Echo Request.
+///
+/// Consuming these prevents smoltcp's `any_ip` reassembler from reconstructing a fragmented echo
+/// request and synthesizing a fake reply for an unreachable subnet host (Go `net/packet/packet.go:
+/// 180-193, 518-521` matches first-fragment ICMPv4 Echo Requests in `shouldHandlePing` and drops
+/// them before netstack sees them; here we also drop later non-CGNAT ICMP fragments because they
+/// carry no ICMP header and cannot be distinguished statelessly).
+///
+/// Preserves pass-through for Tailscale CGNAT (`100.64.0.0/10`) destinations and for initial
+/// fragments that visibly carry a non-echo ICMP type/code.
+fn is_fragmented_non_cgnat_echo(packet: &[u8]) -> bool {
+    let Ok(ip) = Ipv4Packet::new_checked(packet) else {
+        return false;
+    };
+    if ip.version() != 4 || ip.next_header() != IpProtocol::Icmp {
+        return false;
+    }
+    if ip.frag_offset() == 0 && !ip.more_frags() {
+        return false;
+    }
+    if is_tailscale_ipv4(ip.dst_addr()) {
+        return false;
+    }
+    if ip.frag_offset() == 0 {
+        let payload = ip.payload();
+        return payload.len() < 2 || (payload[0] == 8 && payload[1] == 0);
+    }
+    true
+}
+
 impl PingRelay {
     pub(crate) fn new(
         routes: watch::Receiver<RouteTable>,
@@ -262,6 +293,9 @@ impl PingRelay {
     /// relay (relayed, rate-limited, or dropped because it targeted an unadvertised or exit-node
     /// destination); returns `false` for non-echo packets and Tailscale CGNAT destinations.
     pub(crate) fn consume(&self, packet: &[u8]) -> bool {
+        if is_fragmented_non_cgnat_echo(packet) {
+            return true;
+        }
         let Some(parsed) = parse_echo_request(packet) else {
             return false;
         };
@@ -631,5 +665,111 @@ mod tests {
             Ipv4Addr::new(10, 0, 0, 6),
             unreachable.as_bytes()
         ));
+    }
+
+    fn fragmented_ipv4(
+        src: [u8; 4],
+        dst: [u8; 4],
+        ident: u16,
+        frag_offset_bytes: u16,
+        more_frags: bool,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let total_len = 20 + payload.len();
+        let mut buf = vec![0u8; total_len];
+        let mut ip = Ipv4Packet::new_unchecked(&mut buf);
+        ip.set_version(4);
+        ip.set_header_len(20);
+        ip.set_total_len(total_len as u16);
+        ip.set_ident(ident);
+        ip.set_more_frags(more_frags);
+        ip.set_frag_offset(frag_offset_bytes);
+        ip.set_hop_limit(64);
+        ip.set_next_header(IpProtocol::Icmp);
+        ip.set_src_addr(Ipv4Addr::from(src));
+        ip.set_dst_addr(Ipv4Addr::from(dst));
+        ip.payload_mut().copy_from_slice(payload);
+        ip.fill_checksum();
+        buf
+    }
+
+    #[tokio::test]
+    async fn fragmented_non_cgnat_echo_consumed_while_cgnat_and_non_echo_pass() {
+        let routes = RouteTable::new(["192.0.2.0/24".parse().unwrap()]);
+        let TestRelay {
+            _tasks,
+            relay,
+            replies: _,
+        } = test_relay(
+            routes,
+            MAX_CONCURRENT_PINGS,
+            Arc::new(|_, _| Box::pin(async { panic!("fragmented echo must not invoke ping") })),
+        );
+
+        // Build an 88-byte ICMP echo request and split it into 80-byte + 8-byte fragments.
+        let full = echo_request([100, 64, 0, 1], [192, 0, 2, 42], 7, 1, &[0xab; 80]);
+        let icmp_bytes = &full[20..];
+        let frag1 = fragmented_ipv4(
+            [100, 64, 0, 1],
+            [192, 0, 2, 42],
+            0x2222,
+            0,
+            true,
+            &icmp_bytes[..80],
+        );
+        let frag2 = fragmented_ipv4(
+            [100, 64, 0, 1],
+            [192, 0, 2, 42],
+            0x2222,
+            80,
+            false,
+            &icmp_bytes[80..],
+        );
+        assert!(
+            relay.consume(&frag1),
+            "first fragment of non-CGNAT echo must be consumed"
+        );
+        assert!(
+            relay.consume(&frag2),
+            "later fragment of non-CGNAT echo must be consumed"
+        );
+
+        // CGNAT fragmented echoes must still pass through.
+        let cgnat_full = echo_request([100, 64, 0, 1], [100, 64, 0, 2], 7, 1, &[0xab; 80]);
+        let cgnat_icmp = &cgnat_full[20..];
+        let cgnat_f1 = fragmented_ipv4(
+            [100, 64, 0, 1],
+            [100, 64, 0, 2],
+            0x2223,
+            0,
+            true,
+            &cgnat_icmp[..80],
+        );
+        let cgnat_f2 = fragmented_ipv4(
+            [100, 64, 0, 1],
+            [100, 64, 0, 2],
+            0x2223,
+            80,
+            false,
+            &cgnat_icmp[80..],
+        );
+        assert!(!relay.consume(&cgnat_f1));
+        assert!(!relay.consume(&cgnat_f2));
+
+        // Fragmented non-echo ICMP (first fragment carries Echo Reply type 0) must pass through.
+        let mut reply_full = Vec::new();
+        etherparse::PacketBuilder::ipv4([100, 64, 0, 1], [192, 0, 2, 42], 64)
+            .icmpv4_echo_reply(7, 1)
+            .write(&mut reply_full, &[0xcd; 80])
+            .unwrap();
+        let non_echo_f1 = fragmented_ipv4(
+            [100, 64, 0, 1],
+            [192, 0, 2, 42],
+            0x2224,
+            0,
+            true,
+            &reply_full[20..100],
+        );
+        assert!(!relay.consume(&non_echo_f1));
     }
 }

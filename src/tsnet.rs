@@ -2636,6 +2636,22 @@ mod tests {
         assert!(matches!(err, Error::InvalidControlUrl(_)), "{err:?}");
     }
 
+    #[cfg(feature = "identity-federation")]
+    #[tokio::test]
+    async fn explicit_auth_key_ignores_ambient_ts_client_id() {
+        let mut srv = Server::new();
+        srv.auth_key = Some("tskey-auth-explicit".into());
+        let cfg = srv
+            .build_config_with_env(|k| (k == "TS_CLIENT_ID").then(|| "cid-env".to_owned()))
+            .await
+            .unwrap();
+        let auth_key = crate::effective_device_auth_key(&cfg, srv.device_auth_key());
+        let resolved = crate::resolve_auth_key(&cfg, auth_key)
+            .await
+            .expect("explicit auth key must take precedence over ambient TS_CLIENT_ID");
+        assert_eq!(resolved.as_deref(), Some("tskey-auth-explicit"));
+    }
+
     #[tokio::test]
     async fn build_config_rejects_a_bad_control_url() {
         let mut srv = Server::new();

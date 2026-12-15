@@ -38,7 +38,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     pin::Pin,
     sync::{Arc, Mutex, Weak},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use netstack::{
@@ -54,7 +54,7 @@ use netstack::{
     },
     netsock::TcpStream,
 };
-use tokio::sync::Semaphore;
+use tokio::{sync::Semaphore, time::Instant};
 
 /// Maximum number of distinct ports that may have a live on-demand fallback listener at once.
 ///
@@ -215,9 +215,33 @@ impl Drop for FallbackTcpHandle {
     }
 }
 
+/// One pre-dispatched connection handler awaiting accept on a newly started on-demand port.
+struct PendingEntry {
+    handler: FallbackConnHandler,
+    /// Initial sequence number (ISN) of the SYN that created this entry. Retransmissions of the
+    /// same SYN carry the same ISN; a replacement connection attempt on the same 4-tuple carries
+    /// a different ISN and invalidates this entry.
+    syn_seq: u32,
+    created: Instant,
+}
+
 /// Pre-dispatched connection handlers awaiting accept on a newly started on-demand port listener.
-type PendingHandlers =
-    Arc<Mutex<HashMap<(SocketAddr, SocketAddr), (FallbackConnHandler, Instant)>>>;
+type PendingHandlers = Arc<Mutex<HashMap<(SocketAddr, SocketAddr), PendingEntry>>>;
+
+/// Take a still-fresh pre-dispatched handler for `(src, dst)`, discarding any entry older than
+/// [`PENDING_TTL`].
+fn take_pending(
+    pending: &PendingHandlers,
+    src: SocketAddr,
+    dst: SocketAddr,
+) -> Option<FallbackConnHandler> {
+    pending
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&(src, dst))
+        .filter(|entry| entry.created.elapsed() < PENDING_TTL)
+        .map(|entry| entry.handler)
+}
 
 /// Observe inbound SYNs via a raw socket, consult registered fallback handlers before opening a
 /// listener, and either RST rejected/declined SYNs immediately (matching Go
@@ -247,12 +271,29 @@ async fn run_observer(
         tokio::select! {
             packet = raw.recv_bytes() => {
                 let packet = packet?;
+                if let Some((src, dst)) = parse_rst(&packet) {
+                    // Peer reset an in-flight attempt: drop any stashed decision so a replacement
+                    // connection on the same 4-tuple dispatches fresh handlers.
+                    pending
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&(SocketAddr::V4(src), SocketAddr::V4(dst)));
+                    continue;
+                }
                 let Some(syn) = parse_syn(&packet) else {
                     continue;
                 };
                 let port = syn.dst.port();
                 if let Some(entry) = ports.get_mut(&port) {
                     entry.last = Instant::now();
+                    // A SYN with a different ISN on the same 4-tuple is a replacement connection
+                    // attempt, not a retransmission of the stashed SYN; invalidate the stale
+                    // decision so accept re-dispatches against current handlers.
+                    let key = (SocketAddr::V4(syn.src), SocketAddr::V4(syn.dst));
+                    let mut p = pending.lock().unwrap_or_else(|e| e.into_inner());
+                    if p.get(&key).is_some_and(|e| e.syn_seq != syn.seq) {
+                        p.remove(&key);
+                    }
                     continue;
                 }
                 // Cold path only: skip ports an explicit listener already owns so a fallback
@@ -293,11 +334,18 @@ async fn run_observer(
                 }
                 let stashed = {
                     let mut p = pending.lock().unwrap_or_else(|e| e.into_inner());
-                    p.retain(|_, (_, ts)| ts.elapsed() < PENDING_TTL);
+                    p.retain(|_, e| e.created.elapsed() < PENDING_TTL);
                     if p.len() >= MAX_PENDING {
                         false
                     } else {
-                        p.insert((src, dst), (conn_handler, Instant::now()));
+                        p.insert(
+                            (src, dst),
+                            PendingEntry {
+                                handler: conn_handler,
+                                syn_seq: syn.seq,
+                                created: Instant::now(),
+                            },
+                        );
                         true
                     }
                 };
@@ -333,7 +381,7 @@ async fn run_observer(
                 pending
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .retain(|_, (_, ts)| ts.elapsed() < PENDING_TTL);
+                    .retain(|_, e| e.created.elapsed() < PENDING_TTL);
             }
         }
     }
@@ -370,11 +418,7 @@ async fn run_port(
 
         // Reuse the handler already chosen when the initial SYN opened this port so callbacks are
         // not consulted twice for the same flow.
-        let pre_dispatched = pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&(src, dst))
-            .map(|(h, _)| h);
+        let pre_dispatched = take_pending(&pending, src, dst);
 
         let chosen = match pre_dispatched {
             Some(h) => Some(h),
@@ -425,11 +469,52 @@ fn dispatch(handlers: &[Handler], src: SocketAddr, dst: SocketAddr) -> Option<Fa
 struct SynInfo {
     src: SocketAddrV4,
     dst: SocketAddrV4,
+    seq: u32,
     ack: u32,
 }
 
-/// Parse a raw IPv4 packet and return its 4-tuple and RFC 9293 §3.10.7.1 reset ACK iff it is a
-/// valid, unfragmented connection-initiating SYN (SYN set, ACK/FIN/RST clear) with valid
+/// Parse a raw IPv4 packet and return its `(src, dst)` 4-tuple iff it is a valid, unfragmented
+/// TCP RST segment (`RST` set, `SYN` clear) with valid checksums and unicast endpoints.
+fn parse_rst(packet: &[u8]) -> Option<(SocketAddrV4, SocketAddrV4)> {
+    let ip = Ipv4Packet::new_checked(packet).ok()?;
+    if ip.version() != 4
+        || ip.next_header() != IpProtocol::Tcp
+        || ip.frag_offset() != 0
+        || ip.more_frags()
+        || !ip.verify_checksum()
+    {
+        return None;
+    }
+    let src_ip = ip.src_addr();
+    let dst_ip = ip.dst_addr();
+    if src_ip.is_unspecified()
+        || src_ip.is_multicast()
+        || src_ip.is_broadcast()
+        || dst_ip.is_unspecified()
+        || dst_ip.is_multicast()
+        || dst_ip.is_broadcast()
+    {
+        return None;
+    }
+    let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
+    if !tcp.rst() || tcp.syn() {
+        return None;
+    }
+    TcpRepr::parse(
+        &tcp,
+        &src_ip.into(),
+        &dst_ip.into(),
+        &ChecksumCapabilities::default(),
+    )
+    .ok()?;
+    Some((
+        SocketAddrV4::new(src_ip, tcp.src_port()),
+        SocketAddrV4::new(dst_ip, tcp.dst_port()),
+    ))
+}
+
+/// Parse a raw IPv4 packet and return its 4-tuple, ISN, and RFC 9293 §3.10.7.1 reset ACK iff it is
+/// a valid, unfragmented connection-initiating SYN (SYN set, ACK/FIN/RST clear) with valid
 /// checksums and unicast endpoints.
 fn parse_syn(packet: &[u8]) -> Option<SynInfo> {
     let ip = Ipv4Packet::new_checked(packet).ok()?;
@@ -463,12 +548,12 @@ fn parse_syn(packet: &[u8]) -> Option<SynInfo> {
         &ChecksumCapabilities::default(),
     )
     .ok()?;
-    let ack = (tcp.seq_number().0 as u32)
-        .wrapping_add(1)
-        .wrapping_add(tcp.payload().len() as u32);
+    let seq = tcp.seq_number().0 as u32;
+    let ack = seq.wrapping_add(1).wrapping_add(tcp.payload().len() as u32);
     Some(SynInfo {
         src: SocketAddrV4::new(src_ip, tcp.src_port()),
         dst: SocketAddrV4::new(dst_ip, tcp.dst_port()),
+        seq,
         ack,
     })
 }
@@ -827,6 +912,185 @@ mod tests {
             calls.load(Ordering::SeqCst),
             1,
             "fallback callback must be invoked once per flow, not on both SYN and accept"
+        );
+    }
+
+    #[tokio::test]
+    async fn replacement_connection_after_half_open_reset_redispatches() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use netstack::{
+            Netstack, WakingPipe, WakingPipeDev,
+            netcore::{HasChannel, NetstackControl, smoltcp},
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let peer_ip = Ipv4Addr::new(100, 64, 0, 1);
+        let app_ip = Ipv4Addr::new(100, 64, 0, 2);
+        let (peer_pipe, mut from_peer) = WakingPipe::unbounded();
+        let (app_pipe, mut to_app) = WakingPipe::unbounded();
+        let stack = |pipe| {
+            Netstack::new(
+                WakingPipeDev {
+                    pipe,
+                    mtu: 1500,
+                    medium: smoltcp::phy::Medium::Ip,
+                },
+                Default::default(),
+            )
+        };
+        let mut peer = stack(peer_pipe);
+        let mut app = stack(app_pipe);
+        let peer_ch = peer.command_channel();
+        let app_ch = app.command_channel();
+        tokio::spawn(async move { peer.run_tokio().await });
+        tokio::spawn(async move { app.run_tokio().await });
+        peer_ch.set_ips([peer_ip.into()]).await.unwrap();
+        app_ch.set_ips([app_ip.into()]).await.unwrap();
+
+        let inject_tx = to_app.tx.clone();
+        tokio::spawn(async move {
+            while let Some(p) = from_peer.rx.recv_async().await {
+                assert!(to_app.tx.try_send(&p));
+            }
+        });
+        tokio::spawn(async move {
+            while let Some(p) = to_app.rx.recv_async().await {
+                assert!(from_peer.tx.try_send(&p));
+            }
+        });
+
+        let a_calls = Arc::new(AtomicUsize::new(0));
+        let a_calls_cb = a_calls.clone();
+        let b_calls = Arc::new(AtomicUsize::new(0));
+        let b_calls_cb = b_calls.clone();
+
+        let mgr = FallbackTcpManager::new(app_ch.clone());
+        let handle_a = mgr.register(Arc::new(move |_src, _dst| {
+            a_calls_cb.fetch_add(1, Ordering::SeqCst);
+            let h: FallbackConnHandler = Box::new(|mut stream| {
+                Box::pin(async move {
+                    drop(stream.write_all(b"from-A").await);
+                })
+            });
+            (Some(h), true)
+        }));
+        let _handle_b = mgr.register(Arc::new(move |_src, _dst| {
+            b_calls_cb.fetch_add(1, Ordering::SeqCst);
+            let h: FallbackConnHandler = Box::new(|mut stream| {
+                Box::pin(async move {
+                    drop(stream.write_all(b"from-B").await);
+                })
+            });
+            (Some(h), true)
+        }));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Build a raw SYN for (peer_ip:40001 -> app_ip:9446) with ISN = 1000.
+        let make_pkt = |src_port: u16, dst_port: u16, flags: &str, seq: u32| -> Vec<u8> {
+            let mut seg = vec![0u8; 20];
+            let mut tcp = TcpPacket::new_unchecked(&mut seg);
+            tcp.set_src_port(src_port);
+            tcp.set_dst_port(dst_port);
+            tcp.set_seq_number(TcpSeqNumber(seq as i32));
+            tcp.set_header_len(20);
+            tcp.set_syn(flags.contains('S'));
+            tcp.set_ack(flags.contains('A'));
+            tcp.set_fin(flags.contains('F'));
+            tcp.set_rst(flags.contains('R'));
+            tcp.set_window_len(64240);
+            tcp.fill_checksum(&peer_ip.into(), &app_ip.into());
+            let mut pkt = vec![0u8; 40];
+            let mut ip = Ipv4Packet::new_unchecked(&mut pkt);
+            ip.set_version(4);
+            ip.set_header_len(20);
+            ip.set_total_len(40);
+            ip.set_hop_limit(64);
+            ip.set_next_header(IpProtocol::Tcp);
+            ip.set_src_addr(peer_ip);
+            ip.set_dst_addr(app_ip);
+            ip.payload_mut().copy_from_slice(&seg);
+            ip.fill_checksum();
+            pkt
+        };
+
+        // 1. Cold SYN selects handler A and starts the listener on port 9446.
+        assert!(inject_tx.try_send(&make_pkt(40001, 9446, "S", 1000)));
+        // Wait for handler A to be dispatched and listener to bind.
+        for _ in 0..50 {
+            if a_calls.load(Ordering::SeqCst) == 1
+                && app_ch.bound_tcp_ports().await.unwrap().contains(&9446)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(a_calls.load(Ordering::SeqCst), 1);
+
+        // 2. Peer resets the half-open attempt and handler A is deregistered.
+        assert!(inject_tx.try_send(&make_pkt(40001, 9446, "R", 1001)));
+        drop(handle_a);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // 3. Peer reconnects with the exact same (src, dst) tuple and a new ISN.
+        let mut client = tokio::time::timeout(
+            Duration::from_secs(5),
+            peer_ch.tcp_connect(
+                SocketAddr::new(peer_ip.into(), 40001),
+                SocketAddr::new(app_ip.into(), 9446),
+            ),
+        )
+        .await
+        .expect("connect timed out")
+        .expect("replacement connection must succeed");
+        let mut buf = [0u8; 16];
+        let n = tokio::time::timeout(Duration::from_secs(5), client.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            &buf[..n],
+            b"from-B",
+            "replacement connection must redispatch to current handler B, not stale handler A"
+        );
+        assert_eq!(b_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_pending_entry_is_not_reused_at_accept() {
+        let pending: PendingHandlers = Arc::new(Mutex::new(HashMap::new()));
+        let key = (addr(40002), addr(9447));
+
+        // Unexpired entry is reused before PENDING_TTL.
+        let h: FallbackConnHandler = Box::new(|_stream| Box::pin(async {}));
+        pending.lock().unwrap().insert(
+            key,
+            PendingEntry {
+                handler: h,
+                syn_seq: 1000,
+                created: Instant::now(),
+            },
+        );
+        tokio::time::advance(PENDING_TTL - Duration::from_secs(1)).await;
+        assert!(
+            take_pending(&pending, key.0, key.1).is_some(),
+            "unexpired pending entry must be reused"
+        );
+
+        // Expired entry is discarded at accept even before the 60s reaper runs.
+        let h2: FallbackConnHandler = Box::new(|_stream| Box::pin(async {}));
+        pending.lock().unwrap().insert(
+            key,
+            PendingEntry {
+                handler: h2,
+                syn_seq: 2000,
+                created: Instant::now(),
+            },
+        );
+        tokio::time::advance(PENDING_TTL + Duration::from_secs(1)).await;
+        assert!(
+            take_pending(&pending, key.0, key.1).is_none(),
+            "expired pending entry must not be reused at accept"
         );
     }
 }
