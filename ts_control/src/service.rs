@@ -242,20 +242,42 @@ pub fn service_port_ranges(ports: impl IntoIterator<Item = u16>) -> Vec<ProtoPor
 /// (`tsnet/tsnet.go:1870-1936`) and `ServeConfig.Services[svc].TCP` (`tsnet/tsnet.go:1808-1832`,
 /// `2017-2023`, `2037`, `2058`):
 /// - listening on `(name, port)` adds `name` with `port` so [`crate::Config::advertised_vip_services`]
-///   reports the service and its real TCP ports;
+///   reports the service and its real TCP ports, and notifies the control client to send a
+///   non-streaming Hostinfo update with the new `ServicesHash` (`ipn/ipnlocal/local.go:8048-8066`,
+///   `ipn/ipnlocal/serve.go:1884-1891`);
 /// - duplicate `(name, port)` registrations while a listener is active are refused
-///   (`tsnet/tsnet.go:2017-2023`);
-/// - dropping the returned [`HostedServiceGuard`] removes that port, and dropping the last
-///   listener for `name` withdraws the service (`tsnet/tsnet.go:1836-1861`, `1897-1936`).
-#[derive(Debug, Default)]
+///   (`tsnet/tsnet.go:2017-2023`) without notifying control;
+/// - dropping the returned [`HostedServiceGuard`] removes that port, withdraws the service when
+///   it was the last listener for `name` (`tsnet/tsnet.go:1836-1861`, `1897-1936`), and notifies
+///   the control client to send the updated `ServicesHash`.
+#[derive(Debug)]
 pub struct HostedServices {
     services: Mutex<BTreeMap<String, BTreeSet<u16>>>,
+    #[cfg(feature = "async_tokio")]
+    changes: ::tokio::sync::watch::Sender<u64>,
+}
+
+impl Default for HostedServices {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl HostedServices {
     /// Create an empty hosted-services registry.
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            services: Mutex::new(BTreeMap::new()),
+            #[cfg(feature = "async_tokio")]
+            changes: ::tokio::sync::watch::channel(0).0,
+        }
+    }
+
+    /// Subscribe to changes in the hosted-services set so the control client loop can queue a
+    /// non-streaming Hostinfo update with the new `ServicesHash`.
+    #[cfg(feature = "async_tokio")]
+    pub(crate) fn subscribe(&self) -> ::tokio::sync::watch::Receiver<u64> {
+        self.changes.subscribe()
     }
 
     /// Register an active listener for `(name, port)`, returning an RAII [`HostedServiceGuard`]
@@ -277,13 +299,17 @@ impl HostedServices {
             ));
         }
 
-        let mut guard = self.services.lock().unwrap_or_else(|e| e.into_inner());
-        let ports = guard.entry(name.to_string()).or_default();
-        if !ports.insert(port) {
-            return Err(ServiceError::Listen(
-                "a Service handler already exists for this port".to_string(),
-            ));
+        {
+            let mut guard = self.services.lock().unwrap_or_else(|e| e.into_inner());
+            let ports = guard.entry(name.to_string()).or_default();
+            if !ports.insert(port) {
+                return Err(ServiceError::Listen(
+                    "a Service handler already exists for this port".to_string(),
+                ));
+            }
         }
+        #[cfg(feature = "async_tokio")]
+        self.changes.send_modify(|rev| *rev = rev.wrapping_add(1));
 
         Ok(HostedServiceGuard {
             registry: Arc::clone(self),
@@ -295,12 +321,21 @@ impl HostedServices {
     /// Remove `port` from `name`, deleting `name` when its last listener closes
     /// (`tsnet/tsnet.go:1808-1832`, `1897-1936`).
     fn unregister(&self, name: &str, port: u16) {
-        let mut guard = self.services.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ports) = guard.get_mut(name) {
-            ports.remove(&port);
-            if ports.is_empty() {
-                guard.remove(name);
+        let changed = {
+            let mut guard = self.services.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ports) = guard.get_mut(name) {
+                let removed = ports.remove(&port);
+                if ports.is_empty() {
+                    guard.remove(name);
+                }
+                removed
+            } else {
+                false
             }
+        };
+        if changed {
+            #[cfg(feature = "async_tokio")]
+            self.changes.send_modify(|rev| *rev = rev.wrapping_add(1));
         }
     }
 

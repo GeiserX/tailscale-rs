@@ -3876,3 +3876,78 @@ async fn a_cancelled_poll_that_reaches_the_status_bound_holds_the_next() {
     client.next_request("/machine/map", map_poll).await;
     assert_eq!(client.attempts.load(Ordering::SeqCst), failures + 2);
 }
+
+/// Registering a live VIP service (and withdrawing it on guard drop) immediately triggers a
+/// non-streaming Hostinfo update carrying the new `ServicesHash`, matching Go's
+/// `maybeSentHostinfoIfChangedLocked` / `maybeUpdateHostinfoServicesHashLocked`
+/// (`ipn/ipnlocal/local.go:8048-8066`, `ipn/ipnlocal/serve.go:1884-1891`). Failed registrations
+/// that do not change the set send no update.
+#[tokio::test(start_paused = true)]
+async fn hosted_service_register_and_drop_send_lite_updates_with_services_hash() {
+    let setup = Setup::default();
+    let cfg_ref = setup.config.clone();
+    let hosted = setup.config.hosted_services.clone();
+    let mut client = start_with(setup, |_| FakeControl::with_keep_alives());
+
+    // Initial startup lite update carries no services.
+    let (initial, _) = client.next_update().await;
+    assert_eq!(
+        initial["Hostinfo"]["ServicesHash"].as_str().unwrap_or(""),
+        "",
+        "initial ServicesHash must be empty: {initial}"
+    );
+
+    // Registering a hosted service sends a lite update with the new ServicesHash.
+    let g445 = hosted.register("svc:samba", 445).expect("register 445");
+    let hash_445 = crate::services_hash(&cfg_ref.advertised_vip_services());
+    assert!(!hash_445.is_empty());
+    let (after_reg, _) = client.next_update().await;
+    assert_eq!(
+        after_reg["Hostinfo"]["ServicesHash"], hash_445,
+        "register must push the new ServicesHash"
+    );
+
+    // Failed registrations leave the advertised set unchanged and must not queue an update.
+    assert!(hosted.register("svc:samba", 445).is_err());
+    assert!(hosted.register("not-a-service", 80).is_err());
+    assert!(hosted.register("svc:samba", 0).is_err());
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(
+        drain(&mut client),
+        Vec::<String>::new(),
+        "no-op registrations must not send a map update"
+    );
+
+    // Adding a second port coalesces the range and sends the updated ServicesHash.
+    let g446 = hosted.register("svc:samba", 446).expect("register 446");
+    let hash_445_446 = crate::services_hash(&cfg_ref.advertised_vip_services());
+    assert_ne!(hash_445_446, hash_445);
+    let (after_second, _) = client.next_update().await;
+    assert_eq!(
+        after_second["Hostinfo"]["ServicesHash"], hash_445_446,
+        "second port must push the updated ServicesHash"
+    );
+
+    // Dropping one port updates ServicesHash to the remaining port.
+    drop(g445);
+    let hash_446 = crate::services_hash(&cfg_ref.advertised_vip_services());
+    assert_ne!(hash_446, hash_445_446);
+    assert!(!hash_446.is_empty());
+    let (after_drop_one, _) = client.next_update().await;
+    assert_eq!(
+        after_drop_one["Hostinfo"]["ServicesHash"], hash_446,
+        "dropping one port must push the updated ServicesHash"
+    );
+
+    // Dropping the last guard withdraws the service and clears ServicesHash.
+    drop(g446);
+    assert_eq!(crate::services_hash(&cfg_ref.advertised_vip_services()), "");
+    let (after_withdraw, _) = client.next_update().await;
+    assert_eq!(
+        after_withdraw["Hostinfo"]["ServicesHash"]
+            .as_str()
+            .unwrap_or(""),
+        "",
+        "dropping the last guard must clear ServicesHash"
+    );
+}
