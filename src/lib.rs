@@ -2192,19 +2192,23 @@ impl Device {
     ///
     /// When they hold, this first advertises `(name, mode.port())` in the node's VIP services (Go
     /// `advertiseService` plus `ServeConfig.Services[name].TCP`, `tsnet/tsnet.go:1983-2067`,
-    /// `ipn/ipnlocal/serve.go:529-559`). Control assigns the service a VIP (the `service-host`
-    /// node capability, [`ts_control::Node::service_addresses`]) only after a host advertises it,
-    /// so this then **waits** for that VIP when it is not there yet. It has no deadline: wrap the
-    /// call in a timeout if you need one. To host several ports of one service, start the
-    /// `listen_service` calls concurrently, because control may wait for all of a service's ports
-    /// before it assigns the VIP. Once the VIP is known, this binds a
-    /// [`tcp_listen`][Device::tcp_listen] on the VIP and port over the **overlay netstack** (never a
-    /// host socket) and returns the listener.
+    /// `ipn/ipnlocal/serve.go:529-559`) and immediately queues a non-streaming Hostinfo map update
+    /// carrying the new `ServicesHash` on the live control session (Go
+    /// `maybeSentHostinfoIfChangedLocked` / `maybeUpdateHostinfoServicesHashLocked`,
+    /// `ipn/ipnlocal/local.go:8048-8066`, `ipn/ipnlocal/serve.go:1884-1891`). Control fetches
+    /// c2n `/vip-services` when `ServicesHash` changes and assigns the service a VIP (the
+    /// `service-host` node capability, [`ts_control::Node::service_addresses`]), so this then
+    /// **waits** for that VIP when it is not there yet. It has no deadline: wrap the call in a
+    /// timeout if you need one. To host several ports of one service, start the `listen_service`
+    /// calls concurrently, because control may wait for all of a service's ports before it assigns
+    /// the VIP. Once the VIP is known, this binds a [`tcp_listen`][Device::tcp_listen] on the VIP
+    /// and port over the **overlay netstack** (never a host socket) and returns the listener.
     ///
-    /// Dropping the listener, or the future before it resolves, withdraws its port, and withdraws
-    /// the service when it was the last listener for it (Go `ServiceListener.Close`,
-    /// `tsnet/tsnet.go:1836-1936`). A second listener on the same service and port while the first
-    /// is live is refused (`tsnet/tsnet.go:2017-2023`).
+    /// Dropping the listener, or the future before it resolves, withdraws its port (and the
+    /// service when it was the last listener for it; Go `ServiceListener.Close`,
+    /// `tsnet/tsnet.go:1836-1936`) and queues another non-streaming Hostinfo map update with the
+    /// updated `ServicesHash`. A second listener on the same service and port while the first is
+    /// live is refused (`tsnet/tsnet.go:2017-2023`) without sending an update.
     ///
     /// The `Tun`/L3 service mode is unsupported (a TODO in upstream tsnet); only TCP/HTTP modes
     /// (which bind the same VIP:port at the listen layer) are offered. Returns an error in TUN

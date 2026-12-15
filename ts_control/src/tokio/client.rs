@@ -1173,6 +1173,7 @@ struct Machines {
     pings: FuturesUnordered<BoxFuture<'static, Url>>,
     pinging: Vec<Url>,
     carried: WatchStream<CarriedNodeState>,
+    hosted_services: WatchStream<u64>,
     logout: Option<BoxFuture<'static, Result<(), crate::tokio::LogoutError>>>,
     /// The status stream is at its bound: the map attempt (register and frame reads) and the
     /// reconnect wait are not polled.
@@ -1189,10 +1190,11 @@ enum Work {
     LiteRetry,
     Ping(Url),
     Carried,
+    HostedServices,
     LoggedOut(Result<(), crate::tokio::LogoutError>),
 }
 
-const WORK_SOURCES: usize = 6;
+const WORK_SOURCES: usize = 7;
 
 impl Machines {
     fn poll_source(&mut self, i: usize, cx: &mut Context<'_>) -> Poll<Work> {
@@ -1257,6 +1259,10 @@ impl Machines {
                 }
                 Poll::Pending
             }
+            6 => match self.hosted_services.poll_next_unpin(cx) {
+                Poll::Ready(Some(_)) => Poll::Ready(Work::HostedServices),
+                _ => Poll::Pending,
+            },
             _ => Poll::Pending,
         }
     }
@@ -1358,6 +1364,7 @@ impl ClientLoop {
             .server_url
             .join("machine/map")
             .expect("the control URL takes a path");
+        let hosted_services = WatchStream::from_changes(p.config.hosted_services.subscribe());
         let client_loop = Self {
             shared: Arc::new(Shared {
                 config: p.config,
@@ -1383,6 +1390,7 @@ impl ClientLoop {
                 pings: FuturesUnordered::new(),
                 pinging: Vec::new(),
                 carried: WatchStream::from_changes(carried.clone()),
+                hosted_services,
                 logout: None,
                 paused: false,
                 next: 0,
@@ -1659,7 +1667,7 @@ impl ClientLoop {
             Work::Lite(result) => self.on_lite_done(result),
             Work::LiteRetry => self.m.lite.pending = true,
             Work::Ping(url) => self.m.pinging.retain(|u| *u != url),
-            Work::Carried => self.m.lite.pending = true,
+            Work::Carried | Work::HostedServices => self.m.lite.pending = true,
             Work::LoggedOut(result) => {
                 for done in self.logout_done.drain(..) {
                     drop(done.send(result.clone()));
