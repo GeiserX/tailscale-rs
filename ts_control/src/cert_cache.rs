@@ -527,7 +527,7 @@ impl CertCache {
     }
 
     /// Override how long a background renewal attempt waits for the per-domain lock (see
-    /// [`RENEWAL_ATTEMPT_TIMEOUT`]). Issuance after the lock is taken is not bounded by it.
+    /// `RENEWAL_ATTEMPT_TIMEOUT`). Issuance after the lock is taken is not bounded by it.
     pub fn with_renewal_timeout(mut self, timeout: Duration) -> Self {
         self.renewal_timeout = timeout;
         self
