@@ -2192,8 +2192,8 @@ impl Device {
     ///
     /// When they hold, this first advertises `(name, mode.port())` in the node's VIP services (Go
     /// `advertiseService` plus `ServeConfig.Services[name].TCP`, `tsnet/tsnet.go:1983-2067`,
-    /// `ipn/ipnlocal/serve.go:529-559`) and immediately queues a non-streaming Hostinfo map update
-    /// carrying the new `ServicesHash` on the live control session (Go
+    /// `ipn/ipnlocal/serve.go:529-559`) and queues a non-streaming Hostinfo map update carrying the
+    /// new `ServicesHash`, sent as soon as a control map stream is live (Go
     /// `maybeSentHostinfoIfChangedLocked` / `maybeUpdateHostinfoServicesHashLocked`,
     /// `ipn/ipnlocal/local.go:8048-8066`, `ipn/ipnlocal/serve.go:1884-1891`). Control fetches
     /// c2n `/vip-services` when `ServicesHash` changes and assigns the service a VIP (the
@@ -2212,12 +2212,18 @@ impl Device {
     ///
     /// The `Tun`/L3 service mode is unsupported (a TODO in upstream tsnet); only TCP/HTTP modes
     /// (which bind the same VIP:port at the listen layer) are offered. Returns an error in TUN
-    /// transport mode (there is no application netstack to bind on).
+    /// transport mode (there is no application netstack to bind on), before anything is
+    /// advertised and without waiting for a VIP.
     pub async fn listen_service(
         &self,
         name: &str,
         mode: ts_control::ServiceMode,
     ) -> Result<netstack::TcpListener, ts_control::ServiceError> {
+        // TUN transport mode has no application netstack to bind on: fail before advertising the
+        // service, so the call neither publishes a port it can never serve nor waits for a VIP.
+        let channel = self
+            .channel()
+            .map_err(|e| ts_control::ServiceError::Listen(e.to_string()))?;
         let mut self_node = self
             .runtime
             .control
@@ -2232,10 +2238,10 @@ impl Device {
             self.enable_ipv6,
         )
         .await?;
-        let listener = self
+        let listener = channel
             .tcp_listen(listen_addr)
             .await
-            .map_err(|e| ts_control::ServiceError::Listen(e.to_string()))?;
+            .map_err(|e| ts_control::ServiceError::Listen(Error::from(e).to_string()))?;
         Ok(listener.with_on_drop(move || drop(guard)))
     }
 
