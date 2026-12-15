@@ -1274,12 +1274,13 @@ async fn all_ports_syn_gate_converts_tcp_to_gated_on_demand_and_resets_refused()
         start.elapsed()
     );
     client.write_all(b"all-ports-syn-gate").await.unwrap();
-    let mut buf = [0u8; 64];
-    let n = tokio::time::timeout(Duration::from_secs(10), client.read(&mut buf))
+    // The stream does not preserve write boundaries, so read the whole echo, not one chunk.
+    let mut buf = [0u8; 18];
+    tokio::time::timeout(Duration::from_secs(10), client.read_exact(&mut buf))
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(&buf[..n], b"all-ports-syn-gate");
+    assert_eq!(&buf, b"all-ports-syn-gate");
 
     // 2. Closed TCP port: SYN is reset before handshake.
     let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
