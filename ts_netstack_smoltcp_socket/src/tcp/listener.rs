@@ -80,9 +80,18 @@ impl TcpListener {
 
     /// Attach a callback to run once when this listener is dropped (used by `Device::listen_service`
     /// to withdraw the service port advertisement on listener close).
+    ///
+    /// Callbacks chain: attaching another one keeps every earlier callback alive, and on drop they
+    /// run in the order they were attached.
     #[doc(hidden)]
     pub fn with_on_drop(mut self, on_drop: impl FnOnce() + Send + Sync + 'static) -> Self {
-        self.on_drop = Some(Box::new(on_drop));
+        self.on_drop = Some(match self.on_drop.take() {
+            Some(earlier) => Box::new(move || {
+                earlier();
+                on_drop();
+            }),
+            None => Box::new(on_drop),
+        });
         self
     }
 }

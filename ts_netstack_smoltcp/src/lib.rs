@@ -224,9 +224,12 @@ impl<D> HasChannel for Netstack<D> {
 #[cfg(all(test, feature = "std"))]
 mod tests {
     use core::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        vec::Vec,
     };
 
     use super::*;
@@ -252,5 +255,29 @@ mod tests {
         assert_eq!(fired.load(Ordering::SeqCst), 0);
         drop(listener);
         assert_eq!(fired.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn tcp_listener_with_on_drop_chains_callbacks() {
+        let (stack, _pipe) = piped(netcore::Config::default());
+        let chan = stack.command_channel();
+        let _runner = stack.spawn_threaded(Duration::from_millis(1));
+
+        // Each callback records its position, so the test sees both that every callback ran and
+        // that they ran in attach order.
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (first, second) = (Arc::clone(&order), Arc::clone(&order));
+        let listener = chan
+            .tcp_listen_blocking(SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::new(100, 65, 0, 1),
+                8081,
+            )))
+            .unwrap()
+            .with_on_drop(move || first.lock().unwrap().push(1))
+            .with_on_drop(move || second.lock().unwrap().push(2));
+
+        assert!(order.lock().unwrap().is_empty());
+        drop(listener);
+        assert_eq!(*order.lock().unwrap(), [1, 2]);
     }
 }
