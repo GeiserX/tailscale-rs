@@ -492,21 +492,25 @@ async fn resolve_wif(
 /// validation/HTTP failure. `control_url` is the configured control-server base used for the WIF
 /// token-exchange and CreateKey calls.
 ///
-/// Precedence faithfully mirrors Go `tsnet.go resolveAuthKey`:
-/// 1. An `auth_key` starting with `tskey-client-` is an OAuth client secret.
+/// Precedence faithfully mirrors Go `tsnet/tsnet.go:1082-1134` (`resolveAuthKey`):
+/// 1. A non-empty `auth_key`: if it starts with `tskey-client-`, exchange it as an OAuth client
+///    secret; otherwise return it unchanged without consulting `client_secret` or WIF fields.
 /// 2. Else a `client_secret` starting with `tskey-client-` is used as the OAuth secret.
-/// 3. Else a set `client_id` selects the WIF token-exchange path.
-/// 4. Else the `auth_key` is returned unchanged.
+/// 3. Else a set `client_id` selects the WIF token-exchange path (and dangling `id_token` /
+///    `audience` without `client_id` fails validation).
+/// 4. Else return `cfg.auth_key` unchanged (`None` or empty).
 pub async fn resolve_auth_key(
     cfg: &WifConfig,
     control_url: &Url,
 ) -> Result<Option<String>, WifError> {
-    // 1. auth_key is itself an OAuth client secret.
-    if let Some(auth_key) = cfg.auth_key.as_deref()
-        && auth_key.starts_with(OAUTH_CLIENT_PREFIX)
-    {
-        let secret = OAuthSecret::parse(auth_key);
-        return resolve_oauth_client(&secret, &cfg.tags).await.map(Some);
+    // 1. Non-empty auth_key takes precedence over client_secret and WIF
+    // (Go tsnet/tsnet.go:1083-1104).
+    if let Some(auth_key) = cfg.auth_key.as_deref().filter(|k| !k.is_empty()) {
+        if auth_key.starts_with(OAUTH_CLIENT_PREFIX) {
+            let secret = OAuthSecret::parse(auth_key);
+            return resolve_oauth_client(&secret, &cfg.tags).await.map(Some);
+        }
+        return Ok(Some(auth_key.to_owned()));
     }
 
     // 2. client_secret is an OAuth client secret.
@@ -714,5 +718,44 @@ mod tests {
         let control = Url::parse("https://api.tailscale.com").unwrap();
         let err = resolve_auth_key(&cfg, &control).await.unwrap_err();
         assert!(matches!(err, WifError::Validation(_)));
+    }
+
+    #[tokio::test]
+    async fn precedence_plain_auth_key_beats_federation_fields() {
+        let control = Url::parse("https://api.tailscale.com").unwrap();
+
+        // Plain auth key with only client_id set must not trigger WIF validation.
+        let cfg = WifConfig {
+            auth_key: Some("tskey-auth-PLAIN".to_string()),
+            client_id: Some("cid-only".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_auth_key(&cfg, &control).await.unwrap(),
+            Some("tskey-auth-PLAIN".to_string())
+        );
+
+        // Plain auth key with dangling id_token or audience must also pass through.
+        let cfg = WifConfig {
+            auth_key: Some("tskey-auth-PLAIN".to_string()),
+            id_token: Some("jwt".to_string()),
+            audience: Some("aud".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_auth_key(&cfg, &control).await.unwrap(),
+            Some("tskey-auth-PLAIN".to_string())
+        );
+
+        // Plain auth key beats an OAuth client_secret (Go tsnet/tsnet.go:1089-1092).
+        let cfg = WifConfig {
+            auth_key: Some("tskey-auth-PLAIN".to_string()),
+            client_secret: Some("tskey-client-should-not-be-used".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_auth_key(&cfg, &control).await.unwrap(),
+            Some("tskey-auth-PLAIN".to_string())
+        );
     }
 }

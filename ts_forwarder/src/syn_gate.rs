@@ -215,13 +215,13 @@ impl SynGate {
         let Ok(ip) = Ipv4Packet::new_checked(packet) else {
             return false;
         };
-        if ip.version() != 4 || ip.frag_offset() != 0 {
+        if ip.version() != 4 {
             return false;
         }
         if ip.next_header() == IpProtocol::Icmp {
             return self.icmp.consume(packet);
         }
-        if ip.next_header() != IpProtocol::Tcp {
+        if ip.frag_offset() != 0 || ip.next_header() != IpProtocol::Tcp {
             return false;
         }
         if ip.more_frags() {
@@ -1120,6 +1120,47 @@ mod tests {
         assert!(
             lock(&h.owner.tasks).is_empty(),
             "ping started for a dialer that forbids it"
+        );
+    }
+
+    #[tokio::test]
+    async fn syn_gate_consumes_fragmented_subnet_icmp_echo_fragments() {
+        let mut full = Vec::new();
+        etherparse::PacketBuilder::ipv4([100, 64, 0, 1], [192, 0, 2, 1], 64)
+            .icmpv4_echo_request(0x1234, 7)
+            .write(&mut full, &[0xaa; 80])
+            .unwrap();
+        let icmp = &full[20..];
+
+        let make_frag = |offset: u16, more_frags: bool, payload: &[u8]| -> Vec<u8> {
+            let total = 20 + payload.len();
+            let mut buf = vec![0u8; total];
+            let mut ip = Ipv4Packet::new_unchecked(&mut buf);
+            ip.set_version(4);
+            ip.set_header_len(20);
+            ip.set_total_len(total as u16);
+            ip.set_ident(0x5555);
+            ip.set_more_frags(more_frags);
+            ip.set_frag_offset(offset);
+            ip.set_hop_limit(64);
+            ip.set_next_header(ts_netstack_smoltcp::netcore::smoltcp::wire::IpProtocol::Icmp);
+            ip.set_src_addr(std::net::Ipv4Addr::new(100, 64, 0, 1));
+            ip.set_dst_addr(std::net::Ipv4Addr::new(192, 0, 2, 1));
+            ip.payload_mut().copy_from_slice(payload);
+            ip.fill_checksum();
+            buf
+        };
+
+        let frag1 = make_frag(0, true, &icmp[..80]);
+        let frag2 = make_frag(80, false, &icmp[80..]);
+        let h = Harness::new(true, Limits::new(true));
+        assert!(
+            h.gate.consume(&frag1),
+            "first fragment of subnet ICMP echo must be consumed by SynGate"
+        );
+        assert!(
+            h.gate.consume(&frag2),
+            "later fragment of subnet ICMP echo must be consumed by SynGate"
         );
     }
 }
