@@ -75,6 +75,252 @@ Record breaking or significant changes here. All dates are UTC.
 * **runtime:** the peer tracker no longer waits for netmap cache writes (#715). It hands each acknowledgement, with the peers it installed, to an ordered worker in the cache writer, which serializes the netmap outside the writer's state lock and writes it; with 20,000 peers that took about 32 ms per update on the tracker. A burst of queued writes serializes the netmap once. The removals on a withdrawn grant and a missed update are still performed before the tracker moves on, as Go performs them, and `Runtime::graceful_shutdown` waits for the queued writes within its timeout: a shutdown that times out can leave the older cache on disk. A write the worker reaches after a newer frame was folded removes the cache instead, until that frame's acknowledgement writes it. **API note:** `NetmapCacheAck` gains `submit_installed_with_peers` (async; it waits only for those removals), `submit_installed_peers_changed` and `flush`; they need a Tokio runtime. `ts_runtime::peer_tracker::FlushNetmapCache` is new.
 * **runtime:** install a map frame that only changes known peers' endpoints, home DERP region, online state or last-seen time in place, as Go's map session hands its backend node mutations instead of a whole netmap (`tryHandleIncrementally`, `control/controlclient/map.go:277-355`). Since #740 every such frame ran the whole admission again: expiry, the Tailnet-Lock verdicts and the rotation check over every peer. On the `map_frame` bench from #772, at 1,000 and 5,000 peers, a frame now costs 1.5x less with the lock off and 1.7-1.9x less with it on. Any other change in the frame, control's `disable-delta-updates` attribute, a new lock authority, a change of control's clock, a key that expired since the last admission, and a last admission made while the clock was below the expiry floor (where the expiry pass skips every peer, as Go's `flagExpiredPeers` does) still run the whole admission. A peer the lock kept out stays out, as Go skips a mutation for a peer its lock filtered (`ipn/ipnlocal/node_backend.go:1203-1214`).
 
+## [0.68.0](https://github.com/GeiserX/tailscale-rs/compare/v0.67.0...v0.68.0) (2026-12-16)
+
+
+### ⚠ BREAKING CHANGES
+
+* **control,runtime:** reject unsupported app-connector advertising before connecting ([#946](https://github.com/GeiserX/tailscale-rs/issues/946))
+* **host_net,runtime:** stop IPv6 and LAN traffic leaking around a TUN exit node ([#908](https://github.com/GeiserX/tailscale-rs/issues/908))
+
+### Features
+
+* **control:** pause the control client while the host link is offline ([#882](https://github.com/GeiserX/tailscale-rs/issues/882)) ([a8846bc](https://github.com/GeiserX/tailscale-rs/commit/a8846bcc6dcad2c3898f6c120d6adbd37ac2cc04))
+* **control:** serve Prometheus client metrics on c2n /debug/metrics ([#897](https://github.com/GeiserX/tailscale-rs/issues/897)) ([a2169af](https://github.com/GeiserX/tailscale-rs/commit/a2169afae2f1dd0a7a8f0f2b3ce3f807c013367f))
+* **exit_node:** recover direct paths and refresh the host resolver after network changes ([#941](https://github.com/GeiserX/tailscale-rs/issues/941)) ([116d13c](https://github.com/GeiserX/tailscale-rs/commit/116d13c47ca637eb8d249f76aa0b8c15b368e7b7))
+* **forwarder:** relay subnet-route ICMP echo requests as bounded system pings ([#923](https://github.com/GeiserX/tailscale-rs/issues/923)) ([f6523ea](https://github.com/GeiserX/tailscale-rs/commit/f6523ea896ce7fe2c628cd58f7bc32a36194c6cb))
+* **keys:** accept tlpub: prefix when parsing Tailnet Lock public keys ([#932](https://github.com/GeiserX/tailscale-rs/issues/932)) ([7024cd0](https://github.com/GeiserX/tailscale-rs/commit/7024cd0d4934c0557383e4e99073528f8eb4b888))
+* **runtime:** expose non-blocking health tracker with Go grace delays ([#899](https://github.com/GeiserX/tailscale-rs/issues/899)) ([a8066a0](https://github.com/GeiserX/tailscale-rs/commit/a8066a03e3bc5793f12b53a8bcfe22599cc62f17))
+* **runtime:** select hybrid WireGuard handshakes per peer at capability 152 ([#931](https://github.com/GeiserX/tailscale-rs/issues/931)) ([0d84543](https://github.com/GeiserX/tailscale-rs/commit/0d8454383ceb4602af86fec59c8266f993065516))
+* **runtime:** serve MagicDNS over UDP and TCP on the TUN IPv6 service address ([#937](https://github.com/GeiserX/tailscale-rs/issues/937)) ([8956090](https://github.com/GeiserX/tailscale-rs/commit/8956090616f0397f803f77bc6f07ee17cf4bf8a1))
+* **runtime:** support IPN bus peer deltas, patches, and suspend/resume ([#914](https://github.com/GeiserX/tailscale-rs/issues/914)) ([e8c3a4f](https://github.com/GeiserX/tailscale-rs/commit/e8c3a4f42b4f20ba93d0b1200b47e965a3c22c7f))
+* **tka,control:** join locked tailnets using pre-signed auth keys ([#933](https://github.com/GeiserX/tailscale-rs/issues/933)) ([82e84cd](https://github.com/GeiserX/tailscale-rs/commit/82e84cdd2c98c32624e3b196352f1641118cb374))
+* **tls:** renew TLS listener certificates in the background without restarting listeners ([#900](https://github.com/GeiserX/tailscale-rs/issues/900)) ([fdaac8a](https://github.com/GeiserX/tailscale-rs/commit/fdaac8a75fa22933fb10327b8d799ba479eedea4))
+* **tsnet:** default empty Server hostname to executable program name like Go ([#926](https://github.com/GeiserX/tailscale-rs/issues/926)) ([43559e2](https://github.com/GeiserX/tailscale-rs/commit/43559e2ae29f26a5d2491f39e184f987f741eb9f))
+* **tsnet:** expose register_fallback_tcp_handler and capture_pcap on Server ([#928](https://github.com/GeiserX/tailscale-rs/issues/928)) ([aedfcca](https://github.com/GeiserX/tailscale-rs/commit/aedfcca8f9b5deadf9770762f102483d3e7531ae))
+* **tsnet:** read TS_AUTHKEY, TS_CONTROL_URL, and OAuth env fallbacks like Go ([#924](https://github.com/GeiserX/tailscale-rs/issues/924)) ([0cd3bca](https://github.com/GeiserX/tailscale-rs/commit/0cd3bca8103296b975aa1a16d56add59715fb291))
+
+
+### Bug Fixes
+
+* address PR [#960](https://github.com/GeiserX/tailscale-rs/issues/960) review findings across bindings, health, TKA, and cert cache ([2170325](https://github.com/GeiserX/tailscale-rs/commit/217032568daf55da1f1d71bcd730cdcfaf7b4a65))
+* **beads:** stop hung bd at the hook timeout with v1.4.0 shims ([e0c7566](https://github.com/GeiserX/tailscale-rs/commit/e0c7566e46372b135069b72600d5c5702d5d998c))
+* **bindings:** harden shared key-file persistence with path lease and retry ([388f436](https://github.com/GeiserX/tailscale-rs/commit/388f436f0352a827a72b5ff0c1d7a4fb922b27d0))
+* **cert:** keep ACME orders that ask for a long Retry-After ([43e8704](https://github.com/GeiserX/tailscale-rs/commit/43e87040f560f4f8b0aea93c306356a59a717d38))
+* **config:** keep the bindings' key-file helpers out of the stable API ([91e632f](https://github.com/GeiserX/tailscale-rs/commit/91e632f6a3d4d3cd98eb59e0a5f10686a7c8a0a6))
+* **control,runtime:** address engine-fifteen review findings ([1ee07ad](https://github.com/GeiserX/tailscale-rs/commit/1ee07ad2c1ac09177e46e5325980a6b29383c3b8))
+* **control,runtime:** reject unsupported app-connector advertising before connecting ([#946](https://github.com/GeiserX/tailscale-rs/issues/946)) ([b12b6c4](https://github.com/GeiserX/tailscale-rs/commit/b12b6c4dd17a4eb37b9f731e3e1949c562f581b1))
+* **control:** cache the control server key so ACE reconnects do not need direct /key ([#913](https://github.com/GeiserX/tailscale-rs/issues/913)) ([0ed7a92](https://github.com/GeiserX/tailscale-rs/commit/0ed7a923ed26de72c17079aeba6d63f11f4020e5))
+* **control:** hold a pending login while the host link is offline ([d865024](https://github.com/GeiserX/tailscale-rs/commit/d86502486d84a1be0c8722aa3b4865a79db4594d))
+* **control:** keep peer capability version when control restates a patchable peer row ([#915](https://github.com/GeiserX/tailscale-rs/issues/915)) ([116fc7e](https://github.com/GeiserX/tailscale-rs/commit/116fc7ebddfc1d069a2304bd283d9fc7b2bb8204))
+* **control:** keep the committed key polling during a pending login ([#935](https://github.com/GeiserX/tailscale-rs/issues/935)) ([3712b12](https://github.com/GeiserX/tailscale-rs/commit/3712b12a50729f398719c8486f1b9e5b26265bae))
+* **control:** match Go vipServiceHash bytes for HostInfo.ServicesHash ([#927](https://github.com/GeiserX/tailscale-rs/issues/927)) ([350b495](https://github.com/GeiserX/tailscale-rs/commit/350b495cb951c9881c80c9c3ca6f29f900c56a2e))
+* **control:** pause map stream on control's Debug.SleepSeconds backpressure ([#925](https://github.com/GeiserX/tailscale-rs/issues/925)) ([9866cea](https://github.com/GeiserX/tailscale-rs/commit/9866cea6b5b93876a113726d7c6bde9260f964b6))
+* **dataplane:** bound runtime overlay input so a stalled dataplane cannot grow memory without limit ([#880](https://github.com/GeiserX/tailscale-rs/issues/880)) ([0858751](https://github.com/GeiserX/tailscale-rs/commit/0858751acded5513165cf4d4fd2caf4fc072da8b))
+* **derp:** close dead DERP connections on rebind and ping survivors ([#871](https://github.com/GeiserX/tailscale-rs/issues/871)) ([772b6ac](https://github.com/GeiserX/tailscale-rs/commit/772b6acaf747ae7084d4eee9aa4548109c070b51))
+* **dns:** echo query flags, answer malformed queries with FORMERR, and preserve compressed questions on truncation ([#920](https://github.com/GeiserX/tailscale-rs/issues/920)) ([c03485a](https://github.com/GeiserX/tailscale-rs/commit/c03485a2f2aedbf0e35ec9df65f449f663a0be53))
+* **dns:** keep DNS-over-TCP connections open after unanswered queries and match Go's 45s idle timeout ([#921](https://github.com/GeiserX/tailscale-rs/issues/921)) ([3b6d941](https://github.com/GeiserX/tailscale-rs/commit/3b6d9411c74244c7ec6451582a23c7f5a7fc7f85))
+* **dns:** keep split DNS when the overlay has no route to the global resolver ([0207fdd](https://github.com/GeiserX/tailscale-rs/commit/0207fdd693a0eef7801ed4ce1e94f40d902e4f65))
+* **dns:** send all host DNS through MagicDNS when an exit node or global resolver handles it ([#872](https://github.com/GeiserX/tailscale-rs/issues/872)) ([f0b039f](https://github.com/GeiserX/tailscale-rs/commit/f0b039f135afbcae4cdb9297182b5072b64fe9a6))
+* **dns:** stop Bonjour browse queries leaking to upstream resolvers ([#919](https://github.com/GeiserX/tailscale-rs/issues/919)) ([fbfe02c](https://github.com/GeiserX/tailscale-rs/commit/fbfe02cbf0d669fe3886fc0783fb86a17ca1242e))
+* **elixir:** persist rotated node keys back to the loaded key file ([#894](https://github.com/GeiserX/tailscale-rs/issues/894)) ([3e1c1bf](https://github.com/GeiserX/tailscale-rs/commit/3e1c1bf6f30ec752c2b2792df0b8239072874ff0))
+* **examples:** honour stop signals while exit_node Device::new is pending ([002d044](https://github.com/GeiserX/tailscale-rs/commit/002d044320341680b06c868f2a524538afe5a1c1))
+* **exit_node:** persist accepted node keys across restarts ([#940](https://github.com/GeiserX/tailscale-rs/issues/940)) ([09fdf3c](https://github.com/GeiserX/tailscale-rs/commit/09fdf3cc94ad9e73f9d75564e67e0fbb425c85e5))
+* **ffi:** keep TKA side table free of private key bytes ([ffca032](https://github.com/GeiserX/tailscale-rs/commit/ffca03269bb7beb3d2613be056fd11637467933f))
+* **ffi:** merge disallowed TKA state IDs monotonically and gate binary dispatch ([b936a30](https://github.com/GeiserX/tailscale-rs/commit/b936a3040c13ecd240583a159159f9ef08530d54))
+* **ffi:** persist rotated node keys back to the loaded key file ([#893](https://github.com/GeiserX/tailscale-rs/issues/893)) ([79af395](https://github.com/GeiserX/tailscale-rs/commit/79af395b85e8db50d58206b01c3bfa0a1ae598ff))
+* **forwarder:** abort in-flight TCP splice tasks when the forwarder stops ([#916](https://github.com/GeiserX/tailscale-rs/issues/916)) ([c039e01](https://github.com/GeiserX/tailscale-rs/commit/c039e01b4beec0756f92297f0a542c0c8713e17b))
+* **forwarder:** stop an expired gated handshake from reaching the next flow on its four-tuple ([#950](https://github.com/GeiserX/tailscale-rs/issues/950)) ([8a2ca18](https://github.com/GeiserX/tailscale-rs/commit/8a2ca18146681fe2212a43677050f374cea0c8d2))
+* **host_net,runtime:** confirm a missing throw route, drop old LAN subnets on link change ([375d343](https://github.com/GeiserX/tailscale-rs/commit/375d34343f86f13c9a3433f4c114ee36d4b310d1))
+* **host_net,runtime:** propagate republish errors, clear LAN cache on exit clear, harden route stderr checks ([b5a4a4f](https://github.com/GeiserX/tailscale-rs/commit/b5a4a4fbfef46c906756a750f368eaf09a16240a))
+* **host_net,runtime:** report failed route deletes and keep DNS off until routes return ([a01f881](https://github.com/GeiserX/tailscale-rs/commit/a01f88154de1f44885bf3a68e2932f6c458abad6))
+* **host_net,runtime:** stop IPv6 and LAN traffic leaking around a TUN exit node ([#908](https://github.com/GeiserX/tailscale-rs/issues/908)) ([a41f7f2](https://github.com/GeiserX/tailscale-rs/commit/a41f7f21ce548b69ac5afc778e6e3b73b319394a))
+* **host_net:** bring a displaced Linux throw route back after a failed rollback ([abb5c0d](https://github.com/GeiserX/tailscale-rs/commit/abb5c0d3ad580cbaa2228fdedee4e8eee6757e74))
+* **host_net:** defer Linux throw routes until tracked TUN routes leave table 52 ([16a69d0](https://github.com/GeiserX/tailscale-rs/commit/16a69d062698c68f28116a9411aa889133054612))
+* **host_net:** do not preserve leftover throws from failed rollback ([0b66af0](https://github.com/GeiserX/tailscale-rs/commit/0b66af04449ee7b0917831034ef319ac0f0e4d01))
+* **host_net:** forget a new throw replaced by a TUN route in the same apply ([ff403fb](https://github.com/GeiserX/tailscale-rs/commit/ff403fbc0b200006e0ef412ca98ff36d7e3feb79))
+* **host_net:** keep displaced throw restores retryable across applies ([ae2e3fa](https://github.com/GeiserX/tailscale-rs/commit/ae2e3fa3812857ec3de470225724efeb9de0bf9b))
+* **host_net:** keep Go's throw-then-delete order and restore the TUN route on rollback ([a463607](https://github.com/GeiserX/tailscale-rs/commit/a463607233d8495616bc41971cde9efe7fd60e7c))
+* **host_net:** keep Linux exit routing correct across IPv6, failures and foreign tables ([fdc2465](https://github.com/GeiserX/tailscale-rs/commit/fdc24651dce113f71f485f86f5065adcc3d34c5b))
+* **host_net:** keep restored pending throws on unrelated add failure ([cc8187f](https://github.com/GeiserX/tailscale-rs/commit/cc8187f73fd58cc69c292d110f23469d742bf81f))
+* **host_net:** keep table-52 route and throw tracking disjoint across cleanup, initial rollback, and interface checks ([d59b48e](https://github.com/GeiserX/tailscale-rs/commit/d59b48e6b39100277240856f7b3eeb6835458ea1))
+* **host_net:** keep tracking a TUN route that went in over a new throw so teardown deletes it ([01b422b](https://github.com/GeiserX/tailscale-rs/commit/01b422b36bb56dac1879dc5dd9557850dc33b2b4))
+* **host_net:** record displaced throw restore even when TUN route survives rollback ([334dea2](https://github.com/GeiserX/tailscale-rs/commit/334dea22626e64c48ddb382cde4056ec7b20c0bc))
+* **host_net:** restore overwritten Linux throw routes on rollback ([#944](https://github.com/GeiserX/tailscale-rs/issues/944)) ([4563530](https://github.com/GeiserX/tailscale-rs/commit/4563530da3a07d3e42c0e087a51f9bff8aa79b68))
+* **host_net:** retry failed rollback throw restores and propagate stale throw cleanup errors ([4f19506](https://github.com/GeiserX/tailscale-rs/commit/4f19506646b6dc4be10057f6b9556b7f88290c8c))
+* **host_net:** route a prefix in both TUN and local routes only into the TUN, as Go ends up ([8155887](https://github.com/GeiserX/tailscale-rs/commit/81558879bde89d82b2f7d72ad23d49c1f8cfe888))
+* **host_net:** stop Linux exit-node routes capturing the node's own WireGuard traffic ([#884](https://github.com/GeiserX/tailscale-rs/issues/884)) ([9c04087](https://github.com/GeiserX/tailscale-rs/commit/9c040870be5dbc6a607e6a5c8afbb8cd93d3e06a))
+* **host_net:** treat a route macOS refuses as a failure ([b5b608c](https://github.com/GeiserX/tailscale-rs/commit/b5b608c8cf675cff06bac3c5b92e2ed2c37eeb54))
+* **host-net:** preserve fallback throws across failed applies until TUN restore ([8927810](https://github.com/GeiserX/tailscale-rs/commit/8927810d09a9b310c9527f429409af81b9a3b396))
+* **host-net:** preserve fallback-throw invariant across rollback and committed apply ([5aa7dc5](https://github.com/GeiserX/tailscale-rs/commit/5aa7dc50bef618418583c5e178eba30ebe4c0b77))
+* **magicsock:** rebind on fatal socket errors and ReSTUN on DERP receive errors ([#875](https://github.com/GeiserX/tailscale-rs/issues/875)) ([c989a03](https://github.com/GeiserX/tailscale-rs/commit/c989a03f8ae04f4619aa602ed46e38b8cd07aad5))
+* **netns:** keep TUN exit-node routes from capturing control, netcheck and portmapper sockets ([#904](https://github.com/GeiserX/tailscale-rs/issues/904)) ([caf4391](https://github.com/GeiserX/tailscale-rs/commit/caf4391511ea07b54ef75a461fff90f2394e10cc))
+* **netns:** keep TUN exit-node routes from capturing the node's own WireGuard and DERP traffic ([#879](https://github.com/GeiserX/tailscale-rs/issues/879)) ([eeb088e](https://github.com/GeiserX/tailscale-rs/commit/eeb088e36d4a18d493a6b91cefa32872a37bac07))
+* **packetfilter-serde:** skip an escaped SrcIPs capability instead of rejecting the map ([e59d22e](https://github.com/GeiserX/tailscale-rs/commit/e59d22ee01a3650e39a2242d9935085e527cc8b4))
+* **packetfilter-serde:** skip null DstPorts elements and decode escaped IP strings ([bb9c2fa](https://github.com/GeiserX/tailscale-rs/commit/bb9c2fa817bd1e26365e8268c887facf1af2ef0a))
+* **packetfilter:** drop out-of-range IP protocols when compiling rules ([#883](https://github.com/GeiserX/tailscale-rs/issues/883)) ([c3dc9af](https://github.com/GeiserX/tailscale-rs/commit/c3dc9af1d1ce659a36f797187368dda12ccaeebc))
+* **packetfilter:** resolve node capabilities so cap-sourced ACL rules match in production ([#885](https://github.com/GeiserX/tailscale-rs/issues/885)) ([07b0ee5](https://github.com/GeiserX/tailscale-rs/commit/07b0ee5ec06dd775a5d59ae6f9849b9938493f4d))
+* **packetfilter:** skip filter entries Go refuses, so one bad CIDR never widens a rule or breaks the netmap ([#887](https://github.com/GeiserX/tailscale-rs/issues/887)) ([b9c4df9](https://github.com/GeiserX/tailscale-rs/commit/b9c4df9e220fc4683815dc88a90d6cb6d855b937))
+* **packetfilter:** withhold node caps on ambiguous source addresses ([a37155c](https://github.com/GeiserX/tailscale-rs/commit/a37155c68bd43eef65f156ec1db19887e650a3ea))
+* **peerapi:** enforce per-handler peer capabilities so unauthorized tailnet peers cannot upload files or inject Funnel ingress ([#918](https://github.com/GeiserX/tailscale-rs/issues/918)) ([fc442bd](https://github.com/GeiserX/tailscale-rs/commit/fc442bdfe465e0d6f8eae57cd4c3b7214f32a63f))
+* **python:** persist rotated node keys back to the loaded key file ([#895](https://github.com/GeiserX/tailscale-rs/issues/895)) ([2743da3](https://github.com/GeiserX/tailscale-rs/commit/2743da301b8a25df9fb23a10e30077e7f1e0ce9a))
+* **release:** publish geiserx_ts_netns before the crates that use it ([954a95b](https://github.com/GeiserX/tailscale-rs/commit/954a95bdc3043e420fa5e1539d273ebafa80b6af))
+* resolve open CodeRabbit findings across control, tunnel, and runtime ([28fd8e2](https://github.com/GeiserX/tailscale-rs/commit/28fd8e2d7e019ab862e7dce95c0984b46c69fff7))
+* **runtime:** clear cached LAN subnets on every major link change ([5ae9517](https://github.com/GeiserX/tailscale-rs/commit/5ae951775e52320585b89097a315539ca9060790))
+* **runtime:** clear DERP connected flag before redialing after rebind close ([1296c9d](https://github.com/GeiserX/tailscale-rs/commit/1296c9dbc4a711ec6bcd550f76df6695c601ed1c))
+* **runtime:** clear exit_doh in TunActor dns_view while withdrawn ([c1eddae](https://github.com/GeiserX/tailscale-rs/commit/c1eddae3b7abf6291c5b404b4f5b548fb437dff5))
+* **runtime:** install TUN default route whenever an exit node is configured so unmatched traffic drops instead of leaking ([#903](https://github.com/GeiserX/tailscale-rs/issues/903)) ([ec6ee1f](https://github.com/GeiserX/tailscale-rs/commit/ec6ee1f2758a4edd915ebc5626eb2959514d7c71))
+* **runtime:** keep DNS withdrawal retry armed after live routes recover ([359cd53](https://github.com/GeiserX/tailscale-rs/commit/359cd53e90187a3183ac7fc705848703a7ebba6f))
+* **runtime:** keep exit-node traffic in the tunnel when a live route update fails ([#939](https://github.com/GeiserX/tailscale-rs/issues/939)) ([3ddde89](https://github.com/GeiserX/tailscale-rs/commit/3ddde8919f2e191611937d570dc7493c51c0ec40))
+* **runtime:** keep LAN routes current and the TUN bypass off after a failed start ([b1d37cf](https://github.com/GeiserX/tailscale-rs/commit/b1d37cfe45c7e81f739e2fd3df8ce6819fc18713))
+* **runtime:** keep obsolete-route cleanup pending across live recovery ([11f045e](https://github.com/GeiserX/tailscale-rs/commit/11f045ec824ba8bb4e334e9844a0d942427026d1))
+* **runtime:** keep the withdrawal retry armable after an expiry wake clears DNS ([8b8d51c](https://github.com/GeiserX/tailscale-rs/commit/8b8d51cc96784e00a7b012787d46aad73aaf97d0))
+* **runtime:** let a resumed IPN watcher rebase on the current peers and self node ([67b1f6e](https://github.com/GeiserX/tailscale-rs/commit/67b1f6e2efcc787ab6f40f0317e1d5840580c46d))
+* **runtime:** reconcile pending DNS withdrawal on failed live-recovery wakes ([44f2011](https://github.com/GeiserX/tailscale-rs/commit/44f20117d512b691cacb7c0e8151cf035908cdf9))
+* **runtime:** refuse peerapi_port in TUN mode so no unbound port is advertised ([#881](https://github.com/GeiserX/tailscale-rs/issues/881)) ([c3506ca](https://github.com/GeiserX/tailscale-rs/commit/c3506cadfc2d7c8f07c41377599fae11d94af7ce))
+* **runtime:** remove TUN host routes and DNS while the key is expired or the node is removed, as Go does ([#945](https://github.com/GeiserX/tailscale-rs/issues/945)) ([09ae1cc](https://github.com/GeiserX/tailscale-rs/commit/09ae1cc0f59091e202490f4a8687fbeb825cc894))
+* **runtime:** report a failed TUN route update in status health, as Go does ([60ba64f](https://github.com/GeiserX/tailscale-rs/commit/60ba64ffe10f421cae80405e310d64e7df966051))
+* **runtime:** retry failed host DNS withdrawal with bounded backoff ([586ce6d](https://github.com/GeiserX/tailscale-rs/commit/586ce6df6bf07abfe664823b564214311619aa77))
+* **runtime:** retry failed live recovery from withdrawal with bounded backoff ([235f714](https://github.com/GeiserX/tailscale-rs/commit/235f7149953f1157e60d269e4a89c3511ca57091))
+* **runtime:** retry pending withdrawal route cleanup on major link change ([f809d5d](https://github.com/GeiserX/tailscale-rs/commit/f809d5ddf003b55b1e8d3d0f369f6ccb3de5ea97))
+* **runtime:** retry pending withdrawal route cleanup with bounded backoff ([4a2024c](https://github.com/GeiserX/tailscale-rs/commit/4a2024c257c87a359e1796fcde32edfefa92f064))
+* **runtime:** retry withdrawn route recovery on every link change ([3a28572](https://github.com/GeiserX/tailscale-rs/commit/3a2857256e771677f67ce0bc4d2a92b1aaa1e04e))
+* **runtime:** RST rejected or declined fallback TCP SYNs before handshake ([#922](https://github.com/GeiserX/tailscale-rs/issues/922)) ([e6c90d6](https://github.com/GeiserX/tailscale-rs/commit/e6c90d60f11eb1fb45c6f4dac301957591327f59))
+* **runtime:** stop dropping a peer's packets for up to 2 s after its trusted path lapses ([#952](https://github.com/GeiserX/tailscale-rs/issues/952)) ([e1a8041](https://github.com/GeiserX/tailscale-rs/commit/e1a8041aa3cdfa4ab757c3c104a5f8e8dfa1a19e))
+* **runtime:** stop maps queued by the old poll from expiring a node that just re-authenticated ([#951](https://github.com/GeiserX/tailscale-rs/issues/951)) ([4334bad](https://github.com/GeiserX/tailscale-rs/commit/4334bad23a72092325888f35b7e564cc365fb359))
+* **runtime:** withdraw the tunnel on the next map after the clock passes the self key expiry ([#938](https://github.com/GeiserX/tailscale-rs/issues/938)) ([37ad34d](https://github.com/GeiserX/tailscale-rs/commit/37ad34d1ef29632a94a819062e9c78fa063cc505))
+* **serve:** accept exactly 64 KiB of early upgrade data, reject only more ([2712fcc](https://github.com/GeiserX/tailscale-rs/commit/2712fcc5e69b1f18b4a9891f397e74d76a3d0d9c))
+* **serve:** accept the blank line after 64 chunked trailer fields ([aa40820](https://github.com/GeiserX/tailscale-rs/commit/aa408206845bbbae29087fd2fc820c9a8df3a6fa))
+* **serve:** derive proxy identity from the overlay caller ([#867](https://github.com/GeiserX/tailscale-rs/issues/867)) ([fe98908](https://github.com/GeiserX/tailscale-rs/commit/fe9890863eb19a9d50759c63ea272b208eac0415))
+* **serve:** free the port slot when an upgrade client closes after sending early bytes ([#943](https://github.com/GeiserX/tailscale-rs/issues/943)) ([67bbba4](https://github.com/GeiserX/tailscale-rs/commit/67bbba4c3e460ea6f9360754e4dd083d32dc2ee5))
+* **serve:** relay interim heads and refuse bad answers on an upgrade ([ba1fe20](https://github.com/GeiserX/tailscale-rs/commit/ba1fe209be2c1d05321f2244eb6e3334a7d87160))
+* **service:** advertise real TCP ports on listen_service so control learns hosted services ([#929](https://github.com/GeiserX/tailscale-rs/issues/929)) ([3e9b7c0](https://github.com/GeiserX/tailscale-rs/commit/3e9b7c008efab2ad11464c4e2601301730e72920))
+* **service:** keep earlier listener drop callbacks and fail TUN listen_service early ([b936d35](https://github.com/GeiserX/tailscale-rs/commit/b936d354ab315bb9e9442b300517240082062fde))
+* **service:** send Hostinfo update when hosted services change ([356b79b](https://github.com/GeiserX/tailscale-rs/commit/356b79b615e6245268026588fd29f7bedb06aa42))
+* **ssh:** cancel channel init/events on close and keep shell deadline until exit ([3417761](https://github.com/GeiserX/tailscale-rs/commit/341776117f8ac4ad6e92b04f66c7fba518f0d5bb))
+* **ssh:** cap held check slots and accept any https delegate host ([#889](https://github.com/GeiserX/tailscale-rs/issues/889)) ([76a67d1](https://github.com/GeiserX/tailscale-rs/commit/76a67d1acb6fb8deab73040e1225676270a1e74d))
+* **ssh:** enforce positive sessionDuration limits in ShellHandler ([#891](https://github.com/GeiserX/tailscale-rs/issues/891)) ([db5ec9f](https://github.com/GeiserX/tailscale-rs/commit/db5ec9fdb705006061de1951c5ab134c5ed5d052))
+* **ssh:** never signal a shell PID after it has been reaped ([8d535e4](https://github.com/GeiserX/tailscale-rs/commit/8d535e4395b8438e616bcc920dd2e050a299a4e7))
+* **ssh:** preserve initial rule recording config across holdAndDelegate ([#888](https://github.com/GeiserX/tailscale-rs/issues/888)) ([39e343d](https://github.com/GeiserX/tailscale-rs/commit/39e343df422dfe35b7d78c2bc5dbabd5af92095d))
+* **ssh:** re-evaluate SSH policy after held checks and on channel open ([#892](https://github.com/GeiserX/tailscale-rs/issues/892)) ([becae3c](https://github.com/GeiserX/tailscale-rs/commit/becae3c0962fe0d300acdffdc0b92253ac8bbfd3))
+* **ssh:** recheck policy against control's final action, not the inherited copy ([d752bdd](https://github.com/GeiserX/tailscale-rs/commit/d752bdd54861ceaad5d32b9c0882c07c0b672011))
+* **ssh:** refuse a delegate URL with a leading or trailing space ([83447e3](https://github.com/GeiserX/tailscale-rs/commit/83447e313508fa39a4ed21c0eabea8df737bbcf1))
+* **tka:** compact AUM history after sync so chains over 2000 AUMs keep syncing ([#876](https://github.com/GeiserX/tailscale-rs/issues/876)) ([19ca67e](https://github.com/GeiserX/tailscale-rs/commit/19ca67e0a140b4cc2473b885db9485ec4bc256df))
+* **tka:** keep a compaction at an unchanged head and never advertise an unstorable head ([115bbef](https://github.com/GeiserX/tailscale-rs/commit/115bbefa84687e0b8be1fa9455564472fc2b0d6c))
+* **tka:** only compact to an anchor the stored chain can replay from ([e42e91e](https://github.com/GeiserX/tailscale-rs/commit/e42e91e9d3e390d8aaf829e878f5a0f772edb1b6))
+* **tka:** persist disallowed state IDs so force-disabled locks do not re-bootstrap ([#901](https://github.com/GeiserX/tailscale-rs/issues/901)) ([9b82590](https://github.com/GeiserX/tailscale-rs/commit/9b825906497f7aaa5836270c12600b99bdf3f510))
+* **tka:** verify control AUMs against parent state before storing them ([#878](https://github.com/GeiserX/tailscale-rs/issues/878)) ([57d06c2](https://github.com/GeiserX/tailscale-rs/commit/57d06c237fdccf18e6a13e423dc41c94ffedf053))
+* **ts_control:** move expired_view doc comment and #[must_use] onto expired_view ([5096476](https://github.com/GeiserX/tailscale-rs/commit/50964760c0dfee6676171c4be9854a08b3135a97))
+* **ts_control:** register full_1000_peers and full_5000_peers in FIXTURE_NAMES ([27a4498](https://github.com/GeiserX/tailscale-rs/commit/27a44981ebccf345506ca3b59ce313a53a432271))
+* **ts_host_net:** restore displaced committed throws atomically on rollback ([af906c6](https://github.com/GeiserX/tailscale-rs/commit/af906c6cfc2282746b7cb04f62b1cc678d4ae39b))
+* **ts_runtime:** keep expiry wake when Tailnet Lock blocks automatic reauth ([8b82f33](https://github.com/GeiserX/tailscale-rs/commit/8b82f33f344b6c363de1aafa8778f7be156a557e))
+* **ts_runtime:** unify bounded-backoff retry invariant for route and DNS failures ([f823c6e](https://github.com/GeiserX/tailscale-rs/commit/f823c6eaf7c2e21509441bef5f3c67deb47fa1b0))
+* **tsnet,runtime,forwarder:** address PR [#967](https://github.com/GeiserX/tailscale-rs/issues/967) review findings ([fe9ffef](https://github.com/GeiserX/tailscale-rs/commit/fe9ffef4cc220922e22360fe732805719eda7f2b))
+* **tunnel:** stop sending reactive keepalives after authenticated replies ([#896](https://github.com/GeiserX/tailscale-rs/issues/896)) ([4fd1cd0](https://github.com/GeiserX/tailscale-rs/commit/4fd1cd0727581af688a72479872e8024c3f9b0c2))
+
+
+### Performance Improvements
+
+* **magicsock:** update UDP send counters once per successful batch ([#942](https://github.com/GeiserX/tailscale-rs/issues/942)) ([3dc6853](https://github.com/GeiserX/tailscale-rs/commit/3dc6853f7b9d633fff9bd6292507c862428d5eee))
+* **runtime:** build withdrawn host route set directly without peer fold ([2b5f8a5](https://github.com/GeiserX/tailscale-rs/commit/2b5f8a5707db5f9bd099dacd247557543d202516))
+
+<!-- changelog.d -->
+### Change details
+
+* **runtime:** A map that does not restate the self node now judges the retained self key, as Go
+  judges it on every netmap. After the wall clock steps past the key's expiry, the next map
+  withdraws the tunnel instead of waiting for the expiry timer.
+* **runtime:** In TUN mode, a failed host route update on a running device no longer removes
+  the host routes. The previous routes stay, so an exit node's default routes keep internet
+  traffic in the tunnel instead of letting it follow the uplink, and the next peer update or
+  link change applies the routes again. Before, the first failure removed every route and no
+  later update installed them again. Route programming at device start still tears down on
+  failure.
+* **host_net:** Restore an overwritten Linux throw route when a required route update fails and rolls back. If the rollback cannot delete the TUN route that replaced it, the throw comes back on a later update once that route is gone.
+* **host_net:** On Linux, a `HostRoutes` prefix that is in `local_routes` and also in `routed` or `lan_routes` now installs only the TUN route, with no throw route. Repeated applies no longer switch it between the two, and teardown deletes exactly the TUN route.
+* **runtime (TUN):** While the node key is expired, re-authenticating or the node is removed, the TUN
+  mode now also removes its host routes and host DNS, as Go does, and restores them when the node
+  recovers. Traffic, exit-node traffic included, follows the host's own routes until then. If the
+  routes fail to come back, host DNS stays withdrawn until they do, so the host never points at a
+  resolver it cannot reach.
+* **serve:** A WebSocket or other upgrade request through a Serve proxy now ends when the client
+  closes, even after the client sent bytes early, so a silent backend no longer holds the port's
+  connection slot. A client that sends more than 64 KiB before the backend answers is disconnected.
+* **exit_node:** The exit-node example now saves node-key changes accepted by control to `keys.json`,
+  so restarting uses the new key. Use a dedicated, writable local `--state-dir`. The runner holds
+  `keys.lock` there and refuses linked identity files or a second runner using the same directory.
+  On Unix, remove group and other write permission from the directory before starting.
+* **runtime, exit_node:** On Linux and macOS, the userspace exit-node example built with the
+  `network-monitor` feature now recovers direct paths and refreshes the implicit host DNS
+  resolver automatically. An explicit `--exit-dns` stays fixed.
+  `Device::set_exit_node_dns` updates the host resolver for new redirected DNS flows and
+  peerAPI DoH requests without restarting the device. Existing flows keep their sockets.
+* **control / tunnel / runtime:** Parse `Retry-After` headers immediately with a bounded body read timeout, sample `Instant::now()` after authentication in `recv_transport_data`, add `ExpiryManager::is_expired` to avoid cloning `Node` in the dataplane, add 1,000- and 5,000-peer netmap decode benchmark fixtures, and tighten retry-bit and self-expiry timer test assertions.
+* **host-net, runtime:** In TUN mode, MagicDNS becomes the primary host resolver on Linux and macOS when control sends global resolvers or the exit node handles DNS, and keeps the search domains. An exit node's DNS proxy now also answers names when control sends no resolver.
+  Embedders that drive `ts_host_net` directly ask for a primary resolver with a
+  `ts_host_net::PRIMARY_RESOLVER_DOMAIN` entry in `HostDns::match_domains`; an empty scope still
+  withdraws.
+* **runtime:** The runtime now checks each peer's capability version and the
+  `disable-hybrid-handshakes` attribute when selecting the WireGuard handshake.
+  Both peers must declare version 152 or later to use a hybrid handshake.
+  This release still declares 125, so all runtime handshakes remain classic.
+* **control:** With the opt-in network monitor on, the control client now stops while the host has no
+  usable network. When the monitor reports the link offline, the client drops its map poll, any
+  registration or non-streaming update in flight and any reconnect wait, and starts no new map poll,
+  registration or update until the link returns, instead of retrying against a down link on a
+  growing backoff. A login goal is kept, and the poll restarts at once when the link is back. Logout
+  still runs. A node that boots with no network still fails to start, and a link change during
+  start-up is not applied. `ControlHandle::set_paused` and `ControlHandle::link_paused` are new.
+* **control:** A submitted login now keeps its new node key separate until control returns an answer
+  without an error, signature request, expiry or auth URL. Even an authorized machine can have a
+  pending URL. A pending URL retains the trial key, a rejection discards it, and an approval wait
+  without a URL commits it. On `NodeKeyExpired` the client can generate one new key per login.
+  A further expiry fails with `InternalErrorKind::NodeKeyExpired` and retries with backoff.
+* **host_net:** On macOS, a route the system refuses is now treated as a failure. `route(8)`
+  exits 0 when it cannot add a route that already exists, so such a route was recorded as ours.
+  Removing it later deleted the route that was there first, such as the LAN route of Wi-Fi or
+  Ethernet. A refused LAN route now stays local; a refused tunnel route fails the apply.
+* **magicsock:** On Apple platforms, the opt-in connected UDP send path now updates its
+  packet and byte counters once per batch. A partial send counts only the datagrams sent.
+  The existing per-packet fallback still accounts for retries.
+* **derp:** Close DERP connections whose local address left the default-route interface on rebind, redial the home region at once, and drop surviving connections that do not answer a 3 s DERP ping.
+* **magicsock:** Trigger a throttled (at most once per 5 s) socket rebind and re-probe on `EPIPE`, `ENOTCONN`, `EPERM` write errors and `EBADF`/`ENOTSOCK` read errors, and run a `ReSTUN` when an established DERP connection breaks on receive.
+* **control, runtime, facade:** Setting `advertise_app_connector = true` is now rejected before any
+  request is sent to control with `ConfigError::AppConnectorUnsupported` (`Error::InvalidConfig` on
+  `ts_control` and `tailscale`, `ErrorKind::InvalidConfig` on `ts_runtime`). Register and map
+  requests never advertise `HostInfo.AppConnector = true` and always send explicit `false`.
+  Clients built on this engine cannot reach conn25 (`magicip`) apps either, matching Go `tsnet`.
+  Breaking: `ts_control::Error`, `ts_runtime::ErrorKind`, and `tailscale::Error` have a new
+  `InvalidConfig` variant, and configurations with `advertise_app_connector = true` now fail
+  validation instead of advertising an unimplemented app connector.
+* **Serve:** HTTP proxies now replace caller-supplied identity headers with verified peer details and close after one request. WebSocket upgrades and chunked uploads still pass through.
+* **tka:** Compact old Tailnet Lock AUM history after each sync using Go's defaults (24 AUMs and 14 days), advancing the stored anchor to a recent checkpoint so chains longer than 2000 AUMs keep syncing.
+* **tka:** Verify every AUM from control against its parent state before storing it in `MemAumStore`, refusing the whole sync batch on orphan, unsigned, badly signed, or state-invalid AUMs.
+* **host_net, runtime:** In TUN mode, an exit node now captures IPv6 as well as IPv4. `::/0`
+  goes into the TUN, split as `::/1` and `8000::/1`, whenever an exit node is configured, and
+  `exit_node_allow_lan_access` now takes effect. When it is `false`, the host's LAN subnets are
+  routed into the TUN. When it is `true`, they stay on the local network; on Linux they become
+  `throw` routes in table 52. On Linux with policy routing, IPv6 routes are installed only with
+  matching `ip -6` bypass rules. If IPv6 comes up on the TUN later, those rules are added then.
+  On Linux without policy routing, a LAN route no longer replaces the uplink's own route for
+  that subnet. With LAN access allowed, a network change moves the LAN exception to the new
+  network without waiting for a peer update.
+  Breaking: `HostRoutes` has new public fields (`self_v6`, `routed_v6`, `lan_routes`,
+  `lan_routes_v6`, `local_routes`, `local_routes_v6`), and `ForwarderConfig` has
+  `exit_node_allow_lan_access`. A `HostRoutes` literal must set them or end with
+  `..Default::default()`. A `ForwarderConfig` literal must set the new field.
+  `Device::set_exit_node_allow_lan_access` and `Runtime::set_exit_node_allow_lan_access` change
+  the setting at runtime.
+* **runtime:** In TUN mode, serve MagicDNS over UDP and TCP on the IPv6 service address `fd7a:115c:a1e0::53` in addition to `100.100.100.100`, resetting unserved IPv6 TCP ports and validating RFC 8200 transport checksums. OS route and resolver registration for the IPv6 service address will follow in a separate change.
+* **runtime:** Fail startup with `ErrorKind::UnsupportedInTunMode` when a TUN configuration sets `peerapi_port`.
+  Remove `peerapi_port` from TUN configs, or switch to netstack mode to run PeerAPI.
+* **runtime:** Report a failed TUN host route update in `Status::health` until the next update
+  succeeds, as Go reports router health. A route that cannot be deleted counts as a failure too:
+  `HostNet::apply_routes` returns the new `HostNetError::RouteCleanup` with the new routes in place,
+  and the next update deletes the old route again.
+  Breaking: `HostNetError` has a new variant, so an exhaustive `match` on it needs a new arm.
+<!-- /changelog.d -->
+
 ## [0.67.0](https://github.com/GeiserX/tailscale-rs/compare/v0.66.0...v0.67.0) (2026-12-13)
 
 
