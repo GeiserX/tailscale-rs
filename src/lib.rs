@@ -2524,8 +2524,44 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn device_new_rejects_advertise_app_connector_before_control() {
+    /// `Device::new` checks the experimental opt-in before it validates the config, so this test
+    /// re-runs itself in a child process that has the opt-in set. The parent test process keeps
+    /// its own environment untouched, since other tests run in parallel with it.
+    #[test]
+    fn device_new_rejects_advertise_app_connector_before_control() {
+        const CHILD: &str = "TS_RS_TEST_APP_CONNECTOR_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(app_connector_rejected_before_control());
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::device_new_rejects_advertise_app_connector_before_control",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .env(ENV_MAGIC_VAR, ENV_MAGIC_VALUE)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "child test failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            stdout.contains("1 passed"),
+            "child test did not run:\n{stdout}"
+        );
+    }
+
+    async fn app_connector_rejected_before_control() {
         let control = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = control.local_addr().unwrap();
         let connections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
