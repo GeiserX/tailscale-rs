@@ -1,2 +1,0 @@
-* **host_net:** Restore an overwritten Linux throw route when a required route update fails and rolls back. If the rollback cannot delete the TUN route that replaced it, the throw comes back on a later update once that route is gone.
-* **host_net:** On Linux, a `HostRoutes` prefix that is in `local_routes` and also in `routed` or `lan_routes` now installs only the TUN route, with no throw route. Repeated applies no longer switch it between the two, and teardown deletes exactly the TUN route.

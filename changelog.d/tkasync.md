@@ -1,1 +1,0 @@
-* **tka:** Compact old Tailnet Lock AUM history after each sync using Go's defaults (24 AUMs and 14 days), advancing the stored anchor to a recent checkpoint so chains longer than 2000 AUMs keep syncing.

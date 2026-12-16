@@ -224,6 +224,103 @@ Record breaking or significant changes here. All dates are UTC.
 * **magicsock:** update UDP send counters once per successful batch ([#942](https://github.com/GeiserX/tailscale-rs/issues/942)) ([3dc6853](https://github.com/GeiserX/tailscale-rs/commit/3dc6853f7b9d633fff9bd6292507c862428d5eee))
 * **runtime:** build withdrawn host route set directly without peer fold ([2b5f8a5](https://github.com/GeiserX/tailscale-rs/commit/2b5f8a5707db5f9bd099dacd247557543d202516))
 
+<!-- changelog.d -->
+### Change details
+
+* **runtime:** A map that does not restate the self node now judges the retained self key, as Go
+  judges it on every netmap. After the wall clock steps past the key's expiry, the next map
+  withdraws the tunnel instead of waiting for the expiry timer.
+* **runtime:** In TUN mode, a failed host route update on a running device no longer removes
+  the host routes. The previous routes stay, so an exit node's default routes keep internet
+  traffic in the tunnel instead of letting it follow the uplink, and the next peer update or
+  link change applies the routes again. Before, the first failure removed every route and no
+  later update installed them again. Route programming at device start still tears down on
+  failure.
+* **host_net:** Restore an overwritten Linux throw route when a required route update fails and rolls back. If the rollback cannot delete the TUN route that replaced it, the throw comes back on a later update once that route is gone.
+* **host_net:** On Linux, a `HostRoutes` prefix that is in `local_routes` and also in `routed` or `lan_routes` now installs only the TUN route, with no throw route. Repeated applies no longer switch it between the two, and teardown deletes exactly the TUN route.
+* **runtime (TUN):** While the node key is expired, re-authenticating or the node is removed, the TUN
+  mode now also removes its host routes and host DNS, as Go does, and restores them when the node
+  recovers. Traffic, exit-node traffic included, follows the host's own routes until then. If the
+  routes fail to come back, host DNS stays withdrawn until they do, so the host never points at a
+  resolver it cannot reach.
+* **serve:** A WebSocket or other upgrade request through a Serve proxy now ends when the client
+  closes, even after the client sent bytes early, so a silent backend no longer holds the port's
+  connection slot. A client that sends more than 64 KiB before the backend answers is disconnected.
+* **exit_node:** The exit-node example now saves node-key changes accepted by control to `keys.json`,
+  so restarting uses the new key. Use a dedicated, writable local `--state-dir`. The runner holds
+  `keys.lock` there and refuses linked identity files or a second runner using the same directory.
+  On Unix, remove group and other write permission from the directory before starting.
+* **runtime, exit_node:** On Linux and macOS, the userspace exit-node example built with the
+  `network-monitor` feature now recovers direct paths and refreshes the implicit host DNS
+  resolver automatically. An explicit `--exit-dns` stays fixed.
+  `Device::set_exit_node_dns` updates the host resolver for new redirected DNS flows and
+  peerAPI DoH requests without restarting the device. Existing flows keep their sockets.
+* **control / tunnel / runtime:** Parse `Retry-After` headers immediately with a bounded body read timeout, sample `Instant::now()` after authentication in `recv_transport_data`, add `ExpiryManager::is_expired` to avoid cloning `Node` in the dataplane, add 1,000- and 5,000-peer netmap decode benchmark fixtures, and tighten retry-bit and self-expiry timer test assertions.
+* **host-net, runtime:** In TUN mode, MagicDNS becomes the primary host resolver on Linux and macOS when control sends global resolvers or the exit node handles DNS, and keeps the search domains. An exit node's DNS proxy now also answers names when control sends no resolver.
+  Embedders that drive `ts_host_net` directly ask for a primary resolver with a
+  `ts_host_net::PRIMARY_RESOLVER_DOMAIN` entry in `HostDns::match_domains`; an empty scope still
+  withdraws.
+* **runtime:** The runtime now checks each peer's capability version and the
+  `disable-hybrid-handshakes` attribute when selecting the WireGuard handshake.
+  Both peers must declare version 152 or later to use a hybrid handshake.
+  This release still declares 125, so all runtime handshakes remain classic.
+* **control:** With the opt-in network monitor on, the control client now stops while the host has no
+  usable network. When the monitor reports the link offline, the client drops its map poll, any
+  registration or non-streaming update in flight and any reconnect wait, and starts no new map poll,
+  registration or update until the link returns, instead of retrying against a down link on a
+  growing backoff. A login goal is kept, and the poll restarts at once when the link is back. Logout
+  still runs. A node that boots with no network still fails to start, and a link change during
+  start-up is not applied. `ControlHandle::set_paused` and `ControlHandle::link_paused` are new.
+* **control:** A submitted login now keeps its new node key separate until control returns an answer
+  without an error, signature request, expiry or auth URL. Even an authorized machine can have a
+  pending URL. A pending URL retains the trial key, a rejection discards it, and an approval wait
+  without a URL commits it. On `NodeKeyExpired` the client can generate one new key per login.
+  A further expiry fails with `InternalErrorKind::NodeKeyExpired` and retries with backoff.
+* **host_net:** On macOS, a route the system refuses is now treated as a failure. `route(8)`
+  exits 0 when it cannot add a route that already exists, so such a route was recorded as ours.
+  Removing it later deleted the route that was there first, such as the LAN route of Wi-Fi or
+  Ethernet. A refused LAN route now stays local; a refused tunnel route fails the apply.
+* **magicsock:** On Apple platforms, the opt-in connected UDP send path now updates its
+  packet and byte counters once per batch. A partial send counts only the datagrams sent.
+  The existing per-packet fallback still accounts for retries.
+* **derp:** Close DERP connections whose local address left the default-route interface on rebind, redial the home region at once, and drop surviving connections that do not answer a 3 s DERP ping.
+* **magicsock:** Trigger a throttled (at most once per 5 s) socket rebind and re-probe on `EPIPE`, `ENOTCONN`, `EPERM` write errors and `EBADF`/`ENOTSOCK` read errors, and run a `ReSTUN` when an established DERP connection breaks on receive.
+* **control, runtime, facade:** Setting `advertise_app_connector = true` is now rejected before any
+  request is sent to control with `ConfigError::AppConnectorUnsupported` (`Error::InvalidConfig` on
+  `ts_control` and `tailscale`, `ErrorKind::InvalidConfig` on `ts_runtime`). Register and map
+  requests never advertise `HostInfo.AppConnector = true` and always send explicit `false`.
+  Clients built on this engine cannot reach conn25 (`magicip`) apps either, matching Go `tsnet`.
+  Breaking: `ts_control::Error`, `ts_runtime::ErrorKind`, and `tailscale::Error` have a new
+  `InvalidConfig` variant, and configurations with `advertise_app_connector = true` now fail
+  validation instead of advertising an unimplemented app connector.
+* **Serve:** HTTP proxies now replace caller-supplied identity headers with verified peer details and close after one request. WebSocket upgrades and chunked uploads still pass through.
+* **tka:** Compact old Tailnet Lock AUM history after each sync using Go's defaults (24 AUMs and 14 days), advancing the stored anchor to a recent checkpoint so chains longer than 2000 AUMs keep syncing.
+* **tka:** Verify every AUM from control against its parent state before storing it in `MemAumStore`, refusing the whole sync batch on orphan, unsigned, badly signed, or state-invalid AUMs.
+* **host_net, runtime:** In TUN mode, an exit node now captures IPv6 as well as IPv4. `::/0`
+  goes into the TUN, split as `::/1` and `8000::/1`, whenever an exit node is configured, and
+  `exit_node_allow_lan_access` now takes effect. When it is `false`, the host's LAN subnets are
+  routed into the TUN. When it is `true`, they stay on the local network; on Linux they become
+  `throw` routes in table 52. On Linux with policy routing, IPv6 routes are installed only with
+  matching `ip -6` bypass rules. If IPv6 comes up on the TUN later, those rules are added then.
+  On Linux without policy routing, a LAN route no longer replaces the uplink's own route for
+  that subnet. With LAN access allowed, a network change moves the LAN exception to the new
+  network without waiting for a peer update.
+  Breaking: `HostRoutes` has new public fields (`self_v6`, `routed_v6`, `lan_routes`,
+  `lan_routes_v6`, `local_routes`, `local_routes_v6`), and `ForwarderConfig` has
+  `exit_node_allow_lan_access`. A `HostRoutes` literal must set them or end with
+  `..Default::default()`. A `ForwarderConfig` literal must set the new field.
+  `Device::set_exit_node_allow_lan_access` and `Runtime::set_exit_node_allow_lan_access` change
+  the setting at runtime.
+* **runtime:** In TUN mode, serve MagicDNS over UDP and TCP on the IPv6 service address `fd7a:115c:a1e0::53` in addition to `100.100.100.100`, resetting unserved IPv6 TCP ports and validating RFC 8200 transport checksums. OS route and resolver registration for the IPv6 service address will follow in a separate change.
+* **runtime:** Fail startup with `ErrorKind::UnsupportedInTunMode` when a TUN configuration sets `peerapi_port`.
+  Remove `peerapi_port` from TUN configs, or switch to netstack mode to run PeerAPI.
+* **runtime:** Report a failed TUN host route update in `Status::health` until the next update
+  succeeds, as Go reports router health. A route that cannot be deleted counts as a failure too:
+  `HostNet::apply_routes` returns the new `HostNetError::RouteCleanup` with the new routes in place,
+  and the next update deletes the old route again.
+  Breaking: `HostNetError` has a new variant, so an exhaustive `match` on it needs a new arm.
+<!-- /changelog.d -->
+
 ## [0.67.0](https://github.com/GeiserX/tailscale-rs/compare/v0.66.0...v0.67.0) (2026-12-13)
 
 
