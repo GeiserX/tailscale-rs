@@ -353,6 +353,79 @@ mod tests {
 
     use super::*;
 
+    /// Capture the HTTP requests from the real connector up to the Noise upgrade.
+    #[tokio::test]
+    async fn key_query_and_noise_initiation_declare_the_hybrid_release() {
+        use tokio::{
+            io::{AsyncBufReadExt, BufReader},
+            net::TcpListener,
+        };
+
+        assert_eq!(
+            CONTROL_PROTOCOL_VERSION.as_str(),
+            "Tailscale Control Protocol v152"
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let keys = MachineKeyPair::new();
+        // Either socket may be accepted first. The upgrade request waits for the
+        // key response, so read both sockets concurrently and classify by method.
+        let serve = async || {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut request = String::new();
+            reader.read_line(&mut request).await.unwrap();
+            let request = request.trim_end();
+            if request.starts_with("GET ") {
+                assert_eq!(request, "GET /key?v=152 HTTP/1.1");
+                let key = MachineKeyPair::new().public;
+                let body = serde_json::to_string(&ControlPublicKeys {
+                    legacy_public_key: key,
+                    public_key: key,
+                })
+                .unwrap();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                reader
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
+                return "key";
+            }
+            // The upgrade client sends the absolute form. Accept the origin form too.
+            let target = request
+                .strip_prefix("POST ")
+                .unwrap()
+                .strip_suffix(" HTTP/1.1")
+                .unwrap();
+            assert_eq!(url.join(target).unwrap(), url.join("/ts2021").unwrap());
+            let mut lines = reader.lines();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if line.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case(HANDSHAKE_HEADER_KEY)
+                {
+                    // Base64 of the big-endian version 152 followed by initiation type 1.
+                    assert!(value.trim().starts_with("AJgB"));
+                    return "upgrade";
+                }
+            }
+            panic!("missing Noise initiation");
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (result, a, b) = tokio::join!(connect(&url, &keys, true), serve(), serve());
+            assert_ne!(a, b, "expected one key request and one upgrade");
+            assert!(result.is_err(), "test server stops at the upgrade request");
+        })
+        .await
+        .expect("loopback bootstrap");
+    }
+
     // The `insecure-keyfetch` build feature forces http unconditionally; these scheme-policy tests
     // assert the DEFAULT (feature-off) behavior, so skip them when it's on.
     #[cfg(not(feature = "insecure-keyfetch"))]

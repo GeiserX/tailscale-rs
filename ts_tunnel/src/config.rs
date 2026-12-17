@@ -82,7 +82,7 @@ pub struct PeerConfig {
     ///
     /// Go tailscaled enables it for a peer when `peer.Cap >= 152` and the peer lacks the
     /// `disable-hybrid-handshakes` node capability. Go peers read our declared version too.
-    /// While `geiserx_ts_runtime` declares 125 it keeps this field false for every peer.
+    /// `geiserx_ts_runtime` declares 152 and selects hybrid for eligible peers by default.
     pub hybrid: bool,
 }
 
