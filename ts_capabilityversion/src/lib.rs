@@ -380,76 +380,38 @@ impl CapabilityVersion {
     /// promise. Declaring a version whose behaviour is missing does not gain a feature, it just
     /// tells control to stop sending the compatibility path for it.
     ///
-    /// The value is bracketed from **both** sides, and both bounds are load-bearing. See
-    /// [`Self::is_relay_capable`] for the lower one.
+    /// # Hybrid handshakes
     ///
-    /// # Upper bound: below 126
+    /// Version 152 matches Go v1.106.0. Peers use our advertised version when choosing the
+    /// next handshake. The runtime must make the same choice from each peer's version and
+    /// its disable-hybrid-handshakes attribute. The two handshake formats cannot negotiate
+    /// a fallback. Control may also enable features at any intervening version, so review
+    /// the entire interval before raising this constant.
     ///
-    /// The declaration is held at **125** because the next version names a behaviour this tree
-    /// does not have:
+    /// # Compatibility limits
     ///
-    /// - **126** — seamless key renewal. Go renews the node key ahead of expiry without breaking
-    ///   connections (`controlknobs.Knobs.SeamlessKeyRenewal`). This tree's expiry recovery is a
-    ///   node-key rotation plus a full re-register with the stored auth key
-    ///   (`ts_control::Config::reauth_on_expiry`, Go `doLogin`) — that is upstream's *non*-seamless
-    ///   path, so connections do break across a renewal.
+    /// A pending login keeps the committed key until a replacement is ready (126).
+    /// The automatic reauthentication trigger is unchanged. Live re-signing after a
+    /// rotation on a locked tailnet remains separate.
     ///
-    /// The c2n debug versions above it no longer hold the declaration down. **127** (c2n
-    /// `/debug/netmap`), **128** (`/debug/health`), **138** (`/debug/tka/log`) and **146** (`GET
-    /// /debug/rejects`) answer `400 unknown c2n path`, byte for byte as Go's `handleC2N` writes it
-    /// for an unregistered path (`ipn/ipnlocal/c2n.go:154`). Go's own `tsnet`, the Go component
-    /// this tree maps to, gives that answer for 138 and 146: their handlers are registered by
-    /// `feature/tailnetlock` and `feature/connreject`, which only `tailscaled` links (through
-    /// `feature/condregister`), and `tsnet/depaware.txt` lists neither. A `ts_omit_debug` build
-    /// gives it for 127 and 128, which are registered only under `buildfeatures.HasDebug`
-    /// (`c2n.go:50-65`). Both still declare 152, because the capability version is set by the
-    /// source tree, not by the build, so control already accepts this answer from a node that
-    /// declares these versions. This tree has no `netmap.NetworkMap` in Go's internal shape and no
-    /// health tracker, and a body of zero values would read as facts.
+    /// The TUN serves IPv6 MagicDNS over UDP and TCP (133). The explicit service
+    /// route and OS resolver registration still use IPv4 only. This client does
+    /// not read the IPv4-only override or select an IPv6-only resolver for an
+    /// IPv6-only self node.
     ///
-    /// 125 is also a version a real client shipped (Tailscale `v1.88.0` declares it), which keeps
-    /// this coherent with the `IPNVersion` advertised in `ts_control::hostinfo`.
     ///
-    /// # Lower bound: at or above 121 — and the one exception it leaves standing
+    /// As in Go builds that omit the corresponding handlers, the c2n debug endpoints for
+    /// netmap, health, Tailnet Lock logs and rejected connections (127, 128, 138 and 146)
+    /// answer 400. We do not collect reject buffers. Like Go tsnet, this client lacks
+    /// conn25 (150) and cannot reach apps through connectors in magicip mode.
     ///
-    /// A capability version is a single integer, so declaring 125 also asserts **120** ("Client
-    /// understands peer relay disco messages, and implements peer client and relay server
-    /// functions") and **121** ("Client understands peer relay endpoint alloc with
-    /// `disco.AllocateUDPRelayEndpointRequest` & `disco.AllocateUDPRelayEndpointResponse`").
-    /// Neither is *fully* implemented here: this tree ports the peer-relay **client** half only —
-    /// it answers an inbound `CallMeMaybeVia` and brings the relayed path up (`ts_magicsock`'s
-    /// relay module) — but it never serves as a relay (Go `net/udprelay.Server`,
-    /// `feature/relayserver`) and never originates an allocation request of its own.
+    /// # Peer relay
     ///
-    /// That is a real overclaim, and it is deliberately **not** resolved the way 126 is (by holding
-    /// the declaration below it), because here the two directions are not symmetric:
-    ///
-    /// - **Lowering would be unconditionally destructive.** An upstream peer decides whether we may
-    ///   be offered a relay path from our declared version alone, with
-    ///   `magicsock.capVerIsRelayCapable(n.Cap())` — ported here as [`Self::is_relay_capable`]. It
-    ///   gates both `endpoint.wantUDPRelayPathDiscoveryLocked` (no discovery is started toward a
-    ///   peer below the floor) and the inbound `CallMeMaybeVia` handler (the message is ignored
-    ///   outright). Declaring 119 would mean no Go peer ever sends us a `CallMeMaybeVia`, making
-    ///   the ported client half unreachable in production. 122–125 would go with it, including
-    ///   125's `dnstype.Resolver.UseWithExitNode`, which `ts_runtime::magic_dns` *does* implement.
-    /// - **The overclaim is inert unless an operator opts in.** The half we do not implement —
-    ///   serving as a relay — is additionally gated on tailnet policy: a peer treats us as a
-    ///   relay-server candidate only if it *also* holds `peercap.RelayTarget`
-    ///   (`tailscale.com/cap/relay-target`) on us (`Conn.updateRelayServersSet`), a grant an
-    ///   operator writes into the policy file. Absent it no peer ever asks us to allocate, and an
-    ///   `AllocateUDPRelayEndpointRequest` that does arrive is decoded and dropped. Contrast 126,
-    ///   which control acts on unilaterally the moment the version is declared — which is why
-    ///   *that* is resolved by holding the declaration below it and this one is not.
-    ///
-    /// Closing it for real means porting the relay server, which was ruled out of scope for an
-    /// embedded client when the peer-relay client half landed. Until then it is a recorded,
-    /// bounded exception rather than an oversight.
-    ///
-    /// **Before raising this**, check that every version between the old value and the new one is
-    /// implemented here, not just the topmost one — capability versions are monotone, so declaring
-    /// `N` asserts everything at or below `N`. **Before lowering it**, check it against
-    /// [`Self::is_relay_capable`] first.
-    pub const CURRENT: Self = Self::V125;
+    /// The client supports receiving relay offers (120 and 121). It neither serves as a
+    /// relay nor originates allocation requests. Avoid granting it relay-server duties.
+    /// Dropping below [the relay floor](Self::is_relay_capable) would also stop Go peers
+    /// offering relay paths to this client.
+    pub const CURRENT: Self = Self::V152;
 
     /// The capability version at and above which an upstream Go peer will treat a node as
     /// **peer-relay capable**: `121`.
@@ -512,19 +474,13 @@ impl TryFrom<u16> for CapabilityVersion {
 mod tests {
     use super::CapabilityVersion;
 
-    /// Upper bound. 126 (seamless key renewal) is unimplemented, so 125 is the ceiling; see
-    /// [`CapabilityVersion::CURRENT`] for the evidence, and for why 127, 128, 138 and 146 (the c2n
-    /// debug versions) no longer are. This test exists so raising the
-    /// constant without doing the port fails here rather than silently on the wire.
+    /// Pin the wire promise independently of the peer predicate and the relay floor.
     #[test]
-    fn current_is_not_declared_above_what_is_implemented() {
-        assert_eq!(CapabilityVersion::CURRENT, CapabilityVersion::V125);
-        assert!(CapabilityVersion::CURRENT < CapabilityVersion::V126);
+    fn current_matches_go_hybrid_handshake_release() {
+        assert_eq!(CapabilityVersion::CURRENT, CapabilityVersion::V152);
+        assert_eq!(u16::from(CapabilityVersion::CURRENT), 152);
     }
 
-    /// Lower bound, and the reason 125 is not lowered to 119 even though 120 and 121 are only
-    /// half-implemented (peer-relay client, no relay server, no allocation request of our own).
-    ///
     /// Go decides whether a node may be offered a peer-relay path from its declared capability
     /// version alone — `magicsock.capVerIsRelayCapable(n.Cap())`, `>= 121`, ported as
     /// [`CapabilityVersion::is_relay_capable`]. Below that floor no Go peer starts UDP relay path
