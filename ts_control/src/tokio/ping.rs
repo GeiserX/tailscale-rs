@@ -110,10 +110,9 @@ fn build_vip_services_response(config: &crate::Config) -> String {
 /// The one prefix route is [`C2N_PREFIX_REMOTE_API`] — the LocalAPI proxy — and it exists only when
 /// a [`LocalApi`](crate::LocalApi) is installed on the config, mirroring upstream's
 /// `feature/remoteconfig` build tag: with the feature omitted, `RegisterC2NPrefix` is never called,
-/// no prefix matches, and the path takes the same 400 as any other unknown path. Its capability
-/// version (142) is not declared either — the declaration is held at 125 for the reasons below — so
-/// control does not yet know to send one. The route is here so that raising the declaration is a
-/// declaration change and not also a port.
+/// no prefix matches, and the path takes the same 400 as any other unknown path. The declaration
+/// covers capability 142. Advertising remote configuration separately requires support from
+/// the installed LocalAPI and the corresponding preference.
 ///
 /// ## Debug paths
 ///
@@ -129,9 +128,9 @@ fn build_vip_services_response(config: &crate::Config) -> String {
 ///   `handleC2NDebugHealth`) are registered only under `buildfeatures.HasDebug`
 ///   (`ipn/ipnlocal/c2n.go:50-65`), so a `ts_omit_debug` build answers both with the same 400.
 ///   `/debug/netmap` marshals Go's internal `netmap.NetworkMap`, which control unmarshals back
-///   into that struct, and `/debug/health` marshals `health.Tracker.CurrentState()`; this fork has
-///   neither the struct's exact shape nor a health tracker, and a body with zero values would read
-///   as facts rather than as unknown.
+///   into that struct. Missing fields would appear as zero values. Go's `/debug/health` marshals
+///   `health.Tracker.CurrentState()`. Rust exposes `Runtime::health_state` to local callers, but
+///   this responder has no access to the runtime tracker.
 /// - `GET /debug/rejects` (146, Go `feature/connreject`) is registered only by `tailscaled`
 ///   (through `feature/condregister`, and only without `ts_omit_connreject`); `tsnet` does not
 ///   link it either, so it is answered the same way.

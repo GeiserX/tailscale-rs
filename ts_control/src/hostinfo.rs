@@ -15,25 +15,13 @@
 //! `/etc/os-release`, cloud detection, container detection — are left for a follow-up (tracked on the
 //! bead); their absence is far less distinguishing than the empty `OS`/fake `IPNVersion` this fixes.
 
-/// The Tailscale release this fork advertises capability-parity with. Kept in sync with
-/// [`CapabilityVersion::CURRENT`](ts_capabilityversion::CapabilityVersion::CURRENT), because a
-/// version/capver pair no real client ever sent is itself a tell: `v1.88.0` is the release whose
-/// `tailcfg.CurrentCapabilityVersion` is exactly the 125 we declare, so the pair is one a genuine
-/// client produced.
-///
-/// Update this whenever `CURRENT` moves, to the release that declares the new value — not to the
-/// newest release. (The two are not the same: `v1.100.0`, for instance, declares capver 141.)
-const TAILSCALE_VERSION: &str = "1.88.0";
+/// Protocol compatibility target for [`ts_capabilityversion::CapabilityVersion::CURRENT`].
+/// Go v1.106.0 declares capability 152 in `tailcfg/tailcfg.go`.
+const TAILSCALE_VERSION: &str = "1.106.0";
 
-/// The Go toolchain version the [`TAILSCALE_VERSION`] release was built with, reported as
-/// `HostInfo.GoVersion`. A genuine Go-built Tailscale node ALWAYS sends this (`runtime.Version()`);
-/// omitting it while sending `Package="tsnet"` + a Tailscale `IPNVersion` would be an internally
-/// inconsistent set a detector could key on (no real Go binary lacks a Go version). This fork has no
-/// honest Go version, so — exactly as with the synthetic [`TAILSCALE_VERSION`] — we present the
-/// toolchain that release shipped with, pinned to it (not a runtime probe) so the pair stays
-/// coherent. `go1.25` is the toolchain line [`TAILSCALE_VERSION`] was built with (its `go.mod`
-/// pins `go 1.25.1`).
-const GO_VERSION: &str = "go1.25.1";
+/// Compatibility metadata paired with `TAILSCALE_VERSION` in Hostinfo.
+/// Taken from that release's `go.toolchain.version`.
+const GO_VERSION: &str = "go1.27.4";
 
 /// Owned host-environment facts, detected once and borrowed into a wire
 /// [`HostInfo`](ts_control_serde::HostInfo).
@@ -53,7 +41,7 @@ pub struct HostInfoData {
     pub os_version: String,
     /// `runtime.GOARCH`-style arch (e.g. `amd64`, `arm64`).
     pub go_arch: String,
-    /// The Go toolchain version, reported as `HostInfo.GoVersion` (e.g. `go1.25.1`).
+    /// The Go toolchain version, reported as `HostInfo.GoVersion` (e.g. `go1.27.4`).
     pub go_version: String,
     /// `uname -m`-style machine (e.g. `x86_64`, `aarch64`).
     pub machine: String,
@@ -418,16 +406,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ipn_version_is_tailscale_shaped_not_crate_version() {
-        let v = ipn_version_long();
-        // Must be a plausible Tailscale release, never the crate version (e.g. "0.37.4") which no
-        // real tailscaled reports. Must also be the release that declares the capability version we
-        // advertise, so the pair is one a genuine client sent: v1.88.0 declares capver 125.
-        assert_eq!(v, "1.88.0");
-        assert!(
-            v.starts_with("1."),
-            "IPNVersion must look like a Tailscale 1.x release, got {v:?}"
+    fn hostinfo_matches_the_declared_control_protocol() {
+        assert_eq!(
+            u16::from(ts_capabilityversion::CapabilityVersion::CURRENT),
+            152
         );
+        assert_eq!(ipn_version_long(), "1.106.0");
+        assert_eq!(GO_VERSION, "go1.27.4");
     }
 
     #[test]
