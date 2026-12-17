@@ -2384,9 +2384,7 @@ mod tests {
     /// `peer.Cap() >= 152 && !peer.HasCap(nodecap.DisableHybridHandshakes)`), as the tunnel is
     /// configured from a peer row.
     ///
-    /// The mode is read off the wire: a fresh initiation is 1348 bytes hybrid and 148 classic. A
-    /// `self_cap` of `V152` is passed to the function under test by the tests themselves. The
-    /// production caller passes the declared version, which is below 152, so no peer is hybrid.
+    /// The wire sizes of fresh initiations distinguish hybrid (1348) from classic (148).
     mod hybrid {
         use std::time::{Duration, Instant};
 
@@ -2476,27 +2474,42 @@ mod tests {
             }
         }
 
-        /// This build declares `CURRENT`, below 152, so the predicate is false for every peer and
-        /// the tunnel stays classic. The declaration change must replace this test.
+        /// Use the same snapshot entry point as the actor. Neither endpoint sets a
+        /// handshake mode or supplies its own capability version here.
+        fn current_endpoint(
+            own: &ts_tunnel::NodeKeyPair,
+            other: &ts_tunnel::NodeKeyPair,
+            mut peer: Node,
+        ) -> (ts_tunnel::Endpoint, ts_tunnel::PeerId) {
+            peer.node_key = other.public;
+            let mut db = PeerDb::default();
+            let id = db.upsert(&peer);
+            let mut dp = plane(own);
+            snap(
+                &mut dp,
+                &mut Withdrawal::default(),
+                &mut Withheld::default(),
+                &stamped(snapshot(&db, &[id], &[]), false, Some(own.public)),
+            );
+            (dp.wireguard, ts_tunnel::PeerId(id.0))
+        }
+
         #[test]
-        fn nothing_is_hybrid_at_the_declared_version() {
-            assert!(CapabilityVersion::CURRENT < V152);
-            for version in [0, 151, 152, 160] {
-                let mut peer = row(version, false, false);
-                peer.node_key = ts_tunnel::NodeKeyPair::new().public;
-                let mut db = PeerDb::default();
-                let id = db.upsert(&peer);
-                let mut dp = plane(&ts_tunnel::NodeKeyPair::new());
-                // Go through the production caller, including its choice of local version.
-                snap(
-                    &mut dp,
-                    &mut Withdrawal::default(),
-                    &mut Withheld::default(),
-                    &Arc::new(snapshot(&db, &[id], &[])),
-                );
+        fn current_selects_the_handshake_from_the_peer_row() {
+            let a = ts_tunnel::NodeKeyPair::new();
+            let b = ts_tunnel::NodeKeyPair::new();
+            for (cap, disabled, expected) in [
+                (0, false, CLASSIC_INITIATION),
+                (151, false, CLASSIC_INITIATION),
+                (152, false, HYBRID_INITIATION),
+                (160, false, HYBRID_INITIATION),
+                (152, true, CLASSIC_INITIATION),
+            ] {
+                let (mut wg, id) = current_endpoint(&a, &b, row(cap, disabled, false));
                 assert_eq!(
-                    first_initiation_len(&mut dp.wireguard, ts_tunnel::PeerId(id.0)),
-                    CLASSIC_INITIATION
+                    first_initiation_len(&mut wg, id),
+                    expected,
+                    "Cap {cap}, disabled {disabled}"
                 );
             }
         }
@@ -2701,11 +2714,10 @@ mod tests {
             assert_eq!(pair.session_kept_then_rekey_len(), CLASSIC_INITIATION);
         }
 
-        /// Declaring below 152 keeps a 152 row classic, with a session or without. The change
-        /// that declares 152 replaces this with the 152 case.
+        /// Older declarations stay classic with a modern peer, including on rekey.
         #[test]
         fn a_152_row_is_classic_while_we_declare_less() {
-            for own in [CapabilityVersion::CURRENT, cap(151)] {
+            for own in [CapabilityVersion::V125, cap(151)] {
                 assert_eq!(fresh_kind(own, &row(152, false, false)), CLASSIC_INITIATION);
                 let mut pair = Pair::new(own, row(152, false, false), false);
                 pair.establish();
@@ -2729,37 +2741,35 @@ mod tests {
             }
         }
 
-        /// With the function under test given 152 (and no production switch involved), a
-        /// hybrid session forms between two endpoints and data flows both ways.
+        /// Each side sees the capability the other actually declares.
         #[test]
-        fn a_hybrid_session_forms_between_two_endpoints_at_152() {
-            let mut pair = Pair::new(V152, row(152, false, false), true);
-            let (id, on_b) = (pair.a_id(), pair.on_b);
-            let mut sent = pair
-                .a
-                .send([(id, vec![PacketMut::from(&b"ping"[..])])])
-                .to_peers;
+        fn current_rust_peers_complete_a_hybrid_handshake_by_default() {
+            let a_keys = ts_tunnel::NodeKeyPair::new();
+            let b_keys = ts_tunnel::NodeKeyPair::new();
+            let peer = row(u16::from(CapabilityVersion::CURRENT), false, false);
+            let (mut a, id) = current_endpoint(&a_keys, &b_keys, peer.clone());
+            let (mut b, on_b) = current_endpoint(&b_keys, &a_keys, peer);
+            let mut sent = a.send([(id, vec![PacketMut::from(&b"ping"[..])])]).to_peers;
             let init = sent.remove(&id).expect("an initiation");
             assert_eq!(init[0].as_ref().len(), HYBRID_INITIATION);
-            let mut reply = pair.b.recv(init).to_peers;
+            let mut reply = b.recv(init).to_peers;
             let resp = reply.remove(&on_b).expect("b answers");
             assert_eq!(resp[0].as_ref().len(), 1196, "the hybrid response");
-            let established = pair.a.recv(resp);
+            let established = a.recv(resp);
             assert_eq!(established.sessions_established, [id]);
             let mut established = established.to_peers;
             let data = established.remove(&id).expect("queued data");
-            let mut delivered = pair.b.recv(data).to_local;
+            let mut delivered = b.recv(data).to_local;
             assert!(
                 delivered.remove(&on_b).unwrap()[0]
                     .as_ref()
                     .starts_with(b"ping")
             );
             // And back.
-            let mut back = pair
-                .b
+            let mut back = b
                 .send([(on_b, vec![PacketMut::from(&b"pong"[..])])])
                 .to_peers;
-            let mut delivered = pair.a.recv(back.remove(&on_b).unwrap()).to_local;
+            let mut delivered = a.recv(back.remove(&on_b).unwrap()).to_local;
             assert!(
                 delivered.remove(&id).unwrap()[0]
                     .as_ref()

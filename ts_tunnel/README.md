@@ -59,10 +59,10 @@ cryptographic state machines.
 `PeerConfig::hybrid` selects Tailscale's hybrid handshake (`Noise_IKhfs+psk2_25519+MLKEM768`,
 Tailscale v1.106) for a peer: an ephemeral ML-KEM-768 exchange on top of the X25519 handshake,
 byte-compatible with wireguard-go. Both peers must agree, since a handshake of the other kind is
-dropped without fallback. It is off by default. Go tailscaled uses it with a peer that advertises
-capability version 152 or later, unless control gives that peer the `disable-hybrid-handshakes`
-node capability. `geiserx_ts_runtime` applies the same rule, but only once it declares 152 or later
-itself, because the peer reads that declaration too. See `docs/CRYPTOGRAPHY.md` §2.1.1.
+dropped without fallback. The runtime now declares capability version 152 and selects hybrid
+by default with peers at 152 or above unless the peer has the `disable-hybrid-handshakes` node
+capability. Standalone tunnel users still choose the mode for each peer.
+See `docs/CRYPTOGRAPHY.md` §2.1.1.
 
 ## Transport AEAD backend
 
