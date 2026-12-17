@@ -59,7 +59,7 @@ hand-rolled surface even though it is not drawn red.
 | Surface | Crate | Protocol / construction | Primitive library | Hand-rolled? |
 |---|---|---|---|---|
 | WireGuard data plane | `ts_tunnel` | `Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s` | `chacha20poly1305`, `x25519-dalek`, `blake2`, `hkdf` | **YES** — full Noise state machine, key schedule, mac1/mac2, transport nonce |
-| WireGuard hybrid PQ handshake (per peer, off by default) | `ts_tunnel` | `Noise_IKhfs+psk2_25519+MLKEM768_ChaChaPoly_BLAKE2s` (Tailscale v1.106) | the above + `ml-kem` 0.3.4 (ML-KEM-768, FIPS 203) | **YES** — message layout and key schedule; the KEM itself is `ml-kem` |
+| WireGuard hybrid PQ handshake (enabled for eligible peers) | `ts_tunnel` | `Noise_IKhfs+psk2_25519+MLKEM768_ChaChaPoly_BLAKE2s` (Tailscale v1.106) | the above + `ml-kem` 0.3.4 (ML-KEM-768, FIPS 203) | **YES** — message layout and key schedule; the KEM itself is `ml-kem` |
 | Control plane (TS2021) | `ts_control_noise` | `Noise_IK_25519_ChaChaPoly_BLAKE2s` over HTTP Upgrade | `noise-protocol` + `noise-rust-crypto`; **forked** `ChaCha20Poly1305BigEndian` | State machine = library; **transport cipher = 4-char fork (`to_be_bytes`)** |
 | Tailnet Lock | `ts_tka` | Ed25519 AUM sig-chain, CTAP2-canonical CBOR | `ed25519-dalek` (standard) + `ed25519-zebra` (ZIP-215); `blake2` | **YES** — CBOR encode/decode + dual-verifier dispatch |
 | ACME (cert issuance) | `ts_control/acme.rs` | RFC 8555 DNS-01, ES256 JWS, RFC 7638 thumbprint | `ring` (P-256, SHA-256), `rcgen` | JWS framing hand-rolled; primitives = `ring` |
@@ -168,15 +168,12 @@ ML-KEM-768 exchange to the handshake, in the token order of the Noise HFS extens
   word has any other reserved bit set is dropped, as in Go's `parseTypeField`; classic parsing
   keeps its historical leniency.
 
-**Who uses it.** Go tailscaled enables hybrid handshakes for a peer with `Cap >= 152` unless
-the peer's `CapMap` contains `https://tailscale.com/cap/disable-hybrid-handshakes`. The legacy
-`Capabilities` list has no effect. `ts_runtime` applies this rule on each peer update and also
-requires our own declared version to reach 152, because Go peers read our version too. This fork
-still advertises 125, so the runtime uses classic handshakes for every peer. A mode change takes
-effect at the next handshake. Live sessions continue uninterrupted.
-
-Outside the runtime, set `PeerConfig::hybrid` explicitly to use hybrid handshakes between Rust
-endpoints or with a raw wireguard-go device configured with UAPI `hybrid=true`.
+**Who uses it.** This client declares capability 152. Like Go v1.106.0, the runtime selects
+hybrid handshakes by default for a peer advertising 152 or later unless that peer's `CapMap`
+contains `https://tailscale.com/cap/disable-hybrid-handshakes`. The legacy `Capabilities` list
+does not affect this decision. Older peers and peers of unknown capability use classic WireGuard.
+A change applies to the next handshake. Existing sessions keep their keys. Standalone
+`ts_tunnel` callers continue to configure `PeerConfig::hybrid` themselves.
 
 **Downgrade.** Both roles reject the other handshake type without falling back, so dropping
 packets cannot force a downgrade. Control can configure classic handshakes by reporting a lower
@@ -473,10 +470,9 @@ classical X25519 to match Tailscale; (2) expose the WireGuard PSK as a documente
 seam; (3) architect PSK provisioning to accept a future Rosenpass-style daemon **without** a protocol
 change; (4) defer ML-DSA-TKA — track, don't build. Pragmatic, not over-engineered.
 
-**Hybrid Noise is implemented** (§2.1.1): Tailscale now ships its X25519 + ML-KEM-768 handshake by
-default, so matching Tailscale argues for it. `ts_tunnel` speaks it per peer, off by default. It is
-gated on capability version 152, which this fork does not yet declare, so the shipped node stays
-classic. The KEM is RustCrypto `ml-kem` (pure Rust, `no_std`, **not independently audited**; 0.3.3
+**Hybrid Noise is implemented** (§2.1.1). The runtime selects X25519 + ML-KEM-768 for eligible
+peers. This covers the WireGuard handshake only. Control and DERP are separate protocols.
+The KEM is RustCrypto `ml-kem` (pure Rust, `no_std`, **not independently audited**; 0.3.3
 removed secret-dependent CBD lookups and 0.3.4 hardened reduction and zeroization), kept behind a
 small module (`ts_tunnel/src/kem.rs`) so that a verified backend such as `libcrux-ml-kem` can be
 swapped in.

@@ -3991,3 +3991,19 @@ async fn hosted_service_register_and_drop_send_lite_updates_with_services_hash()
         "dropping the last guard must clear ServicesHash"
     );
 }
+
+/// Inspect the JSON on the fake server, including the first non-streaming update.
+#[tokio::test(start_paused = true)]
+async fn register_and_both_map_requests_declare_the_hybrid_release() {
+    let mut client = start(|_| FakeControl::with_keep_alives());
+    let (register, _) = client.next_request("/machine/register", |_| true).await;
+    let (poll, _) = client
+        .next_request("/machine/map", |r| r["Stream"] == true)
+        .await;
+    let (update, _) = client.next_update().await;
+    for (name, body) in [("register", register), ("poll", poll), ("update", update)] {
+        assert_eq!(body["Version"], 152, "{name}");
+        assert_eq!(body["Hostinfo"]["IPNVersion"], "1.106.0", "{name}");
+        assert_eq!(body["Hostinfo"]["GoVersion"], "go1.27.4", "{name}");
+    }
+}

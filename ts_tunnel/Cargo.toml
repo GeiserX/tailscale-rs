@@ -80,5 +80,9 @@ harness = false
 name = "transport_data"
 harness = false
 
+[[bench]]
+name = "handshake"
+harness = false
+
 [lints]
 workspace = true

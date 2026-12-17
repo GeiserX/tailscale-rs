@@ -1487,7 +1487,7 @@ async fn cap_and_switch_updates_move_the_handshake_kind() {
         rig.install(SessionOpen::Fresh, &map).await;
         let first = rig.last_state().await;
         assert_eq!(
-            handshake_toward(&first, 2, CapabilityVersion::V152),
+            handshake_toward(&first, 2, CapabilityVersion::CURRENT),
             CLASSIC
         );
 
@@ -1517,13 +1517,8 @@ async fn cap_and_switch_updates_move_the_handshake_kind() {
             let state = rig.last_state().await;
             assert_eq!(state.peers.has(&2), first.peers.has(&2), "{frame}");
             assert_eq!(
-                handshake_toward(&state, 2, CapabilityVersion::V152),
-                expected,
-                "{frame}"
-            );
-            assert_eq!(
                 handshake_toward(&state, 2, CapabilityVersion::CURRENT),
-                CLASSIC,
+                expected,
                 "{frame}"
             );
         }
@@ -1549,7 +1544,7 @@ async fn the_disable_switch_is_read_on_the_peers_row() {
         rig.install(SessionOpen::Fresh, &map).await;
         let state = rig.last_state().await;
         assert_eq!(
-            handshake_toward(&state, 2, CapabilityVersion::V152),
+            handshake_toward(&state, 2, CapabilityVersion::CURRENT),
             expected,
             "self{self_extra} peer{peer_extra}"
         );
@@ -1569,5 +1564,78 @@ async fn the_legacy_capabilities_list_does_not_carry_the_switch() {
     )
     .await;
     let state = rig.last_state().await;
-    assert_eq!(handshake_toward(&state, 2, CapabilityVersion::V152), HYBRID);
+    assert_eq!(
+        handshake_toward(&state, 2, CapabilityVersion::CURRENT),
+        HYBRID
+    );
+}
+
+/// Clearing the disable switch without repeating the version only restores hybrid
+/// for a patchable row. A full peer list or a replacement must supply its own Cap.
+#[tokio::test]
+async fn restating_a_peer_without_cap_selects_the_right_handshake() {
+    for cap in ["", r#", "Cap": 0"#, r#", "Cap": null"#] {
+        for (field, rename, expected) in [
+            ("PeersChanged", false, HYBRID),
+            ("PeersChanged", true, CLASSIC),
+            ("Peers", false, CLASSIC),
+        ] {
+            let mut rig = Rig::spawn(None);
+            rig.record_states().await;
+            let disable = format!(r#", "Cap": 152, "CapMap": {{"{SWITCH_URL}": null}}"#);
+            let map = opening(&[peer(2, 2, None, &disable)], "");
+            rig.install(SessionOpen::Fresh, &map).await;
+            let state = rig.last_state().await;
+            assert_eq!(
+                handshake_toward(&state, 2, CapabilityVersion::CURRENT),
+                CLASSIC
+            );
+
+            let mut row = peer(2, 2, None, &format!(r#"{cap}, "CapMap": {{}}"#));
+            if rename {
+                row = row.replace("p2.ts.example.", "other.ts.example.");
+            }
+            let frame = format!(r#"{{"{field}": [{row}]}}"#);
+            let map = next(&map, &frame);
+            rig.install(SessionOpen::Continuing, &map).await;
+            let state = rig.last_state().await;
+            assert_eq!(
+                handshake_toward(&state, 2, CapabilityVersion::CURRENT),
+                expected,
+                "{frame}"
+            );
+        }
+    }
+}
+
+/// A no-op restatement need not publish a new snapshot. Check the actual peer
+/// retained by the tracker, then force a fresh upsert by changing its endpoint.
+#[tokio::test]
+async fn restating_a_peer_without_cap_keeps_the_hybrid_version() {
+    let mut rig = Rig::spawn(None);
+    rig.record_states().await;
+    let first = opening(&[peer(2, 2, None, r#", "Cap": 152"#)], "");
+    rig.install(SessionOpen::Fresh, &first).await;
+    let initial = rig.last_state().await;
+    assert_eq!(
+        handshake_toward(&initial, 2, CapabilityVersion::CURRENT),
+        HYBRID
+    );
+
+    let restatement = format!(r#"{{"PeersChanged": [{}]}}"#, peer(2, 2, None, ""));
+    let same = next(&first, &restatement);
+    rig.install(SessionOpen::Continuing, &same).await;
+    assert_eq!(rig.peer(2).await.unwrap().cap, CapabilityVersion::V152);
+
+    let moved = next(
+        &same,
+        &restatement.replace("192.0.2.2:41641", "192.0.2.2:41642"),
+    );
+    rig.install(SessionOpen::Continuing, &moved).await;
+    let updated = rig.last_state().await;
+    assert_eq!(updated.peers.has(&2), initial.peers.has(&2));
+    assert_eq!(
+        handshake_toward(&updated, 2, CapabilityVersion::CURRENT),
+        HYBRID
+    );
 }
