@@ -659,6 +659,12 @@ impl ControlHandle {
         self.connected.has_changed().is_ok() && *self.connected.borrow()
     }
 
+    /// A receiver for the state [`is_connected`](Self::is_connected) reads, to follow each change
+    /// as it happens. Like `is_connected`, treat a closed channel as disconnected.
+    pub fn subscribe_connected(&self) -> watch::Receiver<bool> {
+        self.connected.clone()
+    }
+
     /// How many times the client has paused its map poll because the status consumer fell
     /// behind by the client's whole bound. Each pause is also logged.
     pub fn status_pauses(&self) -> u64 {
