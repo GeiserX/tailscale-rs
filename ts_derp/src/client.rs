@@ -183,17 +183,20 @@ async fn connect_step<T>(
 async fn connect_until<'c>(
     region: impl IntoIterator<Item = &'c ServerConnInfo>,
     deadline: time::Instant,
+    prefer_ipv6: bool,
 ) -> Result<Option<(DefaultIo, Option<SocketAddr>)>, Error> {
-    connect_step(Some(deadline), connect_unbounded(region)).await
+    connect_step(Some(deadline), connect_unbounded(region, prefer_ipv6)).await
 }
 
 async fn connect_unbounded<'c>(
     region: impl IntoIterator<Item = &'c ServerConnInfo>,
+    prefer_ipv6: bool,
 ) -> Result<Option<(DefaultIo, Option<SocketAddr>)>, Error> {
     // A TLS-setup failure is a transient (`dial::Error::Io`); propagate it as `Err` so the caller's
     // reconnect loop retries, rather than `.unwrap()`-panicking and killing the region task. A
     // reachable-but-unconnectable region is still `Ok(None)`.
-    let Some((conn, _, addr, local_addr)) = crate::dial::dial_region_tls_with_local(region).await?
+    let Some((conn, _, addr, local_addr)) =
+        crate::dial::dial_region_tls_with_local(region, prefer_ipv6).await?
     else {
         return Ok(None);
     };
@@ -574,18 +577,31 @@ impl Client<DefaultIo> {
         region: impl IntoIterator<Item = &'c ServerConnInfo>,
         node_keypair: &NodeKeyPair,
     ) -> Result<Self, Error> {
+        Self::connect_prefer_ipv6(region, node_keypair, false).await
+    }
+
+    /// Like [`connect`](Self::connect), holding back IPv4 TCP dials by
+    /// [`IPV4_DIAL_DELAY`](crate::dial::IPV4_DIAL_DELAY) when `prefer_ipv6` is `true` and a
+    /// server has IPv6 enabled (Go v1.106.0 `dialNode`, derp/derphttp/derphttp_client.go:855-866).
+    pub async fn connect_prefer_ipv6<'c>(
+        region: impl IntoIterator<Item = &'c ServerConnInfo>,
+        node_keypair: &NodeKeyPair,
+        prefer_ipv6: bool,
+    ) -> Result<Self, Error> {
         // `connect` returns `Ok(None)` when no server in the region was reachable. This method must
         // yield a `Client`, so a `None` is a (retryable) connection failure, not a success — surface
         // it as an `Err` for the caller's reconnect loop rather than `.unwrap()`-panicking.
         // One deadline for the dial, TLS, the HTTP upgrade and the key exchange, as Go's
         // `connectLocked` has (derp/derphttp/derphttp_client.go:414-419).
         let deadline = time::Instant::now() + CONNECT_TIMEOUT;
-        let (conn, local_addr) = connect_until(region, deadline).await?.ok_or_else(|| {
-            Error::IoFailure(std::io::Error::new(
-                std::io::ErrorKind::ConnectionRefused,
-                "no derp server in region was reachable",
-            ))
-        })?;
+        let (conn, local_addr) = connect_until(region, deadline, prefer_ipv6)
+            .await?
+            .ok_or_else(|| {
+                Error::IoFailure(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    "no derp server in region was reachable",
+                ))
+            })?;
 
         Client::handshake_until(conn, node_keypair, Some(deadline), local_addr).await
     }
@@ -852,7 +868,7 @@ mod tests {
         let deadline = time::Instant::now() + Duration::from_secs(1);
         let result = time::timeout(
             Duration::from_secs(30),
-            super::connect_until(&region, deadline),
+            super::connect_until(&region, deadline, false),
         )
         .await
         .expect("a stalled TLS handshake must not hang the connect");
@@ -1216,7 +1232,8 @@ mod tests {
     #[tokio::test]
     async fn connect_unreachable_region_is_none_not_panic() {
         let region = unreachable_region();
-        let got = super::connect_until(&region, time::Instant::now() + CONNECT_TIMEOUT).await;
+        let got =
+            super::connect_until(&region, time::Instant::now() + CONNECT_TIMEOUT, false).await;
         assert!(
             matches!(got, Ok(None)),
             "an unreachable region must be Ok(None), got {got:?}"

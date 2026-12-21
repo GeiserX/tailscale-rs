@@ -54,7 +54,24 @@ pub async fn dial_region_tls<'c>(
     )>,
     Error,
 > {
-    Ok(dial_region_tls_with_local(servers)
+    dial_region_tls_prefer_ipv6(servers, false).await
+}
+
+/// Like [`dial_region_tls`], delaying IPv4 dials by [`IPV4_DIAL_DELAY`] when `prefer_ipv6` is
+/// `true` and the server has IPv6 enabled (Go v1.106.0 `dialNode`,
+/// derp/derphttp/derphttp_client.go:855-866).
+pub async fn dial_region_tls_prefer_ipv6<'c>(
+    servers: impl IntoIterator<Item = &'c ServerConnInfo>,
+    prefer_ipv6: bool,
+) -> Result<
+    Option<(
+        impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        &'c ServerConnInfo,
+        SocketAddr,
+    )>,
+    Error,
+> {
+    Ok(dial_region_tls_with_local(servers, prefer_ipv6)
         .await?
         .map(|(tls_conn, server, remote_addr, _local_addr)| (tls_conn, server, remote_addr)))
 }
@@ -65,6 +82,7 @@ pub async fn dial_region_tls<'c>(
 /// derp/derphttp/derphttp_client.go:1095-1105).
 pub(crate) async fn dial_region_tls_with_local<'c>(
     servers: impl IntoIterator<Item = &'c ServerConnInfo>,
+    prefer_ipv6: bool,
 ) -> Result<
     Option<(
         impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -74,7 +92,7 @@ pub(crate) async fn dial_region_tls_with_local<'c>(
     )>,
     Error,
 > {
-    let Some((conn, server)) = dial_region_tcp(servers).await else {
+    let Some((conn, server)) = dial_region_tcp_prefer_ipv6(servers, prefer_ipv6).await else {
         return Ok(None);
     };
     let remote_addr = conn.peer_addr()?;
@@ -133,6 +151,12 @@ pub(crate) async fn dial_region_tls_with_local<'c>(
 /// Go v1.106.0 `dialNodeTimeout` (derp/derphttp/derphttp_client.go:804,835).
 pub const DIAL_NODE_TIMEOUT: Duration = Duration::from_millis(1500);
 
+/// How long the IPv4 dial waits before starting when IPv6 is preferred, giving IPv6 a head start
+/// in the dual-stack race.
+///
+/// Go v1.106.0 `dialNode` (derp/derphttp/derphttp_client.go:855-866).
+pub const IPV4_DIAL_DELAY: Duration = Duration::from_millis(200);
+
 /// Discard late results even if both the timer and the I/O are ready on the same poll.
 /// Tokio's `timeout_at` polls the inner future first.
 pub(crate) async fn before_deadline<F: Future>(
@@ -158,7 +182,18 @@ pub(crate) async fn before_deadline<F: Future>(
 pub async fn dial_region_tcp<'c>(
     servers: impl IntoIterator<Item = &'c ServerConnInfo>,
 ) -> Option<(TcpStream, &'c ServerConnInfo)> {
-    let (conn, server) = dial_region_with(servers, dial_server).await?;
+    dial_region_tcp_prefer_ipv6(servers, false).await
+}
+
+/// Like [`dial_region_tcp`], delaying IPv4 dials by [`IPV4_DIAL_DELAY`] when `prefer_ipv6` is
+/// `true` and the server has IPv6 enabled (Go v1.106.0 `dialNode`,
+/// derp/derphttp/derphttp_client.go:855-866).
+pub async fn dial_region_tcp_prefer_ipv6<'c>(
+    servers: impl IntoIterator<Item = &'c ServerConnInfo>,
+    prefer_ipv6: bool,
+) -> Option<(TcpStream, &'c ServerConnInfo)> {
+    let (conn, server) =
+        dial_region_with(servers, |s| dial_server_prefer_ipv6(s, prefer_ipv6)).await?;
     tracing::trace!(
         remote_addr = %conn.peer_addr().unwrap_or((core::net::Ipv4Addr::UNSPECIFIED, 0).into()),
         %server.hostname,
@@ -216,21 +251,53 @@ where
 ///
 /// Returns `None` iff the server has both IPv4 and IPv6 configured as [`IpUsage::Disable`].
 pub async fn dial_server(server: &ServerConnInfo) -> Result<Option<TcpStream>, Error> {
+    dial_server_prefer_ipv6(server, false).await
+}
+
+/// Like [`dial_server`], holding back the IPv4 dial by [`IPV4_DIAL_DELAY`] (200 ms) when
+/// `prefer_ipv6` is `true` and both address families are enabled (Go v1.106.0 `dialNode`,
+/// derp/derphttp/derphttp_client.go:855-866).
+pub async fn dial_server_prefer_ipv6(
+    server: &ServerConnInfo,
+    prefer_ipv6: bool,
+) -> Result<Option<TcpStream>, Error> {
+    dial_server_with(server, prefer_ipv6, dial_by_ipusage, dial_by_ipusage).await
+}
+
+/// [`dial_server_prefer_ipv6`] with injectable per-family dialers for deterministic tests.
+async fn dial_server_with<C, F4, F6>(
+    server: &ServerConnInfo,
+    prefer_ipv6: bool,
+    dial_v4: impl FnOnce(IpUsage<core::net::Ipv4Addr>, String, u16) -> F4 + Send + 'static,
+    dial_v6: impl FnOnce(IpUsage<core::net::Ipv6Addr>, String, u16) -> F6 + Send + 'static,
+) -> Result<Option<C>, Error>
+where
+    C: Send + 'static,
+    F4: Future<Output = io::Result<Option<C>>> + Send + 'static,
+    F6: Future<Output = io::Result<Option<C>>> + Send + 'static,
+{
     let mut js = JoinSet::new();
 
-    // TODO(npry): respect ipv6 preference. The go client just adds a flat 200ms sleep to
-    //  the ipv4 sample in this case.
+    let delay_ipv4 = prefer_ipv6
+        && !matches!(server.ipv4, IpUsage::Disable)
+        && !matches!(server.ipv6, IpUsage::Disable);
 
-    js.spawn(dial_by_ipusage(
-        server.ipv4,
-        server.hostname.clone(),
-        server.https_port,
-    ));
-    js.spawn(dial_by_ipusage(
-        server.ipv6,
-        server.hostname.clone(),
-        server.https_port,
-    ));
+    let ipv4 = server.ipv4;
+    let ipv6 = server.ipv6;
+    let hostname_v4 = server.hostname.clone();
+    let hostname_v6 = server.hostname.clone();
+    let port = server.https_port;
+
+    js.spawn(async move {
+        if delay_ipv4 {
+            // Go v1.106.0 derp/derphttp/derphttp_client.go:855-866: hold IPv4 back by 200 ms
+            // when IPv6 is preferred so IPv6 has a head start in the race. If IPv6 wins first,
+            // dropping `js` aborts this task before IPv4 dials.
+            time::sleep(IPV4_DIAL_DELAY).await;
+        }
+        dial_v4(ipv4, hostname_v4, port).await
+    });
+    js.spawn(async move { dial_v6(ipv6, hostname_v6, port).await });
 
     let mut last_error = None;
 
@@ -352,5 +419,118 @@ mod tests {
         .expect("stalled servers must not hang the region dial");
         assert!(got.is_none());
         assert_eq!(start.elapsed(), DIAL_NODE_TIMEOUT * 2);
+    }
+
+    fn dual_stack_server(hostname: &str) -> ServerConnInfo {
+        ServerConnInfo {
+            ipv4: IpUsage::UseDns,
+            ipv6: IpUsage::UseDns,
+            ..server(hostname)
+        }
+    }
+
+    /// When IPv6 is preferred and both families are enabled, IPv4 is held back by 200 ms so IPv6
+    /// can win without starting an IPv4 dial (Go v1.106.0 derp/derphttp/derphttp_client.go:855-866).
+    #[tokio::test(start_paused = true)]
+    async fn prefer_ipv6_delays_ipv4_and_lets_ipv6_win() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let srv = dual_stack_server("dual.example");
+        let start = time::Instant::now();
+        let v4_started = Arc::new(AtomicBool::new(false));
+        let v4_started_clone = v4_started.clone();
+
+        let got = dial_server_with(
+            &srv,
+            true,
+            move |_, _, _| {
+                v4_started_clone.store(true, Ordering::SeqCst);
+                async { Ok(Some("v4")) }
+            },
+            async |_, _, _| {
+                time::sleep(Duration::from_millis(50)).await;
+                Ok(Some("v6"))
+            },
+        )
+        .await
+        .expect("dial must succeed");
+
+        assert_eq!(got, Some("v6"));
+        assert_eq!(start.elapsed(), Duration::from_millis(50));
+        assert!(
+            !v4_started.load(Ordering::SeqCst),
+            "IPv4 dial must not start when IPv6 succeeds within IPV4_DIAL_DELAY"
+        );
+    }
+
+    /// When IPv6 is preferred and IPv6 stalls (or fails), IPv4 starts after exactly 200 ms and
+    /// wins (Go v1.106.0 derp/derphttp/derphttp_client.go:855-866).
+    #[tokio::test(start_paused = true)]
+    async fn prefer_ipv6_falls_back_to_ipv4_after_200ms() {
+        let srv = dual_stack_server("dual.example");
+        let start = time::Instant::now();
+
+        let got = dial_server_with(
+            &srv,
+            true,
+            async |_, _, _| Ok(Some("v4")),
+            async |_, _, _| {
+                std::future::pending::<()>().await;
+                Ok(Some("v6"))
+            },
+        )
+        .await
+        .expect("dial must fall back to IPv4");
+
+        assert_eq!(got, Some("v4"));
+        assert_eq!(start.elapsed(), IPV4_DIAL_DELAY);
+    }
+
+    /// When IPv6 is not preferred, IPv4 starts immediately without the 200 ms delay.
+    #[tokio::test(start_paused = true)]
+    async fn without_prefer_ipv6_ipv4_starts_immediately() {
+        let srv = dual_stack_server("dual.example");
+        let start = time::Instant::now();
+
+        let got = dial_server_with(
+            &srv,
+            false,
+            async |_, _, _| Ok(Some("v4")),
+            async |_, _, _| {
+                time::sleep(Duration::from_millis(50)).await;
+                Ok(Some("v6"))
+            },
+        )
+        .await
+        .expect("dial must succeed");
+
+        assert_eq!(got, Some("v4"));
+        assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    /// When IPv6 is disabled on the server, `prefer_ipv6` must not add a wasted 200 ms sleep to
+    /// the sole IPv4 dial.
+    #[tokio::test(start_paused = true)]
+    async fn prefer_ipv6_does_not_delay_when_ipv6_is_disabled() {
+        let srv = server("v4only.example");
+        let start = time::Instant::now();
+
+        let got = dial_server_with(
+            &srv,
+            true,
+            async |_, _, _| Ok(Some("v4")),
+            async |ip, _, _| {
+                assert_eq!(ip, IpUsage::Disable);
+                Ok(None)
+            },
+        )
+        .await
+        .expect("v4-only dial must succeed");
+
+        assert_eq!(got, Some("v4"));
+        assert_eq!(start.elapsed(), Duration::ZERO);
     }
 }
