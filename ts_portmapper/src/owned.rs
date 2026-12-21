@@ -63,6 +63,9 @@ pub(crate) struct OwnedRule {
     pub(crate) delete_tries: u32,
     /// Recovery/validation cooldown, independent of possible router expiry.
     pub(crate) retry_at: Option<Instant>,
+    /// For UPnP rules, the service endpoint and mapped external port needed by
+    /// `DeletePortMapping` (learned once the create commits; `rule` itself stays immutable).
+    pub(crate) upnp_target: Option<(crate::upnp::ServiceEndpoint, std::num::NonZeroU16)>,
 }
 
 /// Reservations are exclusive by construction; a delete can only own an orphan.
@@ -326,6 +329,7 @@ impl OwnedRules {
             settled_expiry: now,
             delete_tries: 0,
             retry_at: None,
+            upnp_target: None,
         });
         #[cfg(test)]
         self.model.admit(self.entries.last().unwrap().clone());
@@ -338,6 +342,17 @@ impl OwnedRules {
             let e = &mut self.entries[i];
             e.set_state(RuleState::Active);
             e.grant_observed(router_expiry);
+        }
+    }
+
+    /// Record the UPnP service endpoint and external port needed to delete `id`.
+    pub(crate) fn set_upnp_target(
+        &mut self,
+        id: RuleId,
+        target: (crate::upnp::ServiceEndpoint, std::num::NonZeroU16),
+    ) {
+        if let Some(i) = self.find(id) {
+            self.entries[i].upnp_target = Some(target);
         }
     }
 

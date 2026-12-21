@@ -1118,7 +1118,10 @@ async fn router_errors_back_off() {
         );
         r.client.check_network().await;
         let f = r.client.probe().await.unwrap();
-        assert_eq!((f.pmp, f.pcp, f.upnp), (Some(true), Some(false), None));
+        assert_eq!(
+            (f.pmp, f.pcp, f.upnp),
+            (Some(true), Some(false), Some(false))
+        );
         r.shutdown().await;
     }
 }
@@ -2307,6 +2310,7 @@ async fn completed_stale_attempt_cannot_publish_after_invalidation() {
                 existed: false,
                 evidence: st.owned.claim_map(id, r.clock.now(), false).unwrap(),
                 prev: None,
+                upnp_metas: Vec::new(),
             }
         };
         let frozen = FrozenTime::new();
@@ -4662,7 +4666,7 @@ fn assert_router_inventories(client: &Client<TestCap>, routers: &[(Ipv4Addr, &Fa
                         && e.rule.internal().get() == rule.internal
                         && match &e.rule {
                             Rule::Pcp { nonce, .. } => rule.nonce == Some(*nonce.as_bytes()),
-                            Rule::Pmp { .. } => rule.nonce.is_none(),
+                            Rule::Pmp { .. } | Rule::Upnp { .. } => rule.nonce.is_none(),
                         })
                     .then_some(i)
                 })

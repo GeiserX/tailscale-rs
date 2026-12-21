@@ -16,6 +16,8 @@ mod lifecycle;
 mod router;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod upnp;
 
 use std::net::{Ipv4Addr, SocketAddr};
 

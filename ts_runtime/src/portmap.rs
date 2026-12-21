@@ -1034,7 +1034,10 @@ pub(crate) mod tests {
         assert_eq!(wire[0].endpoint, "203.0.113.7:4242".parse().unwrap());
         assert!(!adv.stun.working_udp, "a port mapping is not STUN evidence");
         let f = adv.port_map.unwrap();
-        assert_eq!((f.pmp, f.pcp, f.upnp), (Some(true), Some(true), None));
+        assert_eq!(
+            (f.pmp, f.pcp, f.upnp),
+            (Some(true), Some(true), Some(false))
+        );
 
         // A rebind on the same port and network: the mapping survives with no router traffic.
         let before = router.counters().num_total_recv;
