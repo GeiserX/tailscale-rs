@@ -27,10 +27,6 @@ impl Netstack {
         self.tcp_bindings.insert(binding, handle);
     }
 
-    fn tcp_buffer(&self) -> tcp::SocketBuffer<'static> {
-        tcp::SocketBuffer::new(vec![0; self.config.tcp_buffer_size])
-    }
-
     /// Build a TCP socket with the configured rx/tx buffers and the idle/dead-connection reaping
     /// policy applied. This is the single chokepoint for socket creation so the keep-alive +
     /// timeout (which together let smoltcp abort a silently-dead or idle connection instead of
@@ -49,7 +45,20 @@ impl Netstack {
     ///
     /// [`TcpStream`]: ::ts_netstack_smoltcp_socket::tcp::stream::TcpStream
     fn new_tcp_socket(&self) -> tcp::Socket<'static> {
-        let mut sock = tcp::Socket::new(self.tcp_buffer(), self.tcp_buffer());
+        // Go v1.106.0 wgengine/netstack/netstack.go:319-328 and
+        // netstack_tcpbuf_default.go:13-16 cap receive growth at 8 MiB. smoltcp 0.14
+        // has no post-read resize API. Only an explicit override reserves a larger ring.
+        const MAX_RX: usize = 8 << 20;
+        let tx = self.config.tcp_buffer_size;
+        let rx = self
+            .config
+            .tcp_receive_buffer_size
+            .filter(|&size| size != 0)
+            .map_or(tx, |size| size.min(MAX_RX));
+        let mut sock = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0; rx]),
+            tcp::SocketBuffer::new(vec![0; tx]),
+        );
         // Forwarded flows carry the endpoints' own write patterns (TLS records, request/response);
         // the endpoints already coalesce, so Nagle here only delays small writes by a round trip.
         sock.set_nagle_enabled(false);
@@ -80,6 +89,29 @@ mod tests {
     use smoltcp::time::Instant;
 
     use crate::{Config, Netstack};
+
+    #[test]
+    fn receive_override_is_bounded_and_leaves_send_capacity_alone() {
+        for (requested, expected) in [
+            (None, 65536),
+            (Some(0), 65536),
+            (Some(32768), 32768),
+            (Some(1 << 20), 1 << 20),
+            (Some(usize::MAX), 8 << 20),
+        ] {
+            let stack = Netstack::new(
+                Config {
+                    tcp_buffer_size: 65536,
+                    tcp_receive_buffer_size: requested,
+                    ..Default::default()
+                },
+                Instant::ZERO,
+            );
+            let socket = stack.new_tcp_socket();
+            assert_eq!(socket.recv_capacity(), expected);
+            assert_eq!(socket.send_capacity(), 65536);
+        }
+    }
 
     /// Every socket `new_tcp_socket` builds carries the configured keep-alive interval and timeout,
     /// so smoltcp's `timed_out()` can actually fire and reap a silently-dead/idle connection. Before

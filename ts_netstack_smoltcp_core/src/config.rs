@@ -24,33 +24,23 @@ pub struct Config {
     /// The default number of pending messages supported for each UDP socket created.
     pub udp_message_count: usize,
 
-    /// The default size of buffer allocated (for both the rx and tx half) of each TCP socket
-    /// created.
-    ///
-    /// This sizes the smoltcp send/receive window *per direction* — each socket allocates one
-    /// buffer of this size for rx and another for tx, so a socket consumes roughly `2 ×
-    /// tcp_buffer_size`. smoltcp has no window auto-tuning, so this value caps the bandwidth-delay
-    /// product of a single flow: a 16 KiB window throttles a flow to roughly 1.6 Mbps at an 80 ms
-    /// RTT, which visibly throttles large model-API responses even at 1x. The default is therefore
-    /// 256 KiB per direction (~512 KiB per socket); lower it only on memory-constrained deployments
-    /// with many concurrent sockets.
-    ///
-    /// **Memory at scale (exit-node / subnet-router operators).** Because the per-socket buffers
-    /// above are eager, concurrent-flow count multiplies them directly: at the 256 KiB default a
-    /// host holding 1,000 simultaneous forwarded TCP flows pins ~512 MB just in TCP buffers, which
-    /// is a real fraction of a 4 GB exit node. This matters most on the *forwarder* netstack (it
-    /// fans out one socket per forwarded exit/subnet flow); the application netstack only carries
-    /// the local tsnet app's own sockets. If you forward many concurrent flows on a small box,
-    /// set this knob lower (e.g. 64 KiB) and accept the per-flow throughput cap as the trade.
+    /// Default size in bytes for each TCP ring. Each socket, including a half-open
+    /// connection, allocates a send ring and a receive ring. At the default of 256 KiB
+    /// each, 1,000 concurrent forwarded flows use about 500 MiB in buffers alone.
     pub tcp_buffer_size: usize,
+
+    /// Receive-only override in bytes. Zero or `None` inherits [`Self::tcp_buffer_size`].
+    /// Positive overrides are capped at 8 MiB. smoltcp fixes the window scale and ring
+    /// capacity at socket creation, so the full receive size is allocated up front.
+    pub tcp_receive_buffer_size: Option<usize>,
 
     /// TCP keep-alive probe interval applied to every TCP socket. When set, smoltcp sends a
     /// keep-alive probe after this much idle time, which (together with [`tcp_timeout`]) lets an
     /// idle or silently-dead connection be reaped instead of pinned forever.
     ///
     /// `None` disables keep-alive (smoltcp's default), which — combined with no timeout — means a
-    /// peer that completes a handshake then goes silent holds its socket (and its ~`2 ×
-    /// tcp_buffer_size` buffers) indefinitely. Defaults to 60s, comparable to Go's TCP keep-alive.
+    /// peer that goes silent holds its socket and both TCP rings indefinitely.
+    /// Defaults to 60s, comparable to Go's TCP keep-alive.
     ///
     /// [`tcp_timeout`]: Self::tcp_timeout
     pub tcp_keep_alive_interval: Option<Duration>,
@@ -77,8 +67,8 @@ pub struct Config {
     ///
     /// Defaults to 128. A value of `0` is treated as `1` (the backlog cannot be disabled — an
     /// unbounded accept queue is the exhaustion this knob exists to prevent); raise it for a
-    /// high-fan-in listener, but note each queued half-open still holds a full `2 ×
-    /// tcp_buffer_size` allocation, so a large backlog × the buffer size is the worst-case pin.
+    /// high-fan-in listener. Each queued half-open still holds both TCP rings. Budget for the
+    /// backlog multiplied by the sum of the two ring sizes.
     pub tcp_listen_backlog: usize,
 
     /// The default size of buffer allocated for each raw socket.
@@ -100,6 +90,7 @@ impl Default for Config {
             udp_message_count: 32,
 
             tcp_buffer_size: 1024 * 256,
+            tcp_receive_buffer_size: None,
 
             tcp_keep_alive_interval: Some(Duration::from_secs(60)),
             tcp_timeout: Some(Duration::from_secs(120)),
