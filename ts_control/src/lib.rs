@@ -5,6 +5,7 @@ extern crate alloc;
 /// Package version of `ts_control` as reported by cargo.
 // TODO(npry): this is used to populate Hostinfo.ipn_version, which requests "long format":
 //  attach build info and whatever else that entails
+#[cfg_attr(not(feature = "async_tokio"), expect(dead_code))]
 const PKG_VERSION: &str = if let Some(version) = option_env!("CARGO_PKG_VERSION") {
     version
 } else {
@@ -20,6 +21,7 @@ const PKG_VERSION: &str = if let Some(version) = option_env!("CARGO_PKG_VERSION"
 /// [`ResponseExt::collect_bytes_limited`](ts_http_util::ResponseExt::collect_bytes_limited) with this
 /// cap so the allocation is bounded *during* the read. (TKA-sync keeps its own larger 10 MiB bound;
 /// ACME its own 256 KiB bound — those payloads are differently sized.)
+#[cfg_attr(not(feature = "async_tokio"), expect(dead_code))]
 pub(crate) const MAX_CONTROL_RESPONSE: usize = 1024 * 1024;
 
 /// Client-side ACME (Let's Encrypt) DNS-01 cert issuance engine (`acme` feature, SaaS-only).
@@ -30,11 +32,13 @@ mod cert;
 #[cfg(feature = "async_tokio")]
 mod cert_cache;
 mod config;
+#[cfg(feature = "async_tokio")]
 mod control_dialer;
 mod derp;
 mod dial_plan;
 mod dns;
 mod expiry;
+#[cfg_attr(not(feature = "async_tokio"), expect(dead_code))]
 mod hostinfo;
 #[cfg_attr(not(feature = "async_tokio"), expect(dead_code))]
 mod map_request_builder;
@@ -76,6 +80,7 @@ pub use config::{
     ExitProxyConfig, ExitProxyScheme, LocalApi, PortMapperOptions, TransportMode, TunConfig,
     exit_node_routes, services_hash,
 };
+#[cfg(feature = "async_tokio")]
 pub use control_dialer::{ControlDialer, TcpDialer, complete_connection};
 pub use derp::{Map as DerpMap, Region as DerpRegion, convert_derp_map};
 pub use dial_plan::{DialCandidate, DialMode, DialPlan};
@@ -210,6 +215,7 @@ pub enum Error {
 }
 
 impl Error {
+    #[cfg_attr(not(feature = "async_tokio"), expect(dead_code))]
     pub(crate) fn io_error(err: std::io::Error, op: Operation) -> Self {
         if crate::is_network_error(&err) {
             Error::NetworkError(op)
