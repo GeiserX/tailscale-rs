@@ -2137,6 +2137,15 @@ impl Device {
     /// plaintext fallback. A new `listen_funnel` replaces the previous manager (its pump + sink tear
     /// down); dropping the `Device` tears it down too.
     ///
+    /// **Tailnet connections too.** Unless `opts.funnel_only` is set, this also binds `cfg.port` on
+    /// the tailnet (every tailnet address, like a bare `":port"` listen) and delivers those
+    /// connections, TLS-terminated with the same certificate, over the same receiver; their
+    /// [`target`](ts_runtime::funnel::FunnelAccepted::target) is the local overlay address and
+    /// [`src`](ts_runtime::funnel::FunnelAccepted::src) the peer's (Go `ListenFunnel` listens with
+    /// `listenOnBoth` unless `FunnelOnly`). A port already bound by another listener fails with
+    /// [`ts_control::FunnelError::Listen`]. In TUN transport mode the host stack owns tailnet
+    /// sockets, so only public ingress is served.
+    ///
     /// **Turning Funnel off.** Drop the returned receiver (Go: close the `ListenFunnel` listener).
     /// When the pump observes the close it removes the `/v0/ingress` route and clears
     /// `HostInfo.IngressEnabled` for the next Hostinfo update to control. Calling
@@ -2162,21 +2171,43 @@ impl Device {
             .await
             .map_err(ts_control::FunnelError::Cert)?;
 
-        // `opts.funnel_only` (reject tailnet-internal connections) is accepted for surface stability;
-        // the ingress data path only ever carries relay-delivered public traffic, so there is no
-        // tailnet-internal leg on this listener to reject. Documented as a no-op here for now.
-        let _ = opts;
+        // Without `funnel_only` the listener also serves the tailnet (Go `listenOnBoth`,
+        // `tsnet/tsnet.go:1605-1615`). The previous listener may hold the same port, so close it
+        // first and wait until its tailnet socket is gone, then bind the wildcard as `listen`
+        // does for a bare `":port"`. A port held by anything else fails like Go's
+        // `listener already open` (`tsnet/tsnet.go:2239-2242`).
+        // In TUN mode the host stack owns tailnet sockets, so only the public leg is served here.
+        let tailnet = if opts.funnel_only || self.channel.is_none() {
+            None
+        } else {
+            let old = self.funnel.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(old) = old {
+                old.shutdown().await;
+            }
+            let any = SocketAddr::from((Ipv4Addr::UNSPECIFIED, cfg.port));
+            let listener =
+                self.tcp_listen(any)
+                    .await
+                    .map_err(|e| ts_control::FunnelError::Listen {
+                        port: cfg.port,
+                        detail: e.to_string(),
+                    })?;
+            Some(listener)
+        };
 
         // Serialize publication and manager replacement. Otherwise concurrent listens could
         // publish A then B, store B then A, and drop B while its sink is the current one.
         // Take the manager lock before the ingress slot and drop the old manager outside both.
         let (old, receiver) = {
             let mut held = self.funnel.lock().unwrap_or_else(|e| e.into_inner());
-            let (manager, receiver) = ts_runtime::funnel::FunnelManager::advertise(
+            let (mut manager, receiver) = ts_runtime::funnel::FunnelManager::advertise(
                 acceptor,
                 self.runtime.funnel_ingress_slot(),
                 self.runtime.ingress_active_flag(),
             );
+            if let Some(listener) = tailnet {
+                manager.serve_tailnet(listener);
+            }
             (held.replace(manager), receiver)
         };
         drop(old);
