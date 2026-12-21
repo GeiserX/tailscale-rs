@@ -133,7 +133,7 @@ impl From<InternalErrorKind> for crate::InternalErrorKind {
             InternalErrorKind::Utf8 => crate::InternalErrorKind::Utf8,
             InternalErrorKind::Http => crate::InternalErrorKind::Http,
             InternalErrorKind::NodeKeyExpired => crate::InternalErrorKind::NodeKeyExpired,
-            InternalErrorKind::Tka => crate::InternalErrorKind::MessageFormat,
+            InternalErrorKind::Tka => crate::InternalErrorKind::TailnetLock,
         }
     }
 }
@@ -1291,6 +1291,13 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(err, RegistrationError::Internal(InternalErrorKind::Tka));
+        assert_eq!(
+            crate::Error::from(err),
+            crate::Error::Internal(
+                crate::InternalErrorKind::TailnetLock,
+                crate::Operation::Registration
+            )
+        );
         assert!(
             received.try_recv().is_err(),
             "failed credential signing must not send a register request"
