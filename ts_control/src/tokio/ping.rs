@@ -159,7 +159,7 @@ async fn build_c2n_response(request: &Request<String>, config: &crate::Config) -
         _ => {}
     }
     // The remaining exact-path routes (`c2n` module), with the same method rules.
-    if let Some(response) = c2n::answer(request, config.cert_cache.as_deref()) {
+    if let Some(response) = c2n::answer(request, config) {
         return response;
     }
     // Then prefix handlers, exactly as Go walks `c2nPrefixHandlers` after both exact-match lookups

@@ -755,6 +755,7 @@ impl From<&Config> for ts_control::Config {
             remote_config: value.remote_config,
             local_api: value.c2n_local_api.clone(),
             cert_cache: None,
+            c2n_state: None,
         }
     }
 }
