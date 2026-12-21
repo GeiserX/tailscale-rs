@@ -30,6 +30,21 @@ type DefaultIo = ts_http_util::Upgraded;
 /// Type alias for the default derp client over upgraded HTTP on a tokio executor.
 pub type DefaultClient = Client<DefaultIo>;
 
+/// A server-to-client DERP message returned by [`Client::recv_event`].
+#[derive(Debug)]
+pub enum RecvEvent {
+    /// A relayed data packet from a peer.
+    Packet(NodePublicKey, PacketMut),
+    /// The DERP server reported that a peer is no longer connected to it
+    /// (Go v1.106.0 `derp.PeerGoneMessage`, derp/derp_client.go:723-738).
+    PeerGone {
+        /// The peer that disconnected or is not present on this DERP server.
+        peer: NodePublicKey,
+        /// Why the peer is gone (defaults to [`PeerGoneReason::Disconnected`] for 32-byte frames).
+        reason: PeerGoneReason,
+    },
+}
+
 type DecodedFrame = <frame::Codec as Decoder>::Item;
 
 // The public codec skips complete unknown frames internally. Surface that progress to
@@ -334,6 +349,15 @@ where
         }
     }
 
+    /// Tell the DERP server whether this region is the client's preferred (home) DERP
+    /// (Go v1.106.0 `derp.Client.NotePreferred`, derp/derp_client.go:411-432).
+    pub async fn note_preferred(&self, preferred: bool) -> Result<(), Error> {
+        self.send_frame(&frame::NotePreferred {
+            is_home: u8::from(preferred),
+        })
+        .await
+    }
+
     /// Send a data packet to a nodekey on the derp server.
     ///
     /// Gated by the server-advertised send rate-limit (if any): when over the limit the packet is
@@ -391,11 +415,30 @@ where
     }
 
     /// Waits for a single data packet from a peer to arrive via this DERP server and returns it.
-    /// DERP control messages (KeepAlive, Ping, etc) are handled inline and are not returned.
+    /// DERP control messages (KeepAlive, Ping, PeerGone, etc) are handled inline and are not
+    /// returned. Use [`recv_event`](Self::recv_event) to also observe `PeerGone` notifications.
     ///
     /// Each complete frame renews the 120-second read deadline. After a read error,
     /// including a timeout, reconnect before receiving more packets.
     pub async fn recv_one(&self) -> Result<(NodePublicKey, PacketMut), Error> {
+        loop {
+            match self.recv_event().await? {
+                RecvEvent::Packet(src, pkt) => return Ok((src, pkt)),
+                RecvEvent::PeerGone { peer, reason } => {
+                    tracing::debug!(%peer, %reason, "peer gone from derp server");
+                }
+            }
+        }
+    }
+
+    /// Waits for the next actionable DERP message: either a relayed peer packet or a
+    /// [`RecvEvent::PeerGone`] notification (Go v1.106.0 `derp.Client.Recv`,
+    /// derp/derp_client.go:647-760).
+    ///
+    /// KeepAlive, Ping, Pong, Health, Restarting, and unknown control frames are handled inline.
+    /// Each complete frame renews the 120-second read deadline. After a read error, including a
+    /// timeout, reconnect before receiving more frames.
+    pub async fn recv_event(&self) -> Result<RecvEvent, Error> {
         loop {
             let frame = self.read_conn.lock().await.next_frame().await?;
             let frame = frame.get();
@@ -467,11 +510,7 @@ where
                         .map(|&b| PeerGoneReason::from(b))
                         .unwrap_or(PeerGoneReason::Disconnected);
 
-                    tracing::debug!(
-                        peer = %key,
-                        %reason,
-                        "peer gone from derp server"
-                    );
+                    return Ok(RecvEvent::PeerGone { peer: key, reason });
                 }
                 FrameType::Health => {
                     // The server reports a connection-health problem; the whole trailing payload is
@@ -514,7 +553,7 @@ where
                         continue;
                     };
 
-                    return Ok((recv.src, payload.into()));
+                    return Ok(RecvEvent::Packet(recv.src, payload.into()));
                 }
                 t => {
                     // A known-but-not-yet-handled server frame type is SKIPPED, never fatal — like
@@ -1292,5 +1331,87 @@ mod tests {
             client.pending_pings.lock().unwrap().is_empty(),
             "timed-out ping must clean up pending_pings"
         );
+    }
+
+    /// `Client::note_preferred` writes a `FrameType::NotePreferred` frame carrying `0x01` when
+    /// preferred and `0x00` when not (Go v1.106.0 `derp.Client.NotePreferred`,
+    /// derp/derp_client.go:411-432).
+    #[tokio::test]
+    async fn note_preferred_writes_wire_frame() {
+        let (client, server_io) = client_pair();
+        client.note_preferred(true).await.expect("send true");
+        client.note_preferred(false).await.expect("send false");
+        drop(client);
+
+        let mut server_rd = FramedRead::new(server_io, frame::Codec);
+        let first = server_rd
+            .next()
+            .await
+            .expect("first frame")
+            .expect("decode");
+        let (note1, rest1) = first
+            .get()
+            .as_type::<frame::NotePreferred>()
+            .expect("first frame must be NotePreferred");
+        assert_eq!(note1.is_home, 1);
+        assert!(rest1.is_empty());
+
+        let second = server_rd
+            .next()
+            .await
+            .expect("second frame")
+            .expect("decode");
+        let (note2, rest2) = second
+            .get()
+            .as_type::<frame::NotePreferred>()
+            .expect("second frame must be NotePreferred");
+        assert_eq!(note2.is_home, 0);
+        assert!(rest2.is_empty());
+        assert!(server_rd.next().await.is_none());
+    }
+
+    /// `Client::recv_event` surfaces `PeerGone` frames (both 32-byte reasonless and 33-byte with
+    /// explicit reason) and continues delivering subsequent data packets (Go v1.106.0
+    /// `derp.Client.Recv`, derp/derp_client.go:723-738).
+    #[tokio::test]
+    async fn recv_event_surfaces_peer_gone_and_following_packet() {
+        let peer_a = NodePublicKey::from([0x11u8; 32]);
+        let peer_b = NodePublicKey::from([0x22u8; 32]);
+        let mut not_here_body = peer_b.to_bytes().to_vec();
+        not_here_body.push(1); // PeerGoneReason::NotHere
+
+        let mut pkt_body = peer_a.to_bytes().to_vec();
+        pkt_body.extend_from_slice(b"hello");
+
+        let client = client_fed(&[
+            (FrameType::PeerGone, &peer_a.to_bytes()),
+            (FrameType::PeerGone, &not_here_body),
+            (FrameType::RecvPacket, &pkt_body),
+        ])
+        .await;
+
+        match client.recv_event().await.expect("first PeerGone") {
+            RecvEvent::PeerGone { peer, reason } => {
+                assert_eq!(peer, peer_a);
+                assert_eq!(reason, PeerGoneReason::Disconnected);
+            }
+            other => panic!("expected PeerGone(Disconnected), got {other:?}"),
+        }
+
+        match client.recv_event().await.expect("second PeerGone") {
+            RecvEvent::PeerGone { peer, reason } => {
+                assert_eq!(peer, peer_b);
+                assert_eq!(reason, PeerGoneReason::NotHere);
+            }
+            other => panic!("expected PeerGone(NotHere), got {other:?}"),
+        }
+
+        match client.recv_event().await.expect("following packet") {
+            RecvEvent::Packet(src, pkt) => {
+                assert_eq!(src, peer_a);
+                assert_eq!(pkt.as_ref(), b"hello");
+            }
+            other => panic!("expected Packet, got {other:?}"),
+        }
     }
 }
