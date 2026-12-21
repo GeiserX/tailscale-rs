@@ -1776,9 +1776,11 @@ async fn up_pump(
                         // TCP state machine for `100.100.100.100:53`. Its replies come back out of
                         // that netstack's downlink and are written into the TUN there, so nothing
                         // is written back here. Never forwarded to the overlay.
+                        // The stack's input is a bounded receive ring: a full one drops the
+                        // segment (TCP retransmits it) instead of holding up the TUN uplink.
                         Intercept::DnsStream => {
                             let normalized = normalize_ipv6_atomic_fragment(p.as_ref());
-                            dns_tcp_tx.send_async(&normalized).await;
+                            dns_tcp_tx.try_send(&normalized);
                         }
                         // Authoritative reply (fast path): write it back into the TUN inline.
                         Intercept::Reply { response, src } => {
@@ -1939,13 +1941,19 @@ async fn spawn_dns_tcp_netstack(
         tcp_listen_backlog: DNS_TCP_BACKLOG,
         ..Default::default()
     };
+    // Bounded both ways, as the application netstack is. Go serves this port from its one netstack,
+    // whose `outboundToHost` queue holds 512 packets and drops the new packet when full, counted
+    // in `netstack_outbound_queue_full_dropped_packets` (v1.106.0
+    // `wgengine/netstack/netstack.go:435,508-518`, `link_endpoint.go:400-419`). An unbounded output
+    // let a host that stops reading the TUN grow this stack's queue without limit. The input is a
+    // receive ring: the UP pump drops a segment it has no room for, and TCP retransmits it.
     let (
         mut netstack,
         netstack::WakingPipe {
             rx: down_rx,
             tx: up_tx,
         },
-    ) = netstack::piped(config);
+    ) = crate::netstack_actor::piped_ingress_bounded(config);
     let channel = netstack.command_channel();
 
     joinset.spawn(async move {
@@ -4432,6 +4440,50 @@ mod tests {
                 "quad-100:{port} is not served and must be answered with a RST"
             );
         }
+    }
+
+    /// The service netstack's output is bounded and lossy, as Go's `outboundToHost` queue is (512
+    /// packets, the new packet dropped and counted when full; v1.106.0
+    /// `wgengine/netstack/netstack.go:435`, `link_endpoint.go:400-419`). A host that stops reading
+    /// the TUN must not grow this stack's queue: every SYN to a closed port on the service IP makes
+    /// the stack emit a RST, and nobody reads them here.
+    #[tokio::test]
+    async fn service_netstack_output_is_bounded_and_counts_drops() {
+        use netstack::HasChannel;
+
+        const SYNS: u16 = 600;
+        let mut joinset = tokio::task::JoinSet::new();
+        let (_view_tx, view_rx) = watch::channel(Arc::new(DnsView::default()));
+        let (unused_stack, _unused_pipe) = netstack::piped(netstack::netcore::Config::default());
+        let (service_tx, mut service_rx) =
+            spawn_dns_tcp_netstack(&mut joinset, 1280, view_rx, unused_stack.command_channel())
+                .await;
+
+        for i in 0..SYNS {
+            let client = SocketAddrV4::new(Ipv4Addr::new(100, 64, 0, 1), 20_000 + i);
+            assert!(
+                service_tx.try_send(&syn_packet(client, [100, 100, 100, 100], 54, 1)),
+                "the input ring has room for every SYN"
+            );
+        }
+        tokio::time::timeout(core::time::Duration::from_secs(10), async {
+            while service_rx.dropped_full() == 0 {
+                tokio::time::sleep(core::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("output past the bound is dropped and counted");
+        tokio::time::sleep(core::time::Duration::from_millis(200)).await;
+        let mut queued = 0usize;
+        while service_rx.try_recv().is_some() {
+            queued += 1;
+        }
+        assert!(
+            queued <= crate::netstack_actor::EGRESS_QUEUE_PACKETS,
+            "queued {queued} packets past the bound"
+        );
+        assert!(queued > 0);
+        joinset.abort_all();
     }
 
     /// End to end over the real service netstack: a TCP client on the far side of the TUN opens
