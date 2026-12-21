@@ -625,8 +625,8 @@ impl Device {
     /// A-records), this issues an actual query of any `qtype` and runs it through the live
     /// responder: an authoritative tailnet name is answered locally, anything else is forwarded to
     /// the configured split-DNS / recursive upstreams (or delegated to the active exit node's DoH).
-    /// The response is returned as raw bytes (matching Go's `QueryDNS`), since this fork's DNS wire
-    /// codec has no answer-record decoder; the caller parses records itself if needed.
+    /// The response is returned as raw bytes (matching Go's `QueryDNS`). For A and AAAA queries,
+    /// [`DnsQueryResult::first_address`] extracts the first usable address.
     ///
     /// `qtype` is the raw RFC 1035 TYPE value (`1`=A, `28`=AAAA, `12`=PTR, `16`=TXT, `33`=SRV,
     /// `65`=HTTPS/SVCB, …). Anti-leak is inherited from the responder: a tailnet-suffix name never
@@ -663,8 +663,8 @@ impl Device {
     /// Resolve a `host:port` string to a tailnet [`SocketAddr`], honoring the family forced by a
     /// `network` suffix (`tcp4`/`udp4` → IPv4, `tcp6`/`udp6` → IPv6, `tcp`/`udp` → IPv4 preferred
     /// with IPv6 fallback when `enable_ipv6` is set). The host may be an IP literal (parsed
-    /// directly, unmapping IPv4-mapped IPv6 `::ffff:a.b.c.d`) or a MagicDNS name (resolved from the
-    /// netmap). Unspecified remotes (`0.0.0.0`/`[::]`) and port `0` are rejected at dial time.
+    /// directly, unmapping IPv4-mapped IPv6 `::ffff:a.b.c.d`) or a name resolved through the netmap
+    /// and tailnet DNS. Unspecified remotes (`0.0.0.0`/`[::]`) and port `0` are rejected at dial time.
     /// Shared by [`Device::dial`], [`Device::dial_tcp`], and [`Device::dial_udp`]. A `…6` network,
     /// or any v6 destination, requires `Config::enable_ipv6` and otherwise returns
     /// [`InternalErrorKind::BadRequest`] (a clean typed error rather than a downstream actor error).
@@ -673,9 +673,37 @@ impl Device {
         network: dial::Network,
         addr: &str,
     ) -> Result<SocketAddr, Error> {
-        resolve_dial_addr_with(network, addr, self.enable_ipv6, async |host| {
-            self.node_by_name(&host).await
-        })
+        resolve_dial_addr_with(
+            network,
+            addr,
+            self.enable_ipv6,
+            async |host| self.node_by_name(host).await,
+            async |host| {
+                // Go v1.106.0 tsnet/dns.go:44-65,84-94. Respect the live DNS policy
+                // even for local records. Never use the host resolver on a miss.
+                if !self.accept_dns() {
+                    return Ok(None);
+                }
+                let Some(cfg) = self.dns_config().await?.filter(|cfg| cfg.magic_dns) else {
+                    return Ok(None);
+                };
+                let me = self.self_node().await?;
+                dial::lookup_dns(
+                    host,
+                    network.family,
+                    self.enable_ipv6,
+                    &cfg,
+                    me.tailnet.as_deref(),
+                    async |name, qtype| {
+                        Ok(self
+                            .query_dns(name, qtype)
+                            .await?
+                            .first_address(name, qtype))
+                    },
+                )
+                .await
+            },
+        )
         .await
     }
 
@@ -700,10 +728,10 @@ impl Device {
     /// `tsnet.Server.Dial(ctx, network, address)`.
     ///
     /// `network` is one of `"tcp"`, `"tcp4"`, `"tcp6"`, `"udp"`, `"udp4"`, `"udp6"`; `addr` is a
-    /// `host:port` string where `host` is a MagicDNS name, an IPv4 literal, or a bracketed IPv6
-    /// literal (`[2001:db8::1]:443`). The host is resolved in-process from the netmap (no DNS
-    /// server), honoring the requested address family. Returns a [`DialConn`] whose arm matches the
-    /// transport — use [`Device::dial_tcp`] when you want the TCP stream directly.
+    /// `host:port` string where `host` is a DNS name, an IPv4 literal, or a bracketed IPv6
+    /// literal (`[2001:db8::1]:443`). Names try the netmap, then extra records and the tailnet's
+    /// DNS search and forwarding policy. The host resolver is never used. Returns a [`DialConn`]
+    /// whose arm matches the transport. Use [`Device::dial_tcp`] when you want the TCP stream directly.
     ///
     /// Differences from Go (documented for parity): ports must be **numeric** (Go's `LookupPort`
     /// also resolves named ports like `"http"`; this fork avoids a services-file dependency), and
@@ -724,7 +752,7 @@ impl Device {
     }
 
     /// Connect to a tailnet address over TCP, returning the stream directly — the common case of
-    /// [`Device::dial`] for `"tcp"`. `addr` is a `host:port` string (MagicDNS name or IP literal).
+    /// [`Device::dial`] for `"tcp"`. `addr` is a `host:port` string (DNS name or IP literal).
     /// This is the building block for HTTP-over-tailnet: an embedder's `hyper`/`reqwest` client can
     /// route requests by calling `dial_tcp(&format!("{host}:{port}"))` from its connector, mirroring
     /// how Go `tsnet.Server.HTTPClient` sets `http.Transport.DialContext = Server.Dial`.
@@ -746,7 +774,7 @@ impl Device {
 
     /// Connect to a tailnet address over UDP, returning a connected socket directly — the `"udp"`
     /// sibling of [`dial_tcp`](Device::dial_tcp) and the common case of [`Device::dial`] for
-    /// `"udp"`. `addr` is a `host:port` string (MagicDNS name or IP literal).
+    /// `"udp"`. `addr` is a `host:port` string (DNS name or IP literal).
     ///
     /// Returns a [`ConnectedUdpSocket`] (`send`/`recv` against a fixed peer), the connected
     /// UDP-`net.Conn` shape Go's `tsnet.Server.Dial("udp", …)` returns — as opposed to
@@ -2384,22 +2412,17 @@ fn select_local_ip(ips: (Ipv4Addr, Option<Ipv6Addr>), want_ipv6: bool) -> Result
     }
 }
 
-/// Resolve a dial `host:port` string against an in-process node lookup, honoring `network.family`
-/// and `enable_ipv6`.
-///
-/// Mirrors Go v1.106.0 `net/tsdial/tsdial.go:421-435` (`resolveAddr`),
-/// `ipn/ipnlocal/resolve.go:59-76,114-143` (`resolveMagicDNS`, `nodeAddrForNetwork`), and
-/// `tsnet/dns_lookup.go:37-57` (trim, IPv4-mapped IPv6 unmapping, family check).
-async fn resolve_dial_addr_with<F, Fut>(
+/// Resolve literals, then peers/self, then tailnet DNS. Keep a known peer with no
+/// usable address local so its short name cannot escape to an upstream.
+/// Go v1.106.0 `net/tsdial/tsdial.go:421-470`, `ipn/ipnlocal/resolve.go:59-76,114-143`
+/// and `tsnet/dns_lookup.go:37-57`.
+async fn resolve_dial_addr_with(
     network: dial::Network,
     addr: &str,
     enable_ipv6: bool,
-    lookup_node: F,
-) -> Result<SocketAddr, Error>
-where
-    F: FnOnce(String) -> Fut,
-    Fut: core::future::Future<Output = Result<Option<NodeInfo>, Error>>,
-{
+    lookup_node: impl AsyncFnOnce(&str) -> Result<Option<NodeInfo>, Error>,
+    lookup_dns: impl AsyncFnOnce(&str) -> Result<Option<IpAddr>, Error>,
+) -> Result<SocketAddr, Error> {
     let (host, port) = dial::split_host_port(addr)?;
     if port == 0 {
         return Err(Error::Internal(InternalErrorKind::BadRequest));
@@ -2420,11 +2443,11 @@ where
     let ip: IpAddr = if let Ok(ip) = literal.parse::<IpAddr>() {
         ip.to_canonical()
     } else {
-        let node = lookup_node(host.to_owned())
-            .await?
-            .ok_or(Error::Internal(InternalErrorKind::BadRequest))?;
-        select_node_ip(&node, network.family, enable_ipv6)
-            .ok_or(Error::Internal(InternalErrorKind::BadRequest))?
+        match lookup_node(host).await? {
+            Some(node) => select_node_ip(&node, network.family, enable_ipv6),
+            None => lookup_dns(host).await?,
+        }
+        .ok_or(Error::Internal(InternalErrorKind::BadRequest))?
     };
 
     if ip.is_unspecified() {
@@ -2818,8 +2841,7 @@ mod tests {
             let net = dial::parse_network(net_str).unwrap();
             let peer_clone = peer.clone();
             let resolved =
-                resolve_dial_addr_with(net, "peer1:443", true, async |_| Ok(Some(peer_clone)))
-                    .await;
+                resolve_without_dns(net, "peer1:443", true, async |_| Ok(Some(peer_clone))).await;
             assert_eq!(
                 resolved,
                 Ok("[fd7a:115c:a1e0::2]:443".parse().unwrap()),
@@ -2832,8 +2854,7 @@ mod tests {
             let net = dial::parse_network(net_str).unwrap();
             let peer_clone = peer.clone();
             let resolved =
-                resolve_dial_addr_with(net, "peer1:443", true, async |_| Ok(Some(peer_clone)))
-                    .await;
+                resolve_without_dns(net, "peer1:443", true, async |_| Ok(Some(peer_clone))).await;
             assert_eq!(
                 resolved,
                 Ok("100.64.0.2:443".parse().unwrap()),
@@ -2844,7 +2865,7 @@ mod tests {
         // tcp6 / udp6 with enable_ipv6 = false -> BadRequest without touching node lookup.
         for net_str in ["tcp6", "udp6"] {
             let net = dial::parse_network(net_str).unwrap();
-            let resolved = resolve_dial_addr_with(net, "peer1:443", false, async |_| {
+            let resolved = resolve_without_dns(net, "peer1:443", false, async |_| {
                 panic!("v6 dial with enable_ipv6=false should fail before node lookup");
             })
             .await;
@@ -2868,8 +2889,7 @@ mod tests {
             let net = dial::parse_network(net_str).unwrap();
             let peer_clone = peer.clone();
             let resolved =
-                resolve_dial_addr_with(net, "v6only:443", true, async |_| Ok(Some(peer_clone)))
-                    .await;
+                resolve_without_dns(net, "v6only:443", true, async |_| Ok(Some(peer_clone))).await;
             assert_eq!(
                 resolved,
                 Ok("[fd7a:115c:a1e0::3]:443".parse().unwrap()),
@@ -2888,7 +2908,7 @@ mod tests {
         ] {
             let net = dial::parse_network(net_str).unwrap();
             let peer_clone = peer.clone();
-            let resolved = resolve_dial_addr_with(net, "v6only:443", v6_enabled, async |_| {
+            let resolved = resolve_without_dns(net, "v6only:443", v6_enabled, async |_| {
                 Ok(Some(peer_clone))
             })
             .await;
@@ -2908,8 +2928,7 @@ mod tests {
             let net = dial::parse_network(net_str).unwrap();
             let peer_clone = peer.clone();
             let resolved =
-                resolve_dial_addr_with(net, "v4only:443", true, async |_| Ok(Some(peer_clone)))
-                    .await;
+                resolve_without_dns(net, "v4only:443", true, async |_| Ok(Some(peer_clone))).await;
             assert_eq!(
                 resolved,
                 Err(Error::Internal(InternalErrorKind::BadRequest)),
@@ -2931,7 +2950,7 @@ mod tests {
         ] {
             let net = dial::parse_network(net_str).unwrap();
             let resolved =
-                resolve_dial_addr_with(net, "[::ffff:100.64.0.1]:443", v6_enabled, async |_| {
+                resolve_without_dns(net, "[::ffff:100.64.0.1]:443", v6_enabled, async |_| {
                     panic!("literal should not trigger node lookup")
                 })
                 .await;
@@ -2944,11 +2963,10 @@ mod tests {
 
         for net_str in ["tcp6", "udp6"] {
             let net = dial::parse_network(net_str).unwrap();
-            let resolved =
-                resolve_dial_addr_with(net, "[::ffff:100.64.0.1]:443", true, async |_| {
-                    panic!("literal should not trigger node lookup")
-                })
-                .await;
+            let resolved = resolve_without_dns(net, "[::ffff:100.64.0.1]:443", true, async |_| {
+                panic!("literal should not trigger node lookup")
+            })
+            .await;
             assert_eq!(
                 resolved,
                 Err(Error::Internal(InternalErrorKind::BadRequest)),
@@ -2958,7 +2976,7 @@ mod tests {
 
         // Trailing dot and surrounding whitespace on literal hosts (Go tsnet/dns_lookup.go:37,51).
         let net = dial::parse_network("tcp4").unwrap();
-        let resolved = resolve_dial_addr_with(net, " 100.64.0.1. :443", false, async |_| {
+        let resolved = resolve_without_dns(net, " 100.64.0.1. :443", false, async |_| {
             panic!("literal should not trigger node lookup")
         })
         .await;
@@ -2980,7 +2998,7 @@ mod tests {
             ("tcp", " :80"),
         ] {
             let net = dial::parse_network(net_str).unwrap();
-            let resolved = resolve_dial_addr_with(net, addr, true, async |_| {
+            let resolved = resolve_without_dns(net, addr, true, async |_| {
                 panic!("literal should not trigger node lookup")
             })
             .await;
@@ -2989,6 +3007,50 @@ mod tests {
                 Err(Error::Internal(InternalErrorKind::BadRequest)),
                 "{net_str} {addr} must be rejected at dial time"
             );
+        }
+    }
+
+    async fn resolve_without_dns(
+        network: dial::Network,
+        addr: &str,
+        enable_ipv6: bool,
+        lookup_node: impl AsyncFnOnce(&str) -> Result<Option<NodeInfo>, Error>,
+    ) -> Result<SocketAddr, Error> {
+        resolve_dial_addr_with(network, addr, enable_ipv6, lookup_node, async |_| {
+            panic!("literals and known peers must not trigger DNS")
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn resolve_dial_addr_uses_tailnet_dns_only_on_miss() {
+        let net = dial::parse_network("udp6").unwrap();
+        let remote = resolve_dial_addr_with(
+            net,
+            "db.example.:5432",
+            true,
+            async |_| Ok(None),
+            async |host| {
+                assert_eq!(host, "db.example.");
+                Ok(Some("2001:db8::42".parse().unwrap()))
+            },
+        )
+        .await;
+        assert_eq!(remote, Ok("[2001:db8::42]:5432".parse().unwrap()));
+        for ip in [
+            None,
+            Some("::".parse().unwrap()),
+            Some("192.0.2.1".parse().unwrap()),
+        ] {
+            let result = resolve_dial_addr_with(
+                net,
+                "db.example.:5432",
+                true,
+                async |_| Ok(None),
+                async |_| Ok(ip),
+            )
+            .await;
+            assert_eq!(result, Err(Error::Internal(InternalErrorKind::BadRequest)));
         }
     }
 
