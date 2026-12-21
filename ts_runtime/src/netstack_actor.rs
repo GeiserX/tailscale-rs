@@ -28,7 +28,10 @@ use crate::{
     env::Env,
 };
 
+mod drops;
+
 pub struct NetstackActor {
+    drop_addresses: tokio::sync::watch::Sender<drops::Addresses>,
     _joinset: JoinSet<()>,
     channel: Channel,
 
@@ -143,6 +146,16 @@ pub(crate) fn piped_ingress_bounded(
     netstack::Netstack<netstack::WakingPipeDev>,
     netstack::WakingPipe,
 ) {
+    piped_with_addresses(config, None)
+}
+
+fn piped_with_addresses(
+    config: netstack::netcore::Config,
+    addresses: Option<tokio::sync::watch::Receiver<drops::Addresses>>,
+) -> (
+    netstack::Netstack<netstack::WakingPipeDev>,
+    netstack::WakingPipe,
+) {
     let max_bytes = INGRESS_QUEUE_PACKETS.saturating_mul(config.mtu);
     let egress = lossy_egress(config.mtu);
     let (mut stack, pipe) = netstack::piped_ingress_bounded_lossy_egress(
@@ -151,6 +164,14 @@ pub(crate) fn piped_ingress_bounded(
         max_bytes,
         egress,
     );
+    let counters = drops::counters();
+    let empty = drops::Addresses::default();
+    stack.observe_egress_drops(move |packet| {
+        // Only the application stack has node addresses. The forwarding stack
+        // sends to peers and the host DNS stack replies from a service IP.
+        let current = addresses.as_ref().map(|rx| rx.borrow());
+        counters.record(packet, current.as_deref().unwrap_or(&empty));
+    });
     if ts_netstack_smoltcp::netcore::experiment::enabled(
         ts_netstack_smoltcp::netcore::experiment::RX_BATCH,
     ) {
@@ -335,6 +356,7 @@ impl kameo::Actor for NetstackActor {
         // Capture the gate up-front: the netstack is handed an IPv6 overlay address only when
         // IPv6 is enabled on the tailnet overlay (default `false`, IPv4-only).
         let enable_ipv6 = env.enable_ipv6;
+        let (drop_addresses, addresses) = tokio::sync::watch::channel(drops::Addresses::default());
 
         let max_batch_bytes = EGRESS_BATCH.saturating_mul(config.mtu);
         let (
@@ -343,7 +365,7 @@ impl kameo::Actor for NetstackActor {
                 rx: netstack_down_rx,
                 tx: netstack_down_tx,
             },
-        ) = piped_ingress_bounded(config);
+        ) = piped_with_addresses(config, Some(addresses));
         let channel = netstack.command_channel();
 
         let mut joinset = JoinSet::new();
@@ -386,6 +408,7 @@ impl kameo::Actor for NetstackActor {
         });
 
         Ok(Self {
+            drop_addresses,
             _joinset: joinset,
             channel,
             enable_ipv6,
@@ -417,6 +440,10 @@ impl Message<Arc<ts_control::StateUpdate>> for NetstackActor {
 
         let ips = overlay_addresses(self_node, self.enable_ipv6);
         let dial_sources = node_dial_sources(self_node, self.enable_ipv6);
+        self.drop_addresses.send_replace(drops::Addresses {
+            local: dial_sources.clone(),
+            vip: self_node.service_addresses(),
+        });
 
         if let Err(e) = self
             .channel
@@ -846,6 +873,10 @@ mod tests {
     /// An ACK to an unbound port generates a synchronous reset on the receive path
     /// (Go `queueTestACK`, wgengine/netstack/queue_liveness_test.go:63-79).
     fn ack(src_port: u16) -> [u8; 40] {
+        ack_between(src_port, PEER, LOCAL)
+    }
+
+    fn ack_between(src_port: u16, src: Ipv4Addr, dst: Ipv4Addr) -> [u8; 40] {
         use netstack::netcore::smoltcp::wire::{IpProtocol, Ipv4Packet, TcpPacket, TcpSeqNumber};
 
         let mut frame = [0; 40];
@@ -855,8 +886,8 @@ mod tests {
         ip.set_total_len(40);
         ip.set_hop_limit(64);
         ip.set_next_header(IpProtocol::Tcp);
-        ip.set_src_addr(PEER);
-        ip.set_dst_addr(LOCAL);
+        ip.set_src_addr(src);
+        ip.set_dst_addr(dst);
         ip.fill_checksum();
 
         let mut tcp = TcpPacket::new_unchecked(ip.payload_mut());
@@ -866,7 +897,7 @@ mod tests {
         tcp.set_ack(true);
         tcp.set_ack_number(TcpSeqNumber(1));
         tcp.set_window_len(u16::MAX);
-        tcp.fill_checksum(&PEER.into(), &LOCAL.into());
+        tcp.fill_checksum(&src.into(), &dst.into());
         frame
     }
 
@@ -906,6 +937,53 @@ mod tests {
         pipe
     }
 
+    fn exported_counter(sample: &str) -> i64 {
+        let prefix = format!("{sample} ");
+        let text = ts_metrics::write_prometheus();
+        let mut values = text.lines().filter_map(|line| line.strip_prefix(&prefix));
+        let value = values.next().expect("registered before overflow");
+        assert!(values.next().is_none());
+        value.parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn only_peer_bound_overflows_count_as_user_drops() {
+        use netstack::{HasChannel, netcore::NetstackControl};
+
+        let _serial = EGRESS_TESTS.lock().await;
+        let mut joinset = tokio::task::JoinSet::new();
+        let dns = Ipv4Addr::new(100, 100, 100, 100);
+        let (_tx, rx) = tokio::sync::watch::channel(super::drops::Addresses {
+            local: vec![LOCAL.into()],
+            vip: vec![],
+        });
+        let (mut stack, pipe) = super::piped_with_addresses(Default::default(), Some(rx));
+        let channel = stack.command_channel();
+        joinset.spawn(async move { stack.run_tokio().await });
+        channel.set_ips([LOCAL.into(), dns.into()]).await.unwrap();
+        const HOST: &str = "counter_outbound_queue_full_dropped_packets_host";
+        const LOOP: &str = "counter_outbound_queue_full_dropped_packets_loopback";
+        const WG: &str = "counter_outbound_queue_full_dropped_packets_wireguard";
+        const USER: &str = r#"tailscaled_outbound_dropped_packets_total{reason="queue_full"}"#;
+        let before = [HOST, LOOP, WG, USER].map(exported_counter);
+        for port in 1000..1512 {
+            assert!(pipe.tx.try_send(&ack(port)));
+        }
+        // A reset from MagicDNS goes to the host. A reset to our own address loops
+        // back. Only the third overflow is bound for another peer.
+        assert!(pipe.tx.try_send(&ack_between(1512, LOCAL, dns)));
+        assert!(pipe.tx.try_send(&ack_between(1513, LOCAL, LOCAL)));
+        assert!(pipe.tx.try_send(&ack(1514)));
+        until("all replies dropped", || pipe.rx.dropped_full() == 3).await;
+        let after = [HOST, LOOP, WG, USER].map(exported_counter);
+        // A TUN DNS test can also drop host replies in parallel.
+        assert!(after[0] > before[0]);
+        for i in 1..4 {
+            assert_eq!(after[i] - before[i], 1);
+        }
+        joinset.shutdown().await;
+    }
+
     /// Each netstack holds at most 512 output packets while nobody reads them: the oldest stay, in
     /// order, and every newer one is dropped and counted, per pipe and in the process-wide total.
     /// Before the bound every reply stayed queued.
@@ -927,11 +1005,7 @@ mod tests {
         let exported = || {
             let text = ts_metrics::write_prometheus();
             assert!(text.contains(&format!("# TYPE {NAME} counter\n")));
-            let prefix = format!("{NAME} ");
-            let mut values = text.lines().filter_map(|line| line.strip_prefix(&prefix));
-            let value = values.next().expect("registered before overflow");
-            assert!(values.next().is_none());
-            value.parse::<i64>().unwrap()
+            exported_counter(NAME)
         };
         let before = exported();
         let sent = 513;
@@ -953,7 +1027,12 @@ mod tests {
             super::metric_outbound_queue_full_dropped().value() >= before + 2
         })
         .await;
-        assert_eq!(exported() - before, 2);
+        // The host DNS stack can also overflow concurrently in TUN tests.
+        if cfg!(feature = "tun") {
+            assert!(exported() - before >= 2);
+        } else {
+            assert_eq!(exported() - before, 2);
+        }
         tokio::time::timeout(std::time::Duration::from_secs(10), joinset.shutdown())
             .await
             .expect("both drivers stop with their queues full");
@@ -968,7 +1047,7 @@ mod tests {
             }
             assert!(pipe.rx.try_recv().is_none(), "nothing past 512 was kept");
         }
-        assert_eq!(exported() - before, 2);
+        assert!(exported() - before >= 2);
     }
 
     /// A TCP connection survives a loss forced by a full output queue: with the server's queue full

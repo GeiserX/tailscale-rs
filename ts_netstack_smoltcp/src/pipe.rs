@@ -82,6 +82,17 @@ pub struct WakingPipeSender {
 
     /// On lossy egress, every send path drops and counts packets that do not fit.
     lossy: Option<Arc<EgressDrops>>,
+    observe_drop: Option<DropObserver>,
+}
+
+type DropObserver = Arc<dyn Fn(&[u8]) + Send + Sync>;
+
+impl crate::Netstack<WakingPipeDev> {
+    /// Inspect each packet refused by a full lossy output queue. The observer runs
+    /// synchronously on the stack task, so it must be cheap and must not block.
+    pub fn observe_egress_drops(&mut self, observer: impl Fn(&[u8]) + Send + Sync + 'static) {
+        self.dev.pipe.tx.observe_drop = Some(Arc::new(observer));
+    }
 }
 
 /// Limits for the device-to-caller (egress) direction of
@@ -305,6 +316,7 @@ impl WakingPipe {
                     self_waker: pipe1_tx_waker.clone(),
                     budget: None,
                     lossy: None,
+                    observe_drop: None,
                 },
             },
             Self {
@@ -323,6 +335,7 @@ impl WakingPipe {
                     self_waker: pipe2_tx_waker,
                     budget: None,
                     lossy: None,
+                    observe_drop: None,
                 },
             },
         )
@@ -434,13 +447,13 @@ impl WakingPipeSender {
     /// Returns false if the packet would exceed the packet or byte limit. On lossy egress
     /// this also counts the drop. A disconnected receiver is treated as ignoring the packet.
     pub fn try_send(&self, buf: &[u8]) -> bool {
-        self.try_send_inner(buf.len(), || Bytes::copy_from_slice(buf), true)
+        self.try_send_inner(buf, Bytes::copy_from_slice, true)
     }
 
     /// Admit a packet without waking the device. Call `notify_receive` before yielding,
     /// returning or waiting, including when some of the batch's packets were refused.
     pub fn try_send_deferred(&self, buf: &[u8]) -> bool {
-        self.try_send_inner(buf.len(), || Bytes::copy_from_slice(buf), false)
+        self.try_send_inner(buf, Bytes::copy_from_slice, false)
     }
 
     /// Publish receive readiness after synchronous batch admission.
@@ -451,7 +464,13 @@ impl WakingPipeSender {
     // Defer copying borrowed input until the byte check passes. TX tokens already own
     // their buffer and can freeze it directly. Only a successful enqueue transfers the
     // charge to the receiver.
-    fn try_send_inner(&self, len: usize, packet: impl FnOnce() -> Bytes, wake: bool) -> bool {
+    fn try_send_inner<B: AsRef<[u8]>>(
+        &self,
+        packet: B,
+        into_bytes: impl FnOnce(B) -> Bytes,
+        wake: bool,
+    ) -> bool {
+        let len = packet.as_ref().len();
         if let Some(budget) = &self.budget
             && !budget.try_charge(len)
         {
@@ -460,21 +479,27 @@ impl WakingPipeSender {
                 if self.tx.is_disconnected() {
                     return true;
                 }
+                if let Some(observe) = &self.observe_drop {
+                    observe(packet.as_ref());
+                }
                 drops.record();
             }
             return false;
         }
 
-        match self.tx.try_send(packet()) {
+        match self.tx.try_send(into_bytes(packet)) {
             Ok(()) => {
                 if wake {
                     self.remote_waker.wake();
                 }
                 true
             }
-            Err(flume::TrySendError::Full(..)) => {
+            Err(flume::TrySendError::Full(packet)) => {
                 release(&self.budget, len);
                 if let Some(drops) = &self.lossy {
+                    if let Some(observe) = &self.observe_drop {
+                        observe(&packet);
+                    }
                     drops.record();
                 }
                 false
@@ -542,7 +567,7 @@ impl smoltcp::phy::TxToken for &mut WakingPipeSender {
 
         let ret = f(&mut b);
         if self.lossy.is_some() {
-            self.try_send_inner(len, || b.freeze(), true);
+            self.try_send_inner(b, BytesMut::freeze, true);
             return ret;
         }
 
@@ -681,6 +706,27 @@ mod tests {
     fn device_takes(dev: &mut WakingPipeDev) -> Option<usize> {
         let (rx, _tx) = dev.receive(Instant::from_millis(0))?;
         Some(rx.consume(|buf| buf.len()))
+    }
+
+    #[test]
+    fn observer_sees_only_packets_refused_by_byte_or_packet_limit() {
+        let (mut device, caller) =
+            WakingPipe::ingress_bounded_lossy_egress(1, 64, LossyEgress::new(1, 4));
+        let seen = Arc::new(AtomicUsize::new(0));
+        let count = seen.clone();
+        device.tx.observe_drop = Some(Arc::new(move |frame| {
+            match count.fetch_add(1, Ordering::Relaxed) {
+                0 => assert_eq!(frame, b"large"),
+                1 => assert_eq!(frame, b"new"),
+                _ => panic!("unexpected drop"),
+            }
+        }));
+        assert!(!device.tx.try_send(b"large"));
+        assert!(device.tx.try_send(b"x"));
+        assert!(!device.tx.try_send(b"new"));
+        drop(caller);
+        assert!(device.tx.try_send(b"closed"));
+        assert_eq!(seen.load(Ordering::Relaxed), 2);
     }
 
     #[test]
