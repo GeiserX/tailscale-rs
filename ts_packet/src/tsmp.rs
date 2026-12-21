@@ -4,7 +4,9 @@
 //! **99** ("any private encryption scheme") *inside* the WireGuard tunnel, so a TSMP message is
 //! only ever seen after decryption and never touches the host network stack.
 //!
-//! This module carries two of TSMP's messages, both in both directions.
+//! This module carries four of TSMP's messages, all in both directions: the two below, and the
+//! [`TsmpPing`](crate::tsmp::TsmpPing) / [`TsmpPong`](crate::tsmp::TsmpPong) pair Go uses for
+//! `tailscale ping --tsmp` and control's TSMP pings.
 //!
 //! The **rejected-connection** message (Go `packet.TailscaleRejectedHeader`, TSMP type `'!'`) is
 //! how a node tells a dialer that it dropped the connection and why. A node that drops an inbound
@@ -38,10 +40,10 @@ pub const IP_PROTO_TSMP: u8 = 99;
 /// (Go `packet.TSMPTypeRejectedConn`).
 pub const TSMP_TYPE_REJECTED_CONN: u8 = b'!';
 
-/// Type byte of a TSMP ping request (Go `packet.TSMPTypePing`). Not parsed here.
+/// Type byte of a [`TsmpPing`] request (Go `packet.TSMPTypePing`).
 pub const TSMP_TYPE_PING: u8 = b'p';
 
-/// Type byte of a TSMP pong reply (Go `packet.TSMPTypePong`). Not parsed here.
+/// Type byte of a [`TsmpPong`] reply (Go `packet.TSMPTypePong`).
 pub const TSMP_TYPE_PONG: u8 = b'o';
 
 /// Type byte of a disco-key advertisement (Go `packet.TSMPTypeDiscoAdvertisement`).
@@ -64,6 +66,177 @@ const IP4_HEADER_LEN: usize = 20;
 
 /// Length of an IPv6 base header, in bytes (Go `packet.ip6HeaderLength`).
 const IP6_HEADER_LEN: usize = 40;
+
+/// The bits of an IPv6 header's first word that carry Go's `IP6Header.IPID` (the flow label).
+const IP6_IP_ID_MASK: u32 = 0x000f_ffff;
+
+/// Length of the opaque data a TSMP ping carries and its pong copies back.
+pub const PING_DATA_LEN: usize = 8;
+
+/// Wire length of a TSMP ping body: the type byte and the data (Go `TSMPPingRequest`).
+pub const PING_LEN: usize = 1 + PING_DATA_LEN;
+
+/// Wire length of a TSMP pong body: the type byte, the data and the PeerAPI port
+/// (Go `TSMPPongReply.Len`, `net/packet/tsmp.go:258-260`).
+pub const PONG_LEN: usize = PING_LEN + 2;
+
+/// A TSMP ping request, Tailscale's in-tunnel analogue of an ICMP echo request.
+///
+/// Go `packet.TSMPPingRequest` (`net/packet/tsmp.go:214-233`). On the wire, after the IP header,
+/// the body is [`PING_LEN`] (9) bytes:
+///
+/// ```text
+/// 'p' (TSMP_TYPE_PING) | 8 opaque data bytes, copied back in the pong
+/// ```
+///
+/// A node answers a ping itself, without the OS stack: Go's `tstun.Wrapper` replies with
+/// [`pong`](Self::pong) and drops the ping (`net/tstun/wrap.go:1155-1158`, `:1490-1510`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TsmpPing {
+    /// Source address of the IP header: the node that sent the ping.
+    pub src: IpAddr,
+    /// Destination address of the IP header: the node being pinged.
+    pub dst: IpAddr,
+    /// The IP header's ID: the IPv4 Identification field, or the IPv6 flow label (Go
+    /// `IP4Header.IPID` / `IP6Header.IPID`). Go sends a ping with 0; a pong flips it.
+    pub ip_id: u32,
+    /// The opaque data the pong must echo. Go fills it from a CSPRNG and matches pongs on it
+    /// (`wgengine/userspace.go:1397-1416`).
+    pub data: [u8; PING_DATA_LEN],
+}
+
+impl TsmpPing {
+    /// Marshal this ping into a complete IP packet, as Go `sendTSMPPing` builds it with
+    /// `packet.Generate` (`wgengine/userspace.go:1378-1422`).
+    ///
+    /// # Errors
+    ///
+    /// [`MarshalError::MixedAddressFamilies`] when `src` and `dst` differ in family.
+    pub fn marshal(&self) -> Result<Vec<u8>, MarshalError> {
+        let mut body = [0u8; PING_LEN];
+        body[0] = TSMP_TYPE_PING;
+        body[1..].copy_from_slice(&self.data);
+        generate(self.src, self.dst, self.ip_id, &body)
+    }
+
+    /// Parse a complete IP packet as a TSMP ping, or `None` if it is not one (Go
+    /// `Parsed.AsTSMPPing` after `Parsed.Decode`). A body longer than [`PING_LEN`] still parses,
+    /// as Go checks only `len(p) < 9`.
+    pub fn parse(ip_packet: &[u8]) -> Option<Self> {
+        let (src, dst, body) = tsmp_body(ip_packet)?;
+        if body.len() < PING_LEN || body[0] != TSMP_TYPE_PING {
+            return None;
+        }
+        Some(Self {
+            src,
+            dst,
+            ip_id: ip_id(ip_packet),
+            data: body[1..PING_LEN].try_into().ok()?,
+        })
+    }
+
+    /// The pong that answers this ping, as Go `Wrapper.injectOutboundPong` builds it
+    /// (`net/tstun/wrap.go:1490-1510`): the addresses swapped and the IP ID flipped (Go
+    /// `IP4Header.ToResponse` / `IP6Header.ToResponse`), the ping's data, and this node's PeerAPI
+    /// port for the address that was pinged, or 0 when it runs none.
+    pub fn pong(&self, peer_api_port: u16) -> TsmpPong {
+        let ip_id = match self.src {
+            IpAddr::V4(_) => u32::from(!(self.ip_id as u16)),
+            IpAddr::V6(_) => !self.ip_id & IP6_IP_ID_MASK,
+        };
+        TsmpPong {
+            src: self.dst,
+            dst: self.src,
+            ip_id,
+            data: self.data,
+            peer_api_port,
+        }
+    }
+}
+
+/// A TSMP pong reply, the answer to a [`TsmpPing`].
+///
+/// Go `packet.TSMPPongReply` (`net/packet/tsmp.go:235-274`). On the wire, after the IP header,
+/// the body is [`PONG_LEN`] (11) bytes:
+///
+/// ```text
+/// 'o' (TSMP_TYPE_PONG) | 8 data bytes from the ping | PeerAPI port, big-endian u16
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TsmpPong {
+    /// Source address of the IP header: the node that answered.
+    pub src: IpAddr,
+    /// Destination address of the IP header: the node that sent the ping.
+    pub dst: IpAddr,
+    /// The IP header's ID, as in [`TsmpPing::ip_id`].
+    pub ip_id: u32,
+    /// The data copied from the ping.
+    pub data: [u8; PING_DATA_LEN],
+    /// The answering node's PeerAPI port, or 0 when it runs none.
+    pub peer_api_port: u16,
+}
+
+impl TsmpPong {
+    /// Marshal this pong into a complete IP packet (Go `TSMPPongReply.Marshal` through
+    /// `packet.Generate`).
+    ///
+    /// # Errors
+    ///
+    /// [`MarshalError::MixedAddressFamilies`] when `src` and `dst` differ in family.
+    pub fn marshal(&self) -> Result<Vec<u8>, MarshalError> {
+        let mut body = [0u8; PONG_LEN];
+        body[0] = TSMP_TYPE_PONG;
+        body[1..PING_LEN].copy_from_slice(&self.data);
+        body[PING_LEN..].copy_from_slice(&self.peer_api_port.to_be_bytes());
+        generate(self.src, self.dst, self.ip_id, &body)
+    }
+
+    /// Parse a complete IP packet as a TSMP pong, or `None` if it is not one (Go
+    /// `Parsed.AsTSMPPong`, `net/packet/tsmp.go:241-256`). As in Go, a 9- or 10-byte body is
+    /// still a pong, with no PeerAPI port (0): only a body of [`PONG_LEN`] or more carries one.
+    pub fn parse(ip_packet: &[u8]) -> Option<Self> {
+        let (src, dst, body) = tsmp_body(ip_packet)?;
+        if body.len() < PING_LEN || body[0] != TSMP_TYPE_PONG {
+            return None;
+        }
+        let peer_api_port = match body.get(PING_LEN..PONG_LEN) {
+            Some(&[hi, lo]) => u16::from_be_bytes([hi, lo]),
+            _ => 0,
+        };
+        Some(Self {
+            src,
+            dst,
+            ip_id: ip_id(ip_packet),
+            data: body[1..PING_LEN].try_into().ok()?,
+            peer_api_port,
+        })
+    }
+}
+
+/// Build an IPv4 or IPv6 TSMP packet by the address family, refusing mixed families.
+fn generate(src: IpAddr, dst: IpAddr, ip_id: u32, body: &[u8]) -> Result<Vec<u8>, MarshalError> {
+    match (src, dst) {
+        // Go's `IP4Header.IPID` is a `uint16`; a wider value cannot come from a parsed IPv4
+        // header or a pong of one, so the truncation only drops bits the caller never set.
+        (IpAddr::V4(src), IpAddr::V4(dst)) => {
+            Ok(generate4(src.octets(), dst.octets(), ip_id as u16, body))
+        }
+        (IpAddr::V6(src), IpAddr::V6(dst)) => {
+            Ok(generate6(src.octets(), dst.octets(), ip_id, body))
+        }
+        _ => Err(MarshalError::MixedAddressFamilies),
+    }
+}
+
+/// The IP ID of a packet [`tsmp_body`] accepted (Go `Parsed.IP4Header` / `Parsed.IP6Header`,
+/// `net/packet/packet.go:411-435`).
+fn ip_id(ip_packet: &[u8]) -> u32 {
+    match ip_packet {
+        [b0, _, _, _, b4, b5, ..] if b0 >> 4 == 4 => u32::from(u16::from_be_bytes([*b4, *b5])),
+        [b0, b1, b2, b3, ..] => u32::from_be_bytes([*b0, *b1, *b2, *b3]) & IP6_IP_ID_MASK,
+        _ => 0,
+    }
+}
 
 /// A peer's disco public key, advertised over TSMP inside the WireGuard tunnel.
 ///
@@ -134,8 +307,12 @@ impl DiscoKeyAdvertisement {
         body[1..].copy_from_slice(&self.key);
 
         match (self.src, self.dst) {
-            (IpAddr::V4(src), IpAddr::V4(dst)) => Ok(generate4(src.octets(), dst.octets(), &body)),
-            (IpAddr::V6(src), IpAddr::V6(dst)) => Ok(generate6(src.octets(), dst.octets(), &body)),
+            (IpAddr::V4(src), IpAddr::V4(dst)) => {
+                Ok(generate4(src.octets(), dst.octets(), 0, &body))
+            }
+            (IpAddr::V6(src), IpAddr::V6(dst)) => {
+                Ok(generate6(src.octets(), dst.octets(), 0, &body))
+            }
             _ => Err(MarshalError::MixedAddressFamilies),
         }
     }
@@ -351,8 +528,12 @@ impl TailscaleRejectedHeader {
         };
 
         match (self.ip_src, self.ip_dst) {
-            (IpAddr::V4(src), IpAddr::V4(dst)) => Ok(generate4(src.octets(), dst.octets(), body)),
-            (IpAddr::V6(src), IpAddr::V6(dst)) => Ok(generate6(src.octets(), dst.octets(), body)),
+            (IpAddr::V4(src), IpAddr::V4(dst)) => {
+                Ok(generate4(src.octets(), dst.octets(), 0, body))
+            }
+            (IpAddr::V6(src), IpAddr::V6(dst)) => {
+                Ok(generate6(src.octets(), dst.octets(), 0, body))
+            }
             _ => Err(MarshalError::MixedAddressFamilies),
         }
     }
@@ -407,7 +588,7 @@ impl TailscaleRejectedHeader {
 /// Byte for byte Go's `IP4Header.Marshal`: version 4 with IHL 5 (no options), DSCP/ECN 0, the Total
 /// Length field, IP ID 0, no flags and no fragment offset, TTL 64, the protocol byte, an RFC 1071
 /// header checksum, then the addresses.
-fn generate4(src: [u8; 4], dst: [u8; 4], payload: &[u8]) -> Vec<u8> {
+fn generate4(src: [u8; 4], dst: [u8; 4], ip_id: u16, payload: &[u8]) -> Vec<u8> {
     let mut buf = alloc::vec![0u8; IP4_HEADER_LEN + payload.len()];
     buf[IP4_HEADER_LEN..].copy_from_slice(payload);
 
@@ -417,9 +598,9 @@ fn generate4(src: [u8; 4], dst: [u8; 4], payload: &[u8]) -> Vec<u8> {
     // the IP total-length field is a u16 by definition.
     let total_len = buf.len() as u16;
     buf[2..4].copy_from_slice(&total_len.to_be_bytes());
-    // IP ID 0, then flags + fragment offset 0: Go's `IP4Header` for an advertisement carries no
-    // `IPID`, and TSMP is never fragmented.
-    buf[4..6].copy_from_slice(&0u16.to_be_bytes());
+    // The IP ID (0 for every message but a pong, which flips the ping's), then flags + fragment
+    // offset 0: TSMP is never fragmented.
+    buf[4..6].copy_from_slice(&ip_id.to_be_bytes());
     buf[6..8].copy_from_slice(&0u16.to_be_bytes());
     buf[8] = 64;
     buf[9] = IP_PROTO_TSMP;
@@ -441,10 +622,13 @@ fn generate4(src: [u8; 4], dst: [u8; 4], payload: &[u8]) -> Vec<u8> {
 /// `IPID & 0x000FFFFF`, which is 0 for an advertisement, then stamps `0x60` over the top nibble),
 /// the Payload Length field, the next-header byte, hop limit 64, then the addresses. IPv6 headers
 /// carry no checksum.
-fn generate6(src: [u8; 16], dst: [u8; 16], payload: &[u8]) -> Vec<u8> {
+fn generate6(src: [u8; 16], dst: [u8; 16], ip_id: u32, payload: &[u8]) -> Vec<u8> {
     let mut buf = alloc::vec![0u8; IP6_HEADER_LEN + payload.len()];
     buf[IP6_HEADER_LEN..].copy_from_slice(payload);
 
+    // Go: `PutUint32(buf[:4], h.IPID&0x000FFFFF)`, then `buf[0] = 0x60`. The IP ID rides in the
+    // flow label; it is 0 for every message but a pong.
+    buf[0..4].copy_from_slice(&(ip_id & IP6_IP_ID_MASK).to_be_bytes());
     buf[0] = 0x60;
     buf[4..6].copy_from_slice(&(payload.len() as u16).to_be_bytes());
     buf[6] = IP_PROTO_TSMP;
@@ -1418,6 +1602,158 @@ mod tests {
                 .expect("parses")
                 .reason,
             RejectReason(b'Z'),
+        );
+    }
+
+    /// Decode a hex test vector.
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// Go v1.106.0 `packet.Generate` output for a TSMP ping from 100.64.0.1 to 100.64.0.2 with
+    /// IPID 0x1234 and data 1..=8, and the pong `Wrapper.injectOutboundPong` builds for it with
+    /// PeerAPI port 0xbeef (`net/tstun/wrap.go:1490-1510`).
+    const GO_PING4: &str = "4500001d1234000040639fc76440000164400002700102030405060708";
+    const GO_PONG4: &str = "4500001fedcb00004063c42d64400002644000016f0102030405060708beef";
+    /// The same over IPv6 (fd7a:115c:a1e0::1 to ::2), with IPID 0xabcde in the flow label.
+    const GO_PING6: &str = "600abcde00096340fd7a115ca1e000000000000000000001fd7a115ca1e000000000000000000002700102030405060708";
+    const GO_PONG6: &str = "60054321000b6340fd7a115ca1e000000000000000000002fd7a115ca1e0000000000000000000016f0102030405060708beef";
+
+    const PING_DATA: [u8; PING_DATA_LEN] = [1, 2, 3, 4, 5, 6, 7, 8];
+
+    /// A ping and the pong that answers it are Go's bytes exactly, both ways: marshal gives Go's
+    /// packet, parse reads Go's packet back, and [`TsmpPing::pong`] flips the IP ID and swaps the
+    /// addresses as Go's `ToResponse` does.
+    #[test]
+    fn tsmp_ping_and_pong_match_go() {
+        let cases: [(IpAddr, IpAddr, u32, &str, u32, &str); 2] = [
+            (
+                IpAddr::from([100, 64, 0, 1]),
+                IpAddr::from([100, 64, 0, 2]),
+                0x1234,
+                GO_PING4,
+                0xedcb,
+                GO_PONG4,
+            ),
+            (
+                "fd7a:115c:a1e0::1".parse().unwrap(),
+                "fd7a:115c:a1e0::2".parse().unwrap(),
+                0xabcde,
+                GO_PING6,
+                0x54321,
+                GO_PONG6,
+            ),
+        ];
+        for (src, dst, ip_id, go_ping, pong_id, go_pong) in cases {
+            let ping = TsmpPing {
+                src,
+                dst,
+                ip_id,
+                data: PING_DATA,
+            };
+            assert_eq!(ping.marshal().unwrap(), hex(go_ping), "{src} ping");
+            assert_eq!(TsmpPing::parse(&hex(go_ping)), Some(ping), "{src} ping");
+
+            let pong = ping.pong(0xbeef);
+            assert_eq!(
+                pong,
+                TsmpPong {
+                    src: dst,
+                    dst: src,
+                    ip_id: pong_id,
+                    data: PING_DATA,
+                    peer_api_port: 0xbeef,
+                }
+            );
+            assert_eq!(pong.marshal().unwrap(), hex(go_pong), "{src} pong");
+            assert_eq!(TsmpPong::parse(&hex(go_pong)), Some(pong), "{src} pong");
+
+            // A ping is not a pong and a pong is not a ping.
+            assert_eq!(TsmpPong::parse(&hex(go_ping)), None);
+            assert_eq!(TsmpPing::parse(&hex(go_pong)), None);
+        }
+    }
+
+    /// Go sends a ping with a zero IP ID (`sendTSMPPing` leaves `IPID` unset), so a ping built
+    /// that way marshals with ID 0 and a valid header checksum.
+    #[test]
+    fn a_fresh_ping_has_ip_id_zero() {
+        let src = [100, 64, 0, 1];
+        let dst = [100, 64, 0, 2];
+        let ping = TsmpPing {
+            src: src.into(),
+            dst: dst.into(),
+            ip_id: 0,
+            data: PING_DATA,
+        };
+        let mut body = alloc::vec![TSMP_TYPE_PING];
+        body.extend_from_slice(&PING_DATA);
+        assert_eq!(
+            ping.marshal().unwrap(),
+            ref_generate4(IP_PROTO_TSMP, src, dst, &body)
+        );
+    }
+
+    /// Go `AsTSMPPong` takes the PeerAPI port only from a body of 11 bytes or more, and still
+    /// accepts a 9-byte pong with port 0 (`net/packet/tsmp.go:243-255`). Below 9 bytes, or with
+    /// another type byte, it is not a pong. `AsTSMPPing` likewise needs 9 bytes.
+    #[test]
+    fn short_pings_and_pongs_follow_go_lengths() {
+        let src = [100, 64, 0, 2];
+        let dst = [100, 64, 0, 1];
+        let tsmp = |body: &[u8]| ref_generate4(IP_PROTO_TSMP, src, dst, body);
+
+        let mut pong9 = alloc::vec![TSMP_TYPE_PONG];
+        pong9.extend_from_slice(&PING_DATA);
+        let mut pong10 = pong9.clone();
+        pong10.push(0xbe);
+        for body in [&pong9, &pong10] {
+            let pong = TsmpPong::parse(&tsmp(body)).expect("a pong without a full port");
+            assert_eq!(pong.peer_api_port, 0, "{} bytes", body.len());
+            assert_eq!(pong.data, PING_DATA);
+        }
+        let mut pong12 = pong10.clone();
+        pong12.extend_from_slice(&[0xef, 0x99]);
+        assert_eq!(
+            TsmpPong::parse(&tsmp(&pong12)).unwrap().peer_api_port,
+            0xbeef
+        );
+
+        let ping8 = [TSMP_TYPE_PING, 1, 2, 3, 4, 5, 6, 7];
+        assert_eq!(TsmpPing::parse(&tsmp(&ping8)), None);
+        assert_eq!(TsmpPong::parse(&tsmp(&pong9[..8])), None);
+        let mut ping10 = alloc::vec![TSMP_TYPE_PING];
+        ping10.extend_from_slice(&PING_DATA);
+        ping10.push(0);
+        assert_eq!(TsmpPing::parse(&tsmp(&ping10)).unwrap().data, PING_DATA);
+
+        // Another protocol, or a disco advertisement, is neither.
+        let mut not_tsmp = tsmp(&pong9);
+        not_tsmp[9] = 17;
+        assert_eq!(TsmpPong::parse(&not_tsmp), None);
+        let advert = tsmp(&advertisement_body(&KEY));
+        assert_eq!(TsmpPing::parse(&advert), None);
+        assert_eq!(TsmpPong::parse(&advert), None);
+    }
+
+    /// Mixed address families cannot share one IP header.
+    #[test]
+    fn ping_and_pong_refuse_mixed_families() {
+        let v4 = IpAddr::from([100, 64, 0, 1]);
+        let v6: IpAddr = "fd7a:115c:a1e0::2".parse().unwrap();
+        let ping = TsmpPing {
+            src: v4,
+            dst: v6,
+            ip_id: 0,
+            data: PING_DATA,
+        };
+        assert_eq!(ping.marshal(), Err(MarshalError::MixedAddressFamilies));
+        assert_eq!(
+            ping.pong(1).marshal(),
+            Err(MarshalError::MixedAddressFamilies)
         );
     }
 }
