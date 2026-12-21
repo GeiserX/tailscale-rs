@@ -1028,7 +1028,8 @@ impl MagicSock {
         // The peer-relay leg too: the relay server bound the old socket's source. Go's
         // `resetEndpointStates` clears `bestAddr` whether it is direct or a relay address
         // (`magicsock.go:4090`, `endpoint.go:1878-1882`, `:1903-1907`), so a relay-only peer goes
-        // back to DERP until a relayed pong comes back over the new socket.
+        // back to DERP until a relayed pong comes back over the new socket. A pong to a relayed
+        // ping sent before the rebind still counts, as Go keeps `sentPing` (`endpoint.go:1903-1912`).
         lock(&self.relay_paths).invalidate_trust();
         // Outstanding STUN transactions were sent from the old socket; their replies can't arrive on
         // the new one, so drop them rather than leave them pinned until TTL.
@@ -7801,9 +7802,11 @@ mod tests {
     }
 
     /// A rebind drops the relay leg's trust as it drops the direct path's, since the relay server
-    /// bound the old socket's source. A pong to a relayed ping sent before the rebind confirms
-    /// nothing; the next relayed ping and its pong make the path usable again. Go clears
-    /// `bestAddr`, relay or not, on a rebind (`resetEndpointStates`, `endpoint.go:1903-1907`).
+    /// bound the old socket's source. Go clears `bestAddr`, relay or not, on a rebind
+    /// (`resetEndpointStates`, `endpoint.go:1903-1907`), but keeps `sentPing`, so a pong to a
+    /// relayed ping sent before the rebind still arrives over the relay and makes the path
+    /// trusted again (`handlePongConnLocked`, `endpoint.go:1962-1968,2020-2047`). A fresh ping
+    /// and its pong do the same.
     #[tokio::test]
     async fn a_rebind_drops_relay_trust_until_a_new_pong() {
         // These bump process-global disco counters other tests read tightly.
@@ -7840,10 +7843,12 @@ mod tests {
             .await;
         assert_eq!(
             a.relay_path(&peer),
-            None,
-            "a pre-rebind pong confirms nothing"
+            Some((fx.addr, fx.vni)),
+            "a pong to a ping sent before the rebind confirms the path again"
         );
 
+        a.rebind().await.expect("rebind must succeed");
+        assert_eq!(a.relay_path(&peer), None);
         assert_eq!(a.send_pings().await.unwrap(), 1);
         let new_tx = relayed_ping(&mut sends);
         let mut pong =

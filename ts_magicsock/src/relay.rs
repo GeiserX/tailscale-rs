@@ -338,18 +338,26 @@ impl RelayPath {
         }
     }
 
-    /// Drop the confirmed address and every relayed ping still in flight, keeping the endpoint
-    /// and its handshake. Called on a rebind: the relay server bound this node's old source, so
-    /// the path carries data again only after a relayed pong over the new socket. The retry ping
-    /// goes to the address that answered the challenge (see [`wants_ping`](Self::wants_ping)).
+    /// Drop the confirmed address, keeping the endpoint, its handshake and the relayed pings
+    /// still in flight. Called on a rebind: the relay server bound this node's old source, so the
+    /// path carries data again only after a relayed pong over the new socket. The retry ping goes
+    /// to the address that answered the challenge (see [`wants_ping`](Self::wants_ping)).
+    ///
+    /// A ping sent before the rebind can still be answered: Go's rebind clears `bestAddr` but not
+    /// `sentPing` (`wgengine/magicsock/endpoint.go:1903-1912`), and its relay handshake keeps its
+    /// `sentPingAt` across a socket change (`relaymanager.go:1010-1023`), so such a pong confirms
+    /// the path again. The direct path keeps its pings the same way. Pings already past
+    /// [`RELAY_PING_TIMEOUT`] are dropped here, as no pong could still count for them.
     pub(crate) fn invalidate_trust(&mut self) {
         // Only a previously confirmed path starts a new validation window. A socket
         // change does not renew the timer of an outstanding bind (Go v1.106.0
         // wgengine/magicsock/relaymanager.go:928-933,1028-1031).
+        let now = Instant::now();
         if self.confirmed.take().is_some() {
-            self.handshake_started = Instant::now();
+            self.handshake_started = now;
         }
-        self.in_flight.clear();
+        self.in_flight
+            .retain(|_, (_, sent)| now.saturating_duration_since(*sent) < RELAY_PING_TIMEOUT);
     }
 
     /// The last measured relayed round-trip latency, if the path is confirmed.
@@ -739,10 +747,54 @@ mod tests {
         assert!(path.note_ping_sent([1; 12], relay, now));
 
         path.invalidate_trust();
-        assert_eq!(path.note_pong([1; 12], now), None);
+        assert_eq!(
+            path.note_pong([1; 12], deadline),
+            None,
+            "the bind deadline still applies to a ping sent before the rebind"
+        );
         assert!(path.note_ping_sent([2; 12], relay, now));
         assert_eq!(path.note_pong([2; 12], deadline), None);
         assert!(!path.wants_ping(deadline, Duration::ZERO));
+    }
+
+    /// A relayed ping sent before a rebind is kept: its pong confirms the path again, during the
+    /// handshake and on a confirmed path, as Go keeps `sentPing` and the handshake's `sentPingAt`
+    /// across a rebind (`endpoint.go:1903-1912`, `relaymanager.go:1010-1023`).
+    #[test]
+    fn a_relayed_ping_sent_before_a_rebind_still_confirms_the_path() {
+        let now = Instant::now();
+        let mut handshake = RelayPath::new(endpoint(1, 7, "192.0.2.10:41641"), 1);
+        let relay = handshake.endpoint.addr_ports[0];
+        handshake.note_answered(relay);
+        assert!(handshake.note_ping_sent([1; 12], relay, now));
+        handshake.invalidate_trust();
+        assert!(handshake.note_pong([1; 12], now).is_some());
+        assert_eq!(handshake.usable(now), Some((relay, 7)));
+
+        let mut confirmed = RelayPath::new(endpoint(1, 7, "192.0.2.10:41641"), 1);
+        confirmed.note_answered(relay);
+        assert!(confirmed.note_ping_sent([1; 12], relay, now));
+        assert!(confirmed.note_pong([1; 12], now).is_some());
+        assert!(confirmed.note_ping_sent([2; 12], relay, now));
+        confirmed.invalidate_trust();
+        assert_eq!(confirmed.usable(now), None, "the rebind drops the trust");
+        assert!(confirmed.note_pong([2; 12], now).is_some());
+        assert_eq!(confirmed.usable(now), Some((relay, 7)));
+    }
+
+    /// A relayed ping already past its timeout at the rebind is dropped then, so it cannot hold
+    /// one of the capped in-flight slots while the path revalidates.
+    #[test]
+    fn a_rebind_drops_relayed_pings_past_their_timeout() {
+        let now = Instant::now();
+        let mut path = RelayPath::new(endpoint(1, 7, "192.0.2.10:41641"), 1);
+        let relay = path.endpoint.addr_ports[0];
+        path.note_answered(relay);
+        assert!(path.note_ping_sent([1; 12], relay, now));
+        assert!(path.note_pong([1; 12], now).is_some());
+        assert!(path.note_ping_sent([2; 12], relay, now - RELAY_PING_TIMEOUT));
+        path.invalidate_trust();
+        assert!(!path.in_flight.contains_key(&[2; 12]));
     }
 
     #[test]
