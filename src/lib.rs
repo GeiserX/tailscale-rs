@@ -644,19 +644,19 @@ impl Device {
 
     /// Connect to a tailnet peer by MagicDNS name and port over TCP.
     ///
-    /// Resolves `name` via [`Device::resolve`] (an in-process netmap lookup, no DNS server), then
-    /// dials the resulting tailnet IPv4 address. Returns [`InternalErrorKind::BadRequest`] if the
-    /// name does not resolve to a tailnet node.
+    /// Looks up the peer or self in the netmap. Prefers IPv4 when both nodes have it,
+    /// otherwise uses IPv6 when enabled and assigned on both sides.
     pub async fn connect_by_name(
         &self,
         name: &str,
         port: u16,
     ) -> Result<netstack::TcpStream, Error> {
-        let addr = self
-            .resolve(name)
+        let peer = self
+            .node_by_name(name)
             .await?
             .ok_or(Error::Internal(InternalErrorKind::BadRequest))?;
-
+        let ips = self.tailscale_ips().await?;
+        let addr = select_connect_ip(&peer, ips)?;
         self.tcp_connect((addr, port).into()).await
     }
 
@@ -830,50 +830,40 @@ impl Device {
         loopback::start(self.overlay_dialer().await?).await
     }
 
-    /// Build an [`OverlayDialer`](loopback::OverlayDialer): the cloneable, `&Device`-free dialer that
-    /// resolves a MagicDNS name (or takes an IPv4 literal) and `tcp_connect`s it into the overlay,
-    /// reused by [`Device::loopback`] (SOCKS5) and the `hyper` [`http_connector`](Device::http_connector).
-    ///
-    /// Captures only cloneable pieces — never `&self` — so the dialer (and anything built on it, like a
-    /// spawned accept loop or an HTTP connector) carries no borrow of the `Device`: a clone of the
-    /// netstack command channel, this device's own overlay IPv4 (fetched once), and a boxed resolver
-    /// closure over clones of the control + peer-tracker actor refs. The resolver replicates
-    /// [`Device::resolve`] (peer-by-name, falling back to this node's own name).
+    /// Give SOCKS5 and HTTP a live view of local addresses without borrowing the device.
+    /// Go v1.106.0 `tsnet/tsnet.go:454-459,553-558,972-978`.
     async fn overlay_dialer(&self) -> Result<loopback::OverlayDialer, Error> {
         let channel = self.channel()?.clone();
-        let self_ipv4 = self.ipv4_addr().await?;
-
-        let control = self.runtime.control.clone();
+        let me = self
+            .runtime
+            .control
+            .ask(ts_runtime::control_runner::WatchSelfNode)
+            .await
+            .map_err(ts_runtime::Error::from)?;
+        if me.borrow().is_none() {
+            return Err(Error::Internal(InternalErrorKind::Actor));
+        }
         let peer_tracker = self.runtime.peer_tracker.clone();
         let resolve: loopback::Resolver = std::sync::Arc::new(move |name: String| {
-            let control = control.clone();
             let peer_tracker = peer_tracker.clone();
             Box::pin(async move {
                 let pt = peer_tracker
                     .upgrade()
                     .ok_or(Error::Internal(InternalErrorKind::Actor))?;
                 let peer = pt
-                    .ask(ts_runtime::peer_tracker::PeerByName { name: name.clone() })
+                    .ask(ts_runtime::peer_tracker::PeerByName { name })
                     .await
                     .map_err(ts_runtime::Error::from)?;
-                if let Some(peer) = peer {
-                    return Ok(select_node_ipv4(&peer));
-                }
-                // tsnet's dnsMap also resolves our own name; fall back to self.
-                let me = control
-                    .ask(ts_runtime::control_runner::SelfNode)
-                    .await
-                    .map_err(ts_runtime::Error::from)?
-                    .ok_or(Error::Internal(InternalErrorKind::Actor))?;
-                if me.matches_name(&name) {
-                    Ok(select_node_ipv4(&me))
-                } else {
-                    Ok(None)
-                }
-            }) as std::pin::Pin<Box<dyn std::future::Future<Output = _> + Send>>
+                Ok(peer)
+            })
         });
 
-        Ok(loopback::OverlayDialer::new(channel, self_ipv4, resolve))
+        Ok(loopback::OverlayDialer::new(
+            channel,
+            me,
+            self.enable_ipv6,
+            resolve,
+        ))
     }
 
     /// Build a [`hyper`-compatible connector](crate::http::TailnetConnector) that routes outbound HTTP
@@ -881,16 +871,14 @@ impl Device {
     /// simply `http.Transport{DialContext: s.Dial}`.
     ///
     /// Hand the returned connector to `hyper_util::client::legacy::Client::builder(...).build(conn)`;
-    /// each request's `Uri` host is resolved as a MagicDNS name (or IPv4 literal) and dialed into the
-    /// overlay (default port 80 for `http`, 443 for `https`), so the request egresses over the tailnet
-    /// rather than the host's network. TLS, redirects, and pooling are the hyper client's concern — the
-    /// connector only supplies the transport, exactly like Go's bare `DialContext` injection.
+    /// the connector dials MagicDNS names and IP literals over the overlay (default port 80).
+    /// It rejects HTTPS because it supplies a plaintext stream. See the module docs for TLS.
     ///
     /// Available only with the **`hyper`** crate feature.
     ///
     /// # Errors
     /// Fails for the same reasons as [`Device::loopback`]'s setup: TUN transport mode (no application
-    /// netstack) or the node not yet having an overlay IPv4.
+    /// netstack) or the self node not yet being available.
     #[cfg(feature = "hyper")]
     pub async fn http_connector(&self) -> Result<crate::http::TailnetConnector, Error> {
         Ok(crate::http::TailnetConnector::new(
@@ -2366,6 +2354,18 @@ fn select_node_ip(node: &NodeInfo, family: dial::Family, enable_ipv6: bool) -> O
     }
 }
 
+/// As in Go v1.106.0 `ipn/ipnlocal/resolve.go:114-143`, prefer IPv4. On an
+/// IPv6-only local node only a peer's IPv6 address can have a matching source.
+fn select_connect_ip(peer: &NodeInfo, ips: (Ipv4Addr, Option<Ipv6Addr>)) -> Result<IpAddr, Error> {
+    let family = if ips.0.is_unspecified() {
+        dial::Family::V6
+    } else {
+        dial::Family::Any
+    };
+    select_node_ip(peer, family, ips.1.is_some())
+        .ok_or(Error::Internal(InternalErrorKind::BadRequest))
+}
+
 /// Select this node's local source IP for a destination or unspecified bind of the requested
 /// family, mirroring Go v1.106.0 `tsnet/tsnet.go:976-977,988-989` (`s.TailscaleIPs()`).
 ///
@@ -2783,7 +2783,7 @@ mod tests {
         node
     }
 
-    fn dual_stack_peer() -> NodeInfo {
+    pub(super) fn dual_stack_peer() -> NodeInfo {
         node_with_addrs(
             "peer1",
             Ipv4Addr::new(100, 64, 0, 2),
@@ -2791,7 +2791,7 @@ mod tests {
         )
     }
 
-    fn v6_only_peer() -> NodeInfo {
+    pub(super) fn v6_only_peer() -> NodeInfo {
         // Mirrors ts_control/src/node.rs:1319 synthesizing 0.0.0.0/32 when no v4 is on the wire.
         node_with_addrs(
             "v6only",
@@ -2807,6 +2807,25 @@ mod tests {
             Ipv4Addr::new(100, 64, 0, 4),
             Ipv6Addr::UNSPECIFIED,
         )
+    }
+
+    #[test]
+    fn connect_by_name_requires_a_shared_address_family() {
+        let dual = dual_stack_peer();
+        let v6 = v6_only_peer();
+        let ips = tailscale_ips_from_node(&dual, true);
+        assert_eq!(select_connect_ip(&dual, ips), Ok(ips.0.into()));
+        assert_eq!(
+            select_connect_ip(&v6, ips),
+            Ok(v6.tailnet_address.ipv6.addr().into())
+        );
+        assert!(select_connect_ip(&v6, tailscale_ips_from_node(&dual, false)).is_err());
+        let only_v6 = tailscale_ips_from_node(&v6, true);
+        assert_eq!(
+            select_connect_ip(&dual, only_v6),
+            Ok(dual.tailnet_address.ipv6.addr().into())
+        );
+        assert!(select_connect_ip(&v4_only_peer(), only_v6).is_err());
     }
 
     #[tokio::test]
