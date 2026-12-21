@@ -695,6 +695,7 @@ pub(crate) fn host_routes_from_node(
     collapse_ula_routes(&mut routed_v6);
 
     ts_host_net::HostRoutes {
+        netfilter: Default::default(),
         if_name,
         self_v4,
         routed,
@@ -715,6 +716,7 @@ pub(crate) fn host_routes_from_node(
 /// keeps its own address, which routes nothing else into it.
 fn withdrawn_host_routes(node: &ts_control::Node, if_name: String) -> ts_host_net::HostRoutes {
     ts_host_net::HostRoutes {
+        netfilter: Default::default(),
         if_name,
         self_v4: node.tailnet_address.ipv4,
         self_v6: Some(node.tailnet_address.ipv6),

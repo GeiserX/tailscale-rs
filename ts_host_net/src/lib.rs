@@ -22,8 +22,36 @@ use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 mod macos;
 // Linux also provides the route state shared by both platforms.
 mod linux;
+#[cfg(any(target_os = "linux", test))]
+mod linux_netfilter;
 // Windows route/DNS programming is a future bead: `host_net()` returns
 // `Unsupported` on Windows rather than a silent no-op success.
+
+/// Linux firewall management for a TUN router (Go v1.106.0
+/// `wgengine/router/osrouter/router_linux.go:748-888`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NetfilterMode {
+    /// Do not manage the firewall. Withdraw any rules we previously installed.
+    #[default]
+    Off,
+    /// Populate the ts-* chains, leaving jumps to the administrator.
+    NoDivert,
+    /// Populate the chains and install jumps and connection mark rules.
+    On,
+}
+
+/// Linux-specific settings for a host route apply. Other platforms ignore them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LinuxNetfilter {
+    /// Opt in to host firewall programming.
+    pub mode: NetfilterMode,
+    /// Masquerade packets forwarded from the TUN.
+    pub snat_subnet_routes: bool,
+    /// Restrict forwarded traffic towards the TUN using connection tracking.
+    pub stateful_filtering: bool,
+    /// Control's disable-linux-cgnat-drop-rule node attribute.
+    pub remove_cgnat_drop_rule: bool,
+}
 
 /// Host-FIB routes to steer into the TUN interface (IPv4 and IPv6).
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -64,6 +92,8 @@ pub struct HostRoutes {
     pub local_routes: Vec<Ipv4Net>,
     /// IPv6 prefixes that must stay on the host network. Same rules as `local_routes`.
     pub local_routes_v6: Vec<Ipv6Net>,
+    /// Linux firewall rules for this route set. Defaults to off.
+    pub netfilter: LinuxNetfilter,
 }
 
 /// System-resolver programming for the TUN interface. IPv4 nameservers only.
@@ -486,6 +516,7 @@ mod tests {
     #[test]
     fn types_construct() {
         let routes = HostRoutes {
+            netfilter: LinuxNetfilter::default(),
             if_name: "utun9".to_owned(),
             self_v4: "100.64.0.1/32".parse().unwrap(),
             routed: vec!["100.64.0.0/10".parse().unwrap()],

@@ -590,6 +590,8 @@ mod imp {
     pub(crate) struct LinuxHostNet {
         /// Expanded route prefixes currently installed, in [`Self::route_table`].
         installed_routes: InstalledRoutes,
+        #[cfg(target_os = "linux")]
+        firewall: crate::linux_netfilter::Firewall,
         /// `throw` routes in table 52 for `HostRoutes::local_routes`.
         throw_routes: InstalledRoutes,
         /// Throw routes belonging to the last applied configuration (separate from
@@ -625,6 +627,8 @@ mod imp {
         pub(crate) fn new() -> Self {
             Self {
                 installed_routes: InstalledRoutes::default(),
+                #[cfg(target_os = "linux")]
+                firewall: Default::default(),
                 throw_routes: InstalledRoutes::default(),
                 applied_throws: Vec::new(),
                 pending_throw_restores: Vec::new(),
@@ -1492,11 +1496,20 @@ mod imp {
 
     impl HostNet for LinuxHostNet {
         fn apply_routes(&mut self, routes: &HostRoutes) -> Result<(), HostNetError> {
-            self.apply_routes_with(
-                routes,
-                super::interface_v6_usable(&routes.if_name),
-                &SystemIp,
-            )
+            let v6 = super::interface_v6_usable(&routes.if_name);
+            #[cfg(target_os = "linux")]
+            let previous = self.firewall.clone();
+            #[cfg(target_os = "linux")]
+            if let Err(error) = self.firewall.apply(routes, v6) {
+                self.firewall.restore(&previous);
+                return Err(error);
+            }
+            let result = self.apply_routes_with(routes, v6, &SystemIp);
+            #[cfg(target_os = "linux")]
+            if !matches!(result, Ok(()) | Err(HostNetError::RouteCleanup(_))) {
+                self.firewall.restore(&previous);
+            }
+            result
         }
 
         fn apply_dns(&mut self, dns: &HostDns) -> Result<(), HostNetError> {
@@ -1505,6 +1518,8 @@ mod imp {
 
         fn teardown(&mut self) {
             self.teardown_routes_with(&SystemIp);
+            #[cfg(target_os = "linux")]
+            self.firewall.restore(&Default::default());
 
             if let Err(e) = self.clear_dns(run_resolvectl) {
                 tracing::debug!(error = %e, "ignoring resolvectl revert failure");
