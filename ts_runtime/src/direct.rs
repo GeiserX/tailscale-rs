@@ -47,6 +47,9 @@ use crate::{
     peer_tracker::{DiscoKeyMatch, PeerDb, PeerState},
 };
 
+mod relay_client;
+pub use relay_client::StartRelayClient;
+
 /// A peer sent us a disco frame sealed under one of its two known disco keys, and it was **not**
 /// the key we are currently sending to.
 ///
@@ -359,6 +362,10 @@ pub struct DirectManager {
     portmap: Option<crate::portmap::PortmapHandle>,
     #[cfg(feature = "network-monitor")]
     network_monitor: bool,
+    /// The latest self node, for the peer-relay allocation client (see [`relay_client`]).
+    relay_self: tokio::sync::watch::Sender<Option<Arc<ts_control::Node>>>,
+    /// The runtime's shutdown signal, for tasks started after `on_start`.
+    shutdown: tokio::sync::watch::Receiver<bool>,
     #[allow(dead_code)]
     tasks: JoinSet<()>,
 }
@@ -1518,6 +1525,8 @@ impl kameo::Actor for DirectManager {
                     portmap: None,
                     #[cfg(feature = "network-monitor")]
                     network_monitor: env.network_monitor,
+                    relay_self: tokio::sync::watch::Sender::new(None),
+                    shutdown: env.shutdown.clone(),
                     tasks,
                 });
             }
@@ -1647,6 +1656,8 @@ impl kameo::Actor for DirectManager {
             portmap,
             #[cfg(feature = "network-monitor")]
             network_monitor: env.network_monitor,
+            relay_self: tokio::sync::watch::Sender::new(None),
+            shutdown: env.shutdown.clone(),
             tasks,
         })
     }
@@ -1854,6 +1865,9 @@ impl Message<Arc<ts_control::StateUpdate>> for DirectManager {
             &self.force_background_stun,
             self.sock.as_deref(),
         );
+        if let Some(node) = msg.node.as_ref() {
+            self.relay_self.send_replace(Some(Arc::new(node.clone())));
+        }
         // `only-tcp-443` stops the port mapper's LAN sends too, synchronously and deletes
         // included. Go passes `onlyTCP443` as the portmapper's disable-all knob, which blocks
         // only new creates and probes: Go keeps advertising the cached mapping and still releases

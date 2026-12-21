@@ -489,6 +489,11 @@ impl Runtime {
         // through a `watch` cell whose receiver the `Runtime` holds — the bus has no replay, so a
         // `watch` is how `Runtime::whois` reads the current grants on demand.
         let (cap_grants_tx, cap_grants_rx) = watch::channel(Default::default());
+        // The peer-relay allocation client reads the same grants: a peer holding `relay-target` on
+        // us is a relay server we may use (Go `Conn.updateRelayServersSet`).
+        direct
+            .tell(direct::StartRelayClient(cap_grants_rx.clone()))
+            .await?;
         // The live compiled filter for the peerAPI DoH source gate. Created here — before either
         // actor spawns — so the updater (sole writer) and the MagicDNS responder (reader, which
         // hands the receiver to its peerAPI server task) share one cell no matter which `on_start`

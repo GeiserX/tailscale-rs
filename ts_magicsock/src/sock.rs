@@ -28,6 +28,7 @@ use crate::{
     path::PeerPaths,
     reflexive::{ReflexiveSet, ReflexiveSource},
     relay::{HandshakeState, RelayBinding, RelayPaths, RelayServerEndpoint},
+    relay_manager::{PeerPathState, RelayManager, RelayServer},
 };
 
 /// Maximum UDP datagram we will read. Tailscale uses 1280-byte WireGuard MTU; round up for
@@ -602,6 +603,14 @@ pub struct MagicSock {
     /// non-zero value per handshake; [`next_handshake_generation`](Self::next_handshake_generation)
     /// skips zero on wrap.
     handshake_generation: std::sync::atomic::AtomicU32,
+    /// The peer-relay allocation client: which relay servers we may ask for endpoints, and the
+    /// requests in flight. See [`crate::relay_manager`].
+    relay_manager: Mutex<RelayManager>,
+    /// Sealed `CallMeMaybeVia` frames for peers, waiting for the runtime to send them over DERP;
+    /// see [`take_relay_outbox`](Self::take_relay_outbox).
+    relay_outbox: Mutex<Vec<(NodePublicKey, Vec<u8>)>>,
+    /// Wakes the runtime when [`relay_outbox`](Self::relay_outbox) gains a frame.
+    relay_outbox_ready: tokio::sync::Notify,
     /// Test-only: accept a **loopback** relay `addr:port`, which
     /// [`is_pingable_candidate`](Self::is_pingable_candidate) would reject.
     ///
@@ -719,6 +728,9 @@ impl MagicSock {
             ping_waiters: Default::default(),
             relay_paths: Default::default(),
             handshake_generation: std::sync::atomic::AtomicU32::new(0),
+            relay_manager: Default::default(),
+            relay_outbox: Default::default(),
+            relay_outbox_ready: tokio::sync::Notify::new(),
             #[cfg(test)]
             allow_loopback_relay: AtomicBool::new(false),
             #[cfg(test)]
@@ -1880,6 +1892,7 @@ impl MagicSock {
         drop(a2d);
 
         lock(&self.relay_paths).retain(live);
+        lock(&self.relay_manager).retain_peers(live);
     }
 
     /// Send a disco ping to every candidate endpoint of every known peer whose path needs
@@ -2532,6 +2545,8 @@ impl MagicSock {
     ///   nonexistent relay source.
     /// - [`Inbound::CallMeMaybeVia`] starts a peer-relay bind handshake against the relay server
     ///   the peer named, whose relay addresses go through the same sanitizer.
+    /// - [`Inbound::AllocateUdpRelayEndpointsResponse`] answers an allocation request we sent to a
+    ///   relay server; see `MagicSock::handle_allocate_response`.
     /// - [`Inbound::Ping`] is answered with a pong addressed to `src.node_key` over DERP (upstream
     ///   `Conn.handlePingLocked` with a non-zero `derpNodeSrc`); see
     ///   `MagicSock::answer_derp_ping`. Nothing is learned from it.
@@ -2609,6 +2624,15 @@ impl MagicSock {
                         .disco_call_me_maybe_via_recv_rejected
                         .inc();
                 }
+                RelayedDisco::Consumed
+            }
+            Ok(Inbound::AllocateUdpRelayEndpointsResponse {
+                sender,
+                generation,
+                endpoint,
+            }) => {
+                self.handle_allocate_response(sender, generation, endpoint, derp_node_src)
+                    .await;
                 RelayedDisco::Consumed
             }
             Ok(other) => {
@@ -4150,6 +4174,154 @@ impl UnderlayTransport for DirectTransport {
             .into_iter()
             .map(|(peer, packets)| Ok((peer, ReceivedPackets::Many(packets.into_iter()))))
             .collect::<Vec<_>>()
+    }
+}
+
+/// Maximum `CallMeMaybeVia` frames waiting in [`MagicSock::relay_outbox`]. Each one answers an
+/// allocation response, and at most one request per relay server and peer is in flight, so a full
+/// outbox means the runtime is not draining it; dropping a frame costs a relay path, nothing else.
+const MAX_RELAY_OUTBOX: usize = 64;
+
+// -----------------------------------------------------------------------------------------
+// Peer-relay allocation client (upstream `wgengine/magicsock/relaymanager.go`). The state machine
+// is `crate::relay_manager`; these are its hooks into the socket.
+// -----------------------------------------------------------------------------------------
+impl MagicSock {
+    /// Replace the set of peer relay servers this node may ask for endpoints (Go
+    /// `Conn.updateRelayServersSet`). An empty set turns the allocation client off, which is also
+    /// how the caller applies Go's `relayClientEnabled` (`disable-relay-client`, `only-tcp-443`).
+    pub fn set_relay_servers(&self, servers: impl IntoIterator<Item = RelayServer>) {
+        lock(&self.relay_manager).set_servers(servers);
+    }
+
+    /// Whether any peer relay server is known.
+    pub fn has_relay_servers(&self) -> bool {
+        lock(&self.relay_manager).has_servers()
+    }
+
+    /// Run one round of the allocation client for `peers`, each a `(node key, disco key)` of a
+    /// peer the caller has already found relay capable and active.
+    ///
+    /// Starts relay path discovery for each peer that wants it (Go
+    /// `endpoint.wantUDPRelayPathDiscoveryLocked`), resends requests due a retry, and returns the
+    /// sealed allocation requests the caller must send over DERP to each relay server's node key.
+    /// Sends nothing in TCP-443-only mode (Go's `relayClientEnabled` is false under
+    /// `only-tcp-443`).
+    pub fn relay_discovery(
+        &self,
+        now: Instant,
+        peers: &[(NodePublicKey, DiscoPublicKey)],
+    ) -> Vec<(NodePublicKey, Vec<u8>)> {
+        if self.only_tcp_443() {
+            return Vec::new();
+        }
+        // Read path trust before taking the manager lock, so the two locks are never held together.
+        let states: Vec<_> = peers
+            .iter()
+            .map(|(node, disco)| {
+                let paths = PeerPathState {
+                    trusted_direct: self.best_addr(disco).is_some(),
+                    trusted_relay: self.relay_path(disco).is_some(),
+                };
+                (*node, *disco, paths)
+            })
+            .collect();
+        let us = self.our_disco.public_key();
+        let requests = {
+            let mut m = lock(&self.relay_manager);
+            let mut requests = m.poll(now);
+            for (node, disco, paths) in states {
+                if m.want_discovery(&disco, now, paths) {
+                    requests.extend(m.start_discovery(disco, node, us, now));
+                }
+            }
+            requests
+        };
+        requests
+            .into_iter()
+            .filter_map(|r| {
+                match disco::seal_allocate_request(
+                    &self.our_disco,
+                    &r.server.disco_key,
+                    r.client_disco,
+                    r.generation,
+                ) {
+                    Ok(frame) => Some((r.server.node_key, frame)),
+                    Err(e) => {
+                        tracing::debug!(error = %e, "sealing relay allocation request");
+                        None
+                    }
+                }
+            })
+            .collect()
+    }
+
+    /// Take the sealed `CallMeMaybeVia` frames waiting to go to peers over DERP, as
+    /// `(peer node key, frame)`.
+    pub fn take_relay_outbox(&self) -> Vec<(NodePublicKey, Vec<u8>)> {
+        core::mem::take(&mut *lock(&self.relay_outbox))
+    }
+
+    /// Wait until [`take_relay_outbox`](Self::take_relay_outbox) may have something to return.
+    pub async fn relay_outbox_ready(&self) {
+        self.relay_outbox_ready.notified().await;
+    }
+
+    /// Act on a relay server's answer to our allocation request (Go `Conn.handleDiscoMessage` for
+    /// `AllocateUDPRelayEndpointResponse`, `wgengine/magicsock/magicsock.go:2531-2586`, then
+    /// `relayManager.handleNewServerEndpointRunLoop`, `wgengine/magicsock/relaymanager.go:767-872`).
+    ///
+    /// `derp_node_src` is the node key of the DERP connection the response arrived on. As in Go,
+    /// the disco key that sealed the response must be the one the netmap gives that node ("from
+    /// peer via DERP whose netmap discokey != disco source"), and the response must answer a
+    /// request in flight to that node. Then, as Go does, we tell the peer with a `CallMeMaybeVia`
+    /// and start our own bind handshake with the relay server.
+    async fn handle_allocate_response(
+        &self,
+        sender: DiscoPublicKey,
+        generation: u32,
+        endpoint: RelayServerEndpoint,
+        derp_node_src: &NodePublicKey,
+    ) {
+        if !self.call_me_maybe_sender_allowed(&sender, derp_node_src) {
+            return;
+        }
+        let allocated =
+            lock(&self.relay_manager).on_response(derp_node_src, &sender, generation, endpoint);
+        let Some(allocated) = allocated else {
+            tracing::trace!(
+                server = %derp_node_src,
+                generation,
+                "ignoring relay allocation response that answers no request in flight"
+            );
+            return;
+        };
+        tracing::debug!(
+            server = %allocated.server.node_key,
+            peer = %allocated.peer_disco,
+            vni = allocated.endpoint.vni,
+            "relay server allocated an endpoint"
+        );
+        // Go sends the `CallMeMaybeVia` whether or not it starts a handshake itself.
+        match disco::seal_call_me_maybe_via(
+            &self.our_disco,
+            &allocated.peer_disco,
+            &allocated.endpoint,
+        ) {
+            Ok(frame) => {
+                let mut outbox = lock(&self.relay_outbox);
+                if outbox.len() < MAX_RELAY_OUTBOX {
+                    outbox.push((allocated.peer_node, frame));
+                    drop(outbox);
+                    self.relay_outbox_ready.notify_one();
+                } else {
+                    tracing::debug!("relay outbox full, dropping call-me-maybe-via");
+                }
+            }
+            Err(e) => tracing::debug!(error = %e, "sealing call-me-maybe-via"),
+        }
+        self.start_relay_handshake(allocated.peer_disco, allocated.endpoint)
+            .await;
     }
 }
 
@@ -7301,6 +7473,194 @@ mod tests {
     /// A `CallMeMaybeVia` sealed by the peer's disco key but relayed over DERP from a different,
     /// relay-capable node starts no handshake; the same frame from the peer's own node key does.
     /// Go: "from peer via DERP whose netmap discokey != disco source".
+    /// A relay server node: its node key (the DERP destination) and its node disco key (what the
+    /// allocation request is sealed to). The endpoint it allocates names a *different* disco key,
+    /// the relay server's own, which [`RelayFixture::server`] holds.
+    struct RelayNode {
+        node_key: NodePublicKey,
+        disco: DiscoPrivateKey,
+    }
+
+    impl RelayNode {
+        fn new() -> Self {
+            Self {
+                node_key: ts_keys::NodePrivateKey::random().public_key(),
+                disco: DiscoPrivateKey::random(),
+            }
+        }
+
+        fn server(&self) -> RelayServer {
+            RelayServer {
+                node_key: self.node_key,
+                disco_key: self.disco.public_key(),
+            }
+        }
+
+        /// Open an allocation request this node received, returning its pair and generation.
+        fn open_request(&self, mut frame: Vec<u8>) -> ([DiscoPublicKey; 2], u32) {
+            match disco::open(&self.disco, &mut frame).unwrap() {
+                Inbound::AllocateUdpRelayEndpointsRequest {
+                    client_disco,
+                    generation,
+                    ..
+                } => (client_disco, generation),
+                other => panic!("expected an allocation request, got {other:?}"),
+            }
+        }
+    }
+
+    /// The whole allocation client against a stand-in relay server: the request goes over DERP to
+    /// the relay node, sealed to its disco key with the sorted pair (Go
+    /// `allocateServerEndpoint`); the response produces a `CallMeMaybeVia` to the peer carrying the
+    /// allocated endpoint and our own bind message to the relay server (Go
+    /// `handleNewServerEndpointRunLoop`, `relaymanager.go:835-872`).
+    #[tokio::test]
+    async fn an_allocated_endpoint_is_sent_to_the_peer_and_handshaken() {
+        let us = DiscoPrivateKey::random();
+        let fx = RelayFixture::new(41);
+        let relay = RelayNode::new();
+        let (a, mut sends) = relay_client(&us).await;
+        a.set_relay_servers([relay.server()]);
+        assert!(a.has_relay_servers());
+
+        let now = Instant::now();
+        let peers = [(fx.peer_node, fx.peer.public_key())];
+        let mut out = a.relay_discovery(now, &peers);
+        assert_eq!(out.len(), 1, "one request per relay server");
+        let (to, frame) = out.pop().unwrap();
+        assert_eq!(
+            to, relay.node_key,
+            "the request goes to the relay node over DERP"
+        );
+        let (pair, generation) = relay.open_request(frame);
+        assert_eq!(
+            pair,
+            crate::relay_manager::sorted_pair(us.public_key(), fx.peer.public_key())
+        );
+        assert!(
+            a.relay_discovery(now, &peers).is_empty(),
+            "no second discovery within Go's 30s floor"
+        );
+        assert!(sends.try_recv().is_err(), "nothing on the relay leg yet");
+
+        let mut response = disco::seal_allocate_response(
+            &relay.disco,
+            &us.public_key(),
+            generation,
+            &fx.endpoint(us.public_key()),
+        )
+        .unwrap();
+        assert_eq!(
+            a.handle_relayed_disco(&mut response, derp_src_of(relay.node_key))
+                .await,
+            RelayedDisco::Consumed
+        );
+
+        let mut outbox = a.take_relay_outbox();
+        assert_eq!(outbox.len(), 1);
+        let (to, mut via) = outbox.pop().unwrap();
+        assert_eq!(to, fx.peer_node, "the call-me-maybe-via goes to the peer");
+        match disco::open(&fx.peer, &mut via).unwrap() {
+            Inbound::CallMeMaybeVia { sender, endpoint } => {
+                assert_eq!(sender, us.public_key());
+                assert_eq!(endpoint, fx.endpoint(us.public_key()));
+            }
+            other => panic!("expected a call-me-maybe-via, got {other:?}"),
+        }
+
+        let (dst, wire) = sends.try_recv().expect("our bind message must be sent");
+        assert_eq!(dst, fx.addr);
+        let mut bind = expect_relay_frame(&wire, fx.vni, true);
+        assert!(matches!(
+            disco::open(&fx.server, &mut bind).unwrap(),
+            Inbound::BindUdpRelayEndpoint { .. }
+        ));
+    }
+
+    /// The response must come over the relay node's own DERP connection, sealed by its netmap disco
+    /// key, and answer the request in flight (Go `magicsock.go:2555-2585` and
+    /// `relaymanager.go:1084-1087`). Anything else is ignored without a trace on the wire.
+    #[tokio::test]
+    async fn an_allocation_response_that_answers_no_request_is_ignored() {
+        let us = DiscoPrivateKey::random();
+        let fx = RelayFixture::new(42);
+        let relay = RelayNode::new();
+        let a = Arc::new(
+            MagicSock::bind(
+                localhost(),
+                us.clone(),
+                ts_keys::NodePrivateKey::random().public_key(),
+            )
+            .await
+            .unwrap()
+            .with_binding_verifier(verifier_for(relay.disco.public_key(), relay.node_key))
+            .with_peer_cap_version(all_relay_capable()),
+        );
+        a.allow_loopback_relay();
+        let mut sends = a.tap_relay_sends();
+        a.set_relay_servers([relay.server()]);
+        let (_, frame) = a
+            .relay_discovery(Instant::now(), &[(fx.peer_node, fx.peer.public_key())])
+            .pop()
+            .unwrap();
+        let (_, generation) = relay.open_request(frame);
+        let respond = |generation| {
+            disco::seal_allocate_response(
+                &relay.disco,
+                &us.public_key(),
+                generation,
+                &fx.endpoint(us.public_key()),
+            )
+            .unwrap()
+        };
+
+        // Relayed by another node.
+        let other = ts_keys::NodePrivateKey::random().public_key();
+        a.handle_relayed_disco(&mut respond(generation), derp_src_of(other))
+            .await;
+        // A stale generation.
+        a.handle_relayed_disco(&mut respond(generation + 1), derp_src_of(relay.node_key))
+            .await;
+        assert!(a.take_relay_outbox().is_empty());
+        assert!(sends.try_recv().is_err());
+
+        // The real answer still works afterwards: the request stayed in flight.
+        a.handle_relayed_disco(&mut respond(generation), derp_src_of(relay.node_key))
+            .await;
+        assert_eq!(a.take_relay_outbox().len(), 1);
+        assert!(sends.try_recv().is_ok());
+    }
+
+    /// An unanswered request is sent once more after three seconds, even for a peer that is no
+    /// longer passed in, and nothing at all goes out in TCP-443-only mode.
+    #[tokio::test]
+    async fn an_unanswered_request_is_retried_once_and_tcp_443_only_sends_none() {
+        let us = DiscoPrivateKey::random();
+        let fx = RelayFixture::new(43);
+        let relay = RelayNode::new();
+        let (a, _sends) = relay_client(&us).await;
+        a.set_relay_servers([relay.server()]);
+        let t0 = Instant::now();
+        let first = a.relay_discovery(t0, &[(fx.peer_node, fx.peer.public_key())]);
+        let (_, first_gen) = relay.open_request(first[0].1.clone());
+
+        let retry = a.relay_discovery(t0 + Duration::from_secs(3), &[]);
+        assert_eq!(retry.len(), 1);
+        assert_eq!(relay.open_request(retry[0].1.clone()).1, first_gen);
+        assert!(
+            a.relay_discovery(t0 + Duration::from_secs(4), &[])
+                .is_empty()
+        );
+
+        let b = relay_client(&DiscoPrivateKey::random()).await.0;
+        b.set_relay_servers([relay.server()]);
+        b.set_only_tcp_443(true);
+        assert!(
+            b.relay_discovery(t0, &[(fx.peer_node, fx.peer.public_key())])
+                .is_empty()
+        );
+    }
+
     #[tokio::test]
     async fn call_me_maybe_via_is_bound_to_the_derp_sender() {
         let our_disco = DiscoPrivateKey::random();
