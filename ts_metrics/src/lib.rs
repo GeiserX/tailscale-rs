@@ -64,6 +64,7 @@ impl MetricType {
 pub struct Metric {
     name: &'static str,
     typ: MetricType,
+    reason: Option<&'static str>,
     value: AtomicU64,
 }
 
@@ -74,17 +75,29 @@ impl Metric {
     /// Panics if `name` is empty or contains a character outside `[A-Za-z0-9_]` (matching Go's
     /// `isIllegalMetricRune`). Names are constants, so this fails fast at startup, never in prod.
     pub fn new_counter(name: &'static str) -> &'static Metric {
-        Self::register(name, MetricType::Counter)
+        Self::register(name, MetricType::Counter, None)
     }
 
     /// Create and register a gauge named `name`. Same name rules as [`Metric::new_counter`].
     pub fn new_gauge(name: &'static str) -> &'static Metric {
-        Self::register(name, MetricType::Gauge)
+        Self::register(name, MetricType::Gauge, None)
     }
 
-    fn register(name: &'static str, typ: MetricType) -> &'static Metric {
+    /// Register a counter in a family partitioned by a fixed `reason` label.
+    /// As for the name, only non-empty ASCII alphanumerics and underscores are accepted.
+    /// Use a static set of reasons, never peer-provided strings.
+    pub fn new_counter_with_reason(name: &'static str, reason: &'static str) -> &'static Metric {
+        assert!(is_valid_name(reason), "illegal metric reason: {reason:?}");
+        Self::register(name, MetricType::Counter, Some(reason))
+    }
+
+    fn register(
+        name: &'static str,
+        typ: MetricType,
+        reason: Option<&'static str>,
+    ) -> &'static Metric {
         assert!(is_valid_name(name), "illegal metric name: {name:?}");
-        registry().register(name, typ)
+        registry().register(name, typ, reason)
     }
 
     /// The metric's name.
@@ -125,17 +138,25 @@ struct Registry {
 }
 
 impl Registry {
-    fn register(&self, name: &'static str, typ: MetricType) -> &'static Metric {
+    fn register(
+        &self,
+        name: &'static str,
+        typ: MetricType,
+        reason: Option<&'static str>,
+    ) -> &'static Metric {
         let mut metrics = self.metrics.lock().unwrap();
         // A duplicate name is a programming error; in Go it panics. Return the existing one instead
         // of leaking a second — but assert in debug to surface the mistake.
-        if let Some(existing) = metrics.iter().find(|m| m.name == name) {
+        if let Some(existing) = metrics.iter().find(|m| {
+            m.name == name && (reason.is_none() || m.reason.is_none() || m.reason == reason)
+        }) {
             debug_assert!(false, "duplicate metric registered: {name:?}");
             return existing;
         }
         let metric: &'static Metric = Box::leak(Box::new(Metric {
             name,
             typ,
+            reason,
             value: AtomicU64::new(0),
         }));
         metrics.push(metric);
@@ -145,7 +166,7 @@ impl Registry {
     /// Snapshot the registered metrics, sorted by name (stable, deterministic export order).
     fn snapshot(&self) -> Vec<&'static Metric> {
         let mut v = self.metrics.lock().unwrap().clone();
-        v.sort_by_key(|m| m.name);
+        v.sort_by_key(|m| (m.name, m.reason));
         v
     }
 }
@@ -165,16 +186,25 @@ fn is_valid_name(name: &str) -> bool {
 
 /// Render every registered metric in Prometheus text exposition format, sorted by name. Mirrors Go
 /// `clientmetric.WritePrometheusExpositionFormat`: per metric a `# TYPE <name> <kind>` line followed
-/// by a `<name> <value>` line.
+/// by one sample line per reason, or a single unlabelled sample.
 pub fn write_prometheus() -> String {
     let mut out = String::new();
+    let mut family = None;
     for m in registry().snapshot() {
-        out.push_str("# TYPE ");
+        if family != Some(m.name) {
+            out.push_str("# TYPE ");
+            out.push_str(m.name);
+            out.push(' ');
+            out.push_str(m.typ.prometheus_token());
+            out.push('\n');
+            family = Some(m.name);
+        }
         out.push_str(m.name);
-        out.push(' ');
-        out.push_str(m.typ.prometheus_token());
-        out.push('\n');
-        out.push_str(m.name);
+        if let Some(reason) = m.reason {
+            out.push_str("{reason=\"");
+            out.push_str(reason);
+            out.push_str("\"}");
+        }
         out.push(' ');
         out.push_str(&m.value().to_string());
         out.push('\n');
@@ -197,6 +227,23 @@ mod tests {
         let out = write_prometheus();
         assert!(out.contains("# TYPE ts_metrics_test_counter_a counter\n"));
         assert!(out.contains("ts_metrics_test_counter_a 4\n"));
+    }
+
+    #[test]
+    fn drop_reasons_share_one_type_line_but_not_counts() {
+        let name = "ts_metrics_test_drops_total";
+        Metric::new_counter_with_reason(name, "queue_full").inc();
+        Metric::new_counter_with_reason(name, "acl").add(2);
+        let out = write_prometheus();
+        assert_eq!(out.matches(&format!("# TYPE {name} counter\n")).count(), 1);
+        assert!(out.contains(&format!("{name}{{reason=\"acl\"}} 2\n")));
+        assert!(out.contains(&format!("{name}{{reason=\"queue_full\"}} 1\n")));
+    }
+
+    #[test]
+    #[should_panic(expected = "illegal metric reason")]
+    fn reason_cannot_inject_a_label() {
+        Metric::new_counter_with_reason("ts_metrics_test_bad_reason", "x\",node=\"y");
     }
 
     #[test]
