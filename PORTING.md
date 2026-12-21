@@ -2438,9 +2438,12 @@ the page.
   applicable: deliberate divergence, and it should stay one.** Upstream's `Reconfig` returned on
   any `router.Set` error before its DNS block ran, so a host where route programming always fails
   never learned about MagicDNS at all; upstream now records the router error, still calls
-  `dns.Set`, and joins the errors. This tree does the opposite on purpose: `ts_runtime::tun_actor`
-  logs `"host route programming failed; TUN idle (fail-closed)"`, tears the host state down and
-  returns, so the interface never carries traffic it cannot route. Pointing the host resolver at
+  `dns.Set`, and joins the errors. This tree does the opposite on purpose: when the first route apply
+  on a new TUN fails, `ts_runtime::tun_actor` logs `"host route programming failed; stopping the
+  runtime"`, tears the host state down and stops, and the runtime shuts down as it does when the
+  TUN itself cannot be created (Go `cmd/tailscaled/tailscaled.go:900-905`), so the interface never
+  carries traffic it cannot route. A later failed update keeps the last good routes and DNS and
+  reports router health. Pointing the host resolver at
   `100.100.100.100` while the TUN is being torn down would point it at an address nothing answers
   on. The fail-closed invariant outranks parity here — see the quality bar's rule 5 — and the
   Linux half of the same commit (per-interface IPv6 gating in `wgengine/router/osrouter`) is
