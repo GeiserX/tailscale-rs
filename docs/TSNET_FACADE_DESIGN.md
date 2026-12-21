@@ -290,9 +290,9 @@ Resolution order in `build_config` (honest and minimal):
 2. **`dir` set (no `store`)** → reuse `Config::default_with_key_file(dir/STATE_FILE)` — the engine's
    *own* key-file format and migration path (`KeyFileOld`→`KeyFileNew`), zero new serialization. This
    is the standard on-disk identity.
-3. **neither** → `Config::default()` ⇒ an ephemeral in-memory identity (fresh every run), loudly
-   documented. (A future refinement can mirror Go's default of `os.UserConfigDir()/tsnet-<binary>`;
-   deferred to avoid adding a directory-resolution dependency now.)
+3. **neither** → Go's default directory, `os.UserConfigDir()/tsnet-<binary>`, created `0700`, then
+   handled as in 2. An `ephemeral` node instead keeps `Config::default()`, a fresh in-memory identity
+   every run: control removes it anyway, and several such servers can share one process.
 
 The trait deliberately uses the general KV shape (not a `read_persist()/write_persist()` pair) so it
 stays forward-compatible: when the engine grows prefs/netmap persistence, additional keys slot in

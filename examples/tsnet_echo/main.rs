@@ -48,8 +48,8 @@ struct Args {
     /// Directory to persist this node's identity in (Go `tsnet.Server.Dir`).
     ///
     /// Created if it doesn't exist. Reusing the same directory across runs keeps a stable node
-    /// identity instead of re-registering every boot. Omit `--dir` (pass an empty value) for an
-    /// ephemeral in-memory identity (fresh every run).
+    /// identity instead of re-registering every boot. Pass an empty value to use Go's default
+    /// directory, `UserConfigDir/tsnet-<program>`.
     #[arg(short = 'd', long, default_value = "tsnet_echo_state")]
     dir: PathBuf,
 
@@ -105,7 +105,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     srv.hostname = args.hostname;
     srv.auth_key = args.auth_key;
     srv.control_url = args.control_url.map(|u| u.to_string());
-    // An empty `--dir` selects an ephemeral in-memory identity (Go: neither `Dir` nor `Store` set).
+    // An empty `--dir` selects Go's default state directory (neither `Dir` nor `Store` set).
     if !args.dir.as_os_str().is_empty() {
         srv.dir = Some(args.dir);
     }
