@@ -54,7 +54,7 @@ These are the capabilities singled out for this audit. Full technical detail for
 |---|---|---|---|---|
 | 1 | **Loopback dual-credential + in-process LocalAPI server** | **PARTIAL** | On `Device` the SOCKS5 half ships with **one** credential. The `tsnet::Server` facade adds the second credential (`Loopback.local_api_cred`, `src/tsnet.rs:469`) and an in-process LocalAPI server (`src/tsnet.rs:1326-1332`) that answers `GET /localapi/v0/status` only (`:1577-1590`). The rest of the LocalAPI, the HTTP-CONNECT half and SOCKS5 UDP ASSOCIATE/BIND are missing. | `tsr-ask7` |
 | 2 | **`LogtailWriter`** | **ABSENT** | No logtail uploader / support-log `io.Writer`. The whole logtail transport is absent; logging is local `tracing` only. | (under `tsr-reh3`) |
-| 3 | **`Dir` / `FileStore` state-root** | **PRESENT** (facade) | The `tsnet::Server` facade has a `StateStore` trait (`src/tsnet.rs:140`), `FileStore` (`:152`), `MemStore` (`:191`), `Server.dir` and `Server.store` (`:614`, `:618`), and a netmap cache under the dir (`:709`). One difference: with no dir and no store the identity is fresh every run while `ephemeral` defaults to false, so stale nodes pile up (2026-10-14 row R8). | (see §5.3) |
+| 3 | **`Dir` / `FileStore` state-root** | **PRESENT** (facade) | The `tsnet::Server` facade has a `StateStore` trait (`src/tsnet.rs:140`), `FileStore` (`:152`), `MemStore` (`:191`), `Server.dir` and `Server.store` (`:614`, `:618`), and a netmap cache under the dir (`:709`). With no dir and no store a persistent server uses Go's default `UserConfigDir/tsnet-<prog>`; an ephemeral one keeps a fresh in-memory identity. | (see §5.3) |
 | 4 | **`GetRootPath` / `Sys()`** | **ABSENT (by design)** | No `GetRootPath` method; the caller sets `Server.dir` directly. `Sys()`'s subsystem handle is replaced by typed accessors (`self_node`/`status`/`watch_netmap`/`whois`/`netcheck`). | `tsr-reh3` |
 | 5 | **First-class `ListenSSH` / `LocalClient` handle** | `ListenSSH` **PRESENT** (superset); `LocalClient` handle **PRESENT** (facade) | `Device::listen_ssh` is a first-class turnkey method (+ `serve_ssh`/`serve_ssh_tui`/`authorize_ssh`), feature-gated `ssh`, login-shell PTY only. The `tsnet::Server` facade returns a `LocalClient` from `Server::local_client` (`src/tsnet.rs:945`); on `Device` the LocalClient methods (Status/WhoIs/Ping/…) live directly on `Device`. | `tsr-v5gw` (SSH exec/SFTP) |
 
@@ -230,8 +230,9 @@ allowed only for `Ephemeral` nodes (:802–807).
 (`src/tsnet.rs:132-237`, `:637-644`). It writes accepted key rotations back to the selected store, unless a `Server::configure` hook
 replaced the loaded identity keys: then write-back to that store is off, and `Device::watch_key_state`
 reports later rotations instead. It also roots a cold-start netmap cache under `dir` (`src/tsnet.rs:664-666`, `:886-918`). **Delta vs Go:** the
-store round-trips the identity blob, not prefs or full node state. With neither `dir` nor `store`, the
-facade uses a fresh in-memory identity on each run (`src/tsnet.rs:642-644`).
+store round-trips the identity blob, not prefs or full node state. With neither `dir` nor `store`, a
+persistent server uses Go's default `UserConfigDir/tsnet-<prog>`; an ephemeral one uses a fresh
+in-memory identity on each run, where Go would still default the directory.
 
 ### 5.4 `GetRootPath` / `Sys()` — **ABSENT (by design)** (`tsr-reh3`)
 

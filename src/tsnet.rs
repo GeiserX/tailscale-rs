@@ -212,8 +212,8 @@ impl StateStore for FileStore {
 }
 
 /// An in-memory [`StateStore`] (Go `mem.Store`): identity is regenerated every run and never
-/// persisted. This is the implicit behavior when neither [`Server::dir`] nor [`Server::store`] is
-/// set; provide it explicitly to be unambiguous.
+/// persisted. An [`ephemeral`](Server::ephemeral) server with neither [`Server::dir`] nor
+/// [`Server::store`] behaves like this; a persistent one defaults to a state directory instead.
 #[derive(Default)]
 pub struct MemStore {
     inner: std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
@@ -643,12 +643,15 @@ pub struct Server {
     pub audience: Option<String>,
 
     /// State directory (Go `Dir`). Persists node **identity keys** to `dir/`[`STATE_FILE`] via the
-    /// engine's key-file format. Absent `store`, this is the standard on-disk identity.
+    /// engine's key-file format. Absent `store`, this is the standard on-disk identity. When unset
+    /// on a persistent node with no `store`, it defaults to Go's `UserConfigDir/tsnet-<prog>`
+    /// (for example `~/.config/tsnet-myapp` on Linux), created with mode `0700`.
     /// Use a private directory. On Windows the key file inherits the directory's permissions.
     pub dir: Option<PathBuf>,
 
     /// A pluggable state store (Go `Store`). Takes precedence over [`Server::dir`]. `None` + no
-    /// `dir` ⇒ an ephemeral in-memory identity (fresh every run).
+    /// `dir` ⇒ the default state directory, or a fresh in-memory identity every run for an
+    /// [`ephemeral`](Server::ephemeral) node.
     pub store: Option<Arc<dyn StateStore>>,
 
     /// Run over a real kernel TUN interface instead of the userspace netstack (Go `Tun`) →
@@ -806,8 +809,8 @@ fn prog_name_from_exe(exe: &std::path::Path) -> Option<String> {
 ///
 /// Go falls back to `"tsnet"` when `os.Executable` fails on js, wasip1, iOS and macOS, and fails
 /// `Start` on other systems, because it also needs the path for its default state directory. This
-/// facade has no default state directory (no [`Server::dir`] means no persistence), so the path is
-/// only a hostname hint here: it falls back to `"tsnet"` everywhere instead of refusing to start.
+/// facade falls back to `"tsnet"` everywhere instead of refusing to start, so the default state
+/// directory is then `tsnet-tsnet`, as on the Go systems that fall back.
 fn default_prog_name() -> Option<String> {
     match std::env::current_exe() {
         Ok(exe) => prog_name_from_exe(&exe),
@@ -815,8 +818,25 @@ fn default_prog_name() -> Option<String> {
     }
 }
 
+/// Go `os.UserConfigDir`: `%AppData%` on Windows, `$HOME/Library/Application Support` on Apple
+/// systems, else an absolute `$XDG_CONFIG_HOME` or `$HOME/.config`. `None` where Go returns an
+/// error.
+fn user_config_dir(get_env: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    if cfg!(windows) {
+        get_env("AppData").map(PathBuf::from)
+    } else if cfg!(any(target_os = "macos", target_os = "ios")) {
+        get_env("HOME").map(|home| PathBuf::from(home).join("Library/Application Support"))
+    } else {
+        match get_env("XDG_CONFIG_HOME").map(PathBuf::from) {
+            Some(xdg) => xdg.is_absolute().then_some(xdg),
+            None => get_env("HOME").map(|home| PathBuf::from(home).join(".config")),
+        }
+    }
+}
+
 impl Server {
-    /// A new server with Go-default fields (not ephemeral, default control server, no persistence).
+    /// A new server with Go-default fields (not ephemeral, default control server, state under
+    /// the default directory, see [`Server::dir`]).
     pub fn new() -> Self {
         Self::default()
     }
@@ -834,6 +854,31 @@ impl Server {
     {
         self.configure = Some(Box::new(f));
         self
+    }
+
+    /// The state root the server persists under: [`Server::dir`], else Go's default
+    /// `UserConfigDir/tsnet-<prog>` (`tsnet/tsnet.go:874-888`). `None` with an explicit
+    /// [`Server::store`] (which holds the identity itself) or for an [`ephemeral`](Server::ephemeral)
+    /// node. Go also defaults the directory for ephemeral nodes; here they keep a fresh in-memory
+    /// identity, since control removes them anyway and several can then run in one process.
+    fn state_root(
+        &self,
+        get_env: &impl Fn(&str) -> Option<String>,
+    ) -> Result<Option<PathBuf>, Error> {
+        if let Some(dir) = &self.dir {
+            return Ok(Some(dir.clone()));
+        }
+        if self.store.is_some() || self.ephemeral {
+            return Ok(None);
+        }
+        let config = user_config_dir(get_env).ok_or_else(|| {
+            Error::Store(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "no user config directory for the default tsnet state; set Server::dir",
+            ))
+        })?;
+        let prog = default_prog_name().unwrap_or_default();
+        Ok(Some(config.join(format!("tsnet-{prog}"))))
     }
 
     /// Resolve the node identity [`PersistState`] from the configured store/dir, or `None` for an
@@ -868,7 +913,7 @@ impl Server {
         get_env: impl Fn(&str) -> Option<String>,
     ) -> Result<Config, Error> {
         Ok(self
-            .build_config_at_with_env(self.key_dest()?, get_env)
+            .build_config_at_with_env(self.key_dest()?, self.dir.as_deref(), get_env)
             .await?
             .0)
     }
@@ -893,8 +938,14 @@ impl Server {
     }
 
     /// The identity destination: the store, else `dir/`[`STATE_FILE`] made absolute.
+    #[cfg(test)]
     fn key_dest(&self) -> Result<Option<KeyDest>, Error> {
-        Ok(match (&self.store, &self.dir) {
+        self.key_dest_in(self.dir.as_deref())
+    }
+
+    /// [`Server::key_dest`] with `root` standing in for [`Server::dir`].
+    fn key_dest_in(&self, root: Option<&std::path::Path>) -> Result<Option<KeyDest>, Error> {
+        Ok(match (&self.store, root) {
             (Some(store), _) => {
                 let id = match store.identity_path().map_err(Error::Store)? {
                     Some(path) => KeyId::File(path.to_owned()),
@@ -912,11 +963,12 @@ impl Server {
     }
 
     /// [`Server::build_config`] over the identity destination `dest`.
+    #[cfg(test)]
     async fn build_config_at(
         &self,
         dest: Option<KeyDest>,
     ) -> Result<(Config, Option<KeyDest>), Error> {
-        self.build_config_at_with_env(dest, crate::config::non_empty_env)
+        self.build_config_at_with_env(dest, self.dir.as_deref(), crate::config::non_empty_env)
             .await
     }
 
@@ -924,6 +976,7 @@ impl Server {
     async fn build_config_at_with_env(
         &self,
         mut dest: Option<KeyDest>,
+        root: Option<&std::path::Path>,
         get_env: impl Fn(&str) -> Option<String>,
     ) -> Result<(Config, Option<KeyDest>), Error> {
         // Base: reuse the engine's own key-file load-or-init when a `dir` is set and no custom store
@@ -972,8 +1025,8 @@ impl Server {
         // Its own subdirectory, not `dir` itself, so discarding the cache can never touch the
         // identity keys sharing that root.
         // Reuse the absolute root reserved before boot I/O, even across a chdir.
-        // An explicit store leaves the cache rooted independently at Server::dir.
-        if let Some(dir) = &self.dir {
+        // An explicit store leaves the cache rooted independently at the state root.
+        if let Some(dir) = root {
             config.netmap_cache_dir = Some(match &dest {
                 Some(KeyDest::File(path, _)) => path.with_file_name(NETMAP_CACHE_DIR),
                 _ => std::path::absolute(dir.join(NETMAP_CACHE_DIR)).map_err(Error::Store)?,
@@ -1010,7 +1063,28 @@ impl Server {
 
     /// Build + start the wrapped device from the current fields.
     async fn build_and_start(&self) -> Result<Arc<Device>, Error> {
-        let (mut config, dest) = self.build_config_at(self.key_dest()?).await?;
+        // Report a bad control URL before the default state directory is created.
+        let default_root = self.dir.is_none() && self.store.is_none() && !self.ephemeral;
+        if default_root
+            && let Some(raw) = Self::field_or_env(
+                &self.control_url,
+                crate::config::CONTROL_URL_VAR,
+                &crate::config::non_empty_env,
+            )
+        {
+            raw.parse::<url::Url>().map_err(Error::InvalidControlUrl)?;
+        }
+        let root = self.state_root(&crate::config::non_empty_env)?;
+        if let Some(root) = root.as_deref().filter(|_| self.dir.is_none()) {
+            crate::state_file::mk_state_dir(root).map_err(Error::Store)?;
+        }
+        let (mut config, dest) = self
+            .build_config_at_with_env(
+                self.key_dest_in(root.as_deref())?,
+                root.as_deref(),
+                crate::config::non_empty_env,
+            )
+            .await?;
 
         // Install this facade's LocalAPI as the target of control's c2n `/remoteapi/localapi/*`
         // proxy, so the route table the loopback listener serves is the one control reaches. The
@@ -2309,12 +2383,79 @@ mod tests {
 
     #[test]
     fn server_default_is_go_shaped() {
-        // Go's zero-value Server is not ephemeral and has no persistence.
+        // Go's zero-value Server is not ephemeral and has no explicit Dir or Store.
         let s = Server::new();
         assert!(!s.ephemeral);
         assert!(s.dir.is_none());
         assert!(s.store.is_none());
         assert!(s.hostname.is_none());
+    }
+
+    fn env_of(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let vars: Vec<(String, String)> = vars
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        move |name| vars.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())
+    }
+
+    #[test]
+    fn a_persistent_server_defaults_to_the_go_state_dir() {
+        let env = env_of(&[
+            ("HOME", "/home/u"),
+            ("AppData", r"C:\Users\u\AppData\Roaming"),
+        ]);
+        let config = if cfg!(windows) {
+            PathBuf::from(r"C:\Users\u\AppData\Roaming")
+        } else if cfg!(any(target_os = "macos", target_os = "ios")) {
+            PathBuf::from("/home/u/Library/Application Support")
+        } else {
+            PathBuf::from("/home/u/.config")
+        };
+        let prog = default_prog_name().unwrap_or_default();
+        assert_eq!(
+            Server::new().state_root(&env).unwrap(),
+            Some(config.join(format!("tsnet-{prog}")))
+        );
+    }
+
+    #[test]
+    fn explicit_state_ephemeral_nodes_and_stores_skip_the_default_dir() {
+        let env = env_of(&[("HOME", "/home/u"), ("AppData", r"C:\x")]);
+        let mut srv = Server::new();
+        srv.dir = Some(PathBuf::from("/srv/state"));
+        assert_eq!(
+            srv.state_root(&env).unwrap(),
+            Some(PathBuf::from("/srv/state"))
+        );
+
+        let mut srv = Server::new();
+        srv.ephemeral = true;
+        assert_eq!(srv.state_root(&env).unwrap(), None);
+
+        let mut srv = Server::new();
+        srv.store = Some(Arc::new(MemStore::default()));
+        assert_eq!(srv.state_root(&env).unwrap(), None);
+    }
+
+    #[test]
+    fn no_user_config_dir_fails_like_go() {
+        let err = Server::new().state_root(&env_of(&[])).unwrap_err();
+        assert!(matches!(err, Error::Store(e) if e.kind() == std::io::ErrorKind::NotFound));
+    }
+
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
+    #[test]
+    fn xdg_config_home_wins_only_when_absolute() {
+        let prog = default_prog_name().unwrap_or_default();
+        let env = env_of(&[("XDG_CONFIG_HOME", "/xdg"), ("HOME", "/home/u")]);
+        assert_eq!(
+            Server::new().state_root(&env).unwrap(),
+            Some(PathBuf::from(format!("/xdg/tsnet-{prog}")))
+        );
+        // Go: "path in $XDG_CONFIG_HOME is relative" is an error, not a fallback to $HOME.
+        let env = env_of(&[("XDG_CONFIG_HOME", "rel"), ("HOME", "/home/u")]);
+        assert!(Server::new().state_root(&env).is_err());
     }
 
     #[test]
