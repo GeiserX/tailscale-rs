@@ -1183,19 +1183,33 @@ mod tests {
             .expect("shared receiver stays open");
         assert!(!first.is_empty());
 
+        // Stack A's output pipe is lossy and may still hold the burst's backlog, so a probe sent
+        // now can have its reset dropped on a full queue. Reading one batch does not prove the
+        // pump resumed either. So keep draining, and re-send the probe until its reset arrives.
         const PROBE_PORT: u16 = 55555;
-        assert!(pipe_a.tx.try_send(&ack(PROBE_PORT)));
         let found = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            while let Some(batch) = rx.recv().await {
-                if batch.iter().any(|p| is_reset_to(p.as_ref(), PROBE_PORT)) {
-                    return true;
+            loop {
+                // A full input queue drops the probe too; the next round re-sends it.
+                let _ = pipe_a.tx.try_send(&ack(PROBE_PORT));
+                let drained = tokio::time::timeout(std::time::Duration::from_millis(100), async {
+                    while let Some(batch) = rx.recv().await {
+                        if batch.iter().any(|p| is_reset_to(p.as_ref(), PROBE_PORT)) {
+                            return true;
+                        }
+                    }
+                    false
+                })
+                .await;
+                // On a timeout nothing for the probe came yet: the backlog is still draining or
+                // the probe's reset was dropped. Probe again.
+                if let Ok(found) = drained {
+                    return found;
                 }
             }
-            false
         })
         .await
         .expect("fresh reply arrives once dataplane drains");
-        assert!(found);
+        assert!(found, "the shared receiver closed before the probe's reset");
 
         pump_a.abort();
         drop(pump_a.await);

@@ -100,7 +100,8 @@ use ts_packetfilter::FilterExt;
 
 use crate::{
     magic_dns::{
-        ClientTransport, Decision, DnsView, check_response_size_and_set_tc, decide, forward_query,
+        ClientTransport, Decision, DnsView, check_response_size_and_set_tc, decide,
+        encode_formerr_header, forward_query,
     },
     packetfilter::LiveFilterRx,
 };
@@ -590,13 +591,22 @@ fn server_decide(
     host_resolver: Option<SocketAddr>,
 ) -> ServerDecision {
     let Ok(decoded) = decode_query(query) else {
-        // We can't parse it; answer FORMERR with a best-effort echo of the id if present.
-        let id = if query.len() >= 2 {
-            u16::from_be_bytes([query[0], query[1]])
-        } else {
-            0
-        };
-        return ServerDecision::Reply(encode_formerr(id));
+        // We can't parse it. Go's `HandlePeerDNSQuery` returns an error here and peerAPI answers
+        // HTTP 500 (ipn/ipnlocal/peerapi.go:901-908, net/dns/resolver/tsdns.go:511-514); we answer
+        // a parseable FORMERR instead so the peer gets a definite DNS answer. With a whole header
+        // it echoes the query's id and flags exactly as the MagicDNS responder does for the same
+        // bytes (Go `marshalResponse`, net/dns/resolver/tsdns.go:1233-1275,1488-1510).
+        return ServerDecision::Reply(match query.get(..12) {
+            Some(header) => encode_formerr_header(
+                u16::from_be_bytes([header[2], header[3]]),
+                u16::from_be_bytes([header[0], header[1]]),
+            ),
+            None => encode_formerr(
+                query
+                    .get(..2)
+                    .map_or(0, |id| u16::from_be_bytes([id[0], id[1]])),
+            ),
+        });
     };
 
     let canon = decoded.question.name.to_canon();
@@ -624,8 +634,9 @@ fn server_decide(
     }
 
     match decide(view, query) {
-        // Malformed (already handled above) — decide drops it; answer FORMERR defensively.
-        None => ServerDecision::Reply(encode_formerr(decoded.id)),
+        // `decide` drops only a message shorter than a DNS header, and `decode_query` has already
+        // accepted this one, so this arm is unreachable. Answer FORMERR rather than hang the peer.
+        None => ServerDecision::Reply(encode_formerr_header(query_flags, decoded.id)),
         // `decide` answers SERVFAIL only for an off-tailnet name it has nowhere to forward: the
         // tailnet configures no resolver for it, or only IPv6 ones. The host resolver is somewhere,
         // so forward it there like any other off-tailnet name. Go's `HandlePeerDNSQuery` does the
@@ -675,7 +686,8 @@ fn server_decide(
 }
 
 /// A `FORMERR` (format error, RCODE 1) response carrying only the transaction id. Used when the
-/// request body isn't a decodable DNS query, so the peer gets a definite (non-hanging) answer.
+/// request body is shorter than a DNS header, so there are no flags to echo, and the peer still
+/// gets a definite (non-hanging) answer.
 fn encode_formerr(id: u16) -> Vec<u8> {
     // 12-byte header: id, flags (QR=1, RCODE=1=FORMERR), zeroed counts.
     let mut msg = vec![0u8; 12];
@@ -1281,6 +1293,32 @@ mod tests {
             }
             ServerDecision::Forward { .. } => panic!("garbage must not forward"),
         }
+    }
+
+    /// A body with a whole DNS header but no parseable question gets the same FORMERR the
+    /// MagicDNS responder sends for the same bytes: id and flags echoed (OPCODE, RD, AD, CD as
+    /// sent, QR and AA set, RA mirroring RD), no question section. Go `marshalResponse`,
+    /// net/dns/resolver/tsdns.go:1233-1275,1488-1510.
+    #[test]
+    fn unparseable_body_with_header_echoes_flags_in_formerr() {
+        // id 0xBEEF; flags RD|AD|CD (0x0130); QDCOUNT=0, so the question cannot parse.
+        let query = [0xBE, 0xEF, 0x01, 0x30, 0, 0, 0, 0, 0, 0, 0, 0];
+        let resp = match server_decide(&view(&[]), &query, true, None) {
+            ServerDecision::Reply(resp) => resp,
+            ServerDecision::Forward { .. } => panic!("a malformed query must not forward"),
+        };
+        assert_eq!(&resp[0..2], &[0xBE, 0xEF], "id echoed");
+        assert_eq!(
+            u16::from_be_bytes([resp[2], resp[3]]),
+            0x85B1,
+            "QR|AA|RD|RA|AD|CD|FORMERR, not a bare QR|FORMERR"
+        );
+        assert_eq!(resp.len(), 12, "no question section");
+        let magic = match decide(&view(&[]), &query) {
+            Some(Decision::Reply(resp)) => resp,
+            _ => panic!("MagicDNS answers FORMERR for the same bytes"),
+        };
+        assert_eq!(resp, magic, "DoH and MagicDNS FORMERR are byte-identical");
     }
 
     // ---------------------------------------------------------------------------------------------
