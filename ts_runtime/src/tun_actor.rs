@@ -1695,11 +1695,10 @@ async fn send_local_reply(device: &Arc<AsyncTunTransport>, pkt: Vec<u8>, what: &
 ///     a local `JoinSet` ([`run_forward`]) so one slow upstream never head-of-line-blocks the
 ///     ENTIRE TUN uplink (all application traffic, not just DNS).
 ///
-/// BACKPRESSURE: in-flight forwards are capped at `MAX_INFLIGHT_FORWARDS` to avoid trading
-/// HOL-blocking for unbounded task growth under a DNS flood; at the cap one completed forward is
-/// reaped synchronously (`join_next`) before spawning the next. This back-pressures *new DNS
-/// forwards only* — the non-DNS uplink and the inline fast paths are never blocked. Returns when
-/// the overlay send half (`up`) is closed (the dataplane went away).
+/// BOUND: in-flight forwards are capped at [`MAX_TUN_INFLIGHT_FORWARDS`] so a DNS flood cannot grow
+/// tasks without limit. At the cap the new query is dropped ([`admit_forward`]); the pump never
+/// waits for a forward, so ordinary packets read in the same batch are not held behind DNS work.
+/// Returns when the overlay send half (`up`) is closed (the dataplane went away).
 async fn up_pump(
     dev_up: Arc<AsyncTunTransport>,
     up: OverlayToDataplane,
@@ -1715,12 +1714,7 @@ async fn up_pump(
     //
     // CONCURRENCY BOUND: a `JoinSet` reaped with `try_join_next` matches `magic_dns.rs`
     // for consistency (the pump owns the set across loop iterations, so no separate
-    // semaphore is needed). To avoid trading HOL-blocking for unbounded task growth under a
-    // DNS flood, in-flight forwards are capped at `MAX_INFLIGHT_FORWARDS`: at the cap we
-    // synchronously reap one completed forward (`join_next`) before spawning the next.
-    // Worst case is one forward's latency of back-pressure on *new DNS forwards only* — the
-    // non-DNS uplink and the authoritative/no-intercept fast paths are never blocked.
-    const MAX_INFLIGHT_FORWARDS: usize = 256;
+    // semaphore is needed). See [`admit_forward`] for the cap.
     let mut forwards: JoinSet<()> = JoinSet::new();
     loop {
         // Drain the (non-`Send`) recv iterator into an owned batch first, so no part of it
@@ -1793,15 +1787,15 @@ async fn up_pump(
                             retry,
                             src,
                         } => {
-                            // Bound in-flight forwards: reap one completed task at the cap
-                            // before spawning, so a DNS flood can't grow tasks without
-                            // limit. This back-pressures *new DNS forwards only*, never the
-                            // non-DNS uplink or the inline fast paths.
-                            if forwards.len() >= MAX_INFLIGHT_FORWARDS {
-                                // Reap exactly one completed forward; the join result is
-                                // intentionally discarded (the task is `()` and logs its
-                                // own send failures).
-                                drop(forwards.join_next().await);
+                            // At the cap, drop this query rather than wait for a forward:
+                            // the stub resolver retries, and the rest of the batch moves on.
+                            if !admit_forward(&mut forwards) {
+                                tracing::warn!(
+                                    %src,
+                                    max = MAX_TUN_INFLIGHT_FORWARDS,
+                                    "magic dns drop: at max in-flight forwarded queries"
+                                );
+                                continue;
                             }
                             forwards.spawn(run_forward(
                                 dev_up.clone(),
@@ -1824,6 +1818,23 @@ async fn up_pump(
         // Reap finished forward tasks without blocking (mirrors `magic_dns.rs:632`).
         while forwards.try_join_next().is_some() {}
     }
+}
+
+/// Cap on MagicDNS forwards in flight from the TUN pump (Go v1.106.0 `net/dns/manager.go:60`,
+/// `maxActiveQueries`).
+const MAX_TUN_INFLIGHT_FORWARDS: usize = 256;
+
+/// Whether the TUN pump may spawn one more MagicDNS forward.
+///
+/// Reaps finished forwards without waiting, then admits only below
+/// [`MAX_TUN_INFLIGHT_FORWARDS`]. Over the cap Go fails the query with `errFullQueue` and the
+/// netstack sends no answer (v1.106.0 `net/dns/manager.go:663-667`); the netstack-mode responder
+/// drops it the same way (`magic_dns.rs`, `MAX_INFLIGHT_FORWARDS`). Never waiting here keeps a
+/// full set from holding up the packets read in the same batch.
+fn admit_forward(forwards: &mut JoinSet<()>) -> bool {
+    // The join results are discarded: each task is `()` and logs its own send failures.
+    while forwards.try_join_next().is_some() {}
+    forwards.len() < MAX_TUN_INFLIGHT_FORWARDS
 }
 
 async fn run_forward(
@@ -4286,6 +4297,38 @@ mod tests {
             }
             _ => panic!("reply must be UDP"),
         }
+    }
+
+    /// At the forward cap the TUN pump drops the new query instead of waiting for a forward to
+    /// finish (Go v1.106.0 `net/dns/manager.go:663-667`), so the ordinary packets of the same batch
+    /// never wait behind DNS work. Finished forwards are reaped first, so a slot frees at once.
+    #[tokio::test]
+    async fn forward_cap_drops_without_waiting_and_reaps_finished_forwards() {
+        let mut forwards = tokio::task::JoinSet::new();
+        let (release_tx, release_rx) = watch::channel(false);
+        for _ in 0..super::MAX_TUN_INFLIGHT_FORWARDS {
+            let mut release = release_rx.clone();
+            forwards.spawn(async move {
+                drop(release.wait_for(|go| *go).await);
+            });
+        }
+        let full = tokio::time::timeout(core::time::Duration::from_millis(100), async {
+            super::admit_forward(&mut forwards)
+        })
+        .await
+        .expect("a full set answers at once");
+        assert!(!full, "no room at the cap");
+
+        // The forwards finish: the next admission reaps them and lets a new one in.
+        release_tx.send_replace(true);
+        tokio::time::timeout(core::time::Duration::from_secs(5), async {
+            while !super::admit_forward(&mut forwards) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("finished forwards are reaped");
+        assert!(forwards.len() < super::MAX_TUN_INFLIGHT_FORWARDS);
     }
 
     /// A UDP datagram from `client` to `dst:dport`.
