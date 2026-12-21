@@ -4,7 +4,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    net::Ipv4Addr,
+    net::{Ipv4Addr, SocketAddr},
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -30,6 +30,7 @@ fn lock<S>(m: &Mutex<S>) -> MutexGuard<'_, S> {
 #[derive(Debug, Default)]
 pub struct TestCaps {
     routers: Mutex<HashMap<Ipv4Addr, RouterEndpoint>>,
+    upnp_ssdp: Mutex<HashMap<Ipv4Addr, SocketAddr>>,
     absent: Mutex<HashSet<Ipv4Addr>>,
     built: Mutex<Vec<Arc<TestCap>>>,
     builds: AtomicUsize,
@@ -44,6 +45,19 @@ impl TestCaps {
     /// Route the logical gateway `gw` to `router`.
     pub fn add(&self, gw: Ipv4Addr, router: RouterEndpoint) {
         lock(&self.routers).insert(gw, router);
+    }
+
+    /// Attach a loopback UPnP SSDP responder for `gw`.
+    pub fn set_upnp_ssdp(&self, gw: Ipv4Addr, ssdp: Option<SocketAddr>) {
+        let mut map = lock(&self.upnp_ssdp);
+        match ssdp {
+            Some(addr) => {
+                map.insert(gw, addr);
+            }
+            None => {
+                map.remove(&gw);
+            }
+        }
     }
 
     /// Whether `gw`'s network still validates.
@@ -82,6 +96,9 @@ impl CapFactory<TestCap> for TestCaps {
         };
         self.builds.fetch_add(1, Ordering::SeqCst);
         let cap = TestCap::with_endpoint(gateway.clone(), &router, policy.clone());
+        if let Some(&ssdp) = lock(&self.upnp_ssdp).get(&gateway.gw) {
+            cap.set_upnp_ssdp(Some(ssdp));
+        }
         lock(&self.built).push(cap.clone());
         debug_assert!(cap.is_valid());
         Ok(cap)

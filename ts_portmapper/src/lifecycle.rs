@@ -24,10 +24,12 @@ pub(super) struct ProbeCache {
     pub(super) pmp_seen_at: Option<Instant>,
     pub(super) pmp_public_ip: Option<Ipv4Addr>,
     pub(super) pcp_seen_at: Option<Instant>,
+    pub(super) upnp_seen_at: Option<Instant>,
+    pub(super) upnp_metas: Vec<crate::upnp::DiscoResponse>,
     pub(super) last_probe_at: Option<Instant>,
     /// The last probe that sent anything found no service. Until the attempt backoff allows the
     /// next attempt, a probe then sends nothing either, so repeated kicks cannot turn a router
-    /// without NAT-PMP or PCP into a probe storm.
+    /// without NAT-PMP, PCP or UPnP into a probe storm.
     pub(super) found_nothing: bool,
 }
 
@@ -42,6 +44,10 @@ impl ProbeCache {
 
     pub(super) fn saw_pcp(&self, now: Instant) -> bool {
         Self::fresh(self.pcp_seen_at, now)
+    }
+
+    pub(super) fn saw_upnp(&self, now: Instant) -> bool {
+        Self::fresh(self.upnp_seen_at, now) && !self.upnp_metas.is_empty()
     }
 }
 
@@ -95,6 +101,7 @@ pub(super) struct View<T> {
     /// A caller wanted an attempt that spacing refused or that failed; the driver may retry at
     /// the earliest start.
     pub(super) retry_wanted: bool,
+    pub(super) upnp_enabled: bool,
     pub(super) disabled: Option<DisableReason>,
     pub(super) last_clock: Option<(Instant, SystemTime)>,
     /// Distinct operational warnings (lookup, gateway, OS errors, ledger, nonce-verified PCP
@@ -168,6 +175,7 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
                 inflight: None,
                 next_attempt_id: 0,
                 retry_wanted: false,
+                upnp_enabled: !ts_disable_upnp_env(),
                 disabled: None,
                 last_clock: None,
                 warned: HashSet::new(),
@@ -308,6 +316,7 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
                 self.data.probe.pmp_public_ip = None;
             }
             Proto::Pcp => self.data.probe.pcp_seen_at = None,
+            Proto::Upnp => {}
         }
         true
     }
@@ -329,6 +338,13 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
             committed_at: now,
             ..Lease::new(granted_at, m.lifetime)
         };
+        if let Some(u) = &m.upnp
+            && let Some(ext_port) = NonZeroU16::new(u.external.port())
+        {
+            self.data
+                .owned
+                .set_upnp_target(ctx.rule_id, (u.service.clone(), ext_port));
+        }
         if stale {
             self.data
                 .owned
@@ -432,6 +448,9 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
                             }
                             MapError::Pcp { .. } => {
                                 crate::ownership_model::RefusalEvidence::MatchedMap(Proto::Pcp)
+                            }
+                            MapError::Upnp(_) => {
+                                crate::ownership_model::RefusalEvidence::MatchedMap(Proto::Upnp)
                             }
                             _ => crate::ownership_model::RefusalEvidence::Unproven,
                         }),
@@ -559,14 +578,18 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
             return Err(Error::Backoff);
         }
         let protos = cfg.protos;
+        let upnp_on = self.data.upnp_enabled;
         let recent_pmp = self.data.probe.saw_pmp(now);
         let recent_pcp = self.data.probe.saw_pcp(now);
+        let recent_upnp = self.data.probe.saw_upnp(now);
         let probed_recently = self
             .data
             .probe
             .last_probe_at
             .is_some_and(|t| now.saturating_duration_since(t) < RECENT_PROBE);
-        if (!protos.pmp && !protos.pcp) || (probed_recently && !recent_pmp && !recent_pcp) {
+        if (!protos.pmp && !protos.pcp && !upnp_on)
+            || (probed_recently && !recent_pmp && !recent_pcp && !recent_upnp)
+        {
             self.data.sched.note_start(now);
             self.data
                 .sched
@@ -574,8 +597,29 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
             self.data.retry_wanted = true;
             return Err(Error::NoServices);
         }
-        let prefer_pcp = protos.pcp && (!protos.pmp || (!recent_pmp && recent_pcp));
-        let mut proto = if prefer_pcp { Proto::Pcp } else { Proto::Pmp };
+        // Selection order matches Go net/portmapper/portmapper.go:636-741:
+        // prefer NAT-PMP when seen, then PCP when seen, then UPnP when seen; if never probed yet,
+        // try NAT-PMP (or PCP if PMP is disabled) and only pick UPnP if discovery metas exist.
+        let mut proto = if protos.pmp && recent_pmp {
+            Proto::Pmp
+        } else if protos.pcp && recent_pcp {
+            Proto::Pcp
+        } else if upnp_on && recent_upnp {
+            Proto::Upnp
+        } else if protos.pcp && !protos.pmp {
+            Proto::Pcp
+        } else if protos.pmp {
+            Proto::Pmp
+        } else if upnp_on && !self.data.probe.upnp_metas.is_empty() {
+            Proto::Upnp
+        } else {
+            self.data.sched.note_start(now);
+            self.data
+                .sched
+                .note_failure(now, Failure::Transient, jitter());
+            self.data.retry_wanted = true;
+            return Err(Error::NoServices);
+        };
         // An orphan still owns the same UDP wire identity. Adopt its protocol and nonce;
         // never create an alias while any MAP or delete (including OS validation) owns it.
         if let Some(e) = self.data.owned.for_identity(local_port, &gateway) {
@@ -587,6 +631,7 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
             if !match proto {
                 Proto::Pmp => protos.pmp,
                 Proto::Pcp => protos.pcp,
+                Proto::Upnp => upnp_on,
             } {
                 return Err(Error::Busy);
             }
@@ -655,6 +700,7 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
             existed,
             evidence,
             prev: prev.map(|h| h.m),
+            upnp_metas: self.data.probe.upnp_metas.clone(),
         };
         self.data.inflight = Some(Inflight {
             id,
@@ -769,6 +815,7 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
         self.invalidate("disabled", Invalidation::Orphan);
         self.data.facets.pmp = Some(false);
         self.data.facets.pcp = Some(false);
+        self.data.facets.upnp = Some(false);
         if self.data.owned.has_orphans() {
             tracing::info!(
                 rules = self.data.owned.len(),
@@ -873,10 +920,19 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
 }
 
 impl<T: PxpTransport + 'static> Lifecycle<T> {
+    pub(super) fn set_upnp_enabled(&mut self, enabled: bool) {
+        self.data.upnp_enabled = enabled;
+        if !enabled {
+            self.data.probe.upnp_seen_at = None;
+            self.data.probe.upnp_metas.clear();
+        }
+    }
+
     pub(super) fn probe_observed(
         &mut self,
         r: &oneshot::ProbeReport,
         want: ProtoSet,
+        want_upnp: bool,
         protos: ProtoSet,
         started: Instant,
         now: Instant,
@@ -917,13 +973,27 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
         } else if protos.pcp {
             self.data.facets.pcp = Some(true);
         }
+        if want_upnp {
+            if r.upnp && !r.upnp_metas.is_empty() {
+                self.data.probe.upnp_seen_at = Some(now);
+                if self.data.probe.upnp_metas != r.upnp_metas {
+                    tracing::debug!(metas = ?r.upnp_metas, "portmapper: UPnP meta changed");
+                    self.data.probe.upnp_metas = r.upnp_metas.clone();
+                }
+            }
+            self.data.facets.upnp = Some(r.upnp);
+        } else if self.data.upnp_enabled && self.data.probe.saw_upnp(now) {
+            self.data.facets.upnp = Some(true);
+        }
         self.data.probe.last_probe_at = Some(now);
-        self.data.probe.found_nothing =
-            !self.data.probe.saw_pmp(now) && !self.data.probe.saw_pcp(now);
+        self.data.probe.found_nothing = !self.data.probe.saw_pmp(now)
+            && !self.data.probe.saw_pcp(now)
+            && !self.data.probe.saw_upnp(now);
         if self.data.facets != before {
             tracing::info!(
                 pmp = ?self.data.facets.pmp,
                 pcp = ?self.data.facets.pcp,
+                upnp = ?self.data.facets.upnp,
                 "portmapper: probe result changed"
             );
         }

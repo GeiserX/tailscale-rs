@@ -157,7 +157,7 @@ pub enum DisableReason {
 /// What the client knows about the LAN's port-mapping services. `None` means "not checked".
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ProbeFacets {
-    /// UPnP-IGD (never probed in this phase, so always `None`).
+    /// UPnP-IGD.
     pub upnp: Option<bool>,
     /// NAT-PMP.
     pub pmp: Option<bool>,
@@ -335,12 +335,20 @@ fn failure_kind(e: &MapError) -> Failure {
             }
         }
         MapError::Pmp { .. } => Failure::Refused { hold: None },
-        MapError::PmpUnverified { .. }
+        MapError::Upnp(crate::upnp::UpnpError::SoapFault { .. }) => Failure::Refused { hold: None },
+        MapError::Upnp(_)
+        | MapError::PmpUnverified { .. }
         | MapError::PmpAddr { .. }
         | MapError::NoServices { .. }
         | MapError::Cap(_)
         | MapError::Nonce(_) => Failure::Transient,
     }
+}
+
+/// Whether `TS_DISABLE_UPNP` is set to a Go-style truthy value (Go `net/portmapper/upnp.go:461`).
+pub(super) fn ts_disable_upnp_env() -> bool {
+    std::env::var("TS_DISABLE_UPNP")
+        .is_ok_and(|v| matches!(v.trim(), "1" | "t" | "T" | "true" | "TRUE" | "True"))
 }
 
 /// A result code's name for a warn-once key: unknown codes share one key, so a router cannot
@@ -394,13 +402,37 @@ fn warn_key(e: &MapError) -> (String, bool) {
         ),
         MapError::Cap(c) => (format!("cap {}", cap_key(c)), false),
         MapError::Nonce(_) => ("nonce".to_owned(), false),
+        MapError::Upnp(u) => {
+            let kind = match u {
+                crate::upnp::UpnpError::SoapFault { code, .. } => format!("upnp soap {code}"),
+                crate::upnp::UpnpError::HttpStatus { status } => format!("upnp http {status}"),
+                crate::upnp::UpnpError::NoSupportedServices => "upnp no-services".to_owned(),
+                crate::upnp::UpnpError::BadExternalIp(_) => "upnp bad-external-ip".to_owned(),
+                crate::upnp::UpnpError::BadLocation(_) => "upnp bad-location".to_owned(),
+                crate::upnp::UpnpError::BadHttp(_) => "upnp bad-http".to_owned(),
+                crate::upnp::UpnpError::BadDisco(_) => "upnp bad-disco".to_owned(),
+                crate::upnp::UpnpError::BadReservedPort(_) => "upnp bad-port".to_owned(),
+                crate::upnp::UpnpError::Cap(c) => format!("upnp cap {}", cap_key(c)),
+            };
+            (kind, true)
+        }
     }
 }
 
 /// Whether a failed create may still have left a rule on the router. Only a refusal tied to our
 /// own request proves it did not.
 fn may_exist(e: &MapError) -> bool {
-    !matches!(e, MapError::Pmp { .. } | MapError::Pcp { .. })
+    !matches!(
+        e,
+        MapError::Pmp { .. }
+            | MapError::Pcp { .. }
+            | MapError::Upnp(
+                crate::upnp::UpnpError::SoapFault { .. }
+                    | crate::upnp::UpnpError::BadExternalIp(_)
+                    | crate::upnp::UpnpError::NoSupportedServices
+                    | crate::upnp::UpnpError::BadLocation(_)
+            )
+    )
 }
 
 impl<T: PxpTransport + 'static> Client<T> {
@@ -430,6 +462,11 @@ impl<T: PxpTransport + 'static> Client<T> {
     /// The policy shared by every capability this client builds.
     pub fn policy(&self) -> &PolicyHandle {
         &self.inner.policy
+    }
+
+    /// Enable or disable UPnP-IGD probing and mapping at runtime.
+    pub fn set_upnp_enabled(&self, enabled: bool) {
+        self.state().set_upnp_enabled(enabled);
     }
 
     fn now(&self) -> Instant {
@@ -757,13 +794,13 @@ impl<T: PxpTransport + 'static> Client<T> {
     // ---------------------------------------------------------------------------------------
     // Probe
 
-    /// Probe for NAT-PMP and PCP, respecting the positive cache (a service seen within
+    /// Probe for NAT-PMP, PCP, and UPnP-IGD, respecting the positive cache (a service seen within
     /// [`PROBE_CACHE`] is not probed again). Returns the facets.
     pub async fn probe(&self) -> Result<ProbeFacets, Error> {
         let now = self.now();
         // A mapping committed after this instant is newer than any reply this probe gets.
         let started = now;
-        let (generation, cap, want) = {
+        let (generation, cap, want, want_upnp) = {
             let mut st = self.state();
             if st.phase != Phase::Running {
                 return Err(Error::Closed);
@@ -780,7 +817,8 @@ impl<T: PxpTransport + 'static> Client<T> {
                 pmp: protos.pmp && !st.probe.saw_pmp(now),
                 pcp: protos.pcp && !st.probe.saw_pcp(now),
             };
-            if !want.pmp && !want.pcp {
+            let want_upnp = st.upnp_enabled && !st.probe.saw_upnp(now);
+            if !want.pmp && !want.pcp && !want_upnp {
                 st.probe_cached(now);
                 let facets = st.facets;
                 return Ok(facets);
@@ -789,9 +827,9 @@ impl<T: PxpTransport + 'static> Client<T> {
                 // Nothing answered last time and the backoff still holds: report that again.
                 return Ok(st.facets);
             }
-            (st.generation, cap, want)
+            (st.generation, cap, want, want_upnp)
         };
-        let r = match oneshot::probe(&*cap, want).await {
+        let r = match oneshot::probe_with_upnp(&*cap, want, want_upnp).await {
             Ok(r) => r,
             Err(e) => {
                 let mut st = self.state();
@@ -809,8 +847,15 @@ impl<T: PxpTransport + 'static> Client<T> {
         if !r.errors.is_empty() && st.warn_once_router("probe-malformed".to_owned()) {
             tracing::warn!(errors = ?r.errors, "portmapper: malformed replies to the probe");
         }
-        let rolled_back =
-            st.probe_observed(&r, want, self.inner.cfg.protos, started, now, cap.gateway());
+        let rolled_back = st.probe_observed(
+            &r,
+            want,
+            want_upnp,
+            self.inner.cfg.protos,
+            started,
+            now,
+            cap.gateway(),
+        );
         self.publish(&mut st);
         let facets = st.facets;
         drop(st);
@@ -882,15 +927,31 @@ impl<T: PxpTransport + 'static> Client<T> {
     /// are waiting for a cleanup.
     async fn run_attempt(&self, ctx: AttemptCtx<T>) -> bool {
         let mut granted_at = None;
-        let res = oneshot::map_with_evidence(
-            &*ctx.cap,
-            &ctx.rule,
-            self.inner.cfg.lifetime,
-            ctx.prev.as_ref(),
-            Some(&ctx.evidence),
-            &mut || granted_at = Some(self.now()),
-        )
-        .await;
+        let res = match &ctx.rule {
+            Rule::Upnp { internal } => {
+                oneshot::map_upnp_with_evidence(
+                    &*ctx.cap,
+                    *internal,
+                    self.inner.cfg.lifetime,
+                    ctx.prev.as_ref(),
+                    &ctx.upnp_metas,
+                    Some(&ctx.evidence),
+                    &mut || granted_at = Some(self.now()),
+                )
+                .await
+            }
+            _ => {
+                oneshot::map_with_evidence(
+                    &*ctx.cap,
+                    &ctx.rule,
+                    self.inner.cfg.lifetime,
+                    ctx.prev.as_ref(),
+                    Some(&ctx.evidence),
+                    &mut || granted_at = Some(self.now()),
+                )
+                .await
+            }
+        };
         let mut st = self.state();
         let now = self.now();
         let granted_at = granted_at.unwrap_or(now);
@@ -972,7 +1033,17 @@ impl<T: PxpTransport + 'static> Client<T> {
                 self.state().delete_fenced(e.id);
                 continue;
             }
-            let r = oneshot::delete(&*cap, &e.rule).await;
+            let r = match &e.rule {
+                Rule::Upnp { .. } => match &e.upnp_target {
+                    Some((service, ext_port)) => {
+                        oneshot::delete_upnp(&*cap, service, *ext_port).await
+                    }
+                    None => Err(MapError::NoServices {
+                        malformed: Some("UPnP rule has no known external port".to_owned()),
+                    }),
+                },
+                _ => oneshot::delete(&*cap, &e.rule).await,
+            };
             let ok = r.is_ok();
             let mut st = self.state();
             match r {
@@ -1096,6 +1167,13 @@ impl<T: PxpTransport + 'static> Client<T> {
                 log_left(&e, LeftReason::NetworkGone);
                 continue;
             };
+            if matches!(e.rule, Rule::Upnp { .. }) {
+                tracing::debug!(
+                    internal = e.rule.internal().get(),
+                    "portmapper: skipping nonblocking final release for UPnP rule (requires TCP SOAP)"
+                );
+                continue;
+            }
             let req = delete_request_bytes(&e.rule, e.gateway.self_ip);
             match cap.send_nowait(LanDest::Pxp, &req) {
                 Ok(()) => {
@@ -1175,6 +1253,7 @@ struct AttemptCtx<T> {
     existed: bool,
     evidence: Arc<crate::SendEvidence>,
     prev: Option<oneshot::Mapping>,
+    upnp_metas: Vec<crate::upnp::DiscoResponse>,
 }
 
 /// One finalizer for MAP, cleanup and close. It only delivers its settlement event.

@@ -815,6 +815,7 @@ impl Runtime {
                 proto: state.mapping.map(|m| match m.proto {
                     ts_portmapper::oneshot::Proto::Pmp => "pmp",
                     ts_portmapper::oneshot::Proto::Pcp => "pcp",
+                    ts_portmapper::oneshot::Proto::Upnp => "upnp",
                 }),
                 advertised: state.advertised().is_some(),
             })
