@@ -3,7 +3,7 @@
 //! This is the analog of Go `tsnet.Server.HTTPClient`, whose entire mechanism is
 //! `&http.Client{Transport: &http.Transport{DialContext: s.Dial}}` — a bare dialer injection with no
 //! extra client defaults. [`TailnetConnector`] is that injection for the Rust `hyper` ecosystem:
-//! given an `http://` request [`Uri`], it resolves the host as a MagicDNS name (or IPv4 literal) and
+//! given an `http://` request [`Uri`], it resolves the host as a MagicDNS name (or IP literal) and
 //! dials it into the overlay (default port 80), so the request egresses over the tailnet rather than
 //! the host's network. Redirects, pooling, and timeouts are the hyper client's concern — the
 //! connector only supplies the transport, exactly like Go's `DialContext`.
@@ -28,11 +28,9 @@
 //! `hyper_rustls::HttpsConnectorBuilder::new().with_native_roots()?.https_or_http().enable_http1().wrap_connector(connector)`
 //! — which performs the TLS handshake over the tailnet stream this connector supplies.
 //!
-//! # IPv4-only
-//!
-//! Like the rest of this fork's tailnet surface, the connector is IPv4-only: hosts resolve to a
-//! tailnet IPv4 (or are dialed as an IPv4 literal). An IPv6-only destination is not reachable even
-//! with [`Config::enable_ipv6`](crate::Config), unlike [`Device::dial`](crate::Device::dial).
+//! IPv4 is preferred for dual-stack peers. IPv6 literals and IPv6-only peers require
+//! [`Config::enable_ipv6`](crate::Config) and an assigned overlay IPv6 address.
+//! See Go v1.106.0 `tsnet/tsnet.go:454-459,972-978`.
 //!
 //! # Example
 //!
@@ -247,8 +245,6 @@ mod tests {
 
     #[test]
     fn host_port_strips_ipv6_brackets() {
-        // `http://[::1]:80/` — the dialer must see `::1`, not `[::1]` (it will then fail the v4-only
-        // resolve, but the bracket-stripping itself must be correct).
         let (h, p) = host_port(&"http://[::1]:80/".parse().unwrap()).unwrap();
         assert_eq!((h.as_str(), p), ("::1", 80));
     }

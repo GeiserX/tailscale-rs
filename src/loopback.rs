@@ -13,7 +13,7 @@
 
 use std::{
     future::Future,
-    net::{Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     pin::Pin,
     sync::Arc,
     time::Duration,
@@ -29,13 +29,9 @@ use ts_netstack_smoltcp::{CreateSocket, netcore::Channel};
 
 use crate::{Error, InternalErrorKind};
 
-/// A cloneable, dep-free MagicDNS resolver: maps a name to a tailnet IPv4, or `None` if unresolved.
-///
-/// The concrete closure (built in [`crate::Device::loopback`]) captures clones of the device's
-/// control + peer-tracker actor refs and replicates [`crate::Device::resolve`]. Boxing it here keeps
-/// the kameo actor types out of this module so the `tailscale` crate needs no new dependency.
+/// Peer lookup captured by the proxy and HTTP connector without borrowing the device.
 pub(crate) type Resolver = Arc<
-    dyn Fn(String) -> Pin<Box<dyn Future<Output = Result<Option<Ipv4Addr>, Error>> + Send>>
+    dyn Fn(String) -> Pin<Box<dyn Future<Output = Result<Option<crate::NodeInfo>, Error>> + Send>>
         + Send
         + Sync,
 >;
@@ -68,16 +64,19 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const PROXY_USERNAME: &str = "tsnet";
 
 /// The dial target parsed out of a SOCKS5 CONNECT request, before any I/O is performed.
-///
-/// Either an explicit IPv4 overlay address (`ATYP=0x01`) or a MagicDNS name (`ATYP=0x03`) plus a
-/// destination port. The pure [`parse_request`] helper produces this from a request byte buffer so
-/// the ATYP/CMD branching is unit-testable without a socket.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Target {
-    /// Dial an explicit overlay IPv4 address and port via `tcp_connect`.
-    Ipv4(Ipv4Addr, u16),
-    /// Resolve a MagicDNS name and port, then dial via `connect_by_name`.
+    Ip(SocketAddr),
     Domain(String, u16),
+}
+
+impl Target {
+    fn from_host(host: &str, port: u16) -> Self {
+        match host.parse::<IpAddr>() {
+            Ok(ip) => Self::Ip((ip, port).into()),
+            Err(_) => Self::Domain(host.to_owned(), port),
+        }
+    }
 }
 
 /// Parse a SOCKS5 request body `[VER, CMD, RSV, ATYP, DST.ADDR, DST.PORT]` into a [`Target`].
@@ -85,15 +84,14 @@ enum Target {
 /// On any unsupported command or address type, returns `Err(rep)` with the SOCKS5 reply code the
 /// caller should send back before closing (`0x07` command-not-supported, `0x08`
 /// address-type-not-supported). A malformed/short buffer or a non-`0x05` version also maps to a
-/// reply code so the caller can respond rather than hang. IPv6 (`ATYP=0x04`) is refused — this fork
-/// is IPv4-only on the tailnet.
+/// reply code so the caller can respond rather than hang. Go v1.106.0 `net/socks5/socks5.go:665-699`.
 fn parse_request(buf: &[u8]) -> Result<Target, u8> {
     // Need at least VER, CMD, RSV, ATYP.
     if buf.len() < 4 || buf[0] != SOCKS5_VER {
         return Err(REP_CMD_NOT_SUPPORTED);
     }
     if buf[1] != CMD_CONNECT {
-        // BIND / UDP ASSOCIATE are not supported (TCP + IPv4 overlay only).
+        // BIND / UDP ASSOCIATE are not supported (TCP only).
         return Err(REP_CMD_NOT_SUPPORTED);
     }
     let atyp = buf[3];
@@ -105,7 +103,7 @@ fn parse_request(buf: &[u8]) -> Result<Target, u8> {
             }
             let ip = Ipv4Addr::new(buf[4], buf[5], buf[6], buf[7]);
             let port = u16::from_be_bytes([buf[8], buf[9]]);
-            Ok(Target::Ipv4(ip, port))
+            Ok(Target::Ip((ip, port).into()))
         }
         ATYP_DOMAIN => {
             // 1-byte length, that many name bytes, then a 2-byte port.
@@ -117,80 +115,99 @@ fn parse_request(buf: &[u8]) -> Result<Target, u8> {
                 return Err(REP_CMD_NOT_SUPPORTED);
             }
             let host = match std::str::from_utf8(&buf[5..5 + len]) {
-                Ok(h) => h.to_owned(),
+                Ok(h) => h,
                 Err(_) => return Err(REP_CMD_NOT_SUPPORTED),
             };
             let port = u16::from_be_bytes([buf[5 + len], buf[6 + len]]);
-            Ok(Target::Domain(host, port))
+            Ok(Target::from_host(host, port))
         }
-        ATYP_IPV6 => Err(REP_ATYP_NOT_SUPPORTED),
+        ATYP_IPV6 => {
+            if buf.len() < 4 + 16 + 2 {
+                return Err(REP_CMD_NOT_SUPPORTED);
+            }
+            let mut octets = [0; 16];
+            octets.copy_from_slice(&buf[4..20]);
+            let port = u16::from_be_bytes([buf[20], buf[21]]);
+            Ok(Target::Ip((Ipv6Addr::from(octets), port).into()))
+        }
         _ => Err(REP_ATYP_NOT_SUPPORTED),
     }
 }
 
 /// Owned, cloneable dialer captured by the accept loop so it never holds `&Device`.
-///
-/// Holds only `Clone`/`Arc` pieces of the [`crate::Device`]: a clone of the netstack command
-/// [`Channel`], the device's own overlay IPv4 (fetched once before spawning), and a boxed
-/// [`Resolver`] closure. It replicates the small `Device::tcp_connect` logic so each spliced
-/// connection egresses over the overlay only — no `&Device` ever escapes.
 #[derive(Clone)]
 pub(crate) struct OverlayDialer {
     channel: Channel,
-    self_ipv4: Ipv4Addr,
+    me: tokio::sync::watch::Receiver<Option<crate::NodeInfo>>,
+    enable_ipv6: bool,
     resolve: Resolver,
 }
 
 impl OverlayDialer {
-    /// Dial an explicit overlay IPv4 address (the SOCKS5 `ATYP=IPv4` path).
-    ///
-    /// Mirrors [`crate::Device::tcp_connect`]: binds an ephemeral overlay source port on this
-    /// device's own tailnet IPv4 and connects to `(addr, port)` over the netstack.
-    async fn dial_ipv4(
-        &self,
-        addr: Ipv4Addr,
-        port: u16,
-    ) -> Result<crate::netstack::TcpStream, Error> {
+    pub(crate) fn new(
+        channel: Channel,
+        me: tokio::sync::watch::Receiver<Option<crate::NodeInfo>>,
+        enable_ipv6: bool,
+        resolve: Resolver,
+    ) -> Self {
+        Self {
+            channel,
+            me,
+            enable_ipv6,
+            resolve,
+        }
+    }
+
+    /// Select both endpoints from the current netmap for each new connection.
+    /// Go v1.106.0 `tsnet/tsnet.go:972-978` binds the source matching the destination.
+    async fn dial(&self, target: &Target) -> Result<crate::netstack::TcpStream, Error> {
+        let (local, remote) = endpoints(target, &self.me, self.enable_ipv6, &self.resolve).await?;
         self.channel
-            .tcp_connect((self.self_ipv4, 0).into(), (addr, port).into())
+            .tcp_connect(local, remote)
             .await
             .map_err(Into::into)
     }
 
-    /// Resolve a MagicDNS `name` to a tailnet IPv4 and dial it (the SOCKS5 `ATYP=DOMAINNAME` path).
-    ///
-    /// Mirrors [`crate::Device::connect_by_name`]: an in-process netmap lookup via the captured
-    /// [`Resolver`], then a `tcp_connect` into the overlay. Returns
-    /// [`InternalErrorKind::BadRequest`] if the name does not resolve.
-    async fn dial_name(&self, name: &str, port: u16) -> Result<crate::netstack::TcpStream, Error> {
-        let addr = (self.resolve)(name.to_string())
-            .await?
-            .ok_or(Error::Internal(InternalErrorKind::BadRequest))?;
-        self.dial_ipv4(addr, port).await
-    }
-
-    /// Dial the parsed [`Target`] into the overlay.
-    async fn dial(&self, target: &Target) -> Result<crate::netstack::TcpStream, Error> {
-        match target {
-            Target::Ipv4(addr, port) => self.dial_ipv4(*addr, *port).await,
-            Target::Domain(host, port) => self.dial_name(host, *port).await,
-        }
-    }
-
-    /// Dial a `host`/`port` into the overlay, where `host` is either an IPv4 literal or a MagicDNS
-    /// name. The crate-visible entry point used by the `hyper` HTTP connector (which parses the
-    /// request `Uri` into host + port); an IPv4 literal skips the resolver, a name goes through it.
     #[cfg(feature = "hyper")]
     pub(crate) async fn dial_host_port(
         &self,
         host: &str,
         port: u16,
     ) -> Result<crate::netstack::TcpStream, Error> {
-        match host.parse::<Ipv4Addr>() {
-            Ok(addr) => self.dial_ipv4(addr, port).await,
-            Err(_) => self.dial_name(host, port).await,
-        }
+        self.dial(&Target::from_host(host, port)).await
     }
+}
+
+async fn endpoints(
+    target: &Target,
+    me: &tokio::sync::watch::Receiver<Option<crate::NodeInfo>>,
+    enable_ipv6: bool,
+    resolve: &Resolver,
+) -> Result<(SocketAddr, SocketAddr), Error> {
+    let peer = match target {
+        Target::Domain(name, _) => resolve(name.clone()).await?,
+        Target::Ip(_) => None,
+    };
+    let me = me.borrow();
+    let me = me
+        .as_ref()
+        .ok_or(Error::Internal(InternalErrorKind::Actor))?;
+    let ips = crate::tailscale_ips_from_node(me, enable_ipv6);
+    let (addr, port) = match target {
+        Target::Ip(addr) => (addr.ip().to_canonical(), addr.port()),
+        Target::Domain(name, port) => {
+            let node = peer
+                .as_ref()
+                .or_else(|| me.matches_name(name).then_some(me))
+                .ok_or(Error::Internal(InternalErrorKind::BadRequest))?;
+            (crate::select_connect_ip(node, ips)?, *port)
+        }
+    };
+    if addr.is_unspecified() || port == 0 {
+        return Err(Error::Internal(InternalErrorKind::BadRequest));
+    }
+    let local = crate::select_local_ip(ips, addr.is_ipv6())?;
+    Ok(((local, 0).into(), (addr, port).into()))
 }
 
 /// RAII handle for a running loopback SOCKS5 proxy (mirrors `tsnet`'s loopback teardown).
@@ -220,19 +237,6 @@ impl LoopbackHandle {
 impl Drop for LoopbackHandle {
     fn drop(&mut self) {
         self.accept_task.abort();
-    }
-}
-
-impl OverlayDialer {
-    /// Build the dialer from the cloneable pieces of a [`crate::Device`]: a clone of the netstack
-    /// command [`Channel`], the device's own overlay IPv4, and a boxed [`Resolver`]. No `&Device` is
-    /// retained.
-    pub(crate) fn new(channel: Channel, self_ipv4: Ipv4Addr, resolve: Resolver) -> Self {
-        Self {
-            channel,
-            self_ipv4,
-            resolve,
-        }
     }
 }
 
@@ -415,11 +419,13 @@ async fn negotiate(
             req.extend_from_slice(&rest);
         }
         ATYP_IPV6 => {
-            // Drain the 16-byte address + port so the peer isn't left mid-write, then refuse.
             let mut rest = [0u8; 16 + 2];
-            drop(sock.read_exact(&mut rest).await);
-            reply_failure(&mut sock, REP_ATYP_NOT_SUPPORTED).await?;
-            return Ok(None);
+            sock.read_exact(&mut rest).await?;
+            if !dialer.enable_ipv6 {
+                reply_failure(&mut sock, REP_ATYP_NOT_SUPPORTED).await?;
+                return Ok(None);
+            }
+            req.extend_from_slice(&rest);
         }
         _ => {
             reply_failure(&mut sock, REP_ATYP_NOT_SUPPORTED).await?;
@@ -467,7 +473,7 @@ mod tests {
         // CONNECT to 100.64.0.5:8080 (0x1f90).
         let buf = [0x05, 0x01, 0x00, 0x01, 100, 64, 0, 5, 0x1f, 0x90];
         let t = parse_request(&buf).expect("ipv4 target");
-        assert_eq!(t, Target::Ipv4(Ipv4Addr::new(100, 64, 0, 5), 8080));
+        assert_eq!(t, Target::Ip("100.64.0.5:8080".parse().unwrap()));
     }
 
     #[test]
@@ -481,13 +487,53 @@ mod tests {
     }
 
     #[test]
-    fn parse_request_ipv6_refused() {
-        // ATYP=0x04 (IPv6) -> address type not supported.
-        let mut buf = vec![0x05, 0x01, 0x00, 0x04];
-        buf.extend_from_slice(&[0u8; 16]); // address
+    fn parse_request_ipv6() {
+        let ip = "2001:db8::5".parse::<Ipv6Addr>().unwrap();
+        let mut buf = vec![0x05, 0x01, 0x00, ATYP_IPV6];
+        buf.extend_from_slice(&ip.octets());
         buf.extend_from_slice(&443u16.to_be_bytes());
-        let rep = parse_request(&buf).expect_err("ipv6 refused");
-        assert_eq!(rep, REP_ATYP_NOT_SUPPORTED);
+        assert_eq!(parse_request(&buf), Ok(Target::Ip((ip, 443).into())));
+        for len in 4..buf.len() {
+            assert!(parse_request(&buf[..len]).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn overlay_endpoints_follow_local_ipv6_assignment_and_gate() {
+        let (tx, me) = tokio::sync::watch::channel(Some(crate::tests::dual_stack_peer()));
+        let resolve: Resolver = Arc::new(|name| {
+            Box::pin(async move {
+                assert_eq!(name, "v6only");
+                Ok(Some(crate::tests::v6_only_peer()))
+            })
+        });
+        let dst: SocketAddr = "[fd7a:115c:a1e0::3]:443".parse().unwrap();
+        let src: SocketAddr = "[fd7a:115c:a1e0::2]:0".parse().unwrap();
+        for target in [
+            Target::from_host("v6only", 443),
+            Target::from_host("fd7a:115c:a1e0::3", 443),
+        ] {
+            assert_eq!(
+                endpoints(&target, &me, true, &resolve).await,
+                Ok((src, dst))
+            );
+            assert!(endpoints(&target, &me, false, &resolve).await.is_err());
+        }
+        tx.send(Some(crate::tests::v6_only_peer())).unwrap();
+        let target = Target::Ip(dst);
+        assert_eq!(
+            endpoints(&target, &me, true, &resolve)
+                .await
+                .unwrap()
+                .0
+                .ip(),
+            dst.ip()
+        );
+        assert!(
+            endpoints(&Target::from_host("192.0.2.1", 443), &me, true, &resolve)
+                .await
+                .is_err()
+        );
     }
 
     #[test]
