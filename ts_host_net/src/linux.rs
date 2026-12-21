@@ -282,14 +282,28 @@ pub(crate) fn resolvectl_dns_argv(if_name: &str, ns: &[Ipv4Addr]) -> Vec<String>
 
 /// Build the argv for `resolvectl domain <if_name> <dom...>`.
 ///
-/// Each domain is installed without a `~`, so it is both a search domain and a
-/// routing domain. Bare names such as `myhost` keep expanding to the tailnet
-/// suffix. [`HostDns::match_domains`](crate::HostDns::match_domains) merges
-/// search domains and split-DNS suffixes, so this layer cannot mark only the
-/// split-DNS suffixes routing-only (Go `net/dns/resolved.go:298-321`).
-pub(crate) fn resolvectl_domain_argv(if_name: &str, domains: &[String]) -> Vec<String> {
+/// A search domain is installed as is, so it is both a search domain and a
+/// routing domain, and bare names such as `myhost` expand to it. A match
+/// domain gets a `~` prefix, so it only routes queries; one that is also a
+/// search domain is skipped, since the search entry already routes it (Go
+/// v1.106.0 `net/dns/resolved.go:298-321`).
+pub(crate) fn resolvectl_domain_argv(
+    if_name: &str,
+    search: &[String],
+    routing_only: &[String],
+) -> Vec<String> {
     let mut argv = vec!["domain".to_owned(), if_name.to_owned()];
-    argv.extend(domains.iter().cloned());
+    let mut seen = std::collections::HashSet::new();
+    for d in search {
+        if seen.insert(d.as_str()) {
+            argv.push(d.clone());
+        }
+    }
+    for d in routing_only {
+        if seen.insert(d.as_str()) {
+            argv.push(format!("~{d}"));
+        }
+    }
     argv
 }
 
@@ -1174,7 +1188,7 @@ mod imp {
         ) -> Result<(), HostNetError> {
             // Go net/dns/manager.go:375-379. An empty scope withdraws; only an
             // explicit root entry asks for a primary resolver.
-            if dns.nameservers.is_empty() || dns.match_domains.is_empty() {
+            if dns.is_withdrawal() {
                 return self.clear_dns(run);
             }
             if let Some(iface) = &self.dns_if
@@ -1198,6 +1212,11 @@ mod imp {
                     return Err(HostNetError::Dns(format!("invalid match domain: {d:?}")));
                 }
             }
+            for d in &dns.search_domains {
+                if !valid_dns_name(d) {
+                    return Err(HostNetError::Dns(format!("invalid search domain: {d:?}")));
+                }
+            }
             // Go net/dns/resolved.go:298-330,347. Split DNS restricts the link
             // before installing a server so it cannot briefly become a default.
             // A primary resolver is the default route, with the search domains
@@ -1215,12 +1234,22 @@ mod imp {
                 Err(e) => return Err(e),
             }
             self.dns_if = Some(iface.clone());
-            let mut domain_argv = resolvectl_domain_argv(iface, &domains);
+            let mut domain_argv = resolvectl_domain_argv(iface, &dns.search_domains, &domains);
             if primary {
                 domain_argv.push("~.".to_owned());
             }
+            let domains_set = match run(&domain_argv) {
+                // Older systemd-resolved limits the argument list. Go retries without the
+                // reverse zones: the other domains still work (v1.106.0
+                // `net/dns/resolved.go:333-341,402-411`).
+                Err(HostNetError::Dns(msg)) if msg.contains("Argument list too long") => {
+                    domain_argv.retain(|d| !d.ends_with(".arpa"));
+                    run(&domain_argv)
+                }
+                other => other,
+            };
             if let Err(error) =
-                run(&domain_argv).and_then(|()| run(&resolvectl_dns_argv(iface, &dns.nameservers)))
+                domains_set.and_then(|()| run(&resolvectl_dns_argv(iface, &dns.nameservers)))
             {
                 if let Err(e) = self.clear_dns(run) {
                     tracing::warn!(error = %e, "failed to roll back link DNS");
@@ -1527,8 +1556,97 @@ mod tests {
         HostDns {
             if_name: "tun0".into(),
             nameservers: vec![Ipv4Addr::new(100, 100, 100, 100)],
-            match_domains: vec!["corp.example".into()],
+            search_domains: vec!["corp.example".into()],
+            match_domains: vec![],
         }
+    }
+
+    // Go v1.106.0 net/dns/resolved.go:298-321: search domains are installed as is (search and
+    // routing), match domains routing-only with `~`, and a match domain that is also a search
+    // domain is skipped.
+    #[test]
+    fn match_domains_are_routing_only() {
+        let dns = HostDns {
+            search_domains: vec!["tailnet.ts.net".into()],
+            match_domains: vec![
+                "corp.example".into(),
+                "tailnet.ts.net".into(),
+                "64.100.in-addr.arpa".into(),
+            ],
+            ..scoped_dns()
+        };
+        let mut host = LinuxHostNet::new();
+        let mut calls = Vec::new();
+        host.apply_dns_with(&dns, |args| {
+            calls.push(args.join(" "));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            calls,
+            [
+                "default-route tun0 false",
+                "domain tun0 tailnet.ts.net ~corp.example ~64.100.in-addr.arpa",
+                "dns tun0 100.100.100.100"
+            ]
+        );
+    }
+
+    // Go v1.106.0 net/dns/resolved.go:333-341: older systemd-resolved rejects a long domain list;
+    // retry once without the reverse zones.
+    #[test]
+    fn too_long_domain_list_retries_without_reverse_zones() {
+        let mut match_domains = vec!["corp.example".to_owned()];
+        match_domains.extend(crate::tailnet_reverse_zones());
+        let dns = HostDns {
+            match_domains,
+            ..scoped_dns()
+        };
+        let mut host = LinuxHostNet::new();
+        let mut calls = Vec::new();
+        host.apply_dns_with(&dns, |args| {
+            calls.push(args.join(" "));
+            if args[0] == "domain" && args.iter().any(|a| a.ends_with(".arpa")) {
+                return Err(HostNetError::Dns(
+                    "resolvectl domain tun0 exited with 1: Argument list too long".into(),
+                ));
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls.len(), 4);
+        assert!(calls[1].contains("~64.100.in-addr.arpa"));
+        assert_eq!(
+            calls[2..],
+            ["domain tun0 corp.example", "dns tun0 100.100.100.100"]
+        );
+    }
+
+    // Match domains alone still scope the link: split DNS with no search domain.
+    #[test]
+    fn match_domains_without_search_domains_install_split_dns() {
+        let dns = HostDns {
+            search_domains: vec![],
+            match_domains: vec!["corp.example".into()],
+            ..scoped_dns()
+        };
+        let mut host = LinuxHostNet::new();
+        let mut calls = Vec::new();
+        host.apply_dns_with(&dns, |args| {
+            calls.push(args.join(" "));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls[1], "domain tun0 ~corp.example");
+    }
+
+    #[test]
+    fn invalid_search_domain_cannot_change_link_settings() {
+        let mut host = LinuxHostNet::new();
+        let mut dns = scoped_dns();
+        dns.search_domains.push("-x".into());
+        let result = host.apply_dns_with(&dns, |_| panic!("invalid domain reached resolvectl"));
+        assert!(matches!(result, Err(HostNetError::Dns(_))));
     }
 
     // Go net/dns/resolved.go:298-330,347. Scope the link before making
@@ -1562,18 +1680,19 @@ mod tests {
     #[test]
     fn empty_scope_with_nameservers_withdraws_dns() {
         check_withdrawal(HostDns {
+            search_domains: vec![],
             match_domains: vec![],
             ..scoped_dns()
         });
     }
 
     // Go v1.106.0 net/dns/resolved.go:298-330,347. The root entry makes the
-    // link the default route with a routing-only `~.`, and the other entries
-    // stay search domains. Going back to split DNS restricts the link again.
+    // link the default route with a routing-only `~.`, and the search domains
+    // stay. Going back to split DNS restricts the link again.
     #[test]
     fn primary_dns_is_the_default_route_and_keeps_search_domains() {
         let primary = HostDns {
-            match_domains: vec!["corp.example".into(), crate::PRIMARY_RESOLVER_DOMAIN.into()],
+            match_domains: vec![crate::PRIMARY_RESOLVER_DOMAIN.into()],
             ..scoped_dns()
         };
         let mut host = LinuxHostNet::new();
@@ -1602,6 +1721,7 @@ mod tests {
     #[test]
     fn primary_dns_tolerates_missing_default_route_verb() {
         let primary = HostDns {
+            search_domains: vec![],
             match_domains: vec![crate::PRIMARY_RESOLVER_DOMAIN.into()],
             ..scoped_dns()
         };
@@ -4327,10 +4447,17 @@ mod tests {
 
     #[test]
     fn resolvectl_domain_argv_exact() {
-        let domains = ["ts.net".to_owned(), "example.com".to_owned()];
+        let search = ["ts.net".to_owned(), "example.com".to_owned()];
+        let routing = ["corp.example".to_owned(), "ts.net".to_owned()];
         assert_eq!(
-            resolvectl_domain_argv("tailscale0", &domains),
-            vec!["domain", "tailscale0", "ts.net", "example.com"]
+            resolvectl_domain_argv("tailscale0", &search, &routing),
+            vec![
+                "domain",
+                "tailscale0",
+                "ts.net",
+                "example.com",
+                "~corp.example"
+            ]
         );
     }
 

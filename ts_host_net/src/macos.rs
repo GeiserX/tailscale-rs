@@ -19,8 +19,8 @@ use std::{
 use ipnet::IpNet;
 
 use crate::{
-    HostDns, HostNet, HostNetError, HostRoutes, linux::InstalledRoutes, primary_and_domains,
-    valid_dns_name,
+    HostDns, HostNet, HostNetError, HostRoutes, is_tailnet_reverse_zone, linux::InstalledRoutes,
+    primary_and_domains, valid_dns_name,
 };
 
 /// `route(8)` binary path. On macOS `route(8)` lives in `/sbin` (NOT `/usr/sbin`, which is the
@@ -60,14 +60,14 @@ impl MacOsHostNet {
     ) -> Result<(), HostNetError> {
         // Go net/dns/manager_darwin.go:61-70,123. An empty scope withdraws:
         // only an explicit root entry installs a primary resolver.
-        let remove = dns.nameservers.is_empty() || dns.match_domains.is_empty();
+        let remove = dns.is_withdrawal();
         let script = if remove {
             if !self.dns_set {
                 return Ok(());
             }
             scutil_teardown_script()
         } else {
-            scutil_set_script(&dns.nameservers, &dns.match_domains)?
+            scutil_set_script(&dns.nameservers, &dns.search_domains, &dns.match_domains)?
         };
         match run(&script).and_then(|out| check_scutil(out, remove)) {
             Ok(()) => {
@@ -126,7 +126,14 @@ pub(crate) fn route_del_argv(if_name: &str, net: &IpNet) -> Vec<String> {
 
 /// Build the `scutil` script that installs the DNS dictionary.
 ///
-/// `match_domains` originate from the untrusted control server and are
+/// A primary resolver (a [`PRIMARY_RESOLVER_DOMAIN`](crate::PRIMARY_RESOLVER_DOMAIN) match entry)
+/// keeps `search_domains` as its search domains. Split DNS scopes the resolver to the search
+/// domains and the match domains together, as before the two were separate. The tailnet reverse
+/// zones are left out there: they are 65 domains, and `scutil` refuses more than 99
+/// `SupplementalMatchDomains` values. Go writes one `/etc/resolver` file per domain instead
+/// (v1.106.0 `net/dns/manager_darwin.go:71-122`), which has no such limit.
+///
+/// The domains originate from the untrusted control server and are
 /// interpolated into a newline-delimited `scutil` interpreter script, so each is
 /// validated as a strict DNS name first ([`valid_dns_name`]). A domain
 /// containing a newline could otherwise inject an arbitrary `scutil` verb (e.g.
@@ -140,6 +147,7 @@ pub(crate) fn route_del_argv(if_name: &str, net: &IpNet) -> Vec<String> {
 /// Empty `nameservers` require removing the dictionary instead of setting it.
 pub(crate) fn scutil_set_script(
     nameservers: &[Ipv4Addr],
+    search_domains: &[String],
     match_domains: &[String],
 ) -> Result<String, HostNetError> {
     debug_assert!(
@@ -154,13 +162,26 @@ pub(crate) fn scutil_set_script(
     let mut script = String::new();
     script.push_str("open\n");
     script.push_str("d.init\n");
-    let (primary, domains) = primary_and_domains(match_domains);
-    for d in &domains {
+    let (primary, matches) = primary_and_domains(match_domains);
+    for d in matches.iter().chain(search_domains) {
         if !valid_dns_name(d) {
             return Err(HostNetError::Dns(format!("invalid match domain: {d:?}")));
         }
     }
-    let domains = domains.join(" ");
+    let domains = if primary {
+        search_domains.join(" ")
+    } else {
+        let mut scope: Vec<&str> = Vec::new();
+        for d in search_domains
+            .iter()
+            .chain(matches.iter().filter(|d| !is_tailnet_reverse_zone(d)))
+        {
+            if !scope.contains(&d.as_str()) {
+                scope.push(d);
+            }
+        }
+        scope.join(" ")
+    };
     if primary {
         // Go v1.106.0 net/dns/manager_darwin.go:135-158: a default resolver
         // with the search domains kept.
@@ -327,8 +348,25 @@ mod tests {
         HostDns {
             if_name: "utun9".into(),
             nameservers: vec![Ipv4Addr::new(100, 100, 100, 100)],
-            match_domains: vec!["corp.example".into()],
+            search_domains: vec!["corp.example".into()],
+            match_domains: vec![],
         }
+    }
+
+    // Split DNS scopes the resolver to the search and match domains together, without the
+    // tailnet reverse zones that would push it past scutil's 99-value limit.
+    #[test]
+    fn split_dns_scopes_search_and_match_domains_without_reverse_zones() {
+        let mut match_domains = vec!["routed.example".to_owned(), "corp.example".to_owned()];
+        match_domains.extend(crate::tailnet_reverse_zones());
+        let script = scutil_set_script(
+            &[Ipv4Addr::new(100, 100, 100, 100)],
+            &["corp.example".to_owned()],
+            &match_domains,
+        )
+        .unwrap();
+        assert!(script.contains("d.add SupplementalMatchDomains * corp.example routed.example\n"));
+        assert!(!script.contains("arpa"));
     }
 
     fn output(stdout: &str, stderr: &str) -> Output {
@@ -348,6 +386,7 @@ mod tests {
     #[test]
     fn empty_scope_with_nameservers_withdraws_dns() {
         check_withdrawal(HostDns {
+            search_domains: vec![],
             match_domains: vec![],
             ..scoped_dns()
         });
@@ -359,7 +398,7 @@ mod tests {
     #[test]
     fn primary_dns_installs_default_resolver_with_search_domains() {
         let primary = HostDns {
-            match_domains: vec!["corp.example".into(), crate::PRIMARY_RESOLVER_DOMAIN.into()],
+            match_domains: vec![crate::PRIMARY_RESOLVER_DOMAIN.into()],
             ..scoped_dns()
         };
         let mut host = MacOsHostNet::new();
@@ -547,6 +586,7 @@ mod tests {
     fn scutil_set_script_with_match_domains() {
         let script = scutil_set_script(
             &[Ipv4Addr::new(100, 100, 100, 100)],
+            &[],
             &["ts.net".to_owned(), "example.com".to_owned()],
         )
         .unwrap();
@@ -574,6 +614,7 @@ mod tests {
         let script = scutil_set_script(
             &[Ipv4Addr::new(100, 100, 100, 100), Ipv4Addr::new(8, 8, 8, 8)],
             &[],
+            &[],
         )
         .unwrap();
         assert_eq!(
@@ -599,6 +640,7 @@ mod tests {
         let dns = HostDns {
             if_name: "utun9".to_owned(),
             nameservers: vec![Ipv4Addr::new(100, 100, 100, 100)],
+            search_domains: vec![],
             match_domains: vec![], // nothing to scope to
         };
         let mut host = MacOsHostNet::new();
@@ -623,7 +665,17 @@ mod tests {
         // A newline in a control-supplied domain would otherwise inject a fresh
         // scutil verb (e.g. repoint the global resolver). It must fail closed.
         let evil = "x\nd.add ServerAddresses * 6.6.6.6\nset State:/Network/Global/DNS";
-        let err = scutil_set_script(&[Ipv4Addr::new(100, 100, 100, 100)], &[evil.to_owned()]);
+        let err = scutil_set_script(
+            &[Ipv4Addr::new(100, 100, 100, 100)],
+            &[],
+            &[evil.to_owned()],
+        );
+        assert!(matches!(err, Err(HostNetError::Dns(_))));
+        let err = scutil_set_script(
+            &[Ipv4Addr::new(100, 100, 100, 100)],
+            &[evil.to_owned()],
+            &[],
+        );
         assert!(matches!(err, Err(HostNetError::Dns(_))));
     }
 
@@ -636,6 +688,7 @@ mod tests {
         let dns = HostDns {
             if_name: "utun9".to_owned(),
             nameservers: vec![],
+            search_domains: vec![],
             match_domains: vec!["ts.net".to_owned()],
         };
         let mut net = MacOsHostNet::new();
