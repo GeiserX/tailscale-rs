@@ -1132,17 +1132,24 @@ mod tests {
 
         // Park the dataplane reader (`rx`) and drive both stacks past their pipe + batch capacity.
         let before = super::metric_outbound_queue_full_dropped().value();
-        let burst = super::EGRESS_QUEUE_PACKETS + super::EGRESS_BATCH * 3;
+        let burst = super::EGRESS_QUEUE_PACKETS + super::EGRESS_BATCH * 4;
         for i in 0..burst {
             assert!(pipe_a.tx.try_send(&ack(2000 + i as u16)));
             assert!(pipe_b.tx.try_send(&ack(4000 + i as u16)));
         }
 
+        // One stack alone can drop at most `burst - EGRESS_QUEUE_PACKETS` replies, so exceeding
+        // that total proves both lossy pipes overflowed. Check `rx.len()` here too: tokio's mpsc
+        // lowers `capacity()` on permit reservation just before the message becomes visible in
+        // `rx.len()`.
+        let both_overflowed = (burst - super::EGRESS_QUEUE_PACKETS) as i64 + 1;
         until(
             "the bounded dataplane input to fill and backpressure both netstack pipes",
             || {
                 up.capacity() == 0
-                    && super::metric_outbound_queue_full_dropped().value() >= before + 2
+                    && rx.len() == ts_dataplane::async_tokio::BOUNDED_OVERLAY_INPUT_CAPACITY
+                    && super::metric_outbound_queue_full_dropped().value()
+                        >= before + both_overflowed
             },
         )
         .await;
@@ -1183,15 +1190,20 @@ mod tests {
             .expect("shared receiver stays open");
         assert!(!first.is_empty());
 
+        // Probe once per drained batch: while `pipe_a`'s lossy egress queue is still full of
+        // stalled replies a single probe's reset can be dropped, but once the backlog drains
+        // below capacity a probe is guaranteed to be enqueued and delivered.
         const PROBE_PORT: u16 = 55555;
-        assert!(pipe_a.tx.try_send(&ack(PROBE_PORT)));
         let found = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            while let Some(batch) = rx.recv().await {
+            loop {
+                assert!(pipe_a.tx.try_send(&ack(PROBE_PORT)));
+                let Some(batch) = rx.recv().await else {
+                    return false;
+                };
                 if batch.iter().any(|p| is_reset_to(p.as_ref(), PROBE_PORT)) {
                     return true;
                 }
             }
-            false
         })
         .await
         .expect("fresh reply arrives once dataplane drains");
