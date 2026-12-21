@@ -551,6 +551,31 @@ impl PeerTracker {
         ))
     }
 
+    /// The node holding `key`, self or a peer, with its owner's profile (Go
+    /// `LocalBackend.WhoIsNodeKey`, `ipn/ipnlocal/local.go:1772-1783`). Go indexes self first and
+    /// then each peer, so a peer wins a key it shares with self (`node_backend.go:781-787`).
+    fn whois_node_key_opt(&self, key: &ts_keys::NodePublicKey) -> Option<crate::status::WhoIs> {
+        let node = self
+            .node
+            .peers()
+            .peers()
+            .values()
+            .find(|node| node.node_key == *key)
+            .or_else(|| {
+                self.node
+                    .map()?
+                    .self_node
+                    .as_deref()
+                    .filter(|node| node.node_key == *key)
+            })
+            .cloned()?;
+        let user_profile = self.resolve_user_profile(node.user_id);
+        Some(crate::status::WhoIs::from_node_with_profile(
+            node,
+            user_profile,
+        ))
+    }
+
     /// Merge a response's `MapResponse.UserProfiles` into the held table, keyed by user id, as the
     /// fold accumulates them over a map session: a profile already held for a user id that this
     /// response does not restate stays, and one it does restate is replaced wholesale (control's
@@ -992,6 +1017,7 @@ enum Pending {
     TailnetIp(PeerByTailnetIp, ReplySender<Option<Node>>),
     Status(ReplySender<Vec<(PeerId, StatusNode)>>),
     WhoIs(Whois, ReplySender<Option<crate::status::WhoIs>>),
+    WhoIsNodeKey(WhoisNodeKey, ReplySender<Option<crate::status::WhoIs>>),
 }
 
 // For messages with arguments, a struct is generated with the args as fields. They aren't
@@ -1236,6 +1262,31 @@ mod msg_impl {
             }
 
             sender.send(self.whois_opt(addr));
+
+            deleg
+        }
+
+        /// Resolve the node, self or a peer, that holds node key `key` (Go `WhoIsNodeKey`),
+        /// with its owner's profile. The flow-scoped `cap_map` is left empty here:
+        /// [`Runtime::whois_node_key`](crate::Runtime::whois_node_key) fills it.
+        ///
+        /// Waits for the first usable map, which may contain only this node.
+        #[message(ctx)]
+        pub fn whois_node_key(
+            &mut self,
+            ctx: &mut Context<Self, DelegatedReply<Option<crate::status::WhoIs>>>,
+            key: ts_keys::NodePublicKey,
+        ) -> DelegatedReply<Option<crate::status::WhoIs>> {
+            let (deleg, sender) = ctx.reply_sender();
+            let Some(sender) = sender else { return deleg };
+
+            if !self.seen_state_update {
+                self.pending_requests
+                    .push(Pending::WhoIsNodeKey(WhoisNodeKey { key }, sender));
+                return deleg;
+            }
+
+            sender.send(self.whois_node_key_opt(&key));
 
             deleg
         }
@@ -2601,6 +2652,9 @@ impl PeerTracker {
                 }
                 Pending::WhoIs(Whois { addr }, reply) => {
                     reply.send(self.whois_opt(addr));
+                }
+                Pending::WhoIsNodeKey(WhoisNodeKey { key }, reply) => {
+                    reply.send(self.whois_node_key_opt(&key));
                 }
             }
         }
@@ -5999,6 +6053,70 @@ pub(crate) mod tka_tests {
             .await
             .unwrap();
         assert_eq!(whois_of(&tracker, "100.64.0.1:0").await, None, "logged out");
+    }
+
+    /// Go `WhoIsNodeKey` finds self and peers by node key (`ipn/ipnlocal/local.go:1772-1783`),
+    /// with the owner's profile, and a peer wins a key it shares with self
+    /// (`node_backend.go:781-787`). An unknown key and a logged-out node answer `None`.
+    #[tokio::test]
+    async fn whois_node_key_answers_self_and_peers() {
+        let tracker = spawn_tracker();
+        let by_key = |byte: u8| {
+            tracker.ask(WhoisNodeKey {
+                key: ts_keys::NodePublicKey::from([byte; 32]),
+            })
+        };
+        // Asked before any map: the answer waits for it, as `whois` does.
+        let parked = {
+            let tracker = tracker.clone();
+            tokio::spawn(async move {
+                tracker
+                    .ask(WhoisNodeKey {
+                        key: ts_keys::NodePublicKey::from([7u8; 32]),
+                    })
+                    .await
+            })
+        };
+        let me = self_at(&["100.64.0.1/32"]);
+        let mut peer = at_addresses(peer_node("p", [7u8; 32], vec![]), &["100.64.0.2/32"]);
+        peer.id = 2;
+        peer.user_id = 20;
+        install_fresh(
+            &tracker,
+            me,
+            vec![peer],
+            vec![
+                profile(10, "alice@example.com"),
+                profile(20, "bob@example.com"),
+            ],
+        )
+        .await;
+
+        let who = parked.await.unwrap().unwrap().expect("the peer");
+        assert_eq!(
+            (who.node.id, who.user()),
+            (2, Some("bob@example.com".into()))
+        );
+        let who = by_key(9).await.unwrap().expect("self");
+        assert_eq!(
+            (who.node.id, who.user()),
+            (1000, Some("alice@example.com".into()))
+        );
+        assert_eq!(by_key(1).await.unwrap(), None, "unknown key");
+
+        let mut twin = at_addresses(peer_node("twin", [9u8; 32], vec![]), &["100.64.0.3/32"]);
+        twin.id = 3;
+        install_fresh(&tracker, self_at(&["100.64.0.1/32"]), vec![twin], vec![]).await;
+        assert_eq!(by_key(9).await.unwrap().map(|w| w.node.id), Some(3));
+
+        tracker
+            .ask(Reset {
+                epoch: ts_control::Epoch::initial().next(),
+                blocked: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(by_key(9).await.unwrap(), None, "logged out");
     }
 
     /// Go unmaps an IPv4-mapped IPv6 query before the lookup (`ipn/ipnlocal/local.go:1800-1802`,
