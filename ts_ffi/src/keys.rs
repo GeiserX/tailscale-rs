@@ -18,7 +18,9 @@ type KeyTuple = ([u8; 32], [u8; 32], [u8; 32]);
 /// non-empty list; an identity with the same three keys is the same node, so sharing is correct.
 /// Entries are merged monotonically (deduplicated union in stable order, never dropping previously
 /// recorded IDs) so loading an older or less-restricted key file for the same identity cannot
-/// erase restrictions held by another loaded state.
+/// erase restrictions held by another loaded state. Entries are never removed for the same reason:
+/// the table grows by one small entry per distinct identity loaded with a non-empty list, and a
+/// process loads few identities.
 fn disallowed_tka_map() -> &'static Mutex<HashMap<KeyTuple, Vec<String>>> {
     static MAP: OnceLock<Mutex<HashMap<KeyTuple, Vec<String>>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
@@ -118,6 +120,13 @@ impl_to_from!(
 );
 
 /// Tailscale key state for running a device.
+///
+/// The struct holds the three private keys only. The Tailnet Lock state IDs a key file marks as
+/// disallowed are not part of it: [`ts_load_key_file`] keeps them in this process, keyed by the
+/// public keys, and a device started from this struct in the same process uses them. A caller that
+/// saves the struct itself and loads it in another process loses them. To keep them across
+/// restarts, start the device with `ts_init_from_key_file`, which reads and writes the whole key
+/// file.
 #[derive(Default)]
 #[repr(C)]
 pub struct persisted_key_state {
