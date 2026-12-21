@@ -2111,7 +2111,7 @@ pub struct Query {
 
 /// The outcome of a `Query`: the raw DNS response bytes, the RCODE, and which upstream resolvers
 /// (if any) were consulted. The response is returned as raw bytes (matching Go `LocalClient.QueryDNS`)
-/// rather than parsed records — this fork's wire codec has no answer-record decoder.
+/// and can be inspected with [`DnsQueryResult::first_address`] for A and AAAA queries.
 ///
 /// (`Query` is the crate-internal actor message; not linked here as it is a private item — a
 /// `pub` doc cannot intra-doc-link to it without erroring under the doc-lint gate.)
@@ -2127,6 +2127,81 @@ pub struct DnsQueryResult {
     /// forward it is the single DoH endpoint. Empty for a locally-answered query (an authoritative
     /// tailnet name, a NODATA, or a fail-closed NXDOMAIN — nothing egressed).
     pub resolvers_consulted: Vec<SocketAddr>,
+}
+
+impl DnsQueryResult {
+    /// First usable IN address in a complete A or AAAA answer for this question.
+    /// Go v1.106.0 `tsnet/dns_lookup.go:268-343` ignores other types, including CNAME,
+    /// and IPv4-mapped AAAA records. Check all answers before trusting the first one.
+    pub fn first_address(&self, name: &str, qtype: u16) -> Option<IpAddr> {
+        let packet = &self.response;
+        let question = ts_dns_wire::decode_first_question(packet)?;
+        if self.rcode != 0
+            || packet[2] & 0xfa != 0x80 // QR, standard opcode, no truncation
+            || packet[3] & 0x0f != 0
+            || packet[4..6] != [0, 1]
+            || question.qclass != 1
+            || !matches!((question.qtype, qtype), (QType::A, 1) | (QType::Aaaa, 28))
+            || question.name.0.iter().any(|label| label.contains('.'))
+            || !question.name.to_canon().eq_ignore_ascii_case(name.strip_suffix('.').unwrap_or(name))
+        {
+            return None;
+        }
+
+        let mut pos = after_dns_name(packet, DNS_HEADER_LEN)? + 4;
+        let mut first = None;
+        for _ in 0..u16::from_be_bytes([packet[6], packet[7]]) {
+            pos = after_dns_name(packet, pos)?;
+            let header = packet.get(pos..pos + 10)?;
+            let kind = u16::from_be_bytes([header[0], header[1]]);
+            let class = u16::from_be_bytes([header[2], header[3]]);
+            let len = usize::from(u16::from_be_bytes([header[8], header[9]]));
+            pos += 10;
+            let data = packet.get(pos..pos + len)?;
+            pos += len;
+            if class != 1 || kind != qtype {
+                continue;
+            }
+            let ip = match kind {
+                1 => IpAddr::from(<[u8; 4]>::try_from(data).ok()?),
+                28 => IpAddr::from(<[u8; 16]>::try_from(data).ok()?),
+                _ => unreachable!(),
+            };
+            if !ip.is_unspecified() && ip == ip.to_canonical() {
+                first.get_or_insert(ip);
+            }
+        }
+        first
+    }
+}
+
+/// Return the offset just past a wire name. A compression pointer ends the encoded
+/// name, but its target must still be a valid, bounded name (RFC 1035 §4.1.4).
+fn after_dns_name(packet: &[u8], mut pos: usize) -> Option<usize> {
+    let mut end = None;
+    let mut remaining = 254usize; // reserve one byte for the root
+    let mut jumps = 0;
+    loop {
+        let byte = *packet.get(pos)?;
+        match byte {
+            0 => return Some(end.unwrap_or(pos + 1)),
+            1..=63 => {
+                let len = usize::from(byte) + 1;
+                remaining = remaining.checked_sub(len)?;
+                pos += len;
+            }
+            0xc0..=0xff => {
+                let target = usize::from(u16::from_be_bytes([byte & 0x3f, *packet.get(pos + 1)?]));
+                jumps += 1;
+                if target < DNS_HEADER_LEN || target >= pos || jumps > 10 {
+                    return None;
+                }
+                end.get_or_insert(pos + 2);
+                pos = target;
+            }
+            _ => return None,
+        }
+    }
 }
 
 impl kameo::Actor for MagicDnsActor {
@@ -2495,6 +2570,113 @@ mod tests {
         buf.extend_from_slice(&qtype.to_be_bytes());
         buf.extend_from_slice(&qclass.to_be_bytes());
         buf
+    }
+
+    fn dns_result(response: Vec<u8>) -> DnsQueryResult {
+        DnsQueryResult {
+            response,
+            rcode: 0,
+            resolvers_consulted: vec![],
+        }
+    }
+
+    #[test]
+    fn dial_address_checks_question_and_complete_answer_section() {
+        let mut buf = build_query(0, &["Db", "test"], 1, 1);
+        buf[2] = 0x80;
+        buf[7] = 2;
+        let answer_pos = buf.len();
+        // Compressed owner, CNAME, then A for the canonical name.
+        buf.extend_from_slice(&[
+            0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 5, 0, 6, 3, b's', b'q', b'l', 0xc0, 15,
+        ]);
+        buf.extend_from_slice(&[
+            0xc0,
+            (answer_pos + 12) as u8,
+            0,
+            1,
+            0,
+            1,
+            0,
+            0,
+            0,
+            5,
+            0,
+            4,
+            192,
+            0,
+            2,
+            42,
+        ]);
+        let result = dns_result(buf.clone());
+        assert_eq!(
+            result.first_address("db.TEST.", 1),
+            Some("192.0.2.42".parse().unwrap())
+        );
+        assert_eq!(result.first_address("other.test", 1), None);
+        assert_eq!(result.first_address("db.test", 28), None);
+        for end in 0..buf.len() {
+            assert_eq!(
+                dns_result(buf[..end].to_vec()).first_address("db.test", 1),
+                None
+            );
+        }
+        for (index, value) in [
+            (2, 0),
+            (2, 0x82),
+            (3, 3),
+            (3, 2),
+            (7, 3),
+            (answer_pos - 1, 3),
+            (answer_pos + 1, answer_pos as u8),
+            (buf.len() - 5, 3),
+        ] {
+            let mut bad = buf.clone();
+            bad[index] = value;
+            assert_eq!(dns_result(bad).first_address("db.test", 1), None);
+        }
+    }
+
+    #[test]
+    fn dial_address_ignores_mapped_aaaa_other_types_and_unspecified() {
+        let ip: std::net::Ipv6Addr = "2001:db8::9".parse().unwrap();
+        let q = Question {
+            name: Name(vec!["db".into()]),
+            qtype: QType::Aaaa,
+            qclass: 1,
+        };
+        let answers = [
+            RData::A([192, 0, 2, 1]),
+            RData::Aaaa(Ipv4Addr::LOCALHOST.to_ipv6_mapped().octets()),
+            RData::Aaaa([0; 16]),
+            RData::Aaaa(ip.octets()),
+        ];
+        for len in 0..=answers.len() {
+            let response =
+                ts_dns_wire::encode_response(0, &q, true, Rcode::NoError, &answers[..len], None);
+            let expected = (len == answers.len()).then_some(IpAddr::V6(ip));
+            assert_eq!(dns_result(response).first_address("db", 28), expected);
+        }
+    }
+
+    #[test]
+    fn dial_address_from_magic_dns_respects_negative_split_routes() {
+        let mut view = view_with_peer();
+        view.cfg.routes.insert("corp.test".into(), vec![]);
+        let query = build_query(0, &["db", "corp", "test"], 1, 1);
+        let denied = answer(&view, &query).unwrap();
+        assert_eq!(denied[3] & 15, 3);
+        assert_eq!(dns_result(denied).first_address("db.corp.test", 1), None);
+        let addr = "192.0.2.12".parse().unwrap();
+        view.cfg.extra_records.push(ts_control::ExtraRecord {
+            name: "db.corp.test".into(),
+            addr,
+        });
+        let reply = answer(&view, &query).unwrap();
+        assert_eq!(
+            dns_result(reply).first_address("db.corp.test", 1),
+            Some(addr)
+        );
     }
 
     /// `build_query` plus an EDNS(0) OPT record in the additional section advertising `udp_size` as

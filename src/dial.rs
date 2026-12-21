@@ -119,6 +119,111 @@ pub(crate) fn split_host_port(addr: &str) -> Result<(&str, u16), Error> {
     Ok((host, port))
 }
 
+/// Go v1.106.0 `tsnet/dns_lookup.go:102-128,345-370`: ndots=1, with the MagicDNS
+/// suffix last. Validate before asking the responder, which normalizes empty labels.
+fn search_candidates(host: &str, cfg: &crate::DnsConfig, suffix: Option<&str>) -> Vec<String> {
+    fn valid(name: &str) -> bool {
+        name.len() <= 253
+            && name.bytes().all(|b| b.is_ascii_graphic() && b != b':')
+            && name.split('.').all(|s| (1..=63).contains(&s.len()))
+    }
+
+    let bare = host.strip_suffix('.').unwrap_or(host);
+    if !valid(bare) {
+        return vec![];
+    }
+    if host.ends_with('.') {
+        return vec![bare.to_owned()];
+    }
+    let mut names = Vec::new();
+    let dotted = bare.contains('.');
+    if dotted {
+        names.push(bare.to_owned());
+    }
+    for domain in cfg.search_domains.iter().map(String::as_str).chain(suffix) {
+        let domain = domain.strip_suffix('.').unwrap_or(domain);
+        let candidate = format!("{bare}.{domain}");
+        if valid(&candidate) && !names.iter().any(|n| n.eq_ignore_ascii_case(&candidate)) {
+            names.push(candidate);
+        }
+    }
+    if !dotted {
+        names.push(bare.to_owned());
+    }
+    names
+}
+
+/// After a peer/self miss, check exact service records before search expansion (Go v1.106.0
+/// `ipn/ipnlocal/resolve.go:59-75`, `net/tsdial/tsdial.go:448-470`). All subsequent queries
+/// stay inside MagicDNS, even on NXDOMAIN, SERVFAIL or a transport failure.
+pub(crate) async fn lookup_dns(
+    host: &str,
+    family: Family,
+    enable_ipv6: bool,
+    cfg: &crate::DnsConfig,
+    suffix: Option<&str>,
+    query: impl AsyncFn(&str, u16) -> Result<Option<IpAddr>, Error>,
+) -> Result<Option<IpAddr>, Error> {
+    let name = host.strip_suffix('.').unwrap_or(host);
+    // Keep .onion local even during search expansion. The responder rejects the
+    // absolute name (Go net/dns/resolver/tsdns.go:757-761), but adding a suffix
+    // would turn it into an ordinary forwardable name.
+    if name
+        .rsplit_once('.')
+        .is_some_and(|(_, tld)| tld.eq_ignore_ascii_case("onion"))
+    {
+        return Ok(None);
+    }
+    let want4 = family != Family::V6;
+    let want6 = enable_ipv6 && family != Family::V4;
+    let mut exact = false;
+    let mut v6 = None;
+    for record in &cfg.extra_records {
+        if !record.name.eq_ignore_ascii_case(name) {
+            continue;
+        }
+        exact = true;
+        if record.addr.is_unspecified() {
+            continue;
+        }
+        match record.addr {
+            IpAddr::V4(_) if want4 => return Ok(Some(record.addr)),
+            IpAddr::V6(ip) if want6 && ip.to_ipv4_mapped().is_none() => {
+                v6.get_or_insert(record.addr);
+            }
+            _ => {}
+        }
+    }
+    if exact {
+        // Never forward an authoritative service name just because the caller
+        // cannot use the address family it advertises.
+        return Ok(v6);
+    }
+
+    // Go tsnet/dns_lookup.go:36-80,157-194. A failure in one family must not hide
+    // a usable answer in the other. The socket API consumes the first address only.
+    let mut last = Ok(None);
+    for candidate in search_candidates(host, cfg, suffix) {
+        last = match (want4, want6) {
+            (true, true) => {
+                let (a, aaaa) = tokio::join!(query(&candidate, 1), query(&candidate, 28));
+                match (a, aaaa) {
+                    (Ok(Some(ip)), _) | (_, Ok(Some(ip))) => Ok(Some(ip)),
+                    (Err(e), _) | (_, Err(e)) => Err(e),
+                    _ => Ok(None),
+                }
+            }
+            (true, false) => query(&candidate, 1).await,
+            (false, true) => query(&candidate, 28).await,
+            (false, false) => return Ok(None),
+        };
+        if matches!(last, Ok(Some(_))) {
+            break;
+        }
+    }
+    last
+}
+
 /// A UDP socket bound to a fixed remote peer — the connected-`net.Conn` shape Go's
 /// `Dial(ctx, "udp", …)` returns (a `*gonet.UDPConn` with a fixed destination).
 ///
@@ -196,6 +301,128 @@ pub(crate) fn check_family(family: Family, ip: IpAddr) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dns_search_order_and_validation() {
+        let cfg = crate::DnsConfig {
+            search_domains: vec!["corp.test".into(), "CORP.test.".into(), ".".into()],
+            ..Default::default()
+        };
+        let names = |host| search_candidates(host, &cfg, Some("tail.test"));
+        assert_eq!(names("db"), ["db.corp.test", "db.tail.test", "db"]);
+        assert_eq!(
+            names("db.eu"),
+            ["db.eu", "db.eu.corp.test", "db.eu.tail.test"]
+        );
+        assert_eq!(names("db."), ["db"]);
+        assert_eq!(names("db.eu."), ["db.eu"]);
+        for invalid in ["", ".", "bad..label", "a b", "a:b", &"a".repeat(64)] {
+            assert!(names(invalid).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn dns_exact_extra_record_precedes_queries_and_respects_family() {
+        let v4: IpAddr = "192.0.2.7".parse().unwrap();
+        let v6: IpAddr = "2001:db8::7".parse().unwrap();
+        let cfg = crate::DnsConfig {
+            extra_records: [v6, v4]
+                .map(|addr| crate::ExtraRecord {
+                    name: "vip.test".into(),
+                    addr,
+                })
+                .into(),
+            ..Default::default()
+        };
+        for (family, expected) in [(Family::Any, v4), (Family::V4, v4), (Family::V6, v6)] {
+            let result = lookup_dns("VIP.Test.", family, true, &cfg, None, async |_, _| {
+                panic!("exact extra record must not query an upstream")
+            })
+            .await;
+            assert_eq!(result, Ok(Some(expected)));
+        }
+    }
+
+    #[tokio::test]
+    async fn dns_does_not_forward_a_disabled_family_or_search_onion_names() {
+        let cfg = crate::DnsConfig {
+            extra_records: vec![crate::ExtraRecord {
+                name: "vip.test".into(),
+                addr: "2001:db8::1".parse().unwrap(),
+            }],
+            search_domains: vec!["corp.test".into()],
+            ..Default::default()
+        };
+        for name in ["vip.test", "hidden.ONION"] {
+            let result = lookup_dns(name, Family::Any, false, &cfg, None, async |_, _| {
+                panic!("name must stay local")
+            })
+            .await;
+            assert_eq!(result, Ok(None));
+        }
+    }
+
+    #[tokio::test]
+    async fn dns_tries_search_candidates_by_family_and_stops_at_first_answer() {
+        let cfg = crate::DnsConfig {
+            search_domains: vec!["corp.test".into()],
+            ..Default::default()
+        };
+        let v4: IpAddr = "192.0.2.8".parse().unwrap();
+        let v6: IpAddr = "2001:db8::8".parse().unwrap();
+        for (family, enabled, types, expected) in [
+            (Family::Any, true, vec![1, 28], v4),
+            (Family::Any, false, vec![1], v4),
+            (Family::V4, true, vec![1], v4),
+            (Family::V6, true, vec![28], v6),
+        ] {
+            let calls = std::cell::RefCell::new(Vec::new());
+            let result = lookup_dns(
+                "db",
+                family,
+                enabled,
+                &cfg,
+                Some("tail.test"),
+                async |name, ty| {
+                    calls.borrow_mut().push((name.to_owned(), ty));
+                    match name {
+                        "db.corp.test" => Ok(None),
+                        "db.tail.test" => Ok(Some(if ty == 1 { v4 } else { v6 })),
+                        _ => panic!("must stop before querying the bare name"),
+                    }
+                },
+            )
+            .await;
+            assert_eq!(result, Ok(Some(expected)));
+            let mut observed = calls.into_inner();
+            observed.sort();
+            let expected_calls: Vec<_> = ["db.corp.test", "db.tail.test"]
+                .into_iter()
+                .flat_map(|name| types.iter().map(move |ty| (name.to_owned(), *ty)))
+                .collect();
+            assert_eq!(observed, expected_calls);
+        }
+    }
+
+    #[tokio::test]
+    async fn dns_family_failure_does_not_mask_a_good_answer_or_use_host_dns() {
+        let v6 = "2001:db8::9".parse().unwrap();
+        let cfg = crate::DnsConfig::default();
+        let result = lookup_dns("db.test.", Family::Any, true, &cfg, None, async |_, ty| {
+            if ty == 1 {
+                Err(Error::Timeout)
+            } else {
+                Ok(Some(v6))
+            }
+        })
+        .await;
+        assert_eq!(result, Ok(Some(v6)));
+        let result = lookup_dns("localhost.", Family::Any, true, &cfg, None, async |_, _| {
+            Ok(None)
+        })
+        .await;
+        assert_eq!(result, Ok(None));
+    }
 
     #[test]
     fn parse_network_accepts_the_tsnet_set() {
