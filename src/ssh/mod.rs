@@ -127,6 +127,26 @@ pub use channel_server::{
 pub use ratatui::{RatatuiApp, RatatuiEnv, RatatuiTerm};
 pub use shell::ShellHandler;
 
+/// Format the SSH server's configured host keys as trimmed OpenSSH public-key strings for
+/// `HostInfo.sshHostKeys`, mirroring Go `getHostKeyPublicStrings`
+/// (`ssh/tailssh/hostkeys.go:43-53`, `ipn/ipnlocal/local.go:7087-7100`).
+pub fn host_key_public_strings(config: &russh::server::Config) -> Vec<String> {
+    config
+        .keys
+        .iter()
+        .filter_map(|key| match key.public_key().to_openssh() {
+            Ok(encoded) => {
+                let trimmed = encoded.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            }
+            Err(error) => {
+                tracing::warn!(%error, "ssh: skipping host key that failed OpenSSH encoding");
+                None
+            }
+        })
+        .collect()
+}
+
 impl crate::Device {
     /// Authorize an incoming Tailscale SSH connection from `remote` requesting local user
     /// `requested_user`, against the control-pushed SSH policy.
@@ -601,6 +621,34 @@ mod tests {
             new_conn_id(1_700_000_000),
             new_conn_id(1_700_000_000),
             "each connection must be distinguishable in the recordings"
+        );
+    }
+
+    /// `host_key_public_strings` formats configured SSH host keys as trimmed OpenSSH public-key
+    /// strings, matching Go `getHostKeyPublicStrings` (`ssh/tailssh/hostkeys.go:43-53`).
+    #[test]
+    fn host_key_public_strings_formats_openssh_keys() {
+        let empty = russh::server::Config::default();
+        assert!(super::host_key_public_strings(&empty).is_empty());
+
+        let key =
+            russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519)
+                .unwrap();
+        let config = russh::server::Config {
+            keys: vec![key],
+            ..Default::default()
+        };
+        let keys = super::host_key_public_strings(&config);
+        assert_eq!(keys.len(), 1);
+        assert!(
+            keys[0].starts_with("ssh-ed25519 "),
+            "expected OpenSSH ed25519 key, got {:?}",
+            keys[0]
+        );
+        assert!(
+            !keys[0].ends_with('\n'),
+            "key must be trimmed: {:?}",
+            keys[0]
         );
     }
 }

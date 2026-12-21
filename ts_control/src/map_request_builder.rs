@@ -284,6 +284,20 @@ impl<'a> MapRequestBuilder<'a> {
         self
     }
 
+    /// Advertise this node's SSH host public keys (`HostInfo.sshHostKeys`) while a Tailscale SSH
+    /// server is running, mirroring Go `ipn/ipnlocal/local.go:7087-7100` (`hi.SSH_HostKeys`) and
+    /// `ssh/tailssh/hostkeys.go:43-53`. Each entry is an OpenSSH authorized-key line (trimmed).
+    /// An empty iterator leaves the field `None` so it is omitted from the wire request.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "wired into client.rs once #979 lands")
+    )]
+    pub fn ssh_host_keys(mut self, keys: impl IntoIterator<Item = &'a str>) -> Self {
+        let keys: alloc::vec::Vec<&'a str> = keys.into_iter().collect();
+        self.host_info_mut().ssh_host_keys = (!keys.is_empty()).then_some(keys);
+        self
+    }
+
     fn host_info_mut(&mut self) -> &mut HostInfo<'a> {
         self.req.host_info.get_or_insert_default()
     }
@@ -601,5 +615,29 @@ mod tests {
         let without = MapRequestBuilder::new(&node_state).routable_ips([]).build();
         let bare = without.host_info.unwrap_or_default();
         assert!(bare.os.is_empty() && bare.ipn_version.is_empty());
+    }
+
+    /// `ssh_host_keys` sets `HostInfo.sshHostKeys` (Go `ipn/ipnlocal/local.go:7087-7100`,
+    /// `ssh/tailssh/hostkeys.go:43-53`), and an empty iterator omits the wire key.
+    #[test]
+    fn ssh_host_keys_setter_populates_and_omits_when_empty() {
+        let node_state = ts_keys::NodeState::generate();
+        let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey";
+
+        let with = MapRequestBuilder::new(&node_state)
+            .ssh_host_keys([key])
+            .build();
+        let hi = with.host_info.unwrap();
+        assert_eq!(hi.ssh_host_keys, Some(alloc::vec![key]));
+        let v = serde_json::to_value(&hi).unwrap();
+        assert_eq!(v["sshHostKeys"], serde_json::json!([key]));
+
+        let empty = MapRequestBuilder::new(&node_state)
+            .ssh_host_keys(core::iter::empty())
+            .build();
+        let hi = empty.host_info.unwrap();
+        assert_eq!(hi.ssh_host_keys, None);
+        let v = serde_json::to_value(&hi).unwrap();
+        assert!(v.get("sshHostKeys").is_none());
     }
 }
