@@ -200,9 +200,9 @@ pub use ts_runtime::taildrop::WaitingFile;
 #[doc(inline)]
 pub use ts_runtime::{
     DeviceState, DnsQueryResult, ExitNodeSuggestion, FileTarget, HealthState, IpnBusResumeHandle,
-    IpnBusWatcher, NetcheckReport, Notify, NotifyWatchOpt, PeerPatch, PortMapFacets, PortMapStatus,
-    RegionLatency, RegistrationError, Severity, Status, StatusNode, TailnetStatus, TkaLogEntry,
-    UnhealthyState, UnhealthyStateAction, WarnableCode, WatchError, WhoIs,
+    IpnBusWatcher, Location, NetcheckReport, Notify, NotifyWatchOpt, PeerPatch, PortMapFacets,
+    PortMapStatus, RegionLatency, RegistrationError, Severity, Status, StatusNode, TailnetStatus,
+    TkaLogEntry, UnhealthyState, UnhealthyStateAction, WarnableCode, WatchError, WhoIs,
 };
 /// The interactive-login URL type returned by [`Device::pop_browser_url`].
 #[doc(inline)]

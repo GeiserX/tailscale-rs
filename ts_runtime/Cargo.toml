@@ -35,6 +35,9 @@ ts_bart_packetfilter.workspace = true
 # netmap before handing it to the magicsock. Already in the graph via `ts_control`.
 ts_capabilityversion.workspace = true
 ts_control.workspace = true
+# The wire `Location` a node's Hostinfo carries, decoded for `StatusNode::location`. `ts_control`
+# already depends on it, so this pulls in no new crate.
+ts_control_serde.workspace = true
 ts_dataplane.workspace = true
 ts_dns_wire.workspace = true
 ts_forwarder.workspace = true
@@ -133,10 +136,6 @@ ts_magicsock = { workspace = true, features = ["test-util"] }
 # actor with no control behind it. The `dev_only_features` check keeps the feature out of normal
 # dependencies.
 ts_control = { workspace = true, features = ["test-util"] }
-# Test-only: decode a real `MapResponse` JSON body so the WhoIs user-profile tests start from the
-# bytes control sends rather than from a hand-built domain struct. `ts_control` already depends on
-# it, so this pulls in no new crate.
-ts_control_serde.workspace = true
 itertools = "0.14"
 # Test-only: sign the TKA node-key-signature fixtures the peer_tracker TKA enforcement tests verify
 # against (mirrors how `ts_tka`'s own unit tests build a valid signature). Not on any egress path.

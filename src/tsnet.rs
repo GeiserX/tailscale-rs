@@ -3389,6 +3389,9 @@ mod tests {
             relay: Some("nyc".to_string()),
             ssh_host_keys: vec![],
             expired: false,
+            primary_routes: Vec::new(),
+            location: None,
+            active: false,
         };
         let status = Status {
             self_node: Some(node),
