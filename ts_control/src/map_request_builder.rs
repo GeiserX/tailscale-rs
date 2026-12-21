@@ -187,6 +187,7 @@ impl<'a> MapRequestBuilder<'a> {
         host_info.distro_code_name = &host.distro_code_name;
         host_info.container = host.container;
         host_info.env = host.env;
+        host_info.cloud = &host.cloud;
         host_info.package = crate::hostinfo::PACKAGE_TSNET;
         host_info.userspace = Some(true);
         self
@@ -601,5 +602,31 @@ mod tests {
         let without = MapRequestBuilder::new(&node_state).routable_ips([]).build();
         let bare = without.host_info.unwrap_or_default();
         assert!(bare.os.is_empty() && bare.ipn_version.is_empty());
+    }
+
+    /// `host_environment` forwards Linux distro, container, env and cloud metadata onto the wire
+    /// `HostInfo` (`Distro`, `DistroVersion`, `DistroCodeName`, `Container`, `Env`, `Cloud`),
+    /// matching Go `hostinfo.New()` (`hostinfo/hostinfo.go:48-69`).
+    #[test]
+    fn host_environment_forwards_distro_and_cloud_fields() {
+        let node_state = ts_keys::NodeState::generate();
+        let mut host = crate::hostinfo::HostInfoData::detect();
+        host.distro = "ubuntu".into();
+        host.distro_version = "24.04".into();
+        host.distro_code_name = "noble".into();
+        host.container = Some(true);
+        host.env = ts_control_serde::EnvType::Kubernetes;
+        host.cloud = "aws".into();
+
+        let req = MapRequestBuilder::new(&node_state)
+            .host_environment(&host)
+            .build();
+        let v = serde_json::to_value(req.host_info.unwrap()).unwrap();
+        assert_eq!(v["Distro"], "ubuntu");
+        assert_eq!(v["DistroVersion"], "24.04");
+        assert_eq!(v["DistroCodeName"], "noble");
+        assert_eq!(v["Container"], true);
+        assert_eq!(v["Env"], "k8s");
+        assert_eq!(v["Cloud"], "aws");
     }
 }

@@ -210,6 +210,12 @@ pub(crate) async fn logout_with(
             go_arch: &host.go_arch,
             go_version: &host.go_version,
             machine: &host.machine,
+            distro: &host.distro,
+            distro_version: &host.distro_version,
+            distro_code_name: &host.distro_code_name,
+            container: host.container,
+            env: host.env,
+            cloud: &host.cloud,
             package: crate::hostinfo::PACKAGE_TSNET,
             userspace: Some(true),
             // Go's `TryLogout` goes through `doLogin` with the current Hostinfo, so the logout
