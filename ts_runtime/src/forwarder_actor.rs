@@ -65,22 +65,11 @@ fn spawn_forwarder<D: RealDialer>(
             None,
         ),
     };
-    // These resets also skip the bounded netstack ingress, so they draw from the same budget as
-    // the IPv6 rejections. Over budget the SYN is still consumed, just not answered.
-    let syn_gate = forwarder.syn_gate(ingress, move |packet| {
-        if !budget.take() {
-            return;
-        }
-        match replies.try_send(vec![packet.into()]) {
-            Ok(()) => {}
-            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                tracing::debug!("dataplane input full; TCP rejection dropped");
-            }
-            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                tracing::debug!("dataplane gone; TCP rejection not sent");
-            }
-        }
-    });
+    let syn_gate = forwarder.syn_gate_with_ping_replies(
+        ingress,
+        tcp_reset_sender(replies.clone(), budget),
+        ping_reply_sender(replies),
+    );
     // Grab the live route-update handle BEFORE `run()` consumes the forwarder, so the actor can
     // push a new `RouteTable` (a runtime `set_advertise_routes`) onto the running forwarder. New
     // flows pick up the change; in-flight flows keep their classification.
@@ -91,6 +80,41 @@ fn spawn_forwarder<D: RealDialer>(
         }
     });
     (route_updater, syn_gate, gate)
+}
+
+/// The callback that sends the TCP reset for a refused IPv4 SYN. These resets skip the bounded
+/// netstack ingress, so they draw from the same budget as the IPv6 rejections. Over budget the SYN
+/// is still consumed, just not answered.
+fn tcp_reset_sender(
+    replies: OverlayToDataplane,
+    budget: SharedRejectBudget,
+) -> impl Fn(Vec<u8>) + Send + Sync + 'static {
+    move |packet| {
+        if budget.take() {
+            send_reply(&replies, packet, "TCP rejection");
+        }
+    }
+}
+
+/// The callback that sends the ICMP echo reply of a relayed subnet ping. It does not draw from
+/// the rejection budget: the reply answers a ping the host really made, and Go injects it with no
+/// rate limit (wgengine/netstack/netstack.go:1466-1480). The relay already bounds concurrent pings.
+fn ping_reply_sender(replies: OverlayToDataplane) -> impl Fn(Vec<u8>) + Send + Sync + 'static {
+    move |packet| send_reply(&replies, packet, "ICMP echo reply")
+}
+
+/// Queue one forwarder-made packet for the dataplane without blocking; `what` names it in the log
+/// when it is dropped.
+fn send_reply(replies: &OverlayToDataplane, packet: Vec<u8>, what: &str) {
+    match replies.try_send(vec![packet.into()]) {
+        Ok(()) => {}
+        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+            tracing::debug!("dataplane input full; {what} dropped");
+        }
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+            tracing::debug!("dataplane gone; {what} not sent");
+        }
+    }
 }
 
 /// Token bucket for rejections (TCP RST / ICMPv6) the forwarder sends back to peers:
@@ -440,6 +464,29 @@ mod tests {
 
     use super::*;
     use crate::env::ForwarderConfig;
+
+    /// An ICMP echo reply is sent even when the rejection budget is spent. Before the split, echo replies went through the reset callback, shared
+    /// its budget and were logged as "TCP rejection dropped".
+    #[tokio::test]
+    async fn ping_replies_skip_the_rejection_budget() {
+        let (up, mut rx) = crate::dataplane::OverlayToDataplane::for_test(
+            crate::dataplane::DatapathActivity::new(),
+        );
+        // Spent far beyond what the test's run time could refill.
+        let budget = SharedRejectBudget(std::sync::Arc::new(std::sync::Mutex::new(RejectBudget {
+            tokens: -1.0e9,
+            last: std::time::Instant::now(),
+        })));
+        let reset = tcp_reset_sender(up.clone(), budget.clone());
+        let pong = ping_reply_sender(up);
+
+        reset(vec![1]);
+        assert!(rx.try_recv().is_err(), "a reset over budget is not sent");
+        pong(vec![2]);
+        let sent = rx.try_recv().expect("the echo reply is sent over budget");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].as_ref(), &[2]);
+    }
 
     /// Build a `ForwarderConfig` toggling only the two gate bools (the historically swap-prone
     /// adjacent params), leaving everything else fail-closed/empty.

@@ -294,6 +294,9 @@ pub(crate) struct Owner {
 }
 
 impl Owner {
+    /// [`Self::gate_with_ping_replies`] with one callback for both resets and echo replies.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn gate<D: RealDialer>(
         &self,
         dialer: Arc<D>,
@@ -302,6 +305,27 @@ impl Owner {
         port_gate: Option<PortGate>,
         ingress: WakingPipeSender,
         reject: Reply,
+        limits: Limits,
+    ) -> SynGate {
+        let ping_reply = reject.clone();
+        self.gate_with_ping_replies(
+            dialer, routes, ports, port_gate, ingress, reject, ping_reply, limits,
+        )
+    }
+
+    /// Build the gate. `reject` carries TCP resets for refused SYNs; `ping_reply` carries the
+    /// ICMP echo replies of relayed subnet pings. They are separate so a caller can rate-limit
+    /// and log the two kinds of packet apart.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gate_with_ping_replies<D: RealDialer>(
+        &self,
+        dialer: Arc<D>,
+        routes: watch::Receiver<RouteTable>,
+        ports: &PortSpec,
+        port_gate: Option<PortGate>,
+        ingress: WakingPipeSender,
+        reject: Reply,
+        ping_reply: Reply,
         limits: Limits,
     ) -> SynGate {
         if let PortSpec::Ports(ports) = ports
@@ -319,7 +343,7 @@ impl Owner {
         let icmp = crate::icmp_ping::PingRelay::new(
             routes.clone(),
             Arc::downgrade(&self.tasks),
-            reject.clone(),
+            ping_reply,
             dialer
                 .relays_subnet_ping()
                 .then(crate::icmp_ping::system_ping_fn),
