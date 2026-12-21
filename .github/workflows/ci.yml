@@ -29,7 +29,7 @@ on:
 # runs are cancelled: a push to main, a tag or a dispatch always runs to the end, so main keeps a
 # result for every commit and an in-flight publish run is never cancelled mid-release.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.event_name == 'pull_request' && format('{0}-{1}', github.workflow, github.ref) || format('{0}-{1}', github.workflow, github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
