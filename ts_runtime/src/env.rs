@@ -287,6 +287,8 @@ pub struct RuntimePrefCells {
     pub exit_node_dns: watch::Sender<Option<core::net::SocketAddr>>,
     /// Sender for the exit-node LAN access cell; toggled by `Device::set_exit_node_allow_lan_access`.
     pub exit_node_allow_lan_access: watch::Sender<bool>,
+    /// Linux TUN preferences published together on a route update.
+    pub linux_netfilter: watch::Sender<ts_control::LinuxNetfilter>,
     /// Sender for the accept-routes preference cell; toggled by `Device::set_accept_routes`.
     pub accept_routes: watch::Sender<bool>,
     /// Sender for the accept-dns preference cell; toggled by `Device::set_accept_dns`.
@@ -333,6 +335,8 @@ pub struct Env {
     /// (`ExitNodeAllowLANAccess`, Go `ipn/ipnlocal/local.go:6978-6997`). Re-read live by
     /// `TunActor` on every host-route apply.
     pub exit_node_allow_lan_access_rx: watch::Receiver<bool>,
+    /// Current Linux TUN firewall preferences.
+    pub linux_netfilter_rx: watch::Receiver<ts_control::LinuxNetfilter>,
 
     /// The set of prefixes the inbound forwarder accepts and dials to real OS sockets.
     ///
@@ -541,6 +545,8 @@ impl Env {
         let (exit_node_dns_tx, exit_node_dns_rx) = watch::channel(forwarding.exit_node_dns);
         let (exit_node_allow_lan_access_tx, exit_node_allow_lan_access_rx) =
             watch::channel(forwarding.exit_node_allow_lan_access);
+        // Runtime::spawn seeds this host-only preference before starting the TUN.
+        let (linux_netfilter, linux_netfilter_rx) = watch::channel(Default::default());
         let (accept_routes_tx, accept_routes_rx) = watch::channel(forwarding.accept_routes);
         let (accept_dns_tx, accept_dns_rx) = watch::channel(forwarding.accept_dns);
 
@@ -602,6 +608,7 @@ impl Env {
             accept_dns_rx,
             exit_node_rx,
             exit_node_allow_lan_access_rx,
+            linux_netfilter_rx,
             forward_routes: Arc::new(forward_routes),
             forward_tcp_ports: Arc::new(forward_tcp_ports),
             forward_udp_ports: Arc::new(forward_udp_ports),
@@ -636,6 +643,7 @@ impl Env {
                 exit_node: exit_node_tx,
                 exit_node_dns: exit_node_dns_tx,
                 exit_node_allow_lan_access: exit_node_allow_lan_access_tx,
+                linux_netfilter,
                 accept_routes: accept_routes_tx,
                 accept_dns: accept_dns_tx,
             },

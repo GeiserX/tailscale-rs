@@ -172,6 +172,7 @@ pub struct Runtime {
     /// [`Runtime::set_exit_node_allow_lan_access`] can toggle it; `TunActor` re-reads it via
     /// [`Env::exit_node_allow_lan_access`].
     exit_node_allow_lan_access_tx: watch::Sender<bool>,
+    linux_netfilter_tx: watch::Sender<ts_control::LinuxNetfilter>,
     /// Sender side of the accept-routes preference `watch` cell. Held privately here (same rationale
     /// as [`exit_node_tx`](Self::exit_node_tx)) so that only [`Runtime::set_accept_routes`] can
     /// toggle it; the route updater and source filter re-read it via [`Env::accept_routes`].
@@ -380,6 +381,9 @@ impl Runtime {
         let mut forwarding = env::ForwarderConfig::from_control_config(&config);
         forwarding.apply_env_knobs(|k| std::env::var(k).ok());
         let (env, pref_cells) = Env::new_with_runtime_txs(keys, shutdown_rx, forwarding);
+        pref_cells
+            .linux_netfilter
+            .send_replace(config.linux_netfilter);
 
         let mut security = security::SecurityGuard::new(shutdown_tx.clone());
         security.watch(&env.bus);
@@ -734,6 +738,7 @@ impl Runtime {
             exit_node_tx: pref_cells.exit_node,
             exit_node_dns_tx: pref_cells.exit_node_dns,
             exit_node_allow_lan_access_tx: pref_cells.exit_node_allow_lan_access,
+            linux_netfilter_tx: pref_cells.linux_netfilter,
             accept_routes_tx: pref_cells.accept_routes,
             accept_dns_tx: pref_cells.accept_dns,
             active_exit_rx,
@@ -1538,6 +1543,39 @@ impl Runtime {
     /// Set the host resolver for new exit-node DNS flows and peerAPI DoH requests.
     pub fn set_exit_node_dns(&self, resolver: Option<core::net::SocketAddr>) {
         self.exit_node_dns_tx.send_replace(resolver);
+    }
+
+    /// Publish the Linux firewall settings as a single route change. As with
+    /// LAN access, host programming follows asynchronously on the TUN actor.
+    pub async fn set_linux_netfilter(
+        &self,
+        prefs: ts_control::LinuxNetfilter,
+    ) -> Result<(), Error> {
+        let tracker = self.peer_tracker.upgrade().ok_or(Error {
+            kind: ErrorKind::ActorGone,
+            target_actor: None,
+            message_ty: None,
+        })?;
+        let previous = self.linux_netfilter_tx.send_replace(prefs);
+        let result = tracker
+            .ask(peer_tracker::RepublishState)
+            .await
+            .map_err(Into::into);
+        if result.is_err() {
+            self.linux_netfilter_tx.send_if_modified(|current| {
+                if *current != prefs {
+                    return false;
+                }
+                *current = previous;
+                true
+            });
+        }
+        result
+    }
+
+    /// The requested firewall settings, independent of host apply success.
+    pub fn linux_netfilter(&self) -> ts_control::LinuxNetfilter {
+        *self.env.linux_netfilter_rx.borrow()
     }
 
     /// Toggle whether local LAN subnets stay reachable directly while an exit node is configured
@@ -2977,6 +3015,40 @@ mod tests {
             flatten_tka_send_err(e),
             ts_control::TkaSyncError::Unsupported
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn linux_netfilter_seeds_updates_and_keeps_last_published_preferences() {
+        let initial = ts_control::LinuxNetfilter {
+            mode: ts_control::NetfilterMode::NoDivert,
+            ..Default::default()
+        };
+        let config = ts_control::Config {
+            server_url: "http://127.0.0.1:0".parse().unwrap(),
+            disable_port_mapper: true,
+            linux_netfilter: initial,
+            ..Default::default()
+        };
+        let runtime = Runtime::spawn(config, None, ts_keys::NodeState::generate())
+            .await
+            .unwrap();
+        assert_eq!(runtime.linux_netfilter(), initial);
+        let changed = ts_control::LinuxNetfilter {
+            mode: ts_control::NetfilterMode::On,
+            snat_subnet_routes: false,
+            stateful_filtering: true,
+        };
+        runtime.set_linux_netfilter(changed).await.unwrap();
+        assert_eq!(runtime.linux_netfilter(), changed);
+
+        let tracker = runtime.peer_tracker.upgrade().unwrap();
+        tracker.kill();
+        tracker.wait_for_shutdown().await;
+        assert!(runtime.set_linux_netfilter(initial).await.is_err());
+        assert_eq!(runtime.linux_netfilter(), changed);
+        runtime
+            .graceful_shutdown(Some(Duration::from_secs(5)))
+            .await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -184,7 +184,7 @@ pub use ts_control::{
 // name, mtu })` for a real kernel TUN interface). Both are `pub` in `ts_control` but were not
 // reachable through this facade, forcing downstream crates to depend on `ts_control` directly just
 // to name them.
-pub use ts_control::{TransportMode, TunConfig};
+pub use ts_control::{LinuxNetfilter, NetfilterMode, TransportMode, TunConfig};
 #[doc(inline)]
 pub use ts_netstack_smoltcp::PingError;
 use ts_netstack_smoltcp::{CreateSocket, netcore::Channel};
@@ -1570,6 +1570,20 @@ impl Device {
     /// The currently-selected exit node, or `None` if none is selected.
     pub fn exit_node(&self) -> Option<ExitNodeSelector> {
         self.runtime.exit_node()
+    }
+
+    /// Update all three Linux TUN firewall preferences together. Success
+    /// means the update was published. Host apply errors appear in router health.
+    pub async fn set_linux_netfilter(&self, prefs: LinuxNetfilter) -> Result<(), Error> {
+        self.runtime
+            .set_linux_netfilter(prefs)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// The requested Linux TUN firewall preferences.
+    pub fn linux_netfilter(&self) -> LinuxNetfilter {
+        self.runtime.linux_netfilter()
     }
 
     /// Toggle whether local LAN subnets remain directly reachable while an exit node is configured
