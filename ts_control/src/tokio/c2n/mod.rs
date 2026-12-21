@@ -8,17 +8,18 @@
 //! | `POST /logtail/flush` | `ipn/ipnlocal/c2n.go:48`, `:170` | `500 no log flusher wired up`: this engine uploads no logs, as a `tsnet` server without logtail (`tsnet/tsnet.go:1017`) |
 //! | `POST /sockstats` | `c2n.go:51`, `:320` | `500 no sockstatLogger`: this engine keeps no socket statistics |
 //! | `/debug/pprof/heap`, `/debug/pprof/allocs` | `c2n.go:55-56`, `:307` | `501 not implemented`: Go's answer where `c2n_pprof.go` is not built (js, wasm); a Rust process has no Go heap profile |
+//! | `/debug/prefs` | `c2n.go:59`, `:257-263` | when [`crate::Config::c2n_state`] is installed, `200 OK` (`application/json`) with sanitized `ipn.Prefs` (private keys stripped, `local.go:1486-1497`); `400` without `c2n_state` |
 //! | `/debug/metrics` | `c2n.go:60`, `:265-272` | `200 OK` (`text/plain`) with `ts_metrics::write_prometheus()`, matching Go `clientmetric.WritePrometheusExpositionFormat` (`util/clientmetric/clientmetric.go:296-306`) |
+//! | `/debug/component-logging` | `c2n.go:61`, `:274-293` | when [`crate::Config::c2n_state`] is installed, `200 OK` (`application/json`) toggling component debug logging (`{}` or `{"Error":...}`); `400` without `c2n_state` |
 //! | `/debug/logheap` | `c2n.go:62`, `:296` | `501 not implemented`, for the same reason |
+//! | `/debug/netmap` | `c2n.go:63`, `:185-246` | when [`crate::Config::c2n_state`] is installed, `GET`/`POST` `200 OK` (`application/json`) with `C2NDebugNetmapResponse` (`{"current":...,"candidate":...}`, `omitFields` supported, private keys and `log-upload-auth` redacted), `405 method not allowed` on other methods; `400` without `c2n_state` |
+//! | `/debug/health` | `c2n.go:64`, `:177-183` | when [`crate::Config::c2n_state`] is installed, `200 OK` (`application/json`) with `health.State` (`{"Warnings":...}` or `null`); `400` without `c2n_state` |
 //! | `GET /tls-cert-status` | `ipn/ipnlocal/cert.go:81`, `feature/acme/c2n.go:28` | with the `acme` feature, Go's ACME handler reading [`crate::Config::cert_cache`] (reporting `Valid` + `NotBefore`/`NotAfter`, `Expired`, or `Missing`); without it, Go's `ts_omit_acme` answer `{"Missing":true}` |
 //!
 //! Go routes this engine leaves out answer `400 unknown c2n path`, like any path Go does not
 //! register:
 //!
-//! - `/debug/goroutines`, `/debug/prefs`, `/debug/component-logging`,
-//!   `/debug/netmap` and `/debug/health` (`c2n.go:58-59,61,63-64`) need state the c2n responder
-//!   cannot reach (live prefs, a health tracker, Go's netmap struct, a runtime log-level switch)
-//!   or have no Rust meaning (goroutines). A body with made-up or empty values would read as fact.
+//! - `/debug/goroutines` (`c2n.go:58`) has no Rust meaning; an empty dump would read as "no tasks".
 //! - `POST /netfilter-kind` (`c2n.go:67`, Linux only) edits a pref for the OS router. This engine
 //!   runs in user space and has no netfilter to switch.
 //! - `/ssh/usernames`, `GET /posture/identity`, `GET /conn25/state`,
@@ -28,8 +29,9 @@
 //!   `feature/appconnectors`, `feature/connreject`, `feature/tailnetlock`, `feature/wakeonlan`,
 //!   `feature/clientupdate`). A Go `tsnet` node answers each with the same `400`.
 
+mod debug;
+
 use alloc::string::String;
-#[cfg(any(feature = "acme", test))]
 use alloc::vec::Vec;
 
 use ts_http_util::{Method, Request};
@@ -98,13 +100,10 @@ const NOT_IMPLEMENTED: &str = go_http_error!("501 Not Implemented", "not impleme
 /// Answer `request` if one of this module's routes serves its path and method, following Go
 /// `handleC2N`: an exact method-and-path entry first, then a no-method entry for the path. `None`
 /// means no route here serves it, so the caller goes on to the prefix routes and the refusals.
-pub(super) fn answer(
-    request: &Request<String>,
-    cert_cache: Option<&crate::cert_cache::CertCache>,
-) -> Option<String> {
+pub(super) fn answer(request: &Request<String>, config: &crate::Config) -> Option<String> {
     let path = request.uri().path();
     let method = request.method();
-    ROUTES
+    if let Some(route) = ROUTES
         .iter()
         .find(|route| route.path == path && route.method.as_ref() == Some(method))
         .or_else(|| {
@@ -112,10 +111,24 @@ pub(super) fn answer(
                 .iter()
                 .find(|route| route.path == path && route.method.is_none())
         })
-        .map(|route| {
-            tracing::trace!(c2n_request_path = path, "handling c2n route");
-            (route.handler)(request, cert_cache)
-        })
+    {
+        tracing::trace!(c2n_request_path = path, "handling c2n route");
+        return Some((route.handler)(request, config.cert_cache.as_deref()));
+    }
+
+    // State-backed debug routes (Go `ipn/ipnlocal/c2n.go:59,61,63-64`, all registered without a
+    // method). Only served when a runtime has installed `Config::c2n_state`; otherwise they fall
+    // through to `400 unknown c2n path`, matching a Go `ts_omit_debug` build.
+    let state = config.c2n_state.as_deref()?;
+    let response = match path {
+        "/debug/prefs" => debug::debug_prefs(state),
+        "/debug/component-logging" => debug::debug_component_logging(request, state),
+        "/debug/netmap" => debug::debug_netmap(request, state),
+        "/debug/health" => debug::debug_health(state),
+        _ => return None,
+    };
+    tracing::trace!(c2n_request_path = path, "handling c2n debug route");
+    Some(response)
 }
 
 /// Go takes a snapshot of the registered paths in `ipn/ipnlocal/c2n.go:127-131`.
@@ -202,15 +215,39 @@ fn format_rfc3339_utc(dt: chrono::DateTime<chrono::Utc>) -> String {
     )
 }
 
-/// Go `Request.FormValue(key)` for a request with no form body: the first value of `key` in the
-/// query, or empty. Go `net/url` `parseQuery` rules: more than 10000 parameters parse to nothing;
-/// pairs split on `&`; a pair containing `;` or with a bad `%` escape is dropped; an empty pair is
+/// Encode `value` as Go `writeJSON(w, value)` (`ipn/ipnlocal/c2n.go:158-161`):
+/// `Content-Type: application/json`, Go's `encoding/json` HTML escapes (`<`, `>`, `&`, U+2028,
+/// U+2029), and a trailing `\n`.
+pub(super) fn go_json_response<T: serde::Serialize>(value: &T) -> String {
+    let raw = serde_json::to_string(value).unwrap_or_else(|err| {
+        tracing::error!(%err, "failed to serialize c2n debug JSON response");
+        String::from("null")
+    });
+    let mut body = String::with_capacity(raw.len() + 1);
+    for c in raw.chars() {
+        match c {
+            '<' => body.push_str("\\u003c"),
+            '>' => body.push_str("\\u003e"),
+            '&' => body.push_str("\\u0026"),
+            '\u{2028}' => body.push_str("\\u2028"),
+            '\u{2029}' => body.push_str("\\u2029"),
+            c => body.push(c),
+        }
+    }
+    body.push('\n');
+    format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{body}")
+}
+
+/// Go `Request.FormValue(key)` for a single URL-encoded form/query string: returns `Some(value)`
+/// for the first occurrence of `key` (even if empty), or `None` if `key` is absent.
+///
+/// Follows Go `net/url` `parseQuery` rules: more than 10000 parameters parse to nothing; pairs
+/// split on `&`; a pair containing `;` or with a bad `%` escape is dropped; an empty pair is
 /// skipped; `+` decodes to a space. The value is bytes, as a Go string is.
-#[cfg(any(feature = "acme", test))]
-fn form_value(query: &str, key: &str) -> Vec<u8> {
+pub(super) fn form_value_opt(query: &str, key: &str) -> Option<Vec<u8>> {
     // `urlParamsWithinMax(strings.Count(query, "&") + 1)` with Go's `defaultMaxParams`.
     if query.matches('&').count() + 1 > 10_000 {
-        return Vec::new();
+        return None;
     }
     for pair in query.split('&') {
         if pair.contains(';') || pair.is_empty() {
@@ -221,14 +258,20 @@ fn form_value(query: &str, key: &str) -> Vec<u8> {
             continue;
         };
         if k == key.as_bytes() {
-            return v;
+            return Some(v);
         }
     }
-    Vec::new()
+    None
+}
+
+/// Go `Request.FormValue(key)` for a request with no form body: the first value of `key` in the
+/// query, or empty.
+#[cfg(any(feature = "acme", test))]
+fn form_value(query: &str, key: &str) -> Vec<u8> {
+    form_value_opt(query, key).unwrap_or_default()
 }
 
 /// Go `url.QueryUnescape`: `+` is a space and `%` must start two hex digits, else `None`.
-#[cfg(any(feature = "acme", test))]
 fn query_unescape(s: &str) -> Option<Vec<u8>> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -478,12 +521,13 @@ mod tests {
             )
             .unwrap()
         };
-        assert!(answer(&get("/logtail/flush"), None).is_none());
+        let cfg = crate::Config::default();
+        assert!(answer(&get("/logtail/flush"), &cfg).is_none());
         assert!(in_bad_method_set("/logtail/flush"));
         assert!(!in_bad_method_set("/tls-cert-status"));
-        assert!(answer(&get("/debug/pprof/heap"), None).is_some());
-        assert!(answer(&get("/debug/metrics"), None).is_some());
-        assert!(answer(&get("/debug/pprof/goroutine"), None).is_none());
+        assert!(answer(&get("/debug/pprof/heap"), &cfg).is_some());
+        assert!(answer(&get("/debug/metrics"), &cfg).is_some());
+        assert!(answer(&get("/debug/pprof/goroutine"), &cfg).is_none());
         assert!(!in_bad_method_set("/debug/pprof/goroutine"));
         assert!(!in_bad_method_set("/echo"), "the caller owns /echo");
     }
@@ -595,5 +639,317 @@ mod tests {
         );
         assert!(!resp.contains("\"Valid\""));
         assert!(!resp.contains("\"Expired\""));
+    }
+
+    struct MockC2nState {
+        prefs: serde_json::Value,
+        netmap: Option<serde_json::Value>,
+        health: Option<serde_json::Value>,
+        last_logging: std::sync::Mutex<Option<(String, i64)>>,
+    }
+
+    impl crate::C2nState for MockC2nState {
+        fn prefs_json(&self) -> serde_json::Value {
+            self.prefs.clone()
+        }
+
+        fn netmap_json(&self) -> Option<serde_json::Value> {
+            self.netmap.clone()
+        }
+
+        fn health_json(&self) -> Option<serde_json::Value> {
+            self.health.clone()
+        }
+
+        fn set_component_debug_logging(&self, component: &str, secs: i64) -> Result<(), String> {
+            *self.last_logging.lock().unwrap() = Some((component.to_owned(), secs));
+            if component == "magicsock" {
+                Ok(())
+            } else {
+                Err(format!(
+                    "unknown component {}",
+                    go_quote(component.as_bytes())
+                ))
+            }
+        }
+    }
+
+    fn parse_http_json(resp: &str) -> (&str, serde_json::Value) {
+        let (head, body) = resp.split_once("\r\n\r\n").expect("HTTP response has body");
+        assert!(
+            body.ends_with('\n'),
+            "Go writeJSON ends with newline: {resp:?}"
+        );
+        assert!(
+            head.contains("Content-Type: application/json"),
+            "missing JSON content-type: {head:?}"
+        );
+        let status = head.lines().next().unwrap();
+        let val: serde_json::Value = serde_json::from_str(body).expect("body is valid JSON");
+        (status, val)
+    }
+
+    /// `/debug/prefs` answers any method with Go `ipn.Prefs` JSON and defensively strips private
+    /// keys inside `Config` (`ipn/ipnlocal/c2n.go:257-263`, `ipn/ipnlocal/local.go:1486-1497`).
+    #[tokio::test]
+    async fn debug_prefs_redacts_private_keys_and_serves_any_method() {
+        let state = std::sync::Arc::new(MockC2nState {
+            prefs: serde_json::json!({
+                "ControlURL": "https://controlplane.tailscale.com",
+                "RouteAll": true,
+                "CorpDNS": true,
+                "Hostname": "node-a&b",
+                "Config": {
+                    "PrivateNodeKey": "privkey:secret-node-key",
+                    "OldPrivateNodeKey": "privkey:secret-old-key",
+                    "NetworkLockKey": "tlpriv:secret-lock-key",
+                    "AttestationKey": "secret-attest-key",
+                    "NodeID": "n1234",
+                }
+            }),
+            netmap: None,
+            health: None,
+            last_logging: std::sync::Mutex::new(None),
+        });
+        let config = crate::Config {
+            c2n_state: Some(state),
+            ..Default::default()
+        };
+
+        for method in ["GET", "POST", "PUT"] {
+            let raw = format!("{method} /debug/prefs HTTP/1.1\r\nHost: c2n\r\n\r\n");
+            let req = ts_http_util::http1::parse_request(raw.as_bytes()).unwrap();
+            let resp = super::super::build_c2n_response(&req, &config).await;
+            // Go HTML-escapes `&` in JSON strings.
+            assert!(resp.contains("node-a\\u0026b"), "{resp}");
+            // Private keys must never appear on the wire.
+            assert!(!resp.contains("secret-node-key"), "{resp}");
+            assert!(!resp.contains("secret-old-key"), "{resp}");
+            assert!(!resp.contains("secret-lock-key"), "{resp}");
+            assert!(!resp.contains("secret-attest-key"), "{resp}");
+
+            let (status, json) = parse_http_json(&resp);
+            assert_eq!(status, "HTTP/1.1 200 OK");
+            assert_eq!(json["ControlURL"], "https://controlplane.tailscale.com");
+            assert_eq!(json["RouteAll"], true);
+            assert_eq!(json["CorpDNS"], true);
+            assert_eq!(json["Config"]["PrivateNodeKey"], "");
+            assert_eq!(json["Config"]["OldPrivateNodeKey"], "");
+            assert_eq!(json["Config"]["NetworkLockKey"], "");
+            assert!(json["Config"].get("AttestationKey").is_none());
+            assert_eq!(json["Config"]["NodeID"], "n1234");
+        }
+    }
+
+    /// `/debug/health` returns Go `health.State` JSON (`{"Warnings":null}` or populated map), or
+    /// `null\n` when `health_json()` is `None` (`ipn/ipnlocal/c2n.go:177-183`).
+    #[tokio::test]
+    async fn debug_health_matches_go_shape() {
+        let healthy = std::sync::Arc::new(MockC2nState {
+            prefs: serde_json::json!({}),
+            netmap: None,
+            health: Some(serde_json::json!({ "Warnings": null })),
+            last_logging: std::sync::Mutex::new(None),
+        });
+        let cfg = crate::Config {
+            c2n_state: Some(healthy),
+            ..Default::default()
+        };
+        let req =
+            ts_http_util::http1::parse_request(b"GET /debug/health HTTP/1.1\r\nHost: c2n\r\n\r\n")
+                .unwrap();
+        let resp = super::super::build_c2n_response(&req, &cfg).await;
+        assert_eq!(
+            resp,
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{\"Warnings\":null}\n"
+        );
+
+        let nil_health = std::sync::Arc::new(MockC2nState {
+            prefs: serde_json::json!({}),
+            netmap: None,
+            health: None,
+            last_logging: std::sync::Mutex::new(None),
+        });
+        let cfg_nil = crate::Config {
+            c2n_state: Some(nil_health),
+            ..Default::default()
+        };
+        let resp_nil = super::super::build_c2n_response(&req, &cfg_nil).await;
+        assert_eq!(
+            resp_nil,
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\r\nnull\n"
+        );
+    }
+
+    /// `/debug/component-logging` parses query and form-urlencoded bodies with Go `FormValue`
+    /// semantics, maps `secs=0`/missing to `-1` (`ipn/ipnlocal/c2n.go:274-293`), and answers `{}`
+    /// on success or `{"Error":...}` on unknown component.
+    #[tokio::test]
+    async fn debug_component_logging_matches_go() {
+        let state = std::sync::Arc::new(MockC2nState {
+            prefs: serde_json::json!({}),
+            netmap: None,
+            health: None,
+            last_logging: std::sync::Mutex::new(None),
+        });
+        let config = crate::Config {
+            c2n_state: Some(std::sync::Arc::clone(&state) as std::sync::Arc<dyn crate::C2nState>),
+            ..Default::default()
+        };
+
+        // Enable via query string.
+        let req = ts_http_util::http1::parse_request(
+            b"POST /debug/component-logging?component=magicsock&secs=60 HTTP/1.1\r\nHost: c2n\r\n\r\n",
+        )
+        .unwrap();
+        let resp = super::super::build_c2n_response(&req, &config).await;
+        assert_eq!(
+            resp,
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{}\n"
+        );
+        assert_eq!(
+            *state.last_logging.lock().unwrap(),
+            Some(("magicsock".into(), 60))
+        );
+
+        // Missing or zero secs -> -1 (disable), read from form-urlencoded POST body first.
+        let form_body = "component=magicsock&secs=0";
+        let raw = format!(
+            "POST /debug/component-logging?component=ignored&secs=99 HTTP/1.1\r\n\
+             Host: c2n\r\n\
+             Content-Type: application/x-www-form-urlencoded\r\n\
+             Content-Length: {}\r\n\r\n{}",
+            form_body.len(),
+            form_body
+        );
+        let req = ts_http_util::http1::parse_request(raw.as_bytes()).unwrap();
+        let resp = super::super::build_c2n_response(&req, &config).await;
+        assert_eq!(
+            resp,
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{}\n"
+        );
+        assert_eq!(
+            *state.last_logging.lock().unwrap(),
+            Some(("magicsock".into(), -1))
+        );
+
+        // Unknown component -> 200 OK with {"Error":"unknown component \"bogus\""}.
+        let req = ts_http_util::http1::parse_request(
+            b"GET /debug/component-logging?component=bogus&secs=10 HTTP/1.1\r\nHost: c2n\r\n\r\n",
+        )
+        .unwrap();
+        let resp = super::super::build_c2n_response(&req, &config).await;
+        let (status, json) = parse_http_json(&resp);
+        assert_eq!(status, "HTTP/1.1 200 OK");
+        assert_eq!(json["Error"], "unknown component \"bogus\"");
+    }
+
+    /// `/debug/netmap` supports `GET` and `POST`, refuses other methods with Go's
+    /// `405 method not allowed`, applies `omitFields` (ignoring unknown fields), redacts
+    /// `PrivateKey` and `log-upload-auth`, and validates/converts `candidate`
+    /// (`ipn/ipnlocal/c2n.go:185-246`, `ipn/ipnlocal/c2n_test.go`).
+    #[tokio::test]
+    async fn debug_netmap_get_post_omit_candidate_and_redaction() {
+        let state = std::sync::Arc::new(MockC2nState {
+            prefs: serde_json::json!({}),
+            netmap: Some(serde_json::json!({
+                "Cached": false,
+                "PrivateKey": "privkey:must-never-leak",
+                "SelfNode": {
+                    "ID": 100,
+                    "Name": "myhost.tail.ts.net.",
+                    "StableID": "n100",
+                    "CapMap": {
+                        "log-upload-auth": ["\"secret-bearer-token\""],
+                        "funnel": []
+                    }
+                },
+                "AllCaps": {
+                    "log-upload-auth": {},
+                    "funnel": {}
+                },
+                "NodeKey": "nodekey:0000000000000000000000000000000000000000000000000000000000000001",
+                "MachineKey": "mkey:0000000000000000000000000000000000000000000000000000000000000002",
+                "Peers": [{"ID": 101, "Name": "peer1"}],
+                "Domain": "tail.ts.net"
+            })),
+            health: None,
+            last_logging: std::sync::Mutex::new(None),
+        });
+        let config = crate::Config {
+            c2n_state: Some(state),
+            ..Default::default()
+        };
+
+        // 1. GET /debug/netmap -> 200 {"current":...}, no "candidate", secrets redacted.
+        let req =
+            ts_http_util::http1::parse_request(b"GET /debug/netmap HTTP/1.1\r\nHost: c2n\r\n\r\n")
+                .unwrap();
+        let resp = super::super::build_c2n_response(&req, &config).await;
+        assert!(!resp.contains("must-never-leak"), "{resp}");
+        assert!(!resp.contains("secret-bearer-token"), "{resp}");
+        assert!(!resp.contains("log-upload-auth"), "{resp}");
+        let (status, json) = parse_http_json(&resp);
+        assert_eq!(status, "HTTP/1.1 200 OK");
+        assert!(json.get("candidate").is_none());
+        assert_eq!(json["current"]["SelfNode"]["ID"], 100);
+        assert_eq!(json["current"]["Peers"][0]["ID"], 101);
+        assert!(
+            json["current"]["SelfNode"]["CapMap"]
+                .get("funnel")
+                .is_some()
+        );
+
+        // 2. PUT /debug/netmap -> 405 method not allowed (not "bad method").
+        let req =
+            ts_http_util::http1::parse_request(b"PUT /debug/netmap HTTP/1.1\r\nHost: c2n\r\n\r\n")
+                .unwrap();
+        let resp = super::super::build_c2n_response(&req, &config).await;
+        assert_eq!(
+            resp,
+            go_http_error!("405 Method Not Allowed", "method not allowed")
+        );
+
+        // 3. POST /debug/netmap with omitFields (including an unknown field).
+        let body = r#"{"omitFields":["Peers","Domain","ThisFieldDoesNotExist"]}"#;
+        let raw = format!(
+            "POST /debug/netmap HTTP/1.1\r\nHost: c2n\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let req = ts_http_util::http1::parse_request(raw.as_bytes()).unwrap();
+        let resp = super::super::build_c2n_response(&req, &config).await;
+        let (status, json) = parse_http_json(&resp);
+        assert_eq!(status, "HTTP/1.1 200 OK");
+        assert!(json["current"]["Peers"].is_null());
+        assert_eq!(json["current"]["Domain"], "");
+        assert_eq!(json["current"]["SelfNode"]["ID"], 100);
+
+        // 4. POST /debug/netmap with invalid JSON -> 400.
+        let bad = "{not json";
+        let raw = format!(
+            "POST /debug/netmap HTTP/1.1\r\nHost: c2n\r\nContent-Length: {}\r\n\r\n{}",
+            bad.len(),
+            bad
+        );
+        let req = ts_http_util::http1::parse_request(raw.as_bytes()).unwrap();
+        let resp = super::super::build_c2n_response(&req, &config).await;
+        assert!(resp.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{resp}");
+        assert!(resp.contains("failed to decode request body:"), "{resp}");
+
+        // 5. POST /debug/netmap with a valid candidate MapResponse.
+        let cand_body = r#"{"candidate":{"Domain":"cand.ts.net","CollectServices":true},"omitFields":["Peers"]}"#;
+        let raw = format!(
+            "POST /debug/netmap HTTP/1.1\r\nHost: c2n\r\nContent-Length: {}\r\n\r\n{}",
+            cand_body.len(),
+            cand_body
+        );
+        let req = ts_http_util::http1::parse_request(raw.as_bytes()).unwrap();
+        let resp = super::super::build_c2n_response(&req, &config).await;
+        let (status, json) = parse_http_json(&resp);
+        assert_eq!(status, "HTTP/1.1 200 OK");
+        assert_eq!(json["candidate"]["Domain"], "cand.ts.net");
+        assert_eq!(json["candidate"]["CollectServices"], true);
+        assert!(json["candidate"]["Peers"].is_null());
     }
 }

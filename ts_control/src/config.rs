@@ -718,6 +718,63 @@ pub struct Config {
     #[cfg(feature = "async_tokio")]
     #[serde(skip, default)]
     pub cert_cache: Option<std::sync::Arc<crate::cert_cache::CertCache>>,
+
+    /// Live runtime state read by the c2n debug routes (`/debug/prefs`,
+    /// `/debug/component-logging`, `/debug/netmap`, `/debug/health`; Go
+    /// `ipn/ipnlocal/c2n.go:59-64`).
+    ///
+    /// Installed automatically by `ts_runtime::Runtime::spawn` when `None`. When `None` (the
+    /// default on a bare [`Config`]), those four routes are not served and fall through to
+    /// `400 unknown c2n path`, matching a Go `ts_omit_debug` build (`c2n.go:50-65`).
+    ///
+    /// Not serialized — it is live in-process runtime state, not persisted configuration, so it
+    /// is `None` after a serde round-trip.
+    #[serde(skip, default)]
+    pub c2n_state: Option<std::sync::Arc<dyn C2nState>>,
+}
+
+/// Live runtime state consulted by the c2n debug routes (`/debug/prefs`,
+/// `/debug/component-logging`, `/debug/netmap`, `/debug/health`; Go
+/// `ipn/ipnlocal/c2n.go:59-64`).
+///
+/// Implemented outside this crate (installed on [`Config::c2n_state`] by `ts_runtime`).
+/// Every method is **synchronous and non-blocking**: c2n requests are answered on the map-poll
+/// reader task, so awaiting an actor mailbox or the map poll would stall the stream.
+///
+/// **Redaction invariant:** implementations must never include private keys
+/// (`PrivateNodeKey`, `OldPrivateNodeKey`, `NetworkLockKey`, `AttestationKey`) or secret bearer
+/// tokens (`log-upload-auth`) in [`prefs_json`](Self::prefs_json) or
+/// [`netmap_json`](Self::netmap_json), matching Go's `stripKeysFromPrefs`
+/// (`ipn/ipnlocal/local.go:1486-1497`) and `redactAndMarshal` (`ipn/ipnlocal/c2n.go:198-210`).
+/// The c2n responder also strips those fields defensively before writing the response.
+pub trait C2nState: Send + Sync {
+    /// Current sanitized `ipn.Prefs` as a JSON object (Go `handleC2NDebugPrefs`,
+    /// `ipn/ipnlocal/c2n.go:257-263`, `b.Prefs()` -> `stripKeysFromPrefs`,
+    /// `ipn/ipnlocal/local.go:1486-1504`).
+    fn prefs_json(&self) -> serde_json::Value;
+
+    /// Current sanitized `netmap.NetworkMap` as a JSON object (Go `handleC2NDebugNetMap`,
+    /// `ipn/ipnlocal/c2n.go:185-246`, `types/netmap/netmap.go:30-81`), or `None` if no netmap has
+    /// been installed yet.
+    ///
+    /// The c2n handler applies `omitFields`, defensive redaction, and wraps the result in
+    /// `tailcfg.C2NDebugNetmapResponse` (`{"current":...,"candidate":...}`).
+    fn netmap_json(&self) -> Option<serde_json::Value>;
+
+    /// Current `health.State` as a JSON object (`{"Warnings":null}` or `{"Warnings":{...}}`; Go
+    /// `handleC2NDebugHealth`, `ipn/ipnlocal/c2n.go:177-183`, `health/state.go:22-31`), or `None`
+    /// if no health tracker is attached (which encodes as `null`, matching Go).
+    fn health_json(&self) -> Option<serde_json::Value>;
+
+    /// Enable or disable debug logging for `component` for `secs` seconds (Go
+    /// `handleC2NDebugComponentLogging`, `ipn/ipnlocal/c2n.go:274-293`, and
+    /// `SetComponentDebugLogging`, `ipn/ipnlocal/local.go:909-969`).
+    ///
+    /// The caller has already applied Go's `if secs == 0 { secs -= 1 }` rule (`c2n.go:281-283`),
+    /// so `secs > 0` enables logging for that many seconds and `secs < 0` disables it.
+    /// Returns `Err(msg)` for an unknown or unavailable component (Go formats
+    /// `unknown component "<name>"`).
+    fn set_component_debug_logging(&self, component: &str, secs: i64) -> Result<(), String>;
 }
 
 /// This node's LocalAPI, as reachable by the control plane through the c2n
@@ -1028,6 +1085,7 @@ impl Default for Config {
             pinger: None,
             #[cfg(feature = "async_tokio")]
             cert_cache: None,
+            c2n_state: None,
             reauth_on_expiry: default_true(),
             allow_http_key_fetch: false,
         }
