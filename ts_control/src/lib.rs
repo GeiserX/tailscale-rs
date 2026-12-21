@@ -248,6 +248,9 @@ pub enum InternalErrorKind {
     MachineAuthorization,
     /// Control answered a login with `NodeKeyExpired` and the client may not make another node key.
     NodeKeyExpired,
+    /// Signing or decoding a Tailnet Lock credential during registration failed (e.g. a wrapped
+    /// pre-signed auth key with an unusable credential key or non-credential signature).
+    TailnetLock,
 }
 
 impl fmt::Display for InternalErrorKind {
@@ -266,6 +269,7 @@ impl fmt::Display for InternalErrorKind {
                 write!(f, "machine not authorized to register with Tailnet")
             }
             InternalErrorKind::NodeKeyExpired => write!(f, "node key expired"),
+            InternalErrorKind::TailnetLock => write!(f, "tailnet-lock signature error"),
         }
     }
 }
