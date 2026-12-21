@@ -410,7 +410,11 @@ impl Runtime {
             ts_control::TransportMode::Tun(tun_cfg) => tun_cfg.mtu,
             ts_control::TransportMode::Netstack => None,
         };
-        let netstack_config = netstack_config_from(config.tcp_buffer_size, configured_mtu);
+        let netstack_config = netstack_config_from(
+            config.tcp_buffer_size,
+            config.tcp_receive_buffer_size,
+            configured_mtu,
+        );
 
         let dataplane = DataplaneActor::spawn(env.clone());
         security.watch(&dataplane);
@@ -2007,7 +2011,7 @@ fn configure_underlay_bypass(
 }
 
 /// Build the netstack config shared by both userspace netstacks (application + forwarder) from the
-/// per-deployment `tcp_buffer_size` and `mtu` knobs.
+/// per-deployment TCP buffer and MTU settings. A receive-only override leaves the send size alone.
 ///
 /// `tcp_buffer_size`: `None` keeps the netstack default (256 KiB/direction); `Some(n)` overrides it
 /// (e.g. a smaller window on a memory-constrained exit node forwarding many concurrent flows — see
@@ -2021,9 +2025,13 @@ fn configure_underlay_bypass(
 /// Factored out of [`Runtime::spawn`] so the mapping is unit-testable without standing up the actors.
 fn netstack_config_from(
     tcp_buffer_size: Option<usize>,
+    tcp_receive_buffer_size: Option<usize>,
     mtu: Option<u16>,
 ) -> netstack::netcore::Config {
-    let mut c = netstack::netcore::Config::default();
+    let mut c = netstack::netcore::Config {
+        tcp_receive_buffer_size,
+        ..Default::default()
+    };
     if let Some(tcp_buffer_size) = tcp_buffer_size {
         c.tcp_buffer_size = tcp_buffer_size;
     }
@@ -2742,7 +2750,7 @@ mod tests {
     #[test]
     fn netstack_config_none_uses_netstack_default() {
         let default = netstack::netcore::Config::default();
-        let built = netstack_config_from(None, None);
+        let built = netstack_config_from(None, None, None);
         assert_eq!(
             built.tcp_buffer_size, default.tcp_buffer_size,
             "None must inherit the netstack default TCP buffer size"
@@ -2753,7 +2761,7 @@ mod tests {
     fn netstack_config_mtu_defaults_to_overlay_not_generic_1500() {
         // The crux of the fix: with no explicit MTU, the netstack must use the 1280 overlay MTU, NOT
         // smoltcp's generic 1500 default — otherwise it advertises an MSS that overflows the tunnel.
-        let built = netstack_config_from(None, None);
+        let built = netstack_config_from(None, None, None);
         assert_eq!(
             built.mtu,
             usize::from(DEFAULT_OVERLAY_MTU),
@@ -2765,10 +2773,10 @@ mod tests {
     #[test]
     fn netstack_config_honors_explicit_mtu_and_rejects_zero() {
         // An explicit (control-supplied) MTU is honored verbatim.
-        assert_eq!(netstack_config_from(None, Some(1400)).mtu, 1400);
+        assert_eq!(netstack_config_from(None, None, Some(1400)).mtu, 1400);
         // A stray 0 is not a usable MTU; fall back to the overlay default (mirrors the TUN).
         assert_eq!(
-            netstack_config_from(None, Some(0)).mtu,
+            netstack_config_from(None, None, Some(0)).mtu,
             usize::from(DEFAULT_OVERLAY_MTU)
         );
     }
@@ -2787,7 +2795,8 @@ mod tests {
     /// reach for), reaching the config that both netstacks are built from.
     #[test]
     fn netstack_config_some_overrides_buffer() {
-        let built = netstack_config_from(Some(64 * 1024), None);
+        let built = netstack_config_from(Some(64 * 1024), Some(1 << 20), None);
+        assert_eq!(built.tcp_receive_buffer_size, Some(1 << 20));
         assert_eq!(
             built.tcp_buffer_size,
             64 * 1024,

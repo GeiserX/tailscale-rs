@@ -205,16 +205,18 @@ pub struct Config {
     /// [`exit_node_dns`](Config::exit_node_dns) when set.
     pub peerapi_port: Option<u16>,
 
-    /// Per-direction TCP send/receive buffer size (bytes) for the userspace netstack, or `None` to
-    /// use the netstack default (256 KiB per direction, ~512 KiB per socket).
+    /// Optional receive-only TCP buffer size in bytes for the application and forwarding
+    /// netstacks. A positive value overrides the receive half of [`Self::tcp_buffer_size`]
+    /// up to 8 MiB. `None` and zero inherit the shared size.
     ///
-    /// The underlying smoltcp stack has no TCP window auto-tuning, so this value is the hard cap on
-    /// a single flow's bandwidth-delay product: at an 80 ms RTT a 16 KiB window throttles a flow to
-    /// ~1.6 Mbps, which visibly slows large model-API responses even at 1x. Each socket allocates
-    /// this size for both its rx and tx buffer, so a socket consumes ~2× this value. The default
-    /// (256 KiB) suits high-RTT links carrying a few large flows; lower it on memory-constrained
-    /// deployments running many concurrent sockets. Applies to both the application and forwarder
-    /// netstacks.
+    /// Each socket, including a pending connection, allocates the full buffer at creation.
+    /// Larger windows help on high-bandwidth, high-latency paths but multiply memory use
+    /// by the number of concurrent connections. smoltcp cannot resize a live socket.
+    pub tcp_receive_buffer_size: Option<usize>,
+
+    /// TCP buffer size in bytes per direction for both userspace netstacks. Defaults to
+    /// 256 KiB per direction (~512 KiB per socket). Lower it to save memory when forwarding
+    /// many flows. [`Self::tcp_receive_buffer_size`] can override the receive side.
     pub tcp_buffer_size: Option<usize>,
 
     /// WireGuard persistent keepalive for established peers. This fork defaults to 25 seconds.
@@ -726,6 +728,7 @@ impl From<&Config> for ts_control::Config {
             block_incoming: value.block_incoming,
             exit_proxy: value.exit_proxy.clone(),
             exit_node_dns: value.exit_node_dns,
+            tcp_receive_buffer_size: value.tcp_receive_buffer_size,
             tcp_buffer_size: value.tcp_buffer_size,
             persistent_keepalive_interval: value.persistent_keepalive_interval,
             peerapi_port: value.peerapi_port,
@@ -783,6 +786,7 @@ impl Default for Config {
             exit_proxy: None,
             exit_node_dns: None,
             peerapi_port: None,
+            tcp_receive_buffer_size: None,
             tcp_buffer_size: None,
             persistent_keepalive_interval: Some(ts_control::DEFAULT_PERSISTENT_KEEPALIVE),
             enable_ipv6: false,
@@ -833,6 +837,7 @@ mod tests {
             forward_exit_egress: true,
             forward_tcp_ports: vec![80, 443],
             forward_udp_ports: vec![53],
+            tcp_receive_buffer_size: Some(1024 * 512),
             tcp_buffer_size: Some(1024 * 128),
             persistent_keepalive_interval: Some(std::time::Duration::from_secs(17)),
             enable_ipv6: true,
@@ -885,6 +890,7 @@ mod tests {
         assert!(!control.ephemeral);
         assert_eq!(control.forward_tcp_ports, vec![80, 443]);
         assert_eq!(control.forward_udp_ports, vec![53]);
+        assert_eq!(control.tcp_receive_buffer_size, Some(1024 * 512));
         assert_eq!(control.tcp_buffer_size, Some(1024 * 128));
         assert_eq!(
             control.persistent_keepalive_interval,

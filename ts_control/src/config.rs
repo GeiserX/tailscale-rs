@@ -402,15 +402,19 @@ pub struct Config {
     #[serde(default)]
     pub netmap_cache_dir: Option<std::path::PathBuf>,
 
-    /// Per-direction TCP send/receive buffer size (bytes) for the userspace netstack, or `None` to
-    /// use the netstack default (256 KiB per direction, ~512 KiB per socket).
+    /// Optional receive-only TCP buffer size in bytes for the application and forwarding
+    /// netstacks. A positive value overrides the receive half of [`Self::tcp_buffer_size`]
+    /// up to 8 MiB. `None` and zero inherit the shared size.
     ///
-    /// smoltcp has no window auto-tuning, so this is the hard cap on a single flow's
-    /// bandwidth-delay product; raising it helps large model-API responses on high-RTT links, at
-    /// the cost of more memory per concurrent socket (each socket allocates this size for both rx
-    /// and tx). Like the other dataplane fields, this is a client-side preference not read inside
-    /// `ts_control`; it is carried here only to be threaded into the runtime's netstack
-    /// configuration.
+    /// Each socket, including a pending connection, allocates the full buffer at creation.
+    /// Larger windows help on high-bandwidth, high-latency paths but multiply memory use
+    /// by the number of concurrent connections. smoltcp cannot resize a live socket.
+    #[serde(default)]
+    pub tcp_receive_buffer_size: Option<usize>,
+
+    /// TCP buffer size in bytes per direction for both userspace netstacks. Defaults to
+    /// 256 KiB per direction (~512 KiB per socket). Lower it to save memory when forwarding
+    /// many flows. [`Self::tcp_receive_buffer_size`] can override the receive side.
     #[serde(default)]
     pub tcp_buffer_size: Option<usize>,
 
@@ -992,6 +996,7 @@ impl Default for Config {
             peerapi_port: None,
             taildrop_dir: None,
             netmap_cache_dir: None,
+            tcp_receive_buffer_size: None,
             tcp_buffer_size: None,
             enable_ipv6: false,
             network_monitor: false,
@@ -1574,6 +1579,18 @@ mod tests {
         assert!(cfg.posture_checking);
         assert!(cfg.run_web_client);
         assert!(cfg.exit_node_allow_lan_access);
+    }
+
+    #[test]
+    fn tcp_receive_buffer_size_is_optional_in_stored_config() {
+        let cfg: Config = serde_json::from_str(r#"{"server_url":"https://example.com/"}"#).unwrap();
+        assert_eq!(cfg.tcp_receive_buffer_size, None);
+        let cfg: Config = serde_json::from_str(
+            r#"{"server_url":"https://example.com/","tcp_receive_buffer_size":524288}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.tcp_receive_buffer_size, Some(524288));
+        assert_eq!(cfg.tcp_buffer_size, None);
     }
 
     #[test]
