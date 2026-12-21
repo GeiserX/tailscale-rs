@@ -15,10 +15,15 @@
 //! [`HealthTracker::is_unhealthy`]) take only an internal [`std::sync::Mutex`] and never await an
 //! actor mailbox, so embedders can read engine health in every [`DeviceState`](crate::DeviceState)
 //! including while control registration is still in flight.
+//!
+//! [`HealthTracker::watch`] publishes every change of [`HealthState`], including a change no write
+//! causes: a hidden warnable crossing its `TimeToVisible` delay, or `not-in-map-poll` crossing its
+//! 10 s grace. Go publishes those from a timer (`health/health.go:441-456`) to the watchers that
+//! feed `Notify.Health` (`ipn/ipnlocal/local.go`, `ipn/backend.go:512-515`).
 
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
 
@@ -77,6 +82,11 @@ pub const NOT_IN_MAP_POLL_GRACE: Duration = Duration::from_secs(10);
 /// Visibility delay for [`NOT_IN_MAP_POLL`] once it is marked unhealthy
 /// (Go `health/warnings.go:131`).
 pub const NOT_IN_MAP_POLL_TIME_TO_VISIBLE: Duration = Duration::from_secs(8 * 60);
+
+/// Longest wait of the [`HealthTracker::watch`] publisher between two looks at the state. Every
+/// write wakes it at once and every visibility delay is timed, so this only bounds how late it sees
+/// an input it samples without a write: the control handle's connection and backpressure flags.
+const WATCH_RESAMPLE_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Text of the fork-specific warning while the control client holds its map poll for a slow status
 /// consumer.
@@ -475,6 +485,23 @@ impl HealthClock for SystemClock {
     }
 }
 
+impl HealthState {
+    /// Format `warnings` into a state. Called without the tracker lock held.
+    fn from_warnings(warnings: Vec<WarningState>) -> Self {
+        Self {
+            warnings: warnings
+                .into_iter()
+                .map(|ws| {
+                    (
+                        ws.warnable.code.to_string(),
+                        ws.warnable.unhealthy_state(&ws),
+                    )
+                })
+                .collect(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct WarningState {
     warnable: &'static Warnable,
@@ -702,6 +729,48 @@ impl TrackerInner {
         self.evaluate_not_in_map_poll(now_mono, now_wall);
     }
 
+    /// How long until the visible state can change with no write: the earliest moment a hidden
+    /// warnable passes its `TimeToVisible` delay (Go arms a timer for it,
+    /// `health/health.go:441-456`), or `not-in-map-poll` passes its 10 s grace
+    /// (`health/health.go:1177`). `None` when nothing is pending.
+    fn next_visibility_change(&self) -> Option<Duration> {
+        let now = self.clock.now();
+        let hidden = self.warnables.values().filter_map(|ws| {
+            let visible_at = ws
+                .broken_since_mono
+                .checked_add(ws.warnable.time_to_visible)?;
+            (visible_at > now).then(|| visible_at - now)
+        });
+        let grace = (self.map_poll_tracked && !self.in_map_poll)
+            .then_some(self.last_map_poll_ended_at)
+            .flatten()
+            .and_then(|(ended, _)| ended.checked_add(NOT_IN_MAP_POLL_GRACE))
+            .filter(|trigger| *trigger > now)
+            .map(|trigger| trigger - now);
+        hidden.chain(grace).min()
+    }
+
+    /// Every visible, non-dependency-suppressed unhealthy warnable (Go `health/state.go:123-170`),
+    /// after sampling the attached inputs. Formatting them into a [`HealthState`] is left to
+    /// [`HealthState::from_warnings`], after the lock is released: a `Warnable::text` formatter may
+    /// read the tracker again.
+    fn visible_warnings(&mut self) -> Vec<WarningState> {
+        self.sync_inputs();
+        let now = self.clock.now();
+        let mut visiting = Vec::new();
+        self.warnables
+            .iter()
+            .filter(|&(&code, ws)| {
+                if !ws.warnable.is_visible(ws.broken_since_mono, now) {
+                    return false;
+                }
+                visiting.clear();
+                !self.is_effectively_healthy(code, &mut visiting)
+            })
+            .map(|(_, ws)| ws.clone())
+            .collect()
+    }
+
     /// Reports whether `code` is effectively healthy because it is either unset or suppressed by an
     /// unhealthy dependency (Go `health/state.go:187-205`). Tracks codes on the active recursion
     /// path so cycles terminate without truncating arbitrarily deep acyclic chains.
@@ -733,6 +802,58 @@ impl TrackerInner {
 #[derive(Clone)]
 pub struct HealthTracker {
     inner: Arc<Mutex<TrackerInner>>,
+    publisher: Arc<Publisher>,
+}
+
+/// The [`HealthTracker::watch`] channel and the wake-up its publisher task waits on.
+#[derive(Default)]
+struct Publisher {
+    /// Woken after every write. `notify_one` keeps a permit while the task is busy, so a write
+    /// made while it computes the state is not lost.
+    wake: tokio::sync::Notify,
+    /// The live channel, created by the first [`HealthTracker::watch`] and replaced once every
+    /// receiver has gone.
+    tx: Mutex<Option<watch::Sender<HealthState>>>,
+}
+
+impl Publisher {
+    fn wake(&self) {
+        self.wake.notify_one();
+    }
+}
+
+/// Publish the tracker's state on `tx` until every receiver has gone or the tracker is dropped:
+/// at once after a write, when the next visibility delay ends, and at least every
+/// [`WATCH_RESAMPLE_INTERVAL`]. Only a changed state is sent.
+async fn publish_health(
+    inner: Weak<Mutex<TrackerInner>>,
+    publisher: Arc<Publisher>,
+    tx: watch::Sender<HealthState>,
+) {
+    loop {
+        let Some(tracker) = inner.upgrade() else {
+            return;
+        };
+        let (warnings, next) = {
+            let mut inner = tracker.lock().unwrap_or_else(|e| e.into_inner());
+            (inner.visible_warnings(), inner.next_visibility_change())
+        };
+        drop(tracker);
+        let state = HealthState::from_warnings(warnings);
+        tx.send_if_modified(|current| {
+            let changed = *current != state;
+            if changed {
+                *current = state;
+            }
+            changed
+        });
+        let wait = next.map_or(WATCH_RESAMPLE_INTERVAL, |d| d.min(WATCH_RESAMPLE_INTERVAL));
+        tokio::select! {
+            () = publisher.wake.notified() => {}
+            () = tokio::time::sleep(wait) => {}
+            () = tx.closed() => return,
+        }
+    }
 }
 
 impl std::fmt::Debug for HealthTracker {
@@ -757,7 +878,36 @@ impl HealthTracker {
     pub fn with_clock(clock: Arc<dyn HealthClock>) -> Self {
         Self {
             inner: Arc::new(Mutex::new(TrackerInner::new(clock))),
+            publisher: Arc::default(),
         }
+    }
+
+    /// Watch the [`HealthState`] (Go `health.Tracker.RegisterWatcher`, which feeds
+    /// `Notify.Health`, `ipn/backend.go:512-515`).
+    ///
+    /// The receiver holds the current state and changes on every change of it: a write, an input
+    /// cell changing, and a change no write causes, which is a hidden warnable passing its
+    /// `TimeToVisible` delay or `not-in-map-poll` passing its 10 s grace (Go publishes those from a
+    /// timer, `health/health.go:441-456`). The control connection is sampled, so a change there is
+    /// seen when control reports it, or at most 5 s later.
+    ///
+    /// Publishing runs on the current Tokio runtime. Called outside one, the receiver holds the
+    /// state at the call and never changes.
+    pub fn watch(&self) -> watch::Receiver<HealthState> {
+        let mut slot = self.publisher.tx.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = slot.as_ref().filter(|tx| !tx.is_closed()) {
+            return tx.subscribe();
+        }
+        let (tx, rx) = watch::channel(self.current_state());
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            *slot = Some(tx.clone());
+            rt.spawn(publish_health(
+                Arc::downgrade(&self.inner),
+                Arc::clone(&self.publisher),
+                tx,
+            ));
+        }
+        rx
     }
 
     /// Mark `warnable` unhealthy with `args` (Go `health/health.go:402-409`).
@@ -768,12 +918,14 @@ impl HealthTracker {
         let now_mono = inner.clock.now();
         let now_wall = inner.clock.wall();
         inner.set_unhealthy_at(warnable, args, now_mono, now_wall);
+        self.publisher.wake();
     }
 
     /// Mark `warnable` healthy (Go `health/health.go:462-469`).
     pub fn set_healthy(&self, warnable: &'static Warnable) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.set_healthy(warnable);
+        self.publisher.wake();
     }
 
     /// Reports whether `code` is currently marked unhealthy, even while still within its
@@ -807,6 +959,7 @@ impl HealthTracker {
     pub fn set_in_map_poll(&self, in_map_poll: bool) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.set_in_map_poll(in_map_poll);
+        self.publisher.wake();
     }
 
     /// Set or clear [`CONTROL_STATUS_BEHIND`].
@@ -827,6 +980,7 @@ impl HealthTracker {
         let now_mono = inner.clock.now();
         let now_wall = inner.clock.wall();
         inner.apply_dns_health(warning, now_mono, now_wall);
+        self.publisher.wake();
     }
 
     /// Attach the live [`ControlHandle`](ts_control::ControlHandle) once control has
@@ -839,6 +993,7 @@ impl HealthTracker {
         let now_wall = inner.clock.wall();
         inner.sync_control_inner(now_mono, now_wall);
         inner.evaluate_not_in_map_poll(now_mono, now_wall);
+        self.publisher.wake();
     }
 
     /// Re-sample the attached [`ControlHandle`](ts_control::ControlHandle)'s live connection and
@@ -850,6 +1005,7 @@ impl HealthTracker {
         let now_wall = inner.clock.wall();
         inner.sync_control_inner(now_mono, now_wall);
         inner.evaluate_not_in_map_poll(now_mono, now_wall);
+        self.publisher.wake();
     }
 
     /// Attach the packet-filter rejection watch receiver. Reads sample it, and a follower task
@@ -860,6 +1016,7 @@ impl HealthTracker {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.invalid_filter_rx = Some(rx);
         inner.sync_inputs();
+        self.publisher.wake();
     }
 
     /// Attach the host-DNS health watch receiver, sampled on reads and followed on change like
@@ -869,6 +1026,7 @@ impl HealthTracker {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.dns_health_rx = Some(rx);
         inner.sync_inputs();
+        self.publisher.wake();
     }
 
     /// Attach the host-router health watch receiver, sampled on reads and followed on change like
@@ -878,6 +1036,7 @@ impl HealthTracker {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.router_health_rx = Some(rx);
         inner.sync_inputs();
+        self.publisher.wake();
     }
 
     /// Re-sample the attached inputs whenever `rx` changes, on the current Tokio runtime (none:
@@ -888,6 +1047,7 @@ impl HealthTracker {
             return;
         };
         let inner = Arc::downgrade(&self.inner);
+        let publisher = Arc::downgrade(&self.publisher);
         rt.spawn(async move {
             while rx.changed().await.is_ok() {
                 let Some(inner) = inner.upgrade() else {
@@ -897,6 +1057,9 @@ impl HealthTracker {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .sync_inputs();
+                if let Some(publisher) = publisher.upgrade() {
+                    publisher.wake();
+                }
             }
         });
     }
@@ -906,36 +1069,12 @@ impl HealthTracker {
     ///
     /// Never blocks on any actor or I/O.
     pub fn current_state(&self) -> HealthState {
-        let selected: Vec<WarningState> = {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.sync_inputs();
-            let now = inner.clock.now();
-            let mut visiting = Vec::new();
-            inner
-                .warnables
-                .iter()
-                .filter_map(|(&code, ws)| {
-                    if !ws.warnable.is_visible(ws.broken_since_mono, now) {
-                        return None;
-                    }
-                    visiting.clear();
-                    if inner.is_effectively_healthy(code, &mut visiting) {
-                        return None;
-                    }
-                    Some(ws.clone())
-                })
-                .collect()
-        };
-        let warnings = selected
-            .into_iter()
-            .map(|ws| {
-                (
-                    ws.warnable.code.to_string(),
-                    ws.warnable.unhealthy_state(&ws),
-                )
-            })
-            .collect();
-        HealthState { warnings }
+        let warnings = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .visible_warnings();
+        HealthState::from_warnings(warnings)
     }
 
     /// Return the human-readable text of every visible, non-dependency-suppressed unhealthy
@@ -1406,6 +1545,138 @@ mod tests {
             state.warnings[codes::INVALID_PACKET_FILTER].broken_since,
             Some(changed_at)
         );
+    }
+
+    /// A [`HealthClock`] on Tokio's clock, so a paused test runtime moves the tracker's time and
+    /// the publisher's sleeps together.
+    struct TokioClock;
+
+    impl HealthClock for TokioClock {
+        fn now(&self) -> Instant {
+            tokio::time::Instant::now().into_std()
+        }
+
+        fn wall(&self) -> DateTime<Utc> {
+            DateTime::from_timestamp(1_700_000_000, 0).expect("valid fixed timestamp")
+        }
+    }
+
+    /// Wait for the next published state, failing the test if none comes within `within`.
+    async fn next_state(
+        rx: &mut watch::Receiver<HealthState>,
+        within: Duration,
+    ) -> Option<HealthState> {
+        tokio::time::timeout(within, rx.changed())
+            .await
+            .ok()?
+            .ok()?;
+        Some(rx.borrow_and_update().clone())
+    }
+
+    /// A write is published at once, and so is the write that clears it (Go publishes each
+    /// change, `health/health.go:441-445`).
+    #[tokio::test(start_paused = true)]
+    async fn watch_publishes_writes() {
+        let tracker = HealthTracker::with_clock(Arc::new(TokioClock));
+        let mut rx = tracker.watch();
+        assert!(rx.borrow().warnings.is_empty());
+
+        tracker.set_node_removed(true);
+        let state = next_state(&mut rx, Duration::from_millis(1))
+            .await
+            .expect("the write is published");
+        assert!(state.warnings.contains_key(codes::NODE_REMOVED));
+
+        tracker.set_node_removed(false);
+        let state = next_state(&mut rx, Duration::from_millis(1))
+            .await
+            .expect("the clearing write is published");
+        assert!(state.warnings.is_empty());
+    }
+
+    /// `not-in-map-poll` turns visible 10 s + 8 min after the map poll ends with no write at all,
+    /// and the watcher sees it then and not before (Go's timer, `health/health.go:446-456`).
+    #[tokio::test(start_paused = true)]
+    async fn watch_publishes_timer_only_visibility() {
+        let tracker = HealthTracker::with_clock(Arc::new(TokioClock));
+        tracker.set_in_map_poll(true);
+        let mut rx = tracker.watch();
+        tracker.set_in_map_poll(false);
+
+        let visible_after = NOT_IN_MAP_POLL_GRACE + NOT_IN_MAP_POLL_TIME_TO_VISIBLE;
+        let early = visible_after - Duration::from_secs(1);
+        assert!(
+            next_state(&mut rx, early).await.is_none(),
+            "nothing is visible inside the grace and the visibility delay"
+        );
+
+        let state = next_state(&mut rx, Duration::from_secs(2))
+            .await
+            .expect("the timer-only transition is published");
+        assert!(state.warnings.contains_key(codes::NOT_IN_MAP_POLL));
+        assert!(rx.borrow().warnings.contains_key(codes::NOT_IN_MAP_POLL));
+    }
+
+    /// A hidden warnable is published when its own `TimeToVisible` ends, not at the next resample:
+    /// 7 s is off the 5 s resample grid, so only the armed deadline can deliver it in time.
+    #[tokio::test(start_paused = true)]
+    async fn watch_publishes_at_the_visibility_deadline() {
+        static SLOW: Warnable = Warnable {
+            code: "test-slow",
+            title: "slow",
+            severity: Severity::Low,
+            text: |_| "slow".to_string(),
+            depends_on: &[],
+            impacts_connectivity: false,
+            time_to_visible: Duration::from_secs(7),
+        };
+        let tracker = HealthTracker::with_clock(Arc::new(TokioClock));
+        let mut rx = tracker.watch();
+        let start = tokio::time::Instant::now();
+        tracker.set_unhealthy(&SLOW, Args::new());
+
+        let state = next_state(&mut rx, Duration::from_secs(60))
+            .await
+            .expect("the warnable turns visible");
+        assert!(state.warnings.contains_key("test-slow"));
+        assert_eq!(
+            start.elapsed(),
+            Duration::from_secs(7),
+            "published at the deadline, not at a resample"
+        );
+    }
+
+    /// A state that does not change is not sent again, and a watch made after every receiver
+    /// dropped starts a fresh publisher.
+    #[tokio::test(start_paused = true)]
+    async fn watch_sends_only_changes_and_restarts() {
+        let tracker = HealthTracker::with_clock(Arc::new(TokioClock));
+        let mut rx = tracker.watch();
+        tracker.set_healthy(&NODE_REMOVED);
+        assert!(
+            next_state(&mut rx, WATCH_RESAMPLE_INTERVAL * 3)
+                .await
+                .is_none(),
+            "an unchanged state is not sent"
+        );
+        drop(rx);
+        tokio::task::yield_now().await;
+
+        let mut rx = tracker.watch();
+        tracker.set_node_removed(true);
+        let state = next_state(&mut rx, Duration::from_millis(1))
+            .await
+            .expect("a new watch publishes");
+        assert!(state.warnings.contains_key(codes::NODE_REMOVED));
+    }
+
+    /// Outside a Tokio runtime the receiver holds the state at the call.
+    #[test]
+    fn watch_without_runtime_holds_the_snapshot() {
+        let tracker = HealthTracker::with_clock(Arc::new(ManualClock::new()));
+        tracker.set_node_removed(true);
+        let rx = tracker.watch();
+        assert!(rx.borrow().warnings.contains_key(codes::NODE_REMOVED));
     }
 
     /// Wall-clock addition at `DateTime::<Utc>::MAX_UTC` must not panic when the 10-second

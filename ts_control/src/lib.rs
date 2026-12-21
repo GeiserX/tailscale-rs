@@ -110,6 +110,11 @@ pub use ssh_policy::{
     SshRecorderFailureAction, SshRule,
 };
 pub use tka::TkaStatus;
+#[cfg(feature = "acme")]
+pub use tokio::TlsCertInfo;
+/// The field types of a [`GoDerpNode`] and [`GoDerpRegion`] (Go `tailcfg.DERPNode.IPv4`/`IPv6`,
+/// `STUNPort` and `RegionID`), so a consumer of [`FoldedDerpMap`] can read every field.
+pub use ts_control_serde::{DerpIpUsage, DerpStunPort};
 pub use ts_control_serde::{
     Endpoint, EndpointType, NODE_ATTR_SUGGEST_EXIT_NODE, TkaBootstrapRequest, TkaBootstrapResponse,
     TkaDisableRequest, TkaDisableResponse, TkaInitBeginRequest, TkaInitBeginResponse,
@@ -117,6 +122,7 @@ pub use ts_control_serde::{
     TkaSubmitSignatureResponse, TkaSyncOfferRequest, TkaSyncOfferResponse, TkaSyncSendRequest,
     TkaSyncSendResponse, UserId,
 };
+pub use ts_derp::RegionId as DerpRegionId;
 #[cfg(feature = "async_tokio")]
 pub use view::{DisplayNames, NetmapView};
 #[cfg(feature = "identity-federation")]

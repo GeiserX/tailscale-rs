@@ -156,6 +156,8 @@ pub use ts_control::Node as NodeInfo;
 // Re-exported so an embedder authorising an inbound connection on `WhoIs::user_profile` can name
 // the profile type — and match on its `groups` — through the `tailscale` facade alone, without
 // taking a direct dependency on `ts_control`.
+/// A user's id in the tailnet (Go `tailcfg.UserID`), the key of [`Device::user_profile`].
+pub use ts_control::UserId;
 #[doc(inline)]
 pub use ts_control::UserProfile;
 #[doc(inline)]
@@ -184,6 +186,17 @@ pub use ts_control::{
 // name, mtu })` for a real kernel TUN interface). Both are `pub` in `ts_control` but were not
 // reachable through this facade, forcing downstream crates to depend on `ts_control` directly just
 // to name them.
+/// What [`Device::cert_status`] reports for a domain (Go `tailcfg.C2NTLSCertInfo`).
+#[cfg(feature = "acme")]
+#[doc(inline)]
+pub use ts_control::TlsCertInfo;
+/// The DERP map returned by [`Device::derp_map`] (Go `tailcfg.DERPMap`), with the types of its
+/// fields.
+#[doc(inline)]
+pub use ts_control::{
+    DerpHomeParams, DerpIpUsage, DerpRegionId, DerpStunPort, FoldedDerpMap, GoDerpNode,
+    GoDerpRegion,
+};
 pub use ts_control::{TransportMode, TunConfig};
 #[doc(inline)]
 pub use ts_netstack_smoltcp::PingError;
@@ -1789,6 +1802,53 @@ impl Device {
     /// Serializes to Go's `health.State` JSON shape (`{"Warnings": ...}`). Non-blocking.
     pub fn health_state(&self) -> HealthState {
         self.runtime.health_state()
+    }
+
+    /// Watch the health state (Go `health.Tracker.RegisterWatcher`, the source of
+    /// `Notify.Health`, `ipn/backend.go:512-515`).
+    ///
+    /// The receiver holds [`health_state`](Self::health_state) and changes on every change of it.
+    /// That includes the changes no event causes, which a reader of
+    /// [`health_state`](Self::health_state) would only see by polling: a warning that turns visible
+    /// when its delay ends, such as `not-in-map-poll` 10 s + 8 min after the map poll stopped
+    /// (Go publishes these from a timer, `health/health.go:441-456`). Only a changed state is sent.
+    /// Non-blocking.
+    pub fn watch_health(&self) -> tokio::sync::watch::Receiver<HealthState> {
+        self.runtime.watch_health()
+    }
+
+    /// The profile of user `id` from the current netmap: login name, display name, profile picture
+    /// and groups (Go `LocalBackend.UserProfile`, `ipn/ipnlocal/local.go:1894-1896`; LocalAPI
+    /// `user-profile`, `ipn/localapi/localapi.go:1217-1241`).
+    ///
+    /// `Ok(None)` before the first netmap, for user id 0 (a tagged node has no user) and for a user
+    /// control sent no profile for; Go answers those with 404 "no user with that UserID". The ids
+    /// are the ones a [`NodeInfo`] and a [`WhoIs`] carry.
+    pub async fn user_profile(&self, id: UserId) -> Result<Option<UserProfile>, Error> {
+        self.runtime.user_profile(id).await.map_err(Into::into)
+    }
+
+    /// The DERP map of the current netmap, with every region and node field control sent (Go
+    /// `LocalBackend.DERPMap`, `ipn/ipnlocal/local.go:8256-8258`; LocalAPI `derpmap`,
+    /// `ipn/localapi/localapi.go:1117-1126`). Each [`GoDerpNode`] carries the node's IPv4 and
+    /// `CanPort80`, which captive-portal detection probes (`net/captivedetection/endpoints.go`).
+    ///
+    /// `Ok(None)` before the first netmap and after a logout, where Go encodes `null`.
+    pub async fn derp_map(&self) -> Result<Option<std::sync::Arc<FoldedDerpMap>>, Error> {
+        self.runtime.derp_map().await.map_err(Into::into)
+    }
+
+    /// The state of the cached TLS certificate for `domain`, without fetching or issuing one (Go
+    /// `LocalBackend.CertStatus`; LocalAPI `cert-status/<domain>`, `ipn/localapi/cert.go:26-46`).
+    /// **`acme` feature only**, as Go registers `cert-status` only in builds with ACME.
+    ///
+    /// A domain never fetched reads `missing`, an expired certificate `expired`, and a valid one
+    /// carries its `not_before`/`not_after`. An invalid-looking domain is reported in
+    /// [`TlsCertInfo::error`], as Go reports it. [`TlsCertInfo::to_go_json`] writes Go's JSON.
+    /// Non-blocking: it reads the cache the listeners and c2n `/tls-cert-status` read.
+    #[cfg(feature = "acme")]
+    pub fn cert_status(&self, domain: &str) -> TlsCertInfo {
+        self.runtime.cert_status(domain)
     }
 
     /// Whether control has reported this node as removed and no subsequent netmap has cleared it

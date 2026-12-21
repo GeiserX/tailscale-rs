@@ -558,6 +558,16 @@ impl CertCache {
         }
     }
 
+    /// What is cached for `domain`, in Go's `tailcfg.C2NTLSCertInfo` shape: the answer of LocalAPI
+    /// `cert-status` (`ipn/localapi/cert.go:29-46`) and c2n `/tls-cert-status`. Like
+    /// [`status`](Self::status) it never contacts the CA; an invalid-looking domain is reported
+    /// in [`TlsCertInfo::error`](crate::TlsCertInfo::error), as Go's `certStatus` reports it
+    /// (`feature/acme/c2n.go:49-83`).
+    #[cfg(feature = "acme")]
+    pub fn cert_info(&self, domain: &str) -> crate::TlsCertInfo {
+        crate::tokio::tls_cert_info(Some(self), domain.as_bytes())
+    }
+
     /// Return a cached valid certificate for `domain`, or issue a fresh one via `issuer`.
     ///
     /// Mirrors Go `getCertPEMWithValidity` (`feature/acme/cert.go:82-169`):

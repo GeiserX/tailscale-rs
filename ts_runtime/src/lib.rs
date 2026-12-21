@@ -242,6 +242,10 @@ pub struct Runtime {
     /// delete per rule with no runtime needed (a no-op after the close).
     #[cfg(feature = "portmapper")]
     portmap: portmap::PortmapRelease,
+    /// The certificate cache shared with the control runner, c2n `/tls-cert-status` and the TLS
+    /// listeners, read by [`Runtime::cert_status`] (`acme` feature).
+    #[cfg(feature = "acme")]
+    cert_cache: Arc<ts_control::CertCache>,
 }
 
 /// The port mapper's state, for status lines (Go's netcheck `portmap=` plus the mapping).
@@ -339,6 +343,14 @@ impl Runtime {
             }
         };
         let mut config = config;
+        // The certificate cache the control runner issues into and c2n reads; held here too so
+        // `cert_status` reads it without a round trip to the runner.
+        #[cfg(feature = "acme")]
+        let cert_cache = Arc::clone(
+            config
+                .cert_cache
+                .get_or_insert_with(|| Arc::new(ts_control::CertCache::new())),
+        );
         let opened = match freeze_profile_dir(&mut config) {
             Ok(()) => tka_chain::TkaChainStore::open(config.netmap_cache_dir.as_deref()).await,
             Err(source) => Err(tka_chain::LeaseError::Unavailable {
@@ -749,6 +761,8 @@ impl Runtime {
             netmon_supervisor,
             #[cfg(feature = "portmapper")]
             portmap,
+            #[cfg(feature = "acme")]
+            cert_cache,
             profile_lease,
             lease_released,
             store_owner: Some(store_owner),
@@ -1721,6 +1735,46 @@ impl Runtime {
     /// mailbox.
     pub fn health_state(&self) -> health::HealthState {
         self.health.current_state()
+    }
+
+    /// Watch the health state (Go `health.Tracker.RegisterWatcher`, which feeds `Notify.Health`,
+    /// `ipn/backend.go:512-515`). The receiver changes on every change of
+    /// [`health_state`](Self::health_state), including a warning that turns visible only because
+    /// its grace delay ended. See [`HealthTracker::watch`](health::HealthTracker::watch).
+    pub fn watch_health(&self) -> watch::Receiver<health::HealthState> {
+        self.health.watch()
+    }
+
+    /// The profile of user `id` from the current netmap (Go `LocalBackend.UserProfile`,
+    /// `ipn/ipnlocal/local.go:1894-1896`, served by LocalAPI `user-profile`,
+    /// `ipn/localapi/localapi.go:1217-1241`). `Ok(None)` before a netmap, for id 0, or for a user
+    /// control sent no profile for.
+    pub async fn user_profile(
+        &self,
+        id: ts_control::UserId,
+    ) -> Result<Option<ts_control::UserProfile>, Error> {
+        let tracker = self.peer_tracker.upgrade().ok_or(Error {
+            kind: ErrorKind::ActorGone,
+            target_actor: None,
+            message_ty: None,
+        })?;
+        Ok(tracker.ask(peer_tracker::ProfileOfUser { id }).await?)
+    }
+
+    /// The DERP map of the current netmap (Go `LocalBackend.DERPMap`,
+    /// `ipn/ipnlocal/local.go:8256-8258`, served by LocalAPI `derpmap`,
+    /// `ipn/localapi/localapi.go:1117-1126`), with every field control sent. `Ok(None)` before the
+    /// first netmap and after a logout.
+    pub async fn derp_map(&self) -> Result<Option<Arc<ts_control::FoldedDerpMap>>, Error> {
+        Ok(self.control.ask(control_runner::CurrentDerpMap).await?)
+    }
+
+    /// What the certificate cache holds for `domain` (Go `LocalBackend.CertStatus`, served by
+    /// LocalAPI `cert-status`, `ipn/localapi/cert.go:29-46`). Never fetches or issues a
+    /// certificate. `acme` feature.
+    #[cfg(feature = "acme")]
+    pub fn cert_status(&self, domain: &str) -> ts_control::TlsCertInfo {
+        self.cert_cache.cert_info(domain)
     }
 
     /// Whether control has reported this node as removed and no subsequent netmap has cleared it

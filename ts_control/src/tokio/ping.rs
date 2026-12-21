@@ -50,6 +50,10 @@ macro_rules! go_http_error {
 /// of Go routes this engine leaves out and why. Declared after `go_http_error!` so it can use it.
 #[path = "c2n/mod.rs"]
 mod c2n;
+#[cfg(feature = "acme")]
+pub use c2n::TlsCertInfo;
+#[cfg(feature = "acme")]
+pub(crate) use c2n::tls_cert_info;
 /// HTTP 400 Bad Request response sent for all unimplemented C2N methods/paths: Go `handleC2N`'s
 /// `http.Error(w, "unknown c2n path", http.StatusBadRequest)` (`ipn/ipnlocal/c2n.go:154`).
 const C2N_PATH_UNKNOWN: &str = go_http_error!("400 Bad Request", "unknown c2n path");
