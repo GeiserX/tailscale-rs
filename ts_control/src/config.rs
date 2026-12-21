@@ -702,6 +702,17 @@ pub struct Config {
     #[serde(skip, default)]
     pub local_api: Option<std::sync::Arc<dyn LocalApi>>,
 
+    /// Runs the disco, TSMP, ICMP and PeerAPI pings control asks for in a `PingRequest` (Go
+    /// `controlclient.Options.Pinger`, `control/controlclient/direct.go:213-216`).
+    ///
+    /// `None`, the default, means typed pings are logged and dropped, as Go does with a nil pinger
+    /// (`direct.go:1820-1823`). The runtime installs its own pinger when this is `None`. A
+    /// liveness ping (no types) and a c2n request do not use it.
+    ///
+    /// Not serialized: it is a live in-process handler, so it is `None` after a serde round-trip.
+    #[serde(skip, default)]
+    pub pinger: Option<std::sync::Arc<dyn crate::Pinger>>,
+
     /// Shared per-domain TLS certificate cache read by c2n `GET /tls-cert-status`
     /// (`feature/acme/c2n.go:28-83`), or `None` when no cache is attached.
     #[cfg(feature = "async_tokio")]
@@ -1014,6 +1025,7 @@ impl Default for Config {
             exit_node_allow_lan_access: false,
             remote_config: false,
             local_api: None,
+            pinger: None,
             #[cfg(feature = "async_tokio")]
             cert_cache: None,
             reauth_on_expiry: default_true(),
