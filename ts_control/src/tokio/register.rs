@@ -214,6 +214,12 @@ pub(super) fn register_hostinfo<'a>(
         go_arch: &host.go_arch,
         go_version: &host.go_version,
         machine: &host.machine,
+        distro: &host.distro,
+        distro_version: &host.distro_version,
+        distro_code_name: &host.distro_code_name,
+        container: host.container,
+        env: host.env,
+        cloud: &host.cloud,
         package: crate::hostinfo::PACKAGE_TSNET,
         userspace: Some(true),
         routable_ips: {
@@ -1295,5 +1301,30 @@ mod tests {
             received.try_recv().is_err(),
             "failed credential signing must not send a register request"
         );
+    }
+
+    /// `register_hostinfo` carries the Linux distro, container, env and cloud facts from
+    /// `HostInfoData` (Go `doLogin`, `control/controlclient/direct.go:644,767`,
+    /// `hostinfo/hostinfo.go:48-69`), matching `MapRequestBuilder::host_environment`.
+    #[test]
+    fn register_hostinfo_forwards_distro_and_cloud_fields() {
+        let config = crate::Config::default();
+        let carried = CarriedNodeState::default();
+        let mut host = crate::hostinfo::HostInfoData::detect();
+        host.distro = "debian".into();
+        host.distro_version = "12.8".into();
+        host.distro_code_name = "bookworm".into();
+        host.container = Some(false);
+        host.env = ts_control_serde::EnvType::FlyDotIo;
+        host.cloud = "hetzner".into();
+
+        let hi = register_hostinfo(&config, &carried, "tsnet", &host, "");
+        let v = serde_json::to_value(&hi).unwrap();
+        assert_eq!(v["Distro"], "debian");
+        assert_eq!(v["DistroVersion"], "12.8");
+        assert_eq!(v["DistroCodeName"], "bookworm");
+        assert_eq!(v["Container"], false);
+        assert_eq!(v["Env"], "fly");
+        assert_eq!(v["Cloud"], "hetzner");
     }
 }

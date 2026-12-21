@@ -10,10 +10,10 @@
 //! borrowable owned struct (the wire [`HostInfo`](ts_control_serde::HostInfo) is all `&'a str`).
 //!
 //! Field sourcing is deliberately conservative: we fill what we can determine truthfully and
-//! cheaply (`OS`/arch/machine from the build + `std::env::consts`, an `OSVersion` from `uname` on
-//! unix). Best-effort Linux niceties Go also fills — `Distro`/`DistroVersion`/`DistroCodeName` from
-//! `/etc/os-release`, cloud detection, container detection — are left for a follow-up (tracked on the
-//! bead); their absence is far less distinguishing than the empty `OS`/fake `IPNVersion` this fixes.
+//! cheaply without network I/O (`OS`/arch/machine from the build + `std::env::consts`, `OSVersion`
+//! from `uname` / `sysctl kern.osproductversion`, Linux `Distro`/`DistroVersion`/`DistroCodeName`
+//! from `/etc/os-release` + `/etc/debian_version` + `/etc/centos-release`, Linux `Cloud` from DMI
+//! sysfs, Linux `Container`, and `Env` from process environment variables).
 
 /// The Tailscale release this fork advertises capability-parity with. Kept in sync with
 /// [`CapabilityVersion::CURRENT`](ts_capabilityversion::CapabilityVersion::CURRENT), because a
@@ -74,11 +74,15 @@ pub struct HostInfoData {
     /// code like `k8s`/`lm`/`fly` detected from environment variables, or [`EnvType::Unknown`] when
     /// none matches (the common case for a plain host, which omits the wire field).
     pub env: ts_control_serde::EnvType,
+    /// Cloud provider name (`HostInfo.Cloud`, e.g. `aws`, `gcp`, `digitalocean`, `hetzner`),
+    /// mirroring Go `cloudenv.Get()` (`util/cloudenv/cloudenv.go:45-51,133-164`) via Linux DMI
+    /// sysfs files. Empty off Linux or when undetermined (omitted from the wire).
+    pub cloud: String,
 }
 
 impl HostInfoData {
     /// Detect the host environment, mirroring the subset of Go `hostinfo.New()` we can fill
-    /// truthfully without platform-specific probing beyond `uname` and `/etc/os-release`.
+    /// truthfully without network I/O (`uname`, `/etc/os-release`, Linux DMI sysfs, env vars).
     pub fn detect() -> Self {
         let (distro, distro_version, distro_code_name) = distro_meta();
         Self {
@@ -93,8 +97,50 @@ impl HostInfoData {
             distro_code_name,
             container: in_container(),
             env: env_type(),
+            cloud: cloud_env(),
         }
     }
+}
+
+/// Detect the cloud provider from Linux DMI sysfs files, mirroring Go `util/cloudenv/cloudenv.go:133-164`.
+///
+/// Off Linux (macOS, iOS, Windows, etc.) Go returns `""` (`cloudenv.go:136-138,166-172`). On Linux
+/// we inspect the three DMI identity files without making blocking HTTP requests to `169.254.169.254`
+/// (since `HostInfoData::detect` is synchronous and called from async paths).
+#[cfg(target_os = "linux")]
+fn cloud_env() -> String {
+    let read_trimmed = |path: &str| {
+        std::fs::read_to_string(path)
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
+    };
+    let bios_vendor = read_trimmed("/sys/class/dmi/id/bios_vendor");
+    let sys_vendor = read_trimmed("/sys/class/dmi/id/sys_vendor");
+    let product_name = read_trimmed("/sys/class/dmi/id/product_name");
+    cloud_from_dmi(&bios_vendor, &sys_vendor, &product_name).to_string()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn cloud_env() -> String {
+    String::new()
+}
+
+/// Pure DMI cloud classifier mirroring Go `util/cloudenv/cloudenv.go:140-157`.
+#[cfg(any(target_os = "linux", test))]
+fn cloud_from_dmi(bios_vendor: &str, sys_vendor: &str, product_name: &str) -> &'static str {
+    let bios = bios_vendor.trim();
+    if bios == "Amazon EC2" || bios.ends_with(".amazon") {
+        return "aws";
+    }
+    match sys_vendor.trim() {
+        "DigitalOcean" => return "digitalocean",
+        "Hetzner" => return "hetzner",
+        _ => {}
+    }
+    if product_name.trim() == "Google Compute Engine" {
+        return "gcp";
+    }
+    ""
 }
 
 /// Whether this node runs in a container, mirroring Go `hostinfo.inContainer()` (best-effort, no
@@ -341,36 +387,20 @@ fn uname_field(field: UnameField) -> String {
 }
 
 /// Best-effort `(distro, distro_version, distro_code_name)` from `/etc/os-release`, mirroring
-/// Go `hostinfo_linux.go` `linuxVersionMeta` for the standard-distro path: `Distro` = `ID`,
-/// `DistroVersion` = `VERSION_ID`, `DistroCodeName` = `VERSION_CODENAME`, plus the **Debian
-/// refinement** (`/etc/debian_version` overriding the bare `VERSION_ID`). All empty off Linux or when
-/// os-release is absent/unreadable (e.g. a container with no os-release). Go's appliance-only
-/// special-casing (Synology/OpenWrt/QNAP/CentOS-6/`PRETTY_NAME` fallback) is out of scope for the
-/// fork's Linux-VPS / container deployment, where os-release is present and authoritative.
+/// Go `hostinfo/hostinfo_linux.go:90-167` (`linuxVersionMeta`) for standard Linux distributions:
+/// `Distro` = `ID`, `DistroVersion` = `VERSION_ID`, `DistroCodeName` = `VERSION_CODENAME`, plus
+/// the Debian `/etc/debian_version` refinement, CentOS 6 `/etc/centos-release` fallback, and
+/// `PRETTY_NAME` fallback when `VERSION_ID` is absent (e.g. rolling distros).
 #[cfg(target_os = "linux")]
 fn distro_meta() -> (String, String, String) {
-    let Ok(contents) = std::fs::read_to_string("/etc/os-release") else {
-        return (String::new(), String::new(), String::new());
-    };
-    let (distro, mut version, mut code_name) = parse_os_release(&contents);
-
-    // Debian refinement (Go `linuxVersionMeta` `case "debian"`): os-release `VERSION_ID` on Debian is
-    // just the major (e.g. `12`), but a real tailscaled sends the point release from
-    // `/etc/debian_version` (e.g. `12.5`) — sending `12` where Go sends `12.5` is a wire fingerprint.
-    // A digit-leading value is the version; a non-numeric one (e.g. `trixie/sid` on testing) is the
-    // code name when none was set. Debian is a primary VPS target, so this is in scope.
-    if distro == "debian"
-        && let Ok(dv) = std::fs::read_to_string("/etc/debian_version")
-    {
-        let dv = dv.trim();
-        if dv.starts_with(|c: char| c.is_ascii_digit()) {
-            version = dv.to_string();
-        } else if code_name.is_empty() && !dv.is_empty() {
-            code_name = dv.to_string();
-        }
-    }
-
-    (distro, version, code_name)
+    let os_release = std::fs::read_to_string("/etc/os-release").ok();
+    let debian_version = std::fs::read_to_string("/etc/debian_version").ok();
+    let centos_release = std::fs::read_to_string("/etc/centos-release").ok();
+    resolve_linux_distro_meta(
+        os_release.as_deref(),
+        debian_version.as_deref(),
+        centos_release.as_deref(),
+    )
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -378,13 +408,54 @@ fn distro_meta() -> (String, String, String) {
     (String::new(), String::new(), String::new())
 }
 
-/// Parse the `(ID, VERSION_ID, VERSION_CODENAME)` triple from `/etc/os-release` content. Each line is
-/// `KEY=VALUE`; values may be optionally double- or single-quoted (the os-release spec), so quotes
-/// are stripped. Unknown keys, blanks, and comments are ignored. Factored out so the parsing is
-/// unit-testable without a real `/etc/os-release`.
-#[cfg(target_os = "linux")]
-fn parse_os_release(contents: &str) -> (String, String, String) {
-    let (mut id, mut version_id, mut codename) = (String::new(), String::new(), String::new());
+/// Pure core of [`distro_meta`], mirroring Go `hostinfo/hostinfo_linux.go:112-157`.
+#[cfg(any(target_os = "linux", test))]
+fn resolve_linux_distro_meta(
+    os_release: Option<&str>,
+    debian_version: Option<&str>,
+    centos_release: Option<&str>,
+) -> (String, String, String) {
+    let (distro, mut version, mut code_name, pretty_name) =
+        os_release.map(parse_os_release).unwrap_or_default();
+
+    // Debian refinement (Go `hostinfo/hostinfo_linux.go:137-147`): os-release `VERSION_ID` on
+    // Debian is just the major (e.g. `12`), whereas `/etc/debian_version` has the point release
+    // (`12.5`) or testing codename (`trixie/sid`).
+    if distro == "debian"
+        && let Some(dv) = debian_version
+    {
+        let dv = dv.trim();
+        if dv.starts_with(|c: char| c.is_ascii_digit()) {
+            version = dv.to_string();
+        } else if code_name.is_empty() && !dv.is_empty() {
+            code_name = dv.to_string();
+        }
+    } else if (distro.is_empty() || distro == "centos")
+        && version.is_empty()
+        && let Some(cr) = centos_release
+    {
+        // CentOS 6 fallback (Go `hostinfo/hostinfo_linux.go:148-154`).
+        let cr = cr.trim();
+        if !cr.is_empty() {
+            version = cr.to_string();
+        }
+    }
+
+    // PRETTY_NAME fallback when VERSION_ID is absent (Go `hostinfo/hostinfo_linux.go:155-157`).
+    if !pretty_name.is_empty() && version.is_empty() && !pretty_name.ends_with("/sid") {
+        version = pretty_name;
+    }
+
+    (distro, version, code_name)
+}
+
+/// Parse `(ID, VERSION_ID, VERSION_CODENAME, PRETTY_NAME)` from `/etc/os-release` content.
+/// Each line is `KEY=VALUE`; values may be optionally double- or single-quoted (the os-release
+/// spec), so quotes are stripped. Unknown keys, blanks, and comments are ignored.
+#[cfg(any(target_os = "linux", test))]
+fn parse_os_release(contents: &str) -> (String, String, String, String) {
+    let (mut id, mut version_id, mut codename, mut pretty_name) =
+        (String::new(), String::new(), String::new(), String::new());
     for line in contents.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -395,8 +466,7 @@ fn parse_os_release(contents: &str) -> (String, String, String) {
         };
         // Strip optional surrounding quotes. A single `trim_matches` with a char-set closure is the
         // exact analog of Go's `strings.Trim(v, "\"'")` cutset (removes any `"`/`'` from both ends in
-        // one pass); chaining `trim_matches('"')` then `trim_matches('\'')` would mis-handle a
-        // mixed-nested `'"x"'` (os-release never emits that, but match Go precisely anyway).
+        // one pass).
         let value = value
             .trim()
             .trim_matches(|c| c == '"' || c == '\'')
@@ -405,10 +475,11 @@ fn parse_os_release(contents: &str) -> (String, String, String) {
             "ID" => id = value,
             "VERSION_ID" => version_id = value,
             "VERSION_CODENAME" => codename = value,
+            "PRETTY_NAME" => pretty_name = value,
             _ => {}
         }
     }
-    (id, version_id, codename)
+    (id, version_id, codename, pretty_name)
 }
 
 #[cfg(test)]
@@ -577,6 +648,7 @@ mod tests {
             distro: &h.distro,
             distro_version: &h.distro_version,
             distro_code_name: &h.distro_code_name,
+            cloud: &h.cloud,
             package: PACKAGE_TSNET,
             userspace: Some(true),
             ..Default::default()
@@ -589,13 +661,14 @@ mod tests {
         assert_eq!(hi.distro, h.distro);
         assert_eq!(hi.distro_version, h.distro_version);
         assert_eq!(hi.distro_code_name, h.distro_code_name);
+        assert_eq!(hi.cloud, h.cloud);
         assert_eq!(hi.package, "tsnet");
         assert_eq!(hi.userspace, Some(true));
     }
 
-    /// `/etc/os-release` parsing mirrors Go `linuxVersionMeta`: Distro=ID, DistroVersion=VERSION_ID,
-    /// DistroCodeName=VERSION_CODENAME, with quotes stripped and unknown keys/comments/blanks ignored.
-    #[cfg(target_os = "linux")]
+    /// `/etc/os-release` parsing mirrors Go `hostinfo/hostinfo_linux.go:112-157`: Distro=ID,
+    /// DistroVersion=VERSION_ID, DistroCodeName=VERSION_CODENAME, with quotes stripped and unknown
+    /// keys/comments/blanks ignored.
     #[test]
     fn parse_os_release_extracts_id_version_codename() {
         // A realistic Ubuntu 24.04 os-release (quoted + unquoted values, extra keys, a comment).
@@ -609,25 +682,82 @@ VERSION_ID="24.04"
 VERSION_CODENAME=noble
 HOME_URL="https://www.ubuntu.com/"
 "#;
-        let (id, ver, code) = parse_os_release(sample);
+        let (id, ver, code, pretty) = parse_os_release(sample);
         assert_eq!(id, "ubuntu");
         assert_eq!(ver, "24.04");
         assert_eq!(code, "noble");
+        assert_eq!(pretty, "Ubuntu 24.04.1 LTS");
     }
 
     /// A single-quoted value and a missing VERSION_CODENAME (some distros omit it) parse cleanly:
     /// quotes stripped, the absent field left empty (so it is omitted from the wire, not sent as "").
-    #[cfg(target_os = "linux")]
     #[test]
     fn parse_os_release_handles_single_quotes_and_missing_fields() {
         let sample = "ID='debian'\nVERSION_ID=\"12\"\n";
-        let (id, ver, code) = parse_os_release(sample);
+        let (id, ver, code, pretty) = parse_os_release(sample);
         assert_eq!(id, "debian");
         assert_eq!(ver, "12");
         assert_eq!(
             code, "",
             "absent VERSION_CODENAME stays empty (wire-omitted)"
         );
+        assert_eq!(pretty, "");
+    }
+
+    /// Go `hostinfo/hostinfo_linux.go:137-157`: Debian point-release refinement, testing `/sid`
+    /// codename refinement, CentOS 6 `/etc/centos-release` fallback, and `PRETTY_NAME` fallback.
+    #[test]
+    fn resolve_linux_distro_meta_matches_go_refinements() {
+        // Debian stable: /etc/debian_version overrides major-only VERSION_ID.
+        let (id, ver, code) = resolve_linux_distro_meta(
+            Some("ID=debian\nVERSION_ID=\"12\"\nVERSION_CODENAME=bookworm\n"),
+            Some("12.8\n"),
+            None,
+        );
+        assert_eq!(
+            (id.as_str(), ver.as_str(), code.as_str()),
+            ("debian", "12.8", "bookworm")
+        );
+
+        // Debian sid/testing: non-numeric /etc/debian_version fills empty codename; PRETTY_NAME
+        // ending with /sid does NOT fill version (hostinfo_linux.go:144-146,155).
+        let (id, ver, code) = resolve_linux_distro_meta(
+            Some("ID=debian\nPRETTY_NAME=\"Debian GNU/Linux trixie/sid\"\n"),
+            Some("trixie/sid\n"),
+            None,
+        );
+        assert_eq!(
+            (id.as_str(), ver.as_str(), code.as_str()),
+            ("debian", "", "trixie/sid")
+        );
+
+        // Rolling distro (Arch): no VERSION_ID -> falls back to PRETTY_NAME.
+        let (id, ver, code) =
+            resolve_linux_distro_meta(Some("ID=arch\nPRETTY_NAME=\"Arch Linux\"\n"), None, None);
+        assert_eq!(
+            (id.as_str(), ver.as_str(), code.as_str()),
+            ("arch", "Arch Linux", "")
+        );
+
+        // CentOS 6: no /etc/os-release, falls back to /etc/centos-release.
+        let (id, ver, code) =
+            resolve_linux_distro_meta(None, None, Some("CentOS release 6.10 (Final)\n"));
+        assert_eq!(
+            (id.as_str(), ver.as_str(), code.as_str()),
+            ("", "CentOS release 6.10 (Final)", "")
+        );
+    }
+
+    /// DMI cloud detection mirrors Go `util/cloudenv/cloudenv.go:140-157`.
+    #[test]
+    fn cloud_from_dmi_matches_go_providers() {
+        assert_eq!(cloud_from_dmi("Amazon EC2", "", ""), "aws");
+        assert_eq!(cloud_from_dmi("4.11.amazon", "", ""), "aws");
+        assert_eq!(cloud_from_dmi("", "DigitalOcean", ""), "digitalocean");
+        assert_eq!(cloud_from_dmi("", "Hetzner", ""), "hetzner");
+        assert_eq!(cloud_from_dmi("", "", "Google Compute Engine"), "gcp");
+        assert_eq!(cloud_from_dmi("American Megatrends", "ASUS", "Desktop"), "");
+        assert_eq!(cloud_from_dmi("", "", ""), "");
     }
 
     /// On macOS, `os_version` must be the marketing/product version (e.g. `15.6.1`), NOT the Darwin
