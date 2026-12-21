@@ -243,6 +243,18 @@ fn take_pending(
         .map(|entry| entry.handler)
 }
 
+/// A SYN with a different ISN on the same 4-tuple is a replacement connection attempt, not a
+/// retransmission of the stashed SYN: drop the stale decision so accept re-dispatches against the
+/// current handlers. A retransmission (same ISN) keeps it. This does not depend on the peer having
+/// reset the earlier attempt first.
+fn forget_replaced_syn(pending: &PendingHandlers, syn: &SynInfo) {
+    let key = (SocketAddr::V4(syn.src), SocketAddr::V4(syn.dst));
+    let mut p = pending.lock().unwrap_or_else(|e| e.into_inner());
+    if p.get(&key).is_some_and(|e| e.syn_seq != syn.seq) {
+        p.remove(&key);
+    }
+}
+
 /// Observe inbound SYNs via a raw socket, consult registered fallback handlers before opening a
 /// listener, and either RST rejected/declined SYNs immediately (matching Go
 /// `wgengine/netstack/netstack.go:1765-1772`) or lazily start a per-port any-IP listener for
@@ -286,14 +298,7 @@ async fn run_observer(
                 let port = syn.dst.port();
                 if let Some(entry) = ports.get_mut(&port) {
                     entry.last = Instant::now();
-                    // A SYN with a different ISN on the same 4-tuple is a replacement connection
-                    // attempt, not a retransmission of the stashed SYN; invalidate the stale
-                    // decision so accept re-dispatches against current handlers.
-                    let key = (SocketAddr::V4(syn.src), SocketAddr::V4(syn.dst));
-                    let mut p = pending.lock().unwrap_or_else(|e| e.into_inner());
-                    if p.get(&key).is_some_and(|e| e.syn_seq != syn.seq) {
-                        p.remove(&key);
-                    }
+                    forget_replaced_syn(&pending, &syn);
                     continue;
                 }
                 // Cold path only: skip ports an explicit listener already owns so a fallback
@@ -1054,6 +1059,46 @@ mod tests {
             "replacement connection must redispatch to current handler B, not stale handler A"
         );
         assert_eq!(b_calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// A SYN with a new ISN on the same 4-tuple invalidates the stashed decision on its own, with
+    /// no RST before it; a retransmission of the original SYN keeps it.
+    /// `replacement_connection_after_half_open_reset_redispatches` covers the RST path.
+    #[tokio::test]
+    async fn new_isn_without_reset_forgets_the_stashed_decision() {
+        let pending: PendingHandlers = Arc::new(Mutex::new(HashMap::new()));
+        let (src, dst) = (
+            SocketAddrV4::new(Ipv4Addr::new(100, 64, 0, 1), 40003),
+            SocketAddrV4::new(Ipv4Addr::new(100, 64, 0, 2), 9448),
+        );
+        let key = (SocketAddr::V4(src), SocketAddr::V4(dst));
+        let h: FallbackConnHandler = Box::new(|_stream| Box::pin(async {}));
+        pending.lock().unwrap().insert(
+            key,
+            PendingEntry {
+                handler: h,
+                syn_seq: 1000,
+                created: Instant::now(),
+            },
+        );
+        let syn = |seq| SynInfo {
+            src,
+            dst,
+            seq,
+            ack: seq.wrapping_add(1),
+        };
+
+        forget_replaced_syn(&pending, &syn(1000));
+        assert!(
+            pending.lock().unwrap().contains_key(&key),
+            "a retransmitted SYN keeps the decision"
+        );
+
+        forget_replaced_syn(&pending, &syn(2000));
+        assert!(
+            !pending.lock().unwrap().contains_key(&key),
+            "a SYN with a new ISN drops the decision without an RST"
+        );
     }
 
     #[tokio::test(start_paused = true)]

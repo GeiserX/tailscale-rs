@@ -572,7 +572,7 @@ fn soa_serial() -> u32 {
 /// Build a 12-byte FORMERR header (no question section) echoing `id` and `query_flags` as Go
 /// v1.106.0 `net/dns/resolver/tsdns.go:1233-1275,1488-1510` (`marshalResponse` with `Question.Type
 /// == 0` and `RCode == RCodeFormatError`) does.
-fn encode_formerr_header(query_flags: u16, id: u16) -> Vec<u8> {
+pub(crate) fn encode_formerr_header(query_flags: u16, id: u16) -> Vec<u8> {
     let empty_q = Question {
         name: Name(Vec::new()),
         qtype: QType::Other(0),

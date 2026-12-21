@@ -236,10 +236,15 @@ pub(crate) struct PingRelay {
 /// that could be (or continue) an ICMP Echo Request.
 ///
 /// Consuming these prevents smoltcp's `any_ip` reassembler from reconstructing a fragmented echo
-/// request and synthesizing a fake reply for an unreachable subnet host (Go `net/packet/packet.go:
-/// 180-193, 518-521` matches first-fragment ICMPv4 Echo Requests in `shouldHandlePing` and drops
-/// them before netstack sees them; here we also drop later non-CGNAT ICMP fragments because they
-/// carry no ICMP header and cannot be distinguished statelessly).
+/// request and synthesizing a fake reply for an unreachable subnet host.
+///
+/// Dropping them is our choice, not Go's. Go parses a first fragment that holds a whole 8-byte
+/// ICMP header as an echo request (`net/packet/packet.go:180-193, 518-521`), and `injectInbound`
+/// then relays it as a real ping and answers with a pong built from that fragment's payload alone
+/// (`wgengine/netstack/netstack.go:1503-1516`); later fragments go to gVisor. We do not relay a
+/// fragment: the reply would carry a truncated payload, and later non-CGNAT ICMP fragments carry
+/// no ICMP header, so they cannot be told apart statelessly. A fragmented ping to a subnet host
+/// therefore gets no answer here.
 ///
 /// Preserves pass-through for Tailscale CGNAT (`100.64.0.0/10`) destinations and for initial
 /// fragments that visibly carry a non-echo ICMP type/code.

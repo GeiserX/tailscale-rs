@@ -1207,7 +1207,7 @@ mod tests {
         })
         .await
         .expect("fresh reply arrives once dataplane drains");
-        assert!(found);
+        assert!(found, "the shared receiver closed before the probe's reset");
 
         pump_a.abort();
         drop(pump_a.await);

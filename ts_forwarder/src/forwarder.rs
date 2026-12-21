@@ -145,10 +145,36 @@ impl<D: RealDialer> Forwarder<D> {
     /// packets to the usual port gate or ingress. `reject` sends a reset back
     /// to the peer and must not block. Use [`Self::all_ports_gated`] for
     /// on-demand listeners, so the first released SYN reaches a ready socket.
+    ///
+    /// `reject` also carries the ICMP echo replies of relayed subnet pings. Use
+    /// [`Self::syn_gate_with_ping_replies`] to send those through their own callback.
     pub fn syn_gate(
         &mut self,
         ingress: WakingPipeSender,
         reject: impl Fn(Vec<u8>) + Send + Sync + 'static,
+    ) -> SynGate {
+        let reject: Arc<dyn Fn(Vec<u8>) + Send + Sync> = Arc::new(reject);
+        let ping_reply = reject.clone();
+        self.syn_gate_inner(ingress, reject, ping_reply)
+    }
+
+    /// [`Self::syn_gate`], with the ICMP echo replies of relayed subnet pings sent through
+    /// `ping_reply` instead of `reject`. A reset answers a refusal and a caller may rate-limit it;
+    /// an echo reply answers a ping that succeeded. Both callbacks must not block.
+    pub fn syn_gate_with_ping_replies(
+        &mut self,
+        ingress: WakingPipeSender,
+        reject: impl Fn(Vec<u8>) + Send + Sync + 'static,
+        ping_reply: impl Fn(Vec<u8>) + Send + Sync + 'static,
+    ) -> SynGate {
+        self.syn_gate_inner(ingress, Arc::new(reject), Arc::new(ping_reply))
+    }
+
+    fn syn_gate_inner(
+        &mut self,
+        ingress: WakingPipeSender,
+        reject: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
+        ping_reply: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
     ) -> SynGate {
         if matches!(self.tcp, PortSpec::All) {
             // A raw observer depends on a SYN retransmit. The SYN gate
@@ -159,13 +185,14 @@ impl<D: RealDialer> Forwarder<D> {
         let owner = self.syn_owner.get_or_insert_with(Owner::default);
         let gate = self.gated.as_ref().map(|(gate, _)| gate.clone());
         let all = gate.is_some();
-        owner.gate(
+        owner.gate_with_ping_replies(
             self.dialer.clone(),
             self.routes_rx.clone(),
             &self.tcp,
             gate,
             ingress,
-            Arc::new(reject),
+            reject,
+            ping_reply,
             Limits::new(all),
         )
     }
