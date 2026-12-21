@@ -134,6 +134,10 @@ jobs:
           rustup component add --toolchain "${ver}" clippy rustfmt
           cargo +"${ver}" fmt --version
           cargo +"${ver}" clippy --version
+      # A build without `--locked` rewrites a stale Cargo.lock in place, so no other step notices a
+      # dependency that is missing from it. `--locked` builds on a fresh clone then fail.
+      - name: Check that Cargo.lock is current (cargo metadata --locked)
+        run: cargo metadata --locked --format-version 1 > /dev/null
       - name: Check formatting (cargo fmt)
         run: cargo fmt --all -- --check
       - name: Lint lib targets (cargo clippy)
