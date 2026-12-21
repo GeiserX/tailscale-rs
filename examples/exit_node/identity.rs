@@ -36,6 +36,10 @@ pub(super) fn acquire(dir: &Path) -> io::Result<(PathBuf, File)> {
             ));
         }
     }
+    // `save_key_file` opens the parent directory read-only to fsync atomic renames on Unix, so
+    // verify read access at startup rather than letting a mode such as 0300 fail on the first key
+    // rotation.
+    fs::read_dir(&dir)?;
 
     let lock_path = dir.join("keys.lock");
     check_entry(&lock_path)?;
@@ -57,6 +61,26 @@ fn check_entry(path: &Path) -> io::Result<()> {
             {
                 use std::os::unix::fs::MetadataExt;
                 if meta.nlink() != 1 {
+                    return Err(io::Error::other("hard-linked identity file"));
+                }
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::io::AsRawHandle;
+                use windows_sys::Win32::Storage::FileSystem::{
+                    BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+                };
+
+                let file = File::open(path)?;
+                // SAFETY: `BY_HANDLE_FILE_INFORMATION` is a plain Win32 C struct whose all-zero
+                // bit pattern is valid before `GetFileInformationByHandle` populates it.
+                let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+                // SAFETY: `file.as_raw_handle()` is a live OS file handle for this call and
+                // `&mut info` is valid for writes.
+                if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if info.nNumberOfLinks != 1 {
                     return Err(io::Error::other("hard-linked identity file"));
                 }
             }
@@ -122,6 +146,14 @@ mod tests {
 
     impl Drop for Scratch {
         fn drop(&mut self) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                drop(fs::set_permissions(
+                    &self.0,
+                    fs::Permissions::from_mode(0o700),
+                ));
+            }
             drop(fs::remove_dir_all(&self.0));
         }
     }
@@ -273,6 +305,34 @@ mod tests {
         let lock = dir.0.join("keys.lock");
         fs::remove_file(&lock).unwrap();
         std::os::unix::fs::symlink(&other, lock).unwrap();
+        assert!(acquire(&dir.0).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_unreadable_state_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = Scratch::new();
+        let (_, lock) = acquire(&dir.0).unwrap();
+        drop(lock);
+        fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o300)).unwrap();
+        if fs::read_dir(&dir.0).is_ok() {
+            // Running with privileges (e.g. root) that bypass directory read permissions.
+            return;
+        }
+        assert!(acquire(&dir.0).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn refuses_hard_linked_identity_file() {
+        let dir = Scratch::new();
+        let (path, lock) = acquire(&dir.0).unwrap();
+        drop(lock);
+        let other = dir.0.join("other");
+        fs::write(&other, []).unwrap();
+        fs::hard_link(&other, &path).unwrap();
         assert!(acquire(&dir.0).is_err());
     }
 }
