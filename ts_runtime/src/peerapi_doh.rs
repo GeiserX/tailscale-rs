@@ -312,6 +312,7 @@ fn parse_response_head(buf: &[u8]) -> std::io::Result<usize> {
 ///
 /// The querying peer is gated once, here, before any resolution: see [`dns_source_allowed`], which
 /// answers `403` for a peer control's ACL does not grant internet access through this node.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_conn(
     mut stream: TcpStream,
     seed: Vec<u8>,
@@ -320,7 +321,7 @@ pub(crate) async fn handle_conn(
     view_rx: &watch::Receiver<Arc<DnsView>>,
     filter_rx: &LiveFilterRx,
     forward_exit_egress: bool,
-    host_resolver: Option<SocketAddr>,
+    host_resolver_rx: &watch::Receiver<Option<SocketAddr>>,
 ) -> std::io::Result<()> {
     let request = match read_request(&mut stream, seed, header_end).await? {
         Some(r) => r,
@@ -356,6 +357,10 @@ pub(crate) async fn handle_conn(
         return write_status(&mut stream, "403 Forbidden").await;
     }
 
+    // Sample the exit-node host resolver per request (after headers/body arrive and right before
+    // resolving), dropping the watch borrow before any upstream I/O so `set_exit_node_dns(None)`
+    // takes effect for requests sent on already-accepted connections.
+    let host_resolver = *host_resolver_rx.borrow();
     let response = resolve(&view, &query, channel, forward_exit_egress, host_resolver).await;
     write_dns_response(&mut stream, &response).await
 }

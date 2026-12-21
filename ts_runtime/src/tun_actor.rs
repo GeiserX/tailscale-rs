@@ -2555,6 +2555,7 @@ impl Message<SelfKeyExpiryWake> for TunActor {
 
     async fn handle(&mut self, _msg: SelfKeyExpiryWake, ctx: &mut Context<Self, Self::Reply>) {
         self.reconcile_host_dns();
+        self.sync_withdrawal_cleanup_retry(ctx.actor_ref().downgrade());
         // Early (the wall clock stepped back): wait again.
         if !is_self_expired(self.self_node.as_deref(), now_unix_secs()) {
             self.arm_self_expiry(ctx.actor_ref().downgrade());
@@ -2583,8 +2584,8 @@ impl Message<WithdrawalCleanupRetry> for TunActor {
         self.withdrawal_cleanup_retry = None;
         self.withdrawal_cleanup_for_withdrawn = None;
         if !self.withdrawal_retry_needed() {
-            // State changed outside a syncing handler (a self-key expiry wake): reset, so the
-            // next failure arms a fresh timer instead of seeing this finished one.
+            // State cleared the need for retries before this wake ran: reset, so the next failure
+            // arms a fresh timer instead of seeing this finished one.
             self.sync_withdrawal_cleanup_retry(ctx.actor_ref().downgrade());
             return;
         }
@@ -2726,6 +2727,18 @@ impl Message<AttachHostForTest> for TunActor {
         self.if_name = Some(msg.if_name);
         self.host_guard = Some(HostGuard::new(msg.host));
         self.reconcile_host_dns();
+    }
+}
+
+#[cfg(test)]
+struct SetSelfNodeForTest(ts_control::Node);
+
+#[cfg(test)]
+impl Message<SetSelfNodeForTest> for TunActor {
+    type Reply = ();
+
+    async fn handle(&mut self, msg: SetSelfNodeForTest, _ctx: &mut Context<Self, Self::Reply>) {
+        self.self_node = Some(Arc::new(msg.0));
     }
 }
 
@@ -8659,6 +8672,74 @@ mod tests {
                 "withdrawn route cleanup failure must be retried by the timer"
             );
             assert!(router_health_rx.borrow().is_none());
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn self_key_expiry_wake_arms_dns_retry_when_withdrawal_fails() {
+            let (actor, _env, _prefs, dns_health_rx, _router_health_rx, _shutdown) =
+                spawn_tun_actor_with_health(true).await;
+            let (host, log) = FakeHostNet::pair();
+
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["tailnet.ts.net"]))))
+                .await
+                .unwrap();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            assert!(
+                !log.lock()
+                    .unwrap()
+                    .dns_calls
+                    .last()
+                    .unwrap()
+                    .nameservers
+                    .is_empty()
+            );
+
+            // Simulate the wall clock crossing self-key expiry, then fail the first DNS withdrawal
+            // on `SelfKeyExpiryWake`.
+            let mut expired_self = fixture_node();
+            expired_self.expired = true;
+            actor
+                .ask(crate::tun_actor::SetSelfNodeForTest(expired_self))
+                .await
+                .unwrap();
+            log.lock()
+                .unwrap()
+                .dns_results
+                .push_back(Err("resolvectl busy".into()));
+            actor
+                .ask(crate::tun_actor::SelfKeyExpiryWake)
+                .await
+                .unwrap();
+            assert!(dns_health_rx.borrow().is_some());
+            let attempts_after_wake = log.lock().unwrap().dns_calls.len();
+
+            // Bounded-backoff retry must fire at 1 s and clear host DNS without another event.
+            tokio::time::advance(Duration::from_secs(1)).await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                log.lock().unwrap().dns_calls.len() > attempts_after_wake,
+                "failed DNS withdrawal on SelfKeyExpiryWake must arm the retry timer"
+            );
+            assert!(
+                log.lock()
+                    .unwrap()
+                    .dns_calls
+                    .last()
+                    .unwrap()
+                    .nameservers
+                    .is_empty()
+            );
+            assert!(dns_health_rx.borrow().is_none());
         }
 
         // Finding 2: a live RouteCleanup failure allows DNS to recover immediately, while keeping

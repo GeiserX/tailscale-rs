@@ -962,6 +962,7 @@ where
 
         let mut last_activity = Instant::now();
         let mut rebind_ping: Option<AbortOnDrop<Result<(), ts_derp::Error>>> = None;
+        let mut rebind_ping_needed = false;
 
         loop {
             let span = tracing::trace_span!("derp_loop");
@@ -1093,10 +1094,13 @@ where
                     // Local IP is still on the default-route interface (or interface state is
                     // unavailable): verify liveness with a 3 s DERP ping while `transport.recv`
                     // keeps reading frames (Go v1.106.0 derp.go:928-939). A ping already in
-                    // flight from an earlier rebind is kept, not restarted: Go runs one ping per
-                    // rebind and each failure closes the connection, so a burst of rebinds must
-                    // not push a dead connection's close past 3 s after the first one.
-                    if rebind_ping.is_none() {
+                    // flight from an earlier rebind is kept, not restarted, so a burst of rebinds
+                    // never pushes a dead connection's close past 3 s after the first one; record
+                    // that a newer rebind arrived so we probe again if the earlier ping succeeds.
+                    if rebind_ping.is_some() {
+                        rebind_ping_needed = true;
+                    } else {
+                        rebind_ping_needed = false;
                         let ping_client = client.clone();
                         rebind_ping = Some(AbortOnDrop(tokio::spawn(async move {
                             ping_client.ping(REBIND_PING_TIMEOUT).await
@@ -1110,7 +1114,19 @@ where
                     rebind_ping = None;
                     match ping_res {
                         Ok(Ok(())) => {
-                            tracing::debug!(parent: &span, "post-rebind ping of DERP region okay");
+                            if rebind_ping_needed {
+                                rebind_ping_needed = false;
+                                tracing::debug!(
+                                    parent: &span,
+                                    "post-rebind ping okay; re-probing for newer rebind"
+                                );
+                                let ping_client = client.clone();
+                                rebind_ping = Some(AbortOnDrop(tokio::spawn(async move {
+                                    ping_client.ping(REBIND_PING_TIMEOUT).await
+                                })));
+                            } else {
+                                tracing::debug!(parent: &span, "post-rebind ping of DERP region okay");
+                            }
                         }
                         Ok(Err(e)) => {
                             tracing::info!(
@@ -3308,6 +3324,7 @@ mod tests {
     enum FakePing {
         Answer,
         Hang,
+        AnswerFirstAfterThenHang(Duration),
     }
 
     struct FakeDerpSession {
@@ -3349,10 +3366,14 @@ mod tests {
         }
 
         async fn ping(&self, timeout: Duration) -> Result<(), ts_derp::Error> {
-            self.pings.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let n = self.pings.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
             match self.ping {
                 FakePing::Answer => Ok(()),
-                FakePing::Hang => {
+                FakePing::AnswerFirstAfterThenHang(delay) if n == 1 => {
+                    tokio::time::sleep(delay).await;
+                    Ok(())
+                }
+                FakePing::Hang | FakePing::AnswerFirstAfterThenHang(_) => {
                     tokio::time::sleep(timeout).await;
                     Err(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
@@ -3585,6 +3606,99 @@ mod tests {
             assert_eq!(pings.load(std::sync::atomic::Ordering::SeqCst), 1);
             assert_eq!(closed.load(std::sync::atomic::Ordering::SeqCst), 0);
             assert_eq!(dials.load(std::sync::atomic::Ordering::SeqCst), 1);
+            task.abort();
+        }
+
+        // Case A2: a newer rebind arrives while ping 1 is in flight; when ping 1 succeeds,
+        // a follow-up ping is spawned for the newer rebind, and when that ping times out the
+        // connection closes and redials.
+        {
+            let activity = crate::dataplane::PeerActivity::default();
+            let (mut up, _route) = UnderlayFromDataplane::for_test(activity.clone());
+            let (down, _received) = UnderlayToDataplane::for_test(activity);
+            let (_home_tx, mut home_rx) = watch::channel(true);
+            let (_disco_tx, mut disco_rx) = mpsc::channel(8);
+            let (rebind_tx, mut rebind_rx) = watch::channel(RebindSignal::default());
+            let peer_db = Arc::new(RwLock::new(None));
+            let direct_sock = Arc::new(RwLock::new(None));
+            let observed_routes = Arc::new(RwLock::new(HashMap::new()));
+
+            let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let pings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let closed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (dial_tx, mut dial_rx) = mpsc::unbounded_channel::<usize>();
+
+            let task = tokio::spawn({
+                let dials = dials.clone();
+                let pings = pings.clone();
+                let closed = closed.clone();
+                async move {
+                    let mut connected = false;
+                    drop(
+                        run_derp_once_with(
+                            region_id(1),
+                            &down,
+                            &mut up,
+                            &mut home_rx,
+                            &mut disco_rx,
+                            &mut rebind_rx,
+                            &mut connected,
+                            &peer_db,
+                            &direct_sock,
+                            &observed_routes,
+                            move || {
+                                let n = dials.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                                let _ = dial_tx.send(n);
+                                let session = FakeDerpSession {
+                                    local_addr: Some("192.0.2.1:50000".parse().unwrap()),
+                                    ping: FakePing::AnswerFirstAfterThenHang(Duration::from_secs(
+                                        1,
+                                    )),
+                                    pings: pings.clone(),
+                                    closed: closed.clone(),
+                                };
+                                async move { Ok(session) }
+                            },
+                        )
+                        .await,
+                    );
+                }
+            });
+
+            assert_eq!(dial_rx.recv().await, Some(1));
+            // Rebind 1 starts ping 1 (answers after 1 s).
+            rebind_tx.send_modify(|sig| {
+                sig.generation += 1;
+                sig.local_ips = Some(vec!["192.0.2.1".parse().unwrap()]);
+            });
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(pings.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+            tokio::time::advance(Duration::from_millis(500)).await;
+            // Rebind 2 arrives while ping 1 is still in flight.
+            rebind_tx.send_modify(|sig| {
+                sig.generation += 1;
+                sig.local_ips = Some(vec!["192.0.2.1".parse().unwrap()]);
+            });
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(pings.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+            // Ping 1 succeeds at t = 1 s -> triggers ping 2 immediately.
+            tokio::time::advance(Duration::from_millis(500)).await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(pings.load(std::sync::atomic::Ordering::SeqCst), 2);
+            assert_eq!(closed.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+            // Ping 2 hangs and times out at 3 s -> closes and redials.
+            tokio::time::advance(Duration::from_secs(3)).await;
+            assert_eq!(dial_rx.recv().await, Some(2));
+            assert_eq!(closed.load(std::sync::atomic::Ordering::SeqCst), 1);
             task.abort();
         }
 

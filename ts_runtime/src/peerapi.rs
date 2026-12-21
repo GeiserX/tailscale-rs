@@ -164,8 +164,7 @@ pub(crate) async fn serve(
         let view_rx = view_rx.clone();
         let filter_rx = filter_rx.clone();
         let cap_grants_rx = cap_grants_rx.clone();
-        // One request per connection. Never hold the watch guard during network I/O.
-        let host_resolver = *host_resolver.borrow();
+        let host_resolver_rx = host_resolver.clone();
         let taildrop = taildrop.clone();
         let funnel_ingress = funnel_ingress.clone();
         tokio::spawn(async move {
@@ -179,7 +178,7 @@ pub(crate) async fn serve(
                     &filter_rx,
                     &cap_grants_rx,
                     forward_exit_egress,
-                    host_resolver,
+                    &host_resolver_rx,
                     taildrop,
                     &funnel_ingress,
                 ),
@@ -203,7 +202,7 @@ async fn route_conn(
     filter_rx: &LiveFilterRx,
     cap_grants_rx: &watch::Receiver<CapGrants>,
     forward_exit_egress: bool,
-    host_resolver: Option<SocketAddr>,
+    host_resolver_rx: &watch::Receiver<Option<SocketAddr>>,
     taildrop: Option<Arc<TaildropStore>>,
     funnel_ingress: &FunnelIngressSlot,
 ) -> std::io::Result<()> {
@@ -321,7 +320,7 @@ async fn route_conn(
                 view_rx,
                 filter_rx,
                 forward_exit_egress,
-                host_resolver,
+                host_resolver_rx,
             )
             .await
         }
