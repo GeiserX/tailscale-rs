@@ -195,6 +195,9 @@ pub use ts_runtime::fallback_tcp::{
 #[doc(inline)]
 pub use ts_runtime::health;
 use ts_runtime::peer_tracker::PeerRefresh;
+/// The route-reachability report of [`Device::route_check`] (Go `routecheck.Report`).
+#[doc(inline)]
+pub use ts_runtime::routecheck::{ReachableRouter, RouteCheckReport};
 #[doc(inline)]
 pub use ts_runtime::taildrop::WaitingFile;
 #[doc(inline)]
@@ -1920,6 +1923,34 @@ impl Device {
     ) -> Result<Option<(SocketAddr, Duration)>, Error> {
         self.runtime
             .ping_disco(dst, timeout)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// The cached reachability report for routers that share a prefix (Go `tailscale routecheck`,
+    /// LocalAPI `POST routecheck`, `feature/routecheck/localapi.go`; report type Go
+    /// `routecheck.Report`, `net/routecheck/report.go`).
+    ///
+    /// `None` until a report exists, which Go answers with `204` ("report unavailable"). A
+    /// background refresh keeps the report current while control enables routecheck on this node
+    /// (both `client-side-reachability` attributes, or `TS_DEBUG_FORCE_CLIENT_SIDE_REACHABILITY_ROUTECHECK`);
+    /// [`route_check_probe`](Self::route_check_probe) makes one on demand.
+    /// [`RouteCheckReport::routable_prefixes`] is the table the CLI prints.
+    pub fn route_check(&self) -> Option<std::sync::Arc<RouteCheckReport>> {
+        self.runtime.route_check()
+    }
+
+    /// Probe now and return the fresh report (Go `routecheck --probe`, LocalAPI
+    /// `routecheck?probe=true`, `routecheck.Client.Refresh`): every router of a prefix that more
+    /// than one peer routes gets a disco ping, at most 5 at once, each bounded by `timeout`
+    /// (default 5 s, at most 60 s, as Go clamps it). A newer cached report is returned instead, as
+    /// Go never replaces a newer report. `Ok(None)` before a netmap or without a tailnet address.
+    pub async fn route_check_probe(
+        &self,
+        timeout: Option<Duration>,
+    ) -> Result<Option<std::sync::Arc<RouteCheckReport>>, Error> {
+        self.runtime
+            .route_check_probe(timeout)
             .await
             .map_err(Into::into)
     }
