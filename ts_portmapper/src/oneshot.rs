@@ -20,7 +20,7 @@ use tokio::time::Instant;
 
 use crate::{
     cap::{CapError, EXCHANGE_TIMEOUT, ExchangeStats, Flow, LanDest, PxpTransport},
-    pcp, pmp,
+    pcp, pmp, upnp,
 };
 
 /// At most this many distinct malformed-reply reasons are kept per exchange.
@@ -36,6 +36,8 @@ pub enum Proto {
     Pmp,
     /// PCP (RFC 6887).
     Pcp,
+    /// UPnP-IGD (WANIPConnection / WANPPPConnection).
+    Upnp,
 }
 
 impl fmt::Display for Proto {
@@ -43,6 +45,7 @@ impl fmt::Display for Proto {
         f.write_str(match self {
             Self::Pmp => "pmp",
             Self::Pcp => "pcp",
+            Self::Upnp => "upnp",
         })
     }
 }
@@ -89,6 +92,10 @@ pub struct ProbeReport {
     pub pcp_result: Option<pcp::ResultCode>,
     /// The PCP epoch from the reply.
     pub pcp_epoch: Option<u32>,
+    /// A UPnP-IGD device answered SSDP discovery.
+    pub upnp: bool,
+    /// Sorted, deduplicated UPnP SSDP discovery responses.
+    pub upnp_metas: Vec<upnp::DiscoResponse>,
     /// Malformed replies and receive errors, verbatim.
     pub errors: Vec<String>,
 }
@@ -110,17 +117,27 @@ pub struct Mapping {
     pub epoch: u32,
     /// The PCP nonce that owns the mapping (renewals and the delete must reuse it).
     pub nonce: Option<pcp::Nonce>,
+    /// UPnP service endpoint and cached root device (for renewals and `DeletePortMapping`).
+    pub upnp: Option<upnp::UpnpMapped>,
 }
 
 impl Mapping {
     /// What it takes to delete this mapping.
     pub fn rule(&self) -> Rule {
-        match &self.nonce {
-            Some(nonce) if self.proto == Proto::Pcp => Rule::Pcp {
-                internal: self.internal,
-                nonce: nonce.clone(),
+        match self.proto {
+            Proto::Pcp => match &self.nonce {
+                Some(nonce) => Rule::Pcp {
+                    internal: self.internal,
+                    nonce: nonce.clone(),
+                },
+                None => Rule::Pmp {
+                    internal: self.internal,
+                },
             },
-            _ => Rule::Pmp {
+            Proto::Pmp => Rule::Pmp {
+                internal: self.internal,
+            },
+            Proto::Upnp => Rule::Upnp {
                 internal: self.internal,
             },
         }
@@ -154,6 +171,11 @@ pub enum Rule {
         /// The nonce it was created with.
         nonce: pcp::Nonce,
     },
+    /// A UPnP-IGD rule.
+    Upnp {
+        /// Internal port.
+        internal: NonZeroU16,
+    },
 }
 
 impl Rule {
@@ -165,13 +187,16 @@ impl Rule {
                 internal,
                 nonce: pcp::Nonce::random()?,
             },
+            Proto::Upnp => Self::Upnp { internal },
         })
     }
 
     /// The rule's internal port.
     pub fn internal(&self) -> NonZeroU16 {
         match self {
-            Self::Pmp { internal } | Self::Pcp { internal, .. } => *internal,
+            Self::Pmp { internal } | Self::Pcp { internal, .. } | Self::Upnp { internal } => {
+                *internal
+            }
         }
     }
 
@@ -180,6 +205,7 @@ impl Rule {
         match self {
             Self::Pmp { .. } => Proto::Pmp,
             Self::Pcp { .. } => Proto::Pcp,
+            Self::Upnp { .. } => Proto::Upnp,
         }
     }
 }
@@ -251,6 +277,9 @@ pub enum MapError {
     /// The OS random source failed while making a PCP nonce.
     #[error("{0}")]
     Nonce(pcp::NonceError),
+    /// A UPnP-IGD discovery, XML, or SOAP error.
+    #[error("{0}")]
+    Upnp(#[from] upnp::UpnpError),
 }
 
 impl From<CapError> for MapError {
@@ -355,7 +384,18 @@ fn pcp_seen<T>(
 /// Probe for NAT-PMP (public-address request) and PCP (ANNOUNCE) in one exchange from one
 /// socket. Returns early once every requested protocol has a definitive answer.
 pub async fn probe<T: PxpTransport>(t: &T, protos: ProtoSet) -> Result<ProbeReport, CapError> {
+    probe_with_upnp(t, protos, false).await
+}
+
+/// Probe for NAT-PMP, PCP, and optionally UPnP-IGD (SSDP M-SEARCH) concurrently against the same
+/// [`EXCHANGE_TIMEOUT`] budget (Go `net/portmapper/portmapper.go:896-1183`).
+pub async fn probe_with_upnp<T: PxpTransport>(
+    t: &T,
+    protos: ProtoSet,
+    probe_upnp: bool,
+) -> Result<ProbeReport, CapError> {
     let mut report = ProbeReport::default();
+    let dl = deadline();
     let pmp_req = pmp::public_address_request();
     let pcp_req = pcp::announce_request(t.gateway().self_ip);
     let mut reqs: Vec<&[u8]> = Vec::new();
@@ -365,63 +405,91 @@ pub async fn probe<T: PxpTransport>(t: &T, protos: ProtoSet) -> Result<ProbeRepo
     if protos.pcp {
         reqs.push(&pcp_req);
     }
-    if reqs.is_empty() {
+    if reqs.is_empty() && !probe_upnp {
         return Ok(report);
     }
     let mut pmp_decided = !protos.pmp;
     let mut pcp_decided = !protos.pcp;
     let mut notes = Vec::new();
-    let mut on_reply = |b: &[u8]| {
-        match b.first() {
-            Some(&pmp::VERSION) if protos.pmp => match pmp::parse_public_addr_reply(b) {
-                Ok(r) => {
-                    report.pmp = true;
-                    report.pmp_epoch = Some(r.epoch);
-                    report.pmp_public_ip = Some(r.public_ip);
-                    report.pmp_result = Some(pmp::ResultCode::Success);
-                    pmp_decided = true;
-                }
-                Err(
-                    pmp::ReplyError::Router { code, epoch }
-                    | pmp::ReplyError::Unmatched { code, epoch },
-                ) => {
-                    if !report.pmp {
-                        report.pmp_result = Some(code);
-                        report.pmp_epoch = Some(epoch);
-                    }
-                    // A NAT-PMP-only router answers our PCP request with "unsupported
-                    // version"; that says nothing about NAT-PMP itself.
-                    if code != pmp::ResultCode::UnsupportedVersion {
+
+    let pxp_fut = async {
+        if reqs.is_empty() {
+            return Ok(None);
+        }
+        let mut on_reply = |b: &[u8]| {
+            match b.first() {
+                Some(&pmp::VERSION) if protos.pmp => match pmp::parse_public_addr_reply(b) {
+                    Ok(r) => {
+                        report.pmp = true;
+                        report.pmp_epoch = Some(r.epoch);
+                        report.pmp_public_ip = Some(r.public_ip);
+                        report.pmp_result = Some(pmp::ResultCode::Success);
                         pmp_decided = true;
                     }
-                }
-                Err(pmp::ReplyError::Malformed(m)) => note(&mut notes, format!("pmp: {m}")),
-            },
-            Some(&pcp::VERSION) if protos.pcp => match pcp::parse_announce_reply(b) {
-                Ok(a) => {
-                    report.pcp = a.result == pcp::ResultCode::Success;
-                    report.pcp_result = Some(a.result);
-                    report.pcp_epoch = Some(a.epoch);
-                    // Any ANNOUNCE reply decides PCP (like Go's pcpHeard); unlike Go, which
-                    // waits out the deadline unless UPnP also answered, the probe returns once
-                    // both protocols are decided.
-                    pcp_decided = true;
-                }
-                Err(m) => note(&mut notes, format!("pcp: {m}")),
-            },
-            Some(v) => note(&mut notes, format!("unexpected version {v}")),
-            None => note(&mut notes, "empty datagram".to_owned()),
-        }
-        if pmp_decided && pcp_decided {
-            Flow::Done
-        } else {
-            Flow::Continue
-        }
+                    Err(
+                        pmp::ReplyError::Router { code, epoch }
+                        | pmp::ReplyError::Unmatched { code, epoch },
+                    ) => {
+                        if !report.pmp {
+                            report.pmp_result = Some(code);
+                            report.pmp_epoch = Some(epoch);
+                        }
+                        // A NAT-PMP-only router answers our PCP request with "unsupported
+                        // version"; that says nothing about NAT-PMP itself.
+                        if code != pmp::ResultCode::UnsupportedVersion {
+                            pmp_decided = true;
+                        }
+                    }
+                    Err(pmp::ReplyError::Malformed(m)) => note(&mut notes, format!("pmp: {m}")),
+                },
+                Some(&pcp::VERSION) if protos.pcp => match pcp::parse_announce_reply(b) {
+                    Ok(a) => {
+                        report.pcp = a.result == pcp::ResultCode::Success;
+                        report.pcp_result = Some(a.result);
+                        report.pcp_epoch = Some(a.epoch);
+                        // Any ANNOUNCE reply decides PCP (like Go's pcpHeard); unlike Go, which
+                        // waits out the deadline unless UPnP also answered, the probe returns once
+                        // both protocols are decided.
+                        pcp_decided = true;
+                    }
+                    Err(m) => note(&mut notes, format!("pcp: {m}")),
+                },
+                Some(v) => note(&mut notes, format!("unexpected version {v}")),
+                None => note(&mut notes, "empty datagram".to_owned()),
+            }
+            if pmp_decided && pcp_decided {
+                Flow::Done
+            } else {
+                Flow::Continue
+            }
+        };
+        t.exchange(LanDest::Pxp, &reqs, dl, &mut on_reply)
+            .await
+            .map(Some)
     };
-    let stats = t
-        .exchange(LanDest::Pxp, &reqs, deadline(), &mut on_reply)
-        .await?;
-    finish_notes(&stats, &mut notes);
+
+    let upnp_fut = async {
+        if !probe_upnp {
+            return Ok(Vec::new());
+        }
+        t.ssdp_probe(dl).await
+    };
+
+    let (pxp_res, upnp_res) = tokio::join!(pxp_fut, upnp_fut);
+    if let Some(stats) = pxp_res? {
+        finish_notes(&stats, &mut notes);
+    }
+    match upnp_res {
+        Ok(metas) => {
+            report.upnp = !metas.is_empty();
+            report.upnp_metas = metas;
+        }
+        Err(e @ CapError::Denied(_)) => return Err(e),
+        Err(e) => {
+            // An SSDP socket/send error does not hide a working NAT-PMP/PCP probe.
+            note(&mut notes, format!("upnp: {e}"));
+        }
+    }
     report.errors = notes;
     Ok(report)
 }
@@ -465,7 +533,108 @@ pub(crate) async fn map_with_evidence<T: PxpTransport>(
             )
             .await
         }
+        Rule::Upnp { .. } => Err(MapError::NoServices {
+            malformed: Some("use map_upnp_with_evidence for UPnP rules".to_owned()),
+        }),
     }
+}
+
+/// Create or renew a UPnP-IGD UDP mapping (Go `net/portmapper/upnp.go:467-587`).
+///
+/// Tries the cached root device from `prev` first (if present), then iterates over the SSDP
+/// discovery responses in `metas`.
+pub(crate) async fn map_upnp_with_evidence<T: PxpTransport>(
+    t: &T,
+    internal: NonZeroU16,
+    lifetime: NonZeroU32,
+    prev: Option<&Mapping>,
+    metas: &[upnp::DiscoResponse],
+    evidence: Option<&crate::SendEvidence>,
+    on_grant: &mut (dyn FnMut() + Send),
+) -> Result<Mapping, MapError> {
+    let prev_port = prev.map_or(0, |p| p.external.port());
+    let mut last_err: Option<upnp::UpnpError> = None;
+
+    if let Some(prev_upnp) = prev.and_then(|p| p.upnp.as_ref()) {
+        let dl = Instant::now() + upnp::SOAP_TIMEOUT;
+        match upnp::map_with_device(
+            t,
+            &prev_upnp.root,
+            internal,
+            prev_port,
+            lifetime,
+            dl,
+            evidence,
+        )
+        .await
+        {
+            Ok(mapped) => {
+                on_grant();
+                return Ok(Mapping {
+                    proto: Proto::Upnp,
+                    internal,
+                    external: mapped.external,
+                    lifetime: lifetime.get(),
+                    epoch: 0,
+                    nonce: None,
+                    upnp: Some(mapped),
+                });
+            }
+            Err(upnp::UpnpError::Cap(e @ CapError::Denied(_))) => return Err(MapError::Cap(e)),
+            Err(e) => last_err = Some(e),
+        }
+    }
+
+    for meta in metas {
+        let fetch_dl = Instant::now() + upnp::ROOT_DESC_TIMEOUT;
+        let root = match upnp::fetch_root_device(t, meta, fetch_dl).await {
+            Ok(r) => r,
+            Err(upnp::UpnpError::Cap(e @ CapError::Denied(_))) => return Err(MapError::Cap(e)),
+            Err(e) => {
+                last_err = Some(e);
+                continue;
+            }
+        };
+        let map_dl = Instant::now() + upnp::SOAP_TIMEOUT;
+        match upnp::map_with_device(t, &root, internal, prev_port, lifetime, map_dl, evidence).await
+        {
+            Ok(mapped) => {
+                on_grant();
+                return Ok(Mapping {
+                    proto: Proto::Upnp,
+                    internal,
+                    external: mapped.external,
+                    lifetime: lifetime.get(),
+                    epoch: 0,
+                    nonce: None,
+                    upnp: Some(mapped),
+                });
+            }
+            Err(upnp::UpnpError::Cap(e @ CapError::Denied(_))) => return Err(MapError::Cap(e)),
+            Err(e) => last_err = Some(e),
+        }
+    }
+
+    Err(match last_err {
+        Some(upnp::UpnpError::Cap(c)) => MapError::Cap(c),
+        Some(e) => MapError::Upnp(e),
+        None => MapError::NoServices { malformed: None },
+    })
+}
+
+/// Delete a UPnP-IGD UDP mapping via SOAP `DeletePortMapping`.
+pub(crate) async fn delete_upnp<T: PxpTransport>(
+    t: &T,
+    service: &upnp::ServiceEndpoint,
+    external_port: NonZeroU16,
+) -> Result<(), MapError> {
+    let dl = Instant::now() + upnp::SOAP_TIMEOUT;
+    upnp::delete_mapping(t, service, external_port, dl)
+        .await
+        .map_err(|e| match e {
+            upnp::UpnpError::Cap(c) => MapError::Cap(c),
+            other => MapError::Upnp(other),
+        })
 }
 
 async fn map_pmp<T: PxpTransport>(
@@ -550,6 +719,7 @@ async fn map_pmp<T: PxpTransport>(
             lifetime: r.lifetime,
             epoch: r.epoch,
             nonce: None,
+            upnp: None,
         }),
         _ => Err(fallback.unwrap_or(MapError::NoServices {
             malformed: notes.pop(),
@@ -608,6 +778,7 @@ async fn map_pcp<T: PxpTransport>(
             lifetime: r.lifetime,
             epoch: r.epoch,
             nonce: Some(nonce),
+            upnp: None,
         }),
         Some(Err(e)) => Err(e),
         None => Err(fallback.unwrap_or(MapError::NoServices {
@@ -622,12 +793,18 @@ pub fn delete_request_bytes(rule: &Rule, self_ip: Ipv4Addr) -> Vec<u8> {
     match rule {
         Rule::Pmp { internal } => pmp::delete_request(*internal).to_vec(),
         Rule::Pcp { internal, nonce } => pcp::delete_request(self_ip, *internal, nonce).to_vec(),
+        Rule::Upnp { .. } => Vec::new(),
     }
 }
 
 /// Delete `rule` and wait for the router's acknowledgement (lifetime 0). NAT-PMP sends lifetime 0
 /// with suggested port 0; PCP also sends the rule's original nonce.
 pub async fn delete<T: PxpTransport>(t: &T, rule: &Rule) -> Result<(), MapError> {
+    if matches!(rule, Rule::Upnp { .. }) {
+        return Err(MapError::NoServices {
+            malformed: Some("use delete_upnp for UPnP rules".to_owned()),
+        });
+    }
     let req = delete_request_bytes(rule, t.gateway().self_ip);
     let internal = rule.internal();
     let mut outcome: Option<Result<(), MapError>> = None;
@@ -654,6 +831,7 @@ pub async fn delete<T: PxpTransport>(t: &T, rule: &Rule) -> Result<(), MapError>
                     PcpSeen::Ignored => {}
                 }
             }
+            Rule::Upnp { .. } => {}
         }
         if outcome.is_some() {
             Flow::Done

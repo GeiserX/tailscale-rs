@@ -479,6 +479,189 @@ pub(crate) async fn exchange_on(
     Ok(stats)
 }
 
+/// Shared SSDP probe loop for [`GatewayCap`] and `TestCap`
+/// (Go `net/portmapper/portmapper.go:989-1112`).
+pub(crate) async fn ssdp_probe_on(
+    sock: &tokio::net::UdpSocket,
+    gate: &SendGate,
+    sends: &[(&[u8], SocketAddr)],
+    deadline: Instant,
+) -> Result<Vec<crate::upnp::DiscoResponse>, CapError> {
+    let mut sent_any = false;
+    let mut last_err: Option<CapError> = None;
+    for &(pkt, to) in sends {
+        loop {
+            gate.check()?;
+            if tokio::time::timeout_at(deadline, sock.writable())
+                .await
+                .is_err()
+            {
+                last_err = Some(CapError::io(
+                    "send-ready",
+                    &io::Error::from(io::ErrorKind::TimedOut),
+                ));
+                break;
+            }
+            gate.check_async(deadline).await?;
+            let sent = gate.send(|| {
+                if Instant::now() >= deadline {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                sock.try_send_to(pkt, to)
+            });
+            match sent {
+                Ok(_) => {
+                    sent_any = true;
+                    break;
+                }
+                Err(CapError::Io {
+                    kind: io::ErrorKind::WouldBlock,
+                    ..
+                }) => continue,
+                Err(e @ CapError::Denied(_)) => return Err(e),
+                Err(e) => {
+                    last_err = Some(e);
+                    break;
+                }
+            }
+        }
+    }
+    if !sent_any {
+        if let Some(e) = last_err {
+            return Err(e);
+        }
+        return Ok(Vec::new());
+    }
+
+    let mut responses = Vec::new();
+    let mut buf = [0u8; 2048];
+    let mut examined = 0usize;
+    let mut recv_deadline = deadline;
+    let mut collect_armed = false;
+    loop {
+        if examined >= MAX_EXAMINED {
+            break;
+        }
+        let (n, _src) = match tokio::time::timeout_at(recv_deadline, sock.recv_from(&mut buf)).await
+        {
+            Err(_elapsed) => break,
+            Ok(Err(_)) => break,
+            Ok(Ok(got)) => got,
+        };
+        examined += 1;
+        if n >= buf.len() {
+            continue;
+        }
+        if !crate::upnp::is_igd_response(&buf[..n]) {
+            continue;
+        }
+        if !collect_armed {
+            collect_armed = true;
+            recv_deadline = (Instant::now() + crate::upnp::SSDP_COLLECT_WINDOW).min(deadline);
+        }
+        if responses.len() < crate::upnp::MAX_DISCO_RESPONSES
+            && let Ok(meta) = crate::upnp::parse_disco_response(&buf[..n])
+        {
+            responses.push(meta);
+        }
+    }
+    crate::upnp::process_disco_responses(&mut responses);
+    Ok(responses)
+}
+
+fn is_in_progress(e: &io::Error) -> bool {
+    if e.kind() == io::ErrorKind::WouldBlock {
+        return true;
+    }
+    #[cfg(unix)]
+    if e.raw_os_error() == Some(libc::EINPROGRESS) {
+        return true;
+    }
+    false
+}
+
+/// Shared nonblocking HTTP/1.1 TCP exchange for [`GatewayCap`] and `TestCap`.
+pub(crate) async fn http_exchange_on(
+    stream: &tokio::net::TcpStream,
+    gate: &SendGate,
+    request: &[u8],
+    deadline: Instant,
+    evidence: Option<&SendEvidence>,
+) -> Result<Vec<u8>, CapError> {
+    // Wait for TCP connect completion.
+    tokio::time::timeout_at(deadline, stream.writable())
+        .await
+        .map_err(|_| CapError::io("connect", &io::Error::from(io::ErrorKind::TimedOut)))?
+        .map_err(|e| CapError::io("connect", &e))?;
+    if let Some(err) = stream
+        .take_error()
+        .map_err(|e| CapError::io("connect", &e))?
+    {
+        return Err(CapError::io("connect", &err));
+    }
+
+    let mut written = 0usize;
+    while written < request.len() {
+        gate.check()?;
+        tokio::time::timeout_at(deadline, stream.writable())
+            .await
+            .map_err(|_| CapError::io("send-ready", &io::Error::from(io::ErrorKind::TimedOut)))?
+            .map_err(|e| CapError::io("send-ready", &e))?;
+        gate.check_async(deadline).await?;
+        let chunk = &request[written..];
+        let res = gate.send(|| {
+            if Instant::now() >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            if written == 0
+                && let Some(ev) = evidence
+            {
+                ev.enter(0);
+            }
+            stream.try_write(chunk)
+        });
+        match res {
+            Ok(0) => {
+                return Err(CapError::io(
+                    "send",
+                    &io::Error::from(io::ErrorKind::WriteZero),
+                ));
+            }
+            Ok(n) => written += n,
+            Err(CapError::Io {
+                kind: io::ErrorKind::WouldBlock,
+                ..
+            }) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+
+    let max_total = crate::upnp::MAX_HTTP_BODY + 8192;
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        tokio::time::timeout_at(deadline, stream.readable())
+            .await
+            .map_err(|_| CapError::io("recv", &io::Error::from(io::ErrorKind::TimedOut)))?
+            .map_err(|e| CapError::io("recv", &e))?;
+        match stream.try_read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len().saturating_add(n) > max_total {
+                    return Err(CapError::io(
+                        "recv",
+                        &io::Error::new(io::ErrorKind::InvalidData, "UPnP HTTP response too large"),
+                    ));
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(e) => return Err(CapError::io("recv", &e)),
+        }
+    }
+    Ok(out)
+}
+
 /// A receive-only UDP socket for the probe's hold window. It reports each datagram's length and
 /// source; the payload is never exposed and nothing is ever sent from it.
 #[derive(Debug)]
@@ -559,6 +742,23 @@ pub trait PxpTransport: sealed::Sealed + Send + Sync {
     /// Bind the probe's dedicated receive-only test socket on `self_ip:port` (0 = ephemeral).
     /// Must be called within a tokio runtime.
     fn bind_probe_listener(&self, port: u16) -> Result<ProbeListener, CapError>;
+
+    /// Send UPnP SSDP M-SEARCH probes (unicast to gateway:1900 and multicast to
+    /// `239.255.255.250:1900`) and collect deduplicated IGD discovery responses until `deadline`.
+    fn ssdp_probe(
+        &self,
+        deadline: Instant,
+    ) -> impl Future<Output = Result<Vec<crate::upnp::DiscoResponse>, CapError>> + Send;
+
+    /// Send a plain HTTP/1.1 request over TCP to `gateway:port` and read the raw response bytes
+    /// until EOF or `deadline`. Never connects to any IP other than the validated gateway.
+    fn gateway_http(
+        &self,
+        port: u16,
+        request: &[u8],
+        deadline: Instant,
+        evidence: Option<&SendEvidence>,
+    ) -> impl Future<Output = Result<Vec<u8>, CapError>> + Send;
 
     /// Refuse every later send.
     fn invalidate(&self);
@@ -909,6 +1109,75 @@ impl PxpTransport for GatewayCap {
 
     fn bind_probe_listener(&self, port: u16) -> Result<ProbeListener, CapError> {
         ProbeListener::new(self.tokio_socket(port)?)
+    }
+
+    async fn ssdp_probe(
+        &self,
+        deadline: Instant,
+    ) -> Result<Vec<crate::upnp::DiscoResponse>, CapError> {
+        self.gate.check()?;
+        if tokio::runtime::Handle::try_current().is_err() {
+            return Err(CapError::NoRuntime);
+        }
+        let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
+            .map_err(|e| CapError::io("socket", &e))?;
+        s.set_nonblocking(true)
+            .map_err(|e| CapError::io("socket", &e))?;
+        ts_netns::apply_underlay_bypass(
+            &socket2::SockRef::from(&s),
+            SocketAddr::from((self.gateway.gw, crate::upnp::UPNP_PORT)),
+        )
+        .map_err(|e| CapError::io("socket", &e))?;
+        apply_bind_mode(&s, &self.gateway, self.bind_mode)?;
+        drop(s.set_multicast_if_v4(&self.gateway.self_ip));
+        drop(s.set_multicast_ttl_v4(2));
+        s.bind(&SocketAddrV4::new(self.gateway.self_ip, 0).into())
+            .map_err(|e| CapError::io("bind", &e))?;
+        let std_sock: std::net::UdpSocket = s.into();
+        let sock =
+            tokio::net::UdpSocket::from_std(std_sock).map_err(|e| CapError::io("socket", &e))?;
+        let unicast = SocketAddr::from((self.gateway.gw, crate::upnp::UPNP_PORT));
+        let multicast =
+            SocketAddr::from((crate::upnp::SSDP_MULTICAST_ADDR, crate::upnp::UPNP_PORT));
+        let sends: &[(&[u8], SocketAddr)] = &[
+            (crate::upnp::SSDP_ALL_PACKET, unicast),
+            (crate::upnp::SSDP_ALL_PACKET, multicast),
+            (crate::upnp::SSDP_IGD_PACKET, multicast),
+        ];
+        ssdp_probe_on(&sock, &self.gate, sends, deadline).await
+    }
+
+    async fn gateway_http(
+        &self,
+        port: u16,
+        request: &[u8],
+        deadline: Instant,
+        evidence: Option<&SendEvidence>,
+    ) -> Result<Vec<u8>, CapError> {
+        self.gate.check_async(deadline).await?;
+        if tokio::runtime::Handle::try_current().is_err() {
+            return Err(CapError::NoRuntime);
+        }
+        let target = SocketAddrV4::new(self.gateway.gw, port);
+        let s = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))
+            .map_err(|e| CapError::io("socket", &e))?;
+        s.set_nonblocking(true)
+            .map_err(|e| CapError::io("socket", &e))?;
+        set_dontroute(&s)?;
+        ts_netns::apply_underlay_bypass(&socket2::SockRef::from(&s), SocketAddr::V4(target))
+            .map_err(|e| CapError::io("socket", &e))?;
+        apply_bind_mode(&s, &self.gateway, self.bind_mode)?;
+        s.bind(&SocketAddrV4::new(self.gateway.self_ip, 0).into())
+            .map_err(|e| CapError::io("bind", &e))?;
+        match s.connect(&target.into()) {
+            Ok(()) => {}
+            Err(e) if is_in_progress(&e) => {}
+            Err(e) => return Err(CapError::io("connect", &e)),
+        }
+        let std_stream: std::net::TcpStream = s.into();
+        let stream =
+            tokio::net::TcpStream::from_std(std_stream).map_err(|e| CapError::io("socket", &e))?;
+        http_exchange_on(&stream, &self.gate, request, deadline, evidence).await
     }
 
     fn invalidate(&self) {

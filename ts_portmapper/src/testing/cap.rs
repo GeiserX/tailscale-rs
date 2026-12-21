@@ -18,7 +18,7 @@ use crate::{
     Gateway, PXP_PORT,
     cap::{
         BindMode, CapError, ExchangeStats, Flow, LanDest, PolicyHandle, ProbeListener,
-        PxpTransport, SendEvidence, SendGate, exchange_on, sealed,
+        PxpTransport, SendEvidence, SendGate, exchange_on, http_exchange_on, sealed, ssdp_probe_on,
     },
 };
 
@@ -34,6 +34,8 @@ pub struct TestCap {
     gate: SendGate,
     inject_send_error: Mutex<Option<i32>>,
     inject_bind_error: Mutex<Option<i32>>,
+    /// Optional loopback SSDP responder address for UPnP tests.
+    upnp_ssdp: Mutex<Option<SocketAddr>>,
     #[cfg(test)]
     pub(crate) after_first_reply: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     panic_next: std::sync::atomic::AtomicBool,
@@ -94,10 +96,26 @@ impl TestCap {
             gate: SendGate::new(policy, None),
             inject_send_error: Mutex::new(None),
             inject_bind_error: Mutex::new(None),
+            upnp_ssdp: Mutex::new(None),
             #[cfg(test)]
             after_first_reply: Mutex::new(None),
             panic_next: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// Attach a loopback UPnP SSDP responder for tests.
+    ///
+    /// # Panics
+    ///
+    /// If `ssdp_addr` is not on loopback.
+    pub fn set_upnp_ssdp(&self, ssdp_addr: Option<SocketAddr>) {
+        if let Some(addr) = ssdp_addr {
+            assert!(
+                addr.ip().is_loopback(),
+                "TestCap UPnP SSDP responder must be on loopback"
+            );
+        }
+        *self.upnp_ssdp.lock().unwrap_or_else(|p| p.into_inner()) = ssdp_addr;
     }
 
     /// Make the next exchange panic (to show that single-flight survives a panicking attempt).
@@ -238,6 +256,58 @@ impl PxpTransport for TestCap {
             .map_err(|e| CapError::io("bind", &e))?;
         let s = tokio::net::UdpSocket::from_std(s).map_err(|e| CapError::io("bind", &e))?;
         ProbeListener::new(s)
+    }
+
+    async fn ssdp_probe(
+        &self,
+        deadline: Instant,
+    ) -> Result<Vec<crate::upnp::DiscoResponse>, CapError> {
+        self.gate.check()?;
+        let Some(ssdp_addr) = *self.upnp_ssdp.lock().unwrap_or_else(|p| p.into_inner()) else {
+            return Ok(Vec::new());
+        };
+        if let Some(code) = *self
+            .inject_bind_error
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+        {
+            return Err(CapError::io("bind", &io::Error::from_raw_os_error(code)));
+        }
+        self.injected()?;
+        let sock = tokio::net::UdpSocket::bind((self.bind_ip, 0))
+            .await
+            .map_err(|e| CapError::io("bind", &e))?;
+        let sends: &[(&[u8], SocketAddr)] = &[
+            (crate::upnp::SSDP_ALL_PACKET, ssdp_addr),
+            (crate::upnp::SSDP_IGD_PACKET, ssdp_addr),
+        ];
+        ssdp_probe_on(&sock, &self.gate, sends, deadline).await
+    }
+
+    async fn gateway_http(
+        &self,
+        port: u16,
+        request: &[u8],
+        deadline: Instant,
+        evidence: Option<&SendEvidence>,
+    ) -> Result<Vec<u8>, CapError> {
+        self.gate.check()?;
+        if let Some(code) = *self
+            .inject_bind_error
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+        {
+            return Err(CapError::io("bind", &io::Error::from_raw_os_error(code)));
+        }
+        self.injected()?;
+        let stream = tokio::time::timeout_at(
+            deadline,
+            tokio::net::TcpStream::connect((self.bind_ip, port)),
+        )
+        .await
+        .map_err(|_| CapError::io("connect", &io::Error::from(io::ErrorKind::TimedOut)))?
+        .map_err(|e| CapError::io("connect", &e))?;
+        http_exchange_on(&stream, &self.gate, request, deadline, evidence).await
     }
 
     fn invalidate(&self) {

@@ -1,8 +1,9 @@
-//! NAT port mapping for the node's underlay UDP socket: NAT-PMP (RFC 6886) and PCP (RFC 6887).
+//! NAT port mapping for the node's underlay UDP socket: NAT-PMP (RFC 6886), PCP (RFC 6887),
+//! and UPnP-IGD.
 //!
 //! The port mapper asks the LAN gateway for an inbound UDP mapping so that a peer behind a hard
 //! NAT can reach this node directly instead of through DERP. It is modelled on Go Tailscale's
-//! `net/portmapper`. UPnP-IGD is not implemented.
+//! `net/portmapper`.
 //!
 //! # LAN boundary
 //!
@@ -40,6 +41,7 @@ pub mod schedule;
 mod test_time;
 #[cfg(any(test, feature = "test-harness"))]
 pub mod testing;
+pub mod upnp;
 
 /// Without the `test-harness` feature the test transport does not exist, so production code
 /// cannot construct it:
