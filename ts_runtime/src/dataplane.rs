@@ -495,6 +495,14 @@ impl DataplaneActor {
         }
     }
 
+    /// Decrypt WireGuard data that arrived from a source no peer owns, deliver what it produces,
+    /// and return the peers it authenticated as (Go `lazyEndpoint`,
+    /// [`ts_dataplane::DataPlane::process_unattributed`]).
+    #[message]
+    pub async fn unattributed_inbound(&self, packets: Vec<PacketMut>) -> Vec<PeerId> {
+        self.dataplane.process_unattributed(packets).await
+    }
+
     /// Install (`Some`) or clear (`None`) the debug packet-capture hook on the running dataplane.
     /// `Some(hook)` begins teeing every plaintext packet crossing the datapath to `hook`; `None`
     /// stops capture. Mirrors Go `tstun.Wrapper.InstallCaptureHook` / `ClearCaptureSink`.

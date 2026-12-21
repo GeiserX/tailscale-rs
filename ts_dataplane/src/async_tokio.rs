@@ -311,26 +311,28 @@ impl DataPlane {
             SelectResult::TransportsChanged => (None, None),
         };
 
-        if let Some(to_peers) = to_peers {
-            write_to_underlay(&core, to_peers).await;
-        }
+        dispatch(&core, to_peers, to_local, learned_disco_keys).await;
+    }
 
-        if let Some(to_local) = to_local {
-            write_to_overlay(&core, to_local).await;
-        }
-
-        if !learned_disco_keys.is_empty()
-            && let Some(sink) = &core.disco_key_sink
-        {
-            for learned in learned_disco_keys {
-                // A closed sink means the consumer is gone (runtime shutting down); the key is
-                // simply not learned, which is the same position we were in before this existed.
-                if sink.send(learned).is_err() {
-                    tracing::debug!("disco key sink closed; dropping TSMP disco-key advertisement");
-                    break;
-                }
-            }
-        }
+    /// Process WireGuard packets an underlay received from a source it could not attribute to
+    /// any peer, deliver what they produce like any other inbound batch, and return the peers
+    /// whose packets authenticated ([`crate::DataPlane::process_unattributed`]).
+    pub async fn process_unattributed(&self, packets: Vec<PacketMut>) -> Vec<PeerId> {
+        let mut core = self.core_state.lock().await;
+        let (
+            InboundResult {
+                to_local,
+                to_peers,
+                learned_disco_keys,
+                rejected_flows: _,
+            },
+            authenticated,
+        ) = core.sync.process_unattributed(packets);
+        dispatch(&core, Some(to_peers), Some(to_local), learned_disco_keys).await;
+        drop(core);
+        // The tunnel may have scheduled a timer; wake the run loop to pick it up.
+        self.transports_changed.notify_waiters();
+        authenticated
     }
 
     /// Get a mutable reference to the inner [`crate::DataPlane`].
@@ -341,6 +343,35 @@ impl DataPlane {
     pub async fn inner(&self) -> impl DerefMut<Target = crate::DataPlane> {
         let core = self.core_state.lock().await;
         tokio::sync::MutexGuard::map(core, |x| &mut x.sync)
+    }
+}
+
+/// Write one step's results to the transports and the disco-key sink.
+async fn dispatch(
+    core: &CoreState,
+    to_peers: Option<HashMap<(UnderlayTransportId, PeerId), Vec<PacketMut>>>,
+    to_local: Option<HashMap<OverlayTransportId, Vec<PacketMut>>>,
+    learned_disco_keys: Vec<LearnedDiscoKey>,
+) {
+    if let Some(to_peers) = to_peers {
+        write_to_underlay(core, to_peers).await;
+    }
+
+    if let Some(to_local) = to_local {
+        write_to_overlay(core, to_local).await;
+    }
+
+    if !learned_disco_keys.is_empty()
+        && let Some(sink) = &core.disco_key_sink
+    {
+        for learned in learned_disco_keys {
+            // A closed sink means the consumer is gone (runtime shutting down); the key is
+            // simply not learned, which is the same position we were in before this existed.
+            if sink.send(learned).is_err() {
+                tracing::debug!("disco key sink closed; dropping TSMP disco-key advertisement");
+                break;
+            }
+        }
     }
 }
 

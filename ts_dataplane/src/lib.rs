@@ -1720,6 +1720,33 @@ impl DataPlane {
         from: Option<PeerId>,
         packets: impl IntoIterator<Item = PacketMut>,
     ) -> InboundResult {
+        self.process_inbound_reporting(from, packets, false).0
+    }
+
+    /// Processes WireGuard packets the underlay could not attribute to any peer, and reports the
+    /// peers whose packets in the batch authenticated: those that decrypted transport data or
+    /// completed a session with it.
+    ///
+    /// This is Go's `lazyEndpoint`: magicsock hands a packet from an unknown source to WireGuard,
+    /// and learns the source for a peer only once a packet from it decrypts as that peer
+    /// (`wgengine/magicsock/magicsock.go:1998-2003,4730-4756`, called from wireguard-go
+    /// `device/receive.go:500-501`). The caller learns the source only when exactly one peer is
+    /// reported.
+    pub fn process_unattributed(
+        &mut self,
+        packets: impl IntoIterator<Item = PacketMut>,
+    ) -> (InboundResult, Vec<PeerId>) {
+        self.process_inbound_reporting(None, packets, true)
+    }
+
+    /// The inbound step, also returning the authenticated peers when `report` is set (only the
+    /// unattributed path needs them, so the hot path allocates nothing for it).
+    fn process_inbound_reporting(
+        &mut self,
+        from: Option<PeerId>,
+        packets: impl IntoIterator<Item = PacketMut>,
+        report: bool,
+    ) -> (InboundResult, Vec<PeerId>) {
         let ts_tunnel::RecvResult {
             to_local,
             to_peers,
@@ -1727,6 +1754,18 @@ impl DataPlane {
         } = self
             .wireguard
             .recv_from(from.map(|p| ts_tunnel::PeerId(p.0)), packets);
+
+        let mut authenticated = Vec::new();
+        if report {
+            authenticated.extend(
+                to_local
+                    .keys()
+                    .chain(&sessions_established)
+                    .map(|p| PeerId(p.0)),
+            );
+            authenticated.sort_unstable();
+            authenticated.dedup();
+        }
 
         if let Some(hook) = &self.capture {
             for packets in to_local.values() {
@@ -1885,12 +1924,15 @@ impl DataPlane {
             prev.cancel();
         }
 
-        InboundResult {
-            to_local,
-            to_peers,
-            learned_disco_keys: harvest.learned_disco_keys,
-            rejected_flows: harvest.rejected_flows,
-        }
+        (
+            InboundResult {
+                to_local,
+                to_peers,
+                learned_disco_keys: harvest.learned_disco_keys,
+                rejected_flows: harvest.rejected_flows,
+            },
+            authenticated,
+        )
     }
 
     /// Route encrypted packets to their underlay transports, and copy each retried handshake to
@@ -5990,6 +6032,33 @@ mod tests {
                     .filter(move |p| t == DERP || p.as_ref().len() <= limit)
             })
             .collect()
+    }
+
+    /// Go's `lazyEndpoint` (`magicsock.go:4730-4756`): transport data from a source no peer owns
+    /// is decrypted anyway, and the peer it authenticates as is reported so the caller can learn
+    /// the source. Bytes that decrypt as nobody report nobody.
+    #[test]
+    fn unattributed_data_reports_the_peer_it_authenticates_as() {
+        let (mut a, mut b, b_addr) = mirrored_pair(false);
+        let init = a
+            .process_outbound(vec![mirror_test_datagram(b_addr)])
+            .to_peers;
+        let resp = b.process_inbound(init.into_values().flatten()).to_peers;
+        let data = a.process_inbound(resp.into_values().flatten()).to_peers;
+        let data: Vec<_> = data
+            .into_iter()
+            .filter(|((t, _), _)| *t == DIRECT)
+            .flat_map(|(_, p)| p)
+            .collect();
+        assert!(!data.is_empty());
+
+        let (_, peers) = b.process_unattributed(data);
+        assert_eq!(peers, vec![PeerId(1)]);
+
+        let mut junk = vec![4u8, 0, 0, 0];
+        junk.extend([0xAA; 60]);
+        let (_, peers) = b.process_unattributed(vec![PacketMut::from(junk)]);
+        assert!(peers.is_empty());
     }
 
     /// The acceptance case for mirroring (Go `ee54083f3`): a hybrid handshake whose first initiation

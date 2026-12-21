@@ -829,6 +829,37 @@ async fn run_direct(
     }
 }
 
+/// How many datagrams from unknown sources wait for decryption before more are dropped. Only the
+/// first packets of a roamed peer take this path; once its source is learned they are attributed.
+const UNATTRIBUTED_QUEUE: usize = 64;
+
+/// Go's `lazyEndpoint` (`wgengine/magicsock/magicsock.go:1998-2003,4730-4756`): hand WireGuard data
+/// from a source no peer owns to the dataplane (`decrypt`), and when it authenticates as exactly
+/// one peer, teach magicsock that source for the peer (`learn`). Data that authenticates as nobody
+/// teaches nothing; the dataplane still delivers whatever it decrypted.
+async fn run_unattributed<D, DFut>(
+    mut rx: tokio::sync::mpsc::Receiver<(SocketAddr, ts_packet::PacketMut)>,
+    decrypt: D,
+    learn: impl Fn(PeerId, SocketAddr),
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) where
+    D: Fn(Vec<ts_packet::PacketMut>) -> DFut,
+    DFut: Future<Output = Vec<PeerId>>,
+{
+    while !*shutdown.borrow() {
+        let (from, packet) = tokio::select! {
+            _ = shutdown.changed() => break,
+            next = rx.recv() => match next {
+                Some(next) => next,
+                None => break,
+            },
+        };
+        if let [peer] = decrypt(vec![packet]).await[..] {
+            learn(peer, from);
+        }
+    }
+}
+
 fn receive_batching_enabled() -> bool {
     ts_netstack_smoltcp::netcore::experiment::enabled(
         ts_netstack_smoltcp::netcore::experiment::RX_BATCH,
@@ -1537,6 +1568,33 @@ impl kameo::Actor for DirectManager {
             env.send_path_lost.clone(),
             env.shutdown.clone(),
         ));
+        tasks.spawn(run_unattributed(
+            sock.subscribe_unattributed(UNATTRIBUTED_QUEUE),
+            {
+                let dataplane = dataplane.clone();
+                move |packets| {
+                    let dataplane = dataplane.clone();
+                    async move {
+                        dataplane
+                            .ask(crate::dataplane::UnattributedInbound { packets })
+                            .await
+                            .unwrap_or_default()
+                    }
+                }
+            },
+            {
+                let sock = sock.clone();
+                let lookup = DiscoPeerLookup(peer_db.clone());
+                move |peer, from| {
+                    if let Some(disco) =
+                        PeerLookup::<PeerId, DiscoPublicKey>::lookup_key(&lookup, peer)
+                    {
+                        sock.learn_authenticated_source(disco, from);
+                    }
+                }
+            },
+            env.shutdown.clone(),
+        ));
         tasks.spawn(run_pinger(sock.clone(), env.shutdown.clone()));
         tasks.spawn(run_error_rebind_loop(
             sock.clone(),
@@ -2112,6 +2170,41 @@ mod tests {
             .await
             .expect("no route rebuild requested");
         task.abort();
+    }
+
+    /// A source is learned only when its data authenticates as exactly one peer, and each
+    /// datagram is decrypted on its own.
+    #[tokio::test]
+    async fn an_unattributed_source_is_learned_only_for_one_authenticated_peer() {
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        let (learned_tx, mut learned) = tokio::sync::mpsc::unbounded_channel();
+        let (_shutdown_tx, shutdown) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(run_unattributed(
+            rx,
+            async |packets: Vec<ts_packet::PacketMut>| {
+                assert_eq!(packets.len(), 1);
+                match packets[0].as_ref()[0] {
+                    1 => vec![PeerId(7)],
+                    2 => vec![PeerId(7), PeerId(8)],
+                    _ => vec![],
+                }
+            },
+            move |peer, from| learned_tx.send((peer, from)).unwrap(),
+            shutdown,
+        ));
+        let addr = |port| SocketAddr::from((Ipv4Addr::new(198, 51, 100, 1), port));
+        for (byte, port) in [(0u8, 1), (2, 2), (1, 3)] {
+            tx.send((addr(port), ts_packet::PacketMut::from(vec![byte])))
+                .await
+                .unwrap();
+        }
+        let got = tokio::time::timeout(Duration::from_secs(5), learned.recv())
+            .await
+            .unwrap();
+        assert_eq!(got, Some((PeerId(7), addr(3))));
+        drop(tx);
+        task.await.unwrap();
+        assert!(learned.try_recv().is_err(), "nothing else was learned");
     }
 
     #[tokio::test]
