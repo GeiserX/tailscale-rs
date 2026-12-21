@@ -16,7 +16,8 @@
 //! ## Resolution precedence (Go `tsnet.go resolveAuthKey`)
 //!
 //! 1. An `auth_key` beginning with `tskey-client-` is itself an OAuth client secret → OAuth path.
-//! 2. Else a `client_secret` beginning with `tskey-client-` → OAuth path with that secret.
+//! 2. Else a non-empty `client_secret`: one beginning with `tskey-client-` → OAuth path with that
+//!    secret; any other value is returned unchanged as the auth key.
 //! 3. Else a `client_id` set (with an ID token or an audience) → WIF token-exchange path.
 //! 4. Else the `auth_key` is returned unchanged (a plain pre-auth key, or `None`).
 //!
@@ -86,7 +87,9 @@ pub struct WifConfig {
     pub auth_key: Option<String>,
     /// OAuth/WIF client ID (itself a `tskey-client-...` string for the WIF path).
     pub client_id: Option<String>,
-    /// OAuth client secret (a `tskey-client-...` string for the OAuth path).
+    /// OAuth client secret (a `tskey-client-...` string for the OAuth path). Used only when
+    /// `auth_key` is empty; a value without the `tskey-client-` prefix is used as the auth key
+    /// itself, as in Go.
     pub client_secret: Option<String>,
     /// A pre-obtained OIDC ID token (JWT) for the WIF path.
     pub id_token: Option<String>,
@@ -495,7 +498,8 @@ async fn resolve_wif(
 /// Precedence faithfully mirrors Go `tsnet/tsnet.go:1082-1134` (`resolveAuthKey`):
 /// 1. A non-empty `auth_key`: if it starts with `tskey-client-`, exchange it as an OAuth client
 ///    secret; otherwise return it unchanged without consulting `client_secret` or WIF fields.
-/// 2. Else a `client_secret` starting with `tskey-client-` is used as the OAuth secret.
+/// 2. Else a non-empty `client_secret`: if it starts with `tskey-client-`, exchange it as the
+///    OAuth secret; otherwise return it unchanged as the auth key, as Go's OAuth hook does.
 /// 3. Else a set `client_id` selects the WIF token-exchange path (and dangling `id_token` /
 ///    `audience` without `client_id` fails validation).
 /// 4. Else return `cfg.auth_key` unchanged (`None` or empty).
@@ -513,12 +517,15 @@ pub async fn resolve_auth_key(
         return Ok(Some(auth_key.to_owned()));
     }
 
-    // 2. client_secret is an OAuth client secret.
-    if let Some(client_secret) = cfg.client_secret.as_deref()
-        && client_secret.starts_with(OAUTH_CLIENT_PREFIX)
-    {
-        let secret = OAuthSecret::parse(client_secret);
-        return resolve_oauth_client(&secret, &cfg.tags).await.map(Some);
+    // 2. A non-empty client_secret takes the auth key's place (Go tsnet/tsnet.go:1089-1096): a
+    // `tskey-client-` secret is exchanged, and any other value is returned unchanged as the auth
+    // key (Go feature/oauthkey/oauthkey.go:40-43), so WIF is not consulted.
+    if let Some(client_secret) = cfg.client_secret.as_deref().filter(|s| !s.is_empty()) {
+        if client_secret.starts_with(OAUTH_CLIENT_PREFIX) {
+            let secret = OAuthSecret::parse(client_secret);
+            return resolve_oauth_client(&secret, &cfg.tags).await.map(Some);
+        }
+        return Ok(Some(client_secret.to_owned()));
     }
 
     // 3. client_id selects the WIF token-exchange path.
@@ -699,6 +706,32 @@ mod tests {
         let control = Url::parse("https://api.tailscale.com").unwrap();
         let resolved = resolve_auth_key(&cfg, &control).await.unwrap();
         assert_eq!(resolved, Some("tskey-auth-PLAIN".to_string()));
+    }
+
+    /// Go passes a non-empty `ClientSecret` to the OAuth hook in the auth key's place
+    /// (tsnet/tsnet.go:1089-1096), and the hook returns a value without the `tskey-client-` prefix
+    /// unchanged (feature/oauthkey/oauthkey.go:40-43). So it becomes the auth key, and WIF fields
+    /// are not consulted. An empty one is ignored.
+    #[tokio::test]
+    async fn precedence_unprefixed_client_secret_is_the_auth_key() {
+        let control = Url::parse("https://api.tailscale.com").unwrap();
+        let cfg = WifConfig {
+            client_secret: Some("tskey-auth-FROM-SECRET".to_string()),
+            client_id: Some("cid-only".to_string()),
+            id_token: Some("jwt".to_string()),
+            audience: Some("aud".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_auth_key(&cfg, &control).await.unwrap(),
+            Some("tskey-auth-FROM-SECRET".to_string())
+        );
+
+        let cfg = WifConfig {
+            client_secret: Some(String::new()),
+            ..Default::default()
+        };
+        assert_eq!(resolve_auth_key(&cfg, &control).await.unwrap(), None);
     }
 
     #[tokio::test]

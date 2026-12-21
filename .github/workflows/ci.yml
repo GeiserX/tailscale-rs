@@ -138,6 +138,10 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Lint lib targets (cargo clippy)
         run: cargo clippy $COMMON_FLAGS --no-deps --lib -- -D warnings
+      # ts_control declares `async_tokio` as an optional default feature. Build it without default
+      # features too, so code that needs tokio stays behind that feature.
+      - name: Lint ts_control without default features
+        run: cargo clippy -p geiserx_ts_control --no-default-features --no-deps --lib -- -D warnings
       - name: Lint the SSH server and its tests
         run: |
           cargo clippy -p geiserx_tailscale --features ssh --no-deps --lib -- -D warnings
