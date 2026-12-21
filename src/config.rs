@@ -217,16 +217,16 @@ pub struct Config {
     /// netstacks.
     pub tcp_buffer_size: Option<usize>,
 
-    /// WireGuard persistent keepalive for established peers. This fork defaults to 25 seconds.
-    /// Set to `None` to disable it. Go Tailscale leaves this WireGuard option unset.
+    /// Optional WireGuard persistent keepalive. Defaults to `None`, matching Go Tailscale
+    /// v1.106.0 (`wgengine/wgcfg/config.go:28-39`). Set a positive interval to opt in.
     ///
     /// After a full interval without authenticated traffic in either direction, send an empty
     /// packet to keep an idle path warm. Received keepalives, data and rekey messages postpone
     /// the next send. A busy inbound path can therefore defer outbound keepalives indefinitely.
     /// Only received data arms the separate reactive keepalive.
     ///
-    /// A persistent keepalive cannot initiate a session. Intervals above 65535 seconds are
-    /// capped at 65535 seconds.
+    /// If the session has expired, a due keepalive starts a handshake. Intervals above
+    /// 65535 seconds are capped at 65535 seconds.
     pub persistent_keepalive_interval: Option<std::time::Duration>,
 
     /// Whether to enable IPv6 **on the tailnet overlay** (peer-to-peer reachability over the node's
@@ -784,7 +784,7 @@ impl Default for Config {
             exit_node_dns: None,
             peerapi_port: None,
             tcp_buffer_size: None,
-            persistent_keepalive_interval: Some(ts_control::DEFAULT_PERSISTENT_KEEPALIVE),
+            persistent_keepalive_interval: None,
             enable_ipv6: false,
             network_monitor: false,
             wireguard_listen_port: None,
@@ -1063,21 +1063,12 @@ mod tests {
         assert!(!control.forward_exit_egress);
     }
 
-    /// Persistent keepalive is **on by default at 25s** — this is the idle-wedge fix's safe default
-    /// for the relayed case (an idle DERP-relayed session would otherwise age out and wedge). The
-    /// default mirrors `ts_control::DEFAULT_PERSISTENT_KEEPALIVE` and crosses the control boundary.
     #[test]
-    fn from_config_default_enables_persistent_keepalive_25s() {
+    fn persistent_keepalive_defaults_off_across_the_control_boundary() {
         let cfg = Config::default();
-        assert_eq!(
-            cfg.persistent_keepalive_interval,
-            Some(std::time::Duration::from_secs(25))
-        );
+        assert_eq!(cfg.persistent_keepalive_interval, None);
         let control: ts_control::Config = (&cfg).into();
-        assert_eq!(
-            control.persistent_keepalive_interval,
-            Some(ts_control::DEFAULT_PERSISTENT_KEEPALIVE)
-        );
+        assert_eq!(control.persistent_keepalive_interval, None);
     }
 
     #[test]

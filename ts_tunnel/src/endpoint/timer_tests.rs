@@ -460,16 +460,33 @@ fn persistent_keepalive_stays_off_on_received_data_and_reactive_reply() {
     }
 }
 
-/// Persistent keepalives only run once a session is established in this port.
+/// Handshake packets count too (wireguard-go device/timers.go:229-233).
 #[test]
-fn persistent_keepalive_waits_for_initial_confirmation_as_responder() {
+fn persistent_keepalive_arms_on_initial_handshake() {
     let mut p = Pair::new(keepalive_for(TimerKind::PersistentKeepalive));
     let init = p.b_sends();
     let response = packets(p.a.recv(init).to_peers);
-    assert!(!pending(&p.a, TimerKind::PersistentKeepalive));
+    assert!(pending(&p.a, TimerKind::PersistentKeepalive));
     let data = packets(p.b.recv(response).to_peers);
     assert!(!p.a.recv(data).to_local.is_empty());
     assert!(pending(&p.a, TimerKind::PersistentKeepalive));
+}
+
+/// An in-flight initiation owns its retries. Firing the persistent timer must
+/// neither start a second handshake nor lose the next tick or the queued data.
+#[test]
+fn persistent_keepalive_during_handshake_preserves_staged_data() {
+    let mut p = Pair::new(Some(Duration::from_secs(1)));
+    let init = p.a_sends();
+    let out = p.a.dispatch_events(Instant::now() + Duration::from_secs(2));
+    assert!(out.to_peers.is_empty());
+    assert!(pending(&p.a, TimerKind::PersistentKeepalive));
+    assert!(pending(&p.a, TimerKind::Retransmit));
+    let response = packets(p.b.recv(init).to_peers);
+    let data = packets(p.a.recv(response).to_peers);
+    assert_eq!(data.len(), 1);
+    assert_eq!(data[0].len(), KEEPALIVE_LEN + 16);
+    assert!(!p.b.recv(data).to_local.is_empty());
 }
 
 /// A rekey counts before it completes, on either side of the exchange

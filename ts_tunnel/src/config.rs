@@ -54,18 +54,9 @@ pub struct PeerConfig {
     /// in either direction. Set to `None` to disable persistent keepalives for this peer.
     ///
     /// This is WireGuard's `PersistentKeepalive`. The reactive keepalive (WireGuard §6.5) is
-    /// armed only by received data. The persistent keepalive re-arms after each successful
-    /// send, so a fully idle tunnel still emits a packet every interval. That holds the
-    /// NAT/relay (e.g. DERP) path mapping warm and keeps the session timers ticking on an otherwise
-    /// silent tunnel; without it a relayed session ages past expiry and the path goes cold, so the
-    /// next dial has to rehandshake over a dead path and wedges.
-    ///
-    /// The keepalive is an *empty* data packet: it deliberately does **not** advance the session's
-    /// rotation/expiry timers (those track session age from the handshake, not keepalive sends), so
-    /// a peer that has genuinely gone away is still detected and rekey still fires on schedule.
-    ///
-    /// `None` (the per-peer default constructed by [`PeerConfig`] callers that don't set it) keeps
-    /// the historical behavior: reactive keepalive only, no persistent keepalive.
+    /// armed only by received data. Authenticated traffic in either direction postpones
+    /// the persistent timer. On expiry it sends an empty packet or, if no key can send,
+    /// starts a handshake (wireguard-go device/timers.go:158-162,229-233).
     ///
     /// A `Some(Duration::ZERO)` here means "off", matching WireGuard's own `PersistentKeepalive = 0`
     /// semantics — but the *raw* field is not the value consumers should arm timers from. Read

@@ -129,18 +129,9 @@ fn default_true() -> bool {
     true
 }
 
-/// Default WireGuard persistent-keepalive interval: 25s.
-///
-/// Go Tailscale v1.106.0 leaves this option unset (`wgengine/wgcfg/config.go:28-39`).
-/// This fork enables it to refresh idle relay paths.
+/// The former 25-second interval, retained for callers that opt in with
+/// `Some(DEFAULT_PERSISTENT_KEEPALIVE)`. The default configuration now leaves it unset.
 pub const DEFAULT_PERSISTENT_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(25);
-
-/// Default for [`Config::persistent_keepalive_interval`]: `Some(25s)`
-/// ([`DEFAULT_PERSISTENT_KEEPALIVE`]). On by default so a relayed, idle session keeps its path warm
-/// and doesn't wedge the next dial.
-fn default_persistent_keepalive() -> Option<std::time::Duration> {
-    Some(DEFAULT_PERSISTENT_KEEPALIVE)
-}
 
 /// Configuration for the control server.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -459,8 +450,8 @@ pub struct Config {
     #[serde(default)]
     pub port_mapper: PortMapperOptions,
 
-    /// WireGuard persistent keepalive for established peers. This fork defaults to 25 seconds.
-    /// Set to `None` to disable it. Go Tailscale leaves this WireGuard option unset.
+    /// Optional WireGuard persistent keepalive. Defaults to `None`, matching Go Tailscale
+    /// v1.106.0 (`wgengine/wgcfg/config.go:28-39`). Set a positive interval to opt in.
     ///
     /// After a full interval without authenticated traffic in either direction, send an empty
     /// packet to keep an idle path warm. Received keepalives, data and rekey messages postpone
@@ -468,7 +459,7 @@ pub struct Config {
     /// Only received data arms the separate reactive keepalive.
     ///
     /// The runtime passes this value to the dataplane. See [`DEFAULT_PERSISTENT_KEEPALIVE`].
-    #[serde(default = "default_persistent_keepalive")]
+    #[serde(default)]
     pub persistent_keepalive_interval: Option<std::time::Duration>,
 
     /// How the application overlay data path is realized: userspace netstack (default) or a real
@@ -998,7 +989,7 @@ impl Default for Config {
             wireguard_listen_port: None,
             disable_port_mapper: false,
             port_mapper: PortMapperOptions::default(),
-            persistent_keepalive_interval: default_persistent_keepalive(),
+            persistent_keepalive_interval: None,
             transport_mode: TransportMode::default(),
             wire_ingress: false,
             ingress_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -1547,6 +1538,20 @@ mod tests {
             .allows_update(cfg.auto_update_apply == Some(true))
             .build();
         assert!(!req.host_info.unwrap().allows_update);
+    }
+
+    #[test]
+    fn persistent_keepalive_is_opt_in() {
+        assert_eq!(Config::default().persistent_keepalive_interval, None);
+        let mut cfg: Config =
+            serde_json::from_str(r#"{"server_url":"https://example.com/"}"#).unwrap();
+        assert_eq!(cfg.persistent_keepalive_interval, None);
+        cfg.persistent_keepalive_interval = Some(DEFAULT_PERSISTENT_KEEPALIVE);
+        let restored: Config = serde_json::from_value(serde_json::to_value(cfg).unwrap()).unwrap();
+        assert_eq!(
+            restored.persistent_keepalive_interval,
+            Some(std::time::Duration::from_secs(25))
+        );
     }
 
     /// The pref fields deserialize from their snake_case keys (a daemon persists the config as JSON)
