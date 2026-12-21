@@ -1,3 +1,4 @@
+use alloc::borrow::Cow;
 use core::{
     fmt::{Display, Formatter},
     net::IpAddr,
@@ -25,7 +26,10 @@ pub enum SrcIp<'a> {
     IpRange(IpRange),
     /// Satisfied if the peer associated with the incoming traffic (discovered via
     /// `Node::capabilities` in the netmap) has the specified capability.
-    NodeCap(ts_nodecapability::NodeCap<'a>),
+    ///
+    /// Borrowed from the frame when the wire string has no JSON escapes, owned when it had to be
+    /// unescaped.
+    NodeCap(Cow<'a, str>),
 }
 
 impl<'a> SrcIp<'a> {
@@ -39,7 +43,17 @@ impl<'a> SrcIp<'a> {
     /// Construct a new `SrcIp` from the given capability string.
     #[inline]
     pub const fn from_cap(cap: &'a str) -> Self {
-        Self::NodeCap(cap)
+        Self::NodeCap(Cow::Borrowed(cap))
+    }
+
+    /// Parse an owned `SrcIp` string, as [`SrcIp::try_from`] parses a borrowed one. Used for an
+    /// entry the wire wrote with JSON escapes, which cannot borrow from the frame.
+    fn parse_owned(s: &str) -> Option<SrcIp<'static>> {
+        if let Ok(range) = IpRange::try_from(s) {
+            return Some(SrcIp::IpRange(range));
+        }
+        s.strip_prefix("cap:")
+            .map(|cap| SrcIp::NodeCap(Cow::Owned(cap.into())))
     }
 }
 
@@ -89,7 +103,7 @@ impl<'a> TryFrom<&'a str> for SrcIp<'a> {
 #[inline]
 fn parse_cap(s: &str) -> IResult<&str, SrcIp<'_>> {
     preceded(tag("cap:"), rest)
-        .map(SrcIp::NodeCap)
+        .map(SrcIp::from_cap)
         .parse_complete(s)
 }
 
@@ -130,8 +144,8 @@ where
 /// A `null` list is empty. A `null` entry is skipped: Go decodes it as `""`, which `parseIPSet`
 /// refuses. An entry that is not a string at all still fails the decode, as it does in Go.
 ///
-/// A capability written with JSON escapes is skipped too. Go unescapes it and keeps the
-/// capability, but [`SrcIp::NodeCap`] borrows from the frame and an unescaped copy cannot.
+/// An entry written with JSON escapes is unescaped and parsed the same way, as Go's
+/// `encoding/json` does before `parseIPSet` sees it (`tailcfg/tailcfg.go:1753`).
 pub(crate) fn deserialize_skipping_invalid<'de, 'a, D>(
     deserializer: D,
 ) -> Result<alloc::vec::Vec<SrcIp<'a>>, D::Error>
@@ -156,11 +170,9 @@ where
                     );
                 }
             },
-            Some(crate::CowStr(Cow::Owned(s))) => match IpRange::try_from(s.as_str()) {
-                Ok(range) => out.push(SrcIp::IpRange(range)),
-                // An escaped capability cannot borrow from the frame, so it is skipped: that only
-                // narrows the rule, where an error would reject the whole `MapResponse`.
-                Err(_) => {
+            Some(crate::CowStr(Cow::Owned(s))) => match SrcIp::parse_owned(&s) {
+                Some(parsed) => out.push(parsed),
+                None => {
                     tracing::warn!(
                         entry = s.as_str(),
                         "packet filter: skipping a SrcIPs entry that does not parse"
@@ -184,7 +196,7 @@ mod test {
 
     #[test]
     fn valid_cap() {
-        assert_eq!(SrcIp::NodeCap("abc"), SrcIp::try_from("cap:abc").unwrap());
+        assert_eq!(SrcIp::from_cap("abc"), SrcIp::try_from("cap:abc").unwrap());
     }
 
     #[test]

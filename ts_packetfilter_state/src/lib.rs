@@ -384,6 +384,21 @@ mod test {
         );
     }
 
+    /// A capability source written with JSON escapes compiles into the rule unescaped, as in Go
+    /// (`encoding/json` unescapes `SrcIPs` before `parseIPSet`,
+    /// wgengine/filter/tailcfg.go:62-97). It used to be skipped, which narrowed the rule.
+    #[test]
+    fn escaped_capability_source_reaches_the_compiled_rule() {
+        let rule: pf_serde::FilterRule = serde_json::from_str(
+            r#"{ "SrcIPs": ["cap:tailscale.com/c\u0061p/x", "cap:plain"], "DstPorts": [
+                { "IP": "100.64.0.1", "Ports": { "First": 22, "Last": 22 } }
+            ] }"#,
+        )
+        .unwrap();
+        let compiled = rule_to_pf(&rule).expect("a network rule");
+        assert_eq!(compiled.src.caps, ["tailscale.com/cap/x", "plain"]);
+    }
+
     #[test]
     fn basic() {
         let mut filters = BTreeMap::new();
