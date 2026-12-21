@@ -14,7 +14,7 @@ mod error;
 pub mod frame;
 mod rate_limit;
 
-pub use client::{Client, DefaultClient};
+pub use client::{Client, DefaultClient, RecvEvent};
 pub use error::Error;
 
 /// A 24-byte nonce for the NaCl `crypto_box` (`SalsaBox` = X25519 + XSalsa20-Poly1305) used to
