@@ -1140,6 +1140,41 @@ mod tests {
         assert_eq!(routes.get(&ids[1]), Some(&h.tid), "direct peer unchanged");
     }
 
+    /// An error-driven rebind carries the socket generation it saw. If an explicit rebind replaced
+    /// the socket first, the stale request is skipped instead of rebinding the new socket and
+    /// clearing its paths again; a request for the bound socket rebinds it.
+    #[tokio::test]
+    async fn a_stale_error_rebind_leaves_the_new_socket_alone() {
+        let h = Harness::start().await;
+        let sock = h.sock().await;
+        h.direct.ask(direct::Rebind).await.unwrap();
+        assert_eq!(sock.socket_generation(), 2);
+        let peer = disco();
+        sock.confirm_direct_path_for_test(peer, direct_addr(40030));
+
+        let rebound = h
+            .direct
+            .ask(direct::ErrorRebind { generation: 1 })
+            .await
+            .unwrap();
+        assert!(!rebound);
+        assert_eq!(sock.socket_generation(), 2);
+        assert_eq!(
+            sock.best_addr(&peer),
+            Some(direct_addr(40030)),
+            "paths kept"
+        );
+
+        let rebound = h
+            .direct
+            .ask(direct::ErrorRebind { generation: 2 })
+            .await
+            .unwrap();
+        assert!(rebound);
+        assert_eq!(sock.socket_generation(), 3);
+        assert_eq!(sock.best_addr(&peer), None, "a real rebind clears paths");
+    }
+
     /// The readiness query returns a relay-only peer; the status read `best_addrs` does not, and
     /// the status read `peer_relay_paths` returns that peer's relay path.
     #[tokio::test]
