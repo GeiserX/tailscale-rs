@@ -1,0 +1,1235 @@
+//! Full network-conditions report matching Go v1.106.0 `net/netcheck/netcheck.go`.
+//!
+//! Probes STUN over IPv4 and (when enabled) IPv6, tracks reflexive addresses and symmetric-NAT
+//! detection (`MappingVariesByDestIP`), checks OS IPv6 support (`[::1]:0`), falls back to HTTPS
+//! latency probing when UDP is blocked, optionally checks DERP port-80 captive portal endpoints,
+//! carries port-mapping flags (UPnP/PMP/PCP), and computes `PreferredDERP` with rolling report
+//! history and hysteresis.
+
+use core::{
+    cmp::Ordering,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
+    time::Duration,
+};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+    time::Instant,
+};
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
+use ts_control::{DerpMap, DerpRegion};
+use ts_derp::{IpUsage, RegionId, ServerConnInfo};
+
+use crate::{
+    REPORT_TIMEOUT, RegionResult,
+    bind::{ProbeBindConfig, bind_probe_sockets, bind_udp_single_family},
+    captive_portal, stun,
+};
+
+/// Maximum time spent waiting for UDP STUN replies before falling back to HTTPS
+/// (`net/netcheck/netcheck.go:66`).
+pub const STUN_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Maximum interval between full netcheck reports (`net/netcheck/netcheck.go:1379`).
+pub const FULL_REPORT_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
+/// Minimum absolute latency improvement required to switch `PreferredDERP`
+/// (`net/netcheck/netcheck.go:1387`).
+const PREFERRED_DERP_ABS_DIFF: Duration = Duration::from_millis(10);
+
+/// Retransmit spacing for initial STUN probes (`net/netcheck/netcheck.go:87`).
+const INITIAL_RETRANSMIT_DELAY: Duration = Duration::from_millis(100);
+
+/// Default number of regions to hear from before starting the early-stop timer
+/// (`net/netcheck/netcheck.go:285`).
+const DEFAULT_ENOUGH_REGIONS: usize = 3;
+
+/// Port-mapping discovery flags passed into or observed during a netcheck report
+/// (`net/netcheck/netcheck.go:105-113`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortMapProbeResult {
+    /// Whether UPnP appears present on the LAN (`None` = not checked).
+    pub upnp: Option<bool>,
+    /// Whether NAT-PMP appears present on the LAN (`None` = not checked).
+    pub pmp: Option<bool>,
+    /// Whether PCP appears present on the LAN (`None` = not checked).
+    pub pcp: Option<bool>,
+}
+
+/// Result of a single full network check — Rust counterpart of Go v1.106.0
+/// `net/netcheck/netcheck.go:91-131` (`netcheck.Report`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Report {
+    /// UTC timestamp when the report completed (`Report.Now`, `netcheck.go:92`).
+    pub now: DateTime<Utc>,
+    /// A UDP STUN round trip completed (`Report.UDP`, `netcheck.go:93`).
+    pub udp: bool,
+    /// An IPv6 STUN (or fallback TCP) round trip completed (`Report.IPv6`, `netcheck.go:94`).
+    pub ipv6: bool,
+    /// An IPv4 STUN (or fallback TCP/ICMP) round trip completed (`Report.IPv4`, `netcheck.go:95`).
+    pub ipv4: bool,
+    /// An IPv6 STUN packet was able to be sent (`Report.IPv6CanSend`, `netcheck.go:96`).
+    pub ipv6_can_send: bool,
+    /// An IPv4 STUN packet was able to be sent (`Report.IPv4CanSend`, `netcheck.go:97`).
+    pub ipv4_can_send: bool,
+    /// Could bind a UDP6 socket to `[::1]:0` (`Report.OSHasIPv6`, `netcheck.go:98`).
+    pub os_has_ipv6: bool,
+    /// An ICMPv4 round trip completed (`Report.ICMPv4`, `netcheck.go:99`).
+    pub icmpv4: bool,
+
+    /// Whether IPv4 STUN results vary by destination STUN server
+    /// (`Report.MappingVariesByDestIP`, `netcheck.go:103`). `None` until >= 2 IPv4 STUN replies.
+    pub mapping_varies_by_dest_ip: Option<bool>,
+
+    /// Whether UPnP appears present on the LAN (`Report.UPnP`, `netcheck.go:107`).
+    pub upnp: Option<bool>,
+    /// Whether NAT-PMP appears present on the LAN (`Report.PMP`, `netcheck.go:110`).
+    pub pmp: Option<bool>,
+    /// Whether PCP appears present on the LAN (`Report.PCP`, `netcheck.go:113`).
+    pub pcp: Option<bool>,
+
+    /// Preferred home DERP region ID (`Report.PreferredDERP`, `netcheck.go:115`).
+    pub preferred_derp: Option<u32>,
+    /// Per-region minimum measured latency across all probes (`Report.RegionLatency`, `netcheck.go:116`).
+    pub region_latency: BTreeMap<u32, Duration>,
+    /// Per-region minimum IPv4 STUN latency (`Report.RegionV4Latency`, `netcheck.go:117`).
+    pub region_v4_latency: BTreeMap<u32, Duration>,
+    /// Per-region minimum IPv6 STUN latency (`Report.RegionV6Latency`, `netcheck.go:118`).
+    pub region_v6_latency: BTreeMap<u32, Duration>,
+
+    /// Observation counts for each IPv4 reflexive endpoint (`Report.GlobalV4Counters`, `netcheck.go:120`).
+    pub global_v4_counters: BTreeMap<SocketAddrV4, usize>,
+    /// Observation counts for each IPv6 reflexive endpoint (`Report.GlobalV6Counters`, `netcheck.go:121`).
+    pub global_v6_counters: BTreeMap<SocketAddrV6, usize>,
+
+    /// Primary IPv4 reflexive endpoint (`Report.GlobalV4`, `netcheck.go:123`).
+    pub global_v4: Option<SocketAddrV4>,
+    /// Primary IPv6 reflexive endpoint (`Report.GlobalV6`, `netcheck.go:124`).
+    pub global_v6: Option<SocketAddrV6>,
+
+    /// Whether a captive portal appears to intercept HTTP traffic
+    /// (`Report.CaptivePortal`, `netcheck.go:128`). `None` if not checked.
+    pub captive_portal: Option<bool>,
+}
+
+impl Default for Report {
+    fn default() -> Self {
+        Self {
+            now: DateTime::<Utc>::UNIX_EPOCH,
+            udp: false,
+            ipv6: false,
+            ipv4: false,
+            ipv6_can_send: false,
+            ipv4_can_send: false,
+            os_has_ipv6: false,
+            icmpv4: false,
+            mapping_varies_by_dest_ip: None,
+            upnp: None,
+            pmp: None,
+            pcp: None,
+            preferred_derp: None,
+            region_latency: BTreeMap::new(),
+            region_v4_latency: BTreeMap::new(),
+            region_v6_latency: BTreeMap::new(),
+            global_v4_counters: BTreeMap::new(),
+            global_v6_counters: BTreeMap::new(),
+            global_v4: None,
+            global_v6: None,
+            captive_portal: None,
+        }
+    }
+}
+
+impl Report {
+    /// Return the IPv4 and IPv6 global reflexive endpoints observed during the netcheck:
+    /// primary endpoint first, followed by any other endpoint observed more than once
+    /// (`net/netcheck/netcheck.go:137-168`).
+    pub fn get_global_addrs(&self) -> (Vec<SocketAddrV4>, Vec<SocketAddrV6>) {
+        let mut v4 = Vec::new();
+        let mut v6 = Vec::new();
+        if let Some(ep) = self.global_v4 {
+            v4.push(ep);
+        }
+        if let Some(ep) = self.global_v6 {
+            v6.push(ep);
+        }
+        for (&ep, &count) in &self.global_v4_counters {
+            if Some(ep) != self.global_v4 && count > 1 {
+                v4.push(ep);
+            }
+        }
+        for (&ep, &count) in &self.global_v6_counters {
+            if Some(ep) != self.global_v6 && count > 1 {
+                v6.push(ep);
+            }
+        }
+        (v4, v6)
+    }
+
+    /// Report whether any of `upnp`, `pmp`, or `pcp` was checked
+    /// (`net/netcheck/netcheck.go:171-173`).
+    pub fn any_port_mapping_checked(&self) -> bool {
+        self.upnp.is_some() || self.pmp.is_some() || self.pcp.is_some()
+    }
+
+    /// Report whether DERP TCP dials should prefer IPv6 (holding back IPv4 by 200 ms).
+    ///
+    /// Matches Go v1.106.0 `wgengine/magicsock/derp.go:1070-1075` (`derpAddrFamSelector.PreferIPv6`).
+    pub fn prefer_ipv6(&self) -> bool {
+        self.ipv6
+    }
+
+    /// Compare two region IDs by measured latency, defined regions first, ties broken by ID
+    /// (`net/netcheck/netcheck.go:206-214`).
+    pub fn compare_region_latency(&self, i: u32, j: u32) -> Ordering {
+        match (self.region_latency.get(&i), self.region_latency.get(&j)) {
+            (Some(a), Some(b)) => a.cmp(b).then_with(|| i.cmp(&j)),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => i.cmp(&j),
+        }
+    }
+
+    /// Convert the report's DERP-capable region latencies into sorted [`RegionResult`] entries
+    /// for callers (such as `ts_runtime::derp_latency`) that consume per-region measurements.
+    ///
+    /// STUN-only regions are excluded because they cannot serve as a home DERP relay
+    /// (`net/netcheck/netcheck.go:1469-1475`).
+    pub fn to_region_results(&self, map: &DerpMap) -> Vec<RegionResult> {
+        let mut out = Vec::with_capacity(self.region_latency.len());
+        for (&rid, &latency) in &self.region_latency {
+            let Some(nz) = core::num::NonZeroU32::new(rid) else {
+                continue;
+            };
+            let id = RegionId(nz);
+            let Some(region) = map.get(&id) else {
+                continue;
+            };
+            if !region_can_serve_derp(region) {
+                continue;
+            }
+            let prefer_v6 = match (
+                self.region_v6_latency.get(&rid),
+                self.region_v4_latency.get(&rid),
+            ) {
+                (Some(v6), Some(v4)) => v6 < v4,
+                (Some(_), None) => true,
+                _ => false,
+            };
+            let latency_map_key = if prefer_v6 {
+                format!("{rid}-v6")
+            } else {
+                format!("{rid}-v4")
+            };
+            let connected_remote = best_remote_hint(region, prefer_v6);
+            out.push(RegionResult {
+                latency,
+                id,
+                latency_map_key,
+                connected_remote,
+            });
+        }
+        out.sort();
+        out
+    }
+}
+
+/// Configuration for running a full netcheck [`Report`].
+#[derive(Debug, Clone)]
+pub struct ReportConfig {
+    /// Whether IPv6 STUN probing is enabled.
+    ///
+    /// Standalone callers (e.g. `tnet netcheck`) default to `true`. Runtime callers pass the
+    /// device's `enable_ipv6` setting so IPv4-only devices never emit IPv6 packets.
+    pub enable_ipv6: bool,
+
+    /// Optional local bind address and/or UDP port for STUN probe sockets
+    /// (`cmd/tailscale/cli/netcheck.go:57-58`).
+    pub bind: ProbeBindConfig,
+
+    /// Constrain measurement to HTTPS over TCP port 443 (`GetReportOpts.OnlyTCP443`).
+    pub only_tcp_443: bool,
+
+    /// Constrain measurement to UDP STUN probes (`GetReportOpts.OnlySTUN`).
+    pub only_stun: bool,
+
+    /// Avoid probing external/LAN services (captive portal, etc.); set `true` in unit tests
+    /// (`Client.SkipExternalNetwork`, `netcheck.go:245`).
+    pub skip_external_network: bool,
+
+    /// Run DERP port-80 captive portal detection on full reports unless STUN succeeds first
+    /// (`netcheck.go:951-992`).
+    pub captive_portal_check: bool,
+
+    /// If `Some(rid)`, force this region to be preferred whenever it is reachable
+    /// (`Client.ForcePreferredDERP`, `netcheck.go:262`).
+    pub force_preferred_derp: Option<u32>,
+
+    /// Optional port-mapping discovery flags to include in the report.
+    pub port_map: Option<PortMapProbeResult>,
+
+    /// Maximum time to wait for STUN replies before falling back to HTTPS (`netcheck.go:66`).
+    pub stun_probe_timeout: Duration,
+
+    /// Hard upper bound on the whole report (`netcheck.go:61`).
+    pub report_timeout: Duration,
+
+    /// Configuration for HTTPS fallback probes.
+    pub https: crate::https::Config,
+
+    /// Number of responding regions that trigger the early-stop timer (`netcheck.go:285`).
+    pub complete_threshold: usize,
+}
+
+impl Default for ReportConfig {
+    fn default() -> Self {
+        Self {
+            enable_ipv6: true,
+            bind: ProbeBindConfig::default(),
+            only_tcp_443: false,
+            only_stun: false,
+            skip_external_network: false,
+            captive_portal_check: true,
+            force_preferred_derp: None,
+            port_map: None,
+            stun_probe_timeout: STUN_PROBE_TIMEOUT,
+            report_timeout: REPORT_TIMEOUT,
+            https: crate::https::Config::default(),
+            complete_threshold: DEFAULT_ENOUGH_REGIONS,
+        }
+    }
+}
+
+/// Errors returned by [`NetcheckClient::get_report`] / [`run_report`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ReportError {
+    /// Both `only_stun` and `only_tcp_443` were set (`netcheck.go:835-837`).
+    #[error("netcheck: only one of only_stun or only_tcp_443 may be set")]
+    ConflictingOptions,
+
+    /// No DERP map was available to probe (`netcheck.go:854-856`).
+    #[error("netcheck: no DERP map available")]
+    NoDerpMap,
+
+    /// Binding the requested probe socket(s) failed (`standalone.go:62-65`).
+    #[error("netcheck: failed to bind probe socket: {0}")]
+    BindFailed(String),
+
+    /// The runtime actor backing the device has already shut down.
+    #[error("netcheck: runtime is closed")]
+    RuntimeClosed,
+}
+
+/// Stateful netcheck client that maintains rolling report history for `PreferredDERP`
+/// smoothing (`net/netcheck/netcheck.go:222-274`).
+#[derive(Debug, Default)]
+pub struct NetcheckClient {
+    next_full: bool,
+    prev: Vec<(Instant, Report)>,
+    last: Option<Report>,
+    last_full: Option<Instant>,
+}
+
+impl NetcheckClient {
+    /// Create a new [`NetcheckClient`] with empty history.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Force the next [`get_report`](Self::get_report) call to run a full report
+    /// (`netcheck.go:304-308`).
+    pub fn make_next_report_full(&mut self) {
+        self.next_full = true;
+    }
+
+    /// Return the most recently produced [`Report`], if any.
+    pub fn last_report(&self) -> Option<&Report> {
+        self.last.as_ref()
+    }
+
+    /// Return the lowest latency seen per DERP region across the retained history window
+    /// (`net/netcheck/netcheck.go:1546-1564`).
+    pub fn recent_region_latency(&self) -> BTreeMap<u32, Duration> {
+        let mut best = BTreeMap::new();
+        for (_, r) in &self.prev {
+            for (&rid, &d) in &r.region_latency {
+                best.entry(rid)
+                    .and_modify(|cur: &mut Duration| {
+                        if d < *cur {
+                            *cur = d;
+                        }
+                    })
+                    .or_insert(d);
+            }
+        }
+        best
+    }
+
+    /// Run a full netcheck against `map` using `config` and update history.
+    pub async fn get_report(
+        &mut self,
+        map: &DerpMap,
+        config: &ReportConfig,
+    ) -> Result<Report, ReportError> {
+        self.get_report_with_scores(map, None, config).await
+    }
+
+    /// Like [`get_report`](Self::get_report), applying optional control-provided per-region
+    /// preference scores when selecting `PreferredDERP` (`netcheck.go:1444-1467`).
+    pub async fn get_report_with_scores(
+        &mut self,
+        map: &DerpMap,
+        region_scores: Option<&HashMap<RegionId, f64>>,
+        config: &ReportConfig,
+    ) -> Result<Report, ReportError> {
+        if config.only_stun && config.only_tcp_443 {
+            return Err(ReportError::ConflictingOptions);
+        }
+
+        let now_mono = Instant::now();
+        let do_full = self.next_full
+            || self.last.is_none()
+            || self
+                .last_full
+                .is_none_or(|t| now_mono.saturating_duration_since(t) > FULL_REPORT_INTERVAL)
+            || self
+                .last
+                .as_ref()
+                .is_some_and(|r| !r.udp && r.captive_portal == Some(true));
+        if do_full {
+            self.next_full = false;
+            self.last_full = Some(now_mono);
+        }
+
+        let prev_preferred = self
+            .last
+            .as_ref()
+            .and_then(|r| r.preferred_derp)
+            .and_then(core::num::NonZeroU32::new)
+            .map(RegionId);
+
+        let mut report = probe_once(map, config, do_full, prev_preferred).await?;
+        let finish_mono = Instant::now();
+        let finish_utc = Utc::now();
+        self.add_report_history_and_set_preferred_derp(
+            &mut report,
+            map,
+            region_scores,
+            config.force_preferred_derp,
+            finish_mono,
+            finish_utc,
+        );
+        Ok(report)
+    }
+
+    /// Record `report` in rolling history, prune entries older than
+    /// `FULL_REPORT_INTERVAL + REPORT_TIMEOUT`, and set `report.preferred_derp` using Go's
+    /// hysteresis rules (`net/netcheck/netcheck.go:1426-1541`).
+    pub fn add_report_history_and_set_preferred_derp(
+        &mut self,
+        report: &mut Report,
+        map: &DerpMap,
+        region_scores: Option<&HashMap<RegionId, f64>>,
+        force_preferred_derp: Option<u32>,
+        now_mono: Instant,
+        now_utc: DateTime<Utc>,
+    ) {
+        let prev_derp = self
+            .last
+            .as_ref()
+            .and_then(|r| r.preferred_derp)
+            .filter(|&rid| {
+                core::num::NonZeroU32::new(rid)
+                    .map(RegionId)
+                    .is_some_and(|id| map.contains_key(&id))
+            });
+
+        report.now = now_utc;
+
+        let max_age = FULL_REPORT_INTERVAL.saturating_add(REPORT_TIMEOUT);
+        self.prev.push((now_mono, report.clone()));
+        self.prev
+            .retain(|(t, _)| now_mono.saturating_duration_since(*t) <= max_age);
+
+        let mut best_recent = self.recent_region_latency();
+        let scale = |rid: u32, d: Duration| -> Duration {
+            let Some(scores) = region_scores else {
+                return d;
+            };
+            let Some(nz) = core::num::NonZeroU32::new(rid) else {
+                return d;
+            };
+            match scores.get(&RegionId(nz)) {
+                Some(&score) if score > 0.0 => {
+                    Duration::from_nanos((d.as_nanos() as f64 * score) as u64)
+                }
+                _ => d,
+            }
+        };
+
+        for (&rid, d) in &mut best_recent {
+            *d = scale(rid, *d);
+        }
+
+        let mut best_any = Duration::MAX;
+        let mut old_region_cur_latency: Option<Duration> = None;
+        report.preferred_derp = None;
+
+        for (&rid, &raw_d) in &report.region_latency {
+            let Some(nz) = core::num::NonZeroU32::new(rid) else {
+                continue;
+            };
+            let Some(region) = map.get(&RegionId(nz)) else {
+                continue;
+            };
+            if !region_can_serve_derp(region) {
+                continue;
+            }
+            let d = scale(rid, raw_d);
+            if prev_derp == Some(rid) {
+                old_region_cur_latency = Some(d);
+            }
+            let best = best_recent.get(&rid).copied().unwrap_or(d);
+            if report.preferred_derp.is_none() || best < best_any {
+                best_any = best;
+                report.preferred_derp = Some(rid);
+            }
+        }
+
+        // Stickiness check (`net/netcheck/netcheck.go:1503-1522`).
+        if let (Some(prev), Some(old_cur)) = (prev_derp, old_region_cur_latency)
+            && report.preferred_derp != Some(prev)
+            && !old_cur.is_zero()
+            && (old_cur.saturating_sub(best_any) < PREFERRED_DERP_ABS_DIFF
+                || best_any > old_cur / 3 * 2)
+        {
+            report.preferred_derp = Some(prev);
+        }
+
+        // Forced preferred DERP override (`net/netcheck/netcheck.go:1523-1534`).
+        if let Some(forced) = force_preferred_derp
+            && core::num::NonZeroU32::new(forced)
+                .map(RegionId)
+                .is_some_and(|id| map.contains_key(&id))
+            && report.region_latency.contains_key(&forced)
+        {
+            report.preferred_derp = Some(forced);
+        }
+
+        // Update the stored copy with the resolved `preferred_derp`.
+        if let Some((_, last_stored)) = self.prev.last_mut() {
+            last_stored.preferred_derp = report.preferred_derp;
+        }
+        self.last = Some(report.clone());
+    }
+}
+
+/// Run a single standalone netcheck report against `map`.
+pub async fn run_report(map: &DerpMap, config: &ReportConfig) -> Result<Report, ReportError> {
+    let mut client = NetcheckClient::new();
+    client.get_report(map, config).await
+}
+
+/// Check whether the OS supports binding an IPv6 UDP socket on `[::1]:0`
+/// (`net/netcheck/netcheck.go:928-932`).
+pub fn check_os_has_ipv6() -> bool {
+    bind_udp_single_family(SocketAddr::from((Ipv6Addr::LOCALHOST, 0))).is_ok()
+}
+
+/// Shared mutable state while collecting STUN replies for one report.
+struct StunState {
+    report: Report,
+    in_flight: HashMap<stun::TxId, (u32, Instant)>,
+    got_ep4: Option<SocketAddrV4>,
+    enough_regions: usize,
+    stop_tx: Option<tokio::sync::oneshot::Sender<Duration>>,
+}
+
+impl StunState {
+    fn record_stun_reply(&mut self, tx_id: stun::TxId, mapped: SocketAddr) {
+        let Some((rid, sent_at)) = self.in_flight.remove(&tx_id) else {
+            return;
+        };
+        let latency = sent_at.elapsed();
+        self.report.udp = true;
+        update_latency(&mut self.report.region_latency, rid, latency);
+
+        match mapped {
+            SocketAddr::V6(v6) => {
+                // Go `netcheck.go:709-716`: receiving a v6 STUN reply proves IPv6 works.
+                self.report.ipv6_can_send = true;
+                update_latency(&mut self.report.region_v6_latency, rid, latency);
+                self.report.ipv6 = true;
+                self.report.global_v6 = Some(v6);
+                *self.report.global_v6_counters.entry(v6).or_insert(0) += 1;
+            }
+            SocketAddr::V4(v4) => {
+                // Go `netcheck.go:719-733`: track MappingVariesByDestIP across v4 replies.
+                self.report.ipv4_can_send = true;
+                update_latency(&mut self.report.region_v4_latency, rid, latency);
+                self.report.ipv4 = true;
+                *self.report.global_v4_counters.entry(v4).or_insert(0) += 1;
+                match self.got_ep4 {
+                    None => {
+                        self.got_ep4 = Some(v4);
+                        self.report.global_v4 = Some(v4);
+                    }
+                    Some(first) => {
+                        if first != v4 {
+                            self.report.mapping_varies_by_dest_ip = Some(true);
+                        } else if self.report.mapping_varies_by_dest_ip.is_none() {
+                            self.report.mapping_varies_by_dest_ip = Some(false);
+                        }
+                    }
+                }
+            }
+        }
+
+        if self.report.region_latency.len() >= self.enough_regions
+            && let Some(tx) = self.stop_tx.take()
+        {
+            let max_lat = self
+                .report
+                .region_latency
+                .values()
+                .copied()
+                .max()
+                .unwrap_or(Duration::ZERO);
+            let _ = tx.send(max_lat.saturating_mul(2));
+        }
+    }
+}
+
+async fn probe_once(
+    map: &DerpMap,
+    config: &ReportConfig,
+    do_full: bool,
+    prev_preferred: Option<RegionId>,
+) -> Result<Report, ReportError> {
+    let report_deadline = tokio::time::Instant::now() + config.report_timeout;
+    let mut base_report = Report {
+        os_has_ipv6: check_os_has_ipv6(),
+        ..Report::default()
+    };
+    if let Some(pm) = config.port_map {
+        base_report.upnp = pm.upnp;
+        base_report.pmp = pm.pmp;
+        base_report.pcp = pm.pcp;
+    }
+
+    // Start captive portal detection concurrently on full reports (unless skipped or only_stun).
+    let captive_task = if do_full
+        && config.captive_portal_check
+        && !config.only_stun
+        && !config.skip_external_network
+    {
+        let map_clone = map.clone();
+        let now_unix = Utc::now().timestamp();
+        Some(tokio::spawn(async move {
+            captive_portal::detect_captive_portal(&map_clone, prev_preferred, now_unix).await
+        }))
+    } else {
+        None
+    };
+
+    // Phase 1: UDP STUN probing (unless only_tcp_443).
+    if !config.only_tcp_443 {
+        let targets = collect_stun_targets(map, config.enable_ipv6);
+        let has_explicit_bind =
+            config.bind.bind_address.is_some() || config.bind.bind_port.is_some();
+
+        // Bind probe sockets when there are STUN targets OR when the caller explicitly requested
+        // a bind address/port (so an invalid/unavailable bind surfaces as `ReportError::BindFailed`).
+        if !targets.is_empty() || has_explicit_bind {
+            let socks = bind_probe_sockets(&config.bind, config.enable_ipv6)
+                .map_err(|e| ReportError::BindFailed(e.to_string()))?;
+
+            if !targets.is_empty() {
+                let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+                let state = Arc::new(Mutex::new(StunState {
+                    report: base_report,
+                    in_flight: HashMap::new(),
+                    got_ep4: None,
+                    enough_regions: config.complete_threshold.max(1),
+                    stop_tx: Some(stop_tx),
+                }));
+
+                let v4_sock = socks.v4.map(Arc::new);
+                let v6_sock = socks.v6.map(Arc::new);
+
+                let mut recv_tasks = tokio::task::JoinSet::new();
+                if let Some(s) = v4_sock.clone() {
+                    let st = state.clone();
+                    recv_tasks.spawn(async move { stun_recv_loop(s, st).await });
+                }
+                if let Some(s) = v6_sock.clone() {
+                    let st = state.clone();
+                    recv_tasks.spawn(async move { stun_recv_loop(s, st).await });
+                }
+
+                // Spawn STUN send tasks (up to 3 tries per region/family spaced by 100 ms,
+                // mirroring `makeProbePlanInitial`, `netcheck.go:569-578`).
+                let mut send_tasks = tokio::task::JoinSet::new();
+                for target in targets {
+                    let sock = match target.addr {
+                        SocketAddr::V4(_) => v4_sock.clone(),
+                        SocketAddr::V6(_) => v6_sock.clone(),
+                    };
+                    let Some(sock) = sock else {
+                        continue;
+                    };
+                    let st = state.clone();
+                    send_tasks.spawn(async move {
+                        send_stun_probe(sock, target, st).await;
+                    });
+                }
+
+                let stun_deadline =
+                    (tokio::time::Instant::now() + config.stun_probe_timeout).min(report_deadline);
+
+                tokio::select! {
+                    _ = tokio::time::sleep_until(stun_deadline) => {}
+                    Ok(extra_wait) = stop_rx => {
+                        let early_deadline =
+                            (tokio::time::Instant::now() + extra_wait).min(stun_deadline);
+                        tokio::time::sleep_until(early_deadline).await;
+                    }
+                }
+
+                send_tasks.abort_all();
+                recv_tasks.abort_all();
+
+                let mut guard = state.lock().await;
+                base_report = core::mem::take(&mut guard.report);
+            }
+        }
+    }
+
+    // Cancel captive portal check early if UDP STUN succeeded (`netcheck.go:983-992`).
+    if let Some(handle) = captive_task {
+        if base_report.udp {
+            handle.abort();
+        } else {
+            let remaining = report_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if let Ok(Ok(res)) = tokio::time::timeout(remaining, handle).await {
+                base_report.captive_portal = res;
+            }
+        }
+    }
+
+    // Phase 2: HTTPS fallback when UDP STUN got no responses and !only_stun (`netcheck.go:1003-1058`).
+    if !base_report.udp && !config.only_stun {
+        let remaining = report_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if !remaining.is_zero() {
+            let https_cfg = crate::Config {
+                complete_threshold: config.complete_threshold,
+                report_timeout: remaining,
+                probe_timeout: remaining,
+                https: config.https,
+                ..crate::Config::default()
+            };
+            let results = crate::measure_derp_map(map, &https_cfg).await;
+            for r in results {
+                let rid = r.id.0.get();
+                update_latency(&mut base_report.region_latency, rid, r.latency);
+                match r.connected_remote {
+                    SocketAddr::V4(_) => base_report.ipv4 = true,
+                    SocketAddr::V6(_) => base_report.ipv6 = true,
+                }
+            }
+        }
+    }
+
+    Ok(base_report)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct StunTarget {
+    region_id: u32,
+    addr: SocketAddr,
+    delay: Duration,
+}
+
+fn collect_stun_targets(map: &DerpMap, enable_ipv6: bool) -> Vec<StunTarget> {
+    let mut targets = Vec::new();
+    for (&id, region) in map {
+        if region.info.no_measure_no_home || region.servers.is_empty() {
+            continue;
+        }
+        let rid = id.0.get();
+        for attempt in 0..3usize {
+            let server = &region.servers[attempt % region.servers.len()];
+            let Some(stun_port) = server.stun_port else {
+                continue;
+            };
+            let delay = INITIAL_RETRANSMIT_DELAY.saturating_mul(attempt as u32);
+            if let IpUsage::FixedAddr(v4) = server.ipv4 {
+                targets.push(StunTarget {
+                    region_id: rid,
+                    addr: SocketAddr::from((v4, stun_port)),
+                    delay,
+                });
+            }
+            if enable_ipv6 && let IpUsage::FixedAddr(v6) = server.ipv6 {
+                targets.push(StunTarget {
+                    region_id: rid,
+                    addr: SocketAddr::from((v6, stun_port)),
+                    delay,
+                });
+            }
+        }
+    }
+    targets
+}
+
+async fn send_stun_probe(
+    sock: Arc<tokio::net::UdpSocket>,
+    target: StunTarget,
+    state: Arc<Mutex<StunState>>,
+) {
+    if !target.delay.is_zero() {
+        tokio::time::sleep(target.delay).await;
+    }
+
+    // Skip retry if this probe wouldn't yield new info (`probeWouldHelp`, `netcheck.go:645-673`).
+    {
+        let guard = state.lock().await;
+        let have_region = guard.report.region_latency.contains_key(&target.region_id);
+        let need_v6 = target.addr.is_ipv6() && guard.report.region_v6_latency.is_empty();
+        let need_v4_vary =
+            target.addr.is_ipv4() && guard.report.mapping_varies_by_dest_ip.is_none();
+        if have_region && !need_v6 && !need_v4_vary {
+            return;
+        }
+    }
+
+    let tx_id = stun::new_tx_id();
+    let req = stun::encode_binding_request(tx_id);
+    let sent_at = Instant::now();
+    {
+        let mut guard = state.lock().await;
+        guard.in_flight.insert(tx_id, (target.region_id, sent_at));
+    }
+
+    if let Ok(n) = sock.send_to(&req, target.addr).await
+        && n == req.len()
+    {
+        let mut guard = state.lock().await;
+        match target.addr {
+            SocketAddr::V4(_) => guard.report.ipv4_can_send = true,
+            SocketAddr::V6(_) => guard.report.ipv6_can_send = true,
+        }
+    }
+}
+
+async fn stun_recv_loop(sock: Arc<tokio::net::UdpSocket>, state: Arc<Mutex<StunState>>) {
+    let mut buf = [0u8; 2048];
+    loop {
+        let Ok((n, _src)) = sock.recv_from(&mut buf).await else {
+            return;
+        };
+        let pkt = &buf[..n];
+        if !stun::is_stun(pkt) {
+            continue;
+        }
+        if let Some((tx_id, mapped)) = stun::parse_binding_response(pkt) {
+            let mut guard = state.lock().await;
+            guard.record_stun_reply(tx_id, mapped);
+        }
+    }
+}
+
+fn update_latency(map: &mut BTreeMap<u32, Duration>, rid: u32, d: Duration) {
+    map.entry(rid)
+        .and_modify(|cur| {
+            if d < *cur {
+                *cur = d;
+            }
+        })
+        .or_insert(d);
+}
+
+fn region_can_serve_derp(region: &DerpRegion) -> bool {
+    !region.info.no_measure_no_home && region.servers.iter().any(|s| !s.stun_only)
+}
+
+fn best_remote_hint(region: &DerpRegion, prefer_v6: bool) -> SocketAddr {
+    let pick = |s: &ServerConnInfo| -> Option<SocketAddr> {
+        if prefer_v6 {
+            if let IpUsage::FixedAddr(v6) = s.ipv6 {
+                return Some(SocketAddr::from((v6, s.https_port)));
+            }
+            if let IpUsage::FixedAddr(v4) = s.ipv4 {
+                return Some(SocketAddr::from((v4, s.https_port)));
+            }
+        } else {
+            if let IpUsage::FixedAddr(v4) = s.ipv4 {
+                return Some(SocketAddr::from((v4, s.https_port)));
+            }
+            if let IpUsage::FixedAddr(v6) = s.ipv6 {
+                return Some(SocketAddr::from((v6, s.https_port)));
+            }
+        }
+        None
+    };
+    region
+        .servers
+        .iter()
+        .find_map(pick)
+        .unwrap_or_else(|| SocketAddr::from((IpAddr::V4(Ipv4Addr::UNSPECIFIED), 443)))
+}
+
+#[cfg(test)]
+mod tests {
+    use core::num::NonZeroU32;
+    use tokio::net::UdpSocket;
+    use ts_derp::{RegionInfo, TlsValidationConfig};
+
+    use super::*;
+
+    fn rid(n: u32) -> RegionId {
+        RegionId(NonZeroU32::new(n).unwrap())
+    }
+
+    fn make_server(
+        ipv4: IpUsage<Ipv4Addr>,
+        ipv6: IpUsage<Ipv6Addr>,
+        stun_port: Option<u16>,
+        stun_only: bool,
+    ) -> ServerConnInfo {
+        ServerConnInfo {
+            hostname: "derp.test".to_owned(),
+            ipv4,
+            ipv6,
+            tls_validation_config: TlsValidationConfig::CommonName {
+                common_name: "derp.test".to_owned(),
+            },
+            https_port: 443,
+            stun_port,
+            stun_only,
+            supports_port_80: false,
+        }
+    }
+
+    fn make_region(id: u32, servers: Vec<ServerConnInfo>) -> (RegionId, DerpRegion) {
+        (
+            rid(id),
+            DerpRegion {
+                info: RegionInfo {
+                    name: format!("Region {id}"),
+                    code: format!("r{id}"),
+                    no_measure_no_home: false,
+                },
+                servers,
+            },
+        )
+    }
+
+    /// Spawn a mock STUN server on `bind_addr` that echoes back `override_mapped` (or the actual
+    /// packet source address if `None`) and records every source address it saw.
+    async fn spawn_mock_stun(
+        bind_addr: SocketAddr,
+        override_mapped: Option<SocketAddr>,
+    ) -> (
+        SocketAddr,
+        Arc<Mutex<Vec<SocketAddr>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let sock = UdpSocket::bind(bind_addr).await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = seen.clone();
+        let handle = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            loop {
+                let Ok((n, src)) = sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                if let Some(tx_id) = stun::parse_binding_request(&buf[..n]) {
+                    seen_clone.lock().await.push(src);
+                    let mapped = override_mapped.unwrap_or(src);
+                    let resp = stun::encode_binding_response(tx_id, mapped);
+                    drop(sock.send_to(&resp, src).await);
+                }
+            }
+        });
+        (addr, seen, handle)
+    }
+
+    #[tokio::test]
+    async fn ipv4_stun_report_sets_fields_and_mapping_varies() {
+        let ep1: SocketAddr = "198.51.100.1:40001".parse().unwrap();
+        let ep2: SocketAddr = "198.51.100.2:40002".parse().unwrap();
+
+        let (s1_addr, _, h1) =
+            spawn_mock_stun(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), Some(ep1)).await;
+        let (s2_addr, _, h2) =
+            spawn_mock_stun(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), Some(ep2)).await;
+
+        let mut map = DerpMap::new();
+        let (id1, reg1) = make_region(
+            1,
+            vec![make_server(
+                IpUsage::FixedAddr(Ipv4Addr::LOCALHOST),
+                IpUsage::Disable,
+                Some(s1_addr.port()),
+                false,
+            )],
+        );
+        let (id2, reg2) = make_region(
+            2,
+            vec![make_server(
+                IpUsage::FixedAddr(Ipv4Addr::LOCALHOST),
+                IpUsage::Disable,
+                Some(s2_addr.port()),
+                false,
+            )],
+        );
+        map.insert(id1, reg1);
+        map.insert(id2, reg2);
+
+        let cfg = ReportConfig {
+            enable_ipv6: false,
+            bind: ProbeBindConfig {
+                bind_address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                bind_port: Some(0),
+            },
+            skip_external_network: true,
+            captive_portal_check: false,
+            port_map: Some(PortMapProbeResult {
+                upnp: Some(false),
+                pmp: Some(true),
+                pcp: Some(false),
+            }),
+            stun_probe_timeout: Duration::from_millis(500),
+            complete_threshold: 2,
+            ..Default::default()
+        };
+
+        let report = run_report(&map, &cfg).await.expect("report succeeds");
+        h1.abort();
+        h2.abort();
+
+        assert!(report.udp);
+        assert!(report.ipv4);
+        assert!(report.ipv4_can_send);
+        assert!(!report.ipv6);
+        assert!(!report.ipv6_can_send);
+        assert!(!report.prefer_ipv6());
+        assert_eq!(report.mapping_varies_by_dest_ip, Some(true));
+        assert_eq!(report.upnp, Some(false));
+        assert_eq!(report.pmp, Some(true));
+        assert_eq!(report.pcp, Some(false));
+        assert!(report.any_port_mapping_checked());
+        assert!(report.preferred_derp.is_some());
+        assert_eq!(report.region_v4_latency.len(), 2);
+        assert!(report.global_v4.is_some());
+    }
+
+    #[tokio::test]
+    async fn ipv6_stun_probing_sets_ipv6_fields_and_prefer_ipv6() {
+        if !check_os_has_ipv6() {
+            return;
+        }
+        let ep6: SocketAddr = "[2001:db8::1]:41641".parse().unwrap();
+        let (s6_addr, _, h6) =
+            spawn_mock_stun(SocketAddr::from((Ipv6Addr::LOCALHOST, 0)), Some(ep6)).await;
+
+        let mut map = DerpMap::new();
+        let (id1, reg1) = make_region(
+            1,
+            vec![make_server(
+                IpUsage::Disable,
+                IpUsage::FixedAddr(Ipv6Addr::LOCALHOST),
+                Some(s6_addr.port()),
+                false,
+            )],
+        );
+        map.insert(id1, reg1);
+
+        let cfg = ReportConfig {
+            enable_ipv6: true,
+            bind: ProbeBindConfig {
+                bind_address: Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+                bind_port: Some(0),
+            },
+            skip_external_network: true,
+            captive_portal_check: false,
+            stun_probe_timeout: Duration::from_millis(500),
+            complete_threshold: 1,
+            ..Default::default()
+        };
+
+        let report = run_report(&map, &cfg).await.expect("v6 report succeeds");
+        h6.abort();
+
+        assert!(report.udp);
+        assert!(report.os_has_ipv6);
+        assert!(report.ipv6);
+        assert!(report.ipv6_can_send);
+        assert!(report.prefer_ipv6());
+        assert_eq!(
+            report.global_v6,
+            Some("[2001:db8::1]:41641".parse().unwrap())
+        );
+        assert!(report.region_v6_latency.contains_key(&1));
+        assert_eq!(report.preferred_derp, Some(1));
+    }
+
+    #[tokio::test]
+    async fn bind_address_and_port_pin_probe_source_socket() {
+        // Reserve a free loopback port, drop it, then pass it as `--bind-port`.
+        let probe_port = {
+            let tmp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            tmp.local_addr().unwrap().port()
+        };
+        let (s_addr, seen, handle) =
+            spawn_mock_stun(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), None).await;
+
+        let mut map = DerpMap::new();
+        let (id1, reg1) = make_region(
+            1,
+            vec![make_server(
+                IpUsage::FixedAddr(Ipv4Addr::LOCALHOST),
+                IpUsage::Disable,
+                Some(s_addr.port()),
+                false,
+            )],
+        );
+        map.insert(id1, reg1);
+
+        let cfg = ReportConfig {
+            enable_ipv6: false,
+            bind: ProbeBindConfig {
+                bind_address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                bind_port: Some(probe_port),
+            },
+            skip_external_network: true,
+            captive_portal_check: false,
+            stun_probe_timeout: Duration::from_millis(500),
+            complete_threshold: 1,
+            ..Default::default()
+        };
+
+        let report = run_report(&map, &cfg).await.expect("pinned bind succeeds");
+        handle.abort();
+
+        let observed = seen.lock().await;
+        assert!(!observed.is_empty());
+        assert_eq!(
+            observed[0],
+            SocketAddr::from((Ipv4Addr::LOCALHOST, probe_port))
+        );
+        assert_eq!(
+            report.global_v4,
+            Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, probe_port))
+        );
+    }
+
+    #[tokio::test]
+    async fn conflicting_only_stun_and_only_tcp_443_rejected() {
+        let map = DerpMap::new();
+        let cfg = ReportConfig {
+            only_stun: true,
+            only_tcp_443: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            run_report(&map, &cfg).await,
+            Err(ReportError::ConflictingOptions)
+        );
+    }
+
+    #[test]
+    fn preferred_derp_skips_stun_only_regions_and_applies_stickiness() {
+        let mut map = DerpMap::new();
+        let (id1, reg1) = make_region(
+            1,
+            vec![make_server(
+                IpUsage::FixedAddr(Ipv4Addr::LOCALHOST),
+                IpUsage::Disable,
+                Some(3478),
+                true, // STUN-only: cannot be preferred DERP
+            )],
+        );
+        let (id2, reg2) = make_region(
+            2,
+            vec![make_server(
+                IpUsage::FixedAddr(Ipv4Addr::LOCALHOST),
+                IpUsage::Disable,
+                Some(3478),
+                false,
+            )],
+        );
+        let (id3, reg3) = make_region(
+            3,
+            vec![make_server(
+                IpUsage::FixedAddr(Ipv4Addr::LOCALHOST),
+                IpUsage::Disable,
+                Some(3478),
+                false,
+            )],
+        );
+        map.insert(id1, reg1);
+        map.insert(id2, reg2);
+        map.insert(id3, reg3);
+
+        let mut client = NetcheckClient::new();
+        let t0 = Instant::now();
+        let mut r1 = Report::default();
+        r1.region_latency.insert(1, Duration::from_millis(1));
+        r1.region_latency.insert(2, Duration::from_millis(30));
+        r1.region_latency.insert(3, Duration::from_millis(40));
+        client.add_report_history_and_set_preferred_derp(&mut r1, &map, None, None, t0, Utc::now());
+        // Region 1 is STUN-only so region 2 wins.
+        assert_eq!(r1.preferred_derp, Some(2));
+
+        // Second report: region 3 is slightly faster (25ms vs 30ms), within 10ms diff -> sticky on 2.
+        let mut r2 = Report::default();
+        r2.region_latency.insert(2, Duration::from_millis(30));
+        r2.region_latency.insert(3, Duration::from_millis(25));
+        client.add_report_history_and_set_preferred_derp(
+            &mut r2,
+            &map,
+            None,
+            None,
+            t0 + Duration::from_secs(10),
+            Utc::now(),
+        );
+        assert_eq!(r2.preferred_derp, Some(2));
+
+        // Third report: region 3 is much faster (10ms vs 60ms) -> switches to 3.
+        let mut r3 = Report::default();
+        r3.region_latency.insert(2, Duration::from_millis(60));
+        r3.region_latency.insert(3, Duration::from_millis(10));
+        client.add_report_history_and_set_preferred_derp(
+            &mut r3,
+            &map,
+            None,
+            None,
+            t0 + Duration::from_secs(20),
+            Utc::now(),
+        );
+        assert_eq!(r3.preferred_derp, Some(3));
+    }
+
+    #[test]
+    fn get_global_addrs_returns_primary_then_repeated_only() {
+        let a: SocketAddrV4 = "198.51.100.1:1000".parse().unwrap();
+        let b: SocketAddrV4 = "198.51.100.2:2000".parse().unwrap();
+        let c: SocketAddrV4 = "198.51.100.3:3000".parse().unwrap();
+        let mut r = Report {
+            global_v4: Some(a),
+            ..Default::default()
+        };
+        r.global_v4_counters.insert(a, 2);
+        r.global_v4_counters.insert(b, 1); // singular -> excluded
+        r.global_v4_counters.insert(c, 3); // repeated -> included
+        let (v4, v6) = r.get_global_addrs();
+        assert_eq!(v4, vec![a, c]);
+        assert!(v6.is_empty());
+    }
+}
