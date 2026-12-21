@@ -641,7 +641,7 @@ pub struct Config {
     /// an expired key surfaces the terminal "expired" state and the node stays offline until
     /// re-paired). Auto-reauth is additionally gated at runtime on a usable auth key being retained
     /// and Tailnet Lock NOT being enforced (a rotation on a locked tailnet would install an unsigned
-    /// key); see the runtime's `expiry_action`. A one-shot auth key (already consumed by the first
+    /// key). Only one login is submitted per expiry. A one-shot auth key (already consumed by the first
     /// registration) cannot re-register and degrades to the terminal state regardless of this flag.
     ///
     /// Like the client-preference fields, this is **not read inside `ts_control`**: it is carried for

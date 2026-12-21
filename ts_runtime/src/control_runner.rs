@@ -32,7 +32,7 @@ use crate::{
 pub struct ControlRunner {
     client: AsyncControlClient,
     /// The backend's lifecycle state (epoch, login goal, start-up phase, auth URL, expiry verdict
-    /// and re-auth attempts) and the sole writer of the device-state cell. Declared before
+    /// and automatic login) and the sole writer of the device-state cell. Declared before
     /// `params`, whose senders close the cells when they drop.
     backend: Backend,
     params: Params,
@@ -124,13 +124,6 @@ pub struct ControlRunner {
     /// The keys control RPCs use, and the node key the engine runs under (see
     /// [`KeyHandoff`](crate::key_handoff::KeyHandoff)).
     handoff: crate::key_handoff::KeyHandoff,
-    /// The expired self node key that triggered an in-flight automatic re-auth rotation. While
-    /// set, repeated expired maps for this same old key keep the tunnel blocked without advancing
-    /// the re-auth circuit breaker or replacing the pending trial key's login goal. A successful
-    /// login result, or one that waits for admin approval, does not clear it: both commit the new
-    /// key, and maps the old poll queued may still follow. It clears when a map judges another
-    /// key, the old key is no longer expired, the login is rejected, or the epoch changes.
-    pending_reauth_key: Option<ts_keys::NodePublicKey>,
     /// Per-domain TLS certificate cache shared with c2n `GET /tls-cert-status` and all
     /// `DomainCertResolver` listeners built from this runner (`acme` feature).
     #[cfg(feature = "acme")]
@@ -142,14 +135,6 @@ pub struct ControlRunner {
     #[cfg(feature = "acme")]
     cert_renewal: ts_control::CertRenewalHandle,
 }
-
-/// The number of consecutive failed automatic-reauth attempts after which the runner gives up
-/// re-arming reauth and flips the device to the terminal [`DeviceState::Expired`] (the circuit
-/// breaker from the design's deferred-question Q1). A one-shot auth key was consumed by the first
-/// registration, so an auto re-register with it cannot succeed; this bounds that case to today's
-/// terminal behavior instead of an indefinite `Reauthenticating` spell. The first arrival fires the
-/// reauth; each subsequent expired self-node while still reauthenticating counts toward this cap.
-pub(crate) const MAX_REAUTH_ATTEMPTS: u32 = 3;
 
 /// The tracing target of the runner's events, which [`Backend`] logs under too.
 pub(crate) const LOG_TARGET: &str = module_path!();
@@ -612,7 +597,7 @@ impl kameo::Actor for ControlRunner {
         // control sent this run (`control/controlclient/direct.go:653`, set at `:1260`), so the
         // re-authentication waits for the first live map that confirms it.
         if replayed.blocked {
-            backend.on_self_expiry(ExpiryAction::Expired);
+            backend.on_self_expiry();
         }
         // The netmap stream is attached: the node is up. The stream `Next` handler keeps this
         // current (and flips to `Expired` if the self-node's key lapses). The epoch is published
@@ -628,6 +613,7 @@ impl kameo::Actor for ControlRunner {
         let client_clock = sideband.control_time.clone();
         let tasks = vec![
             spawn_status_pump(statuses, slf.downgrade()),
+            watch_unlock(params.tka_authority.subscribe(), slf.downgrade()),
             spawn_sideband_reader(
                 sideband,
                 epoch_rx,
@@ -680,7 +666,6 @@ impl kameo::Actor for ControlRunner {
             map_hold,
             self_expiry: SelfExpiryTimer::default(),
             handoff,
-            pending_reauth_key: None,
             #[cfg(feature = "acme")]
             cert_cache,
             #[cfg(feature = "acme")]
@@ -955,141 +940,6 @@ fn retain_tka_status(cell: &watch::Sender<Option<TkaStatus>>, folded: Option<&Tk
 fn retain_self_node(self_node: &watch::Sender<Option<Node>>, incoming: Option<&Node>) {
     if let Some(node) = incoming {
         self_node.send_replace(Some(node.clone()));
-    }
-}
-
-/// What to do when control delivers a self-node whose node-key expiry has passed — the decision
-/// behind the `on_map_frame` handler's expiry branch, factored into a pure function so the
-/// full input matrix is unit-testable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ExpiryAction {
-    /// The key is not expired — the node is up. (`→ DeviceState::Running`.)
-    Running,
-    /// The key expired and auto-reauth is permitted (auth key retained, reauth enabled, TKA NOT
-    /// enforcing): rotate the node key + re-register (`→ DeviceState::Reauthenticating` +
-    /// `Command::Reauth`).
-    Reauthenticate,
-    /// The key expired and auto-reauth is NOT permitted (no auth key, reauth disabled, or TKA
-    /// enforcing): fall back to today's terminal behavior (`→ DeviceState::Expired`).
-    Expired,
-}
-
-/// Decide the action for an expired-or-not self node (pure; the live handler at
-/// `on_map_frame` applies it). Go's `ipnlocal` runs `doLogin` (rotate the node key +
-/// re-register with the stored auth key) when an auth-key node's key expires; this fork does the
-/// same, gated by three safety conditions:
-///
-/// - `key_expired` — control reported the self-node's key expiry is in the past.
-/// - `has_auth_key` — a usable auth key is retained for a non-interactive re-register (without one
-///   there is nothing to re-register with → fall back to `Expired`, today's behavior).
-/// - `reauth_enabled` — the `reauth_on_expiry` config opt-out is on (default true).
-/// - `tka_active` — Tailnet Lock enforcement is currently active. **Hard safety gate:** a node-key
-///   rotation on a locked tailnet would install an UNSIGNED key, locking the node out of locked
-///   peers (the TKA re-sign is a separate follow-up — see `keystate.rs` `rotate_node_key`). So when
-///   the lock is enforcing, never rotate — fall back to `Expired`.
-///
-/// Truth table: not expired → `Running`; expired AND auth-key AND reauth-enabled AND NOT TKA →
-/// `Reauthenticate`; otherwise → `Expired`.
-pub(crate) fn expiry_action(
-    key_expired: bool,
-    has_auth_key: bool,
-    reauth_enabled: bool,
-    tka_active: bool,
-) -> ExpiryAction {
-    if !key_expired {
-        return ExpiryAction::Running;
-    }
-    if has_auth_key && reauth_enabled && !tka_active {
-        ExpiryAction::Reauthenticate
-    } else {
-        ExpiryAction::Expired
-    }
-}
-
-/// The outcome of one step of the bounded reauth sub-state-machine: the device state to publish, the
-/// updated consecutive-attempt counter, and whether to fire the one-shot `Command::Reauth` this step.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ReauthStep {
-    /// The device state to publish for this self-node.
-    pub next: ReauthState,
-    /// The consecutive-failed-reauth counter after this step (the caller stores it back).
-    pub attempts: u32,
-    /// Whether to fire the one-shot `Command::Reauth` (rotate + re-register) this step. Set ONLY on
-    /// the transition INTO reauthenticating, so the node key rotates at most once per episode.
-    pub fire_reauth: bool,
-}
-
-/// The device state a [`ReauthStep`] resolves to — the subset of [`DeviceState`](crate::DeviceState)
-/// the circuit breaker can produce. Kept as its own enum so the breaker stays pure (no dependency on
-/// the URL-carrying `DeviceState` variants) and the truth table is exhaustively testable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ReauthState {
-    /// The node is up — `→ DeviceState::Running`.
-    Running,
-    /// An automatic re-auth is in flight — `→ DeviceState::Reauthenticating`.
-    Reauthenticating,
-    /// Terminal expiry — `→ DeviceState::Expired` (either the non-reauth path or the breaker tripped).
-    Expired,
-}
-
-/// One step of the bounded reauth sub-state-machine (pure; [`Backend::on_self_node`] stores
-/// the result in its verdict and attempt counter and publishes [`ReauthStep::next`]). This
-/// is the circuit breaker for the design's deferred-question Q1: a one-shot / already-consumed auth
-/// key cannot re-register, so the `Reauthenticate` path must settle rather than loop forever.
-///
-/// Inputs:
-/// - `action` — the [`expiry_action`] verdict for this self-node.
-/// - `already_reauthing` — whether the published state is currently
-///   [`DeviceState::Reauthenticating`](crate::DeviceState::Reauthenticating) (the prior reauth has
-///   not yet recovered the node).
-/// - `attempts` — the current consecutive-failed-reauth counter.
-///
-/// Rules:
-/// - `Running` → reset the counter to `0` (the node recovered) and report `Running`.
-/// - `Reauthenticate` while NOT already reauthing → ENTER reauthenticating: counter `= 1`, fire the
-///   one-shot reauth.
-/// - `Reauthenticate` while ALREADY reauthing → the prior reauth did not recover; COUNT it (counter
-///   `+= 1`) and do NOT re-fire (a second rotation would lose the original `OldNodeKey` anchor). At
-///   [`MAX_REAUTH_ATTEMPTS`] the breaker trips to terminal `Expired`; below the cap, stay reauthing.
-/// - `Expired` → terminal; the counter is irrelevant (this path never armed the reauth machine), so
-///   it is reset to `0`.
-pub(crate) fn reauth_circuit_step(
-    action: ExpiryAction,
-    already_reauthing: bool,
-    attempts: u32,
-) -> ReauthStep {
-    match action {
-        ExpiryAction::Running => ReauthStep {
-            next: ReauthState::Running,
-            attempts: 0,
-            fire_reauth: false,
-        },
-        ExpiryAction::Reauthenticate if !already_reauthing => ReauthStep {
-            next: ReauthState::Reauthenticating,
-            attempts: 1,
-            fire_reauth: true,
-        },
-        ExpiryAction::Reauthenticate => {
-            let attempts = attempts.saturating_add(1);
-            if attempts >= MAX_REAUTH_ATTEMPTS {
-                ReauthStep {
-                    next: ReauthState::Expired,
-                    attempts,
-                    fire_reauth: false,
-                }
-            } else {
-                ReauthStep {
-                    next: ReauthState::Reauthenticating,
-                    attempts,
-                    fire_reauth: false,
-                }
-            }
-        }
-        ExpiryAction::Expired => ReauthStep {
-            next: ReauthState::Expired,
-            attempts: 0,
-            fire_reauth: false,
-        },
     }
 }
 
@@ -2714,6 +2564,37 @@ pub(crate) fn accepts(st: &Status, epoch: Epoch, current_login: Option<LoginGen>
             .is_none_or(|auth| Some(auth.login_gen) == current_login)
 }
 
+/// Verified disablement can follow the last map and the expiry wake in
+/// either order. Recheck the current state in the actor, even after a local
+/// disable, without retaining a second timer or replaying a stale map.
+fn watch_unlock(
+    mut authority: watch::Receiver<Option<Arc<ts_tka::Authority>>>,
+    runner: WeakActorRef<ControlRunner>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        while authority.changed().await.is_ok() {
+            if authority.borrow_and_update().is_none() {
+                let Some(runner) = runner.upgrade() else {
+                    break;
+                };
+                if runner.tell(RecheckExpiry).await.is_err() {
+                    break;
+                }
+            }
+        }
+    })
+}
+
+struct RecheckExpiry;
+
+impl Message<RecheckExpiry> for ControlRunner {
+    type Reply = ();
+
+    async fn handle(&mut self, _: RecheckExpiry, _: &mut Context<Self, Self::Reply>) {
+        self.maybe_auto_login();
+    }
+}
+
 /// Hand the client's statuses to the runner one at a time: the next is read only once the
 /// runner's turn for the previous one has finished, so a slow runner makes the client hold its
 /// statuses (and pause at its bound) rather than grow the mailbox.
@@ -2871,7 +2752,6 @@ impl ControlRunner {
         self.params.control_time.send_replace(None);
         // The bus subscribers hold the old epoch's netmap; the next map restates everything.
         self.legacy.reset();
-        self.pending_reauth_key = None;
     }
 
     /// Submit a login goal (Go `Auto.Login`) through [`Backend::submit_login`], with the
@@ -2893,7 +2773,7 @@ impl ControlRunner {
                 self.backend.on_auth_url(url);
             }
             // The rotation stays pending until a map judges another key or the old key
-            // recovers ([`Self::judge_self`]): the old poll may still have expired maps for the
+            // recovers ([`Backend::on_self_node`]): the old poll may still have expired maps for the
             // old key queued behind this result, and they are not the new login's failures.
             // A result that waits for approval commits the new key too, so the same holds.
             AuthKind::Succeeded => tracing::info!("login finished"),
@@ -2901,7 +2781,7 @@ impl ControlRunner {
                 tracing::info!("machine awaiting admin approval to join the tailnet");
             }
             AuthKind::Rejected(reason) => {
-                self.pending_reauth_key = None;
+                self.backend.on_login_rejected();
                 tracing::warn!(%reason, "control rejected the login");
             }
             AuthKind::Failed(failure) => tracing::warn!(
@@ -2912,51 +2792,35 @@ impl ControlRunner {
         }
     }
 
-    /// Judge `node`'s expiry on the local clock ([`expiry_action`]) and say so to the backend: a
-    /// map (`from_map`) is control's word that the node exists, the timer is not. The node key
-    /// rotates only once a live map has named the self node: before that the timer judges the
-    /// cached self, whose expiry Go never rotates for (`control/controlclient/direct.go:653`, the
-    /// expiry is set from a live map at `:1260`).
-    fn judge_self(&mut self, node: &Node, from_map: bool, now: chrono::DateTime<chrono::Utc>) {
-        let confirmed = from_map || self.self_node.borrow().is_some();
-        let action = expiry_action(
-            node.key_expired_at_unix(now.timestamp()),
-            self.params.auth_key.is_some() && confirmed,
-            self.params.config.reauth_on_expiry,
-            self.tka_authority.borrow().is_some(),
-        );
-        // While an automatic rotation from expired key A to a trial key B is still pending
-        // (for example, B is waiting for authorization while the committed-key poll for A keeps
-        // running), repeated expired maps for A must keep the tunnel blocked without advancing the
-        // re-auth counter or replacing B's login goal. Once B commits (or A itself recovers),
-        // judging resumes normally.
-        if self.pending_reauth_key == Some(node.node_key) && action == ExpiryAction::Reauthenticate
+    /// Go blocks on expiry (ipn/ipnlocal/local.go:7194-7199,7311-7314) and
+    /// logs in on restart (:3515-3523). For unattended nodes we submit that
+    /// login once, after publishing Expired and the tunnel block. Only a live
+    /// map confirms the key (control/controlclient/direct.go:653,1260).
+    fn maybe_auto_login(&mut self) {
+        if !self.backend.can_auto_login()
+            || !self.params.config.reauth_on_expiry
+            || self.params.auth_key.is_none()
+            || self.rotation_locked()
         {
-            if from_map {
-                self.backend.on_old_key_expired_map();
-            }
             return;
         }
-        if action == ExpiryAction::Running
-            || self
-                .pending_reauth_key
-                .is_some_and(|key| key != node.node_key)
-        {
-            self.pending_reauth_key = None;
-        }
-        let reauth = match from_map {
-            true => self.backend.on_self_node(action),
-            false => self.backend.on_self_expiry(action),
+        let Some(key) = self.self_node.borrow().as_ref().map(|node| node.node_key) else {
+            return;
         };
-        if reauth {
-            tracing::info!(
-                "self node-key expired; starting automatic re-auth (rotate node key + \
-                 re-register with stored auth key)"
-            );
-            if self.prepare_and_send_login(LoginFlags { new_node_key: true }) {
-                self.pending_reauth_key = Some(node.node_key);
-            }
+        if self.prepare_and_send_login(LoginFlags { new_node_key: true }) {
+            self.backend.on_auto_login(key);
         }
+    }
+
+    /// Until live re-signing (Go control/controlclient/direct.go:741-751),
+    /// never send an unsigned replacement, including during bootstrap.
+    fn rotation_locked(&self) -> bool {
+        self.tka_authority.borrow().is_some()
+            || self
+                .tka
+                .borrow()
+                .as_ref()
+                .is_some_and(TkaStatus::is_enabled)
     }
 
     /// Publish [`Block`] if the backend is blocked and `was_blocked` says it was not.
@@ -2979,28 +2843,12 @@ impl ControlRunner {
         ctx: &mut Context<Self, ()>,
     ) {
         if let Some(node) = msg.node.as_ref() {
-            // Reflect node-key expiry into the device state. Control delivering a self-node
-            // whose key is in the past means the node must re-authenticate; the arrival of a
-            // fresh (non-expired) self-node confirms we are Running (recovering the state if a
-            // prior update had flipped it to Expired/Reauthenticating). On expiry, decide
-            // between an automatic re-auth (Go `doLogin`: rotate key + re-register with the
-            // stored auth key) and the terminal Expired state via the pure `expiry_action`:
-            //   - auth key retained, reauth enabled, and TKA NOT enforcing → Reauthenticate.
-            //   - otherwise → Expired (no auth key / reauth disabled / TKA-locked).
-            // The TKA gate is a hard safety constraint: rotating on a locked tailnet would
-            // install an unsigned key and lock this node out of locked peers (the TKA re-sign
-            // is a separate follow-up). Recovery from Reauthenticating is automatic — the next
-            // good self-node flips back to Running at this same handler.
             let was_blocked = self.backend.blocked();
-            // Bounded reauth sub-state-machine (circuit breaker): `Backend::on_self_node` runs one
-            // step of the pure `reauth_circuit_step` against its own verdict and attempt counter,
-            // publishes the result, and says whether to fire the one-shot reauth (only on entry,
-            // so the node key rotates at most once per episode — a second rotation would lose the
-            // original `OldNodeKey` anchor). At `MAX_REAUTH_ATTEMPTS` it trips to terminal
-            // `Expired`. A repeated expired self node is counted even when the published state
-            // does not change.
             let now = local_now();
-            self.judge_self(node, true, now);
+            self.backend.on_self_node(
+                node.key_expired_at_unix(now.timestamp())
+                    .then_some(node.node_key),
+            );
             // The block goes out at once, never behind a map held for a sync. Go stores
             // `keyExpired` on arrival (`local.go:1995-2002`), before the sync (`:2106-2107`), and
             // runs the state machine after it (`:2244`): the runner blocks at the first of these.
@@ -3020,18 +2868,8 @@ impl ControlRunner {
             let now = local_now();
             if node.key_expired_at_unix(now.timestamp()) {
                 let was_blocked = self.backend.blocked();
-                // Keep the pending expiry wake when enforced Tailnet Lock is the only reason
-                // automatic reauth cannot run yet: this map may start a verified disablement
-                // below, and the original wake can then recheck the lock and trigger reauth
-                // without sending a second `Block` while the backend is already blocked.
-                let tka_blocks_reauth = self.tka_authority.borrow().is_some()
-                    && self.params.auth_key.is_some()
-                    && self.self_node.borrow().is_some()
-                    && self.params.config.reauth_on_expiry;
-                if !tka_blocks_reauth {
-                    self.self_expiry.cancel();
-                }
-                self.judge_self(&node, false, now);
+                self.self_expiry.cancel();
+                self.backend.on_self_expiry();
                 self.block_if_flipped(was_blocked).await;
             }
         }
@@ -3069,6 +2907,7 @@ impl ControlRunner {
         // the bus is not installing it.
         self.maybe_sync_tka(lock, msg, install, self_key, ctx.actor_ref().clone())
             .await;
+        self.maybe_auto_login();
     }
 }
 
@@ -3249,7 +3088,7 @@ impl Message<SelfExpiryWake> for ControlRunner {
         if wake.epoch != self.backend.epoch() || wake.generation != self.self_expiry.generation {
             return;
         }
-        let Some((node, at)) = self.self_expiry.armed.clone() else {
+        let Some((_, at)) = self.self_expiry.armed.clone() else {
             return;
         };
         let now = local_now();
@@ -3261,8 +3100,9 @@ impl Message<SelfExpiryWake> for ControlRunner {
         }
         self.self_expiry.armed = None;
         let was_blocked = self.backend.blocked();
-        self.judge_self(&node, false, now);
+        self.backend.on_self_expiry();
         self.block_if_flipped(was_blocked).await;
+        self.maybe_auto_login();
     }
 }
 
@@ -4308,238 +4148,6 @@ mod home_region_hysteresis_tests {
             select_home_region(Some(rid(2)), &m, &br).unwrap(),
             rid(2),
             "old raw (20ms) within 10ms of smoothed-best (18ms) keeps via the absolute-diff arm"
-        );
-    }
-}
-
-#[cfg(test)]
-mod expiry_action_tests {
-    use super::{ExpiryAction, expiry_action};
-
-    /// Not expired → `Running`, regardless of the other inputs (the gate fields are only consulted
-    /// once the key is expired).
-    #[test]
-    fn not_expired_is_always_running() {
-        for has_auth_key in [false, true] {
-            for reauth_enabled in [false, true] {
-                for tka_active in [false, true] {
-                    assert_eq!(
-                        expiry_action(false, has_auth_key, reauth_enabled, tka_active),
-                        ExpiryAction::Running,
-                        "a non-expired key is Running for any gate combination"
-                    );
-                }
-            }
-        }
-    }
-
-    /// The ONLY input combination that auto-reauths: expired AND auth key retained AND reauth enabled
-    /// AND TKA not enforcing.
-    #[test]
-    fn expired_with_authkey_reauth_enabled_and_no_tka_reauthenticates() {
-        assert_eq!(
-            expiry_action(true, true, true, false),
-            ExpiryAction::Reauthenticate
-        );
-    }
-
-    /// Every other expired combination falls back to the terminal `Expired` (today's behavior, no
-    /// regression): no auth key, reauth disabled, or TKA enforcing each independently forces Expired.
-    #[test]
-    fn expired_falls_back_to_expired_for_every_other_combination() {
-        // The full expired-input matrix minus the single Reauthenticate cell above.
-        for has_auth_key in [false, true] {
-            for reauth_enabled in [false, true] {
-                for tka_active in [false, true] {
-                    let action = expiry_action(true, has_auth_key, reauth_enabled, tka_active);
-                    if has_auth_key && reauth_enabled && !tka_active {
-                        // The one Reauthenticate cell, asserted above.
-                        assert_eq!(action, ExpiryAction::Reauthenticate);
-                    } else {
-                        assert_eq!(
-                            action,
-                            ExpiryAction::Expired,
-                            "expired with has_auth_key={has_auth_key}, \
-                             reauth_enabled={reauth_enabled}, tka_active={tka_active} must be Expired"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    /// The TKA safety gate in isolation: even with an auth key and reauth enabled, an ACTIVE lock
-    /// forces `Expired` (never rotate an unsigned key on a locked tailnet). This is the hard
-    /// constraint from the design — pinned as its own test so a regression that drops the `!tka_active`
-    /// term is caught explicitly.
-    #[test]
-    fn tka_active_forces_expired_even_when_reauth_would_otherwise_fire() {
-        assert_eq!(
-            expiry_action(true, true, true, true),
-            ExpiryAction::Expired,
-            "an enforcing Tailnet Lock must veto auto-reauth (unsigned-key lockout safety gate)"
-        );
-    }
-
-    /// No auth key forces `Expired`: there is nothing to non-interactively re-register with, so even
-    /// with reauth enabled and no lock the node goes terminal (unchanged from today).
-    #[test]
-    fn no_auth_key_forces_expired() {
-        assert_eq!(
-            expiry_action(true, false, true, false),
-            ExpiryAction::Expired
-        );
-    }
-
-    /// The config opt-out: `reauth_on_expiry=false` forces `Expired` even with an auth key and no
-    /// lock (the conservative posture / historical behavior).
-    #[test]
-    fn reauth_disabled_forces_expired() {
-        assert_eq!(
-            expiry_action(true, true, false, false),
-            ExpiryAction::Expired
-        );
-    }
-}
-
-#[cfg(test)]
-mod reauth_circuit_tests {
-    use super::{ExpiryAction, MAX_REAUTH_ATTEMPTS, ReauthState, reauth_circuit_step};
-
-    /// Entering reauth (a `Reauthenticate` verdict while NOT already reauthenticating) fires the
-    /// one-shot reauth and starts the counter at 1.
-    #[test]
-    fn enter_reauth_fires_once_and_starts_counter() {
-        let step = reauth_circuit_step(ExpiryAction::Reauthenticate, false, 0);
-        assert_eq!(step.next, ReauthState::Reauthenticating);
-        assert_eq!(
-            step.attempts, 1,
-            "the entering attempt starts the counter at 1"
-        );
-        assert!(step.fire_reauth, "entry fires the one-shot Command::Reauth");
-    }
-
-    /// A subsequent expired self-node while ALREADY reauthenticating (prior reauth not recovered)
-    /// counts up but does NOT re-fire — re-firing would rotate the node key a second time and lose the
-    /// original `OldNodeKey` anchor.
-    #[test]
-    fn still_reauthing_counts_but_does_not_refire() {
-        let step = reauth_circuit_step(ExpiryAction::Reauthenticate, true, 1);
-        assert_eq!(step.next, ReauthState::Reauthenticating);
-        assert_eq!(
-            step.attempts, 2,
-            "a non-recovering reauth increments the counter"
-        );
-        assert!(
-            !step.fire_reauth,
-            "must NOT re-fire reauth while already reauthenticating (no second rotation)"
-        );
-    }
-
-    /// At `MAX_REAUTH_ATTEMPTS` consecutive non-recovering reauths, the breaker trips to the terminal
-    /// `Expired` and stops re-arming reauth (the one-shot auth-key case settles instead of looping).
-    #[test]
-    fn trips_to_expired_at_cap() {
-        // One step below the cap still stays reauthenticating.
-        let below =
-            reauth_circuit_step(ExpiryAction::Reauthenticate, true, MAX_REAUTH_ATTEMPTS - 2);
-        assert_eq!(below.next, ReauthState::Reauthenticating);
-        assert!(!below.fire_reauth);
-
-        // The step that reaches the cap flips to terminal Expired and does not fire.
-        let at_cap =
-            reauth_circuit_step(ExpiryAction::Reauthenticate, true, MAX_REAUTH_ATTEMPTS - 1);
-        assert_eq!(at_cap.attempts, MAX_REAUTH_ATTEMPTS);
-        assert_eq!(
-            at_cap.next,
-            ReauthState::Expired,
-            "at the cap the circuit breaker trips to terminal Expired"
-        );
-        assert!(
-            !at_cap.fire_reauth,
-            "a tripped breaker never fires another reauth"
-        );
-    }
-
-    /// A good (non-expired) self-node resets the counter to 0 (the node recovered) — so a later,
-    /// genuine expiry cycle gets a fresh full budget of attempts, never a stale leftover count.
-    #[test]
-    fn running_resets_counter() {
-        let step = reauth_circuit_step(ExpiryAction::Running, true, MAX_REAUTH_ATTEMPTS);
-        assert_eq!(step.next, ReauthState::Running);
-        assert_eq!(
-            step.attempts, 0,
-            "recovery to Running resets the attempt counter"
-        );
-        assert!(!step.fire_reauth);
-    }
-
-    /// The non-reauth terminal path (`expiry_action` → `Expired`: no auth key / reauth disabled /
-    /// TKA-locked) reports `Expired` and never fires reauth; the counter is irrelevant (this path
-    /// never armed the machine), so it resets to 0.
-    #[test]
-    fn expired_action_is_terminal_without_firing() {
-        let step = reauth_circuit_step(ExpiryAction::Expired, false, 0);
-        assert_eq!(step.next, ReauthState::Expired);
-        assert!(!step.fire_reauth);
-        assert_eq!(step.attempts, 0);
-    }
-
-    /// The full episode as the handler drives it, feeding each step's `attempts` into the next: a
-    /// one-shot auth key that never recovers fires reauth exactly ONCE, counts each repeated expired
-    /// self-node, and settles on terminal `Expired` at the cap — never an indefinite `Reauthenticating`
-    /// spell and never a second rotation.
-    #[test]
-    fn full_episode_one_shot_key_settles_at_expired_after_one_fire() {
-        // Step 1: first expired self-node (state was Running → not already reauthing): enter + fire.
-        let s1 = reauth_circuit_step(ExpiryAction::Reauthenticate, false, 0);
-        assert_eq!(s1.next, ReauthState::Reauthenticating);
-        assert!(s1.fire_reauth);
-        let mut attempts = s1.attempts;
-        let mut fires = 1; // counted the one fire
-
-        // Steps 2..: still expired while reauthenticating — count only, never re-fire — until the cap.
-        loop {
-            let s = reauth_circuit_step(ExpiryAction::Reauthenticate, true, attempts);
-            if s.fire_reauth {
-                fires += 1;
-            }
-            attempts = s.attempts;
-            if s.next == ReauthState::Expired {
-                break;
-            }
-            assert_eq!(s.next, ReauthState::Reauthenticating);
-            assert!(attempts < MAX_REAUTH_ATTEMPTS);
-        }
-
-        assert_eq!(attempts, MAX_REAUTH_ATTEMPTS, "settles exactly at the cap");
-        assert_eq!(
-            fires, 1,
-            "reauth (and thus a node-key rotation) fires exactly once across the whole episode"
-        );
-    }
-
-    /// Recovery then a fresh failing episode: `Reauthenticating → Running` (reset) → a later expiry
-    /// re-enters and re-fires. Proves the reset gives the next episode a full attempt budget rather
-    /// than carrying a stale count that would trip the breaker early.
-    #[test]
-    fn recovery_then_new_episode_re_fires() {
-        // Episode 1 entry.
-        let e1 = reauth_circuit_step(ExpiryAction::Reauthenticate, false, 0);
-        assert!(e1.fire_reauth);
-        // A non-recovering step, then recovery to Running resets.
-        let mid = reauth_circuit_step(ExpiryAction::Reauthenticate, true, e1.attempts);
-        assert_eq!(mid.attempts, 2);
-        let recovered = reauth_circuit_step(ExpiryAction::Running, true, mid.attempts);
-        assert_eq!(recovered.attempts, 0);
-
-        // Episode 2: a fresh expiry (state is Running again → not already reauthing) re-enters + fires.
-        let e2 = reauth_circuit_step(ExpiryAction::Reauthenticate, false, recovered.attempts);
-        assert_eq!(e2.next, ReauthState::Reauthenticating);
-        assert_eq!(e2.attempts, 1, "the new episode starts fresh at 1");
-        assert!(
-            e2.fire_reauth,
-            "a new episode after recovery fires reauth again"
         );
     }
 }

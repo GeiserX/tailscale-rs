@@ -195,6 +195,7 @@ struct Setup {
     auth_key: bool,
     /// Keep the test control client's command channel open so login submissions succeed.
     open_commands: bool,
+    disable_reauth: bool,
     /// Hold the registration until the test sends: `true` lets it finish, `false` fails the
     /// start-up. The rig then does not wait for the runner to start.
     hold: Option<(
@@ -262,6 +263,7 @@ impl Rig {
         let config = ts_control::Config {
             server_url: server.parse().unwrap(),
             netmap_cache_dir: cache_dir.clone(),
+            reauth_on_expiry: !setup.disable_reauth,
             ..ts_control::Config::default()
         };
         let unused = LoginGen::next();
@@ -1191,7 +1193,12 @@ async fn a_logout_after_a_removal_stays_blocked_until_a_map_decides() {
 #[tokio::test(start_paused = true)]
 async fn the_self_timer_does_not_clear_a_removal() {
     let _clock = test_clock::install(at(0));
-    let rig = Rig::start().await;
+    let rig = Rig::with(Setup {
+        auth_key: true,
+        open_commands: true,
+        ..Setup::default()
+    })
+    .await;
     rig.map(E0, Some(at(60)), &[row("a", 2, 2)]).await;
     rig.status(rig.removed()).await;
     rig.state(DeviceState::NodeRemoved).await;
@@ -1220,6 +1227,49 @@ async fn the_self_timer_does_not_clear_a_removal() {
         "the timer fired and left it"
     );
     assert_eq!(rig.blocks().await, 1, "no block of its own");
+    assert_eq!(rig.runner.ask(CurrentLogin).await.unwrap().0, rig.login);
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_login_per_expiry_after_withdrawal() {
+    let _clock = test_clock::install(at(0));
+    for (auth_key, disable_reauth) in [(true, false), (true, true), (false, false)] {
+        let rig = Rig::with(Setup {
+            auth_key,
+            disable_reauth,
+            open_commands: true,
+            ..Setup::default()
+        })
+        .await;
+        rig.map(E0, Some(at(-60)), &[]).await;
+        let goal = rig.runner.ask(CurrentLogin).await.unwrap().0;
+        if !auth_key || disable_reauth {
+            assert_eq!(goal, rig.login);
+            rig.state(DeviceState::Expired).await;
+            continue;
+        }
+        assert_ne!(goal, rig.login);
+        crate::backend::PUBLISHED.with_borrow(|states| {
+            assert!(states.ends_with(&[DeviceState::Expired, DeviceState::Reauthenticating]));
+        });
+        rig.status(Status {
+            auth: Some(AuthOutcome {
+                login_gen: goal,
+                kind: AuthKind::Rejected("consumed".into()),
+            }),
+            ..rig.login_result(AuthKind::Succeeded)
+        })
+        .await;
+        rig.state(DeviceState::Expired).await;
+        for _ in 0..5 {
+            rig.map(E0, Some(at(-60)), &[]).await;
+            assert_eq!(rig.runner.ask(CurrentLogin).await.unwrap().0, goal);
+        }
+        rig.map(E0, Some(at(600)), &[]).await;
+        rig.state(DeviceState::Running).await;
+        rig.map(E0, Some(at(-60)), &[]).await;
+        assert_ne!(rig.runner.ask(CurrentLogin).await.unwrap().0, goal);
+    }
 }
 
 /// Go judges the self key on every netmap, not only on one that restates the self node
@@ -1380,6 +1430,7 @@ mod replay {
                 cache_with("expired-authkey", &self_json(&rfc3339(-60), key), PEER)
             })),
             auth_key: true,
+            open_commands: true,
             ..Setup::default()
         })
         .await;
@@ -1400,6 +1451,7 @@ mod replay {
                 cache_with("later-authkey", &self_json(&rfc3339(60), key), PEER)
             })),
             auth_key: true,
+            open_commands: true,
             ..Setup::default()
         })
         .await;
@@ -1413,8 +1465,7 @@ mod replay {
     }
 
     /// Repeated expired maps for the old key A while an automatic rotation to trial key B is still
-    /// pending must keep the tunnel blocked without advancing the re-auth circuit breaker or
-    /// replacing B; once B commits, B's own maps are judged normally.
+    /// pending must keep the tunnel blocked without replacing B; once B commits, B's own maps are judged normally.
     #[tokio::test(start_paused = true)]
     async fn old_key_expired_maps_do_not_exhaust_pending_rotation() {
         let _clock = test_clock::install(at(0));
@@ -1429,7 +1480,7 @@ mod replay {
         rig.state(DeviceState::Running).await;
         let login_before = rig.runner.ask(CurrentLogin).await.unwrap().0;
 
-        // First expired map for A starts automatic reauth (attempt 1) and blocks the tunnel.
+        // First expired map for A starts automatic reauth and blocks the tunnel.
         rig.map(E0, Some(at(-60)), &peers).await;
         rig.state(DeviceState::Reauthenticating).await;
         assert!(rig.last().withdrawn);
@@ -1437,9 +1488,8 @@ mod replay {
         assert_ne!(login_b, login_before, "automatic reauth submitted goal B");
 
         // Repeated expired maps for the same old key A (e.g. committed-key poll reconnects while
-        // B waits for authorization) must keep the tunnel blocked without advancing the re-auth
-        // counter or replacing B's login goal.
-        for _ in 0..(crate::control_runner::MAX_REAUTH_ATTEMPTS + 2) {
+        // B waits for authorization) must keep the tunnel blocked without replacing B's login goal.
+        for _ in 0..5 {
             rig.map(E0, Some(at(-60)), &peers).await;
             rig.settle().await;
             assert_eq!(*rig.state.borrow(), DeviceState::Reauthenticating);
@@ -1452,9 +1502,9 @@ mod replay {
         }
 
         // Once the new key B commits and delivers a map, B is judged normally: if B itself is
-        // still expired, the remaining attempts trip the breaker to Expired.
+        // still expired, stay Expired until a live map.
         let key_b = ts_keys::NodeKeyPair::new().public;
-        for _ in 1..crate::control_runner::MAX_REAUTH_ATTEMPTS {
+        for _ in 0..2 {
             rig.status(map_status(
                 E0,
                 rig.self_node(key_b, Some(at(-60))),
@@ -1467,17 +1517,16 @@ mod replay {
     }
 
     /// Expired maps for the old key A that the old poll queued are not the new login's failures,
-    /// even when they are handled after that login's result: they must not trip the re-auth
-    /// circuit breaker before a map for the new key decides.
+    /// even when they are handled after that login's result: they must not trigger another login before a map for the new key decides.
     #[tokio::test(start_paused = true)]
-    async fn old_key_expired_maps_after_the_login_result_do_not_trip_the_breaker() {
+    async fn old_key_expired_maps_after_the_login_result_keep_the_goal() {
         old_key_expired_maps_after(AuthKind::Succeeded).await;
     }
 
     /// A login that waits for admin approval has committed the new key as well, so the old
-    /// poll's queued maps must not trip the breaker while the node waits.
+    /// poll's queued maps must keep the goal while the node waits.
     #[tokio::test(start_paused = true)]
-    async fn old_key_expired_maps_while_awaiting_approval_do_not_trip_the_breaker() {
+    async fn old_key_expired_maps_while_awaiting_approval_keep_the_goal() {
         old_key_expired_maps_after(AuthKind::NeedsMachineApproval).await;
     }
 
@@ -1508,7 +1557,7 @@ mod replay {
         let waiting = rig.state.borrow().clone();
         assert_ne!(waiting, DeviceState::Expired);
 
-        for _ in 0..crate::control_runner::MAX_REAUTH_ATTEMPTS + 1 {
+        for _ in 0..5 {
             rig.map(E0, Some(at(-60)), &peers).await;
             rig.settle().await;
             assert_eq!(*rig.state.borrow(), waiting);
@@ -1532,11 +1581,10 @@ mod replay {
         rig.state(DeviceState::Running).await;
     }
 
-    /// The pass for old-key maps ends once a map judges the new key: expired maps for the new
-    /// key count against the re-auth breaker again, so a new key that is expired too ends in
-    /// `Expired` instead of waiting forever.
+    /// Go commits on a URL-free response (control/controlclient/direct.go:892-899).
+    /// A replacement that is already expired must not trigger a chain of new rotations.
     #[tokio::test(start_paused = true)]
-    async fn expired_maps_for_the_new_key_still_trip_the_breaker() {
+    async fn an_expired_replacement_does_not_start_another_rotation() {
         let _clock = test_clock::install(at(0));
         let rig = Rig::with(Setup {
             auth_key: true,
@@ -1563,8 +1611,7 @@ mod replay {
         assert_eq!(*rig.state.borrow(), DeviceState::Reauthenticating);
 
         let key_b = ts_keys::NodeKeyPair::new().public;
-        // The rotation to B was attempt 1.
-        for _ in 1..crate::control_runner::MAX_REAUTH_ATTEMPTS {
+        for _ in 0..2 {
             rig.status(map_status(
                 E0,
                 rig.self_node(key_b, Some(at(-60))),
@@ -1575,6 +1622,7 @@ mod replay {
             rig.settle().await;
         }
         rig.state(DeviceState::Expired).await;
+        assert_eq!(rig.runner.ask(CurrentLogin).await.unwrap().0, login_b);
     }
 
     /// A cache without a self node says nothing about the key: nothing is stamped.
@@ -2125,12 +2173,19 @@ fn an_unrepresentable_expiry_has_no_deadline() {
     assert!(super::expiry_deadline(node(at(60)), now).is_some());
 }
 
-/// An omitted-self map arriving after a forward wall-clock step blocks immediately, but keeps the
-/// pending expiry wake armed when enforced Tailnet Lock is what prevents automatic reauth. Once
-/// verified disablement clears the authority before the wake fires, the wake rechecks the lock and
-/// starts automatic reauth without publishing a second `Block`.
+/// Both paths publish Expired once. Verified disablement must reconsider it
+/// without a second wake or a map (Go ipn/ipnlocal/local.go:1995-2002,2106-2107).
 #[tokio::test(start_paused = true)]
-async fn omitted_self_map_keeps_expiry_wake_when_tka_blocks_reauth() {
+async fn unlock_after_expiry_wake_starts_login_without_a_map() {
+    unlock_after_expiry(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn unlock_after_omitted_self_expiry_needs_no_second_wake() {
+    unlock_after_expiry(true).await;
+}
+
+async fn unlock_after_expiry(omitted_self: bool) {
     use ed25519_dalek::SigningKey;
 
     let _clock = test_clock::install(at(0));
@@ -2166,31 +2221,23 @@ async fn omitted_self_map_keeps_expiry_wake_when_tka_blocks_reauth() {
         .await
         .unwrap();
 
-    // Forward wall-clock step past expiry while tokio's monotonic sleep is still running.
-    let _stepped = test_clock::install(at(100));
-
-    // A continuing map with the unchanged self node projects `StateUpdate.node = None`.
-    let mut continuing = map_status(E0, me, &[], None);
-    if let Some(ref mut map) = continuing.map
-        && let MapChange::Rebuild { ref mut open, .. } = map.change
-    {
-        *open = SessionOpen::Continuing;
+    if omitted_self {
+        let _stepped = test_clock::install(at(100));
+        let mut continuing = map_status(E0, me, &[], None);
+        if let Some(ref mut map) = continuing.map
+            && let MapChange::Rebuild { ref mut open, .. } = map.change
+        {
+            *open = SessionOpen::Continuing;
+        }
+        rig.status(continuing).await;
+    } else {
+        tokio::time::advance(Duration::from_secs(71)).await;
     }
-    rig.status(continuing).await;
     rig.state(DeviceState::Expired).await;
     assert_eq!(rig.blocks().await, 1, "expired map blocks at once");
-    assert_eq!(
-        rig.runner.ask(TimerState).await.unwrap().2,
-        Some(at(70)),
-        "pending expiry wake must stay armed while Tailnet Lock blocks reauth"
-    );
-
-    // Verified disablement clears the authority before the original wake fires.
+    assert_eq!(rig.runner.ask(TimerState).await.unwrap().2, None);
+    assert_eq!(rig.runner.ask(CurrentLogin).await.unwrap().0, rig.login);
     rig.runner.ask(SetTkaAuthority(None)).await.unwrap();
-
-    // Original wake fires: rechecks the lock and triggers automatic reauth with no second Block.
-    tokio::time::advance(Duration::from_secs(71)).await;
-    rig.settle().await;
     rig.state(DeviceState::Reauthenticating).await;
     assert_eq!(
         rig.blocks().await,
