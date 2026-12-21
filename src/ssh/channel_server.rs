@@ -853,6 +853,14 @@ async fn run_channel_worker<H, InitFut, CloseFut>(
         if let Err(e) = result {
             let e = e.into();
             tracing::error!(error = %e, %channel_id, ?evt, "handling event");
+            // End the session before closing the channel. Go cancels the session context when its
+            // stdin copy fails, which kills the process (ssh/tailssh/tailssh.go:1556-1561); a
+            // closed channel alone would leave a shell running until its terminal or the session
+            // deadline ended it.
+            if let Err(e) = handler.handle_event(&ChannelEvent::Close).await {
+                let e = e.into();
+                tracing::error!(error = %e, %channel_id, "handling close after an event error");
+            }
             close_channel().await;
             break;
         }
@@ -2156,6 +2164,57 @@ mod tests {
             .expect("the handler must run to completion")
             .expect("the handler must not be aborted");
         assert_eq!(seen, ["Eof", "Close"]);
+    }
+
+    /// A handler that fails an event gets a Close before the channel is closed, so the session it
+    /// runs ends with the channel instead of outliving it.
+    #[tokio::test]
+    async fn failed_event_delivers_close_before_closing_the_channel() {
+        use std::sync::{Arc, Mutex};
+
+        use russh::keys::ssh_encoding::Decode as _;
+
+        struct FailingHandler(Arc<Mutex<Vec<String>>>);
+
+        impl super::EventHandler for FailingHandler {
+            type Error = std::io::Error;
+
+            async fn handle_event(
+                &mut self,
+                event: &super::ChannelEvent,
+            ) -> Result<(), Self::Error> {
+                self.0.lock().unwrap().push(format!("{event:?}"));
+                match event {
+                    super::ChannelEvent::Data(_) => Err(std::io::Error::other("pty write failed")),
+                    _ => Ok(()),
+                }
+            }
+        }
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let channel = russh::ChannelId::decode(&mut &[0u8, 0, 0, 10][..]).unwrap();
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+        let handler_log = log.clone();
+        let close_log = log.clone();
+        let state = super::ChannelState::spawn_worker(
+            channel,
+            async move { Ok(FailingHandler(handler_log)) },
+            async move || {
+                close_log.lock().unwrap().push("channel closed".to_owned());
+                let _ = closed_tx.send(());
+            },
+        );
+        state.send(super::ChannelEvent::Data(b"x".to_vec()));
+        tokio::time::timeout(std::time::Duration::from_secs(5), closed_rx)
+            .await
+            .expect("the failed event closes the channel")
+            .expect("close_channel runs");
+        assert_eq!(
+            *log.lock().unwrap(),
+            ["Data([120])", "Close", "channel closed"],
+            "the handler sees Close before the channel is closed"
+        );
+        drop(state);
     }
 
     #[tokio::test]

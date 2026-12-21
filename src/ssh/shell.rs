@@ -586,6 +586,59 @@ pub struct ShellHandler {
     /// Not a shared `Mutex<Child>`, so `Close`/`Signal` never block on an unbounded
     /// `child.wait().await`.
     child_pid: Arc<ChildPid>,
+    /// Whether the client's input is still open, and where it left the shell's input line.
+    stdin: StdinState,
+}
+
+/// The terminal's end-of-file character (`VEOF`, Ctrl-D), as every POSIX `stty sane` sets it.
+const VEOF: u8 = 0x04;
+
+/// Client input as the shell's pty sees it.
+///
+/// Go keeps the process running when the client's stdin ends: it closes its stdin writer and
+/// waits for the process (ssh/tailssh/tailssh.go:1551-1561). A client that does not request a pty
+/// gets pipes there, so the shell reads end-of-file and exits once it has run its input, which is
+/// what `echo cmd | ssh host` depends on. This server always gives the shell a pty, so it delivers
+/// that end-of-file the way a terminal does: with `VEOF` at the start of a line.
+#[derive(Debug)]
+struct StdinState {
+    open: bool,
+    /// Whether the last byte forwarded ended a line, so one `VEOF` reads as end-of-file. Inside a
+    /// line, a first `VEOF` only hands the partial line to the reader.
+    at_line_start: bool,
+}
+
+impl StdinState {
+    fn new() -> Self {
+        Self {
+            open: true,
+            at_line_start: true,
+        }
+    }
+
+    /// Whether to forward `bytes` to the pty. Data after EOF breaks the SSH protocol, and is
+    /// dropped.
+    fn on_data(&mut self, bytes: &[u8]) -> bool {
+        if !self.open {
+            return false;
+        }
+        if let Some(&last) = bytes.last() {
+            self.at_line_start = matches!(last, b'\n' | b'\r');
+        }
+        true
+    }
+
+    /// The bytes that make the shell read end-of-file, or nothing on a repeated EOF.
+    fn on_eof(&mut self) -> &'static [u8] {
+        if !std::mem::replace(&mut self.open, false) {
+            return &[];
+        }
+        if self.at_line_start {
+            &[VEOF]
+        } else {
+            &[VEOF, VEOF]
+        }
+    }
 }
 
 impl ShellHandler {
@@ -826,14 +879,19 @@ impl ChannelHandler for ShellHandler {
             channel_id,
             pty_write,
             child_pid,
+            stdin: StdinState::new(),
         })
     }
 
     async fn handle_event(&mut self, event: &ChannelEvent) -> Result<(), Self::Error> {
         match event {
             ChannelEvent::Data(bytes) => {
-                self.pty_write.write_all(bytes).await?;
-                self.pty_write.flush().await?;
+                if self.stdin.on_data(bytes) {
+                    self.pty_write.write_all(bytes).await?;
+                    self.pty_write.flush().await?;
+                } else {
+                    tracing::debug!(channel_id = %self.channel_id, "ssh: data after EOF dropped");
+                }
             }
             ChannelEvent::Resize { width, height } => {
                 // `pty-req` initial size and later `window-change` both arrive here. Issue
@@ -849,8 +907,18 @@ impl ChannelHandler for ShellHandler {
                     tracing::debug!(?sig, "ssh: unhandled signal; not forwarding");
                 }
             }
-            ChannelEvent::Close | ChannelEvent::Eof => {
-                tracing::debug!(channel_id = %self.channel_id, ?event, "ssh: closing shell");
+            ChannelEvent::Eof => {
+                // The shell keeps running and ends on its own once it reads end-of-file, as in Go.
+                // A channel close still kills it.
+                let eof = self.stdin.on_eof();
+                if !eof.is_empty() {
+                    tracing::debug!(channel_id = %self.channel_id, "ssh: client input ended");
+                    self.pty_write.write_all(eof).await?;
+                    self.pty_write.flush().await?;
+                }
+            }
+            ChannelEvent::Close => {
+                tracing::debug!(channel_id = %self.channel_id, "ssh: closing shell");
                 self.kill_child();
             }
         }
@@ -1188,6 +1256,89 @@ mod tests {
                 .is_err(),
             "no cap and no verdict: the session runs on"
         );
+    }
+
+    /// EOF stops client input and never kills the shell. One `VEOF` ends input at a line start,
+    /// two inside a line, none on a repeated EOF, and data after EOF is dropped.
+    #[test]
+    fn stdin_eof_sends_veof_and_drops_later_data() {
+        let mut stdin = StdinState::new();
+        assert_eq!(stdin.on_eof(), &[VEOF], "nothing typed: one VEOF");
+        assert_eq!(stdin.on_eof(), &[] as &[u8], "a repeated EOF sends nothing");
+        assert!(!stdin.on_data(b"late\n"), "data after EOF is dropped");
+
+        let mut stdin = StdinState::new();
+        assert!(stdin.on_data(b"echo hi\n"));
+        assert_eq!(stdin.on_eof(), &[VEOF]);
+
+        let mut stdin = StdinState::new();
+        assert!(stdin.on_data(b"echo hi"));
+        assert!(stdin.on_data(b""), "an empty write keeps the line state");
+        assert_eq!(
+            stdin.on_eof(),
+            &[VEOF, VEOF],
+            "inside a line: flush, then EOF"
+        );
+    }
+
+    /// `echo cmd | ssh host`: the shell runs the piped command, reads end-of-file from the pty and
+    /// exits by itself, as it does over Go's pipes (ssh/tailssh/tailssh.go:1551-1561). Before, EOF
+    /// killed the shell, so the command could be lost.
+    #[tokio::test]
+    async fn a_shell_runs_its_input_and_exits_after_eof() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let (pty, pts) = pty_process::open().expect("open pty");
+        let mut child = pty_process::Command::new("/bin/sh")
+            .env_clear()
+            .env("PATH", DEFAULT_PATH)
+            .env("PS1", "$ ")
+            .kill_on_drop(true)
+            .spawn(pts)
+            .expect("spawn sh");
+        let (mut pty_read, mut pty_write) = pty.into_split();
+
+        let mut stdin = StdinState::new();
+        let input = b"echo ran-$((40 + 2))\n";
+        assert!(stdin.on_data(input));
+        pty_write.write_all(input).await.unwrap();
+        pty_write.write_all(stdin.on_eof()).await.unwrap();
+        pty_write.flush().await.unwrap();
+
+        // The echoed input holds the unexpanded command, so "ran-42" appears only if it ran.
+        let mut out = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut buf = [0u8; 1024];
+            while !String::from_utf8_lossy(&out).contains("ran-42") {
+                match pty_read.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => out.extend_from_slice(&buf[..n]),
+                }
+            }
+        })
+        .await
+        .expect("the command's output arrives");
+        assert!(
+            String::from_utf8_lossy(&out).contains("ran-42"),
+            "the piped command ran: {:?}",
+            String::from_utf8_lossy(&out)
+        );
+        // Keep draining so a shell that prints on exit never blocks on a full pty.
+        let drain = tokio::spawn(async move {
+            let mut buf = [0u8; 1024];
+            while let Ok(n) = pty_read.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+            }
+        });
+        let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+            .await
+            .expect("the shell exits on its own after end-of-file")
+            .expect("wait for sh");
+        assert!(status.success(), "sh exited with {status:?}");
+        drain.abort();
+        drop(pty_write);
     }
 
     /// The shell's process group is killed before the notice is written, so a client that never
