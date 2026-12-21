@@ -1,0 +1,484 @@
+//! The runtime's [`ts_control::Pinger`]: it runs the disco, ICMP and PeerAPI pings control asks
+//! for in a `PingRequest`, as Go's `LocalBackend.Ping` does for `controlclient`
+//! (`ipn/ipnlocal/local.go:5046-5081`).
+//!
+//! TSMP pings are not run yet: the codec exists (`ts_packet::tsmp::TsmpPing`), but the dataplane
+//! has no path to send one and match its pong. A TSMP ping fails with an error, so the control
+//! client logs it and posts nothing, as Go does when its pinger fails.
+
+use core::{net::IpAddr, time::Duration};
+use std::sync::{Arc, OnceLock};
+
+use kameo::actor::WeakActorRef;
+use netstack::CreateSocket;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use ts_control::{Node, PingResult, PingType};
+
+use crate::{
+    control_runner::{self, ControlRunner},
+    direct::{self, DirectManager},
+    netstack_actor::{self, NetstackActor},
+    peer_tracker::{self, PeerTracker},
+};
+
+/// The upper bound on one ping. The control client also bounds the call to 10 s
+/// (`direct.go:1826`); this is the per-path timeout handed to the disco and ICMP senders, and the
+/// PeerAPI client's own timeout (`local.go:5088`).
+const PING_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Most bytes of a PeerAPI response head read before giving up on it.
+const MAX_PEERAPI_HEAD: usize = 8 * 1024;
+
+/// Runs control's pings against the live runtime. Every actor is held weakly: the pinger lives in
+/// the control runner's config, so a strong reference would keep the actors alive past shutdown.
+pub(crate) struct ControlPinger {
+    pub(crate) peer_tracker: WeakActorRef<PeerTracker>,
+    pub(crate) direct: WeakActorRef<DirectManager>,
+    /// `None` in TUN mode, which has no application netstack.
+    pub(crate) netstack: Option<WeakActorRef<NetstackActor>>,
+    /// The control runner, set once it is spawned (it is spawned with this pinger in its config).
+    pub(crate) control: Arc<OnceLock<WeakActorRef<ControlRunner>>>,
+}
+
+/// How a ping target resolved: Go `userspaceEngine.peerForIP` (`wgengine/userspace.go:1282-1297`).
+enum Target {
+    /// One of this node's own addresses.
+    SelfNode,
+    /// The peer that holds the address.
+    Peer(Box<Node>),
+    /// No node holds it.
+    None,
+}
+
+impl ControlPinger {
+    async fn self_node(&self) -> Result<Option<Node>, String> {
+        let control = self
+            .control
+            .get()
+            .and_then(WeakActorRef::upgrade)
+            .ok_or("control runner gone")?;
+        control
+            .ask(control_runner::SelfNode)
+            .await
+            .map_err(|e| format!("self node: {e}"))
+    }
+
+    async fn peer(&self, ip: IpAddr) -> Result<Option<Node>, String> {
+        let peer_tracker = self.peer_tracker.upgrade().ok_or("peer tracker gone")?;
+        peer_tracker
+            .ask(peer_tracker::PeerByTailnetIp { ip })
+            .await
+            .map_err(|e| format!("peer lookup: {e}"))
+    }
+
+    async fn target(&self, ip: IpAddr) -> Result<Target, String> {
+        let own = self.self_node().await?;
+        // A self address never reaches the peer tracker, as Go checks `IsSelf` first.
+        if is_own_address(own.as_ref(), ip) {
+            return Ok(Target::SelfNode);
+        }
+        Ok(match self.peer(ip).await? {
+            Some(node) => Target::Peer(Box::new(node)),
+            None => Target::None,
+        })
+    }
+
+    async fn ping(&self, ip: IpAddr, ping_type: PingType) -> Result<PingResult, String> {
+        if ping_type == PingType::PeerApi {
+            return self.ping_peer_api(ip).await;
+        }
+        let target = self.target(ip).await?;
+        self.ping_target(ip, ping_type, target).await
+    }
+
+    /// Go `userspaceEngine.Ping` (`wgengine/userspace.go:1282-1308`) once the target is known.
+    async fn ping_target(
+        &self,
+        ip: IpAddr,
+        ping_type: PingType,
+        target: Target,
+    ) -> Result<PingResult, String> {
+        let mut res = PingResult {
+            ip: ip.to_string(),
+            ..Default::default()
+        };
+        let peer = match target {
+            Target::None => {
+                res.err = "no matching peer".into();
+                return Ok(res);
+            }
+            Target::SelfNode => {
+                res.err = format!("{ip} is local Tailscale IP");
+                res.is_local_ip = true;
+                return Ok(res);
+            }
+            Target::Peer(peer) => peer,
+        };
+        match ping_type {
+            PingType::Disco => self.ping_disco(&peer, res).await,
+            PingType::Icmp => self.ping_icmp(ip, &peer, res).await,
+            PingType::Tsmp => Err("TSMP ping is not supported yet".into()),
+            other => Err(format!("unsupported ping type {other:?}")),
+        }
+    }
+
+    /// Go `magicsock.Conn.Ping` (`wgengine/magicsock/magicsock.go:1201-1241`). Only the direct
+    /// path is pinged: a peer with no candidate direct path gets no answer here, where Go would
+    /// also report a DERP round trip.
+    async fn ping_disco(&self, peer: &Node, mut res: PingResult) -> Result<PingResult, String> {
+        if let Some(first) = peer.addresses.first() {
+            res.node_ip = first.addr().to_string();
+        }
+        res.node_name = peer.hostname.clone();
+        let Some(disco) = peer.disco_key else {
+            res.err = "unknown peer".into();
+            return Ok(res);
+        };
+        let direct = self.direct.upgrade().ok_or("direct manager gone")?;
+        let sock = direct
+            .ask(direct::SockHandle)
+            .await
+            .map_err(|e| format!("magicsock: {e}"))?
+            .ok_or("local tailscaled stopped")?;
+        let (endpoint, rtt) = sock
+            .ping_now(&disco, PING_TIMEOUT)
+            .await
+            .map_err(|e| format!("disco ping: {e}"))?
+            .ok_or("no disco pong on a direct path")?;
+        res.latency_seconds = rtt.as_secs_f64();
+        res.endpoint = endpoint.to_string();
+        Ok(res)
+    }
+
+    /// Go `userspaceEngine.sendICMPEchoRequest` (`wgengine/userspace.go:1330-1376`): an echo from
+    /// this node's own address of the same family, over the overlay netstack.
+    async fn ping_icmp(
+        &self,
+        ip: IpAddr,
+        peer: &Node,
+        mut res: PingResult,
+    ) -> Result<PingResult, String> {
+        let netstack = self
+            .netstack
+            .as_ref()
+            .and_then(WeakActorRef::upgrade)
+            .ok_or("ICMP ping needs the userspace netstack")?;
+        let (channel,) = netstack
+            .ask(netstack_actor::GetChannel)
+            .await
+            .map_err(|e| format!("netstack: {e}"))?;
+        let src = self.self_ipv4().await?;
+        let rtt = netstack::ping(&channel, src, ip, PING_TIMEOUT)
+            .await
+            .map_err(|e| format!("ICMP ping: {e:?}"))?;
+        res.latency_seconds = rtt.as_secs_f64();
+        res.node_ip = ip.to_string();
+        res.node_name = peer.hostname.clone();
+        Ok(res)
+    }
+
+    async fn self_ipv4(&self) -> Result<core::net::Ipv4Addr, String> {
+        let control = self
+            .control
+            .get()
+            .and_then(WeakActorRef::upgrade)
+            .ok_or("control runner gone")?;
+        control
+            .ask(control_runner::Ipv4)
+            .await
+            .map_err(|e| format!("own address: {e}"))?
+            .ok_or_else(|| "no self address matching address family".into())
+    }
+
+    /// Go `LocalBackend.Ping` for PeerAPI (`ipn/ipnlocal/local.go:5047-5067,5083-5118`): a `HEAD`
+    /// to the peer's PeerAPI base over the tailnet. A failure is reported in the result's `err`,
+    /// with the time it took, so control sees it.
+    async fn ping_peer_api(&self, ip: IpAddr) -> Result<PingResult, String> {
+        let start = tokio::time::Instant::now();
+        let outcome = self.head_peer_api(ip).await;
+        let mut res = PingResult {
+            ip: ip.to_string(),
+            node_ip: ip.to_string(),
+            latency_seconds: start.elapsed().as_secs_f64(),
+            ..Default::default()
+        };
+        match outcome {
+            Ok(node) => res.node_name = node.fqdn(true),
+            Err(err) => res.err = err,
+        }
+        Ok(res)
+    }
+
+    async fn head_peer_api(&self, ip: IpAddr) -> Result<Node, String> {
+        let peer = self
+            .peer(ip)
+            .await?
+            .ok_or_else(|| format!("no peer found with Tailscale IP {ip}"))?;
+        if peer.expired {
+            return Err("peer's node key has expired".into());
+        }
+        // Go `peerAPIBase` picks the peer's address of the family this node has and the matching
+        // `peerapi4`/`peerapi6` port. This engine serves and dials PeerAPI over IPv4 only.
+        let (Some(port), IpAddr::V4(peer_v4)) = (peer.peerapi_port, ip) else {
+            return Err(format!("no PeerAPI base found for peer {} ({ip})", peer.id));
+        };
+        let netstack = self
+            .netstack
+            .as_ref()
+            .and_then(WeakActorRef::upgrade)
+            .ok_or("PeerAPI ping needs the userspace netstack")?;
+        let (channel,) = netstack
+            .ask(netstack_actor::GetChannel)
+            .await
+            .map_err(|e| e.to_string())?;
+        let local = core::net::SocketAddr::new(self.self_ipv4().await?.into(), 0);
+        let dst = core::net::SocketAddr::new(peer_v4.into(), port);
+        let status = tokio::time::timeout(PING_TIMEOUT, async {
+            let mut stream = channel
+                .tcp_connect(local, dst)
+                .await
+                .map_err(|e| format!("dial {dst}: {e:?}"))?;
+            let head = format!("HEAD / HTTP/1.1\r\nHost: {dst}\r\nConnection: close\r\n\r\n");
+            stream
+                .write_all(head.as_bytes())
+                .await
+                .map_err(|e| e.to_string())?;
+            read_status(&mut stream).await
+        })
+        .await
+        .map_err(|_| "context deadline exceeded".to_string())??;
+        if status != 200 {
+            return Err(format!("HTTP status {status}"));
+        }
+        Ok(peer)
+    }
+}
+
+/// Whether `ip` is one of the self node's addresses.
+fn is_own_address(own: Option<&Node>, ip: IpAddr) -> bool {
+    own.is_some_and(|own| own.addresses.iter().any(|p| p.addr() == ip))
+}
+
+/// Read an HTTP/1.1 response head and return its status code.
+async fn read_status<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> Result<u16, String> {
+    let mut head = Vec::with_capacity(512);
+    let mut buf = [0u8; 512];
+    while crate::peerapi_doh::find_header_end(&head).is_none() {
+        if head.len() > MAX_PEERAPI_HEAD {
+            return Err("PeerAPI response head too large".into());
+        }
+        let n = stream.read(&mut buf).await.map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err("unexpected EOF".into());
+        }
+        head.extend_from_slice(&buf[..n]);
+    }
+    parse_status(&head).ok_or_else(|| "malformed HTTP response".into())
+}
+
+/// The status code of an HTTP/1.x status line.
+fn parse_status(head: &[u8]) -> Option<u16> {
+    let line = head.split(|&b| b == b'\r').next()?;
+    let line = core::str::from_utf8(line).ok()?;
+    let mut parts = line.splitn(3, ' ');
+    if !parts.next()?.starts_with("HTTP/1.") {
+        return None;
+    }
+    let code = parts.next()?;
+    if code.len() != 3 {
+        return None;
+    }
+    code.parse().ok()
+}
+
+impl ts_control::Pinger for ControlPinger {
+    fn ping<'a>(
+        &'a self,
+        ip: IpAddr,
+        ping_type: PingType,
+    ) -> core::pin::Pin<
+        Box<dyn core::future::Future<Output = Result<PingResult, String>> + Send + 'a>,
+    > {
+        Box::pin(ControlPinger::ping(self, ip, ping_type))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use kameo::actor::Spawn;
+    use tokio::sync::watch;
+
+    use super::*;
+    use crate::peer_tracker::tka_tests::{no_logout, peer_node, test_env};
+
+    const PEER_IP: &str = "192.0.2.1";
+
+    /// A pinger over a peer tracker that knows `peers` and a real direct manager, with no
+    /// netstack or control runner behind it.
+    async fn pinger_with(
+        peers: Vec<Node>,
+    ) -> (
+        ControlPinger,
+        kameo::actor::ActorRef<PeerTracker>,
+        kameo::actor::ActorRef<DirectManager>,
+    ) {
+        let env = test_env();
+        let tracker = PeerTracker::spawn((
+            env.clone(),
+            watch::channel(None).1,
+            watch::channel(None).1,
+            no_logout(),
+        ));
+        let map = ts_control::FoldedMap {
+            peers: Arc::new(peers.into_iter().map(|p| (p.id, Arc::new(p))).collect()),
+            ..Default::default()
+        };
+        let opening = crate::compat::LegacyProjection::default()
+            .project(ts_control::SessionOpen::Fresh, &map);
+        tracker.ask(Arc::new(opening)).await.unwrap();
+        // The real underlay stack, as `netmon`'s tests stand it up.
+        let dataplane = crate::dataplane::DataplaneActor::spawn(env.clone());
+        let (_home_tx, home_rx) = watch::channel(None);
+        let multiderp =
+            crate::multiderp::Multiderp::spawn((env.clone(), dataplane.clone(), home_rx));
+        let direct = DirectManager::spawn((env, dataplane, multiderp));
+        let pinger = ControlPinger {
+            peer_tracker: tracker.downgrade(),
+            direct: direct.downgrade(),
+            netstack: None,
+            control: Arc::new(OnceLock::new()),
+        };
+        (pinger, tracker, direct)
+    }
+
+    fn peer() -> Node {
+        peer_node("peer", [7; 32], vec![])
+    }
+
+    /// Go `userspaceEngine.Ping` answers, without pinging, for its own address and for an address
+    /// no node holds (`wgengine/userspace.go:1284-1296`), and both answers go to control.
+    #[tokio::test]
+    async fn self_and_unknown_targets_answer_like_go() {
+        let (pinger, _tracker, _direct) = pinger_with(vec![]).await;
+        let ip: IpAddr = "100.64.0.1".parse().unwrap();
+        for ping_type in [PingType::Disco, PingType::Tsmp, PingType::Icmp] {
+            let own = pinger
+                .ping_target(ip, ping_type, Target::SelfNode)
+                .await
+                .unwrap();
+            assert_eq!(
+                own,
+                PingResult {
+                    ip: "100.64.0.1".into(),
+                    err: "100.64.0.1 is local Tailscale IP".into(),
+                    is_local_ip: true,
+                    ..Default::default()
+                },
+                "{ping_type:?}"
+            );
+            let none = pinger
+                .ping_target(ip, ping_type, Target::None)
+                .await
+                .unwrap();
+            assert_eq!(none.err, "no matching peer", "{ping_type:?}");
+            assert!(!none.is_local_ip);
+        }
+    }
+
+    /// A self address is recognised from any of the self node's prefixes.
+    #[test]
+    fn own_addresses_are_recognised() {
+        let own = peer();
+        for ip in ["192.0.2.1", "2001:db8::1"] {
+            assert!(is_own_address(Some(&own), ip.parse().unwrap()), "{ip}");
+        }
+        assert!(!is_own_address(Some(&own), "192.0.2.2".parse().unwrap()));
+        assert!(!is_own_address(None, "192.0.2.1".parse().unwrap()));
+    }
+
+    /// Go `magicsock.Conn.Ping` reports a peer with no disco endpoint as `unknown peer`, with
+    /// the peer's first address and short name filled in (`magicsock.go:1209-1224`).
+    #[tokio::test]
+    async fn disco_ping_to_a_peer_without_disco_key_is_unknown_peer() {
+        let (pinger, _tracker, _direct) = pinger_with(vec![]).await;
+        let ip: IpAddr = PEER_IP.parse().unwrap();
+        let res = pinger
+            .ping_target(ip, PingType::Disco, Target::Peer(Box::new(peer())))
+            .await
+            .unwrap();
+        assert_eq!(res.err, "unknown peer");
+        assert_eq!(res.node_ip, PEER_IP);
+        assert_eq!(res.node_name, "peer");
+    }
+
+    /// A disco ping to a peer with a disco key but no candidate direct path gets no pong, so it is
+    /// a pinger error and nothing is posted, as Go posts nothing when its ping times out.
+    #[tokio::test]
+    async fn disco_ping_without_a_direct_path_is_an_error() {
+        let (pinger, _tracker, _direct) = pinger_with(vec![]).await;
+        let mut peer = peer();
+        peer.disco_key = Some([9; 32].into());
+        let ip: IpAddr = PEER_IP.parse().unwrap();
+        assert!(
+            pinger
+                .ping_target(ip, PingType::Disco, Target::Peer(Box::new(peer)))
+                .await
+                .is_err()
+        );
+    }
+
+    /// No TSMP path exists yet, so a TSMP ping is a pinger error: control is not told anything
+    /// false, as Go posts nothing when its pinger fails.
+    #[tokio::test]
+    async fn tsmp_ping_to_a_peer_is_an_error_for_now() {
+        let (pinger, _tracker, _direct) = pinger_with(vec![]).await;
+        let ip: IpAddr = PEER_IP.parse().unwrap();
+        assert!(
+            pinger
+                .ping_target(ip, PingType::Tsmp, Target::Peer(Box::new(peer())))
+                .await
+                .is_err()
+        );
+    }
+
+    /// Go `pingPeerAPI`'s refusals (`ipn/ipnlocal/local.go:5092-5105`) reach control in the
+    /// result's `err`, with the target as `IP` and `NodeIP` and no node name.
+    #[tokio::test]
+    async fn peer_api_refusals_are_reported_like_go() {
+        let mut expired = peer();
+        expired.id = 2;
+        expired.stable_id = ts_control::StableNodeId("expired".into());
+        expired.addresses = vec!["192.0.2.2/32".parse().unwrap()];
+        expired.tailnet_address.ipv4 = "192.0.2.2/32".parse().unwrap();
+        expired.expired = true;
+        expired.peerapi_port = Some(1234);
+        let (pinger, _tracker, _direct) = pinger_with(vec![peer(), expired]).await;
+
+        for (ip, want) in [
+            ("192.0.2.9", "no peer found with Tailscale IP 192.0.2.9"),
+            ("192.0.2.1", "no PeerAPI base found for peer 1 (192.0.2.1)"),
+            ("192.0.2.2", "peer's node key has expired"),
+        ] {
+            let res = pinger
+                .ping(ip.parse().unwrap(), PingType::PeerApi)
+                .await
+                .unwrap();
+            assert_eq!(res.err, want, "{ip}");
+            assert_eq!(res.ip, ip);
+            assert_eq!(res.node_ip, ip);
+            assert!(res.node_name.is_empty(), "{ip}");
+        }
+    }
+
+    #[test]
+    fn parse_status_reads_the_status_line() {
+        assert_eq!(parse_status(b"HTTP/1.1 200 OK\r\n\r\n"), Some(200));
+        assert_eq!(parse_status(b"HTTP/1.0 404 Not Found\r\n\r\n"), Some(404));
+        assert_eq!(parse_status(b"HTTP/1.1 200\r\n\r\n"), Some(200));
+        assert_eq!(parse_status(b"HTTP/2 200 OK\r\n\r\n"), None);
+        assert_eq!(parse_status(b"HTTP/1.1 20 OK\r\n\r\n"), None);
+        assert_eq!(parse_status(b"garbage"), None);
+    }
+}

@@ -21,6 +21,7 @@ mod backend;
 /// Pcap stream framer for debug packet capture (`CapturePcap`).
 pub mod capture;
 mod compat;
+mod control_pinger;
 /// Control runner.
 pub mod control_runner;
 mod dataplane;
@@ -656,6 +657,19 @@ impl Runtime {
         health.attach_dns_health(dns_health_rx);
         health.attach_router_health(router_health_rx);
 
+        // Control's disco, ICMP and PeerAPI pings run against this runtime (Go passes
+        // `LocalBackend` as `controlclient.Options.Pinger`, `ipn/ipnlocal/local.go:3464`). An
+        // embedder's own pinger wins. The control runner is set once it exists.
+        let pinger_control = Arc::new(std::sync::OnceLock::new());
+        if config.pinger.is_none() {
+            config.pinger = Some(Arc::new(control_pinger::ControlPinger {
+                peer_tracker: peer_tracker.downgrade(),
+                direct: direct.downgrade(),
+                netstack: netstack.clone(),
+                control: pinger_control.clone(),
+            }));
+        }
+
         let control = ControlRunner::spawn_with_mailbox(
             control_runner::Params {
                 config,
@@ -677,6 +691,8 @@ impl Runtime {
             },
             kameo::mailbox::unbounded(),
         );
+        // Only `set` here, once, so it cannot already hold a value.
+        drop(pinger_control.set(control.downgrade()));
 
         security.watch(&control);
 
