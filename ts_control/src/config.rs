@@ -103,6 +103,44 @@ pub enum TransportMode {
     Tun(TunConfig),
 }
 
+/// Firewall integration on a Linux TUN router. Go v1.106.0
+/// `wgengine/router/osrouter/router_linux.go:748-888`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NetfilterMode {
+    /// Leave the firewall alone, withdrawing any rules previously installed.
+    #[default]
+    Off,
+    /// Maintain the Tailscale chains without installing jumps to them.
+    NoDivert,
+    /// Maintain chains, jumps and connection marks.
+    On,
+}
+
+/// Live preferences for the Linux TUN router. Firewall management requires
+/// explicit opt-in for embedders. For Go CLI defaults select [`NetfilterMode::On`]
+/// on supported Linux hosts (v1.106.0 `cmd/tailscale/cli/up.go:127-131,169-174`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct LinuxNetfilter {
+    /// Firewall integration (`--netfilter-mode`).
+    pub mode: NetfilterMode,
+    /// Masquerade forwarded packets from the TUN (`--snat-subnet-routes`).
+    pub snat_subnet_routes: bool,
+    /// Restrict forwarded connections towards the TUN (`--stateful-filtering`).
+    pub stateful_filtering: bool,
+}
+
+impl Default for LinuxNetfilter {
+    fn default() -> Self {
+        Self {
+            mode: NetfilterMode::Off,
+            snat_subnet_routes: true,
+            stateful_filtering: false,
+        }
+    }
+}
+
 /// Transport-only parameters for [`TransportMode::Tun`].
 ///
 /// The node's tailnet *prefix* is deliberately absent: it is assigned by control and only known at
@@ -483,6 +521,10 @@ pub struct Config {
     /// netstack actor or a TUN transport from it. `ts_control` must not depend on `ts_transport_tun`.
     #[serde(default)]
     pub transport_mode: TransportMode,
+
+    /// Local Linux TUN firewall preferences. Never sent to control.
+    #[serde(default)]
+    pub linux_netfilter: LinuxNetfilter,
 
     /// Whether to ask control to wire this node up server-side for Tailscale Funnel
     /// (`HostInfo.WireIngress`, the capver-113 client→control Funnel signal), even when no Funnel
@@ -1073,6 +1115,7 @@ impl Default for Config {
             port_mapper: PortMapperOptions::default(),
             persistent_keepalive_interval: default_persistent_keepalive(),
             transport_mode: TransportMode::default(),
+            linux_netfilter: LinuxNetfilter::default(),
             wire_ingress: false,
             ingress_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             advertise_services: Vec::new(),
@@ -1133,6 +1176,26 @@ mod tests {
 
     fn v6(s: &str) -> ipnet::IpNet {
         ipnet::IpNet::V6(s.parse().unwrap())
+    }
+
+    #[test]
+    fn linux_netfilter_defaults_and_modes() {
+        let old: Config = serde_json::from_str(r#"{"server_url":"https://example.com/"}"#).unwrap();
+        assert_eq!(old.linux_netfilter, LinuxNetfilter::default());
+        assert_eq!(old.linux_netfilter.mode, NetfilterMode::Off);
+        for (name, mode) in [
+            ("on", NetfilterMode::On),
+            ("nodivert", NetfilterMode::NoDivert),
+            ("off", NetfilterMode::Off),
+        ] {
+            let prefs: LinuxNetfilter =
+                serde_json::from_value(serde_json::json!({"mode":name})).unwrap();
+            assert_eq!(prefs.mode, mode);
+            assert!(prefs.snat_subnet_routes);
+            assert!(!prefs.stateful_filtering);
+            assert_eq!(serde_json::to_value(prefs).unwrap()["mode"], name);
+        }
+        assert!(serde_json::from_str::<LinuxNetfilter>(r#"{"mode":"auto"}"#).is_err());
     }
 
     #[test]

@@ -2255,14 +2255,28 @@ impl TunActor {
                 allow_lan_access: self.env.exit_node_allow_lan_access(),
                 lan_subnets: &lan_subnets,
             });
-            host_routes_from_node(
+            let mut routes = host_routes_from_node(
                 &self_node,
                 self.peers.as_deref(),
                 if_name,
                 self.env.accept_routes(),
                 exit_routes,
                 one_cgnat_route,
-            )
+            );
+            // Go v1.106.0 ipn/ipnlocal/local.go:6929-6945,7199-7204.
+            // Withdrawal above uses the empty router config, including mode off.
+            let prefs = *self.env.linux_netfilter_rx.borrow();
+            routes.netfilter = ts_host_net::LinuxNetfilter {
+                mode: match prefs.mode {
+                    ts_control::NetfilterMode::Off => ts_host_net::NetfilterMode::Off,
+                    ts_control::NetfilterMode::NoDivert => ts_host_net::NetfilterMode::NoDivert,
+                    ts_control::NetfilterMode::On => ts_host_net::NetfilterMode::On,
+                },
+                snat_subnet_routes: prefs.snat_subnet_routes,
+                stateful_filtering: prefs.stateful_filtering,
+                remove_cgnat_drop_rule: self_node.has_node_attr("disable-linux-cgnat-drop-rule"),
+            };
+            routes
         };
         let result = self
             .host_guard
@@ -8913,6 +8927,47 @@ mod tests {
                 log.lock().unwrap().route_calls.len(),
                 route_calls_after_recovery
             );
+        }
+
+        #[tokio::test]
+        async fn linux_netfilter_follows_live_prefs_withdrawal_and_recovery() {
+            let (actor, _env, prefs, _dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let (host, log) = FakeHostNet::pair();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            let live = peer_state_with(&[]);
+            let withdrawn = Arc::new(PeerState {
+                withdrawn: true,
+                ..(*live).clone()
+            });
+            let current = || log.lock().unwrap().route_calls.last().unwrap().netfilter;
+            let mut settings = ts_control::LinuxNetfilter {
+                mode: ts_control::NetfilterMode::On,
+                ..Default::default()
+            };
+            prefs.linux_netfilter.send_replace(settings);
+            actor.ask(live.clone()).await.unwrap();
+            assert_eq!(current().mode, ts_host_net::NetfilterMode::On);
+            assert!(current().snat_subnet_routes);
+            settings.mode = ts_control::NetfilterMode::NoDivert;
+            settings.snat_subnet_routes = false;
+            settings.stateful_filtering = true;
+            prefs.linux_netfilter.send_replace(settings);
+            actor.ask(live.clone()).await.unwrap();
+            let expected = current();
+            assert_eq!(expected.mode, ts_host_net::NetfilterMode::NoDivert);
+            assert!(expected.stateful_filtering);
+            assert!(!expected.snat_subnet_routes);
+            actor.ask(withdrawn).await.unwrap();
+            assert_eq!(current(), ts_host_net::LinuxNetfilter::default());
+            actor.ask(live).await.unwrap();
+            assert_eq!(current(), expected);
         }
 
         // Withdrawal builds the empty route set directly without scanning LAN subnets or folding
