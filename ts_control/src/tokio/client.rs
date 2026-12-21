@@ -549,8 +549,25 @@ pub enum SubmitError {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct LoginFlags {
     /// Register a newly generated node key, keeping the current one as `OldNodeKey` until control
-    /// accepts the new one (the re-authentication after a key expiry).
+    /// accepts the new one (Go control/controlclient/direct.go:675-678,717-722).
     pub new_node_key: bool,
+}
+
+impl LoginFlags {
+    /// Force a key refresh (Go control/controlclient/client.go:23-25).
+    /// Ephemerality still comes from the device configuration.
+    pub const INTERACTIVE: Self = Self { new_node_key: true };
+}
+
+/// Re-read the lock at the point of use. Even a login with no flags can
+/// rotate in response to NodeKeyExpired (Go control/controlclient/direct.go:536-547).
+#[derive(Clone)]
+pub(crate) struct RotationGuard(Arc<dyn Fn() -> bool + Send + Sync>);
+
+impl core::fmt::Debug for RotationGuard {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("RotationGuard")
+    }
 }
 
 /// A reserved slot in the run loop's command queue for one login goal (Go `Auto.Login`).
@@ -565,7 +582,26 @@ impl LoginPermit {
     /// Submit the goal `gen`: the client replaces its current goal with it, drops any
     /// registration in flight and restarts its map poll.
     pub fn send(self, login_gen: LoginGen, flags: LoginFlags) {
-        self.0.send(ControlCommand::Login { login_gen, flags });
+        self.0.send(ControlCommand::Login {
+            login_gen,
+            flags,
+            guard: None,
+        });
+    }
+
+    /// Like [`send`](Self::send), but consult `locked` before every registration
+    /// carrying a trial key. The callback must be synchronous and nonblocking.
+    pub fn send_guarded(
+        self,
+        login_gen: LoginGen,
+        flags: LoginFlags,
+        locked: impl Fn() -> bool + Send + Sync + 'static,
+    ) {
+        self.0.send(ControlCommand::Login {
+            login_gen,
+            flags,
+            guard: Some(RotationGuard(Arc::new(locked))),
+        });
     }
 }
 
@@ -713,6 +749,7 @@ pub(crate) enum ControlCommand {
     Login {
         login_gen: LoginGen,
         flags: LoginFlags,
+        guard: Option<RotationGuard>,
     },
     /// Go `Auto.Logout`: clear the goal, the held statuses and the map session, stamp later
     /// statuses with `epoch`, and expire the node key at control.
@@ -1049,6 +1086,7 @@ struct Goal {
     trial: Option<ts_keys::NodeKeyPair>,
     /// Persists even after an approval wait has consumed the trial.
     made_key: bool,
+    guard: Option<RotationGuard>,
 }
 
 /// Anchor the trial on the committed key, even if it already had an older anchor
@@ -1588,7 +1626,11 @@ impl ClientLoop {
 
     fn on_command(&mut self, command: ControlCommand) {
         match command {
-            ControlCommand::Login { login_gen, flags } => {
+            ControlCommand::Login {
+                login_gen,
+                flags,
+                guard,
+            } => {
                 tracing::info!(?flags, "login requested");
                 self.outbox.purge_auth(Some(login_gen));
                 self.auth.login_gen = login_gen;
@@ -1596,6 +1638,7 @@ impl ClientLoop {
                 self.auth.goal = Some(Goal {
                     url: None,
                     made_key: trial.is_some(),
+                    guard,
                     trial,
                 });
                 self.m.map.registered = None;
@@ -1694,6 +1737,7 @@ impl ClientLoop {
         if let Some(trial) = &goal.trial {
             install_trial(&mut keys, trial.clone());
         }
+        let guard = goal.trial.as_ref().and(goal.guard.clone());
         let followup = goal.url.clone();
         let shared = self.shared.clone();
         let carried = self.carried.clone();
@@ -1711,6 +1755,13 @@ impl ClientLoop {
                         .map_err(|_| RegistrationError::NetworkError)?,
                 };
                 let state = carried.borrow().clone();
+                // A lock may have appeared during backoff, dial, or the first POST.
+                // Go re-signs here (direct.go:741-751). Until then fail uncommitted.
+                if guard.is_some_and(|guard| (guard.0)()) {
+                    return Err(RegistrationError::Rejected(
+                        "Tailnet Lock prevents unsigned node key rotation".into(),
+                    ));
+                }
                 let answer = register_login(
                     &shared.config,
                     &state,

@@ -26,6 +26,28 @@ use crate::{
     tka_chain::{AuthorityChange, ChainState, SyncKind, SyncOutcome, TkaAuthority, TkaChainStore},
 };
 
+/// Latest result of a particular login. Initially empty unless resuming a URL.
+/// The sender closes on success, rejection, replacement, logout or shutdown.
+pub type LoginProgress = watch::Receiver<Option<AuthKind>>;
+
+/// A login could not be started. No existing login was replaced.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LoginError {
+    /// The initial registration is still in progress.
+    #[error("initial registration is still in progress")]
+    Starting,
+    /// A login or logout could not be queued.
+    #[error("the control command queue is full")]
+    Busy,
+    /// The device logged out or stopped.
+    #[error("the control client is no longer running")]
+    Closed,
+    /// Unsigned key rotation would prevent communication with locked peers.
+    #[error("Tailnet Lock prevents unsigned node key rotation")]
+    TailnetLocked,
+}
+
 /// Actor responsible for maintaining the connection to control.
 ///
 /// This actor is responsible for proxying the map response stream onto the message bus.
@@ -1426,6 +1448,39 @@ mod msg_impl {
             deleg
         }
 
+        /// Go ipn/ipnlocal/local.go:5012-5042 and control/controlclient/auto.go:835-852.
+        /// Only StartLoginInteractive reuses a current URL. Login always replaces the goal.
+        #[message]
+        pub fn login(
+            &mut self,
+            mut flags: LoginFlags,
+            resume: bool,
+        ) -> Result<LoginProgress, LoginError> {
+            if self.backend.current_login().is_none() {
+                return Err(LoginError::Closed);
+            }
+            if resume && let Some(progress) = self.backend.resume_login() {
+                return Ok(progress);
+            }
+            // Go control/controlclient/direct.go:653,667-678. Only a live
+            // self map supplies the expiry, even before the withdrawal wake.
+            flags.new_node_key |= resume
+                || self
+                    .self_node
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|node| node.key_expired(local_now()));
+            if flags.new_node_key && self.rotation_locked() {
+                return Err(LoginError::TailnetLocked);
+            }
+            self.prepare_and_send_login(flags)
+                .map_err(|err| match err {
+                    ts_control::SubmitError::Busy => LoginError::Busy,
+                    ts_control::SubmitError::Closed => LoginError::Closed,
+                })?;
+            Ok(self.backend.watch_login())
+        }
+
         /// Log this node out of the tailnet: deregister it by expiring the node key control last
         /// accepted (Go `TryLogout`).
         ///
@@ -2756,17 +2811,23 @@ impl ControlRunner {
 
     /// Submit a login goal (Go `Auto.Login`) through [`Backend::submit_login`], with the
     /// client's reserved command slot.
-    fn prepare_and_send_login(&mut self, flags: LoginFlags) -> bool {
-        let reserve = self
-            .client
-            .handle()
-            .try_reserve_login()
-            .map(|permit| move |login_gen, flags| permit.send(login_gen, flags));
+    fn prepare_and_send_login(&mut self, flags: LoginFlags) -> Result<(), ts_control::SubmitError> {
+        let authority = self.tka_authority.subscribe();
+        let status = self.tka.subscribe();
+        let reserve = self.client.handle().try_reserve_login().map(|permit| {
+            move |login_gen, flags| {
+                permit.send_guarded(login_gen, flags, move || {
+                    authority.borrow().is_some()
+                        || status.borrow().as_ref().is_some_and(TkaStatus::is_enabled)
+                })
+            }
+        });
         self.backend.submit_login(reserve, flags)
     }
 
     /// A login result for the current goal.
     fn on_auth(&mut self, kind: AuthKind) {
+        self.backend.login_event(&kind);
         match kind {
             AuthKind::Url(url) => {
                 tracing::info!(auth_url = %url, "control asks to authorize this machine again");
@@ -2807,7 +2868,7 @@ impl ControlRunner {
         let Some(key) = self.self_node.borrow().as_ref().map(|node| node.node_key) else {
             return;
         };
-        if self.prepare_and_send_login(LoginFlags { new_node_key: true }) {
+        if self.prepare_and_send_login(LoginFlags::INTERACTIVE).is_ok() {
             self.backend.on_auto_login(key);
         }
     }
