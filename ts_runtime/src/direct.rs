@@ -1909,6 +1909,9 @@ fn apply_self_node_knobs(
 
     if let Some(sock) = sock {
         sock.set_only_tcp_443(self_node.only_tcp_443());
+        // Live, like Go: `relayClientEnabled` is recomputed on every netmap and gates incoming
+        // `CallMeMaybeVia` offers as well as allocation (`magicsock.go:2473-2479`, `3164-3166`).
+        sock.set_relay_client_enabled(relay_client::relay_client_enabled(self_node));
     }
 }
 
@@ -3232,6 +3235,50 @@ mod tests {
         assert!(
             !sock.only_tcp_443(),
             "control restating the self node without the attribute restores UDP, with no restart"
+        );
+    }
+
+    /// `disable-relay-client` turns the socket's peer-relay client off live and back on, with no
+    /// restart (Go recomputes `relayClientEnabled` on every netmap, `magicsock.go:3164-3166`).
+    #[tokio::test]
+    async fn disable_relay_client_rides_the_self_node_to_the_underlay_socket() {
+        let sock = MagicSock::bind(
+            BIND_ADDR.parse().unwrap(),
+            DiscoPrivateKey::random(),
+            NodePrivateKey::random().public_key(),
+        )
+        .await
+        .unwrap();
+        let force = AtomicBool::new(false);
+        let mut self_node = node_with_keys(
+            DiscoPrivateKey::random().public_key(),
+            NodePrivateKey::random().public_key(),
+            "self",
+        );
+
+        apply_self_node_knobs(Some(&self_node), &force, Some(&sock));
+        assert!(sock.relay_client_enabled());
+
+        self_node
+            .cap_map
+            .insert("disable-relay-client".to_string(), Vec::new());
+        apply_self_node_knobs(Some(&self_node), &force, Some(&sock));
+        assert!(
+            !sock.relay_client_enabled(),
+            "the disable-relay-client attribute turns the relay client off"
+        );
+
+        apply_self_node_knobs(None, &force, Some(&sock));
+        assert!(
+            !sock.relay_client_enabled(),
+            "no self node leaves it as it was"
+        );
+
+        self_node.cap_map.remove("disable-relay-client");
+        apply_self_node_knobs(Some(&self_node), &force, Some(&sock));
+        assert!(
+            sock.relay_client_enabled(),
+            "withdrawing the attribute turns it back on"
         );
     }
 

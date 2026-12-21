@@ -116,10 +116,23 @@ pub struct RelayManager {
     /// Requests in flight, by server node key and sorted client pair (Go
     /// `allocWorkByDiscoKeysByServerNodeKey`).
     work: HashMap<(NodePublicKey, [DiscoPublicKey; 2]), AllocWork>,
+    /// How many requests in `work` belong to each peer, so the per-peer check that gates every
+    /// discovery is one lookup (Go keys its work by endpoint, `allocWorkByCandidatePeerRelayByEndpoint`).
+    work_per_peer: HashMap<DiscoPublicKey, usize>,
     /// When relay path discovery last started per peer (Go `endpoint.lastUDPRelayPathDiscovery`).
     last_discovery: HashMap<DiscoPublicKey, Instant>,
     /// The last request generation handed out (Go `allocGeneration`).
     generation: u32,
+}
+
+/// Count one request less for `peer` in a [`RelayManager::work_per_peer`] map.
+fn release(work_per_peer: &mut HashMap<DiscoPublicKey, usize>, peer: &DiscoPublicKey) {
+    if let Some(n) = work_per_peer.get_mut(peer) {
+        *n -= 1;
+        if *n == 0 {
+            work_per_peer.remove(peer);
+        }
+    }
 }
 
 /// Sort a disco key pair the way Go's `key.NewSortedPairOfDiscoPublic` does: by the raw key
@@ -179,7 +192,9 @@ impl RelayManager {
     /// `wgengine/magicsock/endpoint.go:955-961`, `wgengine/magicsock/relaymanager.go:1101-1150`).
     ///
     /// Records the discovery time even when nothing is sent, as Go does. Sends nothing while a
-    /// request for this peer is still in flight (Go `hasActiveWorkForEndpointRunLoop`). A server
+    /// request or a bind handshake for this peer is still running (Go
+    /// `hasActiveWorkForEndpointRunLoop`, `relaymanager.go:166-171,205-208`, which counts both
+    /// kinds of work); the caller reports a running bind in `bind_running`. A server
     /// that already has a request in flight for the same pair of keys is skipped (Go logs it as a
     /// suspected disco key collision across peers).
     pub fn start_discovery(
@@ -188,9 +203,10 @@ impl RelayManager {
         peer_node: NodePublicKey,
         our_disco: DiscoPublicKey,
         now: Instant,
+        bind_running: bool,
     ) -> Vec<AllocRequest> {
         self.last_discovery.insert(peer_disco, now);
-        if self.servers.is_empty() || self.work.values().any(|w| w.peer_disco == peer_disco) {
+        if self.servers.is_empty() || bind_running || self.has_work_for(&peer_disco) {
             return Vec::new();
         }
         let client_disco = sorted_pair(our_disco, peer_disco);
@@ -223,6 +239,7 @@ impl RelayManager {
                     retried: false,
                 },
             );
+            *self.work_per_peer.entry(peer_disco).or_default() += 1;
             out.push(AllocRequest {
                 server,
                 client_disco,
@@ -237,13 +254,7 @@ impl RelayManager {
     /// [`ALLOCATE_REQUEST_TIMEOUT`] (Go `relayManager.allocateServerEndpoint`,
     /// `wgengine/magicsock/relaymanager.go:1039-1099`). Returns the requests to resend.
     pub fn poll(&mut self, now: Instant) -> Vec<AllocRequest> {
-        self.work.retain(|_, w| {
-            let alive = now.saturating_duration_since(w.started) < ALLOCATE_REQUEST_TIMEOUT;
-            if !alive {
-                tracing::debug!(server = %w.server.node_key, "relay allocation request timed out");
-            }
-            alive
-        });
+        self.expire(now);
         let mut out = Vec::new();
         for ((_, client_disco), w) in &mut self.work {
             if !w.retried && now.saturating_duration_since(w.started) >= ALLOCATE_RETRY_AFTER {
@@ -259,6 +270,19 @@ impl RelayManager {
         out
     }
 
+    /// Drop every request unanswered after [`ALLOCATE_REQUEST_TIMEOUT`].
+    fn expire(&mut self, now: Instant) {
+        let per_peer = &mut self.work_per_peer;
+        self.work.retain(|_, w| {
+            let alive = now.saturating_duration_since(w.started) < ALLOCATE_REQUEST_TIMEOUT;
+            if !alive {
+                tracing::debug!(server = %w.server.node_key, "relay allocation request timed out");
+                release(per_peer, &w.peer_disco);
+            }
+            alive
+        });
+    }
+
     /// Match an allocation response to the request it answers (Go
     /// `relayManager.handleRxDiscoMsgRunLoop` and `allocateServerEndpoint`,
     /// `wgengine/magicsock/relaymanager.go:591-610,1084-1097`).
@@ -269,13 +293,18 @@ impl RelayManager {
     /// disco key. A mismatching generation leaves the request in flight, as in Go. A response
     /// naming a zero server disco key is dropped (Go
     /// `relayManager.handleNewServerEndpointRunLoop`, `wgengine/magicsock/relaymanager.go:769-779`).
+    ///
+    /// A request older than [`ALLOCATE_REQUEST_TIMEOUT`] at `now` has timed out even if no
+    /// [`poll`](Self::poll) ran since: Go's timer fires on its own (`relaymanager.go:1064-1085`).
     pub fn on_response(
         &mut self,
         server_node: &NodePublicKey,
         sender: &DiscoPublicKey,
         generation: u32,
         endpoint: RelayServerEndpoint,
+        now: Instant,
     ) -> Option<Allocated> {
+        self.expire(now);
         let [a, b] = endpoint.client_disco;
         let key = (*server_node, sorted_pair(a, b));
         let work = self.work.get(&key)?;
@@ -283,6 +312,7 @@ impl RelayManager {
             return None;
         }
         let work = self.work.remove(&key)?;
+        release(&mut self.work_per_peer, &work.peer_disco);
         if endpoint.server_disco == DiscoPublicKey::default() {
             tracing::debug!(
                 server = %server_node,
@@ -301,13 +331,13 @@ impl RelayManager {
     /// Forget everything about peers not in `live`, so the maps cannot grow without bound.
     pub fn retain_peers(&mut self, live: &HashSet<DiscoPublicKey>) {
         self.work.retain(|_, w| live.contains(&w.peer_disco));
+        self.work_per_peer.retain(|peer, _| live.contains(peer));
         self.last_discovery.retain(|peer, _| live.contains(peer));
     }
 
     /// Whether an allocation request for `peer` is in flight.
-    #[cfg(test)]
     pub fn has_work_for(&self, peer: &DiscoPublicKey) -> bool {
-        self.work.values().any(|w| w.peer_disco == *peer)
+        self.work_per_peer.contains_key(peer)
     }
 }
 
@@ -383,7 +413,7 @@ mod tests {
         };
         assert!(!m.want_discovery(&peer, t0, relay));
 
-        m.start_discovery(peer, node(), disco(), t0);
+        m.start_discovery(peer, node(), disco(), t0, false);
         // Within 30s of the last discovery: no, even with no trusted path.
         assert!(!m.want_discovery(&peer, t0 + Duration::from_secs(29), UNTRUSTED));
         // At 30s with no trusted path: yes.
@@ -401,7 +431,7 @@ mod tests {
         let (us, peer, peer_node) = (disco(), disco(), node());
         let t0 = Instant::now();
 
-        let reqs = m.start_discovery(peer, peer_node, us, t0);
+        let reqs = m.start_discovery(peer, peer_node, us, t0, false);
         assert_eq!(reqs.len(), 2);
         let servers: HashSet<_> = reqs.iter().map(|r| r.server).collect();
         assert_eq!(servers, HashSet::from([s1, s2]));
@@ -412,7 +442,7 @@ mod tests {
         assert!(m.has_work_for(&peer));
 
         // Work in flight for this peer: Go's `hasActiveWorkForEndpointRunLoop` sends nothing.
-        assert!(m.start_discovery(peer, peer_node, us, t0).is_empty());
+        assert!(m.start_discovery(peer, peer_node, us, t0, false).is_empty());
     }
 
     #[test]
@@ -421,7 +451,7 @@ mod tests {
         m.set_servers([server()]);
         let (us, peer) = (disco(), disco());
         let t0 = Instant::now();
-        let first = m.start_discovery(peer, node(), us, t0);
+        let first = m.start_discovery(peer, node(), us, t0, false);
 
         assert!(m.poll(t0 + Duration::from_millis(2999)).is_empty());
         let retry = m.poll(t0 + Duration::from_secs(3));
@@ -445,23 +475,29 @@ mod tests {
         m.set_servers([s]);
         let (us, peer, peer_node) = (disco(), disco(), node());
         let t0 = Instant::now();
-        let req = m.start_discovery(peer, peer_node, us, t0)[0];
+        let req = m.start_discovery(peer, peer_node, us, t0, false)[0];
         let ep = endpoint_for([peer, us]); // order on the wire does not matter
 
         // Unknown server node key.
         assert!(
-            m.on_response(&node(), &s.disco_key, req.generation, ep.clone())
+            m.on_response(&node(), &s.disco_key, req.generation, ep.clone(), t0)
                 .is_none()
         );
         // Wrong generation: dropped, request stays in flight.
         assert!(
-            m.on_response(&s.node_key, &s.disco_key, req.generation + 1, ep.clone())
-                .is_none()
+            m.on_response(
+                &s.node_key,
+                &s.disco_key,
+                req.generation + 1,
+                ep.clone(),
+                t0
+            )
+            .is_none()
         );
         assert!(m.has_work_for(&peer));
         // Sealed by someone other than the server's disco key.
         assert!(
-            m.on_response(&s.node_key, &disco(), req.generation, ep.clone())
+            m.on_response(&s.node_key, &disco(), req.generation, ep.clone(), t0)
                 .is_none()
         );
         // A pair we never asked for.
@@ -470,14 +506,15 @@ mod tests {
                 &s.node_key,
                 &s.disco_key,
                 req.generation,
-                endpoint_for([us, disco()])
+                endpoint_for([us, disco()]),
+                t0
             )
             .is_none()
         );
         assert!(m.has_work_for(&peer));
 
         let got = m
-            .on_response(&s.node_key, &s.disco_key, req.generation, ep.clone())
+            .on_response(&s.node_key, &s.disco_key, req.generation, ep.clone(), t0)
             .expect("the matching response is accepted");
         assert_eq!(
             got,
@@ -491,7 +528,7 @@ mod tests {
         assert!(!m.has_work_for(&peer), "the request is done");
         // A duplicate response finds no work.
         assert!(
-            m.on_response(&s.node_key, &s.disco_key, req.generation, ep)
+            m.on_response(&s.node_key, &s.disco_key, req.generation, ep, t0)
                 .is_none()
         );
     }
@@ -502,14 +539,56 @@ mod tests {
         let s = server();
         m.set_servers([s]);
         let (us, peer) = (disco(), disco());
-        let req = m.start_discovery(peer, node(), us, Instant::now())[0];
+        let t0 = Instant::now();
+        let req = m.start_discovery(peer, node(), us, t0, false)[0];
         let mut ep = endpoint_for([us, peer]);
         ep.server_disco = DiscoPublicKey::default();
         assert!(
-            m.on_response(&s.node_key, &s.disco_key, req.generation, ep)
+            m.on_response(&s.node_key, &s.disco_key, req.generation, ep, t0)
                 .is_none()
         );
         assert!(!m.has_work_for(&peer));
+    }
+
+    /// Go's ten-second allocation timer fires on its own (`relaymanager.go:1064-1085`): a reply
+    /// after the deadline is refused even when no `poll` ran in between.
+    #[test]
+    fn a_reply_after_the_deadline_is_refused_without_a_poll() {
+        let mut m = RelayManager::default();
+        let s = server();
+        m.set_servers([s]);
+        let (us, peer) = (disco(), disco());
+        let t0 = Instant::now();
+        let req = m.start_discovery(peer, node(), us, t0, false)[0];
+        let late = t0 + ALLOCATE_REQUEST_TIMEOUT;
+        assert!(
+            m.on_response(
+                &s.node_key,
+                &s.disco_key,
+                req.generation,
+                endpoint_for([us, peer]),
+                late
+            )
+            .is_none()
+        );
+        assert!(!m.has_work_for(&peer), "the timed-out request is gone");
+    }
+
+    /// Go counts bind handshakes as active work for the endpoint too
+    /// (`relaymanager.go:166-171,205-208`): a running bind sends no allocation requests, but the
+    /// discovery time is still recorded.
+    #[test]
+    fn a_running_bind_handshake_suppresses_allocation() {
+        let mut m = RelayManager::default();
+        m.set_servers([server()]);
+        let (us, peer) = (disco(), disco());
+        let t0 = Instant::now();
+        assert!(m.start_discovery(peer, node(), us, t0, true).is_empty());
+        assert!(!m.has_work_for(&peer));
+        assert!(
+            !m.want_discovery(&peer, t0, UNTRUSTED),
+            "the 30s floor still applies"
+        );
     }
 
     #[test]
@@ -518,8 +597,8 @@ mod tests {
         m.set_servers([server()]);
         let (us, gone, kept) = (disco(), disco(), disco());
         let t0 = Instant::now();
-        m.start_discovery(gone, node(), us, t0);
-        m.start_discovery(kept, node(), us, t0);
+        m.start_discovery(gone, node(), us, t0, false);
+        m.start_discovery(kept, node(), us, t0, false);
         m.retain_peers(&HashSet::from([kept]));
         assert!(!m.has_work_for(&gone));
         assert!(m.has_work_for(&kept));

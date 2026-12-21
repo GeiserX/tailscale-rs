@@ -611,6 +611,10 @@ pub struct MagicSock {
     relay_outbox: Mutex<Vec<(NodePublicKey, Vec<u8>)>>,
     /// Wakes the runtime when [`relay_outbox`](Self::relay_outbox) gains a frame.
     relay_outbox_ready: tokio::sync::Notify,
+    /// Whether this node acts as a peer-relay client at all (Go `Conn.relayClientEnabled`). Off,
+    /// it neither allocates nor accepts a peer's `CallMeMaybeVia`. See
+    /// [`set_relay_client_enabled`](Self::set_relay_client_enabled).
+    relay_client_enabled: AtomicBool,
     /// Test-only: accept a **loopback** relay `addr:port`, which
     /// [`is_pingable_candidate`](Self::is_pingable_candidate) would reject.
     ///
@@ -731,6 +735,7 @@ impl MagicSock {
             relay_manager: Default::default(),
             relay_outbox: Default::default(),
             relay_outbox_ready: tokio::sync::Notify::new(),
+            relay_client_enabled: AtomicBool::new(true),
             #[cfg(test)]
             allow_loopback_relay: AtomicBool::new(false),
             #[cfg(test)]
@@ -2613,9 +2618,11 @@ impl MagicSock {
                 RelayedDisco::Consumed
             }
             Ok(Inbound::CallMeMaybeVia { sender, endpoint }) => {
-                // Both gates, in Go's order within the Via arm: the sending node must be relay
-                // capable before its disco binding is even looked at.
-                if self.derp_sender_is_relay_capable(derp_node_src)
+                // An offer is dropped when this node is not a relay client
+                // (`magicsock.go:2473-2479`). Then Go's order within the Via arm: the sending node
+                // must be relay capable before its disco binding is even looked at.
+                if self.relay_client_enabled()
+                    && self.derp_sender_is_relay_capable(derp_node_src)
                     && self.call_me_maybe_sender_allowed(&sender, derp_node_src)
                 {
                     self.start_relay_handshake(sender, endpoint).await;
@@ -2933,11 +2940,11 @@ impl MagicSock {
 
         let answer = {
             let mut relay = lock(&self.relay_paths);
-            let Some(peer) = relay.peer_for_server(&server, vni) else {
+            let Some((peer, slot)) = relay.handshake_for_server(&server, vni) else {
                 tracing::trace!(%from, "dropping relay challenge for an unknown handshake");
                 return Ok(());
             };
-            let Some(path) = relay.get_mut(&peer) else {
+            let Some(path) = relay.slot_mut(&peer, slot) else {
                 return Ok(());
             };
             if challenge.remote_key != peer {
@@ -3001,9 +3008,8 @@ impl MagicSock {
         let binding = {
             let relay = lock(&self.relay_paths);
             relay
-                .get(&sender)
-                .filter(|path| path.endpoint.vni == vni)
-                .map(|path| path.binding())
+                .find(&sender, vni, from)
+                .map(|(_, path)| path.binding())
         };
         let Some(binding) = binding else {
             tracing::trace!(%from, "dropping relayed ping: no handshake with this peer on this VNI");
@@ -3096,10 +3102,10 @@ impl MagicSock {
         m.disco_pong_recv.inc();
         let now = Instant::now();
         let mut relay = lock(&self.relay_paths);
-        let Some(path) = relay
-            .get_mut(&sender)
-            .filter(|path| path.endpoint.vni == vni)
-        else {
+        let Some((slot, _)) = relay.find(&sender, vni, from) else {
+            return;
+        };
+        let Some(path) = relay.slot_mut(&sender, slot) else {
             return;
         };
         // Gate on the source before the transaction id, not after: a pong that is not this
@@ -3121,6 +3127,17 @@ impl MagicSock {
         // the direct-vs-relay-vs-DERP ratio, so a pong that arrives and matches must appear in it
         // whether or not it changes which address is in use.
         m.disco_pong_recv_solicited.inc();
+        // A candidate handshake just proved itself: it takes over the path in use only if Go would
+        // install it (`endpoint.udpRelayEndpointReady`), and is dropped otherwise.
+        if let crate::relay::Slot::Candidate(i) = slot
+            && !relay.promote(&sender, i, now)
+        {
+            tracing::debug!(%to, vni, "relay candidate confirmed but the path in use is kept");
+            return;
+        }
+        let Some(path) = relay.get_mut(&sender) else {
+            return;
+        };
         let Some((addr, _)) = path.usable(now) else {
             return;
         };
@@ -3167,7 +3184,8 @@ impl MagicSock {
         let tx_id = disco::random_tx_id();
         let recorded = {
             let mut relay = lock(&self.relay_paths);
-            match relay.get_mut(&peer) {
+            let slot = relay.find(&peer, vni, addr).map(|(slot, _)| slot);
+            match slot.and_then(|slot| relay.slot_mut(&peer, slot)) {
                 Some(path) => path.note_ping_sent(tx_id, addr, Instant::now()),
                 None => false,
             }
@@ -4194,6 +4212,28 @@ impl MagicSock {
         lock(&self.relay_manager).set_servers(servers);
     }
 
+    /// Turn the peer-relay client on or off (Go `Conn.relayClientEnabled`,
+    /// `wgengine/magicsock/magicsock.go:3164-3166`: off when the self node carries
+    /// `disable-relay-client` or `only-tcp-443`). Off, no allocation request is sent and a peer's
+    /// `CallMeMaybeVia` is ignored (`magicsock.go:2473-2479`). On by default; the runtime sets it
+    /// from every self node. This is separate from the relay server set: a node with no relay
+    /// server of its own still accepts the endpoints its peers allocate.
+    ///
+    /// Turning it off also forgets the relay servers, as Go hands its relay manager an empty set
+    /// (`magicsock.go:3213-3216`); the runtime supplies them again once it is back on.
+    pub fn set_relay_client_enabled(&self, enabled: bool) {
+        self.relay_client_enabled.store(enabled, Ordering::Relaxed);
+        if !enabled {
+            lock(&self.relay_manager).set_servers([]);
+        }
+    }
+
+    /// Whether the peer-relay client is on; see
+    /// [`set_relay_client_enabled`](Self::set_relay_client_enabled).
+    pub fn relay_client_enabled(&self) -> bool {
+        self.relay_client_enabled.load(Ordering::Relaxed)
+    }
+
     /// Whether any peer relay server is known.
     pub fn has_relay_servers(&self) -> bool {
         lock(&self.relay_manager).has_servers()
@@ -4212,27 +4252,40 @@ impl MagicSock {
         now: Instant,
         peers: &[(NodePublicKey, DiscoPublicKey)],
     ) -> Vec<(NodePublicKey, Vec<u8>)> {
-        if self.only_tcp_443() {
+        // Requests time out whether or not anything may be sent (Go's timer runs on its own).
+        let retries = lock(&self.relay_manager).poll(now);
+        if self.only_tcp_443() || !self.relay_client_enabled() {
             return Vec::new();
         }
-        // Read path trust before taking the manager lock, so the two locks are never held together.
-        let states: Vec<_> = peers
-            .iter()
-            .map(|(node, disco)| {
-                let paths = PeerPathState {
-                    trusted_direct: self.best_addr(disco).is_some(),
-                    trusted_relay: self.relay_path(disco).is_some(),
-                };
-                (*node, *disco, paths)
+        // Read path state before taking the manager lock, so the two locks are never held together.
+        let states: Vec<_> = {
+            let relay = lock(&self.relay_paths);
+            let at = Instant::now();
+            peers
+                .iter()
+                .map(|(node, disco)| {
+                    let paths = PeerPathState {
+                        trusted_direct: false,
+                        trusted_relay: relay.get(disco).and_then(|p| p.usable(at)).is_some(),
+                    };
+                    (*node, *disco, paths, relay.bind_running(disco, at))
+                })
+                .collect()
+        };
+        let states: Vec<_> = states
+            .into_iter()
+            .map(|(node, disco, mut paths, bind_running)| {
+                paths.trusted_direct = self.best_addr(&disco).is_some();
+                (node, disco, paths, bind_running)
             })
             .collect();
         let us = self.our_disco.public_key();
         let requests = {
             let mut m = lock(&self.relay_manager);
-            let mut requests = m.poll(now);
-            for (node, disco, paths) in states {
+            let mut requests = retries;
+            for (node, disco, paths, bind_running) in states {
                 if m.want_discovery(&disco, now, paths) {
-                    requests.extend(m.start_discovery(disco, node, us, now));
+                    requests.extend(m.start_discovery(disco, node, us, now, bind_running));
                 }
             }
             requests
@@ -4286,8 +4339,13 @@ impl MagicSock {
         if !self.call_me_maybe_sender_allowed(&sender, derp_node_src) {
             return;
         }
-        let allocated =
-            lock(&self.relay_manager).on_response(derp_node_src, &sender, generation, endpoint);
+        let allocated = lock(&self.relay_manager).on_response(
+            derp_node_src,
+            &sender,
+            generation,
+            endpoint,
+            Instant::now(),
+        );
         let Some(allocated) = allocated else {
             tracing::trace!(
                 server = %derp_node_src,
@@ -6207,6 +6265,123 @@ mod tests {
         let mut pong = disco::seal_pong(&fx.peer, &us.public_key(), tx_id, fx.addr).unwrap();
         a.handle_relay_disco(&mut pong, fx.addr, fx.vni, false)
             .await;
+    }
+
+    /// A `CallMeMaybeVia` from `fx.peer` offering `ep` (the fixture's endpoint with a chosen
+    /// server, address, VNI and Lamport ID).
+    fn via_offer(fx: &RelayFixture, us: DiscoPublicKey, ep: &RelayServerEndpoint) -> Vec<u8> {
+        disco::seal_call_me_maybe_via(&fx.peer, &us, ep).unwrap()
+    }
+
+    /// Codex review Major 1: after a network change the confirmed relay path is no longer
+    /// trusted, and the peer offers the *same* allocation again (same server, VNI and Lamport
+    /// ID). Go installs it whenever the last best path is untrusted
+    /// (`relaymanager.go:804-819` only skips a same-allocation offer while it is trusted), so a
+    /// new bind handshake must start. The old code compared Lamport IDs alone and dropped it,
+    /// leaving the peer on DERP until the peer allocated afresh.
+    #[tokio::test]
+    async fn the_same_allocation_rebinds_once_the_relay_path_is_no_longer_trusted() {
+        let our_disco = DiscoPrivateKey::random();
+        let fx = RelayFixture::new(0x51);
+        let peer = fx.peer.public_key();
+        let (a, mut sends) = relay_client(&our_disco).await;
+        confirm_relay_path(&a, &fx, &our_disco, &mut sends).await;
+        assert_eq!(a.relay_path(&peer), Some((fx.addr, fx.vni)));
+        while sends.try_recv().is_ok() {}
+
+        // While trusted, the same allocation is a duplicate (Go: lastBest same server+VNI and
+        // trusted).
+        let mut offer = fx.call_me_maybe_via(our_disco.public_key());
+        a.handle_relayed_disco(&mut offer, derp_src()).await;
+        assert!(
+            sends.try_recv().is_err(),
+            "no bind while the path is trusted"
+        );
+
+        a.rebind().await.expect("rebind must succeed");
+        assert_eq!(a.relay_path(&peer), None, "the rebind drops relay trust");
+
+        let mut offer = fx.call_me_maybe_via(our_disco.public_key());
+        a.handle_relayed_disco(&mut offer, derp_src()).await;
+        let (to, wire) = sends
+            .try_recv()
+            .expect("the same allocation must start a new bind handshake after a rebind");
+        assert_eq!(to, fx.addr);
+        let mut bind = expect_relay_frame(&wire, fx.vni, true);
+        assert!(matches!(
+            disco::open(&fx.server, &mut bind).unwrap(),
+            Inbound::BindUdpRelayEndpoint { .. }
+        ));
+    }
+
+    /// Codex review Major 2: a trusted relay path must stay in use while an offer through another
+    /// relay server is only handshaking. Go runs the new handshake on the side and installs its
+    /// path only once a pong confirms it and it beats the current best
+    /// (`endpoint.go:113-137` `udpRelayEndpointReady`). The old code replaced the confirmed path
+    /// the moment the newer offer arrived, so the peer fell back to DERP.
+    #[tokio::test]
+    async fn an_unconfirmed_relay_offer_does_not_displace_a_trusted_relay_path() {
+        let our_disco = DiscoPrivateKey::random();
+        let us = our_disco.public_key();
+        let fx = RelayFixture::new(0x52);
+        let peer = fx.peer.public_key();
+        let (a, mut sends) = relay_client(&our_disco).await;
+        confirm_relay_path(&a, &fx, &our_disco, &mut sends).await;
+        assert_eq!(a.relay_path(&peer), Some((fx.addr, fx.vni)));
+        while sends.try_recv().is_ok() {}
+
+        let other = DiscoPrivateKey::random();
+        let other_addr: SocketAddr = "127.0.0.1:41642".parse().unwrap();
+        let mut ep = fx.endpoint(us);
+        ep.server_disco = other.public_key();
+        ep.lamport_id = 9;
+        ep.vni = 0x53;
+        ep.addr_ports = vec![other_addr];
+        let mut offer = via_offer(&fx, us, &ep);
+        a.handle_relayed_disco(&mut offer, derp_src()).await;
+
+        let (to, wire) = sends
+            .try_recv()
+            .expect("the other server's handshake still starts");
+        assert_eq!(to, other_addr);
+        let mut bind = expect_relay_frame(&wire, 0x53, true);
+        assert!(matches!(
+            disco::open(&other, &mut bind).unwrap(),
+            Inbound::BindUdpRelayEndpoint { .. }
+        ));
+        assert_eq!(
+            a.relay_path(&peer),
+            Some((fx.addr, fx.vni)),
+            "the confirmed path stays until the new one is confirmed and better"
+        );
+        assert!(a.has_send_path(&peer));
+    }
+
+    /// Codex review Major 3: `disable-relay-client` stops incoming offers too, live
+    /// (`magicsock.go:2473-2479`), and a relay client with no relay server of its own still
+    /// accepts the endpoints its peers allocate.
+    #[tokio::test]
+    async fn a_disabled_relay_client_ignores_offers_until_enabled_again() {
+        let our_disco = DiscoPrivateKey::random();
+        let fx = RelayFixture::new(0x54);
+        let (a, mut sends) = relay_client(&our_disco).await;
+        assert!(!a.has_relay_servers());
+
+        a.set_relay_client_enabled(false);
+        let mut offer = fx.call_me_maybe_via(our_disco.public_key());
+        assert_eq!(
+            a.handle_relayed_disco(&mut offer, derp_src()).await,
+            RelayedDisco::Consumed
+        );
+        assert!(sends.try_recv().is_err(), "a disabled client binds nothing");
+
+        a.set_relay_client_enabled(true);
+        let mut offer = fx.call_me_maybe_via(our_disco.public_key());
+        a.handle_relayed_disco(&mut offer, derp_src()).await;
+        let (to, _) = sends
+            .try_recv()
+            .expect("re-enabled, the offer starts a handshake with no relay server of our own");
+        assert_eq!(to, fx.addr);
     }
 
     /// End-to-end peer relay: a `CallMeMaybeVia` over DERP, the 3-way bind handshake with the

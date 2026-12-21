@@ -179,6 +179,11 @@ pub(crate) struct RelayPath {
     /// addresses, and only the one that challenged us is known to be live. It is also what the
     /// outstanding handshake is *bound* to — see [`binding`](Self::binding).
     answered_addr: Option<SocketAddr>,
+    /// The bind handshake finished once (a pong confirmed the path). A path that loses trust
+    /// afterwards, on a rebind, keeps re-pinging but has no handshake running: in Go the work
+    /// ended when the path was installed, so a new offer for the same allocation starts a fresh
+    /// bind from the new source (`relaymanager.go:755-819`).
+    bind_done: bool,
 }
 
 impl RelayPath {
@@ -192,6 +197,7 @@ impl RelayPath {
             in_flight: HashMap::new(),
             confirmed: None,
             answered_addr: None,
+            bind_done: false,
         }
     }
 
@@ -236,6 +242,12 @@ impl RelayPath {
             RelayBinding::Handshake(addr) => addr == from,
             RelayBinding::Unanswered => false,
         }
+    }
+
+    /// Whether this endpoint's bind handshake is still running: not confirmed and inside its bind
+    /// deadline. This is Go's outstanding `relayHandshakeWork` for the endpoint.
+    pub(crate) fn bind_running(&self, now: Instant) -> bool {
+        self.confirmed.is_none() && !self.bind_done && !self.handshake_expired(now)
     }
 
     // Go v1.106.0 wgengine/magicsock/relaymanager.go:928-933,1010-1030.
@@ -348,6 +360,7 @@ impl RelayPath {
         // wgengine/magicsock/relaymanager.go:928-933,1028-1031).
         if self.confirmed.take().is_some() {
             self.handshake_started = Instant::now();
+            self.bind_done = true;
         }
         self.in_flight.clear();
     }
@@ -377,29 +390,190 @@ pub(crate) struct RelayPaths {
     /// `(relay addr, VNI)` → peer, so an inbound Geneve-wrapped WireGuard datagram can be
     /// attributed without opening anything. Kept in lockstep with `by_peer`.
     by_addr_vni: HashMap<(SocketAddr, u32), DiscoPublicKey>,
+    /// Handshakes with other relay endpoints that run while the peer's path in `by_peer` is still
+    /// trusted. Go runs one handshake per `(endpoint, relay server)` and only installs the result
+    /// once a pong proves it works (`relaymanager.go:767-872`, `endpoint.go:113-137`); keeping
+    /// candidates apart from the path in use is what stops an endpoint that never answers from
+    /// evicting one that works. At most [`MAX_RELAY_CANDIDATES`] per peer.
+    candidates: HashMap<DiscoPublicKey, Vec<RelayPath>>,
+}
+
+/// Maximum candidate handshakes per peer (see [`RelayPaths::candidates`]). One per relay server
+/// is what Go runs; a tailnet has a handful of relay servers at most.
+pub(crate) const MAX_RELAY_CANDIDATES: usize = 4;
+
+/// Which of a peer's relay paths a lookup found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Slot {
+    /// The path in use (or the only one).
+    Current,
+    /// A candidate handshake, by index into the peer's candidates.
+    Candidate(usize),
 }
 
 impl RelayPaths {
-    /// Install (or replace) a peer's relay path.
+    /// Start tracking a relay endpoint for `peer`, as Go's
+    /// `relayManager.handleNewServerEndpointRunLoop` decides whether to start a handshake
+    /// (`wgengine/magicsock/relaymanager.go:767-872`).
     ///
-    /// Returns `false` without changing anything when `endpoint` does not supersede what we
-    /// already have: upstream orders competing allocations for a peer pair by the relay server's
-    /// Lamport id, and an older or equal id is a stale or duplicated announcement.
+    /// Returns `false` without changing anything when no handshake should start:
+    /// - a bind with the same relay server is still running and `endpoint` is not newer by Lamport
+    ///   id (Lamport ids are per server, so only the same server's ids are compared);
+    /// - the path in use is trusted and is this very endpoint (same server and VNI): rebinding it
+    ///   could only move the relay's binding and drop packets.
+    ///
+    /// Otherwise the endpoint gets a fresh bind. It replaces the path in use when that path is not
+    /// trusted and has no bind running, which is how an allocation the relay server returns
+    /// unchanged after a network change gets bound again from the new source. When the path in
+    /// use is still trusted, or is itself mid-handshake, the endpoint becomes a candidate that
+    /// takes over only after a pong proves it (see [`promote`](Self::promote)).
     pub(crate) fn insert(
         &mut self,
         peer: DiscoPublicKey,
         endpoint: RelayServerEndpoint,
         generation: u32,
     ) -> bool {
-        if let Some(existing) = self.by_peer.get(&peer)
-            && endpoint.lamport_id <= existing.endpoint.lamport_id
+        let now = Instant::now();
+        let server = endpoint.server_disco;
+        let same_server = |p: &RelayPath| p.endpoint.server_disco == server;
+
+        // Duplicate or older work against the same server (relaymanager.go:755-795).
+        let mut cancel_current = false;
+        if let Some(cur) = self.by_peer.get(&peer)
+            && cur.bind_running(now)
+            && same_server(cur)
+        {
+            if endpoint.lamport_id <= cur.endpoint.lamport_id {
+                return false;
+            }
+            cancel_current = true;
+        }
+        if let Some(cands) = self.candidates.get_mut(&peer) {
+            if cands.iter().any(|c| {
+                c.bind_running(now)
+                    && same_server(c)
+                    && endpoint.lamport_id <= c.endpoint.lamport_id
+            }) {
+                return false;
+            }
+            // Superseded work on this server goes, and so does any candidate whose bind ended
+            // without a pong.
+            cands.retain(|c| !same_server(c) && c.bind_running(now));
+        }
+
+        // The trusted path in use is this endpoint: no new handshake (relaymanager.go:804-819).
+        if let Some(cur) = self.by_peer.get(&peer)
+            && cur.usable(now).is_some()
+            && same_server(cur)
+            && cur.endpoint.vni == endpoint.vni
         {
             return false;
         }
-        self.forget_addrs(&peer);
-        self.by_peer
-            .insert(peer, RelayPath::new(endpoint, generation));
+
+        let path = RelayPath::new(endpoint, generation);
+        let replace_current = match self.by_peer.get(&peer) {
+            None => true,
+            Some(cur) => cancel_current || (cur.usable(now).is_none() && !cur.bind_running(now)),
+        };
+        if replace_current {
+            self.forget_addrs(&peer);
+            self.by_peer.insert(peer, path);
+        } else {
+            let cands = self.candidates.entry(peer).or_default();
+            if cands.len() >= MAX_RELAY_CANDIDATES {
+                return false;
+            }
+            cands.push(path);
+        }
         true
+    }
+
+    /// Whether any bind handshake for `peer` is running, in use or candidate (Go
+    /// `relayManager.hasActiveWorkForEndpointRunLoop`, handshake half).
+    pub(crate) fn bind_running(&self, peer: &DiscoPublicKey, now: Instant) -> bool {
+        self.by_peer.get(peer).is_some_and(|p| p.bind_running(now))
+            || self
+                .candidates
+                .get(peer)
+                .is_some_and(|c| c.iter().any(|p| p.bind_running(now)))
+    }
+
+    /// The path of `peer` on `vni` that a relayed message from `from` belongs to: the path in use
+    /// or a candidate. When several share the VNI (VNIs are per server), the one bound to `from`
+    /// wins.
+    pub(crate) fn find(
+        &self,
+        peer: &DiscoPublicKey,
+        vni: u32,
+        from: SocketAddr,
+    ) -> Option<(Slot, &RelayPath)> {
+        let current = self
+            .by_peer
+            .get(peer)
+            .map(|p| (Slot::Current, p))
+            .into_iter();
+        let cands = self
+            .candidates
+            .get(peer)
+            .into_iter()
+            .flat_map(|c| c.iter().enumerate().map(|(i, p)| (Slot::Candidate(i), p)));
+        let mut matching = current.chain(cands).filter(|(_, p)| p.endpoint.vni == vni);
+        let first = matching.next()?;
+        if first.1.accepts_pong_from(from) {
+            return Some(first);
+        }
+        Some(
+            matching
+                .find(|(_, p)| p.accepts_pong_from(from))
+                .unwrap_or(first),
+        )
+    }
+
+    /// Mutable access to one of `peer`'s paths, as found by [`find`](Self::find).
+    pub(crate) fn slot_mut(&mut self, peer: &DiscoPublicKey, slot: Slot) -> Option<&mut RelayPath> {
+        match slot {
+            Slot::Current => self.by_peer.get_mut(peer),
+            Slot::Candidate(i) => self.candidates.get_mut(peer)?.get_mut(i),
+        }
+    }
+
+    /// A candidate's pong just confirmed it: install it as the path in use if Go would (Go
+    /// `endpoint.udpRelayEndpointReady`, `wgengine/magicsock/endpoint.go:113-137`): the path in use
+    /// is not trusted, or is on the same relay server (the relay now forwards only the new
+    /// binding), or the candidate is the better address. A candidate that loses is dropped, as Go
+    /// drops a finished handshake it does not install. Returns whether it was installed.
+    pub(crate) fn promote(&mut self, peer: &DiscoPublicKey, index: usize, now: Instant) -> bool {
+        let Some(cands) = self.candidates.get_mut(peer) else {
+            return false;
+        };
+        if index >= cands.len() {
+            return false;
+        }
+        let cand = cands.remove(index);
+        if cands.is_empty() {
+            self.candidates.remove(peer);
+        }
+        let Some((cand_addr, _)) = cand.usable(now) else {
+            return false;
+        };
+        let install = match self.by_peer.get(peer) {
+            None => true,
+            Some(cur) => match (cur.usable(now), cur.latency()) {
+                (Some((cur_addr, _)), Some(cur_latency)) => {
+                    cur.endpoint.server_disco == cand.endpoint.server_disco
+                        || crate::path::better_addr(
+                            (cand_addr, cand.latency().unwrap_or_default()),
+                            (cur_addr, cur_latency),
+                        )
+                }
+                _ => true,
+            },
+        };
+        if install {
+            self.forget_addrs(peer);
+            self.by_peer.insert(*peer, cand);
+        }
+        install
     }
 
     /// The peer whose relay handshake is with `server_disco` on `vni`, if any.
@@ -407,22 +581,43 @@ impl RelayPaths {
     /// A relay server's challenge names neither the peer nor us, so this pairing — the sender's
     /// disco key plus the cleartext Geneve VNI — is the only thing that binds a challenge to the
     /// handshake it belongs to. Matches Go's `handshakeWorkByServerDiscoVNI`.
+    #[cfg(test)]
     pub(crate) fn peer_for_server(
         &self,
         server_disco: &DiscoPublicKey,
         vni: u32,
     ) -> Option<DiscoPublicKey> {
+        self.handshake_for_server(server_disco, vni)
+            .map(|(peer, _)| peer)
+    }
+
+    /// The peer and path whose bind handshake is with `server_disco` on `vni`, in use or
+    /// candidate.
+    pub(crate) fn handshake_for_server(
+        &self,
+        server_disco: &DiscoPublicKey,
+        vni: u32,
+    ) -> Option<(DiscoPublicKey, Slot)> {
         // Go retires this lookup on timeout (relaymanager.go:709-731). Keep the
         // allocation's Lamport ID for ordering, but never answer a late challenge.
         let now = Instant::now();
+        let matches = |path: &RelayPath| {
+            path.endpoint.server_disco == *server_disco
+                && path.endpoint.vni == vni
+                && !path.handshake_expired(now)
+        };
         self.by_peer
             .iter()
-            .find(|(_, path)| {
-                path.endpoint.server_disco == *server_disco
-                    && path.endpoint.vni == vni
-                    && !path.handshake_expired(now)
+            .find(|(_, path)| matches(path))
+            .map(|(peer, _)| (*peer, Slot::Current))
+            .or_else(|| {
+                self.candidates.iter().find_map(|(peer, cands)| {
+                    cands
+                        .iter()
+                        .position(&matches)
+                        .map(|i| (*peer, Slot::Candidate(i)))
+                })
             })
-            .map(|(peer, _)| *peer)
     }
 
     /// The peer a Geneve-wrapped datagram from `addr` on `vni` belongs to.
@@ -484,11 +679,16 @@ impl RelayPaths {
     pub(crate) fn remove(&mut self, peer: &DiscoPublicKey) {
         self.forget_addrs(peer);
         self.by_peer.remove(peer);
+        self.candidates.remove(peer);
     }
 
     /// [`RelayPath::invalidate_trust`] for every peer's path, on a rebind.
     pub(crate) fn invalidate_trust(&mut self) {
-        for path in self.by_peer.values_mut() {
+        for path in self
+            .by_peer
+            .values_mut()
+            .chain(self.candidates.values_mut().flatten())
+        {
             path.invalidate_trust();
         }
     }
@@ -498,6 +698,7 @@ impl RelayPaths {
     pub(crate) fn retain(&mut self, live: &std::collections::HashSet<DiscoPublicKey>) {
         self.by_peer.retain(|peer, _| live.contains(peer));
         self.by_addr_vni.retain(|_, peer| live.contains(peer));
+        self.candidates.retain(|peer, _| live.contains(peer));
     }
 
     /// Every peer that currently wants a relayed ping, with the address and VNI to ping through.
@@ -506,8 +707,13 @@ impl RelayPaths {
         now: Instant,
         refresh_lead: Duration,
     ) -> Vec<(DiscoPublicKey, SocketAddr, u32)> {
+        let candidates = self
+            .candidates
+            .iter()
+            .flat_map(|(peer, cands)| cands.iter().map(move |p| (peer, p)));
         self.by_peer
             .iter()
+            .chain(candidates)
             .filter(|(_, path)| path.wants_ping(now, refresh_lead))
             .filter_map(|(peer, path)| {
                 // Re-ping the confirmed address when there is one, else the address whose
