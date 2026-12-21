@@ -2682,6 +2682,46 @@ async fn rejected_login_drops_the_trial() {
     }
 }
 
+/// Go control/controlclient/direct.go:536-547,741-751. A login can learn
+/// that it must rotate on the first POST. With no live re-signing support,
+/// never send that second key under Tailnet Lock.
+#[tokio::test(start_paused = true)]
+async fn locked_login_cannot_regenerate_an_unsigned_key() {
+    let (mut client, a) = up(&[expired(), ok()], 99, &[]).await;
+    let permit = client.handle.try_reserve_login().unwrap();
+    permit.send_guarded(LoginGen::next(), LoginFlags::default(), || true);
+    assert_eq!(next_reg(&mut client).await, reg(&a, None));
+    assert!(matches!(
+        next_auth(&mut client).await,
+        AuthKind::Rejected(_)
+    ));
+    assert_eq!(
+        next_reg(&mut client).await,
+        reg(&a, None),
+        "reconnect uses the committed key"
+    );
+}
+
+/// Check again for each follow-up (Go direct.go:717-722,741-751).
+#[tokio::test(start_paused = true)]
+async fn lock_during_a_pending_login_stops_the_trial() {
+    let (mut client, a) = up(&[at_url(false), ok()], 99, &[]).await;
+    let permit = client.handle.try_reserve_login().unwrap();
+    let checks = AtomicUsize::new(0);
+    permit.send_guarded(LoginGen::next(), LoginFlags::INTERACTIVE, move || {
+        checks.fetch_add(1, Ordering::SeqCst) != 0
+    });
+    let trial = next_reg(&mut client).await;
+    assert_ne!(trial.key, a);
+    assert_eq!(trial.old.as_deref(), Some(a.as_str()));
+    assert!(matches!(next_auth(&mut client).await, AuthKind::Url(_)));
+    assert!(matches!(
+        next_auth(&mut client).await,
+        AuthKind::Rejected(_)
+    ));
+    assert_eq!(logged_out_key(&mut client).await, expiry(&a));
+}
+
 /// An unflagged login answered `NodeKeyExpired` makes one new key C, anchored on A, and registers
 /// it at once on the same connection. Control accepts it: C is committed, so the stream, the
 /// updates and `Persist` carry C, the stream asks for no session (control offers A's handle back)

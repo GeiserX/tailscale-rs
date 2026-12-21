@@ -13,11 +13,11 @@
 //! reads this struct. The events log under the runner's tracing target.
 
 use tokio::sync::watch;
-use ts_control::{Epoch, LoginFlags, LoginGen, Status, SubmitError};
+use ts_control::{AuthKind, Epoch, LoginFlags, LoginGen, Status, SubmitError};
 
 use crate::{
     DeviceState, RegistrationError,
-    control_runner::{LOG_TARGET, accepts},
+    control_runner::{LOG_TARGET, LoginProgress, accepts},
 };
 
 /// What a start-up registration attempt reported before the control client exists.
@@ -56,8 +56,8 @@ pub(crate) enum LogoutStep<F> {
     Submitted(F),
     /// The client's command queue is full: nothing changed, the caller may try again.
     Busy,
-    /// The client's run loop has ended. The epoch moved; `rotated` says whether a login with a
-    /// new node key was submitted, so the start-up key is not the one to expire.
+    /// The run loop ended. The epoch moved. If `rotated`, a login may have
+    /// replaced the start-up key, so expiring it directly is unsafe.
     Closed { rotated: bool },
 }
 
@@ -92,12 +92,13 @@ pub(crate) struct Backend {
     epoch: Epoch,
     /// The login goal whose results are accepted: the one submitted last. `None` after a logout.
     current_login: Option<LoginGen>,
-    /// A login with a new node key was submitted, so the client may hold a key this backend does
-    /// not know.
+    /// Any submitted login can regenerate the key, even on an unflagged request.
     rotated: bool,
     phase: Phase,
-    /// The last login URL accepted for the current goal that no self node has superseded since.
-    auth_url: Option<url::Url>,
+    /// Record the first receipt of each distinct URL (Go ipn/ipnlocal/local.go:4637-4640).
+    auth_url: Option<(url::Url, tokio::time::Instant)>,
+    /// One sender per explicit goal. Dropping it signals replacement or logout.
+    login_events: Option<watch::Sender<Option<AuthKind>>>,
     /// Go ipn/ipnlocal/local.go:1954-1958,2002,7278-7284. A map 404 can
     /// arrive before the first self node and survives registration retries.
     node_removed: bool,
@@ -123,6 +124,7 @@ impl Backend {
             rotated: false,
             phase: Phase::Registering(None),
             auth_url: None,
+            login_events: None,
             node_removed: false,
             expiry: Expiry::Live,
             health,
@@ -138,14 +140,14 @@ impl Backend {
             Phase::Registering(Some(Registering::Url(url))) => DeviceState::NeedsLogin(url.clone()),
             Phase::Registering(Some(Registering::Approval)) => DeviceState::NeedsMachineAuth,
             Phase::Registered if self.node_removed => match &self.auth_url {
-                Some(url) => DeviceState::NeedsLogin(url.clone()),
+                Some((url, _)) => DeviceState::NeedsLogin(url.clone()),
                 None => DeviceState::NodeRemoved,
             },
             Phase::Registered => match (self.expiry, &self.auth_url) {
                 // A URL does not override an automatic re-auth in flight: on a headless auth-key
                 // node nobody can visit it.
                 (Expiry::Pending(_), _) => DeviceState::Reauthenticating,
-                (_, Some(url)) => DeviceState::NeedsLogin(url.clone()),
+                (_, Some((url, _))) => DeviceState::NeedsLogin(url.clone()),
                 (Expiry::Expired | Expiry::Spent, None) => DeviceState::Expired,
                 (Expiry::Live, None) => DeviceState::Running,
             },
@@ -160,7 +162,6 @@ impl Backend {
     }
 
     /// The goal whose results are accepted.
-    #[cfg(test)]
     pub(crate) fn current_login(&self) -> Option<LoginGen> {
         self.current_login
     }
@@ -236,8 +237,64 @@ impl Backend {
 
     /// Control asks to authorize this machine again, for the current goal.
     pub(crate) fn on_auth_url(&mut self, url: url::Url) {
-        self.auth_url = Some(url);
+        if self.auth_url.as_ref().is_none_or(|(old, _)| *old != url) {
+            self.auth_url = Some((url, tokio::time::Instant::now()));
+        }
         self.publish_if_modified();
+    }
+
+    /// Go StartLoginInteractiveAs (ipn/ipnlocal/local.go:5021-5042).
+    /// Re-emit a usable prompt without cancelling its follow-up or generating a key.
+    pub(crate) fn resume_login(&mut self) -> Option<LoginProgress> {
+        let (url, since) = self.auth_url.as_ref()?;
+        if since.elapsed() >= core::time::Duration::from_secs(167 * 3600) {
+            return None;
+        }
+        let event = AuthKind::Url(url.clone());
+        self.take_over_auto_login();
+        let events = self
+            .login_events
+            .get_or_insert_with(|| watch::Sender::new(None));
+        events.send_replace(Some(event));
+        let rx = events.subscribe();
+        self.publish_replace();
+        Some(rx)
+    }
+
+    fn take_over_auto_login(&mut self) {
+        if matches!(self.expiry, Expiry::Pending(_) | Expiry::Expired) {
+            self.expiry = Expiry::Spent;
+        }
+    }
+
+    /// Only called after reserving and submitting the goal. A failed submission
+    /// leaves both the pending URL and its subscribers intact.
+    pub(crate) fn watch_login(&mut self) -> LoginProgress {
+        self.take_over_auto_login();
+        self.auth_url = None;
+        let (tx, rx) = watch::channel(None);
+        self.login_events = Some(tx);
+        self.publish_if_modified();
+        rx
+    }
+
+    /// Accepted results only. Committed-key maps while a URL is pending are
+    /// not a completed login (Go ipn/ipnlocal/local.go:2045-2048).
+    pub(crate) fn login_event(&mut self, kind: &AuthKind) {
+        let terminal = matches!(kind, AuthKind::Succeeded | AuthKind::Rejected(_));
+        if terminal || matches!(kind, AuthKind::NeedsMachineApproval) {
+            self.auth_url = None;
+            self.publish_if_modified();
+        }
+        if let Some(events) = &self.login_events {
+            events.send_replace(Some(kind.clone()));
+            if terminal {
+                // The committed key may have expired during the explicit
+                // login. Do not let a queued old map start another rotation.
+                self.take_over_auto_login();
+                self.login_events = None;
+            }
+        }
     }
 
     /// Only an accepted map-poll 404 signals removal. Repeating the same error
@@ -261,7 +318,9 @@ impl Backend {
     pub(crate) fn on_self_node(&mut self, expired: Option<ts_keys::NodePublicKey>) {
         self.node_removed = false;
         self.health.set_node_removed(false);
-        if !matches!(self.expiry, Expiry::Pending(key) if expired == Some(key)) {
+        if self.login_events.is_none()
+            && !matches!(self.expiry, Expiry::Pending(key) if expired == Some(key))
+        {
             self.auth_url = None;
         }
         self.expiry = match (expired, self.expiry) {
@@ -285,6 +344,7 @@ impl Backend {
     /// Logout retires the goal even if the last state still reads Expired.
     pub(crate) fn can_auto_login(&self) -> bool {
         self.current_login.is_some()
+            && self.login_events.is_none()
             && self.expiry == Expiry::Expired
             && self.project() == DeviceState::Expired
     }
@@ -305,12 +365,12 @@ impl Backend {
     /// Submit a login goal (Go `Auto.Login`), prepare-and-send: `reserve` is the client's
     /// reserved command slot, or why there is none. With a slot, allocate the goal's generation,
     /// record it as the one whose results are accepted, then send; no result can arrive before
-    /// its goal is recorded. Without one the current goal stays. Returns whether a goal was sent.
+    /// its goal is recorded. Without one the current goal stays.
     pub(crate) fn submit_login<S>(
         &mut self,
         reserve: Result<S, SubmitError>,
         flags: LoginFlags,
-    ) -> bool
+    ) -> Result<(), SubmitError>
     where
         S: FnOnce(LoginGen, LoginFlags),
     {
@@ -318,20 +378,22 @@ impl Backend {
             Ok(send) => {
                 let login_gen = LoginGen::next();
                 self.current_login = Some(login_gen);
-                self.rotated |= flags.new_node_key;
+                // Even an unflagged login may regenerate after NodeKeyExpired
+                // (Go control/controlclient/direct.go:536-547).
+                self.rotated = true;
                 send(login_gen, flags);
-                true
+                Ok(())
             }
             Err(SubmitError::Busy) => {
                 tracing::warn!(
                     target: LOG_TARGET,
                     "control client command queue full; the current login goal stays"
                 );
-                false
+                Err(SubmitError::Busy)
             }
             Err(SubmitError::Closed) => {
                 tracing::debug!(target: LOG_TARGET, "control client stopped; not logging in");
-                false
+                Err(SubmitError::Closed)
             }
         }
     }
@@ -363,6 +425,7 @@ impl Backend {
         self.epoch = epoch;
         self.epoch_cell.send_replace(epoch);
         self.current_login = None;
+        self.login_events = None;
     }
 }
 
@@ -629,6 +692,20 @@ mod tests {
         assert_eq!(take(&mut rx), (DeviceState::NeedsLogin(u2), true));
     }
 
+    #[test]
+    fn completed_login_has_no_prompt_to_resume() {
+        for result in [
+            AuthKind::Succeeded,
+            AuthKind::NeedsMachineApproval,
+            AuthKind::Rejected("denied".into()),
+        ] {
+            let (mut b, ..) = registered();
+            b.on_auth_url(url("https://login.example/prompt"));
+            b.login_event(&result);
+            assert!(b.resume_login().is_none());
+        }
+    }
+
     /// A URL does not downgrade an automatic re-auth in flight, and does not notify. Leaving
     /// `Reauthenticating` for `NeedsLogin` would show a `browse_to_url` nobody can follow on a
     /// headless node, and would arm a second node-key rotation that loses the `OldNodeKey` anchor.
@@ -694,7 +771,8 @@ mod tests {
                 sent.borrow_mut().push((login_gen, flags));
             }),
             NEW_KEY,
-        );
+        )
+        .unwrap();
         assert_eq!(
             observed.into_inner(),
             Some(DeviceState::Expired),
@@ -718,7 +796,10 @@ mod tests {
             let (mut b, mut rx, _, goal) = registered();
             b.on_self_expiry();
             rx.mark_unchanged();
-            b.submit_login(Err::<fn(LoginGen, LoginFlags), _>(refused), NEW_KEY);
+            assert_eq!(
+                b.submit_login(Err::<fn(LoginGen, LoginFlags), _>(refused), NEW_KEY),
+                Err(refused)
+            );
             assert!(b.accepts(&status(Epoch::initial(), Some(goal))));
             assert_quiet(&mut rx, &b);
             assert_eq!(b.project(), DeviceState::Expired);
