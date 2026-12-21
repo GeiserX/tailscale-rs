@@ -27,7 +27,7 @@ on:
 # Collapse superseded runs of the same pull request. Pushes to main, tags and dispatches are never
 # cancelled: only a newer push to the same PR branch replaces an older PR run.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.event_name == 'pull_request' && format('{0}-{1}', github.workflow, github.ref) || format('{0}-{1}', github.workflow, github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
