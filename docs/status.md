@@ -51,8 +51,9 @@ These are features that are currently implemented:
       ships too. Remaining deferred gaps: multi-node `tka/init` enrollment, disablement-secret
       verification, and the node's own signature: it never sends `NodeKeySignature`, so it cannot join
       a locked tailnet with a pre-signed auth key and loses its signature at each key rotation. See [SECURITY.md](https://github.com/GeiserX/tailscale-rs/blob/main/SECURITY.md) before relying on it.
-    - Link-change recovery on Linux and macOS, opt-in (`network_monitor`, off by default): minor
-      changes refresh endpoints, and major changes with a usable route rebind the socket. With it off, call
+    - Link-change recovery on Linux and macOS, opt-in (`network_monitor`, off by default; requires
+      the `network-monitor` Cargo feature, otherwise startup fails): minor changes refresh
+      endpoints, and major changes with a usable route rebind the socket. With it off, call
       `Device::rebind` after a network change
     - Communicate with the Tailscale Go client, `tsnet`, and `libtailscale`
 - Node services
