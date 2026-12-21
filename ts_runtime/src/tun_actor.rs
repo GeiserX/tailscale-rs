@@ -2094,6 +2094,42 @@ impl TunActor {
     ///
     /// `exit_node_configured` is the caller's snapshot of the exit-node preference, so a handler
     /// that also feeds DNS sees one configuration.
+    /// Take ownership of the host networking for a freshly built device and program its routes
+    /// and DNS before any packet flows.
+    ///
+    /// A first route apply that leaves the routes out is a start failure: the host state is torn
+    /// down and the error returned, so the caller stops the runtime. Go records a failed
+    /// `router.Set` as health and still configures DNS (v1.106.0 `wgengine/userspace.go:913-920`);
+    /// this tree deliberately never points the host resolver at a TUN that routes nothing (see
+    /// PORTING.md). Only a failed cleanup of old routes leaves the new ones in and continues.
+    fn start_host(
+        &mut self,
+        host: Box<dyn ts_host_net::HostNet>,
+        if_name: String,
+        slf: kameo::actor::WeakActorRef<Self>,
+    ) -> Result<(), ts_host_net::HostNetError> {
+        // Retain the device identity for route and DNS updates on every `PeerState` / `StateUpdate`.
+        self.if_name = Some(if_name);
+        self.host_guard = Some(HostGuard::new(host));
+        // Host-route gating is read live from `Env` on every apply: subnet routes are gated on
+        // `--accept-routes`, and the host `/0` is installed whenever an exit node is configured
+        // (Go v1.106.0 ipn/ipnlocal/local.go:6953-6977), even before any peer list arrives, so
+        // traffic blackholes in the overlay router instead of leaking out the host's local network.
+        let exit_node_configured = self.env.exit_node().is_some();
+        if let Some(applied) = self.apply_host_routes(exit_node_configured)
+            && !routes_went_in(&applied)
+        {
+            // Dropping the guard tears the host state down.
+            self.host_guard = None;
+            self.if_name = None;
+            self.route_apply_pending = false;
+            return applied;
+        }
+        self.reconcile_host_dns();
+        self.sync_withdrawal_cleanup_retry(slf);
+        Ok(())
+    }
+
     fn apply_host_routes(
         &mut self,
         exit_node_configured: bool,
@@ -2280,93 +2316,37 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
         let device_config =
             tun_config_from_control(&self.tun_config, self_node.tailnet_address.ipv4);
 
-        // FAIL-CLOSED, no silent fallback: a message handler cannot return `Result` to propagate a
-        // device-creation failure back to `Runtime::spawn`, and the device cannot be created
-        // eagerly at spawn time (the tailnet prefix is unknown until this first StateUpdate). So on
-        // failure we log a single clear error line and leave the actor up but idle — no packets
-        // flow (no leak), and we never fall back to a netstack or a direct dial.
+        // The device cannot be created eagerly at spawn time (the tailnet prefix is unknown until
+        // this first StateUpdate), and a handler cannot return the error to `Runtime::spawn`. Go
+        // fails tailscaled when the TUN cannot be created (v1.106.0
+        // `cmd/tailscaled/tailscaled.go:900-905`), so stop this actor: the runtime's security guard
+        // sees a watched actor stop and shuts the whole runtime down, instead of leaving a node
+        // that reports Running with no data path. Never fall back to a netstack or a direct dial.
         let device = match AsyncTunTransport::new(&device_config) {
             Ok(d) => Arc::new(d),
             Err(e) => {
-                tracing::error!(error = %e, "TUN device creation failed; no overlay data path (fail-closed)");
+                stop_on_start_failure(ctx, "TUN device creation failed", &e);
                 return;
             }
         };
 
-        let if_name = device.name();
-
-        // Program host routes/DNS before any packet flows. If host programming is unsupported or
-        // fails, tear down and leave the TUN idle rather than pumping on a half-configured
-        // interface. Tearing down the TUN does not block host traffic (it is not fail-closed for
-        // the host): once TUN routes are removed, host traffic stays on the host's existing
-        // routes. `apply_*`/`teardown` are synchronous (they shell out via `std::process`); called
-        // directly here rather than via `block_in_place` because the commands are fast (device
-        // creation above is likewise effectively blocking) and `block_in_place` would panic under
-        // a current-thread runtime.
-        let mut host = match ts_host_net::host_net() {
+        // Program host routes/DNS before any packet flows. Host networking that cannot start is
+        // fatal, as Go's router creation and first `router.Set(nil)` are (v1.106.0
+        // `wgengine/userspace.go:580-584`). `apply_*`/`teardown` are synchronous (they shell out
+        // via `std::process`); called directly here rather than via `block_in_place` because the
+        // commands are fast (device creation above is likewise effectively blocking) and
+        // `block_in_place` would panic under a current-thread runtime.
+        let host = match ts_host_net::host_net() {
             Ok(h) => h,
             Err(e) => {
-                tracing::error!(
-                    error = %e,
-                    "host net unsupported; TUN idle, host traffic stays on existing routes"
-                );
+                stop_on_start_failure(ctx, "host networking is unavailable", &e);
                 return;
             }
         };
-
-        // Host-route gating read LIVE from `Env` (not a frozen spawn-time snapshot): subnet routes
-        // are gated on `--accept-routes`, and the host `/0` is installed whenever an exit node is
-        // configured (Go v1.106.0 ipn/ipnlocal/local.go:6953-6977), even before any peer list
-        // arrives or when the selector matches no peer yet, so traffic blackholes in the overlay
-        // router instead of leaking out the host's local network.
-        let accept_routes = self.env.accept_routes();
-        let exit_node_configured = self.env.exit_node().is_some();
-        let routes = if self.withdrawn {
-            if !exit_node_configured {
-                self.last_lan_subnets.clear();
-            }
-            withdrawn_host_routes(self_node, if_name.clone())
-        } else {
-            let lan_subnets = self.lan_subnets_for_apply(&if_name, exit_node_configured);
-            let exit_routes = exit_node_configured.then_some(ExitNodeHostRoutes {
-                allow_lan_access: self.env.exit_node_allow_lan_access(),
-                lan_subnets: &lan_subnets,
-            });
-            // One `/10` instead of per-peer `/32`s: control's attribute, else the platform default
-            // (macOS/Android look for another interface already using the CGNAT range). Go
-            // `shouldUseOneCGNATRoute`. The interface probe is deliberately not cached: it runs once
-            // per host-FIB apply, which is a peer/netmap change, and a stale answer would outlive the
-            // interface that justified it.
-            let one_cgnat_route = one_cgnat_route_for(self_node, &if_name);
-            host_routes_from_node(
-                self_node,
-                self.peers.as_deref(),
-                if_name.clone(),
-                accept_routes,
-                exit_routes,
-                one_cgnat_route,
-            )
-        };
-        let applied = host.apply_routes(&routes);
-        set_router_health(&self.router_health_tx, applied.as_ref().err());
-        // Only a cleanup failure leaves the routes in; a fresh host has nothing to clean up.
-        if let Err(e) = applied.as_ref()
-            && !routes_went_in(&applied)
-        {
-            tracing::error!(
-                error = %e,
-                "host route programming failed; TUN torn down, host traffic stays on existing routes"
-            );
-            host.teardown();
-            return; // device drops here -> interface torn down; overlay halves already taken -> idle.
+        if let Err(e) = self.start_host(host, device.name(), ctx.actor_ref().downgrade()) {
+            stop_on_start_failure(ctx, "host route programming failed", &e);
+            return; // device drops here -> interface torn down.
         }
-        self.routes_withdrawn = self.withdrawn;
-        self.route_apply_pending = applied.is_err();
-        // Retain the device identity for route and DNS updates on every `PeerState` / `StateUpdate`.
-        self.if_name = Some(if_name);
-        self.host_guard = Some(HostGuard::new(host));
-        self.reconcile_host_dns();
-        self.sync_withdrawal_cleanup_retry(ctx.actor_ref().downgrade());
 
         // UP: device -> {in-datapath MagicDNS responder | dataplane}.
         let dev_up = device.clone();
@@ -2510,6 +2490,21 @@ impl Message<crate::MajorLinkChange> for TunActor {
         }
         self.sync_withdrawal_cleanup_retry(ctx.actor_ref().downgrade());
     }
+}
+
+/// Stop the TUN actor after its data path failed to start.
+///
+/// The runtime's security guard watches this actor: a stop it did not ask for shuts the whole
+/// runtime down, as Go fails tailscaled when the TUN or the router cannot start (v1.106.0
+/// `cmd/tailscaled/tailscaled.go:900-905`, `wgengine/userspace.go:580-584`). Staying up idle would
+/// leave a node that reports Running with no data path.
+fn stop_on_start_failure<R: kameo::Reply>(
+    ctx: &mut Context<TunActor, R>,
+    what: &str,
+    error: &dyn std::fmt::Display,
+) {
+    tracing::error!(error = %error, "{what}; stopping the runtime");
+    ctx.stop();
 }
 
 /// Whether the routes of an apply are in the host: it succeeded, or only the deletion of old
@@ -2727,6 +2722,29 @@ impl Message<AttachHostForTest> for TunActor {
         self.if_name = Some(msg.if_name);
         self.host_guard = Some(HostGuard::new(msg.host));
         self.reconcile_host_dns();
+    }
+}
+
+/// Run the device-build host start ([`TunActor::start_host`]) on a fake host, as the first
+/// `StateUpdate` with a node does once the TUN exists.
+#[cfg(test)]
+struct StartHostForTest {
+    host: Box<dyn ts_host_net::HostNet>,
+    if_name: String,
+    self_node: ts_control::Node,
+}
+
+#[cfg(test)]
+impl Message<StartHostForTest> for TunActor {
+    type Reply = ();
+
+    async fn handle(&mut self, msg: StartHostForTest, ctx: &mut Context<Self, Self::Reply>) {
+        drop(self.overlay_to_dataplane.take());
+        drop(self.overlay_from_dataplane.take());
+        self.self_node = Some(Arc::new(msg.self_node));
+        if let Err(e) = self.start_host(msg.host, msg.if_name, ctx.actor_ref().downgrade()) {
+            stop_on_start_failure(ctx, "host route programming failed", &e);
+        }
     }
 }
 
@@ -6820,6 +6838,29 @@ mod tests {
             watch::Receiver<Option<String>>,
             watch::Sender<bool>,
         ) {
+            spawn_tun_actor_with_config(
+                accept_dns,
+                TunConfig {
+                    name: None,
+                    mtu: None,
+                },
+            )
+            .await
+        }
+
+        /// [`spawn_tun_actor_with_health`] with the given TUN device config.
+        #[allow(clippy::type_complexity)]
+        async fn spawn_tun_actor_with_config(
+            accept_dns: bool,
+            tun_config: TunConfig,
+        ) -> (
+            ActorRef<TunActor>,
+            Env,
+            RuntimePrefCells,
+            watch::Receiver<Option<String>>,
+            watch::Receiver<Option<String>>,
+            watch::Sender<bool>,
+        ) {
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
             let (env, prefs) = Env::new_with_runtime_txs(
                 ts_keys::NodeState::generate(),
@@ -6855,10 +6896,7 @@ mod tests {
             let (router_health_tx, router_health_rx) = watch::channel(None);
             let actor = TunActor::spawn((
                 env.clone(),
-                TunConfig {
-                    name: None,
-                    mtu: None,
-                },
+                tun_config,
                 up,
                 down,
                 channel,
@@ -9510,6 +9548,107 @@ mod tests {
                 log.lock().unwrap().route_calls.last().unwrap().local_routes,
                 vec![lan_b]
             );
+        }
+
+        // Go v1.106.0 cmd/tailscaled/tailscaled.go:900-905: tailscaled fails when the TUN cannot
+        // be created. The actor must stop (the runtime's security guard then shuts the runtime
+        // down), not stay up idle while the node reports Running. A name no platform accepts makes
+        // the creation fail with or without root.
+        #[tokio::test]
+        async fn tun_creation_failure_stops_the_actor() {
+            let (actor, _env, _prefs, _dns_health_rx, _router_health_rx, _shutdown) =
+                spawn_tun_actor_with_config(
+                    true,
+                    TunConfig {
+                        name: Some("not/a-valid-tun-interface-name-anywhere".to_owned()),
+                        mtu: None,
+                    },
+                )
+                .await;
+            actor
+                .tell(state_update(Some(fixture_node()), Some(dns_cfg(&[]))))
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(10), actor.wait_for_shutdown())
+                .await
+                .expect("a TUN that cannot be created stops the actor");
+            assert!(!actor.is_alive());
+        }
+
+        // Go v1.106.0 wgengine/userspace.go:580-584 fails the engine when the router cannot start.
+        // A first route apply that leaves the routes out is a start failure here too: the host
+        // state is torn down, no DNS points at the dead TUN (a documented divergence from Go's
+        // later `router.Set` failures, see PORTING.md), and the actor stops. A failed cleanup of
+        // old routes alone leaves the new routes in, so the start goes on.
+        #[tokio::test]
+        async fn failed_first_route_apply_tears_down_and_stops_the_actor() {
+            let (actor, _env, _prefs, _dns_health_rx, router_health_rx, _shutdown) =
+                spawn_tun_actor_with_health(true).await;
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["tailnet.ts.net"]))))
+                .await
+                .unwrap();
+            let (host, log) = FakeHostNet::pair();
+            log.lock()
+                .unwrap()
+                .route_results
+                .push_back(Err("route busy".into()));
+            actor
+                .tell(super::super::StartHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(10), actor.wait_for_shutdown())
+                .await
+                .expect("a host that cannot take the routes stops the actor");
+            assert_eq!(
+                router_health_rx.borrow().as_deref(),
+                Some("route program command failed: route busy")
+            );
+            let l = log.lock().unwrap();
+            assert_eq!(l.route_calls.len(), 1);
+            assert_eq!(l.teardowns, 1, "the host state is torn down");
+            assert!(l.dns_calls.is_empty(), "no host DNS points at the dead TUN");
+        }
+
+        #[tokio::test]
+        async fn failed_first_route_cleanup_keeps_the_device() {
+            let (actor, _env, _prefs, _dns_health_rx, router_health_rx, _shutdown) =
+                spawn_tun_actor_with_health(true).await;
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["tailnet.ts.net"]))))
+                .await
+                .unwrap();
+            let (host, log) = FakeHostNet::pair();
+            log.lock()
+                .unwrap()
+                .route_results
+                .push_back(Err("cleanup: stale route".into()));
+            actor
+                .ask(super::super::StartHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            assert!(actor.is_alive());
+            assert!(router_health_rx.borrow().is_some());
+            {
+                let l = log.lock().unwrap();
+                assert_eq!(l.teardowns, 0);
+                assert_eq!(
+                    l.dns_calls.last().map(|d| d.nameservers.clone()),
+                    Some(vec![MAGIC_DNS_IP])
+                );
+            }
+            // The pending cleanup is retried on the next link change.
+            actor.ask(MajorLinkChange).await.unwrap();
+            assert!(router_health_rx.borrow().is_none());
+            assert_eq!(log.lock().unwrap().route_calls.len(), 2);
         }
 
         // Go v1.106.0 wgengine/userspace.go:913-921: a failed router.Set is logged and the engine
