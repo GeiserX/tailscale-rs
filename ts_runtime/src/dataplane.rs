@@ -586,12 +586,13 @@ impl Message<PeerRouteUpdate> for DataplaneActor {
     }
 }
 
-/// Replace the dataplane's outbound routes with `routes`: the overlay table, the underlay table
-/// and each peer's DERP transport.
+/// Replace the dataplane's outbound routes with `routes`: the overlay table, the underlay table,
+/// each peer's DERP transport and the untrusted-path copies.
 fn install_peer_routes(dp: &mut ts_dataplane::DataPlane, routes: &PeerRoutesInner) {
     dp.or_out.swap(routes.overlay_out_routes.clone());
     dp.ur_out.table = routes.underlay_routes.clone();
     dp.derp_routes = routes.derp_routes.clone();
+    dp.udp_mirror_routes = routes.udp_mirror_routes.clone();
 }
 
 impl Message<SelfRouteUpdate> for DataplaneActor {
@@ -790,6 +791,7 @@ fn apply_snapshot(
             dp.or_out.swap(Default::default());
             dp.ur_out.table = Default::default();
             dp.derp_routes = Default::default();
+            dp.udp_mirror_routes = Default::default();
             tracing::warn!("the tunnel is withdrawn: this node's key is expired or it was removed");
         }
         kept.snapshot = Some(msg.clone());
@@ -1680,17 +1682,20 @@ mod tests {
         let mut dp = ts_dataplane::DataPlane::new(ts_tunnel::NodeKeyPair::new());
         dp.ur_out.table.insert(dropped, derp);
         dp.derp_routes.insert(dropped, derp);
+        dp.udp_mirror_routes.insert(dropped, direct);
 
         install_peer_routes(
             &mut dp,
             &PeerRoutesInner {
                 underlay_routes: HashMap::from([(kept, direct)]),
                 derp_routes: HashMap::from([(kept, derp)]),
+                udp_mirror_routes: HashMap::from([(kept, direct)]),
                 overlay_out_routes: Default::default(),
             },
         );
         assert_eq!(dp.ur_out.table, HashMap::from([(kept, direct)]));
         assert_eq!(dp.derp_routes, HashMap::from([(kept, derp)]));
+        assert_eq!(dp.udp_mirror_routes, HashMap::from([(kept, direct)]));
     }
 
     /// An instant `secs` after a base well above the expiry manager's clock floor.
@@ -1943,6 +1948,7 @@ mod tests {
         PeerRoutesInner {
             underlay_routes: HashMap::from([(peer, UnderlayTransportId(underlay))]),
             derp_routes: HashMap::from([(peer, UnderlayTransportId(underlay))]),
+            udp_mirror_routes: HashMap::new(),
             overlay_out_routes: overlay,
         }
     }

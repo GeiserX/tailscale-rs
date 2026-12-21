@@ -850,6 +850,30 @@ impl PeerPaths {
         }
     }
 
+    /// The last confirmed direct address once its trust has lapsed, else `None`.
+    ///
+    /// Go keeps `bestAddr` after `trustBestAddrUntil` passes, and while it is untrusted sends each
+    /// packet to it **and** over DERP (`endpoint.addrForSendLocked`, `endpoint.go:635-652`; the two
+    /// sends at `endpoint.go:1150-1200`). The address goes only when Go clears it: a rebind
+    /// ([`invalidate_best`](Self::invalidate_best)), a bad-endpoint send error
+    /// ([`note_bad_endpoint`](Self::note_bad_endpoint)) or the netmap dropping it. `None` while
+    /// the path is trusted: [`best_addr`](Self::best_addr) answers then.
+    pub fn untrusted_best_addr(&self, now: Instant) -> Option<SocketAddr> {
+        match self.best_addr(now) {
+            Some(_) => None,
+            None => self.best,
+        }
+    }
+
+    /// Test-only: let the best path's trust lapse now, keeping the address, as `TRUST_DURATION`
+    /// passing without a pong does.
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn lapse_trust_for_test(&mut self) {
+        if self.trust_until.is_some() {
+            self.trust_until = Instant::now().checked_sub(Duration::from_millis(1));
+        }
+    }
+
     /// The current best direct address **and its last-measured round-trip latency**, if a trusted
     /// direct path is confirmed. `None` under the same condition as [`best_addr`](Self::best_addr)
     /// (no path / trust expired). The latency is the RTT from the most recent ping/pong that
@@ -2143,6 +2167,49 @@ mod tests {
             vec![addr],
             "but the candidate set survives a rebind too"
         );
+    }
+
+    /// Go keeps `bestAddr` once its trust lapses and keeps sending to it (with a DERP copy) until
+    /// something clears it (`endpoint.go:635-652`). The lapsed address is reported only while
+    /// untrusted, and goes on a rebind or a bad-endpoint error, as Go's `clearBestAddrLocked`.
+    #[test]
+    fn a_lapsed_best_address_is_kept_until_cleared() {
+        let mut p = PeerPaths::default();
+        let addr: SocketAddr = "203.0.113.1:41641".parse().unwrap();
+        p.add_netmap_candidates([addr]);
+        let t0 = Instant::now();
+        p.note_ping_sent(tx(1), addr, t0);
+        p.note_pong(tx(1), addr, t0 + Duration::from_millis(5));
+
+        let trusted = t0 + Duration::from_millis(6);
+        assert_eq!(p.best_addr(trusted), Some(addr));
+        assert_eq!(
+            p.untrusted_best_addr(trusted),
+            None,
+            "trusted: not untrusted"
+        );
+
+        let lapsed = t0 + TRUST_DURATION + Duration::from_secs(1);
+        assert_eq!(p.best_addr(lapsed), None);
+        assert_eq!(
+            p.untrusted_best_addr(lapsed),
+            Some(addr),
+            "Go keeps bestAddr"
+        );
+
+        let mut bad = PeerPaths::default();
+        bad.add_netmap_candidates([addr]);
+        bad.note_ping_sent(tx(2), addr, t0);
+        bad.note_pong(tx(2), addr, t0 + Duration::from_millis(5));
+        bad.note_bad_endpoint(addr);
+        assert_eq!(
+            bad.untrusted_best_addr(lapsed),
+            None,
+            "a bad endpoint clears it"
+        );
+
+        p.invalidate_best();
+        assert_eq!(p.untrusted_best_addr(lapsed), None, "a rebind clears it");
     }
 
     /// A peer with one confirmed, trusted, good-enough best path, plus the instant at which the

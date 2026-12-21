@@ -1559,6 +1559,15 @@ pub struct DataPlane {
     /// copied here, so it gets through even when that path cannot carry the larger hybrid messages
     /// (Go `Conn.SendTo` with `forceMirror`, tailscale `ee54083f3`). Empty: nothing is copied.
     pub derp_routes: HashMap<PeerId, UnderlayTransportId>,
+    /// Peers whose direct path is no longer trusted but still has a last address, each with the
+    /// transport that sends to that address.
+    ///
+    /// Every packet routed to such a peer over another transport (DERP) is also copied here. This
+    /// is Go's untrusted send: `endpoint.addrForSendLocked` returns the stale `bestAddr` together
+    /// with the DERP address once `trustBestAddrUntil` has passed, and `endpoint.send` writes the
+    /// packet to both (`wgengine/magicsock/endpoint.go:635-652,1150-1200`). Empty: nothing is
+    /// copied.
+    pub udp_mirror_routes: HashMap<PeerId, UnderlayTransportId>,
 
     /// Inbound source filter.
     pub src_filter_in: Arc<ts_bart::Table<PeerId>>,
@@ -1617,6 +1626,7 @@ impl DataPlane {
             or_out: Default::default(),
             ur_out: Default::default(),
             derp_routes: Default::default(),
+            udp_mirror_routes: Default::default(),
             src_filter_in: Default::default(),
             or_in: Default::default(),
             events: Default::default(),
@@ -1683,9 +1693,8 @@ impl DataPlane {
             to_peers: encrypted,
         } = self.wireguard.send(to_wireguard);
 
-        let to_peers = self
-            .ur_out
-            .route(encrypted.into_iter().map(|(k, v)| (PeerId(k.0), v)));
+        let to_peers =
+            self.route_mirroring_retries(encrypted.into_iter().map(|(k, v)| (PeerId(k.0), v)));
 
         if let Some(next) = self.wireguard.next_event()
             && let Some(prev) = self
@@ -1893,14 +1902,15 @@ impl DataPlane {
         }
     }
 
-    /// Route encrypted packets to their underlay transports, and copy each retried handshake to
-    /// its peer's DERP transport when the peer is routed elsewhere.
+    /// Route encrypted packets to their underlay transports, copy each retried handshake to its
+    /// peer's DERP transport when the peer is routed elsewhere, and copy every packet of a peer in
+    /// [`udp_mirror_routes`](Self::udp_mirror_routes) to its last direct address.
     ///
     /// Go `Conn.SendTo` mirrors a batch when [`ts_tunnel::is_retry`] holds for any of its packets
     /// (wireguard-go `device.PacketIsRetry`); this copies the retry-marked packets themselves, since a
-    /// batch here can hold a keepalive next to a retry. The routed vectors are left as they are and
-    /// the copies keep their relative order. Only the inbound and timer paths call this: the
-    /// outbound path starts fresh handshakes only, which are never marked.
+    /// batch here can hold a keepalive next to a retry. The outbound path starts fresh handshakes
+    /// only, which are never marked, so there only the untrusted-path copy applies. The routed
+    /// vectors are left as they are and the copies keep their relative order.
     fn route_mirroring_retries(
         &self,
         batches: impl IntoIterator<Item = (PeerId, Vec<PacketMut>)>,
@@ -1908,6 +1918,11 @@ impl DataPlane {
         let mut routed = self.ur_out.route(batches);
         let mut copies = Vec::new();
         for (&(transport, peer), packets) in &routed {
+            if let Some(&udp) = self.udp_mirror_routes.get(&peer)
+                && udp != transport
+            {
+                copies.extend(packets.iter().map(|p| ((udp, peer), p.clone())));
+            }
             for packet in packets {
                 if ts_tunnel::is_retry(packet.as_ref())
                     && let Some(&derp) = self.derp_routes.get(&peer)
@@ -5990,6 +6005,50 @@ mod tests {
                     .filter(move |p| t == DERP || p.as_ref().len() <= limit)
             })
             .collect()
+    }
+
+    /// A peer whose direct path lapsed but kept its address is routed over DERP, and every packet
+    /// is copied to its last direct address, as Go sends an untrusted `bestAddr` both ways
+    /// (`endpoint.go:635-652,1150-1200`). Its handshake, its retry and the transport data after it
+    /// all go both ways, and B accepts the data once. Removing the peer from the copy map stops it.
+    #[test]
+    fn an_untrusted_direct_path_gets_a_copy_of_every_packet() {
+        let (mut a, mut b, b_addr) = mirrored_pair(false);
+        a.ur_out.table.insert(PeerId(1), DERP);
+        a.udp_mirror_routes.insert(PeerId(1), DIRECT);
+        b.ur_out.table.insert(PeerId(1), DERP);
+        b.udp_mirror_routes.insert(PeerId(1), DIRECT);
+        let decrypted_by_b = record_from_peer(&mut b);
+
+        let init = a
+            .process_outbound(vec![mirror_test_datagram(b_addr)])
+            .to_peers;
+        assert_eq!(
+            init.keys()
+                .copied()
+                .collect::<std::collections::BTreeSet<_>>(),
+            [(DIRECT, PeerId(1)), (DERP, PeerId(1))].into(),
+            "the first initiation goes both ways"
+        );
+        assert_eq!(init[&(DIRECT, PeerId(1))], init[&(DERP, PeerId(1))]);
+
+        let resp = b.process_inbound(init.into_values().flatten()).to_peers;
+        assert_eq!(resp[&(DIRECT, PeerId(1))], resp[&(DERP, PeerId(1))]);
+        let data = a.process_inbound(resp.into_values().flatten()).to_peers;
+        assert_eq!(data[&(DIRECT, PeerId(1))], data[&(DERP, PeerId(1))]);
+
+        drop(b.process_inbound(data.into_values().flatten()));
+        assert_eq!(
+            decrypted_by_b.lock().unwrap().len(),
+            1,
+            "the second copy is a replay"
+        );
+
+        a.udp_mirror_routes.clear();
+        let after = a
+            .process_outbound(vec![mirror_test_datagram(b_addr)])
+            .to_peers;
+        assert_eq!(after.keys().collect::<Vec<_>>(), [&(DERP, PeerId(1))]);
     }
 
     /// The acceptance case for mirroring (Go `ee54083f3`): a hybrid handshake whose first initiation
