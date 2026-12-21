@@ -1545,6 +1545,16 @@ impl Device {
         self.runtime.whois(addr).await.map_err(Into::into)
     }
 
+    /// Map a node key to the node, a peer or this node, that holds it (like `tsnet`'s
+    /// `LocalClient.WhoIsNodeKey`). The answer has the same shape as [`Device::whois`]. Returns
+    /// `Ok(None)` if no node in the current map holds `key`.
+    pub async fn whois_node_key(
+        &self,
+        key: ts_keys::NodePublicKey,
+    ) -> Result<Option<WhoIs>, Error> {
+        self.runtime.whois_node_key(key).await.map_err(Into::into)
+    }
+
     /// Change the selected exit node at runtime, without recreating the [`Device`] — the equivalent
     /// of Go `tsnet`'s `LocalClient.EditPrefs(ExitNodeID/ExitNodeIP)`.
     ///

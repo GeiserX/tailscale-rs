@@ -1357,7 +1357,34 @@ impl Runtime {
             })?
             .ask(peer_tracker::Whois { addr })
             .await?;
+        self.with_cap_map(whois).await
+    }
 
+    /// Resolve which node, a peer or this node itself, holds node key `key` (Go
+    /// `LocalClient.WhoIsNodeKey`, `client/local/local.go:384`; LocalAPI `whois?addr=nodekey:…`,
+    /// `ipn/localapi/localapi.go:568-575`). The answer has the same shape as
+    /// [`whois`](Self::whois), flow-scoped [`WhoIs::cap_map`] included. `None` if no node in the
+    /// current map holds the key.
+    pub async fn whois_node_key(
+        &self,
+        key: ts_keys::NodePublicKey,
+    ) -> Result<Option<WhoIs>, Error> {
+        let whois = self
+            .peer_tracker
+            .upgrade()
+            .ok_or(Error {
+                kind: ErrorKind::ActorGone,
+                target_actor: None,
+                message_ty: None,
+            })?
+            .ask(peer_tracker::WhoisNodeKey { key })
+            .await?;
+        self.with_cap_map(whois).await
+    }
+
+    /// Fill a WhoIs answer's flow-scoped grants, as Go's LocalAPI whois does for every lookup
+    /// (`ipn/localapi/localapi.go:601-620`).
+    async fn with_cap_map(&self, whois: Option<WhoIs>) -> Result<Option<WhoIs>, Error> {
         let Some(mut whois) = whois else {
             return Ok(None);
         };
