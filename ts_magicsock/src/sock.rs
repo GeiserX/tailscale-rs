@@ -158,6 +158,10 @@ fn is_bad_endpoint_error(error: &Error) -> bool {
     matches!(error, Error::Io(e) if e.kind() == std::io::ErrorKind::HostUnreachable)
 }
 
+/// A peer's packets a send found no trusted path for, handed on to go over DERP
+/// ([`MagicSock::subscribe_derp_handoff`]).
+pub type DerpHandoff = (DiscoPublicKey, Vec<PacketMut>);
+
 /// An error-driven rebind request raised by [`MagicSock`] when a UDP write or read returns an OS
 /// error known to be healed by rebinding the socket (Go v1.106.0 `maybeRebindOnWriteError` /
 /// `maybeRebindOnReadError`, wgengine/magicsock/magicsock.go:1666-1682).
@@ -453,6 +457,9 @@ pub struct MagicSock {
     /// it that way; do not hold two at once, or the inconsistent acquisition order across methods
     /// becomes a deadlock.
     addr_to_disco: Arc<Mutex<HashMap<SocketAddr, DiscoPublicKey>>>,
+    /// Where a send that found no trusted path hands its packets for DERP
+    /// ([`subscribe_derp_handoff`](Self::subscribe_derp_handoff)). `None`: they are not handed on.
+    derp_handoff_tx: Mutex<Option<mpsc::Sender<DerpHandoff>>>,
     /// Serializes every change to which peer owns an address: the candidate set in `paths`, the
     /// `addr_to_disco` attribution, and the connected socket an eviction closes. Those locks are
     /// taken one at a time, so without this two updates could interleave between them: an
@@ -701,6 +708,7 @@ impl MagicSock {
             our_node_key: RwLock::new(our_node_key),
             paths: Default::default(),
             addr_to_disco: Default::default(),
+            derp_handoff_tx: Mutex::new(None),
             endpoint_owners: Mutex::new(()),
             reflexive: Default::default(),
             portmapped: Mutex::new(None),
@@ -2223,6 +2231,31 @@ impl MagicSock {
         }
     }
 
+    /// Receive the packets a send found no trusted path for, so the caller can send them over the
+    /// peer's DERP route. At most `capacity` batches wait; more are dropped. A second call replaces
+    /// the first receiver.
+    ///
+    /// The route layer sends a peer here only while it had a trusted path, so these are the
+    /// packets sent between the moment that trust lapsed and the route change that follows. Go
+    /// picks the DERP address for that very send (`endpoint.addrForSendLocked`,
+    /// `endpoint.go:635-652`), so they must not wait for the route change.
+    pub fn subscribe_derp_handoff(&self, capacity: usize) -> mpsc::Receiver<DerpHandoff> {
+        let (tx, rx) = mpsc::channel(capacity.max(1));
+        *lock(&self.derp_handoff_tx) = Some(tx);
+        rx
+    }
+
+    fn hand_to_derp<P: AsRef<[u8]>>(&self, peer: &DiscoPublicKey, pkts: &[P]) {
+        let tx = lock(&self.derp_handoff_tx).clone();
+        let Some(tx) = tx else {
+            return;
+        };
+        let pkts = pkts.iter().map(|p| PacketMut::from(p.as_ref())).collect();
+        if tx.try_send((*peer, pkts)).is_err() {
+            tracing::debug!(%peer, "DERP hand-off queue full, dropping a lapsed batch");
+        }
+    }
+
     /// `peer`'s last confirmed direct address while it has no trusted path at all (direct or peer
     /// relay), else `None`.
     ///
@@ -2233,7 +2266,7 @@ impl MagicSock {
     /// over DERP. A trusted peer-relay path wins over it, as it does for a send.
     pub fn untrusted_direct_addr(&self, peer: &DiscoPublicKey) -> Option<SocketAddr> {
         let addr = lock(&self.paths)
-            .get(peer)?
+            .get_mut(peer)?
             .untrusted_best_addr(Instant::now())?;
         if self.relay_path(peer).is_some() {
             return None;
@@ -2357,10 +2390,12 @@ impl MagicSock {
             match self.send_wireguard(peer, p.as_ref()).await {
                 Ok(()) => {}
                 // No trusted path, direct or peer relay: report it so the caller moves the peer to
-                // DERP. Until that route change lands, the rest of the batch goes to the peer's
-                // last direct address, if it still has one, as Go sends to an untrusted `bestAddr`
-                // (`endpoint.go:635-652,1150-1158`). Without one it is dropped, fail-closed.
+                // DERP. Until that route change lands, the rest of the batch goes over DERP
+                // ([`subscribe_derp_handoff`](Self::subscribe_derp_handoff)) and to the peer's last
+                // direct address, if it still has one, as Go sends one packet to both
+                // (`endpoint.go:635-652,1150-1158,1189-1200`).
                 Err(Error::NoPath) => {
+                    self.hand_to_derp(peer, &rest[i..]);
                     if self.untrusted_direct_addr(peer).is_some() {
                         tracing::trace!(%peer, "trusted path lapsed, sending to the last direct address");
                         if let Err(e) = self.send_wireguard_untrusted(peer, &rest[i..]).await {
@@ -9501,6 +9536,7 @@ mod tests {
         let err = a.send_wireguard(&peer, b"strict").await.unwrap_err();
         assert!(matches!(err, Error::NoPath), "got {err:?}");
 
+        let mut derp = a.subscribe_derp_handoff(4);
         let err = a
             .send_wireguard_batch(&peer, &[b"x", b"y"])
             .await
@@ -9510,6 +9546,12 @@ mod tests {
             "the route layer is still told"
         );
         assert_eq!(recv(2).await, vec![b"x".to_vec(), b"y".to_vec()]);
+        let (to, pkts) = derp.try_recv().expect("the same send goes over DERP");
+        assert_eq!(to, peer);
+        assert_eq!(
+            pkts.iter().map(|p| p.as_ref().to_vec()).collect::<Vec<_>>(),
+            vec![b"x".to_vec(), b"y".to_vec()]
+        );
 
         a.send_wireguard_untrusted(&peer, &[b"z"]).await.unwrap();
         assert_eq!(recv(1).await, vec![b"z".to_vec()]);
@@ -9519,10 +9561,14 @@ mod tests {
         a.send_wireguard_untrusted(&peer, &[b"t"]).await.unwrap();
         assert_eq!(recv(1).await, vec![b"t".to_vec()]);
 
-        // No address at all: nothing to send and nothing reported.
+        // No address at all: the untrusted copy sends nothing and reports nothing, and a routed
+        // send still reaches DERP.
         let unknown = DiscoPrivateKey::random().public_key();
         assert_eq!(a.untrusted_direct_addr(&unknown), None);
         a.send_wireguard_untrusted(&unknown, &[b"u"]).await.unwrap();
+        assert!(a.send_wireguard_batch(&unknown, &[b"d"]).await.is_err());
+        let (to, pkts) = derp.try_recv().expect("DERP still gets it");
+        assert_eq!((to, pkts[0].as_ref()), (unknown, &b"d"[..]));
         let mut buf = [0u8; 8];
         assert!(
             tokio::time::timeout(Duration::from_millis(200), b.recv_from(&mut buf))

@@ -6051,6 +6051,26 @@ mod tests {
         assert_eq!(after.keys().collect::<Vec<_>>(), [&(DERP, PeerId(1))]);
     }
 
+    /// A retried handshake of a peer with an untrusted direct path goes once to each transport:
+    /// over DERP by its route, and to the last direct address as its copy. The retry copy to DERP
+    /// adds no third send (Go `endpoint.go:638-651` picks each address once).
+    #[test]
+    fn an_untrusted_peer_retry_goes_once_to_each_transport() {
+        let (mut a, _b, b_addr) = mirrored_pair(true);
+        a.ur_out.table.insert(PeerId(1), DERP);
+        a.udp_mirror_routes.insert(PeerId(1), DIRECT);
+
+        let first = a
+            .process_outbound(vec![mirror_test_datagram(b_addr)])
+            .to_peers;
+        assert_eq!(wire(&first), [(0, 1348, false), (1, 1348, false)]);
+
+        // The first initiation is lost; the retransmit timer fires.
+        let retry = a.process_events_at(Instant::now() + RETRY_DUE).to_peers;
+        assert_eq!(wire(&retry), [(0, 1348, true), (1, 1348, true)]);
+        assert_eq!(retry[&(DIRECT, PeerId(1))], retry[&(DERP, PeerId(1))]);
+    }
+
     /// The acceptance case for mirroring (Go `ee54083f3`): a hybrid handshake whose first initiation
     /// is lost completes through the DERP copies of its retry and the echoed response, with the
     /// direct path dropping large datagrams (1300: the initiation only; 1000: the response too) or

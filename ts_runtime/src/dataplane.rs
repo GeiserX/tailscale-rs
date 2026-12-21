@@ -495,6 +495,13 @@ impl DataplaneActor {
         }
     }
 
+    /// Send already encrypted packets to `peer` over its DERP transport; see
+    /// [`ts_dataplane::async_tokio::DataPlane::send_via_derp`]. Returns whether it had one.
+    #[message]
+    pub async fn send_via_derp(&self, peer: PeerId, packets: Vec<PacketMut>) -> bool {
+        self.dataplane.send_via_derp(peer, packets).await
+    }
+
     /// Install (`Some`) or clear (`None`) the debug packet-capture hook on the running dataplane.
     /// `Some(hook)` begins teeing every plaintext packet crossing the datapath to `hook`; `None`
     /// stops capture. Mirrors Go `tstun.Wrapper.InstallCaptureHook` / `ClearCaptureSink`.
@@ -1671,6 +1678,31 @@ mod tests {
         assert_eq!(targets.len(), 1, "a departed peer is no longer a target");
         assert!(targets.contains_key(&a));
         assert!(!targets.contains_key(&b));
+    }
+
+    /// Packets handed back after a lapsed send go to the peer's DERP transport, and nowhere for a
+    /// peer without one.
+    #[tokio::test]
+    async fn send_via_derp_uses_the_peer_derp_transport() {
+        let dp = ts_dataplane::async_tokio::DataPlane::new(ts_tunnel::NodeKeyPair::new());
+        let (direct, mut direct_rx, _) = dp.new_underlay_transport().await;
+        let (derp, mut derp_rx, _) = dp.new_underlay_transport().await;
+        {
+            let mut inner = dp.inner().await;
+            inner.ur_out.table.insert(PeerId(1), direct);
+            inner.derp_routes.insert(PeerId(1), derp);
+        }
+        assert!(
+            dp.send_via_derp(PeerId(1), vec![PacketMut::from(&b"x"[..])])
+                .await
+        );
+        let (peer, pkts) = derp_rx.try_recv().expect("sent over DERP");
+        assert_eq!((peer, pkts[0].as_ref()), (PeerId(1), &b"x"[..]));
+        assert!(direct_rx.try_recv().is_err());
+        assert!(
+            !dp.send_via_derp(PeerId(2), vec![PacketMut::from(&b"y"[..])])
+                .await
+        );
     }
 
     /// A route update replaces both underlay tables: a DERP transport the new update no longer

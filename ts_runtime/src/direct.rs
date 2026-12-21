@@ -883,6 +883,36 @@ async fn run_untrusted_copies(
     }
 }
 
+/// How many batches a lapsed send may hand to DERP before more are dropped. Only the sends between
+/// a trust lapse and the route change that follows it come here.
+const DERP_HANDOFF_QUEUE: usize = 64;
+
+/// Send over DERP the packets a direct send found no trusted path for
+/// ([`MagicSock::subscribe_derp_handoff`]). The route updater moves the peer to DERP right after,
+/// but Go sends that very packet over DERP too (`endpoint.go:635-652,1189-1200`).
+async fn run_derp_handoff<S, SFut>(
+    mut rx: tokio::sync::mpsc::Receiver<(DiscoPublicKey, Vec<ts_packet::PacketMut>)>,
+    peer_for: impl Fn(DiscoPublicKey) -> Option<PeerId>,
+    send: S,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) where
+    S: Fn(PeerId, Vec<ts_packet::PacketMut>) -> SFut,
+    SFut: Future<Output = ()>,
+{
+    while !*shutdown.borrow() {
+        let (disco, packets) = tokio::select! {
+            _ = shutdown.changed() => break,
+            next = rx.recv() => match next {
+                Some(next) => next,
+                None => break,
+            },
+        };
+        if let Some(peer) = peer_for(disco) {
+            send(peer, packets).await;
+        }
+    }
+}
+
 fn receive_batching_enabled() -> bool {
     ts_netstack_smoltcp::netcore::experiment::enabled(
         ts_netstack_smoltcp::netcore::experiment::RX_BATCH,
@@ -1592,6 +1622,30 @@ impl kameo::Actor for DirectManager {
             env.send_path_lost.clone(),
             env.shutdown.clone(),
         ));
+        tasks.spawn(run_derp_handoff(
+            sock.subscribe_derp_handoff(DERP_HANDOFF_QUEUE),
+            {
+                let lookup = DiscoPeerLookup(peer_db.clone());
+                move |disco| PeerLookup::<DiscoPublicKey, PeerId>::lookup_key(&lookup, disco)
+            },
+            {
+                let dataplane = dataplane.clone();
+                move |peer, packets| {
+                    let dataplane = dataplane.clone();
+                    async move {
+                        if !matches!(
+                            dataplane
+                                .ask(crate::dataplane::SendViaDerp { peer, packets })
+                                .await,
+                            Ok(true)
+                        ) {
+                            tracing::trace!(?peer, "no DERP route for a lapsed batch");
+                        }
+                    }
+                }
+            },
+            env.shutdown.clone(),
+        ));
         let (untrusted_transport_id, untrusted_from_dataplane, untrusted_to_dataplane) =
             dataplane.ask(NewUnderlayTransport).await?;
         tasks.spawn(run_untrusted_copies(
@@ -2242,6 +2296,33 @@ mod tests {
             "a copy with no address does not end the loop"
         );
         task.abort();
+    }
+
+    /// A lapsed batch handed back by magicsock goes to the peer's DERP send, for a known peer only.
+    #[tokio::test]
+    async fn a_lapsed_batch_is_sent_over_derp() {
+        let known = DiscoPrivateKey::random().public_key();
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let (sent_tx, mut sent) = tokio::sync::mpsc::unbounded_channel();
+        let (_shutdown_tx, shutdown) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(run_derp_handoff(
+            rx,
+            move |disco| (disco == known).then_some(PeerId(3)),
+            move |peer, packets: Vec<ts_packet::PacketMut>| {
+                sent_tx.send((peer, packets.len())).unwrap();
+                async {}
+            },
+            shutdown,
+        ));
+        let pkt = || ts_packet::PacketMut::from(&b"p"[..]);
+        tx.send((DiscoPrivateKey::random().public_key(), vec![pkt()]))
+            .await
+            .unwrap();
+        tx.send((known, vec![pkt(), pkt()])).await.unwrap();
+        drop(tx);
+        task.await.unwrap();
+        assert_eq!(sent.try_recv().ok(), Some((PeerId(3), 2)));
+        assert!(sent.try_recv().is_err(), "the unknown peer sends nothing");
     }
 
     #[tokio::test]
