@@ -305,6 +305,7 @@ impl HostGuard {
         let mut desired = self.last_desired_dns.clone()?;
         if withdraw {
             desired.nameservers.clear();
+            desired.search_domains.clear();
             desired.match_domains.clear();
             self.last_desired_dns = Some(desired.clone());
         }
@@ -316,7 +317,9 @@ impl HostGuard {
         desired: ts_host_net::HostDns,
         dns_health_tx: &watch::Sender<Option<String>>,
     ) -> Option<PendingDnsRetry> {
-        let is_empty = desired.nameservers.is_empty() && desired.match_domains.is_empty();
+        let is_empty = desired.nameservers.is_empty()
+            && desired.search_domains.is_empty()
+            && desired.match_domains.is_empty();
         match self.host.apply_dns(&desired) {
             Ok(()) => {
                 self.last_applied_dns = Some(desired);
@@ -774,7 +777,7 @@ pub(crate) fn host_dns_from_dns_config(
     if_name: String,
     accept_dns: bool,
 ) -> ts_host_net::HostDns {
-    host_dns_from_dns_config_with_exit(dns, if_name, accept_dns, None, &|_| false)
+    host_dns_from_dns_config_with_exit(dns, if_name, accept_dns, None, &|_| false, None)
 }
 
 /// Translate the control DNS config into the host resolver programming for the TUN (the
@@ -794,46 +797,58 @@ pub(crate) fn host_dns_from_dns_config(
 /// responder would `REFUSED` every query anyway) and no search domains are programmed — fail-closed,
 /// the same empty-config behavior as MagicDNS off.
 ///
-/// With default resolvers ([`has_default_resolvers`]) quad-100 is the primary resolver:
-/// `match_domains` is the search domains plus [`ts_host_net::PRIMARY_RESOLVER_DOMAIN`] (Go
-/// `OSConfig` with `SearchDomains` and no `MatchDomains`, `net/dns/manager.go:363-367,394-400`).
+/// `search_domains` are control's search domains, in its order (Go `OSConfig.SearchDomains`,
+/// `net/dns/manager.go:363-367`).
 ///
-/// Otherwise `match_domains` carries the suffixes the host resolver is **scoped** to: the tailnet
-/// search domains UNION the split-DNS route suffixes (Go `dns.OSConfig.MatchDomains`, which is the
-/// search domains plus the non-global `Routes` keys). A suffix it lists is sent into the TUN
-/// datapath, everything else stays on the host's normal resolver. The route keys are already
-/// canonicalized and the global `.`/empty route is dropped at `DnsConfig` parse time, so this can
-/// never re-introduce a catch-all scope. When this set is **empty** (MagicDNS on but no search
-/// domain and no split-DNS route — a valid control state), the result is empty and the host layer
-/// installs **no** resolver rather than a global one.
+/// With default resolvers ([`has_default_resolvers`]) quad-100 is the primary resolver:
+/// `match_domains` is only [`ts_host_net::PRIMARY_RESOLVER_DOMAIN`] (Go `OSConfig` with no
+/// `MatchDomains`, `net/dns/manager.go:394-400`).
+///
+/// Otherwise `match_domains` holds the routing-only suffixes the host resolver is **scoped** to (Go
+/// `dns.Config.matchDomains`, the `Routes` keys): the split-DNS route suffixes, then the MagicDNS
+/// suffix `magic_dns_suffix` and the tailnet reverse zones, which Go routes to quad-100 whenever
+/// MagicDNS is on (`ipn/ipnlocal/node_backend.go:1603-1606`, `local.go:6892-6914`). The route keys
+/// are already canonicalized and the global `.`/empty route is dropped at `DnsConfig` parse time,
+/// so this can never re-introduce a catch-all scope. When there is no search domain and no match
+/// domain, the result is empty and the host layer installs **no** resolver rather than a global
+/// one.
 fn host_dns_from_dns_config_with_exit(
     dns: Option<&ts_control::DnsConfig>,
     if_name: String,
     accept_dns: bool,
     exit_node: Option<&ts_control::Node>,
     routed: &dyn Fn(Ipv4Addr) -> bool,
+    magic_dns_suffix: Option<&str>,
 ) -> ts_host_net::HostDns {
     let empty = |if_name| ts_host_net::HostDns {
         if_name,
         nameservers: vec![],
+        search_domains: vec![],
         match_domains: vec![],
     };
     let Some(d) = dns.filter(|d| accept_dns && d.magic_dns) else {
         return empty(if_name);
     };
 
-    let mut match_domains = d.search_domains.clone();
+    let search_domains = d.search_domains.clone();
+    let mut match_domains = Vec::new();
     if has_default_resolvers(d, exit_node, routed) {
         match_domains.push(ts_host_net::PRIMARY_RESOLVER_DOMAIN.to_owned());
     } else {
-        // Search domains first, then any split-DNS route suffix not already covered, deduped
-        // while preserving order.
-        for suffix in d.routes.keys() {
-            if !match_domains.contains(suffix) {
-                match_domains.push(suffix.clone());
+        let root_domains = magic_dns_suffix
+            .filter(|suffix| !suffix.is_empty())
+            .map(|suffix| {
+                let mut zones = vec![suffix.to_owned()];
+                zones.extend(ts_host_net::tailnet_reverse_zones());
+                zones
+            })
+            .unwrap_or_default();
+        for suffix in d.routes.keys().cloned().chain(root_domains) {
+            if !match_domains.contains(&suffix) {
+                match_domains.push(suffix);
             }
         }
-        if match_domains.is_empty() {
+        if search_domains.is_empty() && match_domains.is_empty() {
             return empty(if_name);
         }
     }
@@ -841,6 +856,7 @@ fn host_dns_from_dns_config_with_exit(
     ts_host_net::HostDns {
         if_name,
         nameservers: vec![MAGIC_DNS_IP],
+        search_domains,
         match_domains,
     }
 }
@@ -853,6 +869,7 @@ fn host_dns_from_dns_config_with_exit(
 /// empty DNS config so a Tailscale-only resolver cannot break connectivity), `:1587-1589`
 /// (`!CorpDNS` yields no OS DNS settings), and `:1674-1730` + `net/dns/manager.go:394-400`
 /// (split vs primary host resolver).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn desired_host_dns(
     dns: Option<&ts_control::DnsConfig>,
     if_name: String,
@@ -860,15 +877,24 @@ pub(crate) fn desired_host_dns(
     self_expired: bool,
     exit_node: Option<&ts_control::Node>,
     routed: &dyn Fn(Ipv4Addr) -> bool,
+    magic_dns_suffix: Option<&str>,
 ) -> ts_host_net::HostDns {
     if self_expired {
         return ts_host_net::HostDns {
             if_name,
             nameservers: vec![],
+            search_domains: vec![],
             match_domains: vec![],
         };
     }
-    host_dns_from_dns_config_with_exit(dns, if_name, accept_dns, exit_node, routed)
+    host_dns_from_dns_config_with_exit(
+        dns,
+        if_name,
+        accept_dns,
+        exit_node,
+        routed,
+        magic_dns_suffix,
+    )
 }
 
 /// Whether `self_node`'s key is expired either by control's flag or by its expiry timestamp.
@@ -2101,6 +2127,7 @@ impl TunActor {
             self_expired,
             exit_node,
             &routed,
+            self.self_node.as_deref().and_then(|n| n.tailnet.as_deref()),
         );
         self.reconcile_host_dns_with(desired);
     }
@@ -4055,7 +4082,7 @@ mod tests {
             vec![Ipv4Addr::new(100, 100, 100, 100)],
             "nameservers must point at the MagicDNS IP when MagicDNS is enabled"
         );
-        assert_eq!(dns_on.match_domains, vec!["user.ts.net.".to_owned()]);
+        assert_eq!(dns_on.search_domains, vec!["user.ts.net.".to_owned()]);
 
         // accept_dns OFF ⇒ even with MagicDNS on, the host resolver is NOT pointed at quad-100 and
         // no search domains are programmed (the node ignores the tailnet DNS config — fail-closed,
@@ -4084,12 +4111,12 @@ mod tests {
         assert!(dns_off.match_domains.is_empty());
     }
 
-    /// `match_domains` is the search domains UNION the split-DNS route suffixes (Go
-    /// `OSConfig.MatchDomains`), deduped. This is what scopes the host resolver; a split-DNS route
-    /// with no search domain must still produce a scoped match domain so the macOS host layer never
-    /// falls back to a global resolver.
+    /// Search domains stay search domains, and the split-DNS route suffixes are the routing-only
+    /// match domains (Go `OSConfig.SearchDomains` and `MatchDomains`,
+    /// `net/dns/manager.go:363-367`, `config.go:232-241`): a route suffix never becomes a search
+    /// domain. A route that is also a search domain stays in both; the host layer installs it once.
     #[test]
-    fn host_dns_match_domains_union_search_and_routes() {
+    fn host_dns_keeps_search_domains_apart_from_route_suffixes() {
         use std::collections::BTreeMap;
 
         // Search domains + two split-DNS routes, one of which overlaps a search domain.
@@ -4103,12 +4130,11 @@ mod tests {
             ..Default::default()
         };
         let host = host_dns_from_dns_config(Some(&cfg), "utun9".to_owned(), true);
-        // Search domain first, then the route suffix not already present; the overlapping route is
-        // deduped (not added twice).
+        assert_eq!(host.search_domains, vec!["user.ts.net".to_owned()]);
         assert_eq!(
             host.match_domains,
-            vec!["user.ts.net".to_owned(), "corp.example.com".to_owned()],
-            "match_domains = search ∪ route suffixes, deduped, search-first"
+            vec!["corp.example.com".to_owned(), "user.ts.net".to_owned()],
+            "match_domains are the route suffixes only"
         );
     }
 
@@ -4131,6 +4157,58 @@ mod tests {
             host.match_domains,
             vec!["internal.corp".to_owned()],
             "a route-only config must still scope the resolver to the route suffix"
+        );
+    }
+
+    /// With MagicDNS on, the MagicDNS suffix and the tailnet reverse zones are match domains, so
+    /// the host sends tailnet names and PTR lookups for tailnet addresses to quad-100 even with no
+    /// search domain or route (Go v1.106.0 `ipn/ipnlocal/node_backend.go:1603-1606`,
+    /// `local.go:6892-6914`). A primary resolver already gets every name, so it adds none.
+    #[test]
+    fn host_dns_routes_magic_dns_root_and_reverse_zones() {
+        let cfg = ts_control::DnsConfig {
+            magic_dns: true,
+            ..Default::default()
+        };
+        let host = super::desired_host_dns(
+            Some(&cfg),
+            "tun0".into(),
+            true,
+            false,
+            None,
+            &|_| false,
+            Some("user.ts.net"),
+        );
+        assert_eq!(host.nameservers, vec![MAGIC_DNS_IP]);
+        assert!(host.search_domains.is_empty());
+        assert_eq!(host.match_domains.len(), 66);
+        assert_eq!(host.match_domains[0], "user.ts.net");
+        assert_eq!(host.match_domains[1], "0.e.1.a.c.5.1.1.a.7.d.f.ip6.arpa");
+        assert!(
+            host.match_domains
+                .contains(&"64.100.in-addr.arpa".to_owned())
+        );
+        assert!(
+            host.match_domains
+                .contains(&"127.100.in-addr.arpa".to_owned())
+        );
+
+        let primary = ts_control::DnsConfig {
+            resolvers: vec![udp_resolver("1.1.1.1:53")],
+            ..cfg
+        };
+        let host = super::desired_host_dns(
+            Some(&primary),
+            "tun0".into(),
+            true,
+            false,
+            None,
+            &|_| true,
+            Some("user.ts.net"),
+        );
+        assert_eq!(
+            host.match_domains,
+            vec![ts_host_net::PRIMARY_RESOLVER_DOMAIN]
         );
     }
 
@@ -4190,9 +4268,15 @@ mod tests {
                             .any(|net| net.contains(&ip))
                     })
             };
-            let dns = super::desired_host_dns(Some(cfg), "tun0".into(), true, false, exit, &routed);
+            let dns =
+                super::desired_host_dns(Some(cfg), "tun0".into(), true, false, exit, &routed, None);
             assert_eq!(dns.nameservers, vec![MAGIC_DNS_IP]);
-            dns.match_domains
+            // Search domains, then the scope: the primary marker or the route suffixes.
+            dns.search_domains
+                .iter()
+                .chain(&dns.match_domains)
+                .cloned()
+                .collect::<Vec<_>>()
         };
         let domains = |cfg: &ts_control::DnsConfig, exit: Option<&ts_control::Node>| {
             domains_via(cfg, exit, &[])
@@ -4242,6 +4326,7 @@ mod tests {
                 expired,
                 Some(&doh_exit),
                 &|_| true,
+                None,
             );
             assert!(dns.nameservers.is_empty() && dns.match_domains.is_empty());
         }
@@ -7177,16 +7262,39 @@ mod tests {
         #[test]
         fn desired_host_dns_clears_on_self_expiry_or_disabled_accept_dns() {
             let cfg = dns_cfg(&["tailnet.ts.net"]);
-            let active = desired_host_dns(Some(&cfg), "tun0".into(), true, false, None, &|_| false);
+            let active = desired_host_dns(
+                Some(&cfg),
+                "tun0".into(),
+                true,
+                false,
+                None,
+                &|_| false,
+                None,
+            );
             assert_eq!(active.nameservers, vec![MAGIC_DNS_IP]);
-            assert_eq!(active.match_domains, vec!["tailnet.ts.net"]);
+            assert_eq!(active.search_domains, vec!["tailnet.ts.net"]);
 
-            let expired = desired_host_dns(Some(&cfg), "tun0".into(), true, true, None, &|_| false);
+            let expired = desired_host_dns(
+                Some(&cfg),
+                "tun0".into(),
+                true,
+                true,
+                None,
+                &|_| false,
+                None,
+            );
             assert!(expired.nameservers.is_empty());
             assert!(expired.match_domains.is_empty());
 
-            let declined =
-                desired_host_dns(Some(&cfg), "tun0".into(), false, false, None, &|_| false);
+            let declined = desired_host_dns(
+                Some(&cfg),
+                "tun0".into(),
+                false,
+                false,
+                None,
+                &|_| false,
+                None,
+            );
             assert!(declined.nameservers.is_empty());
             assert!(declined.match_domains.is_empty());
         }
@@ -7225,7 +7333,7 @@ mod tests {
             let dns_calls = log.lock().unwrap().dns_calls.clone();
             assert_eq!(dns_calls.len(), 3);
             assert_eq!(dns_calls[0].nameservers, vec![MAGIC_DNS_IP]);
-            assert_eq!(dns_calls[0].match_domains, vec!["alpha.ts.net"]);
+            assert_eq!(dns_calls[0].search_domains, vec!["alpha.ts.net"]);
             assert!(dns_calls[1].nameservers.is_empty());
             assert!(dns_calls[1].match_domains.is_empty());
             assert_eq!(dns_calls[2], dns_calls[0]);
@@ -7268,8 +7376,8 @@ mod tests {
 
             let dns_calls = log.lock().unwrap().dns_calls.clone();
             assert_eq!(dns_calls.len(), 2);
-            assert_eq!(dns_calls[0].match_domains, vec!["a.ts.net"]);
-            assert_eq!(dns_calls[1].match_domains, vec!["b.ts.net"]);
+            assert_eq!(dns_calls[0].search_domains, vec!["a.ts.net"]);
+            assert_eq!(dns_calls[1].search_domains, vec!["b.ts.net"]);
         }
 
         // Self key expiry clears host DNS; renewal installs it again
@@ -7312,7 +7420,7 @@ mod tests {
             assert_eq!(dns_calls[0].nameservers, vec![MAGIC_DNS_IP]);
             assert!(dns_calls[1].nameservers.is_empty());
             assert_eq!(dns_calls[2].nameservers, vec![MAGIC_DNS_IP]);
-            assert_eq!(dns_calls[2].match_domains, vec!["tailnet.ts.net"]);
+            assert_eq!(dns_calls[2].search_domains, vec!["tailnet.ts.net"]);
         }
 
         // Major link change re-applies the last desired DNS config unconditionally
@@ -7341,7 +7449,7 @@ mod tests {
             assert_eq!(dns_calls.len(), 2);
             assert_eq!(dns_calls[0], dns_calls[1]);
             assert_eq!(dns_calls[1].nameservers, vec![MAGIC_DNS_IP]);
-            assert_eq!(dns_calls[1].match_domains, vec!["tailnet.ts.net"]);
+            assert_eq!(dns_calls[1].search_domains, vec!["tailnet.ts.net"]);
         }
 
         // Apply failure records a health warning and is retried on the next identical event;
@@ -7593,11 +7701,12 @@ mod tests {
             let dns_calls = log.lock().unwrap().dns_calls.clone();
             assert_eq!(dns_calls.len(), 3);
             assert_eq!(dns_calls[0].nameservers, vec![MAGIC_DNS_IP]);
-            assert_eq!(dns_calls[0].match_domains, vec!["tailnet.ts.net"]);
+            assert_eq!(dns_calls[0].search_domains, vec!["tailnet.ts.net"]);
             assert_eq!(dns_calls[1].nameservers, vec![MAGIC_DNS_IP]);
+            assert_eq!(dns_calls[1].search_domains, vec!["tailnet.ts.net"]);
             assert_eq!(
                 dns_calls[1].match_domains,
-                vec!["tailnet.ts.net", ts_host_net::PRIMARY_RESOLVER_DOMAIN]
+                vec![ts_host_net::PRIMARY_RESOLVER_DOMAIN]
             );
             assert_eq!(dns_calls[2], dns_calls[0]);
         }

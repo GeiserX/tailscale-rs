@@ -73,13 +73,47 @@ pub struct HostDns {
     pub if_name: String,
     /// IPv4 nameservers (typically the MagicDNS address `100.100.100.100`).
     pub nameservers: Vec<Ipv4Addr>,
-    /// Suffixes whose queries go to `nameservers`. Linux also uses them as
-    /// search domains, so bare names expand to them.
+    /// Search domains: bare names expand to them, and their queries also go to `nameservers`
+    /// (Go `OSConfig.SearchDomains`).
+    pub search_domains: Vec<String>,
+    /// Routing-only suffixes whose queries go to `nameservers` without becoming search domains
+    /// (Go `OSConfig.MatchDomains`): split-DNS routes, the MagicDNS suffix and the tailnet reverse
+    /// zones.
     ///
-    /// A [`PRIMARY_RESOLVER_DOMAIN`] entry makes `nameservers` the host's
-    /// primary resolver for every name. The other entries then stay search
-    /// domains only.
+    /// A [`PRIMARY_RESOLVER_DOMAIN`] entry makes `nameservers` the host's primary resolver for
+    /// every name; it is then the only entry.
     pub match_domains: Vec<String>,
+}
+
+impl HostDns {
+    /// Whether this config installs nothing: no nameserver, or no domain to scope it to. Only an
+    /// explicit [`PRIMARY_RESOLVER_DOMAIN`] asks for a primary resolver.
+    pub fn is_withdrawal(&self) -> bool {
+        self.nameservers.is_empty()
+            || (self.search_domains.is_empty() && self.match_domains.is_empty())
+    }
+}
+
+/// The reverse-lookup zones of the tailnet address ranges, `100.64.0.0/10` (one
+/// `N.100.in-addr.arpa` zone for each `N` in 64..=127) and `fd7a:115c:a1e0::/48`, which Go routes
+/// to MagicDNS whenever MagicDNS is on (v1.106.0 `ipn/ipnlocal/local.go:6892-6914`).
+pub fn tailnet_reverse_zones() -> Vec<String> {
+    let mut zones = vec![TAILNET_IPV6_REVERSE_ZONE.to_owned()];
+    zones.extend((64..=127).map(|n| format!("{n}.100.in-addr.arpa")));
+    zones
+}
+
+/// The reverse zone of the tailnet IPv6 range `fd7a:115c:a1e0::/48`.
+const TAILNET_IPV6_REVERSE_ZONE: &str = "0.e.1.a.c.5.1.1.a.7.d.f.ip6.arpa";
+
+/// Whether `domain` is one of [`tailnet_reverse_zones`].
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn is_tailnet_reverse_zone(domain: &str) -> bool {
+    domain == TAILNET_IPV6_REVERSE_ZONE
+        || domain
+            .strip_suffix(".100.in-addr.arpa")
+            .and_then(|n| n.parse::<u8>().ok().filter(|v| v.to_string() == n))
+            .is_some_and(|n| (64..=127).contains(&n))
 }
 
 /// The `match_domains` entry that asks for a primary resolver instead of
@@ -483,6 +517,31 @@ pub fn host_net() -> Result<Box<dyn HostNet>, HostNetError> {
 mod tests {
     use super::*;
 
+    // Go v1.106.0 ipn/ipnlocal/local.go:6899-6910: the IPv6 zone and the 64 IPv4 zones of
+    // 100.64.0.0/10, all valid DNS names.
+    #[test]
+    fn tailnet_reverse_zones_cover_the_tailnet_ranges() {
+        let zones = tailnet_reverse_zones();
+        assert_eq!(zones.len(), 65);
+        assert_eq!(zones[0], "0.e.1.a.c.5.1.1.a.7.d.f.ip6.arpa");
+        assert_eq!(zones[1], "64.100.in-addr.arpa");
+        assert_eq!(zones[64], "127.100.in-addr.arpa");
+        assert!(
+            zones
+                .iter()
+                .all(|z| valid_dns_name(z) && is_tailnet_reverse_zone(z))
+        );
+        for other in [
+            "63.100.in-addr.arpa",
+            "128.100.in-addr.arpa",
+            "064.100.in-addr.arpa",
+            "100.in-addr.arpa",
+            "corp.example",
+        ] {
+            assert!(!is_tailnet_reverse_zone(other), "{other}");
+        }
+    }
+
     #[test]
     fn types_construct() {
         let routes = HostRoutes {
@@ -503,6 +562,7 @@ mod tests {
         let dns = HostDns {
             if_name: "utun9".to_owned(),
             nameservers: vec![Ipv4Addr::new(100, 100, 100, 100)],
+            search_domains: vec![],
             match_domains: vec!["ts.net".to_owned()],
         };
         assert_eq!(dns.nameservers.len(), 1);
