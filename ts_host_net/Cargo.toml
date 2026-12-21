@@ -23,6 +23,8 @@ name = "ts_host_net"
 # version, so this adds no crate to the workspace and nothing to any egress path.
 if-addrs = "0.15"
 ipnet.workspace = true
+# Read nft's JSON chain names and rule handles without parsing human-readable output.
+serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
