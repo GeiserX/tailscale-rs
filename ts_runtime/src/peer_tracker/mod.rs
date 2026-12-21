@@ -1201,6 +1201,15 @@ mod msg_impl {
             }
         }
 
+        /// The profile of user `id` from the netmap's `UserProfiles` (Go
+        /// `LocalBackend.UserProfile` → `nodeBackend.UserByID`, `ipn/ipnlocal/local.go:1894-1896`,
+        /// `ipn/ipnlocal/node_backend.go:341-346`). `None` before a netmap, for user id 0, and for
+        /// a user control sent no profile for. Answers at once, like [`RefreshPeer`].
+        #[message]
+        pub fn profile_of_user(&self, id: UserId) -> Option<UserProfile> {
+            self.resolve_user_profile(id)
+        }
+
         /// Resolve which node owns a tailnet source address.
         ///
         /// Maps the source IP of `addr` to the owning node, a peer or this node itself, returning
@@ -5771,6 +5780,41 @@ pub(crate) mod tka_tests {
             who.user_profile, None,
             "session B sent no profile for user 42"
         );
+    }
+
+    /// `ProfileOfUser` (LocalAPI `user-profile`) answers from the installed map's profile table
+    /// at once: nothing before a map, nothing for id 0 or an unknown id, and the profile control
+    /// sent otherwise (Go `nodeBackend.UserByID`, `ipn/ipnlocal/node_backend.go:341-346`).
+    #[tokio::test]
+    async fn profile_of_user_reads_the_installed_profiles() {
+        use kameo::actor::Spawn as _;
+
+        let (_tka_tx, tka_rx) = watch::channel(None);
+        let tracker = PeerTracker::spawn((test_env(), tka_rx, watch::channel(None).1, no_logout()));
+        assert_eq!(
+            tracker.ask(ProfileOfUser { id: 42 }).await.unwrap(),
+            None,
+            "no map yet, and the ask does not wait for one"
+        );
+
+        let mut projection = crate::compat::LegacyProjection::default();
+        let alice = ts_control::UserProfile {
+            groups: vec!["group:eng".into()],
+            ..profile(42, "alice@example.com")
+        };
+        let map = ts_control::FoldedMap {
+            user_profiles: Arc::new([(42, Arc::new(alice.clone()))].into_iter().collect()),
+            ..Default::default()
+        };
+        let opening = projection.project(ts_control::SessionOpen::Fresh, &map);
+        tracker.ask(Arc::new(opening)).await.unwrap();
+
+        assert_eq!(
+            tracker.ask(ProfileOfUser { id: 42 }).await.unwrap(),
+            Some(alice)
+        );
+        assert_eq!(tracker.ask(ProfileOfUser { id: 7 }).await.unwrap(), None);
+        assert_eq!(tracker.ask(ProfileOfUser { id: 0 }).await.unwrap(), None);
     }
 
     /// `node` holding exactly `addrs`, with `tailnet_address` projected as the wire decode does
