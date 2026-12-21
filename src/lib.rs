@@ -435,11 +435,18 @@ impl Device {
         // In TUN transport mode there is no application netstack, so the runtime has no command
         // channel: that surfaces as `UnsupportedInTunMode`, which we map to a `None` channel rather
         // than an error (the device is still usable for control-plane and peer-lookup APIs).
-        let channel = match rt.channel().await {
-            Ok(c) => Some(c),
-            Err(e) if e.kind == ts_runtime::ErrorKind::UnsupportedInTunMode => None,
-            Err(e) => return Err(e.into()),
-        };
+        // If `channel()` fails with any other error, or if `Device::new` is cancelled while
+        // awaiting `channel()`, shut the runtime down explicitly so any registration control
+        // accepted in that window is not abandoned without a clean shutdown.
+        let (rt, channel) = finish_runtime_channel(
+            rt,
+            async |rt: &ts_runtime::Runtime| rt.channel().await,
+            |e| e.kind == ts_runtime::ErrorKind::UnsupportedInTunMode,
+            async |rt: ts_runtime::Runtime| {
+                rt.graceful_shutdown(Some(Duration::from_secs(5))).await;
+            },
+        )
+        .await?;
 
         Ok(Self {
             runtime: rt,
@@ -2259,6 +2266,71 @@ impl Device {
     }
 }
 
+/// Ensures a spawned runtime still gets an explicit graceful shutdown if `Device::new` is
+/// cancelled (dropped) between `Runtime::spawn` and `rt.channel()` completing.
+struct ShutdownOnDrop<R, S, F>
+where
+    S: FnOnce(R) -> F,
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    state: Option<(R, S)>,
+}
+
+impl<R, S, F> Drop for ShutdownOnDrop<R, S, F>
+where
+    S: FnOnce(R) -> F,
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    fn drop(&mut self) {
+        if let Some((rt, shutdown)) = self.state.take()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(shutdown(rt));
+        }
+    }
+}
+
+/// Complete `rt.channel()` after `Runtime::spawn`, shutting the runtime down explicitly both when
+/// `channel()` returns an unexpected error and when the future is cancelled while pending.
+async fn finish_runtime_channel<R, C, E, SF, S, IsUnsupported>(
+    rt: R,
+    channel: impl AsyncFnOnce(&R) -> Result<C, E>,
+    is_unsupported: IsUnsupported,
+    shutdown: S,
+) -> Result<(R, Option<C>), E>
+where
+    SF: std::future::Future<Output = ()> + Send + 'static,
+    S: FnOnce(R) -> SF,
+    IsUnsupported: FnOnce(&E) -> bool,
+{
+    let mut guard = ShutdownOnDrop {
+        state: Some((rt, shutdown)),
+    };
+    let res = {
+        let (rt, _) = guard
+            .state
+            .as_ref()
+            .expect("runtime present before handoff");
+        channel(rt).await
+    };
+    match res {
+        Ok(c) => {
+            let (rt, _) = guard.state.take().expect("runtime present before handoff");
+            Ok((rt, Some(c)))
+        }
+        Err(e) if is_unsupported(&e) => {
+            let (rt, _) = guard.state.take().expect("runtime present before handoff");
+            Ok((rt, None))
+        }
+        Err(e) => {
+            if let Some((rt, shutdown)) = guard.state.take() {
+                shutdown(rt).await;
+            }
+            Err(e)
+        }
+    }
+}
+
 /// Command-channel-driven userspace network stack.
 ///
 /// This is an opinionated wrapper around [smoltcp](https://docs.rs/smoltcp) that provides an
@@ -3080,5 +3152,64 @@ mod tests {
             })
             .await;
         assert_eq!(res, Err(Error::Internal(InternalErrorKind::BadRequest)));
+    }
+
+    #[tokio::test]
+    async fn finish_runtime_channel_shuts_down_on_error_and_cancellation() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        // Unexpected channel error shuts down explicitly before returning Err.
+        let shutdowns = Arc::new(AtomicUsize::new(0));
+        let res: Result<((), Option<()>), &'static str> =
+            finish_runtime_channel((), async |_: &()| Err("channel boom"), |_| false, {
+                let shutdowns = shutdowns.clone();
+                async move |()| {
+                    shutdowns.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+            .await;
+        assert_eq!(res, Err("channel boom"));
+        assert_eq!(shutdowns.load(Ordering::SeqCst), 1);
+
+        // UnsupportedInTunMode maps to None without shutting down.
+        let res: Result<((), Option<()>), &'static str> =
+            finish_runtime_channel((), async |_: &()| Err("tun"), |e| *e == "tun", {
+                let shutdowns = shutdowns.clone();
+                async move |()| {
+                    shutdowns.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+            .await;
+        assert_eq!(res, Ok(((), None)));
+        assert_eq!(shutdowns.load(Ordering::SeqCst), 1);
+
+        // Cancellation between Runtime::spawn and rt.channel() triggers graceful shutdown via Drop.
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        {
+            let fut = finish_runtime_channel(
+                (),
+                async move |_: &()| {
+                    let _ = entered_tx.send(());
+                    std::future::pending::<Result<(), &'static str>>().await
+                },
+                |_| false,
+                async move |()| {
+                    let _ = done_tx.send(());
+                },
+            );
+            tokio::pin!(fut);
+            tokio::select! {
+                _ = &mut fut => panic!("pending channel future must not resolve"),
+                _ = entered_rx => {}
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(1), done_rx)
+            .await
+            .expect("drop must spawn shutdown")
+            .expect("shutdown task must complete");
     }
 }
