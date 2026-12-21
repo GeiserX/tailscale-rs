@@ -47,7 +47,7 @@ pub enum DeviceState {
     /// `browse_to_url` is derived from it (the recovery is non-interactive, unlike
     /// [`NeedsLogin`](Self::NeedsLogin)). Entered only when an auth key is retained, auto-reauth is
     /// enabled, and Tailnet Lock enforcement is NOT active; otherwise the runtime falls through to
-    /// [`Expired`](Self::Expired). See the runtime's `expiry_action` for the decision matrix.
+    /// [`Expired`](Self::Expired). One login is submitted per expiry, after withdrawal.
     Reauthenticating,
     /// The node key has expired (control reported the self-node's key expiry is in the past). The
     /// node must re-authenticate to continue. Surfaced from the netmap self-node, not registration.

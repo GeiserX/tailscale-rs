@@ -1,6 +1,6 @@
 //! The backend's lifecycle state: the control epoch, the login goal whose results are accepted,
-//! the start-up phase, the auth URL, the self node's expiry verdict and the automatic re-auth
-//! attempts, and the one writer of the [`DeviceState`] cell.
+//! the start-up phase, the auth URL and the self node's expiry. The backend is
+//! the only writer of the [`DeviceState`] cell.
 //!
 //! [`Backend`] is a plain synchronous struct hosted by the
 //! [`ControlRunner`](crate::control_runner::ControlRunner), as Go's `LocalBackend` is a struct
@@ -17,9 +17,7 @@ use ts_control::{Epoch, LoginFlags, LoginGen, Status, SubmitError};
 
 use crate::{
     DeviceState, RegistrationError,
-    control_runner::{
-        ExpiryAction, LOG_TARGET, MAX_REAUTH_ATTEMPTS, ReauthState, accepts, reauth_circuit_step,
-    },
+    control_runner::{LOG_TARGET, accepts},
 };
 
 /// What a start-up registration attempt reported before the control client exists.
@@ -72,6 +70,16 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// A single automatic login is allowed between two live self maps. An expired
+/// replacement key or a rejection cannot start another rotation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Expiry {
+    Live,
+    Expired,
+    Pending(ts_keys::NodePublicKey),
+    Spent,
+}
+
 /// The backend's lifecycle state and the sole writer of the [`DeviceState`] cell.
 pub(crate) struct Backend {
     /// The device-state cell. Nothing else writes it (the runner's `Params` holds a sender only to
@@ -93,11 +101,7 @@ pub(crate) struct Backend {
     /// Go ipn/ipnlocal/local.go:1954-1958,2002,7278-7284. A map 404 can
     /// arrive before the first self node and survives registration retries.
     node_removed: bool,
-    /// The device state the last self node resolved to.
-    verdict: Option<ReauthState>,
-    /// Consecutive automatic re-auth attempts that have not recovered the node (see
-    /// [`reauth_circuit_step`]).
-    reauth_attempts: u32,
+    expiry: Expiry,
     /// Structured health tracker updated on node removal and recovery
     /// (Go `ipn/ipnlocal/local.go:1924-1934`).
     health: crate::health::HealthTracker,
@@ -120,8 +124,7 @@ impl Backend {
             phase: Phase::Registering(None),
             auth_url: None,
             node_removed: false,
-            verdict: None,
-            reauth_attempts: 0,
+            expiry: Expiry::Live,
             health,
         }
     }
@@ -138,13 +141,13 @@ impl Backend {
                 Some(url) => DeviceState::NeedsLogin(url.clone()),
                 None => DeviceState::NodeRemoved,
             },
-            Phase::Registered => match (self.verdict, &self.auth_url) {
+            Phase::Registered => match (self.expiry, &self.auth_url) {
                 // A URL does not override an automatic re-auth in flight: on a headless auth-key
                 // node nobody can visit it.
-                (Some(ReauthState::Reauthenticating), _) => DeviceState::Reauthenticating,
+                (Expiry::Pending(_), _) => DeviceState::Reauthenticating,
                 (_, Some(url)) => DeviceState::NeedsLogin(url.clone()),
-                (Some(ReauthState::Expired), None) => DeviceState::Expired,
-                (Some(ReauthState::Running) | None, None) => DeviceState::Running,
+                (Expiry::Expired | Expiry::Spent, None) => DeviceState::Expired,
+                (Expiry::Live, None) => DeviceState::Running,
             },
         }
     }
@@ -153,10 +156,7 @@ impl Backend {
     /// control removed the node (Go `NeedsLogin` by `keyExpired` or `nodeRemoved`,
     /// `ipn/ipnlocal/local.go:7277-7284`, `:7311-7314`). A login URL alone does not block.
     pub(crate) fn blocked(&self) -> bool {
-        matches!(
-            self.verdict,
-            Some(ReauthState::Expired | ReauthState::Reauthenticating)
-        ) || self.node_removed
+        self.expiry != Expiry::Live || self.node_removed
     }
 
     /// The goal whose results are accepted.
@@ -255,51 +255,51 @@ impl Backend {
         true
     }
 
-    /// A self node whose expiry resolves to `action`. Runs one step of the bounded re-auth
-    /// circuit breaker and publishes the result; returns whether to start the automatic re-auth
-    /// now (only on entry to the re-auth), which the caller does with
-    /// [`submit_login`](Self::submit_login) after this returns.
-    pub(crate) fn on_self_node(&mut self, action: ExpiryAction) -> bool {
+    /// Only a live map clears removal (Go ipn/ipnlocal/local.go:1995-2002).
+    /// Pass the key when expired. Old-key maps during a login cannot replace
+    /// that goal or spend another attempt (control/controlclient/direct.go:717-722).
+    pub(crate) fn on_self_node(&mut self, expired: Option<ts_keys::NodePublicKey>) {
         self.node_removed = false;
         self.health.set_node_removed(false);
-        self.auth_url = None;
-        self.judge_self(action)
-    }
-
-    /// A map for the expired old key arrived while an automatic rotation to a trial key is still
-    /// pending. Clear any prior `node_removed` marker (the map proves the node still exists)
-    /// without advancing `reauth_attempts`, clearing `auth_url`, or replacing the pending rotation.
-    pub(crate) fn on_old_key_expired_map(&mut self) {
-        self.node_removed = false;
-        self.health.set_node_removed(false);
-        self.publish_if_modified();
-    }
-
-    /// The self node's expiry has come due with no new map: judge it as [`on_self_node`] does, but
-    /// only a control map says the node exists, so a removal stays, and a login URL stays too.
-    pub(crate) fn on_self_expiry(&mut self, action: ExpiryAction) -> bool {
-        self.judge_self(action)
-    }
-
-    fn judge_self(&mut self, action: ExpiryAction) -> bool {
-        let already_reauthing = self.verdict == Some(ReauthState::Reauthenticating);
-        let step = reauth_circuit_step(action, already_reauthing, self.reauth_attempts);
-        self.reauth_attempts = step.attempts;
-        if step.next == ReauthState::Expired
-            && action == ExpiryAction::Reauthenticate
-            && already_reauthing
-        {
-            tracing::warn!(
-                target: LOG_TARGET,
-                attempts = step.attempts,
-                "automatic re-auth did not recover the node after {MAX_REAUTH_ATTEMPTS} attempts \
-                 (auth key likely one-shot / consumed); falling back to terminal Expired"
-            );
+        if !matches!(self.expiry, Expiry::Pending(key) if expired == Some(key)) {
+            self.auth_url = None;
         }
-        self.verdict = Some(step.next);
-        // The login follows the verdict, not the projection, which a removal masks.
+        self.expiry = match (expired, self.expiry) {
+            (None, _) => Expiry::Live,
+            (Some(_), Expiry::Live) => Expiry::Expired,
+            (Some(key), Expiry::Pending(old)) if key != old => Expiry::Spent,
+            (_, previous) => previous,
+        };
         self.publish_if_modified();
-        step.fire_reauth
+    }
+
+    /// A clock verdict cannot clear a removal or an outstanding URL.
+    pub(crate) fn on_self_expiry(&mut self) {
+        if self.expiry == Expiry::Live {
+            self.expiry = Expiry::Expired;
+        }
+        self.publish_if_modified();
+    }
+
+    /// Follow the published state, including the removal and URL precedence.
+    /// Logout retires the goal even if the last state still reads Expired.
+    pub(crate) fn can_auto_login(&self) -> bool {
+        self.current_login.is_some()
+            && self.expiry == Expiry::Expired
+            && self.project() == DeviceState::Expired
+    }
+
+    pub(crate) fn on_auto_login(&mut self, key: ts_keys::NodePublicKey) {
+        self.expiry = Expiry::Pending(key);
+        self.publish_if_modified();
+    }
+
+    pub(crate) fn on_login_rejected(&mut self) {
+        if matches!(self.expiry, Expiry::Pending(_)) {
+            self.expiry = Expiry::Spent;
+            self.auth_url = None;
+            self.publish_if_modified();
+        }
     }
 
     /// Submit a login goal (Go `Auto.Login`), prepare-and-send: `reserve` is the client's
@@ -421,8 +421,8 @@ mod tests {
     /// The login goals a slot would have sent.
     type Sent = RefCell<Vec<(LoginGen, LoginFlags)>>;
 
-    fn slot(sent: &Sent) -> Result<impl FnOnce(LoginGen, LoginFlags) + '_, SubmitError> {
-        Ok(move |login_gen, flags| sent.borrow_mut().push((login_gen, flags)))
+    fn expired_key() -> ts_keys::NodePublicKey {
+        ts_keys::NodePrivateKey::random().public_key()
     }
 
     const NEW_KEY: LoginFlags = LoginFlags { new_node_key: true };
@@ -556,11 +556,11 @@ mod tests {
         let login = url("https://login.example/recover");
         b.on_auth_url(login.clone());
         assert_eq!(take(&mut rx), (DeviceState::NeedsLogin(login), true));
-        assert!(!b.on_self_node(ExpiryAction::Running));
+        b.on_self_node(None);
         assert_eq!(take(&mut rx), (DeviceState::Running, true));
         b.on_poll_error(&StatusError::NodeRemoved);
         assert_eq!(take(&mut rx), (DeviceState::NodeRemoved, true));
-        assert!(!b.on_self_node(ExpiryAction::Expired));
+        b.on_self_node(Some(expired_key()));
         assert_eq!(take(&mut rx), (DeviceState::Expired, true));
     }
 
@@ -601,7 +601,7 @@ mod tests {
                 .contains_key(crate::health::codes::NODE_REMOVED)
         );
 
-        assert!(!b.on_self_node(ExpiryAction::Running));
+        b.on_self_node(None);
         assert_eq!(take(&mut rx), (DeviceState::Running, true));
         assert!(!health.is_unhealthy(crate::health::codes::NODE_REMOVED));
         assert!(health.current_state().warnings.is_empty());
@@ -623,7 +623,7 @@ mod tests {
         b.on_auth_url(u2.clone());
         assert_eq!(take(&mut rx), (DeviceState::NeedsLogin(u2.clone()), true));
 
-        assert!(!b.on_self_node(ExpiryAction::Expired));
+        b.on_self_node(Some(expired_key()));
         assert_eq!(take(&mut rx), (DeviceState::Expired, true));
         b.on_auth_url(u2.clone());
         assert_eq!(take(&mut rx), (DeviceState::NeedsLogin(u2), true));
@@ -635,7 +635,8 @@ mod tests {
     #[test]
     fn a_login_url_leaves_reauthenticating_alone() {
         let (mut b, mut rx, ..) = registered();
-        assert!(b.on_self_node(ExpiryAction::Reauthenticate));
+        b.on_self_expiry();
+        b.on_auto_login(expired_key());
         assert_eq!(take(&mut rx), (DeviceState::Reauthenticating, true));
         b.on_auth_url(url("https://login.example/1"));
         assert_quiet(&mut rx, &b);
@@ -647,48 +648,35 @@ mod tests {
     #[test]
     fn a_self_node_supersedes_the_url() {
         let (mut b, mut rx, ..) = registered();
-        assert!(!b.on_self_node(ExpiryAction::Running));
+        b.on_self_node(None);
         assert_quiet(&mut rx, &b);
         b.on_auth_url(url("https://login.example/1"));
         rx.mark_unchanged();
-        assert!(!b.on_self_node(ExpiryAction::Running));
+        b.on_self_node(None);
         assert_eq!(take(&mut rx), (DeviceState::Running, true));
-        assert!(!b.on_self_node(ExpiryAction::Expired));
+        b.on_self_node(Some(expired_key()));
         assert_eq!(take(&mut rx), (DeviceState::Expired, true));
-        assert!(!b.on_self_node(ExpiryAction::Expired));
+        b.on_self_node(Some(expired_key()));
         assert_quiet(&mut rx, &b);
-        assert!(!b.on_self_node(ExpiryAction::Running));
+        b.on_self_node(None);
         assert_eq!(take(&mut rx), (DeviceState::Running, true));
     }
 
-    /// The breaker. Entry publishes `Reauthenticating` and fires once; two more expired
-    /// self nodes count without notifying and the third trips to `Expired`; the next expired self
-    /// node starts a new episode and fires again; a good one recovers.
     #[test]
-    fn the_breaker_fires_on_entry_counts_trips_and_refires() {
+    fn rejection_spends_one_login_until_a_live_map() {
         let (mut b, mut rx, ..) = registered();
-        let sent = Sent::default();
-        assert!(b.on_self_node(ExpiryAction::Reauthenticate));
-        assert_eq!(take(&mut rx), (DeviceState::Reauthenticating, true));
-        for _ in 1..MAX_REAUTH_ATTEMPTS - 1 {
-            assert!(!b.on_self_node(ExpiryAction::Reauthenticate));
-            assert_quiet(&mut rx, &b);
-        }
-        assert!(!b.on_self_node(ExpiryAction::Reauthenticate));
-        assert_eq!(take(&mut rx), (DeviceState::Expired, true));
-        assert!(
-            b.on_self_node(ExpiryAction::Reauthenticate),
-            "a new episode"
-        );
-        assert_eq!(take(&mut rx), (DeviceState::Reauthenticating, true));
-        b.submit_login(slot(&sent), NEW_KEY);
-        assert_eq!(sent.borrow().len(), 1);
-        assert!(!b.on_self_node(ExpiryAction::Running));
-        assert_eq!(take(&mut rx), (DeviceState::Running, true));
-        assert!(
-            b.on_self_node(ExpiryAction::Reauthenticate),
-            "counter reset"
-        );
+        let key = expired_key();
+        b.on_self_node(Some(key));
+        assert!(b.can_auto_login());
+        b.on_auto_login(key);
+        assert_eq!(take(&mut rx).0, DeviceState::Reauthenticating);
+        b.on_login_rejected();
+        assert_eq!(take(&mut rx).0, DeviceState::Expired);
+        b.on_self_node(Some(key));
+        assert!(!b.can_auto_login());
+        b.on_self_node(None);
+        b.on_self_expiry();
+        assert!(b.can_auto_login());
     }
 
     /// The re-auth state is published before the login is submitted, and the submitted goal
@@ -697,7 +685,8 @@ mod tests {
     fn the_reauth_login_follows_the_published_state() {
         let (mut b, rx, _, old) = registered();
         let sent = Sent::default();
-        assert!(b.on_self_node(ExpiryAction::Reauthenticate));
+        b.on_self_expiry();
+        assert!(b.can_auto_login());
         let observed = RefCell::new(None);
         b.submit_login(
             Ok(|login_gen, flags| {
@@ -708,7 +697,7 @@ mod tests {
         );
         assert_eq!(
             observed.into_inner(),
-            Some(DeviceState::Reauthenticating),
+            Some(DeviceState::Expired),
             "published before the send"
         );
         let (goal, flags) = sent.borrow()[0];
@@ -722,20 +711,18 @@ mod tests {
         ));
     }
 
-    /// A login with a full or a closed queue: nothing is sent, the goal and the rotation stay, and
-    /// the state and attempts the self node recorded stay (the next expired self node counts, not
-    /// re-fires).
+    /// A full or closed queue leaves the original goal and expiry intact.
     #[test]
     fn a_full_or_closed_queue_keeps_the_goal() {
         for refused in [SubmitError::Busy, SubmitError::Closed] {
             let (mut b, mut rx, _, goal) = registered();
-            assert!(b.on_self_node(ExpiryAction::Reauthenticate));
+            b.on_self_expiry();
             rx.mark_unchanged();
             b.submit_login(Err::<fn(LoginGen, LoginFlags), _>(refused), NEW_KEY);
             assert!(b.accepts(&status(Epoch::initial(), Some(goal))));
             assert_quiet(&mut rx, &b);
-            assert_eq!(b.project(), DeviceState::Reauthenticating);
-            assert!(!b.on_self_node(ExpiryAction::Reauthenticate), "counted");
+            assert_eq!(b.project(), DeviceState::Expired);
+            assert!(b.can_auto_login());
             assert!(matches!(
                 b.logout(|_| Err::<(), _>(SubmitError::Closed)),
                 LogoutStep::Closed { rotated: false }
@@ -853,13 +840,11 @@ mod tests {
         let (epoch, _) = watch::channel(Epoch::initial());
         let mut b = Backend::new(state.clone(), epoch, crate::health::HealthTracker::new());
         b.on_registered(Epoch::initial(), LoginGen::next());
-        assert!(b.on_self_node(ExpiryAction::Reauthenticate));
+        b.on_self_expiry();
+        b.on_auto_login(expired_key());
 
         state.send_replace(DeviceState::Running);
-        assert!(
-            !b.on_self_node(ExpiryAction::Reauthenticate),
-            "the episode is counted, not started again, whatever the cell says"
-        );
+        b.on_self_expiry();
         assert_eq!(*rx.borrow_and_update(), DeviceState::Reauthenticating);
 
         state.send_replace(DeviceState::Running);
@@ -870,8 +855,7 @@ mod tests {
             "an episode in flight hides the URL, whatever the cell says"
         );
 
-        // A trip after the alien write: the third expired self node of the episode.
-        assert!(!b.on_self_node(ExpiryAction::Reauthenticate));
+        b.on_login_rejected();
         assert_eq!(*rx.borrow_and_update(), DeviceState::Expired);
     }
 
@@ -887,21 +871,22 @@ mod tests {
         b.on_registered(Epoch::initial(), LoginGen::next());
         assert!(!b.blocked());
 
-        b.on_self_node(ExpiryAction::Expired);
+        b.on_self_node(Some(expired_key()));
         assert!(b.blocked(), "expired");
-        b.on_self_node(ExpiryAction::Running);
+        b.on_self_node(None);
         assert!(!b.blocked(), "extended");
         b.on_auth_url(url("https://login.example/2"));
         assert!(!b.blocked(), "a URL on a live key");
-        assert!(b.on_self_node(ExpiryAction::Reauthenticate));
+        b.on_self_expiry();
+        b.on_auto_login(expired_key());
         assert!(b.blocked(), "re-authenticating");
-        b.on_self_node(ExpiryAction::Running);
+        b.on_self_node(None);
 
         b.on_poll_error(&StatusError::NodeRemoved);
         assert!(b.blocked(), "removed, whatever the key says");
         b.on_auth_url(url("https://login.example/3"));
         assert!(b.blocked(), "a URL over a removal");
-        b.on_self_node(ExpiryAction::Running);
+        b.on_self_node(None);
         assert!(!b.blocked(), "only a map clears the removal");
     }
 
@@ -911,52 +896,36 @@ mod tests {
     fn a_timer_verdict_keeps_the_removal_and_the_url() {
         let (mut b, mut rx, _, _) = registered();
         b.on_poll_error(&StatusError::NodeRemoved);
-        assert!(!b.on_self_expiry(ExpiryAction::Running));
-        assert!(b.blocked(), "the removal outlives a live verdict");
+        assert!(b.blocked(), "the removal blocks");
         assert_eq!(take(&mut rx).0, DeviceState::NodeRemoved);
 
         let (mut b, mut rx, _, _) = registered();
         let u = url("https://login.example/1");
         b.on_auth_url(u.clone());
-        assert!(!b.on_self_expiry(ExpiryAction::Expired));
+        b.on_self_expiry();
         assert!(b.blocked());
         assert_eq!(
             take(&mut rx).0,
             DeviceState::NeedsLogin(u.clone()),
             "the URL is still shown"
         );
-        b.on_self_node(ExpiryAction::Expired);
+        b.on_self_node(Some(expired_key()));
         assert_eq!(
             take(&mut rx).0,
             DeviceState::Expired,
             "a map supersedes the URL"
         );
-
-        let (mut b, _, _, _) = registered();
-        assert!(
-            b.on_self_expiry(ExpiryAction::Reauthenticate),
-            "one rotating login"
-        );
-        assert!(b.blocked());
-        assert!(
-            !b.on_self_expiry(ExpiryAction::Reauthenticate),
-            "counted, not repeated"
-        );
     }
 
-    /// A logout keeps the verdict and the removal (the tunnel stays withdrawn until a map decides).
-    /// A removal masks the projected state, but the timer's re-auth entry still submits its login:
-    /// the attempt it counted is not lost to the mask.
+    /// Go ipn/ipnlocal/local.go:1954-1958,7278-7284. A timer cannot undo removal.
     #[test]
-    fn a_timer_reauth_under_a_removal_still_asks_for_its_login() {
+    fn expiry_under_removal_never_asks_for_login() {
         let (mut b, mut rx, _, _) = registered();
         b.on_poll_error(&StatusError::NodeRemoved);
         assert_eq!(take(&mut rx).0, DeviceState::NodeRemoved);
-        assert!(b.on_self_expiry(ExpiryAction::Reauthenticate));
-        assert!(
-            !b.on_self_expiry(ExpiryAction::Reauthenticate),
-            "one login per episode"
-        );
+        b.on_self_expiry();
+        assert_quiet(&mut rx, &b);
+        assert!(!b.can_auto_login());
         assert!(b.blocked());
     }
 
@@ -965,7 +934,7 @@ mod tests {
     #[test]
     fn a_verdict_taken_before_registration_is_published_with_it() {
         let (mut b, mut rx, _) = backend();
-        assert!(!b.on_self_expiry(ExpiryAction::Expired));
+        b.on_self_expiry();
         assert_eq!(take(&mut rx), (DeviceState::Connecting, false));
         b.on_registered(Epoch::initial(), LoginGen::next());
         assert_eq!(take(&mut rx), (DeviceState::Expired, true));
@@ -980,7 +949,7 @@ mod tests {
             panic!("the client is gone");
         };
         assert!(b.blocked());
-        b.on_self_node(ExpiryAction::Expired);
+        b.on_self_node(Some(expired_key()));
         let LogoutStep::Closed { .. } = b.logout::<()>(|_| Err(SubmitError::Closed)) else {
             panic!("the client is gone");
         };
@@ -992,7 +961,7 @@ mod tests {
         let (mut b, _rx, _erx, _) = registered();
         b.on_poll_error(&StatusError::NodeRemoved);
         assert!(b.health.is_unhealthy(crate::health::codes::NODE_REMOVED));
-        b.on_old_key_expired_map();
+        b.on_self_node(Some(expired_key()));
         assert!(
             !b.health.is_unhealthy(crate::health::codes::NODE_REMOVED),
             "expired old-key map proves the node still exists and must clear NODE_REMOVED health"
