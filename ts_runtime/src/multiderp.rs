@@ -29,9 +29,7 @@ use ts_control::DerpRegion;
 use ts_derp::RegionId;
 use ts_keys::{NodeKeyPair, NodePublicKey};
 use ts_magicsock::{DerpSource, MagicSock, RelayedDisco};
-use ts_transport::{
-    BatchRecvIter, PeerId, UnderlayTransport, UnderlayTransportExt, UnderlayTransportId,
-};
+use ts_transport::{PeerId, UnderlayTransport, UnderlayTransportExt, UnderlayTransportId};
 
 use crate::{
     Env, Error,
@@ -755,6 +753,33 @@ fn record_observed_route(
     true
 }
 
+/// Remove the observed DERP route for `peer` iff it currently points at `region` (Go v1.106.0
+/// `removeDerpPeerRoute`, wgengine/magicsock/derp.go:53-60).
+///
+/// Leaving entries for other regions untouched ensures a late `PeerGone` from a peer's previous
+/// region cannot clobber a newer observed route on another region.
+fn remove_observed_route(
+    routes: &RwLock<HashMap<PeerId, RegionId>>,
+    peer: PeerId,
+    region: RegionId,
+) -> bool {
+    let mut guard = poisoned_write(routes);
+    if guard.get(&peer) == Some(&region) {
+        guard.remove(&peer);
+        true
+    } else {
+        false
+    }
+}
+
+/// Resolve a DERP peer's node public key to its current netmap [`PeerId`].
+fn peer_id_for_node_key(
+    peer_db: &RwLock<Option<Arc<PeerDb>>>,
+    key: NodePublicKey,
+) -> Option<PeerId> {
+    ts_transport::PeerLookup::<NodePublicKey, PeerId>::lookup_key(&PeerDbLookup(peer_db), key)
+}
+
 /// The node key of the peer a DERP frame arrived from — Go's `derpNodeSrc`.
 ///
 /// The DERP transport is wrapped in [`PeerDbLookup`], so a received batch names its sender as a
@@ -765,6 +790,7 @@ fn record_observed_route(
 /// `None` means the peer is not in the current netmap snapshot, which is exactly Go's zero
 /// `derpNodeSrc`: an unnameable sender. There is nobody to bind its call-me-maybes to and nobody
 /// to address a pong to, so its batch skips the magicsock entirely.
+#[cfg(test)]
 fn node_key_for_peer(peer_db: &RwLock<Option<Arc<PeerDb>>>, id: PeerId) -> Option<NodePublicKey> {
     ts_transport::PeerLookup::<PeerId, NodePublicKey>::lookup_key(&PeerDbLookup(peer_db), id)
 }
@@ -869,6 +895,12 @@ trait DerpSession:
 {
     fn local_addr(&self) -> Option<SocketAddr>;
     fn ping(&self, timeout: Duration) -> impl Future<Output = Result<(), ts_derp::Error>> + Send;
+    fn note_preferred(
+        &self,
+        preferred: bool,
+    ) -> impl Future<Output = Result<(), ts_derp::Error>> + Send;
+    fn recv_event(&self)
+    -> impl Future<Output = Result<ts_derp::RecvEvent, ts_derp::Error>> + Send;
     fn send_one(
         &self,
         node_key: NodePublicKey,
@@ -886,6 +918,19 @@ where
 
     fn ping(&self, timeout: Duration) -> impl Future<Output = Result<(), ts_derp::Error>> + Send {
         ts_derp::Client::ping(self, timeout)
+    }
+
+    fn note_preferred(
+        &self,
+        preferred: bool,
+    ) -> impl Future<Output = Result<(), ts_derp::Error>> + Send {
+        ts_derp::Client::note_preferred(self, preferred)
+    }
+
+    fn recv_event(
+        &self,
+    ) -> impl Future<Output = Result<ts_derp::RecvEvent, ts_derp::Error>> + Send {
+        ts_derp::Client::recv_event(self)
     }
 
     fn send_one(
@@ -948,6 +993,12 @@ where
         // The handshake read the server's first frame: this connection worked, so the next
         // failure backs off from the bottom of the schedule (Go derp.go:599).
         *connected = true;
+        let mut is_home = *home_derp_rx.borrow_and_update();
+        if is_home {
+            // Go v1.106.0 derp/derphttp/derphttp_client.go:482-487,643-648:
+            // inform the server right after handshake when this region is our preferred home.
+            client.note_preferred(true).await?;
+        }
         let transport = client.clone().with_key_lookup(PeerDbLookup(peer_db));
 
         if let Some(pending) = pending {
@@ -970,78 +1021,92 @@ where
                 (!*home_derp_rx.borrow()).then(|| last_activity + INACTIVITY_TIMEOUT);
 
             tokio::select! {
-                from_derp = transport.recv() => {
-                    last_activity = Instant::now();
-
-                    // Inbound disco-over-DERP demux (npts-C2). A peer that can only reach us over
-                    // the relay (e.g. symmetric NAT on both sides) sends its CallMeMaybe over DERP;
-                    // it arrives here interleaved with WireGuard data. Route disco frames into the
-                    // magicsock so it can learn the peer's candidate endpoints and open a direct
-                    // path; everything else goes to the dataplane unchanged.
-                    //
-                    // Anti-leak: a relayed frame has no real UDP source, so nothing is ever learned
-                    // from or sent to an address here. CallMeMaybe / CallMeMaybeVia are acted on,
-                    // and a Ping is answered with a pong sent back to the peer's node key on this
-                    // same DERP connection (see `MagicSock::handle_relayed_disco`). If the direct
-                    // socket isn't bound yet (or its bind failed), disco frames fall through to the
-                    // dataplane as before, where they decode as junk and are dropped. That startup
-                    // window self-heals: the peer re-sends CallMeMaybe on its own advertise cadence,
-                    // so a dropped frame here is recovered on the next round, not a lost hole-punch.
-                    // Snapshot the direct-sock handle once for the whole batch (it changes at most
-                    // once, when the direct manager installs it). See `demux_relayed_disco` for the
-                    // filtering this feeds.
-                    let sock = poisoned_read(direct_sock).clone();
-                    for ret in from_derp.batch_iter() {
-                        let (peer_id, pkts) = ret?;
-
-                        // The node key of the DERP connection this batch arrived on — Go's
-                        // `derpNodeSrc`. `transport` mapped it down to a `PeerId` on the way in;
-                        // map it back, because a CallMeMaybe{Via} carries no node key of its own
-                        // and the relay source is the only thing its sealing disco key can be
-                        // bound to — and because a pong has to be addressed to it. `None` (the
-                        // peer left the netmap between the frame arriving and this lookup) is Go's
-                        // zero `derpNodeSrc`: there is nobody to answer or to learn from, so the
-                        // batch skips the magicsock entirely, as it does when no direct socket is
-                        // installed, and nothing is sent back.
-                        let derp_node_src = node_key_for_peer(peer_db, peer_id);
-
-                        // Observed-route learning (Go `derpRoute` parity): a frame reached us from
-                        // this peer on region `id`, so the peer is listening there. Record it (any
-                        // frame counts — disco or WG data) so [`Multiderp::region_for_peer`] can
-                        // relay back to a peer whose netmap home region we never learned. The helper
-                        // writes only on an actual change, to avoid churning the lock on every batch.
-                        if record_observed_route(observed_routes, peer_id, id) {
-                            tracing::trace!(parent: &span, %peer_id, region_id = %id, "learned observed derp route for peer");
-                        }
-
-                        let RelayedDemux { data, replies } = match derp_node_src {
-                            Some(node_key) => {
-                                let src = DerpSource { node_key, region_id: id.0.get() };
-                                demux_relayed_disco(pkts, sock.as_deref(), src).await
+                event = client.recv_event() => {
+                    match event? {
+                        ts_derp::RecvEvent::PeerGone { peer, reason } => {
+                            // Go v1.106.0 wgengine/magicsock/derp.go:652-666: log according to
+                            // reason and remove any observed route for this peer on this region.
+                            match reason {
+                                ts_derp::frame::PeerGoneReason::Disconnected => {
+                                    tracing::debug!(
+                                        parent: &span,
+                                        %peer,
+                                        "peer disconnected from derp server"
+                                    );
+                                }
+                                ts_derp::frame::PeerGoneReason::NotHere => {
+                                    tracing::info!(
+                                        parent: &span,
+                                        %peer,
+                                        "derp server does not know about peer, removing route"
+                                    );
+                                }
+                                other => {
+                                    tracing::warn!(
+                                        parent: &span,
+                                        %peer,
+                                        reason = %other,
+                                        "unexpected peer-gone reason from derp server, removing route"
+                                    );
+                                }
                             }
-                            None => RelayedDemux {
-                                data: pkts.into_iter().collect(),
-                                replies: Vec::new(),
-                            },
-                        };
-
-                        // Replies (pongs to relayed pings) go back on this region's connection,
-                        // the one the ping arrived on — upstream answers on the same DERP address.
-                        for (to, frame) in replies {
-                            tracing::trace!(parent: &span, %peer_id, "relaying disco reply over derp");
-                            client.send_one(to, &frame).await?;
+                            if let Some(peer_id) = peer_id_for_node_key(peer_db, peer)
+                                && remove_observed_route(observed_routes, peer_id, id)
+                            {
+                                tracing::debug!(
+                                    parent: &span,
+                                    %peer_id,
+                                    region_id = %id,
+                                    "removed observed derp route after PeerGone"
+                                );
+                            }
                         }
+                        ts_derp::RecvEvent::Packet(derp_node_src, pkt) => {
+                            last_activity = Instant::now();
 
-                        if data.is_empty() {
-                            continue;
+                            let Some(peer_id) = peer_id_for_node_key(peer_db, derp_node_src) else {
+                                continue;
+                            };
+
+                            // Observed-route learning (Go `derpRoute` parity): a frame reached us
+                            // from this peer on region `id`, so the peer is listening there.
+                            // Record it (any frame counts — disco or WG data) so
+                            // [`Multiderp::region_for_peer`] can relay back to a peer whose netmap
+                            // home region we never learned. The helper writes only on an actual
+                            // change, to avoid churning the lock on every batch.
+                            if record_observed_route(observed_routes, peer_id, id) {
+                                tracing::trace!(parent: &span, %peer_id, region_id = %id, "learned observed derp route for peer");
+                            }
+
+                            // Inbound disco-over-DERP demux (npts-C2). Route disco frames into the
+                            // magicsock so it can learn candidate endpoints and open a direct path;
+                            // everything else goes to the dataplane unchanged.
+                            let sock = poisoned_read(direct_sock).clone();
+                            let src = DerpSource {
+                                node_key: derp_node_src,
+                                region_id: id.0.get(),
+                            };
+                            let RelayedDemux { data, replies } =
+                                demux_relayed_disco([pkt], sock.as_deref(), src).await;
+
+                            // Replies (pongs to relayed pings) go back on this region's connection,
+                            // the one the ping arrived on — upstream answers on the same DERP address.
+                            for (to, frame) in replies {
+                                tracing::trace!(parent: &span, %peer_id, "relaying disco reply over derp");
+                                client.send_one(to, &frame).await?;
+                            }
+
+                            if data.is_empty() {
+                                continue;
+                            }
+
+                            tracing::trace!(parent: &span, %peer_id, len = data.len(), "packet from derp server");
+
+                            let Ok(()) = to_dataplane.send((peer_id, data)) else {
+                                tracing::error!(parent: &span, "underlay receive channel closed");
+                                break;
+                            };
                         }
-
-                        tracing::trace!(parent: &span, %peer_id, len = data.len(), "packet from derp server");
-
-                        let Ok(()) = to_dataplane.send((peer_id, data)) else {
-                            tracing::error!(parent: &span, "underlay receive channel closed");
-                            break;
-                        };
                     }
                 },
 
@@ -1071,14 +1136,21 @@ where
                 },
 
                 _ = option_timeout(inactivity_timeout) => {
-                    if !*home_derp_rx.borrow_and_update() {
+                    if !*home_derp_rx.borrow() {
                         tracing::trace!(parent: &span, "timed out and not home derp, closing derp conn");
                         break;
                     }
                 },
 
                 _ = home_derp_rx.changed() => {
-                    tracing::trace!(is_home_derp = *home_derp_rx.borrow());
+                    let new_home = *home_derp_rx.borrow_and_update();
+                    tracing::trace!(is_home_derp = new_home);
+                    if new_home != is_home {
+                        is_home = new_home;
+                        // Go v1.106.0 wgengine/magicsock/derp.go:291-293,
+                        // derp/derphttp/derphttp_client.go:1154-1169.
+                        client.note_preferred(is_home).await?;
+                    }
                 },
 
                 local_ips = next_rebind_signal(rebind_check) => {
@@ -1455,6 +1527,7 @@ impl Message<DerpLatencyMeasurement> for Multiderp {
 mod tests {
     use ts_keys::DiscoPrivateKey;
     use ts_packet::PacketMut;
+    use ts_transport::BatchRecvIter;
 
     use super::*;
 
@@ -3370,6 +3443,14 @@ mod tests {
         ) -> Result<(), ts_derp::Error> {
             Ok(())
         }
+
+        async fn note_preferred(&self, _preferred: bool) -> Result<(), ts_derp::Error> {
+            Ok(())
+        }
+
+        async fn recv_event(&self) -> Result<ts_derp::RecvEvent, ts_derp::Error> {
+            std::future::pending().await
+        }
     }
 
     /// Go v1.106.0 `maybeCloseDERPsOnRebind` + `closeOrReconnectDERPLocked`
@@ -3851,6 +3932,298 @@ mod tests {
 
         shutdown_tx.send(true).unwrap();
         task.await.unwrap();
+    }
+
+    struct FakeEventSession {
+        preferred_tx: mpsc::UnboundedSender<bool>,
+        events_rx:
+            tokio::sync::Mutex<mpsc::UnboundedReceiver<Result<ts_derp::RecvEvent, ts_derp::Error>>>,
+    }
+
+    impl UnderlayTransport for FakeEventSession {
+        type PeerKey = NodePublicKey;
+        type Error = ts_derp::Error;
+
+        async fn send(
+            &self,
+            _packet_batch: impl ts_transport::BatchSendIter<Self::PeerKey>,
+        ) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        async fn recv(&self) -> impl BatchRecvIter<Self::PeerKey, Error = Self::Error> {
+            std::future::pending::<
+                [Result<(NodePublicKey, [ts_packet::PacketMut; 0]), ts_derp::Error>; 0],
+            >()
+            .await
+        }
+    }
+
+    impl DerpSession for FakeEventSession {
+        fn local_addr(&self) -> Option<SocketAddr> {
+            None
+        }
+
+        async fn ping(&self, _timeout: Duration) -> Result<(), ts_derp::Error> {
+            Ok(())
+        }
+
+        async fn note_preferred(&self, preferred: bool) -> Result<(), ts_derp::Error> {
+            let _ = self.preferred_tx.send(preferred);
+            Ok(())
+        }
+
+        async fn recv_event(&self) -> Result<ts_derp::RecvEvent, ts_derp::Error> {
+            match self.events_rx.lock().await.recv().await {
+                Some(ev) => ev,
+                None => std::future::pending().await,
+            }
+        }
+
+        async fn send_one(
+            &self,
+            _node_key: NodePublicKey,
+            _msg: &[u8],
+        ) -> Result<(), ts_derp::Error> {
+            Ok(())
+        }
+    }
+
+    /// Connecting as home sends `NotePreferred(true)` right after handshake, and subsequent
+    /// home-region transitions send `NotePreferred(false)` / `NotePreferred(true)` (Go v1.106.0
+    /// `derp/derphttp/derphttp_client.go:483,644,1154-1169`, `wgengine/magicsock/derp.go:291-293`).
+    #[tokio::test(start_paused = true)]
+    async fn run_derp_sends_note_preferred_on_home_connect_and_transitions() {
+        let activity = crate::dataplane::PeerActivity::default();
+        let (mut up, _route) = UnderlayFromDataplane::for_test(activity.clone());
+        let (down, _received) = UnderlayToDataplane::for_test(activity);
+        let (home_tx, mut home_rx) = watch::channel(true);
+        let (_disco_tx, mut disco_rx) = mpsc::channel(8);
+        let (_rebind_tx, mut rebind_rx) = watch::channel(RebindSignal::default());
+        let peer_db = Arc::new(RwLock::new(None));
+        let direct_sock = Arc::new(RwLock::new(None));
+        let observed_routes = Arc::new(RwLock::new(HashMap::new()));
+
+        let (pref_tx, mut pref_rx) = mpsc::unbounded_channel();
+        let (_ev_tx, ev_rx) = mpsc::unbounded_channel();
+        let mut ev_rx = Some(ev_rx);
+
+        let task = tokio::spawn(async move {
+            let mut connected = false;
+            drop(
+                run_derp_once_with(
+                    region_id(1),
+                    &down,
+                    &mut up,
+                    &mut home_rx,
+                    &mut disco_rx,
+                    &mut rebind_rx,
+                    &mut connected,
+                    &peer_db,
+                    &direct_sock,
+                    &observed_routes,
+                    move || {
+                        let pref_tx = pref_tx.clone();
+                        let rx = ev_rx.take().expect("single dial");
+                        async move {
+                            Ok(FakeEventSession {
+                                preferred_tx: pref_tx,
+                                events_rx: tokio::sync::Mutex::new(rx),
+                            })
+                        }
+                    },
+                )
+                .await,
+            );
+        });
+
+        // Initial connect while home=true must send NotePreferred(true).
+        assert_eq!(pref_rx.recv().await, Some(true));
+
+        // Redundant same-value notification must not re-send.
+        home_tx.send(true).unwrap();
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(pref_rx.try_recv().is_err());
+
+        // Demoting from home sends NotePreferred(false).
+        home_tx.send(false).unwrap();
+        assert_eq!(pref_rx.recv().await, Some(false));
+
+        // Promoting back to home sends NotePreferred(true).
+        home_tx.send(true).unwrap();
+        assert_eq!(pref_rx.recv().await, Some(true));
+
+        task.abort();
+    }
+
+    /// Connecting as a non-home region (woken by outbound traffic) does NOT send
+    /// `NotePreferred(false)` on initial connect, matching Go `if c.preferred { NotePreferred(true) }`
+    /// (derp/derphttp/derphttp_client.go:643-648).
+    #[tokio::test(start_paused = true)]
+    async fn non_home_connect_does_not_send_initial_note_preferred() {
+        let activity = crate::dataplane::PeerActivity::default();
+        let (mut up, route) = UnderlayFromDataplane::for_test(activity.clone());
+        let (down, _received) = UnderlayToDataplane::for_test(activity);
+        let (home_tx, mut home_rx) = watch::channel(false);
+        let (_disco_tx, mut disco_rx) = mpsc::channel(8);
+        let (_rebind_tx, mut rebind_rx) = watch::channel(RebindSignal::default());
+        let peer_db = Arc::new(RwLock::new(None));
+        let direct_sock = Arc::new(RwLock::new(None));
+        let observed_routes = Arc::new(RwLock::new(HashMap::new()));
+
+        let (pref_tx, mut pref_rx) = mpsc::unbounded_channel();
+        let (_ev_tx, ev_rx) = mpsc::unbounded_channel();
+        let mut ev_rx = Some(ev_rx);
+
+        let task = tokio::spawn(async move {
+            let mut connected = false;
+            drop(
+                run_derp_once_with(
+                    region_id(2),
+                    &down,
+                    &mut up,
+                    &mut home_rx,
+                    &mut disco_rx,
+                    &mut rebind_rx,
+                    &mut connected,
+                    &peer_db,
+                    &direct_sock,
+                    &observed_routes,
+                    move || {
+                        let pref_tx = pref_tx.clone();
+                        let rx = ev_rx.take().expect("single dial");
+                        async move {
+                            Ok(FakeEventSession {
+                                preferred_tx: pref_tx,
+                                events_rx: tokio::sync::Mutex::new(rx),
+                            })
+                        }
+                    },
+                )
+                .await,
+            );
+        });
+
+        // Wake the non-home region with a packet.
+        route
+            .send((PeerId(1), vec![ts_packet::PacketMut::from(&[0u8; 4][..])]))
+            .unwrap();
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            pref_rx.try_recv().is_err(),
+            "non-home connect must not send NotePreferred(false)"
+        );
+
+        // Promoting later sends NotePreferred(true).
+        home_tx.send(true).unwrap();
+        assert_eq!(pref_rx.recv().await, Some(true));
+
+        task.abort();
+    }
+
+    /// Receiving `PeerGone` removes the peer's observed DERP route for that region, while leaving
+    /// routes pointing at other regions intact (Go v1.106.0 `removeDerpPeerRoute` / `runDerpReader`,
+    /// wgengine/magicsock/derp.go:53-60,652-666).
+    #[tokio::test(start_paused = true)]
+    async fn peer_gone_removes_observed_route_only_for_matching_region() {
+        let peer_a = NodeKeyPair::new().public;
+        let peer_b = NodeKeyPair::new().public;
+        let mut db = PeerDb::default();
+        let mut node_a = relay_peer(peer_a);
+        node_a.id = 1;
+        node_a.stable_id = ts_control::StableNodeId("node-1".to_string());
+        let mut node_b = relay_peer(peer_b);
+        node_b.id = 2;
+        node_b.stable_id = ts_control::StableNodeId("node-2".to_string());
+        let peer_a_id = db.upsert(&node_a);
+        let peer_b_id = db.upsert(&node_b);
+
+        let peer_db = Arc::new(RwLock::new(Some(Arc::new(db))));
+        let direct_sock = Arc::new(RwLock::new(None));
+        let observed_routes = Arc::new(RwLock::new(HashMap::from([
+            (peer_a_id, region_id(1)),
+            (peer_b_id, region_id(2)),
+        ])));
+
+        let activity = crate::dataplane::PeerActivity::default();
+        let (mut up, _route) = UnderlayFromDataplane::for_test(activity.clone());
+        let (down, _received) = UnderlayToDataplane::for_test(activity);
+        let (_home_tx, mut home_rx) = watch::channel(true);
+        let (_disco_tx, mut disco_rx) = mpsc::channel(8);
+        let (_rebind_tx, mut rebind_rx) = watch::channel(RebindSignal::default());
+
+        let (pref_tx, _pref_rx) = mpsc::unbounded_channel();
+        let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+        let mut ev_rx = Some(ev_rx);
+
+        let task = tokio::spawn({
+            let peer_db = peer_db.clone();
+            let observed_routes = observed_routes.clone();
+            async move {
+                let mut connected = false;
+                drop(
+                    run_derp_once_with(
+                        region_id(1),
+                        &down,
+                        &mut up,
+                        &mut home_rx,
+                        &mut disco_rx,
+                        &mut rebind_rx,
+                        &mut connected,
+                        &peer_db,
+                        &direct_sock,
+                        &observed_routes,
+                        move || {
+                            let pref_tx = pref_tx.clone();
+                            let rx = ev_rx.take().expect("single dial");
+                            async move {
+                                Ok(FakeEventSession {
+                                    preferred_tx: pref_tx,
+                                    events_rx: tokio::sync::Mutex::new(rx),
+                                })
+                            }
+                        },
+                    )
+                    .await,
+                );
+            }
+        });
+
+        // PeerGone for peer_a (currently routed to region 1) removes its observed route.
+        ev_tx
+            .send(Ok(ts_derp::RecvEvent::PeerGone {
+                peer: peer_a,
+                reason: ts_derp::frame::PeerGoneReason::NotHere,
+            }))
+            .unwrap();
+        // PeerGone for peer_b on region 1 must NOT remove peer_b's route on region 2.
+        ev_tx
+            .send(Ok(ts_derp::RecvEvent::PeerGone {
+                peer: peer_b,
+                reason: ts_derp::frame::PeerGoneReason::Disconnected,
+            }))
+            .unwrap();
+
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+
+        let routes = observed_routes.read().unwrap();
+        assert_eq!(
+            routes.get(&peer_a_id),
+            None,
+            "PeerGone on region 1 must remove peer_a's observed route on region 1"
+        );
+        assert_eq!(
+            routes.get(&peer_b_id),
+            Some(&region_id(2)),
+            "PeerGone on region 1 must not clobber peer_b's observed route on region 2"
+        );
+        task.abort();
     }
 }
 
