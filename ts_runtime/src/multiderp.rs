@@ -265,7 +265,7 @@ impl Multiderp {
                 disco: disco_rx,
                 recv_error_env,
                 rebind_check,
-                connected: false,
+                outcome: DerpRunOutcome::default(),
             },
             async move |region, keys, queues| {
                 run_derp_once(
@@ -277,7 +277,7 @@ impl Multiderp {
                     &mut queues.home_derp,
                     &mut queues.disco,
                     &mut queues.rebind_check,
-                    &mut queues.connected,
+                    &mut queues.outcome,
                     &peer_db,
                     &direct_sock,
                     &observed_routes,
@@ -345,6 +345,23 @@ fn withdraw_region(config: &watch::Sender<RegionConfig>) {
     });
 }
 
+/// Outcome flags recorded by a `connect` run ([`run_derp_once`]) for [`region_worker`].
+#[derive(Debug, Default)]
+struct DerpRunOutcome {
+    /// Sticky for the whole run: set once any dial in this run completes a DERP handshake
+    /// (which reads the server's `ServerInfo` frame; Go resets backoff on every received frame,
+    /// `runDerpReader`, wgengine/magicsock/derp.go:599). Never cleared across inner-loop redials
+    /// (rebind or inactivity close), so if an earlier connection in this run worked and a later
+    /// redial fails, `region_worker` still resets the reconnect backoff to the bottom of the
+    /// schedule.
+    ever_connected: bool,
+    /// Per-attempt flag set only when an established connection fails on the **receive** path
+    /// (not on dial, not on send/write, and not after an intentional close followed by a failed
+    /// redial). Tells `region_worker` to publish [`DerpRecvError`] for ReSTUN (Go v1.106.0
+    /// `c.ReSTUN("derp-recv-error")`, wgengine/magicsock/derp.go:586-588).
+    recv_failed: bool,
+}
+
 /// The channels one region's task runs on.
 struct RegionQueues {
     /// The region's configuration.
@@ -363,15 +380,12 @@ struct RegionQueues {
     /// Disco frames to relay through the region.
     disco: mpsc::Receiver<(NodePublicKey, Vec<u8>)>,
     /// Runtime bus used to publish [`DerpRecvError`] when an established DERP connection breaks
-    /// (Go v1.106.0 `c.ReSTUN("derp-recv-error")`, wgengine/magicsock/derp.go:586-588).
+    /// on receive (Go v1.106.0 `c.ReSTUN("derp-recv-error")`, wgengine/magicsock/derp.go:586-588).
     recv_error_env: Option<Env>,
     /// Broadcast signal fired on a network rebind.
     rebind_check: watch::Receiver<RebindSignal>,
-    /// Whether the current run of `connect` completed a DERP handshake. The handshake ends with
-    /// the server's first frame (`ServerInfo`), and Go resets the reconnect backoff on every frame
-    /// it receives (`runDerpReader`, wgengine/magicsock/derp.go:599). `region_worker` clears it
-    /// before each run and resets the backoff when a failed run had set it.
-    connected: bool,
+    /// Outcome flags for the current `connect` run, reset before each run by `region_worker`.
+    outcome: DerpRunOutcome,
 }
 
 /// One region's task: runs `connect` (one connection's lifetime, [`run_derp_once`]) with the
@@ -445,7 +459,7 @@ async fn region_worker(
 
         let mut config = queues.config.clone();
         let mut shutdown = queues.shutdown.clone();
-        queues.connected = false;
+        queues.outcome = DerpRunOutcome::default();
         // A withdrawal or a change of servers takes effect before any traffic queued with it.
         let ret = tokio::select! {
             biased;
@@ -470,10 +484,12 @@ async fn region_worker(
             // a down/restarting region at a steady 2 Hz. A run whose connection worked before it
             // failed starts that schedule again from the bottom, as Go does.
             Err(e) => {
-                if queues.connected {
+                if queues.outcome.ever_connected {
                     backoff.reset();
-                    // If an established DERP connection broke, our network conditions may have
-                    // changed: ask DirectManager for a ReSTUN (Go v1.106.0
+                }
+                if queues.outcome.recv_failed {
+                    // If an established DERP connection broke on receive, our network conditions
+                    // may have changed: ask DirectManager for a ReSTUN (Go v1.106.0
                     // wgengine/magicsock/derp.go:586-588).
                     if !*queues.shutdown.borrow()
                         && let Some(env) = &queues.recv_error_env
@@ -841,7 +857,7 @@ async fn run_derp_once(
     home_derp_rx: &mut watch::Receiver<bool>,
     disco_rx: &mut mpsc::Receiver<(NodePublicKey, Vec<u8>)>,
     rebind_check: &mut watch::Receiver<RebindSignal>,
-    connected: &mut bool,
+    outcome: &mut DerpRunOutcome,
     peer_db: &RwLock<Option<Arc<PeerDb>>>,
     direct_sock: &RwLock<Option<Arc<MagicSock>>>,
     observed_routes: &RwLock<HashMap<PeerId, RegionId>>,
@@ -853,7 +869,7 @@ async fn run_derp_once(
         home_derp_rx,
         disco_rx,
         rebind_check,
-        connected,
+        outcome,
         peer_db,
         direct_sock,
         observed_routes,
@@ -905,7 +921,7 @@ async fn run_derp_once_with<C, Fut>(
     home_derp_rx: &mut watch::Receiver<bool>,
     disco_rx: &mut mpsc::Receiver<(NodePublicKey, Vec<u8>)>,
     rebind_check: &mut watch::Receiver<RebindSignal>,
-    connected: &mut bool,
+    outcome: &mut DerpRunOutcome,
     peer_db: &RwLock<Option<Arc<PeerDb>>>,
     direct_sock: &RwLock<Option<Arc<MagicSock>>>,
     observed_routes: &RwLock<HashMap<PeerId, RegionId>>,
@@ -924,11 +940,12 @@ where
     const INACTIVITY_TIMEOUT: Duration = Duration::from_secs(60);
 
     loop {
-        // Clear `connected` before each dial attempt so an intentional inner-loop close
-        // (rebind or inactivity) followed by a failed redial does not leave `connected == true`
-        // and trick `region_worker` into publishing a spurious `DerpRecvError` ReSTUN
-        // (Go v1.106.0 `maybeCloseDERPsOnRebind` / `runDerpReader`, derp.go:571-588,915-956).
-        *connected = false;
+        // Clear only the per-attempt receive-error flag before each dial attempt. Keep
+        // `ever_connected` sticky for the whole run so an intentional inner-loop close (rebind or
+        // inactivity) followed by a failed redial still resets the reconnect backoff without
+        // publishing a spurious `DerpRecvError` ReSTUN (Go v1.106.0
+        // wgengine/magicsock/derp.go:571-599,915-956).
+        outcome.recv_failed = false;
 
         let (pending, pending_disco) = wait_to_dial(home_derp_rx, from_dataplane, disco_rx).await;
 
@@ -945,9 +962,10 @@ where
         // addressed directly by node public key, bypassing the PeerId mapping) and post-rebind
         // pings.
         let client = Arc::new(dial().await?);
-        // The handshake read the server's first frame: this connection worked, so the next
-        // failure backs off from the bottom of the schedule (Go derp.go:599).
-        *connected = true;
+        // The handshake read the server's first frame: this run worked, so the next failure backs
+        // off from the bottom of the schedule even if a later inner-loop redial fails (Go
+        // derp.go:599).
+        outcome.ever_connected = true;
         let transport = client.clone().with_key_lookup(PeerDbLookup(peer_db));
 
         if let Some(pending) = pending {
@@ -992,7 +1010,13 @@ where
                     // filtering this feeds.
                     let sock = poisoned_read(direct_sock).clone();
                     for ret in from_derp.batch_iter() {
-                        let (peer_id, pkts) = ret?;
+                        let (peer_id, pkts) = match ret {
+                            Ok(batch) => batch,
+                            Err(e) => {
+                                outcome.recv_failed = true;
+                                return Err(e);
+                            }
+                        };
 
                         // The node key of the DERP connection this batch arrived on — Go's
                         // `derpNodeSrc`. `transport` mapped it down to a `PeerId` on the way in;
@@ -1583,7 +1607,7 @@ mod tests {
                     disco: disco_rx,
                     recv_error_env: None,
                     rebind_check: watch::channel(RebindSignal::default()).1,
-                    connected: false,
+                    outcome: DerpRunOutcome::default(),
                 },
                 async move |region: &DerpRegion, _keys: &NodeKeyPair, queues: &mut RegionQueues| {
                     let host = region.servers[0].hostname.clone();
@@ -2778,14 +2802,14 @@ mod tests {
                 disco: disco_rx,
                 recv_error_env: None,
                 rebind_check: watch::channel(RebindSignal::default()).1,
-                connected: false,
+                outcome: DerpRunOutcome::default(),
             },
             async move |_region: &DerpRegion, _keys: &NodeKeyPair, queues: &mut RegionQueues| {
                 starts_tx.send(tokio::time::Instant::now()).ok();
                 run += 1;
                 if run == FAILED_DIALS + 1 {
                     // This one connects, carries traffic for a while, then drops.
-                    queues.connected = true;
+                    queues.outcome.ever_connected = true;
                     tokio::time::sleep(Duration::from_secs(30)).await;
                 } else if run == FAILED_DIALS + 3 {
                     std::future::pending::<()>().await;
@@ -2921,7 +2945,7 @@ mod tests {
                 disco: disco_rx,
                 recv_error_env: None,
                 rebind_check: watch::channel(RebindSignal::default()).1,
-                connected: false,
+                outcome: DerpRunOutcome::default(),
             },
             {
                 let (gate, writer_gone) = (gate.clone(), writer_gone.clone());
@@ -3038,7 +3062,7 @@ mod tests {
                 disco: disco_rx,
                 recv_error_env: None,
                 rebind_check: watch::channel(RebindSignal::default()).1,
-                connected: false,
+                outcome: DerpRunOutcome::default(),
             },
             async move |_region: &DerpRegion, keys: &NodeKeyPair, queues: &mut RegionQueues| {
                 let (packet, disco) =
@@ -3154,7 +3178,7 @@ mod tests {
                 disco,
                 recv_error_env: None,
                 rebind_check: watch::channel(RebindSignal::default()).1,
-                connected: false,
+                outcome: DerpRunOutcome::default(),
             },
             {
                 let gate = gate.clone();
@@ -3264,7 +3288,7 @@ mod tests {
                 disco: disco_rx,
                 recv_error_env: Some(env),
                 rebind_check: watch::channel(RebindSignal::default()).1,
-                connected: false,
+                outcome: DerpRunOutcome::default(),
             },
             async move |_region: &DerpRegion, _keys: &NodeKeyPair, queues: &mut RegionQueues| {
                 run += 1;
@@ -3276,7 +3300,8 @@ mod tests {
                 }
                 if run == 2 {
                     // Run 2: connected, then broke on receive -> must publish DerpRecvError.
-                    queues.connected = true;
+                    queues.outcome.ever_connected = true;
+                    queues.outcome.recv_failed = true;
                     return Err(ts_derp::Error::IoFailure(std::io::Error::other(
                         "recv failed",
                     )));
@@ -3398,7 +3423,7 @@ mod tests {
             let pings = pings.clone();
             let closed = closed.clone();
             async move {
-                let mut connected = false;
+                let mut outcome = DerpRunOutcome::default();
                 drop(
                     run_derp_once_with(
                         region_id(1),
@@ -3407,7 +3432,7 @@ mod tests {
                         &mut home_rx,
                         &mut disco_rx,
                         &mut rebind_rx,
-                        &mut connected,
+                        &mut outcome,
                         &peer_db,
                         &direct_sock,
                         &observed_routes,
@@ -3469,7 +3494,7 @@ mod tests {
             let pings = pings.clone();
             let closed = closed.clone();
             async move {
-                let mut connected = false;
+                let mut outcome = DerpRunOutcome::default();
                 drop(
                     run_derp_once_with(
                         region_id(2),
@@ -3478,7 +3503,7 @@ mod tests {
                         &mut home_rx,
                         &mut disco_rx,
                         &mut rebind_rx,
-                        &mut connected,
+                        &mut outcome,
                         &peer_db,
                         &direct_sock,
                         &observed_routes,
@@ -3545,7 +3570,7 @@ mod tests {
                 let pings = pings.clone();
                 let closed = closed.clone();
                 async move {
-                    let mut connected = false;
+                    let mut outcome = DerpRunOutcome::default();
                     drop(
                         run_derp_once_with(
                             region_id(1),
@@ -3554,7 +3579,7 @@ mod tests {
                             &mut home_rx,
                             &mut disco_rx,
                             &mut rebind_rx,
-                            &mut connected,
+                            &mut outcome,
                             &peer_db,
                             &direct_sock,
                             &observed_routes,
@@ -3611,7 +3636,7 @@ mod tests {
                 let pings = pings.clone();
                 let closed = closed.clone();
                 async move {
-                    let mut connected = false;
+                    let mut outcome = DerpRunOutcome::default();
                     drop(
                         run_derp_once_with(
                             region_id(1),
@@ -3620,7 +3645,7 @@ mod tests {
                             &mut home_rx,
                             &mut disco_rx,
                             &mut rebind_rx,
-                            &mut connected,
+                            &mut outcome,
                             &peer_db,
                             &direct_sock,
                             &observed_routes,
@@ -3679,7 +3704,7 @@ mod tests {
             let pings = pings.clone();
             let closed = closed.clone();
             async move {
-                let mut connected = false;
+                let mut outcome = DerpRunOutcome::default();
                 let mut dials = 0;
                 drop(
                     run_derp_once_with(
@@ -3689,7 +3714,7 @@ mod tests {
                         &mut home_rx,
                         &mut disco_rx,
                         &mut rebind_rx,
-                        &mut connected,
+                        &mut outcome,
                         &peer_db,
                         &direct_sock,
                         &observed_routes,
@@ -3786,7 +3811,7 @@ mod tests {
                 disco: disco_rx,
                 recv_error_env: Some(env),
                 rebind_check: rebind_rx,
-                connected: false,
+                outcome: DerpRunOutcome::default(),
             },
             async move |_region: &DerpRegion, _keys: &NodeKeyPair, queues: &mut RegionQueues| {
                 let dials = dials.clone();
@@ -3800,7 +3825,7 @@ mod tests {
                     &mut queues.home_derp,
                     &mut queues.disco,
                     &mut queues.rebind_check,
-                    &mut queues.connected,
+                    &mut queues.outcome,
                     &peer_db,
                     &direct_sock,
                     &observed_routes,
@@ -3848,6 +3873,345 @@ mod tests {
             err_rx.try_recv().is_err(),
             "failed redial after rebind-driven close must not publish DerpRecvError",
         );
+
+        shutdown_tx.send(true).unwrap();
+        task.await.unwrap();
+    }
+
+    /// Issue #954 follow-up: if earlier failed dials raised the backoff, a subsequent connection
+    /// that works, closes cleanly on rebind, and then fails its inner-loop redial must still reset
+    /// the backoff to the bottom of the schedule — and must NOT publish [`DerpRecvError`]
+    /// (Go v1.106.0 `runDerpReader`, wgengine/magicsock/derp.go:571-599).
+    #[tokio::test(start_paused = true)]
+    async fn rebind_close_then_failed_redial_resets_backoff_without_restun() {
+        struct RecvErrSink(mpsc::UnboundedSender<DerpRecvError>);
+        impl kameo::Actor for RecvErrSink {
+            type Args = mpsc::UnboundedSender<DerpRecvError>;
+            type Error = crate::Error;
+            async fn on_start(args: Self::Args, _slf: ActorRef<Self>) -> Result<Self, Self::Error> {
+                Ok(Self(args))
+            }
+        }
+        impl Message<DerpRecvError> for RecvErrSink {
+            type Reply = ();
+            async fn handle(&mut self, msg: DerpRecvError, _ctx: &mut Context<Self, Self::Reply>) {
+                let _ = self.0.send(msg);
+            }
+        }
+
+        const FAILED_DIALS: usize = 8;
+        let (env, shutdown_tx) = crate::peer_tracker::tka_tests::test_env_with_shutdown();
+        let (err_tx, mut err_rx) = mpsc::unbounded_channel();
+        use kameo::actor::Spawn as _;
+        let sink = RecvErrSink::spawn(err_tx);
+        env.subscribe::<DerpRecvError>(&sink).await.unwrap();
+
+        let (_config_tx, config_rx) = watch::channel(RegionConfig {
+            region: Some(region_on(9, "a.example")),
+            withdrawals: 0,
+            keys: Arc::new(NodeKeyPair::new()),
+        });
+        let (_home_tx, home_rx) = watch::channel(true);
+        let activity = crate::dataplane::PeerActivity::default();
+        let (up, _route) = UnderlayFromDataplane::for_test(activity.clone());
+        let (down, _received) = UnderlayToDataplane::for_test(activity);
+        let (_disco_tx, disco_rx) = mpsc::channel(8);
+        let (rebind_tx, rebind_rx) = watch::channel(RebindSignal::default());
+
+        let peer_db = Arc::new(RwLock::new(None));
+        let direct_sock = Arc::new(RwLock::new(None));
+        let observed_routes = Arc::new(RwLock::new(HashMap::new()));
+        let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let pings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let closed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (dial_tx, mut dial_rx) = mpsc::unbounded_channel::<(usize, tokio::time::Instant)>();
+
+        let task = tokio::spawn(region_worker(
+            region_id(9),
+            RegionQueues {
+                config: config_rx,
+                spawned_after: 0,
+                shutdown: env.shutdown.clone(),
+                up,
+                down,
+                home_derp: home_rx,
+                disco: disco_rx,
+                recv_error_env: Some(env),
+                rebind_check: rebind_rx,
+                outcome: DerpRunOutcome::default(),
+            },
+            async move |_region: &DerpRegion, _keys: &NodeKeyPair, queues: &mut RegionQueues| {
+                let dials = dials.clone();
+                let pings = pings.clone();
+                let closed = closed.clone();
+                let dial_tx = dial_tx.clone();
+                run_derp_once_with(
+                    region_id(9),
+                    &queues.down,
+                    &mut queues.up,
+                    &mut queues.home_derp,
+                    &mut queues.disco,
+                    &mut queues.rebind_check,
+                    &mut queues.outcome,
+                    &peer_db,
+                    &direct_sock,
+                    &observed_routes,
+                    move || {
+                        let n = dials.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                        let _ = dial_tx.send((n, tokio::time::Instant::now()));
+                        let pings = pings.clone();
+                        let closed = closed.clone();
+                        async move {
+                            if n == FAILED_DIALS + 1 {
+                                Ok(FakeDerpSession {
+                                    local_addr: Some("192.0.2.1:50000".parse().unwrap()),
+                                    ping: FakePing::Answer,
+                                    pings,
+                                    closed,
+                                })
+                            } else if n > FAILED_DIALS + 2 {
+                                std::future::pending().await
+                            } else {
+                                Err(ts_derp::Error::IoFailure(std::io::Error::other(
+                                    "dial failed",
+                                )))
+                            }
+                        }
+                    },
+                )
+                .await
+            },
+        ));
+
+        // Let the first 8 dials fail so backoff grows to >= 320 ms, then dial 9 connects cleanly.
+        let mut prev_t = None;
+        let mut eighth_wait = Duration::ZERO;
+        for expected in 1..=(FAILED_DIALS + 1) {
+            let (n, t) = tokio::time::timeout(Duration::from_secs(60), dial_rx.recv())
+                .await
+                .expect("dial must arrive")
+                .unwrap();
+            assert_eq!(n, expected);
+            if expected == FAILED_DIALS + 1 {
+                eighth_wait = t - prev_t.unwrap();
+            }
+            prev_t = Some(t);
+        }
+        assert!(
+            eighth_wait >= Duration::from_millis(320),
+            "8th failure must have raised backoff, got {eighth_wait:?}"
+        );
+
+        // Rebind moves the default route off 192.0.2.1: closes dial 9 cleanly and immediately
+        // runs dial 10, which fails.
+        rebind_tx.send_modify(|sig| {
+            sig.generation += 1;
+            sig.local_ips = Some(vec!["198.51.100.2".parse().unwrap()]);
+        });
+        let (n10, t10) = dial_rx.recv().await.unwrap();
+        assert_eq!(n10, FAILED_DIALS + 2);
+
+        // Dial 11 must start after a reset backoff (base 10 ms, jittered [5 ms, 15 ms]), not the
+        // raised 9th-step backoff (>= 405 ms).
+        let (n11, t11) = tokio::time::timeout(Duration::from_secs(10), dial_rx.recv())
+            .await
+            .expect("redial must arrive")
+            .unwrap();
+        assert_eq!(n11, FAILED_DIALS + 3);
+        let reset_wait = t11 - t10;
+        assert!(
+            reset_wait <= Duration::from_millis(20),
+            "backoff must reset after a clean close even when the inner redial fails; waited {reset_wait:?}"
+        );
+        assert!(
+            err_rx.try_recv().is_err(),
+            "failed redial after rebind close must not publish DerpRecvError"
+        );
+
+        shutdown_tx.send(true).unwrap();
+        task.await.unwrap();
+    }
+
+    struct FakeFailSession {
+        fail_send: bool,
+        fail_recv: bool,
+    }
+
+    impl UnderlayTransport for FakeFailSession {
+        type PeerKey = NodePublicKey;
+        type Error = ts_derp::Error;
+
+        async fn send(
+            &self,
+            _packet_batch: impl ts_transport::BatchSendIter<Self::PeerKey>,
+        ) -> Result<(), Self::Error> {
+            if self.fail_send {
+                Err(ts_derp::Error::IoFailure(std::io::Error::other(
+                    "send failed",
+                )))
+            } else {
+                Ok(())
+            }
+        }
+
+        async fn recv(&self) -> impl BatchRecvIter<Self::PeerKey, Error = Self::Error> {
+            if self.fail_recv {
+                [Err(ts_derp::Error::IoFailure(std::io::Error::other(
+                    "recv failed",
+                )))]
+            } else {
+                std::future::pending::<
+                    [Result<(NodePublicKey, [ts_packet::PacketMut; 0]), ts_derp::Error>; 1],
+                >()
+                .await
+            }
+        }
+    }
+
+    impl DerpSession for FakeFailSession {
+        fn local_addr(&self) -> Option<SocketAddr> {
+            None
+        }
+
+        async fn ping(&self, _timeout: Duration) -> Result<(), ts_derp::Error> {
+            Ok(())
+        }
+
+        async fn send_one(
+            &self,
+            _node_key: NodePublicKey,
+            _msg: &[u8],
+        ) -> Result<(), ts_derp::Error> {
+            if self.fail_send {
+                Err(ts_derp::Error::IoFailure(std::io::Error::other(
+                    "send_one failed",
+                )))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    /// Issue #954 follow-up: `DerpRecvError` (ReSTUN) must be published only when an established
+    /// connection fails on the receive path, not on a send failure (Go v1.106.0 `runDerpReader`,
+    /// wgengine/magicsock/derp.go:586-588).
+    #[tokio::test(start_paused = true)]
+    async fn send_failure_does_not_publish_derp_recv_error_while_recv_failure_does() {
+        struct RecvErrSink(mpsc::UnboundedSender<DerpRecvError>);
+        impl kameo::Actor for RecvErrSink {
+            type Args = mpsc::UnboundedSender<DerpRecvError>;
+            type Error = crate::Error;
+            async fn on_start(args: Self::Args, _slf: ActorRef<Self>) -> Result<Self, Self::Error> {
+                Ok(Self(args))
+            }
+        }
+        impl Message<DerpRecvError> for RecvErrSink {
+            type Reply = ();
+            async fn handle(&mut self, msg: DerpRecvError, _ctx: &mut Context<Self, Self::Reply>) {
+                let _ = self.0.send(msg);
+            }
+        }
+
+        let (env, shutdown_tx) = crate::peer_tracker::tka_tests::test_env_with_shutdown();
+        let (err_tx, mut err_rx) = mpsc::unbounded_channel();
+        use kameo::actor::Spawn as _;
+        let sink = RecvErrSink::spawn(err_tx);
+        env.subscribe::<DerpRecvError>(&sink).await.unwrap();
+
+        let (_config_tx, config_rx) = watch::channel(RegionConfig {
+            region: Some(region_on(9, "a.example")),
+            withdrawals: 0,
+            keys: Arc::new(NodeKeyPair::new()),
+        });
+        let (_home_tx, home_rx) = watch::channel(true);
+        let activity = crate::dataplane::PeerActivity::default();
+        let (up, _route) = UnderlayFromDataplane::for_test(activity.clone());
+        let (down, _received) = UnderlayToDataplane::for_test(activity);
+        let (disco_tx, disco_rx) = mpsc::channel(8);
+
+        let peer_db = Arc::new(RwLock::new(None));
+        let direct_sock = Arc::new(RwLock::new(None));
+        let observed_routes = Arc::new(RwLock::new(HashMap::new()));
+        let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (dial_tx, mut dial_rx) = mpsc::unbounded_channel::<usize>();
+
+        let task = tokio::spawn(region_worker(
+            region_id(9),
+            RegionQueues {
+                config: config_rx,
+                spawned_after: 0,
+                shutdown: env.shutdown.clone(),
+                up,
+                down,
+                home_derp: home_rx,
+                disco: disco_rx,
+                recv_error_env: Some(env),
+                rebind_check: watch::channel(RebindSignal::default()).1,
+                outcome: DerpRunOutcome::default(),
+            },
+            async move |_region: &DerpRegion, _keys: &NodeKeyPair, queues: &mut RegionQueues| {
+                let dials = dials.clone();
+                let dial_tx = dial_tx.clone();
+                run_derp_once_with(
+                    region_id(9),
+                    &queues.down,
+                    &mut queues.up,
+                    &mut queues.home_derp,
+                    &mut queues.disco,
+                    &mut queues.rebind_check,
+                    &mut queues.outcome,
+                    &peer_db,
+                    &direct_sock,
+                    &observed_routes,
+                    move || {
+                        let n = dials.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                        let _ = dial_tx.send(n);
+                        async move {
+                            match n {
+                                1 => Ok(FakeFailSession {
+                                    fail_send: true,
+                                    fail_recv: false,
+                                }),
+                                2 => Ok(FakeFailSession {
+                                    fail_send: false,
+                                    fail_recv: true,
+                                }),
+                                _ => std::future::pending().await,
+                            }
+                        }
+                    },
+                )
+                .await
+            },
+        ));
+
+        // Run 1 connects and fails on send_one -> must NOT publish DerpRecvError.
+        assert_eq!(dial_rx.recv().await, Some(1));
+        disco_tx
+            .send((NodeKeyPair::new().public, vec![1, 2, 3]))
+            .await
+            .unwrap();
+
+        // Wait for run 2 to start (after the reset backoff).
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), dial_rx.recv())
+                .await
+                .expect("run 2 must start"),
+            Some(2)
+        );
+        // Run 2 fails on recv -> MUST publish DerpRecvError once.
+        let got = tokio::time::timeout(Duration::from_secs(1), err_rx.recv())
+            .await
+            .expect("recv failure must publish DerpRecvError")
+            .expect("channel open");
+        assert_eq!(
+            got,
+            DerpRecvError {
+                region: region_id(9)
+            }
+        );
+        // Exactly one DerpRecvError total (run 1's send failure did not publish one).
+        assert!(err_rx.try_recv().is_err());
 
         shutdown_tx.send(true).unwrap();
         task.await.unwrap();
