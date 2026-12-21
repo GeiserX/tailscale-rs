@@ -1161,6 +1161,14 @@ mod msg_impl {
             self.tka.borrow().clone()
         }
 
+        /// The DERP map of the netmap the runtime last published (Go `LocalBackend.DERPMap`,
+        /// `ipn/ipnlocal/local.go:8256-8258`): `None` before the first netmap and after a logout.
+        /// A pure read; answers at once.
+        #[message]
+        pub fn current_derp_map(&self) -> Option<Arc<ts_control::FoldedDerpMap>> {
+            self.map_hold.derp_map.clone()
+        }
+
         /// Read up to `limit` entries of the Tailnet-Lock update-chain log, **head-first** (newest →
         /// oldest), from the locally-synced AUM chain (Go `NetworkLockLog`).
         ///

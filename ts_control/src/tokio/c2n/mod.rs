@@ -157,6 +157,8 @@ fn tls_cert_status(_: &Request<String>, _: Option<&crate::cert_cache::CertCache>
 /// `GET /tls-cert-status` with the `acme` feature: Go `feature/acme/c2n.go:28-83`
 /// (`handleC2NTLSCertStatus` and `certStatus`). Reads only the in-memory [`CertCache`] and never
 /// triggers ACME issuance.
+///
+/// [`CertCache`]: crate::cert_cache::CertCache
 #[cfg(feature = "acme")]
 fn tls_cert_status(
     request: &Request<String>,
@@ -166,37 +168,113 @@ fn tls_cert_status(
     if domain.is_empty() {
         return go_http_error!("400 Bad Request", "no 'domain'").into();
     }
-    // `getCertPEMCached` (`feature/acme/certstore.go:302`): an invalid-looking domain is an error
-    // before the cache is read.
-    let body = if !valid_looking_cert_domain(&domain) {
-        let error = format!("invalid domain {}", go_quote(&domain));
-        format!("{{\"Error\":{}}}\n", go_json_string(&error))
-    } else {
-        let domain_str = core::str::from_utf8(&domain).ok();
-        match (cert_cache, domain_str) {
-            (Some(cache), Some(name)) => match cache.status(name) {
-                crate::cert_cache::CachedCertStatus::Missing => {
-                    String::from("{\"Error\":\"no certificate\",\"Missing\":true}\n")
-                }
-                crate::cert_cache::CachedCertStatus::Expired => {
-                    String::from("{\"Error\":\"cert expired\",\"Expired\":true}\n")
-                }
-                crate::cert_cache::CachedCertStatus::NotYetValid => {
-                    String::from("{\"Error\":\"cert not yet valid\"}\n")
-                }
-                crate::cert_cache::CachedCertStatus::Valid {
-                    not_before,
-                    not_after,
-                } => {
-                    let nb = format_rfc3339_utc(not_before);
-                    let na = format_rfc3339_utc(not_after);
-                    format!("{{\"Valid\":true,\"NotBefore\":\"{nb}\",\"NotAfter\":\"{na}\"}}\n")
-                }
-            },
-            _ => String::from("{\"Error\":\"no certificate\",\"Missing\":true}\n"),
-        }
-    };
+    let body = tls_cert_info(cert_cache, &domain).to_go_json();
     format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{body}")
+}
+
+/// What this node knows about its cached TLS certificate for one domain: Go
+/// `tailcfg.C2NTLSCertInfo` (`tailcfg/c2ntypes.go:87-107`), the answer of c2n `/tls-cert-status`
+/// and of LocalAPI `cert-status` (`ipn/localapi/cert.go:29-46`). Built by
+/// [`CertCache::cert_info`](crate::cert_cache::CertCache::cert_info), which never fetches or
+/// issues a certificate (Go `certStatus`, `feature/acme/c2n.go:44-83`).
+#[cfg(feature = "acme")]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TlsCertInfo {
+    /// Go `Valid`: a cached certificate exists and is inside its validity window.
+    pub valid: bool,
+    /// Go `Error`: why the certificate is not valid, empty when it is.
+    pub error: String,
+    /// Go `Missing`: no certificate has been fetched for this domain.
+    pub missing: bool,
+    /// Go `Expired`: the cached certificate's `notAfter` has passed.
+    pub expired: bool,
+    /// Go `NotBefore`, set only while [`valid`](Self::valid).
+    pub not_before: Option<chrono::DateTime<chrono::Utc>>,
+    /// Go `NotAfter`, set only while [`valid`](Self::valid).
+    pub not_after: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+#[cfg(feature = "acme")]
+impl From<crate::cert_cache::CachedCertStatus> for TlsCertInfo {
+    /// Go `certStatus` over `getCertPEMCached`'s result (`feature/acme/c2n.go:55-82`).
+    fn from(status: crate::cert_cache::CachedCertStatus) -> Self {
+        use crate::cert_cache::CachedCertStatus;
+        match status {
+            CachedCertStatus::Missing => Self {
+                error: "no certificate".into(),
+                missing: true,
+                ..Self::default()
+            },
+            CachedCertStatus::Expired => Self {
+                error: "cert expired".into(),
+                expired: true,
+                ..Self::default()
+            },
+            CachedCertStatus::NotYetValid => Self {
+                error: "cert not yet valid".into(),
+                ..Self::default()
+            },
+            CachedCertStatus::Valid {
+                not_before,
+                not_after,
+            } => Self {
+                valid: true,
+                not_before: Some(not_before),
+                not_after: Some(not_after),
+                ..Self::default()
+            },
+        }
+    }
+}
+
+#[cfg(feature = "acme")]
+impl TlsCertInfo {
+    /// The JSON Go's `json.NewEncoder(w).Encode(info)` writes, trailing newline included: fields
+    /// in Go's order, each left out at its zero value (`omitempty`), times as RFC 3339 in UTC
+    /// (`feature/acme/c2n.go:80-81`).
+    pub fn to_go_json(&self) -> String {
+        let mut fields = Vec::new();
+        if self.valid {
+            fields.push(String::from("\"Valid\":true"));
+        }
+        if !self.error.is_empty() {
+            fields.push(format!("\"Error\":{}", go_json_string(&self.error)));
+        }
+        if self.missing {
+            fields.push(String::from("\"Missing\":true"));
+        }
+        if self.expired {
+            fields.push(String::from("\"Expired\":true"));
+        }
+        if let Some(at) = self.not_before {
+            fields.push(format!("\"NotBefore\":\"{}\"", format_rfc3339_utc(at)));
+        }
+        if let Some(at) = self.not_after {
+            fields.push(format!("\"NotAfter\":\"{}\"", format_rfc3339_utc(at)));
+        }
+        format!("{{{}}}\n", fields.join(","))
+    }
+}
+
+/// Go `certStatus` for `domain` (`feature/acme/c2n.go:49-83`): an invalid-looking domain is an
+/// error before the cache is read (`getCertPEMCached`, `feature/acme/certstore.go:302`), and no
+/// cache, or a domain that is not UTF-8, reads as missing.
+#[cfg(feature = "acme")]
+pub(crate) fn tls_cert_info(
+    cert_cache: Option<&crate::cert_cache::CertCache>,
+    domain: &[u8],
+) -> TlsCertInfo {
+    use crate::cert_cache::CachedCertStatus;
+    if !valid_looking_cert_domain(domain) {
+        return TlsCertInfo {
+            error: format!("invalid domain {}", go_quote(domain)),
+            ..TlsCertInfo::default()
+        };
+    }
+    match (cert_cache, core::str::from_utf8(domain)) {
+        (Some(cache), Ok(name)) => cache.status(name).into(),
+        _ => CachedCertStatus::Missing.into(),
+    }
 }
 
 /// Format a UTC timestamp as RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ`), matching Go `time.RFC3339`
@@ -583,6 +661,92 @@ mod tests {
         assert_eq!(
             super::super::build_c2n_response(&subpath_req, &config).await,
             super::super::C2N_PATH_UNKNOWN
+        );
+    }
+
+    /// `CertCache::cert_info` (LocalAPI `cert-status`) answers as Go's `certStatus` does for each
+    /// case, in the JSON `json.Encoder` writes (`feature/acme/c2n.go:49-83`).
+    #[cfg(feature = "acme")]
+    #[test]
+    fn cert_info_matches_go_cert_status() {
+        use std::sync::Arc;
+
+        use chrono::{DateTime, TimeDelta, TimeZone as _, Utc};
+
+        use crate::cert_cache::{CertBundle, CertCache, CertClock};
+
+        #[derive(Debug)]
+        struct FixedClock(std::sync::Mutex<DateTime<Utc>>);
+        impl CertClock for FixedClock {
+            fn now(&self) -> DateTime<Utc> {
+                *self.0.lock().unwrap()
+            }
+        }
+
+        let domain = "node.tail1.ts.net";
+        let not_before = Utc.with_ymd_and_hms(2026, 2, 1, 12, 0, 0).unwrap();
+        let not_after = not_before + TimeDelta::days(90);
+        let clock = Arc::new(FixedClock(std::sync::Mutex::new(
+            not_before + TimeDelta::days(1),
+        )));
+        let cache = CertCache::with_clock(clock.clone());
+
+        // Never fetched: Go maps `ipn.ErrStateNotExist` to Missing with "no certificate".
+        let missing = cache.cert_info(domain);
+        assert!(missing.missing && !missing.valid && !missing.expired);
+        assert_eq!(
+            missing.to_go_json(),
+            "{\"Error\":\"no certificate\",\"Missing\":true}\n"
+        );
+
+        // An invalid-looking domain is an error before the cache is read, quoted with `%q`.
+        let invalid = cache.cert_info("nodots");
+        assert_eq!(invalid.error, "invalid domain \"nodots\"");
+        assert!(!invalid.missing && !invalid.valid);
+        assert_eq!(
+            invalid.to_go_json(),
+            "{\"Error\":\"invalid domain \\\"nodots\\\"\"}\n"
+        );
+
+        let mut params = rcgen::CertificateParams::new(vec![domain.to_string()]).unwrap();
+        let epoch = rcgen::date_time_ymd(1970, 1, 1);
+        params.not_before = epoch + std::time::Duration::from_secs(not_before.timestamp() as u64);
+        params.not_after = epoch + std::time::Duration::from_secs(not_after.timestamp() as u64);
+        let key_pair = rcgen::KeyPair::generate().unwrap();
+        let cert_chain_pem = params.self_signed(&key_pair).unwrap().pem();
+        let key_pem = key_pair.serialize_pem();
+        let certified = Arc::new(
+            crate::cert::certified_key_from_pem(cert_chain_pem.as_bytes(), key_pem.as_bytes())
+                .unwrap(),
+        );
+        cache
+            .insert(
+                domain,
+                CertBundle {
+                    certified,
+                    cert_chain_pem,
+                    key_pem,
+                },
+            )
+            .unwrap();
+
+        // Valid: the leaf's validity window, as RFC 3339 in UTC.
+        let valid = cache.cert_info(domain);
+        assert!(valid.valid && valid.error.is_empty());
+        assert_eq!(valid.not_before, Some(not_before));
+        assert_eq!(valid.not_after, Some(not_after));
+        assert_eq!(
+            valid.to_go_json(),
+            "{\"Valid\":true,\"NotBefore\":\"2026-02-01T12:00:00Z\",\"NotAfter\":\"2026-05-02T12:00:00Z\"}\n"
+        );
+
+        // Past `notAfter`: Expired, with Go's error text.
+        *clock.0.lock().unwrap() = not_after + TimeDelta::seconds(1);
+        let expired = cache.cert_info(domain);
+        assert!(expired.expired && !expired.valid);
+        assert_eq!(
+            expired.to_go_json(),
+            "{\"Error\":\"cert expired\",\"Expired\":true}\n"
         );
     }
 
