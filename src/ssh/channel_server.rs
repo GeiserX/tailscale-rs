@@ -203,6 +203,48 @@ pub trait SshActionFetcher: Send + Sync {
         &'a self,
         target: &'a str,
     ) -> Pin<Box<dyn Future<Output = std::io::Result<SshActionResponse>> + Send + 'a>>;
+
+    /// Open a per-hold session that reuses a single Noise HTTP/2 connection across retries and
+    /// chained `holdAndDelegate` hops (Go `ssh/tailssh/tailssh.go:1339-1374`,
+    /// `control/controlclient/direct.go:1806-1815`). Dropping the returned hold closes the
+    /// connection when the hold ends or the client disconnects.
+    fn open_hold<'a>(&'a self) -> Box<dyn SshActionHold + 'a> {
+        Box::new(SingleShotHold(self))
+    }
+}
+
+/// Per-hold SSH action transport returned by [`SshActionFetcher::open_hold`].
+///
+/// Reuses one Noise connection for the lifetime of a single `holdAndDelegate` resolution.
+pub trait SshActionHold: Send {
+    /// Send one `GET` for `target` over this hold's Noise connection.
+    fn get<'a>(
+        &'a mut self,
+        target: &'a str,
+    ) -> Pin<Box<dyn Future<Output = std::io::Result<SshActionResponse>> + Send + 'a>>;
+}
+
+struct SingleShotHold<'a, F: SshActionFetcher + ?Sized>(&'a F);
+
+impl<F: SshActionFetcher + ?Sized> SshActionHold for SingleShotHold<'_, F> {
+    fn get<'a>(
+        &'a mut self,
+        target: &'a str,
+    ) -> Pin<Box<dyn Future<Output = std::io::Result<SshActionResponse>> + Send + 'a>> {
+        self.0.get(target)
+    }
+}
+
+impl SshActionHold for ts_control::SshActionClient {
+    fn get<'a>(
+        &'a mut self,
+        target: &'a str,
+    ) -> Pin<Box<dyn Future<Output = std::io::Result<SshActionResponse>> + Send + 'a>> {
+        Box::pin(async move {
+            let (status, body) = self.fetch(target).await?;
+            Ok(SshActionResponse { status, body })
+        })
+    }
 }
 
 impl SshActionFetcher for Device {
@@ -358,11 +400,12 @@ fn delegate_backoff(failures: u32) -> Duration {
 
 /// Fetch the next action from `target` until control serves one, Go `fetchSSHAction`
 /// (ssh/tailssh/tailssh.go:1339-1374): a transport error, a non-200 status or a body that is not
-/// an `SSHAction` is logged and retried after a backoff. The caller bounds the whole loop.
-async fn fetch_delegated_action(fetcher: &dyn SshActionFetcher, target: &str) -> SshAction {
+/// an `SSHAction` is logged and retried after a backoff. The caller bounds the whole loop and
+/// supplies a per-hold [`SshActionHold`] so retries reuse one Noise connection.
+async fn fetch_delegated_action(hold: &mut dyn SshActionHold, target: &str) -> SshAction {
     let mut failures: u32 = 0;
     loop {
-        let error = match fetcher.get(target).await {
+        let error = match hold.get(target).await {
             Ok(res) if res.status == 200 => match SshAction::from_json(&res.body) {
                 Ok(action) => return action,
                 Err(e) => format!("invalid next SSHAction JSON: {e}"),
@@ -430,6 +473,7 @@ async fn resolve_hold(
     client_gone: impl Future<Output = ()>,
 ) -> Result<SshAccept, String> {
     tokio::pin!(client_gone);
+    let mut hold = fetcher.open_hold();
     loop {
         let url = expand_delegate_url(&held.hold_and_delegate, vars);
         let target =
@@ -441,7 +485,7 @@ async fn resolve_hold(
             }
             fetched = tokio::time::timeout(
                 DELEGATE_FETCH_TIMEOUT,
-                fetch_delegated_action(fetcher, &target),
+                fetch_delegated_action(&mut *hold, &target),
             ) => fetched,
         };
         let action = fetched.map_err(|_| {
@@ -2424,5 +2468,96 @@ mod tests {
             )
             .is_some()
         );
+    }
+
+    /// `resolve_hold` must open a single `SshActionHold` for the whole hold (retries plus chained
+    /// `holdAndDelegate` hops), matching Go `ssh/tailssh/tailssh.go:1339-1374`.
+    #[tokio::test(start_paused = true)]
+    async fn resolve_hold_reuses_one_hold_session_across_retries_and_hops() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        use super::SshActionHold;
+
+        struct CountingFetcher {
+            opens: Arc<AtomicUsize>,
+            calls: Arc<AtomicUsize>,
+        }
+
+        struct CountingHold {
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl SshActionHold for CountingHold {
+            fn get<'a>(
+                &'a mut self,
+                target: &'a str,
+            ) -> Pin<Box<dyn Future<Output = std::io::Result<SshActionResponse>> + Send + 'a>>
+            {
+                let calls = self.calls.clone();
+                let target = target.to_owned();
+                Box::pin(async move {
+                    let n = calls.fetch_add(1, Ordering::SeqCst);
+                    let resp = match (n, target.as_str()) {
+                        (0, "/machine/ssh/action/1") => SshActionResponse {
+                            status: 503,
+                            body: b"retry".to_vec(),
+                        },
+                        (1, "/machine/ssh/action/1") => SshActionResponse {
+                            status: 200,
+                            body: br#"{"holdAndDelegate":"https://control.example/machine/ssh/action/2"}"#
+                                .to_vec(),
+                        },
+                        (2, "/machine/ssh/action/2") => SshActionResponse {
+                            status: 200,
+                            body: br#"{"accept":true}"#.to_vec(),
+                        },
+                        other => panic!("unexpected call {other:?}"),
+                    };
+                    Ok(resp)
+                })
+            }
+        }
+
+        impl SshActionFetcher for CountingFetcher {
+            fn get<'a>(
+                &'a self,
+                _target: &'a str,
+            ) -> Pin<Box<dyn Future<Output = std::io::Result<SshActionResponse>> + Send + 'a>>
+            {
+                panic!("resolve_hold must use open_hold() rather than single-shot get()")
+            }
+
+            fn open_hold<'a>(&'a self) -> Box<dyn SshActionHold + 'a> {
+                self.opens.fetch_add(1, Ordering::SeqCst);
+                Box::new(CountingHold {
+                    calls: self.calls.clone(),
+                })
+            }
+        }
+
+        let opens = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fetcher = CountingFetcher {
+            opens: opens.clone(),
+            calls: calls.clone(),
+        };
+        let held = accept(&[], "https://control.example/machine/ssh/action/1", "");
+        let vars = DelegateUrlVars {
+            src_node_ip: "100.64.0.1".parse().unwrap(),
+            src_node_id: 1,
+            dst_node_ip: "100.64.0.2".parse().unwrap(),
+            dst_node_id: 2,
+            ssh_user: "alice".to_owned(),
+            local_user: "alice".to_owned(),
+        };
+        let final_accept = resolve_hold(held, &vars, &fetcher, std::future::pending())
+            .await
+            .unwrap();
+        assert!(final_accept.hold_and_delegate.is_empty());
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 }

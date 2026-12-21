@@ -121,7 +121,7 @@ pub mod recording;
 mod shell;
 
 pub use channel_server::{
-    ChannelContext, ChannelEvent, ChannelHandler, ChannelServer, SshActionFetcher,
+    ChannelContext, ChannelEvent, ChannelHandler, ChannelServer, SshActionFetcher, SshActionHold,
     SshActionResponse,
 };
 pub use ratatui::{RatatuiApp, RatatuiEnv, RatatuiTerm};
