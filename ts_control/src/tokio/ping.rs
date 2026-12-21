@@ -1,7 +1,7 @@
 use alloc::string::String;
 
 use ts_control_serde::{C2NVIPServicesResponse, PingRequest, PingType};
-use ts_http_util::{BytesBody, ClientExt, Http2, Method, Request};
+use ts_http_util::{BytesBody, Client, ClientExt, Http2, Method, Request};
 use url::Url;
 
 /// Path requested via a Control-to-Node (C2N) [`ts_control_serde::PingRequest`] to invoke the C2N
@@ -287,7 +287,17 @@ fn parse_c2n_ping(payload: &str) -> Result<Request<String>, PingError> {
     Ok(req)
 }
 
-/// Handles [`ts_control_serde::PingRequest`]s from the control plane to this Tailscale node.
+/// Handles [`ts_control_serde::PingRequest`]s from the control plane to this Tailscale node, as
+/// Go `Direct.answerPing` does (`control/controlclient/direct.go:1628-1668`):
+///
+/// - no `Types`: a liveness `HEAD` to the ping URL ([`answer_head_ping`]);
+/// - `Types` exactly `c2n`: the c2n request described below;
+/// - any other list: each disco, TSMP, ICMP or PeerAPI entry is run through
+///   [`Config::pinger`](crate::Config::pinger) and its result posted back
+///   ([`answer_pinger_ping`]); other entries are logged and skipped.
+///
+/// The caller drops a ping whose URL repeats the last one ([`PingDedupe`]).
+///
 /// Handles Control-to-Node (C2N) `/echo` (echo back the body, any method, as upstream registers it),
 /// `GET /vip-services` (report the VIP services this node hosts, from `config`), the routes Go
 /// answers from state this engine does not have (`POST /logtail/flush`, `POST /sockstats`, the heap
@@ -318,13 +328,26 @@ pub async fn handle_ping(
     config: &crate::Config,
 ) -> Result<(), PingError> {
     tracing::trace!(request = ?ping_request, "handling ping request");
+    if ping_request.types.is_empty() {
+        answer_head_ping(ping_request, control_url, http2_client).await;
+        return Ok(());
+    }
     // Go answers c2n only when `Types` is exactly "c2n" (`control/controlclient/direct.go:1648`).
     // In any longer list each entry goes to the pinger, where "c2n" and unknown entries are logged
     // and skipped (`direct.go:1661-1667`).
     if ping_request.types != [PingType::C2N] {
-        for typ in &ping_request.types {
-            tracing::warn!(ping_type = ?typ, "ignoring unsupported ping type");
-        }
+        // Go starts one goroutine per entry (`go doPingerPing(...)`), so the entries run at once
+        // and one slow ping does not hold up the others.
+        let pings = ping_request.types.iter().filter_map(|typ| match typ {
+            PingType::Disco | PingType::Tsmp | PingType::Icmp | PingType::PeerApi => Some(
+                answer_pinger_ping(ping_request, *typ, control_url, http2_client, config),
+            ),
+            other => {
+                tracing::warn!(ping_type = ?other, "unsupported ping request type");
+                None
+            }
+        });
+        futures_util::future::join_all(pings).await;
         return Ok(());
     }
     let ping_request_body = ping_request.payload.as_ref().ok_or_else(|| {
@@ -346,8 +369,7 @@ pub async fn handle_ping(
 
     // Go posts to `PingRequest.URL` as sent (`feature/c2n/c2n.go`), query included. This posts
     // over the Noise connection to control, so only the path and query are taken from it.
-    let mut ping_response_url = control_url.join(ping_request.url.path())?;
-    ping_response_url.set_query(ping_request.url.query());
+    let ping_response_url = noise_url(control_url, &ping_request.url)?;
     tracing::trace!(%ping_response_url, ?c2n_response, "posting c2n response");
     let response = http2_client
         .post(&ping_response_url, None, c2n_response.into())
@@ -359,6 +381,179 @@ pub async fn handle_ping(
     }
 
     Ok(())
+}
+
+/// Remembers the URL of the last ping answered, so a repeat of it is dropped (Go
+/// `Direct.isUniquePingRequest`, `control/controlclient/direct.go:1607-1620`, called for every map
+/// response at `:1307`). Control sends a fresh URL for every ping; a repeat is the same ping again.
+///
+/// Like Go's `lastPingURL` it lives as long as the control client, across map sessions, and it
+/// remembers only the last URL: `A, B, A` answers all three.
+#[derive(Debug, Default)]
+pub(crate) struct PingDedupe {
+    last: Option<Url>,
+}
+
+impl PingDedupe {
+    /// Whether `url` differs from the last ping URL seen, noting it when it does.
+    pub(crate) fn is_unique(&mut self, url: &Url) -> bool {
+        if self.last.as_ref() == Some(url) {
+            return false;
+        }
+        self.last = Some(url.clone());
+        true
+    }
+}
+
+/// How long a liveness `HEAD` and the post of a ping result may take (Go `answerHeadPing` and
+/// `postPingResult`, `direct.go:1671` and `:1847`).
+const PING_HTTP_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(15);
+
+/// How long the pinger may take for one ping (Go `doPingerPing`, `direct.go:1826`).
+const PINGER_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(10);
+
+/// The URL to send to over the Noise connection: control's own URL with the ping URL's path and
+/// query, as the Noise client reaches only control whatever host the URL names.
+fn noise_url(control_url: &Url, ping_url: &Url) -> Result<Url, PingError> {
+    let mut url = control_url.join(ping_url.path())?;
+    url.set_query(ping_url.query());
+    Ok(url)
+}
+
+/// The request sent to a ping URL: `method` with the origin-form target and `Host` of `url`.
+fn ping_url_request(
+    method: Method,
+    url: &Url,
+    body: BytesBody,
+) -> Result<Request<BytesBody>, PingError> {
+    let target = match url.query() {
+        Some(query) => format!("{}?{query}", url.path()),
+        None => url.path().to_owned(),
+    };
+    let mut builder = Request::builder().method(method).uri(target);
+    if let Some((name, value)) = ts_http_util::host_header(url) {
+        builder = builder.header(name, value);
+    }
+    builder.body(body).map_err(|error| {
+        tracing::error!(%error, "building ping request");
+        PingError::Http
+    })
+}
+
+/// Send `method` with `body` to the ping URL, and return the response status.
+///
+/// Go picks the client by `PingRequest.URLIsNoise` (`direct.go:1631-1640`): the Noise client to
+/// control, or its plain HTTP client, which dials around the tunnel (`direct.go:358-360`), to the
+/// URL as sent. Go never checks the status, so callers only log it.
+async fn send_to_ping_url(
+    ping_request: &PingRequest,
+    method: Method,
+    body: BytesBody,
+    control_url: &Url,
+    http2_client: &Http2<BytesBody>,
+) -> Result<ts_http_util::StatusCode, PingError> {
+    let response = if ping_request.url_is_noise {
+        let url = noise_url(control_url, &ping_request.url)?;
+        http2_client
+            .send(ping_url_request(method, &url, body)?)
+            .await?
+    } else {
+        let url = &ping_request.url;
+        let client: ts_http_util::Http1<BytesBody> = if url.scheme() == "http" {
+            ts_http_util::http1::connect_tcp_system(url).await?
+        } else {
+            ts_http_util::http1::connect_tls_system(url).await?
+        };
+        client.send(ping_url_request(method, url, body)?).await?
+    };
+    Ok(response.status())
+}
+
+/// Answer a liveness ping, a [`PingRequest`] with no types: a `HEAD` to its URL proves the map
+/// poll is still connected (Go `answerHeadPing`, `direct.go:1669-1690`). Failures are logged.
+async fn answer_head_ping(
+    ping_request: &PingRequest,
+    control_url: &Url,
+    http2_client: &Http2<BytesBody>,
+) {
+    if ping_request.log {
+        tracing::info!(url = %ping_request.url, "sending HEAD ping");
+    }
+    let head = send_to_ping_url(
+        ping_request,
+        Method::HEAD,
+        BytesBody::default(),
+        control_url,
+        http2_client,
+    );
+    match tokio::time::timeout(PING_HTTP_TIMEOUT, head).await {
+        Ok(Ok(status)) if ping_request.log => {
+            tracing::info!(url = %ping_request.url, %status, "HEAD ping complete");
+        }
+        Ok(Ok(status)) => tracing::debug!(%status, "HEAD ping complete"),
+        Ok(Err(error)) => tracing::warn!(%error, url = %ping_request.url, "HEAD ping failed"),
+        Err(_) => tracing::warn!(url = %ping_request.url, "HEAD ping timed out"),
+    }
+}
+
+/// Run one `ping_type` ping through the configured [`Pinger`](crate::Pinger) and post the result
+/// to the ping URL as a JSON [`PingResponse`](ts_control_serde::PingResponse) (Go `doPingerPing`
+/// and `postPingResult`, `direct.go:1819-1871`).
+///
+/// As in Go, nothing is posted when the request has no target IP, no pinger is installed, the
+/// pinger fails or it runs out of time; each case is logged.
+async fn answer_pinger_ping(
+    ping_request: &PingRequest,
+    ping_type: PingType,
+    control_url: &Url,
+    http2_client: &Http2<BytesBody>,
+    config: &crate::Config,
+) {
+    let (Some(ip), Some(pinger)) = (ping_request.ip, config.pinger.as_deref()) else {
+        tracing::warn!(
+            ?ping_type,
+            "invalid ping request: missing url, ip or pinger"
+        );
+        return;
+    };
+    let start = tokio::time::Instant::now();
+    let result = match tokio::time::timeout(PINGER_TIMEOUT, pinger.ping(ip, ping_type)).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(error)) => {
+            tracing::warn!(?ping_type, %ip, elapsed = ?start.elapsed(), %error, "ping error");
+            return;
+        }
+        Err(_) => {
+            tracing::warn!(?ping_type, %ip, elapsed = ?start.elapsed(), "ping timed out");
+            return;
+        }
+    };
+    if ping_request.log {
+        if result.err.is_empty() {
+            tracing::info!(%ip, latency_seconds = result.latency_seconds, "ping completed");
+        } else {
+            tracing::info!(%ip, error = %result.err, "ping failed");
+        }
+    }
+    let body = match serde_json::to_vec(&result.to_ping_response(ping_type)) {
+        Ok(body) => body,
+        Err(error) => {
+            tracing::error!(%error, "serializing ping response");
+            return;
+        }
+    };
+    let post = send_to_ping_url(
+        ping_request,
+        Method::POST,
+        BytesBody::from(body),
+        control_url,
+        http2_client,
+    );
+    match tokio::time::timeout(PING_HTTP_TIMEOUT, post).await {
+        Ok(Ok(status)) => tracing::debug!(?ping_type, %status, "ping result posted"),
+        Ok(Err(error)) => tracing::warn!(?ping_type, %error, "posting ping result failed"),
+        Err(_) => tracing::warn!(?ping_type, "posting ping result timed out"),
+    }
 }
 
 #[cfg(test)]
@@ -1373,5 +1568,268 @@ mod tests {
         assert_eq!(paths, ["/machine/map", "/c2n/s1/n/abc"]);
 
         update.await.expect("the update completes once polled");
+    }
+
+    /// Go `isUniquePingRequest` (`control/controlclient/direct.go:1607-1620`) remembers only the
+    /// last URL: a repeat right after it is dropped, and a URL seen before that is answered again.
+    #[test]
+    fn ping_dedupe_drops_only_a_repeat_of_the_last_url() {
+        let a = Url::parse("https://control.example/ping/a").unwrap();
+        let b = Url::parse("https://control.example/ping/b").unwrap();
+        let mut dedupe = PingDedupe::default();
+        let seen: alloc::vec::Vec<bool> = [&a, &a, &b, &a, &a]
+            .into_iter()
+            .map(|url| dedupe.is_unique(url))
+            .collect();
+        assert_eq!(seen, [true, false, true, true, false]);
+    }
+
+    fn ping_request(types: alloc::vec::Vec<PingType>, url_is_noise: bool) -> PingRequest {
+        PingRequest {
+            url: Url::parse("https://control.example/ping/abc?seq=1").unwrap(),
+            url_is_noise,
+            log: true,
+            types,
+            ip: Some("100.64.0.9".parse().unwrap()),
+            payload: None,
+        }
+    }
+
+    /// The request sent to a ping URL uses the origin-form target with the query and names the
+    /// URL's host, so a HEAD to `https://host/ping/abc?seq=1` is `HEAD /ping/abc?seq=1`.
+    #[test]
+    fn ping_url_request_targets_the_path_and_query() {
+        let url = Url::parse("https://control.example:8443/ping/abc?seq=1").unwrap();
+        let req = ping_url_request(Method::HEAD, &url, BytesBody::default()).unwrap();
+        assert_eq!(req.method(), Method::HEAD);
+        assert_eq!(req.uri(), "/ping/abc?seq=1");
+        assert_eq!(req.headers()["host"], "control.example:8443");
+    }
+
+    /// A liveness ping (no `Types`) with `URLIsNoise` is answered with a `HEAD` over the Noise
+    /// connection, to the ping URL's path and query (Go `answerPing` case `""`,
+    /// `direct.go:1645-1647`, and `answerHeadPing`, `:1669-1690`). Before, it was dropped.
+    #[tokio::test]
+    async fn liveness_ping_is_answered_over_noise() {
+        let (h2_client, mut received) = crate::tokio::fake_control::connect().await;
+        let control_url = Url::parse("http://control.example/").unwrap();
+
+        handle_ping(
+            &ping_request(alloc::vec![], true),
+            &control_url,
+            &h2_client,
+            &crate::Config::default(),
+        )
+        .await
+        .expect("the ping is handled");
+
+        let paths: alloc::vec::Vec<String> = core::iter::from_fn(|| received.try_recv().ok())
+            .map(|(path, _, _)| path)
+            .collect();
+        assert_eq!(paths, ["/ping/abc?seq=1"]);
+    }
+
+    /// Without `URLIsNoise`, Go sends the liveness `HEAD` with its plain HTTP client to the URL as
+    /// sent (`direct.go:1631-1640`), not to control over Noise.
+    #[tokio::test]
+    async fn liveness_ping_without_noise_heads_the_url_itself() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut buf = alloc::vec![0u8; 4096];
+            let mut len = 0;
+            while !buf[..len].windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = conn.read(&mut buf[len..]).await.unwrap();
+                assert_ne!(n, 0, "the client closed before sending a whole request");
+                len += n;
+            }
+            conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            String::from_utf8(buf[..len].to_vec()).unwrap()
+        });
+
+        let mut ping = ping_request(alloc::vec![], false);
+        ping.url = Url::parse(&format!("http://{addr}/ping/live?seq=2")).unwrap();
+        let (h2_client, mut received) = crate::tokio::fake_control::connect().await;
+        handle_ping(
+            &ping,
+            &Url::parse("http://control.example/").unwrap(),
+            &h2_client,
+            &crate::Config::default(),
+        )
+        .await
+        .expect("the ping is handled");
+
+        let request = server.await.unwrap();
+        assert!(
+            request.starts_with("HEAD /ping/live?seq=2 HTTP/1.1\r\n"),
+            "{request}"
+        );
+        assert!(request.contains(&format!("host: {addr}\r\n")), "{request}");
+        assert!(received.try_recv().is_err(), "nothing went to control");
+    }
+
+    /// A pinger that answers every ping with a fixed result, recording what it was asked.
+    #[derive(Default)]
+    struct FakePinger {
+        answer: Option<Result<crate::PingResult, String>>,
+        asked: std::sync::Mutex<alloc::vec::Vec<(core::net::IpAddr, PingType)>>,
+    }
+
+    impl crate::Pinger for FakePinger {
+        fn ping<'a>(
+            &'a self,
+            ip: core::net::IpAddr,
+            ping_type: PingType,
+        ) -> core::pin::Pin<
+            alloc::boxed::Box<
+                dyn core::future::Future<Output = Result<crate::PingResult, String>> + Send + 'a,
+            >,
+        > {
+            self.asked.lock().unwrap().push((ip, ping_type));
+            let answer = self.answer.clone().expect("an answer is configured");
+            alloc::boxed::Box::pin(async move { answer })
+        }
+    }
+
+    async fn run_typed_ping(
+        ping: &PingRequest,
+        pinger: Option<alloc::sync::Arc<FakePinger>>,
+    ) -> alloc::vec::Vec<(String, serde_json::Value)> {
+        let (h2_client, mut received) = crate::tokio::fake_control::connect().await;
+        let config = crate::Config {
+            pinger: pinger.map(|p| p as alloc::sync::Arc<dyn crate::Pinger>),
+            ..Default::default()
+        };
+        handle_ping(
+            ping,
+            &Url::parse("http://control.example/").unwrap(),
+            &h2_client,
+            &config,
+        )
+        .await
+        .expect("the ping is handled");
+        core::iter::from_fn(|| received.try_recv().ok())
+            .map(|(path, body, _)| (path, body))
+            .collect()
+    }
+
+    /// Each disco, TSMP, ICMP or PeerAPI entry is run through the pinger and its result posted to
+    /// the ping URL as a `tailcfg.PingResponse` (Go `doPingerPing` and `postPingResult`,
+    /// `direct.go:1819-1871`); unknown and `c2n` entries in a longer list are skipped
+    /// (`direct.go:1661-1667`). Before, every typed ping was dropped.
+    #[tokio::test]
+    async fn typed_pings_post_the_pinger_result() {
+        let pinger = alloc::sync::Arc::new(FakePinger {
+            answer: Some(Ok(crate::PingResult {
+                ip: "100.64.0.9".into(),
+                node_ip: "100.64.0.9".into(),
+                node_name: "peer".into(),
+                latency_seconds: 0.5,
+                endpoint: "192.0.2.1:41641".into(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        let ping = ping_request(
+            alloc::vec![
+                PingType::Disco,
+                PingType::Unknown,
+                PingType::C2N,
+                PingType::Tsmp,
+                PingType::Icmp,
+                PingType::PeerApi,
+            ],
+            true,
+        );
+        let posted = run_typed_ping(&ping, Some(pinger.clone())).await;
+
+        let ip: core::net::IpAddr = "100.64.0.9".parse().unwrap();
+        assert_eq!(
+            *pinger.asked.lock().unwrap(),
+            [
+                (ip, PingType::Disco),
+                (ip, PingType::Tsmp),
+                (ip, PingType::Icmp),
+                (ip, PingType::PeerApi)
+            ]
+        );
+        let mut types: alloc::vec::Vec<&str> = posted
+            .iter()
+            .map(|(path, body)| {
+                assert_eq!(path, "/ping/abc?seq=1");
+                assert_eq!(body["IP"], "100.64.0.9");
+                assert_eq!(body["NodeName"], "peer");
+                assert_eq!(body["LatencySeconds"], 0.5);
+                assert_eq!(body["Endpoint"], "192.0.2.1:41641");
+                assert!(body.get("Err").is_none(), "{body}");
+                body["Type"].as_str().unwrap()
+            })
+            .collect();
+        types.sort_unstable();
+        assert_eq!(types, ["ICMP", "TSMP", "disco", "peerapi"]);
+    }
+
+    /// A result that carries an error is still posted, so control learns why (Go posts whatever
+    /// `Ping` returned without error, `direct.go:1829-1835`); a pinger error posts nothing.
+    #[tokio::test]
+    async fn a_ping_error_result_is_posted_but_a_pinger_error_is_not() {
+        let local = alloc::sync::Arc::new(FakePinger {
+            answer: Some(Ok(crate::PingResult {
+                ip: "100.64.0.9".into(),
+                err: "100.64.0.9 is local Tailscale IP".into(),
+                is_local_ip: true,
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        let posted = run_typed_ping(
+            &ping_request(alloc::vec![PingType::Disco], true),
+            Some(local),
+        )
+        .await;
+        assert_eq!(posted.len(), 1);
+        assert_eq!(
+            posted[0].1,
+            serde_json::json!({
+                "Type": "disco",
+                "IP": "100.64.0.9",
+                "Err": "100.64.0.9 is local Tailscale IP",
+                "IsLocalIP": true,
+            })
+        );
+
+        let failing = alloc::sync::Arc::new(FakePinger {
+            answer: Some(Err("engine gone".into())),
+            ..Default::default()
+        });
+        let posted = run_typed_ping(
+            &ping_request(alloc::vec![PingType::Disco], true),
+            Some(failing),
+        )
+        .await;
+        assert!(posted.is_empty());
+    }
+
+    /// With no pinger installed, or no target IP, a typed ping is logged and dropped, as Go's
+    /// `doPingerPing` does (`direct.go:1820-1823`).
+    #[tokio::test]
+    async fn a_typed_ping_without_pinger_or_ip_posts_nothing() {
+        let posted = run_typed_ping(&ping_request(alloc::vec![PingType::Tsmp], true), None).await;
+        assert!(posted.is_empty());
+
+        let pinger = alloc::sync::Arc::new(FakePinger {
+            answer: Some(Ok(crate::PingResult::default())),
+            ..Default::default()
+        });
+        let mut ping = ping_request(alloc::vec![PingType::Tsmp], true);
+        ping.ip = None;
+        let posted = run_typed_ping(&ping, Some(pinger.clone())).await;
+        assert!(posted.is_empty());
+        assert!(pinger.asked.lock().unwrap().is_empty());
     }
 }

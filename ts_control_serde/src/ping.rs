@@ -7,7 +7,11 @@ use url::Url;
 use crate::util::{deserialize_base64_string, deserialize_string_list, deserialize_string_option};
 
 /// Represents the kind of ping to perform.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+///
+/// Serializes to the same wire names it decodes from, so a [`PingResponse`] carries Go's
+/// `tailcfg.PingType` strings (`tailcfg/tailcfg.go:1900-1912`; `c2n` is the literal of
+/// `control/controlclient/direct.go:1648`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[non_exhaustive]
 pub enum PingType {
     /// Control-to-Node (C2N). Special type of ping sent from the control plane to the local node.
@@ -111,11 +115,64 @@ impl fmt::Debug for PingRequest {
     }
 }
 
-/// Response to a [`PingRequest`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// The result of a disco, TSMP, ICMP or PeerAPI [`PingRequest`], posted back to
+/// [`PingRequest::url`] as JSON (Go `tailcfg.PingResponse`, `tailcfg/tailcfg.go:1966-2008`).
+///
+/// Every field but [`ping_type`](Self::ping_type) is `omitempty` in Go, so a zero value is left
+/// off the wire here too.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "PascalCase")]
-#[allow(dead_code)]
-pub struct PingResponse;
+pub struct PingResponse {
+    /// The ping type this result is for, such as `TSMP` or `disco`.
+    #[serde(rename = "Type")]
+    pub ping_type: PingType,
+    /// The ping destination.
+    #[serde(rename = "IP", skip_serializing_if = "String::is_empty")]
+    pub ip: String,
+    /// The Tailscale IP of the node handling [`ip`](Self::ip); differs for subnet routers.
+    #[serde(rename = "NodeIP", skip_serializing_if = "String::is_empty")]
+    pub node_ip: String,
+    /// The DNS name base or (possibly not unique) hostname of the node.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub node_name: String,
+    /// A short description of why the ping could not be done, such as
+    /// `100.1.2.3 is local Tailscale IP`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub err: String,
+    /// The measured round-trip time in seconds, if one was measured.
+    #[serde(skip_serializing_if = "is_zero_f64")]
+    pub latency_seconds: f64,
+    /// `{ip}:{port}` when direct UDP was used. Not set for TSMP.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub endpoint: String,
+    /// `{ip}:{port}:vni:{vni}` when a peer relay was used. Not set for TSMP.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub peer_relay: String,
+    /// The DERP region ID when DERP was used, or zero. Not set for TSMP.
+    #[serde(rename = "DERPRegionID", skip_serializing_if = "is_zero_u32")]
+    pub derp_region_id: u32,
+    /// The three-letter code of [`derp_region_id`](Self::derp_region_id).
+    #[serde(rename = "DERPRegionCode", skip_serializing_if = "String::is_empty")]
+    pub derp_region_code: String,
+    /// The peer's PeerAPI port, as a TSMP pong reports it.
+    #[serde(rename = "PeerAPIPort", skip_serializing_if = "is_zero_u16")]
+    pub peer_api_port: u16,
+    /// Whether the ping failed because its target is this node's own address.
+    #[serde(rename = "IsLocalIP", skip_serializing_if = "core::ops::Not::not")]
+    pub is_local_ip: bool,
+}
+
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+fn is_zero_u16(v: &u16) -> bool {
+    *v == 0
+}
 
 #[cfg(test)]
 mod tests {
@@ -229,6 +286,65 @@ mod tests {
             let req: PingRequest = serde_json::from_str(&wire)
                 .unwrap_or_else(|e| panic!("Types {types:?} must decode: {e}"));
             assert_eq!(req.types, want, "Types {types:?}");
+        }
+    }
+
+    /// Go marshals `tailcfg.PingResponse` with every field but `Type` as `omitempty`, so a
+    /// failed ping is just its type, target and error, and a successful one carries no `Err`.
+    #[test]
+    fn ping_response_serializes_like_go() {
+        let failed = PingResponse {
+            ping_type: PingType::Disco,
+            ip: "100.64.0.9".into(),
+            node_ip: String::new(),
+            node_name: String::new(),
+            err: "no matching peer".into(),
+            latency_seconds: 0.0,
+            endpoint: String::new(),
+            peer_relay: String::new(),
+            derp_region_id: 0,
+            derp_region_code: String::new(),
+            peer_api_port: 0,
+            is_local_ip: false,
+        };
+        assert_eq!(
+            serde_json::to_string(&failed).unwrap(),
+            r#"{"Type":"disco","IP":"100.64.0.9","Err":"no matching peer"}"#
+        );
+
+        let full = PingResponse {
+            ping_type: PingType::Tsmp,
+            ip: "100.64.0.9".into(),
+            node_ip: "100.64.0.9".into(),
+            node_name: "peer".into(),
+            err: String::new(),
+            latency_seconds: 0.25,
+            endpoint: "192.0.2.1:41641".into(),
+            peer_relay: "192.0.2.2:7777:vni:5".into(),
+            derp_region_id: 1,
+            derp_region_code: "nyc".into(),
+            peer_api_port: 12345,
+            is_local_ip: true,
+        };
+        assert_eq!(
+            serde_json::to_string(&full).unwrap(),
+            r#"{"Type":"TSMP","IP":"100.64.0.9","NodeIP":"100.64.0.9","NodeName":"peer","LatencySeconds":0.25,"Endpoint":"192.0.2.1:41641","PeerRelay":"192.0.2.2:7777:vni:5","DERPRegionID":1,"DERPRegionCode":"nyc","PeerAPIPort":12345,"IsLocalIP":true}"#
+        );
+    }
+
+    /// The type names a response carries are Go's `tailcfg.PingType` constants
+    /// (`tailcfg/tailcfg.go:1900-1912`, and `c2n` as `direct.go:1648` spells it), the same
+    /// strings a request decodes from.
+    #[test]
+    fn ping_type_serializes_to_its_wire_name() {
+        for (ty, wire) in [
+            (PingType::C2N, "\"c2n\""),
+            (PingType::Disco, "\"disco\""),
+            (PingType::Tsmp, "\"TSMP\""),
+            (PingType::Icmp, "\"ICMP\""),
+            (PingType::PeerApi, "\"peerapi\""),
+        ] {
+            assert_eq!(serde_json::to_string(&ty).unwrap(), wire);
         }
     }
 }

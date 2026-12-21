@@ -30,7 +30,7 @@ use crate::{
         map_watchdog::{MapPollWatchdog, PollPhase},
         netmap_cache::NetmapCache,
         netmap_cache_writer::NetmapCacheWriter,
-        ping::handle_ping,
+        ping::{PingDedupe, handle_ping},
         register::{LoginAnswer, RegistrationError, register_login},
         status::{
             AuthFailure, AuthKind, AuthOutcome, CONSENT_URL_QUEUE, ControlTimeSample, Epoch,
@@ -1174,6 +1174,8 @@ struct Machines {
     lite: LiteMachine,
     pings: FuturesUnordered<BoxFuture<'static, Url>>,
     pinging: Vec<Url>,
+    /// The last ping URL seen, kept across map sessions (Go `Direct.lastPingURL`).
+    last_ping: PingDedupe,
     carried: WatchStream<CarriedNodeState>,
     hosted_services: WatchStream<u64>,
     logout: Option<BoxFuture<'static, Result<(), crate::tokio::LogoutError>>>,
@@ -1391,6 +1393,7 @@ impl ClientLoop {
                 lite: LiteMachine::default(),
                 pings: FuturesUnordered::new(),
                 pinging: Vec::new(),
+                last_ping: PingDedupe::default(),
                 carried: WatchStream::from_changes(carried.clone()),
                 hosted_services,
                 logout: None,
@@ -2091,7 +2094,10 @@ impl ClientLoop {
             }
         }
         if let (Some(ping), Some(conn)) = (&resp.ping_request, &attempt.conn) {
-            if self.m.pinging.contains(&ping.url) {
+            // Go drops a ping whose URL repeats the last one (`direct.go:1307`).
+            if !self.m.last_ping.is_unique(&ping.url) {
+                tracing::debug!("ping URL repeats the last one; ignoring it");
+            } else if self.m.pinging.contains(&ping.url) {
                 tracing::debug!("c2n ping already being answered; ignoring the duplicate");
             } else if self.m.pinging.len() >= MAX_PINGS {
                 tracing::warn!("too many c2n pings in flight; dropping one");
@@ -3923,13 +3929,45 @@ mod nodeattr_inert_tests {
     ///   other method): `200` with the LocalAPI's body when the pref is
     ///   on and a LocalAPI is installed, the `403` of case 1 with the pref off, and the
     ///   `400 unknown c2n path` of a build without the handler.
+    /// The client remembers the last ping URL across reconnects and drops a repeat of it, as Go's
+    /// `Direct.lastPingURL` does (`control/controlclient/direct.go:1307,1607-1620`); a new URL is
+    /// answered. Before, a repeat was answered again once the first answer had finished.
+    #[tokio::test(start_paused = true)]
+    async fn a_repeated_ping_url_is_answered_once_across_reconnects() {
+        let body = |id: &str| {
+            format!(
+                r#"{{"Node": {{"ID": 1, "StableID": "self-1"}}, "PingRequest": {{
+                "URL": "https://unused/c2n/s1/n/{id}", "URLIsNoise": true, "Types": "c2n",
+                "Payload": "R0VUIC9lY2hvIEhUVFAvMS4xDQpIb3N0OiANCg0K"
+            }}}}"#
+            )
+        };
+        let config = crate::Config::default();
+        let node_keys = ts_keys::NodeState::generate();
+        let mut client = Client::default();
+        for (id, answers) in [("a", 1), ("a", 0), ("b", 1), ("a", 1)] {
+            let poll = client
+                .poll_with_commands(&config, &node_keys, &body(id), alloc::vec![])
+                .await;
+            let path = format!("/c2n/s1/n/{id}");
+            let got = poll.requests.iter().filter(|(p, _)| *p == path).count();
+            assert_eq!(got, answers, "ping {id}: {:?}", poll.requests);
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn remote_config_is_advertised_with_the_pref_and_a_managing_local_api() {
-        let body = r#"{"Node": {"ID": 1, "StableID": "self-1"}, "PingRequest": {
-            "URL": "https://unused/c2n/s1/nNodeKey/abc123?ttl=60", "URLIsNoise": true,
+        // Control sends a fresh ping URL each time, and the client drops a repeat of the last one
+        // across reconnects (Go `isUniquePingRequest`, `direct.go:1607-1620`), so each poll's
+        // ping gets its own URL.
+        let body = |reconnect: usize| {
+            r#"{"Node": {"ID": 1, "StableID": "self-1"}, "PingRequest": {
+            "URL": "https://unused/c2n/s1/nNodeKey/abcRECONNECT?ttl=60", "URLIsNoise": true,
             "Types": "c2n", "IP": "",
             "Payload": "R0VUIC9yZW1vdGVhcGkvbG9jYWxhcGkvdjAvcHJlZnMgSFRUUC8xLjENCkhvc3Q6IA0KVXNlci1BZ2VudDogR28taHR0cC1jbGllbnQvMS4xDQoNCg=="
-        }}"#;
+        }}"#
+                .replace("RECONNECT", &reconnect.to_string())
+        };
         for remote_config in [false, true] {
             for local_api in [None, Some(false), Some(true)] {
                 let api = local_api.map(|manages| {
@@ -3959,7 +3997,12 @@ mod nodeattr_inert_tests {
                         hostname: renamed.clone(),
                     };
                     let poll = client
-                        .poll_with_commands(&config, &node_keys, body, alloc::vec![hostname])
+                        .poll_with_commands(
+                            &config,
+                            &node_keys,
+                            &body(reconnect),
+                            alloc::vec![hostname],
+                        )
                         .await;
                     // Both non-streaming updates were sent: the post-connect one, still under the
                     // poll's starting name, and the side command's, under the new one.
@@ -3990,7 +4033,9 @@ mod nodeattr_inert_tests {
                     let answers: Vec<&str> = poll
                         .requests
                         .iter()
-                        .filter(|(path, _)| path == "/c2n/s1/nNodeKey/abc123?ttl=60")
+                        .filter(|(path, _)| {
+                            *path == format!("/c2n/s1/nNodeKey/abc{reconnect}?ttl=60")
+                        })
                         .map(|(_, answer)| answer.as_str().expect("an HTTP answer"))
                         .collect();
                     let [answer] = answers[..] else {

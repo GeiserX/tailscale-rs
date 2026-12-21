@@ -754,6 +754,7 @@ impl From<&Config> for ts_control::Config {
             allow_http_key_fetch: value.allow_http_key_fetch,
             remote_config: value.remote_config,
             local_api: value.c2n_local_api.clone(),
+            pinger: None,
             cert_cache: None,
         }
     }
