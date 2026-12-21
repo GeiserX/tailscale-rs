@@ -931,6 +931,133 @@ async fn a_url_on_a_live_key_leaves_the_tunnel_up() {
     assert_eq!(rig.blocks().await, 0);
 }
 
+fn interactive() -> super::Login {
+    super::Login {
+        flags: ts_control::LoginFlags::INTERACTIVE,
+        resume: true,
+    }
+}
+
+impl Rig {
+    async fn auth(&self, login_gen: LoginGen, kind: AuthKind) {
+        self.status(Status {
+            auth: Some(AuthOutcome {
+                login_gen,
+                kind: kind.clone(),
+            }),
+            ..self.login_result(kind)
+        })
+        .await;
+    }
+}
+
+/// Go ipn/ipnlocal/local.go:4664-4670,5021-5042. While the user visits a
+/// URL the committed key still serves traffic. The same prompt is usable
+/// for 167 hours from first receipt, regardless of repeated follow-ups.
+#[tokio::test(start_paused = true)]
+async fn interactive_login_resumes_a_recent_prompt_and_preserves_the_tunnel() {
+    let _clock = test_clock::install(at(0));
+    let rig = Rig::with(Setup {
+        open_commands: true,
+        ..Setup::default()
+    })
+    .await;
+    let peers = [row("a", 2, 2)];
+    rig.map(E0, None, &peers).await;
+    rig.routes(&[("a", 2)]).await;
+    let mut first = rig.runner.ask(interactive()).await.unwrap();
+    assert!(first.borrow().is_none());
+    let goal = rig.runner.ask(CurrentLogin).await.unwrap().0;
+    assert_ne!(goal, rig.login);
+    let url = url::Url::parse("https://login.example/visit").unwrap();
+    rig.auth(goal, AuthKind::Url(url.clone())).await;
+    rig.map(E0, None, &peers).await;
+    rig.state(DeviceState::NeedsLogin(url.clone())).await;
+    assert!(rig.up("a", 2, 2).await);
+    assert_eq!(rig.blocks().await, 0);
+    tokio::time::advance(Duration::from_secs(167 * 3600 - 1)).await;
+    rig.auth(goal, AuthKind::Url(url.clone())).await;
+    let mut resumed = rig.runner.ask(interactive()).await.unwrap();
+    assert_eq!(rig.runner.ask(CurrentLogin).await.unwrap().0, goal);
+    assert_eq!(
+        *resumed.borrow_and_update(),
+        Some(AuthKind::Url(url.clone()))
+    );
+    assert_eq!(*first.borrow_and_update(), Some(AuthKind::Url(url)));
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let mut replacement = rig.runner.ask(interactive()).await.unwrap();
+    let next = rig.runner.ask(CurrentLogin).await.unwrap().0;
+    assert_ne!(goal, next);
+    assert!(resumed.changed().await.is_err());
+    assert!(first.changed().await.is_err());
+    rig.auth(goal, AuthKind::Succeeded).await;
+    assert!(replacement.borrow().is_none(), "old success ignored");
+    rig.auth(next, AuthKind::Succeeded).await;
+    assert_eq!(*replacement.borrow_and_update(), Some(AuthKind::Succeeded));
+    assert!(replacement.changed().await.is_err());
+    assert!(rig.up("a", 2, 2).await);
+}
+
+/// Go control/controlclient/auto.go:835-852. Login(flags) always replaces
+/// the current goal. Neither expiry nor the old poll can replace a manual goal.
+#[tokio::test(start_paused = true)]
+async fn explicit_login_owns_its_results_even_if_the_committed_key_expires() {
+    let _clock = test_clock::install(at(0));
+    let rig = Rig::with(Setup {
+        auth_key: true,
+        open_commands: true,
+        ..Setup::default()
+    })
+    .await;
+    rig.map(E0, Some(at(60)), &[]).await;
+    let mut first = rig.runner.ask(interactive()).await.unwrap();
+    let goal = rig.runner.ask(CurrentLogin).await.unwrap().0;
+    rig.auth(
+        goal,
+        AuthKind::Url("https://login.example/one".parse().unwrap()),
+    )
+    .await;
+    first.borrow_and_update();
+    let mut second = rig
+        .runner
+        .ask(super::Login {
+            flags: ts_control::LoginFlags::default(),
+            resume: false,
+        })
+        .await
+        .unwrap();
+    assert!(first.changed().await.is_err());
+    let next = rig.runner.ask(CurrentLogin).await.unwrap().0;
+    assert_ne!(goal, next);
+    tokio::time::advance(Duration::from_secs(71)).await;
+    rig.state(DeviceState::Expired).await;
+    assert_eq!(rig.runner.ask(CurrentLogin).await.unwrap().0, next);
+    rig.auth(next, AuthKind::NeedsMachineApproval).await;
+    assert_eq!(
+        *second.borrow_and_update(),
+        Some(AuthKind::NeedsMachineApproval)
+    );
+    let rejection = AuthKind::Rejected("denied".into());
+    rig.auth(next, rejection.clone()).await;
+    assert_eq!(*second.borrow_and_update(), Some(rejection));
+    assert!(second.changed().await.is_err());
+    rig.map(E0, Some(at(60)), &[]).await;
+    assert_eq!(rig.runner.ask(CurrentLogin).await.unwrap().0, next);
+    assert_eq!(rig.blocks().await, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_interactive_login_leaves_the_current_goal() {
+    let rig = Rig::start().await;
+    assert!(matches!(
+        rig.runner.ask(interactive()).await,
+        Err(kameo::error::SendError::HandlerError(
+            super::LoginError::Closed
+        ))
+    ));
+    assert_eq!(rig.runner.ask(CurrentLogin).await.unwrap().0, rig.login);
+}
+
 /// A login result with no map does not lift a block (the old map is still the map; Go unblocks at
 /// `LoggedIn`, which would expose the old peers under the key): the tunnel stays empty.
 #[tokio::test]
@@ -2221,8 +2348,15 @@ async fn unlock_after_expiry(omitted_self: bool) {
         .await
         .unwrap();
 
+    assert!(matches!(
+        rig.runner.ask(interactive()).await,
+        Err(kameo::error::SendError::HandlerError(
+            super::LoginError::TailnetLocked
+        ))
+    ));
+
+    let _stepped = omitted_self.then(|| test_clock::install(at(100)));
     if omitted_self {
-        let _stepped = test_clock::install(at(100));
         let mut continuing = map_status(E0, me, &[], None);
         if let Some(ref mut map) = continuing.map
             && let MapChange::Rebuild { ref mut open, .. } = map.change
@@ -2237,6 +2371,19 @@ async fn unlock_after_expiry(omitted_self: bool) {
     assert_eq!(rig.blocks().await, 1, "expired map blocks at once");
     assert_eq!(rig.runner.ask(TimerState).await.unwrap().2, None);
     assert_eq!(rig.runner.ask(CurrentLogin).await.unwrap().0, rig.login);
+    // Go control/controlclient/direct.go:653,667-674. Even default flags
+    // would rotate a known-expired key, so the lock must veto them too.
+    assert!(matches!(
+        rig.runner
+            .ask(super::Login {
+                flags: ts_control::LoginFlags::default(),
+                resume: false,
+            })
+            .await,
+        Err(kameo::error::SendError::HandlerError(
+            super::LoginError::TailnetLocked
+        ))
+    ));
     rig.runner.ask(SetTkaAuthority(None)).await.unwrap();
     rig.state(DeviceState::Reauthenticating).await;
     assert_eq!(

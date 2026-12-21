@@ -153,6 +153,10 @@ pub use secrecy::SecretString;
 pub use ts_control::ExitNodeSelector;
 #[doc(inline)]
 pub use ts_control::Node as NodeInfo;
+#[doc(inline)]
+pub use ts_control::{AuthKind as LoginEvent, LoginFlags};
+#[doc(inline)]
+pub use ts_runtime::control_runner::{LoginError, LoginProgress};
 // Re-exported so an embedder authorising an inbound connection on `WhoIs::user_profile` can name
 // the profile type — and match on its `groups` — through the `tailscale` facade alone, without
 // taking a direct dependency on `ts_control`.
@@ -1493,6 +1497,33 @@ impl Device {
         self.runtime
             .set_dns(name.to_string(), value.to_string())
             .await
+    }
+
+    /// Request interactive reauthentication on this device, as in Go
+    /// `ipn/ipnlocal/local.go:4999-5042`. Reuse a pending URL younger than
+    /// 6 days and 23 hours or request a fresh node key. A live tunnel keeps
+    /// using its committed key until the replacement is accepted.
+    ///
+    /// Read the current [`LoginProgress`] value first, then await changes.
+    /// A resumed [`LoginEvent::Url`] may already be available. See [`Self::login`]
+    /// for completion and cancellation. During initial registration the
+    /// existing prompt is in [`Self::watch_state`] and this returns [`LoginError::Starting`].
+    pub async fn start_login_interactive(&self) -> Result<LoginProgress, LoginError> {
+        self.runtime.login(LoginFlags::INTERACTIVE, true).await
+    }
+
+    /// Replace the current login goal (Go `control/controlclient/auto.go:835-852`).
+    /// Default flags reuse the committed key unless it expired. [`LoginFlags::INTERACTIVE`]
+    /// requests a new key even with a live key or a pending prompt. The configured
+    /// auth key and ephemeral setting still apply. Tailnet Lock prevents unsigned rotation.
+    ///
+    /// Success here means submission. The returned watch holds the latest [`LoginEvent`]
+    /// for this goal. [`LoginEvent::Failed`] is transient. [`LoginEvent::Succeeded`] and
+    /// [`LoginEvent::Rejected`] are final. Closure without a final event means the goal
+    /// was replaced or the device logged out or stopped. Dropping the watch leaves the
+    /// login running. Persist accepted keys through [`Self::watch_key_state`].
+    pub async fn login(&self, flags: LoginFlags) -> Result<LoginProgress, LoginError> {
+        self.runtime.login(flags, false).await
     }
 
     /// Log this node out of the tailnet — deregister it from the control plane (the equivalent of

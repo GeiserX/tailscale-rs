@@ -1154,6 +1154,35 @@ impl Runtime {
             .map_err(flatten_send_err)
     }
 
+    /// Submit a login for a registered device. An interactive start may
+    /// reuse a recent URL. A plain login always replaces the previous goal.
+    pub async fn login(
+        &self,
+        flags: ts_control::LoginFlags,
+        resume: bool,
+    ) -> Result<control_runner::LoginProgress, control_runner::LoginError> {
+        use control_runner::LoginError;
+        use futures::FutureExt;
+
+        // Registration can wait indefinitely for a user in on_start. Never
+        // queue a second login behind it that would run after approval.
+        // Running and Expired can already be visible just before on_start returns.
+        if !matches!(
+            self.device_state(),
+            DeviceState::Running | DeviceState::Expired
+        ) && self.control.wait_for_startup().now_or_never().is_none()
+        {
+            return Err(LoginError::Starting);
+        }
+        self.control
+            .ask(control_runner::Login { flags, resume })
+            .await
+            .map_err(|error| match error {
+                kameo::error::SendError::HandlerError(error) => error,
+                _ => LoginError::Closed,
+            })
+    }
+
     /// Log this node out of the tailnet: deregister it by expiring its current node key.
     ///
     /// Forwards to the control runner, which moves to a new epoch and has the control client log
