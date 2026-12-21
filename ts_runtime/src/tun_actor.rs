@@ -1166,19 +1166,23 @@ fn ipv6_transport_checksum_ok(ip: &etherparse::Ipv6Slice<'_>) -> bool {
     rfc1071_sum(segment, pseudo) == 0xFFFF
 }
 
-/// Strip any IPv6 atomic Fragment header (Fragment Offset 0 and M flag clear, RFC 6946 / RFC 8200
-/// §4.5) from a packet bound for the DNS-over-TCP service netstack, updating the preceding header's
-/// Next Header field and shrinking the IPv6 Payload Length by 8 bytes per removed header.
+/// Strip the IPv6 extension headers that the DNS-over-TCP service netstack cannot process but that
+/// need no processing: any atomic Fragment header (Fragment Offset 0 and M flag clear, RFC 6946 /
+/// RFC 8200 §4.5) and any Destination Options header whose options may all be skipped. Updates the
+/// preceding header's Next Header field and shrinks the IPv6 Payload Length by each removed
+/// header's size.
 ///
-/// `etherparse` exposes the TCP segment behind an atomic Fragment header (as gVisor's IPv6 input
-/// path does in Go via `IPv6FragmentExtHdr.IsAtomic` in `pkg/tcpip/header/ipv6_extension_headers.go`
-/// and `pkg/tcpip/network/ipv6/ipv6.go`), so [`classify_service_ip`] routes it to `DnsStream`.
-/// `smoltcp` 0.14.0 does not unwrap `IpProtocol::Fragment` before TCP dispatch, so handing it the
-/// raw packet would drop the SYN with an ICMPv6 Parameter Problem.
+/// `etherparse` exposes the TCP segment behind these headers, so [`classify_service_ip`] routes it
+/// to `DnsStream`. `smoltcp` 0.14.0 unwraps neither `IpProtocol::Fragment` nor
+/// `IpProtocol::Ipv6Opts` before TCP dispatch, so handing it the raw packet would drop the SYN
+/// with an ICMPv6 Parameter Problem. Go's netstack (gVisor) processes both: an atomic fragment via
+/// `IPv6FragmentExtHdr.IsAtomic`, and Destination Options by skipping Pad1, PadN and any unknown
+/// option whose action bits are `00` (`pkg/tcpip/network/ipv6/ipv6.go`; RFC 8200 §4.2). A Destination Options header holding an option that
+/// must not be skipped is left in place, so the stack still refuses the packet.
 ///
-/// Non-IPv6 packets, packets without a Fragment header, and fragments that still require reassembly
+/// Non-IPv6 packets, packets with neither header, and fragments that still require reassembly
 /// (`fragment_offset != 0 || more_fragments`) are returned unchanged.
-fn normalize_ipv6_atomic_fragment(pkt: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+fn normalize_ipv6_service_segment(pkt: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     use std::borrow::Cow;
 
     if pkt.len() < 40 || (pkt[0] >> 4) != 6 || pkt[6] == etherparse::IpNumber::TCP.0 {
@@ -1191,16 +1195,22 @@ fn normalize_ipv6_atomic_fragment(pkt: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     if orig_payload_len == 0 || ip.payload().fragmented {
         return Cow::Borrowed(pkt);
     }
-    let mut has_atomic_fragment = false;
+    let mut strips_any = false;
     for ext in ip.extensions().clone() {
-        if let etherparse::Ipv6ExtensionSlice::Fragment(frag) = ext {
-            if frag.is_fragmenting_payload() {
-                return Cow::Borrowed(pkt);
+        match ext {
+            etherparse::Ipv6ExtensionSlice::Fragment(frag) => {
+                if frag.is_fragmenting_payload() {
+                    return Cow::Borrowed(pkt);
+                }
+                strips_any = true;
             }
-            has_atomic_fragment = true;
+            etherparse::Ipv6ExtensionSlice::DestinationOptions(opts) => {
+                strips_any |= ipv6_options_all_skippable(opts.slice());
+            }
+            _ => {}
         }
     }
-    if !has_atomic_fragment {
+    if !strips_any {
         return Cow::Borrowed(pkt);
     }
 
@@ -1217,6 +1227,18 @@ fn normalize_ipv6_atomic_fragment(pkt: &[u8]) -> std::borrow::Cow<'_, [u8]> {
                 new_payload_len = updated;
                 out[next_hdr_offset] = frag.next_header().0;
             }
+            etherparse::Ipv6ExtensionSlice::DestinationOptions(ext)
+                if ipv6_options_all_skippable(ext.slice()) =>
+            {
+                let Some(updated) = u16::try_from(ext.slice().len())
+                    .ok()
+                    .and_then(|len| new_payload_len.checked_sub(len))
+                else {
+                    return Cow::Borrowed(pkt);
+                };
+                new_payload_len = updated;
+                out[next_hdr_offset] = ext.next_header().0;
+            }
             etherparse::Ipv6ExtensionSlice::HopByHop(ext)
             | etherparse::Ipv6ExtensionSlice::Routing(ext)
             | etherparse::Ipv6ExtensionSlice::DestinationOptions(ext) => {
@@ -1232,6 +1254,33 @@ fn normalize_ipv6_atomic_fragment(pkt: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     out[4..6].copy_from_slice(&new_payload_len.to_be_bytes());
     out.extend_from_slice(ip.payload().payload);
     Cow::Owned(out)
+}
+
+/// Whether every option in an IPv6 Hop-by-Hop or Destination Options header (`header`, starting at
+/// its Next Header byte) may be skipped by a node that does not know it: Pad1, PadN, or any type
+/// whose two high-order action bits are `00` (RFC 8200 §4.2). A malformed option area is not.
+fn ipv6_options_all_skippable(header: &[u8]) -> bool {
+    let Some(mut opts) = header.get(2..) else {
+        return false;
+    };
+    while let Some((&kind, rest)) = opts.split_first() {
+        // Pad1 is a single byte with no length field.
+        if kind == 0 {
+            opts = rest;
+            continue;
+        }
+        if kind >> 6 != 0 {
+            return false;
+        }
+        let Some((&len, data)) = rest.split_first() else {
+            return false;
+        };
+        let Some(after) = data.get(usize::from(len)..) else {
+            return false;
+        };
+        opts = after;
+    }
+    true
 }
 
 /// Build the echo reply to an ICMP echo request (IPv4) or ICMPv6 echo request, or `None` when the
@@ -1773,7 +1822,7 @@ async fn up_pump(
                         // The stack's input is a bounded receive ring: a full one drops the
                         // segment (TCP retransmits it) instead of holding up the TUN uplink.
                         Intercept::DnsStream => {
-                            let normalized = normalize_ipv6_atomic_fragment(p.as_ref());
+                            let normalized = normalize_ipv6_service_segment(p.as_ref());
                             dns_tcp_tx.try_send(&normalized);
                         }
                         // Authoritative reply (fast path): write it back into the TUN inline.
@@ -6377,7 +6426,7 @@ mod tests {
     /// offset > 0) must NOT be normalized and must remain absorbed (not `DnsStream`).
     #[tokio::test]
     async fn service_netstack_handles_ipv6_tcp_dns_with_and_without_atomic_fragment() {
-        use super::{ServiceIpPacket, classify_service_ip, normalize_ipv6_atomic_fragment};
+        use super::{ServiceIpPacket, classify_service_ip, normalize_ipv6_service_segment};
         use netstack::{CreateSocket, HasChannel, netcore::NetstackControl};
         use std::borrow::Cow;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -6389,7 +6438,7 @@ mod tests {
             matches!(classify_service_ip(&atomic_syn), ServiceIpPacket::DnsStream),
             "atomic Fragment TCP/53 SYN classifies as DnsStream"
         );
-        let norm = normalize_ipv6_atomic_fragment(&atomic_syn);
+        let norm = normalize_ipv6_service_segment(&atomic_syn);
         assert!(
             matches!(norm, Cow::Owned(_)),
             "atomic Fragment header is stripped"
@@ -6416,7 +6465,7 @@ mod tests {
         // 8-byte atomic Fragment header with next_header = TCP (6).
         hbh_atomic.extend_from_slice(&[etherparse::IpNumber::TCP.0, 0, 0, 0, 0, 0, 0, 1]);
         hbh_atomic.extend_from_slice(&syn[40..]);
-        let norm_hbh = normalize_ipv6_atomic_fragment(&hbh_atomic);
+        let norm_hbh = normalize_ipv6_service_segment(&hbh_atomic);
         assert!(matches!(norm_hbh, Cow::Owned(_)));
         assert_eq!(norm_hbh[6], etherparse::IpNumber::IPV6_HEADER_HOP_BY_HOP.0);
         assert_eq!(
@@ -6440,7 +6489,7 @@ mod tests {
                 ),
                 "{label}: non-atomic fragment must be absorbed, not DnsStream"
             );
-            let unchanged = normalize_ipv6_atomic_fragment(&pkt);
+            let unchanged = normalize_ipv6_service_segment(&pkt);
             assert!(
                 matches!(unchanged, Cow::Borrowed(_)),
                 "{label}: non-atomic fragment must not be normalized"
@@ -6503,7 +6552,7 @@ mod tests {
                     matches!(plan_intercept(&view_for_pump, &wire), Intercept::DnsStream),
                     "client TCP/53 segment must classify as DnsStream"
                 );
-                let injected = normalize_ipv6_atomic_fragment(&wire);
+                let injected = normalize_ipv6_service_segment(&wire);
                 service_tx.send_async(&injected).await;
             }
         });
@@ -6550,6 +6599,120 @@ mod tests {
         .await
         .expect("atomic-fragment IPv6 TCP/53 exchange completes");
         assert_eq!(&ans_atomic[ans_atomic.len() - 4..], &[100, 64, 0, 9]);
+    }
+
+    /// Wrap a plain IPv6 packet (no extension headers) in a Destination Options header carrying
+    /// `options` (padded by the caller to make the header a multiple of 8 bytes).
+    fn wrap_ipv6_dest_opts(pkt: &[u8], options: &[u8]) -> Vec<u8> {
+        assert_eq!((2 + options.len()) % 8, 0);
+        let orig_plen = u16::from_be_bytes([pkt[4], pkt[5]]);
+        let ext_len = u16::try_from(2 + options.len()).unwrap();
+        let mut out = Vec::with_capacity(pkt.len() + usize::from(ext_len));
+        out.extend_from_slice(&pkt[..40]);
+        out[4..6].copy_from_slice(&(orig_plen + ext_len).to_be_bytes());
+        out[6] = etherparse::IpNumber::IPV6_DESTINATION_OPTIONS.0;
+        out.push(pkt[6]);
+        out.push(u8::try_from(usize::from(ext_len) / 8 - 1).unwrap());
+        out.extend_from_slice(options);
+        out.extend_from_slice(&pkt[40..]);
+        out
+    }
+
+    /// A TCP/53 segment to the IPv6 service address behind a Destination Options header whose
+    /// options may all be skipped (Pad1, PadN, an unknown type with action bits `00`) reaches the
+    /// service netstack without the header, as gVisor skips such options (RFC 8200 §4.2), and the
+    /// DNS exchange completes. A header with an option that must not be skipped stays in place.
+    #[tokio::test]
+    async fn service_netstack_handles_ipv6_tcp_dns_behind_skippable_destination_options() {
+        use super::{ServiceIpPacket, classify_service_ip, normalize_ipv6_service_segment};
+        use netstack::{CreateSocket, HasChannel, netcore::NetstackControl};
+        use std::borrow::Cow;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Pad1, PadN(1), an unknown skip-type option (0x1e, 1 byte of data): 6 option bytes.
+        const SKIPPABLE: [u8; 6] = [0, 1, 1, 0, 0x1e, 0];
+        let syn = service_probe(IpAddr::V6(MAGIC_DNS_IP_V6), true, 53);
+        let wrapped = wrap_ipv6_dest_opts(&syn, &SKIPPABLE);
+        assert!(matches!(
+            classify_service_ip(&wrapped),
+            ServiceIpPacket::DnsStream
+        ));
+        let norm = normalize_ipv6_service_segment(&wrapped);
+        assert!(matches!(norm, Cow::Owned(_)));
+        assert_eq!(norm.as_ref(), syn.as_slice());
+
+        // An unknown option with action bits `10` (discard, send Parameter Problem) or a malformed
+        // option area must not be skipped: the packet is left as it is.
+        for options in [[0x9e, 0, 1, 2, 0, 0], [1, 9, 0, 0, 0, 0]] {
+            let pkt = wrap_ipv6_dest_opts(&syn, &options);
+            let unchanged = normalize_ipv6_service_segment(&pkt);
+            assert!(matches!(unchanged, Cow::Borrowed(_)), "{options:?}");
+        }
+
+        // End to end: every client segment carries the skippable header.
+        let client: SocketAddrV6 = "[fd7a:115c:a1e0::1]:45201".parse().unwrap();
+        let mut joinset = tokio::task::JoinSet::new();
+        let mut peer = exit_peer("peer", "100.64.0.9", 1080);
+        peer.tailnet = Some("user.ts.net".to_owned());
+        let view = Arc::new(build_dns_view(
+            &test_env(None),
+            &dns_update(vec![]),
+            Some(peer_db_with(&peer)),
+            true,
+        ));
+        let (_view_tx, view_rx) = watch::channel(view.clone());
+        let (unused_stack, _unused_pipe) = netstack::piped(netstack::netcore::Config::default());
+        let (service_tx, mut service_rx) =
+            spawn_dns_tcp_netstack(&mut joinset, 1280, view_rx, unused_stack.command_channel())
+                .await;
+        let (mut client_stack, mut client_pipe) = netstack::piped(netstack::netcore::Config {
+            mtu: 1280,
+            ..Default::default()
+        });
+        let client_channel = client_stack.command_channel();
+        joinset.spawn(async move { client_stack.run_tokio().await });
+        client_channel
+            .set_ips([core::net::IpAddr::V6(*client.ip())])
+            .await
+            .expect("client netstack takes IPv6 address");
+        let client_out = client_pipe.tx.clone();
+        joinset.spawn(async move {
+            while let Some(buf) = service_rx.recv_async().await {
+                client_out.send_async(&buf).await;
+            }
+        });
+        joinset.spawn(async move {
+            while let Some(pkt) = client_pipe.rx.recv_async().await {
+                let wire = wrap_ipv6_dest_opts(&pkt, &SKIPPABLE);
+                assert!(matches!(plan_intercept(&view, &wire), Intercept::DnsStream));
+                service_tx
+                    .send_async(&normalize_ipv6_service_segment(&wire))
+                    .await;
+            }
+        });
+
+        let query = build_query(0x9998, &["peer", "user", "ts", "net"]);
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut stream = client_channel
+                .tcp_connect(
+                    SocketAddr::V6(client),
+                    SocketAddr::V6(SocketAddrV6::new(MAGIC_DNS_IP_V6, MAGIC_DNS_PORT, 0, 0)),
+                )
+                .await
+                .expect("TCP/53 handshake completes");
+            let len = u16::try_from(query.len()).unwrap();
+            stream.write_all(&len.to_be_bytes()).await.unwrap();
+            stream.write_all(&query).await.unwrap();
+            let mut len_buf = [0u8; 2];
+            stream.read_exact(&mut len_buf).await.unwrap();
+            let mut answer = vec![0u8; usize::from(u16::from_be_bytes(len_buf))];
+            stream.read_exact(&mut answer).await.unwrap();
+            answer
+        })
+        .await
+        .expect("IPv6 TCP/53 exchange behind Destination Options completes");
+        assert_eq!(&answer[answer.len() - 4..], &[100, 64, 0, 9]);
+        joinset.abort_all();
     }
 
     /// A UDP length of zero on a quad-100 query is absorbed unanswered. Etherparse reads it as
