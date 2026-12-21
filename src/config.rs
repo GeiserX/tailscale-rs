@@ -299,6 +299,11 @@ pub struct Config {
     /// exit-node / forwarder egress path, which keeps its own IPv4-only userspace netstack.
     pub transport_mode: ts_control::TransportMode,
 
+    /// Linux TUN firewall preferences. Management defaults to off and is
+    /// ignored on other platforms and on the userspace netstack. Change
+    /// these live with [`Device::set_linux_netfilter`](crate::Device::set_linux_netfilter).
+    pub linux_netfilter: ts_control::LinuxNetfilter,
+
     /// Whether to ask control to wire this node up server-side for Tailscale Funnel, even when no
     /// Funnel endpoint is currently active (Go `tsnet`'s "would like to be wired up for Funnel"
     /// signal, `HostInfo.WireIngress`, capver 113).
@@ -744,6 +749,7 @@ impl From<&Config> for ts_control::Config {
             disable_port_mapper: value.disable_port_mapper,
             port_mapper: value.port_mapper.clone(),
             transport_mode: value.transport_mode.clone(),
+            linux_netfilter: value.linux_netfilter,
             wire_ingress: value.wire_ingress,
             // A fresh runtime-local flag (default `false`): the runtime flips it when
             // `Device::listen_funnel` starts a listener. Not derived from the embedder config.
@@ -801,6 +807,7 @@ impl Default for Config {
             disable_port_mapper: false,
             port_mapper: ts_control::PortMapperOptions::default(),
             transport_mode: ts_control::TransportMode::default(),
+            linux_netfilter: ts_control::LinuxNetfilter::default(),
             wire_ingress: false,
             advertise_services: vec![],
             advertise_app_connector: false,
@@ -835,6 +842,11 @@ mod tests {
     #[tokio::test]
     async fn from_config_threads_all_dataplane_fields() {
         let cfg = Config {
+            linux_netfilter: crate::LinuxNetfilter {
+                mode: crate::NetfilterMode::NoDivert,
+                snat_subnet_routes: false,
+                stateful_filtering: true,
+            },
             accept_routes: true,
             // Set to the non-default (`false`) so its crossing is observable (default is `true`).
             accept_dns: false,
@@ -885,6 +897,7 @@ mod tests {
 
         let control: ts_control::Config = (&cfg).into();
 
+        assert_eq!(control.linux_netfilter, cfg.linux_netfilter);
         assert!(control.accept_routes);
         assert!(
             !control.accept_dns,

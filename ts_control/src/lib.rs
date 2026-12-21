@@ -77,8 +77,8 @@ pub use cert_cache::{
 #[doc(inline)]
 pub use config::{
     C2nState, Config, ConfigError, DEFAULT_CONTROL_SERVER, DEFAULT_PERSISTENT_KEEPALIVE,
-    ExitProxyConfig, ExitProxyScheme, LocalApi, PortMapperOptions, TransportMode, TunConfig,
-    exit_node_routes, services_hash,
+    ExitProxyConfig, ExitProxyScheme, LinuxNetfilter, LocalApi, NetfilterMode, PortMapperOptions,
+    TransportMode, TunConfig, exit_node_routes, services_hash,
 };
 #[cfg(feature = "async_tokio")]
 pub use control_dialer::{ControlDialer, TcpDialer, complete_connection};
