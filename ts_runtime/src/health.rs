@@ -494,9 +494,12 @@ struct TrackerInner {
     /// When the last live map poll ended (`None` if we have never completed a poll yet).
     /// Go `health/health.go:84,724-736,1177`.
     last_map_poll_ended_at: Option<(Instant, DateTime<Utc>)>,
-    /// Non-blocking control handle attached once `ControlRunner` finishes registration.
-    /// Single authoritative source for map-poll liveness and status-consumer-behind state.
+    /// Non-blocking control handle attached once `ControlRunner` finishes registration. Source of
+    /// the status-consumer-behind state.
     control: Option<ts_control::ControlHandle>,
+    /// The control client's live map-poll state ([`ts_control::ControlHandle::is_connected`]),
+    /// followed so each connect and disconnect is recorded when it happens.
+    connected_rx: Option<watch::Receiver<bool>>,
     /// Optional watch receiver mirroring the packet-filter rejection flag.
     invalid_filter_rx: Option<watch::Receiver<bool>>,
     /// Optional watch receiver mirroring the host-DNS apply error.
@@ -514,6 +517,7 @@ impl TrackerInner {
             in_map_poll: false,
             last_map_poll_ended_at: None,
             control: None,
+            connected_rx: None,
             invalid_filter_rx: None,
             dns_health_rx: None,
             router_health_rx: None,
@@ -654,23 +658,24 @@ impl TrackerInner {
         }
     }
 
-    /// Reconcile map-poll liveness and status-consumer-behind state from the attached
-    /// `ControlHandle` (the single authoritative live source).
+    /// Reconcile map-poll liveness from the followed connection state, and status-consumer-behind
+    /// state from the attached `ControlHandle`.
     fn sync_control_inner(&mut self, now_mono: Instant, now_wall: DateTime<Utc>) {
-        let Some((connected, behind)) = self
-            .control
+        // A closed channel reads as disconnected, as `ControlHandle::is_connected` does.
+        if let Some(connected) = self
+            .connected_rx
             .as_ref()
-            .map(|handle| (handle.is_connected(), handle.status_consumer_behind()))
-        else {
-            return;
-        };
-        if !self.map_poll_tracked || self.in_map_poll != connected {
+            .map(|rx| rx.has_changed().is_ok() && *rx.borrow())
+            && (!self.map_poll_tracked || self.in_map_poll != connected)
+        {
             self.set_in_map_poll_at(connected, now_mono, now_wall);
         }
-        if behind {
-            self.set_unhealthy_at(&CONTROL_STATUS_BEHIND, Args::new(), now_mono, now_wall);
-        } else {
-            self.set_healthy(&CONTROL_STATUS_BEHIND);
+        if let Some(behind) = self.control.as_ref().map(|h| h.status_consumer_behind()) {
+            if behind {
+                self.set_unhealthy_at(&CONTROL_STATUS_BEHIND, Args::new(), now_mono, now_wall);
+            } else {
+                self.set_healthy(&CONTROL_STATUS_BEHIND);
+            }
         }
     }
 
@@ -832,9 +837,23 @@ impl HealthTracker {
     /// Attach the live [`ControlHandle`](ts_control::ControlHandle) once control has
     /// registered so subsequent reads sample `is_connected()` and `status_consumer_behind()`
     /// without blocking on the control actor.
+    ///
+    /// The connection state is also followed, so a disconnect is recorded when it happens: the
+    /// `not-in-map-poll` grace starts then, as Go's `lastMapPollEndedAt` does
+    /// (`health/health.go:724-736,1177`), and a connect and disconnect between two reads is not
+    /// missed.
     pub(crate) fn attach_control_handle(&self, handle: ts_control::ControlHandle) {
+        let connected = handle.subscribe_connected();
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).control = Some(handle);
+        self.attach_connected(connected);
+    }
+
+    /// Follow the control client's map-poll state (see
+    /// [`attach_control_handle`](Self::attach_control_handle)).
+    fn attach_connected(&self, rx: watch::Receiver<bool>) {
+        self.follow(rx.clone());
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.control = Some(handle);
+        inner.connected_rx = Some(rx);
         let now_mono = inner.clock.now();
         let now_wall = inner.clock.wall();
         inner.sync_control_inner(now_mono, now_wall);
@@ -1406,6 +1425,53 @@ mod tests {
             state.warnings[codes::INVALID_PACKET_FILTER].broken_since,
             Some(changed_at)
         );
+    }
+
+    /// The map-poll state is followed: a connect and a disconnect with no health read between them
+    /// still start the grace at the disconnect, and a reconnect clears the warning, again with no
+    /// read. Before, the state was sampled only on reads, so the connect was missed and the warning
+    /// counted from the first read after the disconnect.
+    #[tokio::test]
+    async fn followed_map_poll_starts_the_grace_at_the_disconnect() {
+        async fn settle(tracker: &HealthTracker, done: impl Fn(&TrackerInner) -> bool) {
+            for _ in 0..100 {
+                tokio::task::yield_now().await;
+                if done(&tracker.inner.lock().unwrap()) {
+                    return;
+                }
+            }
+            panic!("the follower must record the change without a read");
+        }
+
+        let clock = Arc::new(ManualClock::new());
+        let tracker = HealthTracker::with_clock(clock.clone());
+        let (tx, rx) = watch::channel(false);
+        tracker.attach_connected(rx);
+
+        tx.send_replace(true);
+        settle(&tracker, |inner| inner.in_map_poll).await;
+        clock.advance(Duration::from_secs(60));
+        let disconnected_at = clock.wall();
+        tx.send_replace(false);
+        settle(&tracker, |inner| inner.last_map_poll_ended_at.is_some()).await;
+
+        // The first read is a minute after the disconnect.
+        clock.advance(Duration::from_secs(60));
+        assert!(tracker.is_unhealthy(codes::NOT_IN_MAP_POLL));
+        clock.advance(Duration::from_secs(8 * 60));
+        let state = tracker.current_state();
+        assert_eq!(
+            state.warnings[codes::NOT_IN_MAP_POLL].broken_since,
+            Some(disconnected_at + TimeDelta::seconds(10)),
+            "the grace started at the disconnect, not at the first read"
+        );
+
+        tx.send_replace(true);
+        settle(&tracker, |inner| {
+            !inner.warnables.contains_key(codes::NOT_IN_MAP_POLL)
+        })
+        .await;
+        assert!(tracker.current_state().warnings.is_empty());
     }
 
     /// Wall-clock addition at `DateTime::<Utc>::MAX_UTC` must not panic when the 10-second
