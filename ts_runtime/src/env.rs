@@ -466,6 +466,14 @@ pub struct Env {
     /// a node key ([`dataplane::apply_peer_state`](crate::dataplane::apply_peer_state)).
     pub(crate) clock_offset: Arc<watch::Sender<chrono::TimeDelta>>,
 
+    /// Latest full netcheck [`ts_netcheck::Report`] produced by
+    /// [`DerpLatencyMeasurer`](crate::derp_latency::DerpLatencyMeasurer).
+    ///
+    /// Mirrors Go v1.106.0 `wgengine/magicsock/magicsock.go:260` (`lastNetCheckReport`). Also
+    /// backs [`Env::prefer_ipv6`] (Go `wgengine/magicsock/derp.go:1070-1075`) so `multiderp.rs`
+    /// can read a live prefer-IPv6 hint when dialing DERP servers.
+    pub(crate) last_netcheck_report: Arc<watch::Sender<Option<Arc<ts_netcheck::Report>>>>,
+
     /// Whether the runtime is shutdown.
     ///
     /// This is provided so that actors can check whether a message send has failed because
@@ -506,6 +514,34 @@ impl Env {
     pub fn accept_dns(&self) -> bool {
         // `bool` is `Copy`, so deref the borrow guard rather than cloning.
         *self.accept_dns_rx.borrow()
+    }
+
+    /// Snapshot of the latest full netcheck [`ts_netcheck::Report`], or `None` before the first
+    /// measurement (Go v1.106.0 `wgengine/magicsock/magicsock.go:4627-4629`
+    /// `GetLastNetcheckReport`).
+    pub fn last_netcheck_report(&self) -> Option<Arc<ts_netcheck::Report>> {
+        self.last_netcheck_report.borrow().clone()
+    }
+
+    /// Subscribe to updates of the latest full netcheck [`ts_netcheck::Report`].
+    pub fn watch_last_netcheck_report(&self) -> watch::Receiver<Option<Arc<ts_netcheck::Report>>> {
+        self.last_netcheck_report.subscribe()
+    }
+
+    /// Live prefer-IPv6 signal for DERP TCP dials (`Client::connect_prefer_ipv6`).
+    ///
+    /// Mirrors Go v1.106.0 `wgengine/magicsock/derp.go:1070-1075` (`derpAddrFamSelector.PreferIPv6`):
+    /// returns `true` when the latest netcheck report observed working IPv6 (`report.ipv6`).
+    pub fn prefer_ipv6(&self) -> bool {
+        self.last_netcheck_report
+            .borrow()
+            .as_ref()
+            .is_some_and(|r| r.prefer_ipv6())
+    }
+
+    /// Publish a fresh netcheck report into the live cell.
+    pub(crate) fn set_last_netcheck_report(&self, report: Arc<ts_netcheck::Report>) {
+        self.last_netcheck_report.send_replace(Some(report));
     }
 
     /// Live host resolver for exit-node DNS. A permanently disabled receiver is returned if
@@ -628,6 +664,7 @@ impl Env {
             send_path_lost: Arc::default(),
             tracker_inputs: Arc::default(),
             clock_offset: Arc::new(watch::Sender::new(chrono::TimeDelta::zero())),
+            last_netcheck_report: Arc::new(watch::Sender::new(None)),
         };
 
         (

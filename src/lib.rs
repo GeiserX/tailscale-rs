@@ -199,10 +199,12 @@ use ts_runtime::peer_tracker::PeerRefresh;
 pub use ts_runtime::taildrop::WaitingFile;
 #[doc(inline)]
 pub use ts_runtime::{
-    DeviceState, DnsQueryResult, ExitNodeSuggestion, FileTarget, HealthState, IpnBusResumeHandle,
-    IpnBusWatcher, NetcheckReport, Notify, NotifyWatchOpt, PeerPatch, PortMapFacets, PortMapStatus,
-    RegionLatency, RegistrationError, Severity, Status, StatusNode, TailnetStatus, TkaLogEntry,
-    UnhealthyState, UnhealthyStateAction, WarnableCode, WatchError, WhoIs,
+    BindParseError, DeviceState, DnsQueryResult, ExitNodeSuggestion, FileTarget,
+    FullNetcheckReport, HealthState, IpnBusResumeHandle, IpnBusWatcher, NetcheckReport,
+    NetcheckReportConfig, NetcheckReportError, Notify, NotifyWatchOpt, PeerPatch, PortMapFacets,
+    PortMapProbeResult, PortMapStatus, ProbeBindConfig, RegionLatency, RegistrationError, Severity,
+    Status, StatusNode, TailnetStatus, TkaLogEntry, UnhealthyState, UnhealthyStateAction,
+    WarnableCode, WatchError, WhoIs,
 };
 /// The interactive-login URL type returned by [`Device::pop_browser_url`].
 #[doc(inline)]
@@ -2482,6 +2484,38 @@ where
     };
 
     Ok((bind_ip, port).into())
+}
+
+impl Device {
+    /// Snapshot of the latest full network-conditions report (Go v1.106.0
+    /// `net/netcheck/netcheck.go:91-131` `Report` via `MagicConn.GetLastNetcheckReport`).
+    ///
+    /// Non-blocking: returns `None` before the first netcheck completes. Includes UDP/IPv4/IPv6
+    /// STUN reachability, `os_has_ipv6`, `mapping_varies_by_dest_ip`, `upnp`/`pmp`/`pcp` flags,
+    /// `preferred_derp`, per-family region latencies, `global_v4`/`global_v6`, and
+    /// `captive_portal`.
+    pub fn last_netcheck_report(&self) -> Option<FullNetcheckReport> {
+        self.runtime.last_netcheck_report()
+    }
+
+    /// Live prefer-IPv6 signal derived from the latest netcheck report (Go v1.106.0
+    /// `wgengine/magicsock/derp.go:1070-1075` `derpAddrFamSelector.PreferIPv6`).
+    pub fn prefer_ipv6(&self) -> bool {
+        self.runtime.prefer_ipv6()
+    }
+
+    /// Run an on-demand full netcheck against this device's cached DERP map.
+    ///
+    /// Supports binding the probe socket to a specific IP address and/or UDP port via
+    /// [`NetcheckReportConfig::bind`] (Go v1.106.0 `cmd/tailscale/cli/netcheck.go:57-58`
+    /// `--bind-address` / `--bind-port`). Returns `Err(NetcheckReportError::NoDerpMap)` if the
+    /// device has not yet received a DERP map from control.
+    pub async fn run_netcheck(
+        &self,
+        config: NetcheckReportConfig,
+    ) -> Result<FullNetcheckReport, NetcheckReportError> {
+        self.runtime.run_netcheck(config).await
+    }
 }
 
 #[cfg(test)]

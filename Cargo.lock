@@ -2234,13 +2234,17 @@ dependencies = [
 name = "geiserx_ts_netcheck"
 version = "0.68.0"
 dependencies = [
+ "chrono",
  "geiserx_ts_control",
  "geiserx_ts_control_serde",
  "geiserx_ts_derp",
  "geiserx_ts_http_util",
  "geiserx_ts_netns",
+ "rand 0.10.4",
  "reqwest",
+ "serde",
  "serde_json",
+ "socket2",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -2363,6 +2367,7 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
+ "tracing",
 ]
 
 [[package]]

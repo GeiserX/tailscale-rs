@@ -101,6 +101,10 @@ pub use status::{
 pub use tka_sync::TkaLogEntry;
 pub use ts_control::{PortMapFacets, StunFacts};
 pub use ts_dataplane::{CaptureHook, CapturePath};
+pub use ts_netcheck::{
+    BindParseError, PortMapProbeResult, ProbeBindConfig, Report as FullNetcheckReport,
+    ReportConfig as NetcheckReportConfig, ReportError as NetcheckReportError,
+};
 
 use crate::peer_tracker::PeerTracker;
 
@@ -242,6 +246,9 @@ pub struct Runtime {
     /// delete per rule with no runtime needed (a no-op after the close).
     #[cfg(feature = "portmapper")]
     portmap: portmap::PortmapRelease,
+    /// DERP latency & full netcheck actor (`DerpLatencyMeasurer`), kept so
+    /// [`Runtime::run_netcheck`] can trigger on-demand probes with custom bind options.
+    latency: ActorRef<derp_latency::DerpLatencyMeasurer>,
 }
 
 /// The port mapper's state, for status lines (Go's netcheck `portmap=` plus the mapping).
@@ -749,6 +756,7 @@ impl Runtime {
             netmon_supervisor,
             #[cfg(feature = "portmapper")]
             portmap,
+            latency,
             profile_lease,
             lease_released,
             store_owner: Some(store_owner),
@@ -775,6 +783,51 @@ impl Runtime {
         }
         #[cfg(not(feature = "portmapper"))]
         None
+    }
+
+    /// Snapshot of the latest full netcheck report (Go v1.106.0 `MagicConn.GetLastNetcheckReport`),
+    /// enriched with the live port-mapper discovery flags when present. Non-blocking; returns
+    /// `None` before the first measurement completes.
+    pub fn last_netcheck_report(&self) -> Option<FullNetcheckReport> {
+        let mut report = (*self.env.last_netcheck_report()?).clone();
+        if !report.any_port_mapping_checked()
+            && let Some(pm) = self.port_map_status()
+        {
+            report.upnp = pm.facets.upnp;
+            report.pmp = pm.facets.pmp;
+            report.pcp = pm.facets.pcp;
+        }
+        Some(report)
+    }
+
+    /// Live prefer-IPv6 signal for DERP dials (Go v1.106.0 `derpAddrFamSelector.PreferIPv6`,
+    /// `wgengine/magicsock/derp.go:1070-1075`).
+    pub fn prefer_ipv6(&self) -> bool {
+        self.env.prefer_ipv6()
+    }
+
+    /// Run an on-demand full netcheck against the cached DERP map using `config` (supporting
+    /// `--bind-address` / `--bind-port` via [`NetcheckReportConfig::bind`]).
+    pub async fn run_netcheck(
+        &self,
+        mut config: NetcheckReportConfig,
+    ) -> Result<FullNetcheckReport, NetcheckReportError> {
+        if config.port_map.is_none()
+            && let Some(pm) = self.port_map_status()
+        {
+            config.port_map = Some(PortMapProbeResult {
+                upnp: pm.facets.upnp,
+                pmp: pm.facets.pmp,
+                pcp: pm.facets.pcp,
+            });
+        }
+        self.latency
+            .ask(derp_latency::RunNetcheck(config))
+            .await
+            .map_err(|e| match e {
+                kameo::error::SendError::HandlerError(err) => err,
+                _ => NetcheckReportError::RuntimeClosed,
+            })
     }
 
     /// Register a fallback TCP handler consulted for every inbound TCP flow that matches no

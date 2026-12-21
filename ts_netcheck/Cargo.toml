@@ -16,10 +16,15 @@ name = "ts_netcheck"
 [dependencies]
 # Our crates.
 ts_control.workspace = true
-ts_http_util.workspace = true
 ts_derp.workspace = true
+ts_http_util.workspace = true
+ts_netns.workspace = true
 
-# Unconditionally required depdendencies.
+# Unconditionally required dependencies.
+chrono = { workspace = true, features = ["clock", "serde"] }
+rand.workspace = true
+serde.workspace = true
+socket2 = { version = "0.6", features = ["all"] }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "sync", "io-util", "time"] }
 tracing.workspace = true
