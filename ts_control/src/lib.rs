@@ -91,7 +91,7 @@ pub use node::{
     Node, NodeCapMap, NodeExtra, PeerChange, StableId as StableNodeId, StableTailnetId,
     TailnetAddress, UserProfile, is_tailscale_ip, validate_service_name,
 };
-pub use pinger::{PingResult, Pinger};
+pub use pinger::{PingResult, PingType, Pinger};
 pub use rate_limit::{MAX_RETRY_WINDOW, RateLimitError};
 #[cfg(feature = "async_tokio")]
 pub use serve::{
