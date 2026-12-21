@@ -756,6 +756,7 @@ impl From<&Config> for ts_control::Config {
             local_api: value.c2n_local_api.clone(),
             pinger: None,
             cert_cache: None,
+            c2n_state: None,
         }
     }
 }

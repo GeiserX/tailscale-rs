@@ -217,7 +217,8 @@ pub struct Runtime {
     /// Live advertised-route preference (explicit subnet routes + the exit-node flag), seeded from
     /// the startup config. [`Runtime::set_advertise_routes`] and [`set_advertise_exit_node`] each
     /// mutate their part under this lock then re-send the composed set, so the two compose.
-    advertise: std::sync::Mutex<AdvertiseState>,
+    /// Shared (`Arc`) with the c2n `/debug/prefs` state adapter so live updates are visible there.
+    advertise: Arc<std::sync::Mutex<AdvertiseState>>,
     /// The most recent exit-node suggestion's stable id (Go `LocalBackend.lastSuggestedExitNode`),
     /// remembered across calls so [`Runtime::suggest_exit_node`] can apply *stickiness* — if the
     /// previously-suggested node is still an eligible candidate in the winning region it is kept, to
@@ -640,10 +641,10 @@ impl Runtime {
 
         // Seed the live advertised-route preference from the startup config before `config` moves
         // into the control runner, so the runtime setters compose against the configured baseline.
-        let advertise = std::sync::Mutex::new(AdvertiseState {
+        let advertise = Arc::new(std::sync::Mutex::new(AdvertiseState {
             routes: config.advertise_routes.clone(),
             exit_node: config.advertise_exit_node,
-        });
+        }));
 
         // This telemetry subscriber also has a bounded mailbox and multiple subscriptions.
         // Starting it after control publishes could deadlock its second Register behind
@@ -673,6 +674,30 @@ impl Runtime {
                 netstack: netstack.clone(),
                 control: pinger_control.clone(),
             }));
+        }
+
+        // Install the runtime c2n debug state adapter (`/debug/prefs`, `/debug/component-logging`,
+        // `/debug/netmap`, `/debug/health`; Go `ipn/ipnlocal/c2n.go:59,61,63-64`) unless the
+        // caller already supplied a custom one. The observer subscribes to `env.bus` before
+        // `ControlRunner` starts so it sees the first netmap without blocking the map poll.
+        if config.c2n_state.is_none() {
+            let snapshot = Arc::new(std::sync::Mutex::new(
+                c2n_state::C2nNetmapSnapshot::default(),
+            ));
+            let observer =
+                c2n_state::C2nNetmapObserver::spawn((env.clone(), Arc::clone(&snapshot)));
+            security.watch(&observer);
+            security.ready(&observer).await?;
+            config.c2n_state = Some(Arc::new(c2n_state::RuntimeC2nState::new(
+                &config,
+                &env,
+                Arc::clone(&hosted_services),
+                Arc::clone(&advertise),
+                active_exit_rx.clone(),
+                state_rx.clone(),
+                health.clone(),
+                snapshot,
+            )));
         }
 
         let control = ControlRunner::spawn_with_mailbox(
@@ -2134,6 +2159,707 @@ struct AdvertiseState {
     exit_node: bool,
 }
 
+/// Runtime installer for [`ts_control::C2nState`], backing the four stateful c2n debug routes
+/// (`/debug/prefs`, `/debug/component-logging`, `/debug/netmap`, `/debug/health`; Go
+/// `ipn/ipnlocal/c2n.go:59,61,63-64`).
+///
+/// Every read is synchronous and non-blocking (mutex/watch borrows only — never awaits an actor
+/// mailbox) so answering a c2n ping on the map-poll reader task can never deadlock.
+/// Private keys are never held by [`RuntimeC2nState`], structurally upholding Go's
+/// `stripKeysFromPrefs` (`ipn/ipnlocal/local.go:1486-1497`) and `redactAndMarshal`
+/// (`ipn/ipnlocal/c2n.go:198-210`).
+mod c2n_state {
+    use std::{
+        collections::BTreeMap,
+        sync::{Arc, Mutex},
+        time::{Duration, Instant},
+    };
+
+    use kameo::message::{Context, Message};
+    use tokio::sync::watch;
+
+    use crate::{
+        AdvertiseState, DeviceState, Env, Error, compose_advertised_routes, health::HealthTracker,
+        peer_tracker::PeerState,
+    };
+
+    /// Latest non-blocking netmap snapshot updated by [`C2nNetmapObserver`] from `env.bus`.
+    #[derive(Default)]
+    pub(super) struct C2nNetmapSnapshot {
+        pub(super) has_netmap: bool,
+        pub(super) self_node: Option<ts_control::Node>,
+        pub(super) peers: Vec<ts_control::Node>,
+        pub(super) dns_config: Option<ts_control::DnsConfig>,
+        pub(super) derp_map: Option<ts_control::DerpMap>,
+        pub(super) tka: Option<ts_control::TkaStatus>,
+        pub(super) user_profiles: BTreeMap<ts_control::UserId, ts_control::UserProfile>,
+    }
+
+    /// Tiny bus observer that keeps [`C2nNetmapSnapshot`] fresh from `StateUpdate` and `PeerState`
+    /// without coupling `ControlRunner` or blocking the map poll.
+    pub(super) struct C2nNetmapObserver {
+        snapshot: Arc<Mutex<C2nNetmapSnapshot>>,
+    }
+
+    impl kameo::Actor for C2nNetmapObserver {
+        type Args = (Env, Arc<Mutex<C2nNetmapSnapshot>>);
+        type Error = Error;
+
+        async fn on_start(
+            (env, snapshot): Self::Args,
+            slf: kameo::actor::ActorRef<Self>,
+        ) -> Result<Self, Self::Error> {
+            env.subscribe::<Arc<ts_control::StateUpdate>>(&slf).await?;
+            env.subscribe::<Arc<PeerState>>(&slf).await?;
+            Ok(Self { snapshot })
+        }
+    }
+
+    impl Message<Arc<ts_control::StateUpdate>> for C2nNetmapObserver {
+        type Reply = ();
+
+        async fn handle(
+            &mut self,
+            update: Arc<ts_control::StateUpdate>,
+            _ctx: &mut Context<Self, Self::Reply>,
+        ) {
+            let mut snap = self.snapshot.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(node) = &update.node {
+                snap.self_node = Some(node.clone());
+                snap.has_netmap = true;
+            }
+            if let Some(dns) = &update.dns_config {
+                snap.dns_config = Some(dns.clone());
+                snap.has_netmap = true;
+            }
+            if let Some(derp) = &update.derp {
+                snap.derp_map = Some(derp.clone());
+                snap.has_netmap = true;
+            }
+            if let Some(tka) = &update.tka {
+                snap.tka = Some(tka.clone());
+                snap.has_netmap = true;
+            }
+            for profile in &update.user_profiles {
+                snap.user_profiles.insert(profile.id, profile.clone());
+                snap.has_netmap = true;
+            }
+        }
+    }
+
+    impl Message<Arc<PeerState>> for C2nNetmapObserver {
+        type Reply = ();
+
+        async fn handle(
+            &mut self,
+            peer_state: Arc<PeerState>,
+            _ctx: &mut Context<Self, Self::Reply>,
+        ) {
+            let mut peers: Vec<ts_control::Node> =
+                peer_state.peers.peers().values().cloned().collect();
+            // Go keeps `NetworkMap.Peers` sorted by `Node.ID` (`types/netmap/netmap.go:39`).
+            peers.sort_by_key(|p| p.id);
+            let mut snap = self.snapshot.lock().unwrap_or_else(|p| p.into_inner());
+            snap.peers = peers;
+            snap.has_netmap = true;
+        }
+    }
+
+    /// Non-secret static prefs cloned from [`ts_control::Config`] at `Runtime::spawn`.
+    struct StaticPrefs {
+        control_url: String,
+        hostname: String,
+        tags: Vec<String>,
+        shields_up: bool,
+        advertise_services: Vec<String>,
+        operator_user: Option<String>,
+        profile_name: Option<String>,
+        auto_update_check: bool,
+        auto_update_apply: Option<bool>,
+        posture_checking: bool,
+        run_web_client: bool,
+        remote_config: bool,
+    }
+
+    /// Runtime implementation of [`ts_control::C2nState`]. Holds public keys only — never private
+    /// keys (`ipn/ipnlocal/local.go:1486-1497`, `ipn/ipnlocal/c2n.go:198-210`).
+    pub(super) struct RuntimeC2nState {
+        static_prefs: StaticPrefs,
+        hosted_services: Arc<ts_control::HostedServices>,
+        advertise: Arc<Mutex<AdvertiseState>>,
+        accept_routes_rx: watch::Receiver<bool>,
+        accept_dns_rx: watch::Receiver<bool>,
+        exit_node_rx: watch::Receiver<Option<ts_control::ExitNodeSelector>>,
+        active_exit_rx: watch::Receiver<Option<ts_control::StableNodeId>>,
+        exit_node_allow_lan_access_rx: watch::Receiver<bool>,
+        state_rx: watch::Receiver<DeviceState>,
+        health: HealthTracker,
+        snapshot: Arc<Mutex<C2nNetmapSnapshot>>,
+        initial_node_public_key: ts_keys::NodePublicKey,
+        machine_public_key: ts_keys::MachinePublicKey,
+        component_logging_until: Mutex<BTreeMap<String, Instant>>,
+    }
+
+    impl RuntimeC2nState {
+        #[allow(clippy::too_many_arguments)]
+        pub(super) fn new(
+            config: &ts_control::Config,
+            env: &Env,
+            hosted_services: Arc<ts_control::HostedServices>,
+            advertise: Arc<Mutex<AdvertiseState>>,
+            active_exit_rx: watch::Receiver<Option<ts_control::StableNodeId>>,
+            state_rx: watch::Receiver<DeviceState>,
+            health: HealthTracker,
+            snapshot: Arc<Mutex<C2nNetmapSnapshot>>,
+        ) -> Self {
+            Self {
+                static_prefs: StaticPrefs {
+                    control_url: config.server_url.as_str().to_owned(),
+                    hostname: config.hostname.clone().unwrap_or_default(),
+                    tags: config.tags.clone(),
+                    shields_up: config.block_incoming,
+                    advertise_services: config.advertise_services.clone(),
+                    operator_user: config.operator_user.clone(),
+                    profile_name: config.node_nickname.clone(),
+                    auto_update_check: config.auto_update_check,
+                    auto_update_apply: config.auto_update_apply,
+                    posture_checking: config.posture_checking,
+                    run_web_client: config.run_web_client,
+                    remote_config: config.remote_config,
+                },
+                hosted_services,
+                advertise,
+                accept_routes_rx: env.accept_routes_rx.clone(),
+                accept_dns_rx: env.accept_dns_rx.clone(),
+                exit_node_rx: env.exit_node_rx.clone(),
+                active_exit_rx,
+                exit_node_allow_lan_access_rx: env.exit_node_allow_lan_access_rx.clone(),
+                state_rx,
+                health,
+                snapshot,
+                initial_node_public_key: env.keys.node_keys.public,
+                machine_public_key: env.keys.machine_keys.public,
+                component_logging_until: Mutex::new(BTreeMap::new()),
+            }
+        }
+    }
+
+    impl ts_control::C2nState for RuntimeC2nState {
+        fn prefs_json(&self) -> serde_json::Value {
+            let route_all = *self.accept_routes_rx.borrow();
+            let corp_dns = *self.accept_dns_rx.borrow();
+            let exit_node_allow_lan_access = *self.exit_node_allow_lan_access_rx.borrow();
+            let active_exit = self.active_exit_rx.borrow().clone();
+            let exit_selector = self.exit_node_rx.borrow().clone();
+
+            // Mirror Go `ipn.Prefs`: `ExitNodeID` when resolved or configured by stable ID;
+            // `ExitNodeIP` when configured by IP and not yet resolved to an ID (`ipn/prefs.go:83-99`).
+            let (exit_node_id, exit_node_ip) = match (&active_exit, &exit_selector) {
+                (Some(id), _) => (id.0.clone(), String::new()),
+                (None, Some(ts_control::ExitNodeSelector::StableId(id))) => {
+                    (id.0.clone(), String::new())
+                }
+                (None, Some(ts_control::ExitNodeSelector::Ip(ip))) => {
+                    (String::new(), ip.to_string())
+                }
+                _ => (String::new(), String::new()),
+            };
+
+            let adv_routes = {
+                let adv = self.advertise.lock().unwrap_or_else(|p| p.into_inner());
+                compose_advertised_routes(adv.routes.clone(), adv.exit_node)
+            };
+            let advertise_routes_val = if adv_routes.is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::Value::Array(
+                    adv_routes
+                        .iter()
+                        .map(|r| serde_json::Value::String(r.to_string()))
+                        .collect(),
+                )
+            };
+
+            // Combine static and live hosted VIP service names, matching `Config::advertised_vip_services`.
+            let mut svc_names: Vec<String> = self
+                .static_prefs
+                .advertise_services
+                .iter()
+                .filter(|n| ts_control::validate_service_name(n).is_some())
+                .cloned()
+                .collect();
+            for (name, _) in self.hosted_services.snapshot() {
+                if !svc_names.contains(&name) {
+                    svc_names.push(name);
+                }
+            }
+            svc_names.sort();
+            let advertise_services_val = if svc_names.is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::Value::Array(
+                    svc_names
+                        .into_iter()
+                        .map(serde_json::Value::String)
+                        .collect(),
+                )
+            };
+
+            let advertise_tags_val = if self.static_prefs.tags.is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::Value::Array(
+                    self.static_prefs
+                        .tags
+                        .iter()
+                        .cloned()
+                        .map(serde_json::Value::String)
+                        .collect(),
+                )
+            };
+
+            let auto_update_apply = match self.static_prefs.auto_update_apply {
+                Some(true) => "true",
+                Some(false) => "false",
+                None => "",
+            };
+
+            let logged_out = matches!(
+                *self.state_rx.borrow(),
+                DeviceState::NeedsLogin(_) | DeviceState::NodeRemoved
+            );
+
+            let self_node_id = self
+                .snapshot
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .self_node
+                .as_ref()
+                .map(|n| n.stable_id.0.clone())
+                .unwrap_or_default();
+
+            // Exact Go `ipn.Prefs` field names (`ipn/prefs.go:59-342`), with private keys
+            // zeroed in `Config` (`ipn/ipnlocal/local.go:1486-1497` `stripKeysFromPrefs`).
+            let mut map = serde_json::Map::new();
+            map.insert(
+                "ControlURL".into(),
+                serde_json::Value::String(self.static_prefs.control_url.clone()),
+            );
+            map.insert("RouteAll".into(), serde_json::Value::Bool(route_all));
+            map.insert("ExitNodeID".into(), serde_json::Value::String(exit_node_id));
+            map.insert("ExitNodeIP".into(), serde_json::Value::String(exit_node_ip));
+            map.insert(
+                "InternalExitNodePrior".into(),
+                serde_json::Value::String(String::new()),
+            );
+            map.insert(
+                "ExitNodeAllowLANAccess".into(),
+                serde_json::Value::Bool(exit_node_allow_lan_access),
+            );
+            map.insert("CorpDNS".into(), serde_json::Value::Bool(corp_dns));
+            map.insert("RunSSH".into(), serde_json::Value::Bool(false));
+            map.insert(
+                "RunWebClient".into(),
+                serde_json::Value::Bool(self.static_prefs.run_web_client),
+            );
+            map.insert("WantRunning".into(), serde_json::Value::Bool(true));
+            map.insert("LoggedOut".into(), serde_json::Value::Bool(logged_out));
+            map.insert(
+                "ShieldsUp".into(),
+                serde_json::Value::Bool(self.static_prefs.shields_up),
+            );
+            map.insert("AdvertiseTags".into(), advertise_tags_val);
+            map.insert(
+                "Hostname".into(),
+                serde_json::Value::String(self.static_prefs.hostname.clone()),
+            );
+            map.insert("NotepadURLs".into(), serde_json::Value::Bool(false));
+            map.insert("AdvertiseRoutes".into(), advertise_routes_val);
+            map.insert("AdvertiseServices".into(), advertise_services_val);
+            map.insert("Sync".into(), serde_json::Value::String(String::new()));
+            map.insert("NoSNAT".into(), serde_json::Value::Bool(false));
+            map.insert("NetfilterMode".into(), serde_json::json!(0));
+            if let Some(op) = &self.static_prefs.operator_user
+                && !op.is_empty()
+            {
+                map.insert("OperatorUser".into(), serde_json::Value::String(op.clone()));
+            }
+            if let Some(profile) = &self.static_prefs.profile_name
+                && !profile.is_empty()
+            {
+                map.insert(
+                    "ProfileName".into(),
+                    serde_json::Value::String(profile.clone()),
+                );
+            }
+            map.insert(
+                "AutoUpdate".into(),
+                serde_json::json!({
+                    "Check": self.static_prefs.auto_update_check,
+                    "Apply": auto_update_apply,
+                }),
+            );
+            map.insert(
+                "AppConnector".into(),
+                serde_json::json!({
+                    "Advertise": false,
+                }),
+            );
+            map.insert(
+                "PostureChecking".into(),
+                serde_json::Value::Bool(self.static_prefs.posture_checking),
+            );
+            map.insert(
+                "NetfilterKind".into(),
+                serde_json::Value::String(String::new()),
+            );
+            map.insert(
+                "RemoteConfig".into(),
+                serde_json::Value::Bool(self.static_prefs.remote_config),
+            );
+            map.insert("DriveShares".into(), serde_json::Value::Null);
+            map.insert(
+                "Config".into(),
+                serde_json::json!({
+                    "PrivateNodeKey": "",
+                    "OldPrivateNodeKey": "",
+                    "UserProfile": {
+                        "ID": 0,
+                        "LoginName": "",
+                        "DisplayName": "",
+                        "ProfilePicURL": "",
+                    },
+                    "NetworkLockKey": "",
+                    "NodeID": self_node_id,
+                }),
+            );
+            serde_json::Value::Object(map)
+        }
+
+        fn netmap_json(&self) -> Option<serde_json::Value> {
+            let snap = self.snapshot.lock().unwrap_or_else(|p| p.into_inner());
+            if !snap.has_netmap {
+                return None;
+            }
+
+            let node_key = snap
+                .self_node
+                .as_ref()
+                .map(|n| n.node_key)
+                .unwrap_or(self.initial_node_public_key);
+            let machine_key = snap
+                .self_node
+                .as_ref()
+                .and_then(|n| n.machine_key)
+                .unwrap_or(self.machine_public_key);
+
+            let self_node_val = snap
+                .self_node
+                .as_ref()
+                .map(node_to_go_json)
+                .unwrap_or(serde_json::Value::Null);
+
+            let all_caps_val = snap
+                .self_node
+                .as_ref()
+                .filter(|n| !n.cap_map.is_empty())
+                .map(|n| {
+                    let mut set = serde_json::Map::new();
+                    for cap in n.cap_map.keys() {
+                        if cap != ts_control::NODE_ATTR_LOG_UPLOAD_AUTH {
+                            set.insert(cap.clone(), serde_json::json!({}));
+                        }
+                    }
+                    if set.is_empty() {
+                        serde_json::Value::Null
+                    } else {
+                        serde_json::Value::Object(set)
+                    }
+                })
+                .unwrap_or(serde_json::Value::Null);
+
+            let peers_val = if snap.peers.is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::Value::Array(snap.peers.iter().map(node_to_go_json).collect())
+            };
+
+            let dns_val = snap
+                .dns_config
+                .as_ref()
+                .map(dns_to_go_json)
+                .unwrap_or_else(|| {
+                    serde_json::json!({
+                        "Resolvers": null,
+                        "Routes": null,
+                        "FallbackResolvers": null,
+                        "Domains": null,
+                        "Nameservers": null,
+                        "Proxied": false,
+                    })
+                });
+
+            let derp_val = snap
+                .derp_map
+                .as_ref()
+                .map(derp_map_to_go_json)
+                .unwrap_or(serde_json::Value::Null);
+
+            let (tka_enabled, tka_head) = snap
+                .tka
+                .as_ref()
+                .map(|t| (t.is_enabled(), t.head.clone()))
+                .unwrap_or_else(|| (false, String::new()));
+
+            let domain = snap
+                .self_node
+                .as_ref()
+                .and_then(|n| n.tailnet.clone())
+                .unwrap_or_default();
+
+            let user_profiles_val = if snap.user_profiles.is_empty() {
+                serde_json::Value::Null
+            } else {
+                let mut by_id = serde_json::Map::new();
+                for (id, profile) in &snap.user_profiles {
+                    by_id.insert(
+                        id.to_string(),
+                        serde_json::json!({
+                            "ID": profile.id,
+                            "LoginName": profile.login_name,
+                            "DisplayName": profile.display_name.as_deref().unwrap_or(""),
+                            "ProfilePicURL": "",
+                            "Groups": profile.groups,
+                        }),
+                    );
+                }
+                serde_json::Value::Object(by_id)
+            };
+
+            Some(serde_json::json!({
+                "Cached": false,
+                "SelfNode": self_node_val,
+                "AllCaps": all_caps_val,
+                "NodeKey": node_key.to_string(),
+                "MachineKey": machine_key.to_string(),
+                "Peers": peers_val,
+                "DNS": dns_val,
+                "PacketFilter": null,
+                "PacketFilterRules": null,
+                "SSHPolicy": null,
+                "CollectServices": false,
+                "DERPMap": derp_val,
+                "DisplayMessages": null,
+                "TKAEnabled": tka_enabled,
+                "TKAHead": tka_head,
+                "Domain": domain,
+                "DomainAuditLogID": "",
+                "UserProfiles": user_profiles_val,
+            }))
+        }
+
+        fn health_json(&self) -> Option<serde_json::Value> {
+            let state = self.health.current_state();
+            serde_json::to_value(&state).ok()
+        }
+
+        fn set_component_debug_logging(&self, component: &str, secs: i64) -> Result<(), String> {
+            // Go `LocalBackend.SetComponentDebugLogging` (`ipn/ipnlocal/local.go:909-969`):
+            // `"magicsock"` is always recognized; `"sockstats"` requires a non-nil
+            // `sockstatLogger` (absent here, matching `POST /sockstats` -> 500); `"syspolicy"`
+            // requires a syspolicy client (absent here). Unwired/unknown components return
+            // `unknown component "<name>"`.
+            if component != "magicsock" {
+                return Err(format!("unknown component {:?}", component));
+            }
+            let mut map = self
+                .component_logging_until
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if secs > 0 {
+                let dur = Duration::from_secs(secs as u64);
+                let until = Instant::now() + dur;
+                map.insert(component.to_owned(), until);
+                tracing::info!(
+                    component,
+                    secs,
+                    "debugging logging for component enabled via c2n"
+                );
+            } else {
+                map.remove(component);
+                tracing::info!(
+                    component,
+                    "debugging logging for component disabled via c2n"
+                );
+            }
+            Ok(())
+        }
+    }
+
+    /// Project a domain [`ts_control::Node`] to Go's `tailcfg.Node` JSON shape (public keys only;
+    /// `log-upload-auth` is never emitted).
+    fn node_to_go_json(node: &ts_control::Node) -> serde_json::Value {
+        let name = node.fqdn_opt(true).unwrap_or_else(|| node.hostname.clone());
+        let addresses: Vec<String> = node.addresses.iter().map(ToString::to_string).collect();
+        let allowed_ips: Vec<String> = node
+            .accepted_routes
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let endpoints: Vec<String> = node
+            .underlay_addresses
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let cap_map: serde_json::Map<String, serde_json::Value> = node
+            .cap_map
+            .iter()
+            .filter(|(k, _)| k.as_str() != ts_control::NODE_ATTR_LOG_UPLOAD_AUTH)
+            .map(|(k, vals)| {
+                let parsed: Vec<serde_json::Value> = vals
+                    .iter()
+                    .map(|raw| {
+                        serde_json::from_str(raw)
+                            .unwrap_or_else(|_| serde_json::Value::String(raw.clone()))
+                    })
+                    .collect();
+                (k.clone(), serde_json::Value::Array(parsed))
+            })
+            .collect();
+
+        let mut obj = serde_json::Map::new();
+        obj.insert("ID".into(), serde_json::json!(node.id));
+        obj.insert(
+            "StableID".into(),
+            serde_json::Value::String(node.stable_id.0.clone()),
+        );
+        obj.insert("Name".into(), serde_json::Value::String(name));
+        obj.insert("User".into(), serde_json::json!(node.user_id));
+        obj.insert(
+            "Key".into(),
+            serde_json::Value::String(node.node_key.to_string()),
+        );
+        if let Some(expiry) = node.node_key_expiry {
+            obj.insert("KeyExpiry".into(), serde_json::json!(expiry));
+        }
+        obj.insert(
+            "Machine".into(),
+            serde_json::Value::String(node.machine_key.map(|k| k.to_string()).unwrap_or_default()),
+        );
+        obj.insert(
+            "DiscoKey".into(),
+            serde_json::Value::String(node.disco_key.map(|k| k.to_string()).unwrap_or_default()),
+        );
+        obj.insert("Addresses".into(), serde_json::json!(addresses));
+        obj.insert("AllowedIPs".into(), serde_json::json!(allowed_ips));
+        obj.insert("Endpoints".into(), serde_json::json!(endpoints));
+        obj.insert(
+            "HomeDERP".into(),
+            serde_json::json!(node.derp_region.map(|r| r.0.get()).unwrap_or(0)),
+        );
+        obj.insert("Expired".into(), serde_json::Value::Bool(node.expired));
+        if let Some(online) = node.online {
+            obj.insert("Online".into(), serde_json::Value::Bool(online));
+        }
+        if let Some(last_seen) = node.last_seen {
+            obj.insert("LastSeen".into(), serde_json::json!(last_seen));
+        }
+        if !node.tags.is_empty() {
+            obj.insert("Tags".into(), serde_json::json!(node.tags));
+        }
+        if !cap_map.is_empty() {
+            obj.insert("CapMap".into(), serde_json::Value::Object(cap_map));
+        }
+        obj.insert(
+            "Hostinfo".into(),
+            serde_json::json!({
+                "Hostname": node.hostname,
+            }),
+        );
+        serde_json::Value::Object(obj)
+    }
+
+    /// Project [`ts_control::DnsConfig`] to Go's `tailcfg.DNSConfig` JSON shape.
+    fn dns_to_go_json(dns: &ts_control::DnsConfig) -> serde_json::Value {
+        let resolver_json = |r: &ts_control::DnsResolver| {
+            serde_json::json!({
+                "Addr": r.udp_addr().to_string(),
+                "UseWithExitNode": r.use_with_exit_node,
+            })
+        };
+        let resolvers = if dns.resolvers.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::Value::Array(dns.resolvers.iter().map(resolver_json).collect())
+        };
+        let fallback_resolvers = if dns.fallback_resolvers.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::Value::Array(dns.fallback_resolvers.iter().map(resolver_json).collect())
+        };
+        let routes = if dns.routes.is_empty() {
+            serde_json::Value::Null
+        } else {
+            let mut m = serde_json::Map::new();
+            for (k, v) in &dns.routes {
+                m.insert(
+                    k.clone(),
+                    serde_json::Value::Array(v.iter().map(resolver_json).collect()),
+                );
+            }
+            serde_json::Value::Object(m)
+        };
+        let domains = if dns.search_domains.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::json!(dns.search_domains)
+        };
+        serde_json::json!({
+            "Resolvers": resolvers,
+            "Routes": routes,
+            "FallbackResolvers": fallback_resolvers,
+            "Domains": domains,
+            "Nameservers": null,
+            "Proxied": dns.magic_dns,
+            "CertDomains": dns.cert_domains,
+        })
+    }
+
+    /// Project [`ts_control::DerpMap`] to Go's `tailcfg.DERPMap` JSON shape.
+    fn derp_map_to_go_json(derp: &ts_control::DerpMap) -> serde_json::Value {
+        let mut regions = serde_json::Map::new();
+        for (id, region) in derp {
+            let nodes: Vec<serde_json::Value> = region
+                .servers
+                .iter()
+                .map(|s| {
+                    serde_json::json!({
+                        "Name": s.hostname,
+                        "RegionID": id.0,
+                        "HostName": s.hostname,
+                        "DERPPort": s.https_port,
+                        "STUNPort": s.stun_port,
+                        "STUNOnly": s.stun_only,
+                        "CanPort80": s.supports_port_80,
+                    })
+                })
+                .collect();
+            regions.insert(
+                id.0.to_string(),
+                serde_json::json!({
+                    "RegionID": id.0,
+                    "RegionCode": region.info.code,
+                    "RegionName": region.info.name,
+                    "Nodes": nodes,
+                }),
+            );
+        }
+        serde_json::json!({
+            "Regions": regions,
+        })
+    }
+}
+
 /// Flatten a kameo delegated-reply [`SendError`] for the id-token RPC into the RPC's own
 /// [`ts_control::IdTokenError`].
 ///
@@ -3173,5 +3899,98 @@ mod tests {
             .err()
             .expect("TUN transport without the tun feature must fail startup");
         assert_eq!(err.kind, ErrorKind::TunUnavailable);
+    }
+
+    /// `RuntimeC2nState` serves live prefs, health, netmap and component-logging without ever
+    /// exposing private keys (Go `ipn/ipnlocal/c2n.go:59,61,63-64`, `local.go:1486-1497`).
+    #[tokio::test]
+    async fn runtime_c2n_state_redacts_keys_and_tracks_live_state() {
+        use ts_control::C2nState as _;
+
+        let keys = ts_keys::NodeState::generate();
+        let priv_node = keys.node_keys.private.to_string();
+        let priv_machine = keys.machine_keys.private.to_string();
+        let priv_lock = keys.network_lock_keys.private.to_string();
+
+        let config = ts_control::Config {
+            server_url: "https://control.example/".parse().unwrap(),
+            hostname: Some("test-box".into()),
+            accept_routes: false,
+            accept_dns: true,
+            tags: vec!["tag:debug".into()],
+            ..Default::default()
+        };
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let forwarding = env::ForwarderConfig::from_control_config(&config);
+        let (env, pref_cells) = Env::new_with_runtime_txs(keys, shutdown_rx, forwarding);
+        let advertise = Arc::new(std::sync::Mutex::new(AdvertiseState::default()));
+        let (_active_exit_tx, active_exit_rx) = watch::channel(None);
+        let (_state_tx, state_rx) = watch::channel(DeviceState::Running);
+        let health = health::HealthTracker::new();
+        let snapshot = Arc::new(std::sync::Mutex::new(
+            c2n_state::C2nNetmapSnapshot::default(),
+        ));
+
+        let c2n = c2n_state::RuntimeC2nState::new(
+            &config,
+            &env,
+            Arc::clone(&config.hosted_services),
+            Arc::clone(&advertise),
+            active_exit_rx,
+            state_rx,
+            health.clone(),
+            Arc::clone(&snapshot),
+        );
+
+        // Prefs reflect live watch cells and never contain private keys.
+        let prefs_before = c2n.prefs_json();
+        let prefs_str = serde_json::to_string(&prefs_before).unwrap();
+        assert!(!prefs_str.contains(&priv_node));
+        assert!(!prefs_str.contains(&priv_machine));
+        assert!(!prefs_str.contains(&priv_lock));
+        assert_eq!(prefs_before["ControlURL"], "https://control.example/");
+        assert_eq!(prefs_before["Hostname"], "test-box");
+        assert_eq!(prefs_before["RouteAll"], false);
+        assert_eq!(prefs_before["CorpDNS"], true);
+        assert_eq!(prefs_before["Config"]["PrivateNodeKey"], "");
+        assert_eq!(prefs_before["Config"]["OldPrivateNodeKey"], "");
+        assert_eq!(prefs_before["Config"]["NetworkLockKey"], "");
+
+        // Live pref update is reflected immediately without rebuilding C2nState.
+        let _ = pref_cells.accept_routes.send(true);
+        let _ = pref_cells.accept_dns.send(false);
+        let prefs_after = c2n.prefs_json();
+        assert_eq!(prefs_after["RouteAll"], true);
+        assert_eq!(prefs_after["CorpDNS"], false);
+
+        // Health reflects HealthTracker live.
+        let health_ok = c2n.health_json().expect("health json");
+        assert_eq!(health_ok, serde_json::json!({ "Warnings": null }));
+
+        // Netmap is None before first netmap, then populated and free of private keys.
+        assert!(c2n.netmap_json().is_none());
+        {
+            let mut snap = snapshot.lock().unwrap();
+            snap.has_netmap = true;
+        }
+        let nm = c2n.netmap_json().expect("netmap json");
+        let nm_str = serde_json::to_string(&nm).unwrap();
+        assert!(!nm_str.contains(&priv_node));
+        assert!(!nm_str.contains(&priv_machine));
+        assert!(!nm_str.contains(&priv_lock));
+        assert_eq!(nm["NodeKey"], env.keys.node_keys.public.to_string());
+        assert_eq!(nm["MachineKey"], env.keys.machine_keys.public.to_string());
+
+        // Component logging accepts magicsock and refuses unknown/unwired components.
+        assert!(c2n.set_component_debug_logging("magicsock", 60).is_ok());
+        assert!(c2n.set_component_debug_logging("magicsock", -1).is_ok());
+        assert_eq!(
+            c2n.set_component_debug_logging("sockstats", 60),
+            Err("unknown component \"sockstats\"".into())
+        );
+        assert_eq!(
+            c2n.set_component_debug_logging("bogus", 60),
+            Err("unknown component \"bogus\"".into())
+        );
     }
 }
