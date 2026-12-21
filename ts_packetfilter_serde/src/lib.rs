@@ -47,7 +47,7 @@ where
 ///
 /// Using `Option<&'de str>` directly rejects escaped strings such as `"bad\nentry"` or
 /// `"a\u0041"` before invalid-entry filtering can run. `CowStr` preserves zero-copy borrowing
-/// for unescaped entries (including `SrcIp::NodeCap(&'a str)`) while allowing escaped strings to
+/// for unescaped entries (including a borrowed `SrcIp::NodeCap`) while allowing escaped strings to
 /// be decoded and parsed or skipped, and still rejects non-string JSON tokens.
 pub(crate) struct CowStr<'de>(pub alloc::borrow::Cow<'de, str>);
 

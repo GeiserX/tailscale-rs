@@ -387,7 +387,7 @@ mod test {
             rule.src_ips,
             alloc::vec![
                 SrcIp::from("100.64.0.1".parse::<IpAddr>().unwrap()),
-                SrcIp::NodeCap("x"),
+                SrcIp::from_cap("x"),
                 SrcIp::from("fd7a::/48".parse::<IpNet>().unwrap()),
             ]
         );
@@ -544,7 +544,7 @@ mod test {
             alloc::vec![
                 SrcIp::from("100.64.0.1".parse::<IpAddr>().unwrap()),
                 SrcIp::from("100.64.0.2".parse::<IpAddr>().unwrap()),
-                SrcIp::NodeCap("tailscale.com/x"),
+                SrcIp::from_cap("tailscale.com/x"),
             ]
         );
         assert_eq!(
@@ -555,17 +555,20 @@ mod test {
             }]
         );
 
-        // Capability entries borrow from the input slice, so an escaped capability cannot be kept.
-        // Go unescapes it and keeps the capability; skipping it here only narrows the rule, where
-        // an error would reject the whole `MapResponse`.
+        // An escaped capability is unescaped and kept, as Go's `encoding/json` does before
+        // `parseIPSet`; an escaped entry that is neither an IP nor a capability is still skipped.
         let rule = serde_json::from_str::<FilterRule>(
-            r#"{ "SrcIPs": ["c\u0061p:a\u0041", "cap:\u0062", "100.64.0.1"], "DstPorts": [] }"#,
+            r#"{ "SrcIPs": ["c\u0061p:a\u0041", "cap:\u0062", "c\u0061t:x", "100.64.0.1"], "DstPorts": [] }"#,
         )
-        .expect("an escaped capability must be skipped, not fail the frame");
+        .expect("an escaped capability must not fail the frame");
         let rule = rule.into_network().expect("network rule");
         assert_eq!(
             rule.src_ips,
-            alloc::vec![SrcIp::from("100.64.0.1".parse::<IpAddr>().unwrap())]
+            alloc::vec![
+                SrcIp::from_cap("aA"),
+                SrcIp::from_cap("b"),
+                SrcIp::from("100.64.0.1".parse::<IpAddr>().unwrap()),
+            ]
         );
     }
 
@@ -611,7 +614,7 @@ mod test {
                 SrcIp::from("ffff::/16".parse::<IpNet>()?),
                 IpRange::Range("ffef::".parse()?..="ffff::".parse()?).into(),
                 IpRange::Range("100.100.100.100".parse()?..="100.100.100.101".parse()?).into(),
-                SrcIp::NodeCap("tailscale.com/zzz"),
+                SrcIp::from_cap("tailscale.com/zzz"),
             ],
             cap_grant: alloc::vec![
                 CapGrant {
@@ -646,7 +649,7 @@ mod test {
                 SrcIp::from("ffff::/16".parse::<IpNet>()?),
                 IpRange::Range("ffef::".parse()?..="ffff::".parse()?).into(),
                 IpRange::Range("100.100.100.100".parse()?..="100.100.100.101".parse()?).into(),
-                SrcIp::NodeCap("tailscale.com/zzz"),
+                SrcIp::from_cap("tailscale.com/zzz"),
             ],
 
             ip_proto: [1isize, 3, 12, 32, 128, -41239, 103845812, 0]
