@@ -590,57 +590,39 @@ fn a_due_reactive_keepalive_after_a_key_change_starts_a_handshake() {
     assert_eq!(local(&b.recv(data)), [PacketMut::new(0)]);
 }
 
-/// The persistent keepalive never starts a handshake, here unlike wireguard-go's
-/// `expiredPersistentKeepalive` (`device/timers.go:158-162`): a completed handshake arms it again,
-/// so it would rekey an idle tunnel forever, which Go Tailscale (no persistent keepalive) never
-/// does. Due after a key change, it sends nothing and lapses; the next packet starts the
-/// handshake under the new key, and that handshake arms the keepalive again.
+/// wireguard-go device/timers.go:158-162 and device/send.go:85-107,573-578.
 #[test]
-fn a_persistent_keepalive_after_a_key_change_lapses() {
+fn persistent_keepalive_after_key_change_starts_a_handshake() {
     let (mut a, mut b) = pair_with(false, Some(Duration::from_secs(25)));
     connect(&mut a, &mut b, b"warm-up");
     hear_back(&mut a, &mut b);
     let new = NodeKeyPair::new();
     drop(rekey(&mut a, new.clone()));
-    assert!(fire(&mut a, 26).is_empty(), "nothing sent or started");
-    let peer = &a.peers[&ID];
-    assert!(!peer.handshake.is_active() && !peer.timers.is_pending(TimerKind::PersistentKeepalive));
-
-    learn(&mut b, new.public);
-    let init = send(&mut a, b"after");
-    complete(&mut a, &mut b, init, b"after");
+    let init = fire(&mut a, 26);
     assert!(
         a.peers[&ID]
             .timers
-            .is_pending(TimerKind::PersistentKeepalive),
-        "armed again"
+            .is_pending(TimerKind::PersistentKeepalive)
     );
+    learn(&mut b, new.public);
+    complete(&mut a, &mut b, init, b"");
+    assert!(is_transport(&only(fire(&mut a, 26))));
 }
 
-/// An idle tunnel kept up only by the persistent keepalive does not rekey on its own
-/// (`docs/IDLE-WEDGE-RESEARCH.md`): each time the session ages past `REJECT_AFTER_TIME`, the
-/// keepalive finds nothing that may send, sends nothing, starts no handshake and lapses. Had it
-/// started a handshake, as wireguard-go's does, each round would start one whose completion arms
-/// the keepalive again.
 #[test]
-fn an_idle_tunnel_with_a_persistent_keepalive_does_not_rekey() {
+fn persistent_keepalive_rekeys_an_expired_idle_session() {
     let (mut a, mut b) = pair_with(false, Some(Duration::from_secs(25)));
-    for round in 0..3 {
-        connect(&mut a, &mut b, b"warm-up");
-        hear_back(&mut a, &mut b);
-        assert!(
-            is_transport(&only(fire(&mut a, 26))),
-            "a keepalive on the live session"
-        );
-        seam::backdate_current(&mut a, crate::session::REJECT_AFTER_TIME);
-        assert!(
-            fire(&mut a, 52).is_empty(),
-            "round {round}: nothing sent or started"
-        );
-        let peer = &a.peers[&ID];
-        assert!(!peer.handshake.is_active(), "round {round}");
-        assert!(a.next_event().is_none(), "round {round}: nothing armed");
-    }
+    connect(&mut a, &mut b, b"warm-up");
+    hear_back(&mut a, &mut b);
+    seam::backdate_current(&mut a, crate::session::REJECT_AFTER_TIME);
+    let init = fire(&mut a, 26);
+    assert!(
+        a.peers[&ID]
+            .timers
+            .is_pending(TimerKind::PersistentKeepalive)
+    );
+    complete(&mut a, &mut b, init, b"");
+    assert!(is_transport(&only(fire(&mut a, 26))));
 }
 
 /// Go `SetPrivateKey` returns early for the same key (`device/device.go:477-479`): nothing is
