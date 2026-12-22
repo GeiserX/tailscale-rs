@@ -24,6 +24,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 [target.'cfg(not(windows))'.dependencies]
 tailscale = { workspace = true, features = ["ssh"] }
 
+[dev-dependencies]
+ts_control_serde.workspace = true
+
 [build-dependencies]
 cbindgen = "0.29"
 

@@ -24,6 +24,14 @@ pub struct PeerState {
     pub at: DateTime<Utc>,
 }
 
+impl PeerState {
+    /// A state and when the peer entered it. For tests of code that reads a [`Notify`]: the bus
+    /// makes its own.
+    pub fn new(state: PeerWireGuardState, at: DateTime<Utc>) -> Self {
+        Self { state, at }
+    }
+}
+
 /// The way to the worker that has the current states and who watches them. Clones share the worker.
 ///
 /// The worker owns all of it, so nothing here takes a lock: the tunnel hands a change over and goes

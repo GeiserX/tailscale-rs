@@ -47,8 +47,9 @@ mod util;
 pub use capture::{ts_capture_pcap, ts_stop_capture};
 pub use ipn::{
     NOTIFY_INITIAL_NETMAP, NOTIFY_INITIAL_STATE, NOTIFY_PEER_CHANGES, NOTIFY_PEER_PATCHES,
-    ipn_bus_watcher, ts_ipn_bus_close, ts_ipn_bus_next, ts_logout, ts_set_exit_node,
-    ts_set_exit_node_id, ts_set_serve_config, ts_suggest_exit_node, ts_watch_ipn_bus,
+    NOTIFY_PEER_WIREGUARD_STATE, ipn_bus_watcher, ts_ipn_bus_close, ts_ipn_bus_next, ts_logout,
+    ts_set_exit_node, ts_set_exit_node_id, ts_set_serve_config, ts_suggest_exit_node,
+    ts_watch_ipn_bus,
 };
 pub use loopback::{loopback_handle, ts_loopback, ts_loopback_stop};
 pub use net_types::{
@@ -58,7 +59,12 @@ pub use net_types::{
 pub(crate) use panic_guard::ffi_guard;
 #[cfg(not(windows))]
 pub use ssh::{ssh_server, ts_listen_ssh, ts_ssh_close};
-pub use status::{status_node, status_visitor, ts_current_tailnet_stable_id, ts_status, ts_whois};
+pub use status::{
+    client_version_watcher, status_node, status_visitor, ts_client_version,
+    ts_client_version_close, ts_client_version_next, ts_current_tailnet_stable_id,
+    ts_engine_status, ts_set_auto_update_check, ts_status, ts_status_json, ts_watch_client_version,
+    ts_whois,
+};
 pub use taildrop::{
     ts_taildrop_delete_file, ts_taildrop_file_size, ts_taildrop_save_file,
     ts_taildrop_waiting_files,
@@ -480,13 +486,14 @@ pub unsafe extern "C" fn ts_resolve(
     })
 }
 
-/// Ping a tailnet peer over the overlay with an ICMPv4 echo, returning the round-trip time.
+/// Ping a tailnet peer over the overlay with an ICMPv4 or ICMPv6 echo, returning the round-trip
+/// time.
 ///
 /// `dst` is the destination address (only its IP is used; the port is ignored). `timeout_ms` is
 /// the timeout in milliseconds. On success the round-trip time in milliseconds is written to `rtt_ms`.
 ///
-/// Returns 0 on success, a negative number on error (timeout, IPv6 destination — unsupported in
-/// this IPv4-only fork — or a netstack error). `rtt_ms` is only written on success.
+/// Returns 0 on success, a negative number on error (timeout, IPv6 destination without IPv6
+/// enabled, or a dataplane error). `rtt_ms` is only written on success.
 ///
 /// # Safety
 ///
@@ -514,6 +521,109 @@ pub unsafe extern "C" fn ts_ping(
                 -1
             }
         }
+    })
+}
+
+/// Ping `dst` using any Tailscale ping type (`"disco"`, `"TSMP"`, `"ICMP"`, or `"peerapi"`),
+/// returning Go's `PingResult` as JSON.
+///
+/// `dst` is the destination address (only its IP is used; the port is ignored). It may be a direct
+/// tailnet peer IP or an address behind a subnet router or active exit node (for `disco`, `TSMP`,
+/// and `ICMP`). `ping_type` is matched case-insensitively against `"disco"`, `"TSMP"`, `"ICMP"`,
+/// and `"peerapi"`. `timeout_ms` is the timeout in milliseconds.
+///
+/// Returns 0 and writes a newly-allocated, NUL-terminated JSON object to `*out` (free it with
+/// [`ts_string_free`]) with fields `ip`, `node_ip`, `node_name`, `err`, `latency_seconds`,
+/// `endpoint`, `peer_relay`, `derp_region_id`, `derp_region_code`, `peer_api_port` (from a TSMP
+/// answer), `peer_api_url` (what a `peerapi` ping reached), and `is_local_ip`. Look at `err` first:
+/// a ping that could not be done still returns 0 and says why there, as in Go, for example when no
+/// peer has the address. For this device's own address, `is_local_ip` is true as well.
+///
+/// Returns -1 and leaves `*out` set to `NULL` when no answer came within `timeout_ms`, and on
+/// invalid arguments or an internal error. The log says which. A `peerapi` ping that got no answer
+/// may instead return 0 with `err` set.
+///
+/// This may be called from any thread while `dev` stays live. `dst` and `ping_type` are only read
+/// during the call.
+///
+/// # Safety
+///
+/// `dev` must be `NULL` or a live handle. `dst` must be `NULL` or a valid [`sockaddr`].
+/// `ping_type` must be `NULL`, or NUL-terminated and valid for reading up to and including the NUL.
+/// `out` must be `NULL` or a valid, writable pointer to a `char *`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ts_ping_typed(
+    dev: Option<&device>,
+    dst: Option<&sockaddr>,
+    ping_type: *const c_char,
+    timeout_ms: u64,
+    out: *mut *mut c_char,
+) -> ffi::c_int {
+    // SAFETY: null or writable by precondition.
+    let out = unsafe { ipn::out_string(out) };
+    ffi_guard(move || {
+        let (Some(dev), Some(dst), Some(out)) = (dev, dst, out) else {
+            tracing::error!("ping_typed: dev, dst or out is null");
+            return -1;
+        };
+        // SAFETY: ensured by function precondition.
+        let Some(ping_type_str) = (unsafe { util::str(ping_type) }) else {
+            tracing::error!("ping_typed: ping_type is null or invalid utf-8");
+            return -1;
+        };
+        let Some(ping_type) = parse_ping_type(ping_type_str) else {
+            tracing::error!("ping_typed: unknown ping type");
+            return -1;
+        };
+        let Ok(dst): Result<SocketAddr, _> = dst.try_into() else {
+            tracing::error!("ping_typed: invalid sockaddr");
+            return -1;
+        };
+        match TOKIO_RUNTIME.block_on(dev.inner.ping_typed(
+            dst.ip(),
+            ping_type,
+            Duration::from_millis(timeout_ms),
+        )) {
+            Ok(result) => {
+                *out = into_c_string(ping_result_json(&result).to_string());
+                if out.is_null() { -1 } else { 0 }
+            }
+            Err(e) => {
+                tracing::error!(err = %e, "ping_typed");
+                -1
+            }
+        }
+    })
+}
+
+fn parse_ping_type(s: &str) -> Option<tailscale::PingType> {
+    if s.eq_ignore_ascii_case("disco") {
+        Some(tailscale::PingType::Disco)
+    } else if s.eq_ignore_ascii_case("tsmp") {
+        Some(tailscale::PingType::Tsmp)
+    } else if s.eq_ignore_ascii_case("icmp") {
+        Some(tailscale::PingType::Icmp)
+    } else if s.eq_ignore_ascii_case("peerapi") {
+        Some(tailscale::PingType::PeerApi)
+    } else {
+        None
+    }
+}
+
+fn ping_result_json(r: &tailscale::PingResult) -> serde_json::Value {
+    serde_json::json!({
+        "ip": r.ip,
+        "node_ip": r.node_ip,
+        "node_name": r.node_name,
+        "err": r.err,
+        "latency_seconds": r.latency_seconds,
+        "endpoint": r.endpoint,
+        "peer_relay": r.peer_relay,
+        "derp_region_id": r.derp_region_id,
+        "derp_region_code": r.derp_region_code,
+        "peer_api_port": r.peer_api_port,
+        "peer_api_url": r.peer_api_url,
+        "is_local_ip": r.is_local_ip,
     })
 }
 
@@ -1033,5 +1143,171 @@ mod key_writer_tests {
         // SAFETY: passing NULL is explicitly guarded by `ts_init_from_key_file`.
         let dev = unsafe { ts_init_from_key_file(std::ptr::null(), std::ptr::null()) };
         assert!(dev.is_none());
+    }
+
+    #[test]
+    fn ping_typed_validates_arguments_and_serializes_result() {
+        let addr: sockaddr = SocketAddr::from(([100, 64, 0, 2], 0)).into();
+        let mut out: *mut c_char = std::ptr::dangling_mut();
+        // SAFETY: NULL handles/strings are allowed and `out` is writable.
+        unsafe {
+            assert_eq!(
+                ts_ping_typed(None, Some(&addr), c"disco".as_ptr(), 100, &mut out),
+                -1
+            );
+            assert!(out.is_null());
+        }
+
+        assert_eq!(parse_ping_type("disco"), Some(tailscale::PingType::Disco));
+        assert_eq!(parse_ping_type("TSMP"), Some(tailscale::PingType::Tsmp));
+        assert_eq!(parse_ping_type("tsmp"), Some(tailscale::PingType::Tsmp));
+        assert_eq!(parse_ping_type("ICMP"), Some(tailscale::PingType::Icmp));
+        assert_eq!(parse_ping_type("icmp"), Some(tailscale::PingType::Icmp));
+        assert_eq!(
+            parse_ping_type("peerapi"),
+            Some(tailscale::PingType::PeerApi)
+        );
+        assert_eq!(parse_ping_type("unknown"), None);
+        assert_eq!(parse_ping_type(""), None);
+
+        let res = tailscale::PingResult {
+            ip: "10.0.0.7".to_owned(),
+            node_ip: "100.64.0.2".to_owned(),
+            node_name: "peer".to_owned(),
+            err: "why".to_owned(),
+            latency_seconds: 0.0125,
+            endpoint: "192.0.2.1:41641".to_owned(),
+            peer_relay: "192.0.2.2:7777:vni:3".to_owned(),
+            derp_region_id: 1,
+            derp_region_code: "nyc".to_owned(),
+            peer_api_port: 4242,
+            peer_api_url: "http://100.64.0.2:4242".to_owned(),
+            is_local_ip: true,
+        };
+        assert_eq!(
+            ping_result_json(&res),
+            serde_json::json!({
+                "ip": "10.0.0.7",
+                "node_ip": "100.64.0.2",
+                "node_name": "peer",
+                "err": "why",
+                "latency_seconds": 0.0125,
+                "endpoint": "192.0.2.1:41641",
+                "peer_relay": "192.0.2.2:7777:vni:3",
+                "derp_region_id": 1,
+                "derp_region_code": "nyc",
+                "peer_api_port": 4242,
+                "peer_api_url": "http://100.64.0.2:4242",
+                "is_local_ip": true,
+            })
+        );
+    }
+
+    #[test]
+    fn ping_typed_and_status_calls_on_offline_device() {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "key_writer_tests::ping_typed_and_status_calls_on_offline_device_child",
+            ])
+            .env("TS_RS_EXPERIMENT", "this_is_unstable_software")
+            .env("TS_DISABLE_PORTMAPPER", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        let stderr = String::from_utf8_lossy(&child.stderr);
+        assert!(
+            child.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{stderr}"
+        );
+    }
+
+    #[test]
+    #[ignore = "run by its parent, in a process with the experiment opt-in"]
+    fn ping_typed_and_status_calls_on_offline_device_child() {
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(60));
+            eprintln!("the calls ran past 60 s");
+            std::process::exit(1);
+        });
+        let control = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", control.local_addr().unwrap());
+        let config = tailscale::Config {
+            control_server_url: url.parse().unwrap(),
+            ..Default::default()
+        };
+        let dev = TOKIO_RUNTIME
+            .block_on(tailscale::Device::new(&config, None))
+            .expect("the device starts offline");
+        let dev = Box::new(device::new(dev, None));
+
+        let addr: sockaddr = SocketAddr::from(([100, 64, 0, 2], 0)).into();
+        let mut out: *mut c_char = std::ptr::dangling_mut();
+
+        // SAFETY: `dev` and `addr` are live; `out` is writable.
+        unsafe {
+            // Invalid ping types, NULL, and invalid UTF-8 are refused.
+            assert_eq!(
+                ts_ping_typed(Some(&dev), Some(&addr), std::ptr::null(), 100, &mut out),
+                -1
+            );
+            assert!(out.is_null());
+            assert_eq!(
+                ts_ping_typed(Some(&dev), Some(&addr), c"\xff".as_ptr(), 100, &mut out),
+                -1
+            );
+            assert!(out.is_null());
+            assert_eq!(
+                ts_ping_typed(Some(&dev), Some(&addr), c"bogus".as_ptr(), 100, &mut out),
+                -1
+            );
+            assert!(out.is_null());
+            assert_eq!(
+                ts_ping_typed(Some(&dev), None, c"disco".as_ptr(), 100, &mut out),
+                -1
+            );
+            assert!(out.is_null());
+
+            // A valid typed ping against an offline device times out cleanly, returning -1 and
+            // leaving `*out` NULL.
+            out = std::ptr::dangling_mut();
+            assert_eq!(
+                ts_ping_typed(Some(&dev), Some(&addr), c"disco".as_ptr(), 100, &mut out),
+                -1
+            );
+            assert!(out.is_null());
+
+            // Engine status succeeds on a live offline device (reads dataplane + multiderp).
+            out = std::ptr::dangling_mut();
+            assert_eq!(ts_engine_status(Some(&dev), &mut out), 0);
+            assert!(!out.is_null());
+            let body = CString::from_raw(out).into_string().unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(parsed["rx_bytes"], 0);
+            assert_eq!(parsed["tx_bytes"], 0);
+            assert_eq!(parsed["live_derps"], 0);
+
+            // Client version is not yet sent by control (returns 1, out = NULL).
+            out = std::ptr::dangling_mut();
+            assert_eq!(ts_client_version(Some(&dev), &mut out), 1);
+            assert!(out.is_null());
+        }
+
+        assert!(!dev.inner.auto_update_check());
+        assert_eq!(status::ts_set_auto_update_check(Some(&dev), true), 0);
+        assert!(dev.inner.auto_update_check());
+
+        let watcher = ts_watch_client_version(Some(&dev)).expect("watcher");
+        out = std::ptr::dangling_mut();
+        // SAFETY: `watcher` is live and `out` is writable.
+        assert_eq!(
+            unsafe { ts_client_version_next(Some(&watcher), 10, &mut out) },
+            0
+        );
+        assert!(out.is_null());
+        ts_client_version_close(Some(watcher));
+
+        ts_deinit(dev);
     }
 }

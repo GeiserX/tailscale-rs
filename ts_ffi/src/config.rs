@@ -89,6 +89,14 @@ pub struct config<'a> {
     /// IP. Anti-leak opt-in, separate from `advertise_exit_node`; defaults to `false`
     /// (fail-closed).
     pub forward_exit_egress: bool,
+
+    /// Whether to look for a newer client version. With `true`, the status of
+    /// [`ts_status_json`](crate::ts_status_json) has the version control offers. Nothing is
+    /// installed. [`ts_set_auto_update_check`](crate::ts_set_auto_update_check) changes it
+    /// later.
+    ///
+    /// Defaults to `false`.
+    pub auto_update_check: bool,
 }
 
 impl config<'_> {
@@ -151,6 +159,7 @@ impl config<'_> {
         cfg.advertise_exit_node = self.advertise_exit_node;
         cfg.forward_all_ports = self.forward_all_ports;
         cfg.forward_exit_egress = self.forward_exit_egress;
+        cfg.auto_update_check = self.auto_update_check;
 
         // SAFETY: validity ensured by preconditions
         cfg.exit_node = unsafe { util::str(self.exit_node) }
@@ -302,10 +311,21 @@ mod test {
         assert!(!cfg.advertise_exit_node);
         assert!(!cfg.forward_all_ports);
         assert!(!cfg.forward_exit_egress);
+        assert!(!cfg.auto_update_check);
         assert!(cfg.exit_node.is_none());
         assert!(cfg.advertise_routes.is_empty());
         assert!(cfg.forward_tcp_ports.is_empty());
         assert!(cfg.forward_udp_ports.is_empty());
+    }
+
+    #[test]
+    fn auto_update_check_is_passed_on() {
+        let config = config {
+            auto_update_check: true,
+            ..Default::default()
+        };
+        // SAFETY: every pointer is null.
+        assert!(unsafe { config.to_ts_config() }.auto_update_check);
     }
 
     #[test]
