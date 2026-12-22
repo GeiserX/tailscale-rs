@@ -95,9 +95,8 @@ outside the tunnel. On Windows the backend also sets the address, but see the se
 - **An MTU of at least 1280.** Linux turns IPv6 off on an interface with a smaller MTU. The default
   is 1280.
 - **DNS.** MagicDNS gives an IPv6 address for a node that also has an IPv4 address only when the
-  tailnet sets the `magicdns-aaaa` attribute. It gives no names for IPv6 addresses (reverse lookups).
-  DNS servers with an IPv6 address in the tailnet or behind a subnet router are used without
-  `enable_ipv6`. Only a public IPv6 DNS server behind an exit node needs it. In netstack mode every
+  tailnet sets the `magicdns-aaaa` attribute. DNS servers with an IPv6 address in the tailnet
+  or behind a subnet router are used without `enable_ipv6`. Only a public IPv6 DNS server behind an exit node needs it. In netstack mode every
   IPv6 DNS server needs it, except public ones that are asked over HTTPS.
 
 ### macOS: one node in TUN mode

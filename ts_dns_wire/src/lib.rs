@@ -109,17 +109,18 @@ impl Name {
         canon
     }
 
-    /// If this name is an `in-addr.arpa` reverse-lookup name with four
-    /// leading numeric labels, return the corresponding IPv4 address.
+    /// If this name is the `in-addr.arpa` reverse-lookup name of an IPv4
+    /// address, return that address.
     ///
     /// The labels are stored in reverse octet order (least-significant
     /// octet first), so they are reversed when building the address. Returns
-    /// [`None`] if the name does not end in `in-addr.arpa`, does not have at
-    /// least six labels, or whose leading labels are not valid `u8` decimal
-    /// values.
+    /// [`None`] if the name does not end in `in-addr.arpa`, does not have
+    /// exactly six labels, or has a label before those two that is not a `u8`
+    /// in plain decimal, without a sign or leading zeros (Go v1.106.0
+    /// `net/dns/resolver/tsdns.go`, `rdnsNameToIPv4`).
     pub fn ptr_to_ipv4(&self) -> Option<[u8; 4]> {
         let labels = &self.0;
-        if labels.len() < 6 {
+        if labels.len() != 6 {
             return None;
         }
         let n = labels.len();
@@ -133,6 +134,9 @@ impl Name {
         for i in 0..4 {
             let label = labels.get(i)?;
             let val: u8 = label.parse().ok()?;
+            if label.starts_with('+') || (label.len() > 1 && label.starts_with('0')) {
+                return None;
+            }
             octets[3 - i] = val;
         }
         Some(octets)
@@ -1336,5 +1340,20 @@ mod tests {
             String::from("arpa"),
         ]);
         assert_eq!(name.ptr_to_ipv4(), Some([192, 168, 0, 1]));
+    }
+
+    #[test]
+    fn ptr_to_ipv4_takes_only_the_name_of_a_whole_address() {
+        for name in [
+            "1.0.64.100.99.in-addr.arpa",
+            "0.64.100.in-addr.arpa",
+            "01.0.64.100.in-addr.arpa",
+            "+1.0.64.100.in-addr.arpa",
+            "256.0.64.100.in-addr.arpa",
+            "1.0.64.100.ip6.arpa",
+        ] {
+            let labels = Name(name.split('.').map(String::from).collect());
+            assert_eq!(labels.ptr_to_ipv4(), None, "{name}");
+        }
     }
 }

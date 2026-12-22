@@ -38,17 +38,17 @@
 //! - A qtype/class we don't serve authoritatively (anything but IN-class A/AAAA/PTR — TXT, SRV, MX,
 //!   HTTPS/SVCB, a CHAOS-class query, …) => NODATA (empty NOERROR) for a tailnet-authoritative name,
 //!   forwarded verbatim to upstream for an off-tailnet name — exactly like Go's resolver, NOT
-//!   `REFUSED` (a stub reads REFUSED as "won't serve me" and abandons the resolver). Tailnet reverse
-//!   zones (CGNAT `in-addr.arpa` / any `ip6.arpa`) still fail closed to NXDOMAIN for every qtype
-//!   (never forwarded — anti-leak).
+//!   `REFUSED` (a stub reads REFUSED as "won't serve me" and abandons the resolver). An unknown name
+//!   in the reverse zones of the tailnet's IPv4 and IPv6 ranges is NXDOMAIN for every qtype (never
+//!   forwarded — anti-leak).
 //! - A **negative** answer this node is authoritative for — an NXDOMAIN for a name inside a zone we
-//!   serve (a tailnet search domain, a negative split-DNS route, or the CGNAT reverse zone), or a
+//!   serve (a tailnet search domain, a negative split-DNS route, or a tailnet reverse zone), or a
 //!   NODATA for such a name — carries that zone's `SOA` in the authority section, advertising a
 //!   10-second negative-caching bound (RFC 2308). Without one, macOS `mDNSResponder` keeps an
 //!   SOA-less negative answer on its own schedule, so a name queried shortly *before* a node was
 //!   renamed to it stays unresolvable until something flushes the cache. Positive answers carry a
-//!   5-second TTL for the same reason in the other direction. `SERVFAIL`, `REFUSED` and the blanket
-//!   `ip6.arpa` refusal claim no zone and carry no SOA.
+//!   5-second TTL for the same reason in the other direction. `SERVFAIL` and `REFUSED` claim no zone and carry
+//!   no SOA.
 //! - Malformed query => dropped (no response).
 //! - A reply larger than the UDP payload size the query advertised — its EDNS(0) OPT record, or 512
 //!   bytes when it carried none or carried one this node will not act on (RFC 1035) — comes back
@@ -483,6 +483,10 @@ impl DnsView {
 
     /// Find the node (peer or self) that owns the tailnet IP `ip`.
     fn node_by_ip(&self, ip: IpAddr) -> Option<Node> {
+        // The placeholder for a family that a node has no address in.
+        if ip.is_unspecified() {
+            return None;
+        }
         if let Some(node) = self
             .peers
             .as_ref()
@@ -498,6 +502,26 @@ impl DnsView {
                     || IpAddr::from(n.tailnet_address.ipv6.addr()) == ip
             })
             .cloned()
+    }
+
+    /// The name a `PTR` query for `ip` is answered with (Go v1.106.0
+    /// `net/dns/resolver/tsdns.go:950-988`). An IPv6 address derived from an IPv4 one belongs to the
+    /// node with that IPv4 address, and MagicDNS's own addresses have a symbolic name. The records of
+    /// control come before the nodes.
+    fn ptr_target(&self, ip: IpAddr) -> Option<String> {
+        let v4 = match ip {
+            IpAddr::V6(v6) => tailnet_6to4(v6).map(IpAddr::from),
+            IpAddr::V4(_) => None,
+        };
+        v4.into_iter().chain([ip]).find_map(|ip| {
+            if ip == MAGIC_DNS_IP || ip == MAGIC_DNS_IP_V6 {
+                return Some("magicdns.localhost-tailscale-daemon".to_owned());
+            }
+            let record = self.cfg.extra_records.iter().find(|rec| rec.addr == ip);
+            record
+                .map(|rec| rec.name.clone())
+                .or_else(|| self.node_by_ip(ip).map(|node| node.fqdn(false)))
+        })
     }
 
     /// Decide how to resolve a non-overlay `name` against the split-DNS routes and recursive
@@ -706,20 +730,66 @@ fn is_tailnet_name(view: &DnsView, name: &str) -> bool {
             .any(|suffix| suffix_matches(name, suffix))
 }
 
-/// Whether `name` is an IPv6 reverse-DNS (`PTR`) name (ends in `ip6.arpa`). This fork is IPv4-only
-/// on the tailnet; an IPv6 reverse lookup must NEVER be forwarded to a third-party resolver
-/// (anti-leak: it would reveal that a tailnet v6 address — e.g. a ULA `fd7a:…` — was probed). All
-/// such queries fail closed to NXDOMAIN.
-fn is_ip6_arpa(name: &str) -> bool {
-    suffix_matches(name, "ip6.arpa")
+/// The reverse zone of the tailnet IPv6 range `fd7a:115c:a1e0::/48`, which Go answers itself
+/// (v1.106.0 `ipn/ipnlocal/local.go:6892-6914`).
+const TAILNET_IPV6_REVERSE_ZONE: &str = "0.e.1.a.c.5.1.1.a.7.d.f.ip6.arpa";
+
+/// The address an `ip6.arpa` name stands for, if it is a whole one: 32 hex digits, the last digit
+/// first (Go v1.106.0 `net/dns/resolver/tsdns.go:1386-1428`).
+fn ptr_to_ipv6(canon: &str) -> Option<Ipv6Addr> {
+    let digits = canon.strip_suffix(".ip6.arpa")?;
+    let (mut bits, mut count) = (0u128, 0);
+    for label in digits.rsplit('.') {
+        let &[digit] = label.as_bytes() else {
+            return None;
+        };
+        bits = (bits << 4) | u128::from(char::from(digit).to_digit(16)?);
+        count += 1;
+    }
+    (count == 32).then(|| bits.into())
 }
 
-/// Whether `ip` is in the Tailscale CGNAT range `100.64.0.0/10` (RFC 6598, the tailnet IPv4 space).
-/// Reverse (`PTR`) queries for these addresses are authoritative to MagicDNS: if no peer owns the
-/// IP we fail closed to NXDOMAIN rather than forwarding the probe to a third-party resolver.
-fn is_tailnet_cgnat(ip: Ipv4Addr) -> bool {
-    let o = ip.octets();
-    o[0] == 100 && (64..=127).contains(&o[1])
+/// The IPv4 address in a tailnet IPv6 address that control derived from one,
+/// `fd7a:115c:a1e0:ab12:4843:cd96:6200::/104` (Go v1.106.0 `net/tsaddr/tsaddr.go:104-157`,
+/// `Tailscale6to4`).
+fn tailnet_6to4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
+    match ip.octets() {
+        [
+            0xfd,
+            0x7a,
+            0x11,
+            0x5c,
+            0xa1,
+            0xe0,
+            0xab,
+            0x12,
+            0x48,
+            0x43,
+            0xcd,
+            0x96,
+            0x62,
+            b,
+            c,
+            d,
+        ] => Some(Ipv4Addr::new(100, b, c, d)),
+        _ => None,
+    }
+}
+
+/// The reverse zone of the tailnet's address ranges that contains `canon`: one of the 64
+/// `<b>.100.in-addr.arpa` of `100.64.0.0/10`, or [`TAILNET_IPV6_REVERSE_ZONE`]. These are the zones that Go routes
+/// to itself (v1.106.0 `ipn/ipnlocal/local.go:6892-6914`).
+///
+/// A name in them never goes to an upstream, whatever its type, whether or not MagicDNS is on, and
+/// also when it is not the name of a whole address: it would tell a third party which tailnet address was looked up.
+fn tailnet_reverse_zone(canon: &str) -> Option<String> {
+    if suffix_matches(canon, TAILNET_IPV6_REVERSE_ZONE) {
+        return Some(TAILNET_IPV6_REVERSE_ZONE.to_owned());
+    }
+    let octets = canon.strip_suffix(".100.in-addr.arpa")?;
+    let second = octets.rsplit('.').next()?;
+    let second = (64..=127).find(|b: &u8| b.to_string() == second)?;
+    Some(format!("{second}.100.in-addr.arpa"))
 }
 
 /// The zone this node is authoritative for that contains `canon`, or `None` when it is not
@@ -735,25 +805,14 @@ fn is_tailnet_cgnat(ip: Ipv4Addr) -> bool {
 ///   Go's `localDomains`;
 /// - the extra records that neither of these nor another route covers, each a zone of its own (Go
 ///   `coverExtraRecords`);
-/// - the CGNAT reverse zone `<b>.100.in-addr.arpa` covering a `100.64.0.0/10` reverse name.
-///   Synthesized rather than read from the routes: this fork's reverse guard is structural
-///   ([`is_tailnet_cgnat`]) and holds whether or not control pushed the matching route, and the
-///   zone it names is the same per-/16 chunk real tailscaled advertises.
-///
-/// `ip6.arpa` is deliberately absent. This fork NXDOMAINs *every* `ip6.arpa` name as an anti-leak
-/// measure ([`is_ip6_arpa`]) rather than because it serves that zone, and an SOA naming `ip6.arpa`
-/// would claim authority over the whole IPv6 reverse tree — a claim we do not have and one that
-/// would have a client negative-cache far more than this node answers for.
+/// - the [`tailnet_reverse_zone`] that covers a reverse name.
 ///
 /// The longest match wins. Go returns the first match from an unordered slice; longest gives the
 /// same answer whenever the zones nest (the usual case) and is a defensible tie-break when they
 /// do not.
-fn authoritative_zone_for(view: &DnsView, name: &Name, canon: &str) -> Option<String> {
-    if let Some(octets) = name.ptr_to_ipv4() {
-        let v4: Ipv4Addr = octets.into();
-        if is_tailnet_cgnat(v4) {
-            return Some(format!("{}.100.in-addr.arpa", v4.octets()[1]));
-        }
+fn authoritative_zone_for(view: &DnsView, canon: &str) -> Option<String> {
+    if let Some(zone) = tailnet_reverse_zone(canon) {
+        return Some(zone);
     }
 
     let routes = &view.cfg.routes;
@@ -788,8 +847,8 @@ fn authoritative_zone_for(view: &DnsView, name: &Name, canon: &str) -> Option<St
 /// `mDNSResponder` holds an SOA-less negative answer for a long time, so a name queried shortly
 /// *before* a node was renamed to it keeps failing until something flushes the cache. The SOA
 /// bounds that at 10 seconds (RFC 2308), which is what Go's resolver advertises.
-fn soa_for(view: &DnsView, name: &Name, canon: &str) -> Option<SoaZone> {
-    let zone = authoritative_zone_for(view, name, canon)?;
+fn soa_for(view: &DnsView, canon: &str) -> Option<SoaZone> {
+    let zone = authoritative_zone_for(view, canon)?;
     Some(SoaZone {
         zone: Name(zone.split('.').map(str::to_owned).collect()),
         serial: soa_serial(),
@@ -864,7 +923,7 @@ pub(crate) fn decide(view: &DnsView, buf: &[u8]) -> Option<Decision> {
             q,
             rcode,
             &[],
-            soa_for(view, &q.name, canon).as_ref(),
+            soa_for(view, canon).as_ref(),
         ))
     };
 
@@ -940,34 +999,25 @@ pub(crate) fn decide(view: &DnsView, buf: &[u8]) -> Option<Decision> {
             // NXDOMAIN (`forwarder.go:1370-1382`).
             Decision::Reply(nxdomain_for_query(buf, id, q))
         }
-        QType::Ptr => match q.name.ptr_to_ipv4() {
-            Some(octets) => {
-                let v4: Ipv4Addr = octets.into();
-                let ip = IpAddr::V4(v4);
-                match view.node_by_ip(ip) {
-                    Some(node) => {
-                        let fqdn = node.fqdn(false);
-                        let labels: Vec<String> = fqdn.split('.').map(str::to_owned).collect();
-                        reply(Rcode::NoError, &[RData::Ptr(Name(labels))])
-                    }
-                    // Anti-leak: a reverse query for an IP in the tailnet CGNAT range
-                    // (100.64.0.0/10) that misses the peer set is authoritative-but-unknown; fail
-                    // closed to NXDOMAIN rather than leaking the probed tailnet IP upstream. Only
-                    // genuinely off-tailnet reverse queries are forwarded.
-                    None if is_tailnet_cgnat(v4) => reply_negative(Rcode::NxDomain, &canon),
-                    None => forward_or_nxdomain(view, &canon, buf, id, q, query_flags),
+        QType::Ptr => {
+            let ip = match q.name.ptr_to_ipv4() {
+                Some(octets) => Some(IpAddr::from(octets)),
+                None => ptr_to_ipv6(&canon).map(IpAddr::from),
+            };
+            match ip.and_then(|ip| view.ptr_target(ip)) {
+                Some(fqdn) => {
+                    let labels = fqdn.split('.').map(str::to_owned).collect();
+                    reply(Rcode::NoError, &[RData::Ptr(Name(labels))])
                 }
+                // The name of a host, which has no PTR record.
+                None if ip.is_none() && view.local_addrs(&canon).is_some() => {
+                    reply(Rcode::NoError, &[])
+                }
+                // An address that no node has: NXDOMAIN in the tailnet's ranges, forwarded outside
+                // them, as in Go.
+                None => forward_or_nxdomain(view, &canon, buf, id, q, query_flags),
             }
-            // Anti-leak / IPv4-only-tailnet: an IPv6 reverse (`ip6.arpa`) PTR must never be
-            // forwarded — relaying it would reveal that a tailnet v6 address (e.g. a ULA `fd7a:…`)
-            // was probed. Fail closed to NXDOMAIN, exactly like the IPv4 CGNAT guard above. No SOA:
-            // this blanket refusal is anti-leak, not a claim to serve `ip6.arpa` (see
-            // [`authoritative_zone_for`]).
-            None if is_ip6_arpa(&canon) => reply(Rcode::NxDomain, &[]),
-            // The name of a host, which has no PTR record.
-            None if view.local_addrs(&canon).is_some() => reply(Rcode::NoError, &[]),
-            None => forward_or_nxdomain(view, &canon, buf, id, q, query_flags),
-        },
+        }
         // Anything else (TXT, SRV, MX, HTTPS/SVCB, CNAME, ...): we hold no authoritative record of
         // that type, so — like Go's resolver — forward it to upstream for an off-tailnet name and
         // return NODATA (empty NOERROR) for a tailnet-authoritative name. NOT REFUSED: a stub reads
@@ -993,9 +1043,8 @@ pub(crate) fn decide(view: &DnsView, buf: &[u8]) -> Option<Decision> {
 ///   make a downstream stub cache the *non-existence* of a real name; SERVFAIL is a soft failure the
 ///   stub retries.
 ///
-/// Anti-leak: a tailnet-suffix name is authoritative and is never forwarded — neither the name nor
-/// the query leaks to a third-party resolver. (The CGNAT `in-addr.arpa` / `ip6.arpa` reverse-zone
-/// NXDOMAIN guards live in the PTR arm of [`decide`] and are likewise unaffected.)
+/// Anti-leak: a tailnet-suffix name and a name in a [`tailnet_reverse_zone`] are authoritative and
+/// never forwarded — neither the name nor the query leaks to a third-party resolver.
 fn forward_or_nxdomain(
     view: &DnsView,
     canon: &str,
@@ -1015,12 +1064,12 @@ fn forward_or_nxdomain(
             q,
             Rcode::NxDomain,
             &[],
-            soa_for(view, &q.name, canon).as_ref(),
+            soa_for(view, canon).as_ref(),
         )
     };
     let servfail = servfail_for_query(buf, id, q);
 
-    if is_tailnet_name(view, canon) {
+    if is_tailnet_name(view, canon) || tailnet_reverse_zone(canon).is_some() {
         return Decision::Reply(nxdomain(canon));
     }
 
@@ -1190,41 +1239,9 @@ fn forward_or_nodata(
             None,
         ));
     }
-    // Anti-leak parity with the `QType::Ptr` arm: a reverse query for a tailnet CGNAT IPv4
-    // (100.64.0.0/10) or ANY `ip6.arpa` name must NEVER egress to an upstream resolver, regardless
-    // of qtype/class — forwarding it would reveal that a specific tailnet IP was probed. The PTR arm
-    // enforces this (NXDOMAIN) but its guards live only inside that arm; without re-checking here, an
-    // exotic-qtype (TXT/ANY/…) or non-IN-class query for a tailnet reverse name would slip through to
-    // the forward path below. Fail closed to NXDOMAIN, matching the PTR arm's disposition.
-    if is_ip6_arpa(canon) {
-        // No SOA: see the matching guard in [`decide`]'s PTR arm.
-        return Decision::Reply(encode_response_with_query_flags(
-            query_flags,
-            id,
-            q,
-            Rcode::NxDomain,
-            &[],
-            None,
-        ));
-    }
-    if let Some(octets) = q.name.ptr_to_ipv4()
-        && is_tailnet_cgnat(octets.into())
-    {
-        // Authoritative for the CGNAT reverse zone, so this NXDOMAIN carries its SOA — same
-        // disposition as the PTR arm, whatever the qtype or class that got us here.
-        return Decision::Reply(encode_response_with_query_flags(
-            query_flags,
-            id,
-            q,
-            Rcode::NxDomain,
-            &[],
-            soa_for(view, &q.name, canon).as_ref(),
-        ));
-    }
-    // Off-tailnet, non-reverse-zone: forward verbatim. `forward_or_nxdomain` already forwards
-    // non-tailnet names and soft-fails (SERVFAIL) when no upstream is configured/routable; reuse it
-    // (the tailnet branch above is already handled, so its tailnet→NXDOMAIN and negative-route paths
-    // are unreachable here — this only exercises its off-tailnet forward / SERVFAIL dispositions).
+    // Everything else is as for an address query: NXDOMAIN in the zones this node answers itself,
+    // the tailnet's reverse zones included, and otherwise forwarded verbatim, or SERVFAIL without an
+    // upstream.
     forward_or_nxdomain(view, canon, buf, id, q, query_flags)
 }
 
@@ -3971,8 +3988,8 @@ mod tests {
         let view = view_with_peer();
         // 9.9.9.9 is a public IP, not a known tailnet IP and not in the CGNAT reverse zone — so its
         // reverse query is an ordinary off-tailnet name. With no upstream to forward it to, that is
-        // SERVFAIL (soft), not NXDOMAIN. (A CGNAT/ip6.arpa reverse for an unmatched tailnet IP still
-        // fails closed to NXDOMAIN as an anti-leak guard — see `ptr_for_unknown_tailnet_ip_*`.)
+        // SERVFAIL (soft), not NXDOMAIN. (The reverse name of an unmatched tailnet IP still
+        // fails closed to NXDOMAIN — see `an_unknown_tailnet_reverse_name_is_never_forwarded`.)
         let buf = build_query(0x34, &["9", "9", "9", "9", "in-addr", "arpa"], 12, 1);
 
         let resp = answer(&view, &buf).expect("answers");
@@ -4066,45 +4083,243 @@ mod tests {
         }
     }
 
-    /// Same anti-leak guard for an `ip6.arpa` reverse name under an exotic qtype: must NXDOMAIN, not
-    /// forward (revealing a tailnet ULA was probed).
+    /// The labels of the `ip6.arpa` name of `ip`.
+    fn ip6_arpa(ip: &str) -> Vec<String> {
+        let bits = u128::from(ip.parse::<Ipv6Addr>().unwrap());
+        (0..32)
+            .map(|i| format!("{:x}", (bits >> (4 * i)) & 0xf))
+            .chain(["ip6".to_owned(), "arpa".to_owned()])
+            .collect()
+    }
+
+    fn reverse_query(labels: &[String], qtype: u16, qclass: u16) -> Vec<u8> {
+        let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+        build_query(0x37, &labels, qtype, qclass)
+    }
+
+    /// Go v1.106.0 `net/dns/resolver/tsdns.go:933-988`, `tsdns_test.go:596-612`: a node's IPv6
+    /// address, one that stands for an IPv4 address, and the address of MagicDNS itself.
     #[test]
-    fn exotic_qtype_for_ip6_arpa_is_nxdomain_not_forwarded() {
-        let view = view_with_routes(
-            std::collections::BTreeMap::new(),
-            vec![udp("9.9.9.9:53")],
-            vec![],
-        );
-        // An ip6.arpa reverse name with a TXT (16) qtype must fail closed.
-        let buf = build_query(
-            0x37,
-            &[
-                "1", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0",
-                "a", "7", "d", "f", "ip6", "arpa",
-            ],
-            16,
-            1,
-        );
-        match decide(&view, &buf).expect("decides") {
-            Decision::Reply(resp) => {
-                let (_, rcode, _) = parse_header(&resp);
-                assert_eq!(rcode, 3, "NxDomain");
+    fn ptr_for_a_tailnet_ipv6_address_answers_the_name() {
+        let mut peer = test_node();
+        peer.tailnet_address.ipv6 = "fd7a:115c:a1e0::1234:abcd/128".parse().unwrap();
+        let mut db = PeerDb::default();
+        db.upsert(&peer);
+        let mut me = test_node();
+        me.hostname = "me".to_owned();
+        me.tailnet_address.ipv4 = "100.64.0.7/32".parse().unwrap();
+        me.tailnet_address.ipv6 = "fd7a:115c:a1e0::7/128".parse().unwrap();
+        // A node of another tailnet, and one without a tailnet or an IPv6 address.
+        for (id, name, tailnet, v4, v6) in [
+            (
+                8,
+                "shared",
+                Some("other.ts.net"),
+                "100.64.0.8/32",
+                "fd7a:115c:a1e0::8/128",
+            ),
+            (9, "bare", None, "100.64.0.9/32", "::/128"),
+        ] {
+            let mut node = test_node();
+            node.id = id;
+            node.stable_id = StableNodeId(name.to_owned());
+            node.node_key = [id as u8; 32].into();
+            node.hostname = name.to_owned();
+            node.tailnet = tailnet.map(str::to_owned);
+            node.tailnet_address.ipv4 = v4.parse().unwrap();
+            node.tailnet_address.ipv6 = v6.parse().unwrap();
+            db.upsert(&node);
+        }
+        let mut view = view_with_peer();
+        view.peers = Some(Arc::new(db));
+        view.self_node = Some(me);
+        assert!(!view.enable_ipv6 && !view.tailnet_ipv6);
+
+        for (ip, name) in [
+            ("fd7a:115c:a1e0::1234:abcd", "host.user.ts.net"),
+            ("fd7a:115c:a1e0:ab12:4843:cd96:6240:1", "host.user.ts.net"),
+            ("fd7a:115c:a1e0:ab12:4843:cd96:6240:7", "me.user.ts.net"),
+            ("fd7a:115c:a1e0::7", "me.user.ts.net"),
+            ("fd7a:115c:a1e0::8", "shared.other.ts.net"),
+            ("fd7a:115c:a1e0:ab12:4843:cd96:6240:9", "bare"),
+            (
+                "fd7a:115c:a1e0:ab12:4843:cd96:6264:6464",
+                "magicdns.localhost-tailscale-daemon",
+            ),
+            ("fd7a:115c:a1e0::53", "magicdns.localhost-tailscale-daemon"),
+        ] {
+            let mut labels = ip6_arpa(ip);
+            labels
+                .iter_mut()
+                .for_each(|label| label.make_ascii_uppercase());
+            let buf = reverse_query(&labels, 12, 1);
+            let resp = answer(&view, &buf).expect("answers");
+            let (_, rcode, ancount) = parse_header(&resp);
+            assert_eq!((rcode, ancount), (0, 1), "{ip}");
+            let mut rdata = Vec::new();
+            for label in name.split('.') {
+                rdata.push(label.len() as u8);
+                rdata.extend_from_slice(label.as_bytes());
             }
-            Decision::Forward { .. } => panic!("an ip6.arpa exotic-qtype query must never forward"),
+            rdata.push(0);
+            assert!(resp.ends_with(&rdata), "{ip} is {name}");
+        }
+
+        // The placeholder of a node without an IPv6 address is nobody's address.
+        let resp = answer(&view, &reverse_query(&ip6_arpa("::"), 12, 1)).expect("answers");
+        assert_eq!(parse_header(&resp).1, 2, "forwarded, and no upstream");
+    }
+
+    /// Go fills its reverse table from control's records and asks it before the nodes (v1.106.0
+    /// `net/dns/resolver/tsdns.go:376-382,973-976`), with MagicDNS off too.
+    #[test]
+    fn ptr_for_the_address_of_an_extra_record_answers_its_name() {
+        let mut view = view_with_peer();
+        let record = |name: &str, addr: &str| ts_control::ExtraRecord {
+            name: name.to_owned(),
+            addr: addr.parse().unwrap(),
+        };
+        let node = view.peers.as_ref().unwrap().peers().values().next();
+        let node = node.unwrap().tailnet_address.ipv4.addr();
+        view.cfg.extra_records = vec![
+            record("app.example", "192.0.2.7"),
+            record("six.example", "2001:db8::7"),
+            record("node.example", &node.to_string()),
+        ];
+        let v4 = |ip: Ipv4Addr| {
+            let [a, b, c, d] = ip.octets();
+            let name = format!("{d}.{c}.{b}.{a}.in-addr.arpa");
+            name.split('.').map(str::to_owned).collect::<Vec<_>>()
+        };
+        for magic_dns in [true, false] {
+            view.cfg.magic_dns = magic_dns;
+            for (labels, name) in [
+                (v4(Ipv4Addr::new(192, 0, 2, 7)), "app"),
+                (ip6_arpa("2001:db8::7"), "six"),
+                (v4(node), "node"),
+            ] {
+                let resp = answer(&view, &reverse_query(&labels, 12, 1)).expect("answers");
+                let (_, rcode, ancount) = parse_header(&resp);
+                assert_eq!((rcode, ancount), (0, 1), "{name}");
+                let mut rdata = vec![name.len() as u8];
+                rdata.extend_from_slice(name.as_bytes());
+                rdata.extend_from_slice(b"\x07example\0");
+                assert!(resp.ends_with(&rdata), "{name}");
+            }
         }
     }
 
+    /// A name in the reverse zones of the tailnet's ranges is answered here whatever the type, the
+    /// class or the DNS settings: an upstream would learn which tailnet address was looked up.
     #[test]
-    fn is_tailnet_cgnat_classifies_range() {
-        assert!(is_tailnet_cgnat("100.64.0.0".parse().unwrap()));
-        assert!(is_tailnet_cgnat("100.64.0.1".parse().unwrap()));
-        assert!(is_tailnet_cgnat("100.127.255.255".parse().unwrap()));
-        // Outside the /10:
-        assert!(!is_tailnet_cgnat("100.63.255.255".parse().unwrap()));
-        assert!(!is_tailnet_cgnat("100.128.0.0".parse().unwrap()));
-        assert!(!is_tailnet_cgnat("9.9.9.9".parse().unwrap()));
-        // The MagicDNS resolver IP 100.100.100.100 is itself inside the /10.
-        assert!(is_tailnet_cgnat("100.100.100.100".parse().unwrap()));
+    fn an_unknown_tailnet_reverse_name_is_never_forwarded() {
+        const V6_ZONE: &str = TAILNET_IPV6_REVERSE_ZONE;
+        let unknown = ip6_arpa("fd7a:115c:a1e0:ab12::99");
+        let v4 = |name: &str| name.split('.').map(str::to_owned).collect::<Vec<_>>();
+        let names = [
+            (unknown.clone(), V6_ZONE),
+            // Not a whole address: some of its digits, and the zone itself.
+            (unknown[10..].to_vec(), V6_ZONE),
+            (V6_ZONE.split('.').map(str::to_owned).collect(), V6_ZONE),
+            (v4("9.0.64.100.in-addr.arpa"), "64.100.in-addr.arpa"),
+            (v4("9.0.127.100.IN-ADDR.arpa"), "127.100.in-addr.arpa"),
+            (v4("64.100.in-addr.arpa"), "64.100.in-addr.arpa"),
+            (v4("0.64.100.in-addr.arpa"), "64.100.in-addr.arpa"),
+            (v4("foo.0.64.100.in-addr.arpa"), "64.100.in-addr.arpa"),
+            (v4("2.1.0.64.100.in-addr.arpa"), "64.100.in-addr.arpa"),
+        ];
+        let base = view_with_routes(
+            [("arpa".to_owned(), vec![udp("10.0.0.53:53")])].into(),
+            vec![udp("9.9.9.9:53")],
+            vec![udp("8.8.8.8:53")],
+        );
+        for (exit_doh, magic_dns) in [(false, true), (true, true), (false, false), (true, false)] {
+            let mut view = base.clone();
+            view.cfg.magic_dns = magic_dns;
+            view.exit_doh = exit_doh.then(|| "100.64.0.2:41234".parse().unwrap());
+            view.exit_proxies_dns = exit_doh;
+            for (labels, zone) in &names {
+                // PTR, A, AAAA, TXT, ANY, and TXT in the CHAOS class.
+                for (qtype, qclass) in [(12, 1), (1, 1), (28, 1), (16, 1), (255, 1), (16, 3)] {
+                    let case = format!("{labels:?} {qtype}/{qclass} {exit_doh} {magic_dns}");
+                    let buf = reverse_query(labels, qtype, qclass);
+                    let Some(Decision::Reply(resp)) = decide(&view, &buf) else {
+                        panic!("{case}: left this node");
+                    };
+                    assert_eq!(parse_header(&resp).1, 3, "NXDOMAIN: {case}");
+                    let (soa, ..) = parse_soa(&resp).expect("an SOA");
+                    assert_eq!(soa, *zone, "{case}");
+                }
+            }
+        }
+    }
+
+    /// Outside the tailnet's range an `ip6.arpa` name is like any other name, as in Go: it goes to
+    /// the upstreams, and with an exit node only through that node.
+    #[test]
+    fn a_reverse_name_outside_the_tailnet_range_goes_where_other_names_go() {
+        let base = view_with_routes(Default::default(), vec![udp("8.8.8.8:53")], vec![]);
+        let sent = |view: &DnsView, labels: &[String], qtype| {
+            let buf = reverse_query(labels, qtype, 1);
+            let Some(Decision::Forward {
+                upstreams,
+                scheduled,
+                recursive,
+                ..
+            }) = decide(view, &buf)
+            else {
+                panic!("{labels:?} is forwarded");
+            };
+            forward_plan_with_encrypted(view, upstreams, scheduled, recursive)
+        };
+
+        let mut proxied = base.clone();
+        proxied.exit_node_id = Some(StableNodeId("exit".to_owned()));
+        let mut unproxied = proxied.clone();
+        let doh = "100.64.0.2:41234".parse().unwrap();
+        proxied.exit_doh = Some(doh);
+        proxied.exit_proxies_dns = true;
+        // An exit node without a DNS proxy, whose routes are not installed.
+        unproxied.peers = None;
+
+        let ordinary: Vec<String> = ["example", "com"].map(str::to_owned).into();
+        // Public, just past the tailnet's /48, and another private range.
+        let v6 = ["2001:4860:4860::8888", "fd7a:115c:a1e1::1", "fd00::1"].map(ip6_arpa);
+        // Just outside the tailnet's /10, and names that only look like they are inside it.
+        let v4 = [
+            "1.0.63.100.in-addr.arpa",
+            "1.0.128.100.in-addr.arpa",
+            "100.in-addr.arpa",
+            "1.0.064.100.in-addr.arpa",
+            "1.0.+64.100.in-addr.arpa",
+            "1.0.64.100.99.in-addr.arpa",
+        ]
+        .map(|name| name.split('.').map(str::to_owned).collect());
+        for labels in v6.into_iter().chain(v4) {
+            let ip = labels.join(".");
+            for qtype in [12, 16] {
+                for view in [&base, &proxied, &unproxied] {
+                    assert_eq!(
+                        sent(view, &labels, qtype),
+                        sent(view, &ordinary, qtype),
+                        "{ip}"
+                    );
+                }
+                assert_eq!(
+                    sent(&proxied, &labels, qtype),
+                    (RecursivePlan::Doh(doh), vec![]),
+                    "{ip}: only the exit node is asked"
+                );
+                let (_, scheduled) = sent(&unproxied, &labels, qtype);
+                assert!(
+                    scheduled.iter().all(|entry| matches!(
+                        entry.target,
+                        crate::dns_forward_encrypted::UpstreamTarget::Udp(_)
+                    )),
+                    "{ip}: nothing is dialed over the host's network"
+                );
+            }
+        }
     }
 
     #[test]
@@ -5706,37 +5921,6 @@ mod tests {
                 assert_eq!(ancount, 1);
             }
             Decision::Forward { .. } => panic!("overlay match must not forward"),
-        }
-    }
-
-    #[test]
-    fn ipv6_reverse_ptr_is_nxdomain_not_forwarded() {
-        // Anti-leak: an `ip6.arpa` reverse PTR for a tailnet ULA (fd7a:…) must fail closed to
-        // NXDOMAIN, never be forwarded — even with an upstream resolver configured. This fork is
-        // IPv4-only on the tailnet; forwarding would reveal that a v6 address was probed.
-        let view = view_with_routes(
-            std::collections::BTreeMap::new(),
-            vec![udp("8.8.8.8:53")],
-            vec![udp("1.1.1.1:53")],
-        );
-        // Reverse name for fd7a::1 (nibble-reversed) under ip6.arpa. The exact nibble labels don't
-        // matter to the guard — any name ending in ip6.arpa must fail closed.
-        let labels = vec![
-            "1", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0",
-            "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "a", "7", "d", "f", "ip6",
-            "arpa",
-        ];
-        let buf = build_query(0x200, &labels, 12, 1);
-
-        match decide(&view, &buf).expect("decides") {
-            Decision::Reply(resp) => {
-                let (_, rcode, _) = parse_header(&resp);
-                assert_eq!(
-                    rcode, 3,
-                    "NxDomain: ip6.arpa reverse must not leak upstream"
-                );
-            }
-            Decision::Forward { .. } => panic!("ip6.arpa PTR must never be forwarded"),
         }
     }
 
@@ -7577,8 +7761,7 @@ mod tests {
     }
 
     /// Answers we are NOT authoritative for carry no SOA: a SERVFAIL is a soft failure with nothing
-    /// to cache, and an `ip6.arpa` NXDOMAIN is this fork's blanket anti-leak refusal, not a claim to
-    /// serve the IPv6 reverse tree.
+    /// to cache, for an `ip6.arpa` name outside the tailnet's range too.
     #[test]
     fn non_authoritative_negative_answers_carry_no_soa() {
         let view = view_with_peer();
@@ -7589,13 +7772,10 @@ mod tests {
         assert_eq!(parse_header(&servfail).1, 2, "ServFail");
         assert_eq!(nscount(&servfail), 0, "SERVFAIL carries no SOA");
 
-        // An ip6.arpa reverse name. The exact nibble labels do not matter to the guard.
-        let mut labels: Vec<&str> = vec!["1"; 32];
-        labels.push("ip6");
-        labels.push("arpa");
-        let ip6 = answer(&view, &build_query(0x7, &labels, 12, 1)).expect("answers");
-        assert_eq!(parse_header(&ip6).1, 3, "NXDOMAIN");
-        assert_eq!(nscount(&ip6), 0, "ip6.arpa NXDOMAIN carries no SOA");
+        // An ip6.arpa reverse name outside the tailnet's range.
+        let ip6 = answer(&view, &reverse_query(&ip6_arpa("2001:db8::1"), 12, 1)).expect("answers");
+        assert_eq!(parse_header(&ip6).1, 2, "ServFail");
+        assert_eq!(nscount(&ip6), 0, "SERVFAIL carries no SOA");
 
         // DNS not accepted => REFUSED, which asserts nothing about the name.
         let mut off = view_with_peer();
