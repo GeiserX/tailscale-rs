@@ -100,6 +100,28 @@ outside the tunnel. On Windows the backend also sets the address, but see the se
   or behind a subnet router are used without `enable_ipv6`. Only a public IPv6 DNS server behind an exit node needs it. In netstack mode every
   IPv6 DNS server needs it, except public ones that are asked over HTTPS.
 
+### TUN mode: listeners of the program
+
+A program that runs the node in TUN mode can open its own listeners with `tcp_listen`, `udp_bind`,
+`listen_tls`, `serve_ssh` and `set_serve_config`, and can dial with `tcp_connect` and `dial`. The
+node and the kernel then share the tailnet addresses. The program gets the packets for its own
+sockets, and the kernel gets all others. The packet filter and `block_incoming` apply to both.
+
+- **The program wins.** While its listener is open, peers do not reach a program of the host that
+  listens on the same port. After the listener closes, they do. Go does the same. A port that the
+  node picks itself can also be in use on the host. A UDP socket from `dial_udp` hides its local
+  port in the same way.
+- **Only for peers.** Programs on this machine do not reach these listeners at the node's own
+  address, because the kernel keeps local connections. This includes Serve, which Go also offers to
+  local programs. The other way round, the program reaches its own listeners at that address, but
+  not a program of the host.
+- **No large UDP datagrams.** A datagram that is larger than the MTU arrives in fragments, and
+  fragments go to the kernel.
+- **Funnel only from the tailnet.** `listen_funnel` serves the connections of peers. Public
+  connections need the PeerAPI, which TUN mode does not have, so `funnel_only` returns an error.
+- **Not available:** `listen_service`, `register_fallback_tcp_handler`, `query_dns`, `peerapi_port`
+  and the app connector.
+
 ### macOS: one node in TUN mode
 
 Only one node on a Mac can run in TUN mode. Every node routes the MagicDNS address,

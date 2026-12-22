@@ -96,6 +96,8 @@ mod tka_chain;
 mod tka_sync;
 #[cfg(feature = "tun")]
 mod tun_actor;
+#[cfg_attr(not(feature = "tun"), allow(dead_code))]
+mod tun_endpoints;
 
 pub use control_pinger::PingError;
 pub use device_state::{DeviceState, RegistrationError};
@@ -156,9 +158,12 @@ pub struct Runtime {
     /// Reference to the direct (disco/UDP underlay) manager, retained so [`Runtime::rebind`] can
     /// ask it to re-bind the underlay socket on a network/link change.
     direct: ActorRef<DirectManager>,
-    /// Reference to the application netstack actor. `None` in TUN transport mode, where there is
-    /// no userspace application netstack (the application data path is a real kernel TUN device).
+    /// Reference to the application netstack actor. `None` in TUN transport mode, where the
+    /// application data path is a real kernel TUN device.
     netstack: Option<WeakActorRef<NetstackActor>>,
+    /// In TUN transport mode, the netstack with the sockets of this process. It shares the node's
+    /// addresses with the kernel, see [`tun_endpoints`].
+    tun_netstack: Option<WeakActorRef<NetstackActor>>,
     /// Reference to the peer tracker for peer lookups.
     pub peer_tracker: WeakActorRef<PeerTracker>,
     /// Fallback TCP handler registry, bound to the application netstack. `None` in TUN transport
@@ -720,12 +725,15 @@ impl Runtime {
         // - Netstack (the default, and the only reachable arm when the `tun` feature is off):
         //   spawn the application netstack + MagicDNS responder + fallback-TCP registry, all on
         //   the `netstack_up`/`netstack_down` overlay seam.
-        // - Tun: spawn `TunActor` on that same overlay seam instead; no application netstack and
-        //   no MagicDNS responder exist, and `netstack`/`fallback_tcp` are `None`.
+        // - Tun: spawn `TunActor` on that same overlay seam instead, and a netstack for the sockets
+        //   of this process behind it (`tun_netstack`). No MagicDNS responder exists, and
+        //   `netstack`/`fallback_tcp` are `None`.
         // - Tun requested but built without the `tun` feature: hard-error (a config/build
         //   mismatch knowable at spawn time). NEVER silently fall back to netstack.
         #[cfg(feature = "tun")]
         let mut tun = None;
+        #[cfg_attr(not(feature = "tun"), allow(unused_mut))]
+        let mut tun_netstack = None;
         let app_connector = if config.advertise_app_connector {
             let connector = Arc::new(app_connector::AppConnector::default());
             let observer =
@@ -743,6 +751,7 @@ impl Runtime {
                     netstack_config,
                     netstack_up,
                     netstack_down,
+                    None,
                 ));
 
                 security.watch(&netstack);
@@ -790,7 +799,20 @@ impl Runtime {
 
                 // Reuse the same `netstack_up`/`netstack_down` overlay-transport pair that would
                 // have fed the netstack — it is just the application-side overlay seam (the name
-                // is historical). No NetstackActor / MagicDnsActor is spawned.
+                // is historical). The TUN actor passes the packets for the sockets of this process
+                // on to their own netstack. No MagicDnsActor is spawned.
+                let endpoints = tun_endpoints::TunEndpoints::default();
+                let (queue, from_tun) = tokio::sync::mpsc::unbounded_channel();
+                let sockets = NetstackActor::spawn((
+                    env.clone(),
+                    netstack_config,
+                    netstack_up.clone(),
+                    from_tun,
+                    Some(endpoints.clone()),
+                ));
+                security.watch(&sockets);
+                security.ready(&sockets).await?;
+                tun_netstack = Some(sockets.downgrade());
                 let actor = tun_actor::TunActor::spawn((
                     env.clone(),
                     tun_cfg.clone(),
@@ -805,6 +827,7 @@ impl Runtime {
                     // host routing table is re-steered live (no device rebuild needed).
                     dns_health_tx,
                     router_health_tx,
+                    tun_endpoints::ToNetstack { endpoints, queue },
                 ));
                 security.watch(&actor);
                 security.ready(&actor).await?;
@@ -1036,6 +1059,7 @@ impl Runtime {
             forwarder,
             multiderp,
             netstack,
+            tun_netstack,
             env,
             hosted_services,
             ssh_servers,
@@ -1198,14 +1222,20 @@ impl Runtime {
         *self.auto_update_check.borrow()
     }
 
+    /// Whether the node runs over a kernel TUN device.
+    pub fn tun_mode(&self) -> bool {
+        self.netstack.is_none()
+    }
+
     /// Get a channel to send commands to the netstack.
     ///
-    /// Returns [`ErrorKind::UnsupportedInTunMode`] in TUN transport mode, where there is no
-    /// application netstack.
+    /// In TUN transport mode this netstack has only the sockets that are opened over the channel.
+    /// It takes their packets from peers and leaves all others to the kernel.
     pub async fn channel(&self) -> Result<Channel, Error> {
         let (channel,) = self
             .netstack
             .as_ref()
+            .or(self.tun_netstack.as_ref())
             .ok_or(Error {
                 kind: ErrorKind::UnsupportedInTunMode,
                 target_actor: None,
@@ -1375,7 +1405,7 @@ impl Runtime {
     /// `ipn/ipnlocal/local.go:1310`). Before the first netmap there is no self node in it, and no
     /// peers but those of a cached netmap.
     pub async fn status(&self) -> Result<Status, Error> {
-        let tun = self.netstack.is_none();
+        let tun = self.tun_mode();
         let self_node_domain = self.current_self_node().await?;
 
         let tracker = self.peer_tracker.upgrade().ok_or(Error {

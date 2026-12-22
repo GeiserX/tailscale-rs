@@ -24,8 +24,7 @@ pub struct loopback_handle(tailscale::LoopbackHandle);
 /// writes a newly-allocated proxy credential string to `*out_cred` (the SOCKS5 password for
 /// username `tsnet`; the caller frees it with [`ts_string_free`](crate::ts_string_free)), and writes
 /// an owned handle to `*out_handle` (free it with [`ts_loopback_stop`]). Returns a negative number
-/// on error (e.g. TUN transport mode, or a bind failure — logged via `tracing`); in that case
-/// nothing is written.
+/// on error (e.g. a bind failure — logged via `tracing`); in that case nothing is written.
 ///
 /// # Safety
 ///

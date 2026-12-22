@@ -2,13 +2,13 @@
 //! moves application packets between the dataplane and a real kernel TUN interface instead of a
 //! userspace smoltcp netstack.
 //!
-//! In TUN mode there is no userspace application *transport* netstack: application packets flow
-//! `OS-TUN <-> dataplane <-> overlay`. There IS, however, an in-datapath MagicDNS responder: the UP
-//! pump peels off UDP queries destined to either MagicDNS service IP (`100.100.100.100:53` or
-//! `[fd7a:115c:a1e0::53]:53`), answers them in-process via the shared
+//! Application packets flow `OS-TUN <-> dataplane <-> overlay`. The DOWN pump gives the packets for
+//! the sockets of this process to their own netstack ([`ToNetstack`]). There is also an in-datapath
+//! MagicDNS responder: the UP pump peels off UDP queries destined to either MagicDNS service IP
+//! (`100.100.100.100:53` or `[fd7a:115c:a1e0::53]:53`), answers them in-process via the shared
 //! [`magic_dns::decide`](crate::magic_dns::decide) responder, and writes the reply back into the
 //! TUN — mirroring Go's `handleLocalPackets`. No host loopback socket and no overlay egress is used
-//! for the DNS itself (anti-leak). Other netstack-only public APIs surface
+//! for the DNS itself (anti-leak). The APIs that TUN mode does not have surface
 //! [`ErrorKind::UnsupportedInTunMode`](crate::ErrorKind::UnsupportedInTunMode).
 //!
 //! Both service IPs absorb EVERYTHING, not just DNS. `100.100.100.100` and `fd7a:115c:a1e0::53`
@@ -55,6 +55,7 @@ use crate::{
     },
     overlay_dialer::{OverlayDialer, TunDialer},
     peer_tracker::{MapInstalled, PeerState},
+    tun_endpoints::ToNetstack,
 };
 
 /// The DNS service port.
@@ -98,7 +99,7 @@ pub struct TunActor {
 
     /// `Some` until the device is created on the first StateUpdate; `.take()`n into the down-pump
     /// task at that point so the device is built exactly once.
-    overlay_from_dataplane: Option<OverlayFromDataplane>,
+    overlay_from_dataplane: Option<(OverlayFromDataplane, ToNetstack)>,
 
     /// Reverses host route/DNS programming on drop. `Some` once the device is built and the host
     /// has been programmed; shares the actor's lifetime with the pump tasks in `joinset`.
@@ -2529,6 +2530,8 @@ impl kameo::Actor for TunActor {
         FailureTx,
         // Health-warning cell for host route apply failures (Go `SetRouterHealth`).
         FailureTx,
+        // The packets that are for a socket of this process.
+        ToNetstack,
     );
     type Error = Error;
 
@@ -2540,6 +2543,7 @@ impl kameo::Actor for TunActor {
             overlay_from_dataplane,
             dns_health_tx,
             router_health_tx,
+            to_netstack,
         ): Self::Args,
         slf: ActorRef<Self>,
     ) -> Result<Self, Self::Error> {
@@ -2560,7 +2564,7 @@ impl kameo::Actor for TunActor {
             env,
             tun_config,
             overlay_to_dataplane: Some(overlay_to_dataplane),
-            overlay_from_dataplane: Some(overlay_from_dataplane),
+            overlay_from_dataplane: Some((overlay_from_dataplane, to_netstack)),
             host_guard: None,
             peers: None,
             last_lan_subnets: Vec::new(),
@@ -2714,7 +2718,7 @@ impl TunActor {
 
         // Build the device exactly once: the first map with a node `.take()`s the overlay
         // halves; subsequent updates find them gone and short-circuit.
-        let (Some(up), Some(down)) = (
+        let (Some(up), Some((mut down, to_netstack))) = (
             self.overlay_to_dataplane.take(),
             self.overlay_from_dataplane.take(),
         ) else {
@@ -2797,9 +2801,9 @@ impl TunActor {
             self_disco,
         ));
 
-        // DOWN: dataplane -> device.
+        // DOWN: dataplane -> {sockets of this process | device}. The dataplane has checked the
+        // source and applied the packet filter.
         let dev_down = device.clone();
-        let mut down = down;
         self.joinset.spawn(async move {
             while let Some(bufs) = down.recv().await {
                 let bufs: Vec<_> = bufs
@@ -2815,6 +2819,7 @@ impl TunActor {
                         }
                     })
                     .collect();
+                let bufs = to_netstack.divert(bufs);
                 if bufs.is_empty() {
                     continue;
                 }
@@ -8084,6 +8089,10 @@ mod tests {
                 down,
                 dns_health_tx,
                 router_health_tx,
+                crate::tun_endpoints::ToNetstack {
+                    endpoints: Default::default(),
+                    queue: tokio::sync::mpsc::unbounded_channel().0,
+                },
             ));
             // Wait for on_start subscriptions to complete.
             actor.wait_for_startup().await;

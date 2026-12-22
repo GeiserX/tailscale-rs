@@ -121,8 +121,8 @@ pub unsafe extern "C" fn ts_server_new(
 /// newly-allocated and must be freed with [`ts_string_free`](crate::ts_string_free).
 ///
 /// Idempotent: repeated calls return the same addresses and credentials (the listeners live for the
-/// [`server`]'s lifetime). Returns a negative number on error (e.g. TUN transport mode, or a bind
-/// failure — logged via `tracing`); in that case nothing is written.
+/// [`server`]'s lifetime). Returns a negative number on error (e.g. a bind failure —
+/// logged via `tracing`); in that case nothing is written.
 ///
 /// # Safety
 ///
