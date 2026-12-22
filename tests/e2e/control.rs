@@ -58,7 +58,7 @@ pub struct Node {
     /// Whether it may not open connections to its peers.
     jailed: bool,
     /// The prefixes it offers to route, once it has told control.
-    offered: Vec<String>,
+    pub offered: Vec<String>,
     /// What control lets it do, besides the defaults.
     caps: Value,
     peerapi_only: bool,

@@ -17,6 +17,8 @@
 mod control;
 mod derp;
 mod exit_node;
+#[cfg(all(feature = "tun", target_os = "linux"))]
+mod forward;
 mod jailed;
 mod nodes;
 mod self_dial;
