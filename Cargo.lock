@@ -2161,6 +2161,7 @@ version = "0.68.0"
 dependencies = [
  "if-addrs",
  "ipnet",
+ "libc",
  "serde_json",
  "thiserror 2.0.21",
  "tracing",

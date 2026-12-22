@@ -48,6 +48,28 @@ The following platforms and architectures are supported:
 - macOS (`ARM64`)
 - Windows (`x86_64`)
 
+### macOS: two versions in TUN mode
+
+Nodes on the same Mac keep their DNS settings apart with file locks and with the interface name in
+each setting. Versions before this one do neither. When a node of such a version starts or stops, it
+removes the DNS settings of every other node, and a newer node that starts or stops removes the
+settings of the older one. Update all nodes on a Mac together.
+
+### macOS: DNS settings that stay after a node stops
+
+The last node that stops on a Mac also removes the DNS settings of nodes that were killed. It waits up
+to 30 seconds for another process that is changing these settings. A process that dies stops blocking at
+once, so only a live process that hangs can make the wait run out. The node then removes only its own
+settings and logs a warning. The next start of a node in TUN mode removes the rest, and so does a call
+to `tailscale::clean_up_dns()`.
+
+`Device::shutdown` waits for all of this, but not longer than its timeout. Give it more than 30
+seconds, or no timeout, before you end the process.
+
+The lock files are in `/var/run/tailscale-rs`. If that directory exists but is a symlink, belongs to
+another user, or lets others write to it, a node does not install any DNS settings and reports the
+reason as a health warning.
+
 ### macOS: Local Network Privacy
 
 On macOS 15 and later, a process needs the Local Network permission before it can send to other

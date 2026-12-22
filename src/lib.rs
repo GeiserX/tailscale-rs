@@ -250,6 +250,9 @@ pub use ts_runtime::{
     TkaLogEntry, TkaWriteError, UnhealthyState, UnhealthyStateAction, WarnableCode, WatchError,
     WhoIs, WhoIsProto,
 };
+#[cfg(feature = "tun")]
+#[doc(inline)]
+pub use ts_runtime::{HostNetError, clean_up_dns};
 /// The interactive-login URL type returned by [`Device::pop_browser_url`].
 #[doc(inline)]
 pub use url::Url;
@@ -3203,6 +3206,10 @@ mod tests {
     use secrecy::ExposeSecret as _;
 
     use super::*;
+
+    // A program that depends only on this crate can name the function and its error.
+    #[cfg(feature = "tun")]
+    const _: fn() -> Result<(), crate::HostNetError> = crate::clean_up_dns;
 
     // `Device::new`/`new_with_secret` cannot be unit-tested end-to-end without a live control
     // server (registration). The only behavioral difference `new_with_secret` introduces over `new`
