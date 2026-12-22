@@ -1647,10 +1647,12 @@ impl MagicSock {
             tracing::debug!(%peer, %from, "not attributing a source another peer owns");
             return false;
         }
-        a2d.insert(from, peer);
-        let previous = lock(&self.lazy_sources).insert(peer, from);
+        // Kept under the IPv4 form, the key the netmap uses, so a later netmap entry for the same
+        // address replaces it whatever order they come in; receive looks this form up first.
+        a2d.insert(canonical, peer);
+        let previous = lock(&self.lazy_sources).insert(peer, canonical);
         if let Some(old) = previous
-            && old != from
+            && old != canonical
             && a2d.get(&old) == Some(&peer)
             && !candidates.contains(&old)
         {
@@ -1957,6 +1959,13 @@ impl MagicSock {
             if peer == previous {
                 *peer = *current;
             }
+        }
+        // The source learned from authenticated data moves with the attributions, or the next one
+        // learned under the new key could not release it (Go keeps both indexes on one endpoint,
+        // `peermap.go:209-228,262-264`).
+        let mut lazy = lock(&self.lazy_sources);
+        if let Some(addr) = lazy.remove(previous) {
+            lazy.insert(*current, addr);
         }
         true
     }
@@ -2581,9 +2590,12 @@ impl MagicSock {
 
         if !disco::looks_like_disco(datagram) {
             // WireGuard data: attribute it to the peer that owns this source address.
+            // The IPv4 form an IPv4-mapped source carries is looked up first: it is the key the
+            // netmap and authenticated-data attribution use.
             let from_disco = {
                 let a2d = self.addr_to_disco.lock().unwrap();
-                a2d.get(&from).copied()
+                let canonical = SocketAddr::new(from.ip().to_canonical(), from.port());
+                a2d.get(&canonical).or_else(|| a2d.get(&from)).copied()
             };
 
             let Some(from_disco) = from_disco else {
@@ -5784,23 +5796,37 @@ mod tests {
         }
         assert_eq!(a2d("198.51.100.9:41000"), Some(other));
 
+        let mut transport = vec![4u8, 0, 0, 0];
+        transport.extend([0x55; 44]);
         let first = "[::ffff:198.51.100.7]:41000";
         assert!(
             fx.node
                 .learn_authenticated_source(peer, first.parse().unwrap())
         );
-        assert_eq!(a2d(first), Some(peer), "kept in the form data arrives in");
+        assert_eq!(
+            a2d("198.51.100.7:41000"),
+            Some(peer),
+            "kept under the IPv4 form"
+        );
+        let data = fx.receive(&transport, first.parse().unwrap()).await;
+        assert_eq!(data.map(|d| d.from_disco), Some(peer));
         let second = "[::ffff:198.51.100.8]:41000";
         assert!(
             fx.node
                 .learn_authenticated_source(peer, second.parse().unwrap())
         );
-        assert_eq!(a2d(second), Some(peer));
+        assert_eq!(a2d("198.51.100.8:41000"), Some(peer));
         assert_eq!(
-            a2d(first),
+            a2d("198.51.100.7:41000"),
             None,
             "a newer learned source releases the older"
         );
+
+        // The netmap later gives the same address, in its IPv4 form, to another peer: it wins.
+        fx.node
+            .set_netmap_endpoints(other, [owned, "198.51.100.8:41000".parse().unwrap()]);
+        let data = fx.receive(&transport, second.parse().unwrap()).await;
+        assert_eq!(data.map(|d| d.from_disco), Some(other));
 
         fx.node.retain_peers(&[other].into_iter().collect());
         assert!(
@@ -5809,6 +5835,31 @@ mod tests {
         );
         assert_eq!(a2d(first), None, "a removed peer is not brought back");
         assert!(lock(&fx.node.paths).get(&peer).is_none());
+    }
+
+    /// The source learned from authenticated data moves with the peer's attributions when its disco
+    /// key rotates, so the next source learned under the new key releases it: rotating and roaming
+    /// again and again leaves one such source, not one per rotation (Go keeps both indexes on the
+    /// endpoint, `peermap.go:209-228,262-264`).
+    #[tokio::test]
+    async fn a_learned_source_follows_a_disco_key_rotation() {
+        let fx = LanFixture::new().await;
+        let mut key = fx.peer_disco.public_key();
+        fx.node.set_netmap_endpoints(key, []);
+        for round in 1..=3u8 {
+            let source: SocketAddr = format!("198.51.100.{round}:41000").parse().unwrap();
+            assert!(fx.node.learn_authenticated_source(key, source));
+            let next = DiscoPrivateKey::random().public_key();
+            assert!(fx.node.changed_active_disco(&key, &next));
+            fx.node.retain_peers(&[next].into_iter().collect());
+            key = next;
+        }
+        let owned: Vec<_> = lock(&fx.node.addr_to_disco)
+            .iter()
+            .filter(|(_, owner)| **owner == key)
+            .map(|(addr, _)| *addr)
+            .collect();
+        assert_eq!(owned, vec!["198.51.100.3:41000".parse().unwrap()]);
     }
 
     /// A peer that held a full learned set of stale sources moves to a new address and changes its
