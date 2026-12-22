@@ -787,8 +787,7 @@ impl PeerPaths {
     ///
     /// Prune timed-out probes to bound the map even when the peer never replies.
     pub fn note_ping_sent(&mut self, tx_id: TxId, to: SocketAddr, sent: Instant) {
-        self.in_flight
-            .retain(|_, inflight| sent.saturating_duration_since(inflight.sent) < PING_TIMEOUT);
+        self.expire_pings(sent);
         self.in_flight.insert(
             tx_id,
             InFlight {
@@ -823,6 +822,7 @@ impl PeerPaths {
         // confirms the address we pinged. Kept in the signature for the caller's recv path, and so
         // the deliberate non-use is documented at the boundary rather than silently dropped.
         let _ = from;
+        self.expire_pings(now);
         let InFlight { to, sent, .. } = self.in_flight.remove(&tx_id)?;
         let latency = now.saturating_duration_since(sent);
         // Go's timer removes the transaction even if we never send another ping
@@ -847,6 +847,63 @@ impl PeerPaths {
         match self.trust_until {
             Some(until) if now <= until => self.best,
             _ => None,
+        }
+    }
+
+    /// The last confirmed direct address once its trust has lapsed, else `None`.
+    ///
+    /// Go keeps `bestAddr` after `trustBestAddrUntil` passes, and while it is untrusted sends each
+    /// packet to it **and** over DERP (`endpoint.addrForSendLocked`, `endpoint.go:635-652`; the two
+    /// sends at `endpoint.go:1150-1200`). The address goes only when Go clears it: a rebind
+    /// ([`invalidate_best`](Self::invalidate_best)), a bad-endpoint send error
+    /// ([`note_bad_endpoint`](Self::note_bad_endpoint)) or the netmap dropping it. `None` while
+    /// the path is trusted: [`best_addr`](Self::best_addr) answers then.
+    ///
+    /// A ping to that address that goes unanswered for [`PING_TIMEOUT`] while it is untrusted
+    /// clears it, as Go's `discoPingTimeout` does (`endpoint.go:1249-1264`), so a dead address
+    /// stops getting copies once the pings that would revive it have timed out.
+    pub fn untrusted_best_addr(&mut self, now: Instant) -> Option<SocketAddr> {
+        self.expire_pings(now);
+        match self.best_addr(now) {
+            Some(_) => None,
+            None => self.best,
+        }
+    }
+
+    /// Drop the pings whose [`PING_TIMEOUT`] has passed by `now`, as Go's per-ping timer does
+    /// (`endpoint.go:1411-1415`). A timed-out ping to the best address clears it when the address
+    /// was untrusted at the moment the ping timed out (`discoPingTimeout`, `endpoint.go:1249-1264`).
+    /// A pong that has since made the address trusted again keeps it: its trust runs past that
+    /// moment.
+    fn expire_pings(&mut self, now: Instant) {
+        let (best, trust_until) = (self.best, self.trust_until);
+        let mut clear_best = false;
+        self.in_flight.retain(|_, inflight| {
+            let deadline = inflight.sent + PING_TIMEOUT;
+            if now < deadline {
+                return true;
+            }
+            if Some(inflight.to) == best && trust_until.is_none_or(|until| deadline > until) {
+                clear_best = true;
+            }
+            false
+        });
+        if clear_best {
+            tracing::debug!(
+                ?best,
+                "magicsock: ping to the untrusted best address timed out"
+            );
+            self.best = None;
+            self.trust_until = None;
+        }
+    }
+
+    /// Test-only: let the best path's trust lapse now, keeping the address, as `TRUST_DURATION`
+    /// passing without a pong does.
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn lapse_trust_for_test(&mut self) {
+        if self.trust_until.is_some() {
+            self.trust_until = Instant::now().checked_sub(Duration::from_millis(1));
         }
     }
 
@@ -2142,6 +2199,97 @@ mod tests {
             p.candidate_addrs(),
             vec![addr],
             "but the candidate set survives a rebind too"
+        );
+    }
+
+    /// Go keeps `bestAddr` once its trust lapses and keeps sending to it (with a DERP copy) until
+    /// something clears it (`endpoint.go:635-652`). The lapsed address is reported only while
+    /// untrusted, and goes on a rebind or a bad-endpoint error, as Go's `clearBestAddrLocked`.
+    #[test]
+    fn a_lapsed_best_address_is_kept_until_cleared() {
+        let mut p = PeerPaths::default();
+        let addr: SocketAddr = "203.0.113.1:41641".parse().unwrap();
+        p.add_netmap_candidates([addr]);
+        let t0 = Instant::now();
+        p.note_ping_sent(tx(1), addr, t0);
+        p.note_pong(tx(1), addr, t0 + Duration::from_millis(5));
+
+        let trusted = t0 + Duration::from_millis(6);
+        assert_eq!(p.best_addr(trusted), Some(addr));
+        assert_eq!(
+            p.untrusted_best_addr(trusted),
+            None,
+            "trusted: not untrusted"
+        );
+
+        let lapsed = t0 + TRUST_DURATION + Duration::from_secs(1);
+        assert_eq!(p.best_addr(lapsed), None);
+        assert_eq!(
+            p.untrusted_best_addr(lapsed),
+            Some(addr),
+            "Go keeps bestAddr"
+        );
+
+        let mut bad = PeerPaths::default();
+        bad.add_netmap_candidates([addr]);
+        bad.note_ping_sent(tx(2), addr, t0);
+        bad.note_pong(tx(2), addr, t0 + Duration::from_millis(5));
+        bad.note_bad_endpoint(addr);
+        assert_eq!(
+            bad.untrusted_best_addr(lapsed),
+            None,
+            "a bad endpoint clears it"
+        );
+
+        p.invalidate_best();
+        assert_eq!(p.untrusted_best_addr(lapsed), None, "a rebind clears it");
+    }
+
+    /// Go's `discoPingTimeout` (`endpoint.go:1249-1264`): a ping to the untrusted best address that
+    /// times out clears it, so copies to a dead address stop. A ping that times out while the best
+    /// is still trusted, or a pong that makes it trusted again first, keeps it.
+    #[test]
+    fn a_timed_out_ping_clears_an_untrusted_best_address() {
+        let addr: SocketAddr = "203.0.113.1:41641".parse().unwrap();
+        let t0 = Instant::now();
+        let lapsed = t0 + TRUST_DURATION + Duration::from_secs(1);
+        let confirmed = || {
+            let mut p = PeerPaths::default();
+            p.add_netmap_candidates([addr]);
+            p.note_ping_sent(tx(1), addr, t0);
+            p.note_pong(tx(1), addr, t0 + Duration::from_millis(5));
+            p
+        };
+
+        // Pinged after the lapse, never answered.
+        let mut p = confirmed();
+        p.note_ping_sent(tx(2), addr, lapsed);
+        assert_eq!(
+            p.untrusted_best_addr(lapsed + Duration::from_secs(1)),
+            Some(addr)
+        );
+        assert_eq!(
+            p.untrusted_best_addr(lapsed + PING_TIMEOUT),
+            None,
+            "timed out"
+        );
+        assert_eq!(p.stored_best(), None);
+
+        // The ping timed out while the address was still trusted: Go keeps it.
+        let mut p = confirmed();
+        p.note_ping_sent(tx(2), addr, t0 + Duration::from_millis(10));
+        assert_eq!(p.untrusted_best_addr(lapsed), Some(addr));
+
+        // A pong to a later ping made it trusted again before the first ping timed out.
+        let mut p = confirmed();
+        p.note_ping_sent(tx(2), addr, lapsed);
+        p.note_ping_sent(tx(3), addr, lapsed + Duration::from_secs(1));
+        p.note_pong(tx(3), addr, lapsed + Duration::from_secs(2));
+        let later = lapsed + PING_TIMEOUT + Duration::from_secs(1);
+        assert_eq!(
+            p.best_addr(later),
+            Some(addr),
+            "the newly trusted path survives"
         );
     }
 

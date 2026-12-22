@@ -503,6 +503,13 @@ impl DataplaneActor {
         self.dataplane.process_unattributed(packets).await
     }
 
+    /// Send already encrypted packets to `peer` over its DERP transport; see
+    /// [`ts_dataplane::async_tokio::DataPlane::send_via_derp`]. Returns whether it had one.
+    #[message]
+    pub async fn send_via_derp(&self, peer: PeerId, packets: Vec<PacketMut>) -> bool {
+        self.dataplane.send_via_derp(peer, packets).await
+    }
+
     /// Install (`Some`) or clear (`None`) the debug packet-capture hook on the running dataplane.
     /// `Some(hook)` begins teeing every plaintext packet crossing the datapath to `hook`; `None`
     /// stops capture. Mirrors Go `tstun.Wrapper.InstallCaptureHook` / `ClearCaptureSink`.
@@ -594,12 +601,13 @@ impl Message<PeerRouteUpdate> for DataplaneActor {
     }
 }
 
-/// Replace the dataplane's outbound routes with `routes`: the overlay table, the underlay table
-/// and each peer's DERP transport.
+/// Replace the dataplane's outbound routes with `routes`: the overlay table, the underlay table,
+/// each peer's DERP transport and the untrusted-path copies.
 fn install_peer_routes(dp: &mut ts_dataplane::DataPlane, routes: &PeerRoutesInner) {
     dp.or_out.swap(routes.overlay_out_routes.clone());
     dp.ur_out.table = routes.underlay_routes.clone();
     dp.derp_routes = routes.derp_routes.clone();
+    dp.udp_mirror_routes = routes.udp_mirror_routes.clone();
 }
 
 impl Message<SelfRouteUpdate> for DataplaneActor {
@@ -798,6 +806,7 @@ fn apply_snapshot(
             dp.or_out.swap(Default::default());
             dp.ur_out.table = Default::default();
             dp.derp_routes = Default::default();
+            dp.udp_mirror_routes = Default::default();
             tracing::warn!("the tunnel is withdrawn: this node's key is expired or it was removed");
         }
         kept.snapshot = Some(msg.clone());
@@ -1692,6 +1701,31 @@ mod tests {
         assert!(!targets.contains_key(&b));
     }
 
+    /// Packets handed back after a lapsed send go to the peer's DERP transport, and nowhere for a
+    /// peer without one.
+    #[tokio::test]
+    async fn send_via_derp_uses_the_peer_derp_transport() {
+        let dp = ts_dataplane::async_tokio::DataPlane::new(ts_tunnel::NodeKeyPair::new());
+        let (direct, mut direct_rx, _) = dp.new_underlay_transport().await;
+        let (derp, mut derp_rx, _) = dp.new_underlay_transport().await;
+        {
+            let mut inner = dp.inner().await;
+            inner.ur_out.table.insert(PeerId(1), direct);
+            inner.derp_routes.insert(PeerId(1), derp);
+        }
+        assert!(
+            dp.send_via_derp(PeerId(1), vec![PacketMut::from(&b"x"[..])])
+                .await
+        );
+        let (peer, pkts) = derp_rx.try_recv().expect("sent over DERP");
+        assert_eq!((peer, pkts[0].as_ref()), (PeerId(1), &b"x"[..]));
+        assert!(direct_rx.try_recv().is_err());
+        assert!(
+            !dp.send_via_derp(PeerId(2), vec![PacketMut::from(&b"y"[..])])
+                .await
+        );
+    }
+
     /// A route update replaces both underlay tables: a DERP transport the new update no longer
     /// names is gone, and one it names is installed.
     #[test]
@@ -1701,17 +1735,20 @@ mod tests {
         let mut dp = ts_dataplane::DataPlane::new(ts_tunnel::NodeKeyPair::new());
         dp.ur_out.table.insert(dropped, derp);
         dp.derp_routes.insert(dropped, derp);
+        dp.udp_mirror_routes.insert(dropped, direct);
 
         install_peer_routes(
             &mut dp,
             &PeerRoutesInner {
                 underlay_routes: HashMap::from([(kept, direct)]),
                 derp_routes: HashMap::from([(kept, derp)]),
+                udp_mirror_routes: HashMap::from([(kept, direct)]),
                 overlay_out_routes: Default::default(),
             },
         );
         assert_eq!(dp.ur_out.table, HashMap::from([(kept, direct)]));
         assert_eq!(dp.derp_routes, HashMap::from([(kept, derp)]));
+        assert_eq!(dp.udp_mirror_routes, HashMap::from([(kept, direct)]));
     }
 
     /// An instant `secs` after a base well above the expiry manager's clock floor.
@@ -1964,6 +2001,7 @@ mod tests {
         PeerRoutesInner {
             underlay_routes: HashMap::from([(peer, UnderlayTransportId(underlay))]),
             derp_routes: HashMap::from([(peer, UnderlayTransportId(underlay))]),
+            udp_mirror_routes: HashMap::new(),
             overlay_out_routes: overlay,
         }
     }

@@ -452,6 +452,7 @@ impl Rig {
         let inner = PeerRoutesInner {
             underlay_routes,
             derp_routes,
+            udp_mirror_routes: Default::default(),
             overlay_out_routes: overlay,
         };
         self.env

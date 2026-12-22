@@ -330,6 +330,9 @@ async fn bind_underlay_addr(
 pub struct DirectManager {
     sock: Option<Arc<MagicSock>>,
     transport_id: Option<UnderlayTransportId>,
+    /// The send-only transport that carries the UDP copy of an untrusted direct path
+    /// ([`run_untrusted_copies`]). `None` exactly when `transport_id` is.
+    untrusted_transport_id: Option<UnderlayTransportId>,
     peer_db: Arc<RwLock<Option<Arc<PeerDb>>>>,
     /// Retained so the `RebindAndReprobe` handler can fetch the current v4 STUN servers
     /// ([`Multiderp::stun_servers_v4`]) and fire an immediate STUN sweep right after the rebind —
@@ -414,6 +417,25 @@ impl DirectManager {
         self.sock
             .as_ref()
             .is_some_and(|sock| learn_source(sock, &self.peer_db, peer, from))
+    }
+
+    /// The id of the send-only transport that carries the UDP copy of a peer whose direct path is
+    /// untrusted ([`ts_dataplane::DataPlane::udp_mirror_routes`]). `None` exactly when
+    /// [`direct_transport_id`](Self::direct_transport_id) is.
+    #[message]
+    pub fn untrusted_transport_id(&self) -> Option<UnderlayTransportId> {
+        self.untrusted_transport_id
+    }
+
+    /// Of the given peers, those with no trusted send path but a last confirmed direct address
+    /// ([`MagicSock::untrusted_direct_addr`]): Go sends to that address and over DERP
+    /// (`endpoint.go:635-652`). Disjoint from [`peers_with_send_path`](Self::peers_with_send_path)
+    /// at any one instant; a caller asking both in turn can see a peer move between them.
+    #[message]
+    pub fn peers_with_untrusted_direct_addr(&self, ids: Vec<PeerId>) -> HashSet<PeerId> {
+        self.peers_where(ids, MagicSock::untrusted_direct_addr)
+            .into_keys()
+            .collect()
     }
 
     /// Of the given peers, return those the magicsock currently has a trusted send path for: a
@@ -791,6 +813,7 @@ async fn run_direct(
     mut from_dataplane: UnderlayFromDataplane,
     to_dataplane: UnderlayToDataplane,
     path_lost: Arc<tokio::sync::Notify>,
+    mut derp_handoff: Option<DerpHandoffBridge>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
     // The WG core is a single owner even without RX batching. With the opt-in RX batching
@@ -829,11 +852,82 @@ async fn run_direct(
                     break;
                 };
 
+                let peer = from_net.0;
                 match transport.send([from_net]).await {
                     Ok(()) => {}
                     Err(ts_magicsock::Error::NoPath) => path_lost.notify_one(),
                     Err(e) => tracing::trace!(error = %e, "sending direct packet"),
                 }
+                if let Some(bridge) = derp_handoff.as_mut() {
+                    bridge.forward(peer);
+                }
+            }
+        }
+    }
+}
+
+/// Send the UDP copies of packets to peers whose direct path is untrusted
+/// ([`MagicSock::send_wireguard_untrusted`]). The same packets go over DERP, so a copy that finds no
+/// address is dropped without asking for a route change, and nothing is ever received here:
+/// `_to_dataplane` is held only so the dataplane keeps the transport registered.
+async fn run_untrusted_copies(
+    sock: Arc<MagicSock>,
+    lookup: DiscoPeerLookup,
+    mut from_dataplane: UnderlayFromDataplane,
+    _to_dataplane: UnderlayToDataplane,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    while !*shutdown.borrow() {
+        tokio::select! {
+            _ = shutdown.changed() => break,
+            batch = from_dataplane.recv() => {
+                let Some((peer, pkts)) = batch else {
+                    tracing::warn!("untrusted-path copy queue closed");
+                    break;
+                };
+                let Some(disco) = PeerLookup::<PeerId, DiscoPublicKey>::lookup_key(&lookup, peer)
+                else {
+                    continue;
+                };
+                let pkts: Vec<_> = pkts.into_iter().collect();
+                if let Err(e) = sock.send_wireguard_untrusted(&disco, &pkts).await {
+                    tracing::trace!(error = %e, "sending an untrusted-path copy");
+                }
+            }
+        }
+    }
+}
+
+/// How many batches a lapsed send may hand to DERP before more are dropped. Only the sends between
+/// a trust lapse and the route change that follows it come here.
+const DERP_HANDOFF_QUEUE: usize = 64;
+
+/// Carries the packets a direct send found no trusted path for
+/// ([`MagicSock::subscribe_derp_handoff`]) to DERP under the peer that send was for.
+///
+/// [`run_direct`] sends one peer's batch at a time and awaits it, and magicsock hands a lapsed
+/// batch off during that send, so whatever is queued once the send returns is that peer's. Its
+/// `PeerId` is kept rather than looked up again from the disco key, which two peers can share or
+/// which can change owner meanwhile: Go sends to DERP under the endpoint's own public key
+/// (`endpoint.go:1192-1196`).
+struct DerpHandoffBridge {
+    from_sock: tokio::sync::mpsc::Receiver<(DiscoPublicKey, Vec<ts_packet::PacketMut>)>,
+    to_derp: tokio::sync::mpsc::Sender<(PeerId, Vec<ts_packet::PacketMut>)>,
+}
+
+impl DerpHandoffBridge {
+    /// Pass what the send to `peer` handed off on to DERP. A retried handshake is left out: the
+    /// dataplane already copied it to the peer's DERP transport when it routed it direct
+    /// (`DataPlane::route_mirroring_retries`), and Go sends one packet to DERP once
+    /// (`endpoint.go:638-651,1192-1196`).
+    fn forward(&mut self, peer: PeerId) {
+        while let Ok((_, packets)) = self.from_sock.try_recv() {
+            let packets: Vec<_> = packets
+                .into_iter()
+                .filter(|p| !ts_tunnel::is_retry(p.as_ref()))
+                .collect();
+            if !packets.is_empty() && self.to_derp.try_send((peer, packets)).is_err() {
+                tracing::debug!(?peer, "DERP hand-off queue full, dropping a lapsed batch");
             }
         }
     }
@@ -898,6 +992,29 @@ fn learn_source(
         }
     };
     sock.learn_authenticated_source(disco, from)
+}
+
+/// Send over DERP the packets a direct send found no trusted path for ([`DerpHandoffBridge`]).
+/// The route updater moves the peer to DERP right after, but Go sends that very packet over DERP
+/// too (`endpoint.go:635-652,1189-1200`).
+async fn run_derp_handoff<S, SFut>(
+    mut rx: tokio::sync::mpsc::Receiver<(PeerId, Vec<ts_packet::PacketMut>)>,
+    send: S,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) where
+    S: Fn(PeerId, Vec<ts_packet::PacketMut>) -> SFut,
+    SFut: Future<Output = ()>,
+{
+    while !*shutdown.borrow() {
+        let (peer, packets) = tokio::select! {
+            _ = shutdown.changed() => break,
+            next = rx.recv() => match next {
+                Some(next) => next,
+                None => break,
+            },
+        };
+        send(peer, packets).await;
+    }
 }
 
 fn receive_batching_enabled() -> bool {
@@ -1580,6 +1697,7 @@ impl kameo::Actor for DirectManager {
                 return Ok(Self {
                     sock: None,
                     transport_id: None,
+                    untrusted_transport_id: None,
                     peer_db,
                     multiderp,
                     stun_cursor,
@@ -1601,11 +1719,45 @@ impl kameo::Actor for DirectManager {
             .with_receive_batching(receive_batching_enabled())
             .with_key_lookup(DiscoPeerLookup(peer_db.clone()));
 
+        let (to_derp, derp_rx) = tokio::sync::mpsc::channel(DERP_HANDOFF_QUEUE);
         tasks.spawn(run_direct(
             transport,
             from_dataplane,
             to_dataplane,
             env.send_path_lost.clone(),
+            Some(DerpHandoffBridge {
+                from_sock: sock.subscribe_derp_handoff(DERP_HANDOFF_QUEUE),
+                to_derp,
+            }),
+            env.shutdown.clone(),
+        ));
+        tasks.spawn(run_derp_handoff(
+            derp_rx,
+            {
+                let dataplane = dataplane.clone();
+                move |peer, packets| {
+                    let dataplane = dataplane.clone();
+                    async move {
+                        if !matches!(
+                            dataplane
+                                .ask(crate::dataplane::SendViaDerp { peer, packets })
+                                .await,
+                            Ok(true)
+                        ) {
+                            tracing::trace!(?peer, "no DERP route for a lapsed batch");
+                        }
+                    }
+                }
+            },
+            env.shutdown.clone(),
+        ));
+        let (untrusted_transport_id, untrusted_from_dataplane, untrusted_to_dataplane) =
+            dataplane.ask(NewUnderlayTransport).await?;
+        tasks.spawn(run_untrusted_copies(
+            sock.clone(),
+            DiscoPeerLookup(peer_db.clone()),
+            untrusted_from_dataplane,
+            untrusted_to_dataplane,
             env.shutdown.clone(),
         ));
         tasks.spawn(run_unattributed(
@@ -1736,6 +1888,7 @@ impl kameo::Actor for DirectManager {
         Ok(Self {
             sock: Some(sock),
             transport_id: Some(transport_id),
+            untrusted_transport_id: Some(untrusted_transport_id),
             peer_db,
             multiderp: multiderp_for_field,
             stun_cursor,
@@ -2202,6 +2355,7 @@ mod tests {
             from_dataplane,
             to_dataplane,
             path_lost.clone(),
+            None,
             shutdown,
         ));
         tx.send((PeerId(1), vec![ts_packet::PacketMut::from(vec![0u8])]))
@@ -2335,6 +2489,205 @@ mod tests {
         assert!(!sock.learn_authenticated_source(own, addr(4)));
         drop(tx);
         task.await.unwrap();
+    }
+
+    /// The untrusted-path copies go to the peer's last direct address (Go sends an untrusted
+    /// `bestAddr` its copy, `endpoint.go:635-652,1150-1158`), and a copy for a peer with no address
+    /// asks for no route rebuild: the DERP copy is the one that must arrive.
+    #[tokio::test]
+    async fn untrusted_copies_go_to_the_last_direct_address() {
+        let sock = Arc::new(
+            MagicSock::bind(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                DiscoPrivateKey::random(),
+                NodePrivateKey::random().public_key(),
+            )
+            .await
+            .unwrap(),
+        );
+        let target = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let (lapsed, unknown) = (
+            DiscoPrivateKey::random().public_key(),
+            DiscoPrivateKey::random().public_key(),
+        );
+        let mut db = PeerDb::default();
+        let lapsed_id = db.upsert(&node_with_keys(
+            lapsed,
+            NodePrivateKey::random().public_key(),
+            "lapsed",
+        ));
+        let mut unknown_node =
+            node_with_keys(unknown, NodePrivateKey::random().public_key(), "unknown");
+        unknown_node.id = 2;
+        unknown_node.tailnet_address = TailnetAddress {
+            ipv4: "100.64.0.10/32".parse().unwrap(),
+            ipv6: "fd7a::10/128".parse().unwrap(),
+        };
+        let unknown_id = db.upsert(&unknown_node);
+        sock.confirm_direct_path_for_test(lapsed, target.local_addr().unwrap());
+        sock.lapse_direct_trust_for_test(&lapsed);
+
+        let (from_dataplane, tx) = UnderlayFromDataplane::for_test(PeerActivity::default());
+        let (to_dataplane, _rx) = UnderlayToDataplane::for_test(PeerActivity::default());
+        let (_shutdown_tx, shutdown) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(run_untrusted_copies(
+            sock,
+            DiscoPeerLookup(Arc::new(RwLock::new(Some(Arc::new(db))))),
+            from_dataplane,
+            to_dataplane,
+            shutdown,
+        ));
+        tx.send((unknown_id, vec![ts_packet::PacketMut::from(&b"none"[..])]))
+            .unwrap();
+        tx.send((lapsed_id, vec![ts_packet::PacketMut::from(&b"copy"[..])]))
+            .unwrap();
+        let mut buf = [0u8; 16];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(5), target.recv_from(&mut buf))
+            .await
+            .expect("the copy reaches the last direct address")
+            .unwrap();
+        assert_eq!(&buf[..n], b"copy");
+        assert!(
+            !task.is_finished(),
+            "a copy with no address does not end the loop"
+        );
+        task.abort();
+    }
+
+    /// A lapsed batch handed back by magicsock goes to the peer's DERP send, for a known peer only.
+    #[tokio::test]
+    async fn a_lapsed_batch_is_sent_over_derp() {
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let (sent_tx, mut sent) = tokio::sync::mpsc::unbounded_channel();
+        let (_shutdown_tx, shutdown) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(run_derp_handoff(
+            rx,
+            move |peer, packets: Vec<ts_packet::PacketMut>| {
+                sent_tx.send((peer, packets.len())).unwrap();
+                async {}
+            },
+            shutdown,
+        ));
+        let pkt = || ts_packet::PacketMut::from(&b"p"[..]);
+        tx.send((PeerId(3), vec![pkt(), pkt()])).await.unwrap();
+        drop(tx);
+        task.await.unwrap();
+        assert_eq!(sent.try_recv().ok(), Some((PeerId(3), 2)));
+        assert!(sent.try_recv().is_err());
+    }
+
+    /// A direct underlay standing in for magicsock when a peer's trust has lapsed: every send hands
+    /// its packets off to DERP under `disco` and reports no path.
+    struct LapsedTransport {
+        disco: DiscoPublicKey,
+        handoff: tokio::sync::mpsc::Sender<(DiscoPublicKey, Vec<ts_packet::PacketMut>)>,
+    }
+
+    impl UnderlayTransport for LapsedTransport {
+        type PeerKey = PeerId;
+        type Error = ts_magicsock::Error;
+
+        async fn send(
+            &self,
+            batch: impl ts_transport::BatchSendIter<PeerId>,
+        ) -> Result<(), ts_magicsock::Error> {
+            for (_, pkts) in batch.batch_iter() {
+                self.handoff
+                    .try_send((self.disco, pkts.into_iter().collect()))
+                    .unwrap();
+            }
+            Err(ts_magicsock::Error::NoPath)
+        }
+
+        async fn recv(
+            &self,
+        ) -> impl ts_transport::BatchRecvIter<PeerId, Error = ts_magicsock::Error> {
+            std::future::pending::<
+                Vec<Result<(PeerId, Vec<ts_packet::PacketMut>), ts_magicsock::Error>>,
+            >()
+            .await
+        }
+    }
+
+    /// A lapsed batch goes to DERP under the peer it was sent for, even when its disco key is one
+    /// the peer db elects for another node: two node keys can share a disco key, and Go sends under
+    /// the endpoint's own public key (`endpoint.go:1192-1196`). A retried handshake is not sent
+    /// again, as the dataplane already copied it to DERP (`endpoint.go:638-651`).
+    #[tokio::test]
+    async fn a_lapsed_batch_goes_to_derp_under_the_peer_it_was_sent_for() {
+        let shared = DiscoPrivateKey::random().public_key();
+        let mut db = PeerDb::default();
+        let node = |id: i64| {
+            let mut node = node_with_keys(
+                shared,
+                NodePrivateKey::random().public_key(),
+                &format!("n{id}"),
+            );
+            node.id = id;
+            node.addresses = vec![format!("100.64.0.{id}/32").parse().unwrap()];
+            node.tailnet_address = TailnetAddress {
+                ipv4: format!("100.64.0.{id}/32").parse().unwrap(),
+                ipv6: format!("fd7a::{id}/128").parse().unwrap(),
+            };
+            node
+        };
+        let first = db.upsert(&node(1));
+        let second = db.upsert(&node(2));
+        let (elected, ..) = db.peer_by_known_disco_key(&shared).unwrap();
+        let sent_for = if elected == first { second } else { first };
+        let db = Arc::new(RwLock::new(Some(Arc::new(db))));
+        assert_ne!(
+            PeerLookup::<DiscoPublicKey, PeerId>::lookup_key(&DiscoPeerLookup(db), shared),
+            Some(sent_for),
+            "a lookup by disco key names the other peer"
+        );
+
+        let (handoff_tx, from_sock) = tokio::sync::mpsc::channel(4);
+        let (to_derp, mut derp) = tokio::sync::mpsc::channel(4);
+        let (from_dataplane, tx) = UnderlayFromDataplane::for_test(PeerActivity::default());
+        let (to_dataplane, _rx) = UnderlayToDataplane::for_test(PeerActivity::default());
+        let path_lost = Arc::new(tokio::sync::Notify::new());
+        let (_shutdown_tx, shutdown) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(run_direct(
+            LapsedTransport {
+                disco: shared,
+                handoff: handoff_tx,
+            },
+            from_dataplane,
+            to_dataplane,
+            path_lost.clone(),
+            Some(DerpHandoffBridge { from_sock, to_derp }),
+            shutdown,
+        ));
+        let mut retry = vec![1u8, 0, 0, 0];
+        retry.extend([0u8; 144]);
+        retry[3] = 0x80;
+        assert!(
+            ts_tunnel::is_retry(&retry),
+            "the test needs a retry-marked initiation"
+        );
+        let data = ts_packet::PacketMut::from(vec![4u8; 48]);
+        tx.send((
+            sent_for,
+            vec![ts_packet::PacketMut::from(retry), data.clone()],
+        ))
+        .unwrap();
+        let (peer, packets) = tokio::time::timeout(Duration::from_secs(5), derp.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(peer, sent_for, "the batch keeps the peer it was sent for");
+        assert_eq!(
+            packets
+                .iter()
+                .map(|p| p.as_ref().to_vec())
+                .collect::<Vec<_>>(),
+            vec![data.as_ref().to_vec()],
+            "the retry already has its DERP copy"
+        );
+        task.abort();
     }
 
     #[tokio::test]

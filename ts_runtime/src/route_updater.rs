@@ -54,6 +54,10 @@ pub struct RouteUpdater {
     /// TOCTOU) on every recompute. `None` only if the direct manager was unreachable at startup —
     /// in which case we never route over magicsock (fail-closed to DERP).
     direct_tid: Option<UnderlayTransportId>,
+    /// The send-only magicsock transport for the UDP copy of an untrusted direct path
+    /// ([`direct::DirectManager::untrusted_transport_id`]), fetched once at startup like
+    /// `direct_tid`. `None`: no copies, DERP only.
+    untrusted_tid: Option<UnderlayTransportId>,
     default_overlay_transport: OverlayTransportId,
     /// The forwarder netstack's overlay transport. Inbound packets for advertised subnet routes /
     /// the exit-node default route are delivered here (the any-IP forwarder netstack), while the
@@ -116,6 +120,14 @@ impl kameo::Actor for RouteUpdater {
             }
         };
 
+        let untrusted_tid = match direct.ask(direct::UntrustedTransportId).await {
+            Ok(tid) => tid,
+            Err(e) => {
+                tracing::error!(error = %e, "untrusted-path transport id unavailable at startup");
+                None
+            }
+        };
+
         spawn_recompute_ticker(
             actor_ref.downgrade(),
             env.send_path_lost.clone(),
@@ -126,6 +138,7 @@ impl kameo::Actor for RouteUpdater {
             multiderp,
             direct,
             direct_tid,
+            untrusted_tid,
             default_overlay_transport: default_transport,
             forwarder_overlay_transport: forwarder_transport,
             env,
@@ -199,6 +212,9 @@ pub struct PeerRoutesInner {
     /// Each peer's DERP transport, also for peers `underlay_routes` sends direct: retried
     /// handshakes are copied there ([`ts_dataplane::DataPlane::derp_routes`]).
     pub derp_routes: HashMap<PeerId, UnderlayTransportId>,
+    /// Peers with an untrusted direct path that kept its address, each with the transport that
+    /// sends the UDP copy of their packets ([`ts_dataplane::DataPlane::udp_mirror_routes`]).
+    pub udp_mirror_routes: HashMap<PeerId, UnderlayTransportId>,
     pub overlay_out_routes: ts_bart::Table<OutboundRouteAction>,
 }
 
@@ -228,6 +244,9 @@ struct UnderlayTables {
     routes: HashMap<PeerId, UnderlayTransportId>,
     /// Each peer's DERP transport, whatever `routes` says.
     derp: HashMap<PeerId, UnderlayTransportId>,
+    /// Peers whose direct path is untrusted but kept its address, each with the transport that
+    /// sends the UDP copy of their packets. Their `routes` entry is DERP when they have one.
+    udp_mirror: HashMap<PeerId, UnderlayTransportId>,
 }
 
 impl UnderlayTables {
@@ -242,7 +261,36 @@ impl UnderlayTables {
             }
             _ => derp.clone(),
         };
-        Self { routes, derp }
+        Self {
+            routes,
+            derp,
+            udp_mirror: HashMap::new(),
+        }
+    }
+
+    /// Add Go's untrusted send for the peers in `untrusted`: a peer with no trusted path whose last
+    /// direct address is still known gets each packet over DERP **and** to that address
+    /// (`endpoint.addrForSendLocked`, `endpoint.go:635-652`; `endpoint.send`, `:1150-1200`).
+    ///
+    /// The DERP route stays the route, so the packet that must arrive takes the path that does
+    /// not depend on the lapsed one, and the copy goes to `untrusted_tid`. A peer with no DERP
+    /// route is routed to `untrusted_tid` alone, as Go sends to the UDP address alone when the
+    /// DERP address is invalid. A peer that also has a trusted path (it can be in both sets when
+    /// they were read in turn) keeps that path and gets no copy. `None`: no copies.
+    fn with_untrusted(
+        mut self,
+        untrusted: &HashSet<PeerId>,
+        untrusted_tid: Option<UnderlayTransportId>,
+        send_ready: &HashSet<PeerId>,
+    ) -> Self {
+        let Some(tid) = untrusted_tid else {
+            return self;
+        };
+        for id in untrusted.difference(send_ready) {
+            self.udp_mirror.insert(*id, tid);
+            self.routes.entry(*id).or_insert(tid);
+        }
+        self
     }
 
     /// The route update these tables make with `overlay_out_routes`: the routed table and the
@@ -254,6 +302,7 @@ impl UnderlayTables {
         PeerRoutesInner {
             underlay_routes: self.routes,
             derp_routes: self.derp,
+            udp_mirror_routes: self.udp_mirror,
             overlay_out_routes,
         }
     }
@@ -441,7 +490,9 @@ impl RouteUpdater {
         // without a trusted path).
         let send_ready = match self
             .direct
-            .ask(direct::PeersWithSendPath { ids: peer_ids })
+            .ask(direct::PeersWithSendPath {
+                ids: peer_ids.clone(),
+            })
             .await
         {
             Ok(ready) => ready,
@@ -450,8 +501,21 @@ impl RouteUpdater {
                 HashSet::new()
             }
         };
+        // Peers whose direct path lapsed but kept its address: Go still sends to it, next to DERP.
+        let untrusted = match self
+            .direct
+            .ask(direct::PeersWithUntrustedDirectAddr { ids: peer_ids })
+            .await
+        {
+            Ok(untrusted) => untrusted,
+            Err(e) => {
+                tracing::error!(error = %e, "direct manager unavailable, no untrusted-path copies");
+                HashSet::new()
+            }
+        };
 
-        let tables = UnderlayTables::new(derp_underlay, &send_ready, self.direct_tid);
+        let tables = UnderlayTables::new(derp_underlay, &send_ready, self.direct_tid)
+            .with_untrusted(&untrusted, self.untrusted_tid, &send_ready);
 
         if !must_publish(force, &tables, &self.last_underlay) {
             tracing::trace!("routes unchanged, skipping republish");
@@ -849,7 +913,59 @@ mod tests {
             UnderlayTables {
                 routes: HashMap::from([(peer_a, direct), (peer_b, derp_b)]),
                 derp,
+                udp_mirror: HashMap::new(),
             }
+        );
+    }
+
+    /// Go's untrusted send (`endpoint.go:635-652`): a peer whose direct path lapsed but kept its
+    /// address stays routed over DERP and gets a copy to the untrusted-path transport; with no DERP
+    /// route it is routed to that transport alone; a peer with a trusted path keeps it and gets no
+    /// copy; with no untrusted-path transport nothing changes.
+    #[test]
+    fn an_untrusted_direct_peer_goes_over_derp_with_a_udp_copy() {
+        let (direct, untrusted_tid, derp) = (
+            UnderlayTransportId(99),
+            UnderlayTransportId(98),
+            UnderlayTransportId(1),
+        );
+        let (lapsed, lapsed_no_derp, trusted, derp_only) =
+            (PeerId(10), PeerId(11), PeerId(12), PeerId(13));
+        let derp_map = HashMap::from([(lapsed, derp), (trusted, derp), (derp_only, derp)]);
+        let ready = HashSet::from([trusted]);
+        // `trusted` is in both sets, as when it regained trust between the two reads.
+        let untrusted = HashSet::from([lapsed, lapsed_no_derp, trusted]);
+
+        let tables = UnderlayTables::new(derp_map.clone(), &ready, Some(direct)).with_untrusted(
+            &untrusted,
+            Some(untrusted_tid),
+            &ready,
+        );
+        assert_eq!(
+            tables.routes,
+            HashMap::from([
+                (lapsed, derp),
+                (lapsed_no_derp, untrusted_tid),
+                (trusted, direct),
+                (derp_only, derp),
+            ])
+        );
+        assert_eq!(
+            tables.udp_mirror,
+            HashMap::from([(lapsed, untrusted_tid), (lapsed_no_derp, untrusted_tid)])
+        );
+        assert_eq!(tables.derp, derp_map);
+        let update = tables.clone().into_peer_routes(Default::default());
+        assert_eq!(update.udp_mirror_routes, tables.udp_mirror);
+
+        let without = UnderlayTables::new(derp_map.clone(), &ready, Some(direct));
+        assert_eq!(
+            without.clone().with_untrusted(&untrusted, None, &ready),
+            without
+        );
+        assert!(
+            must_publish(false, &tables, &without),
+            "a peer starting or stopping the copy is a route change"
         );
     }
 
@@ -1138,6 +1254,47 @@ mod tests {
         let routes = h.settle(None, |r| !r.contains_key(&ids[0])).await;
         assert_eq!(routes.get(&ids[0]), None, "readiness lost, demoted");
         assert_eq!(routes.get(&ids[1]), Some(&h.tid), "direct peer unchanged");
+    }
+
+    /// The real actors over the real magicsock: a direct peer whose trust lapses keeps its address,
+    /// so the rebuild routes it to the untrusted-path transport (no DERP route resolves here, so
+    /// that copy is the only send, as Go sends to the UDP address alone without a DERP address).
+    /// Trust regained moves it back to the direct transport; a rebind, which clears the address,
+    /// withdraws it.
+    #[tokio::test]
+    async fn a_lapsed_direct_peer_is_sent_to_its_last_address() {
+        let mut h = Harness::start().await;
+        let untrusted_tid = h
+            .direct
+            .ask(direct::UntrustedTransportId)
+            .await
+            .unwrap()
+            .expect("the loopback underlay socket binds");
+        assert_ne!(untrusted_tid, h.tid);
+        let peer = disco();
+        let (state, ids) = snapshot(&[peer]);
+        let sock = h.sock().await;
+        sock.confirm_direct_path_for_test(peer, direct_addr(40020));
+        let tid = h.tid;
+        h.settle(Some(state), |r| r.get(&ids[0]) == Some(&tid))
+            .await;
+
+        sock.lapse_direct_trust_for_test(&peer);
+        let untrusted = h
+            .direct
+            .ask(direct::PeersWithUntrustedDirectAddr { ids: ids.clone() })
+            .await
+            .unwrap();
+        assert_eq!(untrusted, HashSet::from([ids[0]]));
+        h.settle(None, |r| r.get(&ids[0]) == Some(&untrusted_tid))
+            .await;
+
+        sock.confirm_direct_path_for_test(peer, direct_addr(40020));
+        h.settle(None, |r| r.get(&ids[0]) == Some(&tid)).await;
+
+        sock.lapse_direct_trust_for_test(&peer);
+        sock.rebind().await.unwrap();
+        h.settle(None, |r| !r.contains_key(&ids[0])).await;
     }
 
     /// The readiness query returns a relay-only peer; the status read `best_addrs` does not, and
