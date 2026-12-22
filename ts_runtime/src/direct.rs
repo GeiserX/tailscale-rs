@@ -39,6 +39,7 @@ use ts_transport::{
 
 use crate::{
     Env, Error,
+    control_runner::LinkState,
     dataplane::{
         DatapathActivity, DataplaneActor, NewUnderlayTransport, PeerActivity,
         UnderlayFromDataplane, UnderlayToDataplane,
@@ -379,6 +380,9 @@ pub struct DirectManager {
     relay_server: Arc<Mutex<relay_server::RelayServerController>>,
     /// The runtime's shutdown signal, for tasks started after `on_start`.
     shutdown: tokio::sync::watch::Receiver<bool>,
+    env: Env,
+    /// Whether the last [`LinkState`] had a network, to see it come back.
+    network_up: bool,
     tasks: JoinSet<()>,
 }
 
@@ -671,16 +675,33 @@ impl DirectManager {
     /// per-server fan-out live in one place.
     async fn stun_sweep_once(&self, sock: &MagicSock) {
         if stun_sweep_should_run(sock.is_bound(), &self.peer_db) {
-            // Go's `ReSTUN` re-runs `determineEndpoints`, the only place its endpoint tracker
-            // expires anything (`wgengine/magicsock/magicsock.go:1405`, `:3695`).
-            sock.expire_reflexive();
-            match self.multiderp.ask(multiderp::StunServersV4).await {
-                Ok((servers,)) => probe_stun_servers_once(sock, &servers, &self.stun_cursor).await,
-                Err(e) => {
-                    tracing::trace!(error = %e, "stun sweep: querying stun servers");
-                }
-            }
+            stun_sweep(sock, &self.multiderp, &self.stun_cursor, &self.env).await;
         }
+    }
+}
+
+/// The STUN sweep behind every trigger, periodic or not. While the network is down it does nothing,
+/// as Go's `updateNetInfo` (v1.106.0 `wgengine/magicsock/magicsock.go:1046-1053`), and the known
+/// addresses stay. The return of the network starts the next one, see
+/// `Message<LinkState>` on [`DirectManager`].
+async fn stun_sweep(
+    sock: &MagicSock,
+    multiderp: &ActorRef<Multiderp>,
+    cursor: &Mutex<usize>,
+    env: &Env,
+) {
+    if !env.network_up().await {
+        return;
+    }
+    // Expire reflexive addresses at the sweep, as Go's `determineEndpoints` does
+    // (`wgengine/magicsock/magicsock.go:1405`). Skipped sweeps expire nothing, so an idle node
+    // keeps advertising its last addresses.
+    sock.expire_reflexive();
+    // Best-effort: if multiderp is unavailable just skip this round (pong-harvest still runs),
+    // matching how the other loops treat multiderp send errors.
+    match multiderp.ask(multiderp::StunServersV4).await {
+        Ok((servers,)) => probe_stun_servers_once(sock, &servers, cursor).await,
+        Err(e) => tracing::trace!(error = %e, "querying stun servers from multiderp"),
     }
 }
 
@@ -1172,10 +1193,10 @@ async fn run_stun_prober(
     peer_db: Arc<RwLock<Option<Arc<PeerDb>>>>,
     multiderp: ActorRef<Multiderp>,
     stun_cursor: Arc<Mutex<usize>>,
-    activity: DatapathActivity,
     force_background_stun: Arc<AtomicBool>,
-    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    env: Env,
 ) {
+    let mut shutdown = env.shutdown.clone();
     // Re-randomize the delay every cycle (Go re-arms `periodicReSTUNTimer` with a fresh
     // `RandomDurationBetween(20s, 26s)` each time) rather than using a fixed `interval`, so the
     // sweep cadence is jittered and never a deterministic beat. No leading immediate sweep: Go's
@@ -1190,25 +1211,10 @@ async fn run_stun_prober(
                 // [`should_do_periodic_restun`]). On-wire-equivalent to Go stopping its periodic
                 // timer, and auto-resumes with no netmap change the moment a peer appears or
                 // traffic returns.
-                if !should_do_periodic_restun(&peer_db, &activity, &force_background_stun) {
+                if !should_do_periodic_restun(&peer_db, &env.datapath_activity, &force_background_stun) {
                     continue;
                 }
-
-                // Expire reflexive addresses at the sweep, as Go's `determineEndpoints` does
-                // (`wgengine/magicsock/magicsock.go:1405`). Skipped sweeps expire nothing, so an
-                // idle node keeps advertising its last addresses.
-                sock.expire_reflexive();
-
-                // Best-effort: if multiderp is unavailable just skip this round (pong-harvest
-                // still runs), matching how the other loops treat multiderp send errors.
-                let servers = match multiderp.ask(multiderp::StunServersV4).await {
-                    Ok((servers,)) => servers,
-                    Err(e) => {
-                        tracing::trace!(error = %e, "querying stun servers from multiderp");
-                        continue;
-                    }
-                };
-                probe_stun_servers_once(&sock, &servers, &stun_cursor).await;
+                stun_sweep(&sock, &multiderp, &stun_cursor, &env).await;
             }
         }
     }
@@ -1257,7 +1263,8 @@ fn stun_sweep_should_run(bound: bool, peer_db: &RwLock<Option<Arc<PeerDb>>>) -> 
 /// Whether the **periodic** STUN sweep should run this round — the fork's
 /// `shouldDoPeriodicReSTUNLocked`.
 ///
-/// Go's version has four stop conditions. Two are ported here:
+/// Go's version has four stop conditions. Two are ported here, and [`stun_sweep`] has a third, for
+/// every trigger: `c.networkDown()`.
 ///
 /// 1. **No peers** — [`stun_probe_should_run`], above.
 /// 2. **Datapath idle past [`SESSION_ACTIVE_TIMEOUT`]** — `idleFor > sessionActiveTimeout`, where
@@ -1274,16 +1281,14 @@ fn stun_sweep_should_run(bound: bool, peer_db: &RwLock<Option<Arc<PeerDb>>>) -> 
 /// as in Go. The override exists because the idle stop takes away today's behaviour, and this is
 /// control's only way to ask for it back.
 ///
-/// Go's other two arms are **not** ported:
+/// The rest is **not** ported:
 ///
 /// * **Zero private key** (`c.privateKey.IsZero()`, "not running") is structurally impossible in
 ///   this tree and is recorded here rather than implemented: the underlay socket is bound with a
 ///   real disco/node key pair before [`run_stun_prober`] is ever spawned (see the
 ///   [`bind_underlay_addr`] call in `on_start`, whose failure path leaves the manager inert with no
 ///   prober at all), so there is no state in which this task runs without a key.
-/// * **Network down / homeless** (`c.networkDown()`, `c.homeless`) needs an OS link-state backend
-///   `ts_netmon` does not have yet; it is deliberately left out rather than faked from something
-///   weaker, since guessing "the network is down" wrongly would stop STUN on a working node.
+/// * **Homeless** (`c.homeless`): this tree has no homeless mode.
 fn should_do_periodic_restun(
     peer_db: &RwLock<Option<Arc<PeerDb>>>,
     activity: &DatapathActivity,
@@ -1668,6 +1673,8 @@ impl kameo::Actor for DirectManager {
         // `c.ReSTUN("derp-recv-error")`, wgengine/magicsock/derp.go:586-588).
         env.subscribe::<multiderp::DerpRecvError>(&slf).await?;
         env.subscribe::<multiderp::DerpMapChanged>(&slf).await?;
+        env.subscribe::<LinkState>(&slf).await?;
+        let network_up = env.network_up().await;
 
         let peer_db: Arc<RwLock<Option<Arc<PeerDb>>>> = Default::default();
         // Off until control says otherwise: the attribute is a debugging escape hatch, and its
@@ -1761,6 +1768,8 @@ impl kameo::Actor for DirectManager {
                         env.enable_ipv6,
                     ))),
                     shutdown: env.shutdown.clone(),
+                    env,
+                    network_up,
                     tasks,
                 });
             }
@@ -1879,9 +1888,8 @@ impl kameo::Actor for DirectManager {
             peer_db.clone(),
             multiderp.clone(),
             stun_cursor.clone(),
-            env.datapath_activity.clone(),
             force_background_stun.clone(),
-            env.shutdown.clone(),
+            env.clone(),
         ));
 
         // Hand the bound socket to multiderp so a peer's `CallMeMaybe` relayed to us over DERP is
@@ -1971,6 +1979,8 @@ impl kameo::Actor for DirectManager {
             relay_self: tokio::sync::watch::Sender::new(None),
             relay_server,
             shutdown: env.shutdown.clone(),
+            env,
+            network_up,
             tasks,
         })
     }
@@ -2014,6 +2024,25 @@ impl Message<multiderp::DerpMapChanged> for DirectManager {
     async fn handle(&mut self, _: multiderp::DerpMapChanged, _ctx: &mut Context<Self, ()>) {
         if let Err(e) = self.re_stun().await {
             tracing::debug!(error = %e, "re-STUN on a new DERP map");
+        }
+    }
+}
+
+/// The network is back: ask the STUN servers at once, because every trigger in between was skipped
+/// (Go v1.106.0 `userspaceEngine.linkChange`, wgengine/userspace.go:1218-1234).
+impl Message<LinkState> for DirectManager {
+    type Reply = ();
+
+    async fn handle(&mut self, msg: LinkState, _ctx: &mut Context<Self, ()>) {
+        let was_up = core::mem::replace(&mut self.network_up, msg.up);
+        if was_up || !msg.up {
+            return;
+        }
+        if let Some(sock) = &self.sock {
+            sock.forget_stun_requests();
+        }
+        if let Err(e) = self.re_stun().await {
+            tracing::debug!(error = %e, "re-STUN on the return of the network");
         }
     }
 }
@@ -4685,15 +4714,23 @@ mod tests {
     /// cannot hide a datagram that has already arrived.
     fn ping_sink() -> std::net::UdpSocket {
         let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        sink.set_nonblocking(true).unwrap();
+        // A hang guard: `drain` always has something to read.
+        sink.set_read_timeout(Some(Duration::from_secs(60)))
+            .unwrap();
         sink
     }
 
-    /// How many datagrams have reached `sink` since it was last drained.
+    /// How many datagrams were sent to `sink` since it was last drained.
+    ///
+    /// macOS delivers a loopback datagram some microseconds after the send returns, so a sink that
+    /// looks empty can still have one on the way. They arrive in the order they were sent, so the
+    /// marker that the sink sends to itself comes last.
     fn drain(sink: &std::net::UdpSocket) -> usize {
+        const MARKER: &[u8] = b"end of what was sent";
+        sink.send_to(MARKER, sink.local_addr().unwrap()).unwrap();
         let mut buf = [0u8; 2048];
         let mut n = 0;
-        while sink.recv_from(&mut buf).is_ok() {
+        while sink.recv(&mut buf).map(|len| &buf[..len]).unwrap() != MARKER {
             n += 1;
         }
         n
@@ -4879,11 +4916,152 @@ mod tests {
                 env.enable_ipv6,
             ))),
             shutdown: env.shutdown.clone(),
+            env,
+            network_up: true,
             tasks: JoinSet::new(),
         };
         manager.rebind_and_reprobe().await.unwrap();
         assert_eq!(discovering.try_recv(), Ok(vec![active]));
         assert!(discovering.try_recv().is_err(), "one round");
+    }
+
+    /// A map update with one DERP region: `n` nodes whose STUN server is `stun`.
+    fn stun_map(stun: &std::net::UdpSocket, n: usize) -> Arc<ts_control::StateUpdate> {
+        let port = stun.local_addr().unwrap().port();
+        let nodes = (0..n).map(|i| {
+            format!(
+                r#"{{"Name": "7n{i}", "RegionID": 7, "HostName": "derp.example.com",
+                "IPv4": "127.0.0.1", "IPv6": "none", "STUNPort": {port}}}"#
+            )
+        });
+        let nodes = nodes.collect::<Vec<_>>().join(",");
+        let map = format!(
+            r#"{{"DERPMap": {{"Regions": {{"7": {{"RegionID": 7, "RegionCode": "r",
+            "RegionName": "R", "Nodes": [{nodes}]}}}}}}}}"#
+        );
+        let map = ts_control::FoldedMap::default().with_response(map.as_bytes());
+        Arc::new(map.expect("a map").state_update())
+    }
+
+    /// A direct manager with one peer, which has just asked the `n` STUN servers of its map, all at
+    /// `stun`.
+    async fn manager_with_peer(
+        env: &Env,
+        stun: &std::net::UdpSocket,
+        n: usize,
+    ) -> (ActorRef<DirectManager>, ActorRef<Multiderp>) {
+        use kameo::actor::Spawn as _;
+        let dataplane = DataplaneActor::spawn(env.clone());
+        let (_home, home_rx) = tokio::sync::watch::channel(None);
+        let multiderp = Multiderp::spawn((env.clone(), dataplane.clone(), home_rx));
+        multiderp.ask(stun_map(stun, n)).await.unwrap();
+        let direct = DirectManager::spawn((env.clone(), dataplane, multiderp.clone()));
+        let peer = node_with_keys(
+            DiscoPrivateKey::random().public_key(),
+            NodePrivateKey::random().public_key(),
+            "peer",
+        );
+        let peers = Arc::new(PeerState {
+            deletions: HashSet::new(),
+            upserts: HashSet::new(),
+            peers: Arc::new(db_of([peer])),
+            silent_disco: false,
+            withdrawn: false,
+            self_key: None,
+        });
+        direct.ask(peers).await.unwrap();
+        assert!(drain(stun) > 0, "the first peer starts a sweep");
+        (direct, multiderp)
+    }
+
+    /// Wait for a STUN request at `stun`. The first periodic one comes after 20 s at the earliest.
+    async fn asked_at_once(stun: &std::net::UdpSocket) {
+        let asked = async {
+            while drain(stun) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let in_time = tokio::time::timeout(Duration::from_secs(10), asked).await;
+        in_time.expect("a STUN request before the first periodic one");
+    }
+
+    /// While the network is down, no trigger asks a STUN server or expires a known address (Go
+    /// v1.106.0 `wgengine/magicsock/magicsock.go:1046-1053`). When it is back, the node asks the
+    /// servers of the DERP map it has by then.
+    #[tokio::test]
+    async fn a_lost_network_stops_stun_and_keeps_the_known_address() {
+        let (env, _shutdown) = crate::peer_tracker::tka_tests::test_env_with_shutdown();
+        let health = crate::health::HealthTracker::new();
+        let (old, new) = (ping_sink(), ping_sink());
+        let (direct, multiderp) = manager_with_peer(&env, &old, 1).await;
+        let sock = direct.ask(SockHandle).await.unwrap().expect("bound");
+        let known: SocketAddr = "192.0.2.10:41641".parse().unwrap();
+        sock.note_expiring_reflexive_for_test(known);
+
+        env.report_network(&health, false).await.unwrap();
+        direct.ask(ReStun).await.unwrap();
+        direct.ask(multiderp::DerpMapChanged).await.unwrap();
+        let error = multiderp::DerpRecvError {
+            region: ts_derp::RegionId(7.try_into().unwrap()),
+        };
+        direct.ask(error).await.unwrap();
+        assert_eq!(drain(&old), 0, "asked without a network");
+        assert!(sock.self_endpoints().iter().any(|e| e.addr == known));
+
+        multiderp.ask(stun_map(&new, 1)).await.unwrap();
+        env.report_network(&health, true).await.unwrap();
+        asked_at_once(&new).await;
+    }
+
+    /// The return of the network alone starts a sweep, also when the requests sent just before the
+    /// loss filled the in-flight budget and got no answer.
+    #[tokio::test]
+    async fn the_return_of_the_network_asks_the_stun_servers_at_once() {
+        let (env, _shutdown) = crate::peer_tracker::tka_tests::test_env_with_shutdown();
+        let health = crate::health::HealthTracker::new();
+        let stun = ping_sink();
+        let (direct, _multiderp) = manager_with_peer(&env, &stun, 40).await;
+        let sock = direct.ask(SockHandle).await.unwrap().expect("bound");
+        assert_eq!(sock.stun_in_flight_remaining(), 0, "a full budget");
+        for up in [false, true] {
+            env.report_network(&health, up).await.unwrap();
+        }
+        asked_at_once(&stun).await;
+    }
+
+    /// The periodic requests stop with the network, and go on when it is back.
+    #[tokio::test]
+    async fn periodic_stun_waits_for_the_network() {
+        use kameo::actor::Spawn as _;
+        let (env, _shutdown) = crate::peer_tracker::tka_tests::test_env_with_shutdown();
+        let health = crate::health::HealthTracker::new();
+        let stun = ping_sink();
+        let (_home, home_rx) = tokio::sync::watch::channel(None);
+        let multiderp =
+            Multiderp::spawn((env.clone(), DataplaneActor::spawn(env.clone()), home_rx));
+        multiderp.ask(stun_map(&stun, 1)).await.unwrap();
+        let sock = sock_with_reflexive().await;
+        let peer = node_with_keys(
+            DiscoPrivateKey::random().public_key(),
+            NodePrivateKey::random().public_key(),
+            "peer",
+        );
+        env.report_network(&health, false).await.unwrap();
+        tokio::time::pause();
+        let prober = tokio::spawn(run_stun_prober(
+            sock,
+            db_with(peer),
+            multiderp,
+            Arc::default(),
+            Arc::new(AtomicBool::new(true)),
+            env.clone(),
+        ));
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(drain(&stun), 0, "asked without a network");
+        env.report_network(&health, true).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert!(drain(&stun) > 0, "asks again");
+        prober.abort();
     }
 
     /// Go's `endpoint.send` starts discovery on any send without a trusted direct path, not only

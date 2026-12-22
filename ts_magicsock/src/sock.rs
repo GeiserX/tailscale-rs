@@ -1813,6 +1813,14 @@ impl MagicSock {
         lock(&self.reflexive).sweep(now);
     }
 
+    /// Test-only: learn `addr` from STUN, such that the next sweep expires it.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn note_expiring_reflexive_for_test(&self, addr: SocketAddr) {
+        let now = Instant::now();
+        self.note_reflexive_at(addr, ReflexiveSource::Stun, now);
+        self.expire_reflexive_at(now + 2 * crate::reflexive::REFLEXIVE_LIFETIME);
+    }
+
     /// Whether to treat this node as behind a symmetric (endpoint-dependent-mapping) NAT, which is
     /// the condition under which [`self_endpoints`](Self::self_endpoints) emits the hard-NAT
     /// [`SelfEndpointType::Stun4LocalPort`] guess.
@@ -4982,6 +4990,12 @@ impl MagicSock {
         let mut in_flight = lock(&self.stun_in_flight);
         in_flight.retain(|_, (sent, _)| now.duration_since(*sent) < STUN_TX_TTL);
         MAX_STUN_IN_FLIGHT.saturating_sub(in_flight.len())
+    }
+
+    /// Expect no more replies to the STUN requests sent so far. Requests that went out as the
+    /// network failed get none, and until `STUN_TX_TTL` they leave no room for new ones.
+    pub fn forget_stun_requests(&self) {
+        lock(&self.stun_in_flight).clear();
     }
 
     /// Demux a datagram that [`crate::stun::looks_like_stun_success`] flagged as a STUN Binding
