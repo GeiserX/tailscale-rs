@@ -728,8 +728,11 @@ impl kameo::Actor for ControlRunner {
         else {
             // Registration may already have succeeded (the bring-up can still be waiting), so
             // control may hold this node key: expire it, as Go `Logout` always does through
-            // `TryLogout` (`control/controlclient/auto.go:856-880`), before stopping.
+            // `TryLogout` (`control/controlclient/auto.go:856-880`), before stopping. The peers a
+            // cached netmap replayed are withdrawn first: the expiry can wait up to its timeout,
+            // and nothing else takes them down until the runner has exited.
             tracing::info!("logged out while starting; expiring the node key and stopping");
+            publish_block(&params.env, backend.epoch()).await;
             let expired = ts_control::logout(&params.config, &params.env.keys).await;
             return Err(ControlRunnerError::LoggedOut(expired));
         };
