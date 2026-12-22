@@ -65,7 +65,8 @@ pub struct HostRoutes {
     /// Tailnet/subnet/exit IPv4 prefixes to route into the interface. A failed install fails the
     /// apply and rolls it back.
     pub routed: Vec<Ipv4Net>,
-    /// This node's own tailnet IPv6 address, if any, as a host prefix.
+    /// This node's own tailnet IPv6 address, if any, as a host prefix. Put on the interface with
+    /// the routes, unless IPv6 is off there.
     pub self_v6: Option<Ipv6Net>,
     /// Tailnet/subnet/exit IPv6 prefixes to route into the interface. Same rules as `routed`.
     pub routed_v6: Vec<Ipv6Net>,
@@ -210,6 +211,10 @@ pub enum HostNetError {
     /// `wgengine/router/osrouter/router_userspace_bsd.go:170-174`).
     #[error("route cleanup failed: {0}")]
     RouteCleanup(String),
+    /// The routes are in place, but the node's own IPv6 address on the interface is not. IPv4 and
+    /// the routes work, and the next apply tries the address again.
+    #[error("setting the interface address failed: {0}")]
+    Address(String),
     /// A DNS programming command failed.
     #[error("dns program command failed: {0}")]
     Dns(String),
@@ -221,16 +226,26 @@ pub enum HostNetError {
     Io(#[from] std::io::Error),
 }
 
+impl HostNetError {
+    /// Whether [`HostNet::apply_routes`] left the new routes in place in spite of this error.
+    pub fn routes_in_place(&self) -> bool {
+        matches!(self, Self::RouteCleanup(_) | Self::Address(_))
+    }
+}
+
 /// The single host-integration chokepoint. Implementations MUST be reversible
 /// and fail-closed: `apply_*` rolls back its own partial state on error, and
 /// `teardown` reverses everything installed.
 pub trait HostNet: Send + Sync {
-    /// Program host-FIB routes steering `routes` into the TUN interface.
+    /// Program host-FIB routes steering `routes` into the TUN interface, and the node's own IPv6
+    /// address on it. The device comes with its IPv4 address.
     ///
     /// On error the implementation MUST roll back any partial state it
-    /// installed before returning. The one exception is
-    /// [`HostNetError::RouteCleanup`]: the new routes stay in place and only
-    /// the deletion of old routes failed.
+    /// installed before returning. The exceptions are the errors for which
+    /// [`HostNetError::routes_in_place`] is true: the new routes stay, and only the deletion of
+    /// old routes or the IPv6 address failed. On macOS a [`HostNetError::Route`] can also mean that
+    /// the host dropped a route with an old address and refused it afterwards. The other new routes
+    /// then stay too, and the next apply adds the missing one.
     fn apply_routes(&mut self, routes: &HostRoutes) -> Result<(), HostNetError>;
 
     /// Replace the TUN interface's resolver settings. Empty nameservers or

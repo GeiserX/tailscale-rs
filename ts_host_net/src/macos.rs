@@ -67,6 +67,8 @@ use crate::{
 /// ENOENT ("No such file or directory (os error 2)"), which `TunActor` treats as fatal and
 /// fail-closes the interface. `scutil(8)` below genuinely is in `/usr/sbin`.
 const ROUTE_BIN: &str = "/sbin/route";
+/// `ifconfig(8)` binary path.
+const IFCONFIG_BIN: &str = "/sbin/ifconfig";
 /// `scutil(8)` binary path.
 const SCUTIL_BIN: &str = "/usr/sbin/scutil";
 /// The SCDynamicStore DNS keys of this crate are `{DNS_KEY_PREFIX}-{interface}{DNS_KEY_SUFFIX}`.
@@ -260,6 +262,8 @@ fn listed_dns_keys(output: &str) -> Vec<(String, Owner)> {
 pub(crate) struct MacOsHostNet {
     /// Route prefixes currently installed in the host FIB by this instance.
     installed_routes: InstalledRoutes,
+    /// The node's IPv6 address on the interface, while it is there.
+    address: InstalledRoutes,
     /// [`RESOLVER_DIR`], except in tests.
     resolver_dir: PathBuf,
     locks: Locks,
@@ -332,6 +336,7 @@ impl MacOsHostNet {
     ) -> Self {
         Self {
             installed_routes: InstalledRoutes::default(),
+            address: InstalledRoutes::default(),
             resolver_dir,
             locks: Locks {
                 dir: lock_dir,
@@ -343,6 +348,100 @@ impl MacOsHostNet {
             },
             node: None,
         }
+    }
+
+    /// Program the routes and the node's IPv6 address.
+    ///
+    /// Go sets the address before the routes (v1.106.0
+    /// `wgengine/router/osrouter/router_userspace_bsd.go:119-196`), and so does this. An old
+    /// address stays until the routes are in. macOS can drop the routes of an interface along with
+    /// an address (Go adds them all again for that, lines 112-116), so each IPv6 route is then
+    /// added once more: without `::/1`, an exit node's IPv6 traffic would leave outside the tunnel.
+    fn apply_routes_with(
+        &mut self,
+        routes: &HostRoutes,
+        route: impl Fn(&[String], bool) -> Result<(), HostNetError>,
+        ifconfig: impl Fn(&[String]) -> Result<(), HostNetError>,
+    ) -> Result<(), HostNetError> {
+        let iface = &routes.if_name;
+        let before = self.address.installed().to_vec();
+        let want: Vec<IpNet> = routes.self_v6.map(IpNet::V6).into_iter().collect();
+        let set_address = |address: &mut InstalledRoutes, want: &[IpNet], keep: &[IpNet]| {
+            address
+                .apply_sets(
+                    iface,
+                    want,
+                    keep,
+                    |iface, net| ifconfig(&addr_add_argv(iface, net)),
+                    |iface, net| ifconfig(&addr_del_argv(iface, net)),
+                )
+                .map_err(|e| HostNetError::Address(e.to_string()))
+        };
+        let mut address = set_address(&mut self.address, &want, &before);
+        let result = self.installed_routes.apply(
+            routes,
+            true,
+            |iface, net| route(&route_add_argv(iface, net), false),
+            |iface, net| route(&route_del_argv(iface, net), true),
+        );
+        if result.as_ref().is_err_and(|e| !e.routes_in_place()) {
+            let added = self.address.installed().iter().any(|n| !before.contains(n));
+            if added {
+                if let Err(error) = set_address(&mut self.address, &[], &before) {
+                    tracing::warn!(%error, "failed to roll back the interface address");
+                }
+                if let Err(error) = self.restore_v6_routes(iface, &route) {
+                    tracing::warn!(%error, "failed to restore the routes after the rollback");
+                }
+            }
+            return result;
+        }
+        let mut restored = Ok(());
+        if address.is_ok() && before.iter().any(|net| !want.contains(net)) {
+            address = set_address(&mut self.address, &want, &[]);
+            restored = self.restore_v6_routes(iface, &route);
+        }
+        // A missing route first: the other two errors say that the routes are in place.
+        restored.and(result).and(address)
+    }
+
+    /// Add every IPv6 route once more after an address came off the interface. One that is still
+    /// there answers "File exists". One that cannot be added is not in the host any more, so it is
+    /// not tracked either, and the next apply adds it.
+    fn restore_v6_routes(
+        &mut self,
+        iface: &str,
+        route: impl Fn(&[String], bool) -> Result<(), HostNetError>,
+    ) -> Result<(), HostNetError> {
+        let mut result = Ok(());
+        for net in self.installed_routes.installed().to_vec() {
+            if net.addr().is_ipv4() {
+                continue;
+            }
+            match route(&route_add_argv(iface, &net), false) {
+                Err(HostNetError::Route(e)) if e.contains("File exists") => {}
+                Err(e) => {
+                    self.installed_routes.forget(&[net]);
+                    result = result.and(Err(HostNetError::Route(format!(
+                        "{net} was lost with an interface address: {e}"
+                    ))));
+                }
+                Ok(()) => {}
+            }
+        }
+        result
+    }
+
+    /// Remove the routes, then the IPv6 address.
+    fn teardown_routes_with(
+        &mut self,
+        route: impl Fn(&[String], bool) -> Result<(), HostNetError>,
+        ifconfig: impl Fn(&[String]) -> Result<(), HostNetError>,
+    ) {
+        self.installed_routes
+            .teardown(|iface, net| route(&route_del_argv(iface, net), true));
+        self.address
+            .teardown(|iface, net| ifconfig(&addr_del_argv(iface, net)));
     }
 
     /// Take [`DNS_LOCK`] for one change.
@@ -672,6 +771,27 @@ pub(crate) fn route_del_argv(if_name: &str, net: &IpNet) -> Vec<String> {
     ]
 }
 
+/// Build the argv that puts the node's own IPv6 address `net` on `if_name` (Go v1.106.0
+/// `wgengine/router/osrouter/router_userspace_bsd.go:128-141`).
+fn addr_add_argv(if_name: &str, net: &IpNet) -> Vec<String> {
+    vec![
+        if_name.to_owned(),
+        "inet6".to_owned(),
+        net.to_string(),
+        net.addr().to_string(),
+    ]
+}
+
+/// Build the argv that takes `net` off `if_name` (Go `router_userspace_bsd.go:119-126`).
+fn addr_del_argv(if_name: &str, net: &IpNet) -> Vec<String> {
+    vec![
+        if_name.to_owned(),
+        "inet6".to_owned(),
+        net.to_string(),
+        "-alias".to_owned(),
+    ]
+}
+
 /// Build the `scutil` script that installs the primary resolver, with its search domains
 /// (Go `manager_darwin.go:130-167`).
 ///
@@ -710,6 +830,24 @@ fn scutil_remove_script(key: &str) -> String {
 /// Build the `scutil` script that lists our DNS dictionaries; see [`listed_dns_keys`].
 fn scutil_list_script() -> String {
     format!("open\nlist {DNS_KEY_PREFIX}[^/]*{DNS_KEY_SUFFIX}\nquit\n")
+}
+
+/// Run `ifconfig(8)` with `argv`. Deleting an address that is already gone is a success.
+fn run_ifconfig(argv: &[String]) -> Result<(), HostNetError> {
+    let output = Command::new(IFCONFIG_BIN)
+        .env("LC_ALL", "C")
+        .args(argv)
+        .output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let deleting = argv.last().is_some_and(|arg| arg == "-alias");
+    if output.status.success() || (deleting && stderr.contains("Can't assign requested address")) {
+        return Ok(());
+    }
+    Err(HostNetError::Address(format!(
+        "{IFCONFIG_BIN} {} failed: {}",
+        argv.join(" "),
+        stderr.trim()
+    )))
 }
 
 /// Run `route(8)` with `argv`; see [`check_route`].
@@ -793,12 +931,7 @@ fn check_scutil(output: Output, remove: bool) -> Result<(), HostNetError> {
 
 impl HostNet for MacOsHostNet {
     fn apply_routes(&mut self, routes: &HostRoutes) -> Result<(), HostNetError> {
-        self.installed_routes.apply(
-            routes,
-            true,
-            |iface, net| run_route(&route_add_argv(iface, net), false),
-            |iface, net| run_route(&route_del_argv(iface, net), true),
-        )
+        self.apply_routes_with(routes, run_route, run_ifconfig)
     }
 
     fn apply_dns(&mut self, dns: &HostDns) -> Result<(), HostNetError> {
@@ -806,9 +939,7 @@ impl HostNet for MacOsHostNet {
     }
 
     fn teardown(&mut self) {
-        self.installed_routes
-            .teardown(|iface, net| run_route(&route_del_argv(iface, net), true));
-
+        self.teardown_routes_with(run_route, run_ifconfig);
         if let Err(e) = self.stop_dns_with(run_scutil) {
             tracing::warn!(error = %e, "could not remove the host DNS settings");
         }
@@ -1309,6 +1440,180 @@ mod tests {
         assert!(matches!(result, Err(HostNetError::Dns(_))));
         assert!(dir.files().is_empty());
         assert_eq!(apply(&mut host, &withdrawal()), [remove_own_key()]);
+    }
+
+    fn v6_node(addr: Option<&str>) -> HostRoutes {
+        HostRoutes {
+            if_name: "utun9".into(),
+            self_v4: "100.64.0.1/32".parse().unwrap(),
+            self_v6: addr.map(|a| format!("{a}/128").parse().unwrap()),
+            routed_v6: vec!["::/0".parse().unwrap()],
+            ..HostRoutes::default()
+        }
+    }
+
+    /// Apply `routes` to a fake host. `refuse` answers each command with the error to give it.
+    fn apply_routes(
+        host: &mut MacOsHostNet,
+        routes: &HostRoutes,
+        refuse: impl Fn(&str) -> Option<&'static str>,
+    ) -> (Vec<String>, Result<(), HostNetError>) {
+        let log = std::cell::RefCell::new(Vec::new());
+        let run = |argv: &[String]| {
+            let line = argv.join(" ");
+            let error = refuse(&line);
+            log.borrow_mut().push(line);
+            error.map_or(Ok(()), |e| Err(HostNetError::Route(e.into())))
+        };
+        let result = host.apply_routes_with(routes, |argv, _| run(argv), run);
+        (log.into_inner(), result)
+    }
+
+    /// The node's own IPv6 address goes on before the routes, once. When it changes, the new one
+    /// goes on first, and the IPv6 routes are added again after the old one came off.
+    #[test]
+    fn the_nodes_ipv6_address_is_on_the_interface() {
+        let mut host = TestDir::new().host();
+        let one = v6_node(Some("fd7a::1"));
+        let (log, result) = apply_routes(&mut host, &one, |_| None);
+        result.unwrap();
+        assert_eq!(
+            log,
+            [
+                "utun9 inet6 fd7a::1/128 fd7a::1",
+                "-n -q add -inet6 ::/1 -interface utun9",
+                "-n -q add -inet6 8000::/1 -interface utun9",
+            ]
+        );
+        let (log, result) = apply_routes(&mut host, &one, |_| None);
+        result.unwrap();
+        assert!(log.is_empty(), "nothing changed: {log:?}");
+
+        // One route survived the change of address, the other did not.
+        let (log, result) = apply_routes(&mut host, &v6_node(Some("fd7a::2")), |line| {
+            line.contains("add -inet6 ::/1").then_some("File exists")
+        });
+        result.unwrap();
+        assert_eq!(
+            log,
+            [
+                "utun9 inet6 fd7a::2/128 fd7a::2",
+                "utun9 inet6 fd7a::1/128 -alias",
+                "-n -q add -inet6 ::/1 -interface utun9",
+                "-n -q add -inet6 8000::/1 -interface utun9",
+            ]
+        );
+
+        let log = std::cell::RefCell::new(Vec::new());
+        let run = |argv: &[String]| {
+            log.borrow_mut().push(argv.join(" "));
+            Ok(())
+        };
+        host.teardown_routes_with(|argv, _| run(argv), run);
+        assert_eq!(
+            log.into_inner(),
+            [
+                "-n -q delete -inet6 ::/1 -interface utun9",
+                "-n -q delete -inet6 8000::/1 -interface utun9",
+                "utun9 inet6 fd7a::2/128 -alias",
+            ]
+        );
+    }
+
+    /// A route that is lost with the old address and cannot be put back is an error, and the next
+    /// apply adds it.
+    #[test]
+    fn an_ipv6_route_lost_with_the_old_address_is_added_by_the_next_apply() {
+        let mut host = TestDir::new().host();
+        let two = v6_node(Some("fd7a::2"));
+        let one = v6_node(Some("fd7a::1"));
+        apply_routes(&mut host, &one, |_| None).1.unwrap();
+        let (_, result) = apply_routes(&mut host, &two, |line| {
+            line.contains("add -inet6 8000::/1").then_some("no buffer")
+        });
+        let error = result.unwrap_err();
+        assert!(!error.routes_in_place(), "8000::/1 is missing: {error}");
+        assert!(error.to_string().contains("8000::/1"), "{error}");
+        let (log, result) = apply_routes(&mut host, &two, |_| None);
+        result.unwrap();
+        assert_eq!(log, ["-n -q add -inet6 8000::/1 -interface utun9"]);
+
+        // A missing route also wins over a route that could not be deleted.
+        let mut three = v6_node(Some("fd7a::3"));
+        three.routed_v6.push("2001:db8::/32".parse().unwrap());
+        apply_routes(&mut host, &three, |_| None).1.unwrap();
+        let (_, result) = apply_routes(&mut host, &one, |line| {
+            (line.contains("delete") || line.contains("add -inet6 ::/1")).then_some("no buffer")
+        });
+        assert!(!result.unwrap_err().routes_in_place());
+    }
+
+    /// Taking the new address off again in a rollback can drop the IPv6 routes too. Without them
+    /// the traffic for an exit node would leave outside the tunnel.
+    #[test]
+    fn a_rolled_back_address_does_not_cost_the_ipv6_routes() {
+        const LAN: &str = "192.0.2.0/24";
+        let mut host = TestDir::new().host();
+        apply_routes(&mut host, &v6_node(Some("fd7a::1")), |_| None)
+            .1
+            .unwrap();
+        let mut next = v6_node(Some("fd7a::2"));
+        next.routed = vec![LAN.parse().unwrap()];
+        let refused = |line: &str| line.contains(LAN).then_some("no buffer");
+        let (log, result) = apply_routes(&mut host, &next, refused);
+        assert!(matches!(result, Err(HostNetError::Route(_))));
+        let rollback = log
+            .iter()
+            .position(|l| l == "utun9 inet6 fd7a::2/128 -alias");
+        assert_eq!(
+            log[rollback.expect("the new address comes off") + 1..],
+            [
+                "-n -q add -inet6 ::/1 -interface utun9",
+                "-n -q add -inet6 8000::/1 -interface utun9",
+            ]
+        );
+
+        // One that cannot be put back is added by the next apply.
+        apply_routes(&mut host, &next, |line| {
+            (line.contains(LAN) || line.contains(" 8000::/1")).then_some("no buffer")
+        })
+        .1
+        .unwrap_err();
+        let (log, result) = apply_routes(&mut host, &v6_node(Some("fd7a::1")), |_| None);
+        result.unwrap();
+        assert_eq!(log, ["-n -q add -inet6 8000::/1 -interface utun9"]);
+
+        // Nothing came off, so nothing is added again.
+        let mut same = v6_node(Some("fd7a::1"));
+        same.routed = next.routed.clone();
+        let (log, _) = apply_routes(&mut host, &same, refused);
+        assert!(!log.iter().any(|l| l.contains("inet6")), "{log:?}");
+    }
+
+    /// A refused address leaves the routes in and is tried again. Refused routes take the new
+    /// address off again.
+    #[test]
+    fn a_refused_ipv6_address_keeps_the_routes() {
+        let mut host = TestDir::new().host();
+        let one = v6_node(Some("fd7a::1"));
+        let (log, result) = apply_routes(&mut host, &one, |line| {
+            line.contains(" inet6 ").then_some("no buffer")
+        });
+        let error = result.unwrap_err();
+        assert!(matches!(error, HostNetError::Address(_)), "{error}");
+        assert!(error.routes_in_place());
+        assert_eq!(log.len(), 3);
+        let (log, result) = apply_routes(&mut host, &one, |_| None);
+        result.unwrap();
+        assert_eq!(log, ["utun9 inet6 fd7a::1/128 fd7a::1"]);
+
+        let mut host = TestDir::new().host();
+        let (log, result) = apply_routes(&mut host, &one, |line| {
+            line.contains(" add ").then_some("File exists")
+        });
+        assert!(matches!(result, Err(HostNetError::Route(_))));
+        assert_eq!(log.last().unwrap(), "utun9 inet6 fd7a::1/128 -alias");
+        assert!(host.address.is_empty());
     }
 
     #[test]
