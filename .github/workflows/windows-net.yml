@@ -1,0 +1,56 @@
+name: windows-net
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'ts_netns/**'
+      - 'ts_netmon/**'
+      - 'ts_host_net/**'
+      - '.github/workflows/windows-net.yml'
+  pull_request:
+    paths:
+      - 'ts_netns/**'
+      - 'ts_netmon/**'
+      - 'ts_host_net/**'
+      - '.github/workflows/windows-net.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('{0}-{1}', github.workflow, github.ref) || format('{0}-{1}', github.workflow, github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: full
+  TS_RS_EXPERIMENT: this_is_unstable_software
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  # Runs the real Windows tests for ts_netns, ts_netmon, and ts_host_net on GitHub's hosted
+  # Windows runner. None of these tests need a TUN device or modify the runner's routes or DNS.
+  windows_net_test:
+    name: windows net tests (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup rust
+        uses: ./.github/actions/setup-rust
+        with:
+          toolchain-version: '1.95.0'
+          builder-triple: x86_64-pc-windows-msvc
+          components: ''
+          cache-key: windows-net
+
+      - name: Run Windows net crate tests
+        shell: bash
+        run: cargo test -p geiserx_ts_netns -p geiserx_ts_netmon -p geiserx_ts_host_net
