@@ -774,7 +774,7 @@ fn has_default_resolvers(
                 crate::dns_forward_encrypted::UpstreamTarget::Encrypted(up) => {
                     if view.is_some() {
                         // `plan_scheduled_upstreams(Some(view), ..)` already filtered
-                        // `dial_addrs` against the live view's `enable_ipv6` and `exit_node_id`.
+                        // `dial_addrs` against the live view's `enable_ipv6` and exit node.
                         !up.dial_addrs.is_empty()
                     } else {
                         up.dial_addrs.iter().any(|target| {
@@ -782,7 +782,8 @@ fn has_default_resolvers(
                             if routed(ip) {
                                 ip.is_ipv4() || enable_ipv6
                             } else {
-                                exit_node.is_none()
+                                up.scheme == crate::dns_forward_encrypted::EncryptedScheme::Https
+                                    && exit_node.is_none()
                             }
                         })
                     }
@@ -1594,6 +1595,7 @@ fn build_dns_view(
         self_node: update.node.clone(),
         exit_doh,
         exit_node_id,
+        exit_node_configured: env.exit_node().is_some(),
         accept_routes: env.accept_routes(),
         enable_ipv6,
         // Re-read the live accept-dns cell on every view rebuild (it is runtime-settable via
@@ -2388,6 +2390,7 @@ impl kameo::Actor for TunActor {
         let (dns_view, _) = watch::channel(Arc::new(DnsView {
             enable_ipv6: env.enable_ipv6,
             accept_dns: env.accept_dns(),
+            exit_node_configured: env.exit_node().is_some(),
             ..DnsView::default()
         }));
 
@@ -2594,6 +2597,7 @@ impl Message<Arc<PeerState>> for TunActor {
             next.peers = Some(state.peers.clone());
             next.exit_doh = exit_doh;
             next.exit_node_id = exit_node_id;
+            next.exit_node_configured = exit_node_configured;
             next.accept_dns = accept_dns;
             next.accept_routes = accept_routes;
             *view = Arc::new(next);
@@ -5464,6 +5468,11 @@ mod tests {
         assert!(
             view.exit_doh.is_none(),
             "unresolved selector ⇒ exit_doh None (fail-closed)"
+        );
+        assert_eq!(view.exit_node_id, None);
+        assert!(
+            view.exit_node_configured,
+            "the exit node stays configured, so encrypted DNS never dials the host network"
         );
     }
 

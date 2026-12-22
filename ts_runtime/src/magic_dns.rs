@@ -180,6 +180,12 @@ pub(crate) struct DnsView {
     /// [`Self::accept_routes`] and [`crate::src_filter::peer_routes`] so encrypted DNS dialing
     /// knows the exact installed overlay route set.
     pub(crate) exit_node_id: Option<ts_control::StableNodeId>,
+    /// Whether an exit node is configured ([`Env::exit_node`]), also while its selector matches no
+    /// usable peer and [`Self::exit_node_id`] is `None`. Encrypted DNS then never dials the host
+    /// network: Go installs the default routes for any configured exit node, resolved or not
+    /// (v1.106.0 `ipn/ipnlocal/local.go:6953-6998`), so the query is dropped instead of leaving
+    /// from this host's own address.
+    pub(crate) exit_node_configured: bool,
     /// Whether this node accepts peer-advertised subnet routes (`--accept-routes`, from
     /// [`Env::accept_routes`]). Refreshed on every view rebuild so `is_tailnet_routed` matches
     /// the installed overlay routes.
@@ -2413,6 +2419,7 @@ impl kameo::Actor for MagicDnsActor {
             enable_ipv6: env.enable_ipv6,
             accept_dns: env.accept_dns(),
             accept_routes: env.accept_routes(),
+            exit_node_configured: env.exit_node().is_some(),
             ..DnsView::default()
         }));
 
@@ -2598,6 +2605,7 @@ impl Message<Arc<ts_control::StateUpdate>> for MagicDnsActor {
         // `Device::set_accept_dns`); `enable_ipv6` is preserved from the seed (set once at spawn).
         let accept_dns = self.env.accept_dns();
         let accept_routes = self.env.accept_routes();
+        let exit_node_configured = self.env.exit_node().is_some();
         self.view_tx.send_modify(|view| {
             let mut next = (**view).clone();
             // Most responses are deltas that carry neither the DNS config nor the self node; keep
@@ -2612,6 +2620,7 @@ impl Message<Arc<ts_control::StateUpdate>> for MagicDnsActor {
             }
             next.accept_dns = accept_dns;
             next.accept_routes = accept_routes;
+            next.exit_node_configured = exit_node_configured;
             *view = Arc::new(next);
         });
     }
@@ -2626,11 +2635,13 @@ impl Message<Arc<PeerState>> for MagicDnsActor {
         // runtime toggle (covers the netstack responder AND the peerAPI DoH server sharing the view).
         let accept_dns = self.env.accept_dns();
         let accept_routes = self.env.accept_routes();
+        let exit_node_configured = self.env.exit_node().is_some();
         self.view_tx.send_modify(|view| {
             let mut next = (**view).clone();
             next.peers = Some(state.peers.clone());
             next.accept_dns = accept_dns;
             next.accept_routes = accept_routes;
+            next.exit_node_configured = exit_node_configured;
             *view = Arc::new(next);
         });
     }
@@ -2650,10 +2661,12 @@ impl Message<crate::route_updater::ActiveExitNode> for MagicDnsActor {
         // serve loop never re-resolves the selector.
         let exit_doh = active.node.as_ref().and_then(|n| n.peerapi_doh_addr());
         let exit_node_id = active.node.as_ref().map(|n| n.stable_id.clone());
+        let exit_node_configured = self.env.exit_node().is_some();
         self.view_tx.send_modify(|view| {
             let mut next = (**view).clone();
             next.exit_doh = exit_doh;
             next.exit_node_id = exit_node_id;
+            next.exit_node_configured = exit_node_configured;
             *view = Arc::new(next);
         });
     }
@@ -2673,6 +2686,63 @@ mod tests {
             Decision::Reply(resp) => Some(resp),
             Decision::Forward { .. } => panic!("unexpected forward in authoritative-only test"),
         }
+    }
+
+    /// Reads the actor's current view.
+    struct ReadView;
+
+    impl Message<ReadView> for MagicDnsActor {
+        type Reply = bool;
+
+        async fn handle(&mut self, _: ReadView, _ctx: &mut Context<Self, bool>) -> bool {
+            self.view_tx.borrow().exit_node_configured
+        }
+    }
+
+    /// The view follows the exit node preference from the start and on every peer update, also
+    /// while the selector matches no peer, so encrypted DNS stays off the host network until the
+    /// preference is cleared.
+    #[tokio::test]
+    async fn the_view_follows_the_configured_exit_node() {
+        use kameo::actor::Spawn as _;
+        use netstack::HasChannel as _;
+
+        let config = ts_control::Config {
+            exit_node: Some(ts_control::ExitNodeSelector::StableId(StableNodeId(
+                "ghost".to_owned(),
+            ))),
+            ..Default::default()
+        };
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (env, prefs) = Env::new_with_runtime_txs(
+            ts_keys::NodeState::generate(),
+            shutdown_rx,
+            crate::env::ForwarderConfig::from_control_config(&config),
+        );
+        let (mut stack, _pipe) = netstack::piped(netstack::netcore::Config::default());
+        let channel = stack.command_channel();
+        let stack = tokio::spawn(async move { stack.run_tokio().await });
+        let (_filter_tx, filter_rx) = watch::channel(None);
+        let (_grants_tx, grants_rx) = watch::channel(Default::default());
+        let actor = MagicDnsActor::spawn((env, channel, filter_rx, grants_rx));
+        assert!(actor.ask(ReadView).await.unwrap(), "from the start");
+
+        let peers = || {
+            Arc::new(PeerState {
+                deletions: Default::default(),
+                upserts: Default::default(),
+                peers: Arc::new(PeerDb::default()),
+                silent_disco: false,
+                withdrawn: false,
+                self_key: None,
+            })
+        };
+        actor.ask(peers()).await.unwrap();
+        assert!(actor.ask(ReadView).await.unwrap(), "no peer matches");
+        prefs.exit_node.send_replace(None);
+        actor.ask(peers()).await.unwrap();
+        assert!(!actor.ask(ReadView).await.unwrap(), "cleared");
+        stack.abort();
     }
 
     /// Build a `Node` named `host.user.ts.net` with a known v4/v6 tailnet address.
@@ -2733,6 +2803,7 @@ mod tests {
             self_node: None,
             exit_doh: None,
             exit_node_id: None,
+            exit_node_configured: false,
             accept_routes: false,
             enable_ipv6: false,
             accept_dns: true,
@@ -3296,6 +3367,7 @@ mod tests {
             self_node: None,
             exit_doh: None,
             exit_node_id: None,
+            exit_node_configured: false,
             accept_routes: false,
             enable_ipv6: false,
             accept_dns: true,
@@ -3533,6 +3605,7 @@ mod tests {
             self_node: None,
             exit_doh: None,
             exit_node_id: None,
+            exit_node_configured: false,
             accept_routes: false,
             enable_ipv6: false,
             accept_dns: true,
@@ -3573,6 +3646,7 @@ mod tests {
             self_node: None,
             exit_doh: None,
             exit_node_id: None,
+            exit_node_configured: false,
             accept_routes: false,
             enable_ipv6: false,
             accept_dns: true,
@@ -3668,6 +3742,7 @@ mod tests {
             self_node: Some(test_node()),
             exit_doh: None,
             exit_node_id: None,
+            exit_node_configured: false,
             accept_routes: false,
             enable_ipv6: false,
             accept_dns: true,
@@ -4045,6 +4120,7 @@ mod tests {
             self_node: None,
             exit_doh: None,
             exit_node_id: None,
+            exit_node_configured: false,
             accept_routes: false,
             enable_ipv6: false,
             accept_dns: true,
@@ -5097,6 +5173,7 @@ mod tests {
             self_node: None,
             exit_doh: None,
             exit_node_id: None,
+            exit_node_configured: false,
             accept_routes: false,
             enable_ipv6: false,
             accept_dns: true,
