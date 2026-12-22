@@ -25,7 +25,6 @@ pub(crate) const MAX_UPNP_TARGETS: usize = 8;
 pub(crate) const MAX_PARKED_PERMANENT: usize = 8;
 /// Delay before a second "not found" (SOAP 714/713) may retire an unconfirmed UPnP target,
 /// covering a slow router that installs a rule shortly after the client gave up or cancelled.
-#[allow(dead_code)]
 pub(crate) const UNCONFIRMED_RECHECK_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Lifecycle state of one UPnP `(service, external_port)` delete target.
@@ -65,7 +64,6 @@ pub(crate) enum UpnpTargetKind {
     /// A previous confirmed permanent mapping (`NewLeaseDuration = 0`).
     ConfirmedPermanent,
     /// An in-flight or lost create whose reply never arrived.
-    #[allow(dead_code)]
     Unconfirmed {
         permanent: bool,
         absent_since: Option<Instant>,
@@ -299,6 +297,21 @@ impl OwnedRule {
             }
             self.upnp_targets.insert(0, moved);
         }
+    }
+
+    /// Confirmed external ports currently held on `service` (skipped by V2 unconfirmed scans so
+    /// a live or historical confirmed target is not mistaken for a lost create).
+    pub(crate) fn confirmed_ports_for_service(
+        &self,
+        service: &crate::upnp::ServiceEndpoint,
+    ) -> Vec<std::num::NonZeroU16> {
+        self.upnp_targets
+            .iter()
+            .filter(|t| {
+                t.service == *service && !matches!(t.kind, UpnpTargetKind::Unconfirmed { .. })
+            })
+            .map(|t| t.external_port)
+            .collect()
     }
 
     /// UPnP targets ordered for cleanup/close: `Current` first, then newest to oldest.
@@ -644,6 +657,133 @@ impl OwnedRules {
             }
         }
         targets.push(target);
+    }
+
+    /// Record an `Unconfirmed` UPnP target before sending `AddPortMapping` or
+    /// `AddAnyPortMapping`. Kept distinct from confirmed targets so a refused retry or lost V2
+    /// renewal never mutates or merges into a confirmed target.
+    pub(crate) fn record_upnp_unconfirmed(
+        &mut self,
+        id: RuleId,
+        service: crate::upnp::ServiceEndpoint,
+        external_port: std::num::NonZeroU16,
+        permanent: bool,
+    ) {
+        let Some(i) = self.find(id) else {
+            return;
+        };
+        let targets = &mut self.entries[i].upnp_targets;
+        if let Some(existing) = targets.iter_mut().find(|t| {
+            t.service == service
+                && t.external_port == external_port
+                && matches!(t.kind, UpnpTargetKind::Unconfirmed { .. })
+        }) {
+            if let UpnpTargetKind::Unconfirmed {
+                permanent: p,
+                absent_since,
+            } = &mut existing.kind
+            {
+                *p |= permanent;
+                *absent_since = None;
+            }
+            return;
+        }
+        Self::push_upnp_target(
+            targets,
+            UpnpTarget {
+                service,
+                external_port,
+                kind: UpnpTargetKind::Unconfirmed {
+                    permanent,
+                    absent_since: None,
+                },
+            },
+        );
+    }
+
+    /// Remove an `Unconfirmed` UPnP target after a definitive SOAP refusal or once the create
+    /// confirmed. Confirmed targets are untouched.
+    pub(crate) fn remove_upnp_unconfirmed(
+        &mut self,
+        id: RuleId,
+        service: &crate::upnp::ServiceEndpoint,
+        external_port: std::num::NonZeroU16,
+    ) {
+        if let Some(i) = self.find(id) {
+            self.entries[i].upnp_targets.retain(|t| {
+                !(t.service == *service
+                    && t.external_port == external_port
+                    && matches!(t.kind, UpnpTargetKind::Unconfirmed { .. }))
+            });
+        }
+    }
+
+    /// Record that an `Unconfirmed` target was reported absent (714/713) at `now`.
+    ///
+    /// A single early "absent" records `absent_since = Some(now)` and schedules a recheck after
+    /// [`UNCONFIRMED_RECHECK_DELAY`] (5 s). Only a second "absent" at or after that delay removes
+    /// the target and returns `true`. During `closing`, there is no time to wait 5 s, so returns
+    /// `false` without retiring.
+    pub(crate) fn note_upnp_unconfirmed_absent(
+        &mut self,
+        id: RuleId,
+        target: &UpnpTarget,
+        now: Instant,
+        closing: bool,
+    ) -> bool {
+        let Some(e) = self.get_any_mut(id) else {
+            return true;
+        };
+        let Some(pos) = e.upnp_targets.iter().position(|t| {
+            t.service == target.service
+                && t.external_port == target.external_port
+                && matches!(t.kind, UpnpTargetKind::Unconfirmed { .. })
+        }) else {
+            return true;
+        };
+        if closing {
+            return false;
+        }
+        if let UpnpTargetKind::Unconfirmed { absent_since, .. } = &mut e.upnp_targets[pos].kind {
+            match *absent_since {
+                None => {
+                    *absent_since = Some(now);
+                    e.retry_at = Some(now + UNCONFIRMED_RECHECK_DELAY);
+                    false
+                }
+                Some(first) if now.saturating_duration_since(first) < UNCONFIRMED_RECHECK_DELAY => {
+                    e.retry_at = Some(first + UNCONFIRMED_RECHECK_DELAY);
+                    false
+                }
+                Some(_) => {
+                    e.upnp_targets.remove(pos);
+                    true
+                }
+            }
+        } else {
+            false
+        }
+    }
+
+    /// Release the delete reservation on `id` while waiting for an unconfirmed target's 5 s
+    /// absence recheck, without incrementing `delete_tries` or slowing to the 10-minute backoff.
+    pub(crate) fn defer_unconfirmed_recheck(&mut self, id: RuleId, now: Instant) {
+        if let Some(e) = self.get_any_mut(id) {
+            e.unclaim_delete();
+            let next = e
+                .upnp_targets
+                .iter()
+                .filter_map(|t| match t.kind {
+                    UpnpTargetKind::Unconfirmed {
+                        absent_since: Some(first),
+                        ..
+                    } => Some(first + UNCONFIRMED_RECHECK_DELAY),
+                    _ => None,
+                })
+                .min()
+                .unwrap_or(now + UNCONFIRMED_RECHECK_DELAY);
+            e.retry_at = Some(next);
+        }
     }
 
     /// Remove one acknowledged UPnP target from `id` during cleanup (in `entries` or parked).

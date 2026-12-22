@@ -542,7 +542,10 @@ pub(crate) async fn map_with_evidence<T: PxpTransport>(
 /// Create or renew a UPnP-IGD UDP mapping (Go `net/portmapper/upnp.go:467-587`).
 ///
 /// Tries the cached root device from `prev` first (if present), then iterates over the SSDP
-/// discovery responses in `metas`.
+/// discovery responses in `metas`. Continues to later devices after an ambiguous create failure
+/// (matching Go `upnp.go:521-560`) while keeping the earlier device's unconfirmed target owned
+/// and preserving the ambiguous error if all later devices refuse.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn map_upnp_with_evidence<T: PxpTransport>(
     t: &T,
     internal: NonZeroU16,
@@ -551,13 +554,20 @@ pub(crate) async fn map_upnp_with_evidence<T: PxpTransport>(
     metas: &[upnp::DiscoResponse],
     evidence: Option<&crate::SendEvidence>,
     on_grant: &mut (dyn FnMut() + Send),
+    on_attempt: &mut (dyn FnMut(&upnp::ServiceEndpoint, NonZeroU16, bool) + Send),
+    on_refused: &mut (dyn FnMut(&upnp::ServiceEndpoint, NonZeroU16) + Send),
 ) -> Result<Mapping, MapError> {
     let prev_port = prev.map_or(0, |p| p.external.port());
+    let mut ambiguous_err: Option<upnp::UpnpError> = None;
     let mut last_err: Option<upnp::UpnpError> = None;
+    // Track services that already had an ambiguous create in this call so a later successful
+    // attempt on the same (service, req_port) does not erase the earlier unconfirmed target.
+    let mut ambiguous_targets: Vec<(upnp::ServiceEndpoint, NonZeroU16)> = Vec::new();
 
     if let Some(prev_upnp) = prev.and_then(|p| p.upnp.as_ref()) {
         let dl = Instant::now() + upnp::SOAP_TIMEOUT;
-        match upnp::map_with_device(
+        let mut last_attempted: Option<(upnp::ServiceEndpoint, NonZeroU16)> = None;
+        let res = upnp::map_with_device_tracked(
             t,
             &prev_upnp.root,
             internal,
@@ -565,10 +575,28 @@ pub(crate) async fn map_upnp_with_evidence<T: PxpTransport>(
             lifetime,
             dl,
             evidence,
+            &mut |svc, port, perm| {
+                last_attempted = Some((svc.clone(), port));
+                on_attempt(svc, port, perm);
+            },
+            &mut |svc, port| {
+                if !ambiguous_targets
+                    .iter()
+                    .any(|(s, p)| s == svc && *p == port)
+                {
+                    on_refused(svc, port);
+                }
+            },
         )
-        .await
-        {
-            Ok(mapped) => {
+        .await;
+        match res {
+            Ok((mapped, req_port)) => {
+                if !ambiguous_targets
+                    .iter()
+                    .any(|(s, p)| *s == mapped.service && *p == req_port)
+                {
+                    on_refused(&mapped.service, req_port);
+                }
                 on_grant();
                 return Ok(Mapping {
                     proto: Proto::Upnp,
@@ -580,8 +608,17 @@ pub(crate) async fn map_upnp_with_evidence<T: PxpTransport>(
                     upnp: Some(mapped),
                 });
             }
-            Err(upnp::UpnpError::Cap(e @ CapError::Denied(_))) => return Err(MapError::Cap(e)),
-            Err(e) => last_err = Some(e),
+            Err(
+                upnp::MapDeviceError::Definitive(upnp::UpnpError::Cap(e @ CapError::Denied(_)))
+                | upnp::MapDeviceError::Ambiguous(upnp::UpnpError::Cap(e @ CapError::Denied(_))),
+            ) => return Err(MapError::Cap(e)),
+            Err(upnp::MapDeviceError::Ambiguous(e)) => {
+                if let Some(pair) = last_attempted.take() {
+                    ambiguous_targets.push(pair);
+                }
+                ambiguous_err.get_or_insert(e);
+            }
+            Err(upnp::MapDeviceError::Definitive(e)) => last_err = Some(e),
         }
     }
 
@@ -596,9 +633,37 @@ pub(crate) async fn map_upnp_with_evidence<T: PxpTransport>(
             }
         };
         let map_dl = Instant::now() + upnp::SOAP_TIMEOUT;
-        match upnp::map_with_device(t, &root, internal, prev_port, lifetime, map_dl, evidence).await
-        {
-            Ok(mapped) => {
+        let mut last_attempted: Option<(upnp::ServiceEndpoint, NonZeroU16)> = None;
+        let res = upnp::map_with_device_tracked(
+            t,
+            &root,
+            internal,
+            prev_port,
+            lifetime,
+            map_dl,
+            evidence,
+            &mut |svc, port, perm| {
+                last_attempted = Some((svc.clone(), port));
+                on_attempt(svc, port, perm);
+            },
+            &mut |svc, port| {
+                if !ambiguous_targets
+                    .iter()
+                    .any(|(s, p)| s == svc && *p == port)
+                {
+                    on_refused(svc, port);
+                }
+            },
+        )
+        .await;
+        match res {
+            Ok((mapped, req_port)) => {
+                if !ambiguous_targets
+                    .iter()
+                    .any(|(s, p)| *s == mapped.service && *p == req_port)
+                {
+                    on_refused(&mapped.service, req_port);
+                }
                 on_grant();
                 return Ok(Mapping {
                     proto: Proto::Upnp,
@@ -610,12 +675,21 @@ pub(crate) async fn map_upnp_with_evidence<T: PxpTransport>(
                     upnp: Some(mapped),
                 });
             }
-            Err(upnp::UpnpError::Cap(e @ CapError::Denied(_))) => return Err(MapError::Cap(e)),
-            Err(e) => last_err = Some(e),
+            Err(
+                upnp::MapDeviceError::Definitive(upnp::UpnpError::Cap(e @ CapError::Denied(_)))
+                | upnp::MapDeviceError::Ambiguous(upnp::UpnpError::Cap(e @ CapError::Denied(_))),
+            ) => return Err(MapError::Cap(e)),
+            Err(upnp::MapDeviceError::Ambiguous(e)) => {
+                if let Some(pair) = last_attempted.take() {
+                    ambiguous_targets.push(pair);
+                }
+                ambiguous_err.get_or_insert(e);
+            }
+            Err(upnp::MapDeviceError::Definitive(e)) => last_err = Some(e),
         }
     }
 
-    Err(match last_err {
+    Err(match ambiguous_err.or(last_err) {
         Some(upnp::UpnpError::Cap(c)) => MapError::Cap(c),
         Some(e) => MapError::Upnp(e),
         None => MapError::NoServices { malformed: None },
@@ -652,6 +726,30 @@ pub(crate) async fn verify_and_delete_upnp_specific<T: PxpTransport>(
             upnp::UpnpError::Cap(c) => MapError::Cap(c),
             other => MapError::Upnp(other),
         })
+}
+
+/// Verify ownership and delete an unconfirmed UPnP-IGD UDP mapping whose create reply was lost.
+pub(crate) async fn verify_and_delete_upnp_unconfirmed<T: PxpTransport>(
+    t: &T,
+    service: &upnp::ServiceEndpoint,
+    requested_port: NonZeroU16,
+    internal_port: NonZeroU16,
+    skip_ports: &[NonZeroU16],
+    deadline: Instant,
+) -> Result<upnp::VerifyOutcome, MapError> {
+    upnp::verify_and_delete_unconfirmed(
+        t,
+        service,
+        requested_port,
+        internal_port,
+        skip_ports,
+        deadline,
+    )
+    .await
+    .map_err(|e| match e {
+        upnp::UpnpError::Cap(c) => MapError::Cap(c),
+        other => MapError::Upnp(other),
+    })
 }
 
 async fn map_pmp<T: PxpTransport>(

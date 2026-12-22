@@ -75,10 +75,16 @@ const URN_LEGACY_WAN_IP_1: &str = "urn:dslforum-org:service:WANIPConnection:1";
 
 /// UPnP SOAP error code for Invalid Args (Go `net/portmapper/upnp.go:678`).
 const UPNP_ERR_INVALID_ARGS: i32 = 402;
+/// UPnP SOAP error code for SpecifiedArrayIndexInvalid (IGD spec §2.2.15).
+const UPNP_ERR_INVALID_INDEX: i32 = 713;
 /// UPnP SOAP error code for NoSuchEntryInArray (IGD spec §2.2.16, §2.2.19).
 const UPNP_ERR_NO_SUCH_ENTRY: i32 = 714;
 /// UPnP SOAP error code for OnlyPermanentLeasesSupported (Go `net/portmapper/upnp.go:679`).
 const UPNP_ERR_ONLY_PERMANENT_LEASES: i32 = 725;
+
+/// Maximum `GetGenericPortMappingEntry` entries scanned when locating an unconfirmed
+/// `AddAnyPortMapping` rule on `WANIPConnection:2`.
+pub(crate) const MAX_GENERIC_ENTRIES: u32 = 64;
 
 /// A parsed SSDP discovery response (Go `net/portmapper/upnp.go:760-767`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -673,6 +679,12 @@ pub(crate) fn soap_get_specific_port_mapping_entry(
     soap_envelope(service_urn, "GetSpecificPortMappingEntry", &args)
 }
 
+/// Build the SOAP body for `GetGenericPortMappingEntry` (IGD spec §2.2.15).
+pub(crate) fn soap_get_generic_port_mapping_entry(service_urn: &str, index: u32) -> String {
+    let args = format!("<NewPortMappingIndex>{index}</NewPortMappingIndex>");
+    soap_envelope(service_urn, "GetGenericPortMappingEntry", &args)
+}
+
 /// A port-mapping entry returned by `GetSpecificPortMappingEntry` or `GetGenericPortMappingEntry`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PortMappingEntry {
@@ -1216,19 +1228,18 @@ pub async fn select_best_service<T: PxpTransport>(
 async fn add_any_port_mapping<T: PxpTransport>(
     t: &T,
     service: &ServiceEndpoint,
-    external_port: u16,
+    external_port: NonZeroU16,
     internal_port: NonZeroU16,
     lease_secs: u32,
     deadline: Instant,
     evidence: Option<&SendEvidence>,
 ) -> Result<NonZeroU16, UpnpError> {
-    let external_port = pick_external_port(external_port);
     let internal_client = t.gateway().self_ip;
     if service.kind == ServiceKind::WanIp2 {
         let body = soap_add_port_mapping(
             service.kind.urn(),
             "AddAnyPortMapping",
-            external_port,
+            external_port.get(),
             internal_port,
             internal_client,
             lease_secs,
@@ -1239,13 +1250,13 @@ async fn add_any_port_mapping<T: PxpTransport>(
         let body = soap_add_port_mapping(
             service.kind.urn(),
             "AddPortMapping",
-            external_port,
+            external_port.get(),
             internal_port,
             internal_client,
             lease_secs,
         );
         let _xml = soap_call(t, service, "AddPortMapping", &body, deadline, evidence).await?;
-        NonZeroU16::new(external_port).ok_or_else(|| UpnpError::BadReservedPort("0".to_owned()))
+        Ok(external_port)
     }
 }
 
@@ -1260,6 +1271,13 @@ pub struct UpnpMapped {
     pub root: RootDevice,
     /// Whether the router only accepted a permanent lease (`NewLeaseDuration = 0`).
     pub permanent: bool,
+}
+
+/// Outcome of a single device attempt: distinguishes pre-create or definitive SOAP refusals
+/// from ambiguous create failures where the router may have installed a rule.
+pub(crate) enum MapDeviceError {
+    Definitive(UpnpError),
+    Ambiguous(UpnpError),
 }
 
 /// Attempt to create or renew a UPnP UDP port mapping using `root`
@@ -1277,21 +1295,62 @@ pub async fn map_with_device<T: PxpTransport>(
     deadline: Instant,
     evidence: Option<&SendEvidence>,
 ) -> Result<UpnpMapped, UpnpError> {
-    let (service, maybe_ip) = select_best_service(t, root, deadline).await?;
+    match map_with_device_tracked(
+        t,
+        root,
+        internal_port,
+        prev_port,
+        lifetime,
+        deadline,
+        evidence,
+        &mut |_, _, _| {},
+        &mut |_, _| {},
+    )
+    .await
+    {
+        Ok((mapped, _)) => Ok(mapped),
+        Err(MapDeviceError::Definitive(e) | MapDeviceError::Ambiguous(e)) => Err(e),
+    }
+}
+
+/// Internal tracked variant of [`map_with_device`] that notifies `on_attempt` before each
+/// `AddPortMapping`/`AddAnyPortMapping` send and `on_refused` when a create is definitively
+/// refused by a SOAP fault.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn map_with_device_tracked<T: PxpTransport>(
+    t: &T,
+    root: &RootDevice,
+    internal_port: NonZeroU16,
+    prev_port: u16,
+    lifetime: NonZeroU32,
+    deadline: Instant,
+    evidence: Option<&SendEvidence>,
+    on_attempt: &mut (dyn FnMut(&ServiceEndpoint, NonZeroU16, bool) + Send),
+    on_refused: &mut (dyn FnMut(&ServiceEndpoint, NonZeroU16) + Send),
+) -> Result<(UpnpMapped, NonZeroU16), MapDeviceError> {
+    let (service, maybe_ip) = select_best_service(t, root, deadline)
+        .await
+        .map_err(MapDeviceError::Definitive)?;
 
     let external_ip = match maybe_ip {
         Some(ip) => ip,
         None => {
             let body = soap_get_external_ip_address(service.kind.urn());
-            let xml = soap_call(t, &service, "GetExternalIPAddress", &body, deadline, None).await?;
-            parse_external_ip_response(&xml)?
+            let xml = soap_call(t, &service, "GetExternalIPAddress", &body, deadline, None)
+                .await
+                .map_err(MapDeviceError::Definitive)?;
+            parse_external_ip_response(&xml).map_err(MapDeviceError::Definitive)?
         }
     };
 
+    let req_port = NonZeroU16::new(pick_external_port(prev_port))
+        .ok_or_else(|| MapDeviceError::Definitive(UpnpError::BadReservedPort("0".to_owned())))?;
+
+    on_attempt(&service, req_port, false);
     let res = add_any_port_mapping(
         t,
         &service,
-        prev_port,
+        req_port,
         internal_port,
         lifetime.get(),
         deadline,
@@ -1309,20 +1368,34 @@ pub async fn map_with_device<T: PxpTransport>(
                 code,
                 "portmapper: UPnP rejected timed lease; retrying with permanent lease (0)"
             );
-            let port =
-                add_any_port_mapping(t, &service, prev_port, internal_port, 0, deadline, evidence)
-                    .await?;
-            (port, true)
+            on_attempt(&service, req_port, true);
+            match add_any_port_mapping(t, &service, req_port, internal_port, 0, deadline, evidence)
+                .await
+            {
+                Ok(port) => (port, true),
+                Err(e @ UpnpError::SoapFault { .. }) => {
+                    on_refused(&service, req_port);
+                    return Err(MapDeviceError::Definitive(e));
+                }
+                Err(e) => return Err(MapDeviceError::Ambiguous(e)),
+            }
         }
-        Err(e) => return Err(e),
+        Err(e @ UpnpError::SoapFault { .. }) => {
+            on_refused(&service, req_port);
+            return Err(MapDeviceError::Definitive(e));
+        }
+        Err(e) => return Err(MapDeviceError::Ambiguous(e)),
     };
 
-    Ok(UpnpMapped {
-        external: SocketAddrV4::new(external_ip, mapped_port.get()),
-        service,
-        root: root.clone(),
-        permanent,
-    })
+    Ok((
+        UpnpMapped {
+            external: SocketAddrV4::new(external_ip, mapped_port.get()),
+            service,
+            root: root.clone(),
+            permanent,
+        },
+        req_port,
+    ))
 }
 
 /// Delete a UPnP UDP port mapping via SOAP `DeletePortMapping`
@@ -1378,7 +1451,6 @@ pub(crate) async fn verify_and_delete_specific<T: PxpTransport>(
             if entry.is_ours(self_ip, internal_port) {
                 delete_mapping(t, service, external_port, deadline).await
             } else {
-                // Another device owns this port now; never delete it.
                 Ok(())
             }
         }
@@ -1388,6 +1460,140 @@ pub(crate) async fn verify_and_delete_specific<T: PxpTransport>(
         }) => Ok(()),
         Err(e) => Err(e),
     }
+}
+
+/// Outcome of verifying and deleting an unconfirmed UPnP mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VerifyOutcome {
+    /// One or more matching rules of ours were found and deleted.
+    Deleted,
+    /// The router reported no matching rule of ours exists (714 on V1, or clean end-of-table 713
+    /// on V2 with no malformed rows). Callers require a second `Absent` after
+    /// `UNCONFIRMED_RECHECK_DELAY` before retiring in case the router installed the rule late.
+    Absent,
+}
+
+/// Prove that an unconfirmed UPnP mapping (whose create reply was lost) belongs to this client
+/// before deleting it.
+///
+/// Never deletes a rule owned by another device, and skips any port in `skip_ports` (confirmed
+/// targets still held on `service`). For `WANIPConnection:2` (`AddAnyPortMapping`), performs a
+/// bounded `GetGenericPortMappingEntry` scan (at most [`MAX_GENERIC_ENTRIES`] entries within
+/// `deadline`), skipping malformed rows and collecting every exact match of ours not in
+/// `skip_ports` before deleting them.
+pub(crate) async fn verify_and_delete_unconfirmed<T: PxpTransport>(
+    t: &T,
+    service: &ServiceEndpoint,
+    requested_port: NonZeroU16,
+    internal_port: NonZeroU16,
+    skip_ports: &[NonZeroU16],
+    deadline: Instant,
+) -> Result<VerifyOutcome, UpnpError> {
+    let self_ip = t.gateway().self_ip;
+
+    if !skip_ports.contains(&requested_port) {
+        let spec_body = soap_get_specific_port_mapping_entry(service.kind.urn(), requested_port);
+        match soap_call(
+            t,
+            service,
+            "GetSpecificPortMappingEntry",
+            &spec_body,
+            deadline,
+            None,
+        )
+        .await
+        {
+            Ok(xml) => {
+                let entry = parse_port_mapping_entry(&xml)?;
+                if !entry.is_complete() {
+                    return Err(UpnpError::BadHttp(
+                        "incomplete GetSpecificPortMappingEntry response".to_owned(),
+                    ));
+                }
+                if entry.is_ours(self_ip, internal_port) {
+                    delete_mapping(t, service, requested_port, deadline).await?;
+                    return Ok(VerifyOutcome::Deleted);
+                }
+                if service.kind != ServiceKind::WanIp2 {
+                    return Ok(VerifyOutcome::Absent);
+                }
+            }
+            Err(UpnpError::SoapFault {
+                code: UPNP_ERR_NO_SUCH_ENTRY,
+                ..
+            }) => {
+                if service.kind != ServiceKind::WanIp2 {
+                    return Ok(VerifyOutcome::Absent);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    } else if service.kind != ServiceKind::WanIp2 {
+        // V1 only ever asked for `requested_port`, which is already held as a confirmed target.
+        return Ok(VerifyOutcome::Absent);
+    }
+
+    // WANIPConnection:2 (AddAnyPortMapping): scan GetGenericPortMappingEntry to locate every
+    // router-chosen external port belonging to this client, skipping confirmed ports and
+    // malformed rows.
+    let mut to_delete: Vec<NonZeroU16> = Vec::new();
+    let mut saw_malformed = false;
+    let mut reached_end = false;
+    for index in 0..MAX_GENERIC_ENTRIES {
+        if Instant::now() >= deadline {
+            return Err(UpnpError::Cap(CapError::io(
+                "recv",
+                &std::io::Error::from(std::io::ErrorKind::TimedOut),
+            )));
+        }
+        let gen_body = soap_get_generic_port_mapping_entry(service.kind.urn(), index);
+        match soap_call(
+            t,
+            service,
+            "GetGenericPortMappingEntry",
+            &gen_body,
+            deadline,
+            None,
+        )
+        .await
+        {
+            Ok(xml) => match parse_port_mapping_entry(&xml) {
+                Ok(entry) => {
+                    if entry.is_ours(self_ip, internal_port)
+                        && let Some(ext_port) = entry.external_port
+                        && !skip_ports.contains(&ext_port)
+                        && !to_delete.contains(&ext_port)
+                    {
+                        to_delete.push(ext_port);
+                    }
+                }
+                Err(_) => {
+                    saw_malformed = true;
+                }
+            },
+            Err(UpnpError::SoapFault {
+                code: UPNP_ERR_INVALID_INDEX,
+                ..
+            }) => {
+                reached_end = true;
+                break;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    if !to_delete.is_empty() {
+        for ext_port in to_delete {
+            delete_mapping(t, service, ext_port, deadline).await?;
+        }
+        return Ok(VerifyOutcome::Deleted);
+    }
+    if saw_malformed || !reached_end {
+        return Err(UpnpError::BadHttp(
+            "UPnP mapping table scan was inconclusive".to_owned(),
+        ));
+    }
+    Ok(VerifyOutcome::Absent)
 }
 
 /// Compare two `ServiceEndpoint`s for deterministic ordering (unused externally, keeps lints clean).
@@ -1681,5 +1887,51 @@ USN: uuid:00e0fc37-2525-2828-2500-0C31DCD93368::urn:schemas-upnp-org:device:Inte
             let p2 = pick_external_port(80);
             assert!(p2 >= 1024);
         }
+    }
+
+    #[test]
+    fn parse_port_mapping_entry_checks_ownership_and_rejects_malformed() {
+        let me = Ipv4Addr::new(192, 168, 1, 20);
+        let port = NonZeroU16::new(41642).unwrap();
+
+        let ours = r#"<s:Envelope><s:Body><u:GetGenericPortMappingEntryResponse>
+            <NewRemoteHost></NewRemoteHost>
+            <NewExternalPort>55123</NewExternalPort>
+            <NewProtocol>UDP</NewProtocol>
+            <NewInternalPort>41642</NewInternalPort>
+            <NewInternalClient>192.168.1.20</NewInternalClient>
+            <NewPortMappingDescription>tailscale-portmap</NewPortMappingDescription>
+        </u:GetGenericPortMappingEntryResponse></s:Body></s:Envelope>"#;
+        let entry = parse_port_mapping_entry(ours).unwrap();
+        assert_eq!(entry.external_port, NonZeroU16::new(55123));
+        assert!(entry.is_ours(me, port));
+
+        assert!(!entry.is_ours(Ipv4Addr::new(192, 168, 1, 99), port));
+        assert!(!entry.is_ours(me, NonZeroU16::new(41643).unwrap()));
+
+        let tcp = ours.replace("UDP", "TCP");
+        assert!(!parse_port_mapping_entry(&tcp).unwrap().is_ours(me, port));
+
+        let scoped_remote = ours.replace(
+            "<NewRemoteHost></NewRemoteHost>",
+            "<NewRemoteHost>1.2.3.4</NewRemoteHost>",
+        );
+        assert!(
+            !parse_port_mapping_entry(&scoped_remote)
+                .unwrap()
+                .is_ours(me, port)
+        );
+
+        let other_desc = ours.replace("tailscale-portmap", "other-app");
+        assert!(
+            !parse_port_mapping_entry(&other_desc)
+                .unwrap()
+                .is_ours(me, port)
+        );
+
+        assert!(parse_port_mapping_entry("<garbage/>").is_err());
+        assert!(
+            parse_port_mapping_entry("<NewInternalPort>not-a-number</NewInternalPort>").is_err()
+        );
     }
 }
