@@ -123,7 +123,7 @@ struct Rig {
     cfg: DnsConfig,
     tun: bool,
     views: watch::Sender<Arc<DnsView>>,
-    channel: Channel,
+    channel: OverlayDialer,
     _stack: Box<dyn std::any::Any>,
 }
 
@@ -152,7 +152,7 @@ impl Rig {
             },
             tun: true,
             views: watch::Sender::new(Arc::default()),
-            channel: stack.0.command_channel(),
+            channel: stack.0.command_channel().into(),
             _stack: Box::new(stack),
         }
     }
@@ -293,8 +293,15 @@ async fn the_dns_proxy_is_reached_over_its_ipv6_service_when_ipv6_is_on() {
     };
     exit.extra.peerapi6_port = Some(8086);
     let mut rig = Rig::new(selector("exit"), vec![]);
-    for (enable_ipv6, expected) in [(false, None), (true, Some("[fd7a::2]:8086"))] {
+    let over_ipv6 = Some("[fd7a::2]:8086");
+    // The host has its tailnet IPv6 address without `enable_ipv6` in TUN mode.
+    for (enable_ipv6, tailnet_ipv6, expected) in [
+        (false, false, None),
+        (false, true, over_ipv6),
+        (true, true, over_ipv6),
+    ] {
         rig.env.enable_ipv6 = enable_ipv6;
+        rig.env.tailnet_ipv6 = tailnet_ipv6;
         let mut view = (*rig.publish(std::slice::from_ref(&exit))).clone();
         view.self_node = Some(node("self", 1, &[]));
         view.refresh_exit();
@@ -574,7 +581,7 @@ async fn a_query_ends_when_packets_go_to_another_peer_than_its_plan_says() {
         let mut rig = Rig::new(selector("a"), vec![]);
         let (mut client_ns, mut server_ns) = netstack::piped_pair(Default::default());
         let (client, server) = (client_ns.command_channel(), server_ns.command_channel());
-        rig.channel = client.clone();
+        rig.channel = client.clone().into();
         let mut netstacks = tokio::task::JoinSet::new();
         netstacks.spawn(async move { server_ns.run_tokio().await });
         server.set_ips([resolver.ip()]).await.unwrap();
@@ -969,13 +976,14 @@ async fn the_kept_dial_routes_follow_every_input() {
         })
     };
     let peers = state(&[
-        node("exit", 2, &["0.0.0.0/0"]),
+        node("exit", 2, &["0.0.0.0/0", "::/0"]),
         node("sub", 3, &["10.20.0.0/24"]),
     ]);
     for tun in [false, true] {
         for enable_ipv6 in [false, true] {
             let mut rig = Rig::new(None, vec![]);
             rig.env.enable_ipv6 = enable_ipv6;
+            rig.env.tailnet_ipv6 = tun || enable_ipv6;
             let mut view = DnsView::new(&rig.env, tun);
             let reach = |view: &DnsView, ip: &str| {
                 let ip = ip.parse().unwrap();
@@ -988,8 +996,8 @@ async fn the_kept_dial_routes_follow_every_input() {
                 kept
             };
 
-            // This node, and its IPv6 address, which only counts with IPv6 on.
-            let over_ipv6 = if enable_ipv6 { Overlay } else { Host };
+            // This node, and its IPv6 address, if it uses that one.
+            let over_ipv6 = if tun || enable_ipv6 { Overlay } else { Host };
             view.update(&rig.env, Some(&own("fd7a::1/128")), None);
             assert_eq!(reach(&view, "100.64.0.1"), Some(Overlay));
             assert_eq!(reach(&view, "fd7a::1"), Some(over_ipv6));
@@ -1005,11 +1013,17 @@ async fn the_kept_dial_routes_follow_every_input() {
             view.update(&rig.env, None, None);
             assert_eq!(reach(&view, "10.20.0.53"), Some(Host));
 
+            // An IPv6 server in the tailnet: over the overlay, or not at all.
+            let carried = (tun || enable_ipv6).then_some(Overlay);
+            assert_eq!(reach(&view, "fd7a::3"), carried);
+
             // The exit node.
             assert_eq!(reach(&view, "192.0.2.53"), Some(Host));
             rig.select(selector("exit"));
             view.update(&rig.env, None, None);
             assert_eq!(reach(&view, "192.0.2.53"), Some(Overlay));
+            let carried = enable_ipv6.then_some(Overlay);
+            assert_eq!(reach(&view, "2001:db8::53"), carried);
 
             // A query asks the kept routes and not the peers.
             view.peers = None;

@@ -16,7 +16,7 @@
 //!     `forwarder.go:752-755` (`"tls:// resolvers not supported yet"`).
 //! - **Per-route dialing** ([`DialTransport`], Go `forwarder.go:611, 1084-1089`,
 //!   `tsdial.go:645-674`): targets covered by a tailnet route (or when an exit node is active)
-//!   dial through the overlay netstack (`channel.tcp_connect`); public/unrouted `https://` targets
+//!   dial through the overlay (`channel.tcp_connect`); public/unrouted `https://` targets
 //!   dial through the host dialer (`tokio::net::TcpStream::connect`), keeping usable IPv6 targets.
 //!   `http://` never uses the host dialer. Nothing does while an exit node is selected, except for a
 //!   server on an attached subnet with LAN access on.
@@ -41,7 +41,6 @@ use std::{
 
 use futures::{StreamExt, stream::FuturesUnordered};
 use ipnet::IpNet;
-use netstack::{CreateSocket, netcore::Channel};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::watch,
@@ -54,9 +53,12 @@ use ts_tls_util::ServerName;
 use ts_transport::PeerId;
 use url::{Host, Url};
 
-use crate::magic_dns::{
-    ClientTransport, DnsView, RecursivePlan, cap_doh_response, forward_query, is_soft_error,
-    plan_question, response_matches_query, response_rcode,
+use crate::{
+    magic_dns::{
+        ClientTransport, DnsView, RecursivePlan, cap_doh_response, forward_query, is_soft_error,
+        plan_question, response_matches_query, response_rcode,
+    },
+    overlay_dialer::{OverlayDialer, OverlayStream},
 };
 
 /// RFC 8484 media type for DNS wire-format messages (`forwarder.go:639`).
@@ -658,7 +660,7 @@ pub(crate) enum UpstreamTarget {
 pub(crate) fn dial_routes(view: &DnsView) -> Vec<DialRoute> {
     let own = view.self_node.iter().flat_map(|node| {
         let addrs = &node.tailnet_address;
-        let v6 = (view.enable_ipv6).then(|| IpAddr::from(addrs.ipv6.addr()));
+        let v6 = (view.enable_ipv6 || view.tailnet_ipv6).then(|| IpAddr::from(addrs.ipv6.addr()));
         [Some(IpAddr::from(addrs.ipv4.addr())), v6]
     });
     let own = (own.flatten())
@@ -728,11 +730,21 @@ fn subnet_of(interface: &if_addrs::Interface) -> Option<IpNet> {
     (usable && !is_tailscale_ip(ip)).then(|| subnet.trunc())
 }
 
-/// The overlay, if a tailnet route covers `ip` and the overlay can carry it. Its netstack only
-/// carries IPv6 when `enable_ipv6` is enabled.
+/// The overlay, if a tailnet route covers `ip` and the overlay can carry it ([`overlay_carries`]).
 fn overlay_transport(view: &DnsView, ip: IpAddr) -> Option<DialTransport> {
     tailnet_route(view, ip)?;
-    (ip.is_ipv4() || view.enable_ipv6).then_some(DialTransport::Overlay)
+    overlay_carries(view, ip).then_some(DialTransport::Overlay)
+}
+
+/// Whether the overlay can carry a query to `ip`.
+///
+/// IPv6 needs `enable_ipv6`, unless this host has its tailnet IPv6 address without it (TUN mode) and
+/// the server is in the tailnet or behind a subnet route. An exit node's default route does not
+/// count: a public IPv6 server follows the setting.
+fn overlay_carries(view: &DnsView, ip: IpAddr) -> bool {
+    ip.is_ipv4()
+        || view.enable_ipv6
+        || (view.tailnet_ipv6 && tailnet_route(view, ip).is_some_and(|(len, _)| len > 0))
 }
 
 /// How this node reaches `ip` now, `None` if it must not or cannot. Not for `http://`, which only the
@@ -979,7 +991,7 @@ pub(crate) fn plan_scheduled_upstreams(
                     }
                     *count += 1;
                 }
-                let udp_usable = addr.is_ipv4() || view.is_none_or(|v| v.enable_ipv6);
+                let udp_usable = view.is_none_or(|v| overlay_carries(v, addr.ip()));
                 if udp_usable {
                     if addr.is_ipv4() {
                         fallback_udp.push(*addr);
@@ -1016,7 +1028,7 @@ pub(crate) fn plan_scheduled_upstreams(
 ///
 /// Every schedule — including UDP-only configs — runs through the bounded concurrent race.
 pub(crate) async fn forward_scheduled(
-    channel: &Channel,
+    channel: &OverlayDialer,
     scheduled: &[ScheduledUpstream],
     _fallback_udp: &[SocketAddr],
     query: &[u8],
@@ -1202,12 +1214,12 @@ fn interleave_happy_eyeballs(addrs: &[DialTarget]) -> Vec<DialTarget> {
 }
 
 enum ConnectedStream {
-    Overlay(netstack::netsock::TcpStream),
+    Overlay(Box<dyn OverlayStream>),
     Host(tokio::net::TcpStream),
 }
 
 async fn dial_one_tcp(
-    channel: Option<&Channel>,
+    channel: Option<&OverlayDialer>,
     attempt: Attempt<'_>,
     plan: &LivePlan,
 ) -> Result<(ConnectedStream, SocketAddr), EncryptedAttemptError> {
@@ -1217,18 +1229,14 @@ async fn dial_one_tcp(
 }
 
 async fn connect_one_tcp(
-    channel: Option<&Channel>,
+    channel: Option<&OverlayDialer>,
     target: DialTarget,
 ) -> Result<(ConnectedStream, SocketAddr), EncryptedAttemptError> {
     match target.transport {
         DialTransport::Overlay => {
             let channel = channel.ok_or(EncryptedAttemptError::Other)?;
-            let local = match target.addr {
-                SocketAddr::V4(_) => SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0),
-                SocketAddr::V6(_) => SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0),
-            };
             let tcp = channel
-                .tcp_connect(local, target.addr)
+                .tcp_connect(target.addr)
                 .await
                 .map_err(|_| EncryptedAttemptError::Other)?;
             Ok((ConnectedStream::Overlay(tcp), target.addr))
@@ -1246,7 +1254,7 @@ async fn connect_one_tcp(
 /// delay, advancing immediately when a connection attempt fails, and cancelling losers at the first
 /// successful TCP connection so only ONE DoH HTTP request is ever sent).
 async fn race_dial_tcp(
-    channel: Option<&Channel>,
+    channel: Option<&OverlayDialer>,
     up: &EncryptedUpstream,
     plan: &LivePlan,
 ) -> Result<(ConnectedStream, SocketAddr), EncryptedAttemptError> {
@@ -1302,7 +1310,7 @@ async fn race_dial_tcp(
 /// Dial one DoH upstream using Happy Eyeballs (`race_dial_tcp`), then send a single HTTP DoH
 /// request over the winning connection (no duplicate HTTP queries).
 async fn ask_encrypted_upstream(
-    channel: &Channel,
+    channel: &OverlayDialer,
     up: &EncryptedUpstream,
     query: &[u8],
     plan: &LivePlan,
@@ -1311,7 +1319,7 @@ async fn ask_encrypted_upstream(
 }
 
 async fn ask_encrypted_upstream_with(
-    channel: Option<&Channel>,
+    channel: Option<&OverlayDialer>,
     up: &EncryptedUpstream,
     query: &[u8],
     plan: &LivePlan,
@@ -2035,6 +2043,56 @@ mod tests {
         assert!(!encrypted(&view_unmatched_exit));
     }
 
+    /// A public one, behind the exit node, needs the setting in both modes.
+    #[test]
+    fn an_ipv6_server_in_the_tailnet_needs_enable_ipv6_only_in_netstack_mode() {
+        let exit = peer(
+            4,
+            "exit",
+            "100.64.0.40",
+            &["::/0", "2001:db8:1::/64"],
+            false,
+        );
+        let mut db = crate::peer_tracker::PeerDb::default();
+        db.upsert(&exit);
+        let netstack = DnsView {
+            peers: Some(Arc::new(db)),
+            self_node: Some(peer(9, "self", "100.64.0.90", &[], false)),
+            exit_node_id: Some(exit.stable_id.clone()),
+            exit_selector: some_exit_node(),
+            accept_routes: true,
+            ..DnsView::default()
+        };
+        let tun = DnsView {
+            tailnet_ipv6: true,
+            ..netstack.clone()
+        };
+        let both = DnsView {
+            enable_ipv6: true,
+            ..tun.clone()
+        };
+        for (server, view, asked) in [
+            ("fd7a::4", &netstack, false),
+            ("fd7a::4", &tun, true),
+            ("2001:db8:1::53", &netstack, false),
+            ("2001:db8:1::53", &tun, true),
+            ("fd7a::9", &netstack, false),
+            ("fd7a::9", &tun, true),
+            ("2001:db8:2::53", &tun, false),
+            ("2001:db8:2::53", &both, true),
+        ] {
+            let plain = udp_resolver(&format!("[{server}]:53"));
+            let (scheduled, _) = plan_scheduled_upstreams(Some(view), &[plain]);
+            assert_eq!(!scheduled.is_empty(), asked, "{server} over UDP");
+            let http = DnsResolver {
+                transport: ResolverTransport::Http(format!("http://[{server}]/dns-query")),
+                use_with_exit_node: false,
+            };
+            let doh = resolve_encrypted_upstream(Some(view), &http);
+            assert_eq!(doh.is_some(), asked, "{server} over HTTP");
+        }
+    }
+
     #[test]
     fn ipv6_udp_resolvers_and_upgraded_ipv6_fallbacks_are_scheduled_when_ipv6_enabled() {
         let resolvers = vec![
@@ -2639,7 +2697,7 @@ mod tests {
         let (up, plan, select) = host_plan(doh_resolver(&url, addrs.to_vec()));
         // Nobody runs this netstack, so its dial stays open.
         let (stack, _pipe) = netstack::piped(netstack::netcore::Config::default());
-        let channel = stack.command_channel();
+        let channel = stack.command_channel().into();
         let query = a_query();
         let mut ask = std::pin::pin!(ask_encrypted_upstream_with(
             Some(&channel),

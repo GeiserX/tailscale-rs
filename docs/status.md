@@ -38,7 +38,10 @@ These are features that are currently implemented:
       usable auth key is retained (`reauth_on_expiry`, on by default).
     - Recursive MagicDNS forwarding in TUN mode (the `100.100.100.100:53` resolver now forwards
       non-tailnet names recursively in TUN mode, matching the netstack-mode behavior; the same
-      fail-closed default applies — without a default resolver, non-tailnet names get SERVFAIL)
+      fail-closed default applies — without a default resolver, non-tailnet names get SERVFAIL).
+      On Linux and macOS this includes DNS servers in the tailnet, behind a subnet router or an exit
+      node, and the DNS proxy of an exit node. Up to version 0.68.0, TUN mode got no answer from any
+      of these. On Windows it still gets none
     - Tailscale Serve: `Proxy`, `Text`, `TcpForward`, plus HTTP `Path` (path-prefix mux) and
       `Redirect` (HTTP 3xx) handlers; all TLS-terminating targets are validated and dispatched
       fail-closed (unmatched path → 404, backend dial failure → drop)

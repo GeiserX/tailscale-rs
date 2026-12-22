@@ -419,9 +419,9 @@ Most recent wave:
   to `ServeTarget`, validated and dispatched on the TLS-terminated stream, fail-closed (unmatched
   path → 404, backend dial failure → drop). Hand-rolled HTTP head parsing; no axum/hyper added.
 - **Recursive MagicDNS in TUN mode** — the TUN-mode `100.100.100.100:53` resolver now forwards
-  non-tailnet names recursively (previously inert in TUN mode), reusing the forwarder netstack's
-  overlay-backed `Channel` and the same `decide`/`recursive_plan` path as netstack mode, so the
-  IPv4-only egress filter and fail-closed NXDOMAIN default are inherited.
+  non-tailnet names recursively (previously inert in TUN mode), through host sockets bound to the
+  TUN interface (`ts_runtime::overlay_dialer`) and the same `decide`/`recursive_plan` path as
+  netstack mode, with its fail-closed default.
 - **Tailnet Lock peer-key enforcement (active)** — per-peer node-key signature verification is
   threaded through the domain `Node` and **enforcing** at the `ts_runtime` peer-trust chokepoint,
   matching Go's `tkaFilterNetmapLocked`. A verified `ts_tka::Authority` is delivered from the control

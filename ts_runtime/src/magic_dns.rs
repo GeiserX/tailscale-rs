@@ -21,9 +21,9 @@
 //!   is relayed to the client only when every upstream refused; a mix of failures is a SERVFAIL
 //!   (see [`forward_query`]).
 //!
-//! Anti-leak / IPv6-off posture: upstream forwarding binds `0.0.0.0:0` on the overlay netstack —
-//! UDP for the query, TCP for the hop raced against it, IPv4 only either way — and never opens an
-//! IPv6 socket, nor a host socket. AAAA handling is gated on [`DnsView::tailnet_ipv6`] (default
+//! Anti-leak / IPv6-off posture: upstream forwarding — UDP for the query, TCP for the hop raced
+//! against it — goes only through an [`OverlayDialer`], so never over the network of the host. An
+//! IPv6 upstream follows [`DnsView::enable_ipv6`]. AAAA handling is gated on [`DnsView::tailnet_ipv6`] (default
 //! off): with the gate OFF an AAAA query for a tailnet/overlay/self name returns NoError with an
 //! empty answer (NODATA) rather than the overlay v6 address — answering a v6 the IPv4-only client
 //! can't route would only create dead connections and a fingerprint. With the gate ON, AAAA is
@@ -60,8 +60,8 @@
 //!   the same view — and which is never handed a `TC` bit for size, since a TCP client has no
 //!   datagram to overflow (see [`ClientTransport`]).
 //! - The hop to the **upstream** resolver makes the same retry on the client's behalf: a forwarded
-//!   answer that comes back with `TC` set is re-asked of the same resolver over TCP, over the same
-//!   overlay netstack channel the UDP hop uses and never a host socket ([`ask_upstream`]). Without
+//!   answer that comes back with `TC` set is re-asked of the same resolver over TCP, through the
+//!   same [`OverlayDialer`] as the UDP hop ([`ask_upstream`]). Without
 //!   it the client's own TCP retry lands back on a UDP hop and is answered with the same truncated
 //!   message, and a name whose answer does not fit a datagram simply does not resolve through this
 //!   node. The TCP hop is also **raced** against a slow or failed UDP hop, as Go's forwarder races
@@ -98,6 +98,7 @@ use crate::{
     Error,
     dns_forward_encrypted::DialTransport,
     env::Env,
+    overlay_dialer::OverlayDialer,
     peer_tracker::{MapInstalled, PeerDb, PeerState},
 };
 
@@ -148,11 +149,19 @@ const MAX_INFLIGHT_FORWARDS: usize = 512;
 /// more than one datagram. So an answer over 4095 bytes still reaches a UDP stub resolver as a
 /// `TC`-marked 4095 bytes — which is the retry RFC 1035 §4.2.1 asks it to make, and `dns_over_tcp`
 /// answers that retry whole.
-const MAX_UPSTREAM_RESPONSE: usize = 4095;
+pub(crate) const MAX_UPSTREAM_RESPONSE: usize = 4095;
 
 /// The MagicDNS service IP. The netstack interface owns this address, so a `udp_bind` here
 /// receives the tailnet's DNS traffic.
-const MAGIC_DNS_IP: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 100);
+pub(crate) const MAGIC_DNS_IP: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 100);
+/// The IPv6 MagicDNS service IP, Go `tsaddr.TailscaleServiceIPv6` (`fd7a:115c:a1e0::53`).
+///
+/// In TUN mode the host routes both addresses into the TUN when the node has one of that family. The
+/// UP pump there serves UDP/53 and TCP/53 MagicDNS, resets unserved TCP ports, answers ICMPv6 echo
+/// requests, and absorbs every other packet to this address (Go v1.106.0
+/// `wgengine/netstack/netstack.go:896-912,1741-1749,2053-2058`).
+pub(crate) const MAGIC_DNS_IP_V6: Ipv6Addr =
+    Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0x53);
 /// The DNS service port.
 const MAGIC_DNS_PORT: u16 = 53;
 
@@ -216,10 +225,10 @@ pub(crate) struct DnsView {
     /// [`Env::accept_routes`]). Refreshed on every view rebuild so `is_tailnet_routed` matches
     /// the installed overlay routes.
     pub(crate) accept_routes: bool,
-    /// Whether the netstack that forwards queries over the overlay carries IPv6 (from
-    /// [`Env::enable_ipv6`], default `false`). Without it no query goes to an upstream at a
-    /// tailnet IPv6 address, in TUN mode too. Set once from the runtime `Env` when the actor starts;
-    /// never changes for the life of the runtime.
+    /// Whether queries over the overlay may use IPv6 (from [`Env::enable_ipv6`], default `false`).
+    /// Without it no query goes there to an IPv6 upstream, except in TUN mode to one in the tailnet
+    /// or behind a subnet route. Set once from the runtime `Env` when the actor starts; never changes
+    /// for the life of the runtime.
     pub(crate) enable_ipv6: bool,
     /// Whether this host uses IPv6 inside the tailnet (from [`Env::tailnet_ipv6`]). Without it, an
     /// AAAA query for a tailnet name gets no address (NODATA), because the host could not use one.
@@ -295,7 +304,8 @@ impl DnsView {
         });
         let own = self.self_node.as_ref().map(|node| &node.tailnet_address);
         let has_v4 = own.is_none_or(|own| !own.ipv4.addr().is_unspecified());
-        let has_v6 = self.enable_ipv6 && own.is_some_and(|own| !own.ipv6.addr().is_unspecified());
+        let v6_in_use = self.enable_ipv6 || self.tailnet_ipv6;
+        let has_v6 = v6_in_use && own.is_some_and(|own| !own.ipv6.addr().is_unspecified());
         let proxy = exit.filter(|exit| exit.can_proxy_dns());
         let doh = proxy.and_then(|exit| exit.peerapi_addr_for(has_v4, has_v6));
         let proxies_dns = proxy.is_some();
@@ -1611,7 +1621,7 @@ pub(crate) fn is_soft_error(msg: &[u8]) -> bool {
 /// The socket work is all this function does; which response is relayed to the client is
 /// [`forward_walk`]'s decision.
 pub(crate) async fn forward_query(
-    channel: &Channel,
+    channel: &OverlayDialer,
     via: DialTransport,
     upstreams: &[SocketAddr],
     query: &[u8],
@@ -1753,7 +1763,7 @@ const UDP_RACE_TIMEOUT: Duration = Duration::from_secs(2);
 /// does make are not that check moved here — they only decide which hop *wins*, and every answer
 /// that wins is still handed to [`forward_walk`] to accept or discard on its own terms.
 async fn ask_upstream(
-    channel: &Channel,
+    channel: &OverlayDialer,
     via: DialTransport,
     upstream: SocketAddr,
     query: &[u8],
@@ -2041,7 +2051,7 @@ fn did_not_fit_the_datagram(msg: &[u8]) -> bool {
 /// `(source address, bytes)`. `None` on bind/send/recv failure, [`UPSTREAM_TIMEOUT`], or an empty
 /// datagram.
 async fn ask_upstream_udp(
-    channel: &Channel,
+    channel: &OverlayDialer,
     via: DialTransport,
     upstream: SocketAddr,
     query: &[u8],
@@ -2053,28 +2063,11 @@ async fn ask_upstream_udp(
             .inspect_err(|e| tracing::warn!(error = %e, %upstream, "local dns upstream failed"))
             .ok();
     }
-    let local = match upstream {
-        SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
-        SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
-    };
-    let socket = match channel.udp_bind(local).await {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::warn!(error = %e, %upstream, "magic dns upstream bind failed");
-            return None;
-        }
-    };
-
-    if let Err(e) = socket.send_to(upstream, query).await {
-        tracing::warn!(error = %e, %upstream, "magic dns upstream send failed");
-        return None;
-    }
-
-    match timeout(UPSTREAM_TIMEOUT, socket.recv_from_bytes()).await {
-        Ok(Ok((from, resp))) if !resp.is_empty() => Some((from, resp.to_vec())),
+    match timeout(UPSTREAM_TIMEOUT, channel.udp_exchange(upstream, query)).await {
+        Ok(Ok((from, resp))) if !resp.is_empty() => Some((from, resp)),
         Ok(Ok(_)) => None,
         Ok(Err(e)) => {
-            tracing::warn!(error = %e, %upstream, "magic dns upstream recv failed");
+            tracing::warn!(error = %e, %upstream, "magic dns upstream failed");
             None
         }
         Err(_) => {
@@ -2111,24 +2104,17 @@ async fn ask_host_udp(
 /// and then stalls cannot hold the forward open for longer than a resolver that never answers at
 /// all.
 async fn ask_upstream_tcp(
-    channel: &Channel,
+    channel: &OverlayDialer,
     via: DialTransport,
     upstream: SocketAddr,
     query: &[u8],
 ) -> Option<Vec<u8>> {
-    let local = match upstream {
-        SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
-        SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
-    };
     let exchange = async {
         if via == DialTransport::Host {
             let mut stream = tokio::net::TcpStream::connect(upstream).await?;
             return tcp_exchange(&mut stream, query).await;
         }
-        let mut stream = channel
-            .tcp_connect(local, upstream)
-            .await
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let mut stream = channel.tcp_connect(upstream).await?;
         tcp_exchange(&mut stream, query).await
     };
 
@@ -2319,7 +2305,7 @@ fn relay_soft_error(soft: UpstreamAnswer, client: ClientTransport) -> Vec<u8> {
 async fn serve(
     socket: netstack::netsock::UdpSocket,
     rx: watch::Receiver<Arc<DnsView>>,
-    channel: Channel,
+    channel: OverlayDialer,
 ) {
     let socket = Arc::new(socket);
     let mut forwards = JoinSet::new();
@@ -2449,7 +2435,7 @@ pub struct MagicDnsActor {
     /// The overlay channel, retained so the [`Query`] handler can run a query through the same
     /// forward path the serve loop uses ([`forward_query`] / [`forward_doh`], both binding
     /// `0.0.0.0:0` on this channel — never a host socket).
-    channel: Channel,
+    channel: OverlayDialer,
 }
 
 /// A programmatic DNS query routed through the live MagicDNS responder (the `100.100.100.100` path),
@@ -2686,7 +2672,7 @@ impl kameo::Actor for MagicDnsActor {
         match channel.udp_bind(addr).await {
             Ok(socket) => {
                 tracing::debug!(%addr, "magic dns responder bound");
-                joinset.spawn(serve(socket, view_rx.clone(), channel.clone()));
+                joinset.spawn(serve(socket, view_rx.clone(), channel.clone().into()));
             }
             Err(e) => {
                 tracing::error!(error = %e, %addr, "magic dns udp bind failed; responder inert");
@@ -2738,7 +2724,7 @@ impl kameo::Actor for MagicDnsActor {
             queries: JoinSet::new(),
             view_tx,
             env,
-            channel,
+            channel: channel.into(),
         })
     }
 }
@@ -2793,7 +2779,7 @@ impl Query {
     async fn answer(
         self,
         views: watch::Receiver<Arc<DnsView>>,
-        channel: Channel,
+        channel: OverlayDialer,
     ) -> DnsQueryResult {
         let query = self;
         // Synthesize a query packet and drive it through the SAME decide/forward path the serve loop

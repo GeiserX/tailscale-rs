@@ -68,6 +68,7 @@ mod multiderp;
 #[cfg(feature = "network-monitor")]
 mod netmon;
 mod netstack_actor;
+mod overlay_dialer;
 mod packetfilter;
 mod peer_state;
 pub mod peer_tracker;
@@ -631,14 +632,7 @@ impl Runtime {
         // Force `on_start` to finish (any-IP enabled, accept loops live) before the route updater
         // can route the first inbound flow to `forwarder_id`: an `ask` blocks until the actor has
         // started.
-        //
-        // The forwarder netstack's overlay `Channel` is reused by the TUN application path for
-        // recursive / exit-node-DoH MagicDNS forwarding (TUN mode has no application netstack of its
-        // own, but the forwarder netstack runs in both modes and egresses over the overlay — the
-        // anti-leak property `forward_query`/`forward_doh` require). Only the `tun` Tun arm consumes
-        // it, so it is unused when the `tun` feature is off — allow that without warn-as-error.
-        #[cfg_attr(not(feature = "tun"), allow(unused_variables))]
-        let (forwarder_channel,) = forwarder.ask(forwarder_actor::GetChannel).await?;
+        forwarder.ask(forwarder_actor::GetChannel).await?;
 
         // The route updater is the single authoritative resolver of the active (resolved,
         // fail-closed) exit node; it publishes the resolved stable id into this watch cell so
@@ -793,10 +787,6 @@ impl Runtime {
                     tun_cfg.clone(),
                     netstack_up,
                     netstack_down,
-                    // Reuse the forwarder netstack's overlay `Channel` for recursive / exit-node-DoH
-                    // MagicDNS forwarding in the TUN datapath (TUN mode has no application netstack
-                    // Channel of its own). Egresses over the overlay — anti-leak preserved.
-                    //
                     // Host-route gating (subnet routes gated on `--accept-routes`, the host `/0` from
                     // the selected exit peer) is no longer snapshotted here: `TunActor` reads the live
                     // `Env` cells (`accept_routes`/`exit_node`) on every host-FIB apply — both the
@@ -804,7 +794,6 @@ impl Runtime {
                     // peers' AllowedIPs (see `tun_actor::host_routes_from_node`). A runtime
                     // `set_accept_routes` / `set_exit_node` toggle re-broadcasts the peer state, so the
                     // host routing table is re-steered live (no device rebuild needed).
-                    forwarder_channel.clone(),
                     dns_health_tx,
                     router_health_tx,
                 ));
