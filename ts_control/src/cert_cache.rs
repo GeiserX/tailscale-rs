@@ -613,6 +613,11 @@ impl CertCache {
         let lock = self.domain_lock(domain);
         let _guard = lock.lock().await;
 
+        // Ownership can change while the lock is awaited (control revokes a capability): check it
+        // again before the cache too, which another caller may have filled meanwhile.
+        if !issuer.owns(domain) {
+            return Err(CertError::NotCertDomain(domain.to_string()));
+        }
         let now = self.clock.now();
         if let Some((bundle, renewal_gen)) = self.lookup_usable(domain, now, min_validity)? {
             if let Some(generation) = renewal_gen {
@@ -621,10 +626,6 @@ impl CertCache {
             return Ok(bundle);
         }
 
-        // Ownership can change while the lock is awaited (control revokes a capability).
-        if !issuer.owns(domain) {
-            return Err(CertError::NotCertDomain(domain.to_string()));
-        }
         let bundle = issuer.issue(domain).await?;
         self.store_bundle(domain, bundle.clone(), true)?;
         Ok(bundle)
@@ -2655,7 +2656,8 @@ mod tests {
         );
     }
 
-    /// Ownership revoked while `get_or_issue` waits for the domain lock stops the issuance.
+    /// Ownership revoked while `get_or_issue` waits for the domain lock stops the issuance, and the
+    /// caller does not get the certificate another caller stored during the wait either.
     #[tokio::test]
     async fn get_or_issue_rechecks_ownership_after_the_lock_wait() {
         let domain = "node.tail.ts.net";
@@ -2674,6 +2676,8 @@ mod tests {
             tokio::task::yield_now().await;
         }
         issuer.owned.store(false, Ordering::SeqCst);
+        let filled = make_bundle(domain, start, start + TimeDelta::days(90), 1);
+        cache.insert(domain, filled).unwrap();
         drop(held);
 
         assert!(matches!(

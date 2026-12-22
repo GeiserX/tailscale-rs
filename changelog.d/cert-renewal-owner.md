@@ -6,5 +6,8 @@
   it `dns-subdomain-resolve`.
   `CertCache::get_or_issue` now refuses a name its issuer does not own with the new
   `CertError::NotCertDomain`, before it reads the cache, and both it and a background renewal
-  check ownership again after waiting for the domain lock, so a capability control revokes
-  during the wait stops the issuance.
+  check ownership again right after waiting for the domain lock, so a capability control
+  revokes during the wait stops the issuance.
+* **control:** BREAKING: `CertError` has a new variant, `CertError::NotCertDomain(String)`, and
+  the enum is exhaustive. A caller that matches every `CertError` variant needs a new arm, for
+  example `CertError::NotCertDomain(name) => ...`, or a wildcard arm.
