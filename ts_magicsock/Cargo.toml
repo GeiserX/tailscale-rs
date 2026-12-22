@@ -24,6 +24,9 @@ ts_packet.workspace = true
 ts_transport.workspace = true
 
 # Unconditionally required dependencies.
+# Keyed BLAKE2s-256 MACs for the UDP peer-relay server's 3-way bind handshake
+# (Go `net/udprelay/server.go:118-137`). Already in the lockfile; pure-Rust, ring-clean.
+blake2.workspace = true
 # `if-addrs` enumerates the host's interface addresses (libc `getifaddrs` on POSIX, the
 # `windows-sys` IP-helper on Windows) so `self_endpoints` can advertise real global-unicast IPv6
 # interface addresses as local disco candidates when IPv6 is enabled. Pure syscall wrapper — pulls

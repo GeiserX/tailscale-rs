@@ -14,7 +14,8 @@
 //! instead of falling back to DERP. A direct path always wins over a relay one. When a peer has no
 //! trusted direct path and the tailnet grants us peer relay servers, this node also asks those
 //! servers for an endpoint itself and tells the peer with a `CallMeMaybeVia` (see
-//! [`MagicSock::set_relay_servers`]). This node never *serves* as a relay.
+//! [`MagicSock::set_relay_servers`]). It also provides [`UdpRelayServer`] for nodes configured to
+//! serve as a UDP peer relay (`net/udprelay/server.go`).
 //!
 //! # Anti-leak posture
 //!
@@ -42,6 +43,7 @@ mod receive_batch;
 mod reflexive;
 mod relay;
 mod relay_manager;
+mod relay_server;
 mod sock;
 mod stun;
 
@@ -58,6 +60,11 @@ pub use path::{LearnedCandidates, PeerPaths, SESSION_ACTIVE_TIMEOUT, TRUST_DURAT
 pub use receive_batch::{Snapshot as ReceiveBatchSnapshot, snapshot as receive_batch_snapshot};
 pub use relay::RelayServerEndpoint;
 pub use relay_manager::RelayServer;
+pub use relay_server::{
+    DEFAULT_BIND_LIFETIME, DEFAULT_MAX_ENDPOINTS, DEFAULT_MAX_ENDPOINTS_PER_PEER,
+    DEFAULT_STEADY_STATE_LIFETIME, MAX_VNI, MIN_VNI, RelayClientInfo, RelayServerConfig,
+    RelayServerError, RelayServerSession, RelayServerStatus, SERVER_RETRY_AFTER, UdpRelayServer,
+};
 pub use sock::{
     BindingVerifier, DerpPingWaiter, DerpSource, DirectTransport, DiscoUdpPong, MagicSock,
     PeerCapVersionLookup, RebindRequest, ReceivedData, RelayedDisco,

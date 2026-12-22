@@ -2208,6 +2208,7 @@ dependencies = [
 name = "geiserx_ts_magicsock"
 version = "0.68.0"
 dependencies = [
+ "blake2 0.10.6",
  "geiserx_ts_capabilityversion",
  "geiserx_ts_disco_protocol",
  "geiserx_ts_keys",

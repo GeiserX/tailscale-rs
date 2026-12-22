@@ -10,6 +10,20 @@ use crate::{Error, Header, Message, message_type::MessageType, relay::RelayEndpo
 /// The transaction-id length at the head of a Ping body (Go `disco.Ping.TxID` is `[12]byte`).
 const PING_TX_ID_LEN: usize = 12;
 
+/// Precomputed X25519 + HSalsa20 shared secret between a local [`DiscoPrivateKey`] and a peer's
+/// [`DiscoPublicKey`] (Go `key.DiscoShared`, `types/key/disco.go:78-85`).
+///
+/// Computing this once per peer/endpoint avoids repeating scalar multiplication on every sealed or
+/// opened disco packet.
+pub struct DiscoShared(crypto_box::SalsaBox);
+
+impl DiscoShared {
+    /// Precompute the shared secret between `secret` and `peer`.
+    pub fn new(secret: &DiscoPrivateKey, peer: &DiscoPublicKey) -> Self {
+        Self(crypto_box::SalsaBox::new(&(*peer).into(), &secret.into()))
+    }
+}
+
 /// Marker type indicating that a [`Packet`] is in an encrypted state.
 pub enum Encrypted {}
 
@@ -188,13 +202,23 @@ impl Packet<Plaintext> {
         receiver: &DiscoPublicKey,
         nonce: [u8; Header::NONCE_LEN],
     ) -> Result<&mut Packet<Encrypted>, Error> {
-        let bx = crypto_box::SalsaBox::new(&receiver.into(), &secret.into());
+        let shared = DiscoShared::new(secret, receiver);
+        self.encrypt_in_place_with_shared(secret.public_key(), &shared, nonce)
+    }
 
+    /// Encrypt this packet using a precomputed [`DiscoShared`], avoiding X25519 on the hot path.
+    pub fn encrypt_in_place_with_shared(
+        &mut self,
+        sender_pub: DiscoPublicKey,
+        shared: &DiscoShared,
+        nonce: [u8; Header::NONCE_LEN],
+    ) -> Result<&mut Packet<Encrypted>, Error> {
         self.header.magic = Header::MAGIC;
-        self.header.sender_pub = secret.public_key();
+        self.header.sender_pub = sender_pub;
         self.header.nonce = nonce;
 
-        let tag = bx
+        let tag = shared
+            .0
             .encrypt_in_place_detached(&GenericArray::from(nonce), &[], &mut self.payload.payload)
             .map_err(|_e| Error::CryptoFailed)?;
 
@@ -504,7 +528,17 @@ impl Packet<Encrypted> {
         &mut self,
         secret: &DiscoPrivateKey,
     ) -> Result<&mut Packet<Plaintext>, Error> {
-        crypto_box::SalsaBox::new(&self.header.sender_pub.into(), &secret.into())
+        let shared = DiscoShared::new(secret, &self.header.sender_pub);
+        self.decrypt_in_place_with_shared(&shared)
+    }
+
+    /// Decrypt this packet using a precomputed [`DiscoShared`], avoiding X25519 on the hot path.
+    pub fn decrypt_in_place_with_shared(
+        &mut self,
+        shared: &DiscoShared,
+    ) -> Result<&mut Packet<Plaintext>, Error> {
+        shared
+            .0
             .decrypt_in_place_detached(
                 &self.header.nonce.into(),
                 &[],

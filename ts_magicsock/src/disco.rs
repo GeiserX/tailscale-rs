@@ -15,7 +15,8 @@ use ts_disco_protocol::{
     AllocateUdpRelayEndpointsRequest, AllocateUdpRelayEndpointsResponse,
     BIND_UDP_RELAY_CHALLENGE_LEN, BindUdpRelayEndpoint, BindUdpRelayEndpointAnswer,
     BindUdpRelayEndpointChallenge, BindUdpRelayEndpointCommon, CallMeMaybe, CallMeMaybeVia,
-    Endpoint, Header, Message, MessageType, Packet, Ping, Pong, UdpRelayEndpoint, is_disco_message,
+    DiscoShared, Endpoint, Header, Message, MessageType, Packet, Ping, Pong, UdpRelayEndpoint,
+    is_disco_message,
 };
 use ts_keys::{DiscoPrivateKey, DiscoPublicKey, NodePublicKey};
 use ts_packet::geneve::{
@@ -514,6 +515,27 @@ impl RelayHandshakeCommon {
     }
 }
 
+/// Seal a [`BindUdpRelayEndpointChallenge`] using a precomputed [`DiscoShared`], avoiding X25519
+/// on the relay server's handshake hot path (Go `net/udprelay/server.go:196`).
+pub(crate) fn seal_relay_bind_challenge_with_shared(
+    server_pub: DiscoPublicKey,
+    shared: &DiscoShared,
+    common: RelayHandshakeCommon,
+) -> Result<Vec<u8>, DiscoError> {
+    let mut buf = vec![0u8; Packet::size_for_message(BindUdpRelayEndpointChallenge::size())];
+    let pkt = Packet::init_from_bytes::<BindUdpRelayEndpointChallenge>(&mut buf, |m| {
+        *m = BindUdpRelayEndpointChallenge::from(common.to_wire());
+    })?;
+    pkt.encrypt_in_place_with_shared(server_pub, shared, random_nonce())?;
+    Ok(buf)
+}
+
+/// Extract the unauthenticated sender disco public key from a disco packet header without
+/// performing any decryption (Go `disco.Source`, `net/udprelay/server.go:240`).
+pub(crate) fn peek_sender(buf: &[u8]) -> Option<DiscoPublicKey> {
+    Header::from_bytes(buf).ok().map(|(h, _)| h.sender_pub())
+}
+
 /// Parse and open an inbound disco datagram.
 ///
 /// `buf` must be a mutable copy of the received bytes (decryption happens in place). Returns
@@ -521,8 +543,20 @@ impl RelayHandshakeCommon {
 pub fn open(our_disco: &DiscoPrivateKey, buf: &mut [u8]) -> Result<Inbound, DiscoError> {
     let pkt = Packet::from_encrypted_bytes_mut(buf)?;
     let sender = pkt.header().sender_pub();
+    let shared = DiscoShared::new(our_disco, &sender);
+    open_with_shared(&shared, buf)
+}
 
-    let plain = pkt.decrypt_in_place(our_disco)?;
+/// Parse and open an inbound disco datagram using a precomputed [`DiscoShared`], avoiding X25519
+/// on the hot path (Go `net/udprelay/server.go:258`).
+pub(crate) fn open_with_shared(
+    shared: &DiscoShared,
+    buf: &mut [u8],
+) -> Result<Inbound, DiscoError> {
+    let pkt = Packet::from_encrypted_bytes_mut(buf)?;
+    let sender = pkt.header().sender_pub();
+
+    let plain = pkt.decrypt_in_place_with_shared(shared)?;
 
     match plain.ty() {
         Some(MessageType::Ping) => {
