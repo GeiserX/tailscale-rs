@@ -168,9 +168,8 @@ fn session_cast_header(ctx: &ChannelContext, user: &ResolvedUser) -> CastHeader 
 
 /// Record the originating node in `header`.
 ///
-/// Go records the *owner* of an untagged node and the *tags* of a tagged one, never both. The
-/// owner's login name is not retained by this fork's node model (see
-/// [`Device::authorize_ssh`][crate::Device::authorize_ssh]), so an untagged node contributes only
+/// Go records the *owner* of an untagged node and the *tags* of a tagged one, never both.
+/// [`ChannelContext`] does not carry the owner's login name, so an untagged node contributes only
 /// its numeric user id.
 fn set_src_node(
     header: &mut CastHeader,

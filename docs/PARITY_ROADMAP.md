@@ -323,7 +323,7 @@ except two: #616 replaced #600 by taking the fix from smoltcp 0.14.0, and #604 c
 | `tsr-reh3` | P3 | bug | open | tsnet-api: small surface gaps, no Logf injection, no Port-pin, no RunWebClient, no Sys(); confirm ListenPacket/GetRootPath/OAuth-key |
 | `tsr-rsu` | P3 | bug | done | netstack: enable auto-icmp-echo-reply (node doesn't answer pings to its own IP vs Go gVisor) |
 | `tsr-u5x` | P3 | task | open | tunnel/TUN: re-steer host FIB + host DNS on runtime set_accept_routes/set_exit_node/set_accept_dns toggle |
-| `tsr-v5gw` | P3 | bug | open | ssh: login-shell-only, no exec/SFTP/port-forward; userLogin principals never match (silent ACL divergence) |
+| `tsr-v5gw` | P3 | bug | open | ssh: login-shell-only, no exec/SFTP/port-forward |
 | `tsr-x72n` | P3 | bug | open | status/whois: per-peer online/last_seen + WhoIs.user not retained (reported None), wire delivers them |
 
 The factory lane is closed and its beads are retired: the rows that tracked its pull requests, review

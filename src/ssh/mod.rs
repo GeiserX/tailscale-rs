@@ -172,7 +172,9 @@ impl crate::Device {
     /// `requested_user`, against the control-pushed SSH policy.
     ///
     /// **Fail-closed.** This is the Rust analogue of Go `tailssh`'s policy evaluation. It:
-    /// 1. resolves `remote`'s IP to a known tailnet peer — an unknown source is denied;
+    /// 1. resolves `remote`'s IP to the tailnet node that holds it and to that node's owner. An
+    ///    unknown source is denied, and so is a node whose owner's profile control has not sent
+    ///    (Go `LocalBackend.WhoIs`, `ipn/ipnlocal/local.go:1847-1854`);
     /// 2. fetches the current [`SshPolicy`][ts_control::SshPolicy] — **no policy means deny-all**;
     /// 3. evaluates the policy (first-match-wins, default-deny) against the peer's identity.
     ///
@@ -180,9 +182,9 @@ impl crate::Device {
     /// [`SshDecision::Deny`]. Any lookup error is surfaced as `Err` and must also be treated as a
     /// rejection by the caller — the connection is never allowed on the error path.
     ///
-    /// NOTE: `userLogin`-principal matching requires the connecting peer's owner login, which this
-    /// fork's domain node model does not yet retain (it is reported as `None`); such principals
-    /// therefore never match here. Node-id / node-IP / `any` principals match normally.
+    /// A `userLogin` principal matches the login name of the user control names as the node's owner.
+    /// As in Go (`ssh/tailssh/tailssh.go:1790-1807`), tags change nothing here: control gives a
+    /// tagged node an owner that is not a person, `tagged-devices`.
     pub async fn authorize_ssh(
         &self,
         remote: SocketAddr,
@@ -201,10 +203,20 @@ impl crate::Device {
     ) -> Result<(SshDecision, Option<crate::NodeInfo>), crate::Error> {
         use ts_control::SshDenyReason;
 
-        let Some(peer) = self.peer_by_tailnet_ip(remote.ip()).await? else {
-            tracing::warn!(remote = %remote, "ssh: source IP does not match a known tailnet peer");
+        // One answer of the peer tracker, so the node and its owner come from the same netmap.
+        let who = self
+            .runtime
+            .lookup(ts_runtime::peer_tracker::Whois { addr: remote })
+            .await?;
+        let Some(who) = who else {
+            tracing::warn!(remote = %remote, "ssh: source IP does not match a known tailnet node");
             return Ok((SshDecision::Deny(SshDenyReason::NoRuleMatched), None));
         };
+        let Some(owner) = who.user_profile else {
+            tracing::warn!(remote = %remote, "ssh: control sent no profile for the node's owner");
+            return Ok((SshDecision::Deny(SshDenyReason::NoRuleMatched), None));
+        };
+        let peer = who.node;
 
         let Some(policy) = self.ssh_policy().await? else {
             tracing::warn!(remote = %remote, "ssh: no SSH policy pushed by control; deny-all");
@@ -213,9 +225,8 @@ impl crate::Device {
 
         let id = SshConnIdentity {
             stable_id: peer.stable_id.0.clone(),
-            src_ip: remote.ip(),
-            // The domain node model does not retain the owner login; see method docs.
-            user_login: None,
+            src_ip: remote.ip().to_canonical(),
+            user_login: Some(owner.login_name),
         };
 
         let decision = policy.evaluate_at_unix(&id, requested_user, now_unix_secs());

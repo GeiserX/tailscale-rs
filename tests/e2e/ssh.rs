@@ -1,14 +1,14 @@
 //! SSH check mode (`holdAndDelegate`) through the real server: a client logs in over the tailnet,
-//! the server holds it and asks control, and control decides.
+//! the server holds it and asks control, and control decides. And who a policy lets in.
 
 use std::{convert::Infallible, sync::Arc};
 
 use serde_json::{Value, json};
 use tailscale::{
-    Device,
+    Config, Device,
     netstack::TcpStream,
     ssh::{
-        ChannelContext, ChannelEvent, ChannelHandler, ChannelServer,
+        ChannelContext, ChannelEvent, ChannelHandler, ChannelServer, SshDecision, SshDenyReason,
         russh::{
             self, ChannelId, ChannelMsg,
             client::{AuthResult, KeyboardInteractiveAuthResponse as Interactive},
@@ -19,7 +19,10 @@ use tailscale::{
 };
 use tokio::task::JoinSet;
 
-use crate::{nodes::Net, within};
+use crate::{
+    nodes::{Net, sees_peer},
+    within,
+};
 
 /// A session that answers all input with the local user it runs as.
 struct WhoAmI {
@@ -242,4 +245,164 @@ async fn a_client_that_leaves_ends_its_check() {
     hold.answer.send(json!({ "accept": true })).unwrap();
     let result = within("the login", login).await.unwrap().unwrap();
     assert!(matches!(result, AuthResult::Success), "{result:?}");
+}
+
+/// A `userLogin` principal lets in the nodes of the user with that login, whatever their tags are,
+/// and nobody else (Go `principalMatchesTailscaleIdentity`, `ssh/tailssh/tailssh.go:1790-1807`).
+/// A node whose owner has no profile gets in by no rule: `WhoIs` does not know it
+/// (`ipn/ipnlocal/local.go:1851-1854`, `ssh/tailssh/tailssh.go:807-810`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_policy_lets_in_the_nodes_of_a_user() {
+    let net = Net::start().await;
+    let server = net.join("server").await;
+    let control = &net.control;
+    let nodes = [
+        ("laptop", 1, &[][..]),
+        ("tagged-by-user", 1, &["tag:ci"]),
+        ("tagged", 2, &["tag:ci"]),
+        ("no-profile", 3, &[]),
+        ("no-owner", 0, &["tag:ci"]),
+        ("empty-login", 4, &[]),
+    ];
+    for (name, user, tags) in nodes {
+        control.add_peer(name);
+        control.set_owner(name, user as u64, tags);
+    }
+    // Set last, so the server that has it also has the nodes.
+    let let_in = async |principal: Value| {
+        let policy = json!({ "rules": [{
+            "principals": [principal],
+            "sshUsers": { "visitor": "guest" },
+            "action": { "accept": true },
+        }] });
+        control.set_ssh_policy(policy.clone());
+        let want = principal["userLogin"].as_str().unwrap_or_default();
+        within("the policy", async {
+            loop {
+                let held = server.ssh_policy().await.unwrap();
+                if held.is_some_and(|p| {
+                    // No rule until the first policy arrives.
+                    let Some(rule) = p.rules.first() else {
+                        return false;
+                    };
+                    let held = &rule.principals[0];
+                    held.user_login == want && held.any == (principal["any"] == true)
+                }) {
+                    break;
+                }
+                tokio::time::sleep(core::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        for (name, user, tags) in nodes {
+            let id = format!("n{}", control.node(name).id);
+            sees_peer(&server, |p| {
+                p.stable_id.0 == id && p.user_id == user && p.tags == tags
+            })
+            .await;
+        }
+        let mut accepted = Vec::new();
+        for (name, ..) in nodes {
+            // A socket of both families reports an IPv4 client as `::ffff:a.b.c.d`.
+            let ip = control.node(name).ip();
+            let decision = server.authorize_ssh((ip, 1024).into(), "visitor").await;
+            let mapped = (ip.to_ipv6_mapped(), 1024).into();
+            assert_eq!(
+                server.authorize_ssh(mapped, "visitor").await.unwrap(),
+                decision.clone().unwrap()
+            );
+            if let SshDecision::Accept(accept) = decision.unwrap() {
+                assert_eq!(accept.local_user, "guest");
+                accepted.push(name);
+            }
+        }
+        accepted
+    };
+
+    assert_eq!(
+        let_in(json!({ "userLogin": "user@example.com" })).await,
+        ["laptop", "tagged-by-user"]
+    );
+    assert_eq!(
+        let_in(json!({ "userLogin": "tagged-devices" })).await,
+        ["tagged"]
+    );
+    let nobody: [&str; 0] = [];
+    assert_eq!(
+        let_in(json!({ "userLogin": "other@example.com" })).await,
+        nobody
+    );
+    // The login is compared as it is, and an empty one names nobody.
+    assert_eq!(
+        let_in(json!({ "userLogin": "USER@example.com" })).await,
+        nobody
+    );
+    assert_eq!(let_in(json!({ "userLogin": "" })).await, nobody);
+    assert_eq!(
+        let_in(json!({ "any": true })).await,
+        ["laptop", "tagged-by-user", "tagged", "empty-login"]
+    );
+}
+
+/// A rule that rejects a user stops that user's nodes, although a later rule lets everybody in.
+/// Only the node that holds the source address counts: a subnet router does not vouch for the
+/// hosts behind it (Go `nodeByIP`, `ipn/ipnlocal/local.go:1797-1856`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reject_rule_for_a_user_wins_over_a_later_accept_rule() {
+    let net = Net::start().await;
+    let config = Config {
+        accept_routes: true,
+        ..net.config("server")
+    };
+    let server = net.join_with(config).await;
+    let control = &net.control;
+    for (name, user) in [("laptop", 1), ("router", 2)] {
+        control.add_peer(name);
+        control.set_owner(name, user, &[]);
+    }
+    control.set_route("router", "10.9.0.0/24");
+    control.set_ssh_policy(json!({ "rules": [
+        {
+            "principals": [{ "userLogin": "user@example.com" }],
+            "action": { "reject": true, "message": "not you" },
+        },
+        {
+            "principals": [{ "any": true }],
+            "sshUsers": { "visitor": "guest" },
+            "action": { "accept": true },
+        },
+    ] }));
+    within("the policy", async {
+        while server
+            .ssh_policy()
+            .await
+            .unwrap()
+            .is_none_or(|p| p.rules.len() != 2)
+        {
+            tokio::time::sleep(core::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let router = control.node("router");
+    sees_peer(&server, |p| {
+        p.stable_id.0 == format!("n{}", router.id)
+            && p.allowed_routes.contains(&"10.9.0.0/24".parse().unwrap())
+    })
+    .await;
+
+    let decide = async |ip: core::net::Ipv4Addr| {
+        let decision = server.authorize_ssh((ip, 1024).into(), "visitor").await;
+        decision.unwrap()
+    };
+    let message = "not you".to_owned();
+    assert_eq!(
+        decide(control.node("laptop").ip()).await,
+        SshDecision::Deny(SshDenyReason::ExplicitReject { message })
+    );
+    let host = decide(router.ip()).await;
+    assert!(matches!(host, SshDecision::Accept(_)), "{host:?}");
+    assert_eq!(
+        decide("10.9.0.5".parse().unwrap()).await,
+        SshDecision::Deny(SshDenyReason::NoRuleMatched)
+    );
 }
