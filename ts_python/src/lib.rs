@@ -19,6 +19,7 @@ extern crate tailscale as ts;
 
 type PyFut<'p> = PyResult<Bound<'p, PyAny>>;
 
+mod funnel;
 mod ip_or_str;
 mod key_state;
 mod node_info;
@@ -27,6 +28,7 @@ mod status;
 mod tcp;
 mod udp;
 
+use funnel::FunnelListener;
 use key_state::Keystate;
 use node_info::NodeInfo;
 use serve::{ServeConfigArg, ServiceModeArg};
@@ -39,6 +41,7 @@ pub mod _internal {
     #[pymodule_export]
     use crate::{
         Device, Keystate, LocalClient, LoopbackHandle, Server,
+        funnel::{FunnelListener, FunnelStream},
         tcp::{TcpListener, TcpStream},
         udp::UdpSocket,
     };
@@ -731,17 +734,17 @@ impl Device {
 
     // --- Lane: Serve / Funnel / Services ---
 
-    /// Build a Funnel TLS listener config for `serve_config` (like `tsnet`'s `ListenFunnel`).
+    /// Listen for Funnel TLS connections (like `tsnet`'s `ListenFunnel`). Returns a
+    /// [`FunnelListener`], which listens until it is closed or collected.
     ///
     /// `serve_config` has the same shape as [`listen_tls`][Self::listen_tls]. `funnel_only` (default
     /// `False`) rejects tailnet-internal connections, serving only public Funnel ingress.
     ///
     /// **Fail-closed.** Enforces the node-attribute / port gates first, then obtains the node's
     /// `*.ts.net` cert via the ACME-aware path (raising `FunnelError` on cert failure — never
-    /// plaintext or a self-signed cert). On success the funnel ingress listener is registered; the
-    /// returned `FunnelAcceptedReceiver` is dropped here (Python holds no Rust receiver), so this
-    /// surfaces only the gate/cert outcome. The public ingress relay that feeds it is Tailscale
-    /// infrastructure, present only against real Tailscale SaaS.
+    /// plaintext or a self-signed cert). The relay that brings in public connections is Tailscale
+    /// infrastructure, present only against real Tailscale SaaS; tailnet peers reach the listener
+    /// without it. A second call replaces the listener of the first.
     #[pyo3(signature = (serve_config, funnel_only=false))]
     pub fn listen_funnel<'p>(
         &self,
@@ -754,10 +757,8 @@ impl Device {
         let opts = ts_control::FunnelOptions { funnel_only };
 
         future_into_py(py, async move {
-            // Drop the returned FunnelAcceptedReceiver (Python holds no Rust receiver); propagate any
-            // gate/cert FunnelError faithfully.
-            dev.listen_funnel(&cfg, opts).await.map_err(py_value_err)?;
-            Ok(())
+            let incoming = dev.listen_funnel(&cfg, opts).await.map_err(py_value_err)?;
+            Ok(FunnelListener::new(incoming))
         })
     }
 
