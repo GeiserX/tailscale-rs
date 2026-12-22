@@ -711,11 +711,9 @@ const FORCE_LOGIN_VAR: &str = "TSNET_FORCE_LOGIN";
 /// How far the login `TSNET_FORCE_LOGIN` asked for has come.
 #[derive(Clone)]
 enum ForcedLoginState {
-    /// Waiting for start-up, for control or for an admin.
+    /// Waiting for start-up, for control or for an admin. Registration tries again by itself while
+    /// control cannot be reached or its answer says nothing about the login.
     Pending,
-    /// Control cannot be reached yet, or its answer says nothing about the login. Registration tries
-    /// again by itself, and the login waits for it.
-    Unanswered(RegistrationError),
     /// Waiting for a person to visit this URL.
     Url(url::Url),
     /// Logged in, or start-up already was the login.
@@ -746,6 +744,30 @@ impl ForcedLogin {
     }
 }
 
+/// Wait until `device` runs and has its first network map. A registration error ends the wait only
+/// if it is permanent or `ends` says so, because the device tries again after every other one.
+async fn wait_until_up(
+    device: &Device,
+    ends: impl Fn(&RegistrationError) -> bool,
+) -> Result<(), Error> {
+    let mut state = device.watch_state();
+    loop {
+        state.borrow_and_update();
+        let reason: Error = match device.wait_until_running(None).await {
+            // The network map, with the node's addresses, comes a moment after the login.
+            Ok(()) => match device.self_node().await {
+                Ok(_) => return Ok(()),
+                Err(e) => e.into(),
+            },
+            Err(e) if e.is_permanent() || ends(&e) => return Err(e.into()),
+            Err(e) => e.into(),
+        };
+        if state.changed().await.is_err() {
+            return Err(reason);
+        }
+    }
+}
+
 /// Log in again once the device is up on a stored identity (Go `tsnet/tsnet.go:1045-1049`, which
 /// calls `StartLoginInteractive` whatever the state when `TSNET_FORCE_LOGIN` is set).
 ///
@@ -761,22 +783,18 @@ async fn force_login(
     use crate::{DeviceState, LoginError, LoginEvent};
 
     loop {
-        let waiting = match &*device.borrow_and_update() {
-            DeviceState::Connecting => ForcedLoginState::Pending,
+        match &*device.borrow_and_update() {
             // Control has not answered the login yet, so nothing has logged in.
-            DeviceState::Failed(
-                reason @ (RegistrationError::NetworkUnreachable | RegistrationError::Control(_)),
-            ) => ForcedLoginState::Unanswered(reason.clone()),
-            DeviceState::Running | DeviceState::Expired | DeviceState::NodeRemoved => {
-                out.send_replace(ForcedLoginState::Pending);
-                break;
-            }
+            DeviceState::Connecting
+            | DeviceState::Failed(
+                RegistrationError::NetworkUnreachable | RegistrationError::Control(_),
+            ) => {}
+            DeviceState::Running | DeviceState::Expired | DeviceState::NodeRemoved => break,
             _ => {
                 out.send_replace(ForcedLoginState::Done);
                 return;
             }
-        };
-        out.send_replace(waiting);
+        }
         if device.changed().await.is_err() {
             return;
         }
@@ -1315,6 +1333,12 @@ impl Server {
     /// Connect and wait until the node is `Running` and has its first network map, returning its
     /// status with its addresses (Go `Up`). `timeout` `None` waits forever.
     ///
+    /// Like Go (`tsnet/tsnet.go:602-664`), it goes on waiting while control cannot be reached or
+    /// answers with an error that says nothing about the login, because the node tries again by
+    /// itself. It ends with an error when control refuses the login or the device stops. It also ends
+    /// with [`RegistrationError::NeedsLogin`] when a person has to visit a URL. Go writes that URL to
+    /// the user's log and waits; here the caller shows it and calls this again.
+    ///
     /// # Forcing a login
     ///
     /// With the environment variable `TSNET_FORCE_LOGIN` set to a true value (`1`, `true`), a server
@@ -1328,9 +1352,9 @@ impl Server {
         let dev = self.started().await?;
         let up = async {
             self.forced_login_result().await?;
-            dev.wait_until_running(None).await?;
-            // The network map, with the node's addresses, comes a moment after the login.
-            dev.self_node().await?;
+            let needs_person =
+                |e: &RegistrationError| matches!(e, RegistrationError::NeedsLogin(_));
+            wait_until_up(dev, needs_person).await?;
             Ok::<_, Error>(dev.status().await?)
         };
         match timeout.and_then(|t| tokio::time::Instant::now().checked_add(t)) {
@@ -1349,22 +1373,8 @@ impl Server {
     /// the device stops.
     async fn running(&self) -> Result<&Arc<Device>, Error> {
         let device = self.started().await?;
-        let mut state = device.watch_state();
-        loop {
-            state.borrow_and_update();
-            let reason: Error = match device.wait_until_running(None).await {
-                // The network map comes a moment after the login.
-                Ok(()) => match device.self_node().await {
-                    Ok(_) => return Ok(device),
-                    Err(e) => e.into(),
-                },
-                Err(e) if e.is_permanent() => return Err(e.into()),
-                Err(e) => e.into(),
-            };
-            if state.changed().await.is_err() {
-                return Err(reason);
-            }
-        }
+        wait_until_up(device, |_| false).await?;
+        Ok(device)
     }
 
     /// Wait for the login `TSNET_FORCE_LOGIN` asked for, if any, to finish or to need a person.
@@ -1380,7 +1390,6 @@ impl Server {
             .await
             .map_or(ForcedLoginState::Done, |s| s.clone());
         let result = match state {
-            ForcedLoginState::Unanswered(reason) => return Err(reason.into()),
             ForcedLoginState::Url(url) => return Err(RegistrationError::NeedsLogin(url).into()),
             ForcedLoginState::Pending | ForcedLoginState::Done => Ok(()),
             ForcedLoginState::NotStarted(error) => Err(Error::ForceLogin(error)),
@@ -2776,8 +2785,8 @@ mod tests {
     }
 
     /// A start without a network, or with an HTTP error from control, is not a login: the login still
-    /// comes once control answers. Until then `Server::up` says why it cannot finish, as it does
-    /// without a forced login.
+    /// comes once control answers. Until then `Server::up` goes on waiting, as it does without a
+    /// forced login.
     #[tokio::test(start_paused = true)]
     async fn a_forced_login_survives_a_start_without_an_answer() {
         for reason in [
@@ -2788,10 +2797,9 @@ mod tests {
             let mut srv = Server::new();
             srv.forced_login = std::sync::Mutex::new(Some(login));
             for _ in 0..2 {
-                match srv.forced_login_result().await {
-                    Err(Error::Registration(error)) => assert_eq!(error, reason),
-                    other => panic!("{other:?}"),
-                }
+                let early =
+                    tokio::time::timeout(Duration::from_secs(60), srv.forced_login_result()).await;
+                assert!(early.is_err(), "{reason:?} is not an answer to the login");
             }
             assert!(
                 logins.try_recv().is_err(),

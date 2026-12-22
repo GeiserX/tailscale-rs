@@ -444,13 +444,23 @@ where
     }
 }
 
+/// Whether waiting longer for the login is useless after `error`.
+fn ends_login(error: &RegistrationError, interactive: bool) -> bool {
+    match error {
+        RegistrationError::NeedsLogin(_) => !interactive,
+        RegistrationError::Timeout => true,
+        other => other.is_permanent(),
+    }
+}
+
 async fn serve(
     dev: &Device,
     args: &Args,
     exit_dns: Option<SocketAddr>,
 ) -> Result<(), Box<dyn Error>> {
-    // Interactive login: `wait_until_running` reports `NeedsLogin(url)` right away rather than
-    // waiting, so show the URL and keep waiting until it is approved (or the hour runs out).
+    // `wait_until_running` reports `NeedsLogin(url)` right away rather than waiting, so with an
+    // interactive login show the URL and keep waiting until it is approved (or the hour runs out).
+    // It also reports each failed attempt, and the device makes another one by itself.
     let deadline =
         tokio::time::Instant::now() + Duration::from_secs(if args.interactive { 3600 } else { 90 });
     let mut shown = None;
@@ -458,15 +468,16 @@ async fn serve(
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
         match dev.wait_until_running(Some(left)).await {
             Ok(()) => break,
-            Err(RegistrationError::NeedsLogin(url)) if args.interactive && !left.is_zero() => {
+            Err(e) if left.is_zero() || ends_login(&e, args.interactive) => return Err(e.into()),
+            Err(RegistrationError::NeedsLogin(url)) => {
                 if shown.as_ref() != Some(&url) {
                     tracing::info!(%url, "open this URL to log the node in");
                     shown = Some(url);
                 }
-                tokio::time::sleep(Duration::from_secs(2)).await;
             }
-            Err(e) => return Err(e.into()),
+            Err(error) => tracing::warn!(%error, "not logged in yet"),
         }
+        tokio::time::sleep(Duration::from_secs(2)).await;
     }
     let (v4, v6) = dev.tailscale_ips().await?;
     tracing::info!(
@@ -676,6 +687,28 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Args, clap::Error> {
         Args::try_parse_from(std::iter::once("exit_node").chain(args.iter().copied()))
+    }
+
+    /// The device tries again after an error that says nothing about the login.
+    #[test]
+    fn a_passing_failure_does_not_end_the_login() {
+        let url = RegistrationError::NeedsLogin("https://login.example/a/1".parse().unwrap());
+        for interactive in [false, true] {
+            for passing in [
+                RegistrationError::NetworkUnreachable,
+                RegistrationError::Control("HTTP status 500".into()),
+            ] {
+                assert!(!ends_login(&passing, interactive), "{passing}");
+            }
+            for last in [
+                RegistrationError::AuthRejected("no such key".into()),
+                RegistrationError::LoggedOut,
+                RegistrationError::Timeout,
+            ] {
+                assert!(ends_login(&last, interactive), "{last}");
+            }
+            assert_eq!(ends_login(&url, interactive), !interactive);
+        }
     }
 
     #[test]
