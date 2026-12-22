@@ -35,6 +35,10 @@ pub struct PingResult {
     pub derp_region_code: String,
     /// The peer's PeerAPI port, as a TSMP pong reports it, or zero.
     pub peer_api_port: u16,
+    /// The PeerAPI URL a [`PingType::PeerApi`] ping reached, as `http://{ip}:{port}`. Empty for
+    /// other pings and for a ping that failed (Go `PeerAPIURL`,
+    /// `ipn/ipnstate/ipnstate.go:770-772`). It is not part of the answer to control, as in Go.
+    pub peer_api_url: String,
     /// Whether the target is this node's own address.
     pub is_local_ip: bool,
 }

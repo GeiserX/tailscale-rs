@@ -636,13 +636,18 @@ impl ControlPinger {
             ..Default::default()
         };
         match outcome {
-            Ok(node) => res.node_name = node.fqdn(true),
+            Ok((node, url)) => {
+                res.node_name = node.fqdn(true);
+                res.peer_api_url = url;
+            }
             Err(err) => res.err = err,
         }
         Ok(res)
     }
 
-    async fn head_peer_api(&self, ip: IpAddr, timeout: Duration) -> Result<Node, String> {
+    /// The peer that answered and the URL it answered at (Go `pingPeerAPI`, which also returns no
+    /// URL with an error).
+    async fn head_peer_api(&self, ip: IpAddr, timeout: Duration) -> Result<(Node, String), String> {
         let peer = self
             .peer_by_tailnet_ip(ip)
             .await?
@@ -718,7 +723,7 @@ impl ControlPinger {
         if status != 200 {
             return Err(format!("HTTP status {status}"));
         }
-        Ok(peer)
+        Ok((peer, format!("http://{dst}")))
     }
 }
 
@@ -2284,5 +2289,58 @@ mod tests {
             "TUN-mode PeerAPI ping must never connect via a plain host dial or wrong ifindex"
         );
         guard_task.abort();
+    }
+
+    /// A PeerAPI ping that got its answer reports the URL it reached, and one that failed reports
+    /// none (Go `ipn/ipnlocal/local.go:5046-5067,5083-5118`). The loopback interface stands in for
+    /// the TUN interface.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn a_peer_api_ping_reports_the_url_it_reached() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            for status in ["200 OK", "403 Forbidden"] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(stream.read_u8().await.unwrap());
+                }
+                let answer = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n");
+                stream.write_all(answer.as_bytes()).await.unwrap();
+            }
+        });
+
+        let mut p = peer();
+        p.addresses = vec!["127.0.0.1/32".parse().unwrap()];
+        p.tailnet_address.ipv4 = "127.0.0.1/32".parse().unwrap();
+        p.peerapi_port = Some(port);
+        let (mut pinger, _tracker, _dp, _direct) = pinger_with(vec![p]).await;
+        let name = if cfg!(target_os = "macos") {
+            "lo0"
+        } else {
+            "lo"
+        };
+        let c_name = std::ffi::CString::new(name).unwrap();
+        // SAFETY: `c_name` is a valid NUL-terminated C string.
+        let index = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
+        let loopback = crate::env::TunInterface {
+            name: name.to_string(),
+            index: core::num::NonZeroU32::new(index).expect("a loopback interface"),
+        };
+        let (_tun, tun_iface) = watch::channel(Some(loopback));
+        pinger.tun_iface = tun_iface;
+
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let reached = pinger.ping(ip, PingType::PeerApi).await.unwrap();
+        assert_eq!(reached.err, "");
+        assert_eq!(reached.peer_api_url, format!("http://127.0.0.1:{port}"));
+
+        let refused = pinger.ping(ip, PingType::PeerApi).await.unwrap();
+        assert_eq!(refused.err, "HTTP status 403");
+        assert_eq!(refused.peer_api_url, "");
+        server.await.unwrap();
     }
 }
