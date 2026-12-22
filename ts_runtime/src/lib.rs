@@ -1205,21 +1205,27 @@ impl Runtime {
     /// send failure (actor shutdown / mailbox closed) is surfaced as
     /// [`ts_control::LogoutError::NetworkError`].
     ///
-    /// A logout while registration is still retrying (control unreachable, or rejecting this node)
-    /// stops the retries, as Go `Logout` cancels its auth routine
-    /// (`control/controlclient/auto.go:856-880`). The node never came up, so no expiry request is
-    /// sent and the logout returns [`ts_control::LogoutError::NetworkError`].
+    /// A logout before the node came up (registration still retrying, or the session bring-up
+    /// still waiting) stops the start-up and sends the node-key expiry directly, as Go `Logout`
+    /// cancels its auth routine and calls `TryLogout` (`control/controlclient/auto.go:856-880`).
+    /// The result is that expiry's.
     pub async fn logout(&self) -> Result<(), ts_control::LogoutError> {
+        use control_runner::ControlRunnerError::LoggedOut;
         use futures::FutureExt;
+        use kameo::error::HookError;
 
         if self.control.wait_for_startup().now_or_never().is_none() {
             self.startup_logout.send_replace(true);
-            let started = self
+            let stopped = self
                 .control
-                .wait_for_startup_with_result(|result| result.is_ok())
+                .wait_for_startup_with_result(|result| match result {
+                    Ok(()) => None,
+                    Err(HookError::Error(LoggedOut(expired))) => Some(expired.clone()),
+                    Err(_) => Some(Err(ts_control::LogoutError::NetworkError)),
+                })
                 .await;
-            if !started {
-                return Err(ts_control::LogoutError::NetworkError);
+            if let Some(expired) = stopped {
+                return expired;
             }
         }
         self.control

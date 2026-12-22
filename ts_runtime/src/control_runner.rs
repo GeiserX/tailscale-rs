@@ -268,9 +268,11 @@ pub enum ControlRunnerError {
     #[error("runtime shut down while starting the control session")]
     Shutdown,
 
-    /// The node logged out while the control session was starting.
+    /// The node logged out while the control session was starting. Holds the outcome of the
+    /// node-key expiry sent then (Go `TryLogout`), as [`Runtime::logout`](crate::Runtime::logout)
+    /// returns it.
     #[error("logged out while starting the control session")]
-    LoggedOut,
+    LoggedOut(Result<(), LogoutError>),
 }
 
 /// Wait out a rate limit while the control session starts, capped at five minutes
@@ -463,6 +465,10 @@ where
     Fut: Future<Output = Result<(), ControlError>>,
 {
     let mut backoff = AuthBackoff::default();
+    // The last login URL the bring-up returned: the same one again backs off (Go
+    // `auto.go:400-405`), so a control that authorizes the follow-up but keeps answering the
+    // bring-up with that URL is not polled in a busy loop.
+    let mut last_url: Option<url::Url> = None;
     loop {
         match bring_up().await {
             Ok(started) => return Ok(started),
@@ -491,8 +497,14 @@ where
                 // through the interactive registration, then bring the session up
                 // again (`authRoutine` follows every URL, `auto.go:359-407`).
                 tracing::info!("control asked for a login during session bring-up");
+                if last_url.as_ref() == Some(&url) {
+                    let delay = backoff.next_delay(&mut rand::rng());
+                    tokio::time::sleep(delay).await;
+                } else {
+                    backoff = AuthBackoff::default();
+                }
+                last_url = Some(url.clone());
                 register_until_authorized(&mut *check_auth, Some(url), backend, shutdown).await?;
-                backoff = AuthBackoff::default();
             }
             Err(ControlRunnerError::Control(e)) => {
                 // The control session did not come up. Publish why, then back off and
@@ -703,17 +715,23 @@ impl kameo::Actor for ControlRunner {
         };
         let mut shutdown = params.env.shutdown.clone();
         let mut logout = params.startup_logout.clone();
-        let (authority, replayed, client, statuses, sideband, epoch, login_gen) = tokio::select! {
+        let started = tokio::select! {
             biased;
             _ = shutdown.wait_for(|stopping| *stopping) => {
                 tracing::info!("runtime shut down while starting; control runner stopping");
                 return Err(ControlRunnerError::Shutdown);
             }
-            Ok(_) = logout.wait_for(|requested| *requested) => {
-                tracing::info!("logged out while starting; control runner stopping");
-                return Err(ControlRunnerError::LoggedOut);
-            }
-            started = startup => started?,
+            Ok(_) = logout.wait_for(|requested| *requested) => None,
+            started = startup => Some(started?),
+        };
+        let Some((authority, replayed, client, statuses, sideband, epoch, login_gen)) = started
+        else {
+            // Registration may already have succeeded (the bring-up can still be waiting), so
+            // control may hold this node key: expire it, as Go `Logout` always does through
+            // `TryLogout` (`control/controlclient/auto.go:856-880`), before stopping.
+            tracing::info!("logged out while starting; expiring the node key and stopping");
+            let expired = ts_control::logout(&params.config, &params.env.keys).await;
+            return Err(ControlRunnerError::LoggedOut(expired));
         };
 
         // The netmap cache writer records the home region a cold start restored, so the netmap it
@@ -3820,6 +3838,51 @@ mod registration_retry_tests {
             followed,
             [(Some(url.clone()), DeviceState::NeedsLogin(url))],
             "the URL is published, then followed up"
+        );
+    }
+
+    /// A bring-up that keeps answering with the same login URL, while each follow-up succeeds at
+    /// once, backs off between cycles instead of looping (Go `auto.go:400-405`).
+    #[tokio::test(start_paused = true)]
+    async fn a_repeated_bring_up_url_backs_off() {
+        let (state, _rx) = watch::channel(DeviceState::Connecting);
+        let (epoch, _) = watch::channel(Epoch::initial());
+        let mut backend = Backend::new(state, epoch, crate::health::HealthTracker::new());
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+        let url: url::Url = "https://login.example/same".parse().unwrap();
+        let not_authorized = || {
+            Err(ControlRunnerError::Control(
+                ControlError::MachineNotAuthorized(url.clone()),
+            ))
+        };
+        let mut bring_ups =
+            VecDeque::from([not_authorized(), not_authorized(), not_authorized(), Ok(())]);
+        let mut at = Vec::new();
+        let start = Instant::now();
+        let mut check_auth = |_: Option<url::Url>| std::future::ready(Ok(()));
+        let started = bring_up_session(
+            || {
+                at.push(start.elapsed());
+                let next = bring_ups.pop_front().expect("no bring-up after success");
+                async move { next }
+            },
+            &mut check_auth,
+            &mut backend,
+            &shutdown,
+        )
+        .await;
+        assert!(started.is_ok());
+        assert_eq!(at[1], Duration::ZERO, "the first URL is followed at once");
+        let gaps: Vec<Duration> = at.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(
+            gaps[1] >= Duration::from_millis(5),
+            "repeat 1: {:?}",
+            gaps[1]
+        );
+        assert!(
+            gaps[2] >= Duration::from_millis(20),
+            "repeat 2: {:?}",
+            gaps[2]
         );
     }
 
@@ -7719,6 +7782,76 @@ mod status_handoff_tests {
         assert_eq!(*state.borrow(), DeviceState::Running);
     }
 
+    /// A logout while start-up waits after registration (here the test hold, where the real
+    /// start-up waits for its bus subscriptions) still expires the node key at control, as Go
+    /// `Logout` calls `TryLogout`, instead of leaving the accepted key registered.
+    #[tokio::test]
+    async fn a_logout_during_start_up_sends_the_expiry() {
+        let stack = Stack::start().await;
+        let control = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (hold_tx, hold_rx) = tokio::sync::oneshot::channel();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (state_tx, _state_rx) = watch::channel(crate::DeviceState::Connecting);
+        let (logout_tx, startup_logout) = watch::channel(false);
+        let config = ts_control::Config {
+            server_url: format!("http://{}", control.local_addr().unwrap())
+                .parse()
+                .unwrap(),
+            allow_http_key_fetch: true,
+            ..Default::default()
+        };
+        let registered = AsyncControlClient::unstarted_for_test(
+            &config,
+            &stack.env.keys,
+            Epoch::initial(),
+            LoginGen::next(),
+        );
+        let runner = ControlRunner::spawn_with_mailbox(
+            Params {
+                config,
+                auth_key: None,
+                env: stack.env.clone(),
+                state_tx,
+                key_tx: stack.key_tx.clone(),
+                tka_authority: watch::Sender::new(None),
+                home_region: watch::Sender::new(None),
+                control_time: watch::Sender::new(None),
+                epoch: watch::Sender::new(Epoch::initial()),
+                tka_store: TkaChainStore::memory(),
+                direct: stack.direct.clone(),
+                multiderp: stack.multiderp.clone(),
+                dataplane: stack.dataplane.clone(),
+                health: crate::health::HealthTracker::new(),
+                startup_logout,
+                registered: Some((
+                    registered.0,
+                    registered.1,
+                    registered.2,
+                    Some((hold_rx, entered_tx)),
+                )),
+            },
+            kameo::mailbox::unbounded(),
+        );
+        entered_rx.await.unwrap();
+
+        logout_tx.send_replace(true);
+        let expiry = tokio::time::timeout(Duration::from_secs(10), control.accept()).await;
+        assert!(expiry.is_ok(), "the expiry reaches control");
+        drop(expiry);
+        let logged_out = runner
+            .wait_for_startup_with_result(|result| {
+                matches!(
+                    result,
+                    Err(kameo::error::HookError::Error(
+                        ControlRunnerError::LoggedOut(_)
+                    ))
+                )
+            })
+            .await;
+        assert!(logged_out, "start-up stops");
+        drop(hold_tx);
+    }
+
     /// Health reads must never block on `ControlRunner::on_start`: while the runner is held in
     /// startup registration (so an actor `ask` cannot complete), `HealthTracker::current_state`
     /// and `strings` return immediately and surface packet-filter and DNS warnings.
@@ -7928,8 +8061,9 @@ mod status_handoff_tests {
 
     /// After start-up the runner reads node keys only from its handoff, so every control RPC
     /// and Tailnet-Lock sync uses the latest `Persist` key. The start-up keys are read only to
-    /// register, to seed the handoff, and for a logout whose run loop ended before it rotated a
-    /// key. The scan covers the file up to its first test module.
+    /// register, to expire the key registered with them when a logout ends the start-up, to seed
+    /// the handoff, and for a logout whose run loop ended before it rotated a key. The scan covers
+    /// the file up to its first test module.
     #[test]
     fn after_start_up_the_runner_reads_node_keys_only_from_its_handoff() {
         let source = include_str!("control_runner.rs");
@@ -7944,6 +8078,7 @@ mod status_handoff_tests {
             [
                 "let (config, keys) = (&params.config, &params.env.keys);",
                 "&params.env.keys,",
+                "let expired = ts_control::logout(&params.config, &params.env.keys).await;",
                 "params.env.keys.clone(),",
                 "let keys = self.params.env.keys.clone();",
                 "let Some((update, legacy)) = load_cached_netmap(cache, chain, env.keys.node_keys.public).await",
