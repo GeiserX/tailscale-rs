@@ -1,6 +1,6 @@
 //! Flow classification against the set of advertised routes.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 
 use ipnet::IpNet;
 
@@ -9,13 +9,13 @@ use ipnet::IpNet;
 pub enum FlowClass {
     /// The destination is covered by a narrower advertised prefix (a real subnet route).
     Subnet,
-    /// The destination matched only a default route (`0.0.0.0/0`): exit-node egress.
+    /// The destination matched only a default route (`0.0.0.0/0` or `::/0`): exit-node egress.
     ExitNode,
 }
 
 /// The set of prefixes this node forwards inbound traffic for.
 ///
-/// Owned by the forwarder. A `0.0.0.0/0` entry means this node advertises itself as an exit
+/// Owned by the forwarder. A `0.0.0.0/0` or `::/0` entry means this node advertises itself as an exit
 /// node; any narrower prefix is a subnet route. Destinations matching no prefix are not
 /// forwarded (fail-closed).
 #[derive(Clone, Default, Debug)]
@@ -38,9 +38,13 @@ impl RouteTable {
     ///
     /// Returns `None` when the destination matches no advertised prefix; such flows MUST NOT
     /// be forwarded.
+    ///
+    /// The IPv6 loopback address matches only a route to itself. No wider route means it, and it
+    /// would open the services of this host to every peer.
     pub fn classify(&self, dst: IpAddr) -> Option<FlowClass> {
         for net in &self.prefixes {
-            if net.contains(&dst) {
+            let for_loopback = net.prefix_len() == net.max_prefix_len();
+            if net.contains(&dst) && (for_loopback || dst != Ipv6Addr::LOCALHOST) {
                 return Some(if net.prefix_len() == 0 {
                     FlowClass::ExitNode
                 } else {
@@ -101,5 +105,26 @@ mod tests {
         let t = RouteTable::new([net("0.0.0.0/0"), net("192.168.0.0/16")]);
         assert_eq!(t.classify(ip("192.168.1.1")), Some(FlowClass::Subnet));
         assert_eq!(t.classify(ip("8.8.8.8")), Some(FlowClass::ExitNode));
+    }
+
+    #[test]
+    fn ipv6_routes_classify_like_ipv4_ones() {
+        let t = RouteTable::new([net("0.0.0.0/0"), net("::/0"), net("2001:db8:1::/48")]);
+        assert_eq!(t.classify(ip("2001:db8:1::9")), Some(FlowClass::Subnet));
+        assert_eq!(t.classify(ip("2001:db8:2::9")), Some(FlowClass::ExitNode));
+        // A default route of the other family does not cover it.
+        assert_eq!(
+            RouteTable::new([net("0.0.0.0/0")]).classify(ip("2001:db8::1")),
+            None
+        );
+    }
+
+    #[test]
+    fn ipv6_loopback_needs_a_route_of_its_own() {
+        for wide in ["::/0", "::/1", "::/127"] {
+            assert_eq!(RouteTable::new([net(wide)]).classify(ip("::1")), None);
+        }
+        let own = RouteTable::new([net("::/0"), net("::1/128")]);
+        assert_eq!(own.classify(ip("::1")), Some(FlowClass::Subnet));
     }
 }

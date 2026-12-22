@@ -155,8 +155,8 @@ async fn proxy_dialer_fails_closed_on_dead_proxy() {
 /// listening, none of these cases touch it — they are fully hermetic.
 ///
 /// The code returns [`DialError::ForbiddenDestination`] carrying the refused destination, the same
-/// error `HostExitDialer` gives. We assert that exact variant. IPv6 destinations are forbidden
-/// wholesale (the IPv6-off posture), so they are included here.
+/// error `HostExitDialer` gives. We assert that exact variant. The proxy dialer carries IPv4 only, so
+/// every IPv6 destination is refused too.
 #[tokio::test]
 async fn proxy_dialer_refuses_forbidden_exit_destinations() {
     let dialer = ProxyExitDialer::new(ProxyConfig {
@@ -172,8 +172,8 @@ async fn proxy_dialer_refuses_forbidden_exit_destinations() {
         "0.0.0.0:443",           // unspecified
         "10.0.0.1:443",          // RFC1918 private
         "192.168.1.1:443",       // RFC1918 private
-        "[::1]:443",             // IPv6 loopback (IPv6 forbidden wholesale)
-        "[2606:4700::1111]:443", // public IPv6 (still forbidden — IPv6-off posture)
+        "[::1]:443",             // IPv6 loopback
+        "[2606:4700::1111]:443", // public IPv6: the proxy carries IPv4 only
     ];
 
     for raw in forbidden {
