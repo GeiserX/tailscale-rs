@@ -657,9 +657,8 @@ impl Peer {
         // side rounds each plaintext up to `PADDING_MULTIPLE` before sealing; the receiver does NOT
         // trim it). A consumer of these `to_local` buffers MUST bound the real packet by the inner
         // IP header's total-length field, never by `buf.len()` — reading the buffer length as the
-        // packet length would mis-parse padded fork-to-fork traffic. Today's consumers honor this
-        // (smoltcp reads the IP total-length; the fallback-TCP / src-addr paths use fixed header
-        // offsets), so the trailing pad is inert.
+        // packet length would mis-parse padded fork-to-fork traffic. `ts_dataplane` cuts each packet
+        // to that length before anything else reads it.
         out.queue_to_local(self.id).append(&mut packets);
 
         if data_received {
