@@ -1874,6 +1874,80 @@ mod msg_impl {
             deleg
         }
 
+        /// Start a web-client browser-session auth request on control for `src` managing this node
+        /// (`POST /machine/webclient/init/{src}/to/{dst}`, Go `ipn/ipnlocal/web_client.go:155-207`).
+        /// Cancels the in-flight RPC if `cancel` closes (caller dropped or outer deadline fired).
+        #[message(ctx)]
+        pub fn web_client_init(
+            &self,
+            ctx: &mut Context<
+                Self,
+                DelegatedReply<
+                    Result<ts_control::WebClientAuthResponse, ts_control::WebClientError>,
+                >,
+            >,
+            src: ts_control::NodeId,
+            cancel: tokio::sync::oneshot::Receiver<()>,
+        ) -> DelegatedReply<Result<ts_control::WebClientAuthResponse, ts_control::WebClientError>>
+        {
+            let (deleg, replier) = ctx.reply_sender();
+
+            if let Some(replier) = replier {
+                let Some(dst) = self.self_node.borrow().as_ref().map(|n| n.id) else {
+                    replier.send(Err(ts_control::WebClientError::NoSelfNode));
+                    return deleg;
+                };
+                let config = self.params.config.clone();
+                let keys = self.handoff.keys().clone();
+                tokio::spawn(run_cancellable_web_client(
+                    cancel,
+                    move |result| replier.send(result),
+                    async move { ts_control::web_client_init(&config, &keys, src, dst).await },
+                ));
+            }
+
+            deleg
+        }
+
+        /// Wait on control for an existing web-client browser-session auth request `id` to complete
+        /// (`POST /machine/webclient/wait/{src}/to/{dst}/{id}`, Go
+        /// `ipn/ipnlocal/web_client.go:169-207`). Cancels the in-flight poll if `cancel` closes.
+        #[message(ctx)]
+        pub fn web_client_wait(
+            &self,
+            ctx: &mut Context<
+                Self,
+                DelegatedReply<
+                    Result<ts_control::WebClientAuthResponse, ts_control::WebClientError>,
+                >,
+            >,
+            src: ts_control::NodeId,
+            id: String,
+            timeout: core::time::Duration,
+            cancel: tokio::sync::oneshot::Receiver<()>,
+        ) -> DelegatedReply<Result<ts_control::WebClientAuthResponse, ts_control::WebClientError>>
+        {
+            let (deleg, replier) = ctx.reply_sender();
+
+            if let Some(replier) = replier {
+                let Some(dst) = self.self_node.borrow().as_ref().map(|n| n.id) else {
+                    replier.send(Err(ts_control::WebClientError::NoSelfNode));
+                    return deleg;
+                };
+                let config = self.params.config.clone();
+                let keys = self.handoff.keys().clone();
+                tokio::spawn(run_cancellable_web_client(
+                    cancel,
+                    move |result| replier.send(result),
+                    async move {
+                        ts_control::web_client_wait(&config, &keys, src, dst, &id, timeout).await
+                    },
+                ));
+            }
+
+            deleg
+        }
+
         /// Go ipn/ipnlocal/local.go:5012-5042 and control/controlclient/auto.go:835-852.
         /// Only StartLoginInteractive reuses a current URL. Login always replaces the goal.
         #[message]
@@ -3905,6 +3979,73 @@ impl Message<SetHostname> for ControlRunner {
     async fn handle(&mut self, msg: SetHostname, _ctx: &mut Context<Self, Self::Reply>) {
         tracing::debug!("updating hostname at control");
         self.client.set_hostname(msg.hostname).await;
+    }
+}
+
+/// Run a web-client auth RPC until it completes or `cancel` closes (caller dropped or outer
+/// deadline fired), cancelling the in-flight future so abandoned polls do not leak.
+async fn run_cancellable_web_client<F, S>(
+    mut cancel: tokio::sync::oneshot::Receiver<()>,
+    send: S,
+    rpc: F,
+) where
+    S: FnOnce(Result<ts_control::WebClientAuthResponse, ts_control::WebClientError>),
+    F: core::future::Future<
+            Output = Result<ts_control::WebClientAuthResponse, ts_control::WebClientError>,
+        >,
+{
+    tokio::select! {
+        biased;
+        _ = &mut cancel => {}
+        result = rpc => {
+            send(result);
+        }
+    }
+}
+
+#[cfg(test)]
+mod web_client_cancel_tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    use super::*;
+
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_caller_cancels_inflight_web_client_rpc() {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let (reply_tx, _reply_rx) = tokio::sync::oneshot::channel();
+
+        let flag = DropFlag(dropped.clone());
+        let task = tokio::spawn(run_cancellable_web_client(
+            cancel_rx,
+            move |res| {
+                drop(reply_tx.send(res));
+            },
+            async move {
+                let _hold = flag;
+                std::future::pending::<()>().await;
+                unreachable!()
+            },
+        ));
+
+        tokio::task::yield_now().await;
+        assert!(!dropped.load(Ordering::SeqCst));
+        drop(cancel_tx);
+        task.await.unwrap();
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "in-flight web-client RPC must be dropped when caller goes away"
+        );
     }
 }
 

@@ -1,0 +1,2 @@
+* **control / runtime:** Add Noise request helpers for web client browser-session auth (`/machine/webclient/init` and `/machine/webclient/wait`).
+  Added `WebClientAuthResponse`, `WebClientError`, `ts_control::{web_client_init, web_client_wait}`, `Runtime::{web_client_init, web_client_wait}`, and `Device::{web_client_init, web_client_wait}` with bounded wait timeouts and full log/Debug redaction of the auth URL and session ID.
