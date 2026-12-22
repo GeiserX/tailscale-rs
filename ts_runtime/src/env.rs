@@ -492,6 +492,10 @@ pub struct Env {
     /// position the map had when the tracker installed from that update. See
     /// [`Env::tracker_input_order`].
     pub(crate) tracker_inputs: Arc<tokio::sync::Mutex<()>>,
+    /// The last [`LinkState`](crate::control_runner::LinkState) reported, up before the first one.
+    /// Held while one is published, so the bus carries the reports in the order they took effect,
+    /// and read by a subscriber as it starts, because the bus has no replay.
+    network_up: Arc<tokio::sync::Mutex<bool>>,
 
     /// Control's clock minus ours, as the peer tracker's expiry manager holds it: the tracker is
     /// the only writer, and the dataplane adds it to the local clock when it judges a new claim on
@@ -709,6 +713,7 @@ impl Env {
             peer_states: crate::peer_state::PeerStates::spawn(),
             send_path_lost: Arc::default(),
             tracker_inputs: Arc::default(),
+            network_up: Arc::new(tokio::sync::Mutex::new(true)),
             clock_offset: Arc::new(watch::Sender::new(chrono::TimeDelta::zero())),
             tun_iface: Arc::new(watch::Sender::new(None)),
             last_netcheck_report: Arc::new(watch::Sender::new(None)),
@@ -772,6 +777,26 @@ impl Env {
     /// [`Env::tracker_inputs`]. Held only across bus sends, which never wait for a subscriber.
     pub(crate) async fn tracker_input_order(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.tracker_inputs.lock().await
+    }
+
+    /// Tell health, control and DERP whether the host has any usable network (Go
+    /// `userspaceEngine.linkChange`, `wgengine/userspace.go:1165-1216`, and
+    /// `LocalBackend.pauseOrResumeControlClientLocked`, `ipn/ipnlocal/local.go:1159-1165`).
+    pub(crate) async fn report_network(
+        &self,
+        health: &crate::health::HealthTracker,
+        up: bool,
+    ) -> Result<(), Error> {
+        let mut held = self.network_up.lock().await;
+        *held = up;
+        health.set_any_interface_up(up);
+        // The bus queue has no bound, so this never waits with the lock held.
+        self.publish(crate::control_runner::LinkState { up }).await
+    }
+
+    /// The last reported state of the host's network.
+    pub(crate) async fn network_up(&self) -> bool {
+        *self.network_up.lock().await
     }
 
     pub async fn publish<M>(&self, msg: M) -> Result<(), Error>

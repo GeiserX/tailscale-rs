@@ -1309,6 +1309,26 @@ impl Runtime {
         self.direct.ask(direct::ReStun).await.map_err(Error::from)
     }
 
+    /// Report whether the host has any usable network, for an embedder with its own link monitor.
+    /// Until the first report the network counts as up.
+    ///
+    /// While it is down, the control client and the DERP connections pause instead of retrying, and
+    /// [`health_state`](Self::health_state) shows `network-status`.
+    ///
+    /// The built-in monitor (`Config::network_monitor`) reports the same state. While it is on, it
+    /// is the only reporter: this changes nothing then and fails with
+    /// [`ErrorKind::NetworkMonitorActive`]. Go has one monitor, too (`tsd.System.NetMon`).
+    pub async fn set_network_up(&self, up: bool) -> Result<(), Error> {
+        if self.env.network_monitor {
+            return Err(Error {
+                kind: ErrorKind::NetworkMonitorActive,
+                target_actor: None,
+                message_ty: None,
+            });
+        }
+        self.env.report_network(&self.health, up).await
+    }
+
     /// A snapshot of the local netmap: this node plus every known peer.
     ///
     /// Combines the self node held by the control runner with the peer set held by the peer
@@ -5238,6 +5258,101 @@ mod tests {
         .await;
         std::fs::remove_dir_all(&dir).ok();
         assert!(ended.expect("the registration ends").is_none());
+    }
+
+    /// A report reaches health, the control client and the state the DERP regions read, also while
+    /// the first registration still waits.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reported_network_loss_reaches_health_control_and_derp() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dir = profile_dir("network-up");
+        let runtime = runtime_at(silent.local_addr().unwrap(), &dir).await;
+        // Wait until health, control and DERP all hold `up`.
+        let settled = async |up: bool| {
+            let all = async {
+                loop {
+                    let held = (
+                        !runtime.health.is_unhealthy(health::codes::NETWORK_STATUS),
+                        !runtime
+                            .control
+                            .ask(control_runner::LinkPaused)
+                            .await
+                            .unwrap(),
+                        runtime.multiderp.ask(multiderp::NetworkUp).await.unwrap(),
+                    );
+                    if held == (up, up, up) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            let in_time = tokio::time::timeout(Duration::from_secs(5), all).await;
+            in_time.unwrap_or_else(|_| panic!("health, control and DERP do not hold up={up}"));
+        };
+        settled(true).await;
+        for up in [false, true] {
+            runtime.set_network_up(up).await.expect("the bus runs");
+            settled(up).await;
+        }
+        // Reports in quick succession: the last one counts for all three.
+        for _ in 0..20 {
+            for up in [false, true, false, true] {
+                runtime.set_network_up(up).await.unwrap();
+            }
+            settled(true).await;
+        }
+        // From several callers at once, the bus carries them in the order they took effect.
+        for _ in 0..20 {
+            tokio::join!(
+                async { runtime.set_network_up(true).await.unwrap() },
+                async { runtime.set_network_up(false).await.unwrap() },
+                async { runtime.set_network_up(true).await.unwrap() },
+            );
+            settled(runtime.env.network_up().await).await;
+        }
+        runtime
+            .graceful_shutdown(Some(Duration::from_secs(3)))
+            .await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A network that is reported lost before the control runner has started: nothing dials control
+    /// until the first report that it is back, and then the registration goes out.
+    #[tokio::test]
+    async fn a_network_lost_before_the_start_holds_the_first_control_dial() {
+        let control = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dir = profile_dir("network-down-first");
+        let runtime = runtime_at(control.local_addr().unwrap(), &dir).await;
+        runtime.set_network_up(false).await.unwrap();
+        runtime.control.wait_for_startup().await;
+        let early = tokio::time::timeout(Duration::from_millis(300), control.accept()).await;
+        runtime.set_network_up(true).await.unwrap();
+        let dialed = tokio::time::timeout(Duration::from_secs(5), control.accept()).await;
+        runtime
+            .graceful_shutdown(Some(Duration::from_secs(3)))
+            .await;
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(early.is_err(), "control was dialed without a network");
+        assert!(dialed.is_ok(), "the network came back");
+    }
+
+    /// With the built-in monitor on, a program's report is refused and changes nothing.
+    #[cfg(feature = "network-monitor")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_built_in_monitor_is_the_only_reporter_while_it_is_on() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dir = profile_dir("network-monitor");
+        let mut runtime = runtime_at(silent.local_addr().unwrap(), &dir).await;
+        runtime.env.network_monitor = true;
+        let refused = runtime.set_network_up(false).await;
+        let up = runtime.env.network_up().await;
+        let warned = runtime.health.is_unhealthy(health::codes::NETWORK_STATUS);
+        runtime
+            .graceful_shutdown(Some(Duration::from_secs(3)))
+            .await;
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(refused.unwrap_err().kind, ErrorKind::NetworkMonitorActive);
+        assert!(up && !warned);
     }
 
     /// `None` must leave the netstack's own default TCP window in place (the 256 KiB throughput

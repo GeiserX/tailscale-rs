@@ -363,6 +363,10 @@ impl kameo::Actor for ControlRunner {
         // submits). The client stamps both on what it reports, so the `Status` handler accepts it
         // from the first status on.
         let (epoch, login_gen) = (Epoch::initial(), LoginGen::next());
+        // A lost network that was reported before now is only in the cell: the client starts
+        // paused then, so it does not dial first. Later reports arrive as messages.
+        subscribe_inputs(&params.env, &slf).await?;
+        let paused = !params.env.network_up().await;
         #[cfg(test)]
         let registered = params.registered.take();
         #[cfg(test)]
@@ -370,6 +374,7 @@ impl kameo::Actor for ControlRunner {
         #[cfg(test)]
         let started = match registered {
             Some((client, statuses, sideband, held)) => {
+                client.handle().set_paused(paused);
                 hold = Some(held);
                 Ok((client, statuses, sideband))
             }
@@ -379,6 +384,7 @@ impl kameo::Actor for ControlRunner {
                 params.auth_key.as_deref(),
                 epoch,
                 login_gen,
+                paused,
             ),
         };
         #[cfg(not(test))]
@@ -388,6 +394,7 @@ impl kameo::Actor for ControlRunner {
             params.auth_key.as_deref(),
             epoch,
             login_gen,
+            paused,
         );
         let (mut client, statuses, sideband) = started.map_err(|e| {
             // This node's own configuration is wrong, so no retry can succeed. Go rejects it
@@ -400,7 +407,6 @@ impl kameo::Actor for ControlRunner {
         // give a registration the time to finish.
         client.stop_on(params.env.shutdown.clone());
         backend.on_started(epoch, login_gen);
-        subscribe_inputs(&params.env, &slf).await?;
 
         // The netmap cache writer records the home region a cold start restored, so the netmap it
         // writes next carries it (Go: seeding magicsock from the cached self node publishes
@@ -3734,11 +3740,12 @@ async fn subscribe_inputs(
     env.subscribe::<LinkState>(slf).await
 }
 
-/// Published when the host's network link goes down or comes back (the opt-in network monitor's
-/// `Offline` and every other action). The runner pauses the control client while it is down
-/// (Go `LocalBackend.pauseOrResumeControlClientLocked`, `ipn/ipnlocal/local.go:1159-1165`).
+/// Published when the host's network link goes down or comes back, by the opt-in network monitor or
+/// by the embedder through [`Runtime::set_network_up`](crate::Runtime::set_network_up). The runner
+/// pauses the control client while it is down (Go `LocalBackend.pauseOrResumeControlClientLocked`,
+/// `ipn/ipnlocal/local.go:1159-1165`).
 ///
-/// The bus has no replay: a change before the runner subscribes is not seen.
+/// The bus has no replay: a subscriber also reads `Env::network_up` as it starts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LinkState {
     /// Whether any usable network path is up.
@@ -3751,6 +3758,19 @@ impl Message<LinkState> for ControlRunner {
     async fn handle(&mut self, msg: LinkState, _ctx: &mut Context<Self, Self::Reply>) {
         tracing::debug!(up = msg.up, "host link state");
         self.client.handle().set_paused(!msg.up);
+    }
+}
+
+/// Whether the control client is paused for a lost network.
+#[cfg(test)]
+pub(crate) struct LinkPaused;
+
+#[cfg(test)]
+impl Message<LinkPaused> for ControlRunner {
+    type Reply = bool;
+
+    async fn handle(&mut self, _: LinkPaused, _: &mut Context<Self, Self::Reply>) -> bool {
+        self.client.handle().link_paused()
     }
 }
 
