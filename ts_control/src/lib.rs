@@ -156,6 +156,10 @@ pub mod tls {
 #[cfg(feature = "async_tokio")]
 #[doc(hidden)]
 pub use crate::tokio::NetmapFrameDecoder;
+// For the LocalAPI server of the `tailscale` crate.
+#[cfg(feature = "async_tokio")]
+#[doc(hidden)]
+pub use crate::tokio::unescape_path;
 #[cfg(feature = "async_tokio")]
 pub use crate::tokio::{
     AUDIT_LOG_TIMEOUT, AsyncControlClient, AuditLogError, AuditLogInternalErrorKind, AuthFailure,

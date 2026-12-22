@@ -2280,10 +2280,14 @@ mod localapi {
     ///
     /// `target` is a request target, so it may carry a query string; the query is ignored, as none
     /// of the one route this facade serves reads it (Go's `localapi.Handler` also dispatches on
-    /// `URL.Path` alone).
+    /// `URL.Path` alone). `URL.Path` is decoded, so an escaped form of the path is the same route,
+    /// and a bad escape gets the 400 of Go's `net/http`.
     pub(super) async fn route(method: &str, target: &str, status: &StatusFn) -> Vec<u8> {
         let path = target.split('?').next().unwrap_or(target);
-        match (method, path) {
+        let Some(path) = ts_control::unescape_path(path) else {
+            return response(400, "Bad Request", "text/plain", b"400 Bad Request", &[]);
+        };
+        match (method, path.as_str()) {
             ("GET", "/localapi/v0/status") => match status().await {
                 Ok(body) => response(200, "OK", "application/json", &body, &[]),
                 Err(_) => response(
@@ -3807,6 +3811,20 @@ mod tests {
         .expect("a full HTTP/1.1 response");
         assert_eq!(code, 200);
         assert_eq!(body, br#"{"ok":true}"#);
+
+        // The path is decoded once. An escaped `?` is part of it, and a bad escape is refused.
+        for (target, want) in [
+            ("/localapi/v0/st%61tus", 200),
+            ("/localapi%2Fv0/status?peers=%zz", 200),
+            ("/localapi/v0/st%2561tus", 404),
+            ("/localapi/v0/status%3Fpeers=true", 404),
+            ("/localapi/v0/status%2", 400),
+            ("/localapi/v0/status%zz", 400),
+        ] {
+            let answer = hook.serve("GET", target, "").await;
+            let (code, _) = parse_response(answer.as_bytes()).expect("a full HTTP/1.1 response");
+            assert_eq!(code, want, "{target}");
+        }
 
         // Everything else this facade does not serve is a LocalAPI 404 — distinct from the c2n
         // responder's own `400 unknown c2n path`, so control can tell "no such LocalAPI endpoint"

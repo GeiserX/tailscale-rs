@@ -2163,8 +2163,9 @@ impl Runtime {
             return Ok(None);
         };
 
-        // The updater retains grants even when the active filter denies all. Go installs
-        // a filter with no grants in both cases (ipn/ipnlocal/local.go:3636-3639,3719-3726).
+        // With shields up or a refused filter nobody has a grant: Go installs a filter with no
+        // grants in both cases (ipn/ipnlocal/local.go:3636-3639,3719-3726). So does the
+        // updater (`PacketfilterUpdater::effective_cap_grants`).
         if !self.env.block_incoming
             && let Some(self_node) = self.current_self_node().await?
             && self.invalid_filter_rx.borrow().is_none()
