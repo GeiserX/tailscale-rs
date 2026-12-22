@@ -578,15 +578,17 @@ fn valid_dns_name(s: &str) -> bool {
 /// Validate a TUN interface name before it is placed into a route-programming
 /// argv. The name is normally kernel-assigned (`utunN`/`tailscaleN`) but is
 /// embedder-influenced via `TunConfig.name`, so guard it: `1..=15` bytes
-/// (`IFNAMSIZ - 1`), ASCII-alphanumeric only, never a leading `-` (which
-/// `ip`/`route` could parse as an option). Rejecting keeps `apply_*` fail-closed.
+/// (`IFNAMSIZ - 1`) of ASCII letters, digits, `-`, `_` and `.`, with a letter or digit first (`ip`
+/// and `route` could parse a leading `-` as an option). None of these means anything in the
+/// firewall rules the name goes into. Rejecting keeps `apply_*` fail-closed.
 // Dead code on a target without an implementation. The unit tests below run on every target.
 #[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
 pub(crate) fn valid_if_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 15
-        && !s.starts_with('-')
-        && s.bytes().all(|b| b.is_ascii_alphanumeric())
+        && s.as_bytes()[0].is_ascii_alphanumeric()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
 
 /// Whether routes can be put on the interface `s`. Windows addresses the adapter by its LUID, so its
@@ -1006,12 +1008,13 @@ mod tests {
     fn valid_if_name_accepts_kernel_names_rejects_garbage() {
         assert!(valid_if_name("utun9"));
         assert!(valid_if_name("tailscale0"));
+        assert!(valid_if_name("my-tun_0.1"));
         assert!(!valid_if_name("")); // empty
         assert!(!valid_if_name("-i")); // option injection
         assert!(!valid_if_name("eth 0")); // space splits argv
         assert!(!valid_if_name("0123456789abcdef")); // 16 > IFNAMSIZ-1
 
-        for alias in ["My Tailscale", "tailscale-rs", "0123456789abcdef"] {
+        for alias in ["My Tailscale", "0123456789abcdef"] {
             assert!(valid_route_if_name(alias, true), "{alias}");
             assert!(!valid_route_if_name(alias, false), "{alias}");
         }
