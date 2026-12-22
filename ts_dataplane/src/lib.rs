@@ -78,6 +78,50 @@ const IP4_HEADER_LEN: usize = 20;
 /// Fixed IPv6 base header length (Go `net/packet.ip6HeaderLength`).
 const IP6_HEADER_LEN: usize = 40;
 
+/// Cut a decrypted packet down to the length its own IP header declares, or report that it must be
+/// dropped. wireguard-go does this to every packet it decrypts, before the source check and before
+/// anything reaches the TUN, the packet filter or the capture hook (`device/receive.go:503-549`):
+///
+/// - an empty packet is a keepalive and carries nothing to deliver;
+/// - IPv4 shorter than its base header, or whose total length is below 20 or beyond the buffer, is
+///   dropped; otherwise the buffer is cut to the total length;
+/// - IPv6 shorter than its base header, or whose payload length runs past the buffer, is dropped;
+///   otherwise the buffer is cut to `40 + payload length`;
+/// - any other IP version is dropped.
+///
+/// The cut is what removes the zero padding the sender adds to reach a 16-byte multiple before
+/// sealing (`PaddingMultiple`), so every consumer of the decrypted packet sees the packet itself.
+/// Returns `true` to keep the (now trimmed) packet.
+fn trim_to_ip_length(packet: &mut PacketMut) -> bool {
+    let b = packet.as_ref();
+    let length = match b.first().map(|v| v >> 4) {
+        Some(4) => {
+            if b.len() < IP4_HEADER_LEN {
+                return false;
+            }
+            let length = usize::from(u16::from_be_bytes([b[2], b[3]]));
+            if length > b.len() || length < IP4_HEADER_LEN {
+                return false;
+            }
+            length
+        }
+        Some(6) => {
+            if b.len() < IP6_HEADER_LEN {
+                return false;
+            }
+            let length = usize::from(u16::from_be_bytes([b[4], b[5]])) + IP6_HEADER_LEN;
+            if length > b.len() {
+                return false;
+            }
+            length
+        }
+        // Empty (a keepalive) or not IPv4/IPv6.
+        _ => return false,
+    };
+    packet.truncate(length);
+    true
+}
+
 /// IANA protocol number of the IPv6 Fragment extension header, "IPv6-Frag" (Go
 /// `net/packet.ip6FragHeader`). It appears as the **base** header's Next Header on a
 /// source-fragmented IPv6 packet, and is distinct from Go's internal `ipproto.Fragment` sentinel
@@ -2055,11 +2099,18 @@ impl DataPlane {
                 )
                 .entered();
 
-                packets.retain(|packet| {
+                packets.retain_mut(|packet| {
+                    // wireguard-go `device/receive.go:503-533`: drop keepalives and packets whose
+                    // IP length is inconsistent, and cut off the sender's padding.
+                    if !trim_to_ip_length(packet) {
+                        tracing::trace!(len = packet.len(), "keepalive or bad ip length");
+                        return false;
+                    }
                     let Some(src) = packet.get_src_addr() else {
                         tracing::trace!("does not look like ip packet");
                         return false;
                     };
+                    // wireguard-go `AllowedPeerSourceIP` (`device/receive.go:521,541`).
                     let verdict = if let Some(allowed_peer) = self.src_filter_in.lookup(src) {
                         *allowed_peer == PeerId(peer_id.0)
                     } else {
@@ -6590,6 +6641,210 @@ mod tests {
         drop(a.process_outbound(vec![mirror_test_datagram(b_addr)]));
         let retry = a.process_events_at(Instant::now() + RETRY_DUE).to_peers;
         assert_eq!(wire(&retry), [(1, 1348, true)]);
+    }
+
+    /// wireguard-go `device/receive.go:503-549`, case by case: what survives the length checks of
+    /// the receive loop, and how long it is afterwards. `None` is a drop.
+    #[test]
+    fn decrypted_packets_are_cut_to_their_ip_length_like_wireguard_go() {
+        let v4 = |total_len: u16, buf_len: usize| {
+            let mut b = vec![0u8; buf_len];
+            b[0] = 0x45;
+            b[2..4].copy_from_slice(&total_len.to_be_bytes());
+            b
+        };
+        let v6 = |payload_len: u16, buf_len: usize| {
+            let mut b = vec![0u8; buf_len];
+            b[0] = 0x60;
+            b[4..6].copy_from_slice(&payload_len.to_be_bytes());
+            b
+        };
+        let mut other_version = v4(40, 40);
+        other_version[0] = 0x55;
+        let cases: &[(&str, Vec<u8>, Option<usize>)] = &[
+            ("a keepalive (empty)", vec![], None),
+            ("IP version 5", other_version, None),
+            ("IPv4 shorter than its header", v4(19, 19), None),
+            ("IPv4 total length below 20", v4(19, 20), None),
+            ("IPv4 total length exactly 20", v4(20, 20), Some(20)),
+            ("IPv4 padded to 32", v4(28, 32), Some(28)),
+            ("IPv4 total length exactly the buffer", v4(32, 32), Some(32)),
+            ("IPv4 total length past the buffer", v4(33, 32), None),
+            ("IPv6 shorter than its header", v6(0, 39), None),
+            ("IPv6 with no payload, padded", v6(0, 48), Some(40)),
+            ("IPv6 payload exactly the buffer", v6(8, 48), Some(48)),
+            ("IPv6 payload past the buffer", v6(9, 48), None),
+            ("the largest IPv6 payload length", v6(u16::MAX, 48), None),
+        ];
+        for (why, bytes, want) in cases {
+            let mut packet = PacketMut::from(bytes.clone());
+            let kept = trim_to_ip_length(&mut packet);
+            assert_eq!(kept.then(|| packet.len()), *want, "{why}");
+            if kept {
+                assert_eq!(packet.as_ref(), &bytes[..packet.len()], "{why}: a prefix");
+            }
+        }
+    }
+
+    /// One node of the multi-peer tests: the wiring the runtime gives a dataplane at `addr` with the
+    /// WireGuard `peers` (`(id, their key, their address)`). Each peer's address is routed to it and
+    /// attributed to it, every peer is reached over [`DIRECT`], this node's own address is delivered
+    /// to overlay transport 0, and the packet filter admits everything.
+    fn wired_node(
+        key: &NodeKeyPair,
+        addr: std::net::IpAddr,
+        peers: &[(PeerId, &NodeKeyPair, std::net::IpAddr)],
+    ) -> DataPlane {
+        let mut dp = DataPlane::new(key.clone());
+        let (mut out_routes, mut src_filter, mut in_routes) = (
+            ts_bart::Table::default(),
+            ts_bart::Table::default(),
+            ts_bart::Table::default(),
+        );
+        for &(peer, peer_key, peer_addr) in peers {
+            dp.wireguard.upsert_peer(
+                ts_tunnel::PeerId(peer.0),
+                ts_tunnel::PeerConfig {
+                    key: peer_key.public,
+                    psk: [0u8; 32].into(),
+                    persistent_keepalive_interval: None,
+                    hybrid: false,
+                },
+            );
+            dp.ur_out.table.insert(peer, DIRECT);
+            out_routes.insert(
+                ipnet::IpNet::from(peer_addr),
+                or::outbound::RouteAction::Wireguard(peer),
+            );
+            src_filter.insert(ipnet::IpNet::from(peer_addr), peer);
+        }
+        in_routes.insert(
+            ipnet::IpNet::from(addr),
+            or::inbound::RouteAction::ToOverlay(OverlayTransportId(0)),
+        );
+        dp.or_out.swap(out_routes);
+        dp.or_in.swap(in_routes);
+        dp.src_filter_in = Arc::new(src_filter);
+        dp.packet_filter = Arc::new(AllowAll);
+        dp
+    }
+
+    /// Everything in a routed output that goes to `peer`, in order.
+    fn to_peer(
+        out: &HashMap<(UnderlayTransportId, PeerId), Vec<PacketMut>>,
+        peer: PeerId,
+    ) -> Vec<PacketMut> {
+        out.iter()
+            .filter(|((_, p), _)| *p == peer)
+            .flat_map(|(_, pkts)| pkts.iter().cloned())
+            .collect()
+    }
+
+    /// What an inbound result delivers to overlay transport 0.
+    fn delivered(res: &InboundResult) -> Vec<PacketMut> {
+        res.to_local
+            .get(&OverlayTransportId(0))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// A UDP datagram `from -> to` carrying `payload`.
+    fn udp(from: std::net::IpAddr, to: std::net::IpAddr, payload: &[u8]) -> PacketMut {
+        PacketMut::from(v4_udp_packet(
+            std::net::SocketAddr::new(from, 4242),
+            std::net::SocketAddr::new(to, 4343),
+            payload,
+        ))
+    }
+
+    /// Bring up the session `a` (whose WireGuard peer for `b` is `b_peer`) starts with `b` (whose
+    /// peer for `a` is `a_peer`), carrying one datagram, and check that `b` received it.
+    fn connect(
+        a: &mut DataPlane,
+        b_peer: PeerId,
+        b: &mut DataPlane,
+        a_peer: PeerId,
+        first: PacketMut,
+    ) {
+        let init = to_peer(&a.process_outbound(vec![first.clone()]).to_peers, b_peer);
+        let resp = to_peer(&b.process_inbound_from(Some(a_peer), init).to_peers, a_peer);
+        let data = to_peer(&a.process_inbound_from(Some(b_peer), resp).to_peers, b_peer);
+        assert_eq!(
+            delivered(&b.process_inbound_from(Some(a_peer), data)),
+            vec![first],
+            "the session is up and carried the staged datagram"
+        );
+    }
+
+    /// The tailnet addresses of nodes A, B and C in [`three_nodes`].
+    fn node_addrs() -> (std::net::IpAddr, std::net::IpAddr, std::net::IpAddr) {
+        (
+            [100, 64, 0, 1].into(),
+            [100, 64, 0, 2].into(),
+            [100, 64, 0, 3].into(),
+        )
+    }
+
+    /// Node A with two peers, B (A's peer 1) and C (A's peer 2), each with a session to A. B and C
+    /// each know A as their peer 1.
+    fn three_nodes() -> (DataPlane, DataPlane, DataPlane) {
+        let (a_addr, b_addr, c_addr) = node_addrs();
+        let (ka, kb, kc) = (NodeKeyPair::new(), NodeKeyPair::new(), NodeKeyPair::new());
+        let mut a = wired_node(
+            &ka,
+            a_addr,
+            &[(PeerId(1), &kb, b_addr), (PeerId(2), &kc, c_addr)],
+        );
+        let mut b = wired_node(&kb, b_addr, &[(PeerId(1), &ka, a_addr)]);
+        let mut c = wired_node(&kc, c_addr, &[(PeerId(1), &ka, a_addr)]);
+        connect(
+            &mut a,
+            PeerId(1),
+            &mut b,
+            PeerId(1),
+            udp(a_addr, b_addr, b"b0"),
+        );
+        connect(
+            &mut a,
+            PeerId(2),
+            &mut c,
+            PeerId(1),
+            udp(a_addr, c_addr, b"c0"),
+        );
+        (a, b, c)
+    }
+
+    /// The local stack gets each packet without the sender's 16-byte padding, and nothing for a
+    /// keepalive or a packet whose header claims more than arrived. A spoofed source is still
+    /// refused, also when it shares a batch with good traffic (wireguard-go
+    /// `device/receive.go:503-549`).
+    #[test]
+    fn decrypted_packets_reach_the_stack_unpadded_and_source_checked() {
+        let (mut a, mut b, _c) = three_nodes();
+        let (a_addr, b_addr, c_addr) = node_addrs();
+
+        // 47 and 29 bytes: neither is a multiple of 16, so both travel padded.
+        let long = udp(b_addr, a_addr, b"nineteen byte data!");
+        let short = udp(b_addr, a_addr, b"x");
+        let spoofed = udp(c_addr, a_addr, b"B claims to be C");
+        // Authenticated, from B's own address, but longer in its header than on the wire.
+        let mut bad_length = udp(b_addr, a_addr, b"short");
+        bad_length.as_mut()[2..4].copy_from_slice(&1000u16.to_be_bytes());
+        let empty = PacketMut::new(0);
+        assert!(!long.len().is_multiple_of(16) && !short.len().is_multiple_of(16));
+        let sealed = b
+            .wireguard
+            .send([(
+                ts_tunnel::PeerId(1),
+                vec![long.clone(), spoofed, bad_length, empty, short.clone()],
+            )])
+            .to_peers
+            .remove(&ts_tunnel::PeerId(1))
+            .expect("the session is up");
+        assert_eq!(sealed.len(), 5);
+        let at_a = a.process_inbound_from(Some(PeerId(1)), sealed);
+
+        assert_eq!(delivered(&at_a), vec![long, short]);
     }
 
     /// A peer's TSMP ping to this node's accepted IPv4/IPv6 address is answered with exactly one
