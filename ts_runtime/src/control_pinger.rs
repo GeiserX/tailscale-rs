@@ -40,6 +40,10 @@ pub(crate) struct ControlPinger {
     pub(crate) control: Arc<OnceLock<WeakActorRef<ControlRunner>>>,
     /// Whether IPv6 tailnet addresses are enabled (`Env::enable_ipv6`).
     pub(crate) enable_ipv6: bool,
+    /// Active OS TUN interface identity (name + OS index) in TUN mode (`Env::tun_iface`). Used to
+    /// bind PeerAPI ping sockets strictly to our TUN interface (fail-closed when absent, unbindable,
+    /// or when the interface index no longer matches).
+    pub(crate) tun_iface: tokio::sync::watch::Receiver<Option<crate::env::TunInterface>>,
     #[cfg(test)]
     pub(crate) test_self_node: Option<Node>,
 }
@@ -544,41 +548,217 @@ impl ControlPinger {
         if peer.expired {
             return Err("peer's node key has expired".into());
         }
-        // Go `peerAPIBase` picks the peer's address of the family this node has and the matching
-        // `peerapi4`/`peerapi6` port. This engine serves and dials PeerAPI over IPv4 only.
-        let (Some(port), IpAddr::V4(peer_v4)) = (peer.peerapi_port, ip) else {
+        // Go `peerAPIBase` (`ipn/ipnlocal/peerapi.go:1133-1153`): pick the peer's address of the
+        // family we can dial with a matching PeerAPI port. This engine serves and dials PeerAPI
+        // over IPv4, so an IPv6 target of a peer that has an IPv4 address and `peerapi_port`
+        // dials that IPv4 PeerAPI endpoint.
+        let peer_v4 = peer
+            .addresses
+            .iter()
+            .filter(|p| p.prefix_len() == p.max_prefix_len())
+            .find_map(|p| match p.addr() {
+                IpAddr::V4(v4) => Some(v4),
+                IpAddr::V6(_) => None,
+            })
+            .or(match ip {
+                IpAddr::V4(v4) => Some(v4),
+                IpAddr::V6(_) => None,
+            });
+        let (Some(port), Some(peer_v4)) = (peer.peerapi_port, peer_v4) else {
             return Err(format!("no PeerAPI base found for peer {} ({ip})", peer.id));
         };
-        let netstack = self
-            .netstack
-            .as_ref()
-            .and_then(WeakActorRef::upgrade)
-            .ok_or("PeerAPI ping needs the userspace netstack")?;
-        let (channel,) = netstack
-            .ask(netstack_actor::GetChannel)
-            .await
-            .map_err(|e| e.to_string())?;
-        let local = core::net::SocketAddr::new(self.self_ipv4().await?.into(), 0);
         let dst = core::net::SocketAddr::new(peer_v4.into(), port);
-        let status = tokio::time::timeout(timeout, async {
-            let mut stream = channel
-                .tcp_connect(local, dst)
+        let status = match &self.netstack {
+            Some(weak) => {
+                // Userspace netstack mode: never fall back to the host TCP stack even if the
+                // netstack actor is gone (anti-leak).
+                let netstack = weak.upgrade().ok_or("netstack gone")?;
+                let (channel,) = netstack
+                    .ask(netstack_actor::GetChannel)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let local = core::net::SocketAddr::new(self.self_ipv4().await?.into(), 0);
+                tokio::time::timeout(timeout, async {
+                    let mut stream = channel
+                        .tcp_connect(local, dst)
+                        .await
+                        .map_err(|e| format!("dial {dst}: {e:?}"))?;
+                    send_head_and_read_status(&mut stream, dst).await
+                })
                 .await
-                .map_err(|e| format!("dial {dst}: {e:?}"))?;
-            let head = format!("HEAD / HTTP/1.1\r\nHost: {dst}\r\nConnection: close\r\n\r\n");
-            stream
-                .write_all(head.as_bytes())
+                .map_err(|_| "context deadline exceeded".to_string())??
+            }
+            None => {
+                // Fail closed: in TUN mode, bind the TCP socket strictly to the live TUN
+                // interface so the request can never leave the tailnet over a host route. Return
+                // an error if no TUN interface is up or binding fails — never a plain host dial.
+                let iface = self
+                    .tun_iface
+                    .borrow()
+                    .clone()
+                    .ok_or("PeerAPI ping in TUN mode requires an active TUN interface")?;
+                let socket =
+                    tokio::net::TcpSocket::new_v4().map_err(|e| format!("create socket: {e}"))?;
+                bind_socket_to_interface(&socket, &iface)?;
+                tokio::time::timeout(timeout, async {
+                    let mut stream = socket.connect(dst).await.map_err(|e| {
+                        format!(
+                            "dial {dst} on {} (ifindex {}): {e}",
+                            iface.name, iface.index
+                        )
+                    })?;
+                    send_head_and_read_status(&mut stream, dst).await
+                })
                 .await
-                .map_err(|e| e.to_string())?;
-            read_status(&mut stream).await
-        })
-        .await
-        .map_err(|_| "context deadline exceeded".to_string())??;
+                .map_err(|_| "context deadline exceeded".to_string())??
+            }
+        };
         if status != 200 {
             return Err(format!("HTTP status {status}"));
         }
         Ok(peer)
     }
+}
+
+/// Bind `socket` to the exact OS TUN interface identified by `iface` (name + OS index captured at
+/// device creation) so packets cannot follow a non-TUN host route or a renamed/reused interface
+/// name (fail-closed).
+#[cfg(target_os = "macos")]
+fn bind_socket_to_interface(
+    socket: &tokio::net::TcpSocket,
+    iface: &crate::env::TunInterface,
+) -> Result<(), String> {
+    use std::os::fd::AsRawFd;
+    let c_name = std::ffi::CString::new(iface.name.as_str())
+        .map_err(|_| format!("invalid TUN interface name {}", iface.name))?;
+    // SAFETY: `c_name` is a valid NUL-terminated C string.
+    let current_idx = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
+    if current_idx == 0 {
+        return Err(format!("TUN interface {} not found", iface.name));
+    }
+    let idx_u32 = iface.index.get();
+    if current_idx != idx_u32 {
+        return Err(format!(
+            "TUN interface {} index mismatch: expected {idx_u32}, found {current_idx}",
+            iface.name
+        ));
+    }
+    // SAFETY: `socket.as_raw_fd()` is a live IPv4 socket fd and `&idx_u32` points to `u32`.
+    let rc = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_IP,
+            libc::IP_BOUND_IF,
+            (&idx_u32 as *const u32).cast::<libc::c_void>(),
+            core::mem::size_of::<u32>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        return Err(format!(
+            "bind PeerAPI socket to {} (ifindex {idx_u32}): {}",
+            iface.name,
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+/// Bind `socket` to the exact OS TUN interface identified by `iface` (name + OS index captured at
+/// device creation) so packets cannot follow a non-TUN host route or a renamed/reused interface
+/// name (fail-closed).
+#[cfg(target_os = "linux")]
+fn bind_socket_to_interface(
+    socket: &tokio::net::TcpSocket,
+    iface: &crate::env::TunInterface,
+) -> Result<(), String> {
+    use std::os::fd::AsRawFd;
+    let c_name = std::ffi::CString::new(iface.name.as_str())
+        .map_err(|_| format!("invalid TUN interface name {}", iface.name))?;
+    // SAFETY: `c_name` is a valid NUL-terminated C string.
+    let current_idx = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
+    if current_idx == 0 {
+        return Err(format!("TUN interface {} not found", iface.name));
+    }
+    let idx_u32 = iface.index.get();
+    if current_idx != idx_u32 {
+        return Err(format!(
+            "TUN interface {} index mismatch: expected {idx_u32}, found {current_idx}",
+            iface.name
+        ));
+    }
+    // Prefer `SO_BINDTOIFINDEX` (Linux 5.0+, binds directly by index).
+    // SAFETY: `socket.as_raw_fd()` is a live socket fd and `&idx_u32` points to `u32`.
+    let rc = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_BINDTOIFINDEX,
+            (&idx_u32 as *const u32).cast::<libc::c_void>(),
+            core::mem::size_of::<u32>() as libc::socklen_t,
+        )
+    };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() != Some(libc::ENOPROTOOPT) {
+        return Err(format!(
+            "bind PeerAPI socket to {} (ifindex {idx_u32}): {err}",
+            iface.name
+        ));
+    }
+    // Older kernel fallback: bind by name and re-verify the index matches ours.
+    let bytes = c_name.as_bytes_with_nul();
+    // SAFETY: `socket.as_raw_fd()` is a live socket fd and `bytes` is a NUL-terminated name.
+    let rc = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_BINDTODEVICE,
+            bytes.as_ptr().cast::<libc::c_void>(),
+            bytes.len() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        return Err(format!(
+            "bind PeerAPI socket to {} (ifindex {idx_u32}): {}",
+            iface.name,
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: `c_name` is a valid NUL-terminated C string.
+    let after_idx = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
+    if after_idx != idx_u32 {
+        return Err(format!(
+            "TUN interface {} index changed during bind: expected {idx_u32}, found {after_idx}",
+            iface.name
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn bind_socket_to_interface(
+    _socket: &tokio::net::TcpSocket,
+    iface: &crate::env::TunInterface,
+) -> Result<(), String> {
+    Err(format!(
+        "binding PeerAPI ping socket to TUN interface {} (ifindex {}) is unsupported on this platform",
+        iface.name, iface.index
+    ))
+}
+
+/// Send `HEAD / HTTP/1.1` to `dst` on `stream` and read the HTTP status code.
+async fn send_head_and_read_status<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    stream: &mut S,
+    dst: core::net::SocketAddr,
+) -> Result<u16, String> {
+    let head = format!("HEAD / HTTP/1.1\r\nHost: {dst}\r\nConnection: close\r\n\r\n");
+    stream
+        .write_all(head.as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    read_status(stream).await
 }
 
 /// Whether `ip` is one of the self node's addresses.
@@ -680,6 +860,7 @@ mod tests {
             netstack: None,
             control: Arc::new(OnceLock::new()),
             enable_ipv6: false,
+            tun_iface: watch::channel(None).1,
             test_self_node: None,
         };
         (pinger, tracker, dataplane, direct)
@@ -1120,6 +1301,7 @@ mod tests {
             netstack: None,
             control: Arc::new(OnceLock::new()),
             enable_ipv6: false,
+            tun_iface: watch::channel(None).1,
             test_self_node: None,
         };
 
@@ -1381,6 +1563,7 @@ mod tests {
             netstack: None,
             control: Arc::new(OnceLock::new()),
             enable_ipv6: true,
+            tun_iface: watch::channel(None).1,
             test_self_node: Some(own),
         };
 
@@ -1689,6 +1872,7 @@ mod tests {
             netstack: None,
             control: Arc::new(OnceLock::new()),
             enable_ipv6: true,
+            tun_iface: watch::channel(None).1,
             test_self_node: Some(own),
         };
 
@@ -1758,5 +1942,94 @@ mod tests {
         );
 
         peer_task.abort();
+    }
+
+    /// In TUN mode (`netstack: None`), PeerAPI ping must
+    /// NEVER fall back to a plain host dial when no TUN interface is active or binding to the TUN
+    /// interface fails. An IPv6 target of a peer that advertises an IPv4 PeerAPI endpoint uses
+    /// that IPv4 endpoint (Go `peerapi.go:1133-1153`).
+    #[tokio::test]
+    async fn peer_api_ping_in_tun_mode_fails_closed_without_bound_tun() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let accepted_c = Arc::clone(&accepted);
+        let guard_task = tokio::spawn(async move {
+            if listener.accept().await.is_ok() {
+                accepted_c.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        let mut p = peer();
+        p.addresses = vec![
+            "127.0.0.1/32".parse().unwrap(),
+            "fd7a:115c:a1e0::2/128".parse().unwrap(),
+        ];
+        p.tailnet_address.ipv4 = "127.0.0.1/32".parse().unwrap();
+        p.tailnet_address.ipv6 = "fd7a:115c:a1e0::2/128".parse().unwrap();
+        p.peerapi_port = Some(port);
+
+        let (mut pinger, _tracker, _dp, _direct) = pinger_with(vec![p]).await;
+        let ip4: IpAddr = "127.0.0.1".parse().unwrap();
+        let ip6: IpAddr = "fd7a:115c:a1e0::2".parse().unwrap();
+
+        // 1. No active TUN interface: must fail closed and never dial loopback.
+        let no_tun = pinger.ping(ip4, PingType::PeerApi).await.unwrap();
+        assert_eq!(
+            no_tun.err,
+            "PeerAPI ping in TUN mode requires an active TUN interface"
+        );
+
+        // 2. IPv6 target of a peer with an IPv4 PeerAPI endpoint resolves the IPv4 endpoint
+        //    (reaches the TUN-interface check rather than failing "no PeerAPI base found").
+        let v6_to_v4 = pinger.ping(ip6, PingType::PeerApi).await.unwrap();
+        assert_eq!(
+            v6_to_v4.err,
+            "PeerAPI ping in TUN mode requires an active TUN interface"
+        );
+
+        // 3. Nonexistent TUN interface name: bind fails closed and never dials loopback.
+        let (tx, rx) = watch::channel(Some(crate::env::TunInterface {
+            name: "ts-nonexistent-tun0".to_string(),
+            index: core::num::NonZeroU32::new(999_999).unwrap(),
+        }));
+        pinger.tun_iface = rx;
+        let bad_iface = pinger.ping(ip4, PingType::PeerApi).await.unwrap();
+        assert!(!bad_iface.err.is_empty());
+        drop(tx);
+
+        // 4. Existing OS interface (`lo0` on macOS, `lo` on Linux) paired with a DIFFERENT index:
+        //    must be refused without connecting to the loopback listener.
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            #[cfg(target_os = "macos")]
+            let lo_name = "lo0";
+            #[cfg(target_os = "linux")]
+            let lo_name = "lo";
+            let c_lo = std::ffi::CString::new(lo_name).unwrap();
+            // SAFETY: `c_lo` is a valid NUL-terminated C string.
+            let real_idx = unsafe { libc::if_nametoindex(c_lo.as_ptr()) };
+            assert_ne!(real_idx, 0, "loopback interface {lo_name} must exist");
+            let wrong_idx = core::num::NonZeroU32::new(real_idx + 100).unwrap();
+            let (tx_mismatch, rx_mismatch) = watch::channel(Some(crate::env::TunInterface {
+                name: lo_name.to_string(),
+                index: wrong_idx,
+            }));
+            pinger.tun_iface = rx_mismatch;
+            let mismatch = pinger.ping(ip4, PingType::PeerApi).await.unwrap();
+            assert!(
+                mismatch.err.contains("index mismatch"),
+                "existing interface with wrong index must fail closed: got {:?}",
+                mismatch.err
+            );
+            drop(tx_mismatch);
+        }
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !accepted.load(std::sync::atomic::Ordering::SeqCst),
+            "TUN-mode PeerAPI ping must never connect via a plain host dial or wrong ifindex"
+        );
+        guard_task.abort();
     }
 }

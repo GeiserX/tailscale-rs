@@ -732,6 +732,7 @@ impl Runtime {
                 netstack: netstack.clone(),
                 control: pinger_control.clone(),
                 enable_ipv6: env.enable_ipv6,
+                tun_iface: env.tun_iface.subscribe(),
                 #[cfg(test)]
                 test_self_node: None,
             }));
@@ -1993,6 +1994,7 @@ impl Runtime {
             netstack: self.netstack.clone(),
             control,
             enable_ipv6: self.env.enable_ipv6,
+            tun_iface: self.env.tun_iface.subscribe(),
             #[cfg(test)]
             test_self_node: None,
         };
