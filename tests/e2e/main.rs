@@ -9,8 +9,11 @@
 //!
 //! The tests wait for events. [`within`] only stops a broken test from hanging.
 
-// Only the SSH tests hold a login.
-#[cfg_attr(not(feature = "ssh"), allow(dead_code))]
+// Only the SSH tests hold a login, and only the TUN tests change addresses and routes.
+#[cfg_attr(
+    not(all(feature = "ssh", feature = "tun", target_os = "linux")),
+    allow(dead_code)
+)]
 mod control;
 mod derp;
 mod nodes;

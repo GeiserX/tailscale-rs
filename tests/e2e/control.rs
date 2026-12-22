@@ -3,7 +3,10 @@
 //! (`tstest/integration/testcontrol/testcontrol.go`): every open map poll gets a full map response
 //! after each change.
 
-use core::{convert::Infallible, net::Ipv4Addr};
+use core::{
+    convert::Infallible,
+    net::{Ipv4Addr, Ipv6Addr},
+};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex, MutexGuard},
@@ -45,6 +48,9 @@ pub struct Node {
     disco: Value,
     endpoints: Value,
     home_derp: u64,
+    ipv6: Option<Ipv6Addr>,
+    /// The prefixes it routes for others.
+    routes: Vec<String>,
 }
 
 impl Node {
@@ -55,12 +61,14 @@ impl Node {
         all.any(|e| e.as_str().unwrap().starts_with(&prefix))
     }
 
-    fn ip(&self) -> Ipv4Addr {
+    pub fn ip(&self) -> Ipv4Addr {
         Ipv4Addr::new(100, 64, 0, self.id as u8)
     }
 
     fn to_json(&self, with_endpoints: bool) -> Value {
-        let ip = format!("{}/32", self.ip());
+        let mut addrs = vec![format!("{}/32", self.ip())];
+        addrs.extend(self.ipv6.map(|ip| format!("{ip}/128")));
+        let allowed = [&addrs[..], &self.routes].concat();
         json!({
             "ID": self.id,
             "StableID": format!("n{}", self.id),
@@ -69,8 +77,10 @@ impl Node {
             "Key": self.key,
             "Machine": self.machine,
             "DiscoKey": self.disco,
-            "Addresses": [ip],
-            "AllowedIPs": [ip],
+            "Addresses": addrs,
+            "AllowedIPs": allowed,
+            // MagicDNS then gives the IPv6 address of a node too.
+            "CapMap": { "magicdns-aaaa": null },
             "Endpoints": if with_endpoints { self.endpoints.clone() } else { Value::Null },
             "HomeDERP": self.home_derp,
             "Created": "2026-01-01T00:00:00Z",
@@ -206,6 +216,17 @@ impl Control {
         self.inner.change(|s| s.register(machine, key, name));
     }
 
+    /// Give the node `name` another IPv6 address, or none.
+    pub fn set_ipv6(&self, name: &str, ip: Option<Ipv6Addr>) {
+        self.inner.change_node(name, |n| n.ipv6 = ip);
+    }
+
+    /// Let the node `name` route these prefixes for others.
+    pub fn set_routes(&self, name: &str, routes: &[&str]) {
+        let routes = routes.iter().map(ToString::to_string).collect();
+        self.inner.change_node(name, |n| n.routes = routes);
+    }
+
     /// Close every open connection, as a restart of control does.
     pub fn drop_connections(&self) {
         self.inner.lock().conns.abort_all();
@@ -225,6 +246,11 @@ impl Control {
     }
 }
 
+/// The tailnet IPv6 address of the node `id`, until a test changes it.
+fn ipv6(id: u64) -> Ipv6Addr {
+    Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, id as u16)
+}
+
 impl State {
     fn register(&mut self, machine: String, key: String, name: &str) {
         let id = self.nodes.len() as u64 + 1;
@@ -239,6 +265,8 @@ impl State {
                 disco: Value::Null,
                 endpoints: Value::Null,
                 home_derp: 0,
+                ipv6: Some(ipv6(id)),
+                routes: Vec::new(),
             });
     }
 }
@@ -251,6 +279,10 @@ impl Inner {
     fn change(&self, f: impl FnOnce(&mut State)) {
         f(&mut self.lock());
         self.changed.send_modify(|n| *n += 1);
+    }
+
+    fn change_node(&self, name: &str, f: impl FnOnce(&mut Node)) {
+        self.change(|s| f(s.nodes.values_mut().find(|n| n.name == name).unwrap()));
     }
 
     /// Serve the HTTP/1.1 requests of one connection until it upgrades or closes.
