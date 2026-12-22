@@ -274,6 +274,8 @@ pub struct Config {
     /// ephemeral port** rather than failing bring-up (mirroring magicsock's rebind fallback): a port
     /// collision must not take the node down. A later [`Device::rebind`](crate::Device::rebind)
     /// re-prefers whatever port is currently bound, so a successful pin carries across rebinds.
+    /// While control's `randomize-client-port` attribute is on, the node uses a random port instead,
+    /// as in Go.
     ///
     /// Governs **only** the bound port — never the bind family: the IPv4-only-by-default,
     /// fail-closed underlay posture (`enable_ipv6` alone widens the family) is unchanged.
