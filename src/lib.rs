@@ -2065,6 +2065,20 @@ impl Device {
         self.runtime.accept_dns()
     }
 
+    /// Turn the update-check preference ([`Config::auto_update_check`]) on or off on the running
+    /// device (Go `EditPrefs` with `AutoUpdate.Check`). [`Status::client_version`] and the
+    /// `update-available` warnings of [`health`](Self::health) follow it at once; no updater runs
+    /// here. Control can read it back in the node's preferences. The value at the next start comes
+    /// from the configuration again.
+    pub fn set_auto_update_check(&self, check: bool) {
+        self.runtime.set_auto_update_check(check);
+    }
+
+    /// Whether the update-check preference is on.
+    pub fn auto_update_check(&self) -> bool {
+        self.runtime.auto_update_check()
+    }
+
     /// Change the subnet routes this node advertises at runtime — Go `tailscale set
     /// --advertise-routes`. This is the runtime equivalent of
     /// [`Config::advertise_routes`](crate::Config::advertise_routes): the node re-advertises the
@@ -2256,7 +2270,7 @@ impl Device {
     /// caller looks, the caller sees one change and the second version.
     ///
     /// Go tells a bus watcher about a version only while `Prefs.AutoUpdate.Check` is on. This
-    /// receiver does not look at [`Config::auto_update_check`]; [`Status::client_version`] and the
+    /// receiver does not look at [`auto_update_check`](Self::auto_update_check); [`Status::client_version`] and the
     /// `update-available` warnings of [`health`](Self::health) do.
     pub fn watch_client_version(&self) -> tokio::sync::watch::Receiver<Option<ClientVersion>> {
         self.runtime.watch_client_version()

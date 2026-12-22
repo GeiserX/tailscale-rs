@@ -4863,6 +4863,21 @@ mod key_commit_tests {
             }
         }
 
+        /// The update-check preference starts from the configuration and changes on a live device.
+        async fn the_update_check_preference_can_change(dir: &std::path::Path) {
+            let store = Arc::new(RecordingStore::default());
+            let mut srv = offline(&store, dir);
+            srv.configure(|config| {
+                config.disable_port_mapper = true;
+                config.auto_update_check = true;
+            });
+            let dev = srv.started().await.expect("the device starts offline");
+            assert!(dev.auto_update_check());
+            dev.set_auto_update_check(false);
+            assert!(!dev.auto_update_check());
+            assert!(srv.close(Some(Duration::from_secs(10))).await);
+        }
+
         /// The public host keys of the SSH server on port 22 are advertised for exactly as long as
         /// it runs. A server on another port works, and is not advertised.
         #[cfg(feature = "ssh")]
@@ -5074,6 +5089,7 @@ MC4CAQAwBQYDK2VwBCIEIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
                     whois_names_the_caller_of_a_forwarded_port(&dir).await;
                     only_a_stored_identity_is_forced_to_log_in(&dir).await;
                     listen_funnel_uses_the_callers_acceptor(&dir).await;
+                    the_update_check_preference_can_change(&dir).await;
                     #[cfg(feature = "ssh")]
                     a_running_ssh_server_advertises_its_host_keys(&dir).await;
                 });
