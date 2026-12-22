@@ -1546,8 +1546,7 @@ impl Runtime {
     ///
     /// Targets are listed regardless of current online state (upstream's `FileTargets` does not gate
     /// on online either; an offline target's send will simply time out). The self node is never
-    /// included. Returns empty before the first netmap.
-    /// Peers that run tvOS are left out, as in Go (`feature/taildrop/ext.go:361-373`).
+    /// included, and neither is a `tvOS` peer, as in Go. Returns empty before the first netmap.
     pub async fn file_targets(&self) -> Result<Vec<FileTarget>, Error> {
         // Node-level gate: this node must hold the file-sharing capability (Taildrop enabled by the
         // admin). Read it off the self node's cap map, like Go's `hasCapFileSharing()`.
