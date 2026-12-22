@@ -9,7 +9,7 @@ use crate::{
     class::RouteTable,
     dialer::RealDialer,
     port_gate::{OpenRequests, PortGate},
-    syn_gate::{Limits, Owner, SynGate},
+    syn_gate::{Limits, Owner, Reply, SynGate},
     tcp::{SpliceTasks, run_tcp_port},
     udp::run_udp_port,
 };
@@ -55,6 +55,8 @@ pub struct Forwarder<D: RealDialer> {
     /// Gated all-port mode: open requests from the [`PortGate`] in front of the netstack ingress.
     gated: Option<(PortGate, OpenRequests)>,
     syn_owner: Option<Owner>,
+    /// Sends a refusal to the peer. Set together with the SYN gate.
+    reject: Option<Reply>,
 }
 
 impl<D: RealDialer> Forwarder<D> {
@@ -112,6 +114,7 @@ impl<D: RealDialer> Forwarder<D> {
             udp,
             gated: None,
             syn_owner: None,
+            reject: None,
         }
     }
 
@@ -140,10 +143,10 @@ impl<D: RealDialer> Forwarder<D> {
         (fwd, gate)
     }
 
-    /// Enable dial-before-accept for IPv4 TCP on this forwarder. Pass every
-    /// inbound IPv4 packet to [`SynGate::consume`] first, then send unconsumed
-    /// packets to the usual port gate or ingress. `reject` sends a reset back
-    /// to the peer and must not block. Use [`Self::all_ports_gated`] for
+    /// Enable dial-before-accept for TCP on this forwarder. Pass every
+    /// inbound packet to [`SynGate::consume`] first, then send unconsumed
+    /// packets to the usual port gate or ingress. `reject` sends a reset or an
+    /// ICMPv6 refusal back to the peer and must not block. Use [`Self::all_ports_gated`] for
     /// on-demand listeners, so the first released SYN reaches a ready socket.
     ///
     /// `reject` also carries the ICMP echo replies of relayed subnet pings. Use
@@ -153,7 +156,7 @@ impl<D: RealDialer> Forwarder<D> {
         ingress: WakingPipeSender,
         reject: impl Fn(Vec<u8>) + Send + Sync + 'static,
     ) -> SynGate {
-        let reject: Arc<dyn Fn(Vec<u8>) + Send + Sync> = Arc::new(reject);
+        let reject: Reply = Arc::new(reject);
         let ping_reply = reject.clone();
         self.syn_gate_inner(ingress, reject, ping_reply)
     }
@@ -173,8 +176,8 @@ impl<D: RealDialer> Forwarder<D> {
     fn syn_gate_inner(
         &mut self,
         ingress: WakingPipeSender,
-        reject: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
-        ping_reply: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
+        reject: Reply,
+        ping_reply: Reply,
     ) -> SynGate {
         if matches!(self.tcp, PortSpec::All) {
             // A raw observer depends on a SYN retransmit. The SYN gate
@@ -182,6 +185,7 @@ impl<D: RealDialer> Forwarder<D> {
             self.gated = Some(PortGate::new(ingress.clone(), crate::all_port::MAX_PORTS));
             self.tcp = PortSpec::Ports(vec![]);
         }
+        self.reject = Some(reject.clone());
         let owner = self.syn_owner.get_or_insert_with(Owner::default);
         let gate = self.gated.as_ref().map(|(gate, _)| gate.clone());
         let all = gate.is_some();
@@ -237,8 +241,9 @@ impl<D: RealDialer> Forwarder<D> {
             let routes = self.routes_rx.clone();
             let dialer = dialer.clone();
             let splices = splices.spawner();
+            let reject = self.reject.clone();
             tasks.spawn(async move {
-                run_gated_all_ports(channel, routes, dialer, gate, requests, splices).await
+                run_gated_all_ports(channel, routes, dialer, gate, requests, splices, reject).await
             });
         }
 
@@ -274,10 +279,11 @@ impl<D: RealDialer> Forwarder<D> {
                     let channel = self.channel.clone();
                     let routes = self.routes_rx.clone();
                     let dialer = dialer.clone();
+                    let reject = self.reject.clone();
                     // Explicit-port mode: no global cap (bounded, operator-chosen port set; the
                     // per-port caps suffice). All-port mode passes `Some(..)`.
                     tasks.spawn(async move {
-                        run_udp_port(channel, port, routes, dialer, None, None, None).await
+                        run_udp_port(channel, port, routes, dialer, None, reject, None, None).await
                     });
                 }
             }
@@ -285,7 +291,9 @@ impl<D: RealDialer> Forwarder<D> {
                 let channel = self.channel.clone();
                 let routes = self.routes_rx.clone();
                 let dialer = dialer.clone();
-                tasks.spawn(async move { run_udp_all_ports(channel, routes, dialer).await });
+                let reject = self.reject.clone();
+                tasks
+                    .spawn(async move { run_udp_all_ports(channel, routes, dialer, reject).await });
             }
         }
 

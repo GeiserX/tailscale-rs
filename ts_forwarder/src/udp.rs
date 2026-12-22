@@ -16,7 +16,12 @@ use tokio::{
 };
 use ts_netstack_smoltcp::{CreateSocket, netcore::Channel, netsock::UdpSocket as OverlayUdpSocket};
 
-use crate::{class::RouteTable, dialer::RealDialer};
+use crate::{
+    class::RouteTable,
+    dialer::RealDialer,
+    ipv6_reject::{ip_builder, reject_ipv6},
+    syn_gate::Reply,
+};
 
 /// How long a UDP flow may go without a datagram in either direction before it is reaped. Matches
 /// Go's netstack forwarder: 2 minutes, so QUIC/streaming flows survive quiet stretches.
@@ -75,8 +80,8 @@ impl Drop for FlowState {
 
 /// Run a UDP forwarder for a single port.
 ///
-/// Binds the wildcard address `0.0.0.0:port` on the forwarder's any-IP netstack, capturing
-/// inbound datagrams to any destination IP on this port. Maintains a per-`(peer, dst)` flow to
+/// Binds the wildcard address on the forwarder's any-IP netstack, capturing inbound datagrams to
+/// any IPv4 or IPv6 destination on this port. Maintains a per-`(peer, dst)` flow to
 /// a real OS UDP socket; replies are sent back with the source spoofed as the original
 /// destination so the peer sees answers from the address it targeted.
 ///
@@ -87,16 +92,21 @@ impl Drop for FlowState {
 /// flow ends, so it bounds the *aggregate* flow count across the up-to-`MAX_PORTS` relays
 /// all-port mode can spawn. When `None` (the explicit-port path) only the per-port cap applies.
 ///
+/// `reject` sends a packet back to the peer. An IPv6 datagram that cannot be forwarded is refused
+/// through it, see [`refuse_ipv6`].
+///
 /// `ready` fires once the port is bound. `live`, if given, tracks this port's open flow count,
 /// so an owner can tell a quiet port from one that is still relaying replies.
 ///
 /// Loops until the netstack channel closes.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_udp_port<D: RealDialer>(
     channel: Channel,
     port: u16,
     routes: tokio::sync::watch::Receiver<RouteTable>,
     dialer: Arc<D>,
     global_flows: Option<Arc<Semaphore>>,
+    reject: Option<Reply>,
     ready: Option<tokio::sync::oneshot::Sender<()>>,
     live: Option<Arc<AtomicUsize>>,
 ) -> Result<(), ts_netstack_smoltcp::netcore::Error> {
@@ -159,6 +169,7 @@ pub(crate) async fn run_udp_port<D: RealDialer>(
                         };
                         let Some(class) = routes.borrow().classify(dst.ip()) else {
                             tracing::warn!(%dst, %peer, "drop: destination not advertised");
+                            refuse_ipv6(reject.as_ref(), peer, dst, &payload);
                             continue;
                         };
                         let dialed = match tokio::time::timeout(
@@ -170,10 +181,12 @@ pub(crate) async fn run_udp_port<D: RealDialer>(
                             Ok(Ok(d)) => d,
                             Ok(Err(e)) => {
                                 tracing::warn!(%dst, %peer, ?class, error = %e, "udp dial refused or failed");
+                                refuse_ipv6(reject.as_ref(), peer, dst, &payload);
                                 continue;
                             }
                             Err(_elapsed) => {
                                 tracing::warn!(%dst, %peer, ?class, "drop: udp dial timed out");
+                                refuse_ipv6(reject.as_ref(), peer, dst, &payload);
                                 continue;
                             }
                         };
@@ -221,6 +234,23 @@ pub(crate) async fn run_udp_port<D: RealDialer>(
                 }
             }
         }
+    }
+}
+
+/// Tell the peer that its IPv6 datagram is not forwarded, with ICMPv6 administratively prohibited.
+///
+/// A client that has both families tries IPv6 first. On a host without IPv6 it would wait for a
+/// timeout before it uses IPv4. An IPv4 datagram is dropped without an answer, as Go does for both.
+fn refuse_ipv6(reject: Option<&Reply>, peer: SocketAddr, dst: SocketAddr, payload: &[u8]) {
+    let Some(reject) = reject.filter(|_| dst.is_ipv6()) else {
+        return;
+    };
+    let builder = ip_builder(peer.ip(), dst.ip()).udp(peer.port(), dst.port());
+    let mut datagram = Vec::with_capacity(builder.size(payload.len()));
+    if builder.write(&mut datagram, payload).is_ok()
+        && let Some(refusal) = reject_ipv6(&datagram)
+    {
+        reject(refusal);
     }
 }
 
@@ -289,6 +319,7 @@ mod tests {
             routes,
             Arc::new(crate::DirectDialer),
             None,
+            None,
             Some(ready),
             None,
         ));
@@ -315,5 +346,93 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(60), round_trip)
             .await
             .expect("the datagram was never relayed");
+    }
+
+    const PEER6: std::net::Ipv6Addr =
+        std::net::Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 1);
+    const DST6: std::net::Ipv6Addr = std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 9);
+
+    /// Send an IPv4 and an IPv6 datagram to a relay with these routes and this dialer. Returns the
+    /// first refusal that the peer gets.
+    async fn first_refusal<D: RealDialer>(routes: &[&str], dialer: D) -> Vec<u8> {
+        use ts_netstack_smoltcp::netcore::NetstackControl;
+
+        let (peer_ip, peer_ch, fwd_ch) = crate::tcp::tests::linked_stacks().await;
+        peer_ch
+            .set_ips([peer_ip.into(), PEER6.into()])
+            .await
+            .unwrap();
+        let routes = RouteTable::new(routes.iter().map(|r| r.parse().unwrap()));
+        let (_routes_tx, routes) = tokio::sync::watch::channel(routes);
+        let (refused, mut refusals) = tokio::sync::mpsc::unbounded_channel();
+        let (ready, bound) = tokio::sync::oneshot::channel();
+        tokio::spawn(run_udp_port(
+            fwd_ch,
+            443,
+            routes,
+            Arc::new(dialer),
+            None,
+            Some(Arc::new(move |packet| drop(refused.send(packet)))),
+            Some(ready),
+            None,
+        ));
+        bound.await.unwrap();
+        for (peer, dst) in [
+            (IpAddr::from(peer_ip), "8.8.8.8:443".parse().unwrap()),
+            (PEER6.into(), SocketAddr::new(DST6.into(), 443)),
+        ] {
+            let sock = peer_ch
+                .udp_bind(SocketAddr::new(peer, 20000))
+                .await
+                .unwrap();
+            sock.send_to(dst, b"hi").await.unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(60), refusals.recv())
+            .await
+            .expect("the datagram was swallowed")
+            .unwrap()
+    }
+
+    /// An IPv6 datagram that is not forwarded is answered. An IPv4 one is not, as before.
+    #[tokio::test(start_paused = true)]
+    async fn an_ipv6_datagram_that_is_not_forwarded_is_answered() {
+        use ts_netstack_smoltcp::netcore::smoltcp::wire::{Icmpv6Packet, Ipv6Packet, UdpPacket};
+
+        /// A dial that never ends.
+        struct Stuck;
+        impl RealDialer for Stuck {
+            async fn dial_tcp(
+                &self,
+                _: crate::FlowClass,
+                _: SocketAddr,
+            ) -> Result<tokio::net::TcpStream, crate::DialError> {
+                unreachable!()
+            }
+            async fn dial_udp(
+                &self,
+                _: crate::FlowClass,
+                _: SocketAddr,
+            ) -> Result<crate::DialedUdp, crate::DialError> {
+                std::future::pending().await
+            }
+        }
+
+        for refusal in [
+            first_refusal(&["0.0.0.0/0", "::/0"], crate::DirectDialer).await,
+            first_refusal(&["0.0.0.0/0"], crate::DirectDialer).await,
+            first_refusal(&["0.0.0.0/0", "::/0"], Stuck).await,
+        ] {
+            let ip = Ipv6Packet::new_checked(&refusal[..]).expect("an answer to IPv6 only");
+            assert_eq!((ip.src_addr(), ip.dst_addr()), (DST6, PEER6));
+            let icmp = Icmpv6Packet::new_checked(ip.payload()).unwrap();
+            assert!(icmp.verify_checksum(&DST6, &PEER6));
+            assert_eq!((u8::from(icmp.msg_type()), icmp.msg_code()), (1, 1));
+            // The peer finds its socket by the datagram that the error quotes.
+            let quoted = Ipv6Packet::new_checked(&ip.payload()[8..]).unwrap();
+            assert_eq!((quoted.src_addr(), quoted.dst_addr()), (PEER6, DST6));
+            let udp = UdpPacket::new_checked(quoted.payload()).unwrap();
+            assert_eq!((udp.src_port(), udp.dst_port()), (20000, 443));
+            assert_eq!(udp.payload(), b"hi");
+        }
     }
 }

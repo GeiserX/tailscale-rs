@@ -14,9 +14,11 @@
 //! registered the held packets are released in order, ahead of anything that arrives later, and
 //! the port is open. Nothing is copied on the hot path and no raw socket is needed.
 //!
-//! Everything else passes unchanged: non-IPv4 packets, IPv4 fragments (smoltcp reassembles them;
-//! a fragmented *first* datagram to a cold UDP port is the one case still answered with
-//! port-unreachable), and non-SYN TCP to a closed port (smoltcp RSTs it, which is correct for a
+//! A port has one listener for IPv4 and IPv6, so the gate counts both families as one port.
+//!
+//! Everything else passes unchanged: IPv6 packets with extension headers (the SYN gate consumes
+//! them first), IPv4 fragments (smoltcp reassembles them; a fragmented *first* datagram to a cold
+//! UDP port is the one case still answered with port-unreachable), and non-SYN TCP to a closed port (smoltcp RSTs it, which is correct for a
 //! flow this netstack doesn't know).
 //!
 //! The gate never dials anything and does not classify routes; every flow still goes through the
@@ -31,7 +33,7 @@ use std::{
 use tokio::sync::oneshot;
 use ts_netstack_smoltcp::{
     WakingPipeSender,
-    netcore::smoltcp::wire::{IpProtocol, Ipv4Packet, TcpPacket, UdpPacket},
+    netcore::smoltcp::wire::{IpProtocol, Ipv4Packet, Ipv6Packet, TcpPacket, UdpPacket},
 };
 
 /// Transport protocol of a gated port.
@@ -410,20 +412,26 @@ impl Inner {
     }
 }
 
-/// `(protocol, destination port, opens a flow)` for an unfragmented IPv4 TCP/UDP packet; `None`
+/// `(protocol, destination port, opens a flow)` for an unfragmented TCP/UDP packet; `None`
 /// for anything the gate passes through untouched.
 fn classify(packet: &[u8]) -> Option<(Proto, u16, bool)> {
-    let ip = Ipv4Packet::new_checked(packet).ok()?;
-    if ip.more_frags() || ip.frag_offset() != 0 {
-        return None;
-    }
-    match ip.next_header() {
+    let (protocol, payload) = if packet.first()? >> 4 == 6 {
+        let ip = Ipv6Packet::new_checked(packet).ok()?;
+        (ip.next_header(), ip.payload())
+    } else {
+        let ip = Ipv4Packet::new_checked(packet).ok()?;
+        if ip.more_frags() || ip.frag_offset() != 0 {
+            return None;
+        }
+        (ip.next_header(), ip.payload())
+    };
+    match protocol {
         IpProtocol::Tcp => {
-            let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
+            let tcp = TcpPacket::new_checked(payload).ok()?;
             Some((Proto::Tcp, tcp.dst_port(), tcp.syn() && !tcp.ack()))
         }
         IpProtocol::Udp => {
-            let udp = UdpPacket::new_checked(ip.payload()).ok()?;
+            let udp = UdpPacket::new_checked(payload).ok()?;
             Some((Proto::Udp, udp.dst_port(), true))
         }
         _ => None,
@@ -484,6 +492,37 @@ mod tests {
 
     fn never_busy(_: Proto, _: u16) -> bool {
         false
+    }
+
+    /// One listener serves a port for both families, so an IPv6 packet waits for it too and does not
+    /// ask for a second one.
+    #[test]
+    fn ipv6_packets_share_the_port_with_ipv4() {
+        let (g, mut reqs, mut ns) = gate(16);
+        let ipv6 = |next: IpProtocol, transport: &[u8]| {
+            let mut buf = vec![0u8; 40 + transport.len()];
+            let mut ip = Ipv6Packet::new_unchecked(&mut buf);
+            ip.set_version(6);
+            ip.set_payload_len(transport.len() as u16);
+            ip.set_next_header(next);
+            ip.payload_mut().copy_from_slice(transport);
+            buf
+        };
+        let syn6 = ipv6(IpProtocol::Tcp, &tcp(443, true, false)[20..]);
+        let udp6 = ipv6(IpProtocol::Udp, &udp(443)[20..]);
+
+        assert_eq!(g.ingress(&syn6), Admit::Held);
+        assert_eq!(g.ingress(&tcp(443, true, false)), Admit::Held);
+        let r = reqs.0.try_recv().unwrap();
+        assert_eq!((r.0, r.1), (Proto::Tcp, 443));
+        assert!(reqs.0.try_recv().is_err());
+        assert_eq!(g.ingress(&udp6), Admit::Held);
+        assert_eq!(reqs.0.try_recv().unwrap().0, Proto::Udp);
+
+        assert_eq!(g.mark_open(r), 0);
+        assert_eq!(drain(&mut ns), vec![syn6, tcp(443, true, false)]);
+        let data = ipv6(IpProtocol::Tcp, &tcp(443, false, true)[20..]);
+        assert_eq!(g.ingress(&data), Admit::Passed);
     }
 
     #[test]

@@ -4,7 +4,7 @@
 //! overlay, the other is the forwarder's dedicated any-IP netstack. No external networking is
 //! used beyond a loopback echo server that stands in for a "real OS socket" destination.
 
-use core::net::{Ipv4Addr, SocketAddr};
+use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::{
     sync::{
         Arc,
@@ -24,6 +24,7 @@ use ts_netstack_smoltcp::{
 };
 
 const PEER_IP: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 1);
+const PEER_IP6: Ipv6Addr = Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 1);
 const PEER_PORT: u16 = 1000;
 
 /// Spawn a loopback TCP echo server, returning its address. Stands in for a "real OS socket"
@@ -860,11 +861,17 @@ async fn spawn_with_ingress<D: RealDialer>(
     let fwd_ch = fwd.command_channel();
     tokio::spawn(async move { peer.run_tokio().await });
     tokio::spawn(async move { fwd.run_tokio().await });
-    peer_ch.set_ips([PEER_IP.into()]).await.unwrap();
+    peer_ch
+        .set_ips([PEER_IP.into(), PEER_IP6.into()])
+        .await
+        .unwrap();
     fwd_ch.set_any_ip(true).await.unwrap();
 
     let (mut forwarder, gate) = match ports {
-        Some(ports) => (Forwarder::new(fwd_ch, routes, dialer, ports, vec![]), None),
+        Some(ports) => (
+            Forwarder::new(fwd_ch, routes, dialer, ports.clone(), ports),
+            None,
+        ),
         None => {
             let (forwarder, gate) =
                 Forwarder::all_ports_gated(fwd_ch, routes, dialer, to_fwd.tx.clone());
@@ -964,6 +971,72 @@ async fn gated_all_ports_accepts_first_syn_to_cold_port() {
         .expect("read timed out")
         .unwrap();
     assert_eq!(&buf[..n], b"gated hello");
+}
+
+/// A peer talks to an IPv6 service behind a subnet route over TCP and UDP, with on-demand ports and
+/// with an explicit port. The answers come from the address that the peer sent to.
+#[tokio::test]
+async fn ipv6_subnet_route_carries_tcp_and_udp() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let tcp = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
+    let dst = tcp.local_addr().unwrap();
+    let udp = tokio::net::UdpSocket::bind(dst).await.unwrap();
+    for ports in [None, Some(vec![dst.port()])] {
+        let routes = RouteTable::new(["::1/128".parse().unwrap()]);
+        let (peer_ch, _task) = spawn_with_ingress(routes, DirectDialer, ports, true).await;
+        let peer = SocketAddr::new(PEER_IP6.into(), PEER_PORT);
+        let round_trips = async {
+            let mut client = peer_ch.tcp_connect(peer, dst).await.unwrap();
+            assert_eq!(client.remote_addr(), dst);
+            let (mut server, _) = tcp.accept().await.unwrap();
+            let mut buf = [0u8; 4];
+            client.write_all(b"ping").await.unwrap();
+            server.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"ping");
+            server.write_all(b"pong").await.unwrap();
+            client.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"pong");
+
+            let client = peer_ch.udp_bind(peer).await.unwrap();
+            client.send_to(dst, b"ping").await.unwrap();
+            let (_, relay) = udp.recv_from(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"ping");
+            udp.send_to(b"pong", relay).await.unwrap();
+            let (from, _) = client.recv_from(&mut buf).await.unwrap();
+            assert_eq!((from, &buf), (dst, b"pong"));
+        };
+        tokio::time::timeout(Duration::from_secs(20), round_trips)
+            .await
+            .expect("the IPv6 service was not reached");
+    }
+}
+
+/// A destination that the host cannot reach over IPv6 resets the peer at once, so a client with
+/// both families goes on with IPv4.
+#[tokio::test]
+async fn ipv6_connect_fails_fast_when_the_host_cannot_dial() {
+    struct NoIpv6;
+    impl RealDialer for NoIpv6 {
+        async fn dial_tcp(
+            &self,
+            _: FlowClass,
+            _: SocketAddr,
+        ) -> Result<tokio::net::TcpStream, DialError> {
+            Err(std::io::Error::from(std::io::ErrorKind::NetworkUnreachable).into())
+        }
+        async fn dial_udp(&self, _: FlowClass, _: SocketAddr) -> Result<DialedUdp, DialError> {
+            unreachable!()
+        }
+    }
+    let routes = RouteTable::new(["::/0".parse().unwrap()]);
+    let peer_ch = spawn_gated_forwarder(routes, NoIpv6).await;
+    let connect = peer_ch.tcp_connect(
+        SocketAddr::new(PEER_IP6.into(), PEER_PORT),
+        "[2001:db8::1]:443".parse().unwrap(),
+    );
+    let result = tokio::time::timeout(Duration::from_secs(2), connect).await;
+    assert!(result.expect("the peer waits for a timeout").is_err());
 }
 
 /// Gated all-port mode, UDP: the first datagram to a cold port is answered (a DNS query or QUIC

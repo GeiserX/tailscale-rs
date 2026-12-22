@@ -4,7 +4,7 @@
 
 use std::{
     collections::HashMap,
-    net::{IpAddr, SocketAddr, SocketAddrV4},
+    net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::{Arc, Mutex},
     time::Duration,
@@ -19,13 +19,15 @@ use ts_netstack_smoltcp::{
     WakingPipeSender,
     netcore::smoltcp::{
         phy::ChecksumCapabilities,
-        wire::{IpProtocol, Ipv4Packet, TcpPacket, TcpRepr},
+        wire::{IpProtocol, Ipv4Packet, Ipv6Packet, TcpPacket, TcpRepr},
     },
     netsock::TcpStream as Overlay,
 };
 
 use crate::{
-    Admit, DialError, DialedUdp, FlowClass, PortGate, PortSpec, RealDialer, RouteTable, tcp,
+    Admit, DialError, DialedUdp, FlowClass, PortGate, PortSpec, RealDialer, RouteTable,
+    ipv6_reject::{ip_builder, reject_ipv6, reset_syn},
+    tcp,
 };
 
 // Go wgengine/netstack/netstack.go:86-122. Only incomplete handshakes count.
@@ -67,13 +69,14 @@ const RESET_RETRY: Duration = Duration::from_millis(10);
 
 type Key = (SocketAddr, SocketAddr);
 
-/// A connected backend, the receiver for its peer's socket and, if the port gate holds the SYN,
-/// the receiver for its release.
-type Opened = (
-    tokio::net::TcpStream,
-    oneshot::Receiver<Overlay>,
-    Option<oneshot::Receiver<()>>,
-);
+struct Opened {
+    /// The connected backend.
+    real: tokio::net::TcpStream,
+    /// Gets the socket of the peer.
+    rx: oneshot::Receiver<Overlay>,
+    /// If the port gate holds the SYN: gets the release of it.
+    held: Option<oneshot::Receiver<()>>,
+}
 
 struct Handoff {
     expected_seq: u32,
@@ -169,7 +172,7 @@ impl Flow {
             None if ingress.try_send(&syn) => None,
             None => return None,
         };
-        Some((real, rx, held))
+        Some(Opened { real, rx, held })
     }
 
     // Go wgengine/netstack/netstack.go:1721-1727. The separate buffer limits
@@ -198,33 +201,37 @@ impl Drop for Flow {
 /// created. `seq` is the peer's ISN + 1, which the socket still expects while
 /// it waits for the final handshake ACK. smoltcp takes no data from a SYN, so
 /// this holds for a SYN that carries data too.
-fn reset_half_open(peer: SocketAddrV4, dst: SocketAddrV4, seq: u32) -> Vec<u8> {
-    let builder = etherparse::PacketBuilder::ipv4(peer.ip().octets(), dst.ip().octets(), 64)
+fn reset_half_open(peer: SocketAddr, dst: SocketAddr, seq: u32) -> Vec<u8> {
+    let builder = ip_builder(peer.ip(), dst.ip())
         .tcp(peer.port(), dst.port(), seq, 0)
         .rst();
     let mut packet = Vec::with_capacity(builder.size(0));
     builder
         .write(&mut packet, &[])
-        .expect("fixed-size IPv4 TCP reset");
+        .expect("fixed-size TCP reset");
     packet
 }
 
 /// `(peer, dst, peer ISN + 1, ack for a reset to the SYN, SYN packet)`.
-type AdmitSyn = dyn Fn(SocketAddrV4, SocketAddrV4, u32, u32, &[u8]) -> bool + Send + Sync;
-type Reply = Arc<dyn Fn(Vec<u8>) + Send + Sync>;
+type AdmitSyn = dyn Fn(SocketAddr, SocketAddr, u32, u32, &[u8]) -> bool + Send + Sync;
+pub(crate) type Reply = Arc<dyn Fn(Vec<u8>) + Send + Sync>;
 
-/// TCP and subnet-ICMP admission for a dedicated forwarder stack. Feed it every inbound IPv4
-/// packet before the port gate or stack. Dropping the forwarder stops new dials and pings.
+/// TCP and subnet-ICMP admission for a dedicated forwarder stack. Feed it every inbound packet
+/// before the port gate or stack. Dropping the forwarder stops new dials and pings.
 pub struct SynGate {
     state: Shared,
     admit: Box<AdmitSyn>,
     icmp: crate::icmp_ping::PingRelay,
+    reject: Reply,
 }
 
 impl SynGate {
     /// Returns true if consumed (held, refused, relayed as a subnet ping, or a retransmission).
     /// Pass all other packets on through the normal ingress path.
     pub fn consume(&self, packet: &[u8]) -> bool {
+        if packet.first().is_some_and(|b| b >> 4 == 6) {
+            return self.consume_ipv6(packet);
+        }
         let Ok(ip) = Ipv4Packet::new_checked(packet) else {
             return false;
         };
@@ -245,20 +252,59 @@ impl SynGate {
                 .get(13)
                 .is_none_or(|flags| flags & 0x12 == 0x02);
         }
-        let Ok(tcp) = TcpPacket::new_checked(ip.payload()) else {
+        let (src, dst) = (ip.src_addr(), ip.dst_addr());
+        let valid = ip.verify_checksum() && !src.is_broadcast() && !dst.is_broadcast();
+        self.consume_tcp(
+            (src.into(), dst.into()),
+            valid,
+            ip.payload(),
+            &packet[..usize::from(ip.total_len())],
+        )
+    }
+
+    /// Only plain TCP and UDP reach the stack over IPv6. It does not put fragments together, and
+    /// it would answer echo requests for hosts that may not exist. A packet with extension headers
+    /// is refused where a refusal is possible, so the peer does not wait for a timeout.
+    fn consume_ipv6(&self, packet: &[u8]) -> bool {
+        let Ok(ip) = Ipv6Packet::new_checked(packet) else {
+            return true;
+        };
+        match ip.next_header() {
+            IpProtocol::Tcp => self.consume_tcp(
+                (ip.src_addr().into(), ip.dst_addr().into()),
+                true,
+                ip.payload(),
+                &packet[..ip.total_len()],
+            ),
+            IpProtocol::Udp => false,
+            _ => {
+                if let Some(reply) = reject_ipv6(packet) {
+                    (self.reject)(reply);
+                }
+                true
+            }
+        }
+    }
+
+    /// `segment` is the whole TCP segment of `packet`, and `valid` is what the IP header says.
+    fn consume_tcp(
+        &self,
+        (src, dst): (IpAddr, IpAddr),
+        valid: bool,
+        segment: &[u8],
+        packet: &[u8],
+    ) -> bool {
+        let Ok(tcp) = TcpPacket::new_checked(segment) else {
             return false;
         };
         if !tcp.rst() && (!tcp.syn() || tcp.ack() || tcp.fin()) {
             return false;
         }
-        let (src, dst) = (ip.src_addr(), ip.dst_addr());
-        if !ip.verify_checksum()
+        if !valid
             || src.is_unspecified()
             || src.is_multicast()
-            || src.is_broadcast()
             || dst.is_unspecified()
             || dst.is_multicast()
-            || dst.is_broadcast()
             || TcpRepr::parse(
                 &tcp,
                 &src.into(),
@@ -269,11 +315,10 @@ impl SynGate {
         {
             return true;
         }
-        let (peer4, dst4) = (
-            SocketAddrV4::new(src, tcp.src_port()),
-            SocketAddrV4::new(dst, tcp.dst_port()),
+        let key = (
+            SocketAddr::new(src, tcp.src_port()),
+            SocketAddr::new(dst, tcp.dst_port()),
         );
-        let key = (peer4.into(), dst4.into());
         if tcp.rst() {
             // If the peer abandoned connect, its stack can reset our
             // SYN-ACK. Also pass the reset on to reclaim the half-open.
@@ -288,13 +333,7 @@ impl SynGate {
         }
         let next = (tcp.seq_number().0 as u32).wrapping_add(1);
         let ack = next.wrapping_add(tcp.payload().len() as u32);
-        (self.admit)(
-            peer4,
-            dst4,
-            next,
-            ack,
-            &packet[..usize::from(ip.total_len())],
-        )
+        (self.admit)(key.0, key.1, next, ack, packet)
     }
 }
 
@@ -326,7 +365,7 @@ impl Owner {
         )
     }
 
-    /// Build the gate. `reject` carries TCP resets for refused SYNs; `ping_reply` carries the
+    /// Build the gate. `reject` carries TCP resets for refused SYNs and ICMPv6 refusals; `ping_reply` carries the
     /// ICMP echo replies of relayed subnet pings. They are separate so a caller can rate-limit
     /// and log the two kinds of packet apart.
     #[allow(clippy::too_many_arguments)]
@@ -363,15 +402,11 @@ impl Owner {
         );
         let tasks = Arc::downgrade(&self.tasks);
         let state = self.state.clone();
-        let admit = move |peer4: SocketAddrV4,
-                          dst4: SocketAddrV4,
-                          next: u32,
-                          ack: u32,
-                          bytes: &[u8]| {
-            let key: Key = (peer4.into(), dst4.into());
-            let (peer, dst) = key;
+        let gate_reject = reject.clone();
+        let admit = move |peer: SocketAddr, dst: SocketAddr, next: u32, ack: u32, bytes: &[u8]| {
+            let key: Key = (peer, dst);
             let reject = reject.clone();
-            let refuse = move || reject(crate::ipv6_reject::reset_syn(peer4, dst4, ack));
+            let refuse = move || reject(reset_syn(peer, dst, ack));
             let Some(tasks) = tasks.upgrade() else {
                 refuse();
                 return true;
@@ -421,7 +456,7 @@ impl Owner {
             let ingress = ingress.clone();
             let syn = bytes.to_vec();
             tasks.spawn(async move {
-                let Some((real, rx, held)) = flow
+                let Some(Opened { real, rx, held }) = flow
                     .open(
                         dialer,
                         class,
@@ -454,7 +489,7 @@ impl Owner {
                     // listener never came up. The stack has no socket for it. Give up the entry,
                     // so that the peer's retransmission starts over instead of being swallowed.
                     () = lost => {
-                        tracing::debug!(%peer4, %dst4, "held SYN lost before release");
+                        tracing::debug!(%peer, %dst, "held SYN lost before release");
                         return;
                     }
                     handshake = timeout(limits.handshake, rx) => handshake,
@@ -476,7 +511,7 @@ impl Owner {
                     // refuses the reset: keep the entry and retry, as nothing
                     // else removes the socket.
                     Ok(Err(_)) | Err(_) => {
-                        let reset = reset_half_open(peer4, dst4, next);
+                        let reset = reset_half_open(peer, dst, next);
                         loop {
                             let sent = match &gate {
                                 Some(gate) => gate
@@ -487,7 +522,7 @@ impl Owner {
                             if sent {
                                 break;
                             }
-                            tracing::debug!(%peer4, %dst4, "failed handshake: ingress full, retrying the reset");
+                            tracing::debug!(%peer, %dst, "failed handshake: ingress full, retrying the reset");
                             tokio::time::sleep(RESET_RETRY).await;
                         }
                     }
@@ -499,6 +534,7 @@ impl Owner {
             state: self.state.clone(),
             admit: Box::new(admit),
             icmp,
+            reject: gate_reject,
         }
     }
 }
@@ -568,7 +604,7 @@ mod tests {
     };
     use ts_netstack_smoltcp::{
         WakingPipe,
-        netcore::smoltcp::wire::{Ipv4Packet, TcpPacket},
+        netcore::smoltcp::wire::{Ipv4Packet, Ipv6Packet, TcpPacket},
     };
 
     type Reply = oneshot::Sender<Result<TcpStream, DialError>>;
@@ -629,7 +665,10 @@ mod tests {
             // released to the stack) on one in-memory pipe to assert their order.
             let (pipe, wire) = WakingPipe::unbounded();
             let routes = if advertised {
-                RouteTable::new(["192.0.2.0/24".parse().unwrap()])
+                RouteTable::new([
+                    "192.0.2.0/24".parse().unwrap(),
+                    "2001:db8::/64".parse().unwrap(),
+                ])
             } else {
                 RouteTable::default()
             };
@@ -718,6 +757,95 @@ mod tests {
     fn refused_without_dial(advertised: bool, capacity: usize) {
         let mut h = Harness::first_syn(advertised, capacity);
         check_reset(&h.wire.rx.try_recv().unwrap());
+        assert!(h.calls.try_recv().is_err());
+        h.empty();
+    }
+
+    fn syn6(next_header: u8, extension: &[u8]) -> Vec<u8> {
+        let mut packet = Vec::new();
+        etherparse::PacketBuilder::ipv6(PEER6.octets(), DST6.octets(), 64)
+            .tcp(1234, 443, u32::MAX, 1000)
+            .syn()
+            .write(&mut packet, &[])
+            .unwrap();
+        if !extension.is_empty() {
+            packet.splice(40..40, extension.iter().copied());
+            packet[4..6].copy_from_slice(&(20 + extension.len() as u16).to_be_bytes());
+            packet[6] = next_header;
+        }
+        packet
+    }
+
+    const PEER6: std::net::Ipv6Addr =
+        std::net::Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 1);
+    const DST6: std::net::Ipv6Addr = std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 9);
+
+    fn check_reset6(packet: &[u8]) {
+        let ip = Ipv6Packet::new_checked(packet).unwrap();
+        assert_eq!((ip.src_addr(), ip.dst_addr()), (DST6, PEER6));
+        let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+        assert!(tcp.verify_checksum(&DST6.into(), &PEER6.into()));
+        assert!(tcp.rst() && tcp.ack() && !tcp.syn(), "got {tcp}");
+        assert_eq!((tcp.src_port(), tcp.dst_port()), (443, 1234));
+        assert_eq!((tcp.seq_number().0, tcp.ack_number().0), (0, 0));
+    }
+
+    /// An IPv6 SYN waits for the dial like an IPv4 one, and a failed dial resets it.
+    #[tokio::test]
+    async fn ipv6_syn_is_held_and_reset_when_the_dial_fails() {
+        let mut h = Harness::new(true, Limits::new(true));
+        assert!(h.gate.consume(&syn6(0, &[])));
+        let dial = h.calls.recv().await.unwrap();
+        assert!(h.wire.rx.try_recv().is_none(), "answered before the dial");
+        dial.send(Err(DialError::NotAdvertised)).unwrap();
+        check_reset6(&h.wire.rx.recv_async().await.unwrap());
+        h.empty();
+    }
+
+    /// The released SYN is the peer's own packet, and an expired handshake resets the stack's
+    /// socket.
+    #[tokio::test]
+    async fn ipv6_syn_is_released_after_the_dial() {
+        let mut h = Harness::new(
+            true,
+            Limits {
+                handshake: Duration::ZERO,
+                ..Limits::new(true)
+            },
+        );
+        assert!(h.gate.consume(&syn6(0, &[])));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend = TcpStream::connect(listener.local_addr().unwrap()).await;
+        let dial = h.calls.recv().await.unwrap();
+        dial.send(Ok(backend.unwrap())).unwrap();
+        assert_eq!(&h.wire.rx.recv_async().await.unwrap()[..], syn6(0, &[]));
+        let reset = h.wire.rx.recv_async().await.unwrap();
+        let ip = Ipv6Packet::new_checked(&reset[..]).unwrap();
+        assert_eq!((ip.src_addr(), ip.dst_addr()), (PEER6, DST6));
+        assert!(TcpPacket::new_checked(ip.payload()).unwrap().rst());
+    }
+
+    /// The stack must see plain TCP and UDP only. A SYN behind an extension header or in a first
+    /// fragment would start a handshake behind the gate, and the stack answers any echo request.
+    #[tokio::test]
+    async fn other_ipv6_packets_never_reach_the_stack() {
+        let mut h = Harness::new(true, Limits::new(true));
+        // A destination options header, and the first fragment of a longer packet.
+        for (next_header, extension) in [
+            (60, [6, 0, 1, 4, 0, 0, 0, 0]),
+            (44, [6, 0, 0, 1, 0, 0, 0, 7]),
+        ] {
+            assert!(h.gate.consume(&syn6(next_header, &extension)));
+            check_reset6(&h.wire.rx.try_recv().expect("refused at once"));
+        }
+        let mut echo = Vec::new();
+        etherparse::PacketBuilder::ipv6(PEER6.octets(), DST6.octets(), 64)
+            .icmpv6_echo_request(1, 1)
+            .write(&mut echo, b"ping")
+            .unwrap();
+        assert!(h.gate.consume(&echo));
+        assert!(h.gate.consume(&echo[..30]), "a truncated header");
+        assert!(h.wire.rx.try_recv().is_none());
         assert!(h.calls.try_recv().is_err());
         h.empty();
     }
@@ -1046,6 +1174,83 @@ mod tests {
                 let released = timeout(Duration::from_secs(5), wire.rx.recv_async()).await;
                 assert_eq!(&released.unwrap().unwrap()[..], &syn(1234));
             }
+        }
+    }
+
+    /// Same as [`syn_gate_lost_held_syn_lets_the_retransmission_dial_again`] for IPv6: a lost held
+    /// IPv6 SYN lets the peer retry without a reset, and a failed dial on the retry still resets at
+    /// once.
+    #[tokio::test]
+    async fn syn_gate_lost_held_ipv6_syn_retries_and_failed_dial_resets() {
+        for listener_fails in [false, true] {
+            let (pipe, mut wire) = WakingPipe::bounded(1);
+            let (refused_tx, mut refused) = mpsc::unbounded_channel();
+            let (port_gate, mut requests) = crate::PortGate::new(pipe.tx.clone(), 8);
+            let (tx, mut calls) = mpsc::unbounded_channel();
+            let owner = Owner::default();
+            let gate = owner.gate(
+                Arc::new(Script(tx)),
+                tokio::sync::watch::channel(RouteTable::new(["2001:db8::/64".parse().unwrap()])).1,
+                &PortSpec::All,
+                Some(port_gate.clone()),
+                pipe.tx.clone(),
+                Arc::new(move |pkt| {
+                    refused_tx.send(pkt).unwrap();
+                }),
+                Limits::new(true),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let syn = syn6(0, &[]);
+
+            assert!(gate.consume(&syn));
+            let backend = TcpStream::connect(addr).await.unwrap();
+            calls.recv().await.unwrap().send(Ok(backend)).unwrap();
+            let port = timeout(Duration::from_secs(5), requests.0.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if listener_fails {
+                assert_eq!(port_gate.listener_ended(port), None);
+            } else {
+                assert!(pipe.tx.try_send(b"filler"));
+                assert_eq!(port_gate.mark_open(port), 1);
+            }
+
+            timeout(Duration::from_secs(5), async {
+                while !lock(&owner.state).flows.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("the lost IPv6 SYN's entry stayed");
+            if !listener_fails {
+                assert_eq!(&wire.rx.try_recv().unwrap()[..], b"filler");
+            }
+            assert!(
+                refused.try_recv().is_err(),
+                "the IPv6 peer must retry, not be reset"
+            );
+
+            // Retransmission starts a fresh dial; if the dial fails, the peer gets an IPv6 RST at
+            // once.
+            assert!(gate.consume(&syn));
+            timeout(Duration::from_secs(5), calls.recv())
+                .await
+                .expect("the IPv6 retransmission did not dial")
+                .unwrap()
+                .send(Err(std::io::Error::from(
+                    std::io::ErrorKind::NetworkUnreachable,
+                )
+                .into()))
+                .unwrap();
+            check_reset6(
+                &timeout(Duration::from_secs(5), refused.recv())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+            assert!(lock(&owner.state).flows.is_empty());
         }
     }
 
