@@ -190,6 +190,8 @@ pub struct Runtime {
     /// `Env`, which keeps only the read side) so that only `Runtime::set_exit_node` can mutate the
     /// selection; the route updater and source filter re-read it via [`Env::exit_node`].
     exit_node_tx: watch::Sender<Option<ts_control::ExitNodeSelector>>,
+    /// Refuse an exit node and subnet routes, as [`ts_control::Config::validate`] does at start.
+    tailnet_routes_only: bool,
     /// Updated independently of the control-provided DNS view.
     exit_node_dns_tx: watch::Sender<Option<core::net::SocketAddr>>,
     /// Sender side of the exit-node LAN access `watch` cell. Held privately here so that only
@@ -374,6 +376,9 @@ impl Runtime {
                 message_ty: None,
             });
         }
+
+        let tailnet_routes_only =
+            cfg!(windows) && matches!(config.transport_mode, ts_control::TransportMode::Tun(_));
 
         // The Tailnet-Lock chain's lease comes first, before any actor starts, so a start that
         // cannot own the profile replays no cached netmap and never reaches control (design F2a-3).
@@ -900,6 +905,7 @@ impl Runtime {
             shutdown: shutdown_tx,
             _security: security,
             exit_node_tx: pref_cells.exit_node,
+            tailnet_routes_only,
             exit_node_dns_tx: pref_cells.exit_node_dns,
             exit_node_allow_lan_access_tx: pref_cells.exit_node_allow_lan_access,
             linux_netfilter_tx: pref_cells.linux_netfilter,
@@ -2205,10 +2211,16 @@ impl Runtime {
     /// `None` clears the exit node (internet-bound traffic is then dropped, fail-closed, unless this
     /// node egresses directly). The selection is re-resolved against the live peer set, so passing a
     /// selector for a peer not yet in the netmap simply takes effect once that peer appears.
+    ///
+    /// A TUN node on Windows refuses a selector with
+    /// [`ExitNodeUnsupported`](ts_control::ConfigError::ExitNodeUnsupported) and stores nothing.
     pub async fn set_exit_node(
         &self,
         selector: Option<ts_control::ExitNodeSelector>,
     ) -> Result<(), Error> {
+        if self.tailnet_routes_only && selector.is_some() {
+            return Err(ts_control::ConfigError::ExitNodeUnsupported.into());
+        }
         // Update the live cell every reader borrows from. `send_replace` keeps the value current
         // even with no active receivers (none can have dropped while the runtime is up, but it is
         // the right non-failing primitive here).
@@ -2254,7 +2266,14 @@ impl Runtime {
     /// `accept_routes` (and the exit selection) from `Env` and re-applies the host routes — so the
     /// toggle takes effect without rebuilding the device (the apply is an idempotent add-new/
     /// remove-gone diff). The exit-node default `/0` is still keyed on the exit selection, not this flag.
+    ///
+    /// A TUN node on Windows refuses `true` with
+    /// [`AcceptRoutesUnsupported`](ts_control::ConfigError::AcceptRoutesUnsupported) and stores
+    /// nothing.
     pub async fn set_accept_routes(&self, accept: bool) -> Result<(), Error> {
+        if self.tailnet_routes_only && accept {
+            return Err(ts_control::ConfigError::AcceptRoutesUnsupported.into());
+        }
         // Update the live cell every reader borrows from (same primitive/rationale as set_exit_node).
         self.accept_routes_tx.send_replace(accept);
 
@@ -5038,6 +5057,46 @@ mod tests {
             "a refused start must not take the profile lease"
         );
         drop(std::fs::remove_dir_all(&dir));
+    }
+
+    // A selection that is stored but not routed would leave internet traffic outside the tunnel.
+    #[tokio::test]
+    async fn a_running_node_that_cannot_route_an_exit_node_does_not_store_one() {
+        let config = ts_control::Config {
+            server_url: "http://127.0.0.1:0".parse().unwrap(),
+            disable_port_mapper: true,
+            ..Default::default()
+        };
+        let mut runtime = Runtime::spawn(config, None, ts_keys::NodeState::generate())
+            .await
+            .unwrap();
+        let exit = || Some("100.64.0.9".parse().unwrap());
+        runtime.tailnet_routes_only = true;
+
+        let err = runtime.set_exit_node(exit()).await.unwrap_err();
+        assert_eq!(
+            err.kind,
+            ErrorKind::InvalidConfig(ts_control::ConfigError::ExitNodeUnsupported)
+        );
+        assert_eq!(runtime.exit_node(), None);
+        runtime.set_exit_node(None).await.unwrap();
+
+        let err = runtime.set_accept_routes(true).await.unwrap_err();
+        assert_eq!(
+            err.kind,
+            ErrorKind::InvalidConfig(ts_control::ConfigError::AcceptRoutesUnsupported)
+        );
+        assert!(!runtime.accept_routes());
+        runtime.set_accept_routes(false).await.unwrap();
+
+        runtime.tailnet_routes_only = false;
+        runtime.set_exit_node(exit()).await.unwrap();
+        assert_eq!(runtime.exit_node(), exit());
+        runtime.set_accept_routes(true).await.unwrap();
+        assert!(runtime.accept_routes());
+        runtime
+            .graceful_shutdown(Some(Duration::from_secs(5)))
+            .await;
     }
 
     /// Local Taildrop inbox access (`taildrop_dir` without `peerapi_port`) does not depend on a

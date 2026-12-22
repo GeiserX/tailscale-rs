@@ -899,9 +899,28 @@ impl Config {
     /// `Hostinfo.AppConnector = true` when a connector is running (`b.appConnector != nil`). This
     /// engine has no app-connector data path (classic or conn25), so it refuses the unsupported
     /// request before sending any traffic to control.
+    ///
+    /// On Windows, rejects an [`exit_node`](Self::exit_node) and
+    /// [`accept_routes`](Self::accept_routes) in [`TransportMode::Tun`]. The engine's own UDP, DERP
+    /// and control sockets follow the host routes there, so a default route or a subnet route in the
+    /// TUN could capture them. Go binds those sockets to an interface (v1.106.0
+    /// `net/netns/netns_windows.go`) and binds them again after a network change. This engine does
+    /// not see network changes on Windows, so a bound socket would stay on the old interface.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        self.validate_on(cfg!(windows))
+    }
+
+    fn validate_on(&self, windows: bool) -> Result<(), ConfigError> {
         if self.advertise_app_connector {
             return Err(ConfigError::AppConnectorUnsupported);
+        }
+        if windows && matches!(self.transport_mode, TransportMode::Tun(_)) {
+            if self.exit_node.is_some() {
+                return Err(ConfigError::ExitNodeUnsupported);
+            }
+            if self.accept_routes {
+                return Err(ConfigError::AcceptRoutesUnsupported);
+            }
         }
         Ok(())
     }
@@ -1159,6 +1178,20 @@ pub enum ConfigError {
         "advertise_app_connector = true is not supported: this engine does not implement an app connector (classic or conn25); set advertise_app_connector = false"
     )]
     AppConnectorUnsupported,
+
+    /// An exit node was selected for a TUN node on Windows. The sockets of the engine do not
+    /// bypass the TUN there yet, so a default route would send its own traffic back into it.
+    #[error(
+        "an exit node is not supported in TUN mode on Windows yet: the node's own traffic would loop"
+    )]
+    ExitNodeUnsupported,
+
+    /// `accept_routes = true` was set for a TUN node on Windows. The sockets of the engine do not
+    /// bypass the TUN there yet, so a subnet route could capture its own traffic.
+    #[error(
+        "accept_routes = true is not supported in TUN mode on Windows yet: a subnet route could capture the node's own traffic"
+    )]
+    AcceptRoutesUnsupported,
 }
 
 /// The default-route pair an exit node advertises: `0.0.0.0/0` and `::/0`.
@@ -1785,5 +1818,36 @@ mod tests {
             msg.contains("advertise_app_connector"),
             "error message should name the offending field: {msg}"
         );
+    }
+
+    // The sockets of the engine do not bypass the TUN on Windows. A start checks this before it
+    // turns a client secret into an auth key.
+    #[test]
+    fn validate_refuses_an_exit_node_and_subnet_routes_in_tun_mode_on_windows() {
+        let tun = Config {
+            transport_mode: TransportMode::Tun(TunConfig {
+                name: None,
+                mtu: None,
+            }),
+            ..Default::default()
+        };
+        let exit = |config: &Config| Config {
+            exit_node: Some("100.64.0.9".parse().unwrap()),
+            ..config.clone()
+        };
+        let subnets = |config: &Config| Config {
+            accept_routes: true,
+            ..config.clone()
+        };
+        assert_eq!(tun.validate_on(true), Ok(()));
+        let result = exit(&tun).validate_on(true);
+        assert_eq!(result, Err(ConfigError::ExitNodeUnsupported));
+        let result = subnets(&tun).validate_on(true);
+        assert_eq!(result, Err(ConfigError::AcceptRoutesUnsupported));
+        // Neither a netstack node nor another system has the limit.
+        let netstack = Config::default();
+        assert_eq!(subnets(&exit(&netstack)).validate_on(true), Ok(()));
+        assert_eq!(subnets(&exit(&tun)).validate_on(false), Ok(()));
+        assert_eq!(subnets(&tun).validate().is_err(), cfg!(windows));
     }
 }

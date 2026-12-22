@@ -33,7 +33,7 @@ use core::net::Ipv4Addr;
 
 use ipnet::IpNet;
 
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
 use crate::{HostNetError, HostRoutes, expand_all_routes, expand_best_effort, valid_if_name};
 
 /// Family flag for `ip(8)` (Go v1.106.0 `wgengine/router/osrouter/router_linux.go:1344-1349`).
@@ -313,7 +313,7 @@ pub(crate) fn resolvectl_revert_argv(if_name: &str) -> Vec<String> {
 }
 
 /// Route state shared by Linux and macOS. Only the command runners differ.
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
 #[derive(Default)]
 pub(crate) struct InstalledRoutes {
     if_name: String,
@@ -324,7 +324,7 @@ pub(crate) struct InstalledRoutes {
     refused: Vec<IpNet>,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
 impl InstalledRoutes {
     /// Install the `routed`/`routed_v6` prefixes of `routes` as required and its
     /// `lan_routes`/`lan_routes_v6` as best effort. IPv6 prefixes only when `include_v6`.
@@ -467,7 +467,7 @@ impl InstalledRoutes {
     }
 
     /// The interface these routes belong to (empty until the first apply).
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(target_os = "linux", windows, test))]
     pub(crate) fn if_name(&self) -> &str {
         &self.if_name
     }
@@ -478,8 +478,9 @@ impl InstalledRoutes {
     }
 
     /// Drop `prefixes` from the tracked installed and refused sets without issuing deletes
-    /// (used when another route in the same table replaced them and was later rolled back).
-    #[cfg(any(target_os = "linux", test))]
+    /// (used when another route in the same table replaced them and was later rolled back, and when
+    /// someone else removed them).
+    #[cfg(any(target_os = "linux", windows, test))]
     pub(crate) fn forget(&mut self, prefixes: &[IpNet]) {
         if prefixes.is_empty() {
             return;

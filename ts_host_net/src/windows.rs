@@ -1,0 +1,672 @@
+//! Windows implementation of [`HostNet`].
+//!
+//! Ports the common case of Go v1.106.0 `wgengine/router/osrouter/ifconfig_windows.go` (addresses
+//! and routes), `net/dns/manager_windows.go` and `net/dns/nrpt_windows.go` (DNS). What to change is
+//! decided here, on every platform, so the tests need no Windows. The [`sys`] module only passes it
+//! to the IP Helper API and the registry.
+//!
+//! Only tailnet addresses are routed ([`plan_routes`]): on Windows the sockets of this node do not
+//! yet bypass the TUN, so a default route or a subnet route could send its own encrypted traffic
+//! back into it.
+//!
+//! A route is deleted only while its row is still the one Windows made of ours ([`RouteRow`]). If
+//! someone replaces it with an equal one, nothing tells the two apart, and that one is deleted.
+//!
+//! One node per machine: [`clean_up_dns`] removes the DNS rules of any other.
+//!
+//! [`HostNet`]: crate::HostNet
+
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::{cell::RefCell, collections::BTreeMap, io};
+
+use ipnet::IpNet;
+
+use crate::{
+    HostDns, HostNetError, HostRoutes, is_tailscale_ip, linux::InstalledRoutes,
+    primary_and_domains, valid_dns_name,
+};
+
+#[cfg(windows)]
+mod sys;
+#[cfg(windows)]
+pub(crate) use sys::{WindowsHostNet, clean_up_dns};
+
+/// The next hop of routes that are not on link (Go `tsaddr.TailscaleServiceIP`). Windows only needs
+/// one that is not the interface's own address; nothing is ever sent to it.
+const GATEWAY_V4: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 100);
+/// As [`GATEWAY_V4`] (Go `tsaddr.TailscaleServiceIPv6`).
+const GATEWAY_V6: Ipv6Addr = Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0x53);
+
+/// The next hop of the route for `net` (Go `ifconfig_windows.go:290-307,370-388`).
+///
+/// An unspecified next hop makes a route on link. Windows reserves the last address of an on-link
+/// subnet for broadcast and refuses connections to it, so only single tailnet addresses are on link.
+fn next_hop(net: &IpNet) -> IpAddr {
+    let on_link = net.prefix_len() == net.max_prefix_len() && is_tailscale_ip(net.addr());
+    match net {
+        IpNet::V4(_) if on_link => Ipv4Addr::UNSPECIFIED.into(),
+        IpNet::V6(_) if on_link => Ipv6Addr::UNSPECIFIED.into(),
+        IpNet::V4(_) => GATEWAY_V4.into(),
+        IpNet::V6(_) => GATEWAY_V6.into(),
+    }
+}
+
+/// The IP versions the adapter has. The user or a policy can turn each one off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Families {
+    v4: bool,
+    v6: bool,
+}
+
+/// The addresses the interface must have, and the routes to install, for `routes` (Go
+/// `ifconfig_windows.go:308-411`). Leaves out what belongs to an IP version the adapter does not
+/// have, and the interface's own addresses: Windows routes those itself, and a route of ours would
+/// make them unreachable.
+///
+/// Refuses any route that is not for tailnet addresses, and a node with no address left.
+fn plan_routes(
+    routes: &HostRoutes,
+    have: Families,
+) -> Result<(Vec<IpNet>, HostRoutes), HostNetError> {
+    let v4 = routes.routed.iter().chain(&routes.lan_routes);
+    let v6 = routes.routed_v6.iter().chain(&routes.lan_routes_v6);
+    if let Some(net) = v4
+        .map(|net| IpNet::V4(*net))
+        .chain(v6.map(|net| IpNet::V6(*net)))
+        .find(|net| !is_tailscale_ip(net.network()) || !is_tailscale_ip(net.broadcast()))
+    {
+        return Err(HostNetError::Route(format!(
+            "exit nodes and subnet routes are not supported on Windows yet: {net}"
+        )));
+    }
+    let mut addresses = Vec::new();
+    let mut plan = routes.clone();
+    // An IPv6-only node has the unspecified address here.
+    if have.v4 && !routes.self_v4.addr().is_unspecified() {
+        addresses.push(IpNet::V4(routes.self_v4));
+        plan.routed.retain(|net| *net != routes.self_v4);
+    } else {
+        plan.routed.clear();
+    }
+    let self_v6 = routes.self_v6.filter(|net| !net.addr().is_unspecified());
+    if let Some(self_v6) = self_v6.filter(|_| have.v6) {
+        addresses.push(IpNet::V6(self_v6));
+        plan.routed_v6.retain(|net| *net != self_v6);
+    } else {
+        plan.routed_v6.clear();
+    }
+    if addresses.is_empty() {
+        return Err(HostNetError::Route(format!(
+            "the node has no address that the adapter can take (IPv4: {}, IPv6: {})",
+            have.v4, have.v6
+        )));
+    }
+    Ok((addresses, plan))
+}
+
+/// A route into the interface, with everything Windows keeps about it except its age and lifetimes,
+/// which change by themselves.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RouteRow {
+    net: IpNet,
+    next_hop: IpAddr,
+    metric: u32,
+    protocol: i32,
+    origin: i32,
+    site_prefix_length: u8,
+    publish: bool,
+    immortal: bool,
+    loopback: bool,
+    autoconfigured: bool,
+}
+
+/// The addresses and routes of the TUN interface.
+trait Interface {
+    fn addresses(&self) -> io::Result<Vec<IpNet>>;
+    /// Add an address, or delete it.
+    fn set_address(&self, net: &IpNet, present: bool) -> io::Result<()>;
+    /// Never pick this address as a source address, nor register it in DNS.
+    fn skip_as_source(&self, net: &IpNet) -> io::Result<()>;
+    /// Every route into the interface.
+    fn routes(&self) -> io::Result<Vec<RouteRow>>;
+    /// The route for `net` with its [`next_hop`], if there is one.
+    fn route(&self, net: &IpNet) -> io::Result<Option<RouteRow>>;
+    /// Add the route for `net` with its [`next_hop`], or delete it.
+    fn set_route(&self, net: &IpNet, present: bool) -> io::Result<()>;
+}
+
+/// How to turn the unicast addresses an interface has into the wanted ones.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct AddressChanges {
+    /// In order: whether to add the address or to delete it. New addresses come before old ones go,
+    /// so the interface always has one. Only a changed prefix length goes the other way round,
+    /// because Windows does not take the same address twice.
+    steps: Vec<(IpNet, bool)>,
+    /// Link-local IPv6 addresses. Windows adds them again when they are deleted, so they stay.
+    skip_as_source: Vec<IpNet>,
+}
+
+/// Go `ifconfig_windows.go:603-657` (`syncAddresses`).
+fn address_changes(have: &[IpNet], want: &[IpNet]) -> AddressChanges {
+    let link_local =
+        |net: &IpNet| matches!(net, IpNet::V6(v6) if v6.addr().is_unicast_link_local());
+    let (skip_as_source, unwanted): (Vec<IpNet>, Vec<IpNet>) = have
+        .iter()
+        .filter(|net| !want.contains(net))
+        .partition(|net| link_local(net));
+    let (replaced, old): (Vec<IpNet>, Vec<IpNet>) = unwanted
+        .iter()
+        .partition(|net| want.iter().any(|new| new.addr() == net.addr()));
+    let new = want.iter().filter(|net| !have.contains(net));
+    AddressChanges {
+        steps: replaced
+            .into_iter()
+            .map(|net| (net, false))
+            .chain(new.map(|net| (*net, true)))
+            .chain(old.into_iter().map(|net| (net, false)))
+            .collect(),
+        skip_as_source,
+    }
+}
+
+/// Reverse the address changes in `done`.
+fn undo_addresses(interface: &impl Interface, done: &[(IpNet, bool)]) {
+    for (net, added) in done.iter().rev() {
+        if let Err(e) = interface.set_address(net, !added) {
+            tracing::warn!(%net, error = %e, "could not put an interface address back");
+        }
+    }
+}
+
+/// Give the interface exactly the addresses in `want`. Returns what it changed, for
+/// [`undo_addresses`]. An error leaves the addresses as they were.
+fn sync_addresses(interface: &impl Interface, want: &[IpNet]) -> io::Result<Vec<(IpNet, bool)>> {
+    let AddressChanges {
+        steps,
+        skip_as_source,
+    } = address_changes(&interface.addresses()?, want);
+    for (done, (net, add)) in steps.iter().enumerate() {
+        if let Err(e) = interface.set_address(net, *add) {
+            undo_addresses(interface, &steps[..done]);
+            return Err(e);
+        }
+    }
+    for net in &skip_as_source {
+        if let Err(e) = interface.skip_as_source(net) {
+            tracing::warn!(%net, error = %e, "could not demote a link-local address");
+        }
+    }
+    Ok(steps)
+}
+
+/// The routes this node installed.
+#[derive(Default)]
+struct OwnRoutes {
+    installed: InstalledRoutes,
+    /// What Windows made of each. Another program can delete one and add its own for the same
+    /// destination and next hop.
+    rows: BTreeMap<IpNet, RouteRow>,
+}
+
+impl OwnRoutes {
+    /// Bring this and `plan` in line with the routes the interface really has, as Go compares with
+    /// the real ones on each change (`ifconfig_windows.go:798-837`, `syncRoutes`). A route of ours
+    /// that someone removed is forgotten, so it is added again. A route that someone else added or
+    /// changed leaves the plan, so it is never recorded as ours and never deleted. Go deletes those.
+    fn reconcile(&mut self, have: &[RouteRow], plan: &mut HostRoutes) {
+        let have: BTreeMap<IpNet, &RouteRow> = have
+            .iter()
+            .filter(|row| row.next_hop == next_hop(&row.net))
+            .map(|row| (row.net, row))
+            .collect();
+        let lost: Vec<IpNet> = self
+            .installed
+            .installed()
+            .iter()
+            .filter(|net| have.get(net).copied() != self.rows.get(net))
+            .copied()
+            .collect();
+        self.installed.forget(&lost);
+        self.rows.retain(|net, _| !lost.contains(net));
+        let foreign = |net: IpNet| have.contains_key(&net) && !self.rows.contains_key(&net);
+        plan.routed.retain(|net| !foreign(IpNet::V4(*net)));
+        plan.routed_v6.retain(|net| !foreign(IpNet::V6(*net)));
+    }
+
+    fn apply(
+        &mut self,
+        interface: &impl Interface,
+        mut plan: HostRoutes,
+    ) -> Result<(), HostNetError> {
+        let have = interface
+            .routes()
+            .map_err(|e| route_error("route table", e))?;
+        self.reconcile(&have, &mut plan);
+        let rows = RefCell::new(&mut self.rows);
+        self.installed.apply(
+            &plan,
+            true,
+            |_, net| {
+                add_route(interface, &mut rows.borrow_mut(), net)
+                    .map_err(|e| route_error(&format!("add {net}"), e))
+            },
+            |_, net| {
+                delete_route(interface, &mut rows.borrow_mut(), net)
+                    .map_err(|e| route_error(&format!("delete {net}"), e))
+            },
+        )
+    }
+
+    fn teardown(&mut self, interface: &impl Interface) {
+        let rows = &mut self.rows;
+        self.installed
+            .teardown(|_, net| Ok(delete_route(interface, rows, net)?));
+    }
+}
+
+fn route_error(what: &str, e: io::Error) -> HostNetError {
+    HostNetError::Route(format!("{what}: {e}"))
+}
+
+/// Add the route for `net` and record its row in `rows`. An error leaves none.
+fn add_route(
+    interface: &impl Interface,
+    rows: &mut BTreeMap<IpNet, RouteRow>,
+    net: &IpNet,
+) -> io::Result<()> {
+    interface.set_route(net, true)?;
+    match interface.route(net) {
+        Ok(Some(row)) => {
+            rows.insert(*net, row);
+            Ok(())
+        }
+        Ok(None) => Err(io::Error::other("the route is gone already")),
+        Err(e) => {
+            if let Err(e) = interface.set_route(net, false) {
+                tracing::warn!(%net, error = %e, "could not remove a route that cannot be read");
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Delete the route for `net` if it is still the one in `rows`. Any other is not ours and stays.
+fn delete_route(
+    interface: &impl Interface,
+    rows: &mut BTreeMap<IpNet, RouteRow>,
+    net: &IpNet,
+) -> io::Result<()> {
+    match interface.route(net)? {
+        Some(row) if rows.get(net) == Some(&row) => interface.set_route(net, false)?,
+        Some(_) => tracing::warn!(%net, "another program changed this route; it stays"),
+        None => {}
+    }
+    rows.remove(net);
+    Ok(())
+}
+
+/// Program the addresses and routes of the interface. An error leaves both as they were, except
+/// [`HostNetError::RouteCleanup`], after which the new ones are in place.
+fn apply_routes(
+    interface: &impl Interface,
+    have: Families,
+    routes: &HostRoutes,
+    own: &mut OwnRoutes,
+) -> Result<(), HostNetError> {
+    let (addresses, plan) = plan_routes(routes, have)?;
+    let done =
+        sync_addresses(interface, &addresses).map_err(|e| route_error("interface address", e))?;
+    let result = own.apply(interface, plan);
+    if !matches!(result, Ok(()) | Err(HostNetError::RouteCleanup(_))) {
+        undo_addresses(interface, &done);
+    }
+    result
+}
+
+/// Program the DNS settings of `adapter`. Refuses nameservers that Windows cannot reach through
+/// `interface`, such as MagicDNS on an adapter without IPv4: with them as the primary resolver, no
+/// name would resolve. That removes the settings of an earlier call and writes nothing.
+fn apply_dns<R: Registry>(
+    settings: &mut DnsSettings<R>,
+    interface: &impl Interface,
+    adapter: &Adapter,
+    dns: &HostDns,
+    new_guid: impl FnMut() -> io::Result<String>,
+) -> Result<(), HostNetError> {
+    if !dns.is_withdrawal()
+        && let Err(e) = check_nameservers(interface, adapter.have, &dns.nameservers)
+    {
+        settings.remove(adapter)?;
+        return Err(e);
+    }
+    settings.apply(adapter, dns, new_guid)
+}
+
+fn check_nameservers(
+    interface: &impl Interface,
+    have: Families,
+    nameservers: &[Ipv4Addr],
+) -> Result<(), HostNetError> {
+    let routes = interface.routes()?;
+    let reachable = |ip: &Ipv4Addr| {
+        have.v4
+            && routes
+                .iter()
+                .any(|row| row.net.contains(&IpAddr::from(*ip)))
+    };
+    match nameservers.iter().find(|ip| !reachable(ip)) {
+        Some(ip) => Err(HostNetError::Dns(format!(
+            "the adapter has no IPv4 route to the nameserver {ip}"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Settings of the DNS client, by interface GUID (Go `util/winutil/winutil_windows.go:505-507`).
+const TCPIP4_INTERFACES: &str = r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\";
+const TCPIP6_INTERFACES: &str = r"SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters\Interfaces\";
+const NETBT_INTERFACES: &str =
+    r"SYSTEM\CurrentControlSet\Services\NetBT\Parameters\Interfaces\Tcpip_";
+
+/// The Name Resolution Policy Table (NRPT): one subkey per rule. Windows ignores the local table
+/// while the group policy one has a rule (Go `nrpt_windows.go:21-22`).
+const NRPT_LOCAL: &str = r"SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig";
+const NRPT_GROUP_POLICY: &str = r"SOFTWARE\Policies\Microsoft\Windows NT\DNSClient\DnsPolicyConfig";
+/// Undocumented Windows limit (Go `nrpt_windows.go:26-27`).
+const NRPT_MAX_DOMAINS_PER_RULE: usize = 50;
+/// `ConfigOptions`: send the queries to `GenericDNSServers` (Go `nrpt_windows.go:24`).
+const NRPT_OVERRIDE_DNS: u32 = 0x8;
+
+/// Our own key: which NRPT rules are ours. One value per adapter, named by its GUID, with the GUIDs
+/// of its rules. Rules outlive the process and the adapter, so the next start removes them.
+const NRPT_RULES_KEY: &str = r"SOFTWARE\tailscale-rs\NrptRules";
+
+/// A registry value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Value {
+    Dword(u32),
+    String(String),
+    Strings(Vec<String>),
+}
+
+/// The registry operations DNS needs, all below `HKEY_LOCAL_MACHINE`.
+trait Registry {
+    /// Set a value of `key`. A missing key is created if `create`, and is an error otherwise.
+    fn set(&mut self, key: &str, create: bool, name: &str, value: &Value) -> io::Result<()>;
+    /// Delete a value of `key`. A missing value or key is fine.
+    fn delete_value(&mut self, key: &str, name: &str) -> io::Result<()>;
+    /// Delete `key`, which must have no subkeys. Returns whether it was there.
+    fn delete_key(&mut self, key: &str) -> io::Result<bool>;
+    /// The names of the subkeys of `key`; none if it is missing.
+    fn subkeys(&self, key: &str) -> io::Result<Vec<String>>;
+    /// Whether `key` exists with no value and no subkey.
+    fn is_empty(&self, key: &str) -> io::Result<bool>;
+    /// Every [`Value::Strings`] of `key` with its name; none if it is missing.
+    fn string_lists(&self, key: &str) -> io::Result<Vec<(String, Vec<String>)>>;
+}
+
+/// The TUN adapter, as the registry knows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Adapter {
+    /// `{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}`.
+    guid: String,
+    have: Families,
+}
+
+impl Adapter {
+    /// The registry keys with the settings of this adapter, one per IP version it has.
+    fn tcpip_keys(&self) -> impl Iterator<Item = String> {
+        [
+            (self.have.v4, TCPIP4_INTERFACES),
+            (self.have.v6, TCPIP6_INTERFACES),
+        ]
+        .into_iter()
+        .filter(|(have, _)| *have)
+        .map(|(_, interfaces)| format!("{interfaces}{}", self.guid))
+    }
+}
+
+/// Whether `s` is a GUID in braces. The names of our rules come back from the registry and end up in
+/// the path of a key to delete.
+fn valid_guid(s: &str) -> bool {
+    s.len() == 38
+        && s.bytes().enumerate().all(|(i, b)| match i {
+            0 => b == b'{',
+            37 => b == b'}',
+            9 | 14 | 19 | 24 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
+/// The DNS settings of one node.
+struct DnsSettings<R> {
+    registry: R,
+    /// The group policy rules changed and Windows was not told yet.
+    group_policy_changed: bool,
+}
+
+impl<R: Registry> DnsSettings<R> {
+    fn new(registry: R) -> Self {
+        Self {
+            registry,
+            group_policy_changed: false,
+        }
+    }
+
+    /// Go `manager_windows.go:462-576` (`SetDNS`). A primary resolver is a rule for the root plus
+    /// the nameservers of the interface. The rule keeps Windows from also asking the resolvers of
+    /// the other adapters. Split DNS is rules for the match domains only. The search domains go on
+    /// the interface in both cases.
+    ///
+    /// The domains come from the untrusted control server and are all checked
+    /// ([`valid_dns_name`]) before anything is changed. A later failure removes our settings.
+    fn apply(
+        &mut self,
+        adapter: &Adapter,
+        dns: &HostDns,
+        new_guid: impl FnMut() -> io::Result<String>,
+    ) -> Result<(), HostNetError> {
+        if dns.is_withdrawal() {
+            self.remove(adapter)?;
+            self.quiet_interface(adapter);
+            return Ok(());
+        }
+        let (primary, match_domains) = primary_and_domains(&dns.match_domains);
+        for d in match_domains.iter().chain(&dns.search_domains) {
+            if !valid_dns_name(d) {
+                return Err(HostNetError::Dns(format!("invalid DNS domain: {d:?}")));
+            }
+        }
+        // Rules have a leading dot; the root is only the dot.
+        let domains: Vec<String> = if primary {
+            vec![".".to_owned()]
+        } else {
+            match_domains.iter().map(|d| format!(".{d}")).collect()
+        };
+        let servers: Vec<String> = dns.nameservers.iter().map(Ipv4Addr::to_string).collect();
+
+        let result = self
+            .write_rules(adapter, &servers, &domains, new_guid)
+            .and_then(|()| {
+                let resolvers = if primary { &servers[..] } else { &[] };
+                self.write_interface(adapter, resolvers, &dns.search_domains)
+            });
+        if let Err(e) = result {
+            if let Err(e) = self.remove(adapter) {
+                tracing::warn!(error = %e, "could not remove the DNS settings of a failed apply");
+            }
+            return Err(HostNetError::Dns(e.to_string()));
+        }
+        self.quiet_interface(adapter);
+        Ok(())
+    }
+
+    /// Remove our DNS settings from `adapter`, which may be gone.
+    fn remove(&mut self, adapter: &Adapter) -> io::Result<()> {
+        let rules = self.remove_rules(&adapter.guid);
+        let interface = adapter
+            .tcpip_keys()
+            .flat_map(|key| [(key.clone(), "NameServer"), (key, "SearchList")])
+            .map(|(key, name)| self.registry.delete_value(&key, name))
+            .fold(Ok(()), io::Result::and);
+        rules.and(interface)
+    }
+
+    /// Remove every rule of ours, whichever adapter it was for (Go `nrpt_windows.go:62-74`). A
+    /// crashed process can leave its adapter behind too, so that one is there proves nothing.
+    /// Returns whether there were any.
+    fn clean_up(&mut self) -> io::Result<bool> {
+        let lists = self.registry.string_lists(NRPT_RULES_KEY)?;
+        let result = lists
+            .iter()
+            .map(|(adapter, _)| self.remove_rules(adapter))
+            .fold(Ok(()), io::Result::and);
+        result.map(|()| !lists.is_empty())
+    }
+
+    /// The rules of `adapter`.
+    fn rules_of(&self, adapter: &str) -> io::Result<Vec<String>> {
+        let lists = self.registry.string_lists(NRPT_RULES_KEY)?;
+        Ok(lists
+            .into_iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(adapter))
+            .flat_map(|(_, rules)| rules)
+            .filter(|rule| valid_guid(rule))
+            .collect())
+    }
+
+    fn remove_rules(&mut self, adapter: &str) -> io::Result<()> {
+        let rules = self.rules_of(adapter)?;
+        self.delete_rules(NRPT_LOCAL, &rules)?;
+        self.delete_rules(NRPT_GROUP_POLICY, &rules)?;
+        self.registry.delete_value(NRPT_RULES_KEY, adapter)
+    }
+
+    /// Delete `rules` from `table`. An empty group policy table would still switch the local one
+    /// off, so it goes with our last rule (Go `nrpt_windows.go:191-234`, `delRuleKeys`).
+    fn delete_rules(&mut self, table: &str, rules: &[String]) -> io::Result<()> {
+        let mut deleted = false;
+        for rule in rules {
+            deleted |= self.registry.delete_key(&format!(r"{table}\{rule}"))?;
+        }
+        if deleted && table == NRPT_GROUP_POLICY {
+            self.group_policy_changed = true;
+            if self.registry.is_empty(table)? {
+                self.registry.delete_key(table)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Replace the rules of `adapter` (Go `nrpt_windows.go:254-321`, `WriteSplitDNSConfig`). Our
+    /// list of rules is written before the rules, so a crash leaves none that we do not know.
+    fn write_rules(
+        &mut self,
+        adapter: &Adapter,
+        servers: &[String],
+        domains: &[String],
+        mut new_guid: impl FnMut() -> io::Result<String>,
+    ) -> io::Result<()> {
+        let chunks: Vec<&[String]> = domains.chunks(NRPT_MAX_DOMAINS_PER_RULE).collect();
+        let mut rules = self.rules_of(&adapter.guid)?;
+        let surplus = rules.split_off(chunks.len().min(rules.len()));
+        self.delete_rules(NRPT_LOCAL, &surplus)?;
+        self.delete_rules(NRPT_GROUP_POLICY, &surplus)?;
+        if chunks.is_empty() {
+            return self.registry.delete_value(NRPT_RULES_KEY, &adapter.guid);
+        }
+        while rules.len() < chunks.len() {
+            rules.push(new_guid()?);
+        }
+        let list = Value::Strings(rules.clone());
+        self.registry
+            .set(NRPT_RULES_KEY, true, &adapter.guid, &list)?;
+
+        let tables: &[&str] = if self.group_policy_has_other_rules()? {
+            self.group_policy_changed = true;
+            &[NRPT_LOCAL, NRPT_GROUP_POLICY]
+        } else {
+            self.delete_rules(NRPT_GROUP_POLICY, &rules)?;
+            &[NRPT_LOCAL]
+        };
+        for (rule, domains) in rules.iter().zip(chunks) {
+            for table in tables {
+                let key = format!(r"{table}\{rule}");
+                for (name, value) in [
+                    ("Version", Value::Dword(1)),
+                    ("Name", Value::Strings(domains.to_vec())),
+                    ("GenericDNSServers", Value::String(servers.join(";"))),
+                    ("ConfigOptions", Value::Dword(NRPT_OVERRIDE_DNS)),
+                ] {
+                    self.registry.set(&key, true, name, &value)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether someone else has rules in the group policy table. Then the local table does not
+    /// count and ours must go there too (Go `nrpt_windows.go:81-150`, `detectWriteAsGP`).
+    fn group_policy_has_other_rules(&self) -> io::Result<bool> {
+        let ours = self.registry.string_lists(NRPT_RULES_KEY)?;
+        let is_ours = |rule: &String| {
+            ours.iter()
+                .flat_map(|(_, rules)| rules)
+                .any(|r| r.eq_ignore_ascii_case(rule))
+        };
+        let rules = self.registry.subkeys(NRPT_GROUP_POLICY)?;
+        Ok(!rules.iter().all(is_ours))
+    }
+
+    /// Go `manager_windows.go:371-455` (`setPrimaryDNS`).
+    fn write_interface(
+        &mut self,
+        adapter: &Adapter,
+        resolvers: &[String],
+        search_domains: &[String],
+    ) -> io::Result<()> {
+        for key in adapter.tcpip_keys() {
+            // The nameservers are IPv4 only.
+            let resolvers = if key.starts_with(TCPIP4_INTERFACES) {
+                resolvers
+            } else {
+                &[]
+            };
+            for (name, list) in [("NameServer", resolvers), ("SearchList", search_domains)] {
+                if list.is_empty() {
+                    self.registry.delete_value(&key, name)?;
+                } else {
+                    let value = Value::String(list.join(","));
+                    self.registry.set(&key, false, name, &value)?;
+                }
+            }
+            // No LLMNR: the tailnet has no multicast.
+            self.registry
+                .set(&key, false, "EnableMulticast", &Value::Dword(0))?;
+        }
+        Ok(())
+    }
+
+    /// Keep Windows from registering the tailnet addresses in DNS and from asking the tailnet for
+    /// NetBIOS names, which delays the lookup of short names (Go `manager_windows.go:620-706`).
+    /// Go does it for an empty config too, and only logs a failure (`:486-493,664-670`).
+    fn quiet_interface(&mut self, adapter: &Adapter) {
+        let dns = adapter.tcpip_keys().flat_map(|key| {
+            [
+                ("RegistrationEnabled", 0),
+                ("DisableDynamicUpdate", 1),
+                ("MaxNumberOfAddressesToRegister", 0),
+            ]
+            .map(|(name, value)| (key.clone(), name, value))
+        });
+        let netbios = format!("{NETBT_INTERFACES}{}", adapter.guid);
+        for (key, name, value) in dns.chain([(netbios, "NetbiosOptions", 2)]) {
+            if let Err(e) = self.registry.set(&key, false, name, &Value::Dword(value)) {
+                tracing::warn!(name, error = %e, "could not quiet the interface");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

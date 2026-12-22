@@ -17,7 +17,7 @@ use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 
-// Compile both backends in unit tests. DNS tests inject command runners.
+// Compile all backends in unit tests. DNS tests inject command runners or a registry.
 #[cfg(any(target_os = "macos", test))]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod macos;
@@ -25,8 +25,9 @@ mod macos;
 mod linux;
 #[cfg(any(target_os = "linux", test))]
 mod linux_netfilter;
-// Windows route/DNS programming is a future bead: `host_net()` returns
-// `Unsupported` on Windows rather than a silent no-op success.
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod windows;
 
 /// Linux firewall management for a TUN router (Go v1.106.0
 /// `wgengine/router/osrouter/router_linux.go:748-888`).
@@ -182,7 +183,7 @@ pub const PRIMARY_RESOLVER_DOMAIN: &str = ".";
 
 /// Split `match_domains` into whether the root asks for a primary resolver,
 /// and the remaining domains.
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
 pub(crate) fn primary_and_domains(match_domains: &[String]) -> (bool, Vec<String>) {
     let primary = match_domains.iter().any(|d| d == PRIMARY_RESOLVER_DOMAIN);
     let domains = match_domains
@@ -418,9 +419,8 @@ pub(crate) fn any_cgnat_interface(ifaces: &[if_addrs::Interface], exclude_if_nam
 /// expanded network prefix once, in first-seen order. An explicit `/1` can
 /// otherwise duplicate half of a default, causing a second macOS add or
 /// tracking a Linux route twice for teardown.
-// Only the macOS and Linux implementations program routes and DNS, so on any other target
-// (Windows) this would be dead code. The unit tests below still run on every target.
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+// Dead code on a target without an implementation. The unit tests below run on every target.
+#[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
 pub(crate) fn expand_routes(routed: &[Ipv4Net]) -> Vec<Ipv4Net> {
     let mut out = Vec::with_capacity(routed.len() + 1);
     let mut seen = std::collections::HashSet::with_capacity(routed.len() + 1);
@@ -447,7 +447,7 @@ pub(crate) fn expand_routes(routed: &[Ipv4Net]) -> Vec<Ipv4Net> {
 /// against an existing host default and Linux does not clobber the host's main
 /// default route. Host bits are masked and duplicates are removed in first-seen
 /// order.
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
 pub(crate) fn expand_routes_v6(routed: &[Ipv6Net]) -> Vec<Ipv6Net> {
     let mut out = Vec::with_capacity(routed.len() + 1);
     let mut seen = std::collections::HashSet::with_capacity(routed.len() + 1);
@@ -472,7 +472,7 @@ pub(crate) fn expand_routes_v6(routed: &[Ipv6Net]) -> Vec<Ipv6Net> {
 
 /// Expand both IPv4 and (when `include_v6`) IPv6 routed prefixes from `routes` into
 /// one deduplicated, ordered list of [`IpNet`] prefixes for [`linux::InstalledRoutes`].
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
 pub(crate) fn expand_all_routes(routes: &HostRoutes, include_v6: bool) -> Vec<IpNet> {
     let mut out: Vec<IpNet> = expand_routes(&routes.routed)
         .into_iter()
@@ -491,7 +491,7 @@ pub(crate) fn expand_all_routes(routes: &HostRoutes, include_v6: bool) -> Vec<Ip
 /// Expand the best-effort LAN prefixes of `routes` (`lan_routes`, and `lan_routes_v6` when
 /// `include_v6`): host bits masked, duplicates and `/0` dropped, and any prefix already in
 /// `required` left out, so a prefix is never both required and best effort.
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
 pub(crate) fn expand_best_effort(
     v4: &[Ipv4Net],
     v6: &[Ipv6Net],
@@ -546,9 +546,8 @@ fn valid_dns_name(s: &str) -> bool {
 /// embedder-influenced via `TunConfig.name`, so guard it: `1..=15` bytes
 /// (`IFNAMSIZ - 1`), ASCII-alphanumeric only, never a leading `-` (which
 /// `ip`/`route` could parse as an option). Rejecting keeps `apply_*` fail-closed.
-// Only the macOS and Linux implementations program routes and DNS, so on any other target
-// (Windows) this would be dead code. The unit tests below still run on every target.
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+// Dead code on a target without an implementation. The unit tests below run on every target.
+#[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
 pub(crate) fn valid_if_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 15
@@ -560,15 +559,19 @@ pub(crate) fn valid_if_name(s: &str) -> bool {
 /// after a crash. Call it before the new process uses DNS, as Go's tailscaled does (v1.106.0
 /// `cmd/tailscaled/tailscaled.go:561-564`, `net/dns/manager.go:834-855`).
 ///
-/// Only macOS has such settings: the files in `/etc/resolver` and the primary resolver stay when
-/// the process and its interface are gone. Elsewhere this does nothing. The settings of a node that
-/// still runs stay: it holds a file lock that the system releases when its process ends.
+/// macOS and Windows have such settings, and elsewhere this does nothing. The files in
+/// `/etc/resolver` and the primary resolver on macOS, and the Name Resolution Policy Table rules on
+/// Windows, stay when the process and its interface are gone. On macOS the settings of a node that
+/// still runs stay: it holds a file lock that the system releases when its process ends. On Windows
+/// this removes the rules of every node of this crate, so run only one per machine.
 ///
 /// On macOS it can wait a few seconds for another process that changes the DNS settings, so do not
 /// call it on an async worker thread.
 pub fn clean_up_dns() -> Result<(), HostNetError> {
     #[cfg(target_os = "macos")]
     macos::MacOsHostNet::new().clean_up_dns()?;
+    #[cfg(windows)]
+    windows::clean_up_dns()?;
     Ok(())
 }
 
@@ -583,7 +586,11 @@ pub fn host_net() -> Result<Box<dyn HostNet>, HostNetError> {
     {
         Ok(Box::new(linux::LinuxHostNet::new()))
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    {
+        Ok(Box::new(windows::WindowsHostNet::new()))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         Err(HostNetError::Unsupported)
     }
@@ -672,10 +679,9 @@ mod tests {
         assert!(host_net().is_ok());
     }
 
-    /// On platforms still without an implementation (e.g. Windows — a future
-    /// bead), `host_net()` returns a typed `Unsupported` error, never a silent
-    /// success.
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    /// On platforms still without an implementation, `host_net()` returns a typed `Unsupported`
+    /// error, never a silent success.
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     #[test]
     fn host_net_is_unsupported_for_now() {
         assert!(matches!(host_net().err(), Some(HostNetError::Unsupported)));

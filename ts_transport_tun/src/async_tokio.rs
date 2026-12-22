@@ -29,23 +29,29 @@ impl AsyncTunTransport {
         let mtu = config.mtu.get();
 
         // Single-queue, no GRO/GSO offload: correct for the overlay data path; multi-queue is a throughput optimization we have not needed.
-        let mut builder = DeviceBuilder::new().mtu(mtu);
+        let mut builder = DeviceBuilder::new();
         if let Some(name) = requested_name(&config.name, cfg!(target_os = "macos")) {
             builder = builder.name(name);
         }
 
-        let configured = match config.prefix {
-            ipnet::IpNet::V4(v4net) => builder.ipv4(v4net.addr(), v4net.prefix_len(), None),
-            ipnet::IpNet::V6(v6net) => builder.ipv6(v6net.addr(), v6net.prefix_len()),
-        };
+        #[cfg(not(windows))]
+        {
+            builder = builder.mtu(mtu);
+            builder = match config.prefix {
+                ipnet::IpNet::V4(v4net) => builder.ipv4(v4net.addr(), v4net.prefix_len(), None),
+                ipnet::IpNet::V6(v6net) => builder.ipv6(v6net.addr(), v6net.prefix_len()),
+            };
+        }
 
-        let tun = match configured.build_async() {
+        let tun = match builder.build_async() {
             Ok(d) => d,
             Err(e) if e.kind() == ErrorKind::PermissionDenied => {
                 return Err(Error::RootUserRequired);
             }
             Err(e) => return Err(Error::from(e)),
         };
+        #[cfg(windows)]
+        configure(&tun, mtu, config.prefix)?;
 
         Ok(Self {
             device: tun,
@@ -63,6 +69,41 @@ impl AsyncTunTransport {
     async fn recv_many(&self) -> impl Iterator<Item = Result<PacketMut, Error>> {
         let ready = self.device.readable().await;
         recv_batch(ready, self.mtu, |buf| self.device.try_recv(buf))
+    }
+}
+
+/// Set the MTU and the address for the IP versions the adapter has. The user or a policy can turn
+/// each one off, and the builder of `tun-rs` fails then (Go v1.106.0
+/// `wgengine/router/osrouter/ifconfig_windows.go:301-319`).
+#[cfg(windows)]
+fn configure(device: &AsyncDevice, mtu: u16, prefix: ipnet::IpNet) -> io::Result<()> {
+    let v4 = has_ip_version(device.mtu())?;
+    let v6 = has_ip_version(device.mtu_v6())?;
+    if v4 {
+        device.set_mtu(mtu)?;
+    }
+    if v6 {
+        device.set_mtu_v6(mtu)?;
+    }
+    match prefix {
+        ipnet::IpNet::V4(net) if v4 => {
+            device.set_network_address(net.addr(), net.prefix_len(), None)
+        }
+        ipnet::IpNet::V6(net) if v6 => device.add_address_v6(net.addr(), net.prefix_len()),
+        _ => Ok(()),
+    }
+}
+
+/// Whether a Windows adapter has an IP version, from the answer to a question for its MTU.
+#[cfg(any(windows, test))]
+fn has_ip_version(mtu: io::Result<u16>) -> io::Result<bool> {
+    // The table of an IP version that is off for the whole system does not exist.
+    const ERROR_NOT_FOUND: i32 = 1168;
+    match mtu {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) if e.raw_os_error() == Some(ERROR_NOT_FOUND) => Ok(false),
+        Err(e) => Err(e),
     }
 }
 
@@ -146,6 +187,14 @@ mod tests {
         assert_eq!(requested_name("utun7", true), Some("utun7"));
         assert_eq!(requested_name("tailscale0", true), Some("tailscale0"));
         assert_eq!(requested_name("utun", false), Some("utun"));
+    }
+
+    #[test]
+    fn a_missing_ip_version_is_not_an_error() {
+        assert!(has_ip_version(Ok(1280)).unwrap());
+        assert!(!has_ip_version(Err(ErrorKind::NotFound.into())).unwrap());
+        assert!(!has_ip_version(Err(io::Error::from_raw_os_error(1168))).unwrap());
+        assert!(has_ip_version(Err(ErrorKind::PermissionDenied.into())).is_err());
     }
 
     #[test]
