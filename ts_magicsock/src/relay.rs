@@ -367,6 +367,16 @@ impl RelayPath {
         true
     }
 
+    /// The ping `tx_id` could not be sent, so its silence says nothing about the path (Go
+    /// `forgetDiscoPing`, `wgengine/magicsock/endpoint.go:1267-1273, 1323-1325`). A ping of the
+    /// handshake stays recorded: Go counts it toward the handshake's limit whether or not it left
+    /// (`relaymanager.go:945-960`).
+    pub(crate) fn forget_ping(&mut self, tx_id: &TxId) {
+        if self.in_flight.get(tx_id).is_some_and(|ping| ping.refresh) {
+            self.in_flight.remove(tx_id);
+        }
+    }
+
     /// Consume a relayed pong. Returns the address the matching ping was **sent to** and the
     /// round-trip latency when `tx_id` matched a ping we sent through this endpoint, and marks
     /// that address confirmed and trusted unless a better one is still trusted.
@@ -1355,6 +1365,21 @@ mod tests {
         assert_eq!(paths.get(&key(2)).unwrap().endpoint.vni, 7);
         assert!(paths.insert(key(2), endpoint(6, 11, "192.0.2.13:41641"), 4));
         assert_eq!(paths.get(&key(2)).unwrap().endpoint.vni, 11);
+    }
+
+    #[test]
+    fn only_a_refresh_ping_is_forgotten_when_unsent() {
+        let now = Instant::now();
+        let relay: SocketAddr = "192.0.2.10:41641".parse().unwrap();
+        let mut path = RelayPath::new(endpoint(1, 7, "192.0.2.10:41641"), 1);
+        assert!(path.note_ping_sent([1; 12], relay, now));
+        path.forget_ping(&[1; 12]);
+        assert!(path.has_ping(&[1; 12]), "counts toward the handshake");
+
+        assert!(path.note_pong([1; 12], now).is_some());
+        assert!(path.note_ping_sent([2; 12], relay, now));
+        path.forget_ping(&[2; 12]);
+        assert!(!path.has_ping(&[2; 12]));
     }
 
     #[test]

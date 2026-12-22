@@ -2752,7 +2752,7 @@ impl MagicSock {
     ) -> Result<Option<DiscoUdpPong>, Error> {
         let now = Instant::now();
         let mut direct_targets: Vec<(disco::TxId, SocketAddr)> = Vec::new();
-        let mut relay_target: Option<(disco::TxId, SocketAddr, u32)> = None;
+        let mut relay_target: Option<(disco::TxId, SocketAddr, PathKey)> = None;
 
         // 1. Check trusted direct path vs all direct candidates.
         let trusted_direct = {
@@ -2782,11 +2782,11 @@ impl MagicSock {
         if !trusted_direct {
             let mut relay = lock(&self.relay_paths);
             if let Some(path) = relay.get_mut(peer)
-                && let Some((addr, vni)) = path.usable(now)
+                && let Some((addr, _)) = path.usable(now)
             {
                 let tx_id = disco::random_tx_id();
                 if path.note_ping_sent(tx_id, addr, now) {
-                    relay_target = Some((tx_id, addr, vni));
+                    relay_target = Some((tx_id, addr, path.key()));
                 }
             }
         }
@@ -2823,6 +2823,7 @@ impl MagicSock {
         // A send waits while no socket is bound, so the deadline covers the sends too.
         let deadline = tokio::time::Instant::now() + timeout;
         let mut unsent: Vec<disco::TxId> = direct_targets.iter().map(|&(id, _)| id).collect();
+        let mut unsent_relay = relay_target.map(|(id, _, key)| (id, key));
         let send = async {
             let mut sent_any = false;
             for (tx_id, addr) in direct_targets {
@@ -2839,13 +2840,15 @@ impl MagicSock {
                     }
                 }
             }
-            if let Some((tx_id, addr, vni)) = relay_target {
+            if let Some((tx_id, addr, key)) = relay_target {
+                let vni = key.1;
                 let ping = disco::seal_ping(&self.our_disco, self.node_key(), peer, tx_id)?;
                 let wire = disco::geneve_encap_disco(vni, false, &ping);
                 match self.send_relay_datagram(&wire, addr).await {
                     Ok(true) => {
                         crate::metrics::metrics().disco_ping_sent.inc();
                         sent_any = true;
+                        unsent_relay = None;
                     }
                     Ok(false) => {}
                     Err(e) => {
@@ -2858,6 +2861,9 @@ impl MagicSock {
         let sent = tokio::time::timeout_at(deadline, send).await;
         for tx_id in &unsent {
             self.forget_ping(peer, tx_id);
+        }
+        if let Some((tx_id, key)) = unsent_relay {
+            self.forget_relay_ping(peer, key, &tx_id);
         }
         if let Ok(sent_any) = sent
             && !sent_any?
@@ -4240,13 +4246,24 @@ impl MagicSock {
         }
         let ping = disco::seal_ping(&self.our_disco, self.node_key(), &peer, tx_id)?;
         let wire = disco::geneve_encap_disco(vni, false, &ping);
-        if !self.send_relay_datagram(&wire, addr).await? {
+        let outcome = self.send_relay_datagram(&wire, addr).await;
+        if !matches!(outcome, Ok(true)) {
+            self.forget_relay_ping(&peer, key, &tx_id);
+        }
+        if !outcome? {
             // Refused by the TCP-443-only gate: nothing went out, so this is "not sent" — the same
             // answer the anti-amplification bound above gives — and `disco_ping_sent` must not move.
             return Ok(false);
         }
         crate::metrics::metrics().disco_ping_sent.inc();
         Ok(true)
+    }
+
+    /// Forget a disco ping to `peer` through the relay path `key` that could not be sent.
+    fn forget_relay_ping(&self, peer: &DiscoPublicKey, key: PathKey, tx_id: &disco::TxId) {
+        if let Some(path) = lock(&self.relay_paths).path_mut(peer, key) {
+            path.forget_ping(tx_id);
+        }
     }
 
     /// Re-ping every relay path that is due, keeping a confirmed one's trust from lapsing and
@@ -14638,6 +14655,45 @@ mod tests {
                 let answer = sock.ping_udp_now(&peer, Duration::from_secs(1)).await;
                 assert!(matches!(answer, Ok(None)));
                 assert_eq!(in_flight(), 0, "{what}: ping_udp_now");
+            }
+        }
+    }
+
+    /// A relay ping that never left does not time out against the relay path: untrusted sends keep
+    /// copying to it. The timeout of one that left ends those copies.
+    #[tokio::test]
+    async fn an_unsent_relay_ping_does_not_count_against_the_path() {
+        let node_key = ts_keys::NodePrivateKey::random().public_key();
+        let sock = MagicSock::bind(localhost(), DiscoPrivateKey::random(), node_key)
+            .await
+            .unwrap();
+        let sink = UdpSocket::bind(localhost()).await.unwrap();
+        let relay = sink.local_addr().unwrap();
+        let peer = DiscoPrivateKey::random().public_key();
+        for stopped_by in ["only-tcp-443", "a send error", "nothing"] {
+            sock.set_only_tcp_443(stopped_by == "only-tcp-443");
+            lock(&sock.unreachable).clear();
+            if stopped_by == "a send error" {
+                lock(&sock.unreachable).insert(relay);
+            }
+            for on_demand in [true, false] {
+                sock.confirm_relay_path_for_test(peer, relay, 7);
+                if on_demand {
+                    let answer = sock.ping_udp_now(&peer, Duration::from_millis(10)).await;
+                    assert!(matches!(answer, Ok(None)));
+                    sock.lapse_relay_trust_for_test(&peer);
+                } else {
+                    sock.lapse_relay_trust_for_test(&peer);
+                    let sent = sock.send_relay_pings().await.unwrap();
+                    assert_eq!(sent, usize::from(stopped_by == "nothing"));
+                }
+                let timed_out = Instant::now() + Duration::from_secs(60);
+                let kept = lock(&sock.relay_paths).last_addr(&peer, timed_out);
+                assert_eq!(
+                    kept.is_some(),
+                    stopped_by != "nothing",
+                    "stopped by {stopped_by}, on demand: {on_demand}"
+                );
             }
         }
     }
