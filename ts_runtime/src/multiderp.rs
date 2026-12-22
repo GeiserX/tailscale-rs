@@ -249,6 +249,7 @@ impl Multiderp {
         let direct_sock = self.direct_sock.clone();
         let observed_routes = self.observed_routes.clone();
         let recv_error_env = Some(self.env.clone());
+        let dial_env = self.env.clone();
         let rebind_check = self.rebind_check.subscribe();
 
         self.tasks.spawn(region_worker(
@@ -279,6 +280,7 @@ impl Multiderp {
                     &peer_db,
                     &direct_sock,
                     &observed_routes,
+                    || dial_env.prefer_ipv6(),
                 )
                 .await
             },
@@ -889,6 +891,7 @@ async fn run_derp_once(
     peer_db: &RwLock<Option<Arc<PeerDb>>>,
     direct_sock: &RwLock<Option<Arc<MagicSock>>>,
     observed_routes: &RwLock<HashMap<PeerId, RegionId>>,
+    mut prefer_ipv6: impl FnMut() -> bool,
 ) -> Result<(), ts_derp::Error> {
     run_derp_once_with(
         id,
@@ -901,7 +904,10 @@ async fn run_derp_once(
         peer_db,
         direct_sock,
         observed_routes,
-        || ts_derp::DefaultClient::connect(&region.servers, keys),
+        // Evaluate `prefer_ipv6` freshly on every dial attempt, matching Go v1.106.0
+        // `derpAddrFamSelector.PreferIPv6` (wgengine/magicsock/derp.go:424,1070-1075,
+        // derp/derphttp/derphttp_client.go:855).
+        || ts_derp::DefaultClient::connect_prefer_ipv6(&region.servers, keys, prefer_ipv6()),
     )
     .await
 }
@@ -4853,6 +4859,122 @@ mod tests {
 
         shutdown_tx.send(true).unwrap();
         task.await.unwrap();
+    }
+
+    /// Every DERP dial through [`Multiderp::ensure_region`] -> [`run_derp_once`] ->
+    /// `DefaultClient::connect_prefer_ipv6` honors the live netcheck `Env::prefer_ipv6()` signal
+    /// (Go v1.106.0 `derpAddrFamSelector.PreferIPv6`, wgengine/magicsock/derp.go:424,1070-1075,
+    /// derp/derphttp/derphttp_client.go:855):
+    /// - With an IPv6 netcheck report in `Env`, the IPv6 loopback listener gets the connection and
+    ///   the IPv4 loopback listener gets none (IPv4 is held back by 200 ms and canceled once IPv6
+    ///   connects).
+    /// - Without an IPv6 report in `Env`, IPv4 is dialed. That it starts without the delay is tested
+    ///   on paused time in `ts_derp` (`without_prefer_ipv6_ipv4_starts_immediately`).
+    #[tokio::test]
+    async fn multiderp_dials_prefer_ipv6_from_live_netcheck_report() {
+        use kameo::actor::Spawn as _;
+
+        async fn bind_dual_stack_loopback()
+        -> Option<(tokio::net::TcpListener, tokio::net::TcpListener, u16)> {
+            for _ in 0..8 {
+                let v6 = match tokio::net::TcpListener::bind((core::net::Ipv6Addr::LOCALHOST, 0))
+                    .await
+                {
+                    Ok(l) => l,
+                    Err(e) => {
+                        eprintln!(
+                            "skipping multiderp_dials_prefer_ipv6_from_live_netcheck_report: IPv6 loopback unavailable ({e})"
+                        );
+                        return None;
+                    }
+                };
+                let port = v6.local_addr().unwrap().port();
+                if let Ok(v4) =
+                    tokio::net::TcpListener::bind((core::net::Ipv4Addr::LOCALHOST, port)).await
+                {
+                    return Some((v4, v6, port));
+                }
+            }
+            panic!("could not bind matching ephemeral port on both 127.0.0.1 and ::1");
+        }
+
+        let dual_stack_update = |port: u16| {
+            let folded = ts_control::FoldedMap::default()
+                .with_response(
+                    format!(
+                        r#"{{"DERPMap": {{"Regions": {{"1": {{"RegionID": 1, "RegionCode": "lo",
+                        "RegionName": "Loopback", "Nodes": [{{"Name": "1a", "RegionID": 1,
+                        "HostName": "derp.example.com", "IPv4": "127.0.0.1", "IPv6": "::1",
+                        "DERPPort": {port}}}]}}}}}}}}"#
+                    )
+                    .as_bytes(),
+                )
+                .expect("a DERP map");
+            let mut update = folded.state_update();
+            update.derp = Some(
+                folded
+                    .derp_regions()
+                    .map(|r| (**r).clone())
+                    .unwrap_or_default(),
+            );
+            Arc::new(update)
+        };
+
+        // Case 1: with an IPv6 netcheck report in Env, IPv6 wins and IPv4 is never dialed.
+        {
+            let Some((v4_listener, v6_listener, port)) = bind_dual_stack_loopback().await else {
+                return;
+            };
+            let (env, shutdown_tx) = crate::peer_tracker::tka_tests::test_env_with_shutdown();
+            env.set_last_netcheck_report(Arc::new(ts_netcheck::Report {
+                ipv6: true,
+                ..Default::default()
+            }));
+            let dataplane = crate::dataplane::DataplaneActor::spawn(env.clone());
+            let (_home_tx, home_rx) = watch::channel(Some(region_id(1)));
+            let multiderp = Multiderp::spawn((env, dataplane, home_rx));
+
+            multiderp.tell(dual_stack_update(port)).await.unwrap();
+
+            // Keep the accepted IPv6 socket open (stalled in TLS) so region_worker does not redial
+            // while we confirm IPv4 received no connection past the 200 ms delay window.
+            let (_v6_conn, _) = tokio::time::timeout(Duration::from_secs(2), v6_listener.accept())
+                .await
+                .expect("IPv6 listener must receive the DERP TCP connection")
+                .expect("accept on IPv6 loopback");
+
+            assert!(
+                tokio::time::timeout(Duration::from_millis(300), v4_listener.accept())
+                    .await
+                    .is_err(),
+                "IPv4 listener must receive no connection when Env::prefer_ipv6() is true"
+            );
+
+            shutdown_tx.send(true).unwrap();
+        }
+
+        // Case 2: without an IPv6 report in Env, IPv4 is dialed.
+        {
+            let Some((v4_listener, v6_listener, port)) = bind_dual_stack_loopback().await else {
+                return;
+            };
+            // Drop the IPv6 listener so only IPv4 can accept.
+            drop(v6_listener);
+
+            let (env, shutdown_tx) = crate::peer_tracker::tka_tests::test_env_with_shutdown();
+            let dataplane = crate::dataplane::DataplaneActor::spawn(env.clone());
+            let (_home_tx, home_rx) = watch::channel(Some(region_id(1)));
+            let multiderp = Multiderp::spawn((env, dataplane, home_rx));
+
+            multiderp.tell(dual_stack_update(port)).await.unwrap();
+
+            let (_v4_conn, _) = tokio::time::timeout(Duration::from_secs(2), v4_listener.accept())
+                .await
+                .expect("IPv4 listener must receive the DERP TCP connection")
+                .expect("accept on IPv4 loopback");
+
+            shutdown_tx.send(true).unwrap();
+        }
     }
 }
 
