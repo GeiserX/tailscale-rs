@@ -2180,6 +2180,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tracing",
+ "ts_test_util",
  "windows-registry",
  "windows-sys 0.61.2",
 ]
@@ -2497,6 +2498,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "ts_test_util",
  "url",
 ]
 

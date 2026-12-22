@@ -8,8 +8,9 @@
 //! ## Why opening a device is privileged
 //!
 //! Creating a TUN interface requires `CAP_NET_ADMIN` (Linux) or root (macOS
-//! `utun`), plus a real `/dev/net/tun` (Linux) or `utun` clone device. CI
-//! runners have neither, so every test here is written to be **CI-safe**: the
+//! `utun`), plus a real `/dev/net/tun` (Linux) or `utun` clone device. The
+//! ordinary CI test steps have neither (`tests/e2e/tun.rs` in the root crate
+//! runs a live device in a step of its own), so every test here is written to be **CI-safe**: the
 //! non-ignored test asserts the unprivileged error contract (or skips when the
 //! environment does not deterministically fire it), and the real-device test is
 //! `#[ignore]`d so it only runs when a human invokes it intentionally as root.

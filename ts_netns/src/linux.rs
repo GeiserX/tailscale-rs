@@ -77,7 +77,7 @@ mod tests {
     /// `SO_MARK` is actually written to `0x80000` on both UDP and TCP underlay sockets.
     #[test]
     #[ignore = "requires CAP_NET_ADMIN on Linux to assert non-zero SO_MARK"]
-    fn live_so_mark_sets_bypass_mark() {
+    fn root_so_mark_sets_bypass_mark() {
         for (ty, proto) in [(Type::DGRAM, Protocol::UDP), (Type::STREAM, Protocol::TCP)] {
             let sock = Socket::new(Domain::IPV4, ty, Some(proto)).unwrap();
             let sock_ref = SockRef::from(&sock);

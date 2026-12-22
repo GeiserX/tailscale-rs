@@ -46,5 +46,8 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_System_Threading",
 ] }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+ts_test_util.workspace = true
+
 [lints]
 workspace = true
