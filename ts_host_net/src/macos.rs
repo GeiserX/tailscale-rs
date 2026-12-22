@@ -381,7 +381,7 @@ impl MacOsHostNet {
         let result = self.installed_routes.apply(
             routes,
             true,
-            |iface, net| route(&route_add_argv(iface, net), false),
+            |iface, net| route(&route_add_argv(iface, net), false).map_err(|e| taken(net, e)),
             |iface, net| route(&route_del_argv(iface, net), true),
         );
         if result.as_ref().is_err_and(|e| !e.routes_in_place()) {
@@ -775,6 +775,26 @@ pub(crate) fn route_del_argv(if_name: &str, net: &IpNet) -> Vec<String> {
         "-interface".to_owned(),
         if_name.to_owned(),
     ]
+}
+
+/// Name the likely cause when a route to a tailnet address is refused because the host has one.
+/// The MagicDNS addresses are the same for every node, so a second node in TUN mode always gets
+/// here. Go does not support two either: its second `tailscaled` does not see the refusal, and the
+/// first one gets its DNS queries (v1.106.0
+/// `wgengine/router/osrouter/router_userspace_bsd.go:177-195`).
+fn taken(net: &IpNet, error: HostNetError) -> HostNetError {
+    match error {
+        HostNetError::Route(e)
+            if e.contains("File exists") && crate::is_tailscale_ip(net.addr()) =>
+        {
+            HostNetError::Route(format!(
+                "{net} already has a route on this Mac, probably from another Tailscale node. Only \
+                 one node on a Mac can run in TUN mode; stop the other one, or run this one in \
+                 netstack mode ({e})"
+            ))
+        }
+        other => other,
+    }
 }
 
 /// Build the argv that puts the node's own IPv6 address `net` on `if_name` (Go v1.106.0
@@ -1452,6 +1472,32 @@ mod tests {
         assert!(matches!(result, Err(HostNetError::Dns(_))));
         assert!(dir.files().is_empty());
         assert_eq!(apply(&mut host, &withdrawal()), [remove_own_key()]);
+    }
+
+    /// The second node on a Mac gets an error that says so. Another refused route, or another
+    /// reason, keeps its own.
+    #[test]
+    fn a_second_node_is_told_about_the_first() {
+        for (net, reason, second) in [
+            ("100.100.100.100/32", "File exists", true),
+            ("fd7a:115c:a1e0::/48", "File exists", true),
+            ("192.0.2.0/24", "File exists", false),
+            ("100.100.100.100/32", "Operation not permitted", false),
+        ] {
+            let mut routes = v6_node(None);
+            match net.parse().unwrap() {
+                IpNet::V4(net) => routes.routed = vec![net],
+                IpNet::V6(net) => routes.routed_v6 = vec![net],
+            }
+            let mut host = TestDir::new().host();
+            let (_, result) = apply_routes(&mut host, &routes, |line| {
+                line.contains(net).then_some(reason)
+            });
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains(reason), "{error}");
+            assert_eq!(error.contains("another Tailscale node"), second, "{error}");
+            assert!(host.installed_routes.is_empty());
+        }
     }
 
     fn v6_node(addr: Option<&str>) -> HostRoutes {
